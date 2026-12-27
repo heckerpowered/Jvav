@@ -1,0 +1,18 @@
+// Both C functions return their destination. A zero-length fill lets us
+// observe the original record through the optional result before mutating it.
+struct item(var value: int)
+
+extern "C" dynamic import? "libSystem.B.dylib!memset"
+fun fill(mut ref data: item, byte: int, count: usize): ref item ensures result from data
+extern "C" dynamic import "libSystem.B.dylib!memmove"
+fun move(mut ref data: int, ref source: int, count: usize): mut ref int ensures result from data
+fun main(): int {
+    var data = item(41)
+    val before = fill?.(ref data, 0, 0) ?: return 1
+    data.value = 5
+    if (before.value != 41) return 2
+    var n = 0
+    mut ref destination = move(ref n, ref data.value, 4)
+    destination += 37
+    return n
+}

@@ -1,0 +1,234 @@
+import std.collections
+import std.text
+
+fun expression.copy_constant(input: expression): string {
+    this.constant = input.constant
+    this.wide = input.wide
+    this.text = input.text
+    this.reflected_type = input.reflected_type
+    this.metadata = input.metadata
+    this.folded = true
+    return input.result_type
+}
+
+fun retyped_constant(input: expression, target: string): expression {
+    val result = expression(input.anchor, expression_form.literal)
+    discard result.copy_constant(input)
+    result.result_type = target
+    return result
+}
+
+fun expression.fold_constant(): bool {
+    if (this.folded) return true
+    if (this.selection_bits.has_value && this.lowered.has_value && this.lowered!!.fold_constant()) {
+        this.constant = this.lowered!!.constant
+        return true
+    }
+    if (integer_bits(this.result_type) > 64) return false
+    val op = this.anchor.kind
+    val form = this.form
+    if (form is expression_form.literal) {
+        if (op == token_kind.true_keyword) this.constant = 1
+        return numeric_type(this.constant_type()) || this.result_type == "bool" || text_type(this.result_type)
+    }
+    if (form is expression_form.name && this.binding == reference_kind.intrinsic) return true
+    if (form is expression_form.unary) {
+        if (!form.operand.fold_constant()) return false
+        val a = form.operand.constant
+        if (op == token_kind.bang) this.constant = a == 0 ? 1 : 0
+        else if (op == token_kind.minus && floating_type(form.operand.result_type)) this.constant = a ^ form.operand.floating_sign()
+        else if (op == token_kind.minus) this.constant = 0 - a
+        else if (op == token_kind.plus) this.constant = a
+        else if (op == token_kind.tilde) this.constant = ~a
+        else return false
+    } else if (form is expression_form.conversion) {
+        if (!numeric_type(this.constant_type()) || !numeric_type(form.input.result_type) || !form.input.fold_constant()) return false
+        this.constant = form.input.numeric_constant(this.constant_type())
+    } else if (form is expression_form.binary) {
+        if (!form.left.fold_constant()) return false
+        val a = form.left.constant
+        if (floating_type(form.left.result_type)) {
+            if (!form.right.fold_constant()) return false
+            this.constant = form.left.floating_binary(op, form.right)
+        } else if (op == token_kind.double_ampersand && a == 0) this.constant = 0
+        else if (op == token_kind.double_pipe && a != 0) this.constant = 1
+        else {
+            if (!form.right.fold_constant()) return false
+            val b = form.right.constant
+            val left = form.left.ordered_constant()
+            val right = form.right.ordered_constant()
+            val equal = text_type(form.left.result_type) ? form.left.text == form.right.text : left == right
+            if (op == token_kind.double_equals) this.constant = equal ? 1 : 0
+            else if (op == token_kind.bang_equals) this.constant = equal ? 0 : 1
+            else if (op == token_kind.less) this.constant = left < right ? 1 : 0
+            else if (op == token_kind.greater) this.constant = left > right ? 1 : 0
+            else if (op == token_kind.less_equals) this.constant = left <= right ? 1 : 0
+            else if (op == token_kind.greater_equals) this.constant = left >= right ? 1 : 0
+            else if (op == token_kind.double_ampersand || op == token_kind.double_pipe) this.constant = b
+            else if (op == token_kind.plus && text_type(this.result_type)) this.text = form.left.text + form.right.text
+            else if (op == token_kind.plus) this.constant = a + b
+            else if (op == token_kind.minus) this.constant = a - b
+            else if (op == token_kind.star) this.constant = a * b
+            else if ((op == token_kind.slash || op == token_kind.percent) && b != 0 && signed_integer(form.left.result_type)) {
+                val x = form.left.signed_constant()
+                val y = form.right.signed_constant()
+                if (y == -1) this.constant = op == token_kind.slash ? 0 - a : 0
+                else this.constant = (op == token_kind.slash ? x / y : x % y) as uint64
+            }
+            else if (op == token_kind.slash && b != 0) this.constant = a / b
+            else if (op == token_kind.percent && b != 0) this.constant = a % b
+            else if (op == token_kind.pipe) this.constant = a | b
+            else if (op == token_kind.ampersand) this.constant = a & b
+            else if (op == token_kind.hat) this.constant = a ^ b
+            else if (op == token_kind.shift_left || op == token_kind.shift_right) {
+                val width = integer_bits(form.left.result_type) as uint64
+                if (width == 0 || width > 64) return false
+                var count = b % width
+                if (signed_integer(form.right.result_type) && form.right.signed_constant() < 0) {
+                    val n = form.right.signed_constant() % (width as int64)
+                    count = ((n + (width as int64)) as uint64) % width
+                }
+                if (op == token_kind.shift_left) this.constant = a << count
+                else this.constant = signed_integer(form.left.result_type) ? (form.left.signed_constant() >> (count as int64)) as uint64 : a >> count
+            }
+            else return false
+        }
+    } else if (form is expression_form.conditional) {
+        if (!form.condition.fold_constant()) return false
+        val chosen = form.condition.constant == 0 ? form.no : form.yes
+        if (!chosen.fold_constant()) return false
+        discard this.copy_constant(chosen)
+    } else return false
+    val bits = integer_bits(this.constant_type())
+    if (bits != 0 && bits < 64) this.constant &= ((1 as uint64) << (bits as uint64)) - 1
+    this.folded = true
+    return true
+}
+
+fun binder.expand_values(node: statement, name: token, values: vector<expression>): exits {
+    node.unrolled = true
+    val unrolled = vector<statement>()
+    node.expansion = statement(node.anchor, statement_form.block(unrolled))
+    var may_exit = false
+    var ends_sequence = false
+    this.expanding += 1
+    this.loop_depth += 1
+    for (item in values) {
+        val start = this.visible.size()
+        val slot = this.symbol.locals.size()
+        val local = local_symbol(this.fn.spelling(name), item.result_type, false)
+        local.constant_value = item
+        this.symbol.locals.push_back(local)
+        this.visible.push_back(slot)
+        val input = node.replay!!.replay(vector<string>())
+        if (item.result_type == "<type>" && !item.reflected_type.empty()) {
+            input.bindings.add(this.fn.spelling(name), item.reflected_type)
+        }
+        val body = input.parse_statement()
+        val next = this.scoped(body)
+        this.restore_scope(start)
+        unrolled.push_back(body)
+        if (next.breaks) may_exit = true
+        if (!next.falls_through && !next.continues) {
+            node.definite_break = true
+            ends_sequence = next.ends_sequence
+            break
+        }
+    }
+    this.loop_depth -= 1
+    this.expanding -= 1
+    return exits(!node.definite_break || may_exit, false, false, ends_sequence && !may_exit)
+}
+
+fun expression.signed_constant(): int64 {
+    val width = integer_bits(this.constant_type())
+    if (width > 0 && width < 64 && signed_integer(this.constant_type())) {
+        val sign = (1 as uint64) << ((width - 1) as uint64)
+        return (((this.constant & integer_mask(width)) ^ sign) - sign) as int64
+    }
+    return this.constant as int64
+}
+
+// Flip the sign bit to compare signed constants in unsigned order without
+// overflowing when a range spans the two ends of the signed domain.
+fun expression.ordered_constant(): uint64 {
+    if (!signed_integer(this.result_type)) return this.constant
+    return (this.signed_constant() as uint64) ^ 9223372036854775808
+}
+
+fun binder.expand_range(node: statement, name: token, first: expression, limit: expression, closed: bool): exits {
+    discard this.bind_expression(first)
+    discard this.bind_expression(limit)
+    val values = vector<expression>()
+    val t = this.common_type(first, limit)
+    if (!integer_type(t) || !first.fold_constant() || !limit.fold_constant()) this.report(name, "expected a constant integer range")
+    else if (first.ordered_constant() <= limit.ordered_constant()) {
+        val distance = limit.ordered_constant() - first.ordered_constant()
+        if (distance > 65535) this.report(name, "compile-time range is too large")
+        else {
+            val count = closed ? distance + 1 : distance
+            val mask = integer_mask(integer_bits(t))
+            for (var i: uint64 = 0; i < count; i += 1) {
+                val value = expression(name, expression_form.name)
+                value.folded = true
+                value.result_type = t
+                value.constant = (first.constant + i) & mask
+                values.push_back(value)
+            }
+        }
+    }
+    return this.expand_values(node, name, values)
+}
+
+fun binder.expand_iteration(node: statement, name: token, collection: expression): exits {
+    val values = vector<expression>()
+    val t = this.bind_expression(collection)
+    if (t == "<type>" && collection.metadata.has_value && collection.metadata!!.kind == "list") {
+        for (item in collection.metadata!!.items) {
+            val value = expression(name, expression_form.name)
+            value.result_type = value.describe(item)
+            values.push_back(value)
+        }
+    } else if (t != "<error>") this.report(name, "expected a compile-time iterable")
+    return this.expand_values(node, name, values)
+}
+
+fun binder.pack_fold(node: expression, initial: expression?, pack: expression): string {
+    val items = vector<expression>()
+    if (this.fn.spelling(pack.anchor) == this.fn.pack_name) {
+        for (var i = this.fn.pack_start; i < this.fn.parameters.size(); i += 1) {
+            items.push_back(local_value(pack.anchor, i, this.symbol.locals[i].value_type))
+        }
+    } else if (pack.substitution.starts_with("$pack")) {
+        val parts = type_parts(pack.substitution)
+        for (var i: usize = 1; i < parts.size(); i += 1) {
+            val element = expression(pack.anchor, expression_form.name)
+            element.substitution = parts[i]
+            items.push_back(element)
+        }
+    } else {
+        this.report(pack.anchor, "expected a parameter pack in fold expression")
+        return "<error>"
+    }
+    var value = initial
+    for (element in items) {
+        if (!value.has_value) value = element
+        else value = expression(node.anchor, expression_form.binary(value!!, element))
+    }
+    if (!value.has_value) {
+        if (node.anchor.kind != token_kind.double_ampersand && node.anchor.kind != token_kind.double_pipe) {
+            this.report(node.anchor, "an empty pack requires an initial value")
+            return "<error>"
+        }
+        value = boolean_value(node.anchor, node.anchor.kind == token_kind.double_ampersand)
+    }
+    discard this.bind_expression(value!!)
+    return node.replace_with(value!!)
+}
+
+fun expression.known_boolean(): int {
+    if (this.anchor.kind == token_kind.true_keyword) return 1
+    if (this.anchor.kind == token_kind.false_keyword) return 0
+    if (this.folded && this.result_type == "bool") return this.constant == 0 ? 0 : 1
+    return -1
+}

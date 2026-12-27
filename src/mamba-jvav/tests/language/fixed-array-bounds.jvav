@@ -1,0 +1,32 @@
+using Slot = int[0..2]
+
+fun total(view a: int[3]): int {
+    var sum = 0
+    var i = 0
+    while (i < 3) {
+        sum += a[i]
+        i += 1
+    }
+    return sum
+}
+
+fun get(view a: int[3], n: int64): int = if (0 <= n && n < 3) a[n] else 0
+fun read(view a: int[3], n: Slot): int = a[n]
+fun suffix<I: int>(view a: int[3]): int {
+    var sum = 0
+    for (var i: usize = 0; i < 2; i += 1) sum += a[I as usize + i + 1]
+    return sum
+}
+
+fun main(): int {
+    val a: int[3] = {10, 11, 21}
+    var sum = 0
+    for (i in 0..<a.length) sum += a[i]
+    if (sum != 42 || total(a) != sum) return 1
+    if (get(a, -1) != 0 || get(a, 3) != 0 || get(a, 1) != 11) return 2
+    if (read(a, 2) != 21) return 3
+    val scale: usize = 2
+    val stride = 16 * scale
+    if constexpr (typeof(stride) != typeof(scale)) return 4
+    return a[0] + suffix<0>(a)
+}

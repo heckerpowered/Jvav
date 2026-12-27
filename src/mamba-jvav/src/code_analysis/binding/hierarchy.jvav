@@ -1,0 +1,219 @@
+import std.collections
+import std.text
+
+class dispatch_target(val type_index: usize, val function_index: usize)
+
+fun compilation.define_bases(record: mut record_symbol) {
+    val decl = record.declaration
+    if (decl.contract || decl.abstract_type) {
+        record.polymorphic = true
+        this.polymorphism = true
+    }
+    for (base in decl.bases) {
+        val key = this.type_name(decl.source, decl.spelling(base.syntax.name))
+        if (this.type_templates.contains(key) && this.record_templates[this.type_templates[key]].structural) continue
+        record.polymorphic = true
+        this.polymorphism = true
+        val name = this.resolve_type(decl.source, base.syntax)
+        val parent = this.record(name)
+        val site = base.syntax.name.span
+        if (!parent.has_value || parent!!.declaration.kind == record_kind.enumeration) {
+            decl.source.report(site, "expected a base class, struct or interface")
+            continue
+        }
+        if (this.subtype(name, record.name)) {
+            decl.source.report(site, "cyclic inheritance involving '" + name + "'")
+            continue
+        }
+        val definition = parent!!.declaration
+        if (definition.final_type) decl.source.report(site, "cannot derive from final type '" + name + "'")
+        for (previous in record.parents) if (name == previous) decl.source.report(site, "duplicate base type '" + name + "'")
+        if (definition.contract) {
+            if (base.invoked) decl.source.report(site, "an interface has no constructor")
+        } else {
+            if (!record.parent.empty() || decl.contract || definition.kind != decl.kind) {
+                decl.source.report(site, "expected a single concrete base of the same kind")
+                continue
+            }
+            record.parent = name
+            if (base.invoked || !decl.has_constructor) record.parent_initializer = base.call
+        }
+        record.parents.push_back(name)
+        parent!!.polymorphic = true
+    }
+}
+
+fun compilation.subtype(actual: string, expected: string, depth: int = 0): bool {
+    return this.matching_base(actual, expected, depth).has_value
+}
+
+// Return the declared instance so dispatch can match its original parameter types.
+private fun compilation.matching_base(actual: string, expected: string, depth: int): string? {
+    if (actual == expected) return actual
+    if (!this.polymorphism || depth >= 64) return null
+    val left = this.record(actual)
+    if (!left.has_value || !this.type_names.contains(expected)) return null
+    var compatible: string? = null
+    for (base in left!!.parents) {
+        val match_type = this.matching_base(base, expected, depth + 1)
+        if (!match_type.has_value) continue
+        if (match_type!! == expected) return expected
+        if (!compatible.has_value) compatible = match_type
+    }
+    if (compatible.has_value) return compatible
+    val right = this.records[this.type_names[expected]]
+    val name = left!!.template_name
+    if (name.empty() || name != right.template_name || !right.declaration.contract) return null
+    val header = this.record_templates[this.type_templates[name]].patterns!!
+    for (var i: usize = 0; i < header.variance.size(); i += 1) {
+        val a = left!!.type_arguments[i]
+        val b = right.type_arguments[i]
+        if (a == b) continue
+        if (header.variance[i] > 0 && this.subtype(a, b, depth + 1)) continue
+        if (header.variance[i] < 0 && this.subtype(b, a, depth + 1)) continue
+        return null
+    }
+    return actual
+}
+
+fun compilation.find_method(source: source_file, t: string, name: string, depth: int = 0): usize? {
+    val direct = this.find_function(source, t + "." + name)
+    if (direct.has_value || !this.polymorphism || depth >= 64) return direct
+    val record = this.record(t)
+    if (record.has_value) {
+        for (parent in record!!.parents) {
+            val inherited = this.find_method(source, parent, name, depth + 1)
+            if (inherited.has_value) return inherited
+        }
+    }
+    return null
+}
+
+fun compilation.field_owner(t: string, name: string, initializer: bool): record_symbol? {
+    var current = this.record(t)
+    while (current.has_value) {
+        val record = current!!
+        val slot = field_index(record.fields, name)
+        if (slot.has_value && (initializer || !record.fields[slot!!].declaration.parameter_only)) return record
+        if (record.parent.empty()) break
+        current = this.record(record.parent)
+    }
+    return null
+}
+
+fun compilation.overrides_method(implementation: function_symbol, base: function_symbol): bool {
+    val fn = implementation.declaration
+    val original = base.declaration
+    if (fn.spelling(fn.name) != original.spelling(original.name)) return false
+    if (!fn.has_receiver || fn.parameters.size() != original.parameters.size()) return false
+    for (var i: usize = 0; i < fn.parameters.size(); i += 1) {
+        if (fn.parameters[i].by_reference != original.parameters[i].by_reference ||
+            fn.parameters[i].borrowed != original.parameters[i].borrowed ||
+            fn.parameters[i].writable != original.parameters[i].writable) return false
+        if (implementation.locals[i].value_type != base.locals[i].value_type) return false
+    }
+    return implementation.result_type.empty() || base.result_type.empty() ||
+        this.subtype(implementation.result_type, base.result_type)
+}
+
+private fun compilation.implementation(t: string, base: function_symbol, depth: int = 0): usize? {
+    if (depth >= 64) return null
+    val fn = base.declaration
+    var index = this.names.get(t + "." + fn.spelling(fn.name))
+    while (index.has_value) {
+        val item = this.functions[index!!]
+        if (this.overrides_method(item, base)) return index
+        index = item.overload
+    }
+    val type_info = this.record(t)
+    if (type_info.has_value) {
+        for (parent in type_info!!.parents) {
+            val inherited = this.implementation(parent, base, depth + 1)
+            if (inherited.has_value) return inherited
+        }
+    }
+    return null
+}
+
+fun compilation.inherit_defaults(symbol: mut function_symbol) {
+    val fn = symbol.declaration
+    if (!fn.overrides || symbol.minimum_arguments == 0) return
+    val record = this.record(fn.owner)
+    if (!record.has_value) return
+    for (base in record!!.parents) {
+        val inherited = this.find_method(fn.source, base, fn.spelling(fn.name))
+        if (!inherited.has_value) continue
+        val parent = this.functions[inherited!!]
+        if (!this.overrides_method(symbol, parent)) continue
+        this.inherit_defaults(parent)
+        if (parent.minimum_arguments >= symbol.minimum_arguments) continue
+        for (var i = parent.minimum_arguments; i < symbol.minimum_arguments; i += 1) symbol.defaults[i] = parent.defaults[i]
+        symbol.minimum_arguments = parent.minimum_arguments
+    }
+}
+
+// Template instances retain the source location of each overload.
+private fun compilation.declared_method(owner: string, base: function_symbol): function_symbol? {
+    val fn = base.declaration
+    if (owner == fn.owner) return base
+    var index = this.names.get(owner + "." + fn.spelling(fn.name))
+    while (index.has_value) {
+        val item = this.functions[index!!]
+        if (item.declaration.name.span.offset == fn.name.span.offset) return item
+        index = item.overload
+    }
+    return null
+}
+
+// Resolve once, after instantiating the program. A dynamic call keeps the
+// static parameter names and defaults, even when the override renames them.
+fun compilation.resolve_dispatch() {
+    for (record in this.records) {
+        if (!record.parents.empty()) this.check_inherited_methods(record)
+    }
+    val implemented = vector<bool>()
+    for (item in this.functions) implemented.push_back(false)
+    for (base in this.functions) {
+        val fn = base.declaration
+        if (!fn.virtual_method) continue
+        val owner = this.record(fn.owner)
+        if (!owner.has_value) continue
+        if (fn.abstract_method && !owner!!.declaration.abstract_type) {
+            fn.source.report(fn.name.span, "an abstract method requires an abstract type")
+        }
+        for (var i: usize = 0; i < this.records.size(); i += 1) {
+            val record = this.records[i]
+            if (!record.polymorphic) continue
+            val declared = this.matching_base(record.name, fn.owner, 0)
+            if (!declared.has_value) continue
+            val original = this.declared_method(declared!!, base)
+            if (!original.has_value) continue
+            val index = this.implementation(record.name, original!!)
+            if (index.has_value) {
+                val target = this.functions[index!!]
+                val method = target.declaration
+                if (method.owner != declared!!) {
+                    implemented[index!!] = true
+                    if (method.owner == record.name && !method.overrides && !record.declaration.contract) {
+                        method.source.report(method.name.span, "method '" + method.spelling(method.name) + "' requires override")
+                    }
+                    if ((!fn.hidden && method.hidden) || (!fn.hidden && !fn.restricted && method.restricted)) {
+                        method.source.report(method.name.span, "an override cannot reduce member access")
+                    }
+                    if (fn.final_method) method.source.report(method.name.span, "cannot override a final method")
+                }
+                if (!method.abstract_method) {
+                    base.targets.push_back(dispatch_target(i, index!!))
+                    continue
+                }
+            }
+            if (!record.declaration.abstract_type) {
+                record.declaration.source.report(record.declaration.name.span, "missing implementation of '" + fn.qualified_name() + "'")
+            }
+        }
+    }
+    for (var i: usize = 0; i < this.functions.size(); i += 1) {
+        val fn = this.functions[i].declaration
+        if (fn.overrides && !implemented[i]) fn.source.report(fn.name.span, "method does not override an inherited declaration")
+    }
+}

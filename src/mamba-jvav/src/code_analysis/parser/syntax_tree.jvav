@@ -1,0 +1,372 @@
+import std.collections
+
+class type_syntax(val name: token) {
+    var function_result: type_syntax? = null
+    var receiver_type: type_syntax? = null
+    var native = false
+    val arguments = vector<type_syntax>()
+    var optional = false
+    mut var prefix = ""
+    var suffix = ""
+    mut var substitution = ""
+    var query: expression? = null
+    var width: expression? = null
+    var extent: expression? = null
+    var lower_bound: expression? = null
+    var upper_bound: expression? = null
+    var open_upper = false
+    val projection = vector<token>()
+    var inferred = false
+    // Prefix view qualifies the pointee. A view after the star fixes the pointer itself.
+    var read_only = false
+    mut var fixed_pointer = false
+    var is_volatile = false
+}
+
+class pattern_field(val field: token, val name: token, val nested: binding_pattern?)
+
+class binding_pattern(val opening: token, val named: bool) {
+    val fields = vector<pattern_field>()
+    mut var projections = vector<statement>()
+}
+
+class match_arm(val labels: vector<expression>, val value: expression) {
+    var pattern: binding_pattern? = null
+    var guard: expression? = null
+    mut var payload: variant_symbol? = null
+    mut var first_slot: usize = 0
+    val bindings = vector<token>()
+}
+
+// Each anchor identifies the operator, keyword or name to underline on failure.
+enum expression_form {
+    literal,
+    constant_optional(payload: expression?),
+    closure(parameters: vector<parameter>, body: statement),
+    query(syntax: type_syntax?, operand: expression?, path: vector<token>),
+    safe_access(receiver: expression, parameter: expression, body: expression),
+    array_literal(elements: vector<expression>),
+    block_value(body: statement, result: expression?),
+    probe(items: vector<requirement>),
+    output(name: token, annotation: type_syntax?, writable: bool),
+    attempt_value(body: expression, handlers: vector<value_handler>),
+    await_value(operand: expression),
+    loop_value(loop: statement),
+    name,
+    member(receiver: expression),
+    call(callee: expression, arguments: vector<expression>),
+    subscript(receiver: expression, index: expression),
+    bit_range(receiver: expression, first: expression, last: expression, inclusive: bool),
+    address_operand(parts: vector<expression>),
+    unwrap(operand: expression),
+    unary(operand: expression),
+    binary(left: expression, right: expression),
+    fold(initial: expression?, pack: expression),
+    assignment(target: expression, value: expression),
+    conditional(condition: expression, yes: expression, no: expression),
+    fallback(input: expression, alternative: expression),
+    conversion(input: expression, type_name: type_syntax),
+    type_test(input: expression, variant: expression),
+    selection(subject: expression, arms: vector<match_arm>, otherwise: expression?)
+}
+
+class staged_value(val slot: usize, val source: expression, val alias: bool)
+
+class expression(val anchor: token, val form: expression_form) {
+    mut var selection_bits: bit_selection? = null
+    mut var native_call: instruction_call? = null
+    var array_constructor = false
+    mut var span = anchor.span
+    var inner_span: source_span? = null
+    val type_arguments = vector<type_syntax>()
+    mut var expected_type = ""
+    mut var result_type = "<error>"
+    mut var converted_from = ""
+    mut var binding = reference_kind.none
+    mut var can_fail = false
+    mut var symbol: usize = 0
+    mut var constant: uint64 = 0
+    mut var wide: magnitude? = null
+    var substitution = ""
+    mut var pass_address = false
+    mut var yields_address = false
+    mut var writable_result = false
+    mut var temporary_slot: usize? = null
+    mut var extend_lifetime = false
+    mut var lowered: expression? = null
+    mut var setup = vector<staged_value>()
+    val indices = vector<expression>()
+    var range_end: expression? = null
+    var closed_range = false
+    var statement_match = false
+    var postfix = false
+    var conditional_write = false
+    var checked = false
+    mut var indirect_field = false
+    mut var field_owner = ""
+    mut var direct_call = false
+    mut var reflected_type = ""
+    mut var metadata: descriptor? = null
+    mut var folded = false
+    mut var concrete_closure = false
+    mut var lock_block = false
+    mut var borrowed_closure = false
+    var omitted_parameters = false
+    mut var bound = false
+    mut var terminates = false
+    mut var tested_type = ""
+    var tested_syntax: type_syntax? = null
+    mut var implicit_local = false
+    mut var optional_import: usize? = null
+    mut var resolved_slot: usize? = null
+    mut var proven_present = false
+    mut var local_revision: usize = 0
+    mut var unwrap_from = ""
+    mut var test_null = false
+    mut var move_value = false
+    mut var elided_return = false
+    mut var unused_result = false
+    mut var output_condition = false
+    mut var bound_outputs = vector<usize>()
+    mut var element_source: element_loan? = null
+    mut var pointer_origin = ""
+    mut var readonly_span = false
+    mut var known_bounds: integer_bounds? = null
+    mut var literal_integer = false
+    var unsafe_contract = false
+    var reference_arg = false
+    mut var borrowed_conversion = false
+    var expand_pack = false
+    mut var origin = argument_origin.ordinary
+    var trailing = false
+    var argument_name = ""
+    var argument_label: source_span? = null
+    // Source argument index for each formal. Omitted arguments use the default.
+    mut var arguments_in_order = vector<usize>()
+    mut var text = ""
+}
+
+class value_handler(val pattern: expression?, val value: expression)
+class catch_clause(val pattern: expression?, val body: statement)
+
+enum statement_form {
+    suspension(value: expression?),
+    raise(value: expression),
+    attempt(body: statement, handlers: vector<catch_clause>),
+    block(statements: vector<statement>),
+    variable(name: token, annotation: type_syntax?, initializer: expression),
+    evaluate(value: expression),
+    branch(condition: expression, yes: statement, no: statement?),
+    while_loop(condition: expression, body: statement),
+    do_loop(body: statement, condition: expression),
+    for_loop(initializer: statement, condition: expression, update: expression, body: statement),
+    range_loop(name: token, first: expression, limit: expression, closed: bool, body: statement),
+    iteration(name: token, collection: expression, body: statement),
+    loop_jump,
+    return_statement(result: expression?)
+}
+
+class statement(val anchor: token, val form: statement_form) {
+    mut var registers: register_operation? = null
+    mut var native_words: vector<usize>? = null
+    var asynchronous = false
+    var pattern: binding_pattern? = null
+    mut var definite_break = false
+    var compile_time = false
+    var replay: template_header? = null
+    mut var unrolled = false
+    mut var expansion: statement? = null
+    var break_value: expression? = null
+    mut var break_slot: usize? = null
+    var alias = false
+    var writable_alias = false
+    var moving = false
+    mut var drain_slot: usize? = null
+    var discarded = false
+    var file_private = false
+    var unsafe_block = false
+    mut var global_slot: usize? = null
+    mut var local_slot: usize = 0
+}
+
+enum argument_origin { ordinary, literal, writable, read_only, adapter }
+
+class parameter(val name: token, val type_name: type_syntax, val default_value: expression?, mut var writable: bool) {
+    var requires_constant = false
+    var attributes: annotation_group? = null
+    var forwards = false
+    mut var origin = argument_origin.ordinary
+    var pattern: binding_pattern? = null
+    var by_reference = false
+    var expanded_name = ""
+    var inline_argument = false
+    var moving = false
+    var implicit = false
+    var borrowed = false
+
+    fun owns_argument(): bool = !by_reference && !writable && !borrowed
+}
+
+class test_attributes(val timeout_ms: usize, val ignore_reason: string?)
+
+class requirement(val value: expression, val expected: type_syntax?)
+
+class friend_declaration(val name: string, val signature: bool) {
+    val arguments = vector<type_syntax>()
+}
+
+class function_declaration(val source: source_file, val name: token, val parameters: vector<parameter>,
+    val result: type_syntax?, val body: statement, val is_pure: bool, mut var owner: string) {
+    var attributes: annotation_group? = null
+    var patterns: template_header? = null
+    var test: test_attributes? = null
+    mut var linkage = ""
+    mut var virtual_method = false
+    var abstract_method = false
+    var lambda = false
+    var borrowed_closure = false
+    var native_callback = false
+    var asynchronous = false
+    var yielding = false
+    var overrides = false
+    var final_method = false
+    var constructor = false
+    var destructor = false
+    var deleted = false
+    var defaulted = false
+    var super_call: expression? = null
+    var delegate: expression? = null
+    var copying = false
+    var moving = false
+    var no_throw = false
+    var constant_time_function = false
+    var no_allocation = false
+    var isolated_function = false
+    var never_returns = false
+    var must_use = false
+    var dangerous = false
+    var naked = false
+    var forced_inline = false
+    mut var native_body = false
+    var mutable_receiver = false
+    var view_receiver = false
+    var constant_function = false
+    var constant_origin: template_header? = null
+    var immediate = false
+    var pack_name = ""
+    var pack_start: usize = 0
+    var operation = ""
+    var explicit_only = false
+    var default_equality = false
+    var default_hash = false
+    mut var concept_default = false
+    val requirements = vector<requirement>()
+    var constraint: expression? = null
+    var extension_type: type_syntax? = null
+    var returns_reference = false
+    var writable_result = false
+    var origin: expression? = null
+    val preconditions = vector<expression>()
+    val postconditions = vector<expression>()
+    var is_static = false
+    val has_receiver: bool get() = !owner.empty() && !is_static
+    var external = false
+    var dynamic_link: dynamic_import? = null
+    var variadic = false
+    var getter = false
+    var friends = vector<friend_declaration>()
+    var restricted = false
+    var hidden = false
+    var extension = false
+    val file_private: bool get() = hidden && (owner.empty() || extension)
+    fun spelling(site: token): string = string(site.text(source.text))
+    fun lookup_key(): string {
+        if (file_private) return this.qualified_name() + "@" + source.path
+        return this.qualified_name()
+    }
+
+    fun qualified_name(): string {
+        if (extension && getter) return owner + ".get." + this.spelling(name)
+        if (!operation.empty()) {
+            val label = "operator" + operation
+            return owner.empty() ? source.qualify(label) : owner + "." + label
+        }
+        if (constructor) return owner + ".construct"
+        if (destructor) return owner + ".destroy"
+        if (owner.empty()) return source.qualify(this.spelling(name))
+        return owner + "." + this.spelling(name)
+    }
+}
+
+enum record_kind { structure, reference, enumeration }
+
+fun fixed_pointer_binding(annotation: view type_syntax?): bool = annotation.has_value && annotation!!.fixed_pointer
+
+class field_declaration(val name: token, val annotation: type_syntax?, val initializer: expression?,
+    val variable: bool, val mutable: bool, val hidden: bool) {
+    val writable: bool get() = variable && !fixed_pointer_binding(annotation)
+    var attributes: annotation_group? = null
+    var friends = vector<friend_declaration>()
+    var anonymous = false
+    var by_reference = false
+    var parameter_only = false
+    var restricted = false
+}
+
+class enum_member(val name: token) {
+    var has_methods = false
+    val fields = vector<field_declaration>()
+}
+
+class initializer_block(val field_count: usize, val body: statement)
+
+class base_specifier(val syntax: type_syntax, val call: expression, val invoked: bool)
+
+class type_declaration(val source: source_file, val name: token, val kind: record_kind) {
+    var is_annotation = false
+    var attributes: annotation_group? = null
+    val fields = vector<field_declaration>()
+    val members = vector<enum_member>()
+    val bases = vector<base_specifier>()
+    val blocks = vector<initializer_block>()
+    var union_type = false
+    var structural = false
+    val associated = vector<type_syntax>()
+    val associated_names = vector<token>()
+    val concept_methods = vector<function_declaration>()
+    val interface_methods = vector<function_declaration>()
+    val static_methods = vector<function_declaration>()
+    var contract = false
+    var abstract_type = false
+    var final_type = false
+    var packing: usize = 0
+    var alignment: usize = 0
+    var patterns: template_header? = null
+    var has_primary = false
+    var has_constructor = false
+    var instance = ""
+    var parameter_count: usize = 0
+    var hidden = false
+    fun qualified_name(): string = instance.empty() ? source.qualify(this.spelling(name)) : instance
+    fun spelling(site: token): string = string(site.text(source.text))
+}
+
+class type_alias(val source: source_file, val name: token, val target: type_syntax, val distinct_type: bool,
+    val patterns: template_header?, val hidden: bool) {
+    fun qualified_name(): string = source.qualify(string(name.text(source.text)))
+}
+
+class initialization(val source: source_file) {
+    val statements = vector<statement>()
+}
+
+class declarations {
+    val architectures = vector<target_architecture>()
+    val instructions = vector<instruction_definition>()
+    val predicates = vector<function_declaration>()
+    val initializers = vector<initialization>()
+    val aliases = vector<type_alias>()
+    val sources = vector<source_file>()
+    val functions = vector<function_declaration>()
+    val types = vector<type_declaration>()
+}

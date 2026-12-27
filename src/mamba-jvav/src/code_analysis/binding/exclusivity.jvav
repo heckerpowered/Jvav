@@ -1,0 +1,109 @@
+import std.collections
+
+enum access_state { unknown, acquired, released }
+
+// Immutable facts let the two arms of a branch start from the same state.
+// The nearest entry for a slot shadows older evidence, including after a write.
+class access_fact(val slot: usize, val state: access_state, val previous: access_fact?)
+
+private fun access_for(facts: access_fact?, slot: usize): access_state {
+    var current = facts
+    while (current.has_value) {
+        val fact = current!!
+        if (fact.slot == slot) return fact.state
+        current = fact.previous
+    }
+    return access_state.unknown
+}
+
+fun binder.merge_access(other: access_fact?) {
+    if (!this.access.has_value) return
+    if (!other.has_value) { this.access = null; return }
+    var current = this.access
+    while (current.has_value) {
+        val fact = current!!
+        if (fact.state != access_state.unknown && access_for(this.access, fact.slot) == fact.state &&
+            access_for(other, fact.slot) != fact.state) {
+            this.access = access_fact(fact.slot, access_state.unknown, this.access)
+        }
+        current = fact.previous
+    }
+}
+
+fun binder.access_slot(slot: usize): usize = this.symbol.locals[slot].alias_of ?: slot
+
+fun binder.invalidate_access(input: expression) {
+    if (!this.access.has_value || input.binding != reference_kind.local) return
+    val slot = this.access_slot(input.symbol)
+    if (access_for(this.access, slot) != access_state.unknown) this.access = access_fact(slot, access_state.unknown, this.access)
+}
+
+private fun function_declaration.exclusive_argument(condition: expression): expression? {
+    val form = condition.form
+    if (form is expression_form.call && form.callee.form is expression_form.name &&
+        this.spelling(form.callee.anchor) == "__exclusive" && form.arguments.size() == 1) return form.arguments[0]
+    return null
+}
+
+fun binder.assume_access(condition: expression, truth: bool) {
+    val input = this.fn.exclusive_argument(condition)
+    if (!input.has_value || input!!.binding != reference_kind.local) return
+    val slot = this.access_slot(input!!.symbol)
+    this.access = access_fact(slot, truth ? access_state.acquired : access_state.released, this.access)
+}
+
+private fun function_declaration.access_condition(condition: expression): access_fact? {
+    val form = condition.form
+    val negative = form is expression_form.unary && condition.anchor.kind == token_kind.bang
+    var predicate = condition
+    if (negative && form is expression_form.unary) predicate = form.operand
+    val input = this.exclusive_argument(predicate)
+    if (!input.has_value || !(input!!.form is expression_form.name)) return null
+    val name = this.spelling(input!!.anchor)
+    for (var i: usize = 0; i < this.parameters.size(); i += 1) {
+        if (this.spelling(this.parameters[i].name) == name) {
+            return access_fact(i, negative ? access_state.released : access_state.acquired, null)
+        }
+    }
+    return null
+}
+
+private fun binder.call_access(node: expression, fn: function_declaration, args: vector<expression>, condition: expression): access_fact? {
+    val formal = fn.access_condition(condition)
+    if (!formal.has_value || formal!!.slot >= node.arguments_in_order.size()) return null
+    val pos = node.arguments_in_order[formal!!.slot]
+    if (pos >= args.size() || args[pos].binding != reference_kind.local) return null
+    return access_fact(this.access_slot(args[pos].symbol), formal!!.state, null)
+}
+
+fun binder.apply_contract(node: expression, fn: function_declaration, args: vector<expression>, dangerous: bool) {
+    if (this.inactive) return
+    if (dangerous && this.unsafe_depth == 0 && !this.fn.dangerous) {
+        var proven = false
+        for (condition in fn.preconditions) {
+            if (!condition.unsafe_contract) continue
+            val required = this.call_access(node, fn, args, condition)
+            proven = required.has_value && access_for(this.access, required!!.slot) == required!!.state
+            if (!proven) break
+        }
+        if (!proven) this.report(node.anchor, "call requires an unsafe context")
+    }
+    for (condition in fn.postconditions) {
+        val grant = this.call_access(node, fn, args, condition)
+        if (!grant.has_value) continue
+        val fact = grant!!
+        if (fact.state == access_state.acquired && access_for(this.access, fact.slot) == fact.state) {
+            this.report(node.anchor, "exclusive access is already held")
+        }
+        this.access = access_fact(fact.slot, fact.state, this.access)
+    }
+}
+
+fun binder.check_access_result(site: token) {
+    if (this.inactive) return
+    for (condition in this.fn.postconditions) {
+        val promised = this.fn.access_condition(condition)
+        if (!promised.has_value || condition.unsafe_contract) continue
+        if (access_for(this.access, promised!!.slot) != promised!!.state) this.report(site, "cannot prove exclusive access postcondition")
+    }
+}

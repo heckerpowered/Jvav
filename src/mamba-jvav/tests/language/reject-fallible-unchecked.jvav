@@ -1,0 +1,7 @@
+import std.memory.allocator
+
+fun acquire(count: usize): int* = allocator<int>().try_allocate(count)
+fun invalid() {
+    val memory = acquire(2)
+    memory[0] = 42
+}

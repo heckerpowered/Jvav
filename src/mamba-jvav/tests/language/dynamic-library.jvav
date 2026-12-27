@@ -1,0 +1,21 @@
+import std.system.dynamic_library
+
+fun use_symbol(library: mut dynamic_library): int {
+    val symbol = library.symbol("getpid")
+    val alias = symbol
+    try { library.close(); return 1 } catch (library_error.in_use) {}
+    unsafe {
+        if (alias.address() == null || alias.address() != symbol.address()) return 2
+    }
+    return 0
+}
+
+fun main(): int {
+    val library = dynamic_library.open("/usr/lib/libSystem.B.dylib")
+    val status = use_symbol(library)
+    if (status != 0) return status
+    library.close()
+    if (library.is_open()) return 3
+    try { discard library.symbol("getpid"); return 4 } catch (library_error.closed) {}
+    return 42
+}

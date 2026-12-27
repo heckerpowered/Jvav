@@ -1,0 +1,117 @@
+import std.collections
+import std.text
+
+// Assumptions describe facts for the checker. Evaluating an effectful
+// expression here would make observable behavior depend on optimization.
+private fun expression.pure_assumption(): bool {
+    val form = this.form
+    if (form is expression_form.call) {
+        if (this.binding != reference_kind.intrinsic || this.text != "memory_predicate") return false
+        for (arg in form.arguments) if (!arg.pure_assumption()) return false
+        return true
+    }
+    if (form is expression_form.member) return form.receiver.pure_assumption()
+    if (form is expression_form.conversion) return form.input.pure_assumption()
+    if (form is expression_form.binary) return form.left.pure_assumption() && form.right.pure_assumption()
+    if (form is expression_form.unary) return this.anchor.kind != token_kind.star && form.operand.pure_assumption()
+    if (form is expression_form.conditional) return form.condition.pure_assumption() && form.yes.pure_assumption() && form.no.pure_assumption()
+    return form is expression_form.name || form is expression_form.literal || this.folded
+}
+
+fun binder.memory_predicate(node: expression, name: string, args: vector<expression>): string {
+    if (name == "__addressof" && args.size() == 1) {
+        if (this.unsafe_depth == 0 && !this.fn.dangerous) this.report(node.anchor, "raw address requires an unsafe context")
+        val t = this.bind_expression(args[0])
+        val record = this.program.record(t)
+        if (!record.has_value || record!!.declaration.kind != record_kind.reference) this.check_place(args[0], false)
+        return this.intrinsic(node, "address_of", "void*", args, t)
+    }
+    if (name == "__assume") {
+        if (this.unsafe_depth == 0 && !this.fn.dangerous) this.report(node.anchor, "assumptions require an unsafe context")
+        val outer = this.assuming
+        this.assuming = true
+        val result = this.intrinsic(node, "assume", "void", args, "bool")
+        this.assuming = outer
+        if (result == "void" && (!args[0].pure_assumption() || (args[0].fold_constant() && args[0].constant == 0))) {
+            this.report(node.anchor, "invalid assumption")
+        } else if (result == "void") this.assume(args[0], true)
+        return result
+    }
+    if (name == "__exclusive") {
+        if (!this.assuming) this.report(node.anchor, "exclusivity requires an assumption or a contract")
+        val t = args.empty() ? "<error>" : this.bind_expression(args[0])
+        return this.intrinsic(node, "memory_predicate", "bool", args, t)
+    }
+    if (name != "__readable" && name != "__writable" && name != "__initialized") return ""
+    if (!this.assuming) this.report(node.anchor, "memory predicates require an assumption or a contract")
+    if (args.size() != 2) {
+        this.report(node.anchor, "a memory predicate expects a pointer and a count")
+        return "<error>"
+    }
+    val t = this.bind_expression(args[0])
+    if (!pointer_type(t) || (name == "__writable" && t.starts_with("view "))) this.report(node.anchor, "incompatible pointer for " + name)
+    return this.intrinsic(node, "memory_predicate", "bool", args, t, "uint64")
+}
+
+// Each scalar field must occupy all of its bytes. A checked destination
+// additionally has to admit every possible bit pattern.
+fun compilation.byte_value(t: string, destination: bool, depth: int = 0, snapshot: bool = false): bool {
+    if (depth > 64 || range_type(t)) return false
+    if (nominal(t)) return this.byte_value(underlying(t), destination, depth + 1, snapshot)
+    if (integer_type(t)) return (integer_bits(t) as usize) == storage_bytes(t) * 8
+    if (pointer_type(t)) return snapshot
+    if (floating_type(t)) return true
+    if (t == "bool") return !destination
+    val entry = this.record(t)
+    if (!entry.has_value) return false
+    val record = entry!!
+    val decl = record.declaration
+    if (decl.kind == record_kind.enumeration) return !destination && !record.has_payload
+    if (decl.kind != record_kind.structure || decl.union_type || record.polymorphic || !record.parent.empty() ||
+        record.destructor.has_value || record.copy_constructor.has_value || (destination && (decl.has_constructor || !decl.blocks.empty()))) return false
+    val layout = this.layout(t)
+    var bytes: usize = 0
+    for (field in record.fields) {
+        val member = field.declaration
+        if ((!snapshot && (member.hidden || member.restricted)) || member.by_reference || member.parameter_only || !this.byte_value(field.value_type, destination, depth + 1, snapshot)) return false
+        bytes += this.layout(field.value_type).bytes
+    }
+    return bytes > 0 && bytes == layout.bytes
+}
+
+fun compilation.bit_castable(source: string, target: string, unchecked: bool): bool {
+    val snapshot = unchecked || source == target
+    return this.byte_value(source, false, 0, snapshot) && this.byte_value(target, !snapshot, 0, snapshot) && this.layout(source).bytes == this.layout(target).bytes
+}
+
+fun binder.representation_call(node: expression, name: string, types: vector<type_syntax>, args: vector<expression>): string {
+    val write = name == "write_unaligned"
+    val access = write || name == "read_unaligned"
+    if (name != "bit_cast" && this.unsafe_depth == 0 && !this.fn.dangerous) this.report(node.anchor, "call requires an unsafe context")
+    if (args.size() != (write ? 2 : 1) || (!write && types.empty()) || types.size() > (access ? 1 : 2)) {
+        this.report(node.anchor, "invalid arguments to " + name)
+        return "<error>"
+    }
+    node.binding = reference_kind.intrinsic
+    node.text = name
+    var target = types.empty() ? "" : this.program.resolve_type(this.fn.source, types[0])
+    if (access) {
+        val ptr = this.bind_expression(args[0])
+        if (!pointer_type(ptr) || (pointed_type(ptr) != "byte" && pointed_type(ptr) != "uint8") || (write && ptr.starts_with("view "))) {
+            this.report(node.anchor, "expected a byte pointer")
+        }
+        if (write) {
+            args[1].expected_type = target
+            val value = this.bind_expression(args[1])
+            if (target.empty()) target = value
+            else this.require_type(args[1], value, target, "the stored value")
+        }
+        if (!this.program.byte_value(target, false, 0, true)) this.report(node.anchor, "unaligned access requires a complete byte representation")
+        return write ? "void" : target
+    }
+    if (types.size() == 2) args[0].expected_type = this.program.resolve_type(this.fn.source, types[1])
+    val t = this.bind_expression(args[0])
+    if (types.size() == 2) this.require_type(args[0], t, args[0].expected_type, "bit_cast input")
+    if (!this.program.bit_castable(args[0].result_type, target, name == "bit_cast_unchecked")) this.report(node.anchor, "bit_cast requires equal sizeof and compatible representations")
+    return target
+}

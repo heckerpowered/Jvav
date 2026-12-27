@@ -1,0 +1,10 @@
+fun main(): int {
+    var value = 1
+    val empty = null as int*
+    unsafe {
+        if (&value as? object* != null) return 1
+        val wrapped = empty as? object*
+        if (wrapped == null || wrapped!! != null) return 2
+    }
+    return 42
+}

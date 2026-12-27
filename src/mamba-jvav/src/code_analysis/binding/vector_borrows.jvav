@@ -1,0 +1,83 @@
+import std.collections
+
+// A handle assignment can change which vector a variable names. Element
+// references keep the old storage identity even when a handle is rebound.
+class vector_storage(val formal: usize?) {
+    var revision: usize = 0
+}
+
+class element_loan(val storage: vector_storage, val revision: usize, val next: element_loan?)
+
+private fun snapshot_elements(owners: element_loan?, tail: element_loan? = null): element_loan? {
+    var current = owners
+    var result = tail
+    while (current.has_value) {
+        val storage = current!!.storage
+        result = element_loan(storage, storage.revision, result)
+        current = current!!.next
+    }
+    return result
+}
+
+fun binder.vector_owners(slot: usize): element_loan? {
+    val source = this.access_slot(slot)
+    val local = this.symbol.locals[source]
+    if (!local.vector_storage.has_value) {
+        val owner = vector_storage(source < this.fn.parameters.size() ? source : null)
+        local.vector_storage = element_loan(owner, 0, null)
+    }
+    return local.vector_storage
+}
+
+fun binder.assign_vector(slot: usize, input: expression, conditional: bool) {
+    if (this.inactive || this.probing) return
+    val local = this.symbol.locals[this.access_slot(slot)]
+    val previous = conditional ? this.vector_owners(slot) : null
+    if (input.binding == reference_kind.local && vector_type(input.result_type)) {
+        local.vector_storage = snapshot_elements(this.vector_owners(input.symbol), previous)
+    } else local.vector_storage = element_loan(vector_storage(null), 0, previous)
+}
+
+fun binder.borrow_element(node: expression, receiver: expression) {
+    if (receiver.binding == reference_kind.local && !this.probing) {
+        node.element_source = snapshot_elements(this.vector_owners(receiver.symbol), node.element_source)
+    }
+}
+
+fun binder.mutate_vector(receiver: expression) {
+    if (this.inactive || this.probing || receiver.binding != reference_kind.local) return
+    var current = this.vector_owners(receiver.symbol)
+    while (current.has_value) {
+        val storage = current!!.storage
+        storage.revision += 1
+        if (storage.formal.has_value) this.symbol.locals[storage.formal!!].resizes_vector = true
+        current = current!!.next
+    }
+}
+
+fun expression.stale_element(): bool {
+    var current = this.element_source
+    while (current.has_value) {
+        val referrer = current!!
+        if (referrer.storage.revision != referrer.revision) return true
+        current = referrer.next
+    }
+    return false
+}
+
+fun binder.apply_vector_effects(node: expression, target: function_symbol, args: vector<expression>) {
+    if (this.inactive || this.probing) return
+    val fn = target.declaration
+    for (var i: usize = 0; i < node.arguments_in_order.size() && i < fn.parameters.size(); i += 1) {
+        val pos = node.arguments_in_order[i]
+        if (pos >= args.size()) continue
+        val actual = args[pos]
+        if ((actual.pass_address || actual.reference_arg) && actual.stale_element()) {
+            this.report(actual.anchor, "the element reference may be invalidated before the call")
+        }
+        if (!vector_type(actual.result_type) || actual.binding != reference_kind.local) continue
+        if (target.state == binding_state.declared && fn.parameters[i].writable && !fn.external) this.program.bind_body(target)
+        if (target.locals[i].resizes_vector) this.mutate_vector(actual)
+        if (fn.returns_reference && fn.parameters[i].by_reference) this.borrow_element(node, actual)
+    }
+}

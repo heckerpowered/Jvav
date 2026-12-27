@@ -1,0 +1,65 @@
+import std.collections
+import std.text
+
+// A bare type parameter forwards the source category. A value parameter
+// deliberately starts a new value, even when it receives a variable.
+fun binder.argument_origin_of(arg: expression): argument_origin {
+    if (arg.move_value || (arg.binding == reference_kind.receiver && !this.fn.mutable_receiver)) return argument_origin.ordinary
+    if (arg.form is expression_form.literal || arg.result_type == "null") return argument_origin.literal
+    if (arg.form is expression_form.output) return argument_origin.writable
+    if (arg.binding == reference_kind.local && arg.symbol < this.fn.parameters.size()) {
+        val origin = this.fn.parameters[arg.symbol].origin
+        if (origin != argument_origin.ordinary) return origin
+    }
+    if (arg.is_location()) return this.writable(arg) ? argument_origin.writable : argument_origin.read_only
+    if (arg.form is expression_form.call) {
+        val record = this.program.record(arg.result_type)
+        if (record.has_value && record!!.declaration.kind == record_kind.structure) {
+            for (field in record!!.fields) {
+                if (field.declaration.by_reference && field.declaration.writable) return argument_origin.adapter
+            }
+        }
+    }
+    return argument_origin.ordinary
+}
+
+// The specialization key includes only the parameters that can observe
+// literal origin or mutability. Preserve named argument order here too.
+class forwarded_parameters {
+    val origins = vector<argument_origin>()
+
+    fun collect(fn: function_declaration, args: vector<expression>, order: argument_order?): string {
+        val count = fn.pack_name.empty() ? fn.parameters.size() : args.size()
+        var key = ""
+        for (var i: usize = 0; i < count; i += 1) {
+            val index = !fn.pack_name.empty() && i >= fn.pack_start ? fn.pack_start : i
+            val pos = order.has_value ? order!!.indices[i] : i
+            var origin = argument_origin.ordinary
+            if (fn.parameters[index].forwards && pos < args.size()) {
+                origin = args[pos].origin
+                key += match (origin) {
+                    argument_origin.ordinary -> "v"
+                    argument_origin.literal -> "l"
+                    argument_origin.writable -> "w"
+                    argument_origin.read_only -> "r"
+                    argument_origin.adapter -> "a"
+                }
+            }
+            origins.push_back(origin)
+        }
+        return key
+    }
+
+    fun apply_to(fn: function_declaration) {
+        for (var i: usize = 0; i < origins.size() && i < fn.parameters.size(); i += 1) {
+            val param = fn.parameters[i]
+            val origin = origins[i]
+            param.origin = origin
+            // A frame can outlive the caller. Forwarding keeps the source
+            // category for deduction, but the frame holds its own value.
+            if (fn.asynchronous || fn.yielding) continue
+            if (origin == argument_origin.writable || origin == argument_origin.adapter) param.writable = true
+            if (origin == argument_origin.read_only) param.borrowed = true
+        }
+    }
+}

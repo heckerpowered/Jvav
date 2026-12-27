@@ -1,0 +1,177 @@
+import std.collections
+import std.text
+
+// A register operand selects a local slot, never a fixed ABI register.
+class register_operation(val mnemonic: string, val width: int, val destination: usize, val left: usize, val right: usize?)
+
+private fun binder.register_marker(arg: expression): bool {
+    val form = arg.form
+    return form is expression_form.call && form.callee.form is expression_form.name && this.fn.spelling(arg.anchor) == "register_of"
+}
+
+private fun binder.register_slot(arg: expression, output: bool): usize? {
+    var operand = arg
+    val form = arg.form
+    if (form is expression_form.call && this.register_marker(arg)) {
+        if (form.arguments.size() != 1) {
+            this.report(arg.anchor, "register_of expects one local variable")
+            return null
+        }
+        operand = form.arguments[0]
+    }
+    discard this.bind_expression(operand)
+    if (operand.form !is expression_form.name || operand.binding != reference_kind.local || this.symbol.locals[operand.symbol].indirect) {
+        this.report(operand.anchor, "expected a local integer or a by-value parameter")
+        return null
+    }
+    if (output && !this.writable(operand)) {
+        this.report(operand.anchor, "expected a writable local for the instruction result")
+        return null
+    }
+    return operand.symbol
+}
+
+fun binder.bind_registers(node: statement, value: expression): bool {
+    val form = value.form
+    if (form !is expression_form.call || form.callee.form !is expression_form.name) return false
+    val source = this.fn.source
+    val arm = source.imports_module("std.intrinsic.aarch64")
+    val intel = source.imports_module("std.intrinsic.x86_64")
+    if (!arm && !intel) return false
+    val args = form.arguments
+    var marked = false
+    for (arg in args) if (this.register_marker(arg)) marked = true
+    if (!marked) return false
+    if (arm == intel || arm == host_x86_64()) {
+        this.report(value.anchor, "expected one instruction set matching the host target")
+        return true
+    }
+    val name = this.fn.spelling(value.anchor)
+    if (name != "mov" && name != "add" && name != "sub" && name != "and" && name != (arm ? "orr" : "or") && name != (arm ? "eor" : "xor")) {
+        this.report(value.anchor, "unknown register instruction '" + name + "'")
+        return true
+    }
+    val move_only = name == "mov"
+    if (args.size() != (arm && !move_only ? 3 : 2)) {
+        this.report(value.anchor, "invalid register operand count")
+        return true
+    }
+    val dst = this.register_slot(args[0], true)
+    if (!dst.has_value) return true
+    val bits = integer_bits(this.symbol.locals[dst!!].value_type)
+    if (bits != 32 && bits != 64) {
+        this.report(args[0].anchor, "expected a 32-bit or 64-bit integer")
+        return true
+    }
+    var left = dst!!
+    var right: usize? = null
+    for (var i: usize = 1; i < args.size(); i += 1) {
+        val slot = this.register_slot(args[i], false)
+        if (!slot.has_value) return true
+        if (integer_bits(this.symbol.locals[slot!!].value_type) != bits) {
+            this.report(args[i].anchor, "register operands must have the same width")
+            return true
+        }
+        if (i == 1 && (arm || move_only)) left = slot!!
+        else right = slot
+    }
+    if (!this.inactive && !this.probing) {
+        this.replace_local(local_value(args[0].anchor, dst!!, this.symbol.locals[dst!!].value_type))
+        this.symbol.behavior.impure = true
+    }
+    node.registers = register_operation(name, bits, dst!!, left, right)
+    return true
+}
+
+private fun binder.native_call(item: statement, target: target_architecture): expression? {
+    val form = item.form
+    if (item.discarded || form !is statement_form.evaluate) return null
+    val value = form.value
+    val call = value.form
+    if (call !is expression_form.call || call.callee.form !is expression_form.name) return null
+    val key = this.fn.spelling(value.anchor)
+    if (this.lookup(key).has_value || this.program.find_function(this.fn.source, key).has_value) return null
+    if (key == "label" || key == "b") return value
+    if (key.starts_with("b_") && condition_code(string(key.slice(2, key.size()))).has_value) return value
+    var found = false
+    for (definition in this.program.instructions) {
+        if (definition.target == target.name && definition.name == key) { found = true; break }
+    }
+    if (!found) return null
+    if (call.arguments.empty()) {
+        if (key == "dmb_inner_shareable" || key == "cntb" || key == "rdsvl" || key == "clear_streaming_matrix") return null
+        return value
+    }
+    for (arg in call.arguments) if (this.register_marker(arg)) return null
+    val first = call.arguments[0]
+    if (first.form is expression_form.name) {
+        val name = this.fn.spelling(first.anchor)
+        if (this.lookup(name).has_value) return null
+        if (target.widths.contains(name) || name == "lr" || name == "fp") return value
+    }
+    if (key == "dmb" || key == "dsb" || key == "brk") return value
+    return null
+}
+
+private fun native_scalar(t: string): bool = (integer_type(t) && integer_bits(t) <= 64) || floating_type(t) || pointer_type(t) || t == "bool"
+
+fun binder.bind_native_sequence(items: vector<statement>, start: usize) {
+    if (start >= items.size() || items[start].native_words.has_value || !this.program.arm_target.has_value) return
+    if (!this.fn.source.imports_module("std.intrinsic.aarch64")) return
+    val target = this.program.arm_target!!
+    val first = this.native_call(items[start], target)
+    if (!first.has_value) return
+    val site = first!!.anchor
+    if (host_x86_64() || this.fn.source.imports_module("std.intrinsic.x86_64")) {
+        this.report(site, "expected one instruction set matching the host target")
+        return
+    }
+    val sequence = native_sequence(this.program, this.fn, target)
+    var index = start
+    var last = ""
+    var transfers = false
+    var current = site
+    try {
+        while (index < items.size()) {
+            val call = this.native_call(items[index], target)
+            if (!call.has_value) break
+            current = call!!.anchor
+            last = this.fn.spelling(current)
+            if (last == "ret" || last == "br") transfers = true
+            items[index].native_words = vector<usize>()
+            sequence.add(call!!)
+            index += 1
+        }
+        val complete = this.block_depth == 1 && start == 0 && index == items.size()
+        val terminal = last == "ret" || last == "br" || last == "b"
+        val standalone = complete && (terminal || this.fn.naked)
+        if (this.unsafe_depth == 0 && !(complete && this.fn.dangerous)) this.report(site, "raw native instructions require unsafe")
+        if (!this.inactive) this.symbol.behavior.impure = true
+        if (standalone) {
+            if (!terminal) this.report(site, "a naked function must end in a control transfer")
+            if (this.fn.forced_inline) this.report(site, "a function with its own return cannot be forceinline")
+            if (this.fn.never_returns && last == "ret") this.report(site, "noreturn function cannot return")
+            var scalar = !this.fn.has_receiver && !this.fn.asynchronous && !this.fn.yielding && !this.fn.returns_reference
+            for (var i: usize = 0; i < this.fn.parameters.size(); i += 1) {
+                val slot = this.symbol.locals[i]
+                if (slot.indirect || !native_scalar(slot.value_type)) scalar = false
+            }
+            val t = this.symbol.result_type
+            if (!scalar || (t != "void" && !t.empty() && !native_scalar(t))) this.report(site, "a native function requires a scalar signature")
+            this.fn.native_body = true
+        } else if (transfers) this.report(current, "a raw return requires a complete native function")
+        val words = sequence.finish()
+        if (standalone) this.fn.body.native_words = words
+        items[start].native_words = words
+    } catch (encoding_error.assertion) {
+        this.report(current, "instruction assertion failed")
+    } catch (encoding_error.invalid) {
+        this.report(current, "cannot encode instruction or resolve local label")
+    } catch (target_error.invalid_width) {
+        this.report(current, "instruction word has the wrong width")
+    } catch (target_error.limit) {
+        this.report(current, "machine expansion exceeded its execution limit")
+    } catch (encoding_error.unsupported) {
+        this.report(current, "unsupported instruction encoding expression")
+    } catch { this.report(current, "cannot expand native instruction") }
+}

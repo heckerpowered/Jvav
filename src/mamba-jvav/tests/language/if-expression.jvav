@@ -1,0 +1,6 @@
+fun identity(x: int): int = x
+fun choose(x: int, yes: bool): int = if (yes) (x < 0 ? -x : x) else 1
+fun main(): int {
+    val n = if (true) (choose(-41, true)) else 0
+    return identity(if (n == 41) (n + 1) else choose(0, false))
+}

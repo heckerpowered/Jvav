@@ -1,0 +1,122 @@
+import std.collections
+import std.text
+
+fun binder.subscript_args(target: expression, receiver: expression, index: expression): vector<expression> {
+    val args = vector<expression>()
+    args.push_back(receiver)
+    discard this.bind_expression(index)
+    args.push_back(index)
+    for (other in target.indices) {
+        discard this.bind_expression(other)
+        args.push_back(other)
+    }
+    return args
+}
+
+private fun binder.updated(node: expression, old: expression, rhs: expression): expression {
+    val op = compound_operator(node.anchor.kind)
+    val site = synthetic_token(node.anchor, op)
+    val change = expression(site, expression_form.binary(old, rhs))
+    val label = this.fn.spelling(node.anchor)
+    val name = string(label.slice(0, label.size() - 1))
+    if (this.overloaded_binary(change, name, old, rhs).empty()) {
+        change.result_type = this.binary(site, old, rhs, false)
+        change.bound = true
+    }
+    return change
+}
+
+private fun binder.indexed_update(node: expression, target: expression, args: vector<expression>, rhs: expression): string {
+    val site = node.anchor
+    val spelling = this.fn.spelling(site)
+    val increment = spelling == "++" || spelling == "--"
+    val right = increment || node.conditional_write ? rhs : this.stage(node, rhs)
+    val inputs = vector<expression>()
+    val receiver = args[0]
+    inputs.push_back(this.stage(node, receiver, receiver.is_location()))
+    for (var i: usize = 1; i < args.size(); i += 1) inputs.push_back(this.stage(node, args[i]))
+    val update = site.kind != token_kind.equals
+    var old: expression? = null
+    var next = right
+    var location: expression? = null
+    if (update) {
+        val read = this.operator_call(site, "[]", inputs)
+        if (!read.has_value) {
+            this.report(target.anchor, "a compound assignment needs a readable subscript")
+            return "<error>"
+        }
+        if (read!!.writable_result) location = this.stage(node, read!!, true)
+        old = this.stage(node, location.has_value ? location!! : read!!)
+        next = this.updated(node, old!!, right)
+    }
+    // Setter assignment has no result. Only a used increment needs a snapshot.
+    if (!increment || node.unused_result) {
+        inputs.push_back(next)
+        val write = this.operator_call(site, "[]=", inputs)
+        if (write.has_value) {
+            if (!update && next.implicit_local && (rhs.produces_owner() || rhs.move_value)) next.move_value = true
+            return node.replace_with(write!!)
+        }
+        discard inputs.pop_back()
+    }
+    val value = this.stage(node, next)
+    inputs.push_back(value)
+    val setter = this.operator_call(site, "[]=", inputs)
+    if (setter.has_value) discard this.stage(node, setter!!)
+    else {
+        discard inputs.pop_back()
+        if (!location.has_value && !update) location = this.operator_call(site, "[]", inputs)
+        if (!location.has_value || (!location!!.writable_result && !this.writable(location!!))) {
+            this.report(site, "no matching setter or mutable reference subscript")
+            return "<error>"
+        }
+        this.require_type(value, value.result_type, location!!.result_type, "the subscript assignment")
+        val store = expression(synthetic_token(site, token_kind.equals), expression_form.assignment(location!!, value))
+        store.result_type = location!!.result_type
+        discard this.stage(node, store)
+    }
+    return node.replace_with(node.postfix && old.has_value ? old!! : value)
+}
+
+fun binder.overloaded_assignment(node: expression, target: expression, rhs: expression): string {
+    val form = target.form
+    if (form is expression_form.subscript) {
+        val t = this.bind_receiver(form.receiver)
+        if (this.program.record(t).has_value && !span_type(t)) {
+            val args = this.subscript_args(target, form.receiver, form.index)
+            discard this.bind_expression(rhs)
+            return this.indexed_update(node, target, args, rhs)
+        }
+    }
+    val site = node.anchor
+    if (site.kind == token_kind.equals) return ""
+    val t = this.bind_expression(target)
+    if (!this.program.record(t).has_value) return ""
+    discard this.bind_expression(rhs)
+    val name = this.fn.spelling(site)
+    val increment = name == "++" || name == "--"
+    val right = increment || node.conditional_write ? rhs : this.stage(node, rhs)
+    this.check_place(target, true)
+    val location = this.stage(node, target, true)
+    val args = vector<expression>()
+    args.push_back(location)
+    if (!increment) args.push_back(right)
+    val special = this.operator_call(site, name, args)
+    if (increment) {
+        if (!special.has_value) {
+            this.report(site, "no matching increment or decrement operator")
+            return "<error>"
+        }
+        if (node.unused_result) return node.replace_with(special!!)
+        val previous = node.postfix ? this.stage(node, location) : location
+        discard this.stage(node, special!!)
+        return node.replace_with(previous)
+    }
+    if (special.has_value) return node.replace_with(special!!)
+    val old = this.stage(node, location)
+    val next = this.updated(node, old, right)
+    this.require_type(next, next.result_type, t, "the compound assignment")
+    val store = expression(synthetic_token(site, token_kind.equals), expression_form.assignment(location, next))
+    store.result_type = t
+    return node.replace_with(store)
+}

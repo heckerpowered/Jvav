@@ -1,0 +1,17 @@
+import std.collections
+import std.io
+
+fun main(): int {
+    val source = source_file("program.jvav", format("/*x", '\r', '\n', "*/fun f() = 0x2a + 07 // test", '\n', "0b12"))
+    val stream = lex(source)
+    val items = stream.tokens
+    if (items.size() != 10 || stream.comments.size() != 2) return 1
+    if (items[0].kind != token_kind.function_keyword || items[1].text(source.text) != "f") return 2
+    if (items[5].integer_value != 42 || items[7].integer_value != 7) return 3
+    if (infix_precedence(items[6].kind) != 12) return 4
+    if (compound_operator(token_kind.pipe_equals) != token_kind.pipe) return 5
+    if (items[8].kind != token_kind.invalid_integer || items[9].kind != token_kind.end_of_file) return 6
+    if (source.diagnostics.size() != 1 || source.diagnostics[0].message != "invalid binary literal") return 7
+    if (source.line_number(source.diagnostics[0].span.offset) != 3) return 8
+    return 42
+}

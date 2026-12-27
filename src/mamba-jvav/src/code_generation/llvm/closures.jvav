@@ -1,0 +1,128 @@
+import std.collections
+import std.io
+
+fun llvm_function.function_value(node: expression, t: string): string {
+    val target = this.program.functions[node.symbol]
+    val fn = target.declaration
+    if (this.program.signature(t).native) return "@" + this.module.function_name(fn)
+    val code = fn.lambda ? this.module.function_name(fn) : format(".adapter.", node.symbol)
+    val value = this.allocate(target.captures.size() + 4)
+    this.write_value(value, "uint64", "1")
+    this.write_value(this.field_address(value, 1), "void*", "@" + code)
+    this.write_value(this.field_address(value, 2), "uint64", format(node.symbol))
+    if (this.program.uses_native_callbacks && target.captures.empty() && fn.owner.empty() && !fn.native_callback) {
+        val entry = fn.lambda ? format(".callback.", node.symbol) : this.module.function_name(fn)
+        this.write_value(this.field_address(value, 3), "void*", "@" + entry)
+    }
+    for (var i: usize = 0; i < target.captures.size(); i += 1) {
+        val item = target.captures[i]
+        val copy = fn.borrowed_closure ? this.reference(local_value(node.anchor, item.source_slot,
+            this.symbol.locals[item.source_slot].value_type)) : this.copy_value(item.value_type, this.load(item.source_slot))
+        this.write_value(this.field_address(value, i + 4), item.value_type, copy)
+    }
+    return value
+}
+
+fun llvm_function.invoke_function(callee: expression, args: vector<expression>): string {
+    val target = this.emit_expression(callee)
+    val signature = this.program.signature(callee.result_type)
+    val code = signature.native ? target : this.read_value(this.field_address(target, 1), "void*")
+    val operands = string_buffer()
+    operands.print("call ", this.program.llvm_type(signature.result), " ", code, "(")
+    var comma = false
+    if (!signature.native) {
+        operands.print("ptr ", target)
+        comma = true
+    }
+    val pending = vector<usize>()
+    for (arg in args) {
+        if (comma) operands.print(", ")
+        val borrowed = !signature.receiver.empty() && arg == args[0]
+        operands.print(arg.pass_address ? "ptr" : this.program.llvm_type(arg.result_type), " ", this.argument(arg, !borrowed, pending))
+        comma = true
+    }
+    this.lifetime.hand_off(pending)
+    operands.print(")")
+    var result = ""
+    if (signature.result == "void") this.out.println("  ", operands.take())
+    else result = this.instruction(operands.take())
+    if (!signature.native) this.check_error()
+    return result
+}
+
+fun llvm_function.callback_address(value: string, native: bool = false): string {
+    if (value == "null") return value
+    val start = this.current_block
+    val present = this.label()
+    val done = this.label()
+    this.branch(this.instruction("icmp ne ptr " + value + ", null"), present, done)
+    this.begin(present)
+    val address = this.read_value(this.field_address(value, native ? (3 as usize) : (1 as usize)), "void*")
+    if (native) this.guard(this.instruction("icmp eq ptr " + address + ", null"))
+    val ready = this.current_block
+    this.jump(done)
+    this.begin(done)
+    return this.instruction("phi ptr [null, %" + start + "], [" + address + ", %" + ready + "]")
+}
+
+fun llvm_function.emit_closure_runtime() {
+    this.out.println("define internal ptr @.closure.retain(ptr %env) {")
+    this.begin("entry")
+    this.branch(this.instruction("icmp eq ptr %env, null"), "done", "retain")
+    this.begin("retain")
+    this.retain_count("%env")
+    this.jump("done")
+    this.begin("done")
+    this.out.println("  ret ptr %env")
+    this.out.println("}")
+    this.out.println("define internal void @.closure.release(ptr %env) {")
+    this.begin("entry")
+    this.branch(this.instruction("icmp eq ptr %env, null"), "done", "release")
+    this.begin("release")
+    this.branch(this.last_owner("%env"), "destroy", "done")
+    this.begin("destroy")
+    val tag = this.read_value(this.field_address("%env", 2), "uint64")
+    for (var i: usize = 0; i < this.program.functions.size(); i += 1) {
+        val target = this.program.functions[i]
+        if (target.captures.empty()) continue
+        val next = this.label()
+        val found = this.label()
+        this.branch(this.instruction(format("icmp eq i64 ", tag, ", ", i)), found, next)
+        this.begin(found)
+        var pos = target.captures.size()
+        while (pos > 0) {
+            pos -= 1
+            val t = target.captures[pos].value_type
+            if (this.program.managed(t)) this.drop(t, this.read_value(this.field_address("%env", pos + 4), t))
+        }
+        this.jump("done")
+        this.begin(next)
+    }
+    this.jump("done")
+    this.begin("done")
+    this.out.println("  ret void")
+    this.out.println("}")
+    for (var i: usize = 0; i < this.program.functions.size(); i += 1) {
+        val target = this.program.functions[i]
+        val fn = target.declaration
+        val native = this.program.uses_native_callbacks && fn.lambda && !fn.native_callback && fn.owner.empty() && target.captures.empty()
+        if (!target.addressed && !native) continue
+        val result = this.program.llvm_type(target.result_type)
+        this.out.print("define internal ", result, native ? " @.callback." : " @.adapter.", i, native ? "(" : "(ptr %env")
+        val args = string_buffer()
+        if (native) args.print("ptr null")
+        for (var k: usize = 0; k < fn.parameters.size(); k += 1) {
+            val param = format(this.program.llvm_type(target.locals[k].value_type), " %a", k)
+            this.out.print(native && k == 0 ? "" : ", ", param)
+            if (k > 0 || native) args.print(", ")
+            args.print(param)
+        }
+        this.out.println(") {")
+        this.begin("entry")
+        this.out.print(result == "void" ? "  " : "  %value = ")
+        this.out.println("call ", result, " @", this.module.function_name(fn), "(", args.take(), ")")
+        if (result == "void") this.out.println("  ret void")
+        else this.out.println("  ret ", result, " %value")
+        this.out.println("}")
+    }
+}

@@ -1,0 +1,1 @@
+fun main(): int { var x = 0; x[0..<3] = 8; return 42 }

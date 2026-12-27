@@ -1,0 +1,20 @@
+import std.text
+
+constexpr {
+    assert(find(u"😃猫", u"猫") == 2)
+    assert(find(U"😃猫", U"猫") == 1)
+    assert("Hello, 世界".contains("世界"))
+}
+
+fun locate(haystack: string16, needle: string16): usize = find(haystack, needle)
+fun main(): int {
+    val pair = u"😃"
+    val wide = U"😃猫"
+    val text = pair + u"猫"
+    if (text.size() != 3 || wide.size() != 2) return 1
+    if (text[2] != u'猫' || wide[0] != U'😃') return 2
+    if (text.is_boundary(1) || !text.is_boundary(2) || !wide.is_boundary(1)) return 3
+    if (locate(text, u"猫") != 2 || text.slice(0, 2) != pair) return 4
+    if (wide.slice(1, 2) != U"猫") return 5
+    return 42
+}

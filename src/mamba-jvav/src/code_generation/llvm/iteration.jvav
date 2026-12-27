@@ -1,0 +1,35 @@
+import std.io
+
+// A consumed prefix contains no live elements. Compact the suffix once,
+// including on an early return, a break or exception unwinding.
+fun llvm_function.finish_consuming(state: string, drain: consumed_sequence) {
+    this.module.needs_vectors = true
+    val base = this.read_value(state, "void*")
+    val used = this.read_value(this.field_address(state, 1), "uint64")
+    this.consume_prefix(base, used, vector_element(drain.collection))
+    if (drain.owned) this.drop(drain.collection, base)
+}
+
+fun llvm_function.check_vector_access(t: string, base: string) {
+    if (this.program.scoped_vectors.contains(t)) this.guard(this.instruction("icmp ne i64 " + this.read_value(this.field_address(base, 5), "uint64") + ", 0"))
+}
+
+fun llvm_function.consume_prefix(base: string, used: string, element: string) {
+    this.module.needs_vectors = true
+    val shift = this.label()
+    val done = this.label()
+    this.branch(this.instruction("icmp ne i64 " + used + ", 0"), shift, done)
+    this.begin(shift)
+    val size = this.read_value(base, "uint64")
+    this.guard(this.instruction("icmp ugt i64 " + used + ", " + size))
+    val left = this.instruction("sub i64 " + size + ", " + used)
+    val bytes = this.instruction(format("mul i64 ", left, ", ", this.program.memory_stride(element)))
+    val data = this.read_value(this.field_address(base, 1), "void*")
+    val tail = this.packed_slot(data, used, element)
+    this.out.println("  call void @llvm.memmove.p0.p0.i64(ptr ", data, ", ptr ", tail, ", i64 ", bytes, ", i1 false)")
+    this.write_value(base, "uint64", left)
+    val version = this.field_address(base, 3)
+    this.write_value(version, "uint64", this.instruction("add i64 " + this.read_value(version, "uint64") + ", 1"))
+    this.jump(done)
+    this.begin(done)
+}

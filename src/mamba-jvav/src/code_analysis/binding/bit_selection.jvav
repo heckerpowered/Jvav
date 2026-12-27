@@ -1,0 +1,110 @@
+import std.io
+import std.text
+
+// Read and write projections share the same offset, width and backing place.
+// A one-bit interval is an unsigned integer. A single index yields bool.
+class bit_selection(val storage: expression, val first: usize, val width: usize, val single: bool) {
+    val element: string get() = format("uint", width)
+    val container: string get() = format("uint", integer_bits(storage.result_type))
+
+    fun read(value: expression): expression {
+        val bits = bit_cast(value, this.container)
+        val part = bit_cast(bit_shift(bits, token_kind.shift_right, first), this.element)
+        if (!single) return part
+        return bit_binary(part, token_kind.bang_equals, bit_cast(bit_number(value.anchor, 0), this.element), "bool")
+    }
+
+    fun insert(original: expression, input: expression): expression {
+        val placed = bit_shift(bit_cast(input, this.container), token_kind.shift_left, first)
+        if (width == integer_bits(storage.result_type) as usize) return bit_cast(placed, storage.result_type)
+        val all = bit_cast(bit_number(input.anchor, 0xffffffff), this.element)
+        val mask = bit_shift(bit_cast(all, this.container), token_kind.shift_left, first)
+        val inverse = expression(synthetic_token(input.anchor, token_kind.tilde), expression_form.unary(mask))
+        inverse.result_type = this.container
+        inverse.bound = true
+        val kept = bit_binary(bit_cast(original, this.container), token_kind.ampersand, inverse, this.container)
+        return bit_cast(bit_binary(kept, token_kind.pipe, placed, this.container), storage.result_type)
+    }
+}
+
+private fun bit_number(site: token, value: usize): expression {
+    val node = expression(token(token_kind.number, site.span, value, false), expression_form.literal)
+    node.result_type = "int"
+    node.constant = value
+    node.folded = true
+    node.bound = true
+    return node
+}
+
+private fun bit_cast(value: expression, t: string): expression {
+    if (value.result_type == t) return value
+    val site = value.anchor
+    val node = expression(site, expression_form.conversion(value, type_syntax(site)))
+    node.bound = true
+    node.result_type = t
+    return node
+}
+
+private fun bit_binary(left: expression, op: token_kind, right: expression, t: string): expression {
+    val node = expression(synthetic_token(left.anchor, op), expression_form.binary(left, right))
+    node.bound = true
+    node.result_type = t
+    return node
+}
+
+private fun bit_shift(value: expression, op: token_kind, count: usize): expression {
+    if (count == 0) return value
+    return bit_binary(value, op, bit_number(value.anchor, count), value.result_type)
+}
+
+private fun binder.bit_position(node: expression): usize? {
+    val t = this.bind_expression(node)
+    if (!integer_type(t) || !node.fold_constant()) {
+        this.report(node.anchor, "expected a constant integer bit position")
+        return null
+    }
+    return node.constant
+}
+
+fun binder.select_bits(node: expression, receiver: expression, first: expression, last: expression?, inclusive: bool): string {
+    val bits = integer_bits(this.bind_receiver(receiver))
+    val start = this.bit_position(first)
+    val end = last.has_value ? this.bit_position(last!!) : start
+    if (!start.has_value || !end.has_value) return "<error>"
+    val closed = inclusive || !last.has_value
+    if (bits <= 0 || start!! >= bits as usize || end!! > bits as usize || (closed && end!! == bits as usize) ||
+        end!! < start!! || (!closed && end!! == start!!)) {
+        this.report(node.anchor, "bit interval must be nonempty and within the integer width")
+        return "<error>"
+    }
+    val count = end!! - start!! + (closed ? 1 : 0)
+    val field = bit_selection(receiver, start!!, count, !last.has_value)
+    node.selection_bits = field
+    return node.replace_with(field.read(receiver))
+}
+
+fun binder.assign_bits(node: expression, target: expression, rhs: expression): string {
+    val field = target.selection_bits!!
+    val base = field.storage
+    this.check_place(base, true)
+    if (base.binding == reference_kind.local) this.replace_local(base)
+    else this.mark_receiver_write(base)
+    val result = this.binary(node.anchor, target, rhs, true)
+    if (result == "<error>") return result
+    // Save both sides once. Updating a[index()] must not evaluate index()
+    // again when merging the changed bits back into the original word.
+    val right = this.stage(node, rhs)
+    val place = this.stage(node, base, true)
+    val original = this.stage(node, place)
+    var value = right
+    var previous = right
+    if (node.anchor.kind != token_kind.equals) {
+        previous = this.stage(node, field.read(original))
+        value = this.stage(node, bit_binary(previous, compound_operator(node.anchor.kind), right, result))
+    }
+    val store = expression(synthetic_token(node.anchor, token_kind.equals), expression_form.assignment(place, field.insert(original, value)))
+    store.result_type = base.result_type
+    store.bound = true
+    discard this.stage(node, store)
+    return node.replace_with(node.postfix ? previous : value)
+}

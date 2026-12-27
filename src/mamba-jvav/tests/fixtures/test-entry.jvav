@@ -1,0 +1,20 @@
+import std.testing
+
+fun main(): int = 77
+
+[test, timeout(750)]
+private fun succeeds() {
+    assert_true(true)
+    assert_false(false)
+    assert_not_equals(1, 2)
+    try {
+        assert_equals(40, 42)
+        fail()
+    } catch (assertion_error.expected_equal) {}
+}
+
+[test, ignore("quoted \"reason\" · 原因")]
+fun skipped() { fail() }
+
+[test]
+fun fails() { assert_true(false) }

@@ -1,0 +1,2 @@
+fun overflow(): float = 3.5e38f
+fun main(): int = overflow() as int

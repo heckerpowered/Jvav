@@ -1,0 +1,8 @@
+enum failure { first, second }
+
+fun raise(value: failure) { throw value }
+
+fun main(): int {
+    raise(failure.second)
+    return 42
+}

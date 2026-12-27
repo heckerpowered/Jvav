@@ -1,0 +1,30 @@
+import std.io
+
+fun machine_module.emit_thread_setup() {
+    this.globals.println("init .thread.setup")
+    this.functions.println("local .thread.free slot")
+    this.functions.println("call _ free slot")
+    this.functions.println("return 0")
+    this.functions.println("end")
+    this.functions.println("local .thread.setup")
+    this.functions.println("call status pthread_key_create @.error.key @.thread.free")
+    this.functions.println("zero status ready")
+    this.functions.println("trap")
+    this.functions.println("label ready")
+    this.functions.println("store @.threaded 1")
+    this.functions.println("return 0")
+    this.functions.println("end")
+}
+
+// The same coroutine can be resumed by a different worker, so look up the
+// current thread's slot at each use, never across a suspension.
+fun machine_function.error_address(): string {
+    return this.program.threaded ? this.op("call", ".rt.error.slot") : "@.error"
+}
+
+fun machine_module.load_entry_error() {
+    if (this.program.threaded) {
+        this.functions.println("call slot .rt.error.slot")
+        this.functions.println("load code slot")
+    } else this.functions.println("load code @.error")
+}

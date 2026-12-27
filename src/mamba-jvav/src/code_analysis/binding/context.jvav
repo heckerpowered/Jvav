@@ -1,0 +1,245 @@
+import std.collections
+import std.text
+
+private fun binder.overloaded_argument(node: expression): usize? {
+    if (node.bound || node.form !is expression_form.name) return null
+    val name = this.fn.spelling(node.anchor)
+    val first = this.program.find_function(this.fn.source, name)
+    if (!first.has_value || !this.program.functions[first!!].overload.has_value || this.value_receiver(name)) return null
+    return first
+}
+
+// Bind independent operands before calls which still need a result type.
+// Code generation always retains the source evaluation order.
+fun binder.contextual(node: expression): bool {
+    val form = node.form
+    if (form is expression_form.output) return !form.annotation.has_value
+    if (form is expression_form.closure || form is expression_form.array_literal) return true
+    if (form is expression_form.name) return this.overloaded_argument(node).has_value
+    if (form !is expression_form.call) return false
+    val callee = form.callee
+    if (!callee.type_arguments.empty()) return false
+    val name = this.fn.spelling(callee.anchor)
+    if (this.program.type_templates.contains(name) || name == "vector") return true
+    for (fn in this.program.function_templates) {
+        if (fn.spelling(fn.name) != name) continue
+        for (arg in form.arguments) if (!this.contextual(arg)) return false
+        return true
+    }
+    return false
+}
+
+fun binder.bind_arguments(first: usize, args: vector<expression>) {
+    val origin = this.program.functions[first]
+    if (!origin.overload.has_value) {
+        val order = origin.order(args)
+        for (var i: usize = 0; i < order.indices.size(); i += 1) {
+            val pos = order.indices[i]
+            if (pos < args.size()) {
+                args[pos].expected_type = origin.locals[i].value_type
+                args[pos].borrowed_closure = origin.declaration.parameters[i].inline_argument
+            }
+        }
+        for (arg in args) {
+            discard this.bind_expression(arg)
+            if (this.program.handle_kind(arg.expected_type) == frame_kind.task && arg.result_type != "null") discard this.adapt_task(arg)
+        }
+        return
+    }
+    for (arg in args) if (!this.contextual(arg)) discard this.bind_expression(arg)
+    for (var i: usize = 0; i < args.size(); i += 1) {
+        val arg = args[i]
+        if (arg.bound) continue
+        var index: usize? = first
+        val overloaded = this.overloaded_argument(arg)
+        var hint = ""
+        var best = 2147483647
+        while (index.has_value) {
+            val candidate = this.program.functions[index!!]
+            val cost = candidate.rank(this.program, args)
+            if (cost >= 0 && cost <= best) {
+                val order = candidate.order(args)
+                for (var j: usize = 0; j < order.indices.size(); j += 1) {
+                    if (order.indices[j] != i) continue
+                    val t = candidate.locals[j].value_type
+                    if (overloaded.has_value) {
+                        val expected = optional_payload(t)
+                        if (!callable(expected)) continue
+                        val choice = this.program.function_choice_for(overloaded!!, expected)
+                        if (!choice.has_value || choice!!.ambiguous) continue
+                    }
+                    if (cost < best) arg.borrowed_closure = candidate.declaration.parameters[j].inline_argument
+                    else if (!candidate.declaration.parameters[j].inline_argument) arg.borrowed_closure = false
+                    if (cost < best) hint = t
+                    else if (hint != t) hint = ""
+                    best = cost
+                }
+            }
+            index = candidate.overload
+        }
+        arg.expected_type = hint
+        discard this.bind_expression(arg)
+    }
+}
+
+fun binder.deduce_record(node: expression, name: string, args: vector<expression>): string {
+    val expected = optional_type(node.expected_type) ? optional_element(node.expected_type) : node.expected_type
+    val info = this.program.record(expected)
+    if (info.has_value && info!!.template_name == name) return expected
+    val decl = this.program.record_templates[this.program.type_templates[name]]
+    val match_args = deduction(decl.patterns!!)
+    match_args.initialize(vector<string>())
+    val names = vector<string>()
+    for (var i: usize = 0; i < decl.parameter_count; i += 1) names.push_back(decl.spelling(decl.fields[i].name))
+    val order = argument_order()
+    order.arrange(names, args)
+    for (var i: usize = 0; i < order.indices.size(); i += 1) {
+        val pos = order.indices[i]
+        val field = decl.fields[i]
+        if (pos >= args.size() || !field.annotation.has_value) continue
+        val arg = args[pos]
+        if (this.contextual(arg)) continue
+        val actual = this.bind_expression(arg)
+        discard match_args.match_type(this.program, field.annotation!!, actual)
+    }
+    if (!match_args.complete(this.program)) {
+        this.report(node.anchor, "cannot deduce template arguments for '" + name + "'")
+        return "<error>"
+    }
+    return this.program.instantiate_record(this.fn.source, node.anchor, name, match_args.values)
+}
+
+fun deduction.hint(program: compilation, pattern: type_syntax): string {
+    val source = this.header.stream.source
+    var t = pattern.substitution
+    if (pattern.function_result.has_value) {
+        val inputs = vector<string>()
+        for (item in pattern.arguments) {
+            val arg = this.hint(program, item)
+            if (arg.empty()) return ""
+            inputs.push_back(arg)
+        }
+        val output = this.hint(program, pattern.function_result!!)
+        val receiver = pattern.receiver_type.has_value ? this.hint(program, pattern.receiver_type!!) : ""
+        if (pattern.receiver_type.has_value && receiver.empty()) return ""
+        t = program.intern_signature(callable_signature(inputs, output, receiver, pattern.native))
+    } else if (t.empty()) {
+        val name = (pattern.inferred ? "$" : "") + string(pattern.name.text(source.text))
+        for (var i: usize = 0; i < this.header.names.size(); i += 1) {
+            if (this.header.names[i] != name) continue
+            t = this.values[i]
+            if (t.empty() && i < this.header.value_types.size() && this.header.value_types[i].has_value) {
+                val constraint = this.header.value_types[i]!!
+                if (constraint.function_result.has_value) t = this.hint(program, constraint)
+            }
+            if (t.empty()) return ""
+            break
+        }
+        if (t.empty()) {
+            t = program.type_name(source, canonical_type(name))
+            if (!pattern.arguments.empty()) {
+                val parts = vector<string>()
+                for (arg in pattern.arguments) {
+                    val item = this.hint(program, arg)
+                    if (item.empty()) return ""
+                    parts.push_back(item)
+                }
+                if (program.type_templates.contains(t)) t = program.instantiate_record(source, pattern.name, t, parts)
+                else if (program.alias_names.contains(t)) t = program.resolve_alias(source, pattern.name, t, parts)
+                else t = specialized_name(t, parts)
+            }
+        }
+    }
+    return t + pattern.suffix + (pattern.optional ? "?" : "")
+}
+
+// A constraint provides the expected signature but the argument still
+// determines the concrete closure type, including how its inputs are passed.
+private fun deduction.deduces_callable(pattern: type_syntax): bool {
+    if (pattern.function_result.has_value || !pattern.arguments.empty()) return false
+    val name = (pattern.inferred ? "$" : "") + string(pattern.name.text(this.header.stream.source.text))
+    for (var i = this.fixed; i < this.header.names.size(); i += 1) {
+        if (this.header.names[i] == name) return this.values[i].empty()
+    }
+    return false
+}
+
+fun binder.template_context(fn: function_declaration, args: vector<expression>, supplied: vector<string>, expected: string, receiver: string = "") {
+    val inference = deduction(fn.patterns!!)
+    inference.initialize(supplied)
+    val critical = fn.source.scope == "std.concurrency.sync" && fn.has_receiver && fn.spelling(fn.name) == "with_lock"
+    if (critical && args.size() == 1 && args[0].form !is expression_form.closure) {
+        this.report(args[0].anchor, "a closure requires an ordinary runtime expression")
+    }
+    if (fn.extension_type.has_value) discard inference.match_type(this.program, fn.extension_type!!, receiver)
+    val order = argument_order()
+    val names = vector<string>()
+    for (param in fn.parameters) names.push_back(fn.spelling(param.name))
+    order.arrange(names, args)
+    for (var i: usize = 0; i < order.indices.size(); i += 1) {
+        val pos = order.indices[i]
+        if (pos >= args.size() || this.contextual(args[pos])) continue
+        val arg = args[pos]
+        val syntax = fn.parameters[i].type_name
+        var actual = this.bind_expression(arg)
+        if (arg.proven_present && optional_type(actual) && !syntax.optional) actual = this.unwrap_receiver(arg)
+        discard inference.match_type(this.program, syntax, actual)
+    }
+    if (fn.result.has_value && !expected.empty()) discard inference.match_type(this.program, fn.result!!, expected)
+    for (var i: usize = 0; i < order.indices.size(); i += 1) {
+        val pos = order.indices[i]
+        if (pos >= args.size() || args[pos].bound) continue
+        val arg = args[pos]
+        val syntax = fn.parameters[i].type_name
+        arg.expected_type = inference.hint(this.program, syntax)
+        arg.concrete_closure = inference.deduces_callable(syntax)
+        arg.lock_block = critical && arg.concrete_closure
+        arg.borrowed_closure = fn.parameters[i].inline_argument || arg.lock_block
+        val actual = this.bind_expression(arg)
+        discard inference.match_type(this.program, syntax, actual)
+    }
+    for (arg in args) if (!arg.bound) discard this.bind_expression(arg)
+}
+
+// In an unqualified generic owner call, explicit type arguments bind
+// the enclosing type first. Only the suffix belongs to the method.
+fun binder.static_template_owner(receiver: expression, name: string, types: vector<type_syntax>, args: vector<expression>, method_types: mut vector<type_syntax>): string {
+    if (receiver.form !is expression_form.name || !receiver.type_arguments.empty() || !receiver.substitution.empty()) return ""
+    val label = this.fn.spelling(receiver.anchor)
+    if (this.value_receiver(label)) return ""
+    val owner = this.program.type_name(this.fn.source, label)
+    val index = this.program.type_templates.get(owner)
+    if (!index.has_value) return ""
+    val decl = this.program.record_templates[index!!]
+    if (decl.static_methods.empty()) return ""
+    val header = decl.patterns!!
+    val explicit_args = vector<string>()
+    for (var i: usize = 0; i < types.size(); i += 1) {
+        if (i < header.names.size()) explicit_args.push_back(this.template_argument(types[i]))
+        else method_types.push_back(types[i])
+    }
+    var selected = ""
+    for (method in decl.static_methods) {
+        if (method.spelling(method.name) != name || args.size() > method.parameters.size()) continue
+        val inference = deduction(header)
+        inference.initialize(explicit_args)
+        val order = function_symbol(method).order(args)
+        if (!order.error.empty()) continue
+        var viable = true
+        for (var i: usize = 0; i < order.indices.size(); i += 1) {
+            val p = order.indices[i]
+            val param = method.parameters[i]
+            if (p >= args.size()) {
+                if (!param.default_value.has_value) viable = false
+            } else if (!this.contextual(args[p]) && !inference.match_type(this.program, param.type_name, this.bind_expression(args[p]))) viable = false
+        }
+        if (!viable || !inference.complete(this.program)) continue
+        val result = this.program.instantiate_record(this.fn.source, receiver.anchor, owner, inference.values)
+        if (!selected.empty() && selected != result) {
+            this.report(receiver.anchor, "ambiguous template arguments for '" + owner + "'")
+            return "<error>"
+        }
+        selected = result
+    }
+    return selected
+}

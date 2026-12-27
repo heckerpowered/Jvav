@@ -1,0 +1,39 @@
+constexpr fun next(x: int): int = if (x > 0) { val y = x + 1; y } else 0
+constexpr fun select(x: int): int = match (x) {
+    -2..<2 -> 0
+    2..42 if x != 22 -> next(41)
+    else -> -1
+}
+constexpr fun find(x: int): int = while (true) {
+    if (x < 0) break 0
+    break select(x)
+}
+constexpr fun sum(n: int): int {
+    var value = 0
+    for (i in -2..<n) {
+        if (i < 0) continue
+        value += i
+    }
+    return value
+}
+constexpr fun count(): int {
+    var n = 40
+    for (i in 2147483646..2147483647) n += 1
+    return n
+}
+
+fun pick(n: int): int {
+    val y = do { if (n == 0) return find(3); n + 1 }
+    return y
+}
+
+constexpr {
+    assert(select(-1) == 0)
+    assert(select(22) == -1)
+    assert(find(-2) == 0)
+    assert(pick(0) == 42)
+    assert(sum(7) == 21)
+    assert(count() == 42)
+}
+
+fun main(): int = pick(sum(7) + 20)

@@ -1,0 +1,25 @@
+var log = 0
+interface Reader { fun read(): int }
+abstract class Base(protected val n: int) : Reader {
+    abstract override fun read(): int
+    virtual fun scale(factor: int = 2): int = n * factor
+    ~Base() { log = log * 10 + scale(1) }
+}
+class Child(n: int, val extra: int) : Base(n) {
+    override fun read(): int = n + extra
+    final override fun scale(x: int): int = super.scale(x) + extra
+    ~Child() { log = log * 10 + read() }
+}
+fun read(value: Reader): int = value.read()
+fun scaled(value: Base): int = value.scale(factor: 20)
+fun use(value: Base): int {
+    if (value !is Child) return 1
+    val child = value as Child
+    if (child.scale() != 6 || read(value) != 4) return 2
+    return scaled(value)
+}
+fun main(): int {
+    val result = use(Child(2, 2))
+    if (log != 42) return 3
+    return result
+}

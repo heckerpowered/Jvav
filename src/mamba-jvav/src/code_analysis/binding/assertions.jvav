@@ -1,0 +1,83 @@
+import std.collections
+import std.io
+import std.text
+
+// Only a failed assertion needs to walk back to the caller's argument.
+// Keep the source order intact for named arguments and expanded packs.
+class template_invocation(val source: source_file, val arguments: vector<expression>)
+
+private fun diagnostic_text(text: string, name: string, position: usize, t: string): string {
+    val result = string_buffer()
+    var first: usize = 0
+    var i: usize = 0
+    while (i < text.size()) {
+        if (text[i] != '{') { i += 1; continue }
+        val rest = text.slice(i, text.size())
+        result.print(text.slice(first, i))
+        if (rest.starts_with("{function}")) { result.print(name); i += 10 }
+        else if (rest.starts_with("{position}")) { result.print(position); i += 10 }
+        else if (rest.starts_with("{type}")) { result.print(t); i += 6 }
+        else { result.print("{"); i += 1 }
+        first = i
+    }
+    result.print(text.slice(first, text.size()))
+    return result.take()
+}
+
+private fun valid_assertion_message(text: string): bool {
+    if (text.empty()) return false
+    for (var i: usize = 0; i < text.size(); i += 1) if (text[i] == 0) return false
+    return true
+}
+
+fun binder.constant_assertion(node: expression, args: vector<expression>): string {
+    var positional: usize = 0
+    while (positional < args.size() && args[positional].argument_name.empty()) positional += 1
+    if (positional == 0 || positional > 3 || (positional == 1 && args.size() != 1)) {
+        this.report(node.anchor, "expected assert(condition), assert(condition, message) or assert(condition, message, input)")
+        return "<error>"
+    }
+    val condition = args[0]
+    condition.expected_type = "bool"
+    this.require_type(condition, this.bind_expression(condition), "bool", "the first argument")
+    var message = "compile-time assertion failed"
+    var en = false
+    var zh = false
+    var target: usize? = null
+    for (var i: usize = 1; i < args.size(); i += 1) {
+        val arg = args[i]
+        if (i == 2 && positional == 3) {
+            if (arg.form is expression_form.name) target = this.lookup(this.fn.spelling(arg.anchor))
+            if (!this.symbol.instantiation.has_value || !target.has_value || target!! >= this.fn.parameters.size()) {
+                this.report(arg.anchor, "the diagnostic target must name a function template parameter or an element of its parameter pack")
+                return "<error>"
+            }
+            continue
+        }
+        if (arg.form !is expression_form.literal || this.bind_expression(arg) != "string" || !valid_assertion_message(arg.text)) {
+            this.report(arg.anchor, "an assertion message must be a nonempty UTF-8 string literal")
+            return "<error>"
+        }
+        if (i == 1) message = arg.text
+        else if (arg.argument_name == "en" && !en) { message = arg.text; en = true }
+        else if (arg.argument_name == "zh" && !zh) zh = true
+        else {
+            this.fn.source.report(arg.argument_label ?: arg.anchor.span, "use each translation label 'en' or 'zh' at most once after the assertion message")
+            return "<error>"
+        }
+    }
+    node.binding = reference_kind.intrinsic
+    node.text = "assume"
+    if (this.constant_boolean(condition) == 1) return "void"
+    if (target.has_value) {
+        val call = this.symbol.instantiation!!
+        val pos = this.symbol.order(call.arguments).indices[target!!]
+        if (pos < call.arguments.size()) {
+            val arg = call.arguments[pos]
+            call.source.report(arg.span, diagnostic_text(message, this.fn.spelling(this.fn.name), pos + 1, arg.result_type))
+            return "void"
+        }
+    }
+    this.report(node.anchor, message)
+    return "void"
+}

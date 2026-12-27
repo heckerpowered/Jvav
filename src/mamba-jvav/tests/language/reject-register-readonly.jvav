@@ -1,0 +1,9 @@
+import std.intrinsic.aarch64
+
+fun twice(x: int): int {
+    var out: int = 0
+    mov(register_of(x), x)
+    add(register_of(out), out, x)
+    return out
+}
+fun main(): int = twice(21)

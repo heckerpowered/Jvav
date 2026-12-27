@@ -1,0 +1,10 @@
+extern "C" dynamic import "libSystem.B.dylib!ldexp"
+fun scale(value: double, exponent: int): double
+extern "C" dynamic import? "libSystem.B.dylib!fabsf"
+fun positive(value: float): float
+
+fun main(): int {
+    if (scale(5.25, 3) != 42.0) return 1
+    if ((positive?.(-42.0f) ?: 0.0f) != 42.0f) return 2
+    return 42
+}

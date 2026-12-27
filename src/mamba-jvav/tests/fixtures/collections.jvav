@@ -1,0 +1,41 @@
+import std.collections
+import std.io
+import std.text
+
+class counter {
+    var value = 0
+
+    fun next(): usize {
+        value += 1
+        return value as usize
+    }
+}
+
+fun main(): int {
+    val map = hash_map<string, usize>()
+    val calls = counter()
+    map["zero"] = 0
+    val original = map.get("zero")
+    map["zero"] = 7
+    if (!original.has_value || original!! != 0) return 1
+    if ((map.get("zero") ?: calls.next()) != 7 || calls.value != 0) return 2
+    if ((map.get("missing") ?: calls.next()) != 1 || calls.value != 1) return 3
+    if (map.contains("missing") || map.size() != 1) return 4
+    val matrix = vector<vector<usize>>()
+    for (i in 0..<32) {
+        val row = vector<usize>()
+        row.push_back(i as usize)
+        matrix.push_back(row)
+        map[format("row", i)] = i as usize
+    }
+    var sum: usize = 0
+    for (row in matrix) sum += row[0]
+    if (sum != 496 || map["row31"] != 31 || map["row0"] != 0) return 5
+    if (matrix.pop_back()[0] != 31 || matrix.size() != 31) return 6
+    val text = string_buffer()
+    text.print("你好", ' ', -42, true)
+    val first = text.take()
+    text.print("next")
+    if (!first.starts_with("你好") || !first.ends_with(" -42true") || text.take() != "next") return 7
+    return 42
+}

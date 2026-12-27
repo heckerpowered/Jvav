@@ -1,0 +1,36 @@
+annotation struct route(val path: string, val method: string = "GET")
+annotation struct body()
+[repeatable]
+annotation struct tag(val name: string)
+
+[route("/demo")]
+class service {
+    [route(method: "POST", path: "/send")]
+    fun post([body] value: int): int = value
+}
+
+[tag("math"), tag("fast")]
+private fun answer(): int = 42
+
+fun main(): int {
+    if constexpr (typeof(service).annotations.get<route>().method != "GET") return 1
+    var count = 0
+    for constexpr (m in typeof(service).methods) {
+        if constexpr (m.annotations.has<route>()) {
+            if constexpr (m.annotations.get<route>().path != "/send") return 2
+            for constexpr (param in m.parameters) {
+                if constexpr (param.annotations.has<body>()) count += 1
+            }
+        }
+    }
+    if (count != 1) return 3
+    var result = 0
+    for constexpr (fn in current_package.functions) {
+        if constexpr (fn.annotations.has<tag>()) {
+            for constexpr (label in fn.annotations.get_all<tag>()) {
+                if constexpr (label.name == "fast") result += fn.invoke()
+            }
+        }
+    }
+    return result
+}

@@ -1,0 +1,19 @@
+import std.memory
+struct entry {
+    var id: uint32 = 3
+    var bytes: byte[19] = {}
+    var tail: uint16 = 1
+}
+
+fun main(): int {
+    var value = entry()
+    value.bytes[18] = 38
+    val snapshot = value
+    unsafe {
+        val ptr = &value
+        ptr.bytes[18] = 7
+        if (ptr.id != 3 || ptr.tail != 1 || ptr.bytes[18] != 7) return 1
+    }
+    if (snapshot.bytes[18] != 38) return 2
+    return snapshot.bytes[18] + (value.id as int) + value.tail
+}

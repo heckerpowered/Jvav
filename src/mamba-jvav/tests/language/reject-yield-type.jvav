@@ -1,0 +1,3 @@
+import std.concurrency.coroutine
+fun rows(): generator<int> { yield "invalid" }
+fun main(): int { return 42 }

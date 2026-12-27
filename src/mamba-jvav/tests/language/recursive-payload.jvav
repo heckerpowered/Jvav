@@ -1,0 +1,14 @@
+import std.memory
+
+enum List { end, cons(head: int, tail: indirect<List>) }
+
+fun sum(items: view List): int = match (items) {
+    List.end -> 0
+    List.cons -> head + sum(*tail)
+}
+
+fun main(): int {
+    val empty: List = List.end
+    val one = List.cons(12, indirect<List>(empty))
+    return sum(List.cons(30, indirect<List>(one)))
+}

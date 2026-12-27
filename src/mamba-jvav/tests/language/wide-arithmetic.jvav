@@ -1,0 +1,18 @@
+import std.time
+using word = bitint(128)
+using triple = bitint(155)
+fun combine(a: int64, b: int64): word = a as word * b
+fun main(): int {
+    val a = combine(int64.max_value, 3)
+    val b = combine(int64.min_value, 2)
+    if (a <= int64.max_value || b >= int64.min_value) return 1
+    if (a + b != int64.max_value - 2) return 2
+    if (a - a != 0 || a * (-1 as word) + a != 0) return 3
+    if (a as int64 != int64.max_value - 2) return 4
+    val n = b as triple
+    if (n < b || n > b || n + (a as triple) != (int64.max_value - 2)) return 5
+    if ((a as? int64).has_value || !((a + b) as? int64).has_value) return 6
+    try { discard seconds(int64.max_value); return 7 } catch (time_error.overflow) {}
+    try { discard nanoseconds(int64.min_value) - 1.nanoseconds; return 8 } catch (time_error.overflow) {}
+    return 42
+}

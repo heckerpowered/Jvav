@@ -1,0 +1,4 @@
+import std.intrinsic.aarch64
+
+fun add(a: int, b: int): int = a + b
+fun main(): int = add(18, 24)

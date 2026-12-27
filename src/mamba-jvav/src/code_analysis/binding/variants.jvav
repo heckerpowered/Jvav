@@ -1,0 +1,95 @@
+import std.collections
+import std.text
+
+fun binder.generic_variant(node: expression, base: expression, name: string, args: vector<expression>): string {
+    if (base.form !is expression_form.name || !base.type_arguments.empty() || !base.substitution.empty()) return ""
+    val spelling = this.fn.spelling(base.anchor)
+    val owner = this.program.type_name(this.fn.source, spelling)
+    val index = this.program.type_templates.get(owner)
+    if (!index.has_value || this.value_receiver(spelling)) return ""
+    val decl = this.program.record_templates[index!!]
+    if (decl.kind != record_kind.enumeration) return ""
+    val expected = optional_type(node.expected_type) ? optional_element(node.expected_type) : node.expected_type
+    val context = this.program.record(expected)
+    if (context.has_value && context!!.template_name == owner) return this.bind_variant(node, context!!, args)
+    for (item in decl.members) {
+        if (decl.spelling(item.name) != name) continue
+        val inference = deduction(decl.patterns!!)
+        inference.initialize(vector<string>())
+        val fields = vector<string>()
+        for (field in item.fields) fields.push_back(field.anonymous ? "it" : decl.spelling(field.name))
+        val order = argument_order()
+        order.arrange(fields, args)
+        if (!order.error.empty()) { this.report(node.anchor, order.error); return "<error>" }
+        for (var i: usize = 0; i < item.fields.size(); i += 1) {
+            val pos = order.indices[i]
+            if (pos >= args.size()) continue
+            val t = this.bind_expression(args[pos])
+            discard inference.match_type(this.program, item.fields[i].annotation!!, t)
+        }
+        // A variant only determines the arguments used by its own payload.
+        // Remaining positions are unified on conversion or at a join.
+        for (var i: usize = 0; i < inference.values.size(); i += 1) {
+            if (inference.values[i].empty()) inference.values[i] = "$unspecified"
+        }
+        val t = this.program.instantiate_record(this.fn.source, node.anchor, owner, inference.values)
+        if (t == "<error>") return t
+        return this.bind_variant(node, this.program.record(t)!!, args)
+    }
+    this.report(node.anchor, "unknown variant '" + name + "'")
+    return "<error>"
+}
+
+fun binder.matches_variant(value: expression, item: variant_symbol): bool {
+    if (value.binding == reference_kind.variant) return value.symbol == item.tag
+    if (value.binding == reference_kind.local) {
+        val variant = this.symbol.locals[value.symbol].inferred_variant
+        return variant.has_value && variant!!.tag == item.tag
+    }
+    val form = value.form
+    if (form is expression_form.conditional) return this.matches_variant(form.yes, item) && this.matches_variant(form.no, item)
+    return false
+}
+
+fun compilation.variant_conversion(from: string, to: string): bool {
+    if (!from.contains("$unspecified")) return false
+    val left = this.record(from)
+    val right = this.record(to)
+    if (!left.has_value || !right.has_value || left!!.declaration.kind != record_kind.enumeration ||
+        left!!.template_name != right!!.template_name) return false
+    for (var i: usize = 0; i < left!!.type_arguments.size(); i += 1) {
+        val item = left!!.type_arguments[i]
+        if (item != "$unspecified" && item != right!!.type_arguments[i]) return false
+    }
+    return true
+}
+
+fun binder.variant_join(a: string, b: string, site: token): string {
+    if (!a.contains("$unspecified") || !b.contains("$unspecified")) return ""
+    val left = this.program.record(a)
+    val right = this.program.record(b)
+    if (!left.has_value || !right.has_value || left!!.declaration.kind != record_kind.enumeration ||
+        left!!.template_name != right!!.template_name) return ""
+    val arguments = vector<string>()
+    for (var i: usize = 0; i < left!!.type_arguments.size(); i += 1) {
+        val x = left!!.type_arguments[i]
+        val y = right!!.type_arguments[i]
+        if (x != "$unspecified" && y != "$unspecified" && x != y) return ""
+        arguments.push_back(x == "$unspecified" ? y : x)
+    }
+    return this.program.instantiate_record(this.fn.source, site, left!!.template_name, arguments)
+}
+
+fun binder.variant_method(node: expression, receiver: expression, name: string, args: vector<expression>): string {
+    val t = receiver.result_type
+    if (receiver.binding != reference_kind.local) return ""
+    val active = this.symbol.locals[receiver.symbol].active_variant
+    if (!active.has_value) return ""
+    val owner = t + "." + active!!.name
+    val first = this.program.find_method(this.fn.source, owner, name)
+    if (!first.has_value) return ""
+    val head = expression(node.anchor, expression_form.member(receiver))
+    val call = expression(node.anchor, expression_form.call(head, args))
+    call.result_type = this.bind_function(call, first!!, args)
+    return node.replace_with(call)
+}

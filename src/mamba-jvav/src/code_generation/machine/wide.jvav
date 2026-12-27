@@ -1,0 +1,255 @@
+import std.collections
+import std.io
+import std.text
+
+// A wide value is an immutable sequence of little-endian words. Unused
+// high bits are zero. Arithmetic writes to a fresh destination, including
+// when a compound assignment also reads its left operand.
+class wide_lowering(val f: machine_function, val width: int) {
+    val words: usize = (width as usize + 63) / 64
+    val last = format(words - 1)
+    val high_bits = (width - 1) % 64 + 1
+
+    fun alloc(): string = f.op("call", format(".rt.alloc ", storage_bytes(format("uint", width))))
+    fun at(base: string, i: string): string = f.op("index", base + " " + i)
+    fun word(base: string, i: string): string = f.op("load", this.at(base, i))
+
+    fun mask(base: string) {
+        if (high_bits == 64) return
+        val p = this.at(base, last)
+        val value = f.op("and", format(f.op("load", p), " ", integer_mask(high_bits)))
+        f.out.println("store ", p, " ", value)
+    }
+
+    fun sign(base: string): string = f.op("lshr", format(this.word(base, last), " ", high_bits - 1))
+
+    fun resize(value: string, from: int, signed: bool): string {
+        val result = this.alloc()
+        if (from <= 64) {
+            val low = signed ? f.extend(value, from) : value
+            if (signed) {
+                val fill = f.op("ashr", low + " 63")
+                discard f.op("call", format("memset ", result, " ", fill, " ", words * 8))
+            }
+            f.out.println("store ", result, " ", low)
+        } else {
+            val n = (from as usize + 63) / 64
+            if (signed && from < width) {
+                val other = wide_lowering(f, from)
+                val fill = f.op("sub", "0 " + other.sign(value))
+                discard f.op("call", format("memset ", result, " ", fill, " ", words * 8))
+                val top = other.word(value, other.last)
+                val extended = f.extend(top, other.high_bits)
+                f.out.println("store ", this.at(result, other.last), " ", extended)
+                discard f.op("call", format("memcpy ", result, " ", value, " ", (n - 1) * 8))
+            } else {
+                val amount: usize = n < words ? n : words
+                discard f.op("call", format("memcpy ", result, " ", value, " ", amount * 8))
+            }
+        }
+        this.mask(result)
+        return result
+    }
+
+    fun limit(signed: bool, maximum: bool): string {
+        val result = this.alloc()
+        if (maximum) discard f.op("call", format("memset ", result, " 255 ", words * 8))
+        val top = signed ? (maximum ? integer_mask(high_bits - 1) : ((1 as uint64) << ((high_bits - 1) as uint64))) :
+            (maximum ? integer_mask(high_bits) : 0)
+        f.out.println("store ", this.at(result, last), " ", top)
+        return result
+    }
+
+    private fun advance(i: string, loop: string) {
+        f.out.println("add ", i, " ", i, " 1")
+        val done = f.label()
+        f.branch(f.op("ult", format(i, " ", words)), loop, done)
+        f.begin(done)
+    }
+
+    // Later, more significant, unequal limbs supersede earlier ones.
+    private fun compare(a: string, b: string, signed: bool): string {
+        val result = f.op("move", "0")
+        val i = f.op("move", "0")
+        val loop = f.label()
+        f.begin(loop)
+        var x = this.word(a, i)
+        var y = this.word(b, i)
+        if (signed) {
+            val top = f.op("eq", i + " " + last)
+            val bias = f.op("shl", format(top, " ", high_bits - 1))
+            x = f.op("xor", x + " " + bias)
+            y = f.op("xor", y + " " + bias)
+        }
+        val same = f.op("eq", x + " " + y)
+        val less = f.op("ult", x + " " + y)
+        val order = f.op("choose", less + " -1 1")
+        f.out.println("choose ", result, " ", same, " ", result, " ", order)
+        this.advance(i, loop)
+        return result
+    }
+
+    private fun combine(op: string, a: string, b: string, result: string) {
+        val carry = f.op("move", "0")
+        val i = f.op("move", "0")
+        val loop = f.label()
+        f.begin(loop)
+        val x = this.word(a, i)
+        val y = this.word(b, i)
+        var value = f.op(op, x + " " + y)
+        if (op == "add" || op == "sub") {
+            val first = op == "add" ? f.op("ult", value + " " + x) : f.op("ult", x + " " + y)
+            val next = f.op(op, value + " " + carry)
+            val second = op == "add" ? f.op("ult", next + " " + value) : f.op("ult", value + " " + carry)
+            f.out.println("or ", carry, " ", first, " ", second)
+            value = next
+        }
+        f.out.println("store ", this.at(result, i), " ", value)
+        this.advance(i, loop)
+        this.mask(result)
+    }
+
+    private fun product(a: string, b: string, result: string) {
+        val i = f.op("move", "0")
+        val outer = f.label()
+        f.begin(outer)
+        val x = this.word(a, i)
+        val j = f.op("move", "0")
+        val carry = f.op("move", "0")
+        val inner = f.label()
+        f.begin(inner)
+        val target = this.at(result, f.op("add", i + " " + j))
+        val y = this.word(b, j)
+        val low = f.op("mul", x + " " + y)
+        val high = f.op("umulh", x + " " + y)
+        val partial = f.op("add", low + " " + carry)
+        val sum = f.op("add", partial + " " + f.op("load", target))
+        val c1 = f.op("ult", partial + " " + low)
+        val c2 = f.op("ult", sum + " " + partial)
+        f.out.println("store ", target, " ", sum)
+        f.out.println("add ", carry, " ", high, " ", f.op("add", c1 + " " + c2))
+        f.out.println("add ", j, " ", j, " 1")
+        val done = f.label()
+        f.branch(f.op("ult", format(f.op("add", i + " " + j), " ", words)), inner, done)
+        f.begin(done)
+        this.advance(i, outer)
+        this.mask(result)
+    }
+
+    private fun absolute(input: string, negative: string, zero: string): string {
+        val minus = this.alloc()
+        this.combine("sub", zero, input, minus)
+        return f.op("choose", negative + " " + minus + " " + input)
+    }
+
+    // Divide unsigned magnitudes, then apply the signs. INT_MIN / -1 wraps
+    // to INT_MIN, with zero remainder, without an overflowing scalar divide.
+    private fun divide(op: string): string {
+        val signed = op.starts_with("s")
+        val quotient = this.alloc()
+        val remainder = this.alloc()
+        val zero = this.alloc()
+        val left_negative = signed ? this.sign("a") : "0"
+        val right_negative = signed ? this.sign("b") : "0"
+        val left = signed ? this.absolute("a", left_negative, zero) : "a"
+        val right = signed ? this.absolute("b", right_negative, zero) : "b"
+        f.guard(f.op("eq", this.compare(right, zero, false) + " 0"))
+        val remaining = f.op("move", format(width))
+        val loop = f.label()
+        val subtract = f.label()
+        val step = f.label()
+        val end = f.label()
+        f.begin(loop)
+        f.out.println("sub ", remaining, " ", remaining, " 1")
+        val limb = f.op("lshr", remaining + " 6")
+        val bit = f.op("and", remaining + " 63")
+        val next = f.op("and", f.op("lshr", this.word(left, limb) + " " + bit) + " 1")
+        this.combine("add", remainder, remainder, remainder)
+        f.out.println("store ", remainder, " ", f.op("or", f.op("load", remainder) + " " + next))
+        f.branch(f.op("sge", this.compare(remainder, right, false) + " 0"), subtract, step)
+        f.begin(subtract)
+        this.combine("sub", remainder, right, remainder)
+        val dest = this.at(quotient, limb)
+        val flag = f.op("shl", "1 " + bit)
+        f.out.println("store ", dest, " ", f.op("or", f.op("load", dest) + " " + flag))
+        f.jump(step)
+        f.begin(step)
+        f.branch(remaining, loop, end)
+        f.begin(end)
+        val mod = op.ends_with("rem")
+        val value = mod ? remainder : quotient
+        if (!signed) return value
+        val negate = mod ? left_negative : f.op("xor", left_negative + " " + right_negative)
+        return this.absolute(value, negate, zero)
+    }
+
+    private fun extended_word(input: string, index: string, fill: string): string {
+        val valid = f.op("ult", format(index, " ", words))
+        val safe = f.op("choose", valid + " " + index + " 0")
+        var value = this.word(input, safe)
+        if (high_bits < 64 && fill != "0") {
+            val top = f.op("eq", safe + " " + last)
+            val extended = f.extend(value, high_bits)
+            value = f.op("choose", top + " " + extended + " " + value)
+        }
+        return f.op("choose", valid + " " + value + " " + fill)
+    }
+
+    private fun shift(op: string, result: string) {
+        val left = op == "shl"
+        val fill = op == "ashr" ? f.op("sub", "0 " + this.sign("a")) : "0"
+        val distance = f.op("lshr", "b 6")
+        val bits = f.op("and", "b 63")
+        val complement = f.op("sub", "64 " + bits)
+        val i = f.op("move", "0")
+        val loop = f.label()
+        f.begin(loop)
+        val source = f.op(left ? "sub" : "add", i + " " + distance)
+        val adjacent = f.op(left ? "sub" : "add", source + " 1")
+        val part = this.extended_word("a", source, fill)
+        val extra = this.extended_word("a", adjacent, fill)
+        val main = f.op(left ? "shl" : "lshr", part + " " + bits)
+        val carry = f.op(left ? "lshr" : "shl", extra + " " + complement)
+        val merged = f.op("or", main + " " + f.op("choose", bits + " " + carry + " 0"))
+        f.out.println("store ", this.at(result, i), " ", merged)
+        this.advance(i, loop)
+        this.mask(result)
+    }
+
+    fun emit(name: string, op: string) {
+        f.out.println("local ", name, " a b")
+        if (op.ends_with("div") || op.ends_with("rem")) {
+            f.out.println("return ", this.divide(op))
+            f.out.println("end")
+            return
+        }
+        val relation = op == "slt" || op == "ult" || op == "sle" || op == "ule" || op == "sgt" || op == "ugt" || op == "sge" || op == "uge"
+        if (op == "eq" || op == "ne" || relation) {
+            val order = this.compare("a", "b", op.starts_with("s"))
+            val test = op.starts_with("u") ? "s" + string(op.slice(1, op.size())) : op
+            f.out.println("return ", f.op(test, order + " 0"))
+            f.out.println("end")
+            return
+        }
+        val result = this.alloc()
+        if (op == "mul") this.product("a", "b", result)
+        else if (op == "shl" || op == "lshr" || op == "ashr") this.shift(op, result)
+        else this.combine(op, "a", "b", result)
+        f.out.println("return ", result)
+        f.out.println("end")
+    }
+}
+
+fun machine_function.wide_operation(op: string, width: int, left: string, right: string): string {
+    val name = format(".integer.", width, ".", op)
+    if (!this.module.integer_operations.contains(name)) {
+        this.module.integer_operations[name] = 1
+        val helper = machine_function(this.module, this.program, this.module.integer_helpers, this.symbol)
+        wide_lowering(helper, width).emit(name, op)
+    }
+    val body = wide_lowering(this, width)
+    val a = left == "0" ? body.alloc() : left
+    val shifting = op == "shl" || op == "lshr" || op == "ashr"
+    val b = shifting ? right : (right == "0" ? body.alloc() : (right == "-1" ? body.limit(false, true) : right))
+    return this.op("call", name + " " + a + " " + b)
+}

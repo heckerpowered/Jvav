@@ -1,0 +1,5 @@
+fun bad(): ref int {
+    val x = 1
+    return ref x
+}
+fun main(): int = bad()

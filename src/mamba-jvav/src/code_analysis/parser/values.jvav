@@ -1,0 +1,144 @@
+import std.collections
+
+fun parser.catch_pattern(): expression? {
+    if (!this.accept(token_kind.open_parenthesis)) return null
+    var pattern: expression? = null
+    if (this.kind == token_kind.identifier && this.next_kind() == token_kind.colon) {
+        val name = this.take()
+        discard this.take()
+        pattern = expression(name, expression_form.output(name, this.parse_type("expected a caught error type"), false))
+    } else if (this.kind == token_kind.identifier && this.next_kind() == token_kind.close_parenthesis) {
+        val name = this.take()
+        pattern = expression(name, expression_form.output(name, null, false))
+    } else pattern = this.parse_expression(1, true)
+    discard this.expect(token_kind.close_parenthesis, "expected ')' after the catch pattern")
+    return pattern
+}
+
+fun parser.catch_all(pattern: expression?): bool {
+    if (!pattern.has_value) return true
+    val form = pattern!!.form
+    if (form is expression_form.output) {
+        val annotation = form.annotation
+        return !annotation.has_value || string(annotation!!.name.text(this.input.source.text)) == "exception"
+    }
+    return false
+}
+
+fun parser.value_block(body: statement): expression {
+    val block = body.form
+    var value: expression? = null
+    val items = vector<statement>()
+    if (block is statement_form.block) {
+        val statements = block.statements
+        if (!statements.empty()) {
+            val last = statements[statements.size() - 1]
+            val form = last.form
+            if (form is statement_form.evaluate && !last.discarded) value = this.statement_value(last)
+            else if (form is statement_form.branch && form.no.has_value) value = this.statement_value(last)
+        }
+        val count = statements.size() - (value.has_value ? (1 as usize) : (0 as usize))
+        for (var i: usize = 0; i < count; i += 1) items.push_back(statements[i])
+    }
+    val prefix = statement(body.anchor, statement_form.block(items))
+    return expression(body.anchor, expression_form.block_value(prefix, value))
+}
+
+private fun parser.result_of_arm(value: expression): expression {
+    val block = value.form
+    if (block is expression_form.block_value) return this.statement_value(block.body)
+    return value
+}
+
+private fun parser.statement_value(node: statement): expression {
+    val form = node.form
+    if (form is statement_form.block) return this.value_block(node)
+    if (form is statement_form.evaluate && !node.discarded) {
+        val action = form.value.form
+        if (!form.value.statement_match || action !is expression_form.selection) return form.value
+        val arms = vector<match_arm>()
+        for (arm in action.arms) {
+            val branch = match_arm(arm.labels, this.result_of_arm(arm.value))
+            branch.pattern = arm.pattern
+            branch.guard = arm.guard
+            for (item in arm.bindings) branch.bindings.push_back(item)
+            arms.push_back(branch)
+        }
+        var otherwise: expression? = null
+        val fallback = action.otherwise
+        if (fallback.has_value) otherwise = this.result_of_arm(fallback!!)
+        return expression(node.anchor, expression_form.selection(action.subject, arms, otherwise))
+    }
+    if (form is statement_form.branch) {
+        val alternative = form.no
+        if (alternative.has_value) {
+            val yes = this.statement_value(form.yes)
+            val no = this.statement_value(alternative!!)
+            return expression(node.anchor, expression_form.conditional(form.condition, yes, no))
+        }
+    }
+    return expression(node.anchor, expression_form.block_value(node, null))
+}
+
+fun parser.branch_value(parenthesized: bool = false, condition: bool = false): expression {
+    if (this.kind == token_kind.open_brace && !this.closure_prefix()) return this.value_block(this.block())
+    return this.parse_expression(1, parenthesized, condition)
+}
+
+fun parser.control_value(parenthesized: bool, in_condition: bool): expression {
+    val item = this.current
+    if (this.accept(token_kind.if_keyword)) {
+        discard this.expect(token_kind.open_parenthesis, "expected '(' after 'if'")
+        val condition = this.parse_expression(1, true)
+        discard this.expect(token_kind.close_parenthesis, "expected ')' after the condition")
+        val yes = this.branch_value(parenthesized, in_condition)
+        discard this.expect(token_kind.else_keyword, "expected 'else' after conditional value")
+        return expression(item, expression_form.conditional(condition, yes, this.branch_value(parenthesized, in_condition)))
+    }
+    if (this.accept(token_kind.try_keyword)) {
+        val handlers = vector<value_handler>()
+        if (this.kind != token_kind.open_brace) {
+            val optional = this.accept(token_kind.question)
+            val force = !optional && this.accept(token_kind.bang)
+            val operand = this.parse_expression(15, parenthesized, in_condition)
+            if (!optional && !force) return operand
+            val result = expression(item, expression_form.attempt_value(operand, handlers))
+            result.checked = optional
+            return result
+        }
+        val body = this.value_block(this.block())
+        do {
+            discard this.expect(token_kind.catch_keyword, "expected 'catch' after 'try'")
+            val pattern = this.catch_pattern()
+            handlers.push_back(value_handler(pattern, this.value_block(this.block())))
+            if (this.catch_all(pattern)) break
+        } while (this.kind == token_kind.catch_keyword)
+        return expression(item, expression_form.attempt_value(body, handlers))
+    }
+    if (this.accept(token_kind.do_keyword)) {
+        val body = this.block()
+        if (!this.accept(token_kind.while_keyword)) return this.value_block(body)
+        val loop = statement(item, statement_form.do_loop(body, this.parse_expression()))
+        return expression(item, expression_form.loop_value(loop))
+    }
+    val action = this.parse_statement()
+    if (item.kind == token_kind.for_keyword || item.kind == token_kind.while_keyword) {
+        return expression(item, expression_form.loop_value(action))
+    }
+    return expression(item, expression_form.block_value(action, null))
+}
+
+fun parser.increment(): bool {
+    if (this.kind != token_kind.plus && this.kind != token_kind.minus) return false
+    if (this.next_kind() != this.kind) return false
+    return this.current.span.offset + 1 == this.input.tokens[this.cursor + 1].span.offset
+}
+
+fun parser.update(item: token, target: expression, postfix: bool): expression {
+    val op = item.kind == token_kind.plus ? token_kind.plus_equals : token_kind.minus_equals
+    val site = token(op, source_span(item.span.offset, 2), 0, false)
+    val one = expression(token(token_kind.number, item.span, 1, false), expression_form.literal)
+    val result = expression(site, expression_form.assignment(target, one))
+    result.postfix = postfix
+    return result
+}

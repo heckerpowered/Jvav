@@ -1,0 +1,16 @@
+using SystemCallback = extern "system" (value: int) -> int
+using NativeCallback = extern "" (int) -> int
+
+fun increment(x: int): int = x + 1
+struct Partial {
+    val operation: (int, int) -> int
+    val first: int
+    fun invoke(second: int): int = operation(first, second)
+}
+
+fun main(): int {
+    val system: SystemCallback = increment
+    val native: NativeCallback = increment
+    val add = Partial({ x, y -> x + y }, 2)
+    return add.invoke(native(system(38)))
+}

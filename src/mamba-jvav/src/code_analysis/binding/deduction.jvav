@@ -1,0 +1,369 @@
+import std.collections
+import std.io
+import std.text
+
+// Split only at the outer argument level, preserving nested instantiations.
+fun type_parts(t: string): vector<string> {
+    val parts = vector<string>()
+    var begin: usize = 0
+    var depth = 0
+    for (var i: usize = 0; i < t.size(); i += 1) {
+        val c = t[i]
+        if (c == '<') {
+            if (depth == 0) {
+                parts.push_back(string(t.slice(0, i)))
+                begin = i + 1
+            }
+            depth += 1
+        } else if (c == '>' || (c == ',' && depth == 1)) {
+            if (depth == 1) {
+                parts.push_back(string(t.slice(begin, i)))
+                begin = i + 1
+            }
+            if (c == '>') depth -= 1
+        }
+    }
+    return parts
+}
+
+class deduction(val header: template_header) {
+    val values = vector<string>()
+    var fixed: usize = 0
+
+    fun initialize(args: vector<string>) {
+        fixed = args.size()
+        for (var i: usize = 0; i < header.names.size(); i += 1) values.push_back(i < fixed ? args[i] : "")
+    }
+
+    fun match_type(program: compilation, pattern: type_syntax, actual: string, result_position: bool = false): bool {
+        var t = actual
+        if (pattern.optional && t == "null") return true
+        if (pattern.optional && optional_type(t)) t = optional_element(t)
+        if (pattern.width.has_value) {
+            // An explicit width needs no deduction. Contextual conversion
+            // (including the range of an integer literal) is checked later.
+            val bound = pattern.width!!
+            if (bound.form is expression_form.name) {
+                val parameter = bound.anchor.text(header.stream.source.text)
+                for (var i: usize = 0; i < fixed; i += 1) if (header.names[i] == parameter) return true
+            }
+            if (!integer_type(t) || t == "byte" || t.starts_with("char")) return false
+            val signed = pattern.name.text(header.stream.source.text) == "bitint"
+            if (signed != signed_integer(t)) return false
+            val width = pattern.width!!
+            if (width.form !is expression_form.name) return true
+            val name = width.anchor.text(header.stream.source.text)
+            for (var i: usize = 0; i < header.names.size(); i += 1) {
+                if (header.names[i] != name) continue
+                val actual_width = format(integer_bits(t))
+                if (values[i].empty()) values[i] = actual_width
+                return values[i] == actual_width
+            }
+            return true
+        }
+        if (pattern.function_result.has_value) {
+            if (!callable(t)) return false
+            val signature = program.signature(t)
+            if (signature.inputs.size() != pattern.arguments.size() || pattern.receiver_type.has_value == signature.receiver.empty()) return false
+            if (pattern.receiver_type.has_value && !this.match_type(program, pattern.receiver_type!!, signature.receiver)) return false
+            for (var i: usize = 0; i < signature.inputs.size(); i += 1) {
+                if (!this.match_type(program, pattern.arguments[i], signature.inputs[i])) return false
+            }
+            return this.match_type(program, pattern.function_result!!, signature.result, true)
+        }
+        if (!pattern.suffix.empty()) {
+            if (!t.ends_with(pattern.suffix)) return false
+            t = string(t.slice(0, t.size() - pattern.suffix.size()))
+        }
+        val name = (pattern.inferred ? "$" : "") + string(pattern.name.text(header.stream.source.text))
+        for (var i: usize = fixed; i < header.names.size(); i += 1) {
+            if (name != header.names[i]) continue
+            val named = program.type_name(header.stream.source, name)
+            if (primitive(canonical_type(name)) || program.type_names.contains(named)) {
+                values[i] = canonical_type(named)
+                return true
+            }
+            if (t == "null" || t == "<error>" || (t == "void" && !result_position)) return false
+            if (values[i].empty()) values[i] = t
+            return values[i] == t
+        }
+        if (pattern.arguments.empty()) return true
+        val alias = program.alias_names.get(program.type_name(header.stream.source, name))
+        if (alias.has_value && program.aliases[alias!!].target.function_result.has_value) {
+            val decl = program.aliases[alias!!]
+            if (!decl.patterns.has_value || decl.patterns!!.names.size() != pattern.arguments.size()) return false
+            val projection = deduction(decl.patterns!!)
+            projection.initialize(vector<string>())
+            if (!projection.match_type(program, decl.target, t)) return false
+            for (var i: usize = 0; i < pattern.arguments.size(); i += 1) {
+                if (projection.values[i].empty()) continue
+                if (!this.match_type(program, pattern.arguments[i], projection.values[i], true)) return false
+            }
+            return true
+        }
+        if (alias.has_value && program.aliases[alias!!].distinct_type) {
+            // The representation type erases the parameters. Deduce from
+            // the distinct alias and its original arguments instead.
+            if (!nominal(t)) return false
+            t = type_parts(t)[2]
+        } else if (alias.has_value && pattern.arguments.size() == 1) {
+            val projection = program.aliases[alias!!].target
+            if (!projection.suffix.empty()) {
+                if (!t.ends_with(projection.suffix)) return false
+                t = string(t.slice(0, t.size() - projection.suffix.size()))
+            }
+            if (projection.query.has_value && projection.query!!.form is expression_form.member) return true
+            if (projection.optional && optional_type(t)) t = optional_element(t)
+            if (!projection.arguments.empty()) {
+                // A non-type projection such as unsigned_word<sizeof(T)>
+                // cannot infer T from its result. Check the replayed signature.
+                if (projection.arguments[0].query.has_value || fixed == header.names.size()) return true
+                val record = program.record(t)
+                if (!record.has_value || record!!.type_arguments.size() != 1) return false
+                t = record!!.type_arguments[0]
+            }
+            return this.match_type(program, pattern.arguments[0], t, true)
+        }
+        val parts = type_parts(t)
+        if (name == "vector" && vector_type(t) && parts.size() == 2 && pattern.arguments.size() == 2) {
+            parts.push_back(program.default_allocator(parts[1]))
+        }
+        if (parts.size() < pattern.arguments.size() + 1) return false
+        if (parts.size() > pattern.arguments.size() + 1) {
+            val template = program.type_templates.get(parts[0])
+            if (!template.has_value) return false
+            val defaults = program.record_templates[template!!].patterns!!.defaults
+            for (var i = pattern.arguments.size(); i + 1 < parts.size(); i += 1) {
+                if (i >= defaults.size() || !defaults[i].has_value) return false
+            }
+        }
+        if (parts[0] != name && !parts[0].ends_with("." + name)) return false
+        for (var i: usize = 0; i < pattern.arguments.size(); i += 1) {
+            if (!this.match_type(program, pattern.arguments[i], parts[i + 1])) return false
+        }
+        return true
+    }
+
+    fun complete(program: compilation): bool {
+        for (var i: usize = 0; i < values.size(); i += 1) {
+            for (var k: usize = 0; k < i; k += 1) {
+                if (header.names[i] != header.names[k]) continue
+                if (!values[i].empty() && values[i] != values[k]) return false
+                values[i] = values[k]
+            }
+            if (!values[i].empty()) continue
+            if (i >= header.defaults.size() || !header.defaults[i].has_value) return false
+            values[i] = program.default_argument(header, i, values)
+            if (values[i].empty()) return false
+        }
+        return true
+    }
+}
+
+fun compilation.specific_parameters(header: template_header): bool {
+    if (header.names.empty()) return false
+    for (name in header.names) {
+        if (!primitive(canonical_type(name)) && !this.type_names.contains(this.type_name(header.stream.source, name))) return false
+    }
+    return true
+}
+
+fun compilation.specialize(index: usize, fn: function_declaration, args: vector<expression>,
+    explicit_args: vector<string>, expected: string, receiver: string = ""): usize? {
+    val header = fn.patterns!!
+    if (header.has_pack) return this.specialize_pack(index, fn, args, explicit_args, expected)
+    if (explicit_args.size() > header.names.size() || args.size() > fn.parameters.size()) return null
+    val match_args = deduction(header)
+    if (this.specific_parameters(header)) {
+        val concrete = vector<string>()
+        for (var i: usize = 0; i < header.names.size(); i += 1) {
+            val named = canonical_type(this.type_name(fn.source, header.names[i]))
+            if (i < explicit_args.size() && explicit_args[i] != named) return null
+            concrete.push_back(named)
+        }
+        match_args.initialize(concrete)
+    } else match_args.initialize(explicit_args)
+    if (fn.extension_type.has_value && !match_args.match_type(this, fn.extension_type!!, receiver)) return null
+    val order = argument_order()
+    val names = vector<string>()
+    for (param in fn.parameters) names.push_back(fn.spelling(param.name))
+    order.arrange(names, args)
+    if (!order.error.empty()) return null
+    for (var i: usize = 0; i < fn.parameters.size(); i += 1) {
+        val pos = order.indices[i]
+        if (pos >= args.size()) {
+            if (!fn.parameters[i].default_value.has_value) return null
+        } else if (!match_args.match_type(this, fn.parameters[i].type_name, args[pos].result_type)) return null
+    }
+    for (var i: usize = 0; i < header.value_types.size() && i < match_args.values.size(); i += 1) {
+        val constraint = header.value_types[i]
+        if (constraint.has_value && constraint!!.function_result.has_value && !match_args.values[i].empty() &&
+            !match_args.match_type(this, constraint!!, match_args.values[i])) return null
+    }
+    if (!expected.empty() && fn.result.has_value) discard match_args.match_type(this, fn.result!!, expected)
+    if (!match_args.complete(this)) return null
+    if (fn.extension_type.has_value && !fn.extension_type!!.arguments.empty() && (this.record(receiver).has_value || nominal(receiver))) {
+        // Fixed components of a receiver are constraints too. For instance,
+        // Pair<string, T> must not match Pair<int, T>.
+        val expected_receiver = match_args.hint(this, fn.extension_type!!)
+        if (!expected_receiver.empty() && !this.subtype(receiver, expected_receiver)) return null
+    }
+    val required = constraint_set()
+    for (var i: usize = 0; i < header.value_types.size() && i < match_args.values.size(); i += 1) {
+        val syntax = header.value_types[i]
+        if (!syntax.has_value || syntax!!.function_result.has_value) continue
+        val predicate = this.predicate(fn.source, fn.spelling(syntax!!.name))
+        if (predicate.has_value) {
+            val types = vector<string>()
+            for (arg in syntax!!.arguments) types.push_back(match_args.hint(this, arg))
+            if (types.empty()) types.push_back(match_args.values[i])
+            if (!this.check_predicate(predicate!!, types, required)) return null
+        }
+        val decl = this.concept_declaration(fn.source, syntax!!)
+        if (decl.has_value && !this.implements_concept(match_args.values[i], fn.source, syntax!!, decl!!)) return null
+    }
+    val forwarding = forwarded_parameters()
+    val key = specialized_name(format(index), match_args.values) + forwarding.collect(fn, args, order)
+    if (this.instances.contains(key)) return this.instances[key]
+    val p = header.replay(match_args.values)
+    val concrete = fn.getter && fn.extension ? p.extension_property(fn.hidden) : p.function(fn.extension ? "" : fn.owner, fn.hidden)
+    concrete.attributes = fn.attributes
+    concrete.friends = fn.friends
+    concrete.restricted = fn.restricted
+    if (fn.extension) concrete.owner = receiver
+    forwarding.apply_to(concrete)
+    val result = function_symbol(concrete)
+    result.required_terms.include(required)
+    if (!fn.owner.empty() && !fn.extension) {
+        result.template_origin = fn
+        result.template_arguments = match_args.values
+    }
+    result.declare_signature(this)
+    // A viable signature may lose overload resolution. Only instantiate
+    // its body when a call actually selects the candidate.
+    result.lazy_body = !result.delayed_result
+    if (result.rank(this, args) < 0 || !this.satisfies(result)) return null
+    val id = this.functions.size()
+    concrete.linkage = format(".specialization.", id)
+    this.instances[key] = id
+    this.functions.push_back(result)
+    return id
+}
+
+private fun visible_template(source: source_file, name: string, fn: function_declaration): bool {
+    if (fn.file_private && source.path != fn.source.path) return false
+    val expected = fn.qualified_name()
+    if (expected == name || source.qualify(name) == expected) return true
+    for (module in source.imports) if (module + "." + name == expected) return true
+    return false
+}
+
+fun binder.template_call(node: expression, name: string, types: vector<type_syntax>, args: vector<expression>,
+    receiver: string = "", static_only: bool = false, implicit: bool = false): string {
+    var found = false
+    var rank = 2147483647
+    val viable = vector<usize>()
+    val concrete = vector<string>()
+    val count = this.program.function_templates.size()
+    for (var i: usize = 0; i < count; i += 1) {
+        val fn = this.program.function_templates[i]
+        if (fn.concept_default) continue
+        if (receiver.empty()) {
+            if (!visible_template(this.fn.source, name, fn)) continue
+        } else {
+            if (fn.owner.empty() || (static_only && !fn.is_static) || (implicit && fn.extension)) continue
+            val label = (fn.getter ? ".get." : "") + fn.spelling(fn.name)
+            if (name != label) continue
+            if (!fn.extension_type.has_value && !this.program.subtype(receiver, fn.owner)) continue
+            if (fn.file_private && this.fn.source.path != fn.source.path) continue
+        }
+        if (!found) {
+            for (t in types) concrete.push_back(this.template_argument(t))
+            this.template_context(fn, args, concrete, node.expected_type, receiver)
+            this.adapt_task_arguments(fn, args)
+            for (arg in args) arg.origin = this.argument_origin_of(arg)
+            found = true
+        }
+        if (this.program.is_method_specialization(fn)) continue
+        val candidate = this.program.specialize(i, fn, args, concrete, node.expected_type, receiver)
+        if (!candidate.has_value) continue
+        val preference = this.program.functions[candidate!!].preference(this.program, args)
+        if (preference < 0) continue
+        val inherited = !receiver.empty() && receiver != fn.owner && !fn.extension
+        val defaults = fn.parameters.size() > args.size() ? fn.parameters.size() - args.size() : 0
+        val generic_receiver = fn.extension_type.has_value && fn.extension_type!!.arguments.empty()
+        var specific = 0
+        for (pattern in fn.patterns!!.names) {
+            if (primitive(canonical_type(pattern)) || this.program.type_names.contains(this.program.type_name(fn.source, pattern))) specific += 1
+        }
+        val score = preference * 4096 + 128 - specific + (generic_receiver ? 16384 : 0) + (inherited ? 2048 : 0) + (defaults as int)
+        if (score < 0 || score > rank) continue
+        if (score < rank) {
+            while (!viable.empty()) discard viable.pop_back()
+        }
+        viable.push_back(candidate!!)
+        rank = score
+    }
+    if (!found) return ""
+    val best = this.program.strongest_candidate(viable)
+    if (viable.empty() && !receiver.empty() && !static_only) {
+        val fallback = this.concept_call(node, receiver, name, types, args)
+        if (!fallback.empty()) return fallback
+    }
+    if (viable.empty() && receiver.empty() && (name == "print" || name == "println" || name == "write_all") && this.fn.source.imports_module("std.io")) return ""
+    if (!best.has_value) {
+        this.report(node.anchor, (!viable.empty() ? "ambiguous call to '" : "cannot deduce template arguments for '") + name + "'")
+        return "<error>"
+    }
+    val selected = this.select_method_specialization(node, best!!, args, receiver)
+    val target = this.program.functions[selected]
+    if (!this.probing && !target.instantiation.has_value) target.instantiation = template_invocation(this.fn.source, args)
+    return this.bind_selected(node, selected, args)
+}
+
+private fun compilation.specialize_pack(index: usize, fn: function_declaration, args: vector<expression>,
+    explicit_args: vector<string>, expected: string): usize? {
+    val header = fn.patterns!!
+    val fixed = header.names.size() - 1
+    val regular = fn.pack_name.empty() ? fn.parameters.size() : fn.pack_start
+    if (args.size() < regular || (fn.pack_name.empty() && args.size() != regular)) return null
+    val supplied = vector<string>()
+    val pack = vector<string>()
+    for (var i: usize = 0; i < explicit_args.size(); i += 1) {
+        if (i < fixed) supplied.push_back(explicit_args[i])
+        else pack.push_back(explicit_args[i])
+    }
+    val deduction_args = deduction(header)
+    deduction_args.initialize(supplied)
+    for (var i: usize = 0; i < regular; i += 1) {
+        if (!deduction_args.match_type(this, fn.parameters[i].type_name, args[i].result_type)) return null
+    }
+    if (fn.result.has_value && !expected.empty()) discard deduction_args.match_type(this, fn.result!!, expected)
+    if (!fn.pack_name.empty()) {
+        if (pack.size() > args.size() - regular) return null
+        for (var i = regular + pack.size(); i < args.size(); i += 1) pack.push_back(args[i].result_type)
+    }
+    deduction_args.values[fixed] = specialized_name("$pack", pack)
+    if (!deduction_args.complete(this)) return null
+    val forwarding = forwarded_parameters()
+    val key = specialized_name(format(index), deduction_args.values) + forwarding.collect(fn, args, null)
+    if (this.instances.contains(key)) return this.instances[key]
+    val p = header.replay(deduction_args.values)
+    val concrete = p.function(fn.extension ? "" : fn.owner, fn.hidden)
+    concrete.attributes = fn.attributes
+    concrete.friends = fn.friends
+    concrete.restricted = fn.restricted
+    if (fn.extension) concrete.owner = fn.owner
+    forwarding.apply_to(concrete)
+    val result = function_symbol(concrete)
+    result.declare_signature(this)
+    // A viable signature may lose overload resolution. Only instantiate
+    // its body when a call actually selects the candidate.
+    result.lazy_body = !result.delayed_result
+    if (result.rank(this, args) < 0 || !this.satisfies(result)) return null
+    val id = this.functions.size()
+    concrete.linkage = format(".specialization.", id)
+    this.instances[key] = id
+    this.functions.push_back(result)
+    return id
+}

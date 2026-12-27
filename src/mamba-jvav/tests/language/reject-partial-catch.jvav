@@ -1,0 +1,9 @@
+enum fault { miss, busy }
+fun read(n: int): int {
+    if (n == 1) throw fault.miss
+    throw fault.busy
+}
+noexcept fun main(): int {
+    try { return read(1) }
+    catch (fault.miss) { return 42 }
+}

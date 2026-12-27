@@ -1,0 +1,7 @@
+private fun bias(): int = 5
+
+class factor {
+    val value = 35
+}
+
+fun adjustment(): int = bias()

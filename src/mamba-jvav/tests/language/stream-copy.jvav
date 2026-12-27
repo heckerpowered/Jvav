@@ -1,0 +1,31 @@
+import std.io
+import std.io.buffer
+import std.memory
+import std.memory.buffer
+
+class Sink {
+    mut var calls = 0
+    fun flush(): bool { this.calls += 1; return true }
+}
+
+fun main(): int {
+    val data = memory_buffer(32)
+    if (!data.print("Jvav\r\n42")) return 1
+    val sink = Sink()
+    val input = data.tie(sink)
+    var count = 0
+    for (line in input.lines()) {
+        if (count == 0 && line != "Jvav" || count == 1 && line != "42") return 2
+        count += 1
+    }
+    if (count != 2 || sink.calls != 9) return 3
+    data.rewind()
+    val bytes = data.read_to_end()
+    val cursor = write_cursor(bytes.bytes)
+    val first = memory_buffer(6)
+    val last = memory_buffer(2)
+    try { first.write(cursor); return 4 } catch (stream_error.write_failed) {}
+    if (cursor.position != 6 || cursor.remaining != 2) return 5
+    last.write(cursor)
+    return (last.bytes[0] as int - 48) * 10 + (last.bytes[1] as int - 48)
+}

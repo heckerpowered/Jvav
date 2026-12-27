@@ -1,0 +1,3 @@
+extern "C" dynamic import "missing.dylib!absent"
+noexcept fun danger(): int
+fun main(): int = danger()

@@ -1,0 +1,15 @@
+var copies = 0
+var drops = 0
+struct Value(mut var n: int) {
+    Value(view src: Value) { n = src.n; copies += 1 }
+    ~Value() { drops += 1 }
+}
+fun increment(v: Value): int { v.n += 1; return v.n }
+fun add(a: Value, b: Value = a): int = a.n + b.n
+fun main(): int {
+    val v = Value(41)
+    val n = increment(v)
+    if (v.n != 41 || copies != 1 || drops != 1) return 1
+    if (add(Value(21)) != n || copies != 2 || drops != 3) return 2
+    return n
+}

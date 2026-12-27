@@ -1,0 +1,2 @@
+constexpr val k: int = 0x2a00
+fun main(): int = k[8..<16] as int

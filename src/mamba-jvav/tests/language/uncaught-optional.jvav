@@ -1,0 +1,2 @@
+fun require_value(value: int?): int = value!!
+fun main(): int = require_value(null)

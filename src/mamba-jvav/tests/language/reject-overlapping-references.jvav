@@ -1,0 +1,5 @@
+fun add(mut ref first: int, mut ref second: int) { first += second }
+fun invalid() {
+    var values: int[2] = { 20, 17 }
+    add(ref values[1], ref values[1])
+}

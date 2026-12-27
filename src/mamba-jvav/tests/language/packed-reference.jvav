@@ -1,0 +1,14 @@
+var order = 0
+fun index(): int ensures result == 0 { order = order * 10 + 1; return 0 }
+fun delta(): int { order = order * 10 + 2; return 2 }
+struct Cell(val n: int)
+operator +(a: Cell, b: int): Cell = Cell(a.n + b)
+fun set(mut ref cell: Cell, next: int) { cell = Cell(next) }
+fun main(): int {
+    var cells: Cell[2] = {Cell(38), Cell(5)}
+    cells[index()] += delta()
+    // The native front end evaluates delta before the compound assignment's address.
+    if (order != 21 || cells[0].n != 40 || cells[1].n != 5) return 1
+    set(ref cells[1], 2)
+    return cells[0].n + cells[1].n
+}

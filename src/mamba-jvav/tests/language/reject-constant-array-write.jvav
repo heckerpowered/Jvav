@@ -1,0 +1,4 @@
+fun edit() {
+    constexpr val data: byte[] = {10, 20}
+    data[1] = 21
+}

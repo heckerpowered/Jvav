@@ -1,0 +1,1 @@
+fun main(): int { val x: int[2] = {42, 1, 2}; return x[0] }

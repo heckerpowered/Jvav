@@ -1,0 +1,10 @@
+import std.memory
+
+struct Node(val n: int, var next: indirect<Node>? = null)
+
+fun main(): int {
+    var c = Node(29)
+    val b = Node(6, indirect<Node>(c))
+    val a = Node(7, indirect<Node>(b))
+    return a.n + a.next!!.n + a.next!!.next!!.n
+}

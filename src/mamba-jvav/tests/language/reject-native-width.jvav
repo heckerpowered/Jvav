@@ -1,0 +1,4 @@
+import std.intrinsic.aarch64
+
+unsafe naked fun sum(a: int, b: int): int { add(w0, w0, x1); ret() }
+fun main(): int { unsafe { return sum(19, 23) } }

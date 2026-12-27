@@ -1,0 +1,18 @@
+fun choose(x: double): int = 1
+fun choose(x: float): int = 2
+fun mix(x: float, y: double): double = x + y
+fun scale(x: float, n: int16): float = -x * n + .5f
+fun signed(n: double): int8 = n as int8
+fun unsigned(n: double): uint16 = n as uint16
+fun ratio(a: float, b: float): float = a / b
+fun main(): int {
+    if (choose(1.0f) != 2 || choose(1e3) != 1) return 1
+    if (scale(1.25f, 2) != -2.0f || mix(25e-1f, 0.5) != 3.0) return 2
+    if (signed(1e100) != 127 || signed(-1e100) != -128 || signed(-2.7) != -2) return 3
+    if (unsigned(-1.0) != 0 || unsigned(1.0e7) != 65535) return 4
+    if ((16777216.0f + 1.0f) - 16777216.0f != 0.0f) return 5
+    val nan = ratio(0.0f, 0.0f)
+    if (nan == nan || nan < 1.0f || nan >= 1.0f || (nan as int) != 0) return 6
+    if (1.000000059604644775390625f != 1.0f || 1.00000005960464477539062501f == 1.0f) return 7
+    return (ratio(10.5f, 0.25f) as double) as int
+}

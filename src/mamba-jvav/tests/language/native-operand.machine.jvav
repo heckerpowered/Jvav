@@ -1,0 +1,17 @@
+import std.intrinsic.aarch64
+
+fun larger(a: int64, b: int64): int64 {
+    cmp(a, b)
+    return csel(a, b, 12)
+}
+
+fun twice(x: int): int {
+    var result = 0
+    add(result, x, x)
+    return result
+}
+
+fun main(): int {
+    if (larger(3, 9) != 9 || larger(8, 4) != 8) return 1
+    return add(twice(20), 2)
+}

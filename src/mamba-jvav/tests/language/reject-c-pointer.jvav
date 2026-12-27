@@ -1,0 +1,3 @@
+import C "stdio.h"
+fun f(p: view char*): int = puts(p)
+fun main(): int = 42

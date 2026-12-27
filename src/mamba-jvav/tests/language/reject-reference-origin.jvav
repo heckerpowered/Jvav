@@ -1,0 +1,6 @@
+fun choose(ref a: int, ref b: int, flag: bool): ref int
+    ensures result from (flag ? a : b) {
+    if (flag) return ref b
+    return ref a
+}
+fun main(): int { val a = 40; val b = 2; return choose(ref a, ref b, false) }

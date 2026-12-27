@@ -1,0 +1,158 @@
+import std.collections
+import std.text
+
+enum frame_kind { ordinary, task, coroutine, generator, async_generator }
+
+fun frame_id(kind: frame_kind): int {
+    if (kind == frame_kind.task) return 1
+    if (kind == frame_kind.coroutine) return 2
+    if (kind == frame_kind.generator) return 3
+    if (kind == frame_kind.async_generator) return 4
+    return 0
+}
+
+fun completion_handle(name: string): frame_kind {
+    if (name == "std.concurrency.async.awaitable") return frame_kind.task
+    if (name == "std.concurrency.coroutine.coroutine") return frame_kind.coroutine
+    if (name == "std.concurrency.coroutine.generator" || name == "std.concurrency.coroutine.generator_iterator") return frame_kind.generator
+    if (name == "std.concurrency.async.async_generator" || name == "std.concurrency.async.async_generator_iterator") return frame_kind.async_generator
+    return frame_kind.ordinary
+}
+
+fun compilation.handle_kind(t: string): frame_kind {
+    val info = this.record(t)
+    return info.has_value ? completion_handle(info!!.template_name) : frame_kind.ordinary
+}
+
+// These declarations describe the standard handle ABI. Other methods
+// (join, wait_for, map, etc.) have ordinary Jvav implementations.
+fun compilation.frame_operation(fn: function_declaration): string {
+    if (fn.source.scope != "std.concurrency.async" && fn.source.scope != "std.concurrency.coroutine") return ""
+    val name = fn.spelling(fn.name)
+    if (fn.owner.empty()) {
+        if (name == "yield_now" || name == "new_signal" || name == "fire_signal" || name == "disarm_timer") return "async_" + name
+        if (name == "sleep_nanoseconds") return "async_sleep"
+        if (name == "when_any") return "async_any"
+        if (name == "wait_all") return "async_join"
+        return ""
+    }
+    val kind = this.handle_kind(fn.owner)
+    if (kind == frame_kind.task && (name == "done" || name == "result")) return "async_" + name
+    if (kind == frame_kind.coroutine && (name == "resume" || name == "done" || name == "running" || name == "suspended" || name == "result" || name == "close")) return "coroutine_" + name
+    if (kind == frame_kind.generator || kind == frame_kind.async_generator) {
+        if (name == "iterator" || name == "async_iterator") return "coroutine_iterator"
+        if (name == "next" && kind == frame_kind.async_generator) return "coroutine_take_async"
+        if (name == "next" || name == "has_next" || name == "has_next_async" || name == "close") return "coroutine_" + name
+    }
+    return ""
+}
+
+fun checked_frame_operation(name: string): bool {
+    return name == "async_result" || name == "coroutine_result" || name == "coroutine_resume" ||
+        name == "coroutine_has_next" || name == "coroutine_next" || name == "coroutine_take_async"
+}
+
+fun function_symbol.frame_result(): bool {
+    return frame_operation == "async_result" || frame_operation == "coroutine_result" ||
+        frame_operation == "coroutine_next" || frame_operation == "coroutine_take_async"
+}
+
+fun compilation.task_type(fn: function_declaration, element: string): string {
+    val name = "std.concurrency.async.awaitable"
+    if (!this.type_templates.contains(name)) {
+        fn.source.report(fn.name.span, "async requires std.concurrency.async")
+        return "<error>"
+    }
+    val args = vector<string>()
+    args.push_back(element)
+    return this.instantiate_record(fn.source, fn.name, name, args)
+}
+
+fun function_symbol.bind_frame(program: compilation) {
+    val fn = this.declaration
+    if (!fn.asynchronous && !fn.yielding) return
+    val kind = program.handle_kind(this.result_type)
+    val valid = fn.asynchronous ? (fn.yielding ? kind == frame_kind.async_generator : kind == frame_kind.task) :
+        (kind == frame_kind.coroutine || kind == frame_kind.generator)
+    if (!valid || fn.external || fn.has_receiver || fn.returns_reference) {
+        fn.source.report(fn.name.span, "expected a top-level function with a compatible task, coroutine or generator result")
+        return
+    }
+    this.frame = kind
+    this.element_type = program.record(this.result_type)!!.type_arguments[0]
+    if (this.producer && this.element_type == "void") fn.source.report(fn.name.span, "a generator requires an element type")
+    program.has_frames = true
+}
+
+// Guards remain live until the enclosing scope is left, even when a
+// suspension has no later source-level use of the guard.
+fun binder.check_suspension(site: token) {
+    for (slot in this.visible) {
+        val local = this.symbol.locals[slot]
+        val t = optional_payload(local.value_type)
+        if (t == "std.concurrency.sync.lock_guard" || t == "std.concurrency.sync.spin_guard" || t.starts_with("std.concurrency.sync.value_guard<")) {
+            this.report(site, "cannot suspend while holding a synchronous lock guard")
+            return
+        }
+    }
+}
+
+fun binder.bind_yield(site: token, value: expression?) {
+    this.check_suspension(site)
+    if (!this.fn.yielding || this.symbol.frame == frame_kind.ordinary) {
+        this.report(site, "yield requires a coroutine or generator")
+    } else if (this.symbol.producer) {
+        if (!value.has_value) {
+            this.report(site, "a generator must yield an element")
+            return
+        }
+        val item = value!!
+        item.expected_type = this.symbol.element_type
+        this.require_type(item, this.bind_expression(item), this.symbol.element_type, "the yielded value")
+    } else if (value.has_value) this.report(site, "a manual coroutine takes no yield value")
+}
+
+// Adapt the original operand at most once. Both argument deduction and
+// explicit await use the same operator and preserve the evaluation order.
+fun binder.adapt_task(operand: expression): bool {
+    val t = this.bind_expression(operand)
+    if (this.program.handle_kind(t) == frame_kind.task) return true
+    if (t == "<error>") return false
+    val args = vector<expression>()
+    args.push_back(operand.input_value())
+    val call = this.operator_call(operand.anchor, "await", args)
+    if (!call.has_value || this.program.handle_kind(call!!.result_type) != frame_kind.task) return false
+    discard operand.replace_with(call!!)
+    return true
+}
+
+fun binder.await_value(site: token, operand: expression): string {
+    this.check_suspension(site)
+    if (!this.fn.asynchronous) this.report(site, "await requires an async function")
+    if (!this.adapt_task(operand)) {
+        if (operand.result_type != "<error>") this.report(operand.anchor, "expected an awaitable value")
+        return "<error>"
+    }
+    this.effects.unknown_error = true
+    return this.program.record(operand.result_type)!!.type_arguments[0]
+}
+
+fun binder.adapt_task_arguments(fn: function_declaration, args: vector<expression>) {
+    val name = fn.spelling(fn.name)
+    val scheduler = fn.source.scope == "std.concurrency.async" && fn.owner.empty()
+    if (scheduler && (name == "when_any" || name == "when_all" || name == "wait_all")) {
+        for (arg in args) {
+            if (!this.adapt_task(arg) && arg.result_type != "<error>") this.report(arg.anchor, "expected an awaitable value")
+        }
+        return
+    }
+    for (var i: usize = 0; i < fn.parameters.size(); i += 1) {
+        val pattern = fn.parameters[i].type_name
+        val task = fn.spelling(pattern.name) == "awaitable" && !pattern.arguments.empty()
+        if (!task && !(i == 0 && scheduler && (name == "wait_for" || name == "wait_until"))) continue
+        val order = function_symbol(fn).order(args)
+        if (i >= order.indices.size() || order.indices[i] >= args.size()) continue
+        val input = args[order.indices[i]]
+        if (input.result_type != "null") discard this.adapt_task(input)
+    }
+}

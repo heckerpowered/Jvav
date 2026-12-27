@@ -1,0 +1,9 @@
+struct Cell<T>(val item: T)
+fun zero<T>(): T = 0
+fun transform<T>(value: T, op: (T) -> T): T = op(value)
+fun wrap<T>(value: T): Cell<T> = Cell(value)
+fun answer(): Cell<int> = wrap(transform(zero()) { it + 42 })
+fun main(): int {
+    val cell: Cell<int> = Cell(false ? zero() : answer().item)
+    return cell.item
+}

@@ -1,0 +1,4 @@
+fun escape(data: view byte[]): () -> int {
+    return { data[0] as int }
+}
+fun main(): int = escape(byte[](1))()

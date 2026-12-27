@@ -1,0 +1,26 @@
+class Counter { mut var n = 0 }
+using action<T> = T.() -> void
+
+fun apply<T>(item: T, body: action<T>? = null) {
+    if (body == null) return
+    val run = body!!
+    item.run()
+}
+
+fun forward<T>(item: T, body: T.() -> void) { apply(item, body) }
+
+class Sink(val target: Counter) {
+    fun write(amount: int, text: string? = null) { this.target.n += amount }
+    fun write(amount: int, text: string? = null, body: Counter.() -> void) {
+        this.write(amount, text)
+        this.target.body()
+    }
+}
+
+fun main(): int {
+    val item = Counter()
+    apply(item) { this.n += 2 }
+    forward(item) { this.n += 3 }
+    Sink(item).write(30) { this.n += 7 }
+    return item.n
+}

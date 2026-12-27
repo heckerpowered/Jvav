@@ -1,0 +1,108 @@
+import std.collections
+
+// Bind on the declaration's side of the module boundary. A query in
+// another module must not resolve an argument using the caller's imports.
+fun compilation.bind_annotations(group: annotation_group?) {
+    if (!group.has_value || group!!.checked) return
+    val attributes = group!!
+    attributes.checked = true
+    val found = hash_map<string, usize>()
+    for (use in attributes.items) {
+        val name = this.type_name(attributes.source, use.name)
+        val info = this.record(name)
+        if (!info.has_value || !info!!.declaration.is_annotation) {
+            attributes.source.report(use.site.span, "expected an annotation type '" + name + "'")
+            continue
+        }
+        val decl = info!!.declaration
+        if (decl.hidden && decl.source.path != attributes.source.path) attributes.source.report(use.site.span, "private annotation '" + name + "'")
+        if (found.contains(name) && (!decl.attributes.has_value || !decl.attributes!!.repeatable)) {
+            attributes.source.report(use.site.span, "annotation '" + name + "' is not repeatable")
+        }
+        found[name] = 1
+        this.bind_fields(info!!)
+        val body = statement(use.site, statement_form.block(vector<statement>()))
+        val scope = function_declaration(attributes.source, use.site, vector<parameter>(), null, body, false, "")
+        val context = binder(this, function_symbol(scope), scope)
+        val call = expression(use.site, expression_form.call(expression(use.site, expression_form.name), use.arguments))
+        call.result_type = context.bind_constructor(call, info!!, use.arguments)
+        call.bound = true
+        for (arg in use.arguments) {
+            if (!arg.fold_constant() && arg.binding != reference_kind.variant && !floating_type(arg.result_type)) {
+                context.report(arg.anchor, "expected a constant annotation argument")
+            }
+        }
+        use.value = call
+    }
+}
+
+private fun compilation.annotation_group_of(item: descriptor): annotation_group? {
+    if (item.kind == "method" || item.kind == "template" || item.kind == "constructor" || item.kind == "function") {
+        return this.described_function(item).attributes
+    }
+    if (item.kind == "parameter" && item.parent!!.kind != "primary") {
+        return this.described_function(item.parent!!).parameters[item.position].attributes
+    }
+    val record = this.record(item.owner)
+    if (!record.has_value) return null
+    if (item.kind == "type") return record!!.declaration.attributes
+    if (item.kind == "field") return record!!.fields[item.index].declaration.attributes
+    if (item.kind == "parameter") return record!!.fields[item.position].declaration.attributes
+    return null
+}
+
+fun binder.annotation_list(node: expression, item: descriptor): string {
+    val result = descriptor("annotations", item.owner, item.index)
+    val group = this.program.annotation_group_of(item)
+    if (group.has_value) {
+        this.program.bind_annotations(group)
+        for (use in group!!.items) {
+            if (!use.value.has_value) continue
+            val entry = descriptor("annotation", use.value!!.result_type, result.items.size())
+            entry.instance = use.value
+            result.items.push_back(entry)
+        }
+    }
+    return node.describe(result)
+}
+
+fun binder.annotation_query(node: expression, list: descriptor, name: string, types: vector<type_syntax>, args: vector<expression>): string {
+    if (types.size() != 1 || !args.empty() || (name != "has" && name != "get" && name != "get_all")) {
+        this.report(node.anchor, "expected has<T>(), get<T>() or get_all<T>()")
+        return "<error>"
+    }
+    val t = this.program.resolve_type(this.fn.source, types[0])
+    val record = this.program.record(t)
+    if (!record.has_value || !record!!.declaration.is_annotation) {
+        this.report(node.anchor, "expected an annotation type")
+        return "<error>"
+    }
+    val matches = descriptor("list", t, 0)
+    for (item in list.items) if (item.owner == t) matches.items.push_back(item)
+    if (name == "has") return node.truth(!matches.items.empty())
+    if (name == "get_all") return node.describe(matches)
+    if (matches.items.size() != 1) {
+        this.report(node.anchor, "expected exactly one annotation of type '" + t + "'")
+        return "<error>"
+    }
+    node.metadata = matches.items[0]
+    return node.replace_with(matches.items[0].instance!!)
+}
+
+fun binder.annotation_property(node: expression, item: descriptor, name: string): string {
+    val record = this.program.record(item.owner)!!
+    val field = field_index(record.fields, name)
+    if (!field.has_value) {
+        this.report(node.anchor, "unknown annotation field '" + name + "'")
+        return "<error>"
+    }
+    val call = item.instance!!
+    val form = call.form
+    if (form !is expression_form.call || field!! >= call.arguments_in_order.size()) return "<error>"
+    val index = call.arguments_in_order[field!!]
+    var value = record.fields[field!!].declaration.initializer
+    if (index < form.arguments.size()) value = form.arguments[index]
+    if (!value.has_value) return "<error>"
+    if (value!!.fold_constant()) return node.copy_constant(value!!)
+    return node.replace_with(value!!)
+}

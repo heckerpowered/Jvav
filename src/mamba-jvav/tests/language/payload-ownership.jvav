@@ -1,0 +1,16 @@
+var drops = 0
+struct Item(val n: int) { ~Item() { drops = drops * 10 + n } }
+enum Message { first(Item), last(Item) }
+fun replace(mut ref m: Message): bool { m = Message.last(Item(2)); return false }
+fun main(): int {
+    {
+        var m: Message = Message.first(Item(4))
+        val n = match (m) {
+            Message.first if replace(ref m) -> 0
+            Message.first -> 1
+            Message.last -> it.n
+        }
+        if (n != 2 || drops != 4) return 1
+    }
+    return drops
+}

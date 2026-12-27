@@ -1,0 +1,9 @@
+struct Pair(val x: int16, val y: int)
+pack(1) struct Header { val tag: byte; val point: Pair }
+fun main(): int {
+    if (sizeof(Pair) != 8 || alignof(Pair) != 4 || offsetof(Pair, y) != 4) return 1
+    if (sizeof(Header) != 9 || offsetof(Header, point.y) != 5) return 2
+    val pair: int?[2] = {null, 42}
+    if (sizeof(pair) != sizeof(int?) * 2 || sizeof(object) != sizeof(void*) * 2) return 3
+    return pair[1]!!
+}

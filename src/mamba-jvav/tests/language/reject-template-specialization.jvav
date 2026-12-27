@@ -1,0 +1,7 @@
+interface Convert {
+    fun to_int<T>(input: T): int = 1
+    fun to_int<int>(input: double): int = 2
+}
+
+class Actual() : Convert {}
+fun main(): int = Actual().to_int(42)

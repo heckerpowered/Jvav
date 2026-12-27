@@ -1,0 +1,13 @@
+fun apply(op: (int) -> int): int = op(41)
+fun apply(op: (int) -> bool): int = 0
+fun invoke<T>(op: (T) -> T, value: T): T = op(value)
+fun next(x: int) = x + 1
+fun next(x: bool) = !x
+fun select(x) = x
+fun select(x: int) = true
+
+fun main(): int {
+    if (!select(2) || select(2.5) != 2.5) return 1
+    if (!invoke(next, false)) return 2
+    return apply(next)
+}

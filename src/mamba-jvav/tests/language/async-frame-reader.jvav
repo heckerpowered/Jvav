@@ -1,0 +1,32 @@
+import std.concurrency.async
+import std.io
+import std.io.buffer
+import std.memory
+import std.memory.buffer
+import std.serialization
+import std.serialization.binary
+import std.serialization.frames
+import std.time
+
+struct Point(val x: uint16, val y: uint16)
+
+async fun main(): awaitable<int> {
+    val input = memory_buffer(64)
+    input.write(length_prefixed(Point(1, 257), endian.big).bytes)
+    input.write(length_prefixed(Point(2, 258), endian.big).bytes)
+    val reader = frame_reader<Point>(input, endian.big)
+    val cancellation = cancellation_source()
+    cancellation.cancel()
+    try { discard await reader.read_async(token: cancellation.token); return 1 } catch (async_error.cancelled) {}
+    if (input.cursor != 0) return 2
+    val first = await reader.read_async()
+    if (first.value.y != 257 || input.cursor != 5) return 3
+    if (reader.read().y != 258 || input.cursor != 10 || first.value.y != 257) return 4
+
+    input.rewind()
+    val expired = frame_reader<Point>(input, frame_timeout: milliseconds(0))
+    try { discard await expired.read_async(); return 5 } catch (frame_error.deadline) {}
+    if (input.cursor != 0) return 6
+    try { discard expired.read(); return 7 } catch (frame_error.failed) {}
+    return 42
+}

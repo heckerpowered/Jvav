@@ -1,0 +1,5 @@
+fun main(): int {
+    if ((-1 as? uint8) != null || (256 as? byte) != null || (3.25 as? int) != null) return 1
+    if ((42 as? uint8) == null || (16777217 as? float) != null) return 2
+    return (42.0 as? int) ?: 3
+}

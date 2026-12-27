@@ -1,0 +1,33 @@
+import std.collections
+import std.io
+
+fun machine_function.emit_registers(op: register_operation) {
+    if (!op.right.has_value) {
+        this.store(op.destination, format("s", op.left))
+        return
+    }
+    val code = op.mnemonic == "orr" ? "or" : (op.mnemonic == "eor" ? "xor" : op.mnemonic)
+    this.out.println(code, " s", op.destination, " s", op.left, " s", op.right!!, " ", op.width)
+}
+fun machine_function.emit_instruction(call: instruction_call): string {
+    val inputs = vector<string>()
+    for (reg in call.registers) {
+        if (reg.direction == "out") continue
+        inputs.push_back(this.emit_expression(reg.argument!!))
+    }
+    var index: usize = 0
+    for (reg in call.registers) {
+        if (reg.direction == "out") continue
+        this.out.println("setreg ", reg.number, " ", inputs[index])
+        index += 1
+    }
+    for (word in call.words) this.out.println("inst ", word)
+    var result = ""
+    for (reg in call.registers) {
+        if (reg.direction == "in") continue
+        val value = this.op("getreg", format(reg.number))
+        if (reg.argument.has_value) this.store(reg.argument!!.symbol, value)
+        else result = value
+    }
+    return result
+}

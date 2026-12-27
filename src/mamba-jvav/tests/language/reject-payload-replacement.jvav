@@ -1,0 +1,5 @@
+enum Event { idle, data(n: int) }
+fun replace() {
+    var event = Event.data(42)
+    event = Event.idle
+}

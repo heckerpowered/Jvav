@@ -1,0 +1,272 @@
+import std.collections
+import std.text
+
+private fun decimal_word(text: string): usize {
+    if (text.empty()) throw assembly_error.invalid
+    val negative = text[0] == '-'
+    var i: usize = negative ? 1 : 0
+    if (i == text.size()) throw assembly_error.invalid
+    var value: usize = 0
+    while (i < text.size()) {
+        val c = text[i]
+        if (c < '0' || c > '9') throw assembly_error.invalid
+        val digit = (c as usize) - 48
+        if (value > (usize.max_value - digit) / 10) throw assembly_error.invalid
+        value = value * 10 + digit
+        i += 1
+    }
+    return negative ? 0 - value : value
+}
+
+class word_line {
+    val fields = vector<string>()
+
+    fun arg(i: usize): string {
+        if (i >= fields.size()) throw assembly_error.invalid
+        return fields[i]
+    }
+
+    fun number(i: usize, fallback: usize = 0): usize {
+        if (i >= fields.size()) return fallback
+        val value = decimal_word(fields[i])
+        if (value > 0xffffffff) throw assembly_error.invalid
+        return value
+    }
+
+    fun registers(): usize {
+        if (fields[0] != "varcall") return 8
+        val count = this.number(2)
+        if (count > 8) throw assembly_error.invalid
+        return count
+    }
+
+    fun first_argument(): usize = fields[0] == "varcall" ? 4 : 3
+}
+
+class word_branch(val position: usize, val target: string, val conditional: bool)
+
+class word_procedure(val header: word_line) {
+    val body = vector<word_line>()
+    val fn = word_function(header.arg(1), header.arg(0) == "export")
+    val slots = hash_map<string, usize>()
+    val labels = hash_map<string, usize>()
+    val jumps = vector<word_branch>()
+    var bytes: usize = 0
+
+    private fun reserve(count: usize): usize {
+        if (count == 0 || count > 32768 - bytes) throw assembly_error.frame_limit
+        val start = bytes
+        bytes += align_eight(count)
+        return start
+    }
+
+    private fun assign(dest: string, reg: usize) {
+        if (dest == "_") return
+        if (!slots.contains(dest)) slots[dest] = this.reserve(8)
+        fn.store(reg, 31, slots[dest])
+    }
+
+    private fun operand(reg: usize, word: string) {
+        if (word.empty()) throw assembly_error.invalid
+        val c = word[0]
+        if (c == '@') fn.address(reg, string(word.slice(1, word.size())))
+        else if (c == '-' || (c >= '0' && c <= '9')) fn.literal(reg, decimal_word(word))
+        else {
+            val address = slots.get(word)
+            if (!address.has_value) throw assembly_error.invalid
+            fn.load(reg, 31, address!!)
+        }
+    }
+
+    // The first signature byte describes the return. Fixed arguments
+    // allocate x0..x7 and v0..v7 independently. Darwin packs fixed spills
+    // at natural alignment and starts each variadic argument on a word.
+    private fun foreign_call(line: word_line, emit: bool): usize {
+        val types = line.arg(2)
+        val name = line.arg(3)
+        if (types.empty() || types.size() > line.fields.size() - 3) throw assembly_error.invalid
+        for (var i: usize = 0; i < types.size(); i += 1) {
+            val t = types[i]
+            if (t != 'i' && t != 'w' && t != 'b' && t != 'h' && t != 'f' && t != 'd') throw assembly_error.invalid
+        }
+        var general: usize = 0
+        var floating: usize = 0
+        var stack: usize = 0
+        for (var i: usize = 4; i < line.fields.size(); i += 1) {
+            val index = i - 3
+            val t = index < types.size() ? types[index] : 'w'
+            val fp = t == 'f' || t == 'd'
+            if (fp && floating < 8) {
+                if (emit) {
+                    this.operand(9, line.fields[i])
+                    fn.words.push_back((t == 'd' ? 0x9e670120 as usize : 0x1e270120 as usize) | floating)
+                }
+                floating += 1
+            } else if (index < types.size() && !fp && general < 8) {
+                if (emit) this.operand(general, line.fields[i])
+                general += 1
+            } else {
+                var size: usize = 8
+                if (t == 'f' || t == 'i') size = 4
+                if (t == 'h') size = 2
+                if (t == 'b') size = 1
+                stack = aligned_size(stack, size)
+                if (emit) {
+                    this.operand(9, line.fields[i])
+                    fn.store(9, 31, stack, size * 8)
+                }
+                stack += size
+            }
+        }
+        if (!emit) return align_eight(stack)
+        if (line.fields[0] == "ccallptr") {
+            this.operand(16, name)
+            fn.words.push_back(0xd63f0200)
+        } else fn.invoke(name)
+        if (types.starts_with("d")) fn.words.push_back(0x9e660000)
+        if (types.starts_with("f")) fn.words.push_back(0x1e260000)
+        this.assign(line.arg(1), 0)
+        return align_eight(stack)
+    }
+
+    private fun call(line: word_line) {
+        val start = line.first_argument()
+        val fixed = line.registers()
+        val name = line.arg(start - 1)
+        for (var i = start; i < line.fields.size(); i += 1) {
+            val reg = i - start
+            if (reg < fixed) this.operand(reg, line.fields[i])
+            else {
+                this.operand(9, line.fields[i])
+                fn.store(9, 31, (reg - fixed) * 8)
+            }
+        }
+        if (line.fields[0] == "callptr") {
+            this.operand(16, name)
+            fn.words.push_back(0xd63f0200) // blr x16
+        } else fn.invoke(name)
+        this.assign(line.arg(1), 0)
+    }
+
+    private fun operation(line: word_line, op: string) {
+        this.operand(9, line.arg(2))
+        if (op == "load") fn.load(9, 9, line.number(3), line.number(4, 64))
+        else if (op == "signed") fn.words.push_back(0x93407d29)
+        else if (op == "word") fn.words.push_back(0x2a0903e9)
+        else if (op == "byte") fn.words.push_back(0x53001d29)
+        else if (op != "move") {
+            this.operand(10, line.arg(3))
+            if (op == "index") {
+                val scale = line.number(4, 3)
+                if (scale > 4) throw assembly_error.invalid
+                fn.words.push_back(0x8b0a0129 | (scale << 10))
+            } else if (op == "choose") {
+                this.operand(11, line.arg(4))
+                fn.words.push_back(0x7100013f)
+                fn.words.push_back(0x9a8b1149)
+            } else if (op.starts_with("f") || op == "sitof" || op == "uitof") fn.float_operation(op, line.number(4, 64))
+            else fn.binary(op, line.number(4, 64))
+        }
+    }
+
+    private fun lower(line: word_line) {
+        val op = line.arg(0)
+        if (op == "setreg" || op == "getreg") {
+            if (line.fields.size() != 3) throw assembly_error.invalid
+            val reg = line.number(op == "setreg" ? 1 : 2)
+            if (reg < 9 || reg > 15) throw assembly_error.invalid
+            if (op == "setreg") this.operand(reg, line.arg(2))
+            else this.assign(line.arg(1), reg)
+            return
+        }
+        if (op == "inst") {
+            if (line.fields.size() != 2) throw assembly_error.invalid
+            fn.words.push_back(line.number(1))
+            return
+        }
+        if (op == "ccall" || op == "ccallptr") discard this.foreign_call(line, true)
+        else if (op == "call" || op == "varcall" || op == "callptr") this.call(line)
+        else if (op == "syscall") {
+            if (line.fields.size() != 6 && line.fields.size() != 9) throw assembly_error.invalid
+            this.operand(16, line.arg(2))
+            for (var i: usize = 3; i < line.fields.size(); i += 1) this.operand(i - 3, line.arg(i))
+            fn.words.push_back(0xd4001001) // svc #0x80
+            fn.words.push_back(0xda803400) // cneg x0, x0, cs
+            this.assign(line.arg(1), 0)
+        }
+        else if (op == "atomic") {
+            val key = line.arg(2)
+            if (key != "__fence") this.operand(12, line.arg(5))
+            if (key != "__fence" && key != "__atomic_load") this.operand(10, line.arg(6))
+            if (key == "__atomic_compare_exchange") this.operand(11, line.arg(7))
+            fn.atomic_word(key, line.number(3), line.number(4))
+            if (key != "__fence" && key != "__atomic_store") this.assign(line.arg(1), 9)
+        } else if (op == "label") {
+            val name = line.arg(1)
+            if (labels.contains(name)) throw assembly_error.invalid
+            labels[name] = fn.words.size()
+        } else if (op == "jump" || op == "zero") {
+            val test = op == "zero"
+            if (test) this.operand(9, line.arg(1))
+            jumps.push_back(word_branch(fn.words.size(), line.arg(test ? 2 : 1), test))
+            fn.words.push_back(0)
+        } else if (op == "trap") fn.words.push_back(0xd4200060)
+        else if (op == "return") {
+            if (line.fields.size() > 1) this.operand(0, line.arg(1))
+            fn.end_frame()
+        } else if (op == "store") {
+            this.operand(10, line.arg(1))
+            this.operand(9, line.arg(2))
+            fn.store(9, 10, line.number(3), line.number(4, 64))
+        } else {
+            if (op == "stack") fn.stack_address(this.reserve(line.number(2)))
+            else if (op == "address") {
+                val slot = slots.get(line.arg(2))
+                if (!slot.has_value) throw assembly_error.invalid
+                fn.stack_address(slot!!)
+            }
+            else this.operation(line, op)
+            this.assign(line.arg(1), 9)
+        }
+    }
+
+    fun compile(): word_function {
+        if (body.empty()) throw assembly_error.invalid
+        if (body[0].arg(0) == "naked") {
+            if (body.size() == 1 || body[0].fields.size() != 1) throw assembly_error.invalid
+            for (var i: usize = 1; i < body.size(); i += 1) {
+                if (body[i].arg(0) != "inst") throw assembly_error.invalid
+                this.lower(body[i])
+            }
+            return fn
+        }
+        // Reserve the outgoing area first. No register value survives a call.
+        for (line in body) {
+            if (line.fields[0] == "ccall" || line.fields[0] == "ccallptr") {
+                val stack = this.foreign_call(line, false)
+                if (stack > bytes) bytes = stack
+                continue
+            }
+            if (line.fields[0] != "call" && line.fields[0] != "varcall" && line.fields[0] != "callptr") continue
+            val start = line.first_argument() + line.registers()
+            if (line.fields.size() <= start) continue
+            val outgoing = (line.fields.size() - start) * 8
+            if (outgoing > bytes) bytes = outgoing
+        }
+        for (var i: usize = 2; i < header.fields.size(); i += 1) {
+            if (i < 10) this.assign(header.fields[i], i - 2)
+            else {
+                fn.load(9, 29, 16 + (i - 10) * 8)
+                this.assign(header.fields[i], 9)
+            }
+        }
+        for (line in body) this.lower(line)
+        for (branch in jumps) {
+            val target = labels.get(branch.target)
+            if (!target.has_value) throw assembly_error.invalid
+            fn.patch(branch.position, target!!, branch.conditional)
+        }
+        fn.begin_frame(bytes)
+        return fn
+    }
+}

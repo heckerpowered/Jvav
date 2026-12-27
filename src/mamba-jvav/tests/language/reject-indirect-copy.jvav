@@ -1,0 +1,9 @@
+import std.memory
+
+struct Token(val id: int) {
+    Token(view value: Token) = delete
+}
+fun duplicate() {
+    val first = indirect<Token>(Token(42))
+    val second = first
+}

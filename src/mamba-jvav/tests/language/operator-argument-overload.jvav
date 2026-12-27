@@ -1,0 +1,13 @@
+fun width(value: uint32): int = 32
+fun width<T>(value: T): int = 64
+
+fun examine<T>(a: T, b: T): int {
+    if (width(a | b) != 64) return 1
+    if (width(~a) != 64) return 2
+    return 42
+}
+
+fun main(): int {
+    if (width(1 as uint32 | 2 as uint32) != 32) return 3
+    return examine(1 as uint64, 2 as uint64)
+}

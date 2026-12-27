@@ -1,0 +1,137 @@
+import std.collections
+import std.text
+
+// A local owns its field values. Copying a record or passing it to a hook
+// snapshots the fields, including the selected physical register numbers.
+class encoding_record(val declaration: type_declaration) {
+    val fields = vector<usize>()
+    val name: string get() = declaration.spelling(declaration.name)
+
+    fun copy(): encoding_record {
+        val result = encoding_record(declaration)
+        for (value in fields) result.fields.push_back(value)
+        return result
+    }
+
+    fun index(key: string): usize {
+        for (var i: usize = 0; i < declaration.fields.size(); i += 1) {
+            if (declaration.spelling(declaration.fields[i].name) == key) return i
+        }
+        throw encoding_error.invalid
+    }
+
+    fun field_type(i: usize): string {
+        val field = declaration.fields[i]
+        if (!field.annotation.has_value) throw encoding_error.invalid
+        val syntax = field.annotation!!
+        return syntax.substitution.empty() ? declaration.spelling(syntax.name) : syntax.substitution
+    }
+}
+
+fun target_architecture.check_declarations(instructions: vector<instruction_definition>) {
+    for (decl in this.records.types) {
+        val seen = hash_map<string, usize>()
+        for (field in decl.fields) {
+            val key = decl.spelling(field.name)
+            if (seen.contains(key)) decl.source.report(field.name.span, "duplicate architecture field '" + key + "'")
+            seen[key] = 1
+            val annotation = field.annotation
+            if (!annotation.has_value) {
+                decl.source.report(field.name.span, "expected an architecture field type")
+                continue
+            }
+            val syntax = annotation!!
+            val t = syntax.substitution.empty() ? decl.spelling(syntax.name) : syntax.substitution
+            if (integer_type(t) || t == "bool") continue
+            var known = false
+            for (group in this.groups) if (group.name == t) known = true
+            if (!known) decl.source.report(syntax.name.span, "invalid architecture field type '" + t + "'")
+        }
+    }
+    for (instruction in instructions) {
+        if (instruction.target != this.name) continue
+        for (param in instruction.operands) {
+            if (param.write_mode.empty() || param.write_mode == "preserving") continue
+            var valid = false
+            for (group in this.groups) {
+                if (group.name != param.kind) continue
+                valid = !group.members.empty()
+                for (reg in group.members) if (!this.region(reg).low_slice) valid = false
+            }
+            if (!valid) instruction.source.report(instruction.body.anchor.span, "write mode requires a low register slice")
+        }
+    }
+}
+
+class record_binding(val name: string, val value: encoding_record, val writable: bool)
+
+fun encoding_scope.record_local(node: expression): record_binding? {
+    if (node.form !is expression_form.name) return null
+    val name = this.definition.spelling(node.anchor)
+    for (item in this.records) if (item.name == name) return item
+    return null
+}
+
+private fun encoding_scope.register_in(node: expression, group: register_group, value: usize): bool {
+    val name = this.definition.spelling(node.anchor)
+    val target = this.target
+    if (node.form is expression_form.name && target.widths.contains(name) && !this.values.contains(name)) {
+        return target.member(group.name, name)
+    }
+    var register_input = false
+    for (param in this.definition.operands) {
+        if (param.name == name && integer_bits(param.kind) == 0) register_input = true
+    }
+    if (!register_input && node.form !is expression_form.member && node.form !is expression_form.subscript) return false
+    for (reg in group.members) if (target.registers.contains(reg) && target.registers[reg] == value) return true
+    return false
+}
+
+private fun encoding_scope.checked_field(t: string, node: expression, value: usize): usize {
+    val bits = integer_bits(t)
+    if (bits > 0 && bits <= 64) {
+        if (bits == 64) return value
+        val mask = integer_mask(bits)
+        if (!signed_integer(t)) {
+            if (value > mask) throw encoding_error.invalid
+        } else {
+            val sign = (1 as usize) << (bits - 1)
+            if (value + sign > mask) throw encoding_error.invalid
+        }
+        return value
+    }
+    if (t == "bool" && value <= 1) return value
+    for (group in this.target.groups) {
+        if (group.name != t) continue
+        if (!this.register_in(node, group, value)) throw encoding_error.invalid
+        return value
+    }
+    throw encoding_error.invalid
+}
+
+fun encoding_scope.record_value(node: expression): encoding_record? {
+    val local = this.record_local(node)
+    if (local.has_value) return local!!.value.copy()
+    val form = node.form
+    if (form !is expression_form.call) return null
+    val name = this.definition.spelling(node.anchor)
+    for (decl in this.target.records.types) {
+        if (decl.spelling(decl.name) != name) continue
+        if (form.arguments.size() != decl.fields.size()) throw encoding_error.invalid
+        val result = encoding_record(decl)
+        for (var i: usize = 0; i < form.arguments.size(); i += 1) {
+            val arg = form.arguments[i]
+            result.fields.push_back(this.checked_field(result.field_type(i), arg, this.evaluate(arg)))
+        }
+        return result
+    }
+    return null
+}
+
+fun encoding_scope.update_record(record: record_binding, node: expression, op: token_kind, rhs: expression) {
+    val item = record.value
+    val i = item.index(this.definition.spelling(node.anchor))
+    if (!record.writable || !item.declaration.fields[i].writable) throw encoding_error.invalid
+    val value = this.updated_value(item.fields[i], op, this.evaluate(rhs))
+    item.fields[i] = this.checked_field(item.field_type(i), rhs, value)
+}

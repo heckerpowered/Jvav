@@ -1,0 +1,97 @@
+import std.collections
+import std.text
+
+// The order enum uses 0..4 for relaxed, acquire, release, acquire-release
+// and sequential consistency. A failed comparison only performs a load.
+fun valid_order(key: string, success: usize, failure: usize): bool {
+    if (success > 4) return false
+    if (key == "__atomic_load") return success != 2 && success != 3
+    if (key == "__atomic_store") return success != 1 && success != 3
+    if (key != "__atomic_compare_exchange") return true
+    if (failure == 0) return true
+    if (failure == 1) return success == 1 || success == 3 || success == 4
+    return failure == 4 && success == 4
+}
+
+fun binder.check_order(key: string, order: expression, failure: expression?) {
+    val known = order.binding == reference_kind.variant
+    val other = failure.has_value && failure!!.binding == reference_kind.variant
+    if (!valid_order(key, known ? order.symbol : 4, other ? failure!!.symbol : 0)) {
+        this.report(other ? failure!!.anchor : order.anchor, "invalid memory order")
+    }
+}
+
+fun binder.atomic_method_order(node: expression, fn: function_declaration, args: vector<expression>) {
+    val name = fn.spelling(fn.name)
+    val order = node.arguments_in_order
+    if (order.empty()) return
+    val last = order[order.size() - 1]
+    if (last >= args.size()) return
+    if (name == "load" || name == "test") this.check_order("__atomic_load", args[last], null)
+    if (name == "store" || name == "clear") this.check_order("__atomic_store", args[last], null)
+    if (name == "compare_exchange" && order.size() == 4 && order[2] < args.size()) {
+        this.check_order("__atomic_compare_exchange", args[order[2]], args[last])
+    }
+}
+
+fun binder.ordered_atomic(node: expression, name: string, args: vector<expression>): string {
+    val operation = name == "__exchange_acquire" ? "__atomic_exchange" : (name == "__store_release" ? "__atomic_store" : "__atomic_load")
+    val order = expression(node.anchor, expression_form.literal)
+    order.folded = true
+    order.bound = true
+    order.result_type = "int"
+    order.constant = name == "__store_release" ? 2 : 1
+    val inputs = vector<expression>()
+    for (arg in args) inputs.push_back(arg)
+    inputs.push_back(order)
+    val call = expression(node.anchor, expression_form.call(expression(node.anchor, expression_form.name), inputs))
+    call.result_type = this.atomic_call(call, operation, inputs, true)
+    call.bound = true
+    return node.replace_with(call)
+}
+
+fun binder.atomic_call(node: expression, name: string, args: vector<expression>, fixed_order: bool = false): string {
+    val fence = name == "__fence"
+    val load = name == "__atomic_load"
+    val store = name == "__atomic_store"
+    val compare = name == "__atomic_compare_exchange"
+    val fetch = name == "__atomic_fetch_add" || name == "__atomic_fetch_sub" || name == "__atomic_fetch_and" ||
+        name == "__atomic_fetch_or" || name == "__atomic_fetch_xor"
+    if (!fence && !load && !store && !compare && !fetch && name != "__atomic_exchange") return ""
+    val arity: usize = fence ? 1 : (load ? 2 : (compare ? 5 : 3))
+    if (args.size() != arity) {
+        this.report(node.anchor, "wrong number of arguments to " + name)
+        return "<error>"
+    }
+    val order = compare ? arity - 2 : arity - 1
+    var t = "void"
+    if (!fence) {
+        if (this.unsafe_depth == 0 && !this.fn.dangerous) this.report(node.anchor, "atomic access requires unsafe")
+        val ptr = this.bind_expression(args[0])
+        if (!pointer_type(ptr)) {
+            this.report(args[0].anchor, "expected an atomic storage pointer")
+            return "<error>"
+        }
+        t = pointed_type(ptr)
+        val width = integer_bits(t)
+        val integer = !t.starts_with("char") && (width == 8 || width == 16 || width == 32 || width == 64)
+        if (!integer && t != "bool" && !pointer_type(t)) this.report(args[0].anchor, "atomic access requires a native integer, boolean or pointer")
+        if (!load && ptr.starts_with("view ")) this.report(args[0].anchor, "expected writable storage")
+        if (fetch && !integer) this.report(args[0].anchor, "atomic fetch requires an integer")
+        for (var i: usize = 1; i < order; i += 1) {
+            args[i].expected_type = t
+            this.require_type(args[i], this.bind_expression(args[i]), t, "the atomic operand")
+        }
+    }
+    if (!fixed_order) {
+        val order_type = this.bind_expression(args[order])
+        val record = this.program.record(order_type)
+        if (!record.has_value || record!!.variants.size() != 5 || record!!.has_payload || (compare && this.bind_expression(args[4]) != order_type)) {
+            this.report(args[order].anchor, "invalid memory order")
+        }
+        this.check_order(name, args[order], compare ? args[4] : null)
+    }
+    node.binding = reference_kind.intrinsic
+    node.text = name
+    return store ? "void" : t
+}

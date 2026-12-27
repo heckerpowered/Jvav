@@ -1,0 +1,5 @@
+extern "C" dynamic import "libSystem.B.dylib!abs"
+fun one(n: int): int
+extern "C" dynamic import "libSystem.B.dylib!abs"
+fun two(n: int64): int64
+fun main(): int = one(-42)

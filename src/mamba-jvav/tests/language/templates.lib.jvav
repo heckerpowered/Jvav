@@ -1,0 +1,12 @@
+namespace model
+struct Pair<T> {
+    val first: T, val second: T = first
+    fun last(): T = second
+}
+class Box<T>(val value: T)
+using pair_of<T> = Pair<T>
+using numbers = pair_of<int>
+
+fun last<T>(p: Pair<T>): T = p.last()
+fun identity<T>(x: T): T = x
+fun left(x, y) = x

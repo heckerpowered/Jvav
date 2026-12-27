@@ -1,0 +1,3 @@
+import std.intrinsic.aarch64
+unsafe naked fun invalid(a: int): int { and(w0, w0, 0); ret() }
+fun main(): int { unsafe { return invalid(42) } }

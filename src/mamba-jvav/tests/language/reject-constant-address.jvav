@@ -1,0 +1,4 @@
+fun offset(constexpr n: int): int = n + 1
+fun use(): int { val f = offset; return f(41) }
+
+fun main(): int = 42

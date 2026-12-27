@@ -1,0 +1,8 @@
+constexpr fun total(n: int): int {
+    var sum = 0
+    for (i in 0..n) sum += i
+    return sum
+}
+
+constexpr { assert(total(3) == 7) }
+fun main(): int = 42

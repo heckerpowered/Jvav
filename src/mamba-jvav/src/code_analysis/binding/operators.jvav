@@ -1,0 +1,234 @@
+import std.collections
+import std.text
+
+fun compilation.has_operators(): bool = !this.operators.empty() || this.operator_templates
+
+fun function_symbol.preference(program: compilation, args: vector<expression>): int {
+    val rank = this.rank(program, args)
+    if (rank < 0) return -1
+    val fn = this.declaration
+    if (!fn.patterns.has_value || program.specific_parameters(fn.patterns!!)) return rank * 4
+    val header = fn.patterns!!
+    for (var i: usize = 0; i < header.names.size(); i += 1) {
+        for (var k: usize = 0; k < i; k += 1) if (header.names[i] == header.names[k]) return rank * 4 + 1
+    }
+    if (!this.required_terms.terms.empty()) return rank * 4 + 1
+    return rank * 4 + 2
+}
+
+fun compilation.satisfies(target: function_symbol): bool {
+    val fn = target.declaration
+    if (fn.requirements.empty() && !fn.constraint.has_value) return true
+    val probe = binder(this, target, fn)
+    probe.effects = error_effect()
+    for (var i: usize = 0; i < fn.parameters.size(); i += 1) probe.visible.push_back(i)
+    var diagnostics = fn.source.diagnostics
+    val start = diagnostics.size()
+    var ok = probe.check_requirements(fn.requirements)
+    if (fn.constraint.has_value) {
+        val condition = fn.constraint!!
+        if (probe.bind_expression(condition) != "bool" || !condition.fold_constant() || condition.constant == 0) ok = false
+    }
+    if (diagnostics.size() != start) ok = false
+    fn.source.discard_diagnostics(start)
+    if (ok && fn.constraint.has_value) probe.collect_terms(fn.constraint!!, target.required_terms)
+    if (ok && !fn.requirements.empty()) probe.collect_terms(fn.requirements[0].value, target.required_terms)
+    return ok
+}
+
+private fun compilation.relevant_operator(fn: function_declaration, name: string, args: vector<expression>, site: source_file): bool {
+    if (fn.operation != name || (fn.file_private && fn.source.path != site.path)) return false
+    if (fn.has_receiver) return !args.empty() && args[0].result_type == fn.owner
+    if (fn.owner.empty()) return fn.source.scope.empty() || site.scope == fn.source.scope || site.imports_module(fn.source.scope)
+    for (arg in args) if (this.subtype(arg.result_type, fn.owner)) return true
+    return false
+}
+
+private fun operands(args: vector<expression>, first: usize): vector<expression> {
+    val result = vector<expression>()
+    for (var i = first; i < args.size(); i += 1) result.push_back(args[i])
+    return result
+}
+
+fun binder.operator_call(site: token, name: string, args: vector<expression>): expression? {
+    if (!this.program.has_operators()) return null
+    var best: usize? = null
+    var cost = 2147483647
+    var tied = false
+    val count = this.program.operators.size()
+    val templates = this.program.operator_templates ? this.program.function_templates.size() : 0
+    for (var i: usize = 0; i < count + templates; i += 1) {
+        val fn = i < count ? this.program.functions[this.program.operators[i]].declaration :
+            this.program.function_templates[i - count]
+        if (!this.program.relevant_operator(fn, name, args, this.fn.source)) continue
+        val inputs = fn.has_receiver ? operands(args, 1) : args
+        var index: usize? = null
+        if (i < count) index = this.program.operators[i]
+        else index = this.program.specialize(i - count, fn, inputs, vector<string>(), "")
+        if (!index.has_value) continue
+        val candidate = this.program.functions[index!!]
+        var score = candidate.preference(this.program, inputs)
+        if (score < 0) continue
+        for (var k: usize = 0; k < inputs.size() && k < candidate.declaration.parameters.size(); k += 1) {
+            val param = candidate.declaration.parameters[k]
+            if (!param.by_reference) continue
+            val writable = inputs[k].is_location() && this.writable(inputs[k])
+            if (param.writable && !writable) { score = -1; break }
+            if (!param.writable && writable) score += 1
+        }
+        if (score < 0) continue
+        if (score < cost) {
+            best = index
+            cost = score
+            tied = false
+        } else if (score == cost) tied = true
+    }
+    if (!best.has_value) return null
+    if (tied) this.report(site, "ambiguous operator '" + name + "'")
+    val method = this.program.functions[best!!].declaration.has_receiver
+    if (method) return this.selected_call(site, best!!, args[0], operands(args, 1))
+    return this.selected_call(site, best!!, null, operands(args, 0))
+}
+
+fun synthetic_token(site: token, kind: token_kind): token = token(kind, site.span, 0, false)
+
+fun boolean_value(site: token, truth: bool): expression {
+    val result = expression(synthetic_token(site, truth ? token_kind.true_keyword : token_kind.false_keyword), expression_form.literal)
+    result.bound = true
+    result.result_type = "bool"
+    result.constant = truth ? 1 : 0
+    return result
+}
+
+private fun boolean_binary(site: token, op: token_kind, a: expression, b: expression): expression {
+    val result = expression(synthetic_token(site, op), expression_form.binary(a, b))
+    result.result_type = "bool"
+    result.bound = true
+    return result
+}
+
+private fun ordering_test(site: token, input: expression, tag: usize): expression {
+    val expected = expression(site, expression_form.name)
+    expected.binding = reference_kind.intrinsic
+    expected.constant = tag
+    expected.result_type = input.result_type
+    expected.bound = true
+    return boolean_binary(site, token_kind.double_equals, input, expected)
+}
+
+fun binder.overloaded_binary(node: expression, name: string, a: expression, b: expression): string {
+    val args = vector<expression>()
+    args.push_back(a)
+    args.push_back(b)
+    val site = node.anchor
+    val call = this.operator_call(site, name, args)
+    if (call.has_value) return node.replace_with(call!!)
+    if (name == "!=") {
+        val equal = this.operator_call(site, "==", args)
+        if (equal.has_value) {
+            this.require_type(equal!!, equal!!.result_type, "bool", "the equality operator")
+            val negated = expression(synthetic_token(site, token_kind.bang), expression_form.unary(equal!!))
+            negated.result_type = "bool"
+            return node.replace_with(negated)
+        }
+    }
+    if (name == "<" || name == "<=" || name == ">" || name == ">=") {
+        val order = this.operator_call(site, "<=>", args)
+        if (order.has_value) {
+            val value = this.stage(node, order!!)
+            val before = name == "<" || name == "<="
+            val test = ordering_test(site, value, before ? 0 : 2)
+            if (name == "<" || name == ">") return node.replace_with(test)
+            return node.replace_with(boolean_binary(site, token_kind.double_pipe, test, ordering_test(site, value, 1)))
+        }
+    }
+    return ""
+}
+
+private fun compared_component(site: token, operand: expression, owner: string, field: field_symbol, i: usize): expression {
+    val result = expression(site, expression_form.member(operand))
+    result.symbol = i
+    result.binding = reference_kind.field
+    result.field_owner = owner
+    result.indirect_field = field.declaration.by_reference
+    result.result_type = field.value_type
+    result.bound = true
+    return result
+}
+
+private fun binder.compare_fields(record: record_symbol, a: expression, b: expression): expression {
+    val site = synthetic_token(this.fn.name, token_kind.double_equals)
+    var result = boolean_value(site, true)
+    if (!record.parent.empty()) result = this.compare_fields(this.program.record(record.parent)!!, a, b)
+    for (var i: usize = 0; i < record.fields.size(); i += 1) {
+        val field = record.fields[i]
+        if (field.declaration.parameter_only) continue
+        val first = compared_component(site, a, record.name, field, i)
+        val second = compared_component(site, b, record.name, field, i)
+        val comparison = expression(site, expression_form.binary(first, second))
+        this.require_type(comparison, this.bind_expression(comparison), "bool", "field equality")
+        result = boolean_binary(site, token_kind.double_ampersand, result, comparison)
+    }
+    return result
+}
+
+fun binder.default_comparison() {
+    val fn = this.fn
+    if (fn.parameters.size() != 2 || this.symbol.result_type != "bool" ||
+        this.symbol.locals[0].value_type != this.symbol.locals[1].value_type ||
+        !this.program.record(this.symbol.locals[0].value_type).has_value) {
+        this.report(fn.name, "default equality requires two operands of the same record type and a bool result")
+        return
+    }
+    val t = this.symbol.locals[0].value_type
+    val form = fn.body.form
+    if (form is statement_form.return_statement) {
+        val returned = form.result
+        val output = returned!!
+        discard output.replace_with(this.compare_fields(this.program.record(t)!!,
+            local_value(fn.name, 0, t), local_value(fn.name, 1, t)))
+    }
+}
+
+// The standard library owns the hash recurrence and field selection. Resolve
+// the base method statically so an override cannot call itself recursively.
+fun binder.default_hash() {
+    val fn = this.fn
+    val owner = this.program.record(fn.owner)
+    if (!owner.has_value || owner!!.declaration.kind != record_kind.structure || !fn.has_receiver ||
+        !fn.parameters.empty() || this.symbol.result_type != "uint64") {
+        this.report(fn.name, "a default hash_code requires a struct receiver and a usize result")
+        return
+    }
+    val self = expression(fn.name, expression_form.name)
+    self.binding = reference_kind.receiver
+    self.result_type = fn.owner
+    self.bound = true
+    var seed = expression(fn.name, expression_form.literal)
+    seed.result_type = seed.byte_count(0)
+    seed.bound = true
+    if (!owner!!.parent.empty()) {
+        val parent = owner!!.parent
+        val method = this.program.find_method(fn.source, parent, "hash_code")
+        if (!method.has_value) { this.report(fn.name, "base type has no hash_code method"); return }
+        seed = this.selected_call(fn.name, method!!, self, vector<expression>())
+        seed.direct_call = true
+    }
+    val args = vector<expression>()
+    args.push_back(self)
+    args.push_back(seed)
+    val form = fn.body.form
+    if (form !is statement_form.return_statement) return
+    val result = form.result
+    val hints = vector<string>()
+    hints.push_back(fn.owner)
+    for (var i: usize = 0; i < this.program.function_templates.size(); i += 1) {
+        val candidate = this.program.function_templates[i]
+        if (candidate.source.scope != "std.utility" || candidate.spelling(candidate.name) != "hash_fields") continue
+        val target = this.program.specialize(i, candidate, args, hints, "uint64")
+        if (!target.has_value) break
+        discard result!!.replace_with(this.selected_call(fn.name, target!!, null, args))
+        return
+    }
+    this.report(fn.name, "cannot generate hash_code without std.utility.hash_fields")
+}

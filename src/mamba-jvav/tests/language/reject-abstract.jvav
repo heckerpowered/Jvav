@@ -1,0 +1,3 @@
+interface Value { fun read(): int }
+class Missing : Value {}
+fun main(): int = Missing().read()

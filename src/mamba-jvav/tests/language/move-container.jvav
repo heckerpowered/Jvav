@@ -1,0 +1,22 @@
+import std.collections
+var drops = 0
+struct Item {
+    val id: int
+    Item(value: int) { id = value }
+    Item(view other: Item) = delete
+    Item(move other: Item) { id = other.id }
+    ~Item() { drops += 1 }
+}
+fun run(): int {
+    val items = queue<Item>()
+    val table = map<int, Item>()
+    items.push(Item(40))
+    val item = items.pop()
+    table[1] = Item(1)
+    table[1] = move item
+    return drops
+}
+fun main(): int {
+    if (run() != 1 || drops != 2) return 1
+    return 42
+}

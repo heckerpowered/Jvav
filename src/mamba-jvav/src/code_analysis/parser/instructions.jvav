@@ -1,0 +1,36 @@
+import std.collections
+import std.text
+
+class instruction_definition(val source: source_file, val target: string, val name: string, val operands: vector<instruction_parameter>, val body: statement) {
+    fun spelling(site: token): string = string(site.text(source.text))
+}
+
+class instruction_parameter(val name: string, val kind: string, val direction: string, val early: bool, val write_mode: string)
+
+fun parser.instruction_definition(): instruction_definition {
+    discard this.take()
+    discard this.expect(token_kind.open_parenthesis, "expected '(' after instruction")
+    val target = this.expect(token_kind.identifier, "expected an architecture")
+    discard this.expect(token_kind.close_parenthesis, "expected ')' after the architecture")
+    val site = this.expect(token_kind.identifier, "expected a mnemonic")
+    val parameters = vector<instruction_parameter>()
+    discard this.expect(token_kind.open_parenthesis, "expected an instruction operand list")
+    while (this.kind != token_kind.close_parenthesis) {
+        val early = this.accept_word("early")
+        if (early && !this.word("out")) this.fail("expected out after early")
+        if (!this.word("in") && !this.word("out") && !this.word("inout") && !this.word("temporary")) this.fail("expected an operand direction")
+        val direction = string(this.take().text(this.input.source.text))
+        val write = this.write_mode()
+        if (!write.empty() && direction != "out") this.fail("only an 'out' operand can specify a write mode")
+        val name = this.expect(token_kind.identifier, "expected an operand name")
+        discard this.expect(token_kind.colon, "expected an operand type")
+        val syntax = this.parse_type("expected an operand type")
+        val t = syntax.substitution.empty() ? string(syntax.name.text(this.input.source.text)) : syntax.substitution
+        val key = string(name.text(this.input.source.text))
+        for (item in parameters) if (item.name == key) this.fail("duplicate instruction operand")
+        parameters.push_back(instruction_parameter(key, t, direction, early, write))
+        if (!this.accept(token_kind.comma)) break
+    }
+    discard this.expect(token_kind.close_parenthesis, "expected ')' after instruction operands")
+    return instruction_definition(this.input.source, string(target.text(this.input.source.text)), string(site.text(this.input.source.text)), parameters, this.block())
+}

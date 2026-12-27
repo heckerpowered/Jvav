@@ -1,0 +1,2 @@
+class Parent { virtual fun amount(): int ensures result > 0 = 10 }
+class Child : Parent() { override fun amount(): int = 0 }

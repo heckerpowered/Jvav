@@ -1,0 +1,46 @@
+import std.collections
+
+fun parser.requirements(): vector<requirement> {
+    discard this.expect(token_kind.open_brace, "expected '{' before requirements")
+    val items = vector<requirement>()
+    if (this.kind == token_kind.close_brace) this.fail("expected a requirement")
+    while (this.kind != token_kind.close_brace) {
+        val value = this.parse_expression()
+        var expected: type_syntax? = null
+        if (this.accept(token_kind.colon)) expected = this.parse_type("expected a requirement type")
+        items.push_back(requirement(value, expected))
+        if (!this.accept(token_kind.semicolon) && this.kind != token_kind.close_brace && !this.line_break()) {
+            this.fail("expected a line break or ';' between requirements")
+        }
+    }
+    discard this.take()
+    return items
+}
+
+// Concept parameters only provide names and types for probing expressions.
+// There is no executable function or storage for a witness.
+fun parser.predicate(hidden: bool): function_declaration {
+    val start = this.cursor
+    discard this.take()
+    val name = this.expect(token_kind.identifier, "expected a concept name")
+    val header = this.template_parameters(start)
+    if (header.names.empty()) this.fail("expected a concept template parameter")
+    val parameters = vector<parameter>()
+    if (this.accept(token_kind.open_parenthesis)) {
+        while (this.kind != token_kind.close_parenthesis) {
+            val site = this.expect(token_kind.identifier, "expected a witness parameter")
+            discard this.expect(token_kind.colon, "expected a witness type")
+            parameters.push_back(parameter(site, this.parse_type("expected a type"), null, false))
+            if (!this.accept(token_kind.comma)) break
+        }
+        discard this.expect(token_kind.close_parenthesis, "expected ')' after witness parameters")
+    }
+    val list = this.kind == token_kind.open_brace
+    if (!list) discard this.expect(token_kind.equals, "expected a concept condition")
+    val condition = list ? expression(name, expression_form.probe(this.requirements())) : this.parse_expression()
+    val body = statement(name, statement_form.return_statement(condition))
+    val declaration = function_declaration(this.input.source, name, parameters, null, body, true, "")
+    declaration.patterns = header
+    declaration.hidden = hidden
+    return declaration
+}

@@ -1,0 +1,17 @@
+var trace = 0
+fun record(x: int): int { trace = trace * 10 + x; return x }
+class A(val n: int) {
+    virtual fun read(): int = n
+    init { record(read()) }
+    ~A() { record(read()) }
+}
+class B : A {
+    val m: int
+    B(n: int) : super(n) { m = 2; record(read()) }
+    override fun read(): int = m
+    ~B() { record(read()) }
+}
+fun main(): int {
+    { val a: A = B(1); if (a.read() != 2) return 1 }
+    return trace == 1221 ? 42 : 2
+}

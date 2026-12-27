@@ -1,0 +1,6 @@
+import std.concurrency.async
+
+enum failure { first, second }
+
+async fun failed(): awaitable<int> { throw failure.second }
+async fun main(): awaitable<int> { return await failed() }

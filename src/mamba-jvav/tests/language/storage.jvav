@@ -1,0 +1,21 @@
+extern "C" fun strlen(text: view char*): usize
+fun replace<T>(mut ref target: T, value: T) { target = value }
+fun read(ref value: int): int = value
+fun increment(n: mut int) { n += 1 }
+fun main(): int {
+    var x = 1
+    ref a = x
+    mut ref b = x
+    replace(ref b, 30)
+    b += 1
+    increment(x)
+    var array: int[3] = {7, 9, 11}
+    unsafe {
+        val p = &array[0]
+        val q = p + 1
+        *q = 10
+        if (p[1] != 10 || q - p != 1) return 1
+        if (strlen(c"Jvav") != 4) return 2
+    }
+    return read(ref a) + array[1]
+}

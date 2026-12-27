@@ -1,0 +1,99 @@
+import std.collections
+import std.io
+
+fun machine_function.scaled_address(base: string, key: string, t: string): string {
+    val stride = this.program.memory_stride(t)
+    if (stride > 8 || (stride != 1 && stride != 2 && stride != 4 && stride != 8)) return this.op("add", base + " " + this.op("mul", format(key, " ", stride)))
+    val shift = stride == 8 ? 3 : (stride == 4 ? 2 : (stride == 2 ? 1 : 0))
+    return this.op("index", format(base, " ", key, " ", shift))
+}
+
+fun machine_function.array_literal(t: string, elements: vector<expression>): string {
+    val element = sequence_element(t)
+    val stride = this.program.memory_stride(element)
+    val count = elements.empty() ? array_extent(t) : elements.size()
+    val array = this.op("call", ".rt.alloc 24")
+    val data = this.op("call", format(".rt.alloc ", stride * count))
+    this.out.println("store ", array, " ", data, " 8")
+    if (elements.empty() && array_type(element) && count != 0) {
+        // Each nested array needs its own descriptor, even at length zero.
+        val test = this.label()
+        val body = this.label()
+        val done = this.label()
+        this.out.println("store ", array, " 0")
+        this.jump(test)
+        this.begin(test)
+        val index = this.op("load", array)
+        this.branch(this.op("ult", format(index, " ", count)), body, done)
+        this.begin(body)
+        val nested = this.array_literal(element, elements)
+        this.out.println("store ", this.scaled_address(data, index, element), " ", nested)
+        this.out.println("store ", array, " ", this.op("add", index + " 1"))
+        this.jump(test)
+        this.begin(done)
+    } else this.out.println("store ", array, " ", count)
+    if (this.program.managed(t)) this.lifetime.temps.push_back(temporary_owner(array, t))
+    for (var i: usize = 0; i < elements.size(); i += 1) {
+        val value = this.arm_value(elements[i])
+        val address = this.scaled_address(data, format(i), element)
+        if (this.program.native_record(element) || integer_bits(element) > 64) this.write_bytes(address, 0, element, value)
+        else this.out.println("store ", address, " ", value, " 0 ", stride * 8)
+    }
+    if (this.program.managed(t)) discard this.lifetime.temps.pop_back()
+    return array
+}
+
+fun machine_function.duplicate_array(t: string, value: string, moving: bool): string {
+    val element = sequence_element(t)
+    val test = this.label()
+    val body = this.label()
+    val done = this.label()
+    val count = this.op("load", value)
+    val src = this.op("load", value + " 8")
+    val result = this.op("call", ".rt.alloc 24")
+    val bytes = this.op("mul", format(count, " ", this.program.memory_stride(element)))
+    val data = this.op("call", ".rt.alloc " + bytes)
+    this.out.println("store ", result, " ", data, " 8")
+    this.lifetime.temps.push_back(temporary_owner(result, t))
+    this.jump(test)
+    this.begin(test)
+    val index = this.op("load", result)
+    this.branch(this.op("ult", index + " " + count), body, done)
+    this.begin(body)
+    val source = this.scaled_address(src, index, element)
+    val dest = this.scaled_address(data, index, element)
+    if (this.program.native_record(element) || integer_bits(element) > 64) this.write_bytes(dest, 0, element, source)
+    else this.out.println("store ", dest, " ", this.duplicate(element, this.op("load", source), moving))
+    this.out.println("store ", result, " ", this.op("add", index + " 1"))
+    this.jump(test)
+    this.begin(done)
+    discard this.lifetime.temps.pop_back()
+    return result
+}
+
+fun machine_function.drop_array(t: string, value: string) {
+    val element = sequence_element(t)
+    if (this.program.native_record(element) || integer_bits(element) > 64) return
+    val test = this.label()
+    val body = this.label()
+    val done = this.label()
+    this.branch(this.op("ne", value + " 0"), test, done)
+    this.begin(test)
+    val remaining = this.op("load", value)
+    this.branch(this.op("ne", remaining + " 0"), body, done)
+    this.begin(body)
+    val index = this.op("sub", remaining + " 1")
+    this.out.println("store ", value, " ", index)
+    val data = this.op("load", value + " 8")
+    this.drop(element, this.op("load", this.scaled_address(data, index, element)))
+    this.jump(test)
+    this.begin(done)
+}
+
+fun element_access(t: string): string {
+    if (text_type(t)) return format(" 0 ", storage_bytes(sequence_element(t)) * 8)
+    if (span_type(t)) return format(" 0 ", storage_bytes(span_element(t)) * 8)
+    if (array_type(t) || vector_type(t)) return format(" 0 ", storage_bytes(sequence_element(t)) * 8)
+    if (pointer_type(t)) return format(" 0 ", storage_bytes(pointed_type(t)) * 8)
+    return ""
+}

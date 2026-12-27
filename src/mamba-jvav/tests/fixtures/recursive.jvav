@@ -1,0 +1,5 @@
+fun main(): int = choose(even(12), factorial(5), 0)
+fun even(n: int): bool = n == 0 || odd(n - 1)
+fun odd(n: int): bool = n != 0 && even(n - 1)
+fun factorial(n: int): int = n <= 1 ? 1 : n * factorial(n - 1)
+fun choose(test: bool, a: int, b: int) = test ? a : b

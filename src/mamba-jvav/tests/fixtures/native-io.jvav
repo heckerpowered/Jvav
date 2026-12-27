@@ -1,0 +1,20 @@
+// Exercise the native ABI without importing the async filesystem layer.
+extern "C" {
+    fun fopen(path: view char*, mode: view char*): void*
+    fun fclose(stream: void*): int
+    fun fputs(text: view char*, stream: void*): int
+    fun write(fd: int, text: view char*, length: usize): isize
+}
+
+fun main(): int {
+    unsafe {
+        val stream = fopen(c"effect.txt", c"wb")
+        if (stream == null) return 1
+        val first = fputs(c"Jvav:", stream)
+        val last = fputs(c"42", stream)
+        val closed = fclose(stream)
+        if (first < 0 || last < 0 || closed != 0) return 2
+        if (write(1, c"out", 3) != 3 || write(2, c"err", 3) != 3) return 3
+    }
+    return 42
+}

@@ -1,0 +1,12 @@
+fun plus(x: int): int = x + 1
+fun twice(x: int): int = x * 2
+
+fun apply(x: int, constexpr step: int, constexpr first: (int) -> int, constexpr second: (int) -> int): int {
+    return second(first(x + step))
+}
+
+fun main(): int {
+    if (apply(18, 2, plus, twice) != 42) return 1
+    if (apply(19, 1, twice, plus) != 41) return 2
+    return apply(20, 1, { x -> x - 1 }, { x -> x * 2 + 2 })
+}

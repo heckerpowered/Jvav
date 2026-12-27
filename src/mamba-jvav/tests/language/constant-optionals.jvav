@@ -1,0 +1,27 @@
+constexpr fun pick(x: int): int? = x > 0 ? x : null
+constexpr fun choose(x: int?): int = x ?: 0
+constexpr fun outer(): int?? {
+    val inner: int? = null
+    return inner
+}
+
+constexpr fun find(n: int): int? = for (i in 0..<n) {
+    if (i == 42) break i
+}
+
+constexpr {
+    val some: int? = 42
+    val none: int? = null
+    assert(some.has_value)
+    assert((none ?: some!!) == 42)
+    assert(pick(42)!! == 42)
+    assert(pick(0) == null)
+    assert(choose(null) == 0)
+    assert(choose(42) == 42)
+    assert(outer().has_value)
+    assert(outer()!! == null)
+    assert(find(42) == null)
+    assert(find(43)!! == 42)
+}
+
+fun main(): int = outer()!! ?: choose(pick(42))

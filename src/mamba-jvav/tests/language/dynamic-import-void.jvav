@@ -1,0 +1,12 @@
+var calls = 0
+fun next(): int { calls += 1; return calls }
+
+extern "C" dynamic import? "libSystem.B.dylib!absent_for_jvav"
+fun ignore(n: int)
+extern "C" dynamic import "libSystem.B.dylib!missing_for_jvav"
+fun write(n: int) else { calls += n }
+fun main(): int {
+    ignore?.(next())
+    write(42)
+    return calls
+}

@@ -1,0 +1,7 @@
+extern "C" dynamic import "jvav_missing_lib.dylib!no_such_export"
+fun unavailable(n: int): int
+
+fun main(): int {
+    try { return unavailable(3) }
+    catch { return 42 }
+}

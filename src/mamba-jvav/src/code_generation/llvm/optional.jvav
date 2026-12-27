@@ -1,0 +1,45 @@
+import std.io
+
+fun llvm_function.unwrap(value: string, t: string, boxed: bool = true): string {
+    val present = this.label()
+    val missing = this.label()
+    this.branch(this.instruction("icmp ne ptr " + value + ", null"), present, missing)
+    this.begin(missing)
+    this.raise_code(format(library_error_code("empty_optional")!!))
+    this.begin(present)
+    if (!boxed) return value
+    return this.read_value(value, t)
+}
+
+// A null pointer needs no backing storage. Even an incompatible pointee type
+// succeeds for that address and produces a present optional containing null.
+fun llvm_function.checked_null_pointer(value: string, t: string): string {
+    val present = this.label()
+    val done = this.label()
+    val absent = this.current_block
+    this.branch(this.instruction("icmp eq ptr " + value + ", null"), present, done)
+    this.begin(present)
+    val some = this.convert(value, optional_element(t), t)
+    val from = this.current_block
+    this.jump(done)
+    this.begin(done)
+    return this.instruction(format("phi ptr [ null, %", absent, " ], [ ", some, ", %", from, " ]"))
+}
+
+fun llvm_function.safe_access(receiver: expression, parameter: expression, body: expression, t: string): string {
+    val value = this.emit_expression(receiver)
+    val present = this.label()
+    val done = this.label()
+    val absent = this.current_block
+    this.branch(this.instruction("icmp ne ptr " + value + ", null"), present, done)
+    this.begin(present)
+    val item = optional_type(receiver.result_type) ? this.read_value(value, this.symbol.locals[parameter.symbol].value_type) : value
+    this.store(parameter.symbol, item)
+    val taken = this.arm_value(body)
+    val some = this.convert(taken, body.result_type, t)
+    val from = this.current_block
+    this.jump(done)
+    this.begin(done)
+    if (t == "void") return ""
+    return this.instruction(format("phi ptr [ null, %", absent, " ], [ ", some, ", %", from, " ]"))
+}

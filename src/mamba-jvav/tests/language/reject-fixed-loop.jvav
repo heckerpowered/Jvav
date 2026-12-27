@@ -1,0 +1,11 @@
+fun total(view a: int[3]): int {
+    var sum = 0
+    var i = 0
+    while (i < 3) {
+        sum += a[i]
+        i -= 1
+    }
+    return sum
+}
+
+fun main(): int = 42

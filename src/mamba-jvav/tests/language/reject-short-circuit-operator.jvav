@@ -1,0 +1,2 @@
+struct Item(val n: int)
+operator &&(a: Item, b: Item): bool = a.n == b.n

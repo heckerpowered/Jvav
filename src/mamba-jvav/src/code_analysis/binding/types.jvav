@@ -1,0 +1,245 @@
+import std.collections
+import std.io
+import std.text
+
+// Type keys are canonical spellings. Only the resolver builds compound keys.
+// The empty key denotes a pending inference and <error> suppresses cascades.
+fun supported_import(name: string): bool {
+    if (name == "std.intrinsic.aarch64" || name == "std.intrinsic.x86_64") return true
+    return name == "std.runtime" || name == "std.memory.allocator" || name == "std.memory.buffer" || name == "std.memory" || name == "std.collections" || name == "std.io" || name == "std.text" || name == "std.text.ascii" ||
+        name == "std.testing" || name == "std.io.filesystem" || name == "std.system" || name == "std.system.command_line" ||
+        name == "std.system.process" || name == "std.utility.uuid"
+}
+
+fun source_file.imports_module(name: string): bool {
+    if (this.scope == name) return true
+    for (item in this.imports) if (item == name) return true
+    return false
+}
+
+fun narrow_text(t: string): bool = t == "string" || t == "string_view"
+fun text_type(t: string): bool = narrow_text(t) || t == "string16" || t == "string32" || t == "string16_view" || t == "string32_view"
+fun optional_type(t: string): bool = t.ends_with("?")
+fun nullable_value(t: string): bool = pointer_type(t) || callable(t)
+fun optional_payload(t: string): string = optional_type(t) ? optional_element(t) : t
+fun optional_element(t: string): string = string(t.slice(0, t.size() - 1))
+fun vector_type(t: string): bool = t.starts_with("vector<") && t.ends_with(">")
+fun vector_element(t: string): string = string(t.slice(7, t.size() - 1))
+
+fun canonical_type(name: string): string {
+    if (name == "usize" || name == "uintptr") return "uint64"
+    if (name == "isize" || name == "intptr") return "int64"
+    if (name == "int32") return "int"
+    if (name == "char") return "char8"
+    return name
+}
+
+fun nominal(t: string): bool = t.starts_with("$distinct<") && t.ends_with(">")
+
+fun underlying(t: string): string {
+    if (!nominal(t)) return t
+    return type_parts(t)[1]
+}
+
+fun primitive(t: string): bool {
+    return t == "bool" || t == "void" || t == "exception" || numeric_type(t) || text_type(t)
+}
+
+class field_symbol(val declaration: field_declaration, val name: string, mut var value_type: string) {
+    val storage_type: string get() = declaration.by_reference ? "void*" : value_type
+}
+
+class variant_symbol(val name: string, val tag: usize) {
+    val fields = vector<field_symbol>()
+}
+
+private fun initializer_symbol(decl: type_declaration, owner: string): function_symbol {
+    val body = statement(decl.name, statement_form.block(vector<statement>()))
+    val fn = function_declaration(decl.source, decl.name, vector<parameter>(), null, body, false, owner)
+    val symbol = function_symbol(fn)
+    symbol.result_type = owner
+    return symbol
+}
+
+class record_symbol(val declaration: type_declaration, val name: string) {
+    val parents = vector<string>()
+    mut var parent = ""
+    mut var parent_initializer: expression? = null
+    mut var polymorphic = false
+    mut var raised = false
+    var payload_owner = ""
+    var payload_tag: usize = 0
+    var instantiation: source_file? = null
+    var use_site: token? = null
+    var template_name = ""
+    var type_arguments = vector<string>()
+    mut var destructor: usize? = null
+    mut var copy_constructor: usize? = null
+    mut var move_constructor: usize? = null
+    mut var managed = false
+    mut var native_layout: storage_layout? = null
+    mut var layout_state = binding_state.declared
+    mut var ordered_fields = false
+    mut var fallible_copy = false
+    var copy_requested = false
+    mut var custom_move = false
+    var linkage = name
+    val initializer = initializer_symbol(declaration, name)
+    val fields = vector<field_symbol>()
+    val variants = vector<variant_symbol>()
+    var has_payload = false
+
+    fun variant(name: string): variant_symbol? {
+        for (item in variants) if (item.name == name) return item
+        return null
+    }
+}
+
+fun field_index(fields: vector<field_symbol>, name: string): usize? {
+    for (var i: usize = 0; i < fields.size(); i += 1) {
+        if (fields[i].name == name) return i
+    }
+    return null
+}
+
+fun compilation.record(name: string): record_symbol? {
+    val index = this.type_names.get(name)
+    if (!index.has_value) return null
+    return this.records[index!!]
+}
+
+fun compilation.default_allocator(t: string): string {
+    if (this.type_templates.contains("std.memory.allocator.allocator")) return "std.memory.allocator.allocator<" + t + ">"
+    return "allocator<" + t + ">"
+}
+
+fun compilation.type_key(source: source_file, site: token, arguments: vector<type_syntax>, substitution: string = "", usage: type_syntax? = null): string {
+    val spelling = substitution.empty() ? string(site.text(source.text)) : substitution
+    val name = this.type_name(source, canonical_type(spelling))
+    if (this.alias_names.contains(name)) return this.expand_alias(source, site, name, arguments, usage)
+    if (name == "std.collections.hash_map" && arguments.size() == 2) {
+        val key = this.resolve_type(source, arguments[0])
+        val value = this.resolve_type(source, arguments[1])
+        if (key == "string" && value == "uint64") return "hash_map<string,uint64>"
+    }
+    if (this.type_templates.contains(name)) return this.instantiate_type(source, site, name, arguments)
+    if (arguments.empty()) {
+        if (name == "object") { this.uses_object = true; return name }
+        if (primitive(name)) return name
+        if (this.type_names.contains(name)) {
+            val type_decl = this.records[this.type_names[name]].declaration
+            if (type_decl.hidden && type_decl.source.path != source.path) source.report(site.span, "private type '" + name + "'")
+            return name
+        }
+        if ((name == "path" || name == "file_info" || name == "output_file") && source.imports_module("std.io.filesystem")) return name
+        if (name == "string_buffer" && source.imports_module("std.io")) return name
+        if ((name == "command" || name == "process_result") && source.imports_module("std.system.process")) return name
+    }
+    if (name == "allocator" && arguments.size() == 1 &&
+        (source.imports_module("std.memory.allocator") || source.imports_module("std.memory"))) {
+        if (this.type_templates.contains("std.memory.allocator.allocator")) return this.instantiate_type(source, site, "std.memory.allocator.allocator", arguments)
+        val element = this.resolve_type(source, arguments[0])
+        if (element != "void" && element != "<error>") return "allocator<" + element + ">"
+    }
+    if (source.imports_module("std.collections")) {
+        if (name == "vector" && (arguments.size() == 1 || arguments.size() == 2)) {
+            val t = this.resolve_type(source, arguments[0])
+            if (arguments.size() == 2) {
+                val allocator = this.resolve_type(source, arguments[1])
+                if (allocator != this.default_allocator(t) && this.type_templates.contains("std.collections.vector")) {
+                    return this.instantiate_type(source, site, "std.collections.vector", arguments)
+                }
+            }
+            if (t != "void" && t != "<error>") return "vector<" + t + ">"
+        }
+        if (name == "hash_map" && arguments.size() == 2) {
+            val key = this.resolve_type(source, arguments[0])
+            val value = this.resolve_type(source, arguments[1])
+            if (key == "string" && value == "uint64") return "hash_map<string,uint64>"
+        }
+    }
+    if (arguments.empty() && spelling.contains(".")) {
+        for (var i: usize = 0; i < this.records.size(); i += 1) {
+            val record = this.records[i]
+            if (record.declaration.kind != record_kind.enumeration || !spelling.starts_with(record.name + ".")) continue
+            val variant = record.variant(string(spelling.slice(record.name.size() + 1, spelling.size())))
+            if (variant.has_value) return this.variant_type(record, variant!!.tag)
+        }
+    }
+    source.report(site.span, "unsupported type '" + name + "'")
+    return "<error>"
+}
+
+fun compilation.resolve_type(source: source_file, syntax: type_syntax): string {
+    var t = syntax.substitution
+    if (syntax.query.has_value || syntax.width.has_value) t = this.resolve_query(source, syntax)
+    else if (syntax.function_result.has_value) t = this.resolve_signature(source, syntax)
+    else if (t.empty() || !syntax.prefix.empty() || !syntax.arguments.empty()) {
+        t = this.type_key(source, syntax.name, syntax.arguments, syntax.substitution, syntax)
+    }
+    if (syntax.lower_bound.has_value && t != "<error>") t = this.range_key(source, syntax, t)
+    if (t != "<error>") {
+        if (syntax.extent.has_value) {
+            val width = this.query_number(source, syntax.extent!!)
+            t += format("[", width, "]")
+        } else t += syntax.suffix
+        if (pointer_type(t) && syntax.read_only) t = "view " + t
+        if (array_type(t) && !t.ends_with("[]") && (array_extent(t) == 0 || array_extent(t) > 2147483647)) {
+            source.report(syntax.name.span, "expected a positive array extent")
+            return "<error>"
+        }
+    }
+    if (!syntax.optional || t == "<error>") return t
+    if (t == "void") {
+        source.report(syntax.name.span, "an optional value cannot have type void")
+        return "<error>"
+    }
+    return t + "?"
+}
+
+private fun compilation.add_field(record: record_symbol, fields: mut vector<field_symbol>, field: field_declaration) {
+    val decl = record.declaration
+    val name = field.anonymous ? "it" : decl.spelling(field.name)
+    if (field_index(fields, name).has_value) decl.source.report(field.name.span, "duplicate field '" + name + "'")
+    val t = field.annotation.has_value ? this.resolve_type(decl.source, field.annotation!!) : ""
+    if (t == "void") decl.source.report(field.name.span, "a field cannot have type void")
+    if (decl.fields.size() > decl.parameter_count && fields.size() >= decl.parameter_count &&
+        decl.kind != record_kind.enumeration && !decl.has_constructor && decl.blocks.empty() && !field.initializer.has_value) {
+        decl.source.report(field.name.span, "missing initializer for field '" + name + "'")
+    }
+    fields.push_back(field_symbol(field, name, t))
+}
+
+fun compilation.declare_types(types: vector<type_declaration>) {
+    for (decl in types) {
+        val name = decl.qualified_name()
+        if (primitive(canonical_type(name)) || this.known_type(name)) {
+            decl.source.report(decl.name.span, "duplicate declaration of '" + name + "'")
+            continue
+        }
+        if (decl.patterns.has_value) {
+            this.type_templates[name] = this.record_templates.size()
+            this.record_templates.push_back(decl)
+            continue
+        }
+        this.type_names[name] = this.records.size()
+        this.records.push_back(record_symbol(decl, name))
+    }
+    val count = this.records.size()
+    for (var i: usize = 0; i < count; i += 1) this.define_record(this.records[i])
+}
+
+fun compilation.define_record(record: mut record_symbol) {
+    val decl = record.declaration
+    this.define_bases(record)
+    for (field in decl.fields) this.add_field(record, record.fields, field)
+    for (member in decl.members) {
+        val name = decl.spelling(member.name)
+        if (record.variant(name).has_value) decl.source.report(member.name.span, "duplicate enum member '" + name + "'")
+        val variant = variant_symbol(name, record.variants.size())
+        for (field in member.fields) this.add_field(record, variant.fields, field)
+        if (!variant.fields.empty()) record.has_payload = true
+        record.variants.push_back(variant)
+        if (member.has_methods) discard this.variant_type(record, variant.tag)
+    }
+}

@@ -1,0 +1,2 @@
+fun get(data: view byte[], i: int): int = i < data.length ? data[i] as int : 0
+fun main(): int = get(byte[](1), -1)

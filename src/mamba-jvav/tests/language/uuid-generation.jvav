@@ -1,0 +1,8 @@
+import std.utility.uuid
+
+fun main(): int {
+    val id = uuid_v4()
+    if (id.version() != 4) return 1
+    if (uuid.parse(id.to_string()) != id) return 2
+    return 42
+}

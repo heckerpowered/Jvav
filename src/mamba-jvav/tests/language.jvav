@@ -1,0 +1,97 @@
+// Build with tests/src/driver.jvav. Run from the repository root on Darwin.
+import std.memory
+import std.collections
+import std.io
+import std.io.filesystem
+import std.system
+import std.system.command_line
+import std.system.process
+import std.text
+
+private fun compile_case(tool: string, sdk: string, direct: bool, reference: bool, source: path, output: path): process_output {
+    // Ordinary value calls to instructions need the C++ machine backend.
+    val machine = reference && source.name.ends_with(".machine.jvav")
+    val cmd = compiler_command(tool, direct, sdk)
+    if (machine) discard cmd.arg("--emit-machine-object").arg("aarch64_darwin").arg("--entry").arg("main")
+    discard cmd.arg(source.text)
+    val support = source.parent / (source.stem + ".lib.jvav")
+    if (support.exists()) discard cmd.arg(support.text)
+    if (!machine) return cmd.arg("-o").arg(output.text).output()
+    val obj = output.text + ".o"
+    val result = cmd.arg("-o").arg(obj).output()
+    if (!result.success) return result
+    return link_object(obj, output.text, sdk)
+}
+
+// Input fixtures have a bounded response and consume their input before
+// writing. Close the pipe so a scanner can observe the final end of file.
+private fun feed(cmd: command, text: string): process_output {
+    val child = cmd.spawn(redirect.pipe, redirect.pipe, redirect.pipe)
+    val sent = write_all(child.stdin, text.as_bytes())
+    child.stdin.close()
+    val out = child.stdout.read_bytes()
+    val err = child.stderr.read_bytes()
+    val code = child.wait().exit_code
+    return process_output(sent.error == 0 ? code : -1, out, err)
+}
+
+private fun run_case(source: path, tools: vector<string>, sdk: string): bool {
+    val work = workspace.create()
+    val output = work.root / "program"
+    val reject = source.name.starts_with("reject-")
+    val uncaught = source.name.starts_with("uncaught-")
+    var expected: process_output? = null
+    var ok = true
+    for (var i: usize = 0; i < tools.size(); i += 1) {
+        val tool = tools[i]
+        val direct = i > 0 && i % 2 == 0
+        val build = compile_case(tool, sdk, direct, i == 0, source, output)
+        val label = format(source.name, " ", tool, direct ? " (architecture)" : "")
+        if (reject) {
+            if (build.exit_code != 1 || build.stderr.empty() || output.exists()) {
+                println(stderr(), label, " expected a diagnostic, got ", build.exit_code, " ", build.stderr)
+                ok = false
+                discard file.remove_if_exists(output.text)
+            }
+            continue
+        }
+        if (!build.success) {
+            println(stderr(), label, " build failed ", build.exit_code, " ", build.stderr)
+            ok = false
+            continue
+        }
+        val cmd = command(output.text).working_directory(work.root.text)
+        val input = source.parent / (source.stem + ".stdin")
+        val run = input.exists() ? feed(cmd, file.read_text(input.text)) : cmd.output()
+        file.remove(output.text)
+        if (!expected.has_value) expected = run
+        val completed = uncaught ? run.exit_code == 1 && run.stderr.starts_with("uncaught exception '") : run.exit_code == 42
+        if (!completed || run.stdout != expected!!.stdout || run.stderr != expected!!.stderr) {
+            println(stderr(), label, " mismatch, exit ", run.exit_code, " stdout [", run.stdout, "] stderr [", run.stderr, "]")
+            ok = false
+        }
+    }
+    return ok
+}
+
+fun main(): int {
+    val args = arguments()
+    if (args.empty()) return 2
+    val sdk = process.output("/usr/bin/xcrun", "--show-sdk-path")
+    if (!sdk.success) return 2
+    val tools = vector<string>()
+    tools.push_back(environment.get("MAMBA_REFERENCE") ?: "build/project")
+    for (compiler in args) {
+        tools.push_back(compiler)
+        tools.push_back(compiler)
+    }
+    var total = 0
+    var passed = 0
+    for (source in directory.enumerate_files("src/mamba-jvav/tests/language")) {
+        if (source.extension != ".jvav" || source.name.ends_with(".lib.jvav")) continue
+        total += 1
+        if (run_case(source, tools, sdk.stdout.trim())) passed += 1
+    }
+    println("Language cases passed ", passed, "/", total, " across ", tools.size(), " compiler/backend pairs")
+    return total > 0 && passed == total ? 0 : 1
+}

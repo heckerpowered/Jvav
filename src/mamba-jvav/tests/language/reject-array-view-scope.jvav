@@ -1,0 +1,10 @@
+import std.io
+import std.memory
+
+fun invalid(input: string) {
+    var parts: io_scatter[2] = {}
+    {
+        val text = input + "!"
+        parts[1] = io_scatter(string_view(text).as_bytes())
+    }
+}

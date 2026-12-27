@@ -1,0 +1,23 @@
+import std.algorithm
+import std.collections
+
+fun main(): int {
+    val dest = vector<int>()
+    dest.reserve(3)
+    dest.push_back(-1)
+    val source = vector<int>()
+    for (var i = 0; i < 99; i += 1) source.push_back(i)
+    val version = dest.version()
+    copy(source, dest)
+    if (dest.capacity() != 192 || dest.size() != 100 || dest.version() != version + 99) return 1
+    if (dest[0] != -1 || dest[99] != 98) return 2
+
+    val values = vector<int>()
+    values.reserve(257)
+    values.reserve(17)
+    for (var i = 0; i < 257; i += 1) values.push_back(i)
+    if (values.capacity() != 257) return 3
+    values.push_back(257)
+    if (values.capacity() != 514 || values.version() != 258) return 4
+    return values[42]
+}

@@ -1,0 +1,5 @@
+class Entry(var value: int)
+fun escape(view x: Entry): Entry {
+    val address = &x
+    return *address
+}

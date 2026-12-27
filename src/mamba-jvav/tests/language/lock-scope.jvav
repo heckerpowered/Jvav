@@ -1,0 +1,12 @@
+import std.concurrency.sync
+
+fun main(): int {
+    var value = 40
+    val mutex_value = mutex(1)
+    mutex_value.with_lock { n -> n += 1 }
+    var lock = spin_mutex()
+    lock.with_lock { value += mutex_value.with_lock { it } }
+    val guard = lock.try_lock() ?: return 1
+    if (lock.try_lock() != null) return 2
+    return value
+}

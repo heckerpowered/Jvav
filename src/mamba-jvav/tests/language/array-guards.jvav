@@ -1,0 +1,25 @@
+fun get(input: view int[], index: int): int {
+    if (index < 0 || index >= input.length) return 0
+    return input[index]
+}
+
+fun sum(input: int[]): int {
+    var n = 0
+    for (i in 0..<input.length) n += input[i]
+    return n
+}
+
+fun last(input: int[]): int = input.length > 0 ? input[input.length - 1] : 0
+
+fun make<T>(length: usize): T[] = T[](length)
+
+fun main(): int {
+    var data = make<int>(2)
+    val index: usize = 1
+    data[0] = 40
+    data[index] = 1
+    val saved = data
+    data = int[](0)
+    if (get(data, 0) != 0 || get(saved, -1) != 0 || get(saved, 2) != 0) return 1
+    return sum(saved) + last(saved)
+}

@@ -1,0 +1,109 @@
+import std.collections
+import std.io
+import std.text
+
+// Cache by the resolved overload and the values of just its constexpr
+// parameters. Lengths delimit strings and nested aggregates without escaping.
+private fun expression.append_constant_key(out: string_buffer) {
+    discard out.print(this.result_type.size(), ":", this.result_type)
+    val form = this.form
+    if (form is expression_form.constant_optional) {
+        val payload = form.payload
+        if (payload.has_value) {
+            discard out.print("+")
+            payload!!.append_constant_key(out)
+        } else discard out.print("-")
+    } else if (form is expression_form.array_literal) {
+        discard out.print("[", form.elements.size(), "]")
+        for (item in form.elements) item.append_constant_key(out)
+    } else if (this.binding == reference_kind.function_value) discard out.print("@", this.symbol, ".")
+    else discard out.print("=", this.constant, ".", this.text.size(), ":", this.text)
+}
+
+private fun local_symbol.bind_constant(value: expression) {
+    if (value.form is expression_form.array_literal || value.form is expression_form.constant_optional || value.binding == reference_kind.function_value) {
+        this.immutable_initializer = value
+        return
+    }
+    val item = expression(value.anchor, expression_form.literal)
+    discard item.copy_constant(value)
+    item.result_type = this.value_type
+    if (numeric_type(this.value_type) && numeric_type(value.result_type)) item.constant = value.numeric_constant(this.value_type)
+    this.constant_value = item
+}
+
+fun binder.remember_initializer(local: local_symbol, value: expression, required: bool) {
+    if (!local.writable) local.immutable_initializer = value
+    if (!required) return
+    if (value.metadata.has_value) {
+        local.constant_value = value
+        return
+    }
+    val frame = constant_frame(this.program, constant_budget(), true)
+    frame.caller = this.symbol
+    val result = frame.evaluate(value)
+    if (result.has_value) {
+        if (result!!.result_type == local.value_type) local.bind_constant(result!!)
+    } else if (frame.budget.runtime_input && !this.fn.constant_origin.has_value) {
+        this.report(value.anchor, "a compile-time value is required here")
+    }
+}
+
+fun binder.specialize_constants(index: usize, args: vector<expression>): usize? {
+    val target = this.program.functions[index]
+    val fn = target.declaration
+    val order = target.order(args)
+    if (!order.error.empty()) return index
+    // Type-check the original body before binding values. In particular a
+    // value parameter cannot decide type-dependent branches during parsing.
+    this.program.bind_body(target)
+    val inputs = constant_frame(this.program, constant_budget(), true)
+    inputs.caller = this.symbol
+    val values = constant_frame(this.program, inputs.budget, true)
+    val key = string_buffer()
+    discard key.print(".constant.", index, ".")
+    var complete = true
+    for (var i: usize = 0; i < fn.parameters.size(); i += 1) {
+        val pos = order.indices[i]
+        var value: expression? = null
+        if (fn.parameters[i].requires_constant) {
+            if (pos < args.size()) {
+                value = inputs.evaluate(args[pos])
+                if (!value.has_value) {
+                    this.report(args[pos].anchor, "argument for constexpr parameter '" + target.locals[i].name + "' must be known at compile time")
+                    return null
+                }
+            } else if (target.defaults[i].has_value) value = values.evaluate(target.defaults[i]!!)
+            if (value.has_value) value!!.append_constant_key(key)
+            else complete = false
+        }
+        values.locals.push_back(value)
+    }
+    if (!complete) return index
+    val name = key.take()
+    if (this.program.instances.contains(name)) return this.program.instances[name]
+    val p = fn.constant_origin!!.replay(vector<string>())
+    val concrete = p.function(fn.extension ? "" : fn.owner, fn.hidden, false, fn.constructor)
+    concrete.constant_origin = null
+    concrete.attributes = fn.attributes
+    concrete.friends = fn.friends
+    concrete.restricted = fn.restricted
+    concrete.owner = fn.owner
+    val forwarding = forwarded_parameters()
+    for (param in fn.parameters) forwarding.origins.push_back(param.origin)
+    forwarding.apply_to(concrete)
+    val result = function_symbol(concrete)
+    result.template_origin = target.template_origin
+    result.instantiation = target.instantiation
+    result.template_arguments = target.template_arguments
+    result.declare_signature(this.program)
+    for (var i: usize = 0; i < values.locals.size(); i += 1) {
+        if (values.locals[i].has_value) result.locals[i].bind_constant(values.locals[i]!!)
+    }
+    result.lazy_body = true
+    val id = this.program.functions.size()
+    concrete.linkage = format(".constant.", id)
+    this.program.instances[name] = id
+    this.program.functions.push_back(result)
+    return id
+}

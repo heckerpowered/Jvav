@@ -1,0 +1,5 @@
+fun expired(): int*? {
+    var n = 42
+    return unsafe (&n as? int*)
+}
+fun main(): int = 42

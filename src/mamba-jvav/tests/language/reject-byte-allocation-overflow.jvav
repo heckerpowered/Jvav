@@ -1,0 +1,15 @@
+import std.memory.allocator
+import std.memory.resource
+import std.runtime
+
+fun reserve(count: usize): int* {
+    unsafe { return heap.allocate(count * sizeof(int), alignof(int)) as int* }
+}
+
+fun main(): int {
+    val p = reserve(4)
+    p[3] = 42
+    val result = p[3]
+    allocator<int>().deallocate(p, 4)
+    return result
+}

@@ -1,0 +1,10 @@
+struct Link<T> {
+    mut ref target: T
+    Link(mut ref value: T) { this.target = ref value }
+}
+fun main(): int {
+    var n = 39
+    var link = Link<int>(ref n)
+    link.target += 3
+    return n
+}

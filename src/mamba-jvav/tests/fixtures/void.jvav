@@ -1,0 +1,2 @@
+fun done() { return }
+fun main() { done() }

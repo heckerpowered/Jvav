@@ -1,0 +1,2 @@
+constexpr { assert(true, "message", fr: "bonjour") }
+fun main(): int = 42

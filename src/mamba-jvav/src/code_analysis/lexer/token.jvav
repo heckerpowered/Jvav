@@ -1,0 +1,10 @@
+import std.collections
+
+struct token(val kind: token_kind, val span: source_span, val integer_value: uint64, val has_escapes: bool) {
+    fun text(source: string_view): string_view = source.slice(span.offset, span.offset + span.length)
+}
+
+class token_stream(val source: source_file) {
+    val tokens = vector<token>()
+    val comments = vector<source_span>()
+}

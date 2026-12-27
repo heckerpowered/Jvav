@@ -1,0 +1,20 @@
+import std.collections
+import std.memory
+
+struct Small(val x: uint16, val y: uint16)
+fun main(): int {
+    val v = vector<int>()
+    v.reserve(24)
+    for (i in 1..12) v.push_back(i)
+    val data = unsafe span<int>(&v[0], v.size())
+    if (data[1] != 2 || data[11] != 12) return 1
+    data[1] += 20
+    v.swap_at(1, 11)
+    if (v.pop_back() != 22 || v[1] != 12) return 2
+    val pairs = vector<Small>()
+    pairs.push_back(Small(1, 2))
+    pairs.push_back(Small(3, 4))
+    pairs.swap_at(0, 1)
+    if (pairs[0].y != 4 || pairs.pop_back().y != 2) return 3
+    return 42
+}

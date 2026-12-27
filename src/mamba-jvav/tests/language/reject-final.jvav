@@ -1,0 +1,4 @@
+class Parent { virtual fun f(): int = 1 }
+class Child() : Parent() { final override fun f(): int = 2 }
+class Grandchild() : Child() { override fun f(): int = 3 }
+fun main(): int = Grandchild().f()

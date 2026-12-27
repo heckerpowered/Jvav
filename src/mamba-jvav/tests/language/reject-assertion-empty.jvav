@@ -1,0 +1,2 @@
+constexpr { assert(true, "") }
+fun main(): int = 42

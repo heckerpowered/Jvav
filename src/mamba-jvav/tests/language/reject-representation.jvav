@@ -1,0 +1,5 @@
+import std.memory
+fun main(): int {
+    val value: uint8 = 2
+    return bit_cast<bool>(value) ? 42 : 0
+}

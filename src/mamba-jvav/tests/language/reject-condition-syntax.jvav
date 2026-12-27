@@ -1,0 +1,3 @@
+#if true || (invalid &&)
+#endif
+fun main() {}

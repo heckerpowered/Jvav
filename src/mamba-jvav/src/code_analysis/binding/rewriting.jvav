@@ -1,0 +1,140 @@
+import std.collections
+
+// Lower overloads to bound calls. When the same operand occurs in the getter,
+// computation and setter, save it once before executing the lowered expression.
+fun binder.stage(node: expression, input: expression, alias: bool = false): expression {
+    val local = local_symbol("", input.result_type, alias && this.writable(input))
+    local.indirect = alias
+    val slot = input.result_type == "void" ? usize.max_value : this.symbol.locals.size()
+    if (slot != usize.max_value) this.symbol.locals.push_back(local)
+    val steps = vector<staged_value>()
+    for (earlier in node.setup) steps.push_back(earlier)
+    steps.push_back(staged_value(slot, input, alias))
+    node.setup = steps
+    return local_value(input.anchor, slot, input.result_type)
+}
+
+fun local_value(site: token, slot: usize, t: string): expression {
+    val result = expression(site, expression_form.name)
+    result.result_type = t
+    result.binding = reference_kind.local
+    result.symbol = slot
+    result.implicit_local = true
+    result.bound = true
+    return result
+}
+
+fun expression.replace_with(value: expression): string {
+    this.lowered = value
+    this.result_type = value.result_type
+    this.yields_address = value.yields_address
+    this.writable_result = value.writable_result
+    this.bound = true
+    return value.result_type
+}
+
+fun binder.selected_call(site: token, index: usize, receiver: expression?, args: vector<expression>, reflected: bool = false): expression {
+    val head = receiver.has_value ? expression(site, expression_form.member(receiver!!)) : expression(site, expression_form.name)
+    val call = expression(site, expression_form.call(head, args))
+    call.result_type = this.bind_selected(call, index, args, reflected)
+    call.bound = true
+    return call
+}
+
+// Preserve the bound input of an implicit conversion independently of the
+// destination node. Its setup, argument label and expected type stay outside.
+fun expression.input_value(): expression {
+    val input = expression(this.anchor, this.form)
+    input.binding = this.binding
+    input.text = this.text
+    input.constant = this.constant
+    input.symbol = this.symbol
+    input.result_type = this.result_type
+    input.converted_from = this.converted_from
+    input.unwrap_from = this.unwrap_from
+    input.pointer_origin = this.pointer_origin
+    input.readonly_span = this.readonly_span
+    input.field_owner = this.field_owner
+    input.indirect_field = this.indirect_field
+    input.yields_address = this.yields_address
+    input.writable_result = this.writable_result
+    input.arguments_in_order = this.arguments_in_order
+    input.direct_call = this.direct_call
+    input.can_fail = this.can_fail
+    input.folded = this.folded
+    input.checked = this.checked
+    input.tested_type = this.tested_type
+    input.move_value = this.move_value
+    input.postfix = this.postfix
+    input.conditional_write = this.conditional_write
+    input.lowered = this.lowered
+    input.bound = true
+    this.converted_from = ""
+    this.unwrap_from = ""
+    this.move_value = false
+    return input
+}
+
+fun compilation.conversion_index(input: expression, target: string, explicit_cast: bool): usize? {
+    var selected: usize? = null
+    var minimum = 2147483647
+    var tied = false
+    for (id in this.conversions) {
+        val candidate = this.functions[id]
+        val fn = candidate.declaration
+        if (!explicit_cast && fn.explicit_only) continue
+        val from = candidate.locals[0].value_type
+        val to = candidate.result_type
+        if (from != input.result_type && to != target) continue
+        val rank = conversion_rank(input, input.result_type, from)
+        if (rank < 0 || (rank != 0 && fn.parameters[0].by_reference)) continue
+        if (target.empty()) {
+            if (!numeric_type(to) && to != "bool" && !text_type(to)) continue
+        } else if (target != to && conversion_rank(input, to, target) < 0) continue
+        val score = rank + (target.empty() || to == target ? 0 : 2)
+        if (score < minimum) {
+            selected = id
+            minimum = score
+            tied = false
+        } else if (score == minimum) tied = true
+    }
+    if (tied) return null
+    return selected
+}
+
+fun binder.apply_conversion(node: expression, id: usize) {
+    val args = vector<expression>()
+    args.push_back(node.input_value())
+    discard node.replace_with(this.selected_call(node.anchor, id, null, args))
+}
+
+fun binder.scalar_operand(node: expression) {
+    if (this.program.conversions.empty() || primitive(node.result_type)) return
+    val id = this.program.conversion_index(node, "", false)
+    if (id.has_value) this.apply_conversion(node, id!!)
+}
+
+fun binder.cast_call(node: expression, input: expression, id: usize, target: string): string {
+    val args = vector<expression>()
+    val by_ref = this.program.functions[id].declaration.parameters[0].by_reference
+    if (node.checked) args.push_back(this.stage(node, input, by_ref && input.is_location()))
+    else args.push_back(input)
+    val previous = this.effects
+    if (node.checked) this.effects = error_effect()
+    val call = this.selected_call(node.anchor, id, null, args)
+    if (!node.checked) {
+        discard node.replace_with(call)
+        if (call.result_type != target) node.converted_from = call.result_type
+        return target
+    }
+    this.require_type(call, call.result_type, target, "the conversion result")
+    // A checked conversion also catches a failure while copying its reference result.
+    if (call.yields_address) this.require_transfer(node.anchor, target, false)
+    this.effects = previous
+    val wrapped = expression(node.anchor, expression_form.attempt_value(call, vector<value_handler>()))
+    wrapped.checked = true
+    wrapped.symbol = this.symbol.locals.size()
+    wrapped.result_type = target + "?"
+    this.symbol.locals.push_back(local_symbol("", wrapped.result_type, false))
+    return node.replace_with(wrapped)
+}

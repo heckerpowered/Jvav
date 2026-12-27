@@ -1,0 +1,11 @@
+import std.memory
+
+struct Tree(val n: int, var child: indirect<Tree>? = null)
+
+fun main(): int {
+    var root = Tree(10, indirect<Tree>(Tree(12)))
+    val copy = root
+    root.child!!.child = indirect<Tree>(Tree(20))
+    if (copy.child!!.child != null) return 1
+    return root.n + (*root.child!!).n + root.child!!.child!!.n
+}

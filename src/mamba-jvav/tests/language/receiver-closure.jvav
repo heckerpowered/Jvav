@@ -1,0 +1,8 @@
+class Accumulator { mut var value = 0 }
+fun apply(a: Accumulator, action: Accumulator.(int) -> void) { a.action(6) }
+fun main(): int {
+    val accumulator = Accumulator()
+    val factor = 7
+    apply(accumulator) { x -> this.value += x * factor }
+    return accumulator.value
+}

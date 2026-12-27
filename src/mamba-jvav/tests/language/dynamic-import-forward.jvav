@@ -1,0 +1,7 @@
+extern "C" dynamic import "libSystem.B.dylib" {
+    fun jvav_missing(a: int, b: int): int else { return a + b }
+    fun jvav_other(a: int, b: int): int else jvav_missing
+    fun abs(x: int): int else { return 1 }
+}
+
+fun main(): int = jvav_other(abs(-12), 30)

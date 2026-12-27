@@ -1,0 +1,308 @@
+import std.collections
+import std.text
+import std.memory
+import std.memory.buffer
+
+// Expand target hooks in declaration scope. A hook can issue instructions
+// or call another hook. Neither is an ordinary function in the input program.
+enum target_error { missing_hook, invalid_operation, limit, stack, slots, invalid_width, missing_entry }
+
+class target_expansion(val program: compilation, val target: target_architecture, val word_bits: usize) {
+    val lineage = vector<target_architecture>()
+    val budget = constant_budget()
+    val stack = vector<usize>()
+    val words = vector<usize>()
+    var steps: usize = 0
+    var depth: usize = 0
+    var reads_carry = false
+    var writes_carry = false
+
+    fun step() {
+        steps += 1
+        if (steps > 1000000 || depth > 96) throw target_error.limit
+    }
+
+    private fun constant_call(source: source_file, name: string, args: vector<usize>): usize {
+        val index = program.find_function(source, name)
+        if (!index.has_value) throw target_error.missing_hook
+        val symbol = program.functions[index!!]
+        val fn = symbol.declaration
+        if (!fn.constant_function || fn.external || fn.has_receiver || fn.parameters.size() != args.size()) throw target_error.invalid_operation
+        if (symbol.state != binding_state.complete || !integer_type(symbol.result_type) || integer_bits(symbol.result_type) > 64) throw target_error.invalid_operation
+        val frame = constant_frame(program, budget, true)
+        frame.caller = symbol
+        for (var i: usize = 0; i < args.size(); i += 1) {
+            val t = symbol.locals[i].value_type
+            val bits = integer_bits(t)
+            if (bits <= 0 || bits > 64 || args[i] > integer_mask(bits) || symbol.locals[i].indirect) throw target_error.invalid_width
+            val value = expression(fn.parameters[i].name, expression_form.literal)
+            value.result_type = t
+            value.constant = args[i]
+            value.folded = true
+            frame.locals.push_back(value)
+        }
+        while (frame.locals.size() < symbol.locals.size()) frame.locals.push_back(null)
+        if (frame.execute(fn.body) != constant_flow.returned || !frame.result.has_value || !frame.result!!.fold_constant()) throw target_error.invalid_operation
+        return frame.result!!.constant
+    }
+
+    fun issue(name: string, args: vector<usize>, source: source_file? = null, objects: vector<encoding_record?>? = null): usize? {
+        this.step()
+        if (source.has_value) {
+            for (owner in lineage) for (item in program.instructions) {
+                if (item.target != owner.name || item.name != name || item.operands.size() != args.size()) continue
+                val scope = encoding_scope(item, target)
+                for (var i: usize = 0; i < args.size(); i += 1) {
+                    val param = item.operands[i]
+                    if (objects.has_value && objects!![i].has_value) throw target_error.invalid_operation
+                    if (param.kind == "local_slot" && args[i] >= target.local_slots) throw target_error.slots
+                    if (param.kind == "stack_slot" && args[i] > 255) throw target_error.slots
+                    val bits = integer_bits(param.kind)
+                    if (bits > 0 && args[i] > integer_mask(bits)) throw target_error.invalid_width
+                    scope.values[param.name] = args[i]
+                }
+                return this.execute(scope)
+            }
+        }
+        for (owner in lineage) for (fn in owner.hooks) {
+            if (fn.spelling(fn.name) != name || fn.parameters.size() != args.size() || fn.abstract_method) continue
+            val definition = instruction_definition(fn.source, target.name, name, vector<instruction_parameter>(), fn.body)
+            val scope = encoding_scope(definition, target)
+            for (var i: usize = 0; i < args.size(); i += 1) {
+                val param = fn.parameters[i]
+                val key = fn.spelling(param.name)
+                if (objects.has_value && objects!![i].has_value) {
+                    val record = objects!![i]!!
+                    if (record.name != fn.spelling(param.type_name.name)) throw target_error.invalid_operation
+                    scope.records.push_back(record_binding(key, record, false))
+                } else scope.values[key] = args[i]
+            }
+            return this.execute(scope)
+        }
+        if (source.has_value) return this.constant_call(source!!, name, args)
+        throw target_error.missing_hook
+    }
+
+    fun execute(scope: mut encoding_scope): usize? {
+        depth += 1
+        scope.execution = this
+        scope.expand(scope.definition.body, words)
+        depth -= 1
+        return scope.result_value
+    }
+
+    fun hook(name: string, a: usize? = null, b: usize? = null, c: usize? = null) {
+        val args = vector<usize>()
+        if (a.has_value) args.push_back(a!!)
+        if (b.has_value) args.push_back(b!!)
+        if (c.has_value) args.push_back(c!!)
+        discard this.issue(name, args)
+    }
+
+    fun push(width: usize) {
+        if (width == 0 || stack.size() >= target.operand_stack) throw target_error.stack
+        stack.push_back(width)
+    }
+
+    fun pop(width: usize) {
+        if (stack.empty() || stack.pop_back() != width) throw target_error.stack
+    }
+
+    fun finish(): byte[] {
+        this.hook("finish")
+        if (!stack.empty()) throw target_error.stack
+        val bytes = (word_bits + 7) / 8
+        val out = object_writer(byte[](words.size() * bytes))
+        for (word in words) {
+            for (var i: usize = 0; i < bytes; i += 1) out.u8(word >> (i * 8))
+        }
+        return out.data
+    }
+}
+
+private fun operation_hook(op: token_kind): string = match (op) {
+    token_kind.plus -> "add"
+    token_kind.minus -> "subtract"
+    token_kind.ampersand -> "bit_and"
+    token_kind.pipe -> "bit_or"
+    token_kind.hat -> "bit_xor"
+    token_kind.star -> "multiply"
+    token_kind.slash -> "divide"
+    token_kind.percent -> "remainder"
+    token_kind.shift_left -> "shift_left"
+    token_kind.shift_right -> "shift_right"
+    else -> ""
+}
+
+// Keep pending locals as values until the first read. An assignment captures
+// the current value of each operand, even if its local is later reassigned.
+class target_value(val operation: string, val value: usize = 0, val left: target_value? = null, val right: target_value? = null)
+
+class target_function(val fn: function_symbol, val expansion: target_expansion) {
+    val locals = vector<target_value?>()
+    var returned: target_value? = null
+    var next_slot: usize = 0
+    var width: usize = 0
+    var limbs: usize = 0
+    val registers = vector<usize>()
+
+    private fun local(slot: usize): target_value {
+        if (slot >= locals.size() || !locals[slot].has_value) throw target_error.invalid_operation
+        return locals[slot]!!
+    }
+
+    private fun expression_value(node: expression): target_value {
+        if (node.fold_constant()) return target_value("constant", node.constant & integer_mask(integer_bits(node.result_type)))
+        if (node.binding == reference_kind.local) return this.local(node.symbol)
+        val form = node.form
+        if (form is expression_form.binary) {
+            val op = operation_hook(node.anchor.kind)
+            if (op.empty()) throw target_error.invalid_operation
+            val lhs = this.expression_value(form.left)
+            val rhs = this.expression_value(form.right)
+            return target_value(op, 0, lhs, rhs)
+        }
+        throw target_error.invalid_operation
+    }
+
+    private fun collect(node: statement) {
+        val form = node.form
+        if (form is statement_form.block) {
+            for (child in form.statements) {
+                if (returned.has_value) break
+                this.collect(child)
+            }
+        } else if (form is statement_form.variable) {
+            if (node.alias) throw target_error.invalid_operation
+            locals[node.local_slot] = this.expression_value(form.initializer)
+        } else if (form is statement_form.evaluate) {
+            val assignment = form.value.form
+            if (assignment !is expression_form.assignment || assignment.target.binding != reference_kind.local) throw target_error.invalid_operation
+            val slot = assignment.target.symbol
+            val value = this.expression_value(assignment.value)
+            if (form.value.anchor.kind == token_kind.equals) locals[slot] = value
+            else {
+                val op = operation_hook(compound_operator(form.value.anchor.kind))
+                if (op.empty()) throw target_error.invalid_operation
+                locals[slot] = target_value(op, 0, this.local(slot), value)
+            }
+        } else if (form is statement_form.return_statement) {
+            val result = form.result
+            if (!result.has_value) throw target_error.invalid_operation
+            returned = this.expression_value(result!!)
+        } else throw target_error.invalid_operation
+    }
+
+    private fun emit_stack(item: target_value, depth: usize) {
+        if (depth > 256) throw target_error.limit
+        if (item.operation == "constant") expansion.hook("materialize", item.value)
+        else if (item.operation == "slot") expansion.hook("load", item.value)
+        else {
+            this.emit_stack(item.left!!, depth + 1)
+            this.emit_stack(item.right!!, depth + 1)
+            expansion.hook(item.operation)
+        }
+    }
+
+    private fun load_part(item: target_value, part: usize, reg: usize) {
+        if (item.operation == "constant") expansion.hook("materialize", reg, (item.value >> (part * width)) & integer_mask(width as int))
+        else expansion.hook("load", reg, item.value + part)
+    }
+
+    // Register targets lay out integer limbs from least to most significant.
+    // Keep the carry chain uninterrupted while spilling intermediate results.
+    private fun emit_register(item: target_value, depth: usize): target_value {
+        if (depth > 256) throw target_error.limit
+        if (!item.left.has_value) return item
+        val left = this.emit_register(item.left!!, depth + 1)
+        val right = this.emit_register(item.right!!, depth + 1)
+        if (limbs > 1 && item.operation != "add" && item.operation != "subtract" &&
+            item.operation != "bit_and" && item.operation != "bit_or" && item.operation != "bit_xor") throw target_error.invalid_operation
+        val slot = next_slot
+        next_slot += limbs
+        val carry = item.operation == "add" || item.operation == "subtract"
+        for (var i: usize = 0; i < limbs; i += 1) {
+            this.load_part(left, i, registers[0])
+            this.load_part(right, i, registers[1])
+            var op = item.operation
+            if (i != 0 && carry) op = op == "add" ? "add_carry" : "subtract_borrow"
+            expansion.reads_carry = false
+            expansion.writes_carry = false
+            expansion.hook(op, registers[0], registers[0], registers[1])
+            if (carry && ((i > 0 && !expansion.reads_carry) || (i + 1 < limbs && !expansion.writes_carry))) throw target_error.invalid_operation
+            expansion.hook("store", slot + i, registers[0])
+        }
+        return target_value("slot", slot)
+    }
+
+    fun compile(): byte[] {
+        val target = expansion.target
+        val bits = integer_bits(fn.result_type)
+        if (bits <= 0 || bits > 64) throw target_error.invalid_width
+        val stack = target.operand_stack != 0
+        if (stack) {
+            if (!target.spaces.contains("data") || target.spaces["data"] != bits as usize) throw target_error.invalid_width
+            if (target.local_slots < fn.declaration.parameters.size()) throw target_error.slots
+            limbs = 1
+        } else {
+            for (group in target.groups) {
+                if (group.name != "general") continue
+                for (name in group.members) {
+                    if (!target.registers.contains(name)) throw target_error.invalid_operation
+                    if (width == 0) width = target.widths[name]
+                    if (width != target.widths[name]) throw target_error.invalid_width
+                    registers.push_back(target.registers[name])
+                }
+            }
+            if (width == 0 || width > 64 || registers.size() < 2) throw target_error.invalid_width
+            if ((bits as usize) % width != 0) throw target_error.invalid_width
+            limbs = (bits as usize) / width
+        }
+        for (var i: usize = 0; i < fn.locals.size(); i += 1) {
+            if (i < fn.declaration.parameters.size()) {
+                if (integer_bits(fn.locals[i].value_type) != bits || fn.locals[i].indirect) throw target_error.invalid_width
+                locals.push_back(target_value("slot", next_slot))
+                next_slot += limbs
+            } else locals.push_back(null)
+        }
+        this.collect(fn.declaration.body)
+        if (!returned.has_value) throw target_error.invalid_operation
+        if (stack) this.emit_stack(returned!!, 0)
+        else {
+            val result = this.emit_register(returned!!, 0)
+            for (var i: usize = 0; i < limbs; i += 1) {
+                this.load_part(result, i, registers[0])
+                expansion.hook("store", fn.declaration.parameters.size() * limbs + i, registers[0])
+            }
+        }
+        return expansion.finish()
+    }
+}
+
+fun emit_declared_target(program: compilation, target: target_architecture, entry: string): byte[] {
+    val index = program.names.get(entry)
+    if (!index.has_value) throw target_error.missing_entry
+    // Look up overrides from the selected architecture down to the owner
+    // of its machine layout. The abstract contracts have no program space.
+    val chain = vector<target_architecture>()
+    var layout = target
+    while (true) {
+        if (chain.size() >= program.architectures.size()) throw target_error.invalid_operation
+        chain.push_back(layout)
+        var base: target_architecture? = null
+        for (item in program.architectures) if (item.name == layout.parent) base = item
+        if (!base.has_value || base!!.name == "architecture") break
+        layout = base!!
+    }
+    for (item in chain) {
+        if (item.spaces.contains("program")) {
+            layout = item
+            break
+        }
+    }
+    val bits = layout.spaces.get("program")
+    if (!bits.has_value || bits!! == 0 || bits!! > 64) throw target_error.invalid_width
+    val expansion = target_expansion(program, layout, bits!!)
+    for (item in chain) expansion.lineage.push_back(item)
+    return target_function(program.functions[index!!], expansion).compile()
+}

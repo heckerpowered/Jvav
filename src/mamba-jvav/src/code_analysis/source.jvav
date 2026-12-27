@@ -1,0 +1,48 @@
+import std.collections
+
+// File offsets and lengths count UTF-8 bytes, including both bytes of CRLF.
+struct source_span(val offset: usize, val length: usize)
+class diagnostic(val span: source_span, val message: string)
+
+class source_file(val path: string, val text: string) {
+    var scope = ""
+    var library_module = false
+    var runtime_dependency = false
+    var default_hash_site: source_span? = null
+    val import_sites = vector<source_span>()
+
+    fun qualify(name: string): string = scope.empty() ? name : scope + "." + name
+
+    val imports = vector<string>()
+    val c_headers = vector<string>()
+    val libraries = vector<string>()
+    val line_starts = vector<usize>()
+    val diagnostics = vector<diagnostic>()
+    val warnings = vector<diagnostic>()
+
+    fun warn(span: source_span, message: string) {
+        if (span.length == 0) return
+        for (issue in warnings) if (issue.span.offset == span.offset && issue.message == message) return
+        warnings.push_back(diagnostic(span, message))
+    }
+
+    fun discard_diagnostics(start: usize) {
+        while (diagnostics.size() > start) discard diagnostics.pop_back()
+    }
+
+    fun report(span: source_span, message: string) {
+        diagnostics.push_back(diagnostic(span, message))
+    }
+
+    // Upper bound gives the one-based line number, including an empty final line.
+    fun line_number(offset: usize): usize {
+        var lo: usize = 0
+        var hi = line_starts.size()
+        while (lo < hi) {
+            val mid = lo + (hi - lo) / 2
+            if (line_starts[mid] <= offset) lo = mid + 1
+            else hi = mid
+        }
+        return lo
+    }
+}

@@ -1,0 +1,14 @@
+fun main(): int {
+    var bound = 4
+    var sum = 0
+    for (i in 1..<bound) {
+        bound = 0
+        sum += i
+    }
+    for (i in 2147483646..2147483647) {
+        sum += 1
+        if (i == 2147483647) continue
+    }
+    for (i in 7..2) return 1
+    return sum
+}

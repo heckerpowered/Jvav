@@ -1,0 +1,16 @@
+import std.collections
+import std.collections.sequence
+
+var visits = 0
+fun record(x: int): int { visits += 1; return x }
+
+fun main(): int {
+    var factor = 3
+    val lazy = range(1, 10).filter { it % 2 == 0 }.map { record(it * factor) }
+    factor = 10
+    if (visits != 0 || lazy.take(0).count() != 0) return 1
+    var result = 0
+    lazy.take(3).for_each { result += it }
+    if (visits != 3) return 2
+    return result + (lazy.first() ?: 0)
+}

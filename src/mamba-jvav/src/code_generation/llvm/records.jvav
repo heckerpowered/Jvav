@@ -1,0 +1,281 @@
+import std.collections
+import std.io
+
+// Reference slots and runtime headers use machine words.
+fun llvm_function.allocate(words: usize): string {
+    this.module.needs_heap = true
+    return this.instruction(format("call ptr @jv.alloc(i64 ", words * 8, ")"))
+}
+
+fun llvm_function.field_address(receiver: string, index: usize): string {
+    if (index == 0) return receiver
+    return this.instruction(format("getelementptr i64, ptr ", receiver, ", i64 ", index))
+}
+
+// A non-native record has one slot per field followed by any lifetime
+// bookkeeping. Keep the slots stable and place wide SSA values after them.
+private fun record_symbol.wide_words_before(limit: usize): usize {
+    var words: usize = 0
+    for (var i: usize = 0; i < limit; i += 1) {
+        val t = this.fields[i].storage_type
+        if (integer_bits(t) > 64) words += storage_bytes(t) / 8
+    }
+    return words
+}
+
+fun record_symbol.llvm_words(): usize = this.allocation_words() + this.wide_words_before(this.fields.size())
+
+fun llvm_function.member_address(receiver: string, owner: string, index: usize): string {
+    val info = this.program.record(owner)
+    if (!info.has_value) return this.field_address(receiver, index)
+    val record = info!!
+    if (!record.native_layout.has_value) {
+        if (index >= record.fields.size() || integer_bits(record.fields[index].storage_type) <= 64) return this.field_address(receiver, index)
+        val offset = record.allocation_words() + record.wide_words_before(index)
+        return this.field_address(receiver, record.managed ? offset - 1 : offset)
+    }
+    val offset = info!!.field_offset(index)
+    if (offset == 0) return receiver
+    return this.instruction(format("getelementptr i8, ptr ", receiver, ", i64 ", offset))
+}
+
+fun llvm_function.read_member(address: string, owner: string, t: string): string {
+    if (this.program.embedded_array(owner, t)) return this.text_view(address, format(array_extent(t)))
+    return this.read_value(address, t)
+}
+
+fun llvm_function.store_member(address: string, owner: string, t: string, value: string) {
+    if (this.program.embedded_array(owner, t)) {
+        val data = this.read_value(this.field_address(value, 1), "void*")
+        this.move_bytes(address, data, this.program.layout(t).bytes)
+    } else this.write_value(address, t, value)
+}
+
+fun llvm_function.write_value(address: string, t: string, value: string) {
+    this.out.println("  store ", this.program.llvm_type(t), " ", value, ", ptr ", address, ", align 1")
+}
+
+fun llvm_function.read_value(address: string, t: string): string {
+    return this.instruction("load " + this.program.llvm_type(t) + ", ptr " + address + ", align 1")
+}
+
+fun llvm_function.emit_constructor(record: record_symbol) {
+    val decl = record.declaration
+    this.out.print("define internal ptr @jv.new.", record.linkage, "(")
+    for (var i: usize = 0; i < decl.parameter_count; i += 1) {
+        if (i != 0) this.out.print(", ")
+        this.out.print(this.program.llvm_type(record.fields[i].storage_type), " %arg.", i)
+        if (record.fields[i].declaration.initializer.has_value) this.out.print(", i1 %supplied.", i)
+    }
+    this.out.println(") {")
+    this.begin("entry")
+    for (var i: usize = 0; i < this.symbol.locals.size(); i += 1) {
+        this.out.println("  %slot.", i, " = alloca ", this.local_type(i))
+    }
+    this.initialize_fields(record, decl.parameter_count)
+    this.out.println("  ret ptr %self")
+    this.out.println("}")
+}
+
+fun llvm_function.initialize_fields(record: record_symbol, count: usize) {
+    this.module.needs_heap = true
+    this.allocate_record(record, "%self")
+    this.lifetime.partial = record
+    for (var i: usize = 0; i <= record.fields.size(); i += 1) {
+        if (i == count) this.initialize_base(record)
+        for (block in record.declaration.blocks) {
+            if (block.field_count == i) this.emit_statement(block.body)
+        }
+        if (i == record.fields.size()) break
+        val field = record.fields[i]
+        var value = format("%arg.", i)
+        if (i >= count) {
+            if (!field.declaration.initializer.has_value) continue
+            value = this.arm_value(field.declaration.initializer!!)
+        }
+        else if (field.declaration.initializer.has_value) {
+            val from = this.current_block
+            val missing = this.label()
+            val join = this.label()
+            this.branch(format("%supplied.", i), join, missing)
+            this.begin(missing)
+            val fallback = this.arm_value(field.declaration.initializer!!)
+            val last = this.current_block
+            this.jump(join)
+            this.begin(join)
+            value = this.instruction(format("phi ", this.program.llvm_type(field.storage_type),
+                " [ ", value, ", %", from, " ], [ ", fallback, ", %", last, " ]"))
+        }
+        this.store_member(this.member_address("%self", record.name, i), record.name, field.storage_type, value)
+        if (this.program.managed(field.storage_type)) this.note_field(record, i, "%self")
+    }
+}
+
+fun llvm_function.variant(node: expression, t: string, args: vector<expression>): string {
+    val tag = format(node.symbol)
+    if (this.program.llvm_type(t) == "i32") return tag
+    val managed = this.program.managed(t)
+    val storage = this.allocate(args.size() + (managed ? 2 : 1))
+    if (managed) this.write_value(storage, "uint64", "1")
+    val result = managed ? this.field_address(storage, 1) : storage
+    this.write_value(result, "int", tag)
+    val values = vector<string>()
+    val pending = vector<usize>()
+    for (arg in args) values.push_back(this.argument(arg, true, pending))
+    this.lifetime.hand_off(pending)
+    for (var i: usize = 0; i < args.size(); i += 1) {
+        val pos = node.arguments_in_order[i]
+        this.write_value(this.field_address(result, i + 1), args[pos].result_type, values[pos])
+    }
+    return result
+}
+
+fun llvm_function.tag(subject: expression): string {
+    val value = this.emit_expression(subject)
+    if (this.program.llvm_type(subject.result_type) == "i32") return value
+    return this.read_value(value, "int")
+}
+
+fun llvm_function.selection(node: expression, subject: expression, arms: vector<match_arm>, otherwise: expression?): string {
+    val t = subject.result_type
+    val info = this.program.record(t)
+    val payload = info.has_value && info!!.has_payload
+    val place = subject.binding == reference_kind.local || subject.binding == reference_kind.global_binding ||
+        subject.binding == reference_kind.field
+    val location = place ? this.address(subject) : this.emit_expression(subject)
+    val end = this.label()
+    for (arm in arms) {
+        // A failed guard may have replaced the subject through a reference.
+        val value = place ? this.read_value(location, t) : location
+        val tag = payload ? this.read_value(value, "int") : value
+        val selected = this.label()
+        val next = this.label()
+        for (item in arm.labels) {
+            var equal = ""
+            if (item.binding == reference_kind.variant) {
+                equal = this.operation(token_kind.double_equals, "int", tag, format(item.symbol))
+            } else if (item.range_end.has_value) {
+                val lower = this.operation(token_kind.greater_equals, t, value, this.emit_expression(item))
+                val op = item.closed_range ? token_kind.less_equals : token_kind.less
+                val upper = this.operation(op, t, value, this.emit_expression(item.range_end!!))
+                equal = this.operation(token_kind.ampersand, "bool", lower, upper)
+            } else equal = this.operation(token_kind.double_equals, t, value, this.emit_expression(item))
+            val more = this.label()
+            this.branch(equal, selected, more)
+            this.begin(more)
+        }
+        this.jump(arm.pattern.has_value ? selected : next)
+        this.begin(selected)
+        if (arm.pattern.has_value) {
+            this.store(arm.first_slot, value)
+            for (projection in arm.pattern!!.projections) {
+                val binding = projection.form
+                if (binding is statement_form.variable) this.store(projection.local_slot, this.emit_expression(binding.initializer))
+            }
+        }
+        if (arm.payload.has_value) {
+            this.store(arm.first_slot, value)
+            val fields = arm.payload!!.fields
+            for (var i: usize = 0; i < fields.size(); i += 1) {
+                val field = this.read_value(this.field_address(value, i + 1), fields[i].value_type)
+                this.store(arm.first_slot + i + 1, field)
+            }
+        }
+        if (arm.guard.has_value) {
+            val body = this.label()
+            this.branch(this.arm_value(arm.guard!!), body, next)
+            this.begin(body)
+        }
+        val result = this.arm_value(arm.value)
+        if (!node.statement_match) this.store(node.symbol, result)
+        this.jump(end)
+        this.begin(next)
+    }
+    if (otherwise.has_value) {
+        val result = this.arm_value(otherwise!!)
+        if (!node.statement_match) this.store(node.symbol, result)
+        this.jump(end)
+    } else if (node.statement_match) this.jump(end)
+    else this.out.println("  unreachable")
+    this.begin(end)
+    return node.statement_match ? "" : this.load(node.symbol)
+}
+
+fun llvm_function.emit_call(node: expression, receiver: expression?, args: vector<expression>, t: string): string {
+    if (node.binding == reference_kind.slice_value) {
+        val record = this.program.record(t)!!
+        val base = this.project(this.emit_expression(args[0]), t)
+        val result = this.instruction(format("call ptr @.copy.", record.linkage, "(ptr ", base, ")"))
+        if (record.fallible_copy) this.check_error()
+        return result
+    }
+    if (node.binding == reference_kind.variant) return this.variant(node, t, args)
+    if (node.binding == reference_kind.host_call) return this.emit_host(node, receiver, args, t)
+    if (node.binding == reference_kind.intrinsic) return this.intrinsic(node, receiver, args, t)
+    val code = string_buffer()
+    code.print("call ", node.yields_address ? "ptr" : this.program.llvm_type(t))
+    if (node.binding != reference_kind.constructor && this.program.functions[node.symbol].declaration.variadic) {
+        code.print(" (", this.program.external_parameters(this.program.functions[node.symbol]), ")")
+    }
+    code.print(node.resolved_slot.has_value ? " " : " @")
+    var comma = false
+    var required = args.size()
+    var self = this.current_receiver()
+    if (node.binding == reference_kind.constructor) {
+        code.print("jv.new.", this.program.record(t)!!.linkage, "(")
+        required = this.program.record(t)!!.declaration.parameter_count
+    }
+    else {
+        val target = this.program.functions[node.symbol].declaration
+        if (node.resolved_slot.has_value) code.print(this.load(node.resolved_slot!!), "(")
+        else if (target.virtual_method && !node.direct_call) code.print(".virtual.", node.symbol, "(")
+        else code.print(this.module.function_name(target), "(")
+        required = target.variadic ? args.size() : target.parameters.size()
+        if (target.has_receiver && !target.constructor) {
+            if (receiver.has_value) {
+                self = this.emit_expression(receiver!!)
+                if (this.program.hold_receiver(receiver!!, this.symbol)) {
+                    val receiver_type = receiver!!.result_type
+                    this.lifetime.temps.push_back(temporary_owner(this.copy_value(receiver_type, self), receiver_type))
+                }
+            }
+            code.print(this.program.llvm_type(target.owner), " ", self)
+            comma = true
+        }
+    }
+    val values = vector<string>()
+    val pending = vector<usize>()
+    val fn = node.binding == reference_kind.constructor ? this.symbol.declaration : this.program.functions[node.symbol].declaration
+    for (arg in args) values.push_back(this.argument(arg, node.owned_argument(fn, values.size()), pending))
+    val formals = vector<string>()
+    this.default_frames.push_back(formals)
+    this.default_receivers.push_back(self)
+    for (var i: usize = 0; i < required; i += 1) {
+        if (comma) code.print(", ")
+        val pos = node.arguments_in_order[i]
+        if (node.binding == reference_kind.constructor) {
+            val field = this.program.record(t)!!.fields[i]
+            code.print(this.program.llvm_type(field.storage_type), " ", pos < values.size() ? values[pos] : "zeroinitializer")
+            if (field.declaration.initializer.has_value) code.print(", i1 ", pos < values.size())
+        } else {
+            val target = this.program.functions[node.symbol]
+            val value = pos < values.size() ? values[pos] : this.argument(target.defaults[i]!!, fn.parameters[i].owns_argument(), pending)
+            formals.push_back(value)
+            var parameter_type = ""
+            if (i >= target.declaration.parameters.size()) parameter_type = this.program.llvm_type(args[pos].result_type)
+            else parameter_type = target.locals[i].indirect ? "ptr" : this.program.llvm_type(target.locals[i].value_type)
+            code.print(parameter_type, " ", value)
+        }
+        comma = true
+    }
+    discard this.default_frames.pop_back()
+    discard this.default_receivers.pop_back()
+    this.lifetime.hand_off(pending)
+    code.print(")")
+    var result = ""
+    if (t != "void") result = this.instruction(code.take())
+    else this.out.println("  ", code.take())
+    val target = node.binding == reference_kind.constructor ? this.program.record(t)!!.initializer : this.program.functions[node.symbol]
+    if (target.errors.may_throw || this.program.fallible_copies) this.check_error()
+    return result
+}

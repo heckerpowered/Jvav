@@ -1,0 +1,22 @@
+// The default heap shares its page lists across worker threads. Only
+// these allocator boundaries need the runtime lock.
+fun compilation.serialized_heap(fn: function_declaration): bool {
+    if (fn.owner != "std.memory.resource.heap" || !this.threaded) return false
+    val name = fn.spelling(fn.name)
+    return name == "allocate" || name == "deallocate" || name == "trim"
+}
+
+fun valid_entry(program: compilation): bool {
+    val index = program.names.get("main")
+    if (!index.has_value) return false
+    val entry = program.functions[index!!]
+    return entry.declaration.parameters.empty() &&
+        (entry.body_type == "int" || entry.body_type == "void") &&
+        (entry.frame == frame_kind.ordinary || entry.frame == frame_kind.task)
+}
+
+class loop_targets(val on_break: string, val on_continue: string, val depth: usize, val temp_depth: usize)
+
+// Keep the evaluated receiver and index, never an address into storage that
+// the right-hand side could move. A failed assignment leaves missing keys absent.
+struct indexed_target(val base: string, val collection: string, val key: string, val key_type: string)

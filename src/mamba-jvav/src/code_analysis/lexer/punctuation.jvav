@@ -1,0 +1,44 @@
+fun lexer.punctuation() {
+    val c = this.peek()
+    position += 1
+    if (c == '.') {
+        if (!this.take_if('.')) this.emit(token_kind.dot)
+        else if (this.take_if('<')) this.emit(token_kind.range_until)
+        else if (this.take_if('.')) this.emit(token_kind.ellipsis)
+        else this.emit(token_kind.range_closed)
+        return
+    }
+    if (c == '<' && this.peek() == '=' && this.peek(1) == '>') {
+        position += 2
+        this.emit(token_kind.three_way)
+        return
+    }
+    if (c == '<' && this.take_if('<')) this.emit(this.take_if('=') ? token_kind.shift_left_equals : token_kind.shift_left)
+    else if (c == '>' && this.take_if('>')) this.emit(this.take_if('=') ? token_kind.shift_right_equals : token_kind.shift_right)
+    else if (c == '&' && this.take_if('&')) this.emit(token_kind.double_ampersand)
+    else if (c == '|' && this.take_if('|')) this.emit(token_kind.double_pipe)
+    else if (c == '?') this.emit(this.take_if('?') ? token_kind.coalesce : token_kind.question)
+    else if (c == '+') this.emit(this.take_if('=') ? token_kind.plus_equals : token_kind.plus)
+    else if (c == '-') this.emit(this.take_if('=') ? token_kind.minus_equals : token_kind.minus)
+    else if (c == '*') this.emit(this.take_if('=') ? token_kind.star_equals : token_kind.star)
+    else if (c == '/') this.emit(this.take_if('=') ? token_kind.slash_equals : token_kind.slash)
+    else if (c == '%') this.emit(this.take_if('=') ? token_kind.percent_equals : token_kind.percent)
+    else if (c == '^') this.emit(this.take_if('=') ? token_kind.hat_equals : token_kind.hat)
+    else if (c == '&') this.emit(this.take_if('=') ? token_kind.ampersand_equals : token_kind.ampersand)
+    else if (c == '|') this.emit(this.take_if('=') ? token_kind.pipe_equals : token_kind.pipe)
+    else if (c == '=') this.emit(this.take_if('=') ? token_kind.double_equals : token_kind.equals)
+    else if (c == '!') this.emit(this.take_if('=') ? token_kind.bang_equals : token_kind.bang)
+    else if (c == '<') this.emit(this.take_if('=') ? token_kind.less_equals : token_kind.less)
+    else if (c == '>') this.emit(this.take_if('=') ? token_kind.greater_equals : token_kind.greater)
+    else if (c == '~') this.emit(token_kind.tilde)
+    else if (c == '(') this.emit(token_kind.open_parenthesis)
+    else if (c == ')') this.emit(token_kind.close_parenthesis)
+    else if (c == '{') this.emit(token_kind.open_brace)
+    else if (c == '}') this.emit(token_kind.close_brace)
+    else if (c == '[') this.emit(token_kind.open_bracket)
+    else if (c == ']') this.emit(token_kind.close_bracket)
+    else if (c == ':') this.emit(token_kind.colon)
+    else if (c == ',') this.emit(token_kind.comma)
+    else if (c == ';') this.emit(token_kind.semicolon)
+    else this.invalid(token_kind.bad_token, "invalid character")
+}

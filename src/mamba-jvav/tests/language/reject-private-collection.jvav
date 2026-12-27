@@ -1,0 +1,10 @@
+import std.collections
+import std.collections.sequence
+
+fun main(): int {
+    val values = vector<int>()
+    values.reserve(1)
+    var cursor = range(42, 43).iterator()
+    values.collect_integers(cursor, 1)
+    return values[0]
+}

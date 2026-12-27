@@ -1,0 +1,2 @@
+fun same<T>(a: T, b: T): T = a
+fun main(): int = same(42, false)

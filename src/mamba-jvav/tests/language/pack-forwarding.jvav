@@ -1,0 +1,7 @@
+fun sum<T...>(values: T...): int {
+    var n = 0
+    for constexpr (x in values) n += x as int
+    return n
+}
+fun forward<T...>(values: T...): int = sum(10, values...)
+fun main(): int = forward(20, 2) + forward()

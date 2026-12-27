@@ -1,0 +1,9 @@
+import std.collections
+
+fun invalid(items: mut vector<int>, choose: bool): int {
+    ref item = items[0]
+    var other = vector<int>()
+    if (choose) other = items
+    other.clear()
+    return item
+}

@@ -1,0 +1,11 @@
+struct Unique(val id: int) {
+    Unique(view other: Unique) = delete
+}
+
+fun forward(ref input: object): ref object = ref input
+
+fun invalid() {
+    val value = Unique(42)
+    ref alias = forward(ref value)
+    val copy = alias
+}

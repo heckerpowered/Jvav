@@ -1,0 +1,9 @@
+interface Value { fun read(): int }
+class Item(val n: int) : Value { override fun read(): int = n }
+
+fun read(value: Value): int {
+    if (value is Item) return value.n
+    return 0
+}
+
+fun main(): int = read(Item(42))

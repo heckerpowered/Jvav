@@ -1,0 +1,3 @@
+link "libSystem.dylib"
+import C "stdlib.h"
+fun main(): int = C.abs(-42)

@@ -1,0 +1,127 @@
+import std.collections
+import std.memory.buffer
+import std.text
+import std.text.ascii
+
+private fun space(c: char8): bool = c == ' ' || c == '\t' || c == '\r'
+
+private fun split_words(source: string, first: usize, end: usize): word_line {
+    val line = word_line()
+    var i = first
+    while (i < end && i < source.size()) {
+        if (space(source[i])) { i += 1; continue }
+        if (source[i] == ';') break
+        val start = i
+        while (i < end && i < source.size() && !space(source[i])) i += 1
+        line.fields.push_back(string(source.slice(start, i)))
+        if (line.fields.size() > 4096) throw assembly_error.frame_limit
+    }
+    return line
+}
+
+private fun append_raw(data: mut vector<usize>, hex: string) {
+    if (hex.size() % 2 != 0) throw assembly_error.invalid
+    for (var i: usize = 0; i < hex.size(); i += 2) {
+        if (i + 1 >= hex.size()) throw assembly_error.invalid
+        val high = hex_value(hex[i] as int)
+        val low = hex_value(hex[i + 1] as int)
+        if (high < 0 || low < 0) throw assembly_error.invalid
+        data.push_back((high * 16 + low) as usize)
+    }
+    data.push_back(0)
+}
+
+class word_assembler {
+    val image = macho_object()
+    val library = vector<word_procedure>()
+    val routines = hash_map<string, usize>()
+    val used = hash_map<string, usize>()
+    val initializers = vector<string>()
+    val strings = vector<string>()
+
+    private fun global(line: word_line) {
+        val op = line.arg(0)
+        var name = line.arg(1)
+        if (op == "init") { initializers.push_back(name); return }
+        val raw = line.fields.size() == 2 ? "" : line.arg(2)
+        if (op == "global" || op == "text") {
+            image.writable_names.push_back(word_data(name, image.writable.size()))
+            val length = raw.size() / 2
+            for (var shift: usize = 0; shift < 64; shift += 8) image.writable.push_back((length >> shift) & 255)
+            if (op == "global") return
+            for (i in 0..<8) image.writable.push_back(0)
+            strings.push_back(name)
+            name += ".data"
+        } else if (op != "bytes") throw assembly_error.invalid
+        image.immutable_names.push_back(word_data(name, image.constants.size()))
+        append_raw(image.constants, raw)
+    }
+
+    fun read(source: string, runtime: bool) {
+        var current: word_procedure? = null
+        var start: usize = 0
+        while (start < source.size()) {
+            var end = start
+            while (end < source.size() && source[end] != '\n') end += 1
+            val line = split_words(source, start, end)
+            start = end + 1
+            if (line.fields.empty()) continue
+            val op = line.arg(0)
+            if (op == "end") {
+                if (!current.has_value) throw assembly_error.invalid
+                val procedure = current!!
+                if (runtime) {
+                    routines[procedure.fn.name] = library.size()
+                    library.push_back(procedure)
+                } else image.functions.push_back(procedure.compile())
+                current = null
+            } else if (current.has_value) current!!.body.push_back(line)
+            else if (op == "local" || op == "export") current = word_procedure(line)
+            else this.global(line)
+        }
+        if (current.has_value) throw assembly_error.invalid
+    }
+
+    private fun include_routine(name: string) {
+        if (used.contains(name)) return
+        val index = routines.get(name)
+        if (!index.has_value) throw assembly_error.invalid
+        used[name] = 1
+        val procedure = library[index!!]
+        image.functions.push_back(procedure.compile())
+    }
+
+    private fun initialize(release: bool) {
+        val fn = word_function(".jv.bootstrap.init", false)
+        fn.begin_frame(0)
+        for (name in strings) {
+            fn.address(9, name)
+            fn.address(10, name + ".data")
+            fn.store(10, 9, 8)
+        }
+        if (release) {
+            fn.address(0, ".rt.release")
+            fn.invoke("atexit")
+        }
+        for (name in initializers) fn.invoke(name)
+        fn.end_frame()
+        image.functions.push_back(fn)
+    }
+
+    fun assemble(source: string): byte[] {
+        this.read(source, false)
+        if (image.functions.empty()) throw assembly_error.invalid
+        this.read(word_runtime(), true)
+        // Append dependencies in first-use order, including transitive calls.
+        for (var i: usize = 0; i < image.functions.size(); i += 1) {
+            val fn = image.functions[i]
+            for (ref in fn.references) {
+                if (ref.kind == 2 && ref.name.starts_with(".rt.")) this.include_routine(ref.name)
+            }
+        }
+        val release = used.contains(".rt.alloc")
+        if (release) this.include_routine(".rt.release")
+        this.initialize(release)
+        return image.finish()
+    }
+}

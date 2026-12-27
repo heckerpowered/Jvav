@@ -1,0 +1,5 @@
+fun main(): int {
+    var data: int[16] = {}
+    for (var i = 0; i < 8; i += 1) data[i + 8] = i + 35
+    return data[15]
+}

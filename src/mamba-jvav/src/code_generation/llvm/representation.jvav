@@ -1,0 +1,67 @@
+import std.collections
+import std.io
+
+fun llvm_function.move_bytes(dest: string, source: string, size: usize) {
+    this.module.needs_vectors = true
+    this.out.println("  call void @llvm.memmove.p0.p0.i64(ptr ", dest, ", ptr ", source, ", i64 ", size, ", i1 false)")
+}
+
+// Marshal nested records recursively at their declared byte offsets.
+fun llvm_function.write_bytes(address: string, t: string, value: string) {
+    val record = this.program.record(t)
+    if (!record.has_value || record!!.declaration.kind != record_kind.structure) {
+        this.out.println("  store ", this.program.llvm_type(t), " ", value, ", ptr ", address, ", align 1")
+        return
+    }
+    val layout = this.program.layout(t)
+    if (this.program.native_record(t)) {
+        this.move_bytes(address, value, layout.bytes)
+        return
+    }
+    for (var i: usize = 0; i < record!!.fields.size(); i += 1) {
+        val field = record!!.fields[i]
+        val dst = this.instruction(format("getelementptr i8, ptr ", address, ", i64 ", layout.offsets[i]))
+        this.write_bytes(dst, field.value_type, this.read_value(this.member_address(value, t, i), field.value_type))
+    }
+}
+
+fun llvm_function.read_bytes(address: string, t: string): string {
+    val record = this.program.record(t)
+    if (!record.has_value || record!!.declaration.kind != record_kind.structure) {
+        return this.instruction(format("load ", this.program.llvm_type(t), ", ptr ", address, ", align 1"))
+    }
+    val layout = this.program.layout(t)
+    val result = this.allocate(record!!.llvm_words())
+    if (record!!.managed) this.write_value(result, "uint64", "1")
+    val data = record!!.managed ? this.field_address(result, 1) : result
+    if (this.program.native_record(t)) {
+        this.move_bytes(data, address, layout.bytes)
+        return data
+    }
+    for (var i: usize = 0; i < record!!.fields.size(); i += 1) {
+        val field = record!!.fields[i]
+        val src = this.instruction(format("getelementptr i8, ptr ", address, ", i64 ", layout.offsets[i]))
+        this.write_value(this.member_address(data, t, i), field.value_type, this.read_bytes(src, field.value_type))
+    }
+    return data
+}
+
+fun llvm_function.representation(key: string, args: vector<expression>, target: string): string {
+    val value = this.emit_expression(args[0])
+    if (key == "read_unaligned") return this.read_bytes(value, target)
+    if (key == "write_unaligned") {
+        this.write_bytes(value, args[1].result_type, this.emit_expression(args[1]))
+        return ""
+    }
+    val source = args[0].result_type
+    val from = this.program.llvm_type(source)
+    val to = this.program.llvm_type(target)
+    if (from != "ptr" && to != "ptr") {
+        if (from == to) return value
+        val op = from == "i1" ? "zext" : (to == "i1" ? "trunc" : "bitcast")
+        return this.instruction(format(op, " ", from, " ", value, " to ", to))
+    }
+    val bytes = this.allocate((this.program.layout(source).bytes + 7) / 8)
+    this.write_bytes(bytes, source, value)
+    return this.read_bytes(bytes, target)
+}

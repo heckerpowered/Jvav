@@ -1,0 +1,4 @@
+extern "C" dynamic import "missing.dylib!absent"
+fun f(a: int): int else fallback
+fun fallback(a: int64): int = 42
+fun main(): int = f(42)

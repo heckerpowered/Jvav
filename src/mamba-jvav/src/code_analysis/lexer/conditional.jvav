@@ -1,0 +1,149 @@
+import std.collections
+import std.text.ascii
+
+// This driver always targets its host. Capture the seed compiler's target
+// when building the driver and carry it through subsequent bootstrap stages.
+fun host_darwin(): bool {
+#if target.darwin
+    return true
+#else
+    return false
+#endif
+}
+
+fun host_linux(): bool {
+#if target.linux
+    return true
+#else
+    return false
+#endif
+}
+
+fun host_x86_64(): bool {
+#if target.x86_64
+    return true
+#else
+    return false
+#endif
+}
+
+fun target_condition(name: string_view, release: bool): bool? {
+    if (name == "target.hosted") return true
+    if (name == "target.release") return release
+    if (name == "target.debug") return !release
+    if (name == "target.darwin") return host_darwin()
+    if (name == "target.linux") return host_linux()
+    if (name == "target.posix") return host_linux() || host_darwin()
+    if (name == "target.windows") return !host_linux() && !host_darwin()
+    if (name == "target.x86_64") return host_x86_64()
+    if (name == "target.aarch64") return !host_x86_64()
+    if (name == "target.ios" || name == "target.android" || name == "target.uefi" || name == "target.freestanding" || name == "target.provider") return false
+    if (name == "target.jvm" || name == "target.msil" || name == "target.wasm" || name == "target.vulkan") return false
+    return null
+}
+
+class conditional_group(val start: source_span, val parent_active: bool) {
+    var taken = false
+    var seen_else = false
+}
+
+fun compilation_conditions.define_option(argument: string): string {
+    var end: usize = 0
+    while (end < argument.size() && argument[end] != '=') end += 1
+    val name = string(argument.slice(0, end))
+    val input = condition_parser(condition_tokens(name), this)
+    val key = input.definition_name()
+    if (!input.done || key != name || !input.problem.empty()) return "Invalid definition '" + argument + "', expected NAME or NAME=VALUE"
+    if (end == argument.size()) return this.define(name, condition_value.flag(true))
+    val option = condition_parser(condition_tokens(string(argument.slice(end + 1, argument.size()))), this)
+    val value = option.value()
+    if (!option.problem.empty()) return option.problem
+    return this.define(name, value)
+}
+
+private fun lexer.directive_word(): string {
+    while (is_blank(this.peek())) this.position += 1
+    val begin = this.position
+    while (is_alnum(this.peek()) || this.peek() == '_') this.position += 1
+    return string(this.source.text.slice(begin, this.position))
+}
+
+private fun lexer.definition(input: mut condition_parser, define: bool) {
+    val name = input.definition_name()
+    var value: condition_value? = null
+    if (define) {
+        if (input.done) value = condition_value.flag(true)
+        else {
+            discard input.accept(token_kind.equals)
+            value = input.value()
+        }
+    } else input.require_end()
+    if (input.problem.empty()) input.problem = this.conditions.define(name, value)
+}
+
+private fun lexer.directive_message(name: string, tail: string) {
+    if (tail.empty()) {
+        this.source.report(this.span(), "Expected a diagnostic message after '#" + name + "'")
+        return
+    }
+    var message = tail
+    if (tail[0] == '"') {
+        val input = condition_parser(condition_tokens(tail), this.conditions)
+        message = input.message()
+        if (!input.problem.empty()) {
+            this.source.report(this.span(), input.problem)
+            return
+        }
+    }
+    if (name == "warning") this.source.warn(this.span(), message)
+    else this.source.report(this.span(), message)
+}
+
+fun lexer.directive() {
+    this.position += 1
+    val name = this.directive_word()
+    while (is_blank(this.peek())) this.position += 1
+    val begin = this.position
+    var end = begin
+    while (this.peek() >= 0 && this.peek() != '\r' && this.peek() != '\n') {
+        val c = this.peek()
+        this.position += 1
+        if (!is_blank(c)) end = this.position
+    }
+    val tail = string(this.source.text.slice(begin, end))
+    if (name == "warning" || name == "error") {
+        if (this.active) this.directive_message(name, tail)
+        return
+    }
+    if (name == "if") {
+        this.groups.push_back(conditional_group(source_span(this.start, 1), this.active))
+        if (!this.active) return
+    } else if (name == "elif" || name == "else" || name == "endif") {
+        if (this.groups.empty() || (name != "endif" && this.groups[this.groups.size() - 1].seen_else)) {
+            this.source.report(this.span(), "Unexpected directive '#" + name + "'")
+            return
+        }
+    } else if (!this.active) return
+
+    val input = condition_parser(condition_tokens(tail), this.conditions)
+    if (name == "if" || name == "elif" || name == "else") {
+        val group = this.groups[this.groups.size() - 1]
+        group.seen_else = name == "else"
+        this.active = false
+        if (group.seen_else) input.require_end()
+        if (group.parent_active && !group.taken) {
+            val selected = group.seen_else || input.condition()
+            this.active = selected && input.problem.empty()
+            group.taken = this.active
+        } else if (!group.seen_else) return
+    } else if (name == "endif") {
+        this.active = this.groups.pop_back().parent_active
+        input.require_end()
+    } else if (name == "define" || name == "undef") this.definition(input, name == "define")
+    else this.source.report(this.span(), "Unknown directive '#" + name + "'")
+    if (!input.problem.empty()) this.source.report(this.span(), input.problem)
+}
+
+fun lexer.skip_line() {
+    while (this.peek() >= 0 && this.peek() != '\r' && this.peek() != '\n') this.position += 1
+}

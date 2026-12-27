@@ -1,0 +1,27 @@
+import std.collections
+import std.io
+
+// Both return registers are clobbered. Tying the inputs to the outputs
+// keeps the physical argument registers valid across the transition.
+fun llvm_function.native_syscall(args: vector<expression>): string {
+    val six = args.size() == 7
+    var opcode = ""
+    var constraints = ""
+    if (host_x86_64()) {
+        opcode = host_darwin() ? "syscall\\0A\\09jnc 1f\\0A\\09negq %rax\\0A1:" : "syscall"
+        constraints = "={rax},={rdx},0,{rdi},{rsi},1" + (six ? ",{r10},{r8},{r9}" : "") + ",~{rcx},~{r11},~{memory},~{flags}"
+    } else {
+        opcode = host_darwin() ? "svc #0x80\\0A\\09cneg x0, x0, cs" : "svc #0"
+        constraints = "={x0},={x1}," + (host_darwin() ? "{x16}" : "{x8}") + ",0,1,{x2}" + (six ? ",{x3},{x4},{x5}" : "") + ",~{memory},~{cc}"
+    }
+    val call = string_buffer()
+    call.print("call { i64, i64 } asm sideeffect \"", opcode, "\", \"", constraints, "\"(")
+    for (var i: usize = 0; i < args.size(); i += 1) {
+        val operand = this.emit_expression(args[i])
+        if (i != 0) call.print(", ")
+        call.print("i64 ", operand)
+    }
+    call.print(")")
+    val pair = this.instruction(call.take())
+    return this.instruction("extractvalue { i64, i64 } " + pair + ", 0")
+}

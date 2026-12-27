@@ -1,0 +1,5 @@
+import std.memory
+
+fun upgrade(input: span<view byte>): span<byte> = input
+
+fun main(): int = 42

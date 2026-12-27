@@ -1,0 +1,137 @@
+import std.collections
+
+// A specialization replays the declaration on its original token stream. It
+// shares file spans, never the mutable binding state of another instantiation.
+class template_arguments {
+    val names = vector<string>()
+    val values = vector<string>()
+
+    fun find(name: string): string {
+        var i = names.size()
+        while (i > 0) {
+            i -= 1
+            if (names[i] == name) return values[i]
+        }
+        return ""
+    }
+
+    fun add(name: string, value: string) {
+        names.push_back(name)
+        values.push_back(value)
+    }
+}
+
+class template_header(val stream: token_stream, val start: usize, val outer: template_arguments) {
+    val names = vector<string>()
+    var has_pack = false
+    val variance = vector<int>()
+    val defaults = vector<type_syntax?>()
+    val value_types = vector<type_syntax?>()
+
+    fun replay(args: vector<string>): parser {
+        val p = parser(stream)
+        p.cursor = start
+        for (var i: usize = 0; i < outer.names.size(); i += 1) p.bindings.add(outer.names[i], outer.values[i])
+        for (var i: usize = 0; i < names.size(); i += 1) p.bindings.add(names[i], args[i])
+        return p
+    }
+}
+
+fun parser.template_parameters(start: usize): template_header {
+    val header = template_header(this.input, start, this.bindings)
+    if (!this.accept(token_kind.less)) return header
+    do {
+        var direction = 0
+        if (this.next_kind() == token_kind.identifier && this.accept_word("out")) direction = 1
+        else if (this.next_kind() == token_kind.identifier && this.accept_word("in")) direction = -1
+        header.variance.push_back(direction)
+        if (header.has_pack) this.fail("a parameter pack must be last")
+        val specialized = this.kind == token_kind.true_keyword || this.kind == token_kind.false_keyword || this.kind == token_kind.number
+        val name = specialized ? this.take() : this.expect(token_kind.identifier, "expected a template parameter")
+        header.names.push_back(string(name.text(this.input.source.text)))
+        // Pointer specializations infer the pointee from the matching parameter.
+        while (this.accept(token_kind.star)) {}
+        var t: type_syntax? = null
+        if (this.accept(token_kind.less)) {
+            val nested_names = vector<string>()
+            do {
+                if (this.word("_")) this.fail("expected a template parameter kind")
+                discard this.expect(token_kind.identifier, "expected a template parameter kind")
+                if (this.kind == token_kind.identifier) {
+                    val nested = string(this.current.text(this.input.source.text))
+                    for (earlier in nested_names) if (earlier == nested) this.fail("duplicate type parameter name in template signature")
+                    nested_names.push_back(nested)
+                    discard this.take()
+                }
+            } while (this.accept(token_kind.comma))
+            if (this.accept(token_kind.shift_right)) {
+                header.value_types.push_back(null)
+                header.defaults.push_back(null)
+                return header
+            }
+            discard this.expect(token_kind.greater, "expected '>' after template parameter kind")
+        }
+        if (this.accept(token_kind.colon)) t = this.parse_type("expected a template value type")
+        header.has_pack = this.accept(token_kind.ellipsis)
+        header.value_types.push_back(t)
+        var fallback: type_syntax? = null
+        if (this.accept(token_kind.equals)) fallback = this.parse_type("expected a default template argument")
+        header.defaults.push_back(fallback)
+    } while (this.accept(token_kind.comma))
+    this.close_angle("expected '>' after template parameters")
+    return header
+}
+
+// A comparison followed by a statement must not commit the parser to a call.
+fun parser.has_type_arguments(in_query: bool = false): bool {
+    var depth = 0
+    val tokens = this.input.tokens
+    var parentheses = 0
+    // A query still points at the identifier. Other callers consumed it.
+    var start = this.cursor
+    if (in_query) start += 1
+    for (var i = start; i < tokens.size(); i += 1) {
+        val k = tokens[i].kind
+        if (k == token_kind.open_parenthesis) parentheses += 1
+        if (k == token_kind.close_parenthesis) {
+            if (parentheses == 0) return false
+            parentheses -= 1
+            continue
+        }
+        if (parentheses != 0 || (k == token_kind.greater && i > 0 && tokens[i - 1].kind == token_kind.minus)) continue
+        if (k == token_kind.identifier && tokens[i].text(this.input.source.text) == "operator" && i + 1 < tokens.size() &&
+            (tokens[i + 1].kind == token_kind.greater || tokens[i + 1].kind == token_kind.less)) return false
+        if (k == token_kind.less) depth += 1
+        else if (k == token_kind.greater) depth -= 1
+        else if (k == token_kind.shift_right) depth -= 2
+        else if (k == token_kind.double_pipe || k == token_kind.double_ampersand || k == token_kind.double_equals ||
+            k == token_kind.bang_equals || k == token_kind.semicolon || k == token_kind.open_brace ||
+            k == token_kind.close_brace || k == token_kind.equals || k == token_kind.close_parenthesis) return false
+        if (depth < 0) return false
+        if (depth == 0 && i + 1 < tokens.size()) {
+            val next = tokens[i + 1].kind
+            if (in_query) return next == token_kind.close_parenthesis || next == token_kind.star || next == token_kind.question || next == token_kind.open_bracket
+            if (this.delegation && next == token_kind.identifier) {
+                val suffix = tokens[i + 1].text(this.input.source.text)
+                if (suffix == "requires" || suffix == "ensures") return true
+            }
+            return (this.delegation && (next == token_kind.equals || next == token_kind.open_brace)) || this.line_break_before(i + 1) || next == token_kind.open_parenthesis || next == token_kind.open_bracket || next == token_kind.dot || next == token_kind.close_parenthesis ||
+                next == token_kind.double_ampersand || next == token_kind.double_pipe || next == token_kind.close_brace ||
+                next == token_kind.star || next == token_kind.comma || next == token_kind.end_of_file || next == token_kind.question || next == token_kind.semicolon
+        }
+    }
+    return false
+}
+
+fun parser.alias_declaration(hidden: bool): type_alias {
+    val start = this.cursor
+    val distinct_type = this.word("distinct")
+    discard this.take()
+    val name = this.expect(token_kind.identifier, "expected a type alias name")
+    val patterns = this.template_parameters(start)
+    discard this.expect(token_kind.equals, "expected '=' in the type alias")
+    val t = this.parse_type("expected an alias target", true, true)
+    var header: template_header? = null
+    if (!patterns.names.empty()) header = patterns
+    return type_alias(this.input.source, name, t, distinct_type, header, hidden)
+}

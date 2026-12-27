@@ -1,0 +1,18 @@
+import std.collections
+
+var drops = 0
+class element(val n: int) { ~element() { drops += 1 } }
+
+fun sum(): int {
+    val items = vector<element>()
+    for (i in 1..4) items.push_back(element(i))
+    val second = items.remove_at(1)
+    val first = items.swap_remove(0)
+    if (items.size() != 2 || items[0].n != 4 || items[1].n != 3 || drops != 0) return 1
+    return first.n + second.n + items[0].n + items[1].n
+}
+fun main(): int {
+    val total = sum()
+    if (drops != 4) return 2
+    return total * 4 + 2
+}

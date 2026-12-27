@@ -1,0 +1,23 @@
+import std.serialization
+import std.serialization.json
+import std.serialization.binary
+import std.collections
+import std.memory.buffer
+
+struct packet([json_field(name: "items")] val samples: vector<uint16>, [binary_field(max_length: 3)] val label: string = "")
+struct record(val id: int, [json_field(name: "title", omit_empty: true)] val label: string = "")
+
+fun main(): int {
+    val data = vector<uint16>()
+    data.push_back(258)
+    data.push_back(42)
+    val encoded = binary.encode(packet(data, "猫"), endian: endian.big)
+    val result = binary.decode<packet>(encoded.bytes, endian: endian.big)
+    if (result.samples[0] != 258 || result.label != "猫") return 1
+    try { discard binary.encode(packet(data, "long")); return 2 } catch (binary_error.byte_limit) {}
+    val text = json.encode(record(42, "猫"))
+    if (text != "{\"id\":42,\"title\":\"猫\"}") return 3
+    val value = json.decode<record>(text)
+    if (value.label != result.label || !json.decode<record>("{\"id\":1}").label.empty()) return 4
+    return value.id
+}

@@ -1,0 +1,3 @@
+enum Chain<T> { end, next(value: T, rest: Chain<T>?) }
+fun read(input: Chain<int>): int = 42
+fun main(): int = 42

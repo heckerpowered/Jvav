@@ -1,0 +1,74 @@
+import std.collections
+import std.io
+import std.text
+
+private fun matching_import(a: function_symbol, b: function_symbol): bool {
+    val left = a.declaration
+    val right = b.declaration
+    if (a.result_type != b.result_type || left.parameters.size() != right.parameters.size()) return false
+    if (left.returns_reference != right.returns_reference || left.writable_result != right.writable_result) return false
+    for (var i: usize = 0; i < left.parameters.size(); i += 1) {
+        if (a.locals[i].value_type != b.locals[i].value_type || a.locals[i].indirect != b.locals[i].indirect) return false
+        if (left.parameters[i].by_reference != right.parameters[i].by_reference || left.parameters[i].writable != right.parameters[i].writable) return false
+    }
+    return true
+}
+
+private fun compilation.dynamic_type(t: string): bool {
+    if (text_type(t) || optional_type(t) || t == "exception") return false
+    return this.native_callback_type(t)
+}
+
+fun compilation.check_dynamic_imports() {
+    val symbols = hash_map<string, usize>()
+    // Declarations sharing an export use a single resolver across all files.
+    val libraries = hash_map<string, usize>()
+    val forwards = hash_map<string, usize>()
+    for (var i: usize = 0; i < this.functions.size(); i += 1) {
+        val item = this.functions[i]
+        val fn = item.declaration
+        if (!fn.dynamic_link.has_value) continue
+        val link = fn.dynamic_link!!
+        fn.linkage = format(".dynamic.call.", i)
+        val key = link.library + "!" + link.symbol
+        if (!libraries.contains(link.library)) {
+            libraries[link.library] = this.dynamic_libraries.size()
+            this.dynamic_libraries.push_back(link.library)
+        }
+        if (symbols.contains(key)) {
+            val previous = this.functions[symbols[key]]
+            if (!matching_import(item, previous)) fn.source.report(fn.name.span, "conflicting dynamic import for '" + key + "'")
+            link.resolver = previous.declaration.dynamic_link!!.resolver
+        } else {
+            symbols[key] = i
+            link.library_index = libraries[link.library]
+            link.resolver = format(".dynamic.symbol.", this.dynamic_symbols.size())
+            this.dynamic_symbols.push_back(link)
+        }
+        if (!fn.returns_reference && !this.dynamic_type(item.result_type)) fn.source.report(fn.name.span, "invalid dynamic import result type")
+        for (var p: usize = 0; p < fn.parameters.size(); p += 1) {
+            if (!item.locals[p].indirect && !this.dynamic_type(item.locals[p].value_type)) fn.source.report(fn.parameters[p].name.span, "invalid dynamic import parameter")
+        }
+        val call = link.forwarded_call
+        if (!call.has_value || call!!.binding != reference_kind.function_call) continue
+        val other = this.functions[call!!.symbol]
+        if (!matching_import(item, other) || (other.declaration.dangerous && !fn.dangerous)) fn.source.report(call!!.anchor.span, "incompatible import fallback")
+        forwards[fn.linkage] = call!!.symbol
+    }
+    // Only named forwarding is unconditional. A block may call another
+    // import conditionally and is checked like any other function body.
+    if (forwards.empty()) return
+    val visited = hash_map<string, usize>()
+    for (var i: usize = 0; i < this.functions.size(); i += 1) {
+        var fn = this.functions[i].declaration
+        if (!fn.dynamic_link.has_value) continue
+        while (forwards.contains(fn.linkage)) {
+            if (visited.contains(fn.linkage)) {
+                if (visited[fn.linkage] == i) fn.source.report(fn.name.span, "cycle in dynamic import fallbacks")
+                break
+            }
+            visited[fn.linkage] = i
+            fn = this.functions[forwards[fn.linkage]].declaration
+        }
+    }
+}

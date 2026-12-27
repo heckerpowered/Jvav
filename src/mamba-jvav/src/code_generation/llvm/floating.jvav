@@ -1,0 +1,33 @@
+import std.io
+
+private fun float_opcode(op: token_kind): string = match (op) {
+    token_kind.plus -> "fadd"
+    token_kind.minus -> "fsub"
+    token_kind.star -> "fmul"
+    token_kind.slash -> "fdiv"
+    token_kind.double_equals -> "fcmp oeq"
+    token_kind.bang_equals -> "fcmp une"
+    token_kind.less -> "fcmp olt"
+    token_kind.less_equals -> "fcmp ole"
+    token_kind.greater -> "fcmp ogt"
+    token_kind.greater_equals -> "fcmp oge"
+    else -> ""
+}
+
+fun llvm_function.float_operation(op: token_kind, t: string, left: string, right: string): string {
+    return this.instruction(format(float_opcode(op), " ", t, " ", left, ", ", right))
+}
+
+fun llvm_function.float_conversion(value: string, source: string, target: string): string {
+    val from = this.program.llvm_type(source)
+    val to = this.program.llvm_type(target)
+    if (!floating_type(target)) {
+        val op = signed_integer(target) ? "fptosi" : "fptoui"
+        val name = format("llvm.", op, ".sat.", to, source == "float" ? ".f32" : ".f64")
+        this.module.declare_function(name, to, source)
+        return this.instruction(format("call ", to, " @", name, "(", from, " ", value, ")"))
+    }
+    var op = target == "float" ? "fptrunc" : "fpext"
+    if (!floating_type(source)) op = signed_integer(source) ? "sitofp" : "uitofp"
+    return this.instruction(format(op, " ", from, " ", value, " to ", to))
+}

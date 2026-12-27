@@ -1,0 +1,67 @@
+import std.collections
+
+// Destructuring borrows the source until all projections have been read.
+// Only the selected fields become locals. The enclosing statement releases
+// the original temporary, including any ignored fields.
+fun binder.bind_pattern(pattern: binding_pattern, slot: usize, t: string, writable: bool) {
+    val projections = vector<statement>()
+    val locals = hash_map<string, usize>()
+    this.project_fields(pattern, local_value(pattern.opening, slot, t), writable, locals, projections)
+    pattern.projections = projections
+}
+
+private fun binder.project_fields(pattern: binding_pattern, source: expression, writable: bool, locals: mut hash_map<string, usize>, projections: mut vector<statement>) {
+    val t = source.result_type
+    val record = this.program.record(t)
+    if (t == "<error>") return
+    if (!record.has_value || record!!.declaration.kind != record_kind.structure) {
+        this.report(pattern.opening, "a binding pattern requires a structure")
+        return
+    }
+    val owner = record!!
+    if (!pattern.named && pattern.fields.size() != owner.fields.size()) {
+        this.report(pattern.opening, "wrong number of positional bindings")
+        return
+    }
+    val fields = hash_map<string, usize>()
+    for (var i: usize = 0; i < pattern.fields.size(); i += 1) {
+        val item = pattern.fields[i]
+        val name = item.name
+        val local = this.fn.spelling(name)
+        val field = item.field
+        var position = i
+        if (pattern.named) {
+            val key = this.fn.spelling(field)
+            val index = field_index(owner.fields, key)
+            if (!index.has_value || fields.contains(key)) {
+                this.report(field, "unknown or repeated field '" + key + "' in binding pattern")
+                continue
+            }
+            fields[key] = i
+            position = index!!
+        }
+        if (!item.nested.has_value && local == "_") continue
+        val value = expression(field, expression_form.member(source))
+        value.result_type = this.bind_field(value, owner, position, false)
+        value.bound = true
+        if (item.nested.has_value) {
+            this.project_fields(item.nested!!, value, writable, locals, projections)
+            continue
+        }
+        if (locals.contains(local)) {
+            this.report(name, "repeated name '" + local + "' in binding pattern")
+            continue
+        }
+        locals[local] = i
+        val projection = statement(name, statement_form.variable(name, null, value))
+        this.declare_local(projection, name, value.result_type, writable)
+        projections.push_back(projection)
+    }
+}
+
+fun unpack_argument(pattern: binding_pattern, slot: usize, t: string): statement {
+    val site = pattern.opening
+    val statement_node = statement(site, statement_form.variable(site, null, local_value(site, slot, t)))
+    statement_node.pattern = pattern
+    return statement_node
+}

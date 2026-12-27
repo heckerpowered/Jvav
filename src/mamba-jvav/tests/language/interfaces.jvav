@@ -1,0 +1,12 @@
+class Fruit(val code: int)
+class Apple() : Fruit(40)
+interface Reader<out T> { fun next(): T }
+interface Add { fun number(): int = 2 }
+struct Source : Reader<Apple>, Add {
+    override fun next(): Apple = Apple()
+}
+fun read(input: Reader<Fruit>): int = input.next().code
+fun main(): int {
+    val s = Source()
+    return read(s) + s.number()
+}

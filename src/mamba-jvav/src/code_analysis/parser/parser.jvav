@@ -1,0 +1,369 @@
+import std.collections
+import std.io
+import std.text
+
+enum parse_error { invalid }
+
+class parser(val input: token_stream) {
+    var cursor: usize = 0
+    val bindings = template_arguments()
+    var instance = ""
+    var delegation = false
+    var yielding = false
+    var returns_closure = false
+    private var depth = 0
+
+    // Template replay shares the token stream with the original parse. Keep
+    // the '=' left over from '>=' or '>>=' local to this cursor.
+    private var assignment_suffix = false
+    val current: token get() {
+        val item = input.tokens[cursor]
+        if (!assignment_suffix) return item
+        return token(token_kind.equals, source_span(item.span.offset + item.span.length - 1, 1), 0, false)
+    }
+    val kind: token_kind get() = current.kind
+
+    fun take(): token {
+        val item = current
+        assignment_suffix = false
+        if (item.kind != token_kind.end_of_file) cursor += 1
+        return item
+    }
+
+    fun accept(expected: token_kind): bool {
+        if (kind != expected) return false
+        discard this.take()
+        return true
+    }
+
+    fun fail(message: string) {
+        input.source.report(current.span, message)
+        throw parse_error.invalid
+    }
+
+    fun expect(expected: token_kind, message: string): token {
+        if (kind != expected) this.fail(message)
+        return this.take()
+    }
+
+    fun after_separator(): bool = cursor > 0 && input.tokens[cursor - 1].kind == token_kind.semicolon
+
+    fun starts_iteration(): bool {
+        if (kind != token_kind.identifier) return false
+        val next = input.tokens[cursor + 1]
+        return next.kind == token_kind.identifier && next.text(input.source.text) == "in"
+    }
+
+    fun consumed_span(start: usize): source_span {
+        val last = input.tokens[cursor - 1].span
+        return source_span(start, last.offset + last.length - start)
+    }
+
+    fun next_line(): bool {
+        if (kind == token_kind.end_of_file) return true
+        val previous = current.span
+        val text = input.source.text
+        val end = input.tokens[cursor + 1].span.offset
+        for (var i = previous.offset + previous.length; i < end && i < text.size(); i += 1) {
+            if (text[i] == '\r' || text[i] == '\n') return true
+        }
+        return false
+    }
+
+    fun line_break(): bool = this.line_break_before(cursor)
+
+    fun line_break_before(index: usize): bool {
+        if (index == 0 || index >= input.tokens.size()) return false
+        val previous = input.tokens[index - 1].span
+        val text = input.source.text
+        val end = input.tokens[index].span.offset
+        for (var i = previous.offset + previous.length; i < end && i < text.size(); i += 1) {
+            if (text[i] == '\r' || text[i] == '\n') return true
+        }
+        return false
+    }
+
+    // Recursive descent and subsequent tree walks share a nesting limit.
+    fun enter() {
+        if (depth >= 192) this.fail("syntax nesting limit exceeded")
+        depth += 1
+    }
+
+    fun leave() { depth -= 1 }
+
+    fun word(text: string_view): bool = kind == token_kind.identifier && current.text(input.source.text) == text
+
+    fun accept_word(text: string_view): bool {
+        if (!this.word(text)) return false
+        discard this.take()
+        return true
+    }
+
+    fun next_kind(): token_kind {
+        if (kind == token_kind.end_of_file) return kind
+        return input.tokens[cursor + 1].kind
+    }
+
+    private var pending_close = false
+
+    private fun range_suffix(): bool {
+        for (var i = cursor; i < input.tokens.size(); i += 1) {
+            val k = input.tokens[i].kind
+            if (k == token_kind.close_bracket || k == token_kind.end_of_file) return false
+            if (k == token_kind.range_closed || k == token_kind.range_until) return true
+        }
+        return false
+    }
+
+    private fun computed_argument(): bool {
+        if (kind == token_kind.open_parenthesis) {
+            var level = 0
+            for (var i = cursor; i + 1 < input.tokens.size(); i += 1) {
+                val token = input.tokens[i].kind
+                if (token == token_kind.open_parenthesis) level += 1
+                else if (token == token_kind.close_parenthesis) {
+                    level -= 1
+                    if (level == 0) {
+                        val next = input.tokens[i + 1].kind
+                        if (next == token_kind.minus && i + 2 < input.tokens.size() && input.tokens[i + 2].kind == token_kind.greater) return false
+                        return infix_precedence(next) >= 12
+                    }
+                }
+            }
+        }
+        if (kind == token_kind.identifier && this.next_kind() == token_kind.open_parenthesis) {
+            return !this.word("typeof") && !this.word("bitint") && !this.word("ubitint")
+        }
+        if (kind != token_kind.number && kind != token_kind.identifier) return false
+        val op = this.next_kind()
+        if (op != token_kind.star) return infix_precedence(op) >= 12
+        val following = input.tokens[cursor + 2].kind
+        return following == token_kind.number || following == token_kind.identifier || following == token_kind.open_parenthesis
+    }
+
+    fun type_arguments(args: mut vector<type_syntax>) {
+        discard this.expect(token_kind.less, "expected '<'")
+        do {
+            if (this.computed_argument()) {
+                val arg = type_syntax(current)
+                arg.query = this.parse_expression(12, true)
+                args.push_back(arg)
+            } else if (kind == token_kind.number || kind == token_kind.true_keyword || kind == token_kind.false_keyword ||
+                kind == token_kind.floating_number || kind == token_kind.string_literal || kind == token_kind.minus) {
+                val negative = this.accept(token_kind.minus)
+                if (negative && kind != token_kind.number && kind != token_kind.floating_number) this.fail("expected a numeric template argument")
+                val arg = type_syntax(this.take())
+                if (negative) arg.prefix = "-"
+                args.push_back(arg)
+            } else {
+                val input = this.parse_type("expected a type argument")
+                if (!this.accept(token_kind.ellipsis)) args.push_back(input)
+                else if (input.substitution.starts_with("$pack")) {
+                    val parts = type_parts(input.substitution)
+                    for (var i: usize = 1; i < parts.size(); i += 1) {
+                        val expanded = type_syntax(input.name)
+                        expanded.substitution = parts[i]
+                        args.push_back(expanded)
+                    }
+                } else if (!input.substitution.empty()) this.fail("expected a template parameter pack")
+            }
+        } while (!pending_close && this.accept(token_kind.comma))
+        this.close_angle("expected '>' after type arguments")
+    }
+
+    fun close_angle(message: string) {
+        if (pending_close) pending_close = false
+        else if (kind == token_kind.greater_equals || kind == token_kind.shift_right_equals) {
+            pending_close = kind == token_kind.shift_right_equals
+            assignment_suffix = true
+        } else if (this.accept(token_kind.shift_right)) pending_close = true
+        else discard this.expect(token_kind.greater, message)
+    }
+
+    fun parse_type(message: string, allow_optional: bool = true, allow_range: bool = false): type_syntax {
+        this.enter()
+        if (kind == token_kind.open_parenthesis || kind == token_kind.extern_keyword) {
+            val function_type = this.callable_type(null)
+            this.leave()
+            return function_type
+        }
+        val view_type = this.word("view") && this.next_kind() == token_kind.identifier
+        if (view_type || (this.word("value") && this.next_kind() == token_kind.identifier)) discard this.take()
+        val volatile_type = this.word("volatile") && this.next_kind() == token_kind.identifier
+        if (volatile_type) discard this.take()
+        val query = this.word("typeof") && this.next_kind() == token_kind.open_parenthesis
+        val result = type_syntax(query ? this.current : this.expect(token_kind.identifier, message))
+        if (query) result.query = this.reflection_expression()
+        var name = string(result.name.text(input.source.text))
+        while (this.kind == token_kind.dot && this.next_kind() == token_kind.identifier && this.accept(token_kind.dot)) {
+            result.prefix += name + "."
+            val part = this.expect(token_kind.identifier, "expected a type name")
+            result.projection.push_back(part)
+            name = string(part.text(input.source.text))
+        }
+        if (!result.prefix.empty()) result.substitution = result.prefix + name
+        else result.substitution = bindings.find(name)
+        if ((name == "bitint" || name == "ubitint") && this.accept(token_kind.open_parenthesis)) {
+            if (this.kind == token_kind.number && this.next_kind() == token_kind.close_parenthesis) {
+                val width = this.take().integer_value
+                if (width == 0 || width > 8388608) this.fail("integer width outside the supported range 1..8388608")
+                result.substitution = canonical_type(format(name == "bitint" ? "int" : "uint", width))
+            } else result.width = this.parse_expression(1, true)
+            discard this.expect(token_kind.close_parenthesis, "expected ')' after integer width")
+        }
+        if (kind == token_kind.less && (allow_optional || this.has_type_arguments())) {
+            this.type_arguments(result.arguments)
+        }
+        if (kind == token_kind.dot && this.next_kind() == token_kind.open_parenthesis && allow_optional) {
+            discard this.take()
+            val function_type = this.callable_type(result)
+            this.leave()
+            return function_type
+        }
+        if (!pending_close) {
+            result.read_only = view_type
+            result.is_volatile = volatile_type
+            while (!pending_close && kind == token_kind.star && (allow_optional || this.next_line() ||
+                this.next_kind() == token_kind.star || this.next_kind() == token_kind.close_parenthesis ||
+                (this.next_kind() == token_kind.identifier && input.tokens[cursor + 1].text(input.source.text) == "as") ||
+                this.next_kind() == token_kind.val_keyword || this.next_kind() == token_kind.var_keyword ||
+                this.next_kind() == token_kind.if_keyword || this.next_kind() == token_kind.return_keyword ||
+                this.next_kind() == token_kind.bang_equals || this.next_kind() == token_kind.double_equals ||
+                this.next_kind() == token_kind.double_ampersand || this.next_kind() == token_kind.double_pipe ||
+                this.next_kind() == token_kind.comma || this.next_kind() == token_kind.close_brace ||
+                this.next_kind() == token_kind.end_of_file || this.next_kind() == token_kind.semicolon)) {
+                discard this.take()
+                result.suffix += "*"
+                if (result.fixed_pointer) result.read_only = true
+                result.fixed_pointer = this.accept_word("view")
+            }
+            while (allow_optional || kind == token_kind.open_bracket ||
+                (kind == token_kind.question && (this.next_kind() == token_kind.close_parenthesis ||
+                this.next_kind() == token_kind.open_bracket || this.next_kind() == token_kind.double_ampersand ||
+                this.next_kind() == token_kind.double_pipe || this.next_kind() == token_kind.end_of_file || this.next_line()))) {
+                if (allow_optional && this.accept(token_kind.star)) result.suffix += "*"
+                else if (this.accept(token_kind.question)) {
+                    if (kind != token_kind.open_bracket && kind != token_kind.question && kind != token_kind.coalesce && kind != token_kind.star) {
+                        result.optional = true
+                        break
+                    }
+                    result.suffix += "?"
+                } else if (this.accept(token_kind.coalesce)) result.suffix += "??"
+                else if (this.accept(token_kind.open_bracket)) {
+                    var extent = ""
+                    if (this.range_suffix()) {
+                        if (!allow_range) this.fail("an integer range requires a type alias")
+                        result.lower_bound = this.parse_expression(1, true)
+                        result.open_upper = this.accept(token_kind.range_until)
+                        if (!result.open_upper) discard this.expect(token_kind.range_closed, "expected a range separator")
+                        result.upper_bound = this.parse_expression(1, true)
+                        discard this.expect(token_kind.close_bracket, "expected ']' after integer range")
+                        continue
+                    }
+                    if (kind == token_kind.number) extent = format(this.take().integer_value)
+                    else if (this.word("typeof")) result.extent = this.parse_expression(1, true)
+                    else if (kind == token_kind.identifier) {
+                        val site = this.take()
+                        extent = bindings.find(string(site.text(input.source.text)))
+                        if (extent.empty()) extent = string(site.text(input.source.text))
+                    }
+                    discard this.expect(token_kind.close_bracket, "expected ']' after array extent")
+                    result.suffix += "[" + extent + "]"
+                } else break
+            }
+        }
+        this.leave()
+        return result
+    }
+
+    private fun module_path(importing: bool) {
+        val site = this.expect(token_kind.identifier, "expected an import path")
+        var name = string(site.text(input.source.text))
+        while (this.accept(token_kind.dot)) {
+            val part = this.expect(token_kind.identifier, "expected a name after '.'")
+            name = name + "." + string(part.text(input.source.text))
+        }
+        if (!importing) input.source.scope = name
+        else {
+            input.source.imports.push_back(name)
+            input.source.import_sites.push_back(site.span)
+        }
+    }
+
+    fun parse_into(output: mut declarations) {
+        output.sources.push_back(input.source)
+        val init = initialization(input.source)
+        var imports = true
+        while (kind != token_kind.end_of_file) {
+            if (this.accept(token_kind.semicolon)) continue
+            val start = cursor
+            try {
+                if (imports && input.source.imports.empty() && input.source.scope.empty() && this.accept(token_kind.namespace_keyword)) {
+                    this.module_path(false)
+                    continue
+                }
+                if (imports && this.word("link") && this.next_kind() == token_kind.string_literal) {
+                    discard this.take()
+                    discard this.native_import(false)
+                    continue
+                }
+                if (imports && this.accept(token_kind.import_keyword)) {
+                    if (this.word("C") && this.next_kind() == token_kind.string_literal) this.c_header()
+                    else this.module_path(true)
+                    continue
+                }
+                val attributes = this.annotations()
+                if (imports && attributes.has_value && attributes!!.primitive_marker && attributes!!.items.empty() &&
+                    input.source.imports.empty() && input.source.scope.empty() && this.accept(token_kind.namespace_keyword)) {
+                    this.module_path(false)
+                    continue
+                }
+                imports = false
+                val hidden = this.accept_word("private")
+                if (!hidden) discard this.accept_word("public")
+                if (kind == token_kind.extern_keyword) this.external_declarations(output)
+                else if (this.accept_word("architecture")) this.architecture_declaration(output)
+                else if (this.word("instruction") && this.next_kind() == token_kind.open_parenthesis) output.instructions.push_back(this.instruction_definition())
+                else if (this.word("using") || this.word("distinct")) output.aliases.push_back(this.alias_declaration(hidden))
+                else if (kind == token_kind.enum_keyword) this.enumeration(output, hidden)
+                else if (this.word("concept") && this.next_kind() == token_kind.identifier &&
+                    input.tokens[cursor + 1].text(input.source.text) != "interface") output.predicates.push_back(this.predicate(hidden))
+                else if (kind == token_kind.struct_keyword || this.word("annotation") || this.word("union") || this.word("pack") || this.word("alignas") || this.word("class") || this.word("concept") || this.word("interface") || this.word("abstract") || this.word("final")) this.record(output, hidden, attributes)
+                else if (this.extension_property_prefix()) output.functions.push_back(this.extension_property(hidden))
+                else if (this.starts_function()) {
+                    val fn = this.function("", hidden)
+                    fn.attributes = attributes
+                    if (attributes.has_value) fn.test = attributes!!.test_data
+                    output.functions.push_back(fn)
+                }
+                else {
+                    val item = this.parse_statement()
+                    item.file_private = hidden
+                    init.statements.push_back(item)
+                }
+                if (pending_close) this.fail("unexpected '>'")
+            } catch (parse_error.invalid) {
+                depth = 0
+                pending_close = false
+                assignment_suffix = false
+                if (cursor == start) discard this.take()
+                while (kind != token_kind.end_of_file && kind != token_kind.function_keyword &&
+                    kind != token_kind.pure_keyword && kind != token_kind.enum_keyword &&
+                    kind != token_kind.struct_keyword && !this.word("class")) discard this.take()
+            }
+        }
+        if (!init.statements.empty()) output.initializers.push_back(init)
+    }
+
+    fun starts_function(): bool {
+        if (this.word("naked")) return true
+        return this.word("async") || this.word("constant_time") || this.word("operator") || this.word("explicit") || this.word("virtual") || this.word("override") || this.word("final") || this.word("abstract") ||
+            ((this.word("view") || kind == token_kind.mut_keyword) && this.next_kind() == token_kind.function_keyword) ||
+            kind == token_kind.function_keyword || kind == token_kind.pure_keyword || kind == token_kind.inline_keyword ||
+            kind == token_kind.forceinline_keyword || kind == token_kind.noexcept_keyword || kind == token_kind.noalloc_keyword ||
+            kind == token_kind.nodiscard_keyword || kind == token_kind.noreturn_keyword || kind == token_kind.isolated_keyword ||
+            kind == token_kind.static_keyword || kind == token_kind.consteval_keyword ||
+            ((kind == token_kind.constexpr_keyword || kind == token_kind.unsafe_keyword) && this.next_kind() != token_kind.val_keyword &&
+                this.next_kind() != token_kind.open_brace)
+    }
+}

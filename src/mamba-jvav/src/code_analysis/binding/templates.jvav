@@ -1,0 +1,242 @@
+import std.collections
+import std.io
+import std.text
+
+fun specialized_name(base: string, args: vector<string>): string {
+    if (args.empty()) return base
+    val key = string_buffer()
+    key.print(base, "<")
+    for (var i: usize = 0; i < args.size(); i += 1) {
+        if (i != 0) key.print(",")
+        key.print(args[i])
+    }
+    key.print(">")
+    return key.take()
+}
+
+// Local constexpr names are in the caller's scope. Resolve them before
+// looking up a type or forming the specialization key.
+fun binder.template_argument(arg: type_syntax): string {
+    if (arg.name.kind == token_kind.identifier && arg.substitution.empty() && arg.arguments.empty() && arg.suffix.empty() && !arg.optional && !arg.query.has_value) {
+        val slot = this.lookup(this.fn.spelling(arg.name))
+        if (slot.has_value) {
+            val value = this.symbol.locals[slot!!].constant_value
+            if (value.has_value) {
+                val t = value!!.result_type
+                if (t == "bool") return value!!.constant == 0 ? "false" : "true"
+                if (integer_type(t) && integer_bits(t) <= 64) return signed_integer(t) ? signed_decimal(value!!.signed_constant()) : format(value!!.constant)
+            }
+        }
+    }
+    return this.program.template_argument(this.fn.source, arg)
+}
+
+fun compilation.template_argument(source: source_file, arg: type_syntax): string {
+    if (arg.query.has_value) return range_base(this.resolve_query(source, arg))
+    if (arg.name.kind == token_kind.number) return arg.prefix + format(arg.name.integer_value)
+    if (arg.name.kind == token_kind.floating_number) {
+        val text = string(arg.name.text(source.text))
+        val decimal = decimal_literal()
+        decimal.read(text)
+        val single = text.ends_with("f") || text.ends_with("F")
+        val bits = single ? decimal.encode(23, 127) : decimal.encode(52, 1023)
+        if (!bits.has_value) {
+            source.report(arg.name.span, "floating template argument is out of range")
+            return "<error>"
+        }
+        var value = bits!!
+        if (arg.prefix == "-") value = value | (single ? 2147483648 : 9223372036854775808)
+        return format(single ? "#f" : "#d", value)
+    }
+    if (arg.name.kind == token_kind.string_literal) {
+        val text = arg.name.text(source.text)
+        val decoded = decode_string(text, text.starts_with("u8") ? 3 : 1)
+        if (!decoded.has_value) { source.report(arg.name.span, "invalid string escape"); return "<error>" }
+        val value = decoded!!
+        val digits = "0123456789abcdef"
+        val key = string_buffer()
+        key.print("#s")
+        for (var i: usize = 0; i < value.size(); i += 1) {
+            val code = value[i] as usize
+            key.print(digits[code >> 4], digits[code & 15])
+        }
+        return key.take()
+    }
+    if (arg.name.kind == token_kind.true_keyword || arg.name.kind == token_kind.false_keyword) {
+        return string(arg.name.text(source.text))
+    }
+    if (arg.arguments.empty() && arg.suffix.empty() && !arg.optional && arg.substitution.empty()) {
+        val name = this.type_name(source, string(arg.name.text(source.text)))
+        if (name == "vector" || name == "allocator" || this.type_templates.contains(name)) return name
+    }
+    return this.resolve_type(source, arg)
+}
+
+fun compilation.default_argument(params: template_header, index: usize, known: vector<string>): string {
+    val fallback = params.defaults[index]!!
+    if (fallback.name.kind != token_kind.identifier) return this.template_argument(params.stream.source, fallback)
+    val mapping = deduction(params)
+    mapping.initialize(known)
+    return mapping.hint(this, fallback)
+}
+
+private fun compilation.collect_types(source: source_file, site: token, patterns: template_header?,
+    arguments: vector<type_syntax>): vector<string> {
+    val result = vector<string>()
+    if (patterns.has_value) {
+        val params = patterns!!
+        for (var i: usize = 0; i < params.names.size(); i += 1) {
+            if (i < arguments.size()) result.push_back(this.template_argument(source, arguments[i]))
+            else if (params.defaults[i].has_value) result.push_back(this.default_argument(params, i, result))
+            else {
+                source.report(site.span, "missing template argument '" + params.names[i] + "'")
+                return result
+            }
+        }
+    }
+    if (arguments.size() > result.size()) source.report(site.span, "too many template arguments")
+    return result
+}
+
+private fun alias_literal(name: string): bool {
+    return name == "true" || name == "false" || (!name.empty() && name[0] >= '0' && name[0] <= '9') || primitive(canonical_type(name))
+}
+
+private fun specialized_alias(header: template_header): bool {
+    for (var i: usize = 0; i < header.names.size(); i += 1) {
+        val name = header.names[i]
+        if (alias_literal(name)) return true
+        for (var k: usize = 0; k < i; k += 1) if (header.names[k] == name) return true
+    }
+    return false
+}
+
+private fun alias_score(header: template_header, args: vector<string>): int {
+    if (header.names.size() != args.size()) return -1
+    var score = 0
+    for (var i: usize = 0; i < header.names.size(); i += 1) {
+        val name = header.names[i]
+        if (alias_literal(name)) {
+            if (canonical_type(name) != args[i]) return -1
+            score += 2
+        }
+        for (var k: usize = 0; k < i; k += 1) {
+            if (name != header.names[k]) continue
+            if (args[k] != args[i]) return -1
+            score += 1
+        }
+    }
+    return score
+}
+
+fun compilation.declare_aliases(aliases: vector<type_alias>) {
+    for (decl in aliases) {
+        val name = decl.qualified_name()
+        if (this.alias_names.contains(name)) {
+            val previous = this.aliases[this.alias_names[name]]
+            if (!previous.patterns.has_value || !decl.patterns.has_value ||
+                previous.patterns!!.names.size() != decl.patterns!!.names.size() ||
+                (!specialized_alias(previous.patterns!!) && !specialized_alias(decl.patterns!!))) {
+                decl.source.report(decl.name.span, "duplicate type '" + name + "'")
+            }
+        } else {
+            if (primitive(canonical_type(name)) || this.known_type(name)) decl.source.report(decl.name.span, "duplicate type '" + name + "'")
+            this.alias_names[name] = this.aliases.size()
+        }
+        this.aliases.push_back(decl)
+    }
+}
+
+fun compilation.expand_alias(source: source_file, site: token, name: string, arguments: vector<type_syntax>, usage: type_syntax? = null): string {
+    val decl = this.aliases[this.alias_names[name]]
+    val args = this.collect_types(source, site, decl.patterns, arguments)
+    return this.resolve_alias(source, site, name, args, usage)
+}
+
+fun compilation.resolve_alias(source: source_file, site: token, name: string, args: vector<string>, usage: type_syntax? = null): string {
+    var decl = this.aliases[this.alias_names[name]]
+    if (decl.hidden && decl.source.path != source.path) source.report(site.span, "private type alias '" + name + "'")
+    val key = specialized_name(name, args)
+    if (decl.patterns.has_value) {
+        var best = -1
+        for (item in this.aliases) {
+            if (item.qualified_name() != name || !item.patterns.has_value) continue
+            val score = alias_score(item.patterns!!, args)
+            if (score > best) { best = score; decl = item }
+        }
+        if (best < 0) { source.report(site.span, "no matching type alias specialization"); return "<error>" }
+    }
+    for (item in this.resolving) {
+        if (item == key) {
+            source.report(site.span, "recursive type alias '" + name + "'")
+            return "<error>"
+        }
+    }
+    if (this.resolving.size() >= 64) {
+        source.report(site.span, "type instantiation is too deeply nested")
+        return "<error>"
+    }
+    var target = decl.target
+    if (decl.patterns.has_value) {
+        if (args.size() != decl.patterns!!.names.size()) return "<error>"
+        target = decl.patterns!!.replay(args).alias_declaration(decl.hidden).target
+    }
+    this.resolving.push_back(key)
+    val result = this.resolve_type(decl.source, target)
+    discard this.resolving.pop_back()
+    if (decl.distinct_type && result != "<error>") {
+        if (!numeric_type(result) || range_type(result)) {
+            decl.source.report(decl.name.span, "distinct requires a built-in integer or floating-point type")
+            return "<error>"
+        }
+        return "$distinct<" + result + "," + key + ">"
+    }
+    if (target.fixed_pointer && usage.has_value && usage!!.suffix.empty() && !usage!!.optional) usage!!.fixed_pointer = true
+    return result
+}
+
+fun compilation.instantiate_type(source: source_file, site: token, name: string, arguments: vector<type_syntax>): string {
+    val decl = this.record_templates[this.type_templates[name]]
+    val header = decl.patterns!!
+    val args = this.collect_types(source, site, header, arguments)
+    return this.instantiate_record(source, site, name, args)
+}
+
+fun compilation.instantiate_record(source: source_file, site: token, name: string, args: vector<string>): string {
+    val decl = this.record_templates[this.type_templates[name]]
+    val header = decl.patterns!!
+    if (args.size() != header.names.size()) return "<error>"
+    // A recursive pattern may double a type argument at each step. Check
+    // growth before replaying a declaration or allocating nested signatures.
+    var bytes = name.size()
+    for (arg in args) bytes += arg.size() + 1
+    if (bytes > 65536) {
+        source.report(site.span, "type instantiation exceeds the type name limit")
+        return "<error>"
+    }
+    val key = specialized_name(name, args)
+    if (this.type_names.contains(key)) return key
+    if (this.resolving.size() >= 64) {
+        source.report(site.span, "type instantiation is too deeply nested")
+        return "<error>"
+    }
+    val input = declarations()
+    val p = header.replay(args)
+    p.instance = key
+    if (decl.kind == record_kind.enumeration) p.enumeration(input, decl.hidden)
+    else p.record(input, decl.hidden, decl.attributes)
+    val record = record_symbol(input.types[0], key)
+    // Publish the shell before resolving a field that refers to the enclosing type.
+    record.instantiation = source
+    record.use_site = site
+    record.template_name = name
+    record.type_arguments = args
+    record.linkage = format(".instance.", this.records.size())
+    this.type_names[key] = this.records.size()
+    this.records.push_back(record)
+    this.resolving.push_back(key)
+    this.define_record(record)
+    for (method in input.functions) discard this.declare_function(method)
+    discard this.resolving.pop_back()
+    return key
+}

@@ -1,0 +1,9 @@
+import std.collections
+
+fun first(ref items: vector<int>): ref int = ref items[0]
+fun invalid(items: mut vector<int>): int {
+    val alias = items
+    ref item = first(ref items)
+    alias.reserve(64)
+    return item
+}

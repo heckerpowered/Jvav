@@ -1,0 +1,121 @@
+import std.io
+
+private fun machine_function.save_arguments(clone: bool): string {
+    val parameters = this.symbol.declaration.parameters
+    if (parameters.empty()) return "0"
+    val storage = this.op("call", format(".rt.alloc ", parameters.size() * 8))
+    for (var i: usize = 0; i < parameters.size(); i += 1) {
+        var value = format("s", i)
+        if (clone) {
+            value = this.op("load", format("args ", i * 8))
+            if (parameters[i].owns_argument()) value = this.copy_value(this.symbol.locals[i].value_type, value)
+        }
+        this.out.println("store ", storage, " ", value, " ", i * 8)
+    }
+    return storage
+}
+
+// The public function transfers its arguments into the suspended frame.
+// Only a generator template is cloned. A never-started frame still owns
+// its arguments and must release them on close.
+fun machine_function.emit_frame_start(name: string) {
+    val args = this.save_arguments(false)
+    val clone = this.symbol.producer ? "@.clone." + name : "0"
+    val managed = this.program.managed(this.symbol.element_type)
+    val cleanup = managed ? "@.cleanup.result." + name : "0"
+    this.out.println("call handle std.detail.native.frame_start ", frame_id(this.symbol.frame), " @.resume.", name, " ", args, " ", clone, " @.drop.args.", name, " ", cleanup)
+    this.out.println("return handle")
+    this.out.println("end")
+    if (managed) {
+        this.out.println("local .cleanup.result.", name, " result")
+        this.drop(this.symbol.element_type, "result")
+        this.out.println("return 0")
+        this.out.println("end")
+    }
+    if (this.symbol.producer) {
+        this.out.println("local .clone.", name, " args")
+        val copy = this.save_arguments(true)
+        this.out.println("return ", copy)
+        this.out.println("end")
+    }
+    this.out.println("local .drop.args.", name, " args")
+    val parameters = this.symbol.declaration.parameters
+    var count = parameters.size()
+    while (count > 0) {
+        count -= 1
+        val t = this.symbol.locals[count].value_type
+        if (parameters[count].owns_argument() && this.program.managed(t)) this.drop(t, this.op("load", format("args ", count * 8)))
+    }
+    this.out.println("return 0")
+    this.out.println("end")
+    this.out.println("local .resume.", name, " args")
+    for (var i: usize = 0; i < parameters.size(); i += 1) this.out.println("load s", i, " args ", i * 8)
+}
+
+private fun machine_function.frame_value(task: string, t: string, copy: bool): string {
+    if (t == "void") return "0"
+    val value = this.op("call", "std.detail.native.frame_value " + task + (this.program.managed(t) ? " 1" : " 0"))
+    return this.duplicate(t, value, !copy)
+}
+
+fun machine_function.emit_await(operand: expression, t: string): string {
+    val task = this.emit_expression(operand)
+    this.out.println("call _ std.detail.native.frame_await ", task)
+    this.out.println("call _ std.detail.native.async_result ", task, " ", this.error_address())
+    this.check_error()
+    return this.frame_value(task, t, true)
+}
+
+fun machine_function.emit_yield(item: expression?) {
+    val depth = this.lifetime.temps.size()
+    val value = item.has_value ? this.acquire(item!!, this.emit_expression(item!!)) : "0"
+    this.release_temps(depth, true)
+    val resume = this.label()
+    this.out.println("call closing std.detail.native.frame_yield ", value)
+    this.out.println("zero closing ", resume)
+    this.release_temps(0, false)
+    this.release_locals(0)
+    this.out.println("return 0")
+    this.begin(resume)
+}
+
+fun machine_function.emit_frame_operation() {
+    val op = this.symbol.frame_operation
+    val target = "std.detail.native." + op
+    if (op == "async_any" || op == "async_join") {
+        val tasks = this.save_arguments(false)
+        this.out.println("call result ", target, " ", tasks, " ", this.symbol.declaration.parameters.size())
+    } else if (op == "async_fire_signal" || op == "async_disarm_timer") {
+        this.out.println("call _ ", target, " s0")
+        if (this.symbol.declaration.parameters[0].owns_argument()) this.drop(this.symbol.locals[0].value_type, "s0")
+        this.out.println("return 0")
+        return
+    } else if (op == "async_sleep") this.out.println("call result ", target, " s0")
+    else if (checked_frame_operation(op)) {
+        this.out.println("call result ", target, " self ", this.error_address())
+        this.check_error()
+        if (this.symbol.frame_result()) {
+            val transfer = op != "async_result" && this.program.managed(this.symbol.result_type)
+            if (transfer) {
+                this.out.println("call _ std.detail.native.coroutine_begin_transfer self")
+                this.handler = "failed"
+            }
+            val value = this.frame_value("self", this.symbol.result_type, op == "async_result" || op == "coroutine_result")
+            if (transfer) {
+                this.handler = ""
+                this.out.println("call _ std.detail.native.coroutine_end_transfer self")
+                this.jump("success")
+                this.begin("failed")
+                val error = this.op("load", this.error_address())
+                this.out.println("store ", this.error_address(), " 0")
+                this.out.println("call _ std.detail.native.coroutine_end_transfer self")
+                this.out.println("store ", this.error_address(), " ", error)
+                this.out.println("return 0")
+                this.begin("success")
+            }
+            this.out.println("return ", value)
+            return
+        }
+    } else this.out.println("call result ", target, this.symbol.declaration.has_receiver ? " self" : "")
+    this.out.println(this.symbol.result_type == "void" ? "return 0" : "return result")
+}

@@ -1,0 +1,23 @@
+var events = 0
+
+struct Item(val id: int) {
+    Item(view other: Item) { id = other.id + 1 }
+    Item(move other: Item) { id = other.id + 2 }
+    ~Item() { events = events * 10 + id }
+}
+
+fun unwrap() {
+    val some: Item? = Item(2)
+    val result = move some ?: Item(7)
+}
+
+fun wrap() {
+    val original = Item(0)
+    val result: Item? = move original
+}
+
+fun main(): int {
+    unwrap()
+    wrap()
+    return events
+}

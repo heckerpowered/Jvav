@@ -1,0 +1,35 @@
+// Compile this entry point with the production code_analysis sources only.
+// The parent benchmark times whole processes. Each mode does the same I/O
+// once, then runs five independent passes on the same in-memory input.
+import std.collections
+import std.io.filesystem
+import std.system.command_line
+
+fun main(): int {
+    val args = arguments()
+    if (args.size() < 2) return 2
+    val mode = args[0]
+    if (mode != "read" && mode != "lex" && mode != "parse" && mode != "bind") return 2
+    val texts = vector<string>()
+    for (var i: usize = 1; i < args.size(); i += 1) texts.push_back(file.read_text(args[i]))
+    for (pass in 0..<5) {
+        val sources = vector<source_file>()
+        val input = declarations()
+        for (var i: usize = 0; i < texts.size(); i += 1) {
+            val source = source_file(args[i + 1], texts[i])
+            sources.push_back(source)
+            if (mode == "read") continue
+            val stream = lex(source)
+            if (!source.diagnostics.empty() || stream.tokens.empty()) return 3
+            if (mode == "lex") continue
+            parser(stream).parse_into(input)
+        }
+        if (mode == "bind") {
+            val program = compilation()
+            program.bind(input)
+            if (!program.names.contains("main")) return 4
+        }
+        for (source in sources) if (!source.diagnostics.empty()) return 5
+    }
+    return 0
+}

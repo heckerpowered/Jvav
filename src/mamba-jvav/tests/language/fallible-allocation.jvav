@@ -1,0 +1,21 @@
+import std.memory.allocator
+
+alignas(64) struct Block { var value: uint64 }
+
+fun acquire(n: usize): int* = allocator<int>().try_allocate(n)
+fun main(): int {
+    val pool = allocator<int>()
+    if (!noexcept(pool.try_allocate(2)) || pool.try_allocate(0) != null) return 1
+    if (pool.try_allocate(usize.max_value / sizeof(int) + 1) != null) return 2
+    val blocks = allocator<Block>()
+    val memory = blocks.try_allocate(3)
+    if (memory == null) return 3
+    unsafe { if (memory as uintptr % 64 != 0) return 4 }
+    blocks.deallocate(memory, 3)
+    val p = acquire(4)
+    if (p == null) return 5
+    p[3] = 42
+    val result = p[3]
+    pool.deallocate(p, 4)
+    return result
+}

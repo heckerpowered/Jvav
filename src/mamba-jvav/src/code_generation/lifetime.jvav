@@ -1,0 +1,120 @@
+import std.collections
+
+// Each entry names a live owner in the generated procedure. Locals are
+// reloaded at exit because an assignment may have replaced the original value.
+enum ownership_phase { available, pending, transferred }
+class temporary_owner(val value: string, val value_type: string) {
+    var phase = ownership_phase.available
+    var saved_slot: usize = usize.max_value
+}
+class lifetime_stack {
+    val locals = vector<usize>()
+    val temps = vector<temporary_owner>()
+    var partial: record_symbol? = null
+    var handler_depth: usize = 0
+    var handler_temps: usize = 0
+
+    // If evaluating a later argument fails, earlier arguments are still
+    // owned by the caller. Transfer them only when entering the callee.
+    fun hand_off(arguments: vector<usize>) {
+        for (index in arguments) temps[index].phase = ownership_phase.transferred
+    }
+
+    fun own_parameters(program: compilation, symbol: function_symbol) {
+        val parameters = symbol.declaration.parameters
+        for (var i: usize = 0; i < parameters.size(); i += 1) {
+            if (parameters[i].owns_argument() && program.managed(symbol.locals[i].value_type)) locals.push_back(i)
+        }
+    }
+
+    // A staged operand is loaded under a different IR name at its use site.
+    // Keep its original owner live until the final call can take ownership.
+    fun save_operand(slot: usize, value: string) {
+        if (temps.empty()) return
+        val item = temps[temps.size() - 1]
+        if (item.phase == ownership_phase.available && item.value == value) item.saved_slot = slot
+    }
+
+    fun take_operand(node: expression): bool {
+        if (!node.implicit_local || !node.move_value) return false
+        var i = temps.size()
+        while (i > 0) {
+            i -= 1
+            val item = temps[i]
+            if (item.phase != ownership_phase.available || item.saved_slot != node.symbol || item.value_type != node.result_type) continue
+            item.phase = ownership_phase.transferred
+            return true
+        }
+        return false
+    }
+
+    fun consume(value: string): bool {
+        if (temps.empty() || temps[temps.size() - 1].phase != ownership_phase.available || temps[temps.size() - 1].value != value) return false
+        discard temps.pop_back()
+        return true
+    }
+
+    fun restore(depth: usize) {
+        while (locals.size() > depth) discard locals.pop_back()
+    }
+}
+
+// Argument evaluation and callbacks can replace a receiver's original slot.
+fun compilation.hold_receiver(node: expression, caller: function_symbol): bool {
+    if (!node.is_location() || node.produces_owner() || node.binding == reference_kind.receiver) return false
+    if (node.binding == reference_kind.local) {
+        val local = caller.locals[node.symbol]
+        if (!local.writable && !local.indirect) return false
+    }
+    val record = this.record(node.result_type)
+    return record.has_value && record!!.declaration.kind == record_kind.reference && this.managed(node.result_type)
+}
+
+fun expression.produces_owner(): bool {
+    if (this.yields_address) return false
+    if (this.lowered.has_value) return this.lowered!!.produces_owner()
+    val form = this.form
+    if (this.binding == reference_kind.function_value || this.binding == reference_kind.invocation) return true
+    if (form is expression_form.await_value) return true
+    if (form is expression_form.unwrap) return form.operand.produces_owner()
+    if (this.binding == reference_kind.intrinsic && (this.text == "collection" || this.text == "pop_back" || this.text == "remove_at" || this.text == "swap_remove")) return true
+    if (form is expression_form.safe_access || form is expression_form.array_literal || form is expression_form.loop_value || form is expression_form.block_value) return true
+    if (form is expression_form.selection || form is expression_form.fallback || form is expression_form.conditional || form is expression_form.attempt_value) return true
+    if (form is expression_form.binary && (this.anchor.kind == token_kind.double_pipe || this.anchor.kind == token_kind.double_ampersand)) return false
+    return this.binding == reference_kind.erased_value || this.binding == reference_kind.slice_value || this.binding == reference_kind.variant || this.binding == reference_kind.constructor || this.binding == reference_kind.function_call
+}
+
+fun expression.own_field(): bool {
+    if (this.binding != reference_kind.field) return false
+    val target = this.form
+    if (target is expression_form.member) return target.receiver.binding == reference_kind.receiver
+    return target is expression_form.name
+}
+
+fun expression.owned_argument(fn: function_declaration, position: usize): bool {
+    if (this.binding == reference_kind.constructor) return true
+    if (fn.external) return false
+    for (var i: usize = 0; i < fn.parameters.size(); i += 1) {
+        if (this.arguments_in_order[i] == position) return fn.parameters[i].owns_argument()
+    }
+    return false
+}
+
+// The record prefix holds a reference count. A constructor with branches
+// can establish a different destruction order on each path. Only these
+// objects need a count, a sequence of field ordinals and membership flags.
+fun record_symbol.allocation_words(): usize {
+    var count = this.fields.size()
+    if (this.native_layout.has_value) {
+        val words = (this.native_layout!!.bytes + 7) / 8
+        if (words > count) count = words
+    }
+    if (this.has_payload) {
+        var words: usize = 2
+        for (item in this.variants) if (item.fields.size() + 2 > words) words = item.fields.size() + 2
+        return words
+    }
+    if (this.ordered_fields) return 2 + 3 * count
+    if (this.managed) return 1 + count
+    return count == 0 ? 1 : count
+}

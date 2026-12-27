@@ -1,0 +1,11 @@
+import std.math
+import std.collections
+fun main(): int {
+    val mask = bit_set(65)
+    mask.set(0)
+    mask.set(64)
+    if (mask.count() != 2 || (-2.5f).abs() != 2.5f) return 1
+    val values = hash_map<int, int>()
+    values[41] = pow(2, 5)
+    return values[41] + midpoint(9, 11)
+}

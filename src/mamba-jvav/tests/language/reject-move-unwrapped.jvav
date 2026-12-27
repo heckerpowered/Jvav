@@ -1,0 +1,6 @@
+struct Item(val id: int)
+
+fun invalid() {
+    val value: Item? = Item(42)
+    val copy = move value!!
+}

@@ -1,0 +1,5 @@
+fun apply(f: (int) -> int) = f(41)
+fun apply(f: (bool) -> bool) = 42
+fun next(x: int) = x + 1
+fun next(x: bool) = !x
+fun main(): int = apply(next)

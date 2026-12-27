@@ -1,0 +1,14 @@
+interface Value { fun read(): int }
+class Left(val n: int) : Value { override fun read(): int = n }
+class Right(val n: int) : Value { override fun read(): int = n }
+
+fun next(): Value = Right(22)
+
+fun main(): int {
+    var x: Value = Left(20)
+    if (x !is Left) return 1
+    val first = x.read()
+    x = next()
+    if (x !is Right) return 2
+    return first + x.read()
+}

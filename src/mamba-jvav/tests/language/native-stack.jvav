@@ -1,0 +1,11 @@
+import std.intrinsic.aarch64
+
+unsafe naked fun twice(x: int64): int64 {
+    sub(sp, sp, 16)
+    str(x0, [sp, 8])
+    ldr(x1, [sp, 8])
+    add(x0, x0, x1)
+    add(sp, sp, 16)
+    ret()
+}
+fun main(): int { unsafe { return twice(21) as int } }

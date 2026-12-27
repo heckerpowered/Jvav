@@ -1,0 +1,33 @@
+import std.collections
+import std.io
+
+fun llvm_module.wide_constant(text: string, t: string): string {
+    val key = owned_text(t) + text
+    val existing = this.wide_strings.get(key)
+    if (existing.has_value) return format("@jv.wide.", existing!!)
+    val id = this.wide_strings.size()
+    this.wide_strings[key] = id
+    val code = this.program.llvm_type(sequence_element(t))
+    val units = decode_units(text, t).units
+    this.globals.print("@jv.units.", id, " = private constant [", units.size(), " x ", code, "] [")
+    for (var i: usize = 0; i < units.size(); i += 1) {
+        if (i != 0) this.globals.print(", ")
+        this.globals.print(code, " ", units[i])
+    }
+    this.globals.println("]")
+    this.globals.println("@jv.wide.", id, " = private constant { i64, ptr } { i64 ", units.size(), ", ptr @jv.units.", id, " }")
+    return format("@jv.wide.", id)
+}
+
+// Byte-oriented runtime operations borrow a descriptor with a scaled length.
+// The original string and every view exposed to Jvav count code units.
+fun llvm_function.text_scale(n: string, t: string, bytes: bool): string {
+    if (narrow_text(t)) return n
+    return this.instruction(format(bytes ? "mul i64 " : "udiv i64 ", n, ", ", text_unit_size(t)))
+}
+
+fun llvm_function.scaled_text(value: string, t: string, bytes: bool): string {
+    if (narrow_text(t)) return value
+    val n = this.text_scale(this.read_value(value, "uint64"), t, bytes)
+    return this.text_view(this.read_value(this.field_address(value, 1), "void*"), n)
+}

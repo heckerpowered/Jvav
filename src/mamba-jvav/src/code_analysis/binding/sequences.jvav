@@ -1,0 +1,92 @@
+import std.collections
+import std.io
+import std.text
+
+fun compatible_bytes(a: string, b: string): bool = (a == "uint8" || a == "byte") && (b == "uint8" || b == "byte")
+
+fun span_type(t: string): bool = t.starts_with("std.memory.span<") && t.ends_with(">")
+fun span_element(t: string): string = string(t.slice(16, t.size() - 1))
+fun array_type(t: string): bool = t.ends_with("]")
+fun pointer_type(t: string): bool = t.ends_with("*")
+fun pointed_type(t: string): string = string(t.slice((t.starts_with("view ") ? 5 : 0) as usize, t.size() - 1))
+
+private fun extent_position(t: string): usize {
+    var i = t.size()
+    while (i > 0) {
+        i -= 1
+        if (t[i] == '[') return i
+    }
+    return 0
+}
+
+fun array_element(t: string): string = string(t.slice(0, extent_position(t)))
+
+fun array_extent(t: string): usize {
+    var n: usize = 0
+    for (var i = extent_position(t) + 1; i + 1 < t.size() && i < t.size(); i += 1) {
+        if (t[i] < '0' || t[i] > '9' || n > 214748364) return usize.max_value
+        n = n * 10 + (t[i] as usize) - 48
+    }
+    return n
+}
+
+fun sequence_element(t: string): string {
+    if (span_type(t)) return span_element(t)
+    if (narrow_text(t)) return "char8"
+    if (t == "string16" || t == "string16_view") return "char16"
+    if (t == "string32" || t == "string32_view") return "char32"
+    if (array_type(t)) return array_element(t)
+    return vector_element(t)
+}
+
+fun storage_bytes(t: string): usize {
+    if (nominal(t)) return storage_bytes(underlying(t))
+    if (t == "bool") return 1
+    if (t == "float") return 4
+    val width = integer_bits(t)
+    if (width <= 0) return 8
+    if (width <= 8) return 1
+    if (width <= 16) return 2
+    if (width <= 32) return 4
+    if (width <= 64) return 8
+    return aligned_size((width as usize + 7) / 8, 16)
+}
+
+fun binder.array_constructor(node: expression, callee: expression, args: vector<expression>): string {
+    val element = this.program.type_key(this.fn.source, callee.anchor, callee.type_arguments, callee.substitution)
+    if ((!numeric_type(element) && element != "bool") || args.size() != 1 ||
+        (!args[0].argument_name.empty() && args[0].argument_name != "length")) {
+        this.report(node.anchor, "expected a scalar array and one length argument")
+        return "<error>"
+    }
+    val count = args[0]
+    val t = this.bind_expression(count)
+    if (t == "int" && count.fold_constant() && (count.constant & 0x80000000) != 0) this.report(count.anchor, "negative array length")
+    return this.intrinsic(node, "array_allocate", element + "[]", args, t == "int" ? t : "uint64")
+}
+
+fun binder.array_literal(node: expression, elements: vector<expression>): string {
+    val expected = optional_type(node.expected_type) ? optional_element(node.expected_type) : node.expected_type
+    if (callable(expected)) return this.implicit_closure(node, elements)
+    val annotated = array_type(expected)
+    var element = annotated ? array_element(expected) : ""
+    if (annotated && !expected.ends_with("[]")) {
+        if (elements.size() != array_extent(expected) && !elements.empty()) {
+            this.report(node.anchor, "wrong number of elements for " + expected)
+        }
+    } else if (elements.empty()) {
+        this.report(node.anchor, "empty initializer requires a fixed-size array")
+        return "<error>"
+    }
+    for (arg in elements) {
+        if (annotated) arg.expected_type = element
+        val t = this.bind_expression(arg)
+        if (element.empty()) element = t
+        else if (!annotated && t != element && numeric_type(t) && numeric_type(element)) {
+            if (floating_type(t) || (integer_type(element) && integer_bits(t) > integer_bits(element))) element = t
+        }
+    }
+    if (element == "null" || element == "void") this.report(node.anchor, "expected an array element type")
+    for (arg in elements) this.require_type(arg, arg.result_type, element, "the array element")
+    return annotated ? expected : element + "[]"
+}

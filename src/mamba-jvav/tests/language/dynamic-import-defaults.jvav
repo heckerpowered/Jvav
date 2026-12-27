@@ -1,0 +1,12 @@
+var calls = 0
+fun side_effect(): int { calls += 1; return 21 }
+extern "C" dynamic import? "libSystem.B.dylib!jvav_missing"
+fun absent(n: int = side_effect()): int
+extern "C" dynamic import "libSystem.B.dylib!jvav_missing"
+fun twice(n: int = side_effect()): int else { return n + n }
+
+fun main(): int {
+    if ((absent?.() ?: 0) != 0 || calls != 0) return 1
+    val amount = twice()
+    return calls == 1 ? amount : 2
+}

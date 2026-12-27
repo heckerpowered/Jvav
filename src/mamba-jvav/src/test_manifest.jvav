@@ -1,0 +1,36 @@
+import std.io
+
+private fun quoted_reason(text: string): string {
+    val out = string_buffer()
+    val digits = "0123456789abcdef"
+    var start: usize = 0
+    for (var i: usize = 0; i < text.size(); i += 1) {
+        val c = text[i] as usize
+        if (c >= 32 && c != 34 && c != 92) continue
+        out.print(text.slice(start, i))
+        if (c < 32) out.print("\\u00", digits[c >> 4], digits[c & 15])
+        else out.print('\\', text[i])
+        start = i + 1
+    }
+    out.print(text.slice(start, text.size()))
+    return out.take()
+}
+
+// The manifest order is the same as the executable's numeric dispatch table.
+fun compilation.test_manifest(): string {
+    val out = string_buffer()
+    out.print("[")
+    var comma = false
+    for (test in this.tests) {
+        if (comma) out.print(",")
+        val fn = test.declaration
+        val attributes = fn.test!!
+        out.print("{\"name\":\"", fn.qualified_name(), "\"")
+        if (attributes.ignore_reason.has_value) out.print(",\"ignore\":\"", quoted_reason(attributes.ignore_reason!!), "\"")
+        if (attributes.timeout_ms > 0) out.print(",\"timeout\":", attributes.timeout_ms)
+        out.print("}")
+        comma = true
+    }
+    out.print("]")
+    return out.take()
+}

@@ -1,0 +1,2 @@
+class Parent<T>() { fun convert<U>(x: U, y: T): int = 1 }
+class Child() : Parent<int>() { fun convert<V>(value: V, extra: int): int = 2 }

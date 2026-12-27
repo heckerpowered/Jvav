@@ -1,0 +1,531 @@
+import std.collections
+import std.io
+import std.text
+
+private fun machine_function.payload(t: string): bool {
+    val record = this.program.record(t)
+    return record.has_value && record!!.has_payload
+}
+
+fun machine_function.variant(node: expression, t: string, args: vector<expression>): string {
+    val tag = format(node.symbol)
+    if (!this.payload(t)) return tag
+    val managed = this.program.managed(t)
+    val storage = this.op("call", format(".rt.alloc ", (args.size() + (managed ? 2 : 1)) * 8))
+    if (managed) this.out.println("store ", storage, " 1")
+    val ptr = managed ? this.op("add", storage + " 8") : storage
+    this.out.println("store ", ptr, " ", tag)
+    val values = vector<string>()
+    val pending = vector<usize>()
+    for (arg in args) values.push_back(this.argument(arg, true, pending))
+    this.lifetime.hand_off(pending)
+    for (var i: usize = 0; i < args.size(); i += 1) {
+        val value = values[node.arguments_in_order[i]]
+        this.out.println("store ", ptr, " ", value, " ", (i + 1) * 8)
+    }
+    return ptr
+}
+
+fun machine_function.tag(node: expression): string {
+    val value = this.emit_expression(node)
+    return this.payload(node.result_type) ? this.op("load", value) : value
+}
+
+fun machine_function.selection(node: expression, subject: expression, arms: vector<match_arm>, otherwise: expression?): string {
+    val t = subject.result_type
+    val info = this.program.record(t)
+    val payload = info.has_value && info!!.has_payload
+    val place = subject.binding == reference_kind.local || subject.binding == reference_kind.global_binding ||
+        subject.binding == reference_kind.field
+    val location = place ? this.address(subject) : this.emit_expression(subject)
+    val end = this.label()
+    for (arm in arms) {
+        // A failed guard may have replaced the subject through a reference.
+        val value = place ? this.op("load", location) : location
+        val tag = payload ? this.op("load", value) : value
+        val selected = this.label()
+        val next = this.label()
+        for (item in arm.labels) {
+            var equal = ""
+            if (item.binding == reference_kind.variant) {
+                equal = this.operation(token_kind.double_equals, "int", tag, format(item.symbol))
+            } else if (item.range_end.has_value) {
+                val lower = this.operation(token_kind.greater_equals, t, value, this.emit_expression(item))
+                val op = item.closed_range ? token_kind.less_equals : token_kind.less
+                val upper = this.operation(op, t, value, this.emit_expression(item.range_end!!))
+                equal = this.operation(token_kind.ampersand, "bool", lower, upper)
+            } else equal = this.operation(token_kind.double_equals, t, value, this.emit_expression(item))
+            val more = this.label()
+            this.branch(equal, selected, more)
+            this.begin(more)
+        }
+        this.jump(arm.pattern.has_value ? selected : next)
+        this.begin(selected)
+        if (arm.pattern.has_value) {
+            this.store(arm.first_slot, value)
+            for (projection in arm.pattern!!.projections) {
+                val binding = projection.form
+                if (binding is statement_form.variable) this.store(projection.local_slot, this.emit_expression(binding.initializer))
+            }
+        }
+        if (arm.payload.has_value) {
+            this.store(arm.first_slot, value)
+            val fields = arm.payload!!.fields
+            for (var i: usize = 0; i < fields.size(); i += 1) {
+                val field = this.op("load", format(value, " ", (i + 1) * 8))
+                this.store(arm.first_slot + i + 1, field)
+            }
+        }
+        if (arm.guard.has_value) {
+            val body = this.label()
+            this.branch(this.arm_value(arm.guard!!), body, next)
+            this.begin(body)
+        }
+        val result = this.arm_value(arm.value)
+        if (!node.statement_match) this.store(node.symbol, result)
+        this.jump(end)
+        this.begin(next)
+    }
+    if (otherwise.has_value) {
+        val result = this.arm_value(otherwise!!)
+        if (!node.statement_match) this.store(node.symbol, result)
+        this.jump(end)
+    } else if (node.statement_match) this.jump(end)
+    else this.out.println("trap")
+    this.begin(end)
+    return node.statement_match ? "" : this.op("move", format("s", node.symbol))
+}
+
+private fun machine_function.output(key: string, base: string, args: vector<expression>): string {
+    val buf = base.empty() ? this.op("call", ".rt.alloc 24") : base
+    var fd = "1"
+    // A nested argument can write to the same buffer.
+    val values = vector<string>()
+    for (arg in args) values.push_back(this.emit_expression(arg))
+    for (var i: usize = 0; i < args.size(); i += 1) {
+        val arg = args[i]
+        val value = values[i]
+        val t = arg.result_type
+        if (t == "stream" || t == "std.system.stream") fd = value
+        else if (t == "output_file") fd = this.op("load", value)
+        else if (t == "char8") this.out.println("call _ .rt.ch ", buf, " ", value)
+        else if (integer_type(t)) {
+            if (t == "int" || t == "uint64") this.out.println("call _ .rt.decimal ", buf, " ", value, t == "int" ? " 1" : " 0")
+            else {
+                val wide = this.convert(value, t, "uint64")
+                this.out.println("call _ .rt.integer ", buf, " ", wide, signed_integer(t) ? " 1" : " 0")
+            }
+        } else {
+            val text = t == "bool" ? this.op("choose", value + " @.true @.false") : value
+            this.out.println("call _ .rt.append ", buf, " ", text)
+        }
+    }
+    if (key == "println" || key == "buffer_println") this.out.println("call _ .rt.ch ", buf, " 10")
+    if (key == "format") return buf
+    if (!base.empty()) return "1"
+    return this.op("call", format(".rt.write ", fd, " ", buf))
+}
+
+private fun machine_function.assertion(node: expression, args: vector<expression>): string {
+    var ok = "0"
+    if (!args.empty()) {
+        val first = this.emit_expression(args[0])
+        if (node.text == "assert_true") ok = first
+        else if (node.text == "assert_false") ok = this.op("xor", first + " 1")
+        else {
+            val op = node.text == "assert_equals" ? token_kind.double_equals : token_kind.bang_equals
+            ok = this.operation(op, args[0].result_type, first, this.emit_expression(args[1]))
+        }
+    }
+    val passed = this.label()
+    val failed = this.label()
+    this.branch(ok, passed, failed)
+    this.begin(failed)
+    this.raise_code(format(node.constant))
+    this.begin(passed)
+    return "0"
+}
+
+fun machine_function.text_view(pointer: string, length: string): string {
+    val view = this.op("call", ".rt.alloc 16")
+    this.out.println("store ", view, " ", length)
+    this.out.println("store ", view, " ", pointer, " 8")
+    return view
+}
+
+private fun machine_function.intrinsic(node: expression, receiver: expression?, args: vector<expression>, t: string): string {
+    val key = node.text
+    if (key == "fail" || key.starts_with("assert_")) return this.assertion(node, args)
+    if (key == "syscall") {
+        val values = string_buffer()
+        for (arg in args) {
+            val input = this.emit_expression(arg)
+            values.print(input, " ")
+        }
+        return this.op("syscall", values.take())
+    }
+    if (key == "fastfail") {
+        this.out.println("trap")
+        this.current_block = ""
+        return ""
+    }
+    if (key == "__fence" || key.starts_with("__atomic_")) return this.atomic_call(key, args)
+    if (key == "address_of") {
+        val record = this.program.record(args[0].result_type)
+        if (record.has_value && (record!!.declaration.kind == record_kind.reference || this.program.native_record(args[0].result_type))) return this.emit_expression(args[0])
+        return this.address(args[0])
+    }
+    if (key == "assume") return ""
+    if (key == "bit_cast" || key == "bit_cast_unchecked" || key == "read_unaligned" || key == "write_unaligned") return this.representation(key, args, t)
+    if (key == "allocator") return "0"
+    if (key == "stderr") return "2"
+    if (key == "stdout") return "1"
+    // A scoped cursor needs a lock after the revision and owner count.
+    if (key == "collection") {
+        for (arg in args) discard this.emit_expression(arg)
+        if (this.program.scoped_vectors.contains(t)) return this.op("call", ".rt.alloc 48")
+        return this.op("call", ".rt.alloc 40")
+    }
+    if (key == "buffer") return this.op("call", ".rt.alloc 24")
+    val member = receiver.has_value && !key.starts_with("file.")
+    val base = member ? this.emit_expression(receiver!!) : ""
+    if (receiver.has_value && vector_type(receiver!!.result_type)) {
+        val collection = receiver!!.result_type
+        if (key == "finish_iteration") {
+            this.consume_prefix(base, this.emit_expression(args[0]), vector_element(collection))
+            this.out.println("store ", base, " 0 40")
+            return ""
+        }
+        this.check_vector_access(collection, base)
+        if (key == "vector_data") return this.op("load", base + " 8")
+        if (key == "begin_iteration") {
+            this.out.println("store ", base, " 1 40")
+            return this.op("load", base)
+        }
+    }
+    if (key == "io_storage" || key == "string_storage") {
+        val capacity = this.emit_expression(args[0])
+        val dest = this.emit_expression(args[1])
+        val storage = this.op("call", ".rt.alloc " + capacity)
+        if (key == "string_storage") {
+            this.out.println("store ", dest, " ", this.text_view(storage, capacity))
+            return storage
+        }
+                this.out.println("store ", dest, " ", storage)
+        val owner = this.label()
+        this.allocate_record(this.program.record(t)!!, owner)
+        return owner
+    }
+    if (key == "string_range") {
+        val pointer = this.emit_expression(args[0])
+        val length = this.emit_expression(args[1])
+        return this.text_view(pointer, length)
+    }
+    if (key == "array_span" || key == "text_bytes") {
+        val array = key == "text_bytes" ? base : this.emit_expression(args[0])
+        val result = this.op("call", ".rt.alloc 16")
+        this.out.println("store ", result, " ", this.op("load", array + " 8"))
+        val count = this.op("load", array)
+        this.out.println("store ", result, " ", key == "text_bytes" ? this.text_scale(count, receiver!!.result_type, true) : count, " 8")
+        return result
+    }
+    if (key == "subspan") {
+        val a = this.emit_expression(args[0])
+        val b = this.emit_expression(args[1])
+        val first = node.arguments_in_order[0] == 0 ? a : b
+        val count = node.arguments_in_order[0] == 0 ? b : a
+        val size = this.op("load", base + " 8")
+        this.guard(this.op("ugt", first + " " + size))
+        this.guard(this.op("ugt", count + " " + this.op("sub", size + " " + first)))
+        val start = this.scaled_address(this.op("load", base), first, span_element(receiver!!.result_type))
+        val result = this.op("call", ".rt.alloc 16")
+        this.out.println("store ", result, " ", start)
+        this.out.println("store ", result, " ", count, " 8")
+        return result
+    }
+    if (key == "swap_at") {
+        val first = this.emit_expression(args[0])
+        val second = this.emit_expression(args[1])
+        val sequence = receiver!!.result_type
+        val element = vector_element(sequence)
+        val left = this.element(indexed_target(base, sequence, first, "uint64"), false)
+        val right = this.element(indexed_target(base, sequence, second, "uint64"), false)
+        if (this.program.native_record(element) || integer_bits(element) > 64) {
+            val saved = this.op("call", format(".rt.alloc ", this.program.memory_stride(element)))
+            this.write_bytes(saved, 0, element, left)
+            this.write_bytes(left, 0, element, right)
+            this.write_bytes(right, 0, element, saved)
+        } else {
+            val access = element_access(sequence)
+            val saved = this.op("load", left + access)
+            this.out.println("store ", left, " ", this.op("load", right + access), access)
+            this.out.println("store ", right, " ", saved, access)
+        }
+        return "0"
+    }
+    if (key == "array_allocate") {
+        val count = this.convert(this.emit_expression(args[0]), args[0].result_type, "uint64")
+        val stride = this.program.memory_stride(array_element(t))
+        this.guard(this.op("ugt", count + " " + format((usize.max_value >> 1) / stride)))
+        val data = this.op("call", ".rt.alloc " + this.op("mul", format(count, " ", stride)))
+        val array = this.op("call", ".rt.alloc 24")
+        this.out.println("store ", array, " ", count)
+        this.out.println("store ", array, " ", data, " 8")
+        return array
+    }
+    if (key == "allocate") {
+        val count = this.emit_expression(args[0])
+        val stride = this.program.memory_stride(pointed_type(node.result_type))
+        this.guard(this.op("ugt", format(count, " ", usize.max_value / stride)))
+        val size = this.op("mul", format(count, " ", stride))
+        return this.op("call", ".rt.alloc " + size)
+    }
+    if (key == "drop_trivial_tail") {
+        val end = this.emit_expression(args[0])
+        val size = this.op("load", base)
+        this.guard(this.op("ugt", end + " " + size))
+        val removed = this.op("sub", size + " " + end)
+        val version = this.op("load", base + " 24")
+        this.out.println("store ", base, " ", this.op("add", version + " " + removed), " 24")
+        this.out.println("store ", base, " ", end)
+        return ""
+    }
+    if (key == "replace_words") {
+        val data = this.emit_expression(args[0])
+        val count = this.emit_expression(args[1])
+        this.out.println("store ", base, " ", data, " 8")
+        this.out.println("store ", base, " ", count, " 16")
+        this.out.println("store ", base, " ", count)
+        val version = this.op("load", base + " 24")
+        this.out.println("store ", base, " ", this.op("add", version + " 1"), " 24")
+        return ""
+    }
+    if (key == "construct_at" || key == "destroy_at" || key == "deallocate") {
+        val address = this.emit_expression(args[0])
+        val element = pointed_type(args[0].result_type)
+        if (key == "construct_at") {
+            val value = this.acquire(args[1], this.emit_expression(args[1]))
+            if (this.program.native_record(element) || integer_bits(element) > 64) this.write_bytes(address, 0, element, value)
+            else this.out.println("store ", address, " ", value, " 0 ", storage_bytes(element) * 8)
+        } else if (key == "destroy_at") {
+            if (!this.program.native_record(element) && integer_bits(element) <= 64) this.drop(element, this.op("load", format(address, " 0 ", storage_bytes(element) * 8)))
+        }
+        else discard this.emit_expression(args[1])
+        return ""
+    }
+    if (key == "text" || key == "to_string" || key == "bytes" || key == "writable" || key == "success" || key == "error") return base
+    if (key == "path" || key == "to_text") {
+        val input = this.emit_expression(args[0])
+        if (key == "path" || t != owned_text(t) || args[0].converted_from == t) return input
+        val result = this.op("call", ".rt.alloc 24")
+        val source = this.scaled_text(input, t, true)
+        this.out.println("call _ .rt.append ", result, " ", source)
+        return this.scaled_text(result, t, false)
+    }
+    if (key == "flush") return "1"
+    if (key == "is_boundary") {
+        val index = this.emit_expression(args[0])
+        val size = this.op("load", base)
+        val unit_type = sequence_element(receiver!!.result_type)
+        if (unit_type == "char32") return this.op("ule", index + " " + size)
+        val inside = this.label()
+        val done = this.label()
+        val result = this.op("eq", index + " " + size)
+        this.branch(this.op("ult", index + " " + size), inside, done)
+        this.begin(inside)
+        val data = this.op("load", base + " 8")
+        val pair = unit_type == "char16"
+        val unit = this.op("load", this.scaled_address(data, index, unit_type) + (pair ? " 0 16" : " 0 8"))
+        val high = this.op("and", unit + (pair ? " 64512" : " 192"))
+        this.out.println("ne ", result, " ", high, pair ? " 56320" : " 128")
+        this.jump(done)
+        this.begin(done)
+        return result
+    }
+    if (key == "slice") {
+        val first = this.emit_expression(args[0])
+        val last = this.emit_expression(args[1])
+        val ordered = node.arguments_in_order[0] == 0
+        val start = this.text_scale(ordered ? first : last, t, true)
+        val end = this.text_scale(ordered ? last : first, t, true)
+        val view = this.op("call", format(".rt.slice ", this.scaled_text(base, t, true), " ", start, " ", end))
+        return this.scaled_text(view, t, false)
+    }
+    if (key == "size") return this.op("load", base)
+    if (key == "capacity") return this.op("load", base + " 16")
+    if (key == "version") return this.op("load", base + " 24")
+    if (key == "remove_at" || key == "swap_remove") {
+        val index = this.emit_expression(args[0])
+        val size = this.op("load", base)
+        this.guard(this.op("uge", index + " " + size))
+        val data = this.op("load", base + " 8")
+        val address = this.scaled_address(data, index, t)
+        val inline_value = this.program.native_record(t) || integer_bits(t) > 64
+        val removed = inline_value ? this.read_bytes(address, 0, t) : this.op("load", address + element_access(receiver!!.result_type))
+        val last = this.op("sub", size + " 1")
+        val stride = this.program.memory_stride(t)
+        if (key == "swap_remove") {
+            val tail = this.scaled_address(data, last, t)
+            this.out.println("call _ memmove ", address, " ", tail, " ", stride)
+        } else {
+            val tail = this.op("add", format(address, " ", stride))
+            val count = this.op("sub", last + " " + index)
+            val bytes = this.op("mul", format(count, " ", stride))
+            this.out.println("call _ memmove ", address, " ", tail, " ", bytes)
+        }
+        this.out.println("store ", base, " ", last)
+        val version = this.op("load", base + " 24")
+        this.out.println("store ", base, " ", this.op("add", version + " 1"), " 24")
+        return removed
+    }
+    if (key == "pop_back" || key == "clear") {
+        val version = this.op("load", base + " 24")
+        val changed = this.op("ne", this.op("load", base) + " 0")
+        this.out.println("store ", base, " ", this.op("add", version + " " + changed), " 24")
+    }
+    if (key == "clear") {
+        val t = receiver!!.result_type
+        if (this.program.managed(t) && !this.program.native_record(vector_element(t))) this.drop_array(t, base)
+        else this.out.println("store ", base, " 0")
+        return "0"
+    }
+    if (key == "append_copies") {
+        val source = this.emit_expression(args[0])
+        val count = this.op("load", source)
+        val append = this.label()
+        val done = this.label()
+        this.branch(count, append, done)
+        this.begin(append)
+        this.guard(this.op("eq", base + " " + source))
+        val stride = this.program.memory_stride(vector_element(receiver!!.result_type))
+        val input = this.op("load", source + " 8")
+        val dest = this.op("call", format(".rt.extend ", base, " ", count, " ", stride))
+        val bytes = this.op("mul", format(count, " ", stride))
+        this.out.println("call _ memmove ", dest, " ", input, " ", bytes)
+        val revision = this.op("load", base + " 24")
+        this.out.println("store ", base, " ", this.op("add", revision + " " + count), " 24")
+        this.jump(done)
+        this.begin(done)
+        return "0"
+    }
+    if (key == "reserve") {
+        val wanted = this.emit_expression(args[0])
+        this.out.println("call _ .rt.reserve ", base, " ", wanted, " ", this.program.memory_stride(vector_element(receiver!!.result_type)), " 1")
+        return "0"
+    }
+    if (key == "pop_back") {
+        val count = this.op("load", base)
+        this.guard(this.op("eq", count + " 0"))
+        val i = this.op("sub", count + " 1")
+        this.out.println("store ", base, " ", i)
+        val place = this.scaled_address(this.op("load", base + " 8"), i, t)
+        if (this.program.native_record(t) || integer_bits(t) > 64) return this.read_bytes(place, 0, t)
+        return this.op("load", place + element_access(receiver!!.result_type))
+    }
+    if (key == "push_back" || key == "insert") {
+        val sequence = receiver!!.result_type
+        val element = vector_element(sequence)
+        val stride = this.program.memory_stride(element)
+        val index = key == "insert" ? this.emit_expression(args[0]) : ""
+        val argument = key == "insert" ? args[1] : args[0]
+        val data = this.emit_expression(argument)
+        val inline_value = this.program.native_record(element) || integer_bits(element) > 64
+        val value = inline_value ? data : this.acquire(argument, data)
+        val size = key == "insert" ? this.op("load", base) : ""
+        if (key == "insert") this.guard(this.op("ugt", index + " " + size))
+        var address = this.op("call", format(".rt.extend ", base, " 1 ", stride))
+        if (key == "insert") {
+            // Growth can relocate the buffer. Shift the suffix only after extending it.
+            address = this.scaled_address(this.op("load", base + " 8"), index, element)
+            val next = this.op("add", format(address, " ", stride))
+            val count = this.op("sub", size + " " + index)
+            val bytes = this.op("mul", format(count, " ", stride))
+            this.out.println("call _ memmove ", next, " ", address, " ", bytes)
+        }
+        if (inline_value) this.write_bytes(address, 0, element, value)
+        else this.out.println("store ", address, " ", value, element_access(sequence))
+        val version = this.op("load", base + " 24")
+        this.out.println("store ", base, " ", this.op("add", version + " 1"), " 24")
+        return "0"
+    }
+    if (key == "is_file") return this.op("load", base + " 8")
+    if (key == "empty") return this.op("eq", this.op("load", base) + " 0")
+    if (key == "print" || key == "println" || key == "buffer_print" || key == "buffer_println" || key == "format") {
+        return this.output(key, base, args)
+    }
+    val find = key == "starts_with" || key == "ends_with" || key == "contains"
+    val call = string_buffer()
+    call.print(".rt.", find ? "find" : key)
+    if (member) call.print(" ", base)
+    for (arg in args) {
+        val value = this.emit_expression(arg)
+        if (key == "write_all" && arg.result_type == "output_file") call.print(" ", this.op("load", value))
+        else if (key == "write_all" && span_type(arg.result_type)) {
+            val text = this.text_view(this.op("load", value), this.op("load", value + " 8"))
+            call.print(" ", text)
+        } else call.print(" ", value)
+    }
+    if (find) call.print(key == "starts_with" ? " 0" : (key == "ends_with" ? " 1" : " 2"))
+    val result = this.op("call", call.take())
+    if (node.can_fail) this.check_error()
+    return result
+}
+
+fun machine_function.emit_call(node: expression, receiver: expression?, args: vector<expression>, t: string): string {
+    if (node.binding == reference_kind.slice_value) {
+        val record = this.program.record(t)!!
+        val base = this.project(this.emit_expression(args[0]), t)
+        val result = this.op("call", format(".copy.", record.linkage, " ", base))
+        if (record.fallible_copy) this.check_error()
+        return result
+    }
+    if (node.binding == reference_kind.variant) return this.variant(node, t, args)
+    if (node.binding == reference_kind.host_call || node.binding == reference_kind.intrinsic) return this.intrinsic(node, receiver, args, t)
+    val construct = node.binding == reference_kind.constructor
+    val symbol = construct ? this.program.record(t)!!.initializer : this.program.functions[node.symbol]
+    val fn = symbol.declaration
+    val call = string_buffer()
+    if (construct) call.print(".new." + this.program.record(t)!!.linkage)
+    else if (node.resolved_slot.has_value) call.print("s", node.resolved_slot!!)
+    else if (fn.virtual_method && !node.direct_call) call.print(".virtual.", node.symbol)
+    else call.print(this.module.function_name(fn))
+    var self = this.current_receiver()
+    if (!construct && fn.has_receiver && !fn.constructor) {
+        if (receiver.has_value) {
+            self = this.emit_expression(receiver!!)
+            if (this.program.hold_receiver(receiver!!, this.symbol)) {
+                val receiver_type = receiver!!.result_type
+                this.lifetime.temps.push_back(temporary_owner(this.copy_value(receiver_type, self), receiver_type))
+            }
+        }
+        call.print(" ", self)
+    }
+    val values = vector<string>()
+    val pending = vector<usize>()
+    for (arg in args) values.push_back(this.argument(arg, node.owned_argument(fn, values.size()), pending))
+    if (construct) {
+        val info = this.program.record(t)!!
+        for (var i: usize = 0; i < info.declaration.parameter_count; i += 1) {
+            val pos = node.arguments_in_order[i]
+            call.print(" ", pos < values.size() ? values[pos] : "0")
+            if (info.fields[i].declaration.initializer.has_value) call.print(pos < values.size() ? " 1" : " 0")
+        }
+    } else {
+        val formals = vector<string>()
+        this.default_frames.push_back(formals)
+        this.default_receivers.push_back(self)
+        for (var i: usize = 0; i < node.arguments_in_order.size(); i += 1) {
+            val pos = node.arguments_in_order[i]
+            val value = pos < values.size() ? values[pos] : this.argument(symbol.defaults[i]!!, fn.parameters[i].owns_argument(), pending)
+            formals.push_back(value)
+            call.print(" ", value)
+        }
+        discard this.default_frames.pop_back()
+        discard this.default_receivers.pop_back()
+    }
+    this.lifetime.hand_off(pending)
+    val foreign = fn.external && (!fn.dynamic_link.has_value || node.resolved_slot.has_value)
+    val result = foreign ? this.foreign_call(symbol, node.resolved_slot.has_value, call.take()) : this.op("call", call.take())
+    if (symbol.errors.may_throw || this.program.fallible_copies) this.check_error()
+    return result
+}

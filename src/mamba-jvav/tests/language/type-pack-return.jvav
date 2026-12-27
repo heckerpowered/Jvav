@@ -1,0 +1,6 @@
+import std.meta
+
+fun main(): int {
+    if (type_index<bool, int, bool>() != 1 || type_index<int>() != -1) return 1
+    return 42
+}

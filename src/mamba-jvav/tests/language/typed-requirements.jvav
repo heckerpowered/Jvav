@@ -1,0 +1,29 @@
+struct Parcel { val weight: int }
+struct Order { val weight: int, val price: int }
+concept Weighted<T>(x: T) = requires { x.weight: int }
+concept Priced<T>(x: T) { x.price: int }
+concept Item<T> = Weighted<T> && Priced<T>
+
+constexpr fun rank<T: Weighted<T>>(x: T): int = 1
+constexpr fun rank<T: Item<T>>(x: T): int = 2
+constexpr fun rank<T>(x: T): int = 0
+constexpr fun cost<T>(x: T): int where requires { x.price: int } = x.price
+constexpr fun cost<T>(x: T): int = 0
+fun deferred<T>(x: T): int = x.missing
+
+constexpr {
+    assert(requires { false: bool; deferred(1): int })
+    assert(!requires { 1: double })
+    assert(!requires { 1 + "bad" })
+    assert(rank(Order(1, 2)) == 2)
+    assert(rank(Parcel(4)) == 1)
+    assert(rank(1) == 0)
+    assert(cost(Order(3, 40)) == 40)
+    assert(cost(Parcel(7)) == 0)
+}
+
+fun main(): int {
+    val order = Order(3, 40)
+    if (cost(Parcel(3)) != 0 || rank(Parcel(5)) != 1) return 1
+    return cost(order) + rank(order)
+}

@@ -1,0 +1,32 @@
+import std.io
+import std.text
+
+// The ordinary word ABI passes scalar bits in integer slots. Only an
+// external boundary needs the separate Darwin floating-point register bank.
+private fun foreign_type(t: string): string {
+    if (t == "double") return "d"
+    if (t == "float") return "f"
+    val width = storage_bytes(t)
+    if (width == 1) return "b"
+    if (width == 2) return "h"
+    if (width == 4) return "i"
+    return "w"
+}
+
+fun function_symbol.foreign_signature(): string {
+    val fn = this.declaration
+    var signature = fn.returns_reference ? "w" : foreign_type(this.result_type)
+    for (var i: usize = 0; i < fn.parameters.size(); i += 1) {
+        val local = this.locals[i]
+        signature += local.indirect ? "w" : foreign_type(local.value_type)
+    }
+    if (signature.contains("d") || signature.contains("f") || fn.parameters.size() > 8) return signature
+    return ""
+}
+
+fun machine_function.foreign_call(target: function_symbol, indirect: bool, operands: string): string {
+    val signature = target.foreign_signature()
+    if (!signature.empty()) return this.op(indirect ? "ccallptr" : "ccall", signature + " " + operands)
+    if (target.declaration.variadic) return this.op("varcall", format(target.declaration.parameters.size(), " ", operands))
+    return this.op(indirect ? "callptr" : "call", operands)
+}

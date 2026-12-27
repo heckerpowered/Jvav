@@ -1,0 +1,17 @@
+struct Base(val id: int) {
+    virtual fun key(): int = id
+}
+
+struct Unique(id: int) : Base(id) {
+    Unique(view other: Unique) = delete
+    override fun key(): int = id
+}
+
+fun copy(ref item: object): object = item
+fun forward(ref item: Base): ref Base = ref item
+fun erase(view value: Base): object = copy(ref forward(ref value))
+
+fun invalid() {
+    val value = Unique(42)
+    val result = erase(value)
+}

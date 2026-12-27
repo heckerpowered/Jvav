@@ -1,0 +1,15 @@
+fun twice(constexpr value: double): double {
+    constexpr val product = value * 2.0
+    return product
+}
+
+fun main(): int {
+    constexpr val lost = (16777216.0f + 1.0f) - 16777216.0f
+    constexpr val fraction = -5.25 / 0.125
+    constexpr val large = 18446744073709551616.0 as uint64
+    constexpr val rounded = -12.99f as int
+    if (lost != 0.0f || fraction != -42.0) return 1
+    if (large != uint64.max_value || rounded != -12) return 2
+    if (twice(21.0) != 42.0 || twice(21.0f) != 42.0) return 3
+    return twice(21) as int
+}

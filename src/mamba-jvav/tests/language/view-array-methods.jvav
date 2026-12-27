@@ -1,0 +1,6 @@
+import std.memory.buffer
+
+fun byte[].count(): usize = this.bytes.length
+fun byte[].twice(): usize = this.count() * 2
+fun measure(input: view byte[]): int = input.twice() as int
+fun main(): int = measure(byte[](21))

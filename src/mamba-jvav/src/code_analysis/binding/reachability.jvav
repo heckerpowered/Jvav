@@ -1,0 +1,133 @@
+import std.collections
+import std.text
+
+// Give the first statement in a disconnected sequence one warning, even
+// when braces surround it. Compile-time statements have no runtime edge.
+fun binder.warn_unreachable(node: statement): bool {
+    if (this.inactive || this.probing || this.constant_depth > 0 || this.expanding > 0 || node.compile_time) return false
+    val form = node.form
+    if (form is statement_form.block) {
+        for (child in form.statements) if (this.warn_unreachable(child)) return true
+        return false
+    }
+    this.fn.source.warn(node.anchor.span, "unreachable code")
+    return true
+}
+
+// A writable local can still have an exact value between its initialization
+// and first write. Do not carry that value around a loop or through an alias.
+private fun binder.condition_bounds(node: expression): integer_bounds? {
+    val known = node.bounds()
+    if (known.has_value || node.binding != reference_kind.local || this.loop_depth > 0 || !node.converted_from.empty()) return known
+    val local = this.symbol.locals[node.symbol]
+    if (local.indirect || local.exposed_to_writes || node.local_revision != local.revision) return null
+    if (local.revision == 0 && local.initial_integer.has_value) return local.initial_integer!!.bounds()
+    return local.assigned_integer
+}
+
+private fun binder.compare_bounds(node: expression): int {
+    val form = node.form
+    if (form !is expression_form.binary) return -1
+    val op = node.anchor.kind
+    val a = this.condition_bounds(form.left)
+    val b = this.condition_bounds(form.right)
+    // uint64 has no representable signed upper bound, but its minimum
+    // still decides comparisons with zero.
+    if (form.left.result_type == "uint64" && b.has_value && b!!.high == 0) {
+        if (op == token_kind.greater_equals) return 1
+        if (op == token_kind.less) return 0
+    }
+    if (form.right.result_type == "uint64" && a.has_value && a!!.high == 0) {
+        if (op == token_kind.less_equals) return 1
+        if (op == token_kind.greater) return 0
+    }
+    if (!a.has_value || !b.has_value) return -1
+    val left = a!!
+    val right = b!!
+    if (op == token_kind.double_equals || op == token_kind.bang_equals) {
+        if (left.high < right.low || right.high < left.low) return op == token_kind.bang_equals ? 1 : 0
+        if (left.low == left.high && right.low == right.high) return op == token_kind.double_equals ? 1 : 0
+    }
+    if (op == token_kind.less || op == token_kind.greater_equals) {
+        if (left.high < right.low) return op == token_kind.less ? 1 : 0
+        if (left.low >= right.high) return op == token_kind.less ? 0 : 1
+    }
+    if (op == token_kind.greater || op == token_kind.less_equals) {
+        if (left.low > right.high) return op == token_kind.greater ? 1 : 0
+        if (left.high <= right.low) return op == token_kind.greater ? 0 : 1
+    }
+    return -1
+}
+
+// A range at one program point can establish a warning without meeting
+// the language's stricter requirement for a definite return.
+struct condition_result(val definite: int, val observed: int)
+
+// A call evaluated during template instantiation can prove that a path
+// returns, even when it would not be dead in the original declaration.
+private fun expression.uses_call_result(): bool {
+    val form = this.form
+    if (form is expression_form.call) return this.binding == reference_kind.function_call
+    if (form is expression_form.unary) return form.operand.uses_call_result()
+    if (form is expression_form.binary) return form.left.uses_call_result() || form.right.uses_call_result()
+    if (form is expression_form.conversion) return form.input.uses_call_result()
+    return false
+}
+
+private fun expression.reads_integer(): bool {
+    if (this.binding == reference_kind.local && integer_type(this.result_type)) return true
+    val form = this.form
+    if (form is expression_form.unary) return form.operand.reads_integer()
+    if (form is expression_form.binary) return form.left.reads_integer() || form.right.reads_integer()
+    if (form is expression_form.conversion) return form.input.reads_integer()
+    if (form is expression_form.conditional) return form.condition.reads_integer() || form.yes.reads_integer() || form.no.reads_integer()
+    return false
+}
+
+private fun binder.warn_condition(node: expression, value: int) {
+    this.fn.source.warn(node.inner_span ?: node.span, value == 0 ? "condition is always false" : "condition is always true")
+}
+
+// Evaluate each reachable operand under the comparisons established by
+// the preceding short-circuit edges. A single false conjunct (or true
+// disjunct) suffices even if the other side has no known value.
+private fun binder.logical_outcome(node: expression, left: expression, right: expression): int {
+    val conjunction = node.anchor.kind == token_kind.double_ampersand
+    val decisive = conjunction ? 0 : 1
+    val first = this.condition_outcome(left).observed
+    if (first == decisive) {
+        if (!left.reads_integer() && !left.uses_call_result() && right.reads_integer()) this.warn_condition(node, first)
+        return first
+    }
+    val depth = this.guards.size()
+    this.assume(left, conjunction)
+    val second = this.condition_outcome(right).observed
+    this.restore_guards(depth)
+    if (second == decisive || first >= 0) return second
+    return -1
+}
+
+fun binder.condition_outcome(node: expression, warn_condition: bool = true): condition_result {
+    val dependent = this.symbol.instantiation.has_value && node.uses_call_result()
+    val known = node.known_boolean()
+    if (known >= 0 || node.result_type != "bool" || this.probing || this.inactive) return condition_result(known, dependent ? -1 : known)
+    val warn = warn_condition && !dependent && this.constant_depth == 0 && this.expanding == 0
+    val frame = constant_frame(this.program, constant_budget())
+    frame.caller = this.symbol
+    frame.budget.observe_ranges = warn
+    val value = frame.evaluate(node)
+    var definite = -1
+    var outcome = -1
+    if (value.has_value && value!!.result_type == "bool") {
+        outcome = value!!.constant == 0 ? 0 : 1
+        if (!frame.budget.observed_call) definite = outcome
+    } else outcome = this.compare_bounds(node)
+    if (dependent || (this.symbol.instantiation.has_value && frame.budget.observed_call)) return condition_result(definite, -1)
+    val form = node.form
+    if (warn && form is expression_form.binary && (node.anchor.kind == token_kind.double_pipe || node.anchor.kind == token_kind.double_ampersand)) {
+        return condition_result(definite, this.logical_outcome(node, form.left, form.right))
+    }
+    if (frame.budget.read_field) return condition_result(definite, -1)
+    if (warn && outcome >= 0 && (frame.budget.observed_call || node.reads_integer() || form is expression_form.conditional)) this.warn_condition(node, outcome)
+    return condition_result(definite, outcome)
+}

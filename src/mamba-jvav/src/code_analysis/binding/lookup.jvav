@@ -1,0 +1,161 @@
+import std.collections
+import std.io
+import std.text
+
+fun compilation.check_imports(sources: vector<source_file>) {
+    val modules = hash_map<string, usize>()
+    for (file in sources) if (!file.scope.empty()) modules[file.scope] = 1
+    for (file in sources) {
+        for (var i: usize = 0; i < file.imports.size(); i += 1) {
+            val path = file.imports[i]
+            if (modules.contains(path) || supported_import(path)) continue
+            file.report(file.import_sites[i], "unsupported import '" + path + "'")
+        }
+    }
+}
+
+fun compilation.known_type(name: string): bool {
+    return this.type_names.contains(name) || this.type_templates.contains(name) || this.alias_names.contains(name)
+}
+
+fun compilation.type_name(source: source_file, name: string): string {
+    if (primitive(name) || (name == "vector" && (source.scope == "std.collections" || source.imports_module("std.collections")))) return name
+    val local = source.qualify(name)
+    if (this.known_type(local)) return local
+    if (source.scope.empty() && this.known_type(name)) return name
+    for (path in source.imports) {
+        val imported = path + "." + name
+        if (this.known_type(imported)) return imported
+    }
+    if (!source.scope.empty() && this.names.contains(local + "@" + source.path)) return local
+    return name
+}
+
+fun compilation.find_function(source: source_file, name: string): usize? {
+    val local = source.qualify(name)
+    val hidden = this.names.get(local + "@" + source.path)
+    if (hidden.has_value) return hidden
+    val own = this.names.get(local)
+    if (own.has_value) {
+        val fn = this.functions[own!!].declaration
+        if (!fn.extension || fn.source.scope.empty() || source.imports_module(fn.source.scope)) return own
+    }
+    if (!source.scope.empty()) {
+        val member = this.names.get(name + "@" + source.path)
+        if (member.has_value) return member
+        val shared = this.names.get(name)
+        if (shared.has_value) {
+            val fn = this.functions[shared!!].declaration
+            if (!fn.extension || fn.source.scope.empty() || source.imports_module(fn.source.scope)) return shared
+        }
+    }
+    for (path in source.imports) {
+        val item = this.names.get(path + "." + name)
+        if (item.has_value) return item
+    }
+    return null
+}
+
+private fun same_signature(left: function_symbol, right: function_symbol): bool {
+    if (left.declaration.operation == "cast" && left.result_type != right.result_type) return false
+    if (left.declaration.moving != right.declaration.moving || left.declaration.copying != right.declaration.copying) return false
+    if (left.locals.size() != right.declaration.parameters.size()) return false
+    for (var i: usize = 0; i < left.locals.size(); i += 1) {
+        if (left.locals[i].value_type != right.locals[i].value_type) return false
+        val a = left.declaration.parameters[i]
+        val b = right.declaration.parameters[i]
+        if (a.by_reference != b.by_reference || (a.by_reference && a.writable != b.writable)) return false
+    }
+    return true
+}
+
+fun compilation.declare_function(fn: function_declaration): usize {
+    if (fn.extension && fn.extension_type.has_value && !fn.patterns.has_value) fn.owner = this.resolve_type(fn.source, fn.extension_type!!)
+    if (fn.extension && !fn.extension_type.has_value) fn.owner = this.type_name(fn.source, fn.owner)
+    if (fn.extension && this.alias_names.contains(fn.owner) && !fn.extension_type.has_value) {
+        fn.owner = this.expand_alias(fn.source, fn.name, fn.owner, vector<type_syntax>())
+    }
+    val name = fn.qualified_name()
+    if (!nominal(fn.owner) && !array_type(fn.owner) && !fn.extension_type.has_value && !fn.owner.empty() && !this.type_names.contains(fn.owner) && !primitive(fn.owner)) {
+        fn.source.report(fn.name.span, "unknown receiver type '" + fn.owner + "'")
+    }
+    if (fn.patterns.has_value) {
+        val owner = this.record(fn.owner)
+        if (fn.virtual_method && owner.has_value && !owner!!.declaration.contract) fn.source.report(fn.name.span, "virtual methods cannot declare template parameters")
+        if (!fn.operation.empty()) this.operator_templates = true
+        this.function_templates.push_back(fn)
+        return usize.max_value
+    }
+    if (fn.virtual_method) {
+        val owner = this.record(fn.owner)
+        if (!owner.has_value || !fn.has_receiver) fn.source.report(fn.name.span, "expected an instance method")
+        else {
+            owner!!.polymorphic = true
+            this.polymorphism = true
+        }
+    }
+    val key = fn.lookup_key()
+    val symbol = function_symbol(fn)
+    // Instantiation makes all signatures available. A method body may only be
+    // valid for the specializations that actually use it.
+    if (fn.owner.contains("<") && !fn.virtual_method && !fn.destructor && !fn.moving) {
+        symbol.lazy_body = true
+    }
+    symbol.declare_signature(this)
+    // Keep imported declarations visible to overload resolution without
+    // emitting every standard library function into each program.
+    if (fn.source.library_module && !fn.external && !fn.virtual_method && !fn.destructor && !fn.copying && !fn.moving && !fn.test.has_value) {
+        symbol.lazy_body = true
+    }
+    val index = this.functions.size()
+    var existing = this.names.get(key)
+    symbol.overload = existing
+    val other = this.names.get(fn.file_private ? name : name + "@" + fn.source.path)
+    var duplicate = this.type_names.contains(name) ||
+        (other.has_value && this.functions[other!!].declaration.source.path == fn.source.path)
+    while (existing.has_value) {
+        val previous = this.functions[existing!!]
+        if (fn.external || previous.declaration.external || name == "main" || same_signature(symbol, previous)) duplicate = true
+        if (previous.declaration.linkage.empty()) previous.declaration.linkage = format(".overload.", existing!!)
+        existing = previous.overload
+    }
+    if (duplicate) fn.source.report(fn.name.span, "duplicate declaration of '" + name + "'")
+    if (!fn.operation.empty()) {
+        if (fn.operation == "cast") {
+            if (fn.parameters.size() != 1 || symbol.result_type.empty() || symbol.result_type == "void") {
+                fn.source.report(fn.name.span, "a conversion requires one operand and a result type")
+            } else this.conversions.push_back(index)
+        } else {
+            var has_record = !fn.owner.empty() && this.record(fn.owner).has_value
+            for (operand in symbol.locals) {
+                if (this.record(optional_payload(operand.value_type)).has_value || nominal(operand.value_type)) has_record = true
+            }
+            if (!has_record && !fn.lambda) fn.source.report(fn.name.span, "operator function requires at least one struct or class operand")
+            val comparison = fn.operation == "==" || fn.operation == "!=" || fn.operation == "<" || fn.operation == "<=" || fn.operation == ">" || fn.operation == ">=" || fn.operation == "!"
+            if (comparison && !symbol.result_type.empty() && symbol.result_type != "bool") fn.source.report(fn.name.span, "a comparison must return bool")
+            if (fn.operation == "<=>" && !symbol.result_type.empty() && symbol.result_type != "std.utility.ordering") fn.source.report(fn.name.span, "operator <=> must return ordering")
+            val update = fn.operation == "++" || fn.operation == "--"
+            if (symbol.result_type == "void" && !update && fn.operation != "[]=" && !assignment_operator_name(fn.operation))
+                fn.source.report(fn.name.span, "operator requires a non-void result")
+            if (update && (fn.parameters.size() != 1 || !fn.parameters[0].by_reference || !fn.parameters[0].writable))
+                fn.source.report(fn.name.span, "++ and -- require one mutable reference parameter")
+            if ((update || fn.operation == "[]=") && !symbol.result_type.empty() && symbol.result_type != "void")
+                fn.source.report(fn.name.span, "++, -- and []= must return void")
+            this.operators.push_back(index)
+        }
+        fn.linkage = format(".operator.", index)
+    } else if (fn.constructor || fn.destructor) {
+        fn.linkage = format(fn.constructor ? ".ctor." : ".dtor.", index)
+        val record = this.record(fn.owner)
+        if (record.has_value && fn.destructor) record!!.destructor = index
+        if (record.has_value && fn.copying) record!!.copy_constructor = index
+        if (record.has_value && fn.moving) record!!.move_constructor = index
+    }
+    else if (name.contains("<") || name.contains("[") || name.contains("*") || name.contains("?")) fn.linkage = format(".member.", index)
+    else if (fn.file_private) fn.linkage = format(".private.", index)
+    else if (symbol.overload.has_value) fn.linkage = format(".overload.", index)
+    this.names[key] = index
+    this.functions.push_back(symbol)
+    if (fn.owner.empty() && !fn.external && !fn.extension && !fn.lambda && fn.operation.empty()) this.package_functions.push_back(index)
+    return index
+}

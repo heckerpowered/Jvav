@@ -1,0 +1,7 @@
+class Amount {
+    private val raw: int
+    Amount(n: int) { raw = n * 6 }
+    Amount(full: bool) : this(full ? 7 : 1)
+    public fun read(): int = raw
+}
+fun main(): int = Amount(true).read()

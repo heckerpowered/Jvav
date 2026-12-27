@@ -1,0 +1,18 @@
+var log = 0
+fun mark(n: int): int { log = log * 10 + n; return n }
+
+struct Point {
+    val x: int
+    val y: int = mark(x + 1)
+    val z: int = mark(y + 1)
+    static fun origin(): Point = Point(z: mark(3), x: mark(1))
+}
+
+val first = Point.origin()
+fun main(): int {
+    if (log != 312 || first.y != 2) return 1
+    log = 0
+    val other = Point(4)
+    if (log != 56) return 2
+    return (first.x + other.z) * other.z
+}

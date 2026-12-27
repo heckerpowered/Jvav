@@ -1,0 +1,6 @@
+fun main(): int {
+    var x: int = 0x100
+    x[0..<8] += 42
+    if (!x[8]) return 1
+    return x[0..<8] as int
+}

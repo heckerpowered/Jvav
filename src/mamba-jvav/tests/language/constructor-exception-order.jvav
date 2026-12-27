@@ -1,0 +1,22 @@
+enum Error { before, after }
+
+fun check(stop: bool): int {
+    if (stop) throw Error.after
+    return 0
+}
+
+fun combine(first: int, second: int): int = first + second
+
+struct Value {
+    val n: int
+    Value(early: bool) {
+        try {
+            if (early) throw Error.before
+            val ignored = combine(second: n = 22, first: check(true))
+        } catch (Error.before) {
+            n = 20
+        } catch (Error.after) { return }
+    }
+}
+
+fun main(): int = Value(true).n + Value(false).n

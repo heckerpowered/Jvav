@@ -1,0 +1,23 @@
+import std.concurrency.coroutine
+
+var drops = 0
+struct lease { ~lease() { drops += 1 } }
+fun rows(first: int): generator<int> {
+    val live = lease()
+    yield first
+    yield first + 1
+}
+fun main(): int {
+    val values = rows(20)
+    val left = values.iterator()
+    val alias = left
+    val right = values.iterator()
+    if (!left.has_next() || !alias.has_next()) return 1
+    val x = alias.next()
+    if (right.next() != x || left.next() != x + 1) return 2
+    right.close()
+    if (drops != 1 || left.has_next()) return 3
+    alias.close()
+    if (drops != 2) return 4
+    return x * 2 + drops
+}

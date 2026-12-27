@@ -1,0 +1,28 @@
+import std.concurrency.atomic
+
+struct Pair(val low: uint16, val high: uint16)
+alignas(4) struct Slot { var value: Pair }
+
+fun update(order: memory_order): int {
+    var n = atomic<uint16>(40)
+    if (n.fetch_add(2, order) != 40 || n.compare_exchange(41, 1, order) != 42) return 1
+    atomic_thread_fence(order)
+    var flag = atomic_flag()
+    if (flag.test_and_set(order) || !flag.test()) return 2
+    val original = Pair(12, 13)
+    val other = Pair(22, 23)
+    var slot = Slot(original)
+    unsafe {
+        val word = atomic_ref.from_pointer(&slot.value)
+        if (word.exchange(other, order).low != 12) return 3
+        if (word.compare_exchange(original, original, order).high != 23) return 4
+        if (original.low != 12 || slot.value.high != 23) return 5
+    }
+    return n.load() as int
+}
+
+fun main(): int {
+    if (!is_always_lock_free<Pair>() || is_always_lock_free<bitint(128)>()) return 6
+    if (update(memory_order.relaxed) != 42 || update(memory_order.release) != 42) return 7
+    return update(memory_order.acquire_release)
+}

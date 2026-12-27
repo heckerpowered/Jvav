@@ -1,0 +1,130 @@
+import std.io
+
+// A borrowed object uses the same descriptor as an owned one. Ownership
+// changes only when a value is acquired by a binding, argument or result.
+fun machine_function.erase(value: string, t: string): string {
+    if (t == "object") return value
+    val record = this.program.record(t)
+    var tag = format(this.program.erased_id(t))
+    if (record.has_value && record!!.polymorphic) tag = this.op("load", this.op("sub", value + " 16"))
+    val box = this.op("call", ".rt.alloc 16")
+    this.out.println("store ", box, " ", tag)
+    this.out.println("store ", box, " ", value, " 8")
+    return box
+}
+
+fun machine_function.erased_test(value: string, target: string): string {
+    val tag = this.op("load", value)
+    var result = "0"
+    for (t in this.program.erased_types) {
+        if (!this.program.subtype(t, target)) continue
+        val id = this.program.erased_id(t)
+        val match_tag = this.op("eq", format(tag, " ", id))
+        result = this.op("or", result + " " + match_tag)
+    }
+    return result
+}
+
+fun machine_function.emit_erased_lifetime(destroy: bool) {
+    this.out.println(destroy ? "local .drop.object object" : "local .copy.object object")
+    this.out.println("zero object absent")
+    this.begin("read")
+    val tag = this.op("load", "object")
+    this.handler = "absent"
+    for (t in this.program.erased_types) {
+        if (!this.program.managed(t)) continue
+        val id = this.program.erased_id(t)
+        val selected = this.label()
+        val next = this.label()
+        this.branch(this.op("eq", format(tag, " ", id)), selected, next)
+        this.begin(selected)
+        val payload = this.op("load", "object 8")
+        if (destroy) {
+            this.drop(t, payload)
+            this.jump("absent")
+        } else {
+            val copy = this.erase(this.copy_value(t, payload), t)
+            this.out.println("return ", copy)
+        }
+        this.begin(next)
+    }
+    this.handler = ""
+    if (!destroy) this.out.println("return object")
+    else this.jump("absent")
+    this.begin("absent")
+    this.out.println("return 0")
+    this.out.println("end")
+}
+
+fun machine_function.object_cast(node: expression, input: expression, t: string): string {
+    // An exception from the operand belongs to the surrounding context.
+    // Only the actual conversion is caught by as?.
+    val value = this.emit_expression(input)
+    val from = input.result_type
+    val to = node.tested_type
+    val prior = this.handler
+    val depth = this.lifetime.handler_depth
+    val temps = this.lifetime.handler_temps
+    val missing = this.label()
+    val done = this.label()
+    val result = this.op("move", "0")
+    if (node.checked) {
+        this.handler = missing
+        this.lifetime.handler_depth = this.lifetime.locals.size()
+        this.lifetime.handler_temps = this.lifetime.temps.size()
+    }
+    var cast = ""
+    if (to == "object") {
+        cast = this.erase(input.move_value ? this.acquire(input, value) : this.copy_value(from, value), from)
+    } else {
+        val matched = this.label()
+        this.branch(this.erased_test(value, to), matched, missing)
+        this.begin(matched)
+        cast = this.copy_value(to, this.op("load", value + " 8"))
+    }
+    this.handler = prior
+    this.lifetime.handler_depth = depth
+    this.lifetime.handler_temps = temps
+    if (!node.checked) {
+        if (to != "object") {
+            this.jump(done)
+            this.begin(missing)
+            this.raise_code(format(library_error_code("bad_cast")!!))
+            this.begin(done)
+        }
+        return cast
+    }
+    val converted = this.convert(cast, to, t)
+    this.out.println("move ", result, " ", converted)
+    this.jump(done)
+    this.begin(missing)
+    this.out.println("store ", this.error_address(), " 0")
+    this.jump(done)
+    this.begin(done)
+    return result
+}
+
+fun machine_function.reference(node: expression): string {
+    if (node.form is expression_form.output) this.store(node.symbol, "0")
+    if (node.temporary_slot.has_value) {
+        val slot = node.temporary_slot!!
+        val value = this.emit_expression(node)
+        this.store(slot, value)
+        if (node.extend_lifetime && this.program.managed(node.result_type) && this.lifetime.consume(value)) {
+            this.lifetime.locals.push_back(slot)
+        }
+        if ((this.program.native_record(node.result_type) || integer_bits(node.result_type) > 64)) return value
+        return this.op("address", format("s", slot))
+    }
+    // A reference to an inline value names its bytes, even when the
+    // originating slot stores a pointer to them.
+    if ((this.program.native_record(node.result_type) || integer_bits(node.result_type) > 64)) return this.emit_expression(node)
+    // A receiver has no caller slot. A reference field may outlive the
+    // method that creates it, so keep its pointer slot with the object.
+    if (node.binding == reference_kind.receiver) {
+        return this.op("call", ".rt.box " + this.current_receiver())
+    }
+    if (node.result_type != "object" || node.converted_from.empty()) return this.address(node)
+    val value = this.emit_expression(node)
+    return this.op("call", ".rt.box " + value)
+}

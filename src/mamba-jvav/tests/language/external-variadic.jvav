@@ -1,0 +1,12 @@
+extern "C" fun snprintf(data: uint8*, capacity: usize, pattern: view char*, ...): int
+
+fun main(): int {
+    var data: uint8[16] = {}
+    val small: uint8 = 4
+    val wide: uint64 = 2
+    unsafe {
+        if (snprintf(&data[0], 16, c"%d%llu", small, wide) != 2) return 1
+    }
+    if (data[0] != 52 || data[1] != 50 || data[2] != 0) return 2
+    return 42
+}

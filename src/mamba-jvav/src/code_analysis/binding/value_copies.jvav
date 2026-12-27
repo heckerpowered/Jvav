@@ -1,0 +1,146 @@
+import std.collections
+import std.text
+
+// A borrow can pass through several functions before it is copied. Preserve the
+// caller's original type and the formal slot so forwarding and virtual dispatch
+// can be resolved after the bodies have been bound.
+class borrowed_call(val source: source_file, val site: token, val actual: string, val origin: local_symbol?,
+    val target: usize, val parameter: usize, val dynamic: bool, val may_copy: bool)
+
+// Follow a reference to a whole argument. A reference to an element or a
+// field does not have the concrete type of its enclosing object.
+private fun function_symbol.forwarded_input(call: expression, origin: expression): expression? {
+    val form = origin.form
+    if (form is expression_form.conditional) {
+        val flag = this.actual(call, this.declaration.spelling(form.condition.anchor))
+        val known = flag.has_value ? flag!!.known_boolean() : -1
+        if (known == 1) return this.forwarded_input(call, form.yes)
+        if (known == 0) return this.forwarded_input(call, form.no)
+        return null
+    }
+    if (form !is expression_form.name) return null
+    return this.actual(call, this.declaration.spelling(origin.anchor))
+}
+
+fun binder.borrow_source(value: expression): expression {
+    if (value.lowered.has_value) return this.borrow_source(value.lowered!!)
+    if (value.binding == reference_kind.local) {
+        val source = this.symbol.locals[value.symbol].borrowed_from
+        if (source.has_value) return this.borrow_source(source!!)
+    }
+    if (!value.yields_address || value.binding != reference_kind.function_call) return value
+    val target = this.program.functions[value.symbol]
+    val fn = target.declaration
+    if (fn.origin.has_value) {
+        val input = target.forwarded_input(value, fn.origin!!)
+        if (input.has_value && input!!.result_type == target.result_type) return this.borrow_source(input!!)
+        return value
+    }
+    var source: expression? = null
+    for (var i: usize = 0; i < fn.parameters.size(); i += 1) {
+        val formal = target.locals[i]
+        if (!formal.indirect || formal.value_type != target.result_type) continue
+        if (source.has_value) return value
+        source = target.actual(value, formal.name)
+    }
+    return source.has_value ? this.borrow_source(source!!) : value
+}
+
+fun binder.borrowed_type(value: expression): string {
+    val source = this.borrow_source(value)
+    if (source.binding == reference_kind.local) return this.symbol.locals[source.symbol].value_type
+    return source.converted_from.empty() ? source.result_type : source.converted_from
+}
+
+fun binder.can_copy_record(t: string): bool {
+    val record = this.program.record(t)
+    if (!record.has_value || record!!.declaration.kind != record_kind.structure) return true
+    if (this.program.member_traits(t, "copy_constructor").deleted) return false
+    val copy = record!!.copy_constructor
+    if (!copy.has_value) return true
+    val fn = this.program.functions[copy!!].declaration
+    return (!fn.hidden && !fn.restricted) || this.can_access(fn.source, fn.owner, fn.restricted, fn.friends)
+}
+
+fun binder.check_value_copy(value: expression, t: string) {
+    if (this.inactive || (t != "object" && !this.program.polymorphism)) return
+    val source = this.borrow_source(value)
+    val actual = this.borrowed_type(source)
+    if (t == "object") {
+        if (source.binding == reference_kind.local) this.symbol.locals[source.symbol].copies_erased = true
+        if (!this.can_copy_record(actual)) this.report(value.anchor, "a value stored in 'object' must be copyable")
+        return
+    }
+    val record = this.program.record(t)
+    if (!record.has_value || !record!!.polymorphic || record!!.declaration.kind != record_kind.structure) return
+    if (source.binding == reference_kind.local) this.symbol.locals[source.symbol].copies_base = true
+    if (actual != t && this.program.subtype(actual, t)) {
+        this.report(value.anchor, "cannot implicitly copy a base subobject")
+    }
+}
+
+fun binder.check_borrowed_argument(node: expression, target: function_symbol, index: usize, value: expression) {
+    if (this.inactive || !value.borrowed_conversion) return
+    val expected = target.locals[index].value_type
+    if (expected != "object") {
+        if (!this.program.polymorphism) return
+        val record = this.program.record(expected)
+        if (!record.has_value || !record!!.polymorphic || record!!.declaration.kind != record_kind.structure) return
+    }
+    val source = this.borrow_source(value)
+    val actual = this.borrowed_type(source)
+    val origin = source.binding == reference_kind.local ? this.symbol.locals[source.symbol] : null
+    val dynamic = target.declaration.virtual_method && !node.direct_call
+    this.program.borrowed_calls.push_back(borrowed_call(this.fn.source, value.anchor, actual, origin, node.symbol, index, dynamic, this.can_copy_record(actual)))
+}
+
+private fun compilation.forward_copy(call: borrowed_call, parameter: local_symbol): bool {
+    if (parameter.copies_erased && call.may_copy) this.prepare_copy(call.actual)
+    if (!call.origin.has_value) return false
+    val local = call.origin!!
+    var changed = false
+    if (parameter.copies_erased && !local.copies_erased) { local.copies_erased = true; changed = true }
+    if (parameter.copies_base && !local.copies_base) { local.copies_base = true; changed = true }
+    return changed
+}
+
+fun compilation.prepare_borrowed_copies() {
+    var changed = true
+    while (changed) {
+        changed = false
+        // Binding a lazy copy constructor can append more borrowed calls.
+        val count = this.borrowed_calls.size()
+        for (var i: usize = 0; i < count; i += 1) {
+            val call = this.borrowed_calls[i]
+            val target = this.functions[call.target]
+            if (this.forward_copy(call, target.locals[call.parameter])) changed = true
+            if (!call.dynamic) continue
+            for (implementation in target.targets) {
+                if (this.forward_copy(call, this.functions[implementation.function_index].locals[call.parameter])) changed = true
+            }
+        }
+        if (count != this.borrowed_calls.size()) changed = true
+    }
+}
+
+fun compilation.check_borrowed_calls() {
+    for (call in this.borrowed_calls) {
+        val target = this.functions[call.target]
+        val formal = target.locals[call.parameter]
+        var copies = formal.copies_erased
+        var slices = formal.copies_base
+        var replaces = formal.revision != 0
+        if (call.dynamic) {
+            for (implementation in target.targets) {
+                val item = this.functions[implementation.function_index].locals[call.parameter]
+                copies = copies || item.copies_erased
+                slices = slices || item.copies_base
+                replaces = replaces || item.revision != 0
+            }
+        }
+        if (copies && !call.may_copy) call.source.report(call.site.span, "a value stored in 'object' must be copyable")
+        if (formal.value_type == "object" || formal.value_type == call.actual || !this.subtype(call.actual, formal.value_type)) continue
+        if (slices) call.source.report(call.site.span, "cannot implicitly copy a base subobject")
+        if (replaces) call.source.report(call.site.span, "a replaceable borrow requires the exact parameter type")
+    }
+}

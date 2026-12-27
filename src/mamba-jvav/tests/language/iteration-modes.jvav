@@ -1,0 +1,18 @@
+import std.collections
+
+enum stop { now }
+
+fun main(): int {
+    val items = vector<int>()
+    for (i in 1..5) items.push_back(i)
+    items.for_each { mut ref x -> x *= 3 }
+    val capacity = items.capacity()
+    try {
+        for (move x in items) if (x == 6) throw stop.now
+    } catch (stop.now) {}
+    if (items.capacity() != capacity || items.size() != 3 || items[0] != 9) return 1
+    var sum = 0
+    for (ref x in items) sum += x
+    for (mut ref x in items) x -= 3
+    return sum + items[0]
+}

@@ -1,0 +1,1 @@
+fun main(): int { var x = 0; ref bit = x[1]; return 42 }

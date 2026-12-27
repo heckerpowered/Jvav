@@ -1,0 +1,192 @@
+// Run from the repository root with the SDK path and ordered compiler sources.
+// Use --compiler in place of the SDK to compare checks and object builds,
+// or --frontend with the benchmark_frontend executables for cumulative phases.
+// Time whole child processes. Input discovery, verification, output removal
+// and memory sampling are deliberately outside the wall-clock interval.
+import std.algorithm
+import std.collections
+import std.io
+import std.io.filesystem
+import std.memory
+import std.memory.buffer
+import std.system
+import std.system.command_line
+import std.system.process
+import std.text
+import std.time
+import std.utility.uuid
+
+enum task { check, cpp_object, phase, assembly, emit_machine, emit_llvm, object, native, external, llvm }
+
+private fun same_bytes(a: byte[], b: byte[]): bool {
+    val left = a.bytes
+    val right = b.bytes
+    if (left.length != right.length) return false
+    for (var i: usize = 0; i < left.length; i += 1) {
+        if (left[i] != right[i]) return false
+    }
+    return true
+}
+
+class workload(val label: string, val compiler: string, val mode: task, val group: string) {
+    val samples = vector<int64>()
+    var rss: int64 = 0
+
+    fun report() {
+        val ordered = samples
+        sort(ordered)
+        val n = ordered.size()
+        println("summary", '\t', label, '\t', ordered[n / 2] / 1000, '\t', ordered[0] / 1000,
+            '\t', ordered[n - 1] / 1000, '\t', rss)
+    }
+}
+
+class suite(val sdk: string, val files: vector<string>, val root: path) {
+    val tasks = vector<workload>()
+    val seed = "build/mamba-compare/no-llvm/project"
+    val assembly = (root / "input.masm").text
+    val output = (root / "mamba-jvav").text
+
+    fun stage(label: string, program: string, direct: bool) {
+        tasks.push_back(workload(label + "/check", program, task.check, ""))
+        tasks.push_back(workload(label + "/assemble", program, task.assembly, "assembly.o"))
+        tasks.push_back(workload(label + "/build", program, direct ? task.native : task.llvm,
+            direct ? "native.exe" : "llvm.exe"))
+    }
+
+    private fun phases(label: string, program: string) {
+        tasks.push_back(workload(label + "/read", program, task.phase, "read"))
+        tasks.push_back(workload(label + "/lex", program, task.phase, "lex"))
+        tasks.push_back(workload(label + "/parse", program, task.phase, "parse"))
+        tasks.push_back(workload(label + "/bind", program, task.phase, "bind"))
+    }
+
+    fun prepare(): bool {
+        root.create_directory()
+        val machine = "build/architecture/3/mamba-jvav"
+        val llvm = "build/mamba-jvav-stages/3/mamba-jvav"
+        if (sdk == "--frontend") {
+            this.phases("arch3", "build/mamba-perf/frontend-arch")
+            this.phases("llvm3", "build/mamba-perf/frontend-llvm")
+            return true
+        }
+        if (sdk == "--compiler") {
+            tasks.push_back(workload("cpp/check", seed, task.check, ""))
+            tasks.push_back(workload("arch3/check", machine, task.check, ""))
+            tasks.push_back(workload("llvm3/check", llvm, task.check, ""))
+            // The two front ends use different lowering and symbol layouts.
+            tasks.push_back(workload("cpp/object", seed, task.cpp_object, "cpp.o"))
+            tasks.push_back(workload("arch3/object", machine, task.object, "jvav.o"))
+            tasks.push_back(workload("llvm3/object", llvm, task.object, "jvav.o"))
+            return true
+        }
+        val emit = command(machine).arg("--emit-machine")
+        for (file in files) discard emit.arg(file)
+        if (!emit.arg("-o").arg(assembly).run().success) return false
+        this.stage("arch1", "build/architecture/1/mamba-jvav", true)
+        this.stage("llvm1", "build/mamba-jvav", false)
+        this.stage("arch2", "build/architecture/2/mamba-jvav", true)
+        this.stage("llvm2", "build/mamba-jvav-stages/2/mamba-jvav", false)
+        this.stage("arch3", machine, true)
+        this.stage("llvm3", llvm, false)
+        tasks.push_back(workload("cpp/assemble", seed, task.assembly, "assembly.o"))
+        tasks.push_back(workload("arch3/external-build", machine, task.external, "native.exe"))
+        tasks.push_back(workload("arch3/emit-machine", machine, task.emit_machine, "emitted.masm"))
+        tasks.push_back(workload("arch3/object", machine, task.object, "library.o"))
+        tasks.push_back(workload("arch3/llvm-build", machine, task.llvm, "llvm.exe"))
+        tasks.push_back(workload("llvm3/machine-build", llvm, task.native, "native.exe"))
+        tasks.push_back(workload("llvm3/emit-llvm", llvm, task.emit_llvm, "emitted.ll"))
+        tasks.push_back(workload("llvm3/emit-machine", llvm, task.emit_machine, "emitted.masm"))
+        tasks.push_back(workload("llvm3/object", llvm, task.object, "library.o"))
+        println("inputs", '\t', files.size(), '\t', "assembly_bytes", '\t', file.info(assembly).size)
+        return true
+    }
+
+    private fun invocation(job: workload, memory: bool): command {
+        val cmd = memory ? command("/usr/bin/time").arg("-l").arg(job.compiler) : command(job.compiler)
+        val mode = job.mode
+        if (mode == task.assembly) discard cmd.arg("--assemble-bootstrap").arg(assembly)
+        else {
+            if (mode == task.phase) discard cmd.arg(job.group)
+            if (mode == task.cpp_object) discard cmd.arg("--emit-machine-object").arg("aarch64_darwin")
+            if (mode == task.emit_machine) discard cmd.arg("--emit-machine")
+            if (mode == task.emit_llvm) discard cmd.arg("--emit-llvm")
+            if (mode == task.native) discard cmd.arg("--architecture").arg("--sysroot").arg(sdk)
+            if (mode == task.external) discard cmd.arg("--machine-assembler").arg(seed).arg("--sysroot").arg(sdk)
+            if (mode == task.object) discard cmd.arg("--architecture").arg("-c")
+            for (file in files) discard cmd.arg(file)
+        }
+        if (mode != task.check && mode != task.phase) discard cmd.arg("-o").arg(output)
+        return cmd
+    }
+
+    private fun verify(job: workload): bool {
+        if (job.mode == task.check || job.mode == task.phase) return !path(output).exists()
+        if (!path(output).exists() || file.info(output).size == 0) return false
+        val reference = root / job.group
+        if (!reference.exists()) file.replace(output, reference.text)
+        else {
+            if (!same_bytes(reference.read_bytes(), file.read_bytes(output))) return false
+            file.remove(output)
+        }
+        return true
+    }
+
+    fun measure(job: mut workload, round: int): bool {
+        val cmd = this.invocation(job, false)
+        val start = instant.now()
+        val result = cmd.run()
+        val ns = start.elapsed().nanoseconds
+        if (!result.success || !this.verify(job)) {
+            println(stderr(), "Failed build or mismatching output ", job.label, " at round ", round)
+            return false
+        }
+        if (round != 0) {
+            job.samples.push_back(ns)
+            println("sample", '\t', job.label, '\t', round, '\t', ns)
+        }
+        return true
+    }
+
+    fun memory(job: mut workload) {
+        val result = this.invocation(job, true).output()
+        discard file.remove_if_exists(output)
+        if (!result.success) { println(stderr(), result.stderr); return }
+        for (line in result.stderr.split(format('\n'))) {
+            if (!line.contains("maximum resident set size")) continue
+            var value: int64 = 0
+            for (var i: usize = 0; i < line.size(); i += 1) {
+                val c = line[i]
+                if (c >= '0' && c <= '9') value = value * 10 + (c as int64) - 48
+            }
+            job.rss = value
+        }
+    }
+}
+
+fun main(): int {
+    val args = arguments()
+    if (args.size() < 2) return 2
+    val inputs = vector<string>()
+    for (var i: usize = 1; i < args.size(); i += 1) inputs.push_back(args[i])
+    val root = path("build/mamba-perf") / uuid_v4().to_string()
+    val bench = suite(args[0], inputs, root)
+    if (!bench.prepare()) return 1
+    println("directory", '\t', root.text)
+    val count = bench.tasks.size()
+    for (round in 0..9) {
+        for (var i: usize = 0; i < count; i += 1) {
+            val position = round % 2 == 0 ? i : count - i - 1
+            val job = bench.tasks[(position + (round as usize) * 7) % count]
+            if (!bench.measure(job, round)) return 1
+        }
+        println(stderr(), "Completed round ", round)
+        discard stdout().flush()
+    }
+    println("summary", '\t', "case", '\t', "median_us", '\t', "min_us", '\t', "max_us", '\t', "peak_rss_bytes")
+    for (job in bench.tasks) {
+        if (job.mode != task.phase) bench.memory(job)
+        job.report()
+    }
+    return 0
+}

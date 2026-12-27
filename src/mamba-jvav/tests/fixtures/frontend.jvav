@@ -1,0 +1,23 @@
+import std.io
+import std.text
+
+fun main(): int {
+    val broken = source_file("bad.jvav", format("fun bad() = (1 + 2", '\n', "fun good() = 7"))
+    val partial = declarations()
+    parser(lex(broken)).parse_into(partial)
+    if (broken.diagnostics.size() != 1 || partial.functions.size() != 1) return 1
+    if (partial.functions[0].qualified_name() != "good") return 2
+
+    val source = source_file("ok.jvav", format("struct n(val value: int)", '\n',
+        "fun n.triple(): int = this.value * 3", '\n', "fun main() = n(14).triple()"))
+    val input = declarations()
+    parser(lex(source)).parse_into(input)
+    if (!source.diagnostics.empty()) return 3
+    val program = compilation()
+    program.bind(input)
+    if (!source.diagnostics.empty()) return 4
+    val ir = emit_llvm(program, true)
+    if (!ir.contains("define i32 @main()") || !ir.contains("call i32 @n.triple(")) return 5
+    if (!ir.contains("mul i32") || !ir.contains("call ptr @jv.new.n(i32 14)")) return 6
+    return 42
+}

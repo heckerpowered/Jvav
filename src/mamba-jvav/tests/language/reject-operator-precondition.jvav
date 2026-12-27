@@ -1,0 +1,3 @@
+struct Item(val n: int)
+operator +(a: Item, b: int): int requires b > 0 = a.n + b
+fun invalid(a: Item): int = a + 0

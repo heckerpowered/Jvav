@@ -1,0 +1,5 @@
+extern "C" dynamic import "missing.dylib" {
+    fun a(n: int): int else b
+    fun b(n: int): int else a
+}
+fun main(): int = a(5)

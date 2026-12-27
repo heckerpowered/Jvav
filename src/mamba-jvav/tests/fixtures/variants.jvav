@@ -1,0 +1,20 @@
+enum item {
+    empty,
+    pair(first: int, second: int)
+}
+
+private fun sum(value: item): int {
+    if (value is item.pair && value.first > 0) return value.first + value.second
+    return 0
+}
+
+private fun first(value: item): int {
+    if (value !is item.pair) return 0
+    else return value.first
+}
+
+fun main(): int {
+    val pair = item.pair(14, 14)
+    if (sum(item.empty) != 0) return 1
+    return sum(pair) + first(pair)
+}

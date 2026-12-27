@@ -1,0 +1,28 @@
+struct Point { val x: int, val y: int }
+
+fun offset(constexpr delta: int, x: int): int {
+    constexpr val twice = delta * 2
+    return x + twice
+}
+
+fun shift(constexpr amount: int, x: int): int = offset(x: x, delta: amount + 1)
+fun area(constexpr p: Point): int {
+    constexpr val result = p.x * p.y
+    return result
+}
+fun add_tag(constexpr tag: string, x: int): int {
+    constexpr val size = tag.size()
+    return x + (size as int)
+}
+fun translate(constexpr delta: int = 1): (int) -> int {
+    constexpr val twice = delta * 2
+    return { value -> value + twice + delta }
+}
+
+fun main(): int {
+    val n = 2
+    if (shift(n, 36) != 42 || offset(5, offset(6, 20)) != 42) return 1
+    if (translate()(39) != 42 || translate(2)(36) != 42) return 2
+    if (add_tag("Jvav", 38) != 42 || add_tag("x", 41) != 42) return 3
+    return area(Point(y: 7, x: 6))
+}

@@ -1,0 +1,284 @@
+import std.collections
+import std.io
+import std.text
+
+// Descriptors refer to declaration indices, not runtime addresses. Iteration
+// substitutes one descriptor at a time before the selected body is bound.
+class descriptor(val kind: string, val owner: string, val index: usize) {
+    val items = vector<descriptor>()
+    var position: usize = 0
+    var parent: descriptor? = null
+    var instance: expression? = null
+
+    fun parameter(i: usize): descriptor {
+        val result = descriptor("parameter", owner, index)
+        result.position = i
+        result.parent = this
+        return result
+    }
+}
+
+fun expression.describe(item: descriptor): string {
+    this.metadata = item
+    if (item.kind == "type" || item.kind == "variant") this.reflected_type = item.owner
+    this.folded = true
+    return "<type>"
+}
+
+fun expression.truth(value: bool): string {
+    this.folded = true
+    this.constant = value ? 1 : 0
+    return "bool"
+}
+
+fun expression.count(value: usize): string {
+    this.folded = true
+    this.constant = value
+    return "int"
+}
+
+fun expression.byte_count(value: usize): string {
+    this.folded = true
+    this.constant = value
+    return "uint64"
+}
+
+fun expression.string_value(value: string): string {
+    this.folded = true
+    this.text = value
+    return "string"
+}
+
+fun compilation.type_category(t: string): string {
+    if (t == "void" || t == "bool" || t == "object") return t
+    if (nominal(t)) return "distinct"
+    if (t.starts_with("char")) return "character"
+    if (integer_type(t)) return "integer"
+    if (floating_type(t)) return "float"
+    if (pointer_type(t)) return "pointer"
+    if (callable(t)) return "function"
+    if (optional_type(t)) return "optional"
+    if (text_type(t)) return t.ends_with("_view") ? "string_view" : "string"
+    if (array_type(t)) return t.ends_with("[]") ? "array" : "fixed_array"
+    val record = this.record(t)
+    if (record.has_value) {
+        val decl = record!!.declaration
+        if (decl.union_type) return "union"
+        if (decl.contract) return "interface"
+        if (decl.kind == record_kind.reference) return "class"
+        if (decl.kind == record_kind.enumeration) return record!!.has_payload ? "data_enum" : "enum"
+    }
+    return "struct"
+}
+
+fun compilation.described_function(item: descriptor): function_declaration {
+    if (item.kind == "template") return this.function_templates[item.index]
+    return this.functions[item.index].declaration
+}
+
+fun binder.package_members(node: expression): string {
+    val list = descriptor("list", "", 0)
+    for (index in this.program.package_functions) {
+        val fn = this.program.functions[index].declaration
+        if (fn.source.scope != this.fn.source.scope) continue
+        if (fn.file_private && fn.source.path != this.fn.source.path) continue
+        list.items.push_back(descriptor("function", "", index))
+    }
+    return node.describe(list)
+}
+
+private fun compilation.add_methods(list: mut descriptor, record: record_symbol, all: bool, depth: int) {
+    if (depth >= 64) return
+    for (parent in record.parents) {
+        val base = this.record(parent)
+        if (base.has_value) this.add_methods(list, base!!, all, depth + 1)
+    }
+    for (var i: usize = 0; i < this.functions.size(); i += 1) {
+        val symbol = this.functions[i]
+        val fn = symbol.declaration
+        if (fn.owner != record.name || fn.constructor || fn.destructor || fn.extension || fn.lambda ||
+            fn.patterns.has_value || !fn.operation.empty() || (!all && fn.hidden)) continue
+        val item = descriptor("method", record.name, i)
+        var replaced = false
+        if (fn.overrides) {
+            for (var k: usize = 0; k < list.items.size(); k += 1) {
+                val base = list.items[k]
+                if (base.kind != "method") continue
+                if (this.overrides_method(symbol, this.functions[base.index])) {
+                    list.items[k] = item
+                    replaced = true
+                    break
+                }
+            }
+        }
+        if (!replaced) list.items.push_back(item)
+    }
+    for (var i: usize = 0; i < this.function_templates.size(); i += 1) {
+        val fn = this.function_templates[i]
+        if (fn.owner == record.name && !fn.extension && (all || !fn.hidden)) list.items.push_back(descriptor("template", record.name, i))
+    }
+}
+
+private fun compilation.add_fields(list: mut descriptor, record: record_symbol, all: bool, depth: int) {
+    if (depth >= 64) return
+    if (!record.parent.empty()) this.add_fields(list, this.record(record.parent)!!, all, depth + 1)
+    for (var i: usize = 0; i < record.fields.size(); i += 1) {
+        val decl = record.fields[i].declaration
+        if (decl.parameter_only || (!all && (decl.hidden || decl.restricted))) continue
+        list.items.push_back(descriptor("field", record.name, i))
+    }
+}
+
+private fun compilation.add_constructors(list: mut descriptor, record: record_symbol, all: bool) {
+    val decl = record.declaration
+    var primary = !decl.contract && (decl.has_primary || !decl.has_constructor)
+    for (var i: usize = 0; i < decl.parameter_count; i += 1) {
+        val field = record.fields[i].declaration
+        if (!all && field.hidden && !field.initializer.has_value) primary = false
+    }
+    if (primary) list.items.push_back(descriptor("primary", record.name, 0))
+    for (var i: usize = 0; i < this.functions.size(); i += 1) {
+        val fn = this.functions[i].declaration
+        if (fn.owner == record.name && fn.constructor && !fn.copying && !fn.moving && (all || !fn.hidden)) {
+            list.items.push_back(descriptor("constructor", record.name, i))
+        }
+    }
+}
+
+private fun binder.descriptor_list(node: expression, t: string, name: string): string {
+    val result = descriptor("list", t, 0)
+    if (name == "template_arguments" && nominal(t)) {
+        val parts = type_parts(type_parts(t)[2])
+        for (var i: usize = 1; i < parts.size(); i += 1) result.items.push_back(descriptor("type", parts[i], 0))
+    }
+    val record = this.program.record(t)
+    if (record.has_value) {
+        val all = name.starts_with("all_")
+        if (name == "fields" || name == "all_fields") this.program.add_fields(result, record!!, all, 0)
+        if (name == "methods" || name == "all_methods") this.program.add_methods(result, record!!, all, 0)
+        if (name == "constructors" || name == "all_constructors") this.program.add_constructors(result, record!!, all)
+        if (name == "template_arguments") {
+            for (arg in record!!.type_arguments) result.items.push_back(descriptor("type", arg, 0))
+        }
+        if (name == "variants") {
+            for (var i: usize = 0; i < record!!.variants.size(); i += 1) result.items.push_back(descriptor("variant", this.program.variant_type(record!!, i), i))
+        }
+    }
+    return node.describe(result)
+}
+
+private fun binder.inspect_type(node: expression, t: string, name: string): string {
+    val record = this.program.record(t)
+    if (range_type(t)) return this.inspect_type(node, range_base(t), name)
+    val category = this.program.type_category(t)
+    if (name == "name" && nominal(t)) return node.string_value(type_parts(t)[2])
+    if (name == "name") return node.string_value(t)
+    if (name == "kind") return node.string_value(category)
+    if (name == "is_struct") return node.truth(category == "struct")
+    if (name == "copy_constructor" || name == "move_constructor" || name == "destructor") {
+        return node.describe(descriptor(name, t, 0))
+    }
+    if (name == "is_trivially_destructible") return node.truth(this.program.member_traits(t, "destructor").trivial)
+    if (name == "contains_reference") return node.truth(this.program.member_traits(t, "copy_constructor").references)
+    if (name == "is_unsigned") return node.truth(integer_type(t) && !signed_integer(t))
+    if (name == "is_scalar") return node.truth(nominal(t) || numeric_type(t) || t == "bool" || category == "enum" || pointer_type(t) || callable(t))
+    if (name == "is_distinct") return node.truth(nominal(t))
+    if (name == "underlying_type" && nominal(t)) return node.describe(descriptor("type", underlying(t), 0))
+    if (name == "is_complete") return node.truth(t != "void")
+    if (name == "has_storage") return node.truth(this.program.layout(t).bytes != 0)
+    if (name == "is_polymorphic") return node.truth(record.has_value && record!!.polymorphic)
+    if (name == "has_base") return node.truth(record.has_value && !record!!.parent.empty())
+    if (name == "has_fieldwise_constructor") return node.truth(record.has_value && !record!!.declaration.has_constructor && record!!.declaration.blocks.empty())
+    if (name == "size") return node.byte_count(this.program.layout(t).bytes)
+    if (name == "alignment") return node.byte_count(this.program.layout(t).alignment)
+    if (name == "bit_width") return node.count(integer_bits(t) as usize)
+    if (name == "extent" && array_type(t)) return node.count(array_extent(t))
+    if (name == "base" && record.has_value && !record!!.parent.empty()) return node.describe(descriptor("type", record!!.parent, 0))
+    if (name == "underlying_type" && (category == "enum" || category == "data_enum")) return node.describe(descriptor("type", "int", 0))
+    if (name == "element_type") {
+        if (array_type(t)) return node.describe(descriptor("type", array_element(t), 0))
+        if (optional_type(t)) return node.describe(descriptor("type", optional_element(t), 0))
+        if (pointer_type(t)) return node.describe(descriptor("type", pointed_type(t), 0))
+    }
+    if (name == "methods" || name == "all_methods" || name == "fields" || name == "all_fields" ||
+        name == "constructors" || name == "all_constructors" || name == "template_arguments" || name == "variants") {
+        return this.descriptor_list(node, t, name)
+    }
+    return ""
+}
+
+private fun binder.inspect_function(node: expression, item: descriptor, name: string): string {
+    val t = item.owner
+    if (name == "parameters") {
+        val result = descriptor("list", t, 0)
+        val count = item.kind == "primary" ? this.program.record(t)!!.declaration.parameter_count :
+            this.program.described_function(item).parameters.size()
+        for (var i: usize = 0; i < count; i += 1) result.items.push_back(item.parameter(i))
+        return node.describe(result)
+    }
+    if (item.kind == "primary") return ""
+    val fn = this.program.described_function(item)
+    if (name == "name") return node.string_value(fn.spelling(fn.name))
+    if (name == "visibility") return node.string_value(fn.hidden ? "private" : "public")
+    if (name == "is_virtual") return node.truth(item.kind != "template" && fn.virtual_method)
+    if (name == "is_static") return node.truth(fn.is_static)
+    if (name == "is_reference") return node.truth(fn.returns_reference)
+    if (name == "return_type") {
+        if (item.kind != "template") {
+            val target = this.program.functions[item.index]
+            if (target.result_type.empty()) this.program.bind_body(target)
+            return node.describe(descriptor("type", target.result_type, 0))
+        }
+        val result = fn.result.has_value ? this.program.resolve_type(fn.source, fn.result!!) : "void"
+        return node.describe(descriptor("type", result, 0))
+    }
+    return ""
+}
+
+fun binder.inspect(node: expression, item: descriptor, name: string): string {
+    val t = item.owner
+    val category = item.kind
+    if (name == "index" && (category == "field" || category == "parameter")) return node.count(category == "field" ? item.index : item.position)
+    if (name == "annotations") return this.annotation_list(node, item)
+    if (category == "annotations" && name == "length") return node.count(item.items.size())
+    if (category == "annotation") return this.annotation_property(node, item, name)
+    var result = ""
+    if (category == "type" || category == "variant") result = this.inspect_type(node, t, name)
+    else if (category == "copy_constructor" || category == "move_constructor" || category == "destructor") {
+        val traits = this.program.member_traits(t, category)
+        if (name == "declaring_type") return node.describe(descriptor("type", t, 0))
+        if (name == "is_implicit") return node.truth(traits.implicit)
+        if (name == "is_deleted") return node.truth(traits.deleted)
+        if (name == "is_trivial") return node.truth(traits.trivial)
+        if (name == "is_defaulted") return node.truth(traits.defaulted)
+        if (name == "is_explicit") return node.truth(traits.explicit_only)
+    }
+    else if (category == "list" && name == "length") return node.count(item.items.size())
+    else if (name == "declaring_type") return node.describe(descriptor("type", t, 0))
+    else if (category == "method" || category == "constructor" || category == "primary" || category == "template" || category == "function") {
+        result = this.inspect_function(node, item, name)
+    } else if (category == "parameter" && item.parent!!.kind != "primary") {
+        val parent = item.parent!!
+        val fn = this.program.described_function(parent)
+        val param = fn.parameters[item.position]
+        if (name == "name") return node.string_value(fn.spelling(param.name))
+        if (name == "has_default") return node.truth(param.default_value.has_value)
+        if (name == "type") return node.describe(descriptor("type", this.program.resolve_type(fn.source, param.type_name), 0))
+    } else if (category == "field" || category == "parameter") {
+        val record = this.program.record(t)!!
+        val index = category == "field" ? item.index : item.position
+        val field = record.fields[index]
+        val decl = field.declaration
+        if (name == "name") return node.string_value(field.name)
+        if (name == "is_static") return node.truth(false)
+        if (name == "is_mutable") return node.truth(decl.writable)
+        if (name == "is_reference") return node.truth(decl.by_reference)
+        if (name == "has_default") return node.truth(decl.initializer.has_value)
+        if (name == "type") return node.describe(descriptor("type", field.value_type, 0))
+        if (name == "offset") return node.byte_count(this.program.layout(t).offsets[index])
+        if (name == "visibility") return node.string_value(decl.hidden ? "private" : "public")
+    }
+    if (!result.empty()) return result
+    this.report(node.anchor, "unknown " + category + " property '" + name + "'")
+    return "<error>"
+}

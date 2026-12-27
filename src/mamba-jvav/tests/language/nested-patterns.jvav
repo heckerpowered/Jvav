@@ -1,0 +1,21 @@
+struct Point(val x: int, val y: int)
+struct Pair(val a: Point, val b: Point)
+var calls = 0
+
+fun make(): Pair {
+    calls += 1
+    return Pair(Point(4, 5), Point(15, 18))
+}
+
+fun apply<F: (Pair) -> int>(pair: Pair, f: F): int = f(pair)
+
+fun main(): int {
+    val [b: (right, _), a: [y: bottom]] = make()
+    val left = match (make()) {
+        val [a: (x, y)] if x > y -> 0
+        val ((x, _), _) -> x
+    }
+    val top = apply(make()) { (_, [y]) -> y }
+    if (calls != 3) return 1
+    return left + right + bottom + top
+}

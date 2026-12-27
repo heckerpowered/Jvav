@@ -1,0 +1,128 @@
+import std.collections
+import std.text
+
+private fun binder.match_slots(t: string, arm: match_arm, item: variant_symbol, subject: expression) {
+    arm.payload = item
+    arm.first_slot = this.symbol.locals.size()
+    val local = local_symbol("this", t, false)
+    local.active_variant = item
+    this.visible.push_back(this.symbol.locals.size())
+    this.symbol.locals.push_back(local)
+    if (!arm.bindings.empty() && arm.bindings.size() != item.fields.size()) {
+        this.report(arm.value.anchor, "incorrect payload binding count")
+    }
+    for (var i: usize = 0; i < item.fields.size(); i += 1) {
+        val field = item.fields[i]
+        val name = i < arm.bindings.size() ? this.fn.spelling(arm.bindings[i]) : field.name
+        if (name != "_") this.visible.push_back(this.symbol.locals.size())
+        this.symbol.locals.push_back(local_symbol(name, field.value_type, false))
+    }
+    val slot = this.root_slot(subject)
+    if (!slot.has_value) return
+    for (var i = arm.first_slot; i < this.symbol.locals.size(); i += 1) {
+        val binding = this.symbol.locals[i]
+        binding.matched_slot = slot
+        binding.matched_revision = this.symbol.locals[slot!!].revision
+    }
+}
+
+fun binder.selection(node: expression, subject: expression, arms: vector<match_arm>, otherwise: expression?): string {
+    val t = this.bind_expression(subject)
+    val record = this.program.record(t)
+    val enumeration = record.has_value && record!!.declaration.kind == record_kind.enumeration
+    val seen = vector<bool>()
+    if (enumeration) for (item in record!!.variants) seen.push_back(false)
+    var result = node.expected_type
+    if (node.statement_match) result = "void"
+    var covered: usize = 0
+    var all_exit = true
+    var exhaustive = false
+    val inactive = this.inactive
+    val known = subject.known_boolean()
+    var selected = false
+    var transferred = false
+    for (arm in arms) {
+        if (exhaustive) this.report(arm.value.anchor, "unreachable match arm")
+        val scope = this.visible.size()
+        if (arm.pattern.has_value) {
+            arm.first_slot = this.symbol.locals.size()
+            this.symbol.locals.push_back(local_symbol("", t, false))
+            this.bind_pattern(arm.pattern!!, arm.first_slot, t, false)
+            if (!arm.guard.has_value) exhaustive = true
+        }
+        val depth = this.guards.size()
+        for (label in arm.labels) {
+            if (!enumeration) {
+                this.require_type(label, this.bind_expression(label), t, "the match label")
+                if (label.range_end.has_value) {
+                    if (!integer_type(t)) this.report(label.anchor, "expected an integer range")
+                    val high = label.range_end!!
+                    this.require_type(high, this.bind_expression(high), t, "the range endpoint")
+                }
+                continue
+            }
+            val member = label.form
+            if (member is expression_form.member) {
+                val base = this.program.type_name(this.fn.source, this.fn.spelling(member.receiver.anchor))
+                val variant = record!!.variant(this.fn.spelling(label.anchor))
+                if (variant.has_value && (base == t || t.starts_with(base + "<"))) {
+                    val item = variant!!
+                    val tag = item.tag
+                    if (seen[tag]) this.report(label.anchor, "duplicate match label")
+                    else if (!arm.guard.has_value) { seen[tag] = true; covered += 1 }
+                    label.symbol = tag
+                    label.binding = reference_kind.variant
+                    if (arm.labels.size() == 1 && record!!.has_payload) {
+                        this.match_slots(t, arm, item, subject)
+                        if (subject.binding == reference_kind.local) {
+                            val local = this.symbol.locals[subject.symbol]
+                            this.guards.push_back(variant_guard(local, local.active_variant))
+                            local.active_variant = item
+                        }
+                    }
+                    continue
+                }
+            }
+            this.report(label.anchor, "expected a member of '" + t + "'")
+        }
+        if (arm.guard.has_value) this.condition(arm.guard!!, "the match guard")
+        var impossible = known >= 0
+        var matches = false
+        for (label in arm.labels) {
+            val value = label.known_boolean()
+            if (value < 0 || value == known) impossible = false
+            if (value >= 0 && value == known && !arm.guard.has_value) matches = true
+        }
+        this.inactive = inactive || selected || impossible
+        val actual = this.bind_expression(arm.value)
+        if (matches && !selected) {
+            selected = true
+            transferred = arm.value.terminates
+        }
+        this.inactive = inactive
+        if (actual != "<never>") all_exit = false
+        if (result.empty() || result == "<never>") result = actual
+        if (!node.statement_match) this.require_type(arm.value, actual, result, "the match arm")
+        this.restore_guards(depth)
+        this.restore_scope(scope)
+    }
+    if (otherwise.has_value) {
+        if (exhaustive) this.report(otherwise!!.anchor, "unreachable match arm")
+        val value = otherwise!!
+        this.inactive = inactive || selected
+        val actual = this.bind_expression(value)
+        this.inactive = inactive
+        if (actual != "<never>") all_exit = false
+        if (result.empty() || result == "<never>") result = actual
+        if (!node.statement_match) this.require_type(value, actual, result, "the match arm")
+    } else if (!exhaustive && (!enumeration || covered != seen.size())) {
+        all_exit = false
+        if (!node.statement_match) this.report(node.anchor, "non-exhaustive match")
+    }
+    node.terminates = all_exit || (selected && transferred)
+    if (node.statement_match) return all_exit ? "<never>" : "void"
+    if (result.empty() || result == "void") this.report(node.anchor, "expected a value from match")
+    node.symbol = this.symbol.locals.size()
+    this.symbol.locals.push_back(local_symbol("", result, false))
+    return result
+}

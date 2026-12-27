@@ -1,0 +1,8 @@
+struct Item { val weight: int, val price: int }
+concept Weighted<T>(x: T) { x.weight: int }
+concept Priced<T>(x: T) { x.price: int }
+fun rank<T: Weighted<T>>(x: T): int = 1
+fun rank<T: Priced<T>>(x: T): int = 2
+fun use(): int = rank(Item(1, 2))
+
+fun main(): int = 42

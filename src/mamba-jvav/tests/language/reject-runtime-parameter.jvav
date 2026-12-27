@@ -1,0 +1,4 @@
+fun offset(constexpr n: int): int = n + 1
+fun forward(n: int): int = offset(n)
+
+fun main(): int = 42

@@ -1,0 +1,14 @@
+import readings
+
+class counter {
+    var n = 0
+    fun next(): int { n += 1; return n }
+}
+
+fun main(): int {
+    val log = counter()
+    val p = item(y: log.next(), x: log.next())
+    if (p.x != 2 || p.y != 1 || combine(p) != 3) return 1
+    if (combine(9) != 19) return 2
+    return combine(item(20)) + combine(true)
+}

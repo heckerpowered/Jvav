@@ -1,0 +1,210 @@
+import std.collections
+import std.io
+
+// Arguments are evaluated in source order even for calls with named arguments.
+// A missing entry designates a default expression, evaluated after explicit ones.
+class argument_order {
+    val indices = vector<usize>()
+    var error = ""
+
+    fun arrange(names: vector<string>, args: vector<expression>) {
+        for (name in names) indices.push_back(usize.max_value)
+        var named = false
+        for (var i: usize = 0; i < args.size(); i += 1) {
+            val name = args[i].argument_name
+            var pos = i
+            if (args[i].trailing && !names.empty()) pos = names.size() - 1
+            else if (!name.empty()) {
+                named = true
+                pos = 0
+                while (pos < names.size() && names[pos] != name) pos += 1
+                if (pos == names.size()) { error = "unknown argument '" + name + "'"; return }
+            } else if (named) { error = "positional argument after a named argument"; return }
+            if (pos >= names.size()) { error = "too many arguments"; return }
+            if (indices[pos] != usize.max_value) { error = "duplicate argument '" + name + "'"; return }
+            indices[pos] = i
+        }
+    }
+}
+
+fun function_symbol.order(args: vector<expression>): argument_order {
+    val names = vector<string>()
+    for (param in this.declaration.parameters) names.push_back(this.declaration.spelling(param.name))
+    val order = argument_order()
+    order.arrange(names, args)
+    return order
+}
+
+fun function_symbol.rank(program: compilation, args: vector<expression>): int {
+    val count = this.declaration.parameters.size()
+    if (args.size() < this.minimum_arguments || args.size() > count) return -1
+    val order = this.order(args)
+    if (!order.error.empty()) return -1
+    var cost = 0
+    for (var i: usize = 0; i < count; i += 1) {
+        val pos = order.indices[i]
+        if (pos == usize.max_value) {
+            if (!this.defaults[i].has_value) return -1
+            continue
+        }
+        val arg = args[pos]
+        if (arg.trailing && !callable(optional_payload(this.locals[i].value_type))) return -1
+        if (!arg.bound && arg.result_type.empty()) continue
+        if (arg.form is expression_form.output && !this.locals[i].writable) return -1
+        val rank = conversion_rank(arg, arg.result_type, this.locals[i].value_type)
+        if (rank >= 0) cost += rank
+        else if (program.function_conversion(arg.result_type, this.locals[i].value_type)) cost += 1
+        else if (program.conversion_index(arg, this.locals[i].value_type, false).has_value) cost += 5
+        else if (this.locals[i].value_type == "object") cost += 8
+        else if (program.subtype(arg.result_type, this.locals[i].value_type)) cost += 1
+        else return -1
+    }
+    return cost
+}
+
+// A ref argument cannot select an ordinary by-value overload. It may
+// still select a function template with a reference parameter.
+fun binder.accepts_arguments(first: usize, args: vector<expression>): bool {
+    var index: usize? = first
+    while (index.has_value) {
+        val candidate = this.program.functions[index!!]
+        index = candidate.overload
+        if (args.size() < candidate.minimum_arguments || args.size() > candidate.declaration.parameters.size()) continue
+        val order = candidate.order(args)
+        if (!order.error.empty()) continue
+        var matches = true
+        for (var i: usize = 0; i < order.indices.size(); i += 1) {
+            val pos = order.indices[i]
+            if (pos >= args.size()) continue
+            val arg = args[pos]
+            val formal = candidate.declaration.parameters[i]
+            if (arg.form is expression_form.output) {
+                if (!formal.writable) matches = false
+            } else if (formal.by_reference != arg.reference_arg) matches = false
+            else if (arg.bound || arg.form is expression_form.literal || arg.form is expression_form.conversion ||
+                arg.form is expression_form.binary || arg.form is expression_form.unary ||
+                (arg.form is expression_form.name && this.lookup(this.fn.spelling(arg.anchor)).has_value)) {
+                val t = this.bind_expression(arg)
+                val expected = candidate.locals[i].value_type
+                if (conversion_rank(arg, t, expected) < 0 && !this.program.subtype(t, expected) &&
+                    !this.program.function_conversion(t, expected) && !this.program.variant_conversion(t, expected)) matches = false
+            }
+        }
+        if (matches) return true
+    }
+    return false
+}
+
+fun binder.resolve_overload(node: expression, first: usize, args: vector<expression>): usize? {
+    val origin = this.program.functions[first]
+    if (!origin.overload.has_value) return first
+    var index: usize? = first
+    var selected: usize? = null
+    var minimum = 2147483647
+    var tied = false
+    while (index.has_value) {
+        val candidate = this.program.functions[index!!]
+        val rank = candidate.rank(this.program, args)
+        if (rank >= 0 && rank < minimum) {
+            selected = index
+            minimum = rank
+            tied = false
+        } else if (rank == minimum) tied = true
+        index = candidate.overload
+    }
+    if (tied || !selected.has_value) {
+        val reason = tied ? "ambiguous call to '" : "no matching overload for '"
+        this.report(node.anchor, reason + origin.declaration.qualified_name() + "'")
+        return null
+    }
+    return selected
+}
+
+fun binder.check_arguments(node: expression, target: function_symbol, args: vector<expression>) {
+    val fn = target.declaration
+    val count = fn.parameters.size()
+    if (fn.variadic && args.size() >= count) {
+        val order = vector<usize>()
+        for (var i: usize = 0; i < args.size(); i += 1) {
+            val arg = args[i]
+            order.push_back(i)
+            if (i < count) this.require_type(arg, arg.result_type, target.locals[i].value_type, "the fixed argument")
+            else if (arg.result_type == "float") discard this.convert(arg, "float", "double")
+            else if (integer_type(arg.result_type) && integer_bits(arg.result_type) < 32) discard this.convert(arg, arg.result_type, "int")
+        }
+        node.arguments_in_order = order
+        return
+    }
+    if (args.size() < target.minimum_arguments || args.size() > count) {
+        this.report(node.anchor, format("wrong number of arguments to '", fn.qualified_name(), "' (expected ", count, ", got ", args.size(), ")"))
+        return
+    }
+    val order = target.order(args)
+    if (!order.error.empty()) { this.report(node.anchor, order.error); return }
+    node.arguments_in_order = order.indices
+    for (var i: usize = 0; i < count; i += 1) {
+        val pos = order.indices[i]
+        if (pos == usize.max_value) {
+            if (!target.defaults[i].has_value) this.report(node.anchor, "missing argument '" + target.locals[i].name + "'")
+            continue
+        }
+        val arg = args[pos]
+        arg.borrowed_conversion = !fn.parameters[i].owns_argument()
+        if (arg.form is expression_form.output) {
+            this.check_output(node, arg, target, i)
+            continue
+        }
+        for (slot in arg.bound_outputs) this.register_output(node, slot, arg.anchor, target.result_type)
+        if (span_type(target.locals[i].value_type) && arg.readonly_span && !fn.parameters[i].type_name.arguments.empty() && !target.locals[i].readonly_span) {
+            this.report(arg.anchor, "expected a writable span for this argument")
+        }
+        if (fn.parameters[i].owns_argument() && this.program.retains_reference(target.locals[i].value_type) && this.from_view(arg)) {
+            this.report(arg.anchor, "a view cannot escape the call")
+        }
+        if (fn.parameters[i].writable) {
+            if (array_type(arg.result_type)) this.mark_receiver_write(arg)
+            if (this.from_view(arg)) this.report(arg.anchor, "cannot pass a view as a mutable argument")
+        }
+        if (fn.operation.empty() && arg.reference_arg != fn.parameters[i].by_reference) this.report(arg.anchor, "expected matching ref argument")
+        if (target.locals[i].indirect) {
+            arg.pass_address = true
+            if (target.locals[i].writable && arg.binding == reference_kind.local) {
+                this.replace_local(arg)
+            }
+            if (fn.parameters[i].borrowed && !fn.parameters[i].by_reference) {
+                this.require_type(arg, arg.result_type, target.locals[i].value_type, "the view")
+            }
+            this.prepare_reference(arg, target.locals[i].writable)
+            if (target.locals[i].value_type == "object" && !target.locals[i].writable) {
+                this.require_type(arg, arg.result_type, "object", "the reference")
+            } else if (arg.result_type != target.locals[i].value_type &&
+                !this.program.subtype(arg.result_type, target.locals[i].value_type)) this.report(arg.anchor, "reference type mismatch")
+        } else this.require_type(arg, arg.result_type, target.locals[i].value_type, format("argument ", i + 1))
+        if (!fn.external && fn.parameters[i].owns_argument() && arg.is_location() && !arg.transfers_value() && !this.inactive && !this.probing) {
+            this.program.prepare_copy(arg.result_type)
+        }
+        this.check_borrowed_argument(node, target, i, arg)
+    }
+}
+
+fun record_symbol.primary_rank(args: vector<expression>): int {
+    val names = vector<string>()
+    val count = this.declaration.parameter_count
+    for (var i: usize = 0; i < count; i += 1) names.push_back(this.fields[i].name)
+    val order = argument_order()
+    order.arrange(names, args)
+    if (!order.error.empty()) return -1
+    var cost = 0
+    for (var i: usize = 0; i < count; i += 1) {
+        val pos = order.indices[i]
+        if (pos == usize.max_value) {
+            if (!this.fields[i].declaration.initializer.has_value) return -1
+            continue
+        }
+        val arg = args[pos]
+        val rank = conversion_rank(arg, arg.result_type, this.fields[i].value_type)
+        if (rank < 0) return -1
+        cost += rank
+    }
+    return cost
+}

@@ -1,0 +1,6 @@
+fun last(text: string_view, other: string_view, flag: bool): int {
+    var n = text.size()
+    if (flag) n = other.size()
+    if (n != 0) return text[n - 1] as int
+    return 0
+}

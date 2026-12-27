@@ -1,0 +1,12 @@
+import std.math.bit
+
+fun reverse<T>(input: T): T {
+    constexpr val width = typeof(T).bit_width
+    return byteswap<width>(input)
+}
+
+fun main(): int {
+    if (reverse(0x2a00 as uint16) != 42) return 1
+    if (reverse(0x2a000000 as uint32) != 42) return 2
+    return 42
+}

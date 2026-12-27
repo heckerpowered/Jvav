@@ -1,0 +1,2 @@
+struct Item(val n: int)
+operator +(a: Item, b: int = 1): int = a.n + b

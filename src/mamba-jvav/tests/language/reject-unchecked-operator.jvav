@@ -1,0 +1,3 @@
+struct Item(val n: int)
+operator +(a: Item, b: int): int = a.n + b
+constant_time fun invalid(a: Item): int = a + 1

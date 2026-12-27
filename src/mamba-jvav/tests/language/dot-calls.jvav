@@ -1,0 +1,4 @@
+struct Num(val n: int)
+fun add(a: Num, b: int): int = a.n + b
+fun twice<T>(a: T): int = a.n * 2
+fun main(): int = Num(10).add(12) + Num(10).twice()

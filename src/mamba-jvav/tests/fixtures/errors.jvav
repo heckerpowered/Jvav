@@ -1,0 +1,34 @@
+enum parse_issue { invalid, missing }
+enum io_issue { interrupted }
+
+private fun recurse(depth: int): int {
+    if (depth == 0) throw io_issue.interrupted
+    return recurse(depth - 1) + 1
+}
+
+private fun recover(): int {
+    try {
+        return recurse(3)
+    } catch (parse_issue.invalid) {
+        return 1
+    } catch (parse_issue.missing) {
+        return 2
+    }
+}
+
+fun main(): int {
+    var score = 0
+    try {
+        score = recover()
+        return 3
+    } catch (io_issue.interrupted) {
+        score = 6
+    }
+    try {
+        try { throw parse_issue.invalid }
+        catch (parse_issue.invalid) { throw parse_issue.missing }
+    } catch {
+        score *= 7
+    }
+    return score
+}

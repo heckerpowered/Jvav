@@ -1,0 +1,44 @@
+import std.collections
+import std.text
+
+class dynamic_import(val library: string, val symbol: string, val optional: bool, val fallback: bool) {
+    var forwarded_call: expression? = null
+    mut var library_index: usize = 0
+    mut var resolver = ""
+}
+
+fun parser.dynamic_declaration(fn: mut function_declaration, library: string, optional: bool) {
+    if (fn.variadic) this.fail("dynamic imports require a fixed parameter list")
+    val fallback = this.accept(token_kind.else_keyword)
+    val link = dynamic_import(library, fn.linkage, optional, fallback)
+    fn.dynamic_link = link
+    if (!fallback) return
+    if (optional) this.fail("an optional import cannot have a fallback")
+    val body = fn.body.form
+    if (body !is statement_form.block) {
+        this.fail("unexpected external function body")
+        return
+    }
+    if (this.kind == token_kind.open_brace) {
+        body.statements.push_back(this.block())
+        return
+    }
+
+    // Forward the wrapper's parameters. Original argument expressions and
+    // defaults have already been evaluated before entering the wrapper.
+    val first = this.expect(token_kind.identifier, "expected a fallback function")
+    while (this.accept(token_kind.dot)) discard this.expect(token_kind.identifier, "expected a fallback function")
+    val name = token(token_kind.identifier, this.consumed_span(first.span.offset), 0, false)
+    val args = vector<expression>()
+    for (parameter in fn.parameters) {
+        val value = expression(parameter.name, expression_form.name)
+        value.reference_arg = parameter.by_reference
+        args.push_back(value)
+    }
+    val call = expression(name, expression_form.call(expression(name, expression_form.name), args))
+    link.forwarded_call = call
+    if (fn.result.has_value && fn.spelling(fn.result!!.name) != "void") {
+        call.reference_arg = fn.returns_reference
+        body.statements.push_back(statement(name, statement_form.return_statement(call)))
+    } else body.statements.push_back(statement(name, statement_form.evaluate(call)))
+}

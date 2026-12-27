@@ -1,0 +1,6 @@
+struct Point(val x: int, val y: int)
+struct Pair(val a: Point, val b: Point)
+fun read(p: Pair): int {
+    val [a: (v, _), b: [y: v]] = p
+    return v
+}

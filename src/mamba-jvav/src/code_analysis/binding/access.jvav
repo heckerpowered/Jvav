@@ -1,0 +1,24 @@
+import std.collections
+
+fun binder.can_access(source: source_file, owner: string, protected_member: bool, friends: vector<friend_declaration>): bool {
+    val caller = this.fn
+    if (!caller.extension && (owner == caller.owner || (protected_member && this.program.subtype(caller.owner, owner)))) return true
+    if (friends.empty()) return false
+    val info = this.program.record(caller.owner)
+    val base = info.has_value && !info!!.template_name.empty() ? info!!.template_name : caller.owner
+    val local = source.imports_module(caller.source.scope)
+    val member = base.empty() ? caller.qualified_name() : base + "." + caller.spelling(caller.name)
+    for (item in friends) {
+        val qualified = local ? caller.source.qualify(item.name) : item.name
+        if (!item.signature && !caller.extension && (base == item.name || base == qualified)) return true
+        if (member != item.name && member != qualified) continue
+        if (!item.signature) return true
+        if (item.arguments.size() != caller.parameters.size()) continue
+        var matched = true
+        for (var i: usize = 0; i < item.arguments.size(); i += 1) {
+            if (this.program.resolve_type(source, item.arguments[i]) != this.symbol.locals[i].value_type) matched = false
+        }
+        if (matched) return true
+    }
+    return false
+}

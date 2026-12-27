@@ -1,0 +1,137 @@
+import std.io
+import std.text
+import std.text.ascii
+
+fun binder.literal(node: expression): string {
+    val site = node.anchor
+    if (site.kind == token_kind.true_keyword || site.kind == token_kind.false_keyword) return "bool"
+    if (site.kind == token_kind.number) {
+        node.constant = site.integer_value
+        if (site.integer_value <= 2147483647) return "int"
+        return "uint64"
+    }
+    if (site.kind == token_kind.wide_number) {
+        val n = magnitude()
+        n.parse_integer(site.text(this.fn.source.text))
+        val width = n.bit_width()
+        if (width > 8388608) {
+            this.report(site, "integer literal exceeds the maximum integer width")
+            return "<error>"
+        }
+        node.wide = n
+        return width == 8388608 ? "uint8388608" : format("int", width + 1)
+    }
+    val text = site.text(this.fn.source.text)
+    if (site.kind == token_kind.floating_number) return this.floating_literal(node, text)
+    if (text.size() >= 2) {
+        var start: usize = 1
+        if (text[0] == 'c' && text[1] == '"') {
+            val out = string_buffer()
+            var i: usize = 2
+            while (i + 1 < text.size() && i < text.size()) {
+                if (text[i] != '\\') {
+                    val begin = i
+                    while (i + 1 < text.size() && i < text.size() && text[i] != '\\') i += 1
+                    out.print(text.slice(begin, i))
+                    continue
+                }
+                if (i + 1 >= text.size()) break
+                val count: usize = text[i + 1] == 'x' ? 4 : 2
+                if (i + count >= text.size()) { this.report(site, "invalid C string escape"); return "<error>" }
+                val unit = code_unit(text.slice(i, i + count))
+                if (unit <= 0) { this.report(site, "invalid or zero C string escape"); return "<error>" }
+                out.print(unit as char8)
+                i += count
+            }
+            node.text = out.take()
+            return "view char8*"
+        }
+        var t = "string"
+        if (text[0] == 'u' && text[1] == '8') start = 3
+        else if (text[0] == 'u' || text[0] == 'U') {
+            t = text[0] == 'u' ? "string16" : "string32"
+            start = 2
+        } else if (text[0] == 'r') start = 2
+        else if (text[0] != '"' && text[0] != '\'') {
+            this.report(site, "expected an 8-bit string or character literal")
+            return "<error>"
+        }
+        if (site.kind == token_kind.string_literal) {
+            val decoded = decode_string(text, start)
+            if (!decoded.has_value) { this.report(site, "invalid string escape"); return "<error>" }
+            node.text = decoded!!
+            return t
+        }
+        if (site.kind == token_kind.character_literal) {
+            if (wide_text(t)) {
+                val decoded = decode_string(text, start)
+                if (decoded.has_value) {
+                    val units = decode_units(decoded!!, t).units
+                    if (units.size() == 1) {
+                        node.constant = units[0]
+                        return sequence_element(t)
+                    }
+                }
+                this.report(site, "expected exactly one " + sequence_element(t) + " code unit")
+                return "<error>"
+            }
+            val value = code_unit(text.slice(start, text.size() - 1))
+            if (value >= 0) {
+                node.constant = value as uint64
+                return "char8"
+            }
+            this.report(site, "expected one character representable by char8")
+            return "<error>"
+        }
+    }
+    this.report(site, "unsupported literal in this version of Mamba")
+    return "<error>"
+}
+
+fun binder.template_constant(node: expression): string {
+    val value = node.substitution
+    if (value.starts_with("$value<")) {
+        val parts = type_parts(value)
+        if (parts.size() != 3 || !nominal(parts[1])) return ""
+        val digits = parts[2]
+        var number: uint64 = 0
+        for (var i: usize = 0; i < digits.size(); i += 1) {
+            if (digits[i] < '0' || digits[i] > '9') return ""
+            number = number * 10 + (digits[i] as uint64) - 48
+        }
+        node.constant = number
+        node.binding = reference_kind.intrinsic
+        node.text = "constant"
+        return parts[1]
+    }
+    if (value == "true" || value == "false") {
+        node.constant = value == "true" ? 1 : 0
+        node.text = "constant"
+        node.binding = reference_kind.intrinsic
+        return "bool"
+    }
+    if (value.starts_with("#s")) {
+        val buffer = string_buffer()
+        for (var i: usize = 2; i + 1 < value.size() && i < value.size(); i += 2) {
+            val byte_value = hex_value(value[i] as int) * 16 + hex_value(value[i + 1] as int)
+            buffer.print(byte_value as char8)
+        }
+        node.text = buffer.take()
+        node.binding = reference_kind.intrinsic
+        return "string"
+    }
+    val single = value.starts_with("#f")
+    val wide = value.starts_with("#d")
+    val negative = value.starts_with("-")
+    val begin: usize = single || wide ? 2 : (negative ? 1 : 0)
+    var n: uint64 = 0
+    for (var i = begin; i < value.size(); i += 1) {
+        if (value[i] < '0' || value[i] > '9') return ""
+        n = n * 10 + (value[i] as uint64) - 48
+    }
+    node.constant = negative ? (0 as uint64) - n : n
+    node.text = "constant"
+    node.binding = reference_kind.intrinsic
+    if (single || wide) return single ? "float" : "double"
+    return n <= 2147483647 ? "int" : "uint64"
+}

@@ -1,0 +1,22 @@
+enum token_kind {
+    bad_token, end_of_file, identifier, number, wide_number, floating_number,
+    string_literal, character_literal, unterminated_character, invalid_integer,
+    invalid_floating, unterminated_string,
+
+    plus, minus, star, slash, percent, shift_left, shift_right, hat, ampersand, pipe,
+    tilde, bang, question, coalesce, equals, less, greater,
+    plus_equals, minus_equals, star_equals, slash_equals, percent_equals,
+    shift_left_equals, shift_right_equals, hat_equals, ampersand_equals, pipe_equals,
+    double_ampersand, double_pipe, double_equals, bang_equals, less_equals,
+    greater_equals, three_way, open_parenthesis, close_parenthesis, open_brace,
+    close_brace, open_bracket, close_bracket, colon, comma, dot, range_until,
+    range_closed, ellipsis, semicolon,
+
+    if_keyword, else_keyword, for_keyword, while_keyword, do_keyword, function_keyword,
+    val_keyword, var_keyword, true_keyword, false_keyword, break_keyword, continue_keyword,
+    return_keyword, mut_keyword, static_keyword, unsafe_keyword, pure_keyword, noexcept_keyword,
+    noalloc_keyword, isolated_keyword, noreturn_keyword, nodiscard_keyword, discard_keyword,
+    throw_keyword, try_keyword, catch_keyword, inline_keyword, forceinline_keyword,
+    constexpr_keyword, consteval_keyword, extern_keyword, enum_keyword, struct_keyword,
+    namespace_keyword, import_keyword
+}

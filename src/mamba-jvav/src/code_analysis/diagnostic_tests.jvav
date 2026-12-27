@@ -1,0 +1,103 @@
+import std.collections
+import std.io
+import std.testing
+import std.text
+
+private fun analyze_source(text: string): source_file {
+    val source = source_file("input.jvav", text)
+    val functions = declarations()
+    val stream = lex(source)
+    if (source.diagnostics.empty()) parser(stream).parse_into(functions)
+    if (source.diagnostics.empty()) compilation().bind(functions)
+    return source
+}
+
+private fun reject(text: string, message: string) {
+    val source = analyze_source(text)
+    assert_false(source.diagnostics.empty())
+    assert_true(source.diagnostics[0].message.contains(message))
+}
+
+[test]
+private fun invalid_numbers_and_unterminated_tokens() {
+    reject("fun f() = 0b102", "invalid binary literal")
+    reject("fun f() = 0o78", "invalid octal literal")
+    reject("fun f() = 0x", "invalid hexadecimal literal")
+    reject("fun f() = 1.e+", "expected decimal digits in the exponent")
+    reject(format("fun f() = u8\"oops\\", '\r', '\n'), "unterminated string literal")
+    reject("fun f() = U'未", "unterminated character literal")
+    reject("fun f() = 2 /*", "unterminated block comment")
+}
+
+[test]
+private fun parsing_recovers_at_the_next_function() {
+    val source = analyze_source(format("fun f() = (1 + 2", '\n', "fun g() { val x = 0 return x }"))
+    assert_true(source.diagnostics.size() == 2)
+    assert_true(source.diagnostics[0].message.contains("expected ')' after the expression"))
+    assert_true(source.diagnostics[1].message.contains("expected a line break"))
+    var nested = "1"
+    for (i in 1..300) nested = "(" + nested + ")"
+    reject("fun f() = " + nested, "nesting limit")
+}
+
+[test]
+private fun bindings_respect_scope_and_mutability() {
+    reject("fun f(x: int): int { x = 0; return x }", "cannot assign to read-only variable 'x'")
+    reject("fun f(x: int, x: int) = x", "duplicate declaration of 'x'")
+    reject("fun f() { break }", "requires an enclosing loop")
+    reject("fun f() { { val x = 1 }; return x }", "undeclared identifier 'x'")
+    reject("fun f() { for (i in 0..<3) i = 2 }", "cannot assign to read-only variable 'i'")
+    reject("fun f() { for (i in 0..1) {}; return i }", "undeclared identifier 'i'")
+}
+
+[test]
+private fun returns_and_conditions_require_compatible_types() {
+    reject("fun f() = f()", "cannot deduce the return type")
+    reject("fun f(x: bool): int { if (x) return 1 }", "not all paths")
+    reject("private fun main(): int {}", "not all paths")
+    reject("fun main(): int { return }", "expected a return value")
+    assert_true(analyze_source("fun main(): int {}").diagnostics.empty())
+    reject("fun f(): bool = 1", "expected bool for the return value")
+    reject("fun f(): int = 2147483648", "integer value cannot be represented by int")
+    val source = analyze_source("fun f() { if (1) return }")
+    assert_true(source.diagnostics.size() == 1)
+    assert_true(source.diagnostics[0].span.offset == 13 && source.diagnostics[0].span.length == 3)
+}
+
+[test]
+private fun records_and_variants_require_valid_members() {
+    reject("struct point(val x: int) fun f() = point(true)", "expected int for the field value")
+    reject("class item(val n: int) fun f(v: item) { v.n = 3 }", "read-only field")
+    reject("class item(private val n: int) fun f(v: item) = v.n", "inaccessible field")
+    reject("class item(private val n: int) fun item.leak() = this.n", "inaccessible field")
+    reject("class item { private fun secret() = 1 } fun f(x: item) = x.secret()", "inaccessible function")
+    reject("enum shape { point(x: int), empty } fun f(v: shape) = v.x", "no accessible field")
+    reject("enum e { a(x: int), b } fun f(v: e) = v is e.a || v.x == 2", "no accessible field")
+    reject("enum kind { a, b } fun f(k: kind) = match(k) { kind.a -> 0 }", "non-exhaustive match")
+    reject("enum kind { a } fun f(k: kind) = match(k) { kind.a, kind.a -> 1 }", "duplicate match label")
+    reject("class item { val x = y; val y = 1 }", "not initialized yet")
+}
+
+[test]
+private fun rejected_optional_and_collection_operations() {
+    reject("fun f() { val absent = null }", "untyped null")
+    reject("fun f(): int = null", "expected int for the return value")
+    reject("fun f() = 5!!", "expected an optional value")
+    reject("fun f() = 0 ?: 1", "expected an optional value")
+    reject("fun f(x: int?) = x ?: false", "expected int for the fallback")
+    reject("import std.collections fun f() { val v = vector<int>(); v.push_back(false) }", "expected int")
+    reject("import std.collections fun f() { val v = vector<int>(); return v[true] }", "expected an integer index")
+    reject("import std.foo fun f() = 0", "unsupported import")
+}
+
+[test]
+private fun error_and_test_declarations_are_checked() {
+    reject("fun f() { throw 42 }", "expected a member of an enum")
+    reject("fun f() { try {} }", "expected 'catch'")
+    reject("fun f() { try {} catch (false) {} }", "expected an enum variant in catch")
+    reject("[test] fun f() {}", "expected an annotation type 'test'")
+    reject("import std.testing [test] fun f(n: int) {}", "parameterless top-level test")
+    reject("import std.testing [test] fun f() = 7", "parameterless top-level test")
+    reject("import std.testing [test, timeout(0)] fun f() {}", "positive timeout")
+    reject("import std.testing [ignore] fun f() {}", "expected a test annotation")
+}

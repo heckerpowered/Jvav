@@ -1,0 +1,204 @@
+import std.collections
+
+fun parser.block(): statement {
+    val opening = this.expect(token_kind.open_brace, "expected '{'")
+    return this.block_content(opening)
+}
+
+fun parser.block_content(opening: token): statement {
+    val statements = vector<statement>()
+    while (this.kind != token_kind.close_brace && this.kind != token_kind.end_of_file) {
+        if (this.accept(token_kind.semicolon)) continue
+        statements.push_back(this.parse_statement())
+        if (this.kind != token_kind.semicolon && this.kind != token_kind.close_brace &&
+            this.kind != token_kind.end_of_file && !this.after_separator() && !this.line_break()) {
+            this.fail("expected a line break or ';' between statements")
+        }
+    }
+    discard this.expect(token_kind.close_brace, "expected '}' at the end of the block")
+    return statement(opening, statement_form.block(statements))
+}
+
+fun parser.pattern(): binding_pattern? {
+    if (this.kind != token_kind.open_parenthesis && this.kind != token_kind.open_bracket) return null
+    this.enter()
+    val named = this.kind == token_kind.open_bracket
+    val result = binding_pattern(this.take(), named)
+    do {
+        val field = named ? this.expect(token_kind.identifier, "expected a field name") : this.current
+        val projected = !named || this.accept(token_kind.colon)
+        val nested = projected ? this.pattern() : null
+        var name = field
+        if (projected && !nested.has_value) name = this.expect(token_kind.identifier, "expected a binding name")
+        result.fields.push_back(pattern_field(field, name, nested))
+    } while (this.accept(token_kind.comma))
+    discard this.expect(named ? token_kind.close_bracket : token_kind.close_parenthesis, "expected the end of a binding pattern")
+    this.leave()
+    return result
+}
+
+private fun parser.simple_statement(header: bool): statement {
+    val item = this.current
+    val mut_ref = this.accept(token_kind.mut_keyword)
+    val alias = this.word("ref") && this.next_kind() == token_kind.identifier && this.accept_word("ref")
+    if (mut_ref && !alias) this.fail("expected 'ref' after 'mut'")
+    if (alias || this.accept(token_kind.val_keyword) || this.accept(token_kind.var_keyword)) {
+        val pattern = this.pattern()
+        val name = pattern.has_value ? pattern!!.opening : this.expect(token_kind.identifier, "expected a variable name")
+        var annotation: type_syntax? = null
+        if (this.accept(token_kind.colon)) annotation = this.parse_type("expected a variable type")
+        discard this.expect(token_kind.equals, "expected '=' in the variable declaration")
+        val callback = annotation.has_value && annotation!!.function_result.has_value
+        val initializer = callback && this.kind == token_kind.open_brace ? this.closure() : this.parse_expression(1, header)
+        val decl = statement(item, statement_form.variable(name, annotation, initializer))
+        decl.pattern = pattern
+        decl.alias = alias
+        decl.writable_alias = mut_ref
+        return decl
+    }
+    val discarded = this.accept(token_kind.discard_keyword)
+    val action = statement(item, statement_form.evaluate(this.parse_expression(1, header)))
+    action.discarded = discarded
+    return action
+}
+
+private fun parser.statement_body(): statement {
+    val item = this.current
+    if (this.next_kind() == token_kind.open_brace && this.accept(token_kind.unsafe_keyword)) {
+        val body = this.block()
+        body.unsafe_block = true
+        return body
+    }
+    if (this.accept(token_kind.constexpr_keyword)) {
+        if (this.kind == token_kind.open_brace) {
+            val block = this.block()
+            block.compile_time = true
+            return block
+        }
+        val declaration = this.simple_statement(false)
+        declaration.compile_time = true
+        return declaration
+    }
+    if (this.kind == token_kind.open_brace && this.closure_prefix()) return this.simple_statement(false)
+    if (this.kind == token_kind.open_brace) return this.block()
+    if (this.accept(token_kind.semicolon)) return statement(item, statement_form.block(vector<statement>()))
+    if (this.word("match") && (this.next_kind() == token_kind.open_parenthesis || this.next_kind() == token_kind.open_brace)) {
+        return statement(item, statement_form.evaluate(this.selection(true)))
+    }
+    if (this.accept(token_kind.if_keyword)) {
+        val compile_time = this.accept(token_kind.constexpr_keyword)
+        val condition = this.parse_expression(condition: true)
+        val yes = this.parse_statement()
+        if (!this.after_separator()) discard this.accept(token_kind.semicolon)
+        var no: statement? = null
+        if (this.accept(token_kind.else_keyword)) no = this.parse_statement()
+        val branch = statement(item, statement_form.branch(condition, yes, no))
+        branch.compile_time = compile_time
+        return branch
+    }
+    if (this.accept(token_kind.while_keyword)) {
+        val condition = this.parse_expression(condition: true)
+        return statement(item, statement_form.while_loop(condition, this.parse_statement()))
+    }
+    if (this.accept(token_kind.do_keyword)) {
+        val body = this.parse_statement()
+        discard this.expect(token_kind.while_keyword, "expected 'while' after the body of 'do'")
+        return statement(item, statement_form.do_loop(body, this.parse_expression()))
+    }
+    if (this.accept(token_kind.for_keyword)) {
+        val asynchronous = this.accept_word("await")
+        val compile_time = this.accept(token_kind.constexpr_keyword)
+        if (asynchronous && compile_time) this.fail("expected a runtime iteration after 'for await'")
+        discard this.expect(token_kind.open_parenthesis, "expected '(' after 'for'")
+        val writable = this.accept(token_kind.mut_keyword)
+        val alias = !this.starts_iteration() && this.accept_word("ref")
+        if (writable && !alias) this.fail("expected 'ref' after 'mut'")
+        val moving = !alias && !this.starts_iteration() && this.accept_word("move")
+        val pattern = this.pattern()
+        if (pattern.has_value || this.starts_iteration()) {
+            val name = pattern.has_value ? pattern!!.opening : this.take()
+            if (!this.accept_word("in")) this.fail("expected 'in' after the loop binding")
+            val first = this.parse_expression(1, true)
+            if (this.accept(token_kind.close_parenthesis)) {
+                val header = template_header(this.input, this.cursor, this.bindings)
+                val loop = statement(item, statement_form.iteration(name, first, this.parse_statement()))
+                loop.asynchronous = asynchronous
+                loop.pattern = pattern
+                loop.alias = alias
+                loop.writable_alias = writable
+                loop.moving = moving
+                loop.compile_time = compile_time
+                loop.replay = header
+                return loop
+            }
+            if (asynchronous) this.fail("expected an asynchronous sequence")
+            if (pattern.has_value) this.fail("expected a sequence of structures")
+            if (moving || alias) this.fail("integer ranges yield values")
+            val closed = this.accept(token_kind.range_closed)
+            if (!closed) discard this.expect(token_kind.range_until, "expected '..' or '..<' in an integer range")
+            val limit = this.parse_expression(1, true)
+            discard this.expect(token_kind.close_parenthesis, "expected ')' at the end of the for header")
+            val header = template_header(this.input, this.cursor, this.bindings)
+            val loop = statement(item, statement_form.range_loop(name, first, limit, closed, this.parse_statement()))
+            loop.compile_time = compile_time
+            loop.replay = header
+            return loop
+        }
+        if (asynchronous) this.fail("for await requires an asynchronous iterable")
+        val initializer = this.simple_statement(true)
+        discard this.expect(token_kind.semicolon, "expected ';' after the for initializer")
+        val condition = this.parse_expression(1, true)
+        discard this.expect(token_kind.semicolon, "expected ';' after the for condition")
+        discard this.accept(token_kind.discard_keyword)
+        val update = this.parse_expression(1, true)
+        discard this.expect(token_kind.close_parenthesis, "expected ')' at the end of the for header")
+        return statement(item, statement_form.for_loop(initializer, condition, update, this.parse_statement()))
+    }
+    if (this.accept(token_kind.break_keyword) || this.accept(token_kind.continue_keyword)) {
+        val jump = statement(item, statement_form.loop_jump)
+        if (item.kind == token_kind.break_keyword && this.kind != token_kind.close_brace &&
+            this.kind != token_kind.semicolon && this.kind != token_kind.else_keyword &&
+            this.kind != token_kind.colon && this.kind != token_kind.comma && this.kind != token_kind.close_parenthesis &&
+            this.kind != token_kind.end_of_file && !this.line_break()) jump.break_value = this.parse_expression()
+        return jump
+    }
+    if (this.accept_word("yield")) {
+        this.yielding = true
+        var value: expression? = null
+        if (this.kind != token_kind.close_brace && this.kind != token_kind.semicolon && !this.line_break()) value = this.parse_expression()
+        return statement(item, statement_form.suspension(value))
+    }
+    if (this.accept(token_kind.throw_keyword)) {
+        return statement(item, statement_form.raise(this.parse_expression()))
+    }
+    if (this.next_kind() == token_kind.open_brace && this.accept(token_kind.try_keyword)) {
+        val body = this.block()
+        val handlers = vector<catch_clause>()
+        do {
+            discard this.expect(token_kind.catch_keyword, "expected 'catch' after 'try'")
+            val pattern = this.catch_pattern()
+            handlers.push_back(catch_clause(pattern, this.block()))
+            if (this.catch_all(pattern)) break
+        } while (this.kind == token_kind.catch_keyword)
+        return statement(item, statement_form.attempt(body, handlers))
+    }
+    if (this.accept(token_kind.return_keyword)) {
+        var value: expression? = null
+        if (this.kind != token_kind.close_brace && this.kind != token_kind.semicolon &&
+            this.kind != token_kind.end_of_file && this.kind != token_kind.else_keyword &&
+            !this.line_break()) {
+            val returning_reference = this.word("ref") && (this.next_kind() == token_kind.identifier || this.next_kind() == token_kind.star) && this.accept_word("ref")
+            value = this.returns_closure && this.kind == token_kind.open_brace ? this.closure() : this.parse_expression()
+            value!!.reference_arg = returning_reference
+        }
+        return statement(item, statement_form.return_statement(value))
+    }
+    return this.simple_statement(false)
+}
+
+fun parser.parse_statement(): statement {
+    this.enter()
+    val result = this.statement_body()
+    this.leave()
+    return result
+}

@@ -1,0 +1,91 @@
+import std.collections
+
+fun parser.callable_type(receiver: type_syntax?): type_syntax {
+    val native = this.accept(token_kind.extern_keyword)
+    if (native) this.calling_convention()
+    val open = this.expect(token_kind.open_parenthesis, "expected a function type")
+    val signature = type_syntax(open)
+    signature.receiver_type = receiver
+    signature.native = native
+    while (this.kind != token_kind.close_parenthesis) {
+        if (this.kind == token_kind.identifier && this.next_kind() == token_kind.colon) {
+            discard this.take()
+            discard this.take()
+        }
+        signature.arguments.push_back(this.parse_type("expected a function parameter type"))
+        if (!this.accept(token_kind.comma)) break
+    }
+    discard this.take()
+    if (!this.accept(token_kind.minus)) {
+        if (signature.arguments.size() != 1 || native || receiver.has_value) this.fail("expected '->' in the function type")
+        val inner = signature.arguments[0]
+        while (this.kind == token_kind.question || this.kind == token_kind.coalesce) {
+            inner.suffix += this.take().kind == token_kind.question ? "?" : "??"
+        }
+        return inner
+    }
+    discard this.expect(token_kind.greater, "expected '->' in the function type")
+    signature.function_result = this.parse_type("expected the result of a function type")
+    return signature
+}
+
+fun parser.closure_prefix(): bool {
+    val tokens = this.input.tokens
+    var nesting = 0
+    for (var i = this.cursor + 1; i + 1 < tokens.size(); i += 1) {
+        val kind = tokens[i].kind
+        if (kind == token_kind.open_parenthesis || kind == token_kind.open_bracket) nesting += 1
+        if (kind == token_kind.close_parenthesis || kind == token_kind.close_bracket) nesting -= 1
+        if (kind == token_kind.open_brace || kind == token_kind.close_brace || kind == token_kind.semicolon) return false
+        if (nesting == 0 && kind == token_kind.minus && tokens[i + 1].kind == token_kind.greater) return true
+    }
+    return false
+}
+
+fun parser.closure(): expression {
+    val explicit = this.closure_prefix()
+    val open = this.take()
+    val params = vector<parameter>()
+    if (explicit) {
+        while (this.kind != token_kind.minus) {
+            val writable = this.accept(token_kind.mut_keyword)
+            val alias = this.word("ref") && this.next_kind() == token_kind.identifier && this.accept_word("ref")
+            if (writable && !alias) this.fail("expected 'ref' after 'mut'")
+            val moving = !alias && this.word("move") && this.next_kind() == token_kind.identifier && this.accept_word("move")
+            val pattern = this.pattern()
+            val name = pattern.has_value ? pattern!!.opening : this.expect(token_kind.identifier, "expected a closure parameter")
+            val typed = this.accept(token_kind.colon)
+            val syntax = typed ? this.parse_type("expected a closure parameter type") : type_syntax(name)
+            syntax.inferred = !typed
+            val param = parameter(name, syntax, null, writable)
+            param.by_reference = alias
+            param.moving = moving
+            param.pattern = pattern
+            params.push_back(param)
+            if (!this.accept(token_kind.comma)) break
+        }
+        discard this.expect(token_kind.minus, "expected '->' after closure parameters")
+        discard this.expect(token_kind.greater, "expected '->' after closure parameters")
+    }
+    val enclosing = this.returns_closure
+    this.returns_closure = false
+    val body = this.block_content(open)
+    this.returns_closure = enclosing
+    // Only the contextual signature supplies an implicit parameter. An inner
+    // closure can use its own `it` without changing the outer signature.
+    val result = expression(open, expression_form.closure(params, body))
+    result.omitted_parameters = !explicit
+    return result
+}
+
+fun append_trailing(left: expression, argument: expression): expression {
+    val form = left.form
+    val args = vector<expression>()
+    if (form is expression_form.call) {
+        for (arg in form.arguments) args.push_back(arg)
+        args.push_back(argument)
+        return expression(left.anchor, expression_form.call(form.callee, args))
+    }
+    args.push_back(argument)
+    return expression(left.anchor, expression_form.call(left, args))
+}

@@ -1,0 +1,8 @@
+import std.concurrency.atomic
+
+struct Gap(val first: uint8, val second: uint32)
+
+fun main(): int {
+    var cell = atomic<Gap>(Gap(1, 42))
+    return cell.load().second as int
+}

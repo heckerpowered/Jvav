@@ -1,0 +1,139 @@
+import std.text
+
+fun binder.writable(node: expression): bool {
+    if (node.yields_address) return node.writable_result
+    if (node.lowered.has_value) return this.writable(node.lowered!!)
+    if (node.binding == reference_kind.receiver) return !this.fn.view_receiver
+    if (node.binding == reference_kind.local) return this.symbol.locals[node.symbol].writable
+    if (node.binding == reference_kind.global_binding) return this.program.globals[node.symbol].writable
+    val form = node.form
+    if (form is expression_form.unwrap) return this.writable(form.operand)
+    if (form is expression_form.subscript) {
+        val t = form.receiver.result_type
+        if (pointer_type(t)) return !t.starts_with("view ")
+        if (array_type(t)) return t.ends_with("[]") || this.writable(form.receiver)
+        return !text_type(t) && t != "bytes"
+    }
+    if (form is expression_form.unary) {
+        if (node.anchor.kind == token_kind.unsafe_keyword) return this.writable(form.operand)
+        return node.anchor.kind == token_kind.star && !form.operand.result_type.starts_with("view ")
+    }
+    if (node.binding != reference_kind.field) return false
+    val record = this.program.record(node.field_owner)!!
+    val slot = record.payload_owner.empty() ? node.symbol : node.symbol - 1
+    return record.fields[slot].declaration.writable
+}
+
+// Member lookup lowers pointer projections to a dereference. Moving a
+// writable field in unsafe storage consumes the field, never the pointer.
+fun binder.movable_pointer_field(node: expression): bool {
+    val form = node.form
+    if (this.unsafe_depth == 0 || node.binding != reference_kind.field || form !is expression_form.member || !this.writable(node)) return false
+    val base = form.receiver.lowered
+    if (!base.has_value || base!!.anchor.kind != token_kind.star) return false
+    val access = base!!.form
+    if (access !is expression_form.unary) return false
+    val t = access.operand.result_type
+    return pointer_type(t) && !t.starts_with("view ")
+}
+
+fun expression.transfers_value(): bool {
+    if (this.move_value) return true
+    val form = this.form
+    return form is expression_form.unary && this.anchor.kind == token_kind.unsafe_keyword && form.operand.transfers_value()
+}
+
+fun expression.is_location(): bool {
+    if (this.yields_address) return true
+    if (this.lowered.has_value) return this.lowered!!.is_location()
+    val form = this.form
+    if (form is expression_form.unary && this.anchor.kind == token_kind.unsafe_keyword) return form.operand.is_location()
+    return this.binding == reference_kind.receiver || this.binding == reference_kind.local || this.binding == reference_kind.global_binding ||
+        this.binding == reference_kind.field || form is expression_form.subscript || form is expression_form.unwrap ||
+        (form is expression_form.unary && this.anchor.kind == token_kind.star)
+}
+
+fun binder.check_place(node: expression, writing: bool) {
+    if (!node.is_location()) this.report(node.anchor, "expected a storage location")
+    else if (writing && !this.writable(node)) this.report(node.anchor, "cannot modify a read-only location")
+}
+
+fun binder.prepare_reference(node: expression, writing: bool) {
+    if (node.selection_bits.has_value) {
+        this.report(node.anchor, "a bit selection has no independent address")
+        return
+    }
+    if (writing && node.binding == reference_kind.local) this.symbol.locals[this.access_slot(node.symbol)].exposed_to_writes = true
+    // A receiver is already a value in the calling convention. A borrowed
+    // argument needs a slot containing that value, including for scalars.
+    if (writing || (node.is_location() && node.binding != reference_kind.receiver && node.converted_from.empty())) {
+        this.check_place(node, writing)
+        return
+    }
+    node.temporary_slot = this.symbol.locals.size()
+    this.symbol.locals.push_back(local_symbol("", node.result_type, false))
+}
+
+// A reference binding can keep a temporary argument alive beyond its call.
+fun extend_borrows(node: expression) {
+    if (node.temporary_slot.has_value) node.extend_lifetime = true
+    if (node.lowered.has_value) extend_borrows(node.lowered!!)
+    val form = node.form
+    if (form is expression_form.call && node.yields_address) {
+        for (arg in form.arguments) if (arg.pass_address) extend_borrows(arg)
+    }
+    if (form is expression_form.member) extend_borrows(form.receiver)
+    if (form is expression_form.unwrap) extend_borrows(form.operand)
+}
+
+fun binder.reference_origin(node: expression): bool {
+    if (node.lowered.has_value) return this.reference_origin(node.lowered!!)
+    if (node.temporary_slot.has_value) return false
+    if (node.binding == reference_kind.local) {
+        val local = this.symbol.locals[node.symbol]
+        if (local.borrowed_from.has_value) return this.reference_origin(local.borrowed_from!!)
+        return local.indirect
+    }
+    val form = node.form
+    if (form is expression_form.unary && node.anchor.kind == token_kind.unsafe_keyword) return this.reference_origin(form.operand)
+    if (form is expression_form.member) return this.reference_origin(form.receiver)
+    if (form is expression_form.subscript) return this.reference_origin(form.receiver)
+    if (form is expression_form.unwrap) return this.reference_origin(form.operand)
+    if (node.yields_address && form is expression_form.call) {
+        for (arg in form.arguments) if (arg.pass_address && (!arg.converted_from.empty() || !this.reference_origin(arg))) return false
+    }
+    return true
+}
+
+fun binder.dereference(input: expression, t: string, writing: bool): string {
+    val site = input.anchor
+    if (!pointer_type(t) || pointed_type(t) == "void") {
+        this.report(site, "expected a pointer to a non-void type")
+        return "<error>"
+    }
+    if (writing && t.starts_with("view ")) this.report(site, "cannot modify through a read-only pointer")
+    val element = pointed_type(t)
+    if (this.unsafe_depth == 0 && !this.inactive) {
+        val origin = input.pointer_origin
+        val form = input.form
+        if (!origin.empty() && origin != element && !compatible_bytes(origin, element) && element != "byte" && element != "uint8") {
+            this.report(site, "cannot prove that a live object of type '" + element + "' exists at this address")
+        } else if (this.program.retains_reference(element) && !array_type(element) && form is expression_form.unary && site.kind == token_kind.star) {
+            this.report(site, "cannot prove that the loaded pointer designates live object storage")
+        } else if (input.binding == reference_kind.local && this.symbol.locals[input.symbol].uninitialized_storage && !this.program.member_traits(element, "destructor").trivial) {
+            this.report(site, "cannot prove this element has been initialized")
+        }
+    }
+    return element
+}
+
+fun pointer_conversion(actual: string, expected: string): bool {
+    if (!pointer_type(expected)) return false
+    if (actual == "null") return true
+    if (!pointer_type(actual) || (actual.starts_with("view ") && !expected.starts_with("view "))) return false
+    val a = pointed_type(actual)
+    val b = pointed_type(expected)
+    if (a == b) return true
+    if (b == "void") return a != "object"
+    return compatible_bytes(a, b)
+}

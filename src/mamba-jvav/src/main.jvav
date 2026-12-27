@@ -1,0 +1,205 @@
+import std.collections
+import std.io
+import std.io.filesystem
+import std.system
+import std.system.command_line
+import std.text
+
+enum output_kind { check, llvm_ir, machine_code, assembly_input, object_file, executable }
+
+class options {
+    val sources = vector<string>()
+    val libraries = vector<string>()
+    val module_paths = vector<string>()
+    val conditions = compilation_conditions()
+    val cpu_features = vector<string>()
+    var library_path = "src/stdlib"
+    var output = ""
+    var test_manifest = ""
+    var architecture_output = false
+    var machine_assembler = ""
+    var machine_target = ""
+    var entry = ""
+    var sysroot = ""
+    var kind = output_kind.check
+
+    fun parse(args: vector<string>): bool {
+        var positional = false
+        val definitions = vector<string>()
+        for (var i: usize = 0; i < args.size(); i += 1) {
+            val arg = args[i]
+            if (positional || !arg.starts_with("-")) sources.push_back(arg)
+            else if (arg == "--") positional = true
+            else if (arg == "--release") conditions.release = true
+            else if (arg == "--cpu-feature") {
+                i += 1
+                if (i == args.size() || args[i].empty() || args[i].starts_with("-")) return error("missing CPU feature")
+                cpu_features.push_back(args[i])
+            }
+            else if (arg == "--define") {
+                i += 1
+                if (i == args.size()) return error("Invalid definition '', expected NAME or NAME=VALUE")
+                definitions.push_back(args[i])
+            }
+            else if (arg == "--module-path" || arg == "--stdlib") {
+                i += 1
+                if (i == args.size() || args[i].empty() || args[i].starts_with("-")) return error("missing path after " + arg)
+                if (arg == "--stdlib") library_path = args[i]
+                else module_paths.push_back(args[i])
+            } else if (arg == "-o") {
+                if (!output.empty()) return error("multiple output paths")
+                i += 1
+                if (i == args.size() || args[i].empty()) return error("missing path after -o")
+                output = args[i]
+            } else if (arg == "--architecture" || arg == "--assemble-bootstrap") {
+                if (architecture_output || !machine_assembler.empty()) return error("multiple machine assemblers")
+                architecture_output = true
+                if (arg == "--assemble-bootstrap") {
+                    if (kind != output_kind.check) return error("choose one output format")
+                    kind = output_kind.assembly_input
+                }
+            } else if (arg == "--machine-assembler" || arg == "--sysroot") {
+                i += 1
+                if (i == args.size() || args[i].empty() || args[i].starts_with("-")) return error("missing path after " + arg)
+                if (arg == "--machine-assembler") {
+                    if (architecture_output || !machine_assembler.empty()) return error("multiple machine assemblers")
+                    machine_assembler = args[i]
+                } else {
+                    if (!sysroot.empty()) return error("multiple sysroots")
+                    sysroot = args[i]
+                }
+            } else if (arg == "--test-manifest") {
+                if (!test_manifest.empty()) return error("multiple test manifests")
+                i += 1
+                if (i == args.size() || args[i].empty() || args[i].starts_with("-")) return error("missing path after --test-manifest")
+                test_manifest = args[i]
+            } else if (arg == "--entry") {
+                i += 1
+                if (i == args.size() || args[i].empty() || args[i].starts_with("-")) return error("missing entry function")
+                if (!entry.empty()) return error("multiple entry functions")
+                entry = args[i]
+            } else if (arg == "--emit-llvm" || arg == "--emit-machine" || arg == "-c") {
+                if (kind != output_kind.check) return error("choose one output format")
+                if (arg == "--emit-machine" && i + 1 < args.size()) {
+                    val next = args[i + 1]
+                    if (!next.starts_with("-") && !next.contains(".") && !next.contains("/") && !path(next).exists()) {
+                        machine_target = next
+                        i += 1
+                    }
+                }
+                if (arg == "-c") kind = output_kind.object_file
+                else kind = arg == "--emit-llvm" ? output_kind.llvm_ir : output_kind.machine_code
+            } else return error("unknown option " + arg)
+        }
+        for (argument in definitions) {
+            val problem = conditions.define_option(argument)
+            if (!problem.empty()) return error(problem)
+        }
+        if (sources.empty()) return error("no input files")
+        if (machine_target.empty() && !entry.empty()) return error("--entry requires a declared machine target")
+        if (entry.empty()) entry = "main"
+        if (kind == output_kind.check && !output.empty()) {
+            if (output == "-") return error("use -o FILE for an executable or select an output format")
+            kind = output_kind.executable
+        }
+        if (kind == output_kind.assembly_input && sources.size() != 1) return error("expected one machine assembly file")
+        if (kind != output_kind.check && output.empty()) {
+            var suffix = ".ll"
+            if (kind == output_kind.object_file || kind == output_kind.assembly_input) suffix = ".o"
+            if (kind == output_kind.machine_code) suffix = machine_target.empty() ? ".masm" : ".bin"
+            output = path(sources[0]).stem + suffix
+        }
+        if (!sysroot.empty() && machine_assembler.empty() && !architecture_output) return error("--sysroot requires architecture output")
+        if (architecture_output || !machine_assembler.empty()) {
+            if (!host_darwin() || host_x86_64()) return error("machine output requires Darwin arm64")
+            if (kind == output_kind.executable && sysroot.empty()) return error("machine linking requires --sysroot SDK")
+        }
+        if (!test_manifest.empty() && test_manifest == output) return error("test manifest and output need different paths")
+        return true
+    }
+}
+
+fun error(message: string): bool {
+    println(stderr(), "mamba-jvav: error: ", message)
+    return false
+}
+
+private fun print_issue(source: source_file, issue: diagnostic, severity: string) {
+    val line = source.line_number(issue.span.offset)
+    val column = issue.span.offset - source.line_starts[line - 1] + 1
+    println(stderr(), source.path, ":", line, ":", column, ": ", severity, ": ", issue.message)
+}
+
+private fun compile(config: mut options): bool {
+    if (config.kind == output_kind.assembly_input) return assemble_input(config)
+    val sources = vector<source_file>()
+    val functions = declarations()
+    var success = true
+    for (name in config.sources) if (!parse_source(name, sources, functions, config.conditions)) success = false
+    if (success && !resolve_modules(config, sources, functions)) success = false
+    val program = compilation()
+    for (target in functions.architectures) {
+        target.checking = config.kind == output_kind.check
+        for (feature in config.cpu_features) target.features.push_back(feature)
+    }
+    program.test_mode = !config.test_manifest.empty()
+    if (success) program.bind(functions)
+    for (source in sources) {
+        // Runtime sources are linked into the compiler's output implicitly.
+        // A failure still needs the full diagnostic context for that file.
+        if (!source.runtime_dependency || !source.diagnostics.empty()) {
+            for (issue in source.warnings) print_issue(source, issue, "warning")
+        }
+        for (issue in source.diagnostics) print_issue(source, issue, "error")
+        if (!source.diagnostics.empty()) success = false
+    }
+    if (!success) return false
+    if (program.test_mode && !write_manifest(config.test_manifest, program, sources)) return false
+    if (config.kind == output_kind.check) return true
+    if (!config.machine_target.empty()) {
+        for (target in functions.architectures) {
+            if (target.name == config.machine_target) return write_declared_target(config, program, sources, target)
+        }
+        return error("unknown machine target '" + config.machine_target + "'")
+    }
+    val linked = hash_map<string, usize>()
+    if (host_linux() && !program.dynamic_libraries.empty()) {
+        config.libraries.push_back("dl")
+        linked["dl"] = 1
+    }
+    for (source in sources) {
+        for (library in source.libraries) {
+            if (linked.contains(library) || library == "libSystem.dylib") continue
+            linked[library] = 1
+            config.libraries.push_back(library)
+        }
+    }
+    if ((config.kind == output_kind.executable || config.kind == output_kind.machine_code) &&
+        !program.test_mode && !valid_entry(program)) {
+        return error("executable output requires a global main() returning int or void")
+    }
+    return write_output(config, program, sources)
+}
+
+fun main(): int {
+    try {
+        val args = arguments()
+        if (args.size() == 1 && args[0] == "--help") {
+            println("Usage: mamba-jvav [--emit-llvm | --emit-machine | -c] [--test-manifest JSON] [-o FILE] [--] SOURCE...")
+            println("Use --stdlib DIR to locate the standard library and --module-path DIR to resolve imports.")
+            println("Check sources by default. Use -o FILE to link a host executable.")
+            println("Use --architecture for built-in Darwin arm64 output and --sysroot SDK to link.")
+            println("Use --emit-machine TARGET --entry NAME for a declared architecture. Use --cpu-feature NAME to enable an extension.")
+            println("Use --define NAME[=VALUE] for source conditions and --release for target.release.")
+            println("Use --assemble-bootstrap FILE to assemble machine text directly into a Mach-O object.")
+            println("Use --test-manifest JSON to list tests or build a test runner with -o FILE.")
+            return 0
+        }
+        val config = options()
+        if (!config.parse(args)) return 1
+        return compile(config) ? 0 : 1
+    } catch {
+        println(stderr(), "mamba-jvav: error: cannot read command-line arguments")
+        return 1
+    }
+}

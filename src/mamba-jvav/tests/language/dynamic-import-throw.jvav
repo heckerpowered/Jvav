@@ -1,0 +1,7 @@
+enum problem { failed }
+extern "C" dynamic import "jvav_missing.dylib!absent"
+fun f(x: int): int else { throw problem.failed }
+fun main(): int {
+    try { return f(0) }
+    catch (problem.failed) { return 42 }
+}

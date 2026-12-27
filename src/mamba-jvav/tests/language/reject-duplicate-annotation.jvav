@@ -1,0 +1,4 @@
+annotation struct marker()
+[marker, marker]
+class duplicate()
+fun main(): int = 42

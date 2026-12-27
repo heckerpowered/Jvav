@@ -1,0 +1,12 @@
+import std.io
+import std.io.filesystem
+
+fun main(): int {
+    val stream = file.create("effect.txt")
+    val first = print(stream, "Jvav:")
+    val last = print(stream, 42)
+    val closed = stream.close()
+    if (!first || !last || closed != 0) return 1
+    println(file.read_text("effect.txt"))
+    return 42
+}

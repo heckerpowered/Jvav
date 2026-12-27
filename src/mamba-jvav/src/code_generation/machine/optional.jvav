@@ -1,0 +1,44 @@
+import std.io
+
+fun machine_function.unwrap(value: string, t: string, boxed: bool = true): string {
+    val present = this.label()
+    val missing = this.label()
+    this.branch(this.op("ne", value + " 0"), present, missing)
+    this.begin(missing)
+    this.raise_code(format(library_error_code("empty_optional")!!))
+    this.begin(present)
+    if (!boxed) return value
+    return this.op("load", format(value, " 0 ", storage_bytes(t) * 8))
+}
+
+// A null pointer needs no backing storage. Even an incompatible pointee type
+// succeeds for that address and produces a present optional containing null.
+fun machine_function.checked_null_pointer(value: string, t: string): string {
+    val present = this.label()
+    val done = this.label()
+    val result = this.op("move", "0")
+    this.branch(this.op("eq", value + " 0"), present, done)
+    this.begin(present)
+    val some = this.convert(value, optional_element(t), t)
+    this.out.println("move ", result, " ", some)
+    this.jump(done)
+    this.begin(done)
+    return result
+}
+
+fun machine_function.safe_access(receiver: expression, parameter: expression, body: expression, t: string): string {
+    val value = this.emit_expression(receiver)
+    val present = this.label()
+    val done = this.label()
+    val result = this.op("move", "0")
+    this.branch(this.op("ne", value + " 0"), present, done)
+    this.begin(present)
+    val item = optional_type(receiver.result_type) ? this.op("load", value) : value
+    this.store(parameter.symbol, item)
+    val taken = this.arm_value(body)
+    val some = this.convert(taken, body.result_type, t)
+    if (t != "void") this.out.println("move ", result, " ", some)
+    this.jump(done)
+    this.begin(done)
+    return result
+}

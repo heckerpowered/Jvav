@@ -1,0 +1,5 @@
+fun validate<T>(item: T): int {
+    constexpr { assert(false, "{function} cannot use {type} at {position}", item) }
+    return 0
+}
+fun main(): int = validate(1)

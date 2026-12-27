@@ -1,0 +1,50 @@
+var drops = 0
+var copies = 0
+enum Failure { denied }
+struct Base(val n: int) { virtual fun read(): int = n }
+struct Item<T> : Base {
+    val extra: T
+    Item(n: int, extra: T) : super(n) { this.extra = extra }
+    Item(view old: Item<T>) : super(old.n) {
+        extra = old.extra
+        copies += 1
+        if (n == 7) throw Failure.denied
+    }
+    override fun read(): int = n + extra
+    ~Item() { drops += 1 }
+}
+
+fun clone(ref o: object): object = o
+
+fun clone_base(view b: Base): object = clone(ref b)
+
+fun own(view b: Base): object = (b)
+
+fun checked(view b: Base): object? = b as? object
+
+fun exercise(): int {
+    val item = Item<int>(20, 22)
+    ref b: Base = item
+    ref o: object = (b)
+    if (o !is Item<int>) return 1
+    val a = clone_base(item)
+    val c = own(b)
+    val d = checked(b)!!
+    if (a !is Item<int> || c !is Item<int> || d !is Item<int>) return 2
+    if (copies != 3 || drops != 0) return 3
+    val bad = Item<int>(7, 2)
+    if (checked(bad).has_value) return 4
+    try { val e = own(bad); return 5 }
+    catch (Failure.denied) {}
+    try { val f = clone_base(bad); return 6 }
+    catch (Failure.denied) {}
+    if (copies != 6 || drops != 0) return 7
+    return 0
+}
+
+fun main(): int {
+    val e = exercise()
+    if (e != 0) return e
+    if (drops != 5) return 10 + drops
+    return 42
+}

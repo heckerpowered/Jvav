@@ -1,0 +1,79 @@
+import std.collections
+
+private fun binder.reflected_field(node: expression, item: descriptor, name: string, args: vector<expression>): string {
+    val writing = name == "set"
+    if ((name != "get" && !writing) || args.size() != (writing ? 2 : 1)) {
+        this.report(node.anchor, "expected a field receiver and a value for set")
+        return "<error>"
+    }
+    val field = this.program.record(item.owner)!!.fields[item.index]
+    val decl = field.declaration
+    if ((decl.hidden || decl.restricted) && this.unsafe_depth == 0 && this.fn.owner != item.owner) {
+        this.report(node.anchor, "reflective access to this field requires an unsafe context")
+    }
+    if (writing && !decl.writable) this.report(node.anchor, "cannot modify an immutable field")
+    val receiver = args[0]
+    if (!this.program.subtype(this.bind_receiver(receiver), item.owner)) {
+        this.report(receiver.anchor, "wrong receiver type for this field")
+        return "<error>"
+    }
+    val access = expression(node.anchor, expression_form.member(receiver))
+    access.binding = reference_kind.field
+    access.field_owner = item.owner
+    access.indirect_field = decl.by_reference
+    access.symbol = item.index
+    access.result_type = field.value_type
+    access.bound = true
+    if (!writing) return node.replace_with(access)
+    if (!decl.mutable && this.from_view(receiver)) this.report(node.anchor, "cannot modify a field through a view")
+    val value = args[1]
+    value.expected_type = field.value_type
+    this.require_type(value, this.bind_expression(value), field.value_type, "the reflected field value")
+    val store = expression(synthetic_token(node.anchor, token_kind.equals), expression_form.assignment(access, value))
+    store.result_type = field.value_type
+    return node.replace_with(store)
+}
+
+fun binder.reflect_call(node: expression, item: descriptor, name: string, types: vector<type_syntax>,
+    args: vector<expression>): string {
+    if (item.kind == "annotations") return this.annotation_query(node, item, name, types, args)
+    if (item.kind == "field") return this.reflected_field(node, item, name, args)
+    if (name != "invoke" || (item.kind != "primary" && item.kind != "constructor" &&
+        item.kind != "method" && item.kind != "template" && item.kind != "function")) {
+        this.report(node.anchor, "not an invocable descriptor")
+        return "<error>"
+    }
+    if (item.kind == "primary") {
+        val record = this.program.record(item.owner)!!
+        val call = expression(node.anchor, expression_form.call(expression(node.anchor, expression_form.name), args))
+        call.binding = reference_kind.constructor
+        this.bind_fields(call, args, record.fields, record.declaration.parameter_count, this.unsafe_depth == 0 ? record : null)
+        this.program.calls.push_back(call_edge(this.effects, record.initializer.errors))
+        call.result_type = item.owner
+        return node.replace_with(call)
+    }
+    val fn = this.program.described_function(item)
+    val inputs = vector<expression>()
+    var receiver: expression? = null
+    if (fn.has_receiver && !fn.constructor) {
+        if (args.empty() || !this.program.subtype(this.bind_receiver(args[0]), item.owner)) {
+            this.report(node.anchor, "expected a compatible method receiver")
+            return "<error>"
+        }
+        receiver = args[0]
+    }
+    for (var i: usize = receiver.has_value ? 1 : 0; i < args.size(); i += 1) inputs.push_back(args[i])
+    var index = item.index
+    if (item.kind == "template") {
+        val explicit_args = vector<string>()
+        for (t in types) explicit_args.push_back(this.template_argument(t))
+        this.template_context(fn, inputs, explicit_args, node.expected_type)
+        val id = this.program.specialize(index, fn, inputs, explicit_args, node.expected_type)
+        if (!id.has_value) {
+            this.report(node.anchor, "cannot deduce reflected method template arguments")
+            return "<error>"
+        }
+        index = id!!
+    } else this.bind_arguments(index, inputs)
+    return node.replace_with(this.selected_call(node.anchor, index, receiver, inputs, true))
+}

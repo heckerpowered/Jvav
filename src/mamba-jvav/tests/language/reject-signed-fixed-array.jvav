@@ -1,0 +1,2 @@
+fun read(view a: int[2], i: int): int = if (i < 2) a[i] else 0
+fun main(): int = 42

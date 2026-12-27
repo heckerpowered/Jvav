@@ -1,0 +1,6 @@
+struct Token(val id: int) {
+    private Token(view other: Token) { id = other.id }
+}
+struct Container(val item: Token)
+operator(ref input: Container): ref Token { return ref input.item }
+fun read(ref input: Container): Token? = input as? Token

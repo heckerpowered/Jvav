@@ -1,0 +1,209 @@
+import std.collections
+import std.text
+import std.io
+
+fun compilation.concept_declaration(source: source_file, syntax: type_syntax): type_declaration? {
+    val key = this.type_name(source, string(syntax.name.text(source.text)))
+    val index = this.type_templates.get(key)
+    if (!index.has_value || !this.record_templates[index!!].structural) return null
+    return this.record_templates[index!!]
+}
+
+// The native array and vector representations share their public iterators
+// with the definitions in std.collections. Cursors are ordinary records.
+fun compilation.sequence_cursor(t: string, source: source_file, site: token, method: string = "iterator"): string {
+    val args = vector<string>()
+    var name = ""
+    if (vector_type(t)) {
+        val element = vector_element(t)
+        args.push_back(element)
+        args.push_back(this.default_allocator(element))
+        name = method == "iterator" ? "std.collections.vector_iterator" :
+            (method == "ref_iterator" ? "std.collections.vector_ref_cursor" : "std.collections.vector_move_cursor")
+    } else if (span_type(t)) {
+        args.push_back(span_element(t))
+        name = "std.collections.span_iterator"
+    } else if (array_type(t)) {
+        args.push_back(t)
+        args.push_back(array_element(t))
+        name = "std.collections.array_iterator"
+    }
+    if (name.empty() || !this.type_templates.contains(name)) return ""
+    return this.instantiate_record(source, site, name, args)
+}
+
+private fun compilation.required_result(actual: string, requirement: function_declaration, match_args: deduction): string {
+    val name = requirement.spelling(requirement.name)
+    if (requirement.parameters.empty() && (vector_type(actual) || array_type(actual) || span_type(actual))) {
+        if (name == "size" && !array_type(actual)) return "uint64"
+        if (name == "iterator") return this.sequence_cursor(actual, requirement.source, requirement.name)
+        if (vector_type(actual) && (name == "ref_iterator" || name == "move_iterator")) return this.sequence_cursor(actual, requirement.source, requirement.name, name)
+    }
+    var index = this.find_method(requirement.source, actual, name)
+    while (index.has_value) {
+        val method = this.functions[index!!]
+        val target = method.declaration
+        index = method.overload
+        if (target.hidden || !target.has_receiver || target.parameters.size() != requirement.parameters.size()) continue
+        var matched = true
+        for (var i: usize = 0; i < requirement.parameters.size(); i += 1) {
+            val parameter = requirement.parameters[i]
+            if (parameter.by_reference != target.parameters[i].by_reference ||
+                !match_args.match_type(this, parameter.type_name, method.locals[i].value_type)) matched = false
+            val expected = match_args.hint(this, parameter.type_name)
+            if (!expected.empty() && expected != method.locals[i].value_type) matched = false
+        }
+        if (!matched) continue
+        this.resolve_result(method)
+        if (method.result_type.empty()) this.bind_body(method)
+        return method.result_type
+    }
+    if (requirement.parameters.empty()) {
+        val args = vector<expression>()
+        for (var i: usize = 0; i < this.function_templates.size(); i += 1) {
+            val candidate = this.function_templates[i]
+            if (!candidate.extension_type.has_value || candidate.hidden || candidate.spelling(candidate.name) != name) continue
+            if (!candidate.source.scope.empty() && !requirement.source.imports_module(candidate.source.scope)) continue
+            val selected = this.specialize(i, candidate, args, vector<string>(), "", actual)
+            if (!selected.has_value) continue
+            val target = this.functions[selected!!]
+            this.resolve_result(target)
+            if (target.result_type.empty()) this.bind_body(target)
+            return target.result_type
+        }
+    }
+    return ""
+}
+
+private fun compilation.required_template(actual: string, requirement: function_declaration): bool {
+    val pattern = requirement.patterns!!
+    for (candidate in this.function_templates) {
+        if (candidate.hidden || candidate.concept_default || !candidate.has_receiver || !candidate.patterns.has_value) continue
+        if (candidate.spelling(candidate.name) != requirement.spelling(requirement.name)) continue
+        if (candidate.parameters.size() != requirement.parameters.size() || !this.subtype(actual, candidate.owner)) continue
+        val header = candidate.patterns!!
+        if (header.names.size() != pattern.names.size()) continue
+        var same = true
+        for (var i: usize = 0; i < pattern.value_types.size(); i += 1) {
+            if (i >= header.value_types.size() || pattern.value_types[i].has_value != header.value_types[i].has_value) same = false
+        }
+        if (same) return true
+    }
+    return false
+}
+
+// First infer associated types from required methods, then propagate the
+// constraints on those types back to the enclosing interface parameters.
+fun compilation.conformance(actual: string, decl: type_declaration, depth: int = 0): deduction? {
+    if (depth >= 32 || actual.empty() || actual == "<error>") return null
+    val syntax = decl.patterns!!
+    val header = template_header(syntax.stream, syntax.start, syntax.outer)
+    for (name in syntax.names) header.names.push_back(name)
+    for (name in decl.associated_names) header.names.push_back(decl.spelling(name))
+    val match_args = deduction(header)
+    match_args.initialize(vector<string>())
+    for (method in decl.concept_methods) {
+        if (!method.abstract_method) continue
+        if (method.patterns.has_value) {
+            if (!this.required_template(actual, method)) return null
+            continue
+        }
+        val result = this.required_result(actual, method, match_args)
+        if (result.empty()) return null
+        if (method.result.has_value) {
+            val pattern = method.result!!
+            if (!match_args.match_type(this, pattern, result)) return null
+            val expected = match_args.hint(this, pattern)
+            if (!expected.empty() && expected != result) return null
+        } else if (result != "void") return null
+    }
+    for (var i: usize = 0; i < decl.associated.size(); i += 1) {
+        val constraint = decl.associated[i]
+        val parent = this.concept_declaration(decl.source, constraint)
+        if (!parent.has_value) return null
+        val item = match_args.values[syntax.names.size() + i]
+        val inner = this.conformance(item, parent!!, depth + 1)
+        if (!inner.has_value || constraint.arguments.size() > inner!!.values.size()) return null
+        for (var k: usize = 0; k < constraint.arguments.size(); k += 1) {
+            if (!match_args.match_type(this, constraint.arguments[k], inner!!.values[k])) return null
+        }
+    }
+    if (!match_args.complete(this)) return null
+    return match_args
+}
+
+fun compilation.implements_concept(actual: string, source: source_file, syntax: type_syntax, decl: type_declaration): bool {
+    val match_args = this.conformance(actual, decl)
+    if (!match_args.has_value || syntax.arguments.size() > decl.patterns!!.names.size()) return false
+    for (var i: usize = 0; i < syntax.arguments.size(); i += 1) {
+        if (this.resolve_type(source, syntax.arguments[i]) != match_args!!.values[i]) return false
+    }
+    return true
+}
+
+private fun compilation.concept_view(t: string, decl: type_declaration): type_declaration? {
+    val key = t + ":" + decl.qualified_name()
+    val existing = this.concept_instances.get(key)
+    if (existing.has_value) return this.concept_views[existing!!]
+    val match_args = this.conformance(t, decl)
+    if (!match_args.has_value) return null
+    val reader = match_args!!.header.replay(match_args!!.values)
+    reader.bindings.add("Self", t)
+    reader.instance = t
+    val parsed = declarations()
+    reader.record(parsed, false)
+    if (parsed.types.empty()) return null
+    this.concept_instances[key] = this.concept_views.size()
+    this.concept_views.push_back(parsed.types[0])
+    return parsed.types[0]
+}
+
+private fun compilation.default_method(fn: function_declaration): usize {
+    val key = format(fn.owner, ":", fn.source.path, ":", fn.name.span.offset)
+    val previous = this.default_methods.get(key)
+    if (previous.has_value) return previous!!
+    fn.concept_default = true
+    if (fn.patterns.has_value) {
+        val id = this.function_templates.size()
+        this.default_methods[key] = id
+        this.function_templates.push_back(fn)
+        return id
+    }
+    val target = function_symbol(fn)
+    target.lazy_body = true
+    target.declare_signature(this)
+    val id = this.functions.size()
+    fn.linkage = format(".default.", id)
+    this.functions.push_back(target)
+    this.default_methods[key] = id
+    return id
+}
+
+fun binder.concept_call(node: expression, t: string, name: string, types: vector<type_syntax>, args: vector<expression>): string {
+    val program = this.program
+    val count = program.record_templates.size()
+    for (var i: usize = 0; i < count; i += 1) {
+        val decl = program.record_templates[i]
+        if (!decl.structural) continue
+        if (!decl.source.scope.empty() && !this.fn.source.imports_module(decl.source.scope)) {
+            val record = program.record(t)
+            if (!record.has_value || !record!!.declaration.source.imports_module(decl.source.scope)) continue
+        }
+        for (var k: usize = 0; k < decl.concept_methods.size(); k += 1) {
+            val pattern = decl.concept_methods[k]
+            if (pattern.abstract_method || pattern.spelling(pattern.name) != name || pattern.parameters.size() < args.size()) continue
+            if (!types.empty() && !pattern.patterns.has_value) continue
+            val view = program.concept_view(t, decl)
+            if (!view.has_value) break
+            val fn = view!!.concept_methods[k]
+            val id = program.default_method(fn)
+            if (!fn.patterns.has_value) return this.bind_function(node, id, args)
+            val explicit_args = vector<string>()
+            for (item in types) explicit_args.push_back(this.template_argument(item))
+            this.template_context(fn, args, explicit_args, node.expected_type, t)
+            val selected = program.specialize(id, fn, args, explicit_args, node.expected_type, t)
+            if (selected.has_value) return this.bind_selected(node, selected!!, args)
+        }
+    }
+    return ""
+}

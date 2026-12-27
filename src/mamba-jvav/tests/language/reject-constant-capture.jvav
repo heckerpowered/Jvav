@@ -1,0 +1,4 @@
+fun apply(constexpr f: (int) -> int): int = f(1)
+fun use(n: int): int = apply({ x -> x + n })
+
+fun main(): int = 42

@@ -1,0 +1,2 @@
+fun length(view a: int[3]): usize = a.size()
+fun main(): int = 42

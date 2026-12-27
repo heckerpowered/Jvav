@@ -1,0 +1,2 @@
+fun read(view a: int[2], i: usize): int = a[i]
+fun main(): int = 42

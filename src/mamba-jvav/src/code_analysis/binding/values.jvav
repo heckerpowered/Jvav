@@ -1,0 +1,100 @@
+import std.collections
+
+class loop_result(val depth: int, val expected: string) {
+    val jumps = vector<statement>()
+}
+
+fun binder.loop_value(node: expression, loop: statement): string {
+    val context = loop_result(this.loop_depth + 1, node.expected_type)
+    this.loop_results.push_back(context)
+    discard this.bind_statement(loop)
+    discard this.loop_results.pop_back()
+    val form = loop.form
+    var optional = !(form is statement_form.while_loop && form.condition.anchor.kind == token_kind.true_keyword)
+    if (loop.definite_break) optional = false
+    var result = node.expected_type
+    if (optional_type(result)) result = optional_element(result)
+    var first: expression? = null
+    for (jump in context.jumps) {
+        if (jump.break_value.has_value) {
+            val value = jump.break_value!!
+            if (result.empty()) {
+                result = value.result_type
+                first = value
+            } else if (first.has_value && conversion_rank(value, value.result_type, result) < 0 &&
+                conversion_rank(first!!, result, value.result_type) >= 0) {
+                result = value.result_type
+                first = null
+            }
+        } else optional = true
+    }
+    if (result.empty() || result == "void") {
+        this.report(node.anchor, "expected a break with a value")
+        return "<error>"
+    }
+    if (optional && !optional_type(result)) result += "?"
+    node.symbol = this.symbol.locals.size()
+    this.symbol.locals.push_back(local_symbol("", result, false))
+    var bounds: integer_bounds? = null
+    var bounded = integer_type(result)
+    for (jump in context.jumps) {
+        jump.break_slot = node.symbol
+        if (jump.break_value.has_value) {
+            this.require_type(jump.break_value!!, jump.break_value!!.result_type, result, "the loop result")
+            if (bounded) {
+                val value = jump.break_value!!.bounds()
+                if (!value.has_value) bounded = false
+                else bounds = bounds.has_value ? joined_bounds(bounds!!, value!!) : value
+            }
+            if (borrowed_view(result)) {
+                val local = this.symbol.locals[node.symbol]
+                local.view_owner = merge_sources(local.view_owner, this.view_sources(jump.break_value!!))
+            }
+        }
+    }
+    if (bounded) node.known_bounds = bounds
+    return result
+}
+
+fun binder.block_value(body: statement, result: expression?, expected: string): string {
+    val depth = this.visible.size()
+    val form = body.form
+    var reachable = true
+    if (form is statement_form.block) {
+        for (item in form.statements) {
+            val flow = this.bind_statement(item)
+            if (!flow.falls_through) reachable = false
+        }
+    } else reachable = this.bind_statement(body).falls_through
+    var t = reachable ? "void" : "<never>"
+    if (result.has_value) {
+        result!!.expected_type = expected
+        t = this.bind_expression(result!!)
+    }
+    this.restore_scope(depth)
+    return t
+}
+
+fun binder.attempt_value(node: expression, body: expression, handlers: vector<value_handler>): string {
+    val outer = this.effects
+    val caught = error_effect()
+    this.effects = error_effect()
+    var result = this.bind_expression(body)
+    val protected_errors = this.effects
+    var handles_all = node.checked || handlers.empty()
+    this.effects = outer
+    if (node.checked && result != "void") result += "?"
+    for (handler in handlers) {
+        val depth = this.visible.size()
+        if (handler.pattern.has_value) this.bind_catch(handler.pattern!!, protected_errors, caught)
+        handles_all = !handler.pattern.has_value || handler.pattern!!.result_type == "exception"
+        val t = this.bind_expression(handler.value)
+        this.restore_scope(depth)
+        if (result == "<never>") result = t
+        this.require_type(handler.value, t, result, "the handler result")
+    }
+    if (!handles_all) this.program.calls.push_back(call_edge(outer, protected_errors, caught))
+    node.symbol = this.symbol.locals.size()
+    if (result != "void") this.symbol.locals.push_back(local_symbol("", result, false))
+    return result
+}

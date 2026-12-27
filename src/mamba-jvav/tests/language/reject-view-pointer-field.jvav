@@ -1,0 +1,5 @@
+class Entry(var value: int)
+fun write(view x: Entry) {
+    val p = &x
+    p[0].value = 42
+}

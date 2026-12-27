@@ -1,0 +1,157 @@
+// Optional native API test. Link the object with LLVM. The compiler and
+// its architecture backend do not need to link LLVM to build this object.
+import std.collections
+import std.memory
+import std.memory.buffer
+import std.system.command_line
+
+extern "C" {
+    fun LLVMContextCreate(): void*
+    fun LLVMContextDispose(context: void*)
+    fun LLVMModuleCreateWithNameInContext(name: view char*, context: void*): void*
+    fun LLVMDisposeModule(module: void*)
+    fun LLVMInt32TypeInContext(context: void*): void*
+    fun LLVMInt64TypeInContext(context: void*): void*
+    fun LLVMPointerTypeInContext(context: void*, address_space: uint32): void*
+    fun LLVMFunctionType(result: void*, parameters: void**, count: uint32, variadic: int): void*
+    fun LLVMAddFunction(module: void*, name: view char*, signature: void*): void*
+    fun LLVMGetParam(function: void*, index: uint32): void*
+    fun LLVMAppendBasicBlockInContext(context: void*, function: void*, name: view char*): void*
+    fun LLVMCreateBuilderInContext(context: void*): void*
+    fun LLVMDisposeBuilder(builder: void*)
+    fun LLVMPositionBuilderAtEnd(builder: void*, block: void*)
+    fun LLVMConstInt(t: void*, bits: uint64, extend_sign: int): void*
+    fun LLVMBuildAdd(builder: void*, left: void*, right: void*, name: view char*): void*
+    fun LLVMBuildIsNull(builder: void*, value: void*, name: view char*): void*
+    fun LLVMBuildCondBr(builder: void*, condition: void*, yes: void*, no: void*): void*
+    fun LLVMBuildBr(builder: void*, destination: void*): void*
+    fun LLVMBuildLoad2(builder: void*, t: void*, address: void*, name: view char*): void*
+    fun LLVMBuildStore(builder: void*, value: void*, address: void*): void*
+    fun LLVMBuildRet(builder: void*, value: void*): void*
+    fun LLVMVerifyModule(module: void*, action: int, message: char**): int
+    fun LLVMPrintModuleToString(module: void*): char*
+    fun LLVMDisposeMessage(text: char*)
+    fun LLVMInitializeAArch64TargetInfo()
+    fun LLVMInitializeAArch64Target()
+    fun LLVMInitializeAArch64TargetMC()
+    fun LLVMInitializeAArch64AsmPrinter()
+    fun LLVMGetDefaultTargetTriple(): char*
+    fun LLVMGetTargetFromTriple(triple: view char*, target: void**, message: char**): int
+    fun LLVMCreateTargetMachineOptions(): void*
+    fun LLVMDisposeTargetMachineOptions(options: void*)
+    fun LLVMCreateTargetMachineWithOptions(target: void*, triple: view char*, options: void*): void*
+    fun LLVMDisposeTargetMachine(machine: void*)
+    fun LLVMSetTarget(module: void*, triple: view char*)
+    fun LLVMCreateTargetDataLayout(machine: void*): void*
+    fun LLVMSetModuleDataLayout(module: void*, layout: void*)
+    fun LLVMDisposeTargetData(layout: void*)
+    fun LLVMTargetMachineEmitToFile(machine: void*, module: void*, path: view char*, file_type: int, message: char**): int
+    fun puts(text: view char*): int
+}
+
+// Mirror the single-threaded closure retain operation. Export the function
+// so a separately compiled Jvav program can exercise both control-flow paths.
+private unsafe fun emit_retain(context: void*, module: void*, builder: void*) {
+    unsafe {
+        var pointer = LLVMPointerTypeInContext(context, 0)
+        val signature = LLVMFunctionType(pointer, &pointer, 1, 0)
+        val function = LLVMAddFunction(module, c"closure_retain", signature)
+        val env = LLVMGetParam(function, 0)
+        val entry = LLVMAppendBasicBlockInContext(context, function, c"entry")
+        val retain = LLVMAppendBasicBlockInContext(context, function, c"retain")
+        val done = LLVMAppendBasicBlockInContext(context, function, c"done")
+
+        LLVMPositionBuilderAtEnd(builder, entry)
+        val empty = LLVMBuildIsNull(builder, env, c"empty")
+        discard LLVMBuildCondBr(builder, empty, done, retain)
+
+        LLVMPositionBuilderAtEnd(builder, retain)
+        val i64 = LLVMInt64TypeInContext(context)
+        val count = LLVMBuildLoad2(builder, i64, env, c"count")
+        val next = LLVMBuildAdd(builder, count, LLVMConstInt(i64, 1, 0), c"next")
+        discard LLVMBuildStore(builder, next, env)
+        discard LLVMBuildBr(builder, done)
+
+        LLVMPositionBuilderAtEnd(builder, done)
+        discard LLVMBuildRet(builder, env)
+    }
+}
+
+// Generate a native object directly from the in-memory module on Apple silicon.
+private unsafe fun emit_object(module: void*, name: string): int {
+    val path = byte[](name.size() + 1)
+    path.put(0, name.as_bytes())
+    unsafe {
+        LLVMInitializeAArch64TargetInfo()
+        LLVMInitializeAArch64Target()
+        LLVMInitializeAArch64TargetMC()
+        LLVMInitializeAArch64AsmPrinter()
+
+        val triple = LLVMGetDefaultTargetTriple()
+        var target: void* = null
+        var message: char* = null
+        if (LLVMGetTargetFromTriple(triple, &target, &message) != 0) {
+            LLVMDisposeMessage(triple)
+            if (message != null) {
+                discard puts(message)
+                LLVMDisposeMessage(message)
+            }
+            return 1
+        }
+        val options = LLVMCreateTargetMachineOptions()
+        val machine = LLVMCreateTargetMachineWithOptions(target, triple, options)
+        LLVMDisposeTargetMachineOptions(options)
+        LLVMSetTarget(module, triple)
+        LLVMDisposeMessage(triple)
+        if (machine == null) return 1
+
+        val layout = LLVMCreateTargetDataLayout(machine)
+        LLVMSetModuleDataLayout(module, layout)
+        LLVMDisposeTargetData(layout)
+        val object_file = 1
+        val status = LLVMTargetMachineEmitToFile(machine, module, path.bytes.data as view void* as view char*, object_file, &message)
+        LLVMDisposeTargetMachine(machine)
+        if (message != null) {
+            if (status != 0) discard puts(message)
+            LLVMDisposeMessage(message)
+        }
+        return status
+    }
+}
+
+fun main(): int {
+    val args = arguments()
+    if (args.size() > 1) return 2
+    unsafe {
+        val context = LLVMContextCreate()
+        val module = LLVMModuleCreateWithNameInContext(c"jvav", context)
+        var i32 = LLVMInt32TypeInContext(context)
+        val signature = LLVMFunctionType(i32, &i32, 1, 0)
+        val function = LLVMAddFunction(module, c"increment", signature)
+        val entry = LLVMAppendBasicBlockInContext(context, function, c"entry")
+        val builder = LLVMCreateBuilderInContext(context)
+        LLVMPositionBuilderAtEnd(builder, entry)
+        val argument = LLVMGetParam(function, 0)
+        val sum = LLVMBuildAdd(builder, argument, LLVMConstInt(i32, 1, 0), c"sum")
+        discard LLVMBuildRet(builder, sum)
+        emit_retain(context, module, builder)
+        LLVMDisposeBuilder(builder)
+
+        var message: char* = null
+        val return_status = 2
+        var status = LLVMVerifyModule(module, return_status, &message)
+        if (message != null) {
+            if (status != 0) discard puts(message)
+            LLVMDisposeMessage(message)
+        }
+        if (status == 0 && !args.empty()) status = emit_object(module, args[0])
+        else if (status == 0) {
+            val text = LLVMPrintModuleToString(module)
+            discard puts(text)
+            LLVMDisposeMessage(text)
+        }
+        LLVMDisposeModule(module)
+        LLVMContextDispose(context)
+        return status
+    }
+}

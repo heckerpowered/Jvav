@@ -1,0 +1,16 @@
+var calls = 0
+class Box(var value: int) { fun add(n: int): int = value + n }
+class Entry(val box: Box?)
+fun tick(): int { calls += 1; return 1 }
+fun read(xs: Entry[2]?): int? = xs?[tick() & 1].box?.add(tick())
+fun main(): int {
+    if (read(null) != null || calls != 0) return 1
+    val missing: Entry? = null
+    missing?.box?.value += tick()
+    if (calls != 0 || (try? missing.box.value) != null) return 2
+    val xs: Entry[2] = { Entry(null), Entry(Box(41)) }
+    if ((read(xs) ?: 0) != 42 || calls != 2) return 3
+    val n: int? = xs[1].box?.value
+    if (n == null) return 4
+    return n + 1
+}

@@ -1,0 +1,10 @@
+enum Error { stop }
+fun check(stop: bool): int {
+    if (stop) throw Error.stop
+    return 0
+}
+fun combine(a: int, b: int): int = a + b
+struct Value {
+    val n: int
+    Value(stop: bool) { val result = try? combine(check(stop), n = 42) }
+}

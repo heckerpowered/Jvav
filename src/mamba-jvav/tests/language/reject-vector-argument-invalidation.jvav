@@ -1,0 +1,9 @@
+import std.collections
+
+fun head(ref items: vector<int>): ref int = ref items[0]
+fun use(ref value: int, n: int): int = value + n
+fun grow(items: mut vector<int>): int {
+    items.reserve(32)
+    return 1
+}
+fun invalid(items: mut vector<int>): int = use(ref head(ref items), grow(items))

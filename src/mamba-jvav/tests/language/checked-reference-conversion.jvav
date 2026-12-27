@@ -1,0 +1,37 @@
+var copies = 0
+var drops = 0
+enum Failure { conversion, copy }
+
+struct Value(val n: int) {
+    ~Value() { drops++ }
+    Value(view other: Value) {
+        copies++
+        if (other.n == 0) throw Failure.copy
+        n = other.n + 1
+    }
+}
+
+struct Box(val item: Value)
+
+operator(ref source: Box): ref Value {
+    if (source.item.n < 0) throw Failure.conversion
+    return ref source.item
+}
+
+noexcept fun read(ref source: Box): Value? = source as? Value
+
+fun use(): int {
+    val input = Box(Value(41))
+    val result = read(ref input)
+    if (result == null || result.n != 42 || input.item.n != 41) return 1
+    if (copies != 1 || drops != 0) return 2
+    if (read(ref Box(Value(0))) != null) return 3
+    if (read(ref Box(Value(-1))) != null) return 4
+    if (copies != 2) return 5
+    return 42
+}
+
+fun main(): int {
+    val status = use()
+    return drops == 4 ? status : 6
+}

@@ -1,0 +1,8 @@
+var calls = 0
+fun index(): int { calls += 1; return 0 }
+fun main(): int {
+    var items: uint64[1] = { 0x12345600 }
+    items[index()][0..<8] = 42
+    if (calls != 1 || items[0] != 0x1234562a) return 1
+    return items[0][0..<8] as int
+}

@@ -1,0 +1,7 @@
+import std.memory.allocator
+
+fun invalid() {
+    val p = allocator<int>().allocate(4)
+    val copy = p
+    copy[3] = 42
+}

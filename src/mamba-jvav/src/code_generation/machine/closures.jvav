@@ -1,0 +1,101 @@
+import std.collections
+import std.io
+
+// A Jvav function value points to a reference count, a code address, a
+// capture layout ID, an optional C entry and the captured values.
+fun machine_function.function_value(node: expression, t: string): string {
+    val target = this.program.functions[node.symbol]
+    val fn = target.declaration
+    if (this.program.signature(t).native) return "@" + this.module.function_name(fn)
+    val code = fn.lambda ? this.module.function_name(fn) : format(".adapter.", node.symbol)
+    val value = this.op("call", format(".rt.alloc ", (target.captures.size() + 4) * 8))
+    this.out.println("store ", value, " 1")
+    this.out.println("store ", value, " @", code, " 8")
+    this.out.println("store ", value, " ", node.symbol, " 16")
+    if (this.program.uses_native_callbacks && target.captures.empty() && fn.owner.empty() && !fn.native_callback) {
+        val entry = fn.lambda ? format(".callback.", node.symbol) : this.module.function_name(fn)
+        this.out.println("store ", value, " @", entry, " 24")
+    }
+    for (var i: usize = 0; i < target.captures.size(); i += 1) {
+        val item = target.captures[i]
+        val input = format("s", item.source_slot)
+        val copy = fn.borrowed_closure ? this.reference(local_value(node.anchor, item.source_slot,
+            this.symbol.locals[item.source_slot].value_type)) : this.copy_value(item.value_type, input)
+        this.out.println("store ", value, " ", copy, " ", (i + 4) * 8)
+    }
+    return value
+}
+
+fun machine_function.invoke_function(callee: expression, args: vector<expression>): string {
+    val target = this.emit_expression(callee)
+    val signature = this.program.signature(callee.result_type)
+    val operands = string_buffer()
+    if (signature.native) operands.print(target)
+    else operands.print(this.op("load", target + " 8"), " ", target)
+    val pending = vector<usize>()
+    for (arg in args) {
+        val borrowed = !signature.receiver.empty() && arg == args[0]
+        operands.print(" ", this.argument(arg, !borrowed, pending))
+    }
+    this.lifetime.hand_off(pending)
+    val result = this.op("callptr", operands.take())
+    if (!signature.native) this.check_error()
+    return result
+}
+
+fun machine_function.callback_address(value: string, native: bool = false): string {
+    if (value == "0") return value
+    val result = this.op("move", "0")
+    val done = this.label()
+    this.out.println("zero ", value, " ", done)
+    this.out.println("load ", result, " ", value, native ? " 24" : " 8")
+    if (native) this.guard(this.op("eq", result + " 0"))
+    this.begin(done)
+    return result
+}
+
+fun machine_function.emit_closure_runtime() {
+    this.out.println("local .closure.retain env")
+    this.out.println("zero env done")
+    this.retain_count("env")
+    this.out.println("label done")
+    this.out.println("return env")
+    this.out.println("end")
+    this.out.println("local .closure.release env")
+    this.out.println("zero env done")
+    this.out.println("zero ", this.last_owner("env"), " done")
+    this.begin("destroy")
+    this.out.println("load tag env 16")
+    for (var i: usize = 0; i < this.program.functions.size(); i += 1) {
+        val target = this.program.functions[i]
+        if (target.captures.empty()) continue
+        val next = this.label()
+        this.out.println("zero ", this.op("eq", format("tag ", i)), " ", next)
+        var pos = target.captures.size()
+        while (pos > 0) {
+            pos -= 1
+            val t = target.captures[pos].value_type
+            if (this.program.managed(t)) this.drop(t, this.op("load", format("env ", (pos + 4) * 8)))
+        }
+        this.jump("done")
+        this.begin(next)
+    }
+    this.begin("done")
+    this.out.println("return 0")
+    this.out.println("end")
+    for (var i: usize = 0; i < this.program.functions.size(); i += 1) {
+        val target = this.program.functions[i]
+        val fn = target.declaration
+        val native = this.program.uses_native_callbacks && fn.lambda && !fn.native_callback && fn.owner.empty() && target.captures.empty()
+        if (!target.addressed && !native) continue
+        if (native) this.out.print("local .callback.", i)
+        else this.out.print("local .adapter.", i, " env")
+        for (var k: usize = 0; k < fn.parameters.size(); k += 1) this.out.print(" a", k)
+        this.out.println()
+        this.out.print("call result ", this.module.function_name(fn), native ? " 0" : "")
+        for (var k: usize = 0; k < fn.parameters.size(); k += 1) this.out.print(" a", k)
+        this.out.println()
+        this.out.println("return result")
+        this.out.println("end")
+    }
+}

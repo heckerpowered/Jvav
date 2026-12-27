@@ -1,0 +1,139 @@
+import std.collections
+import std.text
+
+// Exact binary conversion without a host floating-point parser. Limbs are
+// little-endian base 2^30 so multiplication by ten fits in a word.
+class magnitude {
+    val limbs = vector<usize>()
+
+    fun multiply(factor: usize, digit: usize = 0) {
+        var carry = digit
+        for (var i: usize = 0; i < limbs.size(); i += 1) {
+            val n = limbs[i] * factor + carry
+            limbs[i] = n & 0x3fffffff
+            carry = n >> 30
+        }
+        if (carry != 0) limbs.push_back(carry)
+    }
+
+    fun at_least(other: magnitude): bool {
+        var i = limbs.size()
+        if (i != other.limbs.size()) return i > other.limbs.size()
+        while (i > 0) {
+            i -= 1
+            if (limbs[i] != other.limbs[i]) return limbs[i] > other.limbs[i]
+        }
+        return true
+    }
+
+    fun subtract(other: magnitude) {
+        var borrow: usize = 0
+        for (var i: usize = 0; i < limbs.size(); i += 1) {
+            val d: usize = i < other.limbs.size() ? other.limbs[i] : 0
+            val n = limbs[i] - d - borrow
+            limbs[i] = n & 0x3fffffff
+            borrow = n >> 63
+        }
+        while (!limbs.empty() && limbs[limbs.size() - 1] == 0) discard limbs.pop_back()
+    }
+}
+
+class decimal_literal {
+    val numerator = magnitude()
+    val denominator = magnitude()
+    var digits = 0
+    var power = 0
+    var sticky = false
+
+    fun read(text: string_view) {
+        var fraction = false
+        var exponent = false
+        var negative = false
+        var adjustment = 0
+        for (var i: usize = 0; i < text.size(); i += 1) {
+            val c = text[i]
+            if (c == '.') fraction = true
+            else if (c == 'e' || c == 'E') exponent = true
+            else if (c == '-') negative = true
+            else if (c >= '0' && c <= '9') {
+                val digit = (c as int) - 48
+                if (exponent) {
+                    if (adjustment < 100000000) adjustment = adjustment * 10 + digit
+                    continue
+                }
+                if (fraction) power -= 1
+                if (digits == 0 && digit == 0) continue
+                // Every binary64 rounding boundary has a terminating decimal
+                // expansion of fewer than 1100 significant decimal digits.
+                if (digits >= 1100) {
+                    power += 1
+                    if (digit != 0) sticky = true
+                    continue
+                }
+                numerator.multiply(10, digit as usize)
+                digits += 1
+            }
+        }
+        power += negative ? -adjustment : adjustment
+    }
+
+    fun encode(fraction_bits: int, bias: int): uint64? {
+        if (digits == 0 || power + digits < -324) return 0
+        if (power + digits > 309) return null
+        denominator.multiply(1, 1)
+        while (power > 0) { numerator.multiply(10); power -= 1 }
+        while (power < 0) { denominator.multiply(10); power += 1 }
+        return this.encode_ratio(fraction_bits, bias, 0)
+    }
+
+    // Round the exact fraction times 2^scale once, for both decimal input
+    // and compile-time arithmetic. Normalization consumes both magnitudes.
+    fun encode_ratio(fraction_bits: int, bias: int, scale: int): uint64? {
+        if (numerator.limbs.empty()) return 0
+        if (denominator.limbs.empty()) return null
+        var exponent = scale - 1
+        while (numerator.at_least(denominator)) { denominator.multiply(2); exponent += 1 }
+        numerator.multiply(2)
+        while (!numerator.at_least(denominator)) { numerator.multiply(2); exponent -= 1 }
+        if (exponent > bias) return null
+        // Leave the implicit high bit in the significand. Adding the biased
+        // exponent one unit low handles carry, including the subnormal boundary.
+        var bits = fraction_bits + 1
+        if (exponent < 1 - bias) {
+            bits -= 1 - bias - exponent
+            exponent = 1 - bias
+        }
+        if (bits < 0) return 0
+        var significand: uint64 = 0
+        for (var i = 0; i < bits; i += 1) {
+            significand = significand << 1
+            if (numerator.at_least(denominator)) {
+                numerator.subtract(denominator)
+                significand += 1
+            }
+            numerator.multiply(2)
+        }
+        if (numerator.at_least(denominator)) {
+            numerator.subtract(denominator)
+            if (sticky || !numerator.limbs.empty() || (significand & 1) != 0) significand += 1
+        }
+        val shift = fraction_bits as uint64
+        val encoded = (((exponent + bias - 1) as uint64) << shift) + significand
+        if ((encoded >> shift) > ((bias * 2) as uint64)) return null
+        return encoded
+    }
+}
+
+fun binder.floating_literal(node: expression, text: string_view): string {
+    val decimal = decimal_literal()
+    decimal.read(text)
+    val single = text.ends_with("f") || text.ends_with("F")
+    val bits = single ? decimal.encode(23, 127) : decimal.encode(52, 1023)
+    val t = single ? "float" : "double"
+    if (!bits.has_value) {
+        this.report(node.anchor, "floating-point literal exceeds the range of " + t)
+        return "<error>"
+    }
+    node.constant = bits!!
+    return t
+}

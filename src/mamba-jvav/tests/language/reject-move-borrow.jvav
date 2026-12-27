@@ -1,0 +1,7 @@
+struct Item(val id: int)
+
+fun invalid() {
+    val value = Item(42)
+    ref alias = value
+    val copy = move alias
+}

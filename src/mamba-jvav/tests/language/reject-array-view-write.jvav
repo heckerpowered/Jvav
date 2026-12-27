@@ -1,0 +1,5 @@
+fun overwrite(input: view byte[]) {
+    val alias = input
+    if (alias.length > 0) alias[0] = 42
+}
+fun main(): int { overwrite(byte[](1)); return 42 }

@@ -1,0 +1,2 @@
+fun read(x: int, index: int): bool = x[index]
+fun main(): int = read(1, 0) ? 42 : 0

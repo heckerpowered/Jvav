@@ -1,0 +1,15 @@
+var drops = 0
+enum Error { fail }
+class Child { ~Child() { drops += 1 } }
+class Parent(val child: Child, val n: int) { ~Parent() { drops += 100 } }
+fun fail(): int { throw Error.fail }
+fun main(): int {
+    try {
+        val live = Child()
+        val incomplete = Parent(Child(), fail())
+        return 1
+    } catch (Error.fail) {
+        if (drops != 2) return 2
+    }
+    return 42
+}

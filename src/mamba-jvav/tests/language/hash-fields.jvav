@@ -1,0 +1,12 @@
+import std.utility
+
+struct Pair<T>(private val left: T, private val right: T) {
+    fun hash_code(): usize = default
+}
+
+fun main(): int {
+    val a = Pair<int>(4, 2)
+    if (a.hash_code() != Pair<int>(4, 2).hash_code()) return 1
+    if (a.hash_code() == Pair<int>(4, 3).hash_code()) return 2
+    return 42
+}

@@ -1,0 +1,11 @@
+concept interface Adder {
+    fun add<T>(input: T): T
+    fun add<T>(input: T, unused: int): T = input
+}
+
+struct Identity() {
+    fun add<U>(input: U): U = input
+}
+
+fun combine<S: Adder>(op: S): int = op.add(40) + op.add(2, 0)
+fun main(): int = combine(Identity())

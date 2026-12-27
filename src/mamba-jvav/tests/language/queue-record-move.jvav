@@ -1,0 +1,15 @@
+import std.collections
+
+struct ticket(val frame: uintptr, val number: uintptr)
+
+fun main(): int {
+    val jobs = queue<ticket>()
+    jobs.push(ticket(101, 1))
+    jobs.push(ticket(102, 2))
+    discard jobs.pop()
+    jobs.push(ticket(103, 42))
+    val first = jobs.pop()
+    val second = jobs.pop()
+    if (first.frame != 102 || first.number != 2 || second.frame != 103) return 1
+    return second.number as int
+}

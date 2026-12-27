@@ -1,0 +1,12 @@
+fun to_float(x: int): float requires x >= -100 && x <= 100 = x
+fun guarded(x: int): float {
+    if (x < -200 || x > 200) return 0.0f
+    return x
+}
+fun divide(a: double, b: double): double = a / b
+
+fun main(): int {
+    if ((divide(0.0, 0.0) as? int).has_value || (divide(1.0, 0.0) as? int).has_value) return 1
+    if ((16777217 as? float).has_value || !(16777218 as? float).has_value) return 2
+    return (guarded(40) + to_float(2)) as int
+}

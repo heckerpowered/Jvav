@@ -1,0 +1,12 @@
+import std.io
+import std.system
+
+fun acquire(target: stream) ensures __exclusive(target) { lock_stream(target) }
+
+fun main(): int {
+    val channel = stdin()
+    val alias = channel
+    acquire(channel)
+    unlock_stream(alias)
+    return 42
+}

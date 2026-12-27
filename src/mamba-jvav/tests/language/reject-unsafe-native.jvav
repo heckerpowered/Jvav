@@ -1,0 +1,4 @@
+import std.intrinsic.aarch64
+
+fun sum(a: int, b: int): int { add(w0, w0, w1); ret() }
+fun main(): int = sum(20, 22)

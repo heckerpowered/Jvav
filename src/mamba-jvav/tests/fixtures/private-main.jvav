@@ -1,0 +1,8 @@
+private fun bias(): int = 2
+
+class scale(val multiplier: factor) {
+    val value = multiplier.value
+    val total: int get() = value + bias()
+}
+
+fun main(): int = scale(factor()).total + adjustment()

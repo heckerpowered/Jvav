@@ -1,0 +1,16 @@
+enum Fault { invalid }
+struct Units(val n: int) {
+    operator(input: int): Units = Units(input)
+    explicit operator(input: Units): int {
+        if (input.n < 0) throw Fault.invalid
+        return input.n
+    }
+    operator +(a: Units, b: Units): Units = Units(a.n + b.n)
+    operator ==(a: Units, b: Units): bool = default
+}
+fun main(): int {
+    var x: Units = 20
+    x += Units(22)
+    if (x != Units(42) || (Units(-1) as? int).has_value) return 1
+    return x as int
+}

@@ -1,0 +1,21 @@
+import std.memory
+
+enum Failure { stopped }
+var drops = 0
+struct Item(val n: int) {
+    Item(view source: Item) {
+        if (source.n == 8) throw Failure.stopped
+        n = source.n
+    }
+    ~Item() { drops += n }
+}
+
+fun test() {
+    val live = indirect<Item>(Item(8))
+    val copy = live
+}
+
+fun main(): int {
+    try { test() } catch (Failure.stopped) { return drops == 8 ? 42 : 1 }
+    return 0
+}

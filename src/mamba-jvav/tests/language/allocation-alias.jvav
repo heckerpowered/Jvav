@@ -1,0 +1,12 @@
+import std.memory.allocator
+
+fun acquire(tag: int, count: usize): int* = allocator<int>().allocate(count)
+fun release(count: usize, p: int*) { unsafe { allocator<int>().deallocate(p, count) } }
+fun main(): int {
+    val a = acquire(count: 4, tag: 1)
+    ref b = a
+    b[3] = 42
+    val result = a[3]
+    release(4, b)
+    return result
+}

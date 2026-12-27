@@ -1,0 +1,10 @@
+import C "stdio.h"
+import C "string.h"
+fun main(): int {
+    val small: uint8 = 7
+    val n: uint32 = 42
+    if (strcmp(c"Hello", c"Hello") != 0) return 1
+    discard puts(c"Hello")
+    discard C.printf(c"%s %d %04u %.1f %zu %%\n", c"ok", small, n, 1.5, strlen(c"abc"))
+    return 42
+}

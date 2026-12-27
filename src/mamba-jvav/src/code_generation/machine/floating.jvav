@@ -1,0 +1,80 @@
+import std.io
+
+// The word ABI transports the raw bits of a scalar. FP registers are scratch
+// for these operations and never carry live values across a procedure call.
+fun word_function.float_operation(op: string, width: usize) {
+    if (width != 32 && width != 64) throw assembly_error.invalid
+    val double_precision = width == 64
+    val flag: usize = double_precision ? 0x00400000 : 0
+    val result: usize = double_precision ? 0x9e660009 : 0x1e260009
+    if (op == "sitof" || op == "uitof") {
+        this.words.push_back(flag | (op == "sitof" ? 0x9e220120 : 0x9e230120))
+        this.words.push_back(result)
+        return
+    }
+    this.words.push_back(double_precision ? 0x9e670120 : 0x1e270120)
+    if (op == "ftosi" || op == "ftoui") {
+        this.words.push_back(flag | (op == "ftosi" ? 0x9e380009 : 0x9e390009))
+        return
+    }
+    if (op == "fconvert") {
+        this.words.push_back(double_precision ? 0x1e624000 : 0x1e22c000)
+        this.words.push_back(double_precision ? 0x1e260009 : 0x9e660009)
+        return
+    }
+    this.words.push_back(double_precision ? 0x9e670141 : 0x1e270141)
+    if (op == "fadd") this.words.push_back(flag | 0x1e212800)
+    else if (op == "fsub") this.words.push_back(flag | 0x1e213800)
+    else if (op == "fmul") this.words.push_back(flag | 0x1e210800)
+    else if (op == "fdiv") this.words.push_back(flag | 0x1e211800)
+    else if (op == "fneg") this.words.push_back(flag | 0x1e214000)
+    else {
+        // FCMP sets NZCV to 0011 for unordered operands. MI and LS reject
+        // unordered inputs, unlike the signed integer LT and LE conditions.
+        var condition: usize = 0
+        if (op == "fne") condition = 1
+        else if (op == "flt") condition = 4
+        else if (op == "fle") condition = 9
+        else if (op == "fgt") condition = 12
+        else if (op == "fge") condition = 10
+        else if (op != "feq") throw assembly_error.invalid
+        this.words.push_back(flag | 0x1e212000)
+        this.words.push_back(0x1a9f07e9 | ((condition ^ 1) << 12))
+        return
+    }
+    this.words.push_back(result)
+}
+
+fun float_word_op(op: token_kind): string = match (op) {
+    token_kind.plus -> "fadd"
+    token_kind.minus -> "fsub"
+    token_kind.star -> "fmul"
+    token_kind.slash -> "fdiv"
+    token_kind.double_equals -> "feq"
+    token_kind.bang_equals -> "fne"
+    token_kind.less -> "flt"
+    token_kind.less_equals -> "fle"
+    token_kind.greater -> "fgt"
+    token_kind.greater_equals -> "fge"
+    else -> ""
+}
+
+fun machine_function.float_convert(value: string, source: string, target: string): string {
+    if (floating_type(target)) {
+        if (floating_type(source)) return this.op("fconvert", value + (source == "float" ? " 0 32" : " 0 64"))
+        val wide = this.convert(value, source, "uint64")
+        return this.op(signed_integer(source) ? "sitof" : "uitof", wide + (target == "float" ? " 0 32" : " 0 64"))
+    }
+    val signed_value = signed_integer(target)
+    val raw = this.op(signed_value ? "ftosi" : "ftoui", value + (source == "float" ? " 0 32" : " 0 64"))
+    if (integer_bits(target) == 64) return raw
+    val high = format(integer_limit(target, true))
+    val large = this.op(signed_value ? "sgt" : "ugt", raw + " " + high)
+    var limited = this.op("choose", format(large, " ", high, " ", raw))
+    if (signed_value) {
+        val low = format(0 - integer_limit(target, false))
+        val small = this.op("slt", limited + " " + low)
+        limited = this.op("choose", format(small, " ", low, " ", limited))
+    }
+    return this.convert(limited, "uint64", target)
+}

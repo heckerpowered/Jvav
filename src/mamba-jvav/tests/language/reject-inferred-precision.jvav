@@ -1,0 +1,6 @@
+fun number(value: int64, flag: bool) {
+    if (flag) return value
+    return 1.0
+}
+
+fun main(): int = number(42, true) as int

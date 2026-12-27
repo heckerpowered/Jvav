@@ -1,0 +1,205 @@
+import std.collections
+import std.text
+
+class register_group(val name: string) {
+    val members = vector<string>()
+}
+
+class register_region(val root: string, val offset: usize, val limit: usize, val parent_limit: usize, val low_slice: bool, val mode: string) {
+    fun overlaps(other: register_region, override_mode: string = ""): bool {
+        val write = override_mode.empty() ? mode : override_mode
+        val end = write == "preserving" ? limit : parent_limit
+        return root == other.root && offset < other.limit && other.offset < end
+    }
+}
+
+class target_architecture(val name: string, val parent: string) {
+    val features = vector<string>()
+    var checking = false
+
+    fun supports(feature: string): bool {
+        for (item in features) {
+            if (item == feature || (item == "sve2" && feature == "sve") || (item == "sme2" && feature == "sme")) return true
+        }
+        return false
+    }
+
+    val spaces = hash_map<string, usize>()
+    val registers = hash_map<string, usize>()
+    val region_ids = hash_map<string, usize>()
+    val regions = vector<register_region>()
+
+    val widths = hash_map<string, usize>()
+    val groups = vector<register_group>()
+    val hooks = vector<function_declaration>()
+    var operand_stack: usize = 0
+    var local_slots: usize = 0
+    val records = declarations()
+
+    fun region(name: string): register_region = regions[region_ids[name]]
+
+    fun member(group: string, reg: string): bool {
+        for (item in groups) {
+            if (item.name != group) continue
+            for (name in item.members) if (name == reg) return true
+            return false
+        }
+        return false
+    }
+}
+
+private fun parser.machine_name(): string {
+    val site = this.expect(token_kind.identifier, "expected a name in the architecture")
+    return string(site.text(this.input.source.text))
+}
+
+private fun parser.register_width(): usize {
+    if (this.word("scalable") || this.word("matrix")) {
+        discard this.take()
+        discard this.expect(token_kind.open_parenthesis, "expected a register width")
+        val bits = this.expect(token_kind.number, "expected a register width").integer_value
+        discard this.expect(token_kind.close_parenthesis, "expected ')' after the register width")
+        return bits as usize
+    }
+    val syntax = this.parse_type("expected a register type")
+    val name = syntax.substitution.empty() ? string(syntax.name.text(this.input.source.text)) : syntax.substitution
+    val bits = integer_bits(name)
+    if (bits <= 0) this.fail("expected an integer register type")
+    return bits as usize
+}
+
+private fun parser.mode_name(): string {
+    if (!this.accept_word("write_mode")) this.fail("expected a register write mode")
+    discard this.expect(token_kind.dot, "expected a write mode")
+    val name = this.machine_name()
+    if (name != "preserving" && name != "zero_extending" && name != "sign_extending" && name != "undefined_upper") this.fail("unknown register write mode")
+    return name
+}
+
+fun parser.write_mode(): string {
+    if (!this.accept(token_kind.open_parenthesis)) return ""
+    var mode = ""
+    if (this.accept(token_kind.open_brace)) {
+        val modes = vector<string>()
+        do { modes.push_back(this.mode_name()) } while (this.accept(token_kind.comma))
+        discard this.expect(token_kind.close_brace, "expected '}' after write modes")
+        discard this.expect(token_kind.open_bracket, "expected an index")
+        val index = this.expect(token_kind.number, "expected a write mode index").integer_value as usize
+        if (index >= modes.size()) this.fail("index outside write modes")
+        discard this.expect(token_kind.close_bracket, "expected ']' after index")
+        mode = modes[index]
+    } else mode = this.mode_name()
+    discard this.expect(token_kind.close_parenthesis, "expected ')' after write mode")
+    return mode
+}
+
+private fun parser.register_declaration(target: mut target_architecture) {
+    val write = this.write_mode()
+    val mode = write.empty() ? "preserving" : write
+    val name = this.machine_name()
+    if (target.widths.contains(name)) this.fail("duplicate register '" + name + "'")
+    if (this.accept(token_kind.colon)) {
+        val bits = this.register_width()
+        if (bits == 0) this.fail("expected a positive register width")
+        if (mode != "preserving") this.fail("write mode requires a low register slice")
+        target.region_ids[name] = target.regions.size()
+        target.regions.push_back(register_region(name, 0, bits, bits, false, mode))
+        target.widths[name] = bits
+        if (this.accept(token_kind.equals)) target.registers[name] = this.expect(token_kind.number, "expected a register encoding").integer_value as usize
+        return
+    }
+    discard this.expect(token_kind.equals, "expected a register type or an alias")
+    val base = this.machine_name()
+    if (!target.widths.contains(base)) this.fail("unknown register '" + base + "'")
+    val region = target.region(base)
+    var offset: usize = 0
+    var width = target.widths[base]
+    if (this.accept(token_kind.open_bracket)) {
+        val first = this.expect(token_kind.number, "expected a register slice offset").integer_value as usize
+        discard this.expect(token_kind.range_until, "expected '..<' in register slice")
+        val end = this.expect(token_kind.number, "expected the end of a register slice").integer_value as usize
+        if (end <= first || end > width) this.fail("invalid register slice")
+        offset = first
+        width = end - first
+        discard this.expect(token_kind.close_bracket, "expected ']' after register slice")
+    }
+    val low = offset == 0 && width < target.widths[base]
+    if (!low && mode != "preserving") this.fail("write mode requires a low register slice")
+    target.region_ids[name] = target.regions.size()
+    target.regions.push_back(register_region(region.root, region.offset + offset, region.offset + offset + width, region.limit, low, mode))
+    target.widths[name] = width
+    if (this.accept(token_kind.equals)) target.registers[name] = this.expect(token_kind.number, "expected a register encoding").integer_value as usize
+    else if (target.registers.contains(base)) target.registers[name] = target.registers[base]
+}
+
+private fun parser.register_group_declaration(target: mut target_architecture) {
+    val name = this.machine_name()
+    for (item in target.groups) if (item.name == name) this.fail("duplicate register group")
+    val group = register_group(name)
+    if (this.accept(token_kind.colon)) {
+        if (!this.accept_word("register")) this.fail("expected register[]")
+        discard this.expect(token_kind.open_bracket, "expected register[]")
+        discard this.expect(token_kind.close_bracket, "expected register[]")
+    }
+    discard this.expect(token_kind.equals, "expected a register list")
+    discard this.expect(token_kind.open_brace, "expected '{' before registers")
+    while (this.kind != token_kind.close_brace) {
+        var item = this.machine_name()
+        if (this.accept(token_kind.open_bracket)) {
+            val index = this.expect(token_kind.number, "expected a register group index").integer_value as usize
+            discard this.expect(token_kind.close_bracket, "expected ']' after group index")
+            var found = false
+            for (previous in target.groups) {
+                if (previous.name != item) continue
+                if (index >= previous.members.size()) this.fail("index outside register group")
+                item = previous.members[index]
+                found = true
+                break
+            }
+            if (!found) this.fail("unknown register group '" + item + "'")
+        }
+        if (!target.widths.contains(item)) this.fail("unknown register '" + item + "'")
+        for (previous in group.members) {
+            val a = target.region(previous)
+            val b = target.region(item)
+            if (a.overlaps(b, "preserving")) this.fail("overlapping registers in group")
+            if (a.overlaps(b) || b.overlaps(a)) this.fail("register write can overwrite another group member")
+        }
+        group.members.push_back(item)
+        if (!this.accept(token_kind.comma)) break
+    }
+    discard this.expect(token_kind.close_brace, "expected '}' after registers")
+    target.groups.push_back(group)
+}
+
+fun parser.architecture_declaration(output: mut declarations) {
+    val name = this.machine_name()
+    val parent = this.accept(token_kind.colon) ? this.machine_name() : ""
+    for (item in output.architectures) if (item.name == name) this.fail("duplicate architecture '" + name + "'")
+    val target = target_architecture(name, parent)
+    discard this.expect(token_kind.open_brace, "expected an architecture body")
+    while (this.kind != token_kind.close_brace) {
+        if (this.accept(token_kind.semicolon)) continue
+        if (this.word("operand_stack") || this.word("local_slots")) {
+            val stack = this.accept_word("operand_stack")
+            if (!stack) discard this.take()
+            discard this.expect(token_kind.equals, "expected a stack machine limit")
+            val size = this.expect(token_kind.number, "expected a positive limit").integer_value
+            if (size == 0) this.fail("expected a positive limit")
+            if ((stack && target.operand_stack != 0) || (!stack && target.local_slots != 0)) this.fail("duplicate stack limit")
+            if (stack) target.operand_stack = size
+            else target.local_slots = size
+        } else if (this.accept_word("address_space")) {
+            val space = this.machine_name()
+            if (target.spaces.contains(space)) this.fail("duplicate address space")
+            discard this.expect(token_kind.colon, "expected an address space element type")
+            target.spaces[space] = this.register_width()
+        } else if (this.accept_word("register")) this.register_declaration(target)
+        else if (this.accept(token_kind.val_keyword)) this.register_group_declaration(target)
+        else if (this.kind == token_kind.struct_keyword) this.record(target.records, false)
+        else if (this.starts_function()) target.hooks.push_back(this.function(name, false, contract: true))
+        else this.fail("expected an architecture member")
+    }
+    discard this.take()
+    output.architectures.push_back(target)
+}

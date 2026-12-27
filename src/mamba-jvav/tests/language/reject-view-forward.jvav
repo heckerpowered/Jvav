@@ -1,0 +1,5 @@
+import std.memory.buffer
+
+fun byte[].overwrite() { this.clear() }
+fun bad(data: view byte[]) { data.overwrite() }
+fun main(): int { bad(byte[](3)); return 42 }

@@ -1,0 +1,9 @@
+import std.io
+import std.memory
+
+fun invalid(text: string): usize {
+    var parts: io_scatter[1] = {}
+    val exposed = span<view io_scatter>(parts)
+    parts[0] = io_scatter(string_view(text).as_bytes())
+    return exposed[0].bytes.length
+}

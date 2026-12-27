@@ -1,0 +1,108 @@
+import std.collections
+
+fun binder.consume_local(slot: usize) {
+    val local = this.symbol.locals[slot]
+    if (local.moved || this.inactive) return
+    if (text_type(local.value_type) && !text_view(local.value_type)) this.storage_writes.push_back(storage_write(slot, ""))
+    this.moves.push_back(slot)
+    local.moved = true
+}
+
+// Both arms start with the incoming state. A move survives the join if
+// a path that reaches the join consumed that value.
+fun binder.take_moves(depth: usize): vector<usize>? {
+    if (this.moves.size() == depth) return null
+    val consumed = vector<usize>()
+    while (this.moves.size() > depth) {
+        val slot = this.moves.pop_back()
+        this.symbol.locals[slot].moved = false
+        consumed.push_back(slot)
+    }
+    return consumed
+}
+
+fun binder.merge_moves(consumed: vector<usize>?) {
+    if (consumed.has_value) for (slot in consumed!!) this.consume_local(slot)
+}
+
+// Integer revisions are path-sensitive. Writes in a returning branch or
+// before a continue cannot invalidate a bound in its sibling.
+class integer_write(val local: local_symbol) {
+    val revision = local.revision
+    val bounds = local.assigned_integer
+    var stored: integer_bounds? = null
+    val mixed = local.mixed_lengths
+    val length = local.length_source
+    var mixes_lengths = false
+}
+
+fun binder.take_integer_writes(depth: usize): vector<integer_write>? {
+    if (depth == this.integer_writes.size()) return null
+    val writes = vector<integer_write>()
+    while (this.integer_writes.size() > depth) {
+        val change = this.integer_writes.pop_back()
+        change.mixes_lengths = change.local.mixed_lengths
+        change.stored = change.local.assigned_integer
+        change.local.revision = change.revision
+        change.local.assigned_integer = change.bounds
+        change.local.mixed_lengths = change.mixed
+        change.local.length_source = change.length
+        writes.push_back(change)
+    }
+    return writes
+}
+
+fun binder.merge_integer_writes(writes: vector<integer_write>?, condition: expression?) {
+    if (!writes.has_value) return
+    // On a one-armed branch, the unwritten value is constrained by the
+    // opposite comparison. Join that interval with the value actually stored.
+    val depth = this.guards.size()
+    if (condition.has_value) {
+        val test = condition!!.form
+        if (test is expression_form.binary && integer_type(test.left.result_type)) this.assume_bounds(test.left, test.right, condition!!.anchor.kind, false)
+    }
+    for (change in writes!!) {
+        val local = change.local
+        if (!local.in_scope) continue
+        if (this.conditional_depth > 0) this.integer_writes.push_back(integer_write(local))
+        local.revision += 1
+        local.assigned_integer = null
+        val other = local.known_bounds
+        val saved = change.stored
+        local.known_bounds = null
+        local.unsigned_minimum = 0
+        if (condition.has_value && saved.has_value && other.has_value) {
+            val low = saved!!.low < other!!.low ? saved!!.low : other!!.low
+            val high = saved!!.high > other!!.high ? saved!!.high : other!!.high
+            local.known_bounds = integer_bounds(low, high)
+        }
+        if (change.mixes_lengths) local.mixed_lengths = true
+    }
+    this.restore_guards(depth)
+}
+
+// A condition proves a fact about the value observed at the comparison.
+// A store through another name, or a mutating call, ends that proof.
+fun binder.replace_local(node: expression) {
+    this.invalidate_access(node)
+    val source = this.access_slot(node.symbol)
+    if (this.induction.has_value && !this.inactive) this.induction!!.writes.push_back(source)
+    if (!this.inactive) for (counter in this.counters) if (counter.slot == source) counter.writes += 1
+    val t = this.symbol.locals[source].value_type
+    if (text_type(t) && !text_view(t)) this.storage_writes.push_back(storage_write(source, ""))
+    for (slot in this.visible) {
+        if (this.access_slot(slot) != source) continue
+        val local = this.symbol.locals[slot]
+        if (this.conditional_depth > 0 && integer_type(local.value_type)) this.integer_writes.push_back(integer_write(local))
+        local.revision += 1
+        local.assigned_integer = null
+        local.known_bounds = null
+        local.unsigned_minimum = 0
+        local.element_count = null
+        local.allocated_length = null
+        local.truth = -1
+        local.present = false
+        local.narrowed_to = ""
+        local.active_variant = local.inferred_variant
+    }
+}

@@ -1,0 +1,290 @@
+import std.collections
+import std.io
+import std.text
+
+class callable_signature(val inputs: vector<string>, val result: string, val receiver: string, val native: bool) {
+    var borrows_input = false
+    mut var concrete_target: usize? = null
+}
+class closure_capture(val source_slot: usize, val local_slot: usize, val value_type: string)
+
+fun callable(t: string): bool = (t.starts_with("$fn<") || t.starts_with("$closure<")) && t.ends_with(">")
+
+fun compilation.signature(t: string): callable_signature = this.signatures[this.signature_keys[t]]
+
+fun compilation.intern_signature(signature: callable_signature, concrete: usize? = null): string {
+    signature.concrete_target = concrete
+    val types = vector<string>()
+    types.push_back(signature.native ? "C" : "Jvav")
+    types.push_back(signature.receiver)
+    for (input in signature.inputs) types.push_back(input)
+    types.push_back(signature.result)
+    val key = concrete.has_value ? format("$closure<", concrete!!, ">") : specialized_name("$fn", types)
+    if (!this.signature_keys.contains(key)) {
+        this.signature_keys[key] = this.signatures.size()
+        this.signatures.push_back(signature)
+    }
+    return key
+}
+
+fun compilation.resolve_signature(source: source_file, syntax: type_syntax): string {
+    val inputs = vector<string>()
+    for (arg in syntax.arguments) {
+        val t = this.resolve_type(source, arg)
+        if (t == "void") source.report(arg.name.span, "a parameter cannot have type void")
+        inputs.push_back(t)
+    }
+    val receiver = syntax.receiver_type.has_value ? this.resolve_type(source, syntax.receiver_type!!) : ""
+    val result = this.resolve_type(source, syntax.function_result!!)
+    val t = this.intern_signature(callable_signature(inputs, result, receiver, syntax.native))
+    if (syntax.native && !this.native_callback_type(t)) source.report(syntax.name.span, "invalid native callback type")
+    return t
+}
+
+fun compilation.native_callback_type(t: string): bool {
+    if (!callable(t)) return (!optional_type(t) && (primitive(t) || pointer_type(t) || nominal(t))) || pointer_type(optional_payload(t))
+    val signature = this.signature(t)
+    if (!signature.receiver.empty()) return false
+    for (arg in signature.inputs) if (!this.native_callback_type(arg)) return false
+    return signature.result == "void" || this.native_callback_type(signature.result)
+}
+
+fun compilation.function_conversion(actual: string, expected: string): bool {
+    if (!callable(actual) || !callable(expected)) return false
+    val from = this.signature(actual)
+    val to = this.signature(expected)
+    if (from.receiver != to.receiver || from.inputs.size() != to.inputs.size() || !this.subtype(from.result, to.result)) return false
+    for (var i: usize = 0; i < from.inputs.size(); i += 1) {
+        if (!this.subtype(to.inputs[i], from.inputs[i])) return false
+    }
+    return true
+}
+
+fun binder.capture(name: string): usize? {
+    for (item in this.symbol.captures) {
+        if (this.symbol.locals[item.local_slot].name == name) return item.local_slot
+    }
+    val outer = this.enclosing!!
+    val slot = outer.lookup(name)
+    if (!slot.has_value) return null
+    val binding = outer.symbol.locals[slot!!]
+    val t = binding.value_type
+    if (this.fn.borrowed_closure) {
+        if (binding.writable) outer.symbol.locals[outer.access_slot(slot!!)].exposed_to_writes = true
+        val index = this.symbol.locals.size()
+        val alias = local_symbol(name, t, binding.writable)
+        alias.indirect = true
+        this.symbol.locals.push_back(alias)
+        this.symbol.captures.push_back(closure_capture(slot!!, index, t + "*"))
+        return index
+    }
+    if (binding.indirect || binding.read_only_view || pointer_type(t) || (array_type(t) && !t.ends_with("[]")) || t == "string_view" ||
+        (slot!! < outer.fn.parameters.size() && (outer.fn.parameters[slot!!].borrowed || outer.fn.parameters[slot!!].writable))) {
+        this.report(this.fn.name, "a closure cannot capture the borrowed value '" + name + "'")
+    }
+    val index = this.symbol.locals.size()
+    this.symbol.locals.push_back(local_symbol(name, t, false))
+    this.symbol.captures.push_back(closure_capture(slot!!, index, t))
+    return index
+}
+
+private fun closure_result(body: statement): statement {
+    val form = body.form
+    if (form is statement_form.block && !form.statements.empty()) {
+        val items = vector<statement>()
+        for (var i: usize = 0; i + 1 < form.statements.size(); i += 1) items.push_back(form.statements[i])
+        items.push_back(closure_result(form.statements[form.statements.size() - 1]))
+        return statement(body.anchor, statement_form.block(items))
+    }
+    if (form is statement_form.branch) {
+        val alternative = form.no
+        val yes = form.yes
+        if (!alternative.has_value) return body
+        val no = alternative!!
+        return statement(body.anchor, statement_form.branch(form.condition, closure_result(yes), closure_result(no)))
+    }
+    if (form is statement_form.evaluate && !body.discarded) return statement(body.anchor, statement_form.return_statement(form.value))
+    return body
+}
+
+fun binder.implicit_closure(node: expression, elements: vector<expression>): string {
+    val parameters = vector<parameter>()
+    val expected = optional_type(node.expected_type) ? optional_element(node.expected_type) : node.expected_type
+    if (this.program.signature(expected).inputs.size() == 1) {
+        val syntax = type_syntax(node.anchor)
+        syntax.inferred = true
+        val it = parameter(node.anchor, syntax, null, false)
+        it.implicit = true
+        parameters.push_back(it)
+    }
+    val statements = vector<statement>()
+    for (value in elements) statements.push_back(statement(value.anchor, statement_form.evaluate(value)))
+    return this.bind_closure(node, parameters, statement(node.anchor, statement_form.block(statements)))
+}
+
+fun binder.bind_closure(node: expression, params: vector<parameter>, body: statement): string {
+    if (this.nesting >= 64) {
+        this.report(node.anchor, "closure nesting limit exceeded")
+        return "<error>"
+    }
+    val expected = optional_type(node.expected_type) ? optional_element(node.expected_type) : node.expected_type
+    var context: callable_signature? = null
+    if (callable(expected)) context = this.program.signature(expected)
+    if (context.has_value && context!!.inputs.size() == 1 && params.empty() && node.omitted_parameters) {
+        val signature = type_syntax(node.anchor)
+        signature.inferred = true
+        val it = parameter(node.anchor, signature, null, false)
+        it.implicit = true
+        val inferred = vector<parameter>()
+        inferred.push_back(it)
+        return this.bind_closure(node, inferred, body)
+    }
+    if (context.has_value && params.size() != context!!.inputs.size()) {
+        this.report(node.anchor, "wrong number of closure parameters")
+        return "<error>"
+    }
+    val parameters = vector<parameter>()
+    val inputs = vector<string>()
+    for (var i: usize = 0; i < params.size(); i += 1) {
+        val param = params[i]
+        var t = ""
+        if (param.type_name.inferred) {
+            if (!context.has_value) {
+                this.report(param.name, "a closure parameter requires a type or a contextual function signature")
+                return "<error>"
+            }
+            t = context!!.inputs[i]
+        } else t = this.program.resolve_type(this.fn.source, param.type_name)
+        if (context.has_value && t != context!!.inputs[i]) this.report(param.name, "closure parameter type mismatch")
+        inputs.push_back(t)
+        val syntax = type_syntax(param.name)
+        syntax.substitution = t
+        val actual = parameter(param.name, syntax, null, node.lock_block)
+        actual.by_reference = node.lock_block
+        actual.implicit = param.implicit
+        parameters.push_back(actual)
+    }
+    val known = context.has_value ? context!!.result : ""
+    val receiver = context.has_value ? context!!.receiver : ""
+    var code = known == "void" ? body : closure_result(body)
+    val prelude = vector<statement>()
+    for (var i: usize = 0; i < params.size(); i += 1) {
+        val pattern = params[i].pattern
+        if (pattern.has_value) prelude.push_back(unpack_argument(pattern!!, i, inputs[i]))
+    }
+    if (!prelude.empty()) {
+        prelude.push_back(code)
+        code = statement(body.anchor, statement_form.block(prelude))
+    }
+    val fn = function_declaration(this.fn.source, node.anchor, parameters, null, code, false, receiver)
+    val id = this.program.functions.size()
+    fn.linkage = format(".lambda.", id)
+    fn.lambda = true
+    fn.borrowed_closure = node.borrowed_closure
+    fn.native_callback = context.has_value && context!!.native
+    fn.hidden = true
+    val symbol = function_symbol(fn)
+    symbol.declare_signature(this.program)
+    if (!known.empty()) symbol.result_type = known
+    symbol.state = binding_state.binding
+    this.program.functions.push_back(symbol)
+    val nested = binder(this.program, symbol, fn)
+    nested.enclosing = this
+    nested.nesting = this.nesting + 1
+    nested.bind_body()
+    symbol.state = binding_state.complete
+    if (context.has_value && context!!.native && !symbol.captures.empty()) {
+        this.report(node.anchor, "a native callback cannot capture local values")
+    }
+    node.binding = reference_kind.function_value
+    node.symbol = id
+    if (context.has_value && !node.concrete_closure && !known.empty()) return expected
+    val signature = callable_signature(inputs, symbol.result_type, receiver, false)
+    signature.borrows_input = node.lock_block
+    return this.program.intern_signature(signature, id)
+}
+
+// An overloaded name is resolved against a parameter type before a function
+// is marked as addressed. Trying a losing overload must leave the use unbound.
+struct function_choice(val index: usize, val signature: string, val ambiguous: bool)
+
+fun compilation.function_choice_for(first: usize, expected: string): function_choice? {
+    var index: usize? = first
+    var selected: function_choice? = null
+    while (index.has_value) {
+        val candidate = index!!
+        val target = this.functions[candidate]
+        index = target.overload
+        val fn = target.declaration
+        if (fn.dynamic_link.has_value || fn.returns_reference || fn.has_receiver || fn.constant_origin.has_value || fn.immediate) continue
+        if (target.result_type.empty()) this.bind_body(target)
+        val inputs = vector<string>()
+        for (var i: usize = 0; i < fn.parameters.size(); i += 1) inputs.push_back(target.locals[i].value_type)
+        val t = this.intern_signature(callable_signature(inputs, target.result_type, "", fn.external))
+        if (callable(expected) && !this.function_conversion(t, expected)) continue
+        if (selected.has_value) return function_choice(candidate, t, true)
+        selected = function_choice(candidate, t, false)
+    }
+    return selected
+}
+
+fun binder.named_function(node: expression, name: string): string {
+    val first = this.program.find_function(this.fn.source, name)
+    if (!first.has_value) return ""
+    val expected = optional_payload(node.expected_type)
+    val choice = this.program.function_choice_for(first!!, expected)
+    if (!choice.has_value) {
+        this.report(node.anchor, "no overload of '" + name + "' matches the expected type")
+        return "<error>"
+    }
+    if (choice!!.ambiguous) {
+        this.report(node.anchor, "ambiguous function value '" + name + "'")
+        return "<error>"
+    }
+    node.binding = reference_kind.function_value
+    node.symbol = choice!!.index
+    this.program.functions[node.symbol].addressed = true
+    this.program.bind_body(this.program.functions[node.symbol])
+    return callable(expected) ? expected : choice!!.signature
+}
+
+fun binder.indirect_call(node: expression, callee: expression, args: vector<expression>): string {
+    var t = callee.result_type
+    if (callee.proven_present && optional_type(t) && callable(optional_element(t))) t = this.unwrap_receiver(callee)
+    if (!callable(t)) {
+        if (this.program.has_operators()) {
+            val inputs = vector<expression>()
+            inputs.push_back(callee)
+            for (arg in args) {
+                discard this.bind_expression(arg)
+                inputs.push_back(arg)
+            }
+            val call = this.operator_call(node.anchor, "()", inputs)
+            if (call.has_value) return node.replace_with(call!!)
+        }
+        if (t != "<error>") this.report(callee.anchor, "'" + this.fn.spelling(callee.anchor) + "' does not name a function")
+        return "<error>"
+    }
+    val signature = this.program.signature(t)
+    val first: usize = signature.receiver.empty() ? 0 : 1
+    if (signature.inputs.size() + first != args.size()) {
+        this.report(node.anchor, "wrong number of arguments to function value")
+        return "<error>"
+    }
+    for (var i: usize = 0; i < args.size(); i += 1) {
+        val arg = args[i]
+        arg.expected_type = i < first ? signature.receiver : signature.inputs[i - first]
+        this.require_type(arg, this.bind_expression(arg), arg.expected_type, "the function argument")
+        if (signature.borrows_input) arg.pass_address = true
+    }
+    node.binding = reference_kind.invocation
+    val target = signature.concrete_target
+    if (target.has_value && !this.inactive) {
+        val action = this.program.functions[target!!]
+        this.program.dependencies.push_back(effect_link(this.symbol.behavior, action.behavior, false))
+        this.program.calls.push_back(call_edge(this.effects, action.errors))
+    }
+    if (callee.binding == reference_kind.local && callee.symbol < this.fn.parameters.size()) this.symbol.behavior.invokes_argument = true
+    if (!signature.native && !this.fn.no_throw) this.effects.indirect_call = true
+    return signature.result
+}

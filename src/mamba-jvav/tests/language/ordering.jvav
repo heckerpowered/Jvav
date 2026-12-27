@@ -1,0 +1,15 @@
+import std.utility
+struct Key(val value: int) {
+    operator <=>(left: Key, right: Key): ordering {
+        if (left.value < 0 || right.value < 0) return ordering.unordered
+        if (left.value < right.value) return ordering.less
+        return left.value == right.value ? ordering.equal : ordering.greater
+    }
+}
+fun main(): int {
+    val left = Key(2)
+    val right = Key(40)
+    if (left >= right || left > right || right <= left) return 1
+    if (Key(-1) <= left || Key(-1) > left) return 2
+    return left.value + right.value
+}

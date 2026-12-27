@@ -1,0 +1,15 @@
+var calls = 0
+fun next(): int { calls += 1; return calls }
+extern "C" dynamic import "libSystem.B.dylib!abs"
+fun absolute(n: int): int
+extern "C" dynamic import? "libSystem.B.dylib!abs"
+fun maybe(n: int): int
+extern "C" dynamic import "libSystem.B.dylib!jvav_no_function"
+fun required(n: int): int else { return n }
+fun main(): int {
+    for (var i = 0; i < 4; i += 1) {
+        if (absolute(-i) != i || (maybe?.(-i) ?: -1) != i) return 1
+        if (required(next()) != i + 1) return 2
+    }
+    return calls == 4 ? 42 : 3
+}

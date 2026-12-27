@@ -1,0 +1,8 @@
+class Token {
+    friend(issue) private Token() {}
+    friend(read(Token)) private val code = 42
+}
+
+fun issue(): Token = Token()
+fun read(token: Token): int = token.code
+fun main(): int = read(issue())

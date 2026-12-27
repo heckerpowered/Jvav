@@ -1,0 +1,18 @@
+var events = 0
+
+struct Resource(val id: int) {
+    ~Resource() { events = events * 10 + id }
+}
+
+fun wrap(id: int): Resource? = Resource(id)
+
+fun test(stop: bool) {
+    while (stop) {
+        val values = {wrap(2), wrap(4), stop ? break : wrap(1)}
+    }
+}
+
+fun main(): int {
+    test(true)
+    return events
+}

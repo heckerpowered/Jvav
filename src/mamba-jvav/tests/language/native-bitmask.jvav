@@ -1,0 +1,4 @@
+import std.intrinsic.aarch64
+
+unsafe naked fun f(x: int): int { and(w0, w0, 255); ret() }
+fun main(): int { unsafe { return f(298) } }

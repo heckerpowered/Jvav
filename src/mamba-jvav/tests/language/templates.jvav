@@ -1,0 +1,10 @@
+import model
+fun main(): int {
+    val pair = numbers(first: 42)
+    val value = last(pair)
+    val boxed = Box<pair_of<int>>(pair)
+    val more = Pair<bool>(true, false)
+    if (last(more) || !identity<bool>(true)) return 1
+    if (identity(value) != 42 || left(3, true) != 3) return 2
+    return boxed.value.last()
+}

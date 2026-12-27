@@ -1,0 +1,33 @@
+#define ON
+#define n = -12
+#define tag "te\x73t"
+#if false
+/*
+#else
+*/
+@@@
+#endif
+#if !defined(ON) || n > 0 && tag != "test"
+#error "precedence"
+#elif target.hosted && (defined(ON) && ON) && n <= -12 && tag == "test"
+#define good true
+#elif ignored
+#error duplicate
+#else
+#error missing
+#endif
+#undef ON
+#if defined(ON) && ON
+#error still defined
+#endif
+#if true || unknown_name
+#if target.uefi || target.jvm || target.msil || target.wasm || target.vulkan || target.provider || target.freestanding
+#error unexpected
+#else
+#if good && (-9223372036854775808 < n) && ("é" > "a")
+fun main(): int = 42
+#else
+invalid @@@
+#endif
+#endif
+#endif

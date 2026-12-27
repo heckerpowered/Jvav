@@ -1,0 +1,20 @@
+using Int = bitint(155)
+using U = ubitint(192)
+
+fun compute(a: Int, b: Int, n: int): int {
+    if ((a / b) * b + a % b != a) return 1
+    if (-a / b != -(a / b) || a / -b != -(a / b)) return 2
+    if (-a % b != -(a % b)) return 3
+    if (a >> n != 1 || -a >> n != -2) return 4
+    if ((b << 65) >> 65 != b) return 5
+    val wide = a * 5
+    val c = -b
+    if (wide / c * c + wide % c != wide) return 6
+    if ((wide << -152) != wide * 8 || (-wide >> 3) != -((wide + 7) / 8)) return 7
+    val un = a as U
+    if (((un << 64) >> 64) != un) return 8
+    if ((un / 12345) * 12345 + un % 12345 != un) return 9
+    return 42
+}
+
+fun main(): int = compute(18446744073709551629, 37, 64)

@@ -1,0 +1,4 @@
+fun offset(constexpr n: int): int = n + 1
+fun use(): int { var n = 2; return offset(n) }
+
+fun main(): int = 42

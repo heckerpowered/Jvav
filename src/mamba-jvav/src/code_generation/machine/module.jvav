@@ -1,0 +1,266 @@
+import std.collections
+import std.io
+
+// The assembly boundary uses one word per value, including pointers to
+// aggregates. Function and slot names are independent of target registers.
+class machine_module(val program: compilation, val wrap_main: bool) {
+    val globals = string_buffer()
+    val functions = string_buffer()
+    val strings = hash_map<string, usize>()
+    val wide_strings = hash_map<string, usize>()
+    val integer_helpers = string_buffer()
+    val integer_operations = hash_map<string, usize>()
+
+    fun string_constant(text: string): string {
+        val known = strings.get(text)
+        if (known.has_value) return format("@.str.", known!!)
+        val index = strings.size()
+        strings[text] = index
+        val digits = "0123456789ABCDEF"
+        globals.print("text .str.", index, " ")
+        for (var i: usize = 0; i < text.size(); i += 1) {
+            val c = text[i] as usize
+            globals.print(digits[c >> 4], digits[c & 15])
+        }
+        globals.println()
+        return format("@.str.", index)
+    }
+
+    fun function_name(fn: function_declaration): string {
+        if (!fn.linkage.empty()) return fn.linkage
+        val name = fn.qualified_name()
+        return wrap_main && name == "main" ? ".jvav.main" : name
+    }
+
+    private fun check_entry_error() {
+        functions.println("zero code done")
+        for (item in program.exception_messages()) {
+            functions.println("eq matched code ", item.code)
+            functions.println("zero matched next", item.code)
+            functions.println("call _ .rt.write 2 ", this.string_constant(item.text()))
+            functions.println("return 1")
+            functions.println("label next", item.code)
+        }
+        functions.println("call _ .rt.write 2 ", this.string_constant(exception_message(0, "?").text()))
+        functions.println("return 1")
+        functions.println("label done")
+    }
+
+    fun entry() {
+        functions.println("export main argc argv")
+        functions.println("word count argc")
+        functions.println("store @.argc count")
+        functions.println("store @.argv argv")
+        if (program.test_mode) {
+            functions.println("call index .rt.selector")
+            for (var i: usize = 0; i < program.tests.size(); i += 1) {
+                functions.println("eq selected index ", i)
+                functions.println("zero selected next", i)
+                functions.println("call _ ", this.function_name(program.tests[i].declaration))
+                this.load_entry_error()
+                functions.println("ne failed code 0")
+                functions.println("return failed")
+                functions.println("label next", i)
+            }
+            functions.println("return 2")
+        } else {
+            val entry = program.functions[program.names["main"]]
+            if (entry.frame == frame_kind.task) {
+                functions.println("stack failure 8")
+                functions.println("call task .jvav.main")
+                functions.println("call status std.detail.native.frame_run task failure")
+                functions.println("load code failure 0 32")
+                this.check_entry_error()
+            } else {
+                functions.println("call status .jvav.main")
+                if (entry.errors.may_throw) {
+                    this.load_entry_error()
+                    this.check_entry_error()
+                }
+            }
+            functions.println(entry.result_type == "void" ? "return 0" : "return status")
+        }
+        functions.println("end")
+    }
+
+    fun emit(): string {
+        this.emit_dynamic_imports()
+        if (program.threaded) this.emit_thread_setup()
+        for (var i: usize = 0; i < program.globals.size(); i += 1) globals.println("global .binding.", i)
+        for (init in program.initializers) {
+            globals.println("init ", init.declaration.linkage)
+            machine_function(this, program, functions, init).emit()
+        }
+        if (!program.signatures.empty() && (!program.functions.empty() || !program.initializers.empty())) {
+            val context = program.functions.empty() ? program.initializers[0] : program.functions[0]
+            machine_function(this, program, functions, context).emit_closure_runtime()
+        }
+        if (program.uses_object && (!program.functions.empty() || !program.initializers.empty())) {
+            val context = program.functions.empty() ? program.initializers[0] : program.functions[0]
+            val erased = machine_function(this, program, functions, context)
+            erased.emit_erased_lifetime(false)
+            erased.emit_erased_lifetime(true)
+        }
+        if (program.polymorphism) this.emit_dispatch()
+        for (record in program.records) {
+            if (record.declaration.contract) continue
+            if (record.declaration.kind == record_kind.enumeration) {
+                if (record.managed) machine_function(this, program, functions, record.initializer).emit_lifetime(record)
+                continue
+            }
+            machine_function(this, program, functions, record.initializer).constructor_body(record)
+            if (record.managed) machine_function(this, program, functions, record.initializer).emit_lifetime(record)
+        }
+        for (symbol in program.functions) machine_function(this, program, functions, symbol).emit()
+        if (wrap_main) this.entry()
+        return globals.take() + functions.take() + integer_helpers.take()
+    }
+}
+
+fun emit_machine(program: compilation, executable: bool): string {
+    var wrap = program.test_mode
+    if (valid_entry(program)) {
+        val entry = program.functions[program.names["main"]]
+        wrap = wrap || executable || program.uses_arguments || entry.errors.may_throw || entry.frame == frame_kind.task
+    }
+    return machine_module(program, wrap).emit()
+}
+
+class machine_function(val module: machine_module, val program: compilation, val out: string_buffer,
+    val symbol: function_symbol) {
+    private var next_id: usize = 0
+    val lifetime = lifetime_stack()
+    val default_frames = vector<vector<string>>()
+    val default_receivers = vector<string>()
+
+    fun current_receiver(): string {
+        return default_receivers.empty() ? "self" : default_receivers[default_receivers.size() - 1]
+    }
+    val loops = vector<loop_targets>()
+    var current_block = "entry"
+    var handler = ""
+
+    fun label(): string {
+        next_id += 1
+        return format("b", next_id)
+    }
+
+    fun begin(name: string) {
+        out.println("label ", name)
+        current_block = name
+    }
+
+    fun jump(target: string) {
+        if (current_block.empty()) return
+        out.println("jump ", target)
+        current_block = ""
+    }
+
+    fun branch(condition: string, yes: string, no: string) {
+        out.println("zero ", condition, " ", no)
+        this.jump(yes)
+    }
+
+    fun op(code: string, operands: string): string {
+        next_id += 1
+        val result = format("r", next_id)
+        out.println(code, " ", result, " ", operands)
+        return result
+    }
+
+    fun store(slot: usize, value: string) { out.println("move s", slot, " ", value) }
+
+    fun emit() {
+        val fn = symbol.declaration
+        if (symbol.lazy_body && symbol.state == binding_state.declared) return
+        if (fn.external && (!fn.dynamic_link.has_value || fn.dynamic_link!!.optional)) return
+        if (fn.deleted || fn.defaulted || fn.abstract_method) return
+        val name = module.function_name(fn)
+        out.print(fn.dynamic_link.has_value || fn.hidden || name == ".jvav.main" ? "local " : "export ", name)
+        if (fn.lambda && !fn.native_callback) out.print(" env")
+        if (fn.has_receiver && !fn.constructor) out.print(" self")
+        for (var i: usize = 0; i < fn.parameters.size(); i += 1) out.print(" s", i)
+        out.println()
+        if (fn.dynamic_link.has_value) {
+            this.dispatch_import(fn.dynamic_link!!)
+            if (!fn.dynamic_link!!.fallback) {
+                out.println("end")
+                return
+            }
+        }
+        if (fn.native_body) {
+            out.println("naked")
+            for (word in fn.body.native_words!!) out.println("inst ", word)
+            out.println("end")
+            return
+        }
+        if (!symbol.frame_operation.empty()) {
+            this.emit_frame_operation()
+            out.println("end")
+            return
+        }
+        if (symbol.frame != frame_kind.ordinary) this.emit_frame_start(name)
+        if (program.serialized_heap(fn)) out.println("call _ std.detail.native.lock_heap")
+        for (var i: usize = 0; i < symbol.captures.size(); i += 1) {
+            val item = symbol.captures[i]
+            this.store(item.local_slot, this.op("load", format("env ", (i + 4) * 8)))
+        }
+        lifetime.own_parameters(program, symbol)
+        if (fn.constructor) {
+            if (fn.delegate.has_value) {
+                val value = this.acquire(fn.delegate!!, this.emit_expression(fn.delegate!!))
+                out.println("move self ", value)
+            } else {
+                val record = program.record(fn.owner)!!
+                this.initialize_fields(record, 0)
+            }
+        }
+        this.emit_statement(fn.body)
+        this.release_locals(0)
+        if (!current_block.empty() && program.serialized_heap(fn)) out.println("call _ std.detail.native.unlock_heap")
+        if (!current_block.empty() && fn.constructor) out.println("return self")
+        else if (!current_block.empty()) out.println(symbol.body_type == "void" || symbol.implicit_zero_return() ? "return 0" : "trap")
+        out.println("end")
+    }
+
+    fun constructor_body(record: record_symbol) {
+        val count = record.declaration.parameter_count
+        out.print("local .new.", record.linkage)
+        for (var i: usize = 0; i < count; i += 1) {
+            out.print(" a", i)
+            if (record.fields[i].declaration.initializer.has_value) out.print(" supplied", i)
+        }
+        out.println()
+        this.initialize_fields(record, count)
+        out.println("return self")
+        out.println("end")
+    }
+
+    private fun initialize_fields(record: record_symbol, count: usize) {
+        this.allocate_record(record, "self")
+        this.lifetime.partial = record
+        for (var i: usize = 0; i <= record.fields.size(); i += 1) {
+            if (i == count) this.initialize_base(record)
+            for (block in record.declaration.blocks) {
+                if (block.field_count == i) this.emit_statement(block.body)
+            }
+            if (i == record.fields.size()) break
+            val initial = record.fields[i].declaration.initializer
+            val t = record.fields[i].storage_type
+            var value = format("a", i)
+            if (i >= count) {
+                if (!initial.has_value) continue
+                value = this.arm_value(initial!!)
+            }
+            else if (initial.has_value) {
+                val skip = this.label()
+                out.println("zero ", this.op("eq", format("supplied", i, " 0")), " ", skip)
+                val fallback = this.arm_value(initial!!)
+                out.println("move ", value, " ", fallback)
+                this.begin(skip)
+            }
+            this.store_member("self", record, i, value)
+            if (this.program.managed(t)) this.note_field(record, i, "self")
+        }
+    }
+}

@@ -1,0 +1,45 @@
+import std.collections
+
+// Concrete records share their identifiers with dynamic dispatch. The
+// remaining shapes (including nested optionals and extents) are interned.
+fun compilation.register_erasure(t: string) {
+    this.uses_object = true
+    if (t == "object" || t == "<error>" || t == "void" || t == "<never>") return
+    for (existing in this.erased_types) if (existing == t) return
+    this.erased_types.push_back(t)
+}
+
+fun compilation.erased_id(t: string): usize {
+    if (this.type_names.contains(t)) return this.type_names[t] + 1
+    for (var i: usize = 0; i < this.erased_types.size(); i += 1) {
+        if (this.erased_types[i] == t) return this.records.size() + 1 + i
+    }
+    return 0
+}
+
+fun binder.object_cast(node: expression, from: string, to: string): string {
+    if (from == "void" || from == "null" || to == "void") {
+        this.report(node.anchor, "expected a concrete value for an object conversion")
+        return "<error>"
+    }
+    if (!node.checked) discard this.effects.add(library_error_code("bad_cast")!!)
+    if (to == "object") this.erase_value(node, from)
+    node.binding = reference_kind.erased_value
+    node.tested_type = to
+    return node.checked ? to + "?" : to
+}
+
+fun binder.erase_value(node: expression, from: string) {
+    this.program.register_erasure(from)
+    if (from == "<error>" || this.inactive || node.borrowed_conversion) return
+    if (!this.probing && this.can_copy_record(from)) this.program.prepare_copy(from)
+    val record = this.program.record(from)
+    if (record.has_value && record!!.declaration.kind == record_kind.structure) {
+        val traits = this.program.member_traits(from, "copy_constructor")
+        if (traits.deleted && !node.pass_address) this.report(node.anchor, "a value stored in 'object' must be copyable")
+        val form = node.form
+        if (node.binding == reference_kind.local) this.symbol.locals[node.symbol].copies_erased = true
+        if (form is expression_form.conversion && form.input.binding == reference_kind.local) this.symbol.locals[form.input.symbol].copies_erased = true
+        if (this.program.layout(from).bytes > 8) this.symbol.behavior.allocates = true
+    }
+}

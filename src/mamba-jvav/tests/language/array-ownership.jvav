@@ -1,0 +1,13 @@
+var drops = 0
+class Item(val id: int) { ~Item() { drops = drops * 10 + id } }
+fun main(): int {
+    {
+        var items: Item?[2] = {Item(4), null}
+        items[1] = items[0]
+        items[0] = Item(2)
+        if (drops != 0 || items[1]!!.id != 4) return 1
+        items[1] = null
+        if (drops != 4) return 2
+    }
+    return drops
+}

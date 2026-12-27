@@ -1,0 +1,10 @@
+import std.io
+import std.system
+
+fun main(): int {
+    val channel = stdin()
+    lock_stream(channel)
+    unlock_stream(channel)
+    unlock_stream(channel)
+    return 42
+}

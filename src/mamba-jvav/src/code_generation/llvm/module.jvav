@@ -1,0 +1,326 @@
+import std.collections
+import std.io
+
+fun compilation.llvm_type(t: string): string {
+    if (nominal(t)) return this.llvm_type(underlying(t))
+    if (t == "bool") return "i1"
+    if (t == "int" || t == "exception") return "i32"
+    if (t == "uint64") return "i64"
+    if (integer_type(t)) return format("i", integer_bits(t))
+    if (floating_type(t)) return t
+    if (t == "void") return "void"
+    if (!this.type_names.contains(t)) {
+        if (t == "stream" || t == "io_result" || library_error_type(t)) return "i32"
+        if (t == "process_result") return "i1"
+    }
+    val record = this.record(t)
+    if (record.has_value && record!!.declaration.kind == record_kind.enumeration && !record!!.has_payload) return "i32"
+    return "ptr"
+}
+
+class llvm_module(val program: compilation, val wrap_main: bool) {
+    val globals = string_buffer()
+    val functions = string_buffer()
+    val declared = hash_map<string, usize>()
+    val strings = hash_map<string, usize>()
+    val wide_strings = hash_map<string, usize>()
+    var needs_errors = false
+    var needs_heap = false
+    var needs_text = false
+    var needs_vectors = false
+    var needs_format = false
+    var needs_write = false
+    var needs_map = false
+    var needs_paths = false
+    var needs_files = false
+    var needs_process = false
+    var needs_uuid = false
+
+    // A runtime routine and a native import can request the same C symbol.
+    // LLVM accepts only one declaration for each symbol within a module.
+    fun declare_function(name: string, result: string, parameters: string) {
+        if (declared.contains(name)) return
+        declared[name] = 1
+        globals.println("declare ", result, " @", name, "(", parameters, ")")
+    }
+
+    fun function_name(fn: function_declaration): string {
+        val name = fn.qualified_name()
+        if (!fn.linkage.empty()) return fn.linkage
+        return wrap_main && name == "main" ? ".jvav.main" : name
+    }
+
+    private fun report_uncaught(message: exception_message) {
+        val text = this.string_constant(message.text())
+        functions.println("  call i1 @jv.write(i32 2, ptr ", text, ")")
+        functions.println("  ret i32 1")
+    }
+
+    private fun check_entry_error() {
+        needs_write = true
+        val messages = program.exception_messages()
+        functions.println("  switch i64 %code, label %unknown [")
+        functions.println("    i64 0, label %normal")
+        for (item in messages) functions.println("    i64 ", item.code, ", label %error.", item.code)
+        functions.println("  ]")
+        for (item in messages) {
+            functions.println("error.", item.code, ":")
+            this.report_uncaught(item)
+        }
+        functions.println("unknown:")
+        this.report_uncaught(exception_message(0, "?"))
+        functions.println("normal:")
+    }
+
+    fun emit() {
+        // A hosted module can provide the definition of an extern "C"
+        // entry declared in a different namespace.
+        for (symbol in program.functions) {
+            val fn = symbol.declaration
+            if (!fn.external && !(symbol.lazy_body && symbol.state == binding_state.declared)) declared[this.function_name(fn)] = 1
+        }
+        this.emit_dynamic_imports()
+        for (var i: usize = 0; i < program.globals.size(); i += 1) {
+            globals.println("@.binding.", i, " = internal global ", program.llvm_type(program.globals[i].value_type), " zeroinitializer")
+        }
+        if (!program.initializers.empty()) {
+            globals.println("@llvm.global_ctors = appending global [1 x {i32, ptr, ptr}] [{i32, ptr, ptr} {i32 65535, ptr @jv.initialize, ptr null}]")
+            functions.println("define internal void @jv.initialize() {")
+            for (init in program.initializers) functions.println("  call void @", init.declaration.linkage, "()")
+            functions.println("  ret void")
+            functions.println("}")
+            for (init in program.initializers) llvm_function(this, program, functions, init, init.declaration).emit()
+        }
+        if (!program.signatures.empty() && (!program.functions.empty() || !program.initializers.empty())) {
+            val context = program.functions.empty() ? program.initializers[0] : program.functions[0]
+            llvm_function(this, program, functions, context, context.declaration).emit_closure_runtime()
+        }
+        if (program.uses_object && (!program.functions.empty() || !program.initializers.empty())) {
+            val context = program.functions.empty() ? program.initializers[0] : program.functions[0]
+            val erased = llvm_function(this, program, functions, context, context.declaration)
+            erased.emit_erased_lifetime(false)
+            erased.emit_erased_lifetime(true)
+        }
+        if (program.polymorphism) this.emit_dispatch()
+        for (record in program.records) {
+            if (record.declaration.contract) continue
+            if (record.declaration.kind == record_kind.enumeration) {
+                if (record.managed) llvm_function(this, program, functions, record.initializer, record.initializer.declaration).emit_lifetime(record)
+                continue
+            }
+            val init = record.initializer
+            val constructor = llvm_function(this, program, functions, init, init.declaration)
+            constructor.emit_constructor(record)
+            if (record.managed) llvm_function(this, program, functions, init, init.declaration).emit_lifetime(record)
+        }
+        for (symbol in program.functions) {
+            val emitter = llvm_function(this, program, functions, symbol, symbol.declaration)
+            emitter.emit()
+        }
+        if (program.test_mode) this.emit_test_entry()
+        else if (wrap_main) {
+            if (program.uses_arguments) {
+                functions.println("define i32 @main(i32 %argc, ptr %argv) {")
+                functions.println("  store i32 %argc, ptr @jv.argc")
+                functions.println("  store ptr %argv, ptr @jv.argv")
+            } else functions.println("define i32 @main() {")
+            val entry = program.functions[program.names["main"]]
+            if (entry.frame == frame_kind.task) {
+                functions.println("  %failure = alloca i32")
+                functions.println("  %task = call ptr @.jvav.main()")
+                functions.println("  %status = call i32 @std.detail.native.frame_run(ptr %task, ptr %failure)")
+                functions.println("  %error = load i32, ptr %failure")
+                functions.println("  %code = zext i32 %error to i64")
+                this.check_entry_error()
+            } else {
+                if (entry.result_type == "void") functions.println("  call void @.jvav.main()")
+                else functions.println("  %status = call i32 @.jvav.main()")
+                if (entry.errors.may_throw && needs_errors) {
+                    functions.println("  %code = load i64, ptr @jv.error")
+                    this.check_entry_error()
+                }
+            }
+            functions.println(entry.result_type == "void" ? "  ret i32 0" : "  ret i32 %status")
+            functions.println("}")
+        }
+    }
+}
+
+fun emit_llvm(program: compilation, executable: bool): string {
+    val entry = program.names.get("main")
+    var wrap_main = false
+    if (entry.has_value) {
+        val fn = program.functions[entry!!]
+        wrap_main = valid_entry(program) && (program.uses_arguments || fn.errors.may_throw || fn.frame == frame_kind.task || (executable && fn.result_type == "void"))
+    }
+    val module = llvm_module(program, wrap_main || program.test_mode)
+    module.emit()
+    val out = string_buffer()
+    out.println("source_filename = \"jvav\"")
+    module.declare_function("llvm.trap", "void", "")
+    if (module.needs_errors) out.println("@jv.error = internal thread_local global i64 0")
+    if (module.needs_errors && program.threaded) {
+        out.println("define internal ptr @jv.error.address() noinline optnone {")
+        out.println("  ret ptr @jv.error")
+        out.println("}")
+    }
+    module.emit_support(out)
+    out.print(module.globals.take())
+    out.print(module.functions.take())
+    return out.take()
+}
+
+// Darwin passes variadic arguments on the stack. LLVM needs the fixed
+// signature at the call site as well as on the external declaration.
+fun compilation.external_parameters(symbol: function_symbol): string {
+    val fn = symbol.declaration
+    val parameters = string_buffer()
+    for (var i: usize = 0; i < fn.parameters.size(); i += 1) {
+        if (i != 0) parameters.print(", ")
+        val local = symbol.locals[i]
+        parameters.print(local.indirect ? "ptr" : this.llvm_type(local.value_type))
+    }
+    if (fn.variadic) parameters.print(fn.parameters.empty() ? "..." : ", ...")
+    return parameters.take()
+}
+
+fun compilation.return_type(symbol: function_symbol): string {
+    return symbol.declaration.returns_reference ? "ptr" : this.llvm_type(symbol.result_type)
+}
+
+class llvm_function(val module: llvm_module, val program: compilation, val out: string_buffer,
+    val symbol: function_symbol, val fn: function_declaration) {
+    // A suspended frame may resume on another thread. Isolate TLS access
+    // so the target cannot hoist the address above a yield.
+    fun error_address(): string {
+        if (symbol.frame != frame_kind.ordinary && program.threaded) return this.instruction("call ptr @jv.error.address()")
+        return "@jv.error"
+    }
+
+    private var next_id: usize = 0
+    // An empty label means the current block already has its terminator.
+    var current_block = ""
+    val lifetime = lifetime_stack()
+    val default_frames = vector<vector<string>>()
+    val default_receivers = vector<string>()
+
+    fun current_receiver(): string {
+        return default_receivers.empty() ? "%self" : default_receivers[default_receivers.size() - 1]
+    }
+    val loops = vector<loop_targets>()
+    var handler = ""
+
+    fun label(): string {
+        next_id += 1
+        return format("block.", next_id)
+    }
+
+    fun begin(name: string) {
+        out.println(name, ":")
+        current_block = name
+    }
+
+    fun jump(target: string) {
+        if (current_block.empty()) return
+        out.println("  br label %", target)
+        current_block = ""
+    }
+
+    fun branch(condition: string, yes: string, no: string) {
+        out.println("  br i1 ", condition, ", label %", yes, ", label %", no)
+        current_block = ""
+    }
+
+    fun instruction(code: string): string {
+        next_id += 1
+        val result = format("%v", next_id)
+        out.println("  ", result, " = ", code)
+        return result
+    }
+
+    fun local_type(slot: usize): string {
+        val local = symbol.locals[slot]
+        return local.indirect ? "ptr" : program.llvm_type(local.value_type)
+    }
+
+    fun load(slot: usize): string {
+        val t = this.local_type(slot)
+        return this.instruction(format("load ", t, ", ptr %slot.", slot))
+    }
+
+    fun store(slot: usize, value: string) {
+        val t = this.local_type(slot)
+        out.println("  store ", t, " ", value, ", ptr %slot.", slot)
+    }
+
+    fun emit() {
+        out.println()
+        if (symbol.lazy_body && symbol.state == binding_state.declared) return
+        if (fn.deleted || fn.defaulted || fn.abstract_method) return
+        if (fn.dynamic_link.has_value && fn.dynamic_link!!.optional) return
+        if (fn.external && !fn.dynamic_link.has_value) {
+            module.declare_function(module.function_name(fn), program.return_type(symbol), program.external_parameters(symbol))
+            return
+        }
+        val linkage = fn.hidden || fn.dynamic_link.has_value ? "internal " : ""
+        out.print("define ", linkage, program.return_type(symbol), " @", module.function_name(fn), "(")
+        val environment = fn.lambda && !fn.native_callback
+        if (environment) out.print("ptr %env")
+        if (fn.has_receiver && !fn.constructor) out.print(environment ? ", " : "", program.llvm_type(fn.owner), " %self")
+        for (var i: usize = 0; i < fn.parameters.size(); i += 1) {
+            if (i != 0 || environment || (fn.has_receiver && !fn.constructor)) out.print(", ")
+            out.print(this.local_type(i), " %arg.", i)
+        }
+        if (fn.native_body) {
+            out.println(") naked {")
+            this.begin("entry")
+            this.emit_native(fn.body.native_words!!, true)
+            out.println("  unreachable")
+            out.println("}")
+            return
+        }
+        out.println(") {")
+        this.begin("entry")
+        if (fn.dynamic_link.has_value) {
+            this.dispatch_import(fn.dynamic_link!!)
+            if (!fn.dynamic_link!!.fallback) {
+                out.println("}")
+                return
+            }
+        }
+        if (!symbol.frame_operation.empty()) {
+            this.emit_frame_operation()
+            out.println("}")
+            return
+        }
+        if (symbol.frame != frame_kind.ordinary) this.emit_frame_start()
+        if (program.serialized_heap(fn)) out.println("  call void @std.detail.native.lock_heap()")
+        // Keep allocas out of loops and make all slots promotable by mem2reg.
+        for (var i: usize = 0; i < symbol.locals.size(); i += 1) {
+            out.println("  %slot.", i, " = alloca ", this.local_type(i))
+        }
+        for (var i: usize = 0; i < fn.parameters.size(); i += 1) this.store(i, format("%arg.", i))
+        for (var i: usize = 0; i < symbol.captures.size(); i += 1) {
+            val item = symbol.captures[i]
+            this.store(item.local_slot, this.read_value(this.field_address("%env", i + 4), item.value_type))
+        }
+        lifetime.own_parameters(program, symbol)
+        if (fn.constructor) {
+            if (fn.delegate.has_value) {
+                val value = this.acquire(fn.delegate!!, this.emit_expression(fn.delegate!!))
+                out.println("  %self = getelementptr i8, ptr ", value, ", i64 0")
+            } else this.initialize_fields(program.record(fn.owner)!!, 0)
+        }
+        this.emit_statement(fn.body)
+        this.release_locals(0)
+        if (!current_block.empty()) {
+            if (program.serialized_heap(fn)) out.println("  call void @std.detail.native.unlock_heap()")
+            if (fn.constructor) out.println("  ret ptr %self")
+            else if (symbol.frame != frame_kind.ordinary) out.println("  ret i64 0")
+            else if (symbol.result_type == "void") out.println("  ret void")
+            else if (symbol.implicit_zero_return()) out.println("  ret i32 0")
+            else out.println("  unreachable")
+        }
+        out.println("}")
+    }
+}

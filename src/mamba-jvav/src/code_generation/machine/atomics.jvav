@@ -1,0 +1,77 @@
+import std.collections
+import std.io
+
+// Evaluate the arguments once, including dynamic orders. Invalid orders
+// reach the trap before an address is dereferenced.
+fun machine_function.atomic_call(key: string, args: vector<expression>): string {
+    val values = vector<string>()
+    for (arg in args) values.push_back(this.emit_expression(arg))
+    val compare = key == "__atomic_compare_exchange"
+    val order = values.size() - (compare ? 2 : 1)
+    val bits = order == 0 ? 0 : storage_bytes(pointed_type(args[0].result_type)) * 8
+    val result = this.op("move", "0")
+    val done = this.label()
+    for (var success: usize = 0; success <= 4; success += 1) {
+        if (!valid_order(key, success, 0)) continue
+        val next = this.label()
+        val matches = this.op("eq", format(values[order], " ", success))
+        this.out.println("zero ", matches, " ", next)
+        if (compare) {
+            var valid = this.op("eq", values[4] + " 0")
+            if (valid_order(key, success, 1)) valid = this.op("or", valid + " " + this.op("eq", values[4] + " 1"))
+            if (valid_order(key, success, 4)) valid = this.op("or", valid + " " + this.op("eq", values[4] + " 4"))
+            this.out.println("zero ", valid, " ", next)
+        }
+        this.out.print("atomic ", result, " ", key, " ", bits, " ", success)
+        for (var i: usize = 0; i < order; i += 1) this.out.print(" ", values[i])
+        this.out.println()
+        this.jump(done)
+        this.begin(next)
+    }
+    this.out.println("trap")
+    this.begin(done)
+    return result
+}
+
+// x12 holds the address, x10 the input or expectation, x11 the desired
+// value. The exclusive-store status in w13 never aliases the data or base.
+fun word_function.atomic_word(key: string, bits: usize, order: usize) {
+    if (!valid_order(key, order, 0)) throw assembly_error.invalid
+    if (key == "__fence") {
+        if (order != 0) this.words.push_back(order == 1 ? 0xd50339bf : 0xd5033bbf)
+        return
+    }
+    if (bits != 8 && bits != 16 && bits != 32 && bits != 64) throw assembly_error.invalid
+    val size: usize = bits == 8 ? 0 : (bits == 16 ? 0x40000000 : (bits == 32 ? 0x80000000 : 0xc0000000))
+    if (key == "__atomic_load") {
+        if (order == 0) this.load(9, 12, 0, bits)
+        else this.words.push_back(size | 0x08dffd89) // ldar
+        return
+    }
+    if (key == "__atomic_store") {
+        if (order == 0) this.store(10, 12, 0, bits)
+        else this.words.push_back(size | 0x089ffd8a) // stlr
+        return
+    }
+    val compare = key == "__atomic_compare_exchange"
+    if (compare && bits < 64) {
+        this.words.push_back(bits == 8 ? 0x53001d4a : (bits == 16 ? 0x53003d4a : 0x2a0a03ea))
+    }
+    val acquire = order == 1 || order >= 3
+    val release = order >= 2
+    val retry = this.words.size()
+    this.words.push_back(size | (acquire ? 0x085ffd89 : 0x085f7d89)) // ldaxr or ldxr
+    if (compare) {
+        this.words.push_back(0xeb0a013f) // cmp x9, x10
+        this.words.push_back(0x54000061) // b.ne to clrex
+    } else if (key == "__atomic_exchange") this.words.push_back(0xaa0a03eb)
+    else if (key == "__atomic_fetch_add") this.words.push_back(0x8b0a012b)
+    else if (key == "__atomic_fetch_sub") this.words.push_back(0xcb0a012b)
+    else if (key == "__atomic_fetch_and") this.words.push_back(0x8a0a012b)
+    else if (key == "__atomic_fetch_or") this.words.push_back(0xaa0a012b)
+    else if (key == "__atomic_fetch_xor") this.words.push_back(0xca0a012b)
+    else throw assembly_error.invalid
+    this.words.push_back(size | (release ? 0x080dfd8b : 0x080d7d8b)) // stlxr or stxr
+    this.words.push_back(0x3500000d | (((retry - this.words.size()) & 0x7ffff) << 5)) // cbnz w13, retry
+    if (compare) this.words.push_back(0xd5033f5f)
+}

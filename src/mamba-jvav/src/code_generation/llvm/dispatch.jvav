@@ -1,0 +1,148 @@
+import std.io
+
+fun llvm_module.emit_dispatch() {
+    functions.println("define internal ptr @.project(ptr %root, i64 %target) {")
+    functions.println("entry:")
+    functions.println("  br label %test")
+    functions.println("test:")
+    functions.println("  %object = phi ptr [ %root, %entry ], [ %base, %parent ]")
+    functions.println("  %missing = icmp eq ptr %object, null")
+    functions.println("  br i1 %missing, label %invalid, label %check")
+    functions.println("check:")
+    functions.println("  %type = getelementptr i64, ptr %object, i64 -2")
+    functions.println("  %tag = load i64, ptr %type")
+    functions.println("  %found = icmp eq i64 %tag, %target")
+    functions.println("  br i1 %found, label %done, label %parent")
+    functions.println("parent:")
+    functions.println("  %slot = getelementptr i64, ptr %object, i64 -3")
+    functions.println("  %base = load ptr, ptr %slot")
+    functions.println("  br label %test")
+    functions.println("invalid:")
+    functions.println("  call void @llvm.trap()")
+    functions.println("  unreachable")
+    functions.println("done:")
+    functions.println("  ret ptr %object")
+    functions.println("}")
+    this.dynamic_lifetime(false)
+    this.dynamic_lifetime(true)
+    for (var i: usize = 0; i < program.functions.size(); i += 1) {
+        val base = program.functions[i]
+        if (!base.declaration.virtual_method) continue
+        val result = program.return_type(base)
+        val args = string_buffer()
+        for (var k: usize = 0; k < base.declaration.parameters.size(); k += 1) {
+            val local = base.locals[k]
+            args.print(", ", local.indirect ? "ptr" : program.llvm_type(local.value_type), " %a", k)
+        }
+        val params = args.take()
+        functions.println("define internal ", result, " @.virtual.", i, "(ptr %self", params, ") {")
+        functions.println("entry:")
+        functions.println("  %header = getelementptr i64, ptr %self, i64 -2")
+        functions.println("  %tag = load i64, ptr %header")
+        functions.println("  switch i64 %tag, label %invalid [")
+        for (target in base.targets) functions.println("    i64 ", target.type_index + 1, ", label %case.", target.type_index)
+        functions.println("  ]")
+        for (target in base.targets) {
+            val fn = program.functions[target.function_index].declaration
+            functions.println("case.", target.type_index, ":")
+            functions.print("  ")
+            if (result != "void") functions.print("%r", target.type_index, " = ")
+            functions.println("call ", result, " @", this.function_name(fn), "(ptr %self", params, ")")
+            if (result == "void") functions.println("  ret void")
+            else functions.println("  ret ", result, " %r", target.type_index)
+        }
+        functions.println("invalid:")
+        functions.println("  call void @llvm.trap()")
+        functions.println("  unreachable")
+        functions.println("}")
+    }
+}
+
+private fun llvm_module.dynamic_lifetime(destroy: bool) {
+    val prefix = destroy ? ".drop." : ".copy."
+    val result = destroy ? "void" : "ptr"
+    functions.println("define internal ", result, " @", prefix, "dynamic(ptr %object) {")
+    functions.println("entry:")
+    functions.println("  %absent = icmp eq ptr %object, null")
+    functions.println("  br i1 %absent, label %empty, label %dispatch")
+    functions.println("dispatch:")
+    functions.println("  %header = getelementptr i64, ptr %object, i64 -2")
+    functions.println("  %tag = load i64, ptr %header")
+    for (var i: usize = 0; i < program.records.size(); i += 1) {
+        val record = program.records[i]
+        if (!record.polymorphic || record.declaration.contract) continue
+        functions.println("  %match", i, " = icmp eq i64 %tag, ", i + 1)
+        functions.println("  br i1 %match", i, ", label %case.", i, ", label %next.", i)
+        functions.println("case.", i, ":")
+        functions.print(destroy ? "  " : format("  %r", i, " = "))
+        functions.println("call ", result, " @", prefix, record.linkage, "(ptr %object)")
+        if (destroy) functions.println("  ret void")
+        else functions.println("  ret ptr %r", i)
+        functions.println("next.", i, ":")
+    }
+    functions.println("  call void @llvm.trap()")
+    functions.println("  unreachable")
+    functions.println("empty:")
+    functions.println(destroy ? "  ret void" : "  ret ptr null")
+    functions.println("}")
+}
+
+fun llvm_function.project(value: string, owner: string): string {
+    if (owner.empty() || !this.program.polymorphism || !this.program.record(owner)!!.polymorphic) return value
+    return this.instruction(format("call ptr @.project(ptr ", value, ", i64 ", this.program.type_names[owner] + 1, ")"))
+}
+
+fun llvm_function.type_test(value: string, from: string, to: string): string {
+    if (from == "exception") {
+        val first = this.program.error_base(to)
+        val last = this.program.error_last(to)
+        val offset = this.instruction(format("sub i32 ", value, ", ", first))
+        return this.instruction(format("icmp ule i32 ", offset, ", ", last - first))
+    }
+    if (from == "object" && to != "object") return this.erased_test(value, to)
+    val target = this.program.record(to)
+    if (target.has_value && target!!.payload_owner == from) {
+        return this.instruction(format("icmp eq i32 ", this.read_value(value, "int"), ", ", target!!.payload_tag))
+    }
+    if (this.program.subtype(from, to)) return "true"
+    val info = this.program.record(from)
+    if (!info.has_value || !info!!.polymorphic) return "false"
+    val id = this.read_value(this.instruction("getelementptr i64, ptr " + value + ", i64 -2"), "uint64")
+    var result = "false"
+    for (var i: usize = 0; i < this.program.records.size(); i += 1) {
+        val candidate = this.program.records[i]
+        if (candidate.declaration.contract || !this.program.subtype(candidate.name, to)) continue
+        val matches = this.instruction(format("icmp eq i64 ", id, ", ", i + 1))
+        result = this.instruction("or i1 " + result + ", " + matches)
+    }
+    return result
+}
+
+fun llvm_function.checked_cast(node: expression, value: string, from: string, to: string): string {
+    val matches = this.type_test(value, from, node.tested_type)
+    val good = this.label()
+    val bad = this.label()
+    this.branch(matches, good, bad)
+    this.begin(bad)
+    if (!node.checked) {
+        this.raise_code(format(library_error_code("bad_cast")!!))
+        this.begin(good)
+        return value
+    }
+    val end = this.label()
+    this.jump(end)
+    this.begin(good)
+    val converted = this.convert(value, node.tested_type, to)
+    val origin = this.current_block
+    this.jump(end)
+    this.begin(end)
+    return this.instruction(format("phi ptr [ ", converted, ", %", origin, " ], [ null, %", bad, " ]"))
+}
+
+fun llvm_function.initialize_base(record: record_symbol) {
+    val call = this.symbol.declaration.super_call.has_value ? this.symbol.declaration.super_call : record.parent_initializer
+    if (!call.has_value) return
+    val base = this.arm_value(call!!)
+    val slot = this.instruction("getelementptr i64, ptr %self, i64 -3")
+    this.write_value(slot, record.parent, base)
+}

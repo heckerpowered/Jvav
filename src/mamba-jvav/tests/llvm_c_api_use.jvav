@@ -1,0 +1,17 @@
+// Link this caller with the object generated from llvm_c_api.jvav's output.
+extern "C" {
+    fun increment(value: int): int
+    fun closure_retain(env: uint64*): uint64*
+}
+
+fun main(): int {
+    unsafe {
+        if (increment(41) != 42) return 1
+        if (closure_retain(null) != null) return 2
+        var count: uint64 = 41
+        val address = &count
+        if (closure_retain(address) != address) return 3
+        if (count != 42) return 4
+    }
+    return 0
+}

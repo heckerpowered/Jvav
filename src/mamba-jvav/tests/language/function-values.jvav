@@ -1,0 +1,16 @@
+using Transform = (int) -> int
+fun add(value: int): int = value + 2
+fun add(value: double): int = 0
+fun choose(delta: int): Transform {
+    var n = delta
+    val f: Transform = { x -> x + n }
+    n = 0
+    return f
+}
+fun apply(n: int, f: Transform): int = f(n)
+fun main(): int {
+    val f: Transform? = add
+    val g = choose(20)
+    if (f?.(40) != null && (f!!(40) != 42 || g(22) != 42)) return 1
+    return apply(20) { x -> f!!(g(x)) }
+}

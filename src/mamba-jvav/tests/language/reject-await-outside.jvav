@@ -1,0 +1,2 @@
+import std.concurrency.async
+fun main(): int { await yield_now(); return 42 }

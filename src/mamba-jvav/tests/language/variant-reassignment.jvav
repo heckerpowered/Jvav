@@ -1,0 +1,8 @@
+enum Event { idle, data(n: int) }
+fun main(): int {
+    var value = Event.data(1)
+    value = Event.data(42)
+    var event: Event = value
+    event = Event.idle
+    return event is Event.idle ? value.n : 1
+}

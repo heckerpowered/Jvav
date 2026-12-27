@@ -1,0 +1,18 @@
+enum issue { first, second }
+enum other { first, second }
+
+fun fail() { throw issue.second }
+fun relay() {
+    try { fail() }
+    catch (e: other) { throw e }
+    catch (e: issue) {
+        if (e == issue.second) throw e
+    }
+}
+
+fun main(): int {
+    try { relay() }
+    catch (issue.first) { return 1 }
+    catch (issue.second) { return 42 }
+    return 2
+}

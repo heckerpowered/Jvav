@@ -1,0 +1,307 @@
+import std.collections
+import std.text
+
+// Operands have already been selected against a register group or an
+// immediate width. The encoder evaluates the definition in its own scope.
+enum encoding_error { unsupported, assertion, invalid }
+
+private fun encoding_mask(width: int): usize {
+    if (width <= 0 || width > 64) throw encoding_error.invalid
+    return integer_mask(width) as usize
+}
+
+class encoding_scope(val definition: instruction_definition, val target: target_architecture) {
+    val values = hash_map<string, usize>()
+    val records = vector<record_binding>()
+    val signed_locals = hash_map<string, usize>()
+    var transfer = constant_flow.next
+    var execution: target_expansion? = null
+    var result_value: usize? = null
+    var next_general: usize = 14
+    var next_vector: usize = 16
+    var next_predicate: usize = 0
+
+    private fun invoke(name: string, args: vector<expression>): usize? {
+        if (!execution.has_value) throw encoding_error.unsupported
+        val inputs = vector<usize>()
+        val objects = vector<encoding_record?>()
+        for (arg in args) {
+            val record = this.record_value(arg)
+            objects.push_back(record)
+            inputs.push_back(record.has_value ? 0 as usize : this.evaluate(arg))
+        }
+        return execution!!.issue(name, inputs, definition.source, objects)
+    }
+
+    fun scratch(kind: string): usize {
+        if (kind == "matrix_accumulator") return 0
+        if (kind == "predicate" && next_predicate < 4) {
+            next_predicate += 1
+            return next_predicate - 1
+        }
+        if ((kind == "allocatable32" || kind == "allocatable64") && next_general < 16) {
+            next_general += 1
+            return next_general - 1
+        }
+        if ((kind == "scalar64" || kind == "scalable_vector" || kind == "vector128") && next_vector < 24) {
+            next_vector += 1
+            return next_vector - 1
+        }
+        throw encoding_error.unsupported
+    }
+
+    private fun signed_operand(node: expression): bool {
+        if (node.form is expression_form.name) return signed_locals.contains(definition.spelling(node.anchor))
+        if (node.form is expression_form.unary) return node.anchor.kind == token_kind.minus
+        val form = node.form
+        if (form is expression_form.conversion) return signed_integer(definition.spelling(form.type_name.name))
+        return false
+    }
+
+    fun evaluate(node: expression): usize {
+        val form = node.form
+        val op = node.anchor.kind
+        if (form is expression_form.literal && op == token_kind.number) return node.anchor.integer_value as usize
+        if (op == token_kind.true_keyword) return 1
+        if (op == token_kind.false_keyword) return 0
+        if (form is expression_form.subscript) {
+            val index = this.evaluate(form.index)
+            if (form.receiver.form is expression_form.name) {
+                val key = definition.spelling(form.receiver.anchor)
+                for (group in target.groups) {
+                    if (group.name != key) continue
+                    if (index >= group.members.size()) throw encoding_error.invalid
+                    val reg = group.members[index]
+                    if (!target.registers.contains(reg)) throw encoding_error.invalid
+                    return target.registers[reg]
+                }
+            }
+            if (index >= 64) throw encoding_error.invalid
+            return (this.evaluate(form.receiver) >> index) & 1
+        }
+        if (form is expression_form.member) {
+            val local = this.record_local(form.receiver)
+            if (local.has_value) {
+                val record = local!!.value
+                return record.fields[record.index(definition.spelling(node.anchor))]
+            }
+        }
+        if (form is expression_form.member && definition.spelling(node.anchor) == "length") {
+            val name = definition.spelling(form.receiver.anchor)
+            for (group in target.groups) if (group.name == name) return group.members.size()
+            throw encoding_error.invalid
+        }
+        if (form is expression_form.bit_range) {
+            val begin = this.evaluate(form.first)
+            val end = this.evaluate(form.last) + (form.inclusive ? 1 : 0)
+            if (begin >= end || end > 64) throw encoding_error.invalid
+            return (this.evaluate(form.receiver) >> begin) & encoding_mask((end - begin) as int)
+        }
+        if (form is expression_form.name) {
+            val name = definition.spelling(node.anchor)
+            if (this.record_local(node).has_value) throw encoding_error.invalid
+            if (!values.contains(name) && target.registers.contains(name)) return target.registers[name]
+            if (!values.contains(name)) throw encoding_error.unsupported
+            return values[name]
+        }
+        if (form is expression_form.member && definition.spelling(node.anchor) == "encoding") return this.evaluate(form.receiver)
+        if (form is expression_form.conversion) {
+            val syntax = form.type_name
+            val t = syntax.substitution.empty() ? definition.spelling(syntax.name) : syntax.substitution
+            return this.evaluate(form.input) & encoding_mask(integer_bits(t))
+        }
+        if (form is expression_form.unary) {
+            val a = this.evaluate(form.operand)
+            if (op == token_kind.tilde) return ~a
+            if (op == token_kind.minus) return 0 - a
+            if (op == token_kind.bang) return a == 0 ? 1 : 0
+        }
+        if (form is expression_form.binary) {
+            val a = this.evaluate(form.left)
+            if (op == token_kind.double_ampersand && a == 0) return 0
+            if (op == token_kind.double_pipe && a != 0) return 1
+            val b = this.evaluate(form.right)
+            if (op == token_kind.double_ampersand || op == token_kind.double_pipe) return b != 0 ? 1 : 0
+            if (op == token_kind.pipe) return a | b
+            if (op == token_kind.ampersand) return a & b
+            if (op == token_kind.hat) return a ^ b
+            if (op == token_kind.plus) return a + b
+            if (op == token_kind.minus) return a - b
+            if (op == token_kind.star) return a * b
+            if (op == token_kind.slash && b != 0) return a / b
+            if (op == token_kind.percent && b != 0) return a % b
+            if (op == token_kind.shift_left && b < 64) return a << b
+            if (op == token_kind.shift_right && b < 64) return a >> b
+            if (op == token_kind.double_equals) return a == b ? 1 : 0
+            if (op == token_kind.bang_equals) return a != b ? 1 : 0
+            if (this.signed_operand(form.left) || this.signed_operand(form.right)) {
+                val left = a as int64
+                val right = b as int64
+                if (op == token_kind.less) return left < right ? 1 : 0
+                if (op == token_kind.less_equals) return left <= right ? 1 : 0
+                if (op == token_kind.greater) return left > right ? 1 : 0
+                if (op == token_kind.greater_equals) return left >= right ? 1 : 0
+            }
+            if (op == token_kind.less) return a < b ? 1 : 0
+            if (op == token_kind.less_equals) return a <= b ? 1 : 0
+            if (op == token_kind.greater) return a > b ? 1 : 0
+            if (op == token_kind.greater_equals) return a >= b ? 1 : 0
+        }
+        if (form is expression_form.call) {
+            val name = definition.spelling(node.anchor)
+            val args = form.arguments
+            if (name == "supports" && args.size() == 1) {
+                return target.supports(definition.spelling(args[0].anchor)) ? 1 : 0
+            }
+            val result = this.invoke(name, args)
+            if (result.has_value) return result!!
+        }
+        throw encoding_error.unsupported
+    }
+
+    fun encode(program: compilation): vector<usize> {
+        val expansion = target_expansion(program, target, 32)
+        expansion.lineage.push_back(target)
+        // The bound call retains its encoding. Keep the temporary interpreter
+        // and its reference to the whole program out of that retained state.
+        val scope = encoding_scope(definition, target)
+        for (param in definition.operands) scope.values[param.name] = values[param.name]
+        discard expansion.execute(scope)
+        if (expansion.words.empty()) throw encoding_error.invalid
+        return expansion.words
+    }
+
+    fun expand(item: statement, result: mut vector<usize>) {
+        if (execution.has_value) execution!!.step()
+        if (result_value.has_value || transfer != constant_flow.next) return
+        val form = item.form
+        if (form is statement_form.loop_jump) {
+            transfer = item.anchor.kind == token_kind.break_keyword ? constant_flow.stop : constant_flow.skip
+            return
+        }
+        if (form is statement_form.while_loop) {
+            while (!result_value.has_value && this.evaluate(form.condition) != 0) {
+                this.expand(form.body, result)
+                if (this.end_iteration()) break
+            }
+            return
+        }
+        if (form is statement_form.return_statement) {
+            val returned = form.result
+            if (!returned.has_value) throw encoding_error.invalid
+            result_value = this.evaluate(returned!!)
+            return
+        }
+        if (form is statement_form.for_loop && execution.has_value) {
+            this.expand(form.initializer, result)
+            while (!result_value.has_value && this.evaluate(form.condition) != 0) {
+                this.expand(form.body, result)
+                if (this.end_iteration()) break
+                this.update(form.update)
+            }
+            return
+        }
+        if (form is statement_form.range_loop && execution.has_value) {
+            val end = this.evaluate(form.limit)
+            var i = this.evaluate(form.first)
+            while (!result_value.has_value && (i < end || (form.closed && i == end))) {
+                values[definition.spelling(form.name)] = i
+                this.expand(form.body, result)
+                if (this.end_iteration() || i == end) break
+                i += 1
+            }
+            return
+        }
+        if (form is statement_form.block) {
+            for (child in form.statements) this.expand(child, result)
+            return
+        }
+        if (form is statement_form.branch) {
+            val alternative = form.no
+            if (this.evaluate(form.condition) != 0) this.expand(form.yes, result)
+            else if (alternative.has_value) this.expand(alternative!!, result)
+            return
+        }
+        if (form is statement_form.variable) {
+            val key = definition.spelling(form.name)
+            val value = this.record_value(form.initializer)
+            if (value.has_value) {
+                val annotation = form.annotation
+                if (annotation.has_value && definition.spelling(annotation!!.name) != value!!.name) throw encoding_error.invalid
+                records.push_back(record_binding(key, value!!, item.anchor.kind == token_kind.var_keyword))
+            } else {
+                if (this.signed_operand(form.initializer)) signed_locals[key] = 1
+                values[key] = this.evaluate(form.initializer)
+            }
+            return
+        }
+        if (form !is statement_form.evaluate) throw encoding_error.unsupported
+        val call = form.value.form
+        if (call is expression_form.assignment && execution.has_value) {
+            this.update(form.value)
+            return
+        }
+        if (call !is expression_form.call) throw encoding_error.unsupported
+        val name = definition.spelling(form.value.anchor)
+        val args = call.arguments
+        if (name == "emit" && args.size() == 1) {
+            val types = call.callee.type_arguments
+            if (types.size() != 1) throw encoding_error.invalid
+            val syntax = types[0]
+            val t = syntax.substitution.empty() ? definition.spelling(syntax.name) : syntax.substitution
+            val width = execution.has_value ? execution!!.word_bits : 32 as usize
+            if (integer_bits(t) as usize != width) throw target_error.invalid_width
+            val word = this.evaluate(args[0])
+            if (word > encoding_mask(width as int)) throw encoding_error.invalid
+            result.push_back(word)
+        } else if (name == "assert" && args.size() == 1) {
+            if (target.checking && definition.spelling(args[0].anchor) == "supports") return
+            if (this.evaluate(args[0]) == 0) throw encoding_error.assertion
+        } else if (name == "consecutive" && args.size() == 3) {
+            val first = this.evaluate(args[0])
+            val alignment = this.evaluate(args[2])
+            if (alignment == 0 || first % alignment != 0 || this.evaluate(args[1]) != first + 1) throw encoding_error.assertion
+        } else if (name == "distinct" && args.size() == 2) {
+            if (this.evaluate(args[0]) == this.evaluate(args[1])) throw encoding_error.assertion
+        } else if ((name == "read" || name == "invalidate") && args.size() == 1) {
+            if (execution.has_value && definition.spelling(args[0].anchor) == "carry") {
+                if (name == "read") execution!!.reads_carry = true
+                else execution!!.writes_carry = true
+            }
+        } else if ((name == "push" || name == "pop") && args.size() == 1 && execution.has_value) {
+            val bits = integer_bits(definition.spelling(args[0].anchor))
+            if (bits <= 0) throw target_error.invalid_width
+            if (name == "push") execution!!.push(bits as usize)
+            else execution!!.pop(bits as usize)
+        } else if (name != "memory_read" && name != "memory_write") discard this.invoke(name, args)
+    }
+
+    private fun end_iteration(): bool {
+        val stop = transfer == constant_flow.stop || result_value.has_value
+        transfer = constant_flow.next
+        return stop
+    }
+
+    fun updated_value(previous: usize, op: token_kind, value: usize): usize {
+        if (op == token_kind.equals) return value
+        if (op == token_kind.plus_equals) return previous + value
+        if (op == token_kind.minus_equals) return previous - value
+        throw encoding_error.unsupported
+    }
+
+    private fun update(node: expression) {
+        val form = node.form
+        if (form !is expression_form.assignment) throw encoding_error.unsupported
+        val place = form.target.form
+        if (place is expression_form.member) {
+            val local = this.record_local(place.receiver)
+            if (!local.has_value) throw encoding_error.invalid
+            this.update_record(local!!, form.target, node.anchor.kind, form.value)
+            return
+        }
+        if (place !is expression_form.name) throw encoding_error.unsupported
+        val name = definition.spelling(form.target.anchor)
+        if (!values.contains(name)) throw encoding_error.invalid
+        values[name] = this.updated_value(values[name], node.anchor.kind, this.evaluate(form.value))
+    }
+}

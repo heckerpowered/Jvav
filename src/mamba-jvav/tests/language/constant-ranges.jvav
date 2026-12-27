@@ -1,0 +1,19 @@
+import std.type_traits
+
+using digit = int[1..9]
+consteval fun choose(n: int): int {
+    var total = 0
+    for (var i = 0; i < n; i += 1) {
+        if ((i & 1) != 0) continue
+        total += i
+    }
+    return total
+}
+
+constexpr fun power(n: int): int = n == 0 ? 1 : 2 * power(n - 1)
+
+fun main(): int {
+    if (is_zero_initializable<digit>() || is_bit_castable<int, digit>()) return 1
+    if constexpr (choose(10) == 20 && power(4) == 16) return 42
+    return 0
+}

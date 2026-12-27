@@ -1,0 +1,23 @@
+var copies = 0
+var released = 0
+
+struct Part(val n: int) {
+    Part(view original: Part) { n = original.n; copies += 1 }
+    ~Part() { released += n }
+}
+
+fun copy_twice(): int {
+    val parts: Part[2]? = { Part(12), Part(2) }
+    val boxed: object = parts
+    val recovered = boxed as? Part[2]?
+    val again = move recovered
+    if (again!!!![0].n != 12) return 2
+    return 0
+}
+
+fun main(): int {
+    val status = copy_twice()
+    if (status != 0) return status
+    if (copies != 4) return 3
+    return released
+}

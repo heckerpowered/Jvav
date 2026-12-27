@@ -1,0 +1,8 @@
+import std.memory.allocator
+
+fun invalid() {
+    val pool = allocator<int>()
+    val p = pool.allocate(4)
+    val copy = p
+    pool.deallocate(copy, 4)
+}

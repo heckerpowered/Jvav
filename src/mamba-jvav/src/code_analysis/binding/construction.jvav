@@ -1,0 +1,247 @@
+import std.collections
+import std.text
+
+// Capture the state at each throw site. The same error can reach a
+// handler from more than one point in the argument evaluation order.
+class initialization_failure(val code: usize, var state: int)
+
+class constructor_failures(val outer: constructor_failures?) {
+    private val failures = vector<initialization_failure>()
+    private var unknown = 0
+
+    private fun record(code: usize, state: int) {
+        for (failure in failures) {
+            if (failure.code != code) continue
+            failure.state = failure.state | state
+            return
+        }
+        failures.push_back(initialization_failure(code, state))
+    }
+
+    fun raise(errors: error_effect, state: int) {
+        if (errors.unknown_error || errors.indirect_call) unknown = unknown | state
+        for (code in errors.raised) this.record(code, state)
+    }
+
+    fun take(program: compilation, pattern: expression?): int {
+        val handled = error_effect()
+        if (pattern.has_value) handled.record(program, pattern!!, pattern!!.result_type)
+        var state = unknown
+        if (!pattern.has_value) unknown = 0
+        for (failure in failures) {
+            if (pattern.has_value && !handled.contains(failure.code)) continue
+            state = state | failure.state
+            failure.state = 0
+        }
+        return state
+    }
+
+    fun propagate() {
+        if (!outer.has_value) return
+        val next = outer!!
+        next.unknown = next.unknown | unknown
+        for (failure in failures) if (failure.state != 0) next.record(failure.code, failure.state)
+    }
+}
+
+// Each live path reaches a field either before or after its first store.
+// A join can have both possibilities. A terminated path contributes neither.
+class field_initialization(val program: compilation, val record: record_symbol, val index: usize) {
+    val field = record.fields[index]
+    val missing = 1
+    val ready = 2
+    var breaks = 0
+    var reported = false
+    private var exceptions: constructor_failures? = null
+
+    fun require_ready(site: token, state: int) {
+        if ((state & missing) == 0 || reported) return
+        record.declaration.source.report(site.span, "field '" + field.name + "' requires an initializer on every normal exit")
+        reported = true
+    }
+
+    private fun store(site: token, state: int): int {
+        if (state == 0) return 0
+        if ((state & ready) != 0 && (!field.declaration.writable || (array_type(field.value_type) && !field.value_type.ends_with("[]"))) && !reported) {
+            record.declaration.source.report(site.span, "field '" + field.name + "' is already initialized")
+            reported = true
+        }
+        return ready
+    }
+
+    private fun check_call_reads(node: expression, state: int) {
+        if ((state & missing) == 0 || reported || node.binding != reference_kind.function_call) return
+        val target = program.functions[node.symbol]
+        val behavior = target.declaration.virtual_method && !node.direct_call ? target.dispatch_effects : target.behavior
+        for (use in behavior.reads) {
+            if (use.owner != record.name || use.index != index) continue
+            val source = node.forwarded_slot(use.input, 0)
+            if (source.has_value && source!! == usize.max_value) {
+                record.declaration.source.report(node.anchor.span, "field '" + field.name + "' is used before initialization")
+                reported = true
+                return
+            }
+        }
+    }
+
+    private fun evaluate(node: expression, start: int): int {
+        if (start == 0) return 0
+        val form = node.form
+        if (form is expression_form.assignment) {
+            val state = this.evaluate(form.value, start)
+            val target = form.target
+            if (target.own_field() && target.symbol == index && target.field_owner == record.name) return this.store(target.anchor, state)
+            return state
+        }
+        if (form is expression_form.block_value) {
+            val state = this.visit(form.body, start)
+            val result = form.result
+            return result.has_value ? this.evaluate(result!!, state) : state
+        }
+        if (form is expression_form.conditional) {
+            val state = this.evaluate(form.condition, start)
+            val yes = this.evaluate(form.yes, state)
+            return yes | this.evaluate(form.no, state)
+        }
+        if (form is expression_form.fallback) {
+            val state = this.evaluate(form.input, start)
+            return state | this.evaluate(form.alternative, state)
+        }
+        if (form is expression_form.selection) {
+            val state = this.evaluate(form.subject, start)
+            val fallback = form.otherwise
+            var result = fallback.has_value ? this.evaluate(fallback!!, state) : 0
+            for (arm in form.arms) result = result | this.evaluate(arm.value, state)
+            return result
+        }
+        if (form is expression_form.attempt_value) {
+            val pending = constructor_failures(exceptions)
+            exceptions = pending
+            var result = this.evaluate(form.body, start)
+            exceptions = pending.outer
+            if (node.checked) result = result | pending.take(program, null)
+            for (handler in form.handlers) result = result | this.evaluate(handler.value, pending.take(program, handler.pattern))
+            pending.propagate()
+            return result
+        }
+        if (form is expression_form.call) {
+            var state = start
+            val callee = form.callee.form
+            if (callee is expression_form.member) state = this.evaluate(callee.receiver, state)
+            for (arg in form.arguments) state = this.evaluate(arg, state)
+            this.check_call_reads(node, state)
+            if (exceptions.has_value && node.binding == reference_kind.function_call) {
+                exceptions!!.raise(program.functions[node.symbol].errors, state)
+            }
+            return node.terminates ? 0 : state
+        }
+        if (node.own_field() && node.field_owner == record.name && node.symbol == index) this.require_ready(node.anchor, start)
+        return node.terminates ? 0 : start
+    }
+
+    private fun loop(body: statement, start: int, enters: bool, always: bool): int {
+        val outer = breaks
+        breaks = 0
+        val after = this.visit(body, start)
+        var result = breaks
+        if (!enters) result = result | start
+        if (!always) result = result | after
+        breaks = outer
+        return result
+    }
+
+    fun visit(node: statement, start: int): int {
+        if (start == 0) return 0
+        if (node.expansion.has_value) return this.visit(node.expansion!!, start)
+        val form = node.form
+        if (form is statement_form.block) {
+            var state = start
+            for (child in form.statements) state = this.visit(child, state)
+            return state
+        }
+        if (form is statement_form.evaluate) return this.evaluate(form.value, start)
+        if (form is statement_form.variable) return this.evaluate(form.initializer, start)
+        if (form is statement_form.raise) {
+            val state = this.evaluate(form.value, start)
+            if (exceptions.has_value) {
+                val errors = error_effect()
+                errors.record(program, form.value, form.value.result_type)
+                exceptions!!.raise(errors, state)
+            }
+            return 0
+        }
+        if (form is statement_form.return_statement) {
+            this.require_ready(node.anchor, start)
+            return 0
+        }
+        if (form is statement_form.branch) {
+            val state = this.evaluate(form.condition, start)
+            val yes = this.visit(form.yes, state)
+            val alternative = form.no
+            val no = alternative.has_value ? this.visit(alternative!!, state) : state
+            return yes | no
+        }
+        if (form is statement_form.attempt) {
+            val pending = constructor_failures(exceptions)
+            exceptions = pending
+            var state = this.visit(form.body, start)
+            exceptions = pending.outer
+            for (handler in form.handlers) state = state | this.visit(handler.body, pending.take(program, handler.pattern))
+            pending.propagate()
+            return state
+        }
+        if (form is statement_form.loop_jump) {
+            if (node.anchor.kind == token_kind.break_keyword) breaks = breaks | start
+            return 0
+        }
+        if (form is statement_form.while_loop) return this.loop(form.body, start, form.condition.known_boolean() == 1, form.condition.known_boolean() == 1)
+        if (form is statement_form.do_loop) return this.loop(form.body, start, true, form.condition.known_boolean() == 1)
+        if (form is statement_form.for_loop) return this.loop(form.body, this.visit(form.initializer, start), false, false)
+        if (form is statement_form.range_loop) return this.loop(form.body, start, false, false)
+        if (form is statement_form.iteration) return this.loop(form.body, start, false, false)
+        return start
+    }
+}
+
+fun compilation.check_initializers(record: record_symbol) {
+    val decl = record.declaration
+    if (decl.blocks.empty()) return
+    for (var i: usize = 0; i < record.fields.size(); i += 1) {
+        val field = record.fields[i].declaration
+        if (field.parameter_only) continue
+        val flow = field_initialization(this, record, i)
+        var state = i < decl.parameter_count || field.initializer.has_value ? flow.ready : flow.missing
+        for (block in decl.blocks) state = flow.visit(block.body, state)
+        if (decl.has_primary) flow.require_ready(field.name, state)
+    }
+}
+
+fun compilation.check_constructor(item: function_symbol) {
+    val fn = item.declaration
+    if (fn.defaulted || fn.deleted || fn.copying || fn.moving || item.delegation_state != binding_state.declared) return
+    item.delegation_state = binding_state.binding
+    val owner = this.record(fn.owner)
+    if (!owner.has_value) return
+    val record = owner!!
+    if (fn.delegate.has_value) {
+        val call = fn.delegate!!
+        if (call.binding == reference_kind.function_call) {
+            val other = this.functions[call.symbol]
+            if (other.delegation_state == binding_state.binding) fn.source.report(call.anchor.span, "cyclic constructor delegation")
+            else this.check_constructor(other)
+        }
+    } else if (record.declaration.has_primary) {
+        fn.source.report(fn.name.span, "a secondary constructor must delegate to the primary constructor")
+    } else {
+        if (!record.parent.empty() && !fn.super_call.has_value && !record.parent_initializer.has_value) fn.source.report(fn.name.span, "no base constructor was selected")
+        for (var i: usize = 0; i < record.fields.size(); i += 1) {
+            val field = record.fields[i].declaration
+            if (field.parameter_only) continue
+            val flow = field_initialization(this, record, i)
+            var state = field.initializer.has_value ? flow.ready : flow.missing
+            for (block in record.declaration.blocks) state = flow.visit(block.body, state)
+            flow.require_ready(fn.name, flow.visit(fn.body, state))
+        }
+    }
+    item.delegation_state = binding_state.complete
+}

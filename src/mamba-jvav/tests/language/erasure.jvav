@@ -1,0 +1,20 @@
+var copies = 0
+var drops = 0
+struct Item(val id: int) {
+    Item(view src: Item) { id = src.id; copies += 1 }
+    ~Item() { drops += 1 }
+}
+fun is_item(view value: object): bool = value is Item
+fun check(): int {
+    val v = Item(42)
+    if (!is_item(v) || copies != 0) return 1
+    val o: object = v
+    if (o is int || o !is Item || (o as? int) != null) return 2
+    val n = (o as Item).id
+    if (copies != 2 || drops != 1) return 3
+    return n
+}
+fun main(): int {
+    val n = check()
+    return drops == 3 ? n : 4
+}

@@ -1,0 +1,2 @@
+struct Slice(ref number: int)
+class Box(val value: Slice)

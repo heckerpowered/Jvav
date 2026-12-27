@@ -1,0 +1,65 @@
+import std.collections
+import std.text
+
+// A result preserves variance and a parameter reverses it. Nested template
+// arguments compose these directions with the variance of their declaration.
+private fun compilation.check_position(decl: type_declaration, syntax: type_syntax, position: int) {
+    val name = decl.spelling(syntax.name)
+    val header = decl.patterns!!
+    for (var i: usize = 0; i < header.names.size(); i += 1) {
+        if (header.names[i] != name || header.variance[i] == 0) continue
+        if (header.variance[i] != position) decl.source.report(syntax.name.span, "invalid variance of '" + name + "' in the interface signature")
+        return
+    }
+    if (syntax.function_result.has_value) {
+        this.check_position(decl, syntax.function_result!!, position)
+        for (arg in syntax.arguments) this.check_position(decl, arg, -position)
+        return
+    }
+    val id = this.type_templates.get(this.type_name(decl.source, name))
+    if (!id.has_value) return
+    val parameters = this.record_templates[id!!].patterns!!
+    for (var i: usize = 0; i < syntax.arguments.size() && i < parameters.variance.size(); i += 1) {
+        this.check_position(decl, syntax.arguments[i], position * parameters.variance[i])
+    }
+}
+
+fun compilation.check_variance(decl: type_declaration) {
+    for (base in decl.bases) this.check_position(decl, base.syntax, 1)
+    for (fn in decl.interface_methods) {
+        for (parameter in fn.parameters) this.check_position(decl, parameter.type_name, parameter.writable ? 0 : -1)
+        if (fn.result.has_value) this.check_position(decl, fn.result!!, fn.writable_result ? 0 : 1)
+    }
+}
+
+private fun compilation.local_method(record: record_symbol, base: function_symbol): bool {
+    val fn = base.declaration
+    var candidate = this.names.get(record.name + "." + fn.spelling(fn.name))
+    while (candidate.has_value) {
+        val other = this.functions[candidate!!]
+        if (this.overrides_method(other, base)) return true
+        candidate = other.overload
+    }
+    return false
+}
+
+fun compilation.check_inherited_methods(record: record_symbol) {
+    val defaults = vector<function_symbol>()
+    for (item in this.functions) {
+        val fn = item.declaration
+        if (!fn.has_receiver || fn.constructor || fn.destructor || fn.extension || fn.hidden || fn.owner == record.name) continue
+        if (!this.subtype(record.name, fn.owner)) continue
+        if (this.local_method(record, item)) {
+            if (!fn.virtual_method) record.declaration.source.report(record.declaration.name.span, "method '" + fn.spelling(fn.name) + "' hides a non-virtual method")
+            continue
+        }
+        if (fn.abstract_method || !fn.virtual_method || !this.record(fn.owner)!!.declaration.contract) continue
+        for (other in defaults) {
+            if (!this.overrides_method(item, other)) continue
+            val owner = other.declaration.owner
+            if (this.subtype(owner, fn.owner) || this.subtype(fn.owner, owner)) continue
+            record.declaration.source.report(record.declaration.name.span, "ambiguous interface defaults for '" + fn.spelling(fn.name) + "'")
+        }
+        defaults.push_back(item)
+    }
+}

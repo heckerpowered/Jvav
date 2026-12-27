@@ -1,0 +1,174 @@
+import std.collections
+import std.io
+
+private fun llvm_function.emit_branch(condition: expression, yes: statement, no: statement?) {
+    val test = this.arm_value(condition)
+    val on_true = this.label()
+    val end = this.label()
+    val on_false = no.has_value ? this.label() : end
+    this.branch(test, on_true, on_false)
+    this.begin(on_true)
+    this.emit_statement(yes)
+    val falls_through = !this.current_block.empty()
+    this.jump(end)
+    if (no.has_value) {
+        this.begin(on_false)
+        this.emit_statement(no!!)
+        if (!falls_through && this.current_block.empty()) return
+        this.jump(end)
+    }
+    this.begin(end)
+}
+
+private fun llvm_function.emit_loop(condition: expression, body: statement, update: expression?, enter_once: bool) {
+    val test = this.label()
+    val iteration = this.label()
+    val step = update.has_value ? this.label() : test
+    val end = this.label()
+    this.jump(enter_once ? iteration : test)
+    this.begin(test)
+    val value = this.arm_value(condition)
+    this.branch(value, iteration, end)
+    this.begin(iteration)
+    this.loops.push_back(loop_targets(end, step, this.lifetime.locals.size(), this.lifetime.temps.size()))
+    this.emit_statement(body)
+    discard this.loops.pop_back()
+    this.jump(step)
+    if (update.has_value) {
+        this.begin(step)
+        discard this.emit_expression(update!!)
+        this.jump(test)
+    }
+    this.begin(end)
+}
+
+private fun llvm_function.emit_range(slot: usize, first: expression, limit: expression, closed: bool, body: statement) {
+    // Evaluate both bounds once, before introducing the read-only induction variable.
+    val start = this.emit_expression(first)
+    val end_value = this.emit_expression(limit)
+    this.store(slot, start)
+    val test = this.label()
+    val iteration = this.label()
+    val step = this.label()
+    val end = this.label()
+    this.jump(test)
+    this.begin(test)
+    val i = this.load(slot)
+    val compare = (signed_integer(first.result_type) ? "icmp s" : "icmp u") + (closed ? "le" : "lt")
+    val width = this.program.llvm_type(first.result_type)
+    val more = this.instruction(compare + " " + width + " " + i + ", " + end_value)
+    this.branch(more, iteration, end)
+    this.begin(iteration)
+    this.loops.push_back(loop_targets(end, step, this.lifetime.locals.size(), this.lifetime.temps.size()))
+    this.emit_statement(body)
+    discard this.loops.pop_back()
+    this.jump(step)
+    this.begin(step)
+    if (closed) {
+        // A closed range ending at INT_MAX must terminate even after continue.
+        val last = this.instruction("icmp eq " + width + " " + i + ", " + end_value)
+        val increment = this.label()
+        this.branch(last, end, increment)
+        this.begin(increment)
+    }
+    val next = this.instruction("add " + width + " " + i + ", 1")
+    this.store(slot, next)
+    this.jump(test)
+    this.begin(end)
+}
+
+fun llvm_function.emit_statement(node: statement) {
+    if (this.current_block.empty()) return
+    if (node.native_words.has_value) {
+        this.emit_native(node.native_words!!, false)
+        return
+    }
+    if (node.registers.has_value) {
+        this.emit_registers(node.registers!!)
+        return
+    }
+    if (node.expansion.has_value) {
+        val expanded = node.expansion!!.form
+        if (node.unrolled && expanded is statement_form.block) {
+            val done = this.label()
+            for (body in expanded.statements) {
+                val next = this.label()
+                this.loops.push_back(loop_targets(done, next, this.lifetime.locals.size(), this.lifetime.temps.size()))
+                this.emit_statement(body)
+                discard this.loops.pop_back()
+                this.jump(next)
+                this.begin(next)
+            }
+            this.jump(done)
+            this.begin(done)
+        } else this.emit_statement(node.expansion!!)
+        return
+    }
+    val temps = this.lifetime.temps.size()
+    val form = node.form
+    if (form is statement_form.block) {
+        val depth = this.lifetime.locals.size()
+        for (child in form.statements) this.emit_statement(child)
+        this.release_locals(depth)
+        this.lifetime.restore(depth)
+    } else if (form is statement_form.variable) {
+        if (node.pattern.has_value) {
+            this.store(node.local_slot, this.emit_expression(form.initializer))
+            for (item in node.pattern!!.projections) this.emit_statement(item)
+            this.release_temps(temps, true)
+            return
+        }
+        val value = node.alias ? this.reference(form.initializer) : this.acquire(form.initializer, this.emit_expression(form.initializer))
+        if (!node.alias && !node.global_slot.has_value && this.program.managed(form.initializer.result_type)) {
+            this.lifetime.locals.push_back(node.local_slot)
+        }
+        if (node.global_slot.has_value) this.write_value(format("@.binding.", node.global_slot!!), form.initializer.result_type, value)
+        else this.store(node.local_slot, value)
+    } else if (form is statement_form.evaluate) {
+        discard this.emit_expression(form.value)
+    } else if (form is statement_form.raise) {
+        this.emit_raise(form.value)
+    } else if (form is statement_form.attempt) {
+        this.emit_attempt(form.body, form.handlers)
+    } else if (form is statement_form.suspension) {
+        this.emit_yield(form.value)
+    } else if (form is statement_form.return_statement) {
+        val result = form.result
+        var value = ""
+        if (this.fn.constructor) value = this.current_receiver()
+        else if (result.has_value) {
+            if (this.symbol.declaration.returns_reference) value = this.reference(result!!)
+            else value = this.acquire(result!!, this.emit_expression(result!!))
+        }
+        this.release_temps(0, false)
+        this.release_locals(0)
+        if (this.program.serialized_heap(this.fn)) this.out.println("  call void @std.detail.native.unlock_heap()")
+        if (this.symbol.frame != frame_kind.ordinary) {
+            val word = this.frame_word(value, this.symbol.body_type)
+            this.out.println("  ret i64 ", word)
+        } else if (this.symbol.result_type == "void") this.out.println("  ret void")
+        else this.out.println("  ret ", this.program.return_type(this.symbol), " ", value)
+        this.current_block = ""
+    } else if (form is statement_form.branch) {
+        this.emit_branch(form.condition, form.yes, form.no)
+    } else if (form is statement_form.while_loop) {
+        this.emit_loop(form.condition, form.body, null, false)
+    } else if (form is statement_form.do_loop) {
+        this.emit_loop(form.condition, form.body, null, true)
+    } else if (form is statement_form.for_loop) {
+        this.emit_statement(form.initializer)
+        this.emit_loop(form.condition, form.body, form.update, false)
+    } else if (form is statement_form.iteration) {
+        this.emit_iteration(node, form.collection, form.body)
+    } else if (form is statement_form.range_loop) {
+        this.emit_range(node.local_slot, form.first, form.limit, form.closed, form.body)
+    } else if (form is statement_form.loop_jump) {
+        val loop = this.loops[this.loops.size() - 1]
+        if (node.break_slot.has_value && node.break_value.has_value) this.store(node.break_slot!!, this.arm_value(node.break_value!!))
+        else if (node.break_value.has_value) discard this.emit_expression(node.break_value!!)
+        this.release_temps(loop.temp_depth, false)
+        this.release_locals(loop.depth)
+        this.jump(node.anchor.kind == token_kind.break_keyword ? loop.on_break : loop.on_continue)
+    }
+    this.release_temps(temps, true)
+}

@@ -1,0 +1,6 @@
+class Person(var id: int)
+fun escape(p: view Person): Person {
+    val alias = p
+    return alias
+}
+fun main(): int = escape(Person(42)).id

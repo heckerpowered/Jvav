@@ -1,0 +1,9 @@
+unsafe fun sum(p: int*, count: usize): int unsafe requires __readable(p, count) {
+    var next: usize = 0
+    var result = 0
+    for (var i: usize = 0; i < count; i += 1) {
+        result += p[next]
+        next += 2
+    }
+    return result
+}

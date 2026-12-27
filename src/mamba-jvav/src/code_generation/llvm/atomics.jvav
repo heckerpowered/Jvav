@@ -1,0 +1,81 @@
+import std.collections
+import std.io
+import std.text
+
+private fun llvm_order(order: usize): string {
+    if (order == 0) return "monotonic"
+    if (order == 1) return "acquire"
+    if (order == 2) return "release"
+    if (order == 3) return "acq_rel"
+    return "seq_cst"
+}
+
+private fun llvm_function.atomic_operation(key: string, values: vector<string>, word: string, alignment: usize, order: usize, failure: usize): string {
+    val ordering = llvm_order(order)
+    if (key == "__fence") {
+        if (order != 0) this.out.println("  fence ", ordering)
+        return ""
+    }
+    val pointer = "ptr " + values[0]
+    val suffix = format(" ", ordering, ", align ", alignment)
+    if (key == "__atomic_load") return this.instruction("load atomic " + word + ", " + pointer + suffix)
+    val value = word + " " + values[1]
+    if (key == "__atomic_store") {
+        this.out.println("  store atomic ", value, ", ", pointer, suffix)
+        return ""
+    }
+    if (key == "__atomic_compare_exchange") {
+        val pair = this.instruction(format("cmpxchg ", pointer, ", ", value, ", ", word, " ", values[2], " ", ordering, " ", llvm_order(failure), ", align ", alignment))
+        return this.instruction("extractvalue { " + word + ", i1 } " + pair + ", 0")
+    }
+    val operation = key == "__atomic_exchange" ? "xchg" : string(key.slice(15, key.size()))
+    return this.instruction("atomicrmw " + operation + " " + pointer + ", " + value + suffix)
+}
+
+fun llvm_function.atomic_call(key: string, args: vector<expression>): string {
+    val values = vector<string>()
+    val compare = key == "__atomic_compare_exchange"
+    val order = args.size() - (compare ? 2 : 1)
+    val t = order == 0 ? "void" : pointed_type(args[0].result_type)
+    // LLVM requires byte-addressable storage even for a Jvav boolean.
+    val word = t == "bool" ? "i8" : this.program.llvm_type(t)
+    for (var i: usize = 0; i < args.size(); i += 1) {
+        val value = this.emit_expression(args[i])
+        if (i > 0 && i < order && t == "bool") values.push_back(this.instruction("zext i1 " + value + " to i8"))
+        else values.push_back(value)
+    }
+    val done = this.label()
+    val incoming = string_buffer()
+    val has_value = order != 0 && key != "__atomic_store"
+    var first = true
+    for (var success: usize = 0; success <= 4; success += 1) {
+        if (!valid_order(key, success, 0)) continue
+        val matches = this.instruction(format("icmp eq i32 ", values[order], ", ", success))
+        for (var failure: usize = 0; failure <= (compare ? 4 : 0); failure += 1) {
+            if (!valid_order(key, success, failure)) continue
+            val selected = this.label()
+            val next = this.label()
+            var condition = matches
+            if (compare) {
+                val failed = this.instruction(format("icmp eq i32 ", values[4], ", ", failure))
+                condition = this.instruction("and i1 " + matches + ", " + failed)
+            }
+            this.branch(condition, selected, next)
+            this.begin(selected)
+            val value = this.atomic_operation(key, values, word, storage_bytes(t), success, failure)
+            if (has_value) {
+                if (!first) incoming.print(", ")
+                incoming.print("[ ", value, ", %", selected, " ]")
+                first = false
+            }
+            this.jump(done)
+            this.begin(next)
+        }
+    }
+    this.out.println("  call void @llvm.trap()")
+    this.out.println("  unreachable")
+    this.begin(done)
+    if (!has_value) return ""
+    val result = this.instruction("phi " + word + " " + incoming.take())
+    return t == "bool" ? this.instruction("trunc i8 " + result + " to i1") : result
+}

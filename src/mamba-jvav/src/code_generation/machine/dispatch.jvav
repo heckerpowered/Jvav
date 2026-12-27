@@ -1,0 +1,121 @@
+import std.io
+
+// Polymorphic values keep the complete object as the receiver. A base
+// projection is needed for storage only, never for a virtual call.
+fun machine_module.emit_dispatch() {
+    functions.println("local .project object target")
+    functions.println("label test")
+    functions.println("zero object invalid")
+    functions.println("sub header object 24")
+    functions.println("load tag header 8")
+    functions.println("eq found tag target")
+    functions.println("zero found parent")
+    functions.println("return object")
+    functions.println("label parent")
+    functions.println("load object header")
+    functions.println("jump test")
+    functions.println("label invalid")
+    functions.println("trap")
+    functions.println("end")
+    this.dynamic_lifetime(false)
+    this.dynamic_lifetime(true)
+    for (var i: usize = 0; i < program.functions.size(); i += 1) {
+        val base = program.functions[i]
+        if (!base.declaration.virtual_method) continue
+        functions.print("local .virtual.", i, " self")
+        for (var k: usize = 0; k < base.declaration.parameters.size(); k += 1) functions.print(" a", k)
+        functions.println()
+        functions.println("sub header self 16")
+        functions.println("load tag header")
+        for (target in base.targets) {
+            val fn = program.functions[target.function_index].declaration
+            functions.println("eq selected tag ", target.type_index + 1)
+            functions.println("zero selected next", target.type_index)
+            functions.print("call result ", this.function_name(fn), " self")
+            for (var k: usize = 0; k < fn.parameters.size(); k += 1) functions.print(" a", k)
+            functions.println()
+            functions.println("return result")
+            functions.println("label next", target.type_index)
+        }
+        functions.println("trap")
+        functions.println("end")
+    }
+}
+
+private fun machine_module.dynamic_lifetime(destroy: bool) {
+    val prefix = destroy ? ".drop." : ".copy."
+    functions.println("local ", prefix, "dynamic object")
+    functions.println("zero object empty")
+    functions.println("sub header object 16")
+    functions.println("load tag header")
+    for (var i: usize = 0; i < program.records.size(); i += 1) {
+        val record = program.records[i]
+        if (!record.polymorphic || record.declaration.contract) continue
+        functions.println("eq selected tag ", i + 1)
+        functions.println("zero selected next", i)
+        functions.println("call result ", prefix, record.linkage, " object")
+        functions.println("return result")
+        functions.println("label next", i)
+    }
+    functions.println("trap")
+    functions.println("label empty")
+    functions.println("return 0")
+    functions.println("end")
+}
+
+fun machine_function.project(value: string, owner: string): string {
+    if (owner.empty() || !this.program.polymorphism || !this.program.record(owner)!!.polymorphic) return value
+    return this.op("call", format(".project ", value, " ", this.program.type_names[owner] + 1))
+}
+
+fun machine_function.type_test(value: string, from: string, to: string): string {
+    if (from == "exception") {
+        val first = this.program.error_base(to)
+        val last = this.program.error_last(to)
+        val offset = this.op("sub", format(value, " ", first))
+        return this.op("ule", format(offset, " ", last - first))
+    }
+    if (from == "object" && to != "object") return this.erased_test(value, to)
+    val target = this.program.record(to)
+    if (target.has_value && target!!.payload_owner == from) {
+        return this.op("eq", format(this.op("load", value), " ", target!!.payload_tag))
+    }
+    if (this.program.subtype(from, to)) return "1"
+    val info = this.program.record(from)
+    if (!info.has_value || !info!!.polymorphic) return "0"
+    val id = this.op("load", this.op("sub", value + " 16"))
+    var result = "0"
+    for (var i: usize = 0; i < this.program.records.size(); i += 1) {
+        val candidate = this.program.records[i]
+        if (candidate.declaration.contract || !this.program.subtype(candidate.name, to)) continue
+        val matches = this.op("eq", format(id, " ", i + 1))
+        result = this.op("or", result + " " + matches)
+    }
+    return result
+}
+
+fun machine_function.checked_cast(node: expression, value: string, from: string, to: string): string {
+    val matches = this.type_test(value, from, node.tested_type)
+    val good = this.label()
+    val bad = this.label()
+    val end = this.label()
+    val result = this.op("move", "0")
+    this.branch(matches, good, bad)
+    this.begin(good)
+    val converted = this.convert(value, node.tested_type, to)
+    this.out.println("move ", result, " ", converted)
+    this.jump(end)
+    this.begin(bad)
+    if (!node.checked) this.raise_code(format(library_error_code("bad_cast")!!))
+    else this.jump(end)
+    this.begin(end)
+    return result
+}
+
+fun machine_function.initialize_base(record: record_symbol) {
+    val call = this.symbol.declaration.super_call.has_value ? this.symbol.declaration.super_call : record.parent_initializer
+    if (!call.has_value) return
+    val base = this.arm_value(call!!)
+    val slot = this.op("sub", "self 24")
+    this.out.println("store ", slot, " ", base)
+}

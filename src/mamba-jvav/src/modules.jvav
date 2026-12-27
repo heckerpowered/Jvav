@@ -1,0 +1,414 @@
+import std.collections
+import std.io.filesystem
+import std.text
+
+fun parse_source(name: string, sources: mut vector<source_file>, output: mut declarations, conditions: compilation_conditions? = null, runtime: bool = false): bool {
+    try {
+        val source = source_file(name, file.read_text(name))
+        source.runtime_dependency = runtime
+        sources.push_back(source)
+        val stream = lex(source, conditions)
+        if (source.diagnostics.empty()) parser(stream).parse_into(output)
+        return source.diagnostics.empty()
+    } catch (file_error.invalid_encoding) {
+        return error("expected UTF-8 source in " + name)
+    } catch {
+        return error("cannot read input file " + name)
+    }
+}
+
+// Module segments come from parsed identifiers. A module can be a file or
+// the entry file in a directory of the same name.
+private fun module_file(root: string, name: string): string {
+    var relative = ""
+    var last: usize = 0
+    for (var i: usize = 0; i < name.size(); i += 1) {
+        if (name[i] == '.' && !name.slice(i, name.size()).starts_with(".extension")) {
+            relative += string(name.slice(last, i)) + "/"
+            last = i + 1
+        }
+    }
+    val leaf = string(name.slice(last, name.size()))
+    val base = root + "/" + relative + leaf
+    val file_name = base + ".jvav"
+    if (path(file_name).exists()) return file_name
+    val entry = base + "/" + leaf + ".jvav"
+    return path(entry).exists() ? entry : ""
+}
+
+// Multi-file modules share a namespace. Load all their declarations before
+// binding a use, regardless of which import first brought the module in.
+private fun module_parts(name: string): vector<string> {
+    val parts = vector<string>()
+    if (name == "std.intrinsic.aarch64") {
+        parts.push_back("intrinsic.aarch64.aarch64")
+        parts.push_back("intrinsic.aarch64.integer")
+        parts.push_back("intrinsic.aarch64.branch")
+        parts.push_back("intrinsic.aarch64.system")
+        parts.push_back("intrinsic.aarch64.memory")
+        parts.push_back("intrinsic.aarch64.floating")
+        parts.push_back("intrinsic.aarch64.atomic")
+        parts.push_back("intrinsic.aarch64.vector")
+    } else if (name == "std.detail.native") {
+        parts.push_back("detail.object")
+        parts.push_back("detail.object_posix")
+        parts.push_back("detail.async")
+        parts.push_back("detail.async_reactor")
+        if (host_darwin()) parts.push_back("detail.async_darwin")
+        else {
+            parts.push_back("detail.async_linux")
+            parts.push_back(host_x86_64() ? "detail.async_linux_x86_64" : "detail.async_linux_arm64")
+        }
+        parts.push_back("detail.coroutine")
+        parts.push_back("detail.bootstrap_frames")
+        parts.push_back("detail.async_executor")
+        parts.push_back("detail.async_process")
+        parts.push_back("detail.thread")
+    } else if (name == "std.collections") {
+        parts.push_back("collections.iterable")
+        parts.push_back("collections.vector")
+        parts.push_back("collections.maps")
+        parts.push_back("collections.tree")
+        parts.push_back("collections.queues")
+        parts.push_back("collections.list")
+        parts.push_back("collections.bit_set")
+    } else if (name == "std.concurrency.async") {
+        parts.push_back("concurrency.async")
+        parts.push_back("concurrency.scheduler")
+        parts.push_back("concurrency.async_sequence")
+        parts.push_back("concurrency.concurrent")
+        parts.push_back("concurrency.group")
+    } else if (name == "std.concurrency.thread") {
+        parts.push_back("concurrency.thread")
+        parts.push_back("concurrency.thread_pool")
+        parts.push_back("concurrency.parallel")
+        parts.push_back("concurrency.pool_posix")
+        parts.push_back(host_darwin() ? "concurrency.pool_darwin" : "concurrency.pool_linux")
+    } else if (name == "std.concurrency.thread.device") {
+        parts.push_back("concurrency.thread_device")
+        parts.push_back("concurrency.thread_posix")
+        parts.push_back(host_darwin() ? "concurrency.thread_darwin" : "concurrency.thread_linux")
+    } else if (name == "std.concurrency.sync") {
+        parts.push_back("concurrency.sync")
+        parts.push_back("concurrency.spin_mutex")
+    } else if (name == "std.concurrency.sync.device") {
+        parts.push_back("concurrency.sync_scope")
+        parts.push_back(host_darwin() ? "concurrency.sync_darwin" : "concurrency.sync_linux")
+    } else if (name == "std.network") {
+        parts.push_back("network.address")
+        parts.push_back("network.resolver")
+        parts.push_back("network.url")
+        parts.push_back("network.http")
+        parts.push_back("network.response")
+        parts.push_back("network.http_pool")
+        parts.push_back("network.certificates")
+        parts.push_back("network.stream")
+        parts.push_back("network.hpack")
+        parts.push_back("network.http_fields")
+        parts.push_back("network.http2")
+        parts.push_back("network.qpack")
+        parts.push_back("network.quic_packet")
+        parts.push_back("network.quic_session")
+        parts.push_back("network.quic_tls")
+        parts.push_back("network.quic_stream")
+        parts.push_back("network.quic_mtu")
+        parts.push_back("network.quic_ecn")
+        parts.push_back("network.quic_recovery")
+        parts.push_back("network.quic_negotiation")
+        parts.push_back("network.quic_path")
+        parts.push_back("network.quic")
+        parts.push_back("network.http3")
+        parts.push_back("network.alt_svc")
+        parts.push_back("network.http_transport")
+        parts.push_back("network.http_stream")
+        parts.push_back("network.server")
+        parts.push_back("network.http_server")
+        parts.push_back("network.router")
+        parts.push_back("network.client")
+    } else if (name == "std.network.udp") {
+        parts.push_back("network.udp.socket")
+        parts.push_back("network.udp.posix")
+    } else if (name == "std.network.websocket") {
+        parts.push_back("network.websocket.client")
+        parts.push_back("network.websocket.handshake")
+    } else if (name == "std.network.transport") {
+        parts.push_back("network.transport_posix")
+    } else if (name == "std.network.tls") {
+        parts.push_back("network.tls.state")
+        parts.push_back("network.tls.record")
+        parts.push_back("network.tls.hello")
+        parts.push_back("network.tls.retry")
+        parts.push_back("network.tls.handshake")
+        parts.push_back("network.tls.traffic")
+        parts.push_back("network.tls.authentication")
+        parts.push_back("network.tls.exchange")
+    } else if (name == "std.cryptography.primitives") {
+        parts.push_back("cryptography.primitives.primitives")
+    } else if (name == "std.cryptography.primitives.der") {
+        parts.push_back("cryptography.primitives.x509.der")
+    } else if (name == "std.cryptography.primitives.x509") {
+        parts.push_back("cryptography.primitives.x509.certificate")
+        parts.push_back("cryptography.primitives.x509.constraints")
+        parts.push_back("cryptography.primitives.x509.keys")
+        parts.push_back("cryptography.primitives.x509.path")
+        parts.push_back("cryptography.primitives.x509.pem")
+    } else if (name == "std.cryptography") {
+        parts.push_back("cryptography.bytes")
+        parts.push_back("cryptography.random")
+        parts.push_back("cryptography.hash")
+        parts.push_back("cryptography.mac")
+        parts.push_back("cryptography.aead")
+        parts.push_back("cryptography.keys")
+        parts.push_back("cryptography.ecdh")
+        parts.push_back("cryptography.verify")
+        parts.push_back("cryptography.ml_kem")
+        parts.push_back("cryptography.ml_dsa")
+    } else if (name == "std.cryptography.primitives.random.device") {
+        parts.push_back("cryptography.primitives.random_posix")
+        if (host_darwin()) parts.push_back("cryptography.primitives.random_darwin")
+    } else if (name == "std.network.tcp.device") {
+        parts.push_back("network.device")
+        parts.push_back("network.posix")
+        parts.push_back(host_darwin() ? "network.darwin" : "network.linux")
+    } else if (name == "std.network.tcp.events") {
+        parts.push_back("network.async_posix")
+    } else if (name == "std.network.host") {
+        parts.push_back(host_darwin() ? "network.host_darwin" : "network.host_linux")
+    } else if (name == "std.concurrency.atomic") {
+        parts.push_back("concurrency.atomic")
+        parts.push_back("concurrency.cell")
+    } else if (name == "std.concurrency.atomic.representation") {
+        parts.push_back("concurrency.atomic_word")
+    } else if (name == "std.memory") {
+        parts.push_back("memory.bytes")
+        parts.push_back("memory.representation")
+        parts.push_back("memory.indirect")
+        parts.push_back("memory.span")
+    } else if (name == "std.io") {
+        parts.push_back("io.io")
+        parts.push_back("io.transfer")
+        parts.push_back("io.streams")
+        parts.push_back("io.buffer.extension")
+        parts.push_back("io.print_buffer")
+        parts.push_back("io.scan")
+        parts.push_back("io.strings")
+        parts.push_back("io.scatter")
+    } else if (name == "std.io.compression") {
+        parts.push_back("io.compression.codec")
+        parts.push_back("io.compression.deflate")
+        parts.push_back("io.compression.inflate")
+        parts.push_back("io.compression.owned")
+    } else if (name == "std.io.archive") {
+        parts.push_back("io.archive.zip")
+        parts.push_back("io.archive.writer")
+        parts.push_back("io.archive.aes")
+        parts.push_back("io.archive.entropy")
+        parts.push_back("io.archive.files")
+        parts.push_back("io.archive.posix")
+        parts.push_back(host_darwin() ? "io.archive.darwin" : "io.archive.linux")
+    } else if (name == "std.io.filesystem") {
+        parts.push_back("io.filesystem.path")
+        parts.push_back("io.filesystem.file")
+        parts.push_back("io.filesystem.directory")
+    } else if (name == "std.io.filesystem.syntax") {
+        parts.push_back("io.filesystem.path_posix")
+    } else if (name == "std.io.filesystem.device") {
+        parts.push_back("io.filesystem.device")
+        parts.push_back("io.filesystem.posix")
+        if (host_darwin()) parts.push_back("io.filesystem.darwin")
+        else {
+            parts.push_back("io.filesystem.linux")
+            parts.push_back(host_x86_64() ? "io.filesystem.linux_x86_64" : "io.filesystem.linux_arm64")
+        }
+    } else if (name == "std.io.file.device") {
+        parts.push_back("io.file_device")
+    } else if (name == "std.detail.file") {
+        parts.push_back("detail.file_posix")
+        parts.push_back(host_darwin() ? "detail.file_darwin" : "detail.file_linux")
+    } else if (name == "std.io.device") {
+        parts.push_back("io.device")
+        parts.push_back("io.stream_device")
+        parts.push_back("io.vector")
+        parts.push_back("io.posix")
+    } else if (name == "std.system.posix") {
+        parts.push_back("system.posix.syscall")
+        val os = host_darwin() ? "darwin" : "linux"
+        val isa = host_x86_64() ? "x86_64" : "arm64"
+        parts.push_back("system.posix." + os + "_" + isa)
+    } else if (name == "std.text") {
+        parts.push_back("text.view")
+        parts.push_back("text.operations")
+        parts.push_back("text.concatenation")
+    } else if (name == "std.detail.binary") {
+        parts.push_back("serialization.streams")
+    } else if (name == "std.memory.buffer") {
+        parts.push_back("memory.buffer")
+    } else if (name == "std.memory.allocator") {
+        parts.push_back("memory.allocator")
+        parts.push_back("memory.default_terminate")
+        parts.push_back("memory.linear")
+    } else if (name == "std.memory.pages") {
+        parts.push_back("memory.pages_posix")
+    } else if (name == "std.io.terminal.device") {
+        parts.push_back("io.terminal_posix")
+        parts.push_back(host_darwin() ? "io.terminal_darwin" : "io.terminal_linux")
+    } else if (name == "std.text.ascii") {
+        parts.push_back("text.ascii_operations")
+    } else if (name == "std.text.decimal") {
+        parts.push_back("text.decimal_input")
+    } else if (name == "std.serialization") {
+        parts.push_back("serialization.record")
+    } else if (name == "std.system") {
+        parts.push_back("system.streams")
+        parts.push_back("system.environment")
+    } else if (name == "std.system.process") {
+        parts.push_back("system.process.process")
+        parts.push_back("system.process.streams")
+    } else if (name == "std.system.process.device") {
+        parts.push_back("system.process.posix")
+        parts.push_back(host_darwin() ? "system.process.darwin" : "system.process.linux")
+    } else if (name == "std.system.signal") {
+        parts.push_back("system.signal.signal")
+        parts.push_back("system.signal.posix")
+        parts.push_back(host_darwin() ? "system.signal.darwin" : "system.signal.linux")
+    } else if (name == "std.system.dynamic_library") {
+        parts.push_back("system.dynamic_library.library")
+        parts.push_back("system.dynamic_library.posix")
+    } else if (name == "std.system.host") {
+        parts.push_back("system.environment_posix")
+        parts.push_back(host_darwin() ? "system.environment_darwin" : "system.environment_linux")
+    } else if (name == "std.algorithm") {
+        parts.push_back("algorithm.algorithm")
+        parts.push_back("algorithm.ranges")
+        parts.push_back("algorithm.ordering")
+    } else if (name == "std.utility") {
+        parts.push_back("utility.utility")
+        parts.push_back("utility.hash")
+    } else if (name == "std.utility.uuid") {
+        parts.push_back("utility.uuid")
+        parts.push_back("utility.uuid_random")
+    } else if (name == "std.math") parts.push_back("math.integer")
+    else if (name == "std.format") parts.push_back("format.integer")
+    else if (name == "std.format.integer") parts.push_back("format.print")
+    else if (name == "std.time") {
+        parts.push_back("time.duration")
+        parts.push_back("time.instant")
+        parts.push_back("time.timestamp")
+        parts.push_back("time.stopwatch")
+        parts.push_back("time.calendar")
+    } else if (name == "std.time.clock") parts.push_back("time.posix")
+    else if (host_darwin() && name.starts_with("std.system.darwin.")) {
+        parts.push_back("system.darwin.headers." + string(name.slice(18, name.size())))
+    } else if (name.starts_with("std.system.posix.")) {
+#if target.darwin
+        parts.push_back("system.darwin.headers." + string(name.slice(17, name.size())))
+#else
+        parts.push_back("system.linux.headers." + string(name.slice(17, name.size())))
+#endif
+    }
+    else if (name.starts_with("std.") && !supported_import(name)) parts.push_back(string(name.slice(4, name.size())))
+    return parts
+}
+
+// Extensions live in one namespace and require a second module.
+// Either import order must make an extension available exactly once.
+private fun library_extension(root: string, loaded: mut hash_map<string, usize>, files: mut vector<string>, subject: string, part: string, owner: string = "std.io") {
+    if (!loaded.contains(owner) || !loaded.contains(subject) || loaded.contains(part)) return
+    val file_name = module_file(root, part)
+    if (file_name.empty()) return
+    loaded[part] = 1
+    files.push_back(file_name)
+}
+
+// The source-level declarations expose opaque handles. Their implementations
+// use object_header pointers and share only the external symbol names.
+private fun load_runtime(root: string, part: string, sources: mut vector<source_file>, output: mut declarations): bool {
+    val file_name = module_file(root, part)
+    if (file_name.empty()) return error("missing runtime " + part)
+    val start = output.functions.size()
+    if (!parse_source(file_name, sources, output, runtime: true)) return false
+    sources[sources.size() - 1].scope = "std." + part + ".runtime"
+    for (var i = start; i < output.functions.size(); i += 1) {
+        val fn = output.functions[i]
+        if (!fn.hidden && !fn.external) fn.linkage = fn.spelling(fn.name)
+    }
+    return true
+}
+
+fun resolve_modules(config: options, sources: mut vector<source_file>, output: mut declarations): bool {
+    val loaded = hash_map<string, usize>()
+    for (source in sources) if (!source.scope.empty()) loaded[source.scope] = 1
+    var success = true
+    for (var i: usize = 0; i < sources.size(); i += 1) {
+        val source = sources[i]
+        val count = source.default_hash_site.has_value ? source.imports.size() + 1 : source.imports.size()
+        for (var k: usize = 0; k < count; k += 1) {
+            val implicit = k == source.imports.size()
+            val name = implicit ? "std.utility" : source.imports[k]
+            if (loaded.contains(name)) continue
+            val files = vector<string>()
+            if (name.starts_with("std.")) {
+                for (part in module_parts(name)) {
+                    val found = module_file(config.library_path, part)
+                    if (!found.empty()) files.push_back(found)
+                }
+            } else {
+                for (root in config.module_paths) {
+                    val found = module_file(root, name)
+                    if (found.empty()) continue
+                    files.push_back(found)
+                    break
+                }
+            }
+            if (files.empty()) continue
+            loaded[name] = 1
+            if (name == "std.concurrency.thread") {
+                val settlement = module_file(config.library_path, "detail.settlement")
+                if (settlement.empty()) return error("missing shared object runtime")
+                if (!parse_source(settlement, sources, output, runtime: true)) success = false
+                val shared = module_file(config.library_path, "detail.object_concurrent")
+                if (shared.empty()) return error("missing shared object runtime")
+                if (!parse_source(shared, sources, output, runtime: true)) success = false
+            }
+            if (name == "std.io.file.device" && !load_runtime(config.library_path, "detail.file", sources, output)) success = false
+            if (name == "std.cryptography.storage" && !load_runtime(config.library_path, "detail.crypto", sources, output)) success = false
+            // Generated code also calls the native retain/release and frame
+            // entry points without an explicit source-level call.
+            val frames = name == "std.concurrency.async" || name == "std.concurrency.coroutine"
+            val regions = name == "std.io.file.device" || name == "std.cryptography.storage"
+            if ((frames || regions) && !loaded.contains("std.detail.native")) {
+                loaded["std.detail.native"] = 1
+                for (part in module_parts("std.detail.native")) {
+                    val runtime = module_file(config.library_path, part)
+                    if (runtime.empty()) return error("missing native runtime " + part)
+                    if (!parse_source(runtime, sources, output, runtime: true)) success = false
+                }
+            }
+            library_extension(config.library_path, loaded, files, "std.cryptography.primitives.field25519", "cryptography.primitives.field25519.extension", "std.cryptography.primitives")
+            library_extension(config.library_path, loaded, files, "std.cryptography.primitives.x25519", "cryptography.x25519.extension", "std.cryptography")
+            library_extension(config.library_path, loaded, files, "std.io.file", "io.file.extension")
+            library_extension(config.library_path, loaded, files, "std.io.filesystem", "io.filesystem.print.extension")
+            library_extension(config.library_path, loaded, files, "std.system.process", "system.process.print.extension")
+            library_extension(config.library_path, loaded, files, "std.io.compression", "io.compression.streams.extension")
+            if (loaded.contains("std.concurrency.async")) library_extension(config.library_path, loaded, files, "std.io.compression", "io.compression.async.extension")
+            library_extension(config.library_path, loaded, files, "std.time", "time.print.extension")
+            library_extension(config.library_path, loaded, files, "std.serialization.json", "serialization.print.extension")
+            library_extension(config.library_path, loaded, files, "std.io.buffer", "serialization.buffer.extension", "std.detail.binary")
+            library_extension(config.library_path, loaded, files, "std.concurrency.async", "io.async.extension")
+            if (loaded.contains("std.concurrency.async")) library_extension(config.library_path, loaded, files, "std.io.buffer", "io.async_buffer.extension")
+            library_extension(config.library_path, loaded, files, "std.network.tcp", "io.tcp.extension")
+            if (loaded.contains("std.concurrency.async")) library_extension(config.library_path, loaded, files, "std.network.tcp", "io.async_tcp.extension")
+            library_extension(config.library_path, loaded, files, "std.io.logging", "io.logging.extension")
+            library_extension(config.library_path, loaded, files, "std.io.terminal", "io.terminal.extension")
+            for (file_name in files) {
+                if (!parse_source(file_name, sources, output, config.conditions)) success = false
+                else if (sources[sources.size() - 1].scope == name || (file_name.ends_with(".extension.jvav") && loaded.contains(sources[sources.size() - 1].scope) && name.starts_with("std."))) sources[sources.size() - 1].library_module = name.starts_with("std.")
+                else {
+                    source.report(implicit ? source.default_hash_site!! : source.import_sites[k], "module '" + name + "' does not match " + file_name)
+                    success = false
+                }
+            }
+        }
+    }
+    return success
+}

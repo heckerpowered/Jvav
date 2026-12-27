@@ -1,0 +1,6 @@
+enum fault { miss }
+fun fail(): int { throw fault.miss }
+noexcept fun main(): int {
+    try { return fail() }
+    catch (error: fault) { throw error }
+}

@@ -1,0 +1,5 @@
+using Handler = (int?) -> int
+using Install = (Handler) -> int
+extern "C" fun register_callback(install: Install): int
+
+fun main(): int = 42

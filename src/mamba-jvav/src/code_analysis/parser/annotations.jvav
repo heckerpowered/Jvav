@@ -1,0 +1,71 @@
+import std.collections
+
+class annotation_use(val site: token, val name: string, val arguments: vector<expression>) {
+    mut var value: expression? = null
+}
+
+class annotation_group(val source: source_file) {
+    val items = vector<annotation_use>()
+    var test_data: test_attributes? = null
+    var repeatable = false
+    var primitive_marker = false
+    mut var checked = false
+}
+
+private fun parser.annotation_use_site(): annotation_use {
+    val site = this.expect(token_kind.identifier, "expected an annotation name")
+    var name = string(site.text(this.input.source.text))
+    while (this.accept(token_kind.dot)) {
+        val part = this.expect(token_kind.identifier, "expected the next part of the annotation name")
+        name += "." + string(part.text(this.input.source.text))
+    }
+    val args = vector<expression>()
+    if (this.accept(token_kind.open_parenthesis)) this.argument_list(args)
+    return annotation_use(site, name, args)
+}
+
+fun parser.annotations(): annotation_group? {
+    if (this.kind != token_kind.open_bracket) return null
+    val group = annotation_group(this.input.source)
+    val testing = this.input.source.imports_module("std.testing")
+    var test = false
+    var timeout_ms: usize = 0
+    var reason: string? = null
+    while (this.accept(token_kind.open_bracket)) {
+        do {
+            if (testing && this.accept_word("test")) {
+                if (test) this.fail("duplicate test annotation")
+                test = true
+                if (this.accept(token_kind.open_parenthesis)) {
+                    discard this.expect(token_kind.close_parenthesis, "expected ')' after test(")
+                }
+            } else if (testing && this.accept_word("timeout")) {
+                if (timeout_ms != 0) this.fail("duplicate timeout annotation")
+                discard this.expect(token_kind.open_parenthesis, "expected '(' after timeout")
+                val value = this.expect(token_kind.number, "expected a timeout in milliseconds")
+                timeout_ms = value.integer_value
+                if (timeout_ms == 0 || timeout_ms > 2147483647) this.fail("expected a positive timeout in milliseconds")
+                discard this.expect(token_kind.close_parenthesis, "expected ')' after timeout")
+            } else if (testing && this.accept_word("ignore")) {
+                if (reason.has_value) this.fail("duplicate ignore annotation")
+                reason = ""
+                if (this.accept(token_kind.open_parenthesis)) {
+                    if (this.kind != token_kind.close_parenthesis) {
+                        val value = this.expect(token_kind.string_literal, "expected an ignore reason")
+                        val text = value.text(this.input.source.text)
+                        if (text.size() < 2 || text[0] != '"') this.fail("expected an unprefixed string")
+                        reason = decode_string(text, 1)
+                        if (!reason.has_value) this.fail("invalid string escape")
+                    }
+                    discard this.expect(token_kind.close_parenthesis, "expected ')' after ignore")
+                }
+            } else if (this.accept_word("repeatable")) group.repeatable = true
+            else if (this.accept_word("primitive")) group.primitive_marker = true
+            else group.items.push_back(this.annotation_use_site())
+        } while (this.accept(token_kind.comma))
+        discard this.expect(token_kind.close_bracket, "expected ']' after annotations")
+    }
+    if (!test && (timeout_ms != 0 || reason.has_value)) this.fail("expected a test annotation")
+    if (test) group.test_data = test_attributes(timeout_ms, reason)
+    return group
+}

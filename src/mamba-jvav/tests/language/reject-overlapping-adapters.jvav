@@ -1,0 +1,9 @@
+import std.io
+import std.io.buffer
+import std.format.integer
+
+fun scan_twice() {
+    val input = memory_buffer(8)
+    var target = 0
+    discard try_scan(input, bin(ref target), hex(ref target))
+}

@@ -1,0 +1,232 @@
+import std.memory.buffer
+import std.collections
+import std.io
+import std.io.filesystem
+import std.system
+import std.system.process
+import std.text
+import std.utility.uuid
+
+private fun check_destination(output: string, sources: vector<source_file>): bool {
+    if (!path(output).exists()) return true
+    val info = file.info(output)
+    if (!info.is_file()) return error("output must be a regular file")
+    // The portable file API has no inode or file ID. Protect aliases, including
+    // hard links, by conservatively rejecting a byte-for-byte copy of an input.
+    for (source in sources) {
+        if (info.size != source.text.size()) continue
+        try {
+            if (file.read_text(output) == source.text) return error("output would overwrite an input file")
+        } catch (file_error.invalid_encoding) { return true }
+    }
+    return true
+}
+
+private fun link_libraries(tool: command, config: options) {
+    for (library in config.libraries) {
+        var name = library
+        if (library.starts_with("lib") && library.ends_with(".dylib") && library.size() > 9) name = string(library.slice(3, library.size() - 6))
+        else if (library.starts_with("lib") && library.ends_with(".so") && library.size() > 6) name = string(library.slice(3, library.size() - 3))
+        discard tool.arg("-l" + name)
+    }
+}
+
+private fun run_clang(input: string, image: string, config: options): bool {
+#if target.darwin
+    val compiler = command("/usr/bin/clang")
+    if (config.kind == output_kind.executable) {
+        // Darwin derives the ad-hoc signing identifier from the final filename.
+        // Keep the staging UUID out of the signature without giving up rename.
+        val name = config.output.starts_with("/") ? config.output : "./" + config.output
+        discard compiler.arg("-Xlinker").arg("-final_output").arg("-Xlinker").arg(name)
+    }
+#else
+    val compiler = command("clang")
+#endif
+    discard compiler.arg("-Wno-override-module").arg("-x").arg("ir")
+    if (config.kind == output_kind.object_file) discard compiler.arg("-c")
+    discard compiler.arg(input)
+    if (config.kind == output_kind.executable) link_libraries(compiler, config)
+    return compiler.arg("-o").arg(image).run().success
+}
+
+private fun create_file(name: string, text: string) {
+    val dest = file.create(name)
+    val written = print(dest, text)
+    val status = dest.close()
+    if (!written || status != 0) {
+        file.remove(name)
+        throw file_error.write_failed
+    }
+}
+
+private fun write_object_file(name: string, data: byte[]) {
+    val dest = file.create(name)
+    val written = write_all(dest, data.bytes)
+    val status = dest.close()
+    if (written.error != 0 || status != 0) {
+        file.remove(name)
+        throw file_error.write_failed
+    }
+}
+
+private fun link_machine(obj: string, image: string, config: options): bool {
+    val name = config.output.starts_with("/") ? config.output : "./" + config.output
+    val linker = command("/usr/bin/ld").arg("-arch").arg("arm64").arg("-syslibroot").arg(config.sysroot)
+        .arg("-platform_version").arg("macos").arg("13.0").arg("13.0").arg("-lSystem")
+        .arg("-final_output").arg(name).arg(obj)
+    link_libraries(linker, config)
+    return linker.arg("-o").arg(image).run().success
+}
+
+// Only an explicit --machine-assembler requests an external assembler.
+private fun run_external(input: string, image: string, config: options): bool {
+    val assemble = command(config.machine_assembler).arg("--assemble-bootstrap").arg(input).arg("-o")
+    if (config.kind == output_kind.object_file) return assemble.arg(image).run().success
+    val obj = input + ".o"
+    create_file(obj, "")
+    var success = false
+    try {
+        success = assemble.arg(obj).run().success && link_machine(obj, image, config)
+    } catch {
+        discard file.remove_if_exists(obj)
+        throw process_error.start_failed
+    }
+    file.remove(obj)
+    return success
+}
+
+// Reserve sibling paths exclusively. Only publish the requested file after
+// successful code generation, a successful close and (if needed) a successful link.
+private fun staging_path(output: string): string {
+    val parent = path(output).parent
+    return (parent / (".mamba-" + uuid_v4().to_string())).text
+}
+
+private fun publish_text(output: string, text: string): bool {
+    val temp = staging_path(output)
+    create_file(temp, text)
+    try {
+        file.replace(temp, output)
+        return true
+    } catch {
+        discard file.remove_if_exists(temp)
+        return error("cannot generate " + output)
+    }
+}
+
+private fun publish_native(config: options, code: string): bool {
+    val base = staging_path(config.output)
+    val input = base + (config.architecture_output ? ".o" : (config.machine_assembler.empty() ? ".ll" : ".masm"))
+    val image = base + ".out"
+    if (config.architecture_output) {
+        val data = word_assembler().assemble(code)
+        if (config.kind != output_kind.executable && config.output == "-") {
+            return write_all(stdout(), data.bytes).error == 0 && stdout().flush()
+        }
+        write_object_file(input, data)
+        if (config.kind != output_kind.executable) {
+            try {
+                file.replace(input, config.output)
+                return true
+            } catch {
+                discard file.remove_if_exists(input)
+                return error("cannot generate " + config.output)
+            }
+        }
+    } else create_file(input, code)
+    var has_image = false
+    var success = false
+    try {
+        create_file(image, "")
+        has_image = true
+        val generated = config.architecture_output ? link_machine(input, image, config) :
+            (config.machine_assembler.empty() ? run_clang(input, image, config) : run_external(input, image, config))
+        if (generated) {
+            if (config.output == "-") {
+                val data = file.read_bytes(image)
+                success = write_all(stdout(), data.bytes).error == 0 && stdout().flush()
+            } else {
+                file.replace(image, config.output)
+                has_image = false
+                success = true
+            }
+        }
+    } catch (process_error.start_failed) {
+        discard error(!config.architecture_output && config.machine_assembler.empty() ? "cannot start Clang" : "cannot start machine assembler or linker")
+    } catch {
+        discard error("cannot generate " + config.output)
+    }
+    if (has_image) discard file.remove_if_exists(image)
+    file.remove(input)
+    return success
+}
+
+fun write_manifest(name: string, program: compilation, sources: vector<source_file>): bool {
+    try {
+        if (!check_destination(name, sources)) return false
+        return publish_text(name, program.test_manifest())
+    } catch {
+        return error("cannot write test manifest " + name)
+    }
+}
+
+fun assemble_input(config: options): bool {
+    try {
+        val name = config.sources[0]
+        val source = source_file(name, file.read_text(name))
+        val inputs = vector<source_file>()
+        inputs.push_back(source)
+        if (config.output != "-" && !check_destination(config.output, inputs)) return false
+        return publish_native(config, source.text)
+    } catch (assembly_error.invalid) {
+        return error("invalid machine assembly")
+    } catch {
+        return error("cannot assemble " + config.sources[0])
+    }
+}
+
+fun write_declared_target(config: options, program: compilation, sources: vector<source_file>, target: target_architecture): bool {
+    try {
+        if (config.output != "-" && !check_destination(config.output, sources)) return false
+        val data = emit_declared_target(program, target, config.entry)
+        if (config.output == "-") return write_all(stdout(), data.bytes).error == 0 && stdout().flush()
+        val temporary = staging_path(config.output) + ".bin"
+        write_object_file(temporary, data)
+        try { file.replace(temporary, config.output) }
+        catch {
+            discard file.remove_if_exists(temporary)
+            return error("cannot replace " + config.output)
+        }
+        return true
+    } catch (target_error.missing_entry) { return error("unknown machine entry '" + config.entry + "'") }
+    catch (target_error.stack) { return error("operand stack overflow, underflow or type mismatch") }
+    catch (target_error.slots) { return error("machine slot out of range") }
+    catch (target_error.invalid_width) { return error("unsupported register or instruction width") }
+    catch (target_error.limit) { return error("machine expansion exceeded its execution limit") }
+    catch (target_error.missing_hook) { return error("missing machine hook or instruction") }
+    catch (encoding_error.assertion) { return error("machine instruction assertion failed") }
+    catch (file_error.write_failed) { return error("cannot write " + config.output) }
+    catch { return error("unsupported operation for machine target '" + target.name + "'") }
+}
+
+fun write_output(config: options, program: compilation, sources: vector<source_file>): bool {
+    try {
+        if (config.output != "-" && !check_destination(config.output, sources)) return false
+        val native = config.kind == output_kind.executable || config.kind == output_kind.object_file
+        val direct = config.kind == output_kind.machine_code || (native && (config.architecture_output || !config.machine_assembler.empty()))
+        val executable = config.kind == output_kind.executable || config.kind == output_kind.machine_code
+        val code = direct ? emit_machine(program, executable) : emit_llvm(program, executable)
+        if (native) return publish_native(config, code)
+        if (config.output == "-") return print(code) && stdout().flush()
+        return publish_text(config.output, code)
+    } catch (assembly_error.invalid) {
+        return error("invalid machine assembly")
+    } catch (assembly_error.frame_limit) {
+        return error("machine frame exceeds 32 KiB")
+    } catch (assembly_error.branch_range) {
+        return error("machine branch out of range")
+    } catch {
+        return error("cannot write output " + config.output)
+    }
+}

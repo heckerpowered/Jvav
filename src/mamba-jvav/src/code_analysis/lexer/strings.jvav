@@ -1,0 +1,64 @@
+import std.io
+import std.text
+import std.text.ascii
+
+fun code_unit(text: string_view, scalar: bool = false): int {
+    if (text.size() == 1 && text[0] <= 127) return text[0] as int
+    if (text.size() < 2 || text[0] != '\\') return -1
+    val c = text[1]
+    if (c == 'x' || c == 'u' || c == 'U') {
+        if (text.size() == 2 || (c == 'u' && text.size() != 6) || (c == 'U' && text.size() != 10)) return -1
+        var value = 0
+        for (var i: usize = 2; i < text.size(); i += 1) {
+            val digit = hex_value(text[i] as int)
+            if (digit < 0) return -1
+            value = value * 16 + digit
+            if (value > (scalar ? 0x10ffff : 255)) return -1
+        }
+        if (scalar && value >= 0xd800 && value <= 0xdfff) return -1
+        if (!scalar && c != 'x' && value > 127) return -1
+        return value
+    }
+    if (text.size() != 2) return -1
+    if (c == '0') return 0
+    if (c == 'a') return 7
+    if (c == 'b') return 8
+    if (c == 'f') return 12
+    if (c == 'n') return 10
+    if (c == 'r') return 13
+    if (c == 't') return 9
+    if (c == 'v') return 11
+    if (c == '\\' || c == '\'' || c == '"') return c as int
+    return -1
+}
+
+private fun append_scalar(output: string_buffer, value: int): bool {
+    // The buffer validates UTF-8 at the end of each print call.
+    if (value < 128) return output.print(value as char8)
+    val last = (128 | (value & 63)) as char8
+    if (value < 2048) return output.print((192 | (value >> 6)) as char8, last)
+    val third = (128 | ((value >> 6) & 63)) as char8
+    if (value < 65536) return output.print((224 | (value >> 12)) as char8, third, last)
+    val second = (128 | ((value >> 12) & 63)) as char8
+    return output.print((240 | (value >> 18)) as char8, second, third, last)
+}
+
+fun decode_string(text: string_view, start: usize): string? {
+    if (text.size() <= start) return null
+    if (text[0] == 'r') return string(text.slice(2, text.size() - 1))
+    val result = string_buffer()
+    var i = start
+    while (i < text.size() - 1) {
+        val begin = i
+        while (i + 1 < text.size() && i < text.size() && text[i] != '\\') i += 1
+        if (!result.print(text.slice(begin, i))) return null
+        if (i + 1 >= text.size()) break
+        val c = text[i + 1]
+        val count: usize = c == 'x' ? 4 : (c == 'u' ? 6 : (c == 'U' ? 10 : 2))
+        if (i + count >= text.size()) return null
+        val value = code_unit(text.slice(i, i + count), true)
+        if (value < 0 || !append_scalar(result, value)) return null
+        i += count
+    }
+    return result.take()
+}

@@ -1,0 +1,72 @@
+import std.collections
+import std.text
+
+private fun c_literal(value: expression): bool = value.form is expression_form.literal && value.anchor.kind == token_kind.string_literal && value.result_type == "view char8*"
+
+// C default argument promotions have already been applied by check_arguments.
+// Restrict the proof to conversions whose complete argument types are known.
+private fun binder.check_printf(args: vector<expression>): bool {
+    if (args.empty() || !c_literal(args[0])) return false
+    val text = args[0].text
+    var next: usize = 1
+    var i: usize = 0
+    while (i < text.size()) {
+        val c = text[i]
+        i += 1
+        if (c != '%') continue
+        if (i < text.size() && text[i] == '%') { i += 1; continue }
+        while (i < text.size() && (text[i] == '-' || text[i] == '+' || text[i] == ' ' || text[i] == '#' || text[i] == '0')) i += 1
+        while (i < text.size() && text[i] >= '0' && text[i] <= '9') i += 1
+        if (i < text.size() && text[i] == '.') {
+            i += 1
+            while (i < text.size() && text[i] >= '0' && text[i] <= '9') i += 1
+        }
+        var wide = false
+        if (i < text.size() && (text[i] == 'l' || text[i] == 'z')) {
+            wide = true
+            val length = text[i]
+            i += 1
+            if (length == 'l' && i < text.size() && text[i] == 'l') i += 1
+        }
+        if (i >= text.size() || next >= args.size()) {
+            this.report(args[0].anchor, "printf arguments do not match the format")
+            return true
+        }
+        val conversion = text[i]
+        i += 1
+        val arg = args[next]
+        val t = arg.result_type
+        var expected = ""
+        if (conversion == 'd' || conversion == 'i') expected = wide ? "int64" : "int"
+        else if (conversion == 'u' || conversion == 'o' || conversion == 'x' || conversion == 'X') expected = wide ? "uint64" : "uint32"
+        else if (wide) return false
+        else if (conversion == 'c') expected = "int"
+        else if (conversion == 's') {
+            if (!c_literal(arg)) return false
+            expected = "view char8*"
+        } else if (conversion == 'f' || conversion == 'e' || conversion == 'g') expected = "double"
+        else return false
+        if (t != expected) break
+        next += 1
+    }
+    if (i != text.size() || next != args.size()) {
+        this.report(args[0].anchor, "printf arguments do not match the format")
+    }
+    return true
+}
+
+fun binder.checked_header_call(fn: function_declaration, args: vector<expression>): bool {
+    val module = fn.source.scope
+    for (header in this.fn.source.c_headers) {
+        if (module != header || !fn.source.library_module) continue
+        if (module == "std.system.posix.stdio") {
+            if (fn.linkage == "printf") return this.check_printf(args)
+            if (fn.linkage == "puts") return args.size() == 1 && c_literal(args[0])
+        }
+        if (module == "std.system.posix.string") {
+            if (fn.linkage == "strlen") return args.size() == 1 && c_literal(args[0])
+            if (fn.linkage == "strcmp") return args.size() == 2 && c_literal(args[0]) && c_literal(args[1])
+        }
+    }
+    return false
+}

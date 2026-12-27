@@ -1,0 +1,7 @@
+import C "stdlib.h"
+import C "stdlib.h"
+import C "unistd.h"
+fun main(): int {
+    if (C.getpid() <= 0) return 1
+    return abs(-42)
+}

@@ -1,0 +1,64 @@
+import std.collections
+import std.io
+import std.text
+
+// Initialize imported modules before a variable can call into them. Mark
+// files on entry so cyclic imports cannot initialize a file twice.
+fun compilation.bind_module(source: source_file, input: declarations, initialized: mut hash_map<string, usize>) {
+    if (initialized.contains(source.path)) return
+    initialized[source.path] = 1
+    for (name in source.imports) {
+        for (dependency in input.sources) {
+            if (dependency.scope == name) this.bind_module(dependency, input, initialized)
+        }
+    }
+    for (init in input.initializers) if (init.source.path == source.path) this.bind_initializer(init)
+}
+
+// File bindings have private storage. The initializer functions preserve
+// input order independently of function lookup or return type inference.
+fun compilation.bind_initializer(init: initialization) {
+    val first = init.statements[0].anchor
+    val fn = function_declaration(init.source, first, vector<parameter>(), null,
+        statement(first, statement_form.block(init.statements)), false, "")
+    fn.hidden = true
+    fn.linkage = format(".initialize.", this.initializers.size())
+    val symbol = function_symbol(fn)
+    symbol.result_type = "void"
+    val context = binder(this, symbol, fn)
+    for (node in init.statements) {
+        val form = node.form
+        if (form is statement_form.variable) {
+            val name = fn.spelling(form.name)
+            val key = name + "@" + fn.source.path
+            if (this.global_names.contains(key) || this.names.contains(key)) context.report(form.name, "duplicate declaration of '" + name + "'")
+            val t = context.initializer_type(form.name, form.annotation, form.initializer)
+            node.global_slot = this.globals.size()
+            this.global_names[key] = this.globals.size()
+            val binding = local_symbol(name, t, node.anchor.kind == token_kind.var_keyword && !fixed_pointer_binding(form.annotation))
+            context.remember_initializer(binding, form.initializer, node.compile_time)
+            if (!node.file_private && !fn.source.scope.empty()) {
+                val qualified = fn.source.qualify(name)
+                if (this.global_names.contains(qualified)) context.report(form.name, "duplicate declaration of '" + qualified + "'")
+                this.global_names[qualified] = this.globals.size()
+            }
+            this.globals.push_back(binding)
+        } else discard context.bind_statement(node)
+    }
+    this.initializers.push_back(symbol)
+}
+
+fun binder.initializer_type(name: token, annotation: type_syntax?, initializer: expression): string {
+    if (annotation.has_value) this.prepare_type(annotation!!)
+    val delayed = annotation.has_value && this.program.depends_on_query(this.fn.source, annotation!!) &&
+        (this.symbol.result_type.empty() || this.fn.linkage.starts_with(".initialize."))
+    var result = annotation.has_value && !delayed ? this.program.resolve_type(this.fn.source, annotation!!) : ""
+    initializer.expected_type = result
+    val t = this.bind_expression(initializer)
+    if (delayed) this.program.delayed_checks.push_back(delayed_type_check(this.fn.source, annotation!!, t))
+    if (result.empty()) result = t
+    else this.require_type(initializer, t, result, "the initializer")
+    if (result == "null") this.report(name, "an untyped null requires an optional type")
+    if (result == "void") this.report(name, "a variable cannot have type void")
+    return result
+}

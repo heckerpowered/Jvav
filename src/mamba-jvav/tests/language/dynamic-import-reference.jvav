@@ -1,0 +1,10 @@
+struct record(var value: int)
+extern "C" dynamic import "jvav_missing.dylib!absent"
+fun missing(ref data: record): ref record ensures result from data else fallback
+fun fallback(ref data: record): ref record { return ref data }
+fun main(): int {
+    var item = record(41)
+    ref live = missing(ref item)
+    item.value = 42
+    return live.value
+}

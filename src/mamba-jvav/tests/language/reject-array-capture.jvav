@@ -1,0 +1,8 @@
+fun source(): () -> int {
+    val data = int[](2)
+    data[0] = 41
+    val read: () -> int = { data[0] + data[1] }
+    data[1] = 1
+    return read
+}
+fun main(): int = source()()

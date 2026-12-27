@@ -1,0 +1,15 @@
+class Base(val n: int) {
+    virtual fun score(x: int = 2): int = n + x
+}
+class Child(n: int) : Base(n) {
+    override fun score(x: int): int = n * x
+}
+fun main(): int {
+    val item: Base = Child(21)
+    for constexpr (method in typeof(item).methods) {
+        if constexpr (method.name == "score" && method.is_virtual) {
+            return method.invoke(item)
+        }
+    }
+    return 1
+}

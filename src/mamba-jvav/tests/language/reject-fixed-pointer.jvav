@@ -1,0 +1,8 @@
+using slot<T> = T* view
+using address<T> = slot<T>
+fun main(): int {
+    var n = 42
+    var p: address<int> = &n
+    p = null
+    return n
+}

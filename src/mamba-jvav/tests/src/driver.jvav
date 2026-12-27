@@ -1,0 +1,379 @@
+import std.collections
+import std.io
+import std.io.filesystem
+import std.memory
+import std.memory.buffer
+import std.serialization.json
+import std.system
+import std.system.process
+import std.testing
+import std.text
+import std.utility.uuid
+
+fun compiler(): string = environment.get("MAMBA_JVAV") ?: "mamba-jvav"
+private fun fixture(name: string): string = (environment.current_directory / "fixtures" / (name + ".jvav")).text
+
+fun sources(root: path, include_tests: bool = false): vector<string> {
+    val paths = vector<string>()
+    for (source in directory.enumerate_files(root.text, true)) {
+        if (source.extension == ".jvav" && (include_tests || !source.name.ends_with("_tests.jvav"))) paths.push_back(source.text)
+    }
+    return paths
+}
+
+fun link_object(obj: string, executable: string, sdk: string): process_output {
+    return command("/usr/bin/ld").arg("-arch").arg("arm64").arg("-syslibroot").arg(sdk)
+        .arg("-platform_version").arg("macos").arg("13.0").arg("13.0")
+        .arg("-lSystem").arg(obj).arg("-o").arg(executable).output()
+}
+
+fun compiler_command(program: string, direct: bool, sdk: string): command {
+    val cmd = command(program)
+    if (direct) discard cmd.arg("--architecture").arg("--sysroot").arg(sdk)
+    return cmd
+}
+
+private fun use_architecture(): bool = (environment.get("MAMBA_ARCHITECTURE") ?: "") == "1" ||
+    environment.get("MAMBA_MACHINE_ASSEMBLER").has_value
+
+private fun test_compiler(program: string): command {
+    if (!use_architecture()) return command(program)
+    val sdk = process.output("/usr/bin/xcrun", "--show-sdk-path")
+    assert_true(sdk.success)
+    return compiler_command(program, true, sdk.stdout.trim())
+}
+
+private fun add_sources(build: command, root: path) {
+    for (name in sources(root)) discard build.arg(name)
+}
+
+fun add_fixture(build: command, name: string) {
+    discard build.arg(fixture(name))
+    val src = environment.current_directory.parent / "src"
+    val analysis = src / "code_analysis"
+    if (name == "main") discard build.arg(fixture("math lib"))
+    if (name == "private-main") discard build.arg(fixture("private-lib"))
+    if (name == "lexer") {
+        discard build.arg((analysis / "source.jvav").text)
+        add_sources(build, analysis / "lexer")
+        discard build.arg((analysis / "parser" / "operators.jvav").text)
+    }
+    if (name == "frontend") {
+        add_sources(build, analysis)
+        add_sources(build, src / "code_generation")
+    }
+}
+
+// Each test launches the real driver in a fresh working directory so default
+// output paths cannot replace a source or collide with another test process.
+class workspace(val root: path) {
+    static fun create(): workspace {
+        val root = environment.temp_directory / ("mamba-test-" + uuid_v4().to_string())
+        root.create_directory()
+        return workspace(root)
+    }
+
+    ~workspace() {
+        try { directory.remove(root.text, true) }
+        catch { println(stderr(), "Could not remove test directory ", root.text) }
+    }
+
+    fun driver(): command = test_compiler(compiler()).working_directory(root.text)
+
+    fun run(program: string, name: string, expected: int, reference: bool = false) {
+        val output = (root / "program").text
+        val build = (reference ? command(program) : test_compiler(program)).working_directory(root.text)
+        // Match the C++ LLVM settings of compare.jvav, including when the
+        // fixture compiles the entire frontend and both emitters.
+        if (reference) discard build.arg("-O0")
+        add_fixture(build, name)
+        val result = build.arg("-o").arg(output).output()
+        if (!result.success) println(stderr(), result.stderr)
+        assert_true(result.success)
+        val executed = process.output(output)
+        assert_equals(expected, executed.exit_code)
+        assert_true(executed.stdout.empty() && executed.stderr.empty())
+        file.remove(output)
+    }
+}
+
+private fun run_case(name: string, expected: int) {
+    val work = workspace.create()
+    work.run(compiler(), name, expected)
+    val reference = environment.get("MAMBA_REFERENCE")
+    if (reference.has_value) work.run(reference!!, name, expected, true)
+}
+
+[test, timeout(60000)]
+fun multiple_sources() { run_case("main", 55) }
+
+[test, timeout(60000)]
+fun file_private_names_and_forward_fields() { run_case("private-main", 42) }
+
+[test, timeout(60000)]
+fun recursive_calls() { run_case("recursive", 120) }
+
+[test, timeout(60000)]
+fun nested_loops() { run_case("loops", 24) }
+
+[test, timeout(60000)]
+fun range_bounds_and_continue() { run_case("ranges", 8) }
+
+[test, timeout(60000)]
+fun short_circuit_and_nested_phi() { run_case("short-circuit", 42) }
+
+[test, timeout(60000)]
+fun integer_arithmetic() { run_case("numbers", 213) }
+
+[test, timeout(60000)]
+fun void_main() { run_case("void", 0) }
+
+[test, timeout(60000)]
+fun integer_entry_fallthrough() { run_case("implicit-main", 0) }
+
+[test, timeout(30000)]
+fun process_entry_and_library_abi() {
+    val work = workspace.create()
+    val library = work.driver().arg("--emit-llvm").arg(fixture("void")).arg("-o").arg("-").output()
+    assert_true(library.success && library.stdout.contains("define void @main()"))
+    val program = work.driver().arg("--emit-machine").arg(fixture("void")).arg("-o").arg("-").output()
+    assert_true(program.success && program.stdout.contains("export main argc argv"))
+    assert_true(program.stdout.contains("call status .jvav.main"))
+    val implicit = work.driver().arg("--emit-machine").arg(fixture("implicit-main")).arg("-o").arg("-").output()
+    assert_true(implicit.success && implicit.stdout.contains("return 0"))
+}
+
+[test, timeout(60000)]
+fun nested_error_propagation() { run_case("errors", 42) }
+
+[test, timeout(60000)]
+fun narrowed_enum_payloads() { run_case("variants", 42) }
+
+[test, timeout(60000)]
+fun collections_and_optional_fallback() { run_case("collections", 42) }
+
+[test, timeout(60000)]
+fun subscript_assignment_after_exception_or_growth() { run_case("updates", 42) }
+
+[test, timeout(60000)]
+fun stack_arguments_and_nested_buffer_output() { run_case("hosted", 42) }
+
+[test, timeout(120000)]
+fun compile_the_lexer() { run_case("lexer", 42) }
+
+[test, timeout(180000)]
+fun compile_the_frontend_and_emitter() { run_case("frontend", 42) }
+
+private fun compile_stage(program: string, files: vector<string>, output: path, emit_code: bool) {
+    val build = test_compiler(program).working_directory(output.parent.text)
+    for (name in files) discard build.arg(name)
+    if (emit_code) discard build.arg(use_architecture() ? "--emit-machine" : "--emit-llvm")
+    val result = build.arg("-o").arg(output.text).output()
+    if (!result.success) println(stderr(), result.stderr)
+    assert_true(result.success)
+    assert_true(output.info().size > 0)
+}
+
+#if target.darwin
+private fun same_executable(first: path, second: path): bool {
+    val a = first.read_bytes()
+    val b = second.read_bytes()
+    val left = a.bytes
+    val right = b.bytes
+    if (left.length != right.length) return false
+    for (var i: usize = 0; i < left.length; i += 1) {
+        if (left[i] != right[i]) return false
+    }
+    return true
+}
+#endif
+
+// Keep source order and final executable names fixed across generations.
+[test, timeout(300000)]
+fun bootstrap_compiler() {
+    val work = workspace.create()
+    val files = sources(environment.current_directory.parent / "src")
+    val second = work.root / "stage 2" / "mamba-jvav"
+    val third = work.root / "stage 3" / "mamba-jvav"
+    second.parent.create_directory()
+    third.parent.create_directory()
+    val direct = use_architecture()
+    val code = work.root / (direct ? "compiler.masm" : "compiler.ll")
+    compile_stage(compiler(), files, code, true)
+    val expected = code.read_text()
+    assert_true(expected.contains(direct ? "export main argc argv" : "define i32 @main("))
+    compile_stage(compiler(), files, second, false)
+    compile_stage(second.text, files, code, true)
+    val second_code = code.read_text()
+    if (second_code != expected) println(stderr(), "Stage 2 differs from the supplied compiler. Rebuild MAMBA_JVAV from the same sources.")
+    assert_true(second_code == expected)
+    compile_stage(second.text, files, third, false)
+    compile_stage(third.text, files, code, true)
+    val third_code = code.read_text()
+    if (third_code != second_code) println(stderr(), "Stage 3 emitted different code from Stage 2.")
+    assert_true(third_code == second_code)
+#if target.darwin
+    assert_true(same_executable(second, third))
+#endif
+    work.run(third.text, "main", 55)
+    work.run(third.text, "errors", 42)
+}
+
+[test, timeout(120000)]
+fun compiler_runs_its_own_unit_tests() {
+    val work = workspace.create()
+    val runner = work.root / "unit tests"
+    val manifest = work.root / "tests.json"
+    val build = work.driver().arg("--test-manifest").arg(manifest.text).arg("-o").arg(runner.text)
+    for (source in sources(environment.current_directory.parent / "src", true)) discard build.arg(source)
+    val result = build.output()
+    if (!result.success) println(stderr(), result.stderr)
+    assert_true(result.success)
+    val suite = json.parse(manifest.read_text())
+    assert_true(suite.size >= 11)
+    for (var i: usize = 0; i < suite.size; i += 1) {
+        val item = suite.object(i)
+        if (item.contains("ignore")) continue
+        val test = command(runner.text).arg(format(i)).output()
+        if (!test.success) println(stderr(), item.get<string>("name"), " failed: ", test.stderr)
+        assert_true(test.success)
+    }
+}
+
+[test, timeout(30000)]
+fun test_manifest_and_selectors() {
+    val work = workspace.create()
+    val runner = work.root / "runner"
+    val manifest = work.root / "tests.json"
+    val source = fixture("test-entry")
+    assert_true(work.driver().arg(source).arg("--test-manifest").arg(manifest.text).run().success)
+    val suite = json.parse(manifest.read_text())
+    assert_true(suite.size == 3)
+    assert_equals("succeeds", suite.object(0 as usize).get<string>("name"))
+    assert_equals(750, suite.object(0 as usize).get<int>("timeout"))
+    assert_equals("quoted \"reason\" · 原因", suite.object(1 as usize).get<string>("ignore"))
+    assert_true(work.driver().arg(source).arg("--test-manifest").arg(manifest.text).arg("-o").arg(runner.text).run().success)
+    assert_equals(0, command(runner.text).arg("0").run().exit_code)
+    assert_equals(1, command(runner.text).arg("2").run().exit_code)
+    assert_equals(2, command(runner.text).arg("3").run().exit_code)
+    assert_equals(2, command(runner.text).arg("0x").run().exit_code)
+    assert_equals(2, command(runner.text).run().exit_code)
+    assert_false(work.driver().arg(source).arg("--test-manifest").arg(source).output().success)
+    assert_false(work.driver().arg(source).arg("--test-manifest").arg("out").arg("-o").arg("out").output().success)
+}
+
+[test, timeout(30000)]
+fun check_and_output_modes() {
+    val work = workspace.create()
+    val main_path = fixture("main")
+    val library = fixture("math lib")
+    val check = work.driver().arg(main_path).arg(library).output()
+    assert_true(check.success && check.stdout.empty() && check.stderr.empty())
+    val ir = work.driver().arg("--emit-llvm").arg(main_path).arg(library).arg("-o").arg("-").output()
+    assert_true(ir.success && ir.stdout.contains("define i32 @sum(") && ir.stdout.contains("call i32 @sum(i32 10)"))
+    assert_true(work.driver().arg("--emit-llvm").arg(main_path).arg(library).run().success)
+    assert_true((work.root / "main.ll").read_text() == ir.stdout)
+    assert_true(work.driver().arg("-c").arg(library).run().success)
+    assert_true((work.root / "math lib.o").info().size > 0)
+    val object = work.driver().arg("-c").arg(library).arg("-o").arg("-").output()
+    assert_true(object.success && object.stdout_bytes.length > 0)
+    (work.root / "-input.jvav").write_text("fun f() = 1")
+    assert_true(work.driver().arg("--emit-llvm").arg("-o").arg("named.ll").arg("--").arg("-input.jvav").run().success)
+}
+
+#if target.darwin
+[test, timeout(30000)]
+fun built_in_assembler_and_failed_publication() {
+    val work = workspace.create()
+    val source = fixture("hosted")
+    val assembly = work.root / "sample.masm"
+    val object = work.root / "sample.o"
+    val program = compiler()
+    assert_true(command(program).arg("--emit-machine").arg(source).arg("-o").arg(assembly.text).run().success)
+    assert_true(command(program).arg("--assemble-bootstrap").arg(assembly.text).arg("-o").arg(object.text).run().success)
+    val expected = object.read_bytes()
+    assert_true(expected.length > 552)
+    val stream = command(program).arg("--assemble-bootstrap").arg(assembly.text).arg("-o").arg("-").output()
+    val contents = expected.bytes
+    val emitted = stream.stdout_bytes.bytes
+    assert_true(stream.success && emitted.length == contents.length)
+    for (var i: usize = 0; i < contents.length; i += 1) {
+        assert_equals(contents[i], emitted[i])
+    }
+    assembly.write_text(format("local broken", '\n', "jump absent", '\n', "end", '\n'))
+    val failed = command(program).arg("--assemble-bootstrap").arg(assembly.text).arg("-o").arg(object.text).output()
+    assert_equals(1, failed.exit_code)
+    assert_true(failed.stderr.contains("invalid machine assembly"))
+    assert_equals(contents.length as uint64, object.info().size)
+}
+#endif
+
+[test, timeout(30000)]
+fun invalid_options_and_unreadable_sources() {
+    val work = workspace.create()
+    assert_true(work.driver().output().stderr.contains("no input files"))
+    assert_true(work.driver().arg("-o").output().stderr.contains("missing path after -o"))
+    assert_true(work.driver().arg("-c").arg("--emit-llvm").output().stderr.contains("choose one output format"))
+    assert_true(work.driver().arg("--unknown").output().stderr.contains("unknown option"))
+    val invalid: uint8[2] = { 0xc0, 0x80 }
+    (work.root / "invalid.jvav").write_bytes(span<view uint8>(invalid))
+    val result = work.driver().arg("missing.jvav").arg("invalid.jvav").output()
+    assert_equals(1, result.exit_code)
+    assert_true(result.stdout.empty())
+    assert_true(result.stderr.contains("cannot read input file missing.jvav"))
+    assert_true(result.stderr.contains("expected UTF-8 source in invalid.jvav"))
+}
+
+[test, timeout(30000)]
+fun command_line_conditions_are_local_to_each_source() {
+    val work = workspace.create()
+    val first = work.root / "first.jvav"
+    val second = work.root / "second.jvav"
+    first.write_text("#define local 5\n#undef GLOBAL\nfun base(): int = 41\n")
+    second.write_text("#if !defined(local) && GLOBAL && release_flag && !target.debug && flavor == \"quick\"\nfun main(): int = base() + 1\n#else\n#error missing flags\n#endif\n")
+    val result = work.driver().arg("--define").arg("release_flag=target.release").arg("--release").arg("--define").arg("GLOBAL").arg("--define").arg("flavor=\"quick\"").arg(first.name).arg(second.name).output()
+    assert_true(result.success && result.stdout.empty() && result.stderr.empty())
+    val duplicate = work.driver().arg("--define").arg("GLOBAL").arg("--define").arg("GLOBAL=false").arg(first.name).output()
+    assert_true(duplicate.exit_code == 1 && duplicate.stderr.contains("Compilation condition 'GLOBAL' is already defined"))
+}
+
+[test, timeout(30000)]
+fun warnings_allow_output_and_template_errors_point_to_the_argument() {
+    val work = workspace.create()
+    val source = work.root / "diagnostic.jvav"
+    source.write_text("fun f(): int {\n    return 42\n    return 7\n}\n")
+    val warning = work.driver().arg("--emit-llvm").arg(source.name).arg("-o").arg("-").output()
+    assert_true(warning.success && warning.stdout.contains("define i32 @f("))
+    assert_true(warning.stderr.contains("diagnostic.jvav:3:5: warning: unreachable code"))
+
+    source.write_text("fun f(x: int): int { val n = if (true) (x + 1) else 0; return n }\n")
+    val nested = work.driver().arg(source.name).output()
+    assert_true(nested.success && nested.stderr.empty())
+
+    source.write_text("fun check<T>(item: T) { constexpr { assert(false, \"{function} cannot use {type} at {position}\", item) } }\nfun main() { check(1) }\n")
+    val failure = work.driver().arg(source.name).output()
+    assert_equals(1, failure.exit_code)
+    assert_true(failure.stdout.empty() && failure.stderr.contains("diagnostic.jvav:2:20: error: check cannot use int at 1"))
+}
+
+[test, timeout(30000)]
+fun diagnostics_report_byte_columns_and_keep_previous_output() {
+    val work = workspace.create()
+    val input = work.root / "input.jvav"
+    val saved = work.root / "saved.ll"
+    saved.write_text("unchanged")
+    input.write_text(format("/* a", '\r', '\n', " b */", '\r', '\n', "fun f() = @"))
+    val failure = work.driver().arg("--emit-llvm").arg(input.name).arg("-o").arg(saved.name).output()
+    assert_equals(1, failure.exit_code)
+    assert_true(failure.stdout.empty() && failure.stderr.contains("input.jvav:3:11: error: invalid character"))
+    assert_true(saved.read_text() == "unchanged")
+    val original = "fun f(): int = 42"
+    input.write_text(original)
+    assert_false(work.driver().arg("--emit-llvm").arg(input.name).arg("-o").arg(input.text).output().success)
+    assert_true(input.read_text() == original)
+    assert_false(work.driver().arg(input.name).arg("-o").arg(saved.name).output().success)
+    assert_true(saved.read_text() == "unchanged")
+    assert_true(work.driver().arg("--emit-llvm").arg(input.name).arg("-o").arg(saved.name).run().success)
+    assert_true(saved.read_text().contains("@f("))
+    for (item in directory.enumerate(work.root.text)) assert_false(item.name.starts_with(".mamba-"))
+}

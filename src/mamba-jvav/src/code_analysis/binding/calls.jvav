@@ -1,0 +1,621 @@
+import std.collections
+import std.io
+import std.text
+
+fun binder.bind_function(node: expression, first: usize, args: vector<expression>): string {
+    this.bind_arguments(first, args)
+    val selected = this.resolve_overload(node, first, args)
+    if (!selected.has_value) return "<error>"
+    return this.bind_selected(node, selected!!, args)
+}
+
+fun binder.bind_selected(node: expression, index: usize, args: vector<expression>, reflected: bool = false, vector_factory: bool = false): string {
+    val target = this.program.functions[index]
+    if (target.declaration.constant_origin.has_value && !this.probing && !this.inactive && !this.fn.constant_origin.has_value) {
+        val selected = this.specialize_constants(index, args)
+        if (!selected.has_value) return "<error>"
+        if (selected!! != index) return this.bind_selected(node, selected!!, args, reflected)
+    }
+    if (target.lazy_body) this.program.resolve_result(target)
+    if (!target.declaration.asynchronous && !target.declaration.yielding) this.program.calls.push_back(call_edge(this.effects, target.errors))
+    val fn = target.declaration
+    val name = fn.qualified_name()
+    if (fn.dynamic_link.has_value && fn.dynamic_link!!.optional && !node.resolved_slot.has_value) {
+        this.report(node.anchor, "an optional import requires a conditional call")
+    }
+    if (fn.deleted) this.report(node.anchor, "use of deleted function '" + name + "'")
+    var unsafe_call = fn.dangerous
+    val allocation = fn.allocator_operation()
+    if (allocation == "allocate" || allocation == "try_allocate") {
+        if (!this.inactive && !this.probing) this.symbol.behavior.allocates = true
+    }
+    // A safe release needs the allocation's original address and count.
+    // Validate those together once all forwarding bodies are bound.
+    if (allocation == "deallocate") unsafe_call = false
+    if (fn.external) {
+        if (pointer_type(target.result_type)) unsafe_call = true
+        for (param in target.locals) if (pointer_type(param.value_type)) unsafe_call = true
+    }
+    if (!vector_factory && !(reflected && this.unsafe_depth > 0) && (fn.hidden || fn.restricted) && !fn.file_private &&
+        !this.can_access(fn.source, fn.owner, fn.restricted, fn.friends)) {
+        this.report(node.anchor, "inaccessible function '" + name + "'")
+    }
+    node.yields_address = fn.returns_reference
+    node.writable_result = fn.writable_result
+    node.binding = reference_kind.function_call
+    if (fn.external && fn.returns_reference && !fn.origin.has_value && !this.fn.dangerous && this.unsafe_depth == 0) {
+        this.report(node.anchor, "external function does not specify the source of the returned reference")
+    }
+    node.symbol = index
+    if (fn.overrides) this.program.inherit_defaults(target)
+    this.check_arguments(node, target, args)
+    this.check_argument_borrows(node, target, args)
+    if (!fn.preconditions.empty()) this.check_call_bounds(node, target, args)
+    if (unsafe_call && fn.external && !fn.dangerous && this.checked_header_call(fn, args)) unsafe_call = false
+    if (unsafe_call || !fn.postconditions.empty()) this.apply_contract(node, fn, args, unsafe_call)
+    if (fn.external && (fn.source.scope == "std.io" || fn.source.scope == "std.detail.string_storage") && fn.spelling(fn.name) == "jvav_string_storage") {
+        node.binding = reference_kind.intrinsic
+        node.text = "string_storage"
+    }
+    if (fn.external && fn.source.scope == "std.io.buffer" && fn.spelling(fn.name) == "jvav_io_storage") {
+        node.binding = reference_kind.intrinsic
+        node.text = "io_storage"
+    }
+    if (span_type(target.result_type) && fn.result.has_value) node.readonly_span = fn.result!!.readonly_elements()
+    if (fn.mutable_receiver && fn.has_receiver) {
+        val call = node.form
+        if (call is expression_form.call) {
+            val method = call.callee.form
+            if (method is expression_form.member && method.receiver.is_location() && !this.writable(method.receiver)) {
+                this.report(node.anchor, "a mutating method requires a writable receiver")
+            }
+        }
+    }
+    if (fn.has_receiver && fn.source.scope == "std.concurrency.atomic") this.atomic_method_order(node, fn, args)
+    if (this.probing && !target.result_type.empty()) return target.result_type
+    if (target.lazy_body || this.querying_errors) this.program.bind_body(target)
+    if (target.result_type.empty()) {
+        if (target.state == binding_state.binding) {
+            val witness = target.return_witness(target.declaration.body)
+            if (!witness.empty()) {
+                target.result_type = witness
+                return witness
+            }
+            this.report(node.anchor, "cannot deduce the return type of '" + name + "' through this recursive call")
+            return "<error>"
+        }
+        this.program.bind_body(target)
+    }
+    this.apply_view_effects(node, target, args)
+    this.apply_vector_effects(node, target, args)
+    if (!allocation.empty() || pointer_type(target.result_type)) this.symbol.tracks_storage = true
+    this.record_call(node, target, args)
+    if (fn.constant_function && target.state != binding_state.binding) {
+        this.program.bind_body(target)
+        val frame = constant_frame(this.program, constant_budget(), fn.immediate)
+        if (fn.immediate) frame.caller = this.symbol
+        val value = frame.invoke(target, node, args)
+        if (value.has_value && value!!.form !is expression_form.array_literal && value!!.form !is expression_form.constant_optional && value!!.binding != reference_kind.function_value) discard node.copy_constant(value!!)
+        if (!value.has_value && fn.immediate && frame.budget.runtime_input && !this.fn.constant_origin.has_value && !this.probing) {
+            this.report(node.anchor, "call to consteval function '" + name + "' must complete at compile time")
+        }
+    }
+    return target.result_type
+}
+
+fun binder.intrinsic(node: expression, key: string, result: string, args: vector<expression>,
+    first: string = "", second: string = ""): string {
+    node.binding = reference_kind.intrinsic
+    node.text = key
+    if (!this.inactive && (key == "collection" || key == "allocate" || key == "push_back" || key == "insert" || key == "reserve")) this.symbol.behavior.allocates = true
+    val count: usize = first.empty() ? 0 : (second.empty() ? 1 : 2)
+    if (args.size() != count) {
+        this.report(node.anchor, "wrong number of arguments to '" + key + "'")
+        return "<error>"
+    }
+    if (count > 0) {
+        args[0].expected_type = first
+        val t = this.bind_expression(args[0])
+        if (key != "write_all" || (t != "output_file" && t != "std.system.stream")) this.require_type(args[0], t, first, "the first argument")
+    }
+    if (count > 1) args[1].expected_type = second
+    if (count > 1) this.require_type(args[1], this.bind_expression(args[1]), second, "the second argument")
+    return result
+}
+
+private fun binder.slice_call(node: expression, args: vector<expression>, t: string, span: bool): string {
+    val names = vector<string>()
+    names.push_back(span ? "offset" : "first")
+    names.push_back(span ? "count" : "end")
+    val order = argument_order()
+    order.arrange(names, args)
+    if (!order.error.empty()) this.report(node.anchor, order.error)
+    node.arguments_in_order = order.indices
+    return this.intrinsic(node, span ? "subspan" : "slice", t, args, "uint64", "uint64")
+}
+
+private fun binder.simple_output(name: string, args: vector<expression>): bool {
+    var first = true
+    for (arg in args) {
+        val t = this.bind_expression(arg)
+        if (!integer_type(t) && !narrow_text(t) && t != "bool" &&
+            !(first && name != "format" && (t == "stream" || t == "std.system.stream" || t == "output_file"))) return false
+        first = false
+    }
+    return true
+}
+
+private fun binder.output_call(node: expression, key: string, args: vector<expression>): string {
+    node.binding = reference_kind.intrinsic
+    node.text = key
+    var first = true
+    for (arg in args) {
+        val t = this.bind_expression(arg)
+        if (first && (key == "print" || key == "println") && (t == "stream" || t == "std.system.stream" || t == "output_file")) {
+            first = false
+            continue
+        }
+        first = false
+        if (t != "<error>" && !integer_type(t) && !text_type(t) && t != "bool") {
+            this.report(arg.anchor, "cannot format a value of type '" + t + "'")
+        }
+    }
+    return key == "format" ? "string" : "bool"
+}
+
+private fun binder.method(node: expression, callee: expression, receiver: expression, args: vector<expression>, name: string, types: vector<type_syntax>): string {
+    if (receiver.form is expression_form.name && this.fn.spelling(receiver.anchor) == "file" &&
+        !this.lookup("file").has_value && this.fn.source.imports_module("std.io.filesystem") && !this.program.known_type("std.io.filesystem.file")) {
+        return this.file_call(node, name, args)
+    }
+    val variant = this.generic_variant(node, receiver, name, args)
+    if (!variant.empty()) return variant
+    val method_types = vector<type_syntax>()
+    val inferred = this.static_template_owner(receiver, name, types, args, method_types)
+    val owner = inferred.empty() ? this.static_receiver(receiver) : inferred
+    if (!owner.empty()) {
+        val static_fn = this.program.find_function(this.fn.source, owner + "." + name)
+        if (static_fn.has_value && this.program.functions[static_fn!!].declaration.is_static) return this.bind_function(node, static_fn!!, args)
+        val specialized = this.template_call(node, name, inferred.empty() ? types : method_types, args, owner, true)
+        if (!specialized.empty()) return specialized
+        val record = this.program.record(owner)
+        if (record.has_value && record!!.declaration.kind == record_kind.enumeration) {
+            return this.bind_variant(node, record!!, args)
+        }
+    }
+    if (receiver.form is expression_form.name && !this.lookup(this.fn.spelling(receiver.anchor)).has_value) {
+        val owner_name = this.fn.spelling(receiver.anchor)
+        if (owner_name == "C" && !this.fn.source.c_headers.empty() && !this.value_receiver(owner_name)) {
+            for (header in this.fn.source.c_headers) {
+                val imported = this.program.names.get(header + "." + name)
+                if (imported.has_value) return this.bind_function(node, imported!!, args)
+            }
+            this.report(node.anchor, "unknown C function '" + name + "'")
+            return "<error>"
+        }
+        val named = this.program.names.get(owner_name + "." + name)
+        if (named.has_value && this.program.functions[named!!].declaration.owner.empty()) return this.bind_function(node, named!!, args)
+        if (owner.empty() && !this.value_receiver(owner_name)) {
+            for (module in this.fn.source.imports) {
+                if (!module.ends_with("." + owner_name)) continue
+                val imported = this.program.names.get(module + "." + name)
+                if (imported.has_value && this.program.functions[imported!!].declaration.owner.empty()) return this.bind_function(node, imported!!, args)
+            }
+        }
+    }
+    val t = this.member_receiver(receiver, name, false)
+    if (t == "<error>") return t
+    if (name == "for_each" && args.size() == 1 && (vector_type(t) || array_type(t) || span_type(t))) {
+        val inline_result = this.inline_iteration(node, receiver, args[0])
+        if (!inline_result.empty()) return inline_result
+    }
+    val narrowed = this.variant_method(node, receiver, name, args)
+    if (!narrowed.empty()) return narrowed
+    if (t == "<type>" && receiver.metadata.has_value) return this.reflect_call(node, receiver.metadata!!, name, types, args)
+    val field = this.program.field_owner(t, name, false)
+    if (field.has_value) {
+        val ft = field!!.fields[field_index(field!!.fields, name)!!].value_type
+        if (callable(ft) || (optional_type(ft) && callable(optional_element(ft))) ||
+            this.program.find_method(this.fn.source, ft, "operator()").has_value) {
+            callee.result_type = this.bind_member(callee, receiver, false)
+            return this.indirect_call(node, callee, args)
+        }
+    }
+    if (t == "std.system.stream" && name == "flush") return this.host_method(node, t, name, args)
+    // The library declarations for these operations are empty. The backend
+    // starts or ends an element lifetime at the supplied address.
+    if ((name == "destroy_at" || name == "construct_at") && t.starts_with("std.memory.allocator.allocator<")) {
+        val owner = this.program.record(t)
+        if (owner.has_value && owner!!.declaration.source.library_module) {
+            val element = owner!!.type_arguments[0]
+            if (this.unsafe_depth == 0 && !this.fn.dangerous) this.report(node.anchor, "call requires an unsafe context")
+            if (name == "destroy_at") return this.intrinsic(node, name, "void", args, element + "*")
+            this.check_heap_element(node.anchor, element)
+            return this.intrinsic(node, name, "void", args, element + "*", element)
+        }
+    }
+    node.direct_call = receiver.direct_call
+    val method = this.program.find_method(this.fn.source, t, name)
+    if (method.has_value && types.empty()) {
+        this.bind_arguments(method!!, args)
+        var id: usize? = method!!
+        while (id.has_value) {
+            val candidate = this.program.functions[id!!]
+            if (candidate.rank(this.program, args) >= 0) return this.bind_function(node, method!!, args)
+            id = candidate.overload
+        }
+    }
+    val slot = this.lookup(name)
+    if (slot.has_value && types.empty()) {
+        val signature = this.symbol.locals[slot!!].value_type
+        if (callable(signature) && !this.program.signature(signature).receiver.empty()) {
+            val callee = local_value(node.anchor, slot!!, signature)
+            val inputs = vector<expression>()
+            inputs.push_back(receiver)
+            for (arg in args) inputs.push_back(arg)
+            val call = expression(node.anchor, expression_form.call(callee, inputs))
+            call.result_type = this.indirect_call(call, callee, inputs)
+            call.bound = true
+            return node.replace_with(call)
+        }
+    }
+    val generic = this.template_call(node, name, types, args, t)
+    if (!generic.empty()) return generic
+    if (method.has_value && types.empty()) return this.bind_function(node, method!!, args)
+    if (span_type(t) && name == "subspan") {
+        node.readonly_span = receiver.readonly_span
+        return this.slice_call(node, args, t, true)
+    }
+    if (args.empty() && ((name == "iterator" && (vector_type(t) || array_type(t) || span_type(t))) ||
+        ((name == "ref_iterator" || name == "move_iterator") && vector_type(t)))) {
+        val result = this.native_iterator(node, receiver, name)
+        if (!result.empty()) return result
+    }
+    if (text_type(t) || vector_type(t) || t == "hash_map<string,uint64>") {
+        if (name == "size") return this.intrinsic(node, name, "uint64", args)
+        if (name == "empty") return this.intrinsic(node, name, "bool", args)
+    }
+    if (text_type(t)) {
+        if (name == "slice") return this.slice_call(node, args, owned_text(t) + "_view", false)
+        if (name == "as_bytes" && this.program.type_templates.contains("std.memory.span")) {
+            val arguments = vector<string>()
+            arguments.push_back("byte")
+            node.readonly_span = true
+            return this.intrinsic(node, "text_bytes", this.program.instantiate_record(this.fn.source, node.anchor, "std.memory.span", arguments), args)
+        }
+        if (name == "is_boundary") return this.intrinsic(node, name, "bool", args, "uint64")
+        if (name == "starts_with" || name == "ends_with" || name == "contains") {
+            return this.intrinsic(node, name, "bool", args, owned_text(t) + "_view")
+        }
+    }
+    if (t.starts_with("allocator<") && t.ends_with(">")) {
+        val element = type_parts(t)[1]
+        val ptr = element + "*"
+        if (name == "allocate") return this.intrinsic(node, "allocate", ptr, args, "uint64")
+        if (name == "deallocate" || name == "construct_at" || name == "destroy_at") {
+            if (this.unsafe_depth == 0 && !this.fn.dangerous) this.report(node.anchor, "call requires an unsafe context")
+            if (name == "deallocate") return this.intrinsic(node, name, "void", args, ptr, "uint64")
+            if (name == "destroy_at") return this.intrinsic(node, name, "void", args, ptr)
+            this.check_heap_element(node.anchor, element)
+            return this.intrinsic(node, name, "void", args, ptr, element)
+        }
+    }
+    if (vector_type(t)) {
+        if (name == "drop_trivial_tail" && this.fn.source.library_module && this.fn.source.scope == "std.algorithm") {
+            if (!this.program.member_traits(vector_element(t), "destructor").trivial) this.report(node.anchor, "cannot truncate elements that require destruction")
+            return this.intrinsic(node, name, "void", args, "uint64")
+        }
+        if (this.fn.source.library_module && this.fn.source.scope == "std.collections") {
+            if (name == "finish_iteration" && this.fn.destructor) return this.intrinsic(node, name, "void", args, "uint64")
+            if (this.fn.owner.starts_with("std.collections.hash_map<")) {
+                if (name == "capacity_overflow") return this.intrinsic(node, "fastfail", "<never>", args)
+                if (name == "allocate_slots") return this.intrinsic(node, "allocate", vector_element(t) + "*", args, "uint64")
+            }
+            if (this.fn.owner.starts_with("std.collections.bucket_rebuild<") && vector_element(t) == "uint64") {
+                if (name == "release_slots") return this.intrinsic(node, "deallocate", "void", args, "uint64*", "uint64")
+                if (name == "replace_words") return this.intrinsic(node, name, "void", args, "uint64*", "uint64")
+            }
+        }
+        if (name == "push_back" || name == "insert" || name == "append_copies") this.check_heap_element(node.anchor, vector_element(t))
+        if (receiver.binding == reference_kind.local && (name == "reserve" || name == "clear" || name == "pop_back" ||
+            name == "push_back" || name == "insert" || name == "remove_at" || name == "swap_remove")) {
+            this.mutate_vector(receiver)
+        }
+        if (name == "append_copies" && this.fn.source.scope == "std.algorithm" && this.program.member_traits(vector_element(t), "copy_constructor").trivial) {
+            return this.intrinsic(node, name, "void", args, t)
+        }
+        if (name == "collect_integers" && args.size() == 2 && types.empty()) {
+            val collected = this.collect_integers(node, receiver, args[0], args[1])
+            if (!collected.empty()) return collected
+        }
+        if (name == "map_integers" && this.fn.source.scope == "std.algorithm" && args.size() == 1 && types.size() == 2) {
+            val transform = this.map_integers(node, receiver, args[0], this.program.resolve_type(this.fn.source, types[0]))
+            if (!transform.empty()) return transform
+        }
+        if (name == "insert") return this.intrinsic(node, name, "void", args, "uint64", vector_element(t))
+        if (name == "push_back") return this.intrinsic(node, name, "void", args, vector_element(t))
+        if (name == "swap_at") return this.intrinsic(node, name, "void", args, "uint64", "uint64")
+        if (name == "version") return this.intrinsic(node, "version", "uint64", args)
+        if (name == "capacity") return this.intrinsic(node, name, "uint64", args)
+        if (name == "reserve") return this.intrinsic(node, name, "void", args, "uint64")
+        if (name == "clear") return this.intrinsic(node, name, "void", args)
+        if (name == "pop_back") return this.intrinsic(node, name, vector_element(t), args)
+        if (name == "remove_at" || name == "swap_remove") return this.intrinsic(node, name, vector_element(t), args, "uint64")
+    }
+    if (t == "hash_map<string,uint64>") {
+        if (name == "get") return this.intrinsic(node, "map_get", "uint64?", args, "string")
+        if (name == "contains") return this.intrinsic(node, "map_contains", "bool", args, "string")
+    }
+    if (t == "string_buffer") {
+        if (name == "print" || name == "println") return this.output_call(node, "buffer_" + name, args)
+        if (name == "take") return this.intrinsic(node, name, "string", args)
+    }
+    val host = this.host_method(node, t, name, args)
+    if (!host.empty()) return host
+    val fallback = this.concept_call(node, t, name, types, args)
+    if (!fallback.empty()) return fallback
+    // A normal function can also be called with its first argument before the dot.
+    val index = this.program.find_function(this.fn.source, name)
+    val inputs = vector<expression>()
+    inputs.push_back(receiver)
+    for (arg in args) inputs.push_back(arg)
+    val function = expression(node.anchor, expression_form.name)
+    for (syntax in types) function.type_arguments.push_back(syntax)
+    val call = expression(node.anchor, expression_form.call(function, inputs))
+    call.expected_type = node.expected_type
+    call.output_condition = node.output_condition
+    call.unused_result = node.unused_result
+    if (index.has_value && types.empty() && this.accepts_arguments(index!!, inputs)) call.result_type = this.bind_function(call, index!!, inputs)
+    else call.result_type = this.template_call(call, name, types, inputs)
+    if (!call.result_type.empty()) {
+        call.bound = true
+        return node.replace_with(call)
+    }
+    this.report(node.anchor, "unknown method '" + t + "." + name + "'")
+    return "<error>"
+}
+
+private fun binder.forward_pack(node: expression, callee: expression, args: vector<expression>): string {
+    val expanded = vector<expression>()
+    for (arg in args) {
+        if (!arg.expand_pack) expanded.push_back(arg)
+        else if (arg.form is expression_form.name && !this.fn.pack_name.empty() && this.fn.spelling(arg.anchor) == this.fn.pack_name) {
+            for (var i = this.fn.pack_start; i < this.fn.parameters.size(); i += 1) {
+                val input = local_value(arg.anchor, i, this.symbol.locals[i].value_type)
+                input.reference_arg = arg.reference_arg
+                expanded.push_back(input)
+            }
+        } else {
+            this.report(arg.anchor, "expected a parameter pack")
+            return "<error>"
+        }
+    }
+    val call = expression(node.anchor, expression_form.call(callee, expanded))
+    call.expected_type = node.expected_type
+    discard this.bind_expression(call)
+    return node.replace_with(call)
+}
+
+fun binder.bind_call(node: expression, callee: expression, args: vector<expression>): string {
+    for (arg in args) if (arg.expand_pack) return this.forward_pack(node, callee, args)
+    val name = this.fn.spelling(node.anchor)
+    for (arg in callee.type_arguments) this.prepare_type(arg)
+    val target = callee.form
+    if (callee.optional_import.has_value) {
+        node.resolved_slot = callee.symbol
+        return this.bind_function(node, callee.optional_import!!, args)
+    }
+    if (callee.array_constructor) return this.array_constructor(node, callee, args)
+    if (target is expression_form.member) return this.method(node, callee, target.receiver, args, name, callee.type_arguments)
+    if (callee.implicit_local || target !is expression_form.name || this.value_receiver(name)) {
+        discard this.bind_expression(callee)
+        return this.indirect_call(node, callee, args)
+    }
+    if (name == "is_literal" && args.size() == 1) {
+        discard this.bind_expression(args[0])
+        return node.truth(this.argument_origin_of(args[0]) == argument_origin.literal)
+    }
+    if (name == "assert" && this.constant_depth > 0) return this.constant_assertion(node, args)
+    if (name.starts_with("__")) {
+        if (name == "__syscall3" || name == "__syscall6") {
+            if (this.unsafe_depth == 0 && !this.fn.dangerous) this.report(node.anchor, "system calls require an unsafe context")
+            val count: usize = name == "__syscall3" ? 4 : 7
+            if (args.size() != count) this.report(node.anchor, "wrong number of system call arguments")
+            for (arg in args) {
+                arg.expected_type = "uint64"
+                this.require_type(arg, this.bind_expression(arg), "uint64", "the system call")
+            }
+            node.binding = reference_kind.intrinsic
+            node.text = "syscall"
+            return "int64"
+        }
+        if (name == "__exchange_acquire" || name == "__store_release" || name == "__load_acquire") {
+            return this.ordered_atomic(node, name, args)
+        }
+        if (name.starts_with("__atomic_") || name == "__fence") {
+            val atomic = this.atomic_call(node, name, args)
+            if (!atomic.empty()) return atomic
+        }
+        val result = this.memory_predicate(node, name, args)
+        if (!result.empty()) return result
+    }
+    if (this.fn.source.imports_module("std.memory") && (name == "bit_cast" || name == "bit_cast_unchecked" || name == "read_unaligned" || name == "write_unaligned")) {
+        return this.representation_call(node, name, callee.type_arguments, args)
+    }
+    if ((name == "fastfail" || name == "__fastfail") && this.fn.source.imports_module("std.runtime")) {
+        return this.intrinsic(node, "fastfail", "<never>", args)
+    }
+    var type_name = callee.substitution.empty() ? this.program.type_name(this.fn.source, name) : callee.substitution
+    if (this.program.alias_names.contains(type_name) && callee.type_arguments.empty()) {
+        val overload = this.program.find_function(this.fn.source, name)
+        if (overload.has_value && this.accepts_arguments(overload!!, args)) return this.bind_function(node, overload!!, args)
+        val factory = this.template_call(node, name, callee.type_arguments, args)
+        if (!factory.empty()) return factory
+    }
+    if (callee.type_arguments.empty() && name == "vector" && vector_type(node.expected_type) &&
+        this.fn.source.imports_module("std.collections")) return this.intrinsic(node, "collection", node.expected_type, args)
+    if (callee.type_arguments.empty() && this.program.type_templates.contains(type_name)) {
+        type_name = this.deduce_record(node, type_name, args)
+        if (type_name == "<error>") return type_name
+    } else if (this.program.alias_names.contains(type_name) || this.program.type_templates.contains(type_name) ||
+        ((type_name == "vector" || type_name == "hash_map" || type_name == "allocator") && !callee.type_arguments.empty())) {
+        type_name = this.program.type_key(this.fn.source, node.anchor, callee.type_arguments, callee.substitution)
+        if (span_type(type_name) && !callee.type_arguments.empty()) node.readonly_span = callee.type_arguments[0].read_only
+        if (type_name == "<error>") return type_name
+    }
+    if (type_name.starts_with("allocator<")) return this.intrinsic(node, "allocator", type_name, args)
+    if (vector_type(type_name) && args.size() == 1) {
+        return this.intrinsic(node, "collection", type_name, args, this.program.default_allocator(vector_element(type_name)))
+    }
+    if (vector_type(type_name) || type_name == "hash_map<string,uint64>") return this.intrinsic(node, "collection", type_name, args)
+    if (nominal(type_name)) return this.intrinsic(node, "distinct_value", type_name, args, underlying(type_name))
+    val record = this.program.record(type_name)
+    if (record.has_value && record!!.declaration.kind != record_kind.enumeration) {
+        if (record!!.declaration.contract && args.size() == 1) {
+            val actual = this.bind_expression(args[0])
+            if (this.program.subtype(actual, type_name)) {
+                discard node.replace_with(args[0])
+                if (type_name != actual) node.converted_from = actual
+                return type_name
+            }
+        }
+        if (record!!.declaration.abstract_type) this.report(node.anchor, "cannot instantiate an abstract type")
+        return this.bind_constructor(node, record!!, args)
+    }
+    val subject = this.lookup("this")
+    if (subject.has_value) {
+        val value = local_value(node.anchor, subject!!, this.symbol.locals[subject!!].value_type)
+        val member = this.variant_method(node, value, name, args)
+        if (!member.empty()) return member
+    }
+    if (this.fn.extension && callee.type_arguments.empty()) {
+        val global = this.program.find_function(this.fn.source, name)
+        if (global.has_value && this.program.functions[global!!].declaration.owner.empty()) {
+            return this.bind_function(node, global!!, args)
+        }
+    }
+    if (!this.fn.owner.empty()) {
+        val method = this.program.find_method(this.fn.source, this.fn.owner, name)
+        if (method.has_value && (!this.fn.extension || this.program.functions[method!!].declaration.parameters.size() == args.size())) {
+            return this.bind_function(node, method!!, args)
+        }
+        val member = this.template_call(node, name, callee.type_arguments, args, this.fn.owner, false, true)
+        if (!member.empty()) return member
+    }
+    if (name == "object" && args.size() == 1) {
+        return this.object_cast(node, this.bind_expression(args[0]), "object")
+    }
+    val index = this.program.find_function(this.fn.source, name)
+    if (index.has_value && callee.type_arguments.empty() && this.accepts_arguments(index!!, args)) return this.bind_function(node, index!!, args)
+    if (this.fn.source.imports_module("std.io") && callee.type_arguments.empty()) {
+        if ((name == "format" || name == "print" || name == "println") && this.fn.source.scope != "std.io" &&
+            this.simple_output(name, args)) return this.output_call(node, name, args)
+        if (name == "write_all" && args.size() == 2) {
+            val dest = this.bind_expression(args[0])
+            val data = this.bind_expression(args[1])
+            if (data == "bytes" || ((dest == "output_file" || dest == "std.system.stream") && span_type(data))) {
+                return this.host(node, name, "io_result", args, false, dest, data)
+            }
+        }
+    }
+    val generic = this.template_call(node, name, callee.type_arguments, args)
+    if (!generic.empty()) return generic
+    if (index.has_value && callee.type_arguments.empty()) return this.bind_function(node, index!!, args)
+    if (!callee.type_arguments.empty()) {
+        this.report(node.anchor, "unknown function template '" + name + "'")
+        return "<error>"
+    }
+    if (name == "string_view" && args.size() == 2) {
+        val source = this.bind_expression(args[0])
+        if (!pointer_type(source) || pointed_type(source) != "char8") this.report(node.anchor, "expected a character pointer")
+        if (this.unsafe_depth == 0 && !this.fn.dangerous) this.report(node.anchor, "a raw string view requires an unsafe context")
+        return this.intrinsic(node, "string_range", name, args, source, "uint64")
+    }
+    if (text_type(name)) return this.intrinsic(node, "to_text", name, args, owned_text(name) + "_view")
+    if (this.fn.source.imports_module("std.io")) {
+        if (name == "string_buffer") return this.intrinsic(node, "buffer", name, args)
+        if (name == "format" || name == "print" || name == "println") return this.output_call(node, name, args)
+    }
+    if (this.fn.source.imports_module("std.testing")) {
+        val assertion = this.bind_assertion(node, name, args)
+        if (!assertion.empty()) return assertion
+    }
+    if (this.fn.source.imports_module("std.text.ascii")) {
+        if (name == "is_alpha" || name == "is_digit" || name == "is_alnum" || name == "is_blank") {
+            return this.intrinsic(node, name, "bool", args, "int")
+        }
+        if (name == "hex_value") return this.intrinsic(node, name, "int", args, "int")
+    }
+    val host = this.host_function(node, name, args)
+    if (!host.empty()) return host
+    if (this.program.arm_target.has_value) {
+        val result = this.instruction_call(node, name, args)
+        if (!result.empty()) return result
+    }
+    if (!callee.substitution.empty()) this.report(node.anchor, "cannot construct '" + type_name + "' through '" + name + "'")
+    else this.report(node.anchor, "undeclared function '" + name + "'")
+    return "<error>"
+}
+
+fun binder.bind_constructor(node: expression, info: record_symbol, args: vector<expression>): string {
+    this.program.bind_fields(info)
+    if (!this.inactive) {
+        if (info.declaration.kind == record_kind.reference) this.symbol.behavior.allocates = true
+        this.program.dependencies.push_back(effect_link(this.symbol.behavior, info.initializer.behavior, false))
+    }
+    if (span_type(info.name) && args.size() == 1) {
+        val array = this.bind_expression(args[0])
+        if (!array_type(array) || (array_element(array) != span_element(info.name) && !compatible_bytes(array_element(array), span_element(info.name)))) {
+            this.report(node.anchor, "expected an array of the span's element type")
+            return "<error>"
+        }
+        if (!node.readonly_span) {
+            this.mark_receiver_write(args[0])
+            if (this.from_view(args[0])) this.report(node.anchor, "cannot create a writable span from a view")
+        }
+        if (args[0].binding == reference_kind.local && !this.inactive) this.symbol.locals[args[0].symbol].exposed_elements = true
+        return this.intrinsic(node, "array_span", info.name, args, array)
+    }
+    if (info.polymorphic && info.declaration.kind == record_kind.structure && args.size() == 1) {
+        val t = this.bind_expression(args[0])
+        if (this.program.subtype(t, info.name)) {
+            this.require_transfer(node.anchor, info.name, false)
+            node.binding = reference_kind.slice_value
+            return info.name
+        }
+    }
+    val index = this.program.names.get(info.name + ".construct")
+    if (index.has_value) {
+        var candidate: usize? = index
+        var selected: usize? = null
+        var minimum = 2147483647
+        var tied = false
+        this.bind_arguments(index!!, args)
+        while (candidate.has_value) {
+            val item = this.program.functions[candidate!!]
+            val rank = item.rank(this.program, args)
+            if (rank >= 0 && (!item.declaration.moving || (!args.empty() && args[0].move_value))) {
+                if (rank < minimum) { minimum = rank; selected = candidate; tied = false }
+                else if (rank == minimum) tied = true
+            }
+            candidate = item.overload
+        }
+        if (info.declaration.has_primary) {
+            val primary = info.primary_rank(args)
+            if (primary >= 0 && primary < minimum) {
+                selected = null
+                tied = false
+            }
+        }
+        if (tied) this.report(node.anchor, "ambiguous constructor call")
+        if (selected.has_value) return this.bind_selected(node, selected!!, args)
+        if (!info.declaration.has_primary && info.declaration.has_constructor) {
+            this.report(node.anchor, "no matching constructor for '" + info.name + "'")
+            return "<error>"
+        }
+    }
+    this.program.calls.push_back(call_edge(this.effects, info.initializer.errors))
+    node.binding = reference_kind.constructor
+    this.bind_fields(node, args, info.fields, info.declaration.parameter_count, info)
+    return info.name
+}

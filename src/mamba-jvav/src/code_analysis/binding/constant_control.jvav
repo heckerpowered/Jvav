@@ -1,0 +1,82 @@
+import std.collections
+
+// A frame used for a single assertion can enter a block after its caller's
+// locals have already been declared. Fill only the slots needed by the block.
+fun constant_frame.save(slot: usize, value: expression?) {
+    while (this.locals.size() <= slot) this.locals.push_back(null)
+    this.locals[slot] = value
+}
+
+fun constant_frame.unit(site: token): expression {
+    val value = expression(site, expression_form.literal)
+    value.result_type = "void"
+    return value
+}
+
+fun constant_frame.range_loop(slot: usize, first: expression, limit: expression, closed: bool, body: statement): constant_flow {
+    val start = this.evaluate(first)
+    val end = this.evaluate(limit)
+    if (!start.has_value || !end.has_value) return constant_flow.unknown
+    val t = start!!.result_type
+    val width = integer_bits(t)
+    if (width == 0 || width > 64 || end!!.result_type != t) return constant_flow.unknown
+    val lower = start!!.ordered_constant()
+    val upper = end!!.ordered_constant()
+    if (lower > upper) return constant_flow.next
+    // Compare the distance before incrementing. A closed range can end
+    // at the largest representable value of the induction variable.
+    val distance = upper - lower
+    var n: uint64 = 0
+    while (n < distance || closed) {
+        val item = expression(first.anchor, expression_form.literal)
+        item.result_type = t
+        item.folded = true
+        item.constant = (start!!.constant + n) & integer_mask(width)
+        this.save(slot, item)
+        val flow = this.execute(body)
+        if (flow == constant_flow.stop) break
+        if (flow != constant_flow.next && flow != constant_flow.skip) return flow
+        if (n == distance) break
+        n += 1
+    }
+    return constant_flow.next
+}
+
+private fun constant_frame.label_matches(subject: expression, label: expression): bool? {
+    val first = this.evaluate(label)
+    if (!first.has_value) return null
+    if (label.range_end.has_value) {
+        val end = this.evaluate(label.range_end!!)
+        if (!end.has_value || integer_bits(subject.result_type) > 64) return null
+        val value = subject.ordered_constant()
+        val last = end!!.ordered_constant()
+        return value >= first!!.ordered_constant() && (value < last || (label.closed_range && value == last))
+    }
+    if (text_type(subject.result_type)) return subject.text == first!!.text
+    if (integer_type(subject.result_type) || subject.result_type == "bool") return subject.constant == first!!.constant
+    return null
+}
+
+fun constant_frame.select_value(input: expression, arms: vector<match_arm>, fallback: expression?, action: bool): expression? {
+    val subject = this.evaluate(input)
+    if (!subject.has_value) return null
+    for (arm in arms) {
+        if (arm.pattern.has_value || arm.payload.has_value) return null
+        var matched = false
+        for (label in arm.labels) {
+            val equal = this.label_matches(subject!!, label)
+            if (!equal.has_value) return null
+            if (equal!!) { matched = true; break }
+        }
+        if (!matched) continue
+        if (arm.guard.has_value) {
+            val guard = this.evaluate(arm.guard!!)
+            if (!guard.has_value) return null
+            if (guard!!.constant == 0) continue
+        }
+        return this.evaluate(arm.value)
+    }
+    if (fallback.has_value) return this.evaluate(fallback!!)
+    if (action) return this.unit(input.anchor)
+    return null
+}

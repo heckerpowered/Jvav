@@ -1,0 +1,72 @@
+import std.text.ascii
+
+private fun lexer.starts_exponent(ahead: usize): bool {
+    val c = this.peek(ahead)
+    if (c != 'e' && c != 'E') return false
+    val next = this.peek(ahead + 1)
+    return !is_alpha(next) && next != '_'
+}
+
+// Keep the dot in 1.length, 1.encoding and 1..5 available to the parser.
+private fun lexer.decimal_point(): bool {
+    if (this.peek() != '.' || this.peek(1) == '.') return false
+    if (!is_alpha(this.peek(1)) && this.peek(1) != '_') return true
+    val next = this.peek(2)
+    return this.starts_exponent(1) && (is_digit(next) || next == '+' || next == '-')
+}
+
+private fun lexer.floating() {
+    if (this.take_if('.')) {
+        while (is_digit(this.peek())) this.position += 1
+    }
+    if (this.starts_exponent(0)) {
+        this.position += 1
+        if (this.peek() == '+' || this.peek() == '-') this.position += 1
+        if (!is_digit(this.peek())) {
+            this.invalid(token_kind.invalid_floating, "expected decimal digits in the exponent")
+            return
+        }
+        while (is_digit(this.peek())) this.position += 1
+    }
+    if (this.peek() == 'f' || this.peek() == 'F') this.position += 1
+    this.emit(token_kind.floating_number)
+}
+
+fun lexer.number() {
+    var base = 10
+    if (this.peek() == '0') {
+        val next = this.peek(1)
+        if (next == 'x' || next == 'X') base = 16
+        else if (next == 'b' || next == 'B') base = 2
+        else if (next == 'o' || next == 'O') base = 8
+    }
+    val prefixed = base != 10
+    if (prefixed) this.position += 2
+    val digits = this.position
+    val radix = base as uint64
+    val cutoff = uint64.max_value / radix
+    val last = uint64.max_value % radix
+    var value: uint64 = 0
+    var wide = false
+    var invalid_digit = false
+    while (true) {
+        val digit = hex_value(this.peek())
+        if (digit < 0 || (base != 16 && digit >= 10)) break
+        this.position += 1
+        if (digit >= base) invalid_digit = true
+        else if (!wide) {
+            val d = digit as uint64
+            if (value > cutoff || (value == cutoff && d > last)) wide = true
+            else value = value * radix + d
+        }
+    }
+
+    // An initial zero can be part of a decimal float even with digits 8 or 9.
+    if (!prefixed && (this.decimal_point() || this.starts_exponent(0))) this.floating()
+    else if (invalid_digit || this.position == digits) {
+        if (base == 2) this.invalid(token_kind.invalid_integer, "invalid binary literal")
+        else if (base == 8) this.invalid(token_kind.invalid_integer, "invalid octal literal")
+        else this.invalid(token_kind.invalid_integer, "invalid hexadecimal literal")
+    } else if (wide) this.emit(token_kind.wide_number)
+    else this.emit(token_kind.number, value)
+}

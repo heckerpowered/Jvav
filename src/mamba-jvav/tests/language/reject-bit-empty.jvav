@@ -1,0 +1,4 @@
+fun main(): int {
+    val x = 42
+    return x[8..<8] as int
+}

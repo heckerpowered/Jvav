@@ -1,0 +1,17 @@
+import std.io
+
+private fun follow(x: int, depth: int): int {
+    if (depth == 0) return x
+    return follow(x * 3 - 1, depth - 1)
+}
+
+fun main(): int {
+    for (i in -128..128) {
+        var count = 0
+        val run = (i % 2 == 0 && (count += 1) > 0) || (i % 3 == 0 && (count += 2) > 0)
+        val x = follow(i, 3)
+        val shift = (i + 128) % 8
+        println(i, ":", count, ":", run, ":", x / 7, ":", x % 7, ":", x >> shift, ":", (x << shift) ^ 42)
+    }
+    return 42
+}

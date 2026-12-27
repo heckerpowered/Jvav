@@ -1,0 +1,7 @@
+import std.memory.allocator
+
+fun allocate(length: usize): int* = allocator<int>().allocate(length)
+fun invalid() {
+    val p = allocate(4)
+    p[4] = 42
+}

@@ -1,0 +1,1 @@
+fun main(): int { val x = 42; return x[1..<33] as int }

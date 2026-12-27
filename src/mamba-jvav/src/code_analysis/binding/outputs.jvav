@@ -1,0 +1,66 @@
+import std.collections
+
+// Reserve storage while checking the arguments. The name becomes visible
+// only along the continuation on which this call initialized the output.
+fun binder.bind_output(node: expression, name: token, annotation: type_syntax?, writable: bool): string {
+    var t = node.expected_type
+    if (annotation.has_value) t = this.program.resolve_type(this.fn.source, annotation!!)
+    if (t.empty() || t == "void") {
+        this.report(name, "cannot infer the output type")
+        t = "<error>"
+    }
+    node.binding = reference_kind.local
+    node.symbol = this.symbol.locals.size()
+    this.symbol.locals.push_back(local_symbol(this.fn.spelling(name), t, writable))
+    return t
+}
+
+private fun expression.add_output(slot: usize) {
+    val outputs = vector<usize>()
+    for (previous in this.bound_outputs) outputs.push_back(previous)
+    outputs.push_back(slot)
+    this.bound_outputs = outputs
+}
+
+fun binder.check_output(call: expression, arg: expression, target: function_symbol, index: usize) {
+    val param = target.locals[index]
+    if (!param.writable || !param.indirect) this.report(arg.anchor, "an output declaration needs a writable parameter")
+    if (arg.result_type != param.value_type) this.report(arg.anchor, "output type does not match the parameter")
+    arg.pass_address = true
+    val record = this.program.record(target.result_type)
+    if (record.has_value && target.declaration.parameters[index].by_reference) {
+        for (field in record!!.fields) {
+            if (field.declaration.by_reference && field.declaration.writable) {
+                call.add_output(arg.symbol)
+                return
+            }
+        }
+    }
+    this.register_output(call, arg.symbol, arg.anchor, target.result_type)
+}
+
+fun binder.register_output(call: expression, slot: usize, site: token, result_type: string) {
+    call.add_output(slot)
+    if (result_type == "void" && call.unused_result) this.visible.push_back(slot)
+    else if (result_type != "bool" || !call.output_condition) this.report(site, "output binding needs a successful call")
+}
+
+fun expression.output_call(): expression {
+    val form = this.form
+    if (form is expression_form.unary && this.anchor.kind == token_kind.bang) return form.operand
+    return this
+}
+
+fun binder.expose_outputs(condition: expression, truth: bool) {
+    val call = condition.output_call()
+    if (truth == (condition.anchor.kind == token_kind.bang) || !call.output_condition) return
+    val source = call.lowered.has_value ? call.lowered!! : call
+    val start = this.visible.size()
+    for (slot in source.bound_outputs) {
+        val name = this.symbol.locals[slot].name
+        for (var i = start; i < this.visible.size(); i += 1) {
+            if (this.symbol.locals[this.visible[i]].name == name) this.report(call.anchor, "duplicate output binding name")
+        }
+        this.visible.push_back(slot)
+    }
+}

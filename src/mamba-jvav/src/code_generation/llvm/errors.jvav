@@ -1,0 +1,129 @@
+import std.collections
+import std.io
+
+// Keep zero for success. The type discriminator distinguishes equal tags in
+// different enums. A failing call's result is never used on its error edge.
+fun llvm_function.error_code(pattern: expression): string {
+    if (library_error_type(pattern.result_type) && !this.program.type_names.contains(pattern.result_type)) return format(pattern.symbol)
+    return format(this.program.error_base(pattern.result_type) + pattern.symbol)
+}
+
+fun llvm_function.exception_code(value: string, t: string): string {
+    if (!this.program.type_names.contains(t)) return value
+    return this.instruction(format("add i32 ", value, ", ", this.program.error_base(t)))
+}
+
+fun llvm_function.exception_text(code: string, key: string): string {
+    var result = "null"
+    for (item in this.program.exception_messages()) {
+        val matches = this.instruction(format("icmp eq i32 ", code, ", ", item.code))
+        val text = this.module.string_constant(item.property(key))
+        result = this.instruction(format("select i1 ", matches, ", ptr ", text, ", ptr ", result))
+    }
+    return result
+}
+
+fun llvm_function.match_error(pattern: expression, code: string, next: string) {
+    if (pattern.result_type == "exception") {
+        this.store(pattern.symbol, this.instruction("trunc i64 " + code + " to i32"))
+        return
+    }
+    val matched = this.label()
+    if (pattern.binding == reference_kind.local) {
+        val first = this.program.error_base(pattern.result_type)
+        val width = this.program.error_last(pattern.result_type) - first
+        val offset = this.instruction("sub i64 " + code + ", " + format(first))
+        this.branch(this.instruction("icmp ule i64 " + offset + ", " + format(width)), matched, next)
+        this.begin(matched)
+        val tag = this.program.type_names.contains(pattern.result_type) ? offset : code
+        this.store(pattern.symbol, this.instruction("trunc i64 " + tag + " to i32"))
+    } else {
+        this.branch(this.instruction("icmp eq i64 " + code + ", " + this.error_code(pattern)), matched, next)
+        this.begin(matched)
+    }
+}
+
+fun llvm_function.propagate() {
+    this.release_temps(this.lifetime.handler_temps, false)
+    this.release_locals(this.lifetime.handler_depth)
+    if (!this.handler.empty()) {
+        this.jump(this.handler)
+        return
+    }
+    if (this.program.serialized_heap(this.fn)) this.out.println("  call void @std.detail.native.unlock_heap()")
+    if (this.lifetime.partial.has_value) {
+        val record = this.lifetime.partial!!
+        if (record.managed) this.out.println("  call void @.cleanup.", record.linkage, "(ptr %self)")
+    }
+    if (this.symbol.frame != frame_kind.ordinary) {
+        val code = this.instruction("load i32, ptr " + this.error_address())
+        this.out.println("  store i64 0, ptr " + this.error_address())
+        this.out.println("  call void @std.detail.native.frame_fail(i32 ", code, ")")
+        this.out.println("  ret i64 0")
+    } else if (this.symbol.result_type == "void") this.out.println("  ret void")
+    else this.out.println("  ret ", this.program.return_type(this.symbol), " zeroinitializer")
+    this.current_block = ""
+}
+
+fun llvm_function.emit_raise(value: expression) {
+    if (value.binding == reference_kind.variant) {
+        this.raise_code(this.error_code(value))
+        return
+    }
+    val tag = this.instruction("zext i32 " + this.emit_expression(value) + " to i64")
+    if (this.program.type_names.contains(value.result_type)) {
+        this.raise_code(this.instruction("add i64 " + tag + ", " + format(this.program.error_base(value.result_type))))
+    } else this.raise_code(tag)
+}
+
+fun llvm_function.raise_code(code: string) {
+    this.module.needs_errors = true
+    this.out.println("  store i64 ", code, ", ptr " + this.error_address())
+    this.propagate()
+}
+
+fun llvm_function.check_error() {
+    this.module.needs_errors = true
+    val code = this.instruction("load i64, ptr " + this.error_address())
+    val failed = this.instruction("icmp ne i64 " + code + ", 0")
+    val resume = this.label()
+    if (this.handler.empty() || this.lifetime.locals.size() > this.lifetime.handler_depth ||
+        this.lifetime.temps.size() > this.lifetime.handler_temps) {
+        val unwind = this.label()
+        this.branch(failed, unwind, resume)
+        this.begin(unwind)
+        this.propagate()
+    } else this.branch(failed, this.handler, resume)
+    this.begin(resume)
+}
+
+fun llvm_function.emit_attempt(body: statement, handlers: vector<catch_clause>) {
+    this.module.needs_errors = true
+    val outer = this.handler
+    val dispatch = this.label()
+    val end = this.label()
+    val depth = this.lifetime.handler_depth
+    val temps = this.lifetime.handler_temps
+    this.lifetime.handler_depth = this.lifetime.locals.size()
+    this.lifetime.handler_temps = this.lifetime.temps.size()
+    this.handler = dispatch
+    this.emit_statement(body)
+    this.jump(end)
+    this.handler = outer
+    this.lifetime.handler_depth = depth
+    this.lifetime.handler_temps = temps
+    this.begin(dispatch)
+    val code = this.instruction("load i64, ptr " + this.error_address())
+    for (clause in handlers) {
+        val pattern = clause.pattern
+        val next = this.label()
+        if (pattern.has_value) this.match_error(pattern!!, code, next)
+        this.out.println("  store i64 0, ptr " + this.error_address())
+        this.emit_statement(clause.body)
+        this.jump(end)
+        if (!pattern.has_value || pattern!!.result_type == "exception") break
+        this.begin(next)
+    }
+    if (!this.current_block.empty()) this.propagate()
+    this.begin(end)
+}

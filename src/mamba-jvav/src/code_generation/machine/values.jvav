@@ -1,0 +1,89 @@
+import std.collections
+import std.io
+
+fun machine_function.block_value(body: statement, result: expression?): string {
+    val depth = this.lifetime.locals.size()
+    val form = body.form
+    if (form is statement_form.block) {
+        for (item in form.statements) this.emit_statement(item)
+    } else this.emit_statement(body)
+    var value = "0"
+    if (!this.current_block.empty() && result.has_value) value = this.arm_value(result!!)
+    this.release_locals(depth)
+    this.lifetime.restore(depth)
+    // Keep subsequent code generation in an unreachable block after transfer.
+    if (this.current_block.empty()) this.begin(this.label())
+    return value
+}
+
+fun machine_function.attempt_value(node: expression, body: expression, handlers: vector<value_handler>, t: string): string {
+    val dispatch = this.label()
+    val end = this.label()
+    val outer = this.handler
+    val outer_depth = this.lifetime.handler_depth
+    val outer_temps = this.lifetime.handler_temps
+    this.handler = dispatch
+    this.lifetime.handler_depth = this.lifetime.locals.size()
+    this.lifetime.handler_temps = this.lifetime.temps.size()
+    var value = this.arm_value(body)
+    if (node.checked && t != "void") value = this.convert(value, body.result_type, t)
+    if (t != "void") this.store(node.symbol, value)
+    this.jump(end)
+    this.handler = outer
+    this.lifetime.handler_depth = outer_depth
+    this.lifetime.handler_temps = outer_temps
+    this.begin(dispatch)
+    val code = this.op("load", this.error_address())
+    if (node.checked) {
+        this.out.println("store ", this.error_address(), " 0")
+        if (t != "void") this.store(node.symbol, "0")
+        this.jump(end)
+    } else if (handlers.empty()) {
+        this.out.println("trap")
+        this.current_block = ""
+    }
+    for (clause in handlers) {
+        val next = this.label()
+        if (clause.pattern.has_value) this.match_error(clause.pattern!!, code, next)
+        this.out.println("store ", this.error_address(), " 0")
+        val handled = this.arm_value(clause.value)
+        if (t != "void") this.store(node.symbol, handled)
+        this.jump(end)
+        if (!clause.pattern.has_value || clause.pattern!!.result_type == "exception") break
+        this.begin(next)
+    }
+    if (!this.current_block.empty()) this.propagate()
+    this.begin(end)
+    return t == "void" ? "" : this.op("move", format("s", node.symbol))
+}
+
+fun machine_function.checked_number(value: string, from: string, t: string): string {
+    val to = optional_element(t)
+    val converted = this.convert(value, from, to)
+    val back = this.convert(converted, to, from)
+    var valid = this.operation(token_kind.double_equals, from, value, back)
+    if (integer_type(from) && integer_type(to) && signed_integer(from) != signed_integer(to)) {
+        val signed_type = signed_integer(from) ? from : to
+        val operand = signed_integer(from) ? value : converted
+        val positive = this.operation(token_kind.greater_equals, signed_type, operand, "0")
+        valid = this.operation(token_kind.ampersand, "bool", valid, positive)
+    }
+    if (floating_type(from) && floating_type(to)) {
+        val nan = this.operation(token_kind.bang_equals, from, value, value)
+        valid = this.operation(token_kind.pipe, "bool", valid, nan)
+    } else if (floating_type(from) || floating_type(to)) {
+        // A saturating float-to-int conversion can round-trip the integer
+        // maximum through the next power of two. Exclude this upper endpoint.
+        val whole = integer_type(from) ? from : to
+        val real = floating_type(from) ? from : to
+        val exponent = integer_bits(whole) - (signed_integer(whole) ? 1 : 0)
+        if (exponent >= (real == "float" ? 24 : 53)) {
+            val half = this.convert(format((1 as uint64) << ((exponent - 1) as uint64)), "uint64", real)
+            val limit = this.operation(token_kind.plus, real, half, half)
+            val within = this.operation(token_kind.less, real, floating_type(from) ? value : converted, limit)
+            valid = this.operation(token_kind.ampersand, "bool", valid, within)
+        }
+    }
+    val boxed = this.convert(converted, to, t)
+    return this.op("choose", format(valid, " ", boxed, " 0"))
+}

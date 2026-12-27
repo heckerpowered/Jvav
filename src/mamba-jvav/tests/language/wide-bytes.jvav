@@ -1,0 +1,15 @@
+import std.memory
+import std.memory.buffer
+import std.type_traits
+
+fun length(n: usize): int = n as int
+
+fun main(): int {
+    val buffer = byte[](42)
+    val view = buffer.bytes
+    if (!is_same<typeof(view[0]), byte>()) return 1
+    if (!is_same<typeof(buffer[0]), byte>()) return 2
+    if (u"猫".as_bytes().length != 2 || U"猫".as_bytes().length != 4) return 3
+    if constexpr (buffer.length == 42) return length(buffer.length)
+    return 4
+}

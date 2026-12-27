@@ -1,0 +1,5 @@
+fun main(): int {
+    var n: ubitint(134) = 0
+    n[61..<69] = 42
+    return n[61..68] as int
+}

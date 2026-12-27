@@ -1,0 +1,131 @@
+import std.collections
+import std.io
+import std.text
+
+// The physical registers are live only across this instruction. Both emitters
+// evaluate all inputs before loading registers, then copy every output back.
+class instruction_register(val number: usize, val width: usize, val direction: string, val argument: expression?) {
+    fun llvm_type(): string = format("i", width)
+}
+
+class instruction_call(val scope: encoding_scope) {
+    val registers = vector<instruction_register>()
+    var words = vector<usize>()
+    var result = "void"
+    var rank = 0
+}
+
+private fun target_architecture.scratch_register(group: string, number: usize): string {
+    for (item in this.groups) {
+        if (item.name != group) continue
+        for (name in item.members) if (this.registers.contains(name) && this.registers[name] == number) return name
+        break
+    }
+    return ""
+}
+
+private fun target_architecture.candidate(definition: instruction_definition, args: vector<expression>): instruction_call? {
+    var arity: usize = 0
+    var outputs: usize = 0
+    for (param in definition.operands) {
+        if (param.direction != "temporary") arity += 1
+        if (param.direction == "out") outputs += 1
+    }
+    val implicit = arity == args.size() + 1 && outputs == 1
+    if (arity != args.size() && !implicit) return null
+    val call = instruction_call(encoding_scope(definition, this))
+    var next: usize = 0
+    var first = ""
+    for (param in definition.operands) {
+        if (param.direction == "temporary") {
+            call.scope.values[param.name] = call.scope.scratch(param.kind)
+            continue
+        }
+        val omitted = implicit && param.direction == "out"
+        var argument: expression? = null
+        if (!omitted) {
+            if (next >= args.size()) return null
+            argument = args[next]
+            next += 1
+            if (!integer_type(argument!!.result_type)) return null
+        }
+        val bits = integer_bits(param.kind)
+        if (bits != 0) {
+            if (!argument.has_value || param.direction != "in" || !argument!!.fold_constant() || argument!!.constant > integer_mask(bits)) return null
+            call.scope.values[param.name] = argument!!.constant
+            if (argument!!.result_type != param.kind) call.rank += 1
+            continue
+        }
+        val number = (definition.name == "casp" ? 10 as usize : 9 as usize) + call.registers.size()
+        if (number > 15) return null
+        val name = this.scratch_register(param.kind, number)
+        if (name.empty()) return null
+        val width = this.widths[name]
+        if (width != 32 && width != 64) return null
+        if (omitted) call.result = format("uint", width)
+        else {
+            val arg = argument!!
+            if (integer_bits(arg.result_type) as usize != width) return null
+            if (first.empty() && param.direction != "out") first = arg.result_type
+            if (param.direction == "in" && arg.fold_constant()) call.rank += 2
+        }
+        call.scope.values[param.name] = number
+        call.registers.push_back(instruction_register(number, width, param.direction, argument))
+    }
+    if (!first.empty() && integer_bits(first) == integer_bits(call.result)) call.result = first
+    return call
+}
+
+fun binder.instruction_call(node: expression, name: string, args: vector<expression>): string {
+    val target = this.program.arm_target
+    if (!target.has_value || !this.fn.source.imports_module("std.intrinsic.aarch64")) return ""
+    var seen = false
+    var tied = false
+    var best: instruction_call? = null
+    for (definition in this.program.instructions) {
+        if (definition.name != name || definition.target != target!!.name) continue
+        if (!seen) {
+            for (arg in args) discard this.bind_expression(arg)
+            seen = true
+        }
+        var candidate: instruction_call? = null
+        try { candidate = target!!.candidate(definition, args) }
+        catch (encoding_error.unsupported) { continue }
+        if (!candidate.has_value) continue
+        if (!best.has_value || candidate!!.rank < best!!.rank) {
+            best = candidate
+            tied = false
+        } else if (candidate!!.rank == best!!.rank) tied = true
+    }
+    if (!seen) return ""
+    if (!best.has_value || tied || host_x86_64()) {
+        this.report(node.anchor, tied ? "ambiguous instruction" : "no matching instruction for this target and operands")
+        return "<error>"
+    }
+    val call = best!!
+    val written = vector<usize>()
+    for (reg in call.registers) {
+        if (!reg.argument.has_value || reg.direction == "in") continue
+        val output = reg.argument!!
+        if (output.binding != reference_kind.local || output.form !is expression_form.name || !this.writable(output) || this.symbol.locals[output.symbol].indirect) {
+            this.report(output.anchor, "instruction output requires a writable local")
+            return "<error>"
+        }
+        for (slot in written) if (slot == output.symbol) {
+            this.report(output.anchor, "instruction outputs must be distinct")
+            return "<error>"
+        }
+        written.push_back(output.symbol)
+        if (!this.inactive && !this.probing) this.replace_local(output)
+    }
+    try {
+        call.words = call.scope.encode(this.program)
+    } catch (encoding_error.assertion) {
+        this.report(node.anchor, "instruction assertion failed")
+    } catch {
+        this.report(node.anchor, "cannot encode instruction '" + name + "'")
+    }
+    if (!this.inactive && !this.probing) this.symbol.behavior.impure = true
+    node.native_call = call
+    return call.result
+}

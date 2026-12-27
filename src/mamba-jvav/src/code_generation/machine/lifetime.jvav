@@ -1,0 +1,371 @@
+import std.collections
+import std.io
+
+// A worker can release the final reference. Match LLVM's relaxed retain
+// and acquire-release decrement, testing the count before the decrement.
+fun machine_function.retain_count(address: string) {
+    if (this.program.threaded) {
+        discard this.op("atomic", "__atomic_fetch_add 64 0 " + address + " 1")
+        return
+    }
+    val next = this.op("add", this.op("load", address) + " 1")
+    this.out.println("store ", address, " ", next)
+}
+
+fun machine_function.last_owner(address: string, last: string = "1"): string {
+    if (this.program.threaded) {
+        val old = this.op("atomic", "__atomic_fetch_sub 64 3 " + address + " 1")
+        return this.op("eq", old + " " + last)
+    }
+    val old = this.op("load", address)
+    this.out.println("store ", address, " ", this.op("sub", old + " 1"))
+    return this.op("eq", old + " " + last)
+}
+
+fun machine_function.allocate_record(record: record_symbol, dest: string) {
+    val alignment = this.program.layout(record.name).alignment
+    if (alignment > 8) {
+        val header: usize = record.managed ? 8 : 0
+        this.out.println("call storage .rt.alloc ", record.allocation_words() * 8 + alignment)
+        val upper = this.op("add", format("storage ", header + alignment - 1))
+        this.out.println("and ", dest, " ", upper, " ", ~(alignment - 1))
+        if (record.managed) this.out.println("store ", this.op("sub", dest + " 8"), " 1")
+        return
+    }
+    if (record.polymorphic) {
+        this.out.println("call storage .rt.alloc ", (record.allocation_words() + 2) * 8)
+        this.out.println("store storage ", this.program.type_names[record.name] + 1, " 8")
+        this.out.println("store storage 1 16")
+        this.out.println("add ", dest, " storage 24")
+    } else if (record.managed) {
+        this.out.println("call storage .rt.alloc ", (record.allocation_words()) * 8)
+        this.out.println("store storage 1")
+        this.out.println("add ", dest, " storage 8")
+    } else this.out.println("call ", dest, " .rt.alloc ", record.allocation_words() * 8)
+}
+
+
+fun machine_function.note_field(record: record_symbol, index: usize, dest: string) {
+    if (!record.ordered_fields) return
+    val count = record.fields.size()
+    val flag = this.op("index", format(dest, " ", count * 2 + 1 + index))
+    val seen = this.op("load", flag)
+    val append = this.label()
+    val done = this.label()
+    this.branch(this.op("eq", format(seen, " ", "0")), append, done)
+    this.begin(append)
+    this.out.println("store ", flag, " 1")
+    val size = this.op("index", format(dest, " ", count))
+    val next = this.op("add", this.op("load", size) + " 1")
+    this.out.println("store ", size, " ", next)
+    val address = this.op("index", size + " " + next)
+    this.out.println("store ", address, " ", index)
+    this.jump(done)
+    this.begin(done)
+}
+
+private fun machine_function.visit_field(record: record_symbol, i: usize, destroy: bool, moving: bool) {
+    val t = record.fields[i].storage_type
+    val value = this.read_member(this.member_address("object", record.name, i), record.name, i, t)
+    if (destroy) {
+        this.drop(t, value)
+        return
+    }
+    val child = this.duplicate(t, value, moving)
+    this.store_member("duplicate", record, i, child)
+    if (this.program.managed(t)) this.note_field(record, i, "duplicate")
+}
+
+private fun machine_function.visit_variant(record: record_symbol, destroy: bool, moving: bool) {
+    val tag = this.op("load", "object")
+    if (!destroy) this.out.println("store duplicate ", tag)
+    val done = this.label()
+    for (item in record.variants) {
+        if (item.fields.empty()) continue
+        val selected = this.label()
+        val next = this.label()
+        this.branch(this.op("eq", format(tag, " ", item.tag)), selected, next)
+        this.begin(selected)
+        for (var i: usize = 0; i < item.fields.size(); i += 1) {
+            val index = destroy ? item.fields.size() - i : i + 1
+            val t = item.fields[index - 1].value_type
+            if (destroy && !this.program.managed(t)) continue
+            val value = this.op("load", format("object ", index * 8))
+            if (destroy) this.drop(t, value)
+            else this.out.println("store duplicate ", this.duplicate(t, value, moving), " ", index * 8)
+        }
+        this.jump(done)
+        this.begin(next)
+    }
+    this.jump(done)
+    this.begin(done)
+}
+
+// Copy and move in initialization order. Unwind precisely the initialized
+// prefix in reverse, including when a child copy constructor throws.
+private fun machine_function.visit_fields(record: record_symbol, destroy: bool, moving: bool) {
+    if (record.has_payload) {
+        this.visit_variant(record, destroy, moving)
+        return
+    }
+    val count = record.fields.size()
+    for (var i: usize = 0; i < count; i += 1) {
+        val field = destroy ? count - 1 - i : i
+        if (this.program.managed(record.fields[field].storage_type)) {
+            if (!record.ordered_fields) this.visit_field(record, field, destroy, moving)
+        } else if (!destroy) this.visit_field(record, field, false, moving)
+    }
+    if (!record.ordered_fields) return
+    val limit = this.op("load", format("object ", count * 8))
+    val cursor = this.op("move", destroy ? limit : "0")
+    val test = this.label()
+    val dispatch = this.label()
+    val end = this.label()
+    this.jump(test)
+    this.begin(test)
+    val current = cursor
+    val finished = this.op("eq", format(current, " ", destroy ? "0" : limit))
+    this.branch(finished, end, dispatch)
+    this.begin(dispatch)
+    val next = destroy ? this.op("sub", current + " 1") : this.op("add", current + " 1")
+    val order = this.op("index", format("object ", count))
+    val slot = this.op("index", format(order, " ", destroy ? current : next))
+    val ordinal = this.op("load", slot)
+    this.out.println("move ", cursor, " ", next)
+    for (var i: usize = 0; i < count; i += 1) {
+        if (!this.program.managed(record.fields[i].storage_type)) continue
+        val selected = this.label()
+        val other = this.label()
+        this.branch(this.op("eq", format(ordinal, " ", i)), selected, other)
+        this.begin(selected)
+        this.visit_field(record, i, destroy, moving)
+        this.jump(test)
+        this.begin(other)
+    }
+    this.jump(test)
+    this.begin(end)
+}
+
+private fun machine_function.emit_duplicate(record: record_symbol, moving: bool) {
+    val name = (moving ? ".move." : ".copy.") + record.linkage
+    this.out.println("local ", name, " object")
+    this.out.println("zero object absent")
+    this.begin("copy")
+    if (record.declaration.kind != record_kind.reference) {
+        val custom = moving ? record.move_constructor : record.copy_constructor
+        if (custom.has_value && this.program.functions[custom!!].state == binding_state.complete && !this.program.functions[custom!!].declaration.defaulted &&
+            !this.program.functions[custom!!].declaration.deleted) {
+            val ctor = this.program.functions[custom!!].declaration
+            this.out.println("call duplicate ", this.module.function_name(ctor), " object")
+        } else {
+            this.allocate_record(record, "duplicate")
+            this.handler = "failed"
+            if (!record.parent.empty()) {
+                val base = this.op("load", this.op("sub", "object 24"))
+                val copy = this.duplicate(record.parent, base, moving)
+                this.out.println("store ", this.op("sub", "duplicate 24"), " ", copy)
+            }
+            this.visit_fields(record, false, moving)
+            this.handler = ""
+            if (record.fallible_copy) {
+                this.jump("success")
+                this.begin("failed")
+                this.out.println("call _ .cleanup.", record.linkage, " duplicate")
+                this.out.println("return 0")
+                this.begin("success")
+            }
+        }
+        this.out.println("return duplicate")
+    } else {
+        this.out.println("sub header object 8")
+        this.retain_count("header")
+        this.out.println("return object")
+    }
+    this.out.println("label absent")
+    this.out.println("return 0")
+    this.out.println("end")
+}
+
+fun machine_function.emit_lifetime(record: record_symbol) {
+    val name = record.linkage
+    this.emit_duplicate(record, false)
+    if (record.custom_move) this.emit_duplicate(record, true)
+    this.out.println("local .cleanup.", name, " object")
+    this.begin("clean")
+    this.visit_fields(record, true, false)
+    if (!record.parent.empty()) {
+        val base = this.op("load", this.op("sub", "object 24"))
+        this.drop(record.parent, base)
+    }
+    this.out.println("return 0")
+    this.out.println("end")
+    this.out.println("local .drop.", name, " object")
+    this.out.println("zero object done")
+    this.out.println("sub header object 8")
+    this.out.println("zero ", this.last_owner("header"), " done")
+    this.out.println("label destroy")
+    if (record.destructor.has_value) {
+        val fn = this.program.functions[record.destructor!!].declaration
+        // Keep the enclosing exception out of calls made by the destructor.
+        val address = this.error_address()
+        val pending = this.op("load", address)
+        this.out.println("store ", address, " 0")
+        this.out.println("call _ ", this.module.function_name(fn), " object")
+        this.out.println("store ", address, " ", pending)
+    }
+    this.out.println("call _ .cleanup.", record.linkage, " object")
+    this.out.println("label done")
+    this.out.println("return 0")
+    this.out.println("end")
+}
+
+fun machine_function.copy_value(t: string, value: string): string = this.duplicate(t, value, false)
+
+fun machine_function.duplicate(t: string, value: string, moving: bool): string {
+    if (moving && !this.program.needs_move(t)) return value
+    if (this.program.native_owner(t)) {
+        this.out.println("call _ std.detail.native.retain ", value)
+        return value
+    }
+    if (callable(t) && this.program.managed(t)) return this.op("call", ".closure.retain " + value)
+    if (t == "object") {
+        val copy = this.op("call", ".copy.object " + value)
+        if (this.program.fallible_copies) this.check_error()
+        return copy
+    }
+    if (vector_type(t) && this.program.managed(t)) {
+        this.retain_count(this.op("add", value + " 32"))
+        return value
+    }
+    if (array_type(t) && this.program.managed(t)) return this.duplicate_array(t, value, moving)
+    if (!this.program.managed(t)) return value
+    if (optional_type(t)) {
+        val base = optional_element(t)
+        val some = this.label()
+        val end = this.label()
+        val result = this.op("move", "0")
+        val test = this.op("ne", value + " 0")
+        this.branch(test, some, end)
+        this.begin(some)
+        val payload = this.duplicate(base, this.op("load", value), moving)
+        val box = this.convert(payload, base, t)
+        this.out.println("move ", result, " ", box)
+        this.jump(end)
+        this.begin(end)
+        return result
+    }
+    val record = this.program.record(t)!!
+    val callee = !moving && record.polymorphic ? ".copy.dynamic" : (moving ? ".move." : ".copy.") + record.linkage
+    val result = this.op("call", callee + " " + value)
+    if (record.fallible_copy || (record.polymorphic && this.program.fallible_copies)) this.check_error()
+    return result
+}
+
+fun machine_function.drop(t: string, value: string) {
+    if (!this.program.managed(t)) return
+    if (this.program.native_owner(t)) {
+        this.out.println("call _ std.detail.native.release ", value)
+        return
+    }
+    if (callable(t)) {
+        this.out.println("call _ .closure.release ", value)
+        return
+    }
+    if (t == "object") {
+        this.out.println("call _ .drop.object ", value)
+        return
+    }
+    if (optional_type(t)) {
+        val some = this.label()
+        val end = this.label()
+        val test = this.op("ne", value + " 0")
+        this.branch(test, some, end)
+        this.begin(some)
+        this.drop(optional_element(t), this.op("load", value))
+        this.jump(end)
+        this.begin(end)
+        return
+    }
+    if (vector_type(t)) {
+        val check = this.label()
+        val destroy = this.label()
+        val done = this.label()
+        this.branch(this.op("ne", value + " 0"), check, done)
+        this.begin(check)
+        this.branch(this.last_owner(this.op("add", value + " 32"), "0"), destroy, done)
+        this.begin(destroy)
+        this.drop_array(t, value)
+        this.jump(done)
+        this.begin(done)
+        return
+    }
+    if (array_type(t)) {
+        this.drop_array(t, value)
+        return
+    }
+    this.out.println("call _ .drop.", this.program.record(t)!!.polymorphic ? "dynamic" : this.program.record(t)!!.linkage, " ", value)
+}
+
+fun machine_function.acquire(node: expression, value: string, before_conversion: string = ""): string {
+    val t = before_conversion.empty() ? node.result_type : before_conversion
+    if (!this.program.managed(t) || this.lifetime.consume(value) || this.lifetime.take_operand(node)) return value
+    if (node.elided_return) {
+        this.store(node.symbol, "0")
+        return value
+    }
+    val form = node.form
+    if (form is expression_form.unary && node.anchor.kind == token_kind.unsafe_keyword) return this.acquire(form.operand, value, before_conversion)
+    // A packed element has no ownership header before its address. Moving
+    // it into a local must materialize a value before the slot is reused.
+    if (node.move_value && this.program.native_record(t) && (node.binding != reference_kind.local || this.symbol.locals[node.symbol].indirect)) {
+        return this.copy_value(t, value)
+    }
+    val result = this.duplicate(t, value, node.move_value)
+    if (node.move_value && node.binding == reference_kind.local) this.store(node.symbol, "0")
+    return result
+}
+
+fun machine_function.argument(arg: expression, owned: bool, pending: mut vector<usize>): string {
+    if (arg.pass_address) return this.reference(arg)
+    val value = this.emit_expression(arg)
+    if (!owned || !this.program.managed(arg.result_type)) return value
+    val copy = this.acquire(arg, value)
+    pending.push_back(this.lifetime.temps.size())
+    val held = temporary_owner(copy, arg.result_type)
+    held.phase = ownership_phase.pending
+    this.lifetime.temps.push_back(held)
+    return copy
+}
+
+fun machine_function.release_temps(depth: usize, pop: bool) {
+    var i = this.lifetime.temps.size()
+    while (i > depth) {
+        i -= 1
+        val item = this.lifetime.temps[i]
+        if (!this.current_block.empty() && item.phase != ownership_phase.transferred) this.drop(item.value_type, item.value)
+        if (pop) discard this.lifetime.temps.pop_back()
+    }
+}
+
+fun machine_function.release_locals(depth: usize) {
+    if (this.current_block.empty()) return
+    var i = this.lifetime.locals.size()
+    while (i > depth) {
+        i -= 1
+        val slot = this.lifetime.locals[i]
+        val local = this.symbol.locals[slot]
+        val value = format("s", slot)
+        if (local.drain.has_value) this.finish_consuming(value, local.drain!!)
+        else this.drop(local.value_type, value)
+    }
+}
+
+// A temporary created inside a conditional arm cannot escape along a path
+// which did not evaluate it. Forward just the result to the join block.
+fun machine_function.arm_value(node: expression): string {
+    val start = this.lifetime.temps.size()
+    val raw = this.emit_expression(node)
+    val value = this.current_block.empty() ? "" : this.acquire(node, raw)
+    this.release_temps(start, true)
+    return value
+}

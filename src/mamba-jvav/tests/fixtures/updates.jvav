@@ -1,0 +1,38 @@
+import std.collections
+
+enum problem { unavailable }
+
+class table {
+    val data = hash_map<string, usize>()
+    val list = vector<int>()
+    var visits = 0
+
+    fun key(): string {
+        visits += 1
+        return "item"
+    }
+
+    fun missing(): usize {
+        throw problem.unavailable
+    }
+
+    fun grow(): int {
+        for (i in 0..<32) list.push_back(i)
+        return 21
+    }
+}
+
+fun main(): int {
+    val state = table()
+    try {
+        state.data[state.key()] = state.missing()
+        return 1
+    } catch (problem.unavailable) {}
+    // An exception on the right skips the entire assignment target.
+    if (state.visits != 0 || !state.data.empty()) return 2
+    state.data[state.key()] = 21
+    if (state.visits != 1 || state.data["item"] != 21) return 3
+    state.list.push_back(1)
+    state.list[0] = state.grow()
+    return state.list[0] + state.data["item"] as int
+}

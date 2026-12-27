@@ -1,0 +1,7 @@
+fun main(): int {
+    var x: uint32 = 0xff00
+    x[8..15] = 40
+    x[9] = true
+    if (!x[9] || x[8]) return 1
+    return x[8..<16] as int
+}

@@ -1,0 +1,2 @@
+alignas(32) struct Entry(val value: int)
+fun main(): int = 42

@@ -1,0 +1,4 @@
+interface Convert {
+    fun to_int<A>(input: A): int = 1
+    fun to_int<B>(value: B): int = 2
+}

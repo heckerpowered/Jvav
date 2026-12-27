@@ -1,0 +1,2 @@
+fun part(x: int): int = x[8..<16] as int
+fun main(): int = part(-54784)

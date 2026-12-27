@@ -1,0 +1,7 @@
+struct Value(var n: int)
+fun replace(point: mut Value) { point = Value(42) }
+fun main(): int {
+    var item = Value(1)
+    replace(item)
+    return item.n
+}

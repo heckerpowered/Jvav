@@ -1,0 +1,2 @@
+fun get(data: int[]?): int = data?[0] ?: 0
+fun main(): int = get(int[](0))

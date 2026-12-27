@@ -1,0 +1,3 @@
+struct Entry(val value: int)
+extern "C" fun borrow(ref input: Entry): ref Entry
+fun access(ref x: Entry): int = borrow(ref x).value

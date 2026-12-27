@@ -1,0 +1,13 @@
+abstract class Base(val tag: int) { abstract fun read(): int }
+class Left(val n: int) : Base(1) { override fun read(): int = n }
+class Right(val n: int) : Base(2) { override fun read(): int = n }
+fun next(): Base = Right(22)
+
+fun main(): int {
+    var value: Base = Left(20)
+    if (value !is Left) return 1
+    val saved = value.n
+    value = next()
+    if (value !is Right) return 2
+    return saved + value.read()
+}

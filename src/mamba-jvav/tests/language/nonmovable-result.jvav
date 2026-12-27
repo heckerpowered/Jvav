@@ -1,0 +1,18 @@
+struct Fixed {
+    var address: usize = 0
+    Fixed() { unsafe { address = (&this as usize) % usize.max_value } }
+    Fixed(view other: Fixed) = delete
+    Fixed(move other: Fixed) = delete
+    fun stable(): bool { unsafe { return address == (&this as usize) % usize.max_value } }
+}
+
+fun make(): Fixed {
+    val value = Fixed()
+    return value
+}
+
+fun main(): int {
+    var a = make()
+    mut ref b = Fixed()
+    return a.stable() && b.stable() ? 42 : 1
+}

@@ -1,0 +1,152 @@
+import std.collections
+import std.text.ascii
+
+fun lex(source: source_file, initial: compilation_conditions? = null): token_stream {
+    val output = token_stream(source)
+    val scanner = lexer(source, output)
+    if (initial.has_value) {
+        scanner.conditions.release = initial!!.release
+        scanner.conditions.definitions = initial!!.definitions
+    }
+    scanner.scan()
+    return output
+}
+
+class lexer(val source: source_file, val output: token_stream) {
+    var position: usize = 0
+    var start: usize = 0
+    val groups = vector<conditional_group>()
+    val conditions = compilation_conditions()
+    var active = true
+
+    // EOF is distinct from a NUL byte in the source.
+    fun peek(ahead: usize = 0): int {
+        val text = source.text
+        val index = position + ahead
+        if (index >= text.size()) return -1
+        return text[index] as int
+    }
+
+    fun take_if(code: int): bool {
+        if (this.peek() != code) return false
+        position += 1
+        return true
+    }
+
+    fun span(): source_span = source_span(start, position - start)
+
+    fun emit(kind: token_kind, value: uint64 = 0, escaped: bool = false) {
+        output.tokens.push_back(token(kind, this.span(), value, escaped))
+    }
+
+    fun invalid(kind: token_kind, message: string) {
+        source.report(this.span(), message)
+        this.emit(kind)
+    }
+
+    private fun line_break(): bool {
+        if (this.take_if('\r')) discard this.take_if('\n')
+        else if (!this.take_if('\n')) return false
+        source.line_starts.push_back(position)
+        return true
+    }
+
+    private fun comment() {
+        val single_line = this.peek(1) == '/'
+        position += 2
+        if (single_line) {
+            this.skip_line()
+        } else {
+            while (position < source.text.size() && !(this.peek() == '*' && this.peek(1) == '/')) {
+                if (!this.line_break()) position += 1
+            }
+            if (position == source.text.size()) {
+                if (!active) return
+                source.report(source_span(start, 2), "unterminated block comment, expected '*/'")
+            } else position += 2
+        }
+        if (active) output.comments.push_back(this.span())
+    }
+
+    // Skip arbitrary disabled text, but do not interpret a leading hash
+    // inside a block comment as a branch boundary.
+    private fun skip_disabled() {
+        var quote = -1
+        while (this.peek() >= 0 && this.peek() != '\r' && this.peek() != '\n') {
+            val c = this.peek()
+            if (quote < 0 && c == '/' && (this.peek(1) == '/' || this.peek(1) == '*')) {
+                this.comment()
+                continue
+            }
+            position += 1
+            if (quote < 0 && (c == '"' || c == '\'')) quote = c
+            else if (c == quote) quote = -1
+            else if (quote >= 0 && c == '\\' && this.peek() >= 0 && this.peek() != '\r' && this.peek() != '\n') position += 1
+        }
+    }
+
+    private fun quoted(prefix: usize, raw: bool = false) {
+        position += prefix
+        val quote = this.peek()
+        position += 1
+        var escaped = false
+        while (position < source.text.size()) {
+            val c = this.peek()
+            if (c == '\r' || c == '\n') break
+            position += 1
+            if (c == quote) {
+                if (quote == '\'') this.emit(token_kind.character_literal)
+                else this.emit(token_kind.string_literal, 0, escaped)
+                return
+            }
+            if (!raw && c == '\\' && this.peek() >= 0 && this.peek() != '\r' && this.peek() != '\n') {
+                escaped = true
+                position += 1
+            }
+        }
+        if (quote == '\'') this.invalid(token_kind.unterminated_character, "unterminated character literal")
+        else this.invalid(token_kind.unterminated_string, "unterminated string literal")
+    }
+
+    private fun word() {
+        val c = this.peek()
+        val next = this.peek(1)
+        if (c == 'r' && next == '"') { this.quoted(1, true); return }
+        if (c == 'u' || c == 'U') {
+            if (next == '"' || next == '\'') { this.quoted(1); return }
+            if (c == 'u' && next == '8' && (this.peek(2) == '"' || this.peek(2) == '\'')) {
+                this.quoted(2)
+                return
+            }
+        } else if (c == 'c') {
+            if (next == '"') { this.quoted(1); return }
+            if ((next == 'u' || next == 'U') && this.peek(2) == '"') { this.quoted(2); return }
+        }
+        position += 1
+        while (is_alnum(this.peek()) || this.peek() == '_') position += 1
+        this.emit(classify_keyword(source.text.slice(start, position)))
+    }
+
+    fun scan(directives: bool = true) {
+        source.line_starts.push_back(0)
+        if (this.peek() == 239 && this.peek(1) == 187 && this.peek(2) == 191) position = 3
+        var leading = true
+        while (position < source.text.size()) {
+            start = position
+            val c = this.peek()
+            if (is_blank(c)) { position += 1; continue }
+            if (this.line_break()) { leading = true; continue }
+            if (directives && leading && c == '#') { this.directive(); continue }
+            if (!active) { this.skip_disabled(); continue }
+            leading = false
+            if (c == '/' && (this.peek(1) == '/' || this.peek(1) == '*')) this.comment()
+            else if (c == '"' || c == '\'') this.quoted(0)
+            else if (c == '_' || is_alpha(c)) this.word()
+            else if (is_digit(c) || (c == '.' && is_digit(this.peek(1)))) this.number()
+            else this.punctuation()
+        }
+        for (group in groups) source.report(group.start, "Missing #endif for this #if")
+        start = position
+        this.emit(token_kind.end_of_file)
+    }
+}

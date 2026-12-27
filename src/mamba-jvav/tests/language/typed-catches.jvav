@@ -1,0 +1,17 @@
+enum fault { miss, busy }
+
+fun read(n: int): int {
+    if (n == 1) throw fault.miss
+    if (n == 2) throw fault.busy
+    return 0
+}
+
+noexcept fun recover(n: int): int {
+    try { return read(n) }
+    catch (fault.miss) { return 20 }
+    catch (fault.busy) { return 21 }
+}
+
+noexcept fun value(n: int): int = try { read(n) } catch (e: fault) { e == fault.miss ? 1 : 0 }
+
+fun main(): int = recover(1) + recover(2) + value(1)

@@ -1,0 +1,532 @@
+import std.collections
+import std.text
+
+// Allocation sizes are in elements. A symbolic size denotes the same
+// runtime value in every forwarding frame, including named arguments.
+enum storage_kind { unknown, number, variable, allocation, alias, null_address, uncertain }
+
+struct storage_value(val kind: storage_kind = storage_kind.unknown, val value: uint64 = 0) {
+    val address: bool get() = kind == storage_kind.allocation || kind == storage_kind.alias
+    fun same(other: storage_value): bool = this.kind != storage_kind.unknown && this.kind == other.kind && this.value == other.value
+}
+
+class live_element(val index: storage_value, val previous: live_element?) {
+    fun contains(key: storage_value): bool {
+        var current: live_element? = this
+        while (current.has_value) {
+            if (current!!.index.same(key)) return true
+            current = current!!.previous
+        }
+        return false
+    }
+}
+
+class allocation_region(val count: storage_value, val element: string, val fallible: bool, var nullable: bool, val unit_bytes: usize = 1, val alignment: usize = 1) {
+    var released = false
+    var initialized: live_element? = null
+
+    fun fork(): allocation_region {
+        val copy = allocation_region(count, element, fallible, nullable, unit_bytes, alignment)
+        copy.released = released
+        copy.initialized = initialized
+        return copy
+    }
+
+    fun merge(other: allocation_region) {
+        released = released || other.released
+        nullable = nullable || other.nullable
+        var current = initialized
+        initialized = null
+        while (current.has_value) {
+            val key = current!!.index
+            if (other.initialized.has_value && other.initialized!!.contains(key)) initialized = live_element(key, initialized)
+            current = current!!.previous
+        }
+    }
+}
+
+// Slots alias a region by index. Forks copy only the current facts, sharing
+// immutable element lists. A release on either arm prevents a later use.
+class storage_flow {
+    val slots = vector<storage_value>()
+    val upper = vector<usize>()
+    var regions = vector<allocation_region>()
+
+    fun fork(): storage_flow {
+        val copy = storage_flow()
+        for (slot in slots) copy.slots.push_back(slot)
+        for (value in upper) copy.upper.push_back(value)
+        for (region in regions) copy.regions.push_back(region.fork())
+        return copy
+    }
+
+    fun join(other: storage_flow, common: usize) {
+        for (var i: usize = 0; i < common; i += 1) regions[i].merge(other.regions[i])
+        for (var i: usize = 0; i < slots.size(); i += 1) {
+            if (upper[i] < other.upper[i]) upper[i] = other.upper[i]
+            val a = slots[i]
+            val b = other.slots[i]
+            if (a.same(b) && (!a.address || a.value < common)) continue
+            slots[i] = merge_storage(a, b)
+        }
+    }
+}
+
+private fun merge_storage(a: storage_value, b: storage_value): storage_value {
+    if (a.address || b.address ||
+        a.kind == storage_kind.uncertain || b.kind == storage_kind.uncertain) return storage_value(storage_kind.uncertain)
+    if (a.same(b)) return a
+    return storage_value()
+}
+
+fun function_declaration.allocator_operation(): string {
+    if (!this.source.library_module || this.source.scope != "std.memory.allocator") return ""
+    if (this.owner.starts_with("std.memory.allocator.allocator<") || this.owner.starts_with("std.memory.allocator.throwing_allocator<")) return this.spelling(this.name)
+    return ""
+}
+
+// Analyze a direct pointer-producing call in its caller's environment.
+// Only ordinary wrappers are followed. Recursive or unresolved origins
+// cannot serve as evidence that a returned address is usable.
+class storage_frame(val program: compilation, val symbol: function_symbol, val source: source_file, val outer_site: token?, val depth: int) {
+    var flow = storage_flow()
+    var result: storage_value? = null
+    var returned_region: allocation_region? = null
+    var unsafe_depth = 0
+    var diagnosed = false
+    // Bound total expansion as well as stack depth for branching recursion.
+    var calls_left = 256
+
+    private fun report(site: token, message: string) {
+        if (diagnosed) return
+        source.report((outer_site ?: site).span, message)
+        diagnosed = true
+    }
+
+    private fun allocate(count: storage_value, element: string, fallible: bool, unit_bytes: usize = 1, alignment: usize = 1): storage_value {
+        val id = flow.regions.size()
+        val nullable = fallible || count.kind != storage_kind.number || count.value == 0
+        flow.regions.push_back(allocation_region(count, element, fallible, nullable, unit_bytes, alignment))
+        return storage_value(storage_kind.allocation, id)
+    }
+
+    private fun release(site: token, address: storage_value, count: storage_value) {
+        if (address.kind == storage_kind.null_address && count.kind == storage_kind.number && count.value == 0) return
+        val checked = depth == 0 ? unsafe_depth == 0 && !symbol.declaration.dangerous : outer_site.has_value
+        if (!address.address) {
+            if (checked) this.report(site, "cannot prove that the pointer is the base of a live allocation")
+            return
+        }
+        val region = flow.regions[address.value]
+        if (checked) {
+            if (region.released) this.report(site, "this resource has already been released")
+            else if (address.kind == storage_kind.alias) this.report(site, "cannot prove that the pointer owns the allocation being released")
+            else if (!region.count.same(count)) this.report(site, "cannot prove that the element count matches the original allocation")
+            else if (region.nullable && region.fallible && (count.kind != storage_kind.number || count.value > 0)) this.report(site, "cannot prove that the allocation succeeded")
+        }
+        region.released = true
+    }
+
+    private fun access(site: token, address: storage_value, index: storage_value, writing: bool, update: bool) {
+        if (depth != 0 || symbol.declaration.dangerous || unsafe_depth > 0) return
+        if (address.kind == storage_kind.uncertain || address.kind == storage_kind.null_address) {
+            this.report(site, "cannot prove that the pointer designates a live element within bounds")
+            return
+        }
+        if (!address.address) return
+        val region = flow.regions[address.value]
+        if (region.released) { this.report(site, "this resource has already been released"); return }
+        // A successful non-null allocation contains at least one element.
+        if (address.kind == storage_kind.alias || region.nullable || index.kind != storage_kind.number ||
+            (region.count.kind != storage_kind.number && index.value != 0)) {
+            this.report(site, "cannot prove that the pointer designates a live element within bounds")
+            return
+        }
+        if (region.count.kind == storage_kind.number && index.value >= region.count.value) {
+            this.report(site, "null pointer or address outside the accessible range")
+            return
+        }
+        val live = region.initialized.has_value && region.initialized!!.contains(index)
+        if (!live && (!writing || update || !program.member_traits(region.element, "destructor").trivial)) {
+            this.report(site, "cannot prove that this element has been initialized on every path")
+            return
+        }
+        if (writing && !live) region.initialized = live_element(index, region.initialized)
+    }
+
+    private fun literal(node: expression): storage_value {
+        if (node.result_type == "null" || node.converted_from == "null") return storage_value(storage_kind.null_address)
+        if (node.result_type == "uint64" && (node.folded || node.anchor.kind == token_kind.number || node.text == "constant" || node.text == "limit")) return storage_value(storage_kind.number, node.constant)
+        val known = node.known_boolean()
+        if (known >= 0) return storage_value(storage_kind.number, known as uint64)
+        val range = node.bounds()
+        if (range.has_value && range!!.low == range!!.high) return storage_value(storage_kind.number, range!!.low as uint64)
+        return storage_value()
+    }
+
+    // Unlike allocator<T>, heap.allocate takes bytes. A multiplication is
+    // evidence of an element count only if the callee itself ruled out wrap.
+    private fun byte_allocation(size: expression, bytes: storage_value, alignment: storage_value, fallible: bool): storage_value {
+        val unknown = storage_value(storage_kind.uncertain)
+        if (alignment.kind != storage_kind.number || alignment.value == 0) return unknown
+        val form = size.form
+        if (form !is expression_form.binary || size.anchor.kind != token_kind.star) {
+            if (bytes.kind != storage_kind.number && bytes.kind != storage_kind.variable) return unknown
+            return this.allocate(bytes, "void", fallible, 1, alignment.value)
+        }
+        var count = form.left
+        var width = this.literal(form.right)
+        if (width.kind != storage_kind.number) {
+            count = form.right
+            width = this.literal(form.left)
+        }
+        if (width.kind != storage_kind.number || width.value == 0) return unknown
+        val maximum = usize.max_value / width.value
+        var elements = this.literal(count)
+        if (count.binding == reference_kind.local && count.symbol < flow.slots.size()) {
+            if (flow.upper[count.symbol] > maximum && (elements.kind != storage_kind.number || elements.value > maximum)) return unknown
+            elements = flow.slots[count.symbol]
+        } else if (elements.kind != storage_kind.number || elements.value > maximum) return unknown
+        return this.allocate(elements, "void", fallible, width.value, alignment.value)
+    }
+
+    private fun typed_address(value: storage_value, element: string): storage_value {
+        if (!value.address || element == "void") return value
+        val raw = flow.regions[value.value]
+        if (raw.element != "void") return value
+        val layout = program.layout(element)
+        val unknown = storage_value(storage_kind.uncertain)
+        if (layout.bytes == 0 || layout.alignment == 0 || raw.alignment % layout.alignment != 0) return unknown
+        var count = raw.count
+        if (raw.unit_bytes != layout.bytes) {
+            if (count.kind != storage_kind.number || count.value > usize.max_value / raw.unit_bytes) return unknown
+            val total = count.value * raw.unit_bytes
+            if (total % layout.bytes != 0) return unknown
+            count = storage_value(storage_kind.number, total / layout.bytes)
+        }
+        val typed = allocation_region(count, element, raw.fallible, raw.nullable)
+        typed.released = raw.released
+        flow.regions[value.value] = typed
+        return value
+    }
+
+    private fun invoke(node: expression, args: vector<expression>): storage_value {
+        val values = vector<storage_value>()
+        var tracked = false
+        for (arg in args) {
+            val value = this.evaluate(arg)
+            values.push_back(value)
+            if (value.address) tracked = true
+        }
+        if (node.binding != reference_kind.function_call) return this.literal(node)
+        val target = program.functions[node.symbol]
+        val fn = target.declaration
+        val operation = fn.allocator_operation()
+        val inputs = vector<storage_value>()
+        for (pos in node.arguments_in_order) inputs.push_back(pos < values.size() ? values[pos] : storage_value())
+        if ((operation == "allocate" || operation == "try_allocate") && inputs.size() == 1) {
+            return this.allocate(inputs[0], pointed_type(target.result_type), operation == "try_allocate")
+        }
+        if (operation == "deallocate" && inputs.size() == 2) {
+            this.release(node.anchor, inputs[0], inputs[1])
+            return storage_value()
+        }
+        if (fn.source.library_module && fn.source.scope == "std.memory.resource") {
+            val name = fn.qualified_name()
+            val fallible = name == "std.memory.resource.try_allocate_bytes"
+            if ((fallible || name == "std.memory.resource.heap.allocate") && inputs.size() == 2 && node.arguments_in_order[0] < args.size()) {
+                return this.byte_allocation(args[node.arguments_in_order[0]], inputs[0], inputs[1], fallible)
+            }
+            if (name == "std.memory.resource.heap.deallocate" && inputs.size() == 3 && inputs[0].address) flow.regions[inputs[0].value].released = true
+        }
+        if (fn.source.library_module || fn.external || target.state != binding_state.complete || (!pointer_type(target.result_type) && !tracked)) return this.literal(node)
+        if (depth >= 12 || calls_left == 0) {
+            if (tracked) this.report(node.anchor, "cannot prove the allocation effects of this call")
+            return storage_value(storage_kind.uncertain)
+        }
+        val checked = depth == 0 ? unsafe_depth == 0 && !symbol.declaration.dangerous : outer_site.has_value
+        var site = outer_site
+        if (checked && !site.has_value) site = node.anchor
+        val child = storage_frame(program, target, source, site, depth + 1)
+        child.calls_left = calls_left - 1
+        for (region in flow.regions) child.flow.regions.push_back(region.fork())
+        val previous = flow.regions.size()
+        child.run(inputs)
+        calls_left = child.calls_left
+        if (child.diagnosed) diagnosed = true
+        for (var i: usize = 0; i < previous; i += 1) flow.regions[i] = child.flow.regions[i]
+        val output = child.result ?: storage_value()
+        if (!output.address || output.value < previous) return output
+        if (!child.returned_region.has_value) return storage_value(storage_kind.uncertain)
+        val id = flow.regions.size()
+        flow.regions.push_back(child.returned_region!!)
+        return storage_value(storage_kind.allocation, id)
+    }
+
+    private fun refine(test: expression, truth: bool) {
+        val form = test.form
+        val op = test.anchor.kind
+        if (form is expression_form.unary && op == token_kind.bang) {
+            this.refine(form.operand, !truth)
+            return
+        }
+        if (form !is expression_form.binary) return
+        if ((op == token_kind.double_ampersand && truth) || (op == token_kind.double_pipe && !truth)) {
+            this.refine(form.left, truth)
+            this.refine(form.right, truth)
+            return
+        }
+        if (op == token_kind.less || op == token_kind.less_equals || op == token_kind.greater || op == token_kind.greater_equals) {
+            val left = truth == (op == token_kind.less || op == token_kind.less_equals)
+            val smaller = left ? form.left : form.right
+            val larger = left ? form.right : form.left
+            if (smaller.binding != reference_kind.local || smaller.symbol >= flow.upper.size() || smaller.result_type != "uint64") return
+            val limit = this.limit(larger)
+            if (!limit.has_value) return
+            val strict = truth == (op == token_kind.less || op == token_kind.greater)
+            val upper = strict && limit!! != 0 ? limit!! - 1 : limit!!
+            if (upper < flow.upper[smaller.symbol]) flow.upper[smaller.symbol] = upper
+            return
+        }
+        if (op != token_kind.bang_equals && op != token_kind.double_equals) return
+        if (truth != (op == token_kind.bang_equals)) return
+        var ptr = form.left
+        if (this.literal(form.left).kind == storage_kind.null_address) ptr = form.right
+        else if (this.literal(form.right).kind != storage_kind.null_address) return
+        if (ptr.binding != reference_kind.local || ptr.symbol >= flow.slots.size()) return
+        val value = flow.slots[ptr.symbol]
+        if (value.address) flow.regions[value.value].nullable = false
+    }
+
+    private fun limit(value: expression): usize? {
+        val bound = this.literal(value)
+        if (bound.kind == storage_kind.number) return bound.value
+        val form = value.form
+        if (form is expression_form.binary && value.anchor.kind == token_kind.slash) {
+            val total = this.literal(form.left)
+            val width = this.literal(form.right)
+            if (total.kind == storage_kind.number && width.kind == storage_kind.number && width.value != 0) return total.value / width.value
+        }
+        return null
+    }
+
+    // A ref shares its binding. Copying the pointer preserves identity for
+    // release tracking but doesn't give the new slot the allocation proof.
+    private fun assigned(value: storage_value, slot: usize, alias: bool): storage_value {
+        if (value.kind != storage_kind.allocation || alias) return value
+        for (var i: usize = 0; i < flow.slots.size(); i += 1) {
+            if (i != slot && flow.slots[i].same(value)) return storage_value(storage_kind.alias, value.value)
+        }
+        return value
+    }
+
+    private fun store(target: expression, rhs: expression, op: token_kind) {
+        val form = target.form
+        if (form is expression_form.subscript && pointer_type(form.receiver.result_type)) {
+            val ptr = this.evaluate(form.receiver)
+            val index = this.evaluate(form.index)
+            discard this.evaluate(rhs)
+            this.access(target.anchor, ptr, index, true, op != token_kind.equals)
+            return
+        }
+        if (form is expression_form.unary && target.anchor.kind == token_kind.star) {
+            val ptr = this.evaluate(form.operand)
+            discard this.evaluate(rhs)
+            this.access(target.anchor, ptr, storage_value(storage_kind.number, 0), true, op != token_kind.equals)
+            return
+        }
+        if (target.binding != reference_kind.local) discard this.evaluate(target)
+        val value = this.evaluate(rhs)
+        if (target.binding == reference_kind.local && target.symbol < flow.slots.size()) {
+            flow.upper[target.symbol] = usize.max_value
+            flow.slots[target.symbol] = op == token_kind.equals ? this.assigned(value, target.symbol, false) : storage_value()
+        }
+    }
+
+    private fun evaluate(node: expression): storage_value {
+        if (diagnosed || node.result_type.empty()) return storage_value()
+        if (node.lowered.has_value) return this.evaluate(node.lowered!!)
+        val form = node.form
+        if (form is expression_form.query || form is expression_form.probe) return this.literal(node)
+        if (node.binding == reference_kind.local && node.symbol < flow.slots.size()) {
+            val slot = flow.slots[node.symbol]
+            if (slot.kind == storage_kind.unknown) return this.literal(node)
+            return slot
+        }
+        if (form is expression_form.call) {
+            val callee = form.callee.form
+            if (callee is expression_form.member) discard this.evaluate(callee.receiver)
+            return this.invoke(node, form.arguments)
+        }
+        if (form is expression_form.assignment) this.store(form.target, form.value, node.anchor.kind)
+        if (form is expression_form.member) discard this.evaluate(form.receiver)
+        if (form is expression_form.conversion) {
+            val value = this.evaluate(form.input)
+            if (pointer_type(node.result_type)) return this.typed_address(value, pointed_type(node.result_type))
+        }
+        if (form is expression_form.unwrap) return this.evaluate(form.operand)
+        if (form is expression_form.subscript) {
+            val base = this.evaluate(form.receiver)
+            val index = this.evaluate(form.index)
+            if (pointer_type(form.receiver.result_type)) this.access(node.anchor, base, index, false, false)
+        }
+        if (form is expression_form.unary) {
+            val op = node.anchor.kind
+            if (op == token_kind.unsafe_keyword) unsafe_depth += 1
+            val input = this.evaluate(form.operand)
+            if (op == token_kind.unsafe_keyword) { unsafe_depth -= 1; return input }
+            if (op == token_kind.star) this.access(node.anchor, input, storage_value(storage_kind.number, 0), false, false)
+            if (op == token_kind.bang && input.kind == storage_kind.number) return storage_value(storage_kind.number, input.value == 0 ? 1 as uint64 : 0 as uint64)
+        }
+        if (form is expression_form.binary) {
+            val left = this.evaluate(form.left)
+            val op = node.anchor.kind
+            if (op == token_kind.double_ampersand || op == token_kind.double_pipe) {
+                val before = flow.fork()
+                this.refine(form.left, op == token_kind.double_ampersand)
+                discard this.evaluate(form.right)
+                flow.join(before, before.regions.size())
+            } else {
+                val right = this.evaluate(form.right)
+                if (left.kind == storage_kind.number && right.kind == storage_kind.number) {
+                    if (op == token_kind.double_equals || op == token_kind.bang_equals) {
+                        val equal = left.value == right.value
+                        return storage_value(storage_kind.number, equal == (op == token_kind.double_equals) ? 1 as uint64 : 0 as uint64)
+                    }
+                }
+            }
+        }
+        if (form is expression_form.conditional) {
+            val test = this.evaluate(form.condition)
+            if (test.kind == storage_kind.number) return this.evaluate(test.value == 0 ? form.no : form.yes)
+            val before = flow.fork()
+            val common = before.regions.size()
+            this.refine(form.condition, true)
+            val a = this.evaluate(form.yes)
+            val yes = flow
+            flow = before
+            this.refine(form.condition, false)
+            val b = this.evaluate(form.no)
+            flow.join(yes, common)
+            if (a.same(b) && (!a.address || a.value < common)) return a
+            return merge_storage(a, b)
+        }
+        if (form is expression_form.block_value) {
+            val tail = form.result
+            if (this.visit(form.body) && tail.has_value) return this.evaluate(tail!!)
+        }
+        if (form is expression_form.attempt_value) return this.evaluate(form.body)
+        if (form is expression_form.array_literal) for (element in form.elements) discard this.evaluate(element)
+        if (form is expression_form.await_value) discard this.evaluate(form.operand)
+        return this.literal(node)
+    }
+
+    private fun branch(test: expression, yes: statement, no: statement?): bool {
+        val condition = this.evaluate(test)
+        if (condition.kind == storage_kind.number) {
+            if (condition.value != 0) return this.visit(yes)
+            return !no.has_value || this.visit(no!!)
+        }
+        val before = flow.fork()
+        val common = before.regions.size()
+        this.refine(test, true)
+        val through = this.visit(yes)
+        val taken = flow
+        flow = before
+        this.refine(test, false)
+        val skipped = !no.has_value || this.visit(no!!)
+        if (through && skipped) flow.join(taken, common)
+        else if (through) flow = taken
+        return through || skipped
+    }
+
+    private fun loop(body: statement, test: expression?) {
+        val before = flow.fork()
+        if (test.has_value) this.refine(test!!, true)
+        discard this.visit(body)
+        flow.join(before, before.regions.size())
+    }
+
+    private fun visit(node: statement): bool {
+        if (diagnosed) return false
+        if (node.expansion.has_value) return this.visit(node.expansion!!)
+        val form = node.form
+        if (form is statement_form.block) {
+            if (node.unsafe_block) unsafe_depth += 1
+            var live = true
+            for (child in form.statements) {
+                live = this.visit(child)
+                if (!live) break
+            }
+            if (node.unsafe_block) unsafe_depth -= 1
+            return live
+        }
+        if (form is statement_form.variable) {
+            var value = this.evaluate(form.initializer)
+            if (value.kind == storage_kind.unknown && integer_type(form.initializer.result_type) && depth == 0) {
+                value = storage_value(storage_kind.variable, node.local_slot)
+            }
+            if (node.local_slot < flow.slots.size()) flow.slots[node.local_slot] = this.assigned(value, node.local_slot, node.alias)
+        }
+        if (form is statement_form.evaluate) {
+            discard this.evaluate(form.value)
+            return !form.value.terminates
+        }
+        if (form is statement_form.branch) return this.branch(form.condition, form.yes, form.no)
+        if (form is statement_form.return_statement) {
+            val output = form.result
+            val value = output.has_value ? this.evaluate(output!!) : storage_value()
+            if (!result.has_value) {
+                result = value
+                if (value.address) returned_region = flow.regions[value.value]
+            } else if (!result!!.same(value) || value.address) result = merge_storage(result!!, value)
+            return false
+        }
+        if (form is statement_form.raise) { discard this.evaluate(form.value); return false }
+        if (form is statement_form.loop_jump) return false
+        if (form is statement_form.while_loop) {
+            discard this.evaluate(form.condition)
+            this.loop(form.body, form.condition)
+        }
+        if (form is statement_form.do_loop) {
+            discard this.visit(form.body)
+            discard this.evaluate(form.condition)
+        }
+        if (form is statement_form.range_loop) this.loop(form.body, null)
+        if (form is statement_form.iteration) this.loop(form.body, null)
+        if (form is statement_form.for_loop) {
+            discard this.visit(form.initializer)
+            discard this.evaluate(form.condition)
+            this.loop(form.body, form.condition)
+            discard this.evaluate(form.update)
+        }
+        if (form is statement_form.attempt) {
+            val before = flow.fork()
+            discard this.visit(form.body)
+            val after = flow
+            for (handler in form.handlers) {
+                flow = before.fork()
+                if (this.visit(handler.body)) after.join(flow, before.regions.size())
+            }
+            flow = after
+        }
+        return true
+    }
+
+    fun run(inputs: vector<storage_value>) {
+        for (var i: usize = 0; i < symbol.locals.size(); i += 1) {
+            flow.upper.push_back(usize.max_value)
+            if (i < inputs.size()) flow.slots.push_back(inputs[i])
+            else if (depth == 0 && i < symbol.declaration.parameters.size() && integer_type(symbol.locals[i].value_type)) {
+                flow.slots.push_back(storage_value(storage_kind.variable, i))
+            } else flow.slots.push_back(storage_value())
+        }
+        discard this.visit(symbol.declaration.body)
+    }
+}
+
+fun compilation.check_allocations(item: function_symbol) {
+    if (!item.tracks_storage || item.state != binding_state.complete || !item.declaration.source.diagnostics.empty()) return
+    val frame = storage_frame(this, item, item.declaration.source, null, 0)
+    frame.run(vector<storage_value>())
+}

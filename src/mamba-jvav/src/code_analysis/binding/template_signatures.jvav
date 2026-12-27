@@ -1,0 +1,123 @@
+import std.collections
+import std.io
+
+// A method template's own parameters are identified by ordinal. Keep
+// substitutions from its enclosing record, so A<int>.f<U>(U, T) has the
+// same argument types as f<V>(V, int) on a derived class.
+private fun compilation.pattern_type(fn: function_declaration, syntax: type_syntax, arguments: vector<string>): string {
+    var name = syntax.substitution
+    if (name.empty()) {
+        val spelling = (syntax.inferred ? "$" : "") + fn.spelling(syntax.name)
+        name = canonical_type(this.type_name(fn.source, spelling))
+        val header = fn.patterns!!
+        for (var i: usize = 0; i < header.names.size(); i += 1) {
+            if (spelling == header.names[i]) name = arguments[i]
+        }
+    }
+    val nested = vector<string>()
+    for (item in syntax.arguments) nested.push_back(this.pattern_type(fn, item, arguments))
+    name = specialized_name(name, nested)
+    if (syntax.function_result.has_value) name += "->" + this.pattern_type(fn, syntax.function_result!!, arguments)
+    if (syntax.read_only) name = "view " + name
+    if (syntax.is_volatile) name = "volatile " + name
+    return syntax.prefix + name + syntax.suffix + (syntax.fixed_pointer ? " view" : "") + (syntax.optional ? "?" : "")
+}
+
+private fun compilation.pattern_arguments(fn: function_declaration): vector<string> {
+    val header = fn.patterns!!
+    val concrete = this.specific_parameters(header)
+    val args = vector<string>()
+    for (var i: usize = 0; i < header.names.size(); i += 1) {
+        val name = header.names[i]
+        args.push_back(concrete ? canonical_type(this.type_name(fn.source, name)) : format("$", i))
+    }
+    return args
+}
+
+private fun same_family(left: function_declaration, right: function_declaration): bool {
+    if (!left.patterns.has_value || !right.patterns.has_value || left.is_static != right.is_static) return false
+    if (left.spelling(left.name) != right.spelling(right.name) || left.parameters.size() != right.parameters.size()) return false
+    return left.patterns!!.names.size() == right.patterns!!.names.size() && left.patterns!!.has_pack == right.patterns!!.has_pack
+}
+
+private fun compilation.same_pattern(left: function_declaration, right: function_declaration, specialize: bool): bool {
+    if (!specialize && (left.constraint.has_value || right.constraint.has_value || !left.requirements.empty() || !right.requirements.empty())) return false
+    val actual = this.pattern_arguments(right)
+    val expected = specialize ? actual : this.pattern_arguments(left)
+    if (!specialize) {
+        for (var i: usize = 0; i < expected.size(); i += 1) {
+            if (expected[i] != actual[i]) return false
+            val a = i < left.patterns!!.value_types.size() ? left.patterns!!.value_types[i] : null
+            val b = i < right.patterns!!.value_types.size() ? right.patterns!!.value_types[i] : null
+            if (a.has_value != b.has_value) return false
+            if (a.has_value && this.pattern_type(left, a!!, expected) != this.pattern_type(right, b!!, actual)) return false
+        }
+    }
+    for (var i: usize = 0; i < left.parameters.size(); i += 1) {
+        val a = left.parameters[i]
+        val b = right.parameters[i]
+        if (a.by_reference != b.by_reference || a.moving != b.moving || (a.by_reference && a.writable != b.writable)) return false
+        if (this.pattern_type(left, a.type_name, expected) != this.pattern_type(right, b.type_name, actual)) return false
+    }
+    return true
+}
+
+fun compilation.check_template_signatures(methods: vector<function_declaration>) {
+    for (var i: usize = 0; i < methods.size(); i += 1) {
+        val method = methods[i]
+        if (!method.patterns.has_value || method.owner.empty() || method.extension) continue
+        for (var j: usize = 0; j < methods.size(); j += 1) {
+            val other = methods[j]
+            if (i == j || other.extension || !same_family(other, method)) continue
+            if (method.owner != other.owner) {
+                if (!method.is_static && !other.hidden && !other.virtual_method && !other.owner.empty() &&
+                    this.subtype(method.owner, other.owner) && this.same_pattern(other, method, false)) {
+                    method.source.report(method.name.span, "method '" + method.spelling(method.name) + "' hides a non-virtual method")
+                }
+                continue
+            }
+            if (j < i && this.same_pattern(other, method, false)) {
+                method.source.report(method.name.span, "duplicate declaration of '" + method.spelling(method.name) + "'")
+                break
+            }
+        }
+    }
+}
+
+private fun compilation.has_general_method(method: function_declaration, require_match: bool): bool {
+    for (other in this.function_templates) {
+        if (method.owner != other.owner || !same_family(other, method) || this.specific_parameters(other.patterns!!)) continue
+        if (!require_match || this.same_pattern(other, method, true)) return true
+    }
+    return false
+}
+
+fun compilation.is_method_specialization(method: function_declaration): bool {
+    return !method.owner.empty() && !method.extension && this.specific_parameters(method.patterns!!) && this.has_general_method(method, false)
+}
+
+// An explicit specialization belongs to a primary template. Its parameter
+// list cannot make it a separate overload for unrelated deduced types.
+fun binder.select_method_specialization(node: expression, index: usize, args: vector<expression>, receiver: string): usize {
+    val selected = this.program.functions[index]
+    val origin = selected.template_origin
+    if (!origin.has_value) return index
+    val primary = origin!!
+    for (var i: usize = 0; i < this.program.function_templates.size(); i += 1) {
+        val method = this.program.function_templates[i]
+        if (method.owner != primary.owner || !same_family(primary, method) || !this.program.specific_parameters(method.patterns!!)) continue
+        val types = this.program.pattern_arguments(method)
+        if (types.size() != selected.template_arguments.size()) continue
+        var same = true
+        for (var j: usize = 0; j < types.size(); j += 1) if (types[j] != selected.template_arguments[j]) same = false
+        if (!same) continue
+        if (!this.program.same_pattern(primary, method, true)) {
+            if (this.program.has_general_method(method, true)) continue
+            this.report(node.anchor, "the specialization's parameters do not match the general template")
+            return index
+        }
+        val concrete = this.program.specialize(i, method, args, types, node.expected_type, receiver)
+        if (concrete.has_value) return concrete!!
+    }
+    return index
+}

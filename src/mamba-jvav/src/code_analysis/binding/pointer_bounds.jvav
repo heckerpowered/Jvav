@@ -1,0 +1,154 @@
+import std.collections
+
+// The two operands keep the revisions at the comparison site. Assigning to
+// either one prevents a proof from being reused for a different value.
+class index_comparison(val smaller: expression, val larger: expression, val strict: bool)
+
+fun binder.assume_order(left: expression, right: expression, op: token_kind, truth: bool) {
+    var smaller = left
+    var larger = right
+    var strict = true
+    if (op == token_kind.double_equals || op == token_kind.bang_equals) {
+        if (truth != (op == token_kind.bang_equals) || left.result_type != "uint64" || !right.exact_integer(0)) return
+        smaller = right
+        larger = left
+    } else {
+        val less = op == token_kind.less || op == token_kind.less_equals
+        if (!less && op != token_kind.greater && op != token_kind.greater_equals) return
+        if (less != truth) { smaller = right; larger = left }
+        strict = truth == (op == token_kind.less || op == token_kind.greater)
+    }
+    if (larger.binding != reference_kind.local) return
+    val local = this.symbol.locals[larger.symbol]
+    this.guards.push_back(variant_guard(local, local.active_variant, null, index_comparison(smaller, larger, strict)))
+}
+
+fun expression.exact_integer(n: int64): bool {
+    val interval = this.bounds()
+    return interval.has_value && interval!!.low == n && interval!!.high == n
+}
+
+private fun binder.count_argument(condition: expression, slot: usize): usize? {
+    val form = condition.form
+    if (form is expression_form.binary && condition.anchor.kind == token_kind.double_ampersand) {
+        val left = this.count_argument(form.left, slot)
+        if (left.has_value) return left
+        return this.count_argument(form.right, slot)
+    }
+    if (form is expression_form.call && condition.text == "memory_predicate" && form.arguments.size() == 2) {
+        val pointer = form.arguments[0]
+        val count = form.arguments[1]
+        if (pointer.binding == reference_kind.local && pointer.symbol == slot && count.binding == reference_kind.local &&
+            pointer.local_revision == this.symbol.locals[slot].revision && count.local_revision == this.symbol.locals[count.symbol].revision) return count.symbol
+    }
+    return null
+}
+
+private fun binder.compared_below(value: expression?, count: usize): bool {
+    for (guard in this.guards) {
+        val check = guard.comparison
+        if (!check.has_value || !check!!.strict || check!!.larger.symbol != count || check!!.larger.local_revision != this.symbol.locals[count].revision) continue
+        val index = check!!.smaller
+        if (index.exact_integer(0) && (!value.has_value || value!!.exact_integer(0))) return true
+        if (value.has_value && value!!.binding == reference_kind.local && index.binding == reference_kind.local &&
+            index.symbol == value!!.symbol && index.local_revision == value!!.local_revision) return true
+    }
+    return false
+}
+
+// Follow a non-strict upper bound on a call result through the formal
+// parameter position, including calls using named arguments.
+private fun binder.bounded_result(node: expression, args: vector<expression>, count: usize, depth: int): bool {
+    val fn = this.program.functions[node.symbol].declaration
+    for (post in fn.postconditions) {
+        val comparison = post.form
+        if (post.anchor.kind != token_kind.less_equals || !(comparison is expression_form.binary)) continue
+        if (fn.spelling(comparison.left.anchor) != "result") continue
+        val name = fn.spelling(comparison.right.anchor)
+        for (var i: usize = 0; i < fn.parameters.size(); i += 1) {
+            if (fn.spelling(fn.parameters[i].name) != name) continue
+            val pos = i < node.arguments_in_order.size() ? node.arguments_in_order[i] : i
+            if (pos < args.size() && this.proven_below(args[pos], count, depth + 1)) return true
+        }
+    }
+    return false
+}
+
+private fun binder.proven_below(value: expression, count: usize, depth: int): bool {
+    if (depth > 64) return false
+    if (this.compared_below(value, count)) return true
+    if (value.binding == reference_kind.local) {
+        val local = this.symbol.locals[value.symbol]
+        if (!local.writable && local.initial_integer.has_value) return this.proven_below(local.initial_integer!!, count, depth + 1)
+    }
+    val form = value.form
+    if (form is expression_form.call && value.binding == reference_kind.function_call) return this.bounded_result(value, form.arguments, count, depth)
+    if (form is expression_form.binary) {
+        val op = value.anchor.kind
+        if (op == token_kind.ampersand) return this.proven_below(form.left, count, depth + 1) || this.proven_below(form.right, count, depth + 1)
+        if (op == token_kind.percent && form.right.binding == reference_kind.local && form.right.symbol == count) return this.compared_below(null, count)
+        if (op == token_kind.minus && form.left.binding == reference_kind.local && form.left.symbol == count && form.right.exact_integer(1)) return this.compared_below(null, count)
+    }
+    return false
+}
+
+// In a zero-based unit-step loop, a second counter starting at zero stays
+// at most equal to the induction variable if it advances at most once per
+// iteration. The access has to precede that advance, even on the last trip.
+class induction_loop(val slot: usize, val count: usize, val depth: int) {
+    val reads = vector<expression>()
+    val writes = vector<usize>()
+    val steps = vector<usize>()
+}
+
+fun binder.induction_loop_for(initializer: statement, condition: expression, update: expression): induction_loop? {
+    val first = initializer.form
+    val test = condition.form
+    val step = update.form
+    if (first !is statement_form.variable || test !is expression_form.binary || step !is expression_form.assignment) return null
+    if (test.left.binding != reference_kind.local || test.left.symbol != initializer.local_slot ||
+        step.target.form !is expression_form.name || this.fn.spelling(step.target.anchor) != this.fn.spelling(first.name) ||
+        step.value.anchor.kind != token_kind.number || step.value.anchor.integer_value != 1) return null
+    val local = this.symbol.locals[initializer.local_slot]
+    if (condition.anchor.kind == token_kind.greater && update.anchor.kind == token_kind.minus_equals) {
+        val start = first.initializer.bounds()
+        if (start.has_value && start!!.high > 0 && test.right.exact_integer(0)) local.known_bounds = integer_bounds(1, start!!.high)
+        return null
+    }
+    if (!first.initializer.exact_integer(0) || condition.anchor.kind != token_kind.less || update.anchor.kind != token_kind.plus_equals) return null
+    if (this.fn.preconditions.empty() || test.right.binding != reference_kind.local) return null
+    return induction_loop(initializer.local_slot, test.right.symbol, this.loop_depth + 1)
+}
+
+fun binder.check_induction(loop: induction_loop) {
+    for (index in loop.reads) {
+        var writes = 0
+        var steps = 0
+        var changed_limit = false
+        for (slot in loop.writes) {
+            if (slot == index.symbol) writes += 1
+            if (slot == loop.slot || slot == loop.count) changed_limit = true
+        }
+        for (slot in loop.steps) if (slot == index.symbol) steps += 1
+        if (changed_limit || writes != steps || steps > 1) this.report(index.anchor, "the loop counter may exceed the available length")
+    }
+}
+
+fun binder.check_pointer_index(pointer: expression, index: expression) {
+    if (pointer.binding != reference_kind.local) return
+    for (condition in this.fn.preconditions) {
+        val extent = this.count_argument(condition, pointer.symbol)
+        if (!extent.has_value) continue
+        if (this.proven_below(index, extent!!, 0)) return
+        val loop = this.induction
+        if (loop.has_value && loop!!.count == extent!! && index.binding == reference_kind.local && index.symbol < loop!!.slot && index.local_revision == 0) {
+            val local = this.symbol.locals[index.symbol]
+            if (local.writable && local.initial_integer.has_value && local.initial_integer!!.exact_integer(0)) {
+                loop!!.reads.push_back(index)
+                return
+            }
+        }
+        this.report(index.anchor, "cannot prove that the index is below the available length")
+        return
+    }
+}

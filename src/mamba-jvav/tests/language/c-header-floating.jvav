@@ -1,0 +1,4 @@
+import C "math.h"
+fun main(): int {
+    return C.sqrt(1764.0) as int
+}

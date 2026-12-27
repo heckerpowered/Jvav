@@ -1,0 +1,19 @@
+import std.memory.allocator
+
+var dropped = 0
+struct resource(val n: int) {
+    ~resource() { dropped = dropped * 10 + n }
+}
+
+fun allocate(mem: mut linear_allocator) {
+    val checkpoint = mem.checkpoint()
+    discard mem.create<resource>(2)
+    discard mem.create<resource>(4)
+}
+
+fun main(): int {
+    var mem = linear_allocator(capacity: 32)
+    allocate(mem)
+    if (mem.used_bytes != 0) return 1
+    return dropped
+}

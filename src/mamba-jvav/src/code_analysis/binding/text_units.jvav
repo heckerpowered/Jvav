@@ -1,0 +1,51 @@
+import std.collections
+import std.text
+
+fun wide_text(t: string): bool = t == "string16" || t == "string16_view" || t == "string32" || t == "string32_view"
+fun text_unit_size(t: string): usize = narrow_text(t) ? 1 : ((t == "string16" || t == "string16_view") ? 2 : 4)
+fun owned_text(t: string): string = narrow_text(t) ? "string" : (text_unit_size(t) == 2 ? "string16" : "string32")
+
+// The source spelling is UTF-8. A supplementary scalar occupies two UTF-16
+// units. Its second unit is not a valid slice boundary.
+class literal_units(val text: string, val width: usize) {
+    val units = vector<usize>()
+    val offsets = vector<usize>()
+
+    fun decode() {
+        val input = text
+        var i: usize = 0
+        while (i < input.size()) {
+            offsets.push_back(i)
+            val lead = input[i] as usize
+            i += 1
+            if (lead < 128 || width == 1) {
+                units.push_back(lead)
+                continue
+            }
+            var scalar = lead & ((lead < 224 ? 31 : (lead < 240 ? 15 : 7)) as usize)
+            while (i < input.size() && (input[i] & 192) == 128) {
+                scalar = (scalar << 6) | ((input[i] as usize) & 63)
+                i += 1
+            }
+            if (width == 2 && scalar > 65535) {
+                scalar -= 65536
+                units.push_back(55296 + (scalar >> 10))
+                offsets.push_back(usize.max_value)
+                units.push_back(56320 + (scalar & 1023))
+            } else units.push_back(scalar)
+        }
+        offsets.push_back(input.size())
+    }
+
+    fun boundary(index: usize): bool {
+        if (index >= offsets.size() || offsets[index] == usize.max_value) return false
+        val data = text
+        return width != 1 || index >= data.size() || (data[index] & 192) != 128
+    }
+}
+
+fun decode_units(text: string, t: string): literal_units {
+    val result = literal_units(text, text_unit_size(t))
+    result.decode()
+    return result
+}

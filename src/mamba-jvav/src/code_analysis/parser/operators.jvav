@@ -1,0 +1,33 @@
+// Assignment and the conditional operator associate to the right.
+fun infix_precedence(kind: token_kind): int = match (kind) {
+    token_kind.equals, token_kind.plus_equals, token_kind.minus_equals, token_kind.star_equals,
+    token_kind.slash_equals, token_kind.percent_equals, token_kind.shift_left_equals,
+    token_kind.shift_right_equals, token_kind.ampersand_equals, token_kind.pipe_equals,
+    token_kind.hat_equals -> 1
+    token_kind.question -> 2
+    token_kind.double_pipe -> 4
+    token_kind.double_ampersand -> 5
+    token_kind.double_equals, token_kind.bang_equals -> 6
+    token_kind.less, token_kind.less_equals, token_kind.greater, token_kind.greater_equals, token_kind.three_way -> 7
+    token_kind.pipe -> 8
+    token_kind.hat -> 9
+    token_kind.ampersand -> 10
+    token_kind.shift_left, token_kind.shift_right -> 11
+    token_kind.plus, token_kind.minus -> 12
+    token_kind.star, token_kind.slash, token_kind.percent -> 13
+    else -> 0
+}
+
+fun compound_operator(op: token_kind): token_kind = match (op) {
+    token_kind.plus_equals -> token_kind.plus
+    token_kind.minus_equals -> token_kind.minus
+    token_kind.star_equals -> token_kind.star
+    token_kind.slash_equals -> token_kind.slash
+    token_kind.percent_equals -> token_kind.percent
+    token_kind.shift_left_equals -> token_kind.shift_left
+    token_kind.shift_right_equals -> token_kind.shift_right
+    token_kind.ampersand_equals -> token_kind.ampersand
+    token_kind.pipe_equals -> token_kind.pipe
+    token_kind.hat_equals -> token_kind.hat
+    else -> op
+}

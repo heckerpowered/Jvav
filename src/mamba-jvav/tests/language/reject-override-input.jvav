@@ -1,0 +1,2 @@
+class Parent { virtual fun amount(n: int): int requires n >= 10 = n }
+class Child : Parent() { override fun amount(input: int): int requires input >= 20 = input }

@@ -1,0 +1,6 @@
+fun main(): int {
+    var x: uint32 = 41
+    val y = x[0..<8]++
+    if (y != 41) return 1
+    return x as int
+}

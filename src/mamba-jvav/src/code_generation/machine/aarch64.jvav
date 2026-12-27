@@ -1,0 +1,120 @@
+import std.collections
+
+// Scalar encodings shared by the word operations. Registers x9..x11
+// are scratch, x29 is the frame pointer, and x31 denotes SP for memory.
+private fun store_word(reg: usize, base: usize, offset: usize, bits: usize): usize {
+    val scale = bits / 8
+    if (bits != 8 && bits != 16 && bits != 32 && bits != 64) throw assembly_error.invalid
+    if (offset % scale != 0 || offset / scale > 4095) throw assembly_error.invalid
+    val fields = ((offset / scale) << 10) | (base << 5) | reg
+    if (bits == 8) return fields | 0x39000000
+    if (bits == 16) return fields | 0x79000000
+    if (bits == 32) return fields | 0xb9000000
+    return fields | 0xf9000000
+}
+
+fun word_function.load(reg: usize, base: usize, offset: usize, bits: usize = 64) {
+    this.words.push_back(store_word(reg, base, offset, bits) | 0x00400000)
+}
+
+fun word_function.store(reg: usize, base: usize, offset: usize, bits: usize = 64) {
+    this.words.push_back(store_word(reg, base, offset, bits))
+}
+
+fun word_function.begin_frame(bytes: usize) {
+    if (bytes > 32768) throw assembly_error.frame_limit
+    this.prefix.push_back(0xa9bf7bfd)
+    this.prefix.push_back(0x910003fd)
+    this.prefix.push_back(0x910003f0)
+    var remaining = ((bytes + 15) / 16) * 16
+    while (remaining >= 4096) {
+        this.prefix.push_back(0xd14007ff)
+        this.prefix.push_back(0xf90003ff)
+        remaining -= 4096
+    }
+    if (remaining != 0) this.prefix.push_back(0xd10003ff | (remaining << 10))
+}
+
+fun word_function.end_frame() {
+    this.words.push_back(0x910003bf)
+    this.words.push_back(0xa8c17bfd)
+    this.words.push_back(0xd65f03c0)
+}
+
+fun word_function.literal(reg: usize, value: usize) {
+    this.words.push_back(0xd2800000 | ((value & 65535) << 5) | reg)
+    for (var shift: usize = 16; shift < 64; shift += 16) {
+        val chunk = (value >> shift) & 65535
+        if (chunk != 0) this.words.push_back(0xf2800000 | ((shift / 16) << 21) | (chunk << 5) | reg)
+    }
+}
+
+fun word_function.address(reg: usize, name: string) {
+    this.references.push_back(word_relocation(this.words.size(), name, 3))
+    this.words.push_back(0x90000000 | reg)
+    this.references.push_back(word_relocation(this.words.size(), name, 4))
+    this.words.push_back(0x91000000 | (reg << 5) | reg)
+}
+
+fun word_function.invoke(name: string) {
+    this.references.push_back(word_relocation(this.words.size(), name, 2))
+    this.words.push_back(0x94000000)
+}
+
+fun word_function.stack_address(offset: usize) {
+    this.words.push_back(0x910003e9 | ((offset % 4096) << 10))
+    if (offset >= 4096) this.words.push_back(0x91400129 | ((offset / 4096) << 10))
+}
+
+fun word_function.patch(source: usize, target: usize, conditional: bool) {
+    // Branch immediates are signed offsets in instruction words from PC.
+    val limit: usize = conditional ? 262144 : 33554432
+    if (target >= source + limit || source > target + limit) throw assembly_error.branch_range
+    val delta = (target - source) & (limit * 2 - 1)
+    if (conditional) this.words[source] = 0x34000009 | (delta << 5)
+    else this.words[source] = 0x14000000 | delta
+}
+
+private fun condition_code(op: string): usize {
+    if (op == "eq") return 0
+    if (op == "ne") return 1
+    if (op == "uge") return 2
+    if (op == "ult") return 3
+    if (op == "ugt") return 8
+    if (op == "ule") return 9
+    if (op == "sge") return 10
+    if (op == "slt") return 11
+    if (op == "sgt") return 12
+    if (op == "sle") return 13
+    throw assembly_error.invalid
+}
+
+fun word_function.binary(op: string, bits: usize) {
+    if (bits != 64 && bits != 32 && bits != 8) throw assembly_error.invalid
+    val wide: usize = bits == 64 ? 0x80000000 : 0
+    var code: usize = 0
+    if (op == "add") code = 0x0b0a0129
+    else if (op == "sub") code = 0x4b0a0129
+    else if (op == "mul") code = 0x1b0a7d29
+    else if (op == "umulh" && bits == 64) code = 0x1bca7d29
+    else if (op == "and") code = 0x0a0a0129
+    else if (op == "or") code = 0x2a0a0129
+    else if (op == "xor") code = 0x4a0a0129
+    else if (op == "shl") code = 0x1aca2129
+    else if (op == "lshr") code = 0x1aca2529
+    else if (op == "ashr") code = 0x1aca2929
+    else if (op == "udiv") code = 0x1aca0929
+    else if (op == "sdiv") code = 0x1aca0d29
+    else if (op == "srem" || op == "urem") {
+        val divide: usize = op == "srem" ? 0x1aca0d2b : 0x1aca092b
+        this.words.push_back(wide | divide)
+        code = 0x1b0aa569
+    } else {
+        val condition = condition_code(op)
+        this.words.push_back(wide | 0x6b0a013f)
+        this.words.push_back(0x1a9f07e9 | ((condition ^ 1) << 12))
+        return
+    }
+    this.words.push_back(wide | code)
+    if (bits == 8) this.words.push_back(0x53001d29)
+}

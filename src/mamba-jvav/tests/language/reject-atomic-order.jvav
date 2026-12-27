@@ -1,0 +1,6 @@
+import std.concurrency.atomic
+
+fun main(): int {
+    var cell = atomic<int>(42)
+    return cell.compare_exchange(42, 0, memory_order.release, memory_order.acquire)
+}

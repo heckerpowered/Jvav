@@ -1,0 +1,21 @@
+enum Failure { stop }
+fun positive(n: int?): int {
+    val x = n ?: return 8
+    return x + 1
+}
+fun fail(): int { throw Failure.stop }
+fun find(n: int): int? = for (i in 0..<n) {
+    if (i < 3) continue
+    if (i == 4) break i
+}
+fun main(): int {
+    val a = do { val n = 1; n + 2 }
+    val b = if (a > 1) { val y = a + 1; y * 2 } else { 0 }
+    if (positive(null) != 8 || positive(1) != 2 || b != 8) return 1
+    if (find(2) != null || find(8)!! != 4) return 2
+    val n = try { fail() } catch (Failure.stop) { 42 }
+    if ((try? fail()) != null || (try? positive(1))!! != 2) return 3
+    var i = 1
+    if (i++ != 1 || ++i != 3) return 4
+    return n
+}

@@ -1,0 +1,100 @@
+import std.collections
+import std.io
+
+// AArch64 scalar loads and stores allow byte alignment. The intermediate
+// buffer for an aggregate contains native offsets, not compiler word slots.
+fun machine_function.member_address(receiver: string, owner: string, index: usize): string {
+    val record = this.program.record(owner)
+    if (!record.has_value || !record!!.native_layout.has_value) return this.op("index", format(receiver, " ", index))
+    val offset = record!!.field_offset(index)
+    return offset == 0 ? receiver : this.op("add", format(receiver, " ", offset))
+}
+
+fun machine_function.member_width(owner: string, index: usize): string {
+    val record = this.program.record(owner)
+    if (!record.has_value || !record!!.native_layout.has_value || index >= record!!.fields.size()) return ""
+    return format(" 0 ", this.program.layout(record!!.fields[index].storage_type).bytes * 8)
+}
+
+fun machine_function.read_member(address: string, owner: string, index: usize, t: string): string {
+    if (this.program.embedded_array(owner, t)) return this.text_view(address, format(array_extent(t)))
+    return this.op("load", address + this.member_width(owner, index))
+}
+
+fun machine_function.store_array(address: string, t: string, value: string) {
+    val data = this.op("load", value + " 8")
+    this.out.println("call _ memmove ", address, " ", data, " ", this.program.layout(t).bytes)
+}
+
+fun machine_function.store_member(receiver: string, record: record_symbol, index: usize, value: string) {
+    if (!record.native_layout.has_value) this.out.println("store ", receiver, " ", value, " ", index * 8)
+    else {
+        val address = this.member_address(receiver, record.name, index)
+        val t = record.fields[index].storage_type
+        if (this.program.embedded_array(record.name, t)) this.store_array(address, t, value)
+        else this.out.println("store ", address, " ", value, this.member_width(record.name, index))
+    }
+}
+
+fun machine_function.write_bytes(address: string, offset: usize, t: string, value: string) {
+    if (integer_bits(t) > 64) {
+        val dest = offset == 0 ? address : this.op("add", format(address, " ", offset))
+        discard this.op("call", format("memmove ", dest, " ", value, " ", storage_bytes(t)))
+        return
+    }
+    val record = this.program.record(t)
+    if (!record.has_value || record!!.declaration.kind != record_kind.structure) {
+        this.out.println("store ", address, " ", value, " ", offset, " ", this.program.layout(t).bytes * 8)
+        return
+    }
+    val layout = this.program.layout(t)
+    if (this.program.native_record(t)) {
+        val dest = offset == 0 ? address : this.op("add", format(address, " ", offset))
+        this.out.println("call _ memmove ", dest, " ", value, " ", layout.bytes)
+        return
+    }
+    for (var i: usize = 0; i < record!!.fields.size(); i += 1) {
+        val field = record!!.fields[i]
+        this.write_bytes(address, offset + layout.offsets[i], field.value_type, this.op("load", this.member_address(value, t, i) + this.member_width(t, i)))
+    }
+}
+
+fun machine_function.read_bytes(address: string, offset: usize, t: string): string {
+    if (integer_bits(t) > 64) {
+        val source = offset == 0 ? address : this.op("add", format(address, " ", offset))
+        val result = wide_lowering(this, integer_bits(t)).alloc()
+        return this.op("call", format("memcpy ", result, " ", source, " ", storage_bytes(t)))
+    }
+    val record = this.program.record(t)
+    if (!record.has_value || record!!.declaration.kind != record_kind.structure) {
+        return this.op("load", format(address, " ", offset, " ", this.program.layout(t).bytes * 8))
+    }
+    val layout = this.program.layout(t)
+    val result = this.op("call", format(".rt.alloc ", record!!.allocation_words() * 8))
+    if (record!!.managed) this.out.println("store ", result, " 1")
+    val data = record!!.managed ? this.op("add", result + " 8") : result
+    if (this.program.native_record(t)) {
+        val source = offset == 0 ? address : this.op("add", format(address, " ", offset))
+        return this.op("call", format("memcpy ", data, " ", source, " ", layout.bytes))
+    }
+    for (var i: usize = 0; i < record!!.fields.size(); i += 1) {
+        val field = record!!.fields[i]
+        val value = this.read_bytes(address, offset + layout.offsets[i], field.value_type)
+        this.store_member(data, record!!, i, value)
+    }
+    return data
+}
+
+fun machine_function.representation(key: string, args: vector<expression>, target: string): string {
+    val value = this.emit_expression(args[0])
+    if (key == "read_unaligned") return this.read_bytes(value, 0, target)
+    if (key == "write_unaligned") {
+        this.write_bytes(value, 0, args[1].result_type, this.emit_expression(args[1]))
+        return ""
+    }
+    val source = args[0].result_type
+    if (!this.program.record(source).has_value && !this.program.record(target).has_value && integer_bits(source) <= 64 && integer_bits(target) <= 64) return value
+    val bytes = this.op("call", format(".rt.alloc ", this.program.layout(source).bytes))
+    this.write_bytes(bytes, 0, source, value)
+    return this.read_bytes(bytes, 0, target)
+}

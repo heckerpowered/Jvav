@@ -1,0 +1,86 @@
+import std.io
+
+// The library and each export have separate cells. Reuse the cell address
+// as a sentinel for failed lookups, including libraries with no such export.
+private fun llvm_module.emit_resolver(name: string, text: string, library: string) {
+    val cell = "@" + name + ".cache"
+    discard this.string_constant(text)
+    val bytes = format("@jv.bytes.", this.strings[text])
+    val out = this.functions
+    this.globals.println(cell, " = internal global ptr null, align 8")
+    out.println("define internal ptr @", name, "() {")
+    out.println("entry:")
+    out.println("  %cached = load atomic ptr, ptr ", cell, " acquire, align 8")
+    out.println("  %cold = icmp eq ptr %cached, null")
+    out.println("  br i1 %cold, label %lookup, label %done")
+    out.println("lookup:")
+    if (library.empty()) out.println("  %value = call ptr @dlopen(ptr ", bytes, ", i32 ", host_darwin() ? 6 : 2, ")")
+    else {
+        out.println("  %handle = call ptr @", library, "()")
+        out.println("  %absent = icmp eq ptr %handle, null")
+        out.println("  br i1 %absent, label %missing, label %symbol")
+        out.println("missing:")
+        out.println("  ret ptr null")
+        out.println("symbol:")
+        out.println("  %value = call ptr @dlsym(ptr %handle, ptr ", bytes, ")")
+    }
+    out.println("  %found = icmp ne ptr %value, null")
+    out.println("  %candidate = select i1 %found, ptr %value, ptr ", cell)
+    out.println("  %pair = cmpxchg ptr ", cell, ", ptr null, ptr %candidate acq_rel acquire")
+    out.println("  %won = extractvalue { ptr, i1 } %pair, 1")
+    out.println("  br i1 %won, label %published, label %lost")
+    out.println("published:")
+    out.println("  ret ptr %value")
+    out.println("lost:")
+    out.println("  %old = extractvalue { ptr, i1 } %pair, 0")
+    if (library.empty()) {
+        out.println("  br i1 %found, label %close, label %keep")
+        out.println("close:")
+        out.println("  call i32 @dlclose(ptr %value)")
+        out.println("  br label %keep")
+        out.println("keep:")
+    }
+    out.println("  br label %done")
+    out.println("done:")
+    out.println("  %selected = phi ptr [ %cached, %entry ], [ %old, %", library.empty() ? "keep" : "lost", " ]")
+    out.println("  %miss = icmp eq ptr %selected, ", cell)
+    out.println("  %result = select i1 %miss, ptr null, ptr %selected")
+    out.println("  ret ptr %result")
+    out.println("}")
+}
+
+fun llvm_module.emit_dynamic_imports() {
+    if (this.program.dynamic_libraries.empty()) return
+    this.declare_function("dlopen", "ptr", "ptr, i32")
+    this.declare_function("dlclose", "i32", "ptr")
+    this.declare_function("dlsym", "ptr", "ptr, ptr")
+    for (var i: usize = 0; i < this.program.dynamic_libraries.size(); i += 1) {
+        this.emit_resolver(format(".dynamic.library.", i), this.program.dynamic_libraries[i], "")
+    }
+    for (link in this.program.dynamic_symbols) this.emit_resolver(link.resolver, link.symbol, format(".dynamic.library.", link.library_index))
+}
+
+fun llvm_function.dispatch_import(link: dynamic_import) {
+    val address = this.instruction("call ptr @" + link.resolver + "()")
+    val present = this.label()
+    val fallback = this.label()
+    this.branch(this.instruction("icmp ne ptr " + address + ", null"), present, fallback)
+    this.begin(present)
+    val t = this.program.return_type(this.symbol)
+    val call = string_buffer()
+    call.print("call ", t, " ", address, "(")
+    for (var i: usize = 0; i < this.fn.parameters.size(); i += 1) {
+        if (i != 0) call.print(", ")
+        call.print(this.local_type(i), " %arg.", i)
+    }
+    call.print(")")
+    if (t == "void") {
+        this.out.println("  ", call.take())
+        this.out.println("  ret void")
+    } else {
+        val value = this.instruction(call.take())
+        this.out.println("  ret ", t, " ", value)
+    }
+    this.begin(fallback)
+    if (!link.fallback) this.raise_code(format(library_error_code("dynamic_import_error")!!))
+}

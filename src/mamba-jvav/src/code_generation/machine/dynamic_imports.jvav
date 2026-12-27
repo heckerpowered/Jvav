@@ -1,0 +1,63 @@
+import std.io
+
+// A zero slot has not been resolved. Its own address caches a miss. Publish
+// after the loader returns so a library initializer can reenter the caller.
+private fun machine_module.emit_resolver(name: string, text: string, library: string) {
+    val cell = "@" + name + ".cache"
+    val bytes = this.string_constant(text) + ".data"
+    val out = this.functions
+    this.globals.println("global ", name, ".cache")
+    out.println("local ", name)
+    out.println("atomic cached __atomic_load 64 1 ", cell)
+    out.println("zero cached lookup")
+    out.println("jump done")
+    out.println("label lookup")
+    if (library.empty()) out.println("call value dlopen ", bytes, " ", host_darwin() ? 6 : 2)
+    else {
+        out.println("call handle ", library)
+        out.println("zero handle missing")
+        out.println("call value dlsym handle ", bytes)
+    }
+    out.println("move candidate ", cell)
+    out.println("zero value publish")
+    out.println("move candidate value")
+    out.println("label publish")
+    out.println("atomic cached __atomic_compare_exchange 64 3 ", cell, " 0 candidate")
+    out.println("zero cached won")
+    if (library.empty()) {
+        out.println("zero value done")
+        out.println("call _ dlclose value")
+    }
+    out.println("jump done")
+    out.println("label won")
+    out.println("return value")
+    out.println("label done")
+    out.println("ne found cached ", cell)
+    out.println("zero found missing")
+    out.println("return cached")
+    out.println("label missing")
+    out.println("return 0")
+    out.println("end")
+}
+
+fun machine_module.emit_dynamic_imports() {
+    for (var i: usize = 0; i < this.program.dynamic_libraries.size(); i += 1) {
+        this.emit_resolver(format(".dynamic.library.", i), this.program.dynamic_libraries[i], "")
+    }
+    for (link in this.program.dynamic_symbols) this.emit_resolver(link.resolver, link.symbol, format(".dynamic.library.", link.library_index))
+}
+
+// Arguments already occupy the wrapper's ABI slots. Only a lookup miss
+// enters its Jvav body, where ordinary error propagation and cleanup apply.
+fun machine_function.dispatch_import(link: dynamic_import) {
+    val address = this.op("call", link.resolver)
+    val fallback = this.label()
+    this.out.println("zero ", address, " ", fallback)
+    val call = string_buffer()
+    call.print(address)
+    for (var i: usize = 0; i < this.symbol.declaration.parameters.size(); i += 1) call.print(" s", i)
+    val result = this.foreign_call(this.symbol, true, call.take())
+    this.out.println("return ", result)
+    this.begin(fallback)
+    if (!link.fallback) this.raise_code(format(library_error_code("dynamic_import_error")!!))
+}

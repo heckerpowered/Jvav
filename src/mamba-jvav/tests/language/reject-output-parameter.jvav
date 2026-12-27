@@ -1,0 +1,5 @@
+fun test(value: int): bool = value == 0
+fun main(): int {
+    if (test(var n: int)) return n
+    return 0
+}

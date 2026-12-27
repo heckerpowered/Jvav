@@ -1,0 +1,69 @@
+import std.collections
+import std.io
+import std.text
+import std.text.ascii
+
+fun magnitude.parse_integer(text: string_view) {
+    var radix: usize = 10
+    if (text.starts_with("0x") || text.starts_with("0X")) radix = 16
+    else if (text.starts_with("0b") || text.starts_with("0B")) radix = 2
+    else if (text.starts_with("0o") || text.starts_with("0O")) radix = 8
+    for (var i: usize = radix == 10 ? 0 : 2; i < text.size(); i += 1) {
+        this.multiply(radix, hex_value(text[i] as int) as usize)
+    }
+}
+
+fun magnitude.bit_width(): usize {
+    if (this.limbs.empty()) return 0
+    var n = this.limbs[this.limbs.size() - 1]
+    var bits = (this.limbs.size() - 1) * 30
+    while (n != 0) {
+        bits += 1
+        n = n >> 1
+    }
+    return bits
+}
+
+fun magnitude.words(): vector<usize> {
+    val result = vector<usize>()
+    var word: usize = 0
+    var used: usize = 0
+    for (n in this.limbs) {
+        word |= n << used
+        used += 30
+        if (used < 64) continue
+        result.push_back(word)
+        used -= 64
+        word = n >> (30 - used)
+    }
+    if (word != 0) result.push_back(word)
+    return result
+}
+
+fun magnitude.decimal(): string {
+    val chunks = vector<usize>()
+    chunks.push_back(0)
+    var i = this.limbs.size()
+    while (i != 0) {
+        i -= 1
+        var carry = this.limbs[i]
+        for (var j: usize = 0; j < chunks.size(); j += 1) {
+            val value = (chunks[j] << 30) + carry
+            chunks[j] = value % 1000000000
+            carry = value / 1000000000
+        }
+        while (carry > 0) {
+            chunks.push_back(carry % 1000000000)
+            carry = carry / 1000000000
+        }
+    }
+    val out = string_buffer()
+    var first = true
+    while (!chunks.empty()) {
+        val part = format(chunks.pop_back())
+        if (!first) for (var j = part.size(); j < 9; j += 1) out.print('0')
+        out.print(part)
+        first = false
+    }
+    return out.take()
+}

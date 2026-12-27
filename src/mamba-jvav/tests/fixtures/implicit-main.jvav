@@ -1,0 +1,4 @@
+// A public int main has a defined zero result on fallthrough.
+fun main(): int {
+    if (false) return 42
+}

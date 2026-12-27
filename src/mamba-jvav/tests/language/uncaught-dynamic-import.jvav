@@ -1,0 +1,3 @@
+extern "C" dynamic import "jvav_missing_lib.dylib!no_such_export"
+fun unavailable(): int
+fun main(): int = unavailable()

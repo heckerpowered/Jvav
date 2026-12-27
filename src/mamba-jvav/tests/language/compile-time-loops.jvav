@@ -1,0 +1,20 @@
+struct Numbers(var a: int, var b: int)
+fun add<T...>(items: T...): int {
+    var sum = 0
+    for constexpr (x in items) sum += x as int
+    return sum
+}
+fun main(): int {
+    var n = Numbers(1, 2)
+    for constexpr (field in typeof(n).fields) {
+        if constexpr (field.is_mutable) field.set(n, field.get(n) + 18)
+        else invalid_branch()
+    }
+    var count = 0
+    for constexpr (i in -1..5) {
+        if constexpr (i == 1) continue
+        if constexpr (i == 4) break
+        count += i
+    }
+    return add(n.a, n.b as double) + count - 1
+}

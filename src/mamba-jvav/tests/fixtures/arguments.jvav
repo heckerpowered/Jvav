@@ -1,0 +1,12 @@
+import std.collections
+import std.io
+import std.system
+import std.system.command_line
+
+fun main(): int {
+    val args = arguments()
+    if (args.size() != 3) return 1
+    println(args[0], ":", args[1], ":", args[2])
+    println(stderr(), "diagnostic ", args.size())
+    return 23
+}

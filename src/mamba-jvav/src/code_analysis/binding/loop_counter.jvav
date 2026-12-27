@@ -1,0 +1,57 @@
+import std.collections
+
+// When the loop test supplies the upper bound, the initializer can
+// supply a lower bound if every back edge preserves it. Defer the check
+// on writes until the entire body (including nested loops) is bound.
+class loop_counter(val slot: usize, val depth: int, val minimum: int64, val explicit_step: bool) {
+    var reads: token? = null
+    var writes = 0
+    var steps = 0
+}
+
+fun binder.open_counter(condition: expression, update: expression?): bool {
+    val test = condition.form
+    if (condition.anchor.kind != token_kind.less || test !is expression_form.binary) return false
+    val left = test.left
+    if (left.binding != reference_kind.local || left.local_revision != 0 || !left.converted_from.empty()) return false
+    val local = this.symbol.locals[left.symbol]
+    if (!local.writable || !local.initial_integer.has_value || local.indirect || local.exposed_to_writes) return false
+    val initial = local.initial_integer!!.bounds()
+    if (!initial.has_value || initial!!.low < 0) return false
+    if (update.has_value) {
+        val step = update!!.form
+        if (update!!.anchor.kind != token_kind.plus_equals || step !is expression_form.assignment) return false
+        if (step.target.form !is expression_form.name || this.fn.spelling(step.target.anchor) != local.name ||
+            step.value.anchor.kind != token_kind.number || step.value.anchor.integer_value != 1) return false
+    }
+    this.counters.push_back(loop_counter(left.symbol, this.loop_depth, initial!!.low, update.has_value))
+    return true
+}
+
+fun binder.close_counter() {
+    val counter = this.counters.pop_back()
+    if (!counter.reads.has_value) return
+    if (counter.writes != counter.steps || counter.steps > (counter.explicit_step ? 0 : 1) || this.symbol.locals[counter.slot].exposed_to_writes) {
+        this.report(counter.reads!!, "cannot prove that the loop counter stays within the available length")
+    }
+}
+
+fun binder.note_step(target: expression, op: token_kind, value: expression) {
+    if (target.binding != reference_kind.local || op != token_kind.plus_equals || !value.exact_integer(1)) return
+    val slot = this.access_slot(target.symbol)
+    if (this.induction.has_value && this.induction!!.depth == this.loop_depth) this.induction!!.steps.push_back(slot)
+    for (counter in this.counters) {
+        if (counter.slot == slot && counter.depth == this.loop_depth) counter.steps += 1
+    }
+}
+
+fun binder.counter_minimum(index: expression, required: int64): bool {
+    if (index.binding != reference_kind.local || index.local_revision != 0) return false
+    for (counter in this.counters) {
+        if (counter.slot == index.symbol && counter.minimum >= required && counter.writes == 0) {
+            counter.reads = index.anchor
+            return true
+        }
+    }
+    return false
+}

@@ -1,0 +1,195 @@
+import std.collections
+import std.text
+import std.text.ascii
+
+enum condition_value {
+    flag(value: bool),
+    integer(value: int64),
+    text(value: string)
+}
+
+// A file starts with the command-line definitions. A local #undef masks an
+// older definition without changing the definitions seen by the next file.
+class condition_binding(val name: string, val value: condition_value?, val previous: condition_binding?)
+
+class compilation_conditions {
+    var release = false
+    var definitions: condition_binding? = null
+
+    fun lookup(name: string): condition_value? {
+        var current = definitions
+        while (current.has_value) {
+            val entry = current!!
+            if (entry.name == name) return entry.value
+            current = entry.previous
+        }
+        val flag = target_condition(name, release)
+        if (flag.has_value) return condition_value.flag(flag!!)
+        return null
+    }
+
+    fun define(name: string, value: condition_value?): string {
+        if (value.has_value && this.lookup(name).has_value) return "Compilation condition '" + name + "' is already defined"
+        definitions = condition_binding(name, value, definitions)
+        return ""
+    }
+}
+
+private fun condition_precedence(op: token_kind): int {
+    if (op == token_kind.double_pipe) return 1
+    if (op == token_kind.double_ampersand) return 2
+    if (op == token_kind.double_equals || op == token_kind.bang_equals) return 3
+    if (op == token_kind.less || op == token_kind.less_equals || op == token_kind.greater || op == token_kind.greater_equals) return 4
+    return 0
+}
+
+private fun condition_order(a: string, b: string): int {
+    for (var i: usize = 0; i < a.size() && i < b.size(); i += 1) {
+        if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1
+    }
+    return a.size() == b.size() ? 0 : (a.size() < b.size() ? -1 : 1)
+}
+
+// Scan just the directive tail with the ordinary Jvav lexer. Nested
+// directives are disabled here, including in malformed command-line values.
+fun condition_tokens(text: string): token_stream {
+    val source = source_file("", text)
+    val stream = token_stream(source)
+    lexer(source, stream).scan(false)
+    return stream
+}
+
+class condition_parser(val input: token_stream, val scope: compilation_conditions) {
+    var cursor: usize = 0
+    var problem = input.source.diagnostics.empty() ? "" : "Invalid conditional compilation expression"
+
+    val current: token get() = input.tokens[cursor]
+    val done: bool get() = this.current.kind == token_kind.end_of_file
+
+    fun accept(kind: token_kind): bool {
+        if (this.current.kind != kind) return false
+        cursor += 1
+        return true
+    }
+
+    private fun fail(message: string = "Invalid conditional compilation expression"): condition_value {
+        if (problem.empty()) problem = message
+        return condition_value.flag(false)
+    }
+
+    fun require_end() {
+        if (!this.done) discard this.fail()
+    }
+
+    fun definition_name(): string {
+        val item = this.current
+        if (this.accept(token_kind.identifier)) {
+            val name = string(item.text(input.source.text))
+            if (name != "defined" && name != "target") return name
+        }
+        discard this.fail("Expected a condition name other than 'target' or 'defined'")
+        return ""
+    }
+
+    private fun boolean(value: condition_value): bool {
+        if (value is condition_value.flag) return value.value
+        discard this.fail("Expected a bool condition")
+        return false
+    }
+
+    private fun operand(evaluate: bool, depth: int): condition_value {
+        if (depth > 128 || !problem.empty()) return this.fail()
+        if (this.accept(token_kind.open_parenthesis)) {
+            val nested = this.parse(1, evaluate, depth + 1)
+            if (!this.accept(token_kind.close_parenthesis)) return this.fail()
+            return nested
+        }
+        if (this.accept(token_kind.bang)) {
+            val nested = this.operand(evaluate, depth + 1)
+            return condition_value.flag(evaluate && !this.boolean(nested))
+        }
+        if (this.accept(token_kind.true_keyword)) return condition_value.flag(true)
+        if (this.accept(token_kind.false_keyword)) return condition_value.flag(false)
+        val negative = this.accept(token_kind.minus)
+        val item = this.current
+        if (this.accept(token_kind.number)) {
+            val n = item.integer_value
+            if (negative && n == 0x8000000000000000) return condition_value.integer(int64.min_value)
+            if (n >= 0x8000000000000000) return this.fail()
+            return condition_value.integer(negative ? -(n as int64) : n as int64)
+        }
+        if (negative) return this.fail()
+        if (this.accept(token_kind.string_literal)) {
+            val text = item.text(input.source.text)
+            val decoded = decode_string(text, text.starts_with("u8") ? 3 : 1)
+            if (!decoded.has_value) return this.fail()
+            return condition_value.text(decoded!!)
+        }
+        if (!this.accept(token_kind.identifier)) return this.fail()
+        var name = string(item.text(input.source.text))
+        if (name == "defined") {
+            if (!this.accept(token_kind.open_parenthesis)) return this.fail()
+            val key = this.current
+            if (!this.accept(token_kind.identifier) || !this.accept(token_kind.close_parenthesis)) return this.fail()
+            return condition_value.flag(scope.lookup(string(key.text(input.source.text))).has_value)
+        }
+        if (name == "target" && this.accept(token_kind.dot)) {
+            val attribute = this.current
+            if (!this.accept(token_kind.identifier)) return this.fail()
+            name += "." + string(attribute.text(input.source.text))
+        }
+        if (!evaluate) return condition_value.flag(false)
+        val value = scope.lookup(name)
+        if (!value.has_value) return this.fail("Unknown compilation condition '" + name + "'")
+        return value!!
+    }
+
+    private fun compare(left: condition_value, right: condition_value, op: token_kind): condition_value {
+        var order = 0
+        if (left is condition_value.integer && right is condition_value.integer) {
+            order = left.value == right.value ? 0 : (left.value < right.value ? -1 : 1)
+        } else if (left is condition_value.text && right is condition_value.text) {
+            order = condition_order(left.value, right.value)
+        } else if (left is condition_value.flag && right is condition_value.flag && condition_precedence(op) == 3) {
+            order = left.value == right.value ? 0 : 1
+        } else return this.fail("Incompatible types in conditional compilation expression")
+        if (op == token_kind.double_equals) return condition_value.flag(order == 0)
+        if (op == token_kind.bang_equals) return condition_value.flag(order != 0)
+        if (op == token_kind.less) return condition_value.flag(order < 0)
+        if (op == token_kind.less_equals) return condition_value.flag(order <= 0)
+        if (op == token_kind.greater) return condition_value.flag(order > 0)
+        return condition_value.flag(order >= 0)
+    }
+
+    private fun parse(minimum: int, evaluate: bool, depth: int): condition_value {
+        var left = this.operand(evaluate, depth)
+        while (problem.empty()) {
+            val op = this.current.kind
+            val precedence = condition_precedence(op)
+            if (precedence < minimum) break
+            cursor += 1
+            val logical = precedence <= 2
+            val skip = evaluate && logical && this.boolean(left) == (op == token_kind.double_pipe)
+            val right = this.parse(precedence + 1, evaluate && !skip, depth)
+            if (!evaluate || skip) continue
+            if (logical) left = condition_value.flag(this.boolean(right))
+            else left = this.compare(left, right, op)
+        }
+        return left
+    }
+
+    fun value(): condition_value {
+        val result = this.parse(1, true, 0)
+        this.require_end()
+        return result
+    }
+
+    fun condition(): bool = this.boolean(this.value())
+
+    fun message(): string {
+        val result = this.value()
+        if (result is condition_value.text) return result.value
+        discard this.fail()
+        return ""
+    }
+}

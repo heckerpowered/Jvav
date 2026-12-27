@@ -1,0 +1,28 @@
+var outer_copies = 0
+var inner_copies = 0
+
+fun clone(ref source: object): object = source
+
+struct Inner<T>(val value: T) {
+    Inner(view source: Inner<T>) {
+        value = source.value
+        inner_copies += 1
+    }
+}
+
+struct Outer<T>(val value: T) {
+    Outer(view source: Outer<T>) {
+        val item = Inner<T>(source.value)
+        val copy = clone(ref item)
+        value = source.value
+        outer_copies += 1
+    }
+}
+
+fun main(): int {
+    val x = Outer<int>(21)
+    val copy = clone(ref x)
+    if (outer_copies != 1) return 1
+    if (inner_copies != 1) return 2
+    return 42
+}

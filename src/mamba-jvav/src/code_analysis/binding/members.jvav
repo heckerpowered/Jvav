@@ -1,0 +1,482 @@
+import std.collections
+import std.text
+
+class variant_guard(val local: local_symbol, val previous: variant_symbol?, val length_check: length_guard? = null, val comparison: index_comparison? = null) {
+    var impossible = false
+    val revision = local.revision
+    val previous_truth = local.truth
+    val was_present = local.present
+    val previous_type = local.narrowed_to
+    val previous_bounds = local.known_bounds
+    val previous_minimum = local.unsigned_minimum
+}
+
+private fun binder.present(input: expression) {
+    if (input.binding != reference_kind.local) return
+    val local = this.symbol.locals[input.symbol]
+    if (input.local_revision != local.revision) return
+    this.guards.push_back(variant_guard(local, local.active_variant))
+    local.present = true
+}
+
+// Only facts implied by the branch may be used. For example, both operands
+// of a true conjunction hold, whereas a true disjunction proves neither one.
+fun binder.assume(condition: expression, truth: bool) {
+    val form = condition.form
+    val op = condition.anchor.kind
+    if (condition.binding == reference_kind.local && condition.result_type == "bool") {
+        val local = this.symbol.locals[condition.symbol]
+        this.guards.push_back(variant_guard(local, local.active_variant))
+        local.truth = truth ? 1 : 0
+    }
+    if (form is expression_form.call && condition.text == "memory_predicate") this.assume_access(condition, truth)
+    if (form is expression_form.unary) {
+        if (op == token_kind.bang) this.assume(form.operand, !truth)
+    }
+    if (truth && form is expression_form.member && condition.text == "has_value") this.present(form.receiver)
+    if (form is expression_form.binary) {
+        if (integer_type(form.left.result_type)) {
+            this.assume_bounds(form.left, form.right, op, truth)
+            this.assume_length(form.left, form.right, op, truth)
+            if (!this.fn.preconditions.empty()) this.assume_order(form.left, form.right, op, truth)
+        }
+        if (condition.test_null && truth == (op == token_kind.bang_equals)) {
+            this.present(form.left.result_type == "null" ? form.right : form.left)
+        }
+        if ((truth && op == token_kind.double_ampersand) || (!truth && op == token_kind.double_pipe)) {
+            this.assume(form.left, truth)
+            this.assume(form.right, truth)
+        }
+    }
+    if (form is expression_form.type_test) {
+        if (truth == (op == token_kind.bang) || form.input.binding != reference_kind.local) return
+        val local = this.symbol.locals[form.input.symbol]
+        val record = this.program.record(local.value_type)
+        if (!record.has_value) return
+        // A class test exposes the derived class's fields. An interface
+        // retains its declared surface until an explicit cast.
+        if (!condition.tested_type.empty() && (record!!.declaration.contract || !this.program.subtype(condition.tested_type, local.value_type))) return
+        this.guards.push_back(variant_guard(local, local.active_variant))
+        if (!condition.tested_type.empty()) local.narrowed_to = condition.tested_type
+        else local.active_variant = record!!.variant(this.fn.spelling(form.variant.anchor))
+    }
+}
+
+fun binder.restore_guards(depth: usize) {
+    while (this.guards.size() > depth) {
+        val guard = this.guards.pop_back()
+        if (guard.local.revision != guard.revision) continue
+        guard.local.active_variant = guard.previous
+        guard.local.truth = guard.previous_truth
+        guard.local.present = guard.was_present
+        guard.local.narrowed_to = guard.previous_type
+        guard.local.known_bounds = guard.previous_bounds
+        guard.local.unsigned_minimum = guard.previous_minimum
+    }
+}
+
+fun binder.bind_guarded(condition: expression, body: statement, truth: bool, result: condition_result): exits {
+    val depth = this.guards.size()
+    val start = this.visible.size()
+    this.expose_outputs(condition, truth)
+    this.assume(condition, truth)
+    val inactive = this.inactive
+    if (result.observed == (truth ? 0 : 1)) discard this.warn_unreachable(body)
+    if (result.definite == (truth ? 0 : 1)) this.inactive = true
+    if (result.definite < 0) this.conditional_depth += 1
+    val flow = this.scoped(body)
+    if (result.definite < 0) this.conditional_depth -= 1
+    this.inactive = inactive
+    this.restore_scope(start)
+    this.restore_guards(depth)
+    return flow
+}
+
+fun binder.bind_variant(node: expression, record: record_symbol, args: vector<expression>): string {
+    val name = this.fn.spelling(node.anchor)
+    val found = record.variant(name)
+    if (!found.has_value) {
+        this.report(node.anchor, "unknown enum member '" + name + "'")
+        return "<error>"
+    }
+    val item = found!!
+    node.binding = reference_kind.variant
+    node.symbol = item.tag
+    this.bind_fields(node, args, item.fields, item.fields.size())
+    return record.name
+}
+
+fun binder.bind_fields(node: expression, args: vector<expression>, fields: vector<field_symbol>, count: usize, owner: record_symbol? = null) {
+    val names = vector<string>()
+    for (var i: usize = 0; i < count; i += 1) names.push_back(fields[i].name)
+    val order = argument_order()
+    order.arrange(names, args)
+    if (!order.error.empty()) { this.report(node.anchor, order.error); return }
+    node.arguments_in_order = order.indices
+    for (var i: usize = 0; i < count; i += 1) {
+        val pos = order.indices[i]
+        if (pos < args.size()) args[pos].expected_type = fields[i].value_type
+    }
+    for (arg in args) discard this.bind_expression(arg)
+    for (var i: usize = 0; i < count; i += 1) {
+        val pos = order.indices[i]
+        if (pos == usize.max_value) {
+            if (!fields[i].declaration.initializer.has_value) this.report(node.anchor, "missing argument '" + names[i] + "'")
+            continue
+        }
+        val arg = args[pos]
+        val declaration = fields[i].declaration
+        if (owner.has_value && !owner!!.declaration.has_primary && (declaration.hidden || declaration.restricted) &&
+            !this.can_access(owner!!.declaration.source, owner!!.name, declaration.restricted, declaration.friends)) {
+            this.report(arg.anchor, "inaccessible field '" + fields[i].name + "'")
+        }
+        val field_type = fields[i].value_type
+        if (array_type(field_type) && !field_type.ends_with("[]") && !fields[i].declaration.by_reference && arg.form !is expression_form.array_literal) {
+            this.report(arg.anchor, "fixed arrays need an explicit initializer")
+        }
+        if (fields[i].declaration.by_reference) {
+            if (!arg.reference_arg) this.report(arg.anchor, "expected a reference for this field")
+            if (arg.result_type != fields[i].value_type) this.report(arg.anchor, "reference field type mismatch")
+            arg.pass_address = true
+            this.check_place(arg, fields[i].declaration.writable)
+        } else if (node.readonly_span && fields[i].name == "data") {
+            this.require_type(arg, arg.result_type, "view " + fields[i].value_type, "the span data")
+        } else this.require_type(arg, arg.result_type, fields[i].value_type, "the field value")
+    }
+}
+
+fun binder.bind_field(node: expression, record: record_symbol, slot: usize, writing: bool): string {
+    val field = record.fields[slot]
+    val owner = record.name == this.fn.owner && !this.fn.extension
+    if (!this.inactive) {
+        if (writing && !this.fn.constructor) {
+            val form = node.form
+            val slot = form is expression_form.member ? this.root_slot(form.receiver) : null
+            if (!slot.has_value || this.symbol.locals[slot!!].indirect || record.declaration.kind == record_kind.reference) this.symbol.behavior.impure = true
+        }
+        if (!writing) this.record_field_read(node, record.name, slot)
+    }
+    if ((field.declaration.hidden || field.declaration.restricted) &&
+        !this.can_access(record.declaration.source, record.name, field.declaration.restricted, field.declaration.friends)) {
+        this.report(node.anchor, "inaccessible field '" + field.name + "'")
+    }
+    if (slot >= this.field_limit && owner) {
+        this.report(node.anchor, "field is not initialized yet")
+        return "<error>"
+    }
+    if (field.value_type.empty()) {
+        this.program.bind_fields(record)
+        if (field.value_type.empty()) {
+            this.report(node.anchor, "cannot deduce the type of a recursive field")
+            return "<error>"
+        }
+    }
+    val access = node.form
+    if (field.declaration.restricted && !owner && access is expression_form.member &&
+        this.program.subtype(this.fn.owner, record.name) && !this.program.subtype(access.receiver.result_type, this.fn.owner)) {
+        this.report(node.anchor, "protected member requires a receiver of the derived type")
+    }
+    if (writing && access is expression_form.member && !this.writable(access.receiver)) {
+        val projection = access.receiver.form
+        if ((projection is expression_form.subscript && (pointer_type(projection.receiver.result_type) || record.declaration.kind == record_kind.structure)) ||
+            (projection is expression_form.unary && access.receiver.anchor.kind == token_kind.star)) {
+            this.report(node.anchor, "cannot assign through a read-only location")
+        }
+    }
+    if (writing && (!field.declaration.mutable || field.declaration.by_reference) && access is expression_form.member && this.from_view(access.receiver)) {
+        this.report(node.anchor, "cannot modify a field through a view")
+    }
+    if (writing && !field.declaration.writable && !(owner && (this.fn.constructor || this.field_limit != usize.max_value) && !this.fn.delegate.has_value)) this.report(node.anchor, "cannot assign to read-only field '" + field.name + "'")
+    if (writing && text_type(field.value_type)) this.write_text_member(node)
+    node.indirect_field = field.declaration.by_reference
+    node.binding = reference_kind.field
+    node.field_owner = record.name
+    node.symbol = record.payload_owner.empty() ? slot : slot + 1
+    return field.value_type
+}
+
+fun binder.bind_name(node: expression, writing: bool): string {
+    val name = this.fn.spelling(node.anchor)
+    if (!writing && !node.type_arguments.empty()) {
+        val predicate = this.program.predicate(this.fn.source, name)
+        if (predicate.has_value) return this.predicate_value(node, predicate!!)
+    }
+    if (!writing && node.substitution.starts_with("$pack")) {
+        val list = descriptor("list", "", 0)
+        val parts = type_parts(node.substitution)
+        for (var i: usize = 1; i < parts.size(); i += 1) list.items.push_back(descriptor("type", parts[i], 0))
+        return node.describe(list)
+    }
+    if (!writing && !node.substitution.empty()) {
+        val literal = this.template_constant(node)
+        if (!literal.empty()) return literal
+    }
+    if (name == "super" && this.fn.has_receiver && !writing) {
+        val record = this.program.record(this.fn.owner)
+        if (!record.has_value) return "<error>"
+        var parent = record!!.parent
+        if (!node.type_arguments.empty()) parent = this.program.resolve_type(this.fn.source, node.type_arguments[0])
+        if (parent.empty() || parent == this.fn.owner || !this.program.subtype(this.fn.owner, parent)) {
+            this.report(node.anchor, "expected a base type for 'super'")
+            return "<error>"
+        }
+        node.binding = reference_kind.receiver
+        node.direct_call = true
+        return parent
+    }
+    if (name == "null" && !writing) return "null"
+    if (name == "this" && this.fn.has_receiver && !writing && !this.lookup("this").has_value) {
+        node.binding = reference_kind.receiver
+        return this.fn.owner
+    }
+    val slot = this.lookup(name)
+    if (slot.has_value) {
+        node.binding = reference_kind.local
+        node.symbol = slot!!
+        val local = this.symbol.locals[node.symbol]
+        if (local.matched_slot.has_value && local.matched_revision != this.symbol.locals[local.matched_slot!!].revision) {
+            this.report(node.anchor, "cannot use a match binding after its source has been replaced")
+        }
+        if (local.moved) this.report(node.anchor, "use of a moved value")
+        if (!writing && (borrowed_view(local.value_type) || (local.view_owner.has_value || this.views.has_value) && this.program.stores_view(local.value_type))) {
+            this.read_view(node.symbol, node.anchor)
+        }
+        if (!writing && local.borrowed_from.has_value) {
+            node.element_source = local.borrowed_from!!.element_source
+            this.check_borrow_source(node, local.borrowed_from!!)
+        }
+        if (writing && node.symbol < this.fn.parameters.size() && local.writable && !local.indirect && this.program.retains_reference(local.value_type) && !this.fn.parameters[node.symbol].by_reference) {
+            this.report(node.anchor, "cannot reassign a borrowed parameter")
+        }
+        node.local_revision = local.revision
+        node.pointer_origin = local.pointer_origin
+        node.readonly_span = local.readonly_span
+        node.known_bounds = local.known_bounds
+        if (local.immutable_initializer.has_value && !local.indirect && node.known_bounds.has_value) {
+            val initial = local.immutable_initializer!!
+            node.literal_integer = initial.constant_integer_input() || initial.fold_constant()
+        }
+        if (!writing && local.constant_value.has_value) {
+            val value = local.constant_value!!
+            if (value.implicit_local) {
+                node.symbol = value.symbol
+                return value.result_type
+            }
+            if (value.metadata.has_value && value.metadata!!.kind == "annotation") {
+                node.metadata = value.metadata
+                return node.replace_with(value.metadata!!.instance!!)
+            }
+            return node.copy_constant(value)
+        }
+        if (writing) {
+            if (!local.borrowed_type.empty() && local.borrowed_type != local.value_type &&
+                this.program.subtype(local.borrowed_type, local.value_type) && local.indirect) {
+                this.report(node.anchor, "cannot replace a derived value through its base reference")
+            }
+        }
+        else node.proven_present = local.present
+        if (writing && !local.writable) this.report(node.anchor, "cannot assign to read-only variable '" + name + "'")
+        else if (writing && local.active_variant.has_value) local.active_variant = local.inferred_variant
+        return writing || local.narrowed_to.empty() ? local.value_type : local.narrowed_to
+    }
+    if (this.fn.has_receiver) {
+        val record = this.program.field_owner(this.fn.owner, name, this.field_limit != usize.max_value)
+        if (record.has_value) {
+            val field = field_index(record!!.fields, name)
+            if (field.has_value) return this.bind_field(node, record!!, field!!, writing)
+        }
+        if (!writing) {
+            val getter = this.program.find_method(this.fn.source, this.fn.owner, name)
+            if (getter.has_value && this.program.functions[getter!!].declaration.getter) {
+                return this.bind_function(node, getter!!, vector<expression>())
+            }
+        }
+    }
+    var global = this.program.global_names.get(name + "@" + this.fn.source.path)
+    if (!global.has_value) global = this.program.global_names.get(this.fn.source.qualify(name))
+    if (!global.has_value) {
+        for (scope in this.fn.source.imports) {
+            val candidate = this.program.global_names.get(scope + "." + name)
+            if (!candidate.has_value) continue
+            if (global.has_value) this.report(node.anchor, "ambiguous constant '" + name + "'")
+            global = candidate
+        }
+    }
+    if (global.has_value) {
+        node.binding = reference_kind.global_binding
+        node.symbol = global!!
+        val item = this.program.globals[global!!]
+        if (!writing && item.constant_value.has_value) return node.copy_constant(item.constant_value!!)
+        if (writing && !item.writable) this.report(node.anchor, "cannot assign to read-only variable '" + name + "'")
+        if (!this.inactive && (item.writable || writing)) this.symbol.behavior.impure = true
+        return item.value_type
+    }
+    if (!writing) {
+        val function_type = this.named_function(node, name)
+        if (!function_type.empty()) return function_type
+    }
+    this.report(node.anchor, "undeclared identifier '" + name + "'")
+    return "<error>"
+}
+
+// Resolve unqualified values before attempting to instantiate a type
+// with the same name, including implicit fields in instance methods.
+fun binder.value_receiver(name: string): bool {
+    if (this.lookup(name).has_value) return true
+    if (this.fn.has_receiver) {
+        val owner = this.program.field_owner(this.fn.owner, name, this.field_limit != usize.max_value)
+        if (owner.has_value && (owner!!.name != this.fn.owner || field_index(owner!!.fields, name)!! < this.field_limit)) return true
+    }
+    if (this.program.global_names.empty()) return false
+    return this.program.global_names.contains(name + "@" + this.fn.source.path) || this.program.global_names.contains(this.fn.source.qualify(name))
+}
+
+fun binder.static_receiver(receiver: expression): string {
+    if (receiver.form !is expression_form.name) return ""
+    if (!receiver.substitution.empty()) return receiver.substitution
+    val spelling = this.fn.spelling(receiver.anchor)
+    if (this.value_receiver(spelling)) return ""
+    var name = this.program.type_name(this.fn.source, spelling)
+    if (this.program.type_templates.contains(name) || this.program.alias_names.contains(name)) {
+        name = this.program.type_key(this.fn.source, receiver.anchor, receiver.type_arguments)
+    }
+    if (nominal(name) || this.program.type_names.contains(name) || primitive(canonical_type(name))) return canonical_type(name)
+    return ""
+}
+
+// Named members take priority over dereference. Resolve each projection once
+// so the address passed to a mutating method still names the original object.
+fun binder.member_receiver(receiver: expression, name: string, writing: bool): string {
+    var t = this.bind_receiver(receiver)
+    val path = vector<string>()
+    while (pointer_type(t) || (this.program.has_operators() && this.program.record(t).has_value)) {
+        if (this.program.field_owner(t, name, false).has_value ||
+            this.program.find_method(this.fn.source, t, name).has_value ||
+            this.program.find_function(this.fn.source, t + ".get." + name).has_value) break
+        for (earlier in path) {
+            if (earlier == t) {
+                this.report(receiver.anchor, "cyclic dereference in member lookup")
+                return "<error>"
+            }
+        }
+        path.push_back(t)
+        if (pointer_type(t)) {
+            val input = receiver.input_value()
+            val access = expression(synthetic_token(receiver.anchor, token_kind.star), expression_form.unary(input))
+            access.result_type = this.dereference(input, t, writing)
+            access.bound = true
+            t = receiver.replace_with(access)
+        } else {
+            val previous_move = receiver.move_value
+            val previous_cast = receiver.converted_from
+            val previous_unwrap = receiver.unwrap_from
+            val args = vector<expression>()
+            args.push_back(receiver.input_value())
+            val call = this.operator_call(receiver.anchor, "*", args)
+            if (!call.has_value || !call!!.yields_address) {
+                receiver.move_value = previous_move
+                receiver.converted_from = previous_cast
+                receiver.unwrap_from = previous_unwrap
+                break
+            }
+            if (writing && !call!!.writable_result) this.report(receiver.anchor, "cannot modify a read-only projection")
+            t = receiver.replace_with(call!!)
+        }
+    }
+    return t
+}
+
+fun binder.bind_member(node: expression, receiver: expression, writing: bool): string {
+    val name = this.fn.spelling(node.anchor)
+    if (!writing && receiver.form is expression_form.name) {
+        val owner = this.fn.spelling(receiver.anchor)
+        if (name == "length" && !this.fn.pack_name.empty() && owner == this.fn.pack_name) return node.count(this.fn.parameters.size() - this.fn.pack_start)
+        if (!this.value_receiver(owner)) {
+            if (owner == "current_package" && name == "functions") return this.package_members(node)
+            val tag = this.fn.source.library_error(owner, name)
+            if (tag.has_value && !this.program.known_type(this.program.type_name(this.fn.source, owner))) {
+                node.binding = reference_kind.variant
+                node.symbol = tag!!
+                return owner
+            }
+        }
+    }
+    if (!writing && receiver.form is expression_form.name) {
+        val variant = this.generic_variant(node, receiver, name, vector<expression>())
+        if (!variant.empty()) return variant
+    }
+    val type_name = this.static_receiver(receiver)
+    if (!type_name.empty()) {
+        val record = this.program.record(type_name)
+        if (!writing && record.has_value && record!!.declaration.kind == record_kind.enumeration) {
+            return this.bind_variant(node, record!!, vector<expression>())
+        }
+        if (!writing && integer_type(type_name) && (name == "min_value" || name == "max_value")) {
+            node.binding = reference_kind.intrinsic
+            node.text = "limit"
+            node.symbol = name == "max_value" ? 1 : 0
+            node.constant = integer_limit(type_name, name == "max_value")
+            return type_name
+        }
+    }
+    val t = name == "has_value" ? this.bind_expression(receiver) : this.member_receiver(receiver, name, writing)
+    if (t == "<error>") return t
+    if (!writing && t == "exception" && (name == "name" || name == "type_name" || name == "member_name")) {
+        node.binding = reference_kind.intrinsic
+        node.text = name
+        return "string"
+    }
+    if (receiver.metadata.has_value && (t == "<type>" || receiver.metadata!!.kind == "annotation")) return this.inspect(node, receiver.metadata!!, name)
+    if ((array_type(t) || text_type(t)) && name == "length" && !writing) {
+        node.binding = reference_kind.intrinsic
+        node.text = "size"
+        if (!array_type(t)) return "int"
+        if (t.ends_with("[]")) {
+            if (receiver.binding == reference_kind.local) {
+                val local = this.symbol.locals[receiver.symbol]
+                if (!local.writable && !local.indirect && local.element_count.has_value) {
+                    node.constant = local.element_count!!
+                    node.folded = true
+                }
+            }
+            return "int"
+        }
+        if (receiver.form is expression_form.name) return node.byte_count(array_extent(t))
+        return "uint64"
+    }
+    if (optional_type(t) && name == "has_value" && !writing) {
+        node.binding = reference_kind.intrinsic
+        node.text = "has_value"
+        return "bool"
+    }
+    val record = this.program.record(t)
+    if (record.has_value) {
+        val owner = this.program.field_owner(t, name, false)
+        if (owner.has_value) return this.bind_field(node, owner!!, field_index(owner!!.fields, name)!!, writing)
+        if (receiver.binding == reference_kind.local && !writing) {
+            val variant = this.symbol.locals[receiver.symbol].active_variant
+            if (variant.has_value) {
+                val slot = field_index(variant!!.fields, name)
+                if (slot.has_value) {
+                    node.binding = reference_kind.payload
+                    node.symbol = slot!! + 1
+                    return variant!!.fields[slot!!].value_type
+                }
+            }
+        }
+        val getter = this.program.find_method(this.fn.source, t, name)
+        if (!writing && getter.has_value && this.program.functions[getter!!].declaration.getter) {
+            return this.bind_function(node, getter!!, vector<expression>())
+        }
+    }
+    if (!writing) {
+        val getter = this.program.find_function(this.fn.source, t + ".get." + name)
+        if (getter.has_value) return this.bind_function(node, getter!!, vector<expression>())
+        val generic = this.template_call(node, ".get." + name, vector<type_syntax>(), vector<expression>(), t)
+        if (!generic.empty()) return generic
+        val field = this.host_property(node, t, name)
+        if (!field.empty()) return field
+    }
+    this.report(node.anchor, "type '" + t + "' has no accessible field '" + name + "'")
+    return "<error>"
+}

@@ -1,0 +1,36 @@
+import std.concurrency.async
+
+enum task_error { failed }
+enum other_error { failed }
+var evaluations = 0
+
+async fun deferred(n: int): awaitable<int> {
+    await yield_now()
+    if (n < 0) throw task_error.failed
+    return n
+}
+
+struct request(val n: int) {
+    operator await(): awaitable<int> {
+        evaluations += 1
+        return deferred(this.n)
+    }
+}
+
+async fun main(): awaitable<int> {
+    val gate = async_event()
+    val first = deferred(40)
+    val index = await when_any(gate, first, first)
+    gate.set()
+    if (index != 1 || !first.done() || first.result() != 40) return 1
+    val failed = deferred(-1)
+    try {
+        discard await failed
+        return 2
+    } catch (other_error.failed) { return 3 }
+      catch (task_error.failed) {}
+    try { discard failed.result(); return 4 } catch (task_error.failed) {}
+    val pair = await when_all(first, request(2))
+    if (evaluations != 1) return 5
+    return pair[0] + pair[1]
+}

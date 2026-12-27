@@ -1,0 +1,10 @@
+import std.collections
+
+struct Entry(ref value: int)
+
+fun escape(): vector<Entry> {
+    val local = 1
+    val result = vector<Entry>()
+    result.push_back(Entry(ref local))
+    return result
+}

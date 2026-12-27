@@ -1,0 +1,8 @@
+constexpr {
+    assert(true, "first", zh: "中文", en: "English")
+}
+fun validate<T>(item: T): int {
+    constexpr { assert(true, "{function} cannot use {type} at {position}", item) }
+    return 42
+}
+fun main(): int = validate(0)

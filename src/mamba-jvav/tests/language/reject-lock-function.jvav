@@ -1,0 +1,2 @@
+import std.concurrency.sync
+fun main(): int { val m = mutex(42); val cb: (int) -> int = { it }; return m.with_lock(cb) }

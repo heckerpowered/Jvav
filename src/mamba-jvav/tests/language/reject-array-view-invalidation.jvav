@@ -1,0 +1,11 @@
+import std.io
+import std.memory
+
+fun invalid(input: string, other: string): usize {
+    var text = input
+    var parts: io_scatter[2] = {}
+    parts[0] = io_scatter(string_view(text).as_bytes())
+    parts[1] = io_scatter(string_view(other).as_bytes())
+    text = "replacement"
+    return parts[0].bytes.length
+}

@@ -1,0 +1,47 @@
+// Contextual spellings such as "class", "as" and "match" stay identifiers.
+fun classify_keyword(name: string_view): token_kind {
+    if (name.size() == 2) {
+        if (name == "if") return token_kind.if_keyword
+        if (name == "do") return token_kind.do_keyword
+    } else if (name.size() == 3) {
+        if (name == "try") return token_kind.try_keyword
+        if (name == "fun") return token_kind.function_keyword
+        if (name == "val") return token_kind.val_keyword
+        if (name == "var") return token_kind.var_keyword
+        if (name == "for") return token_kind.for_keyword
+        if (name == "mut") return token_kind.mut_keyword
+    } else if (name.size() == 4) {
+        if (name == "enum") return token_kind.enum_keyword
+        if (name == "else") return token_kind.else_keyword
+        if (name == "true") return token_kind.true_keyword
+        if (name == "pure") return token_kind.pure_keyword
+    } else if (name.size() == 5) {
+        if (name == "throw") return token_kind.throw_keyword
+        if (name == "catch") return token_kind.catch_keyword
+        if (name == "while") return token_kind.while_keyword
+        if (name == "false") return token_kind.false_keyword
+        if (name == "break") return token_kind.break_keyword
+    } else if (name.size() == 6) {
+        if (name == "static") return token_kind.static_keyword
+        if (name == "struct") return token_kind.struct_keyword
+        if (name == "unsafe") return token_kind.unsafe_keyword
+        if (name == "inline") return token_kind.inline_keyword
+        if (name == "import") return token_kind.import_keyword
+        if (name == "extern") return token_kind.extern_keyword
+        if (name == "return") return token_kind.return_keyword
+    } else if (name.size() == 7) {
+        if (name == "noalloc") return token_kind.noalloc_keyword
+        if (name == "discard") return token_kind.discard_keyword
+    } else if (name.size() == 8) {
+        if (name == "isolated") return token_kind.isolated_keyword
+        if (name == "noreturn") return token_kind.noreturn_keyword
+        if (name == "noexcept") return token_kind.noexcept_keyword
+        if (name == "continue") return token_kind.continue_keyword
+    } else if (name.size() == 9) {
+        if (name == "nodiscard") return token_kind.nodiscard_keyword
+        if (name == "constexpr") return token_kind.constexpr_keyword
+        if (name == "consteval") return token_kind.consteval_keyword
+        if (name == "namespace") return token_kind.namespace_keyword
+    } else if (name == "forceinline") return token_kind.forceinline_keyword
+    return token_kind.identifier
+}

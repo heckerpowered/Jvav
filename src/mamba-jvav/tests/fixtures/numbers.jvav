@@ -1,0 +1,8 @@
+fun main(): int {
+    val low = -2147483648
+    if (low / -1 != low || low % -1 != 0) return 1
+    if ((1 << 33) != 2 || (-4 >> 1) != -2) return 2
+    if (010 != 10) return 3
+    val x = 0x20 + 0o10 + 0b10
+    return (x ^ 0xff) & 255
+}

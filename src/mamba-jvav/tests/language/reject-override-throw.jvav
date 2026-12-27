@@ -1,0 +1,4 @@
+enum Failure { missing, invalid }
+
+class Parent { virtual fun amount(): int { throw Failure.missing } }
+class Child : Parent() { override fun amount(): int { throw Failure.invalid } }

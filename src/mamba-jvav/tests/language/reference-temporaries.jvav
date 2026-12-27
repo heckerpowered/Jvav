@@ -1,0 +1,14 @@
+var releases = 0
+struct Ticket(val n: int) {
+    Ticket(view other: Ticket) = default
+    ~Ticket() { releases += 1 }
+}
+fun read(x: view Ticket?): ref Ticket { return ref x!! }
+fun main(): int {
+    {
+        val original = Ticket(40)
+        ref copy = read(original)
+        if (releases != 0 || copy.n != 40) return 1
+    }
+    return 40 + releases
+}

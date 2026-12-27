@@ -1,0 +1,20 @@
+enum result {
+    number(value: int),
+    text(value: string)
+}
+
+fun maybe(n: int): result? {
+    if (n == 0) return null
+    if (n < 0) return result.text("no")
+    return result.number(n)
+}
+
+fun extract(r: result?): int {
+    if (!r.has_value) return 1
+    val item = r!!
+    if (item is result.number) return item.value
+    if (item is result.text) return item.value.size() as int
+    return 0
+}
+
+fun main(): int = extract(maybe(39)) + extract(maybe(-1)) + extract(maybe(0))

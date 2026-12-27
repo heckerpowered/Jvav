@@ -1,0 +1,20 @@
+fun main(): int {
+    var n = 0
+    var total = 0
+    do {
+        n += 1
+        if (n == 2) continue
+        var k = 0
+        while (k < 6) {
+            k += 1
+            if (k == 3) break
+            total += n
+        }
+    } while (n < 4)
+    for (var i = 0; i < 4; i += 1) {
+        if (i == 2) continue
+        val n = i
+        total += n
+    }
+    return total + n
+}

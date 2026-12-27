@@ -1,0 +1,89 @@
+import std.collections
+import std.io
+import std.text
+
+fun llvm_function.emit_registers(op: register_operation) {
+    val t = this.local_type(op.destination)
+    val intel = host_x86_64()
+    val suffix = op.width == 32 ? ":w}" : ":x}"
+    val dst = intel ? "$0" : "${0" + suffix
+    val left = intel ? "$1" : "${1" + suffix
+    var code = op.mnemonic + " " + (intel ? left + ", " + dst : dst + ", " + left)
+    var constraints = "=r,r"
+    var inputs = t + " " + this.load(op.left)
+    if (op.right.has_value) {
+        if (intel) {
+            // Input 1 shares the output register for two-operand instructions.
+            code = op.mnemonic + " $2, $0"
+            constraints = "=r,0,r,~{flags}"
+        } else {
+            code += ", ${2" + suffix
+            constraints = "=r,r,r"
+        }
+        inputs += ", " + t + " " + this.load(op.right!!)
+    }
+    this.store(op.destination, this.instruction("call " + t + " asm sideeffect \"" + code + "\", \"" + constraints + "\"(" + inputs + ")"))
+}
+fun llvm_function.emit_native(words: vector<usize>, naked: bool) {
+    if (words.empty()) return
+    val code = string_buffer()
+    for (word in words) code.print(".long ", word, "\\0A")
+    val effects = string_buffer()
+    effects.print("~{memory},~{cc}")
+    if (!naked) {
+        for (var i = 0; i <= 28; i += 1) if (i != 18) effects.print(",~{x", i, "}")
+        effects.print(",~{lr}")
+        for (var i = 0; i <= 31; i += 1) effects.print(",~{v", i, "}")
+    }
+    this.out.println("  call void asm sideeffect \"", code.take(), "\", \"", effects.take(), "\"()")
+}
+fun llvm_function.emit_instruction(call: instruction_call): string {
+    val output = vector<instruction_register>()
+    val constraints = string_buffer()
+    val arguments = string_buffer()
+    val types = string_buffer()
+    for (reg in call.registers) {
+        if (reg.direction == "in") continue
+        if (!output.empty()) { types.print(", "); constraints.print(",") }
+        constraints.print("={x", reg.number, "}")
+        types.print(reg.llvm_type())
+        output.push_back(reg)
+    }
+    var started = false
+    for (reg in call.registers) {
+        if (reg.direction == "out") continue
+        val input = this.emit_expression(reg.argument!!)
+        if (started) arguments.print(", ")
+        if (started || !output.empty()) constraints.print(",")
+        if (reg.direction == "inout") {
+            for (var i: usize = 0; i < output.size(); i += 1) if (output[i].number == reg.number) constraints.print(i)
+        } else constraints.print("{x", reg.number, "}")
+        arguments.print(reg.llvm_type(), " ", input)
+        started = true
+    }
+    if (started || !output.empty()) constraints.print(",")
+    constraints.print("~{memory},~{cc}")
+    for (param in call.scope.definition.operands) {
+        if (param.direction != "temporary" || param.kind == "matrix_accumulator") continue
+        val bank = param.kind.starts_with("allocatable") ? "x" : (param.kind == "predicate" ? "p" : "v")
+        constraints.print(",~{", bank, call.scope.values[param.name], "}")
+    }
+    val code = string_buffer()
+    for (word in call.words) code.print(".long ", word, "\\0A")
+    var t = output.empty() ? "void" : types.take()
+    if (output.size() > 1) t = "{ " + t + " }"
+    val text = "call " + t + " asm sideeffect \"" + code.take() + "\", \"" + constraints.take() + "\"(" + arguments.take() + ")"
+    if (output.empty()) {
+        this.out.println("  ", text)
+        return ""
+    }
+    val all = this.instruction(text)
+    var result = ""
+    for (var i: usize = 0; i < output.size(); i += 1) {
+        val value = output.size() == 1 ? all : this.instruction(format("extractvalue ", t, " ", all, ", ", i))
+        val reg = output[i]
+        if (reg.argument.has_value) this.store(reg.argument!!.symbol, value)
+        else result = value
+    }
+    return result
+}

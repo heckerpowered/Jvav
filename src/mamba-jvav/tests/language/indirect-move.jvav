@@ -1,0 +1,10 @@
+import std.memory
+
+struct Token(val id: int) {
+    Token(view value: Token) = delete
+}
+fun main(): int {
+    val first = indirect<Token>(Token(42))
+    val next = move first
+    return next.id
+}

@@ -1,0 +1,5 @@
+fun read(output: mut int): bool { output = 42; return false }
+fun main(): int {
+    if (read(val value)) return 0
+    return value
+}

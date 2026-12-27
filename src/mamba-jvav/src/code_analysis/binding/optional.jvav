@@ -1,0 +1,62 @@
+import std.collections
+import std.text
+
+fun binder.bind_receiver(receiver: expression): string {
+    val t = this.bind_expression(receiver)
+    var result = t
+    while (optional_type(result)) result = this.unwrap_receiver(receiver)
+    return result
+}
+
+fun binder.unwrap_receiver(receiver: expression): string {
+    if (!receiver.proven_present) discard this.effects.add(library_error_code("empty_optional")!!)
+    if (receiver.unwrap_from.empty()) receiver.unwrap_from = receiver.result_type
+    receiver.result_type = optional_element(receiver.result_type)
+    return receiver.result_type
+}
+
+fun binder.safe_access(receiver: expression, parameter: expression, body: expression): string {
+    if (receiver.form is expression_form.name) {
+        val name = this.fn.spelling(receiver.anchor)
+        if (!this.value_receiver(name)) {
+            val index = this.program.find_function(this.fn.source, name)
+            if (index.has_value) {
+                val link = this.program.functions[index!!].declaration.dynamic_link
+                if (link.has_value && link!!.optional) {
+                    val call = body.form
+                    if (call !is expression_form.call || !call.callee.implicit_local) {
+                        this.report(parameter.anchor, "expected an optional import call")
+                        return "<error>"
+                    }
+                    receiver.binding = reference_kind.dynamic_address
+                    receiver.symbol = index!!
+                    receiver.result_type = "void*"
+                    receiver.bound = true
+                    parameter.optional_import = index
+                }
+            }
+        }
+    }
+    val t = this.bind_expression(receiver)
+    if (t == "<error>") return t
+    if (!optional_type(t) && !nullable_value(t)) {
+        this.report(parameter.anchor, "expected an optional receiver")
+        return "<error>"
+    }
+    parameter.binding = reference_kind.local
+    parameter.symbol = this.symbol.locals.size()
+    parameter.result_type = optional_payload(t)
+    this.symbol.locals.push_back(local_symbol("", parameter.result_type, this.writable(receiver)))
+    val result = this.bind_expression(body)
+    val access = body.form
+    if (access is expression_form.subscript && !this.inactive) {
+        val element = parameter.result_type
+        if (this.unsafe_depth == 0 && pointer_type(element) && receiver.pointer_origin.empty()) this.report(body.anchor, "cannot prove that this pointer is within bounds")
+        if (array_type(element) && element.ends_with("[]") && receiver.binding == reference_kind.local) {
+            val initial = this.symbol.locals[receiver.symbol].immutable_initializer
+            if (!initial.has_value || initial!!.converted_from != "null") this.check_array_index(receiver, access.index)
+        }
+    }
+    if (result == "void" || result == "<error>" || optional_type(result)) return result
+    return result + "?"
+}

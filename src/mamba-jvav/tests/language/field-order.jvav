@@ -1,0 +1,32 @@
+var trace = 0
+enum Failure { aborted }
+struct Part(val number: int) {
+    Part(view src: Part) {
+        if (src.number == 3) throw Failure.aborted
+        number = src.number
+        trace = trace * 10 + number
+    }
+    ~Part() { trace = trace * 10 + number }
+}
+struct Pair {
+    val x: Part
+    val y: Part
+    val z: Part
+    Pair(reverse: bool) {
+        if (reverse) { y = Part(1); x = Part(2) }
+        else { x = Part(1); y = Part(2) }
+        z = Part(3)
+    }
+}
+fun check(reverse: bool): bool {
+    trace = 0
+    val a = Pair(reverse)
+    try { val b = a }
+    catch (Failure.aborted) { return trace == 1221 }
+    return false
+}
+fun main(): int {
+    if (!check(true) || trace != 1221321) return 1
+    if (!check(false) || trace != 1221321) return 2
+    return 42
+}

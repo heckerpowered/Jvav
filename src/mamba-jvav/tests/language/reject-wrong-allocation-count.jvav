@@ -1,0 +1,8 @@
+import std.memory.allocator
+
+fun allocate(count: usize): int* = allocator<int>().allocate(count)
+fun release(p: int*, count: usize) { unsafe { allocator<int>().deallocate(p, count) } }
+fun invalid() {
+    val p = allocate(3)
+    release(p, 2)
+}

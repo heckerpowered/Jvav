@@ -1,0 +1,8 @@
+fun value(input: int?): int {
+    var x = input
+    mut ref alias = x
+    if (x == null) return 0
+    alias = null
+    return x + 1
+}
+fun main(): int = value(41)

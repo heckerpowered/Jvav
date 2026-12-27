@@ -1,0 +1,6 @@
+fun incomplete(): int {
+    var n = 1
+    if (n == 1) return 10
+}
+
+fun main(): int = incomplete()

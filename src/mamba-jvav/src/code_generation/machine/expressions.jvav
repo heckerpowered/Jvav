@@ -1,0 +1,491 @@
+import std.collections
+import std.io
+
+private fun machine_opcode(op: token_kind, signed_value: bool): string = match (op) {
+    token_kind.plus -> "add"
+    token_kind.minus -> "sub"
+    token_kind.star -> "mul"
+    token_kind.ampersand -> "and"
+    token_kind.pipe -> "or"
+    token_kind.hat -> "xor"
+    token_kind.shift_left -> "shl"
+    token_kind.shift_right -> signed_value ? "ashr" : "lshr"
+    token_kind.slash -> signed_value ? "sdiv" : "udiv"
+    token_kind.percent -> signed_value ? "srem" : "urem"
+    token_kind.less -> signed_value ? "slt" : "ult"
+    token_kind.greater -> signed_value ? "sgt" : "ugt"
+    token_kind.less_equals -> signed_value ? "sle" : "ule"
+    token_kind.greater_equals -> signed_value ? "sge" : "uge"
+    token_kind.double_equals -> "eq"
+    token_kind.bang_equals -> "ne"
+    else -> ""
+}
+
+fun machine_function.guard(bad: string) {
+    val ok = this.label()
+    this.out.println("zero ", bad, " ", ok)
+    this.out.println("trap")
+    this.begin(ok)
+}
+
+private fun machine_function.shift_count(value: string, t: string, width: int): string {
+    val count = integer_bits(t)
+    val modulus = format(width)
+    val scalar = count > 64 ? this.op("load", value) : this.convert(value, t, signed_integer(t) ? "int64" : "uint64")
+    if ((width & (width - 1)) == 0) return this.op("and", format(scalar, " ", width - 1))
+    var residue = ""
+    if (count > 64) {
+        val divisor = wide_lowering(this, count).resize(modulus, 64, false)
+        residue = this.op("load", this.wide_operation(signed_integer(t) ? "srem" : "urem", count, value, divisor))
+    } else residue = this.op(signed_integer(t) ? "srem" : "urem", scalar + " " + modulus)
+    if (!signed_integer(t)) return residue
+    val negative = this.op("slt", residue + " 0")
+    return this.op("choose", negative + " " + this.op("add", residue + " " + modulus) + " " + residue)
+}
+
+fun machine_function.operation(op: token_kind, t: string, left: string, right: string, right_type: string = ""): string {
+    if (nominal(t)) return this.operation(op, underlying(t), left, right)
+    val shift = op == token_kind.shift_left || op == token_kind.shift_right
+    val operand = shift ? this.shift_count(right, right_type.empty() ? t : right_type, integer_bits(t)) : right
+    if (integer_bits(t) > 64) return this.wide_operation(machine_opcode(op, signed_integer(t)), integer_bits(t), left, operand)
+    val args = left + " " + right
+    if (floating_type(t)) return this.op(float_word_op(op), args + (t == "float" ? " 32" : " 64"))
+    if (t == "path" && op == token_kind.slash) return this.op("call", ".rt.join " + args)
+    if (text_type(t)) {
+        val buffers = this.scaled_text(left, t, true) + " " + this.scaled_text(right, t, true)
+        if (op == token_kind.plus) return this.scaled_text(this.op("call", ".rt.concat " + buffers), t, false)
+        val same = this.op("call", ".rt.eq " + buffers)
+        return op == token_kind.double_equals ? same : this.op("xor", same + " 1")
+    }
+    val count = integer_bits(t)
+    val width = count == 32 ? " 32" : " 64"
+    if (op == token_kind.slash || op == token_kind.percent) this.guard(this.op("eq", right + " 0" + width))
+    val signed_value = signed_integer(t)
+    var lhs = left
+    var rhs = operand
+    if (count > 0 && count < 64 && count != 32) {
+        if (signed_value) {
+            lhs = this.extend(left, count)
+            if (!shift) rhs = this.extend(right, count)
+        }
+    }
+    val value = this.op(machine_opcode(op, signed_value), lhs + " " + rhs + width)
+    return count > 0 && count != 32 && count < 64 ? this.truncate(value, count) : value
+}
+
+fun machine_function.extend(value: string, count: int): string {
+    if (count == 64) return value
+    if (count == 32) return this.op("signed", value)
+    val shift = format(" ", 64 - count)
+    return this.op("ashr", this.op("shl", value + shift) + shift)
+}
+
+private fun machine_function.truncate(value: string, count: int): string {
+    if (count == 32) return this.op("word", value)
+    if (count == 8) return this.op("byte", value)
+    if (count == 64) return value
+    return this.op("and", format(value, " ", integer_mask(count)))
+}
+
+private fun machine_function.choice(condition: expression, yes: expression?, no: expression?): string {
+    val test = this.arm_value(condition)
+    val other = this.label()
+    val end = this.label()
+    this.out.println("zero ", test, " ", other)
+    val result = this.op("move", yes.has_value ? this.arm_value(yes!!) : "1")
+    this.jump(end)
+    this.begin(other)
+    val value = no.has_value ? this.arm_value(no!!) : "0"
+    this.out.println("move ", result, " ", value)
+    this.begin(end)
+    return result
+}
+
+private fun machine_function.fallback(input: expression, alternative: expression, t: string): string {
+    val raw = this.emit_expression(input)
+    val moved = input.transfers_value() && t != "void"
+    val ptr = moved ? this.acquire(input, raw) : raw
+    val other = this.label()
+    val end = this.label()
+    val present = this.op("ne", ptr + " 0")
+    this.out.println("zero ", present, " ", other)
+    if (t == "void") {
+        this.jump(end)
+        this.begin(other)
+        val start = this.lifetime.temps.size()
+        discard this.emit_expression(alternative)
+        this.release_temps(start, true)
+        this.begin(end)
+        return "0"
+    }
+    val owned = !moved && this.program.managed(input.result_type) && this.lifetime.consume(ptr)
+    val payload = this.op(t == input.result_type ? "move" : "load", ptr)
+    val result = moved ? payload : this.duplicate(t, payload, owned)
+    this.jump(end)
+    this.begin(other)
+    val value = this.arm_value(alternative)
+    if (!this.current_block.empty()) this.out.println("move ", result, " ", value)
+    this.begin(end)
+    return result
+}
+
+fun machine_function.convert(value: string, source: string, target: string): string {
+    if (nominal(source) && underlying(source) == target) return value
+    if (nominal(target) && underlying(target) == source) return value
+    if (source == "<never>") return "0"
+    if (target == source) return value
+    if (callable(source) && callable(target) && !this.program.signature(source).native && this.program.signature(target).native) return this.callback_address(value, true)
+    if (target == "object") return this.erase(value, source)
+    if (optional_type(target)) {
+        if (source == "null") return "0"
+        return this.op("call", ".rt.box " + this.convert(value, source, optional_element(target)))
+    }
+    if (floating_type(source) || floating_type(target)) return this.float_convert(value, source, target)
+    val from = source == "bool" ? 1 : integer_bits(source)
+    val to = integer_bits(target)
+    if (from == 0 || to == 0 || to == from) return value
+    if (to > 64) return wide_lowering(this, to).resize(value, from, signed_integer(source))
+    if (from > 64) return this.truncate(this.op("load", value), to)
+    if (from < to && signed_integer(source)) return this.truncate(this.extend(value, from), to)
+    if (to < from) return this.truncate(value, to)
+    return value
+}
+
+private fun machine_function.indexed(receiver: expression, index: expression): indexed_target {
+    val base = this.emit_expression(receiver)
+    val key = this.emit_expression(index)
+    return indexed_target(base, receiver.result_type, key, index.result_type)
+}
+
+fun machine_function.element(item: indexed_target, insert: bool): string {
+    if (item.collection == "hash_map<string,uint64>") {
+        val p = this.op("call", format(".rt.lookup ", item.base, " ", item.key, insert ? " 1" : " 0"))
+        if (!insert) this.guard(this.op("eq", p + " 0"))
+        return p
+    }
+    val index = this.convert(item.key, item.key_type, "uint64")
+    this.check_vector_access(item.collection, item.base)
+    if (span_type(item.collection)) {
+        val limit = this.op("load", item.base + " 8")
+        this.guard(this.op("uge", index + " " + limit))
+        return this.scaled_address(this.op("load", item.base), index, span_element(item.collection))
+    }
+    if (pointer_type(item.collection)) return this.scaled_address(item.base, index, pointed_type(item.collection))
+    if (array_type(item.collection) || text_type(item.collection) || vector_type(item.collection)) {
+        val size = this.op("load", item.base)
+        this.guard(this.op("uge", index + " " + size))
+        return this.scaled_address(this.op("load", item.base + " 8"), index, sequence_element(item.collection))
+    }
+    return this.op("call", format(".rt.at ", item.base, " ", index))
+}
+
+private fun machine_function.inline_reference(node: expression, t: string): bool {
+    if (!(this.program.native_record(t) || integer_bits(t) > 64)) return false
+    if (node.lowered.has_value) return this.inline_reference(node.lowered!!, t)
+    if (node.binding == reference_kind.local) return this.symbol.locals[node.symbol].indirect
+    return node.indirect_field || node.yields_address || (node.form is expression_form.unary && node.anchor.kind == token_kind.star)
+}
+
+fun machine_function.address(node: expression): string {
+    if (node.lowered.has_value) return this.address(node.lowered!!)
+    if (node.binding == reference_kind.receiver) return this.current_receiver()
+    if (node.yields_address) return this.value(node, node.result_type)
+    val form = node.form
+    if (form is expression_form.unary && node.anchor.kind == token_kind.unsafe_keyword) return this.address(form.operand)
+    if (form is expression_form.unwrap) {
+        val box = this.emit_expression(form.operand)
+        discard this.unwrap(box, node.result_type)
+        return box
+    }
+    if (form is expression_form.subscript) return this.element(this.indexed(form.receiver, form.index), false)
+    if (node.binding == reference_kind.local) {
+        val name = format("s", node.symbol)
+        return this.symbol.locals[node.symbol].indirect ? name : this.op("address", name)
+    }
+    return this.field(node)
+}
+
+private fun machine_function.field(node: expression): string {
+    val form = node.form
+    if (form is expression_form.unary && node.anchor.kind == token_kind.star) return this.emit_expression(form.operand)
+    if (node.binding == reference_kind.global_binding) return format("@.binding.", node.symbol)
+    val self = form is expression_form.member ? this.emit_expression(form.receiver) : this.current_receiver()
+    val address = this.member_address(this.project(self, node.field_owner), node.field_owner, node.symbol)
+    if (node.indirect_field) return this.op("load", address)
+    return address
+}
+
+private fun machine_function.read(node: expression): string {
+    val form = node.form
+    if (form is expression_form.subscript) {
+        val item = this.indexed(form.receiver, form.index)
+        if (narrow_text(item.collection) || item.collection == "bytes" || item.collection == "writable_bytes") return this.op("call", format(".rt.char ", item.base, " ", item.key))
+        val address = this.element(item, false)
+        if (this.program.inline_element(item.collection, node.result_type) || (integer_bits(node.result_type) > 64)) return address
+        return this.op("load", address + element_access(item.collection))
+    }
+    if (node.binding == reference_kind.local) {
+        if (!this.default_frames.empty()) return this.default_frames[this.default_frames.size() - 1][node.symbol]
+        val local = this.symbol.locals[node.symbol]
+        if (local.indirect && (this.program.native_record(local.value_type) || integer_bits(local.value_type) > 64)) return format("s", node.symbol)
+        if (local.indirect) return this.op("load", format("s", node.symbol, " 0 ", storage_bytes(local.value_type) * 8))
+        return this.op("move", format("s", node.symbol))
+    }
+    if (node.indirect_field && (this.program.native_record(node.result_type) || integer_bits(node.result_type) > 64)) return this.field(node)
+    return this.read_member(this.field(node), node.field_owner, node.symbol, node.result_type)
+}
+
+private fun machine_function.assign(node: expression, rhs: expression, op: token_kind, t: string, postfix: bool, conditional: bool): string {
+    if (rhs.reference_arg) {
+        val referent = this.reference(rhs)
+        val address = this.address(node)
+        this.out.println("store ", address, " ", referent)
+        return "0"
+    }
+    var value = ""
+    if (!conditional) {
+        value = this.emit_expression(rhs)
+        if (op == token_kind.equals && this.program.managed(t)) value = this.acquire(rhs, value)
+    }
+    val form = node.form
+    var item: indexed_target? = null
+    var base = ""
+    var old = ""
+    val update = op != token_kind.equals
+    val local = node.binding == reference_kind.local && !this.symbol.locals[node.symbol].indirect
+    val inline_value = this.inline_reference(node, t)
+    val narrow = node.yields_address || form is expression_form.unary || node.indirect_field || (node.binding == reference_kind.local && !local)
+    val access = narrow ? format(" 0 ", storage_bytes(t) * 8) : this.member_width(node.field_owner, node.symbol)
+    if (form is expression_form.subscript && !node.lowered.has_value) {
+        item = this.indexed(form.receiver, form.index)
+        if (update) {
+            if (item!!.collection == "writable_bytes") old = this.op("call", format(".rt.char ", item!!.base, " ", item!!.key))
+            else if (integer_bits(t) > 64) old = this.element(item!!, false)
+            else old = this.op("load", this.element(item!!, false) + element_access(item!!.collection))
+        }
+    } else if (local) {
+        if (update) old = this.read(node)
+    } else {
+        base = this.address(node)
+        if (update) old = inline_value ? base : this.op("load", base + access)
+    }
+    if (conditional) value = this.emit_expression(rhs)
+    if (update) value = this.operation(compound_operator(op), t, old, value, rhs.result_type)
+    if (this.program.embedded_array(node.field_owner, t)) {
+        this.store_array(base, t, value)
+        return value
+    }
+    if (inline_value) {
+        this.write_bytes(base, 0, t, value)
+        return value
+    }
+    if (item.has_value && (this.program.inline_element(item!!.collection, t) || (integer_bits(t) > 64))) {
+        this.write_bytes(this.element(item!!, false), 0, t, value)
+        return value
+    }
+    if (this.program.managed(t)) {
+        if (conditional || update) value = this.acquire(rhs, value)
+        if (local) this.drop(t, format("s", node.symbol))
+        else if (!item.has_value) this.drop(t, this.op("load", base))
+        if (node.own_field() && this.lifetime.partial.has_value) this.note_field(this.lifetime.partial!!, node.symbol, "self")
+    }
+    if (item.has_value) {
+        if (item!!.collection == "writable_bytes") this.out.println("call _ .rt.put ", item!!.base, " ", item!!.key, " ", value)
+        else {
+            val address = this.element(item!!, !update)
+            if (this.program.managed(t)) this.drop(t, this.op("load", address))
+            this.out.println("store ", address, " ", value, element_access(item!!.collection))
+        }
+    }
+    else if (local) this.store(node.symbol, value)
+    else this.out.println("store ", base, " ", value, access)
+    return postfix ? old : value
+}
+
+private fun machine_function.value(node: expression, t: string): string {
+    for (step in node.setup) {
+        var value = step.alias ? this.reference(step.source) : this.emit_expression(step.source)
+        if (step.slot == usize.max_value) continue
+        if (!step.alias && step.source.move_value && this.program.managed(step.source.result_type)) {
+            value = this.acquire(step.source, value)
+            this.lifetime.temps.push_back(temporary_owner(value, step.source.result_type))
+        }
+        this.store(step.slot, value)
+        if (!step.alias && (step.source.produces_owner() || step.source.move_value)) this.lifetime.save_operand(step.slot, value)
+    }
+    if (node.lowered.has_value) return this.value(node.lowered!!, t)
+    if (node.native_call.has_value) return this.emit_instruction(node.native_call!!)
+    val form = node.form
+    val op = node.anchor.kind
+    if (node.binding == reference_kind.dynamic_address) {
+        val resolver = this.program.functions[node.symbol].declaration.dynamic_link!!.resolver
+        return this.op("call", resolver)
+    }
+    if (node.binding == reference_kind.function_value) return this.function_value(node, t)
+    if (node.wide.has_value) {
+        val parts = node.wide!!.words()
+        val value = wide_lowering(this, integer_bits(t))
+        val result = value.alloc()
+        for (var i: usize = 0; i < parts.size(); i += 1) {
+            this.out.println("store ", value.at(result, format(i)), " ", parts[i])
+        }
+        return result
+    }
+    if (wide_text(t) && (node.folded || op == token_kind.string_literal)) return this.wide_constant(node.text, t)
+    if (node.folded) {
+        if (narrow_text(t)) return this.module.string_constant(node.text)
+        if (t == "<type>") return "0"
+        return format(node.constant)
+    }
+    if (form is expression_form.await_value) return this.emit_await(form.operand, t)
+    if (form is expression_form.safe_access) return this.safe_access(form.receiver, form.parameter, form.body, t)
+    if (form is expression_form.block_value) return this.block_value(form.body, form.result)
+    if (form is expression_form.attempt_value) return this.attempt_value(node, form.body, form.handlers, t)
+    if (form is expression_form.loop_value) {
+        this.store(node.symbol, "0")
+        this.emit_statement(form.loop)
+        return this.op("move", format("s", node.symbol))
+    }
+    if (form is expression_form.array_literal) return this.array_literal(t, form.elements)
+    if (form is expression_form.literal) {
+        if (op == token_kind.true_keyword) return "1"
+        if (op == token_kind.false_keyword) return "0"
+        if (op == token_kind.string_literal) return this.module.string_constant(node.text) + (pointer_type(t) ? ".data" : "")
+        return format(node.constant)
+    }
+    if (form is expression_form.name) {
+        if (node.binding == reference_kind.intrinsic) {
+            if (t == "string") return this.module.string_constant(node.text)
+            return format(node.constant)
+        }
+        if (node.binding == reference_kind.receiver) return this.current_receiver()
+        if (node.binding == reference_kind.function_call) return this.emit_call(node, null, vector<expression>(), t)
+        if (t == "null") return "0"
+        return this.read(node)
+    }
+    if (form is expression_form.member) {
+        if (form.receiver.result_type == "exception" && node.binding == reference_kind.intrinsic)
+            return this.exception_text(this.emit_expression(form.receiver), node.text)
+        if (node.binding == reference_kind.variant) return this.variant(node, t, vector<expression>())
+        if (node.binding == reference_kind.function_call) return this.emit_call(node, form.receiver, vector<expression>(), t)
+        if (node.binding == reference_kind.host_call) return this.emit_call(node, form.receiver, vector<expression>(), t)
+        if (node.binding == reference_kind.intrinsic) {
+            if (node.text == "size") return this.op("load", this.emit_expression(form.receiver))
+            if (node.text == "limit" && integer_bits(t) > 64) return wide_lowering(this, integer_bits(t)).limit(signed_integer(t), node.symbol == 1)
+            if (node.text == "limit") return format(node.constant)
+            return this.op("ne", this.emit_expression(form.receiver) + " 0")
+        }
+        return this.read(node)
+    }
+    if (form is expression_form.call) {
+        if (node.binding == reference_kind.intrinsic && node.text == "distinct_value") return this.emit_expression(form.arguments[0])
+        if (node.binding == reference_kind.invocation) return this.invoke_function(form.callee, form.arguments)
+        if (node.binding == reference_kind.erased_value) return this.object_cast(node, form.arguments[0], t)
+        val callee = form.callee.form
+        var receiver: expression? = null
+        if (callee is expression_form.member) receiver = callee.receiver
+        return this.emit_call(node, receiver, form.arguments, t)
+    }
+    if (form is expression_form.subscript) return this.read(node)
+    if (form is expression_form.unwrap) {
+        val value = this.emit_expression(form.operand)
+        val result = this.unwrap(value, t, optional_type(form.operand.result_type))
+        if (node.produces_owner() && this.program.managed(t)) discard this.lifetime.consume(value)
+        return result
+    }
+    if (form is expression_form.unary) {
+        if (op == token_kind.ampersand) return (this.program.native_record(form.operand.result_type) || integer_bits(form.operand.result_type) > 64) ? this.emit_expression(form.operand) : this.address(form.operand)
+        val operand = this.emit_expression(form.operand)
+        if (op == token_kind.star) return (this.program.native_record(t) || integer_bits(t) > 64) ? operand : this.op("load", format(operand, " 0 ", storage_bytes(t) * 8))
+        if (op == token_kind.unsafe_keyword) return operand
+        if (op == token_kind.plus) return operand
+        if (op == token_kind.minus && floating_type(t)) return this.op("fneg", operand + (t == "float" ? " 0 32" : " 0 64"))
+        if (op == token_kind.minus) return this.operation(token_kind.minus, t, "0", operand)
+        if (op == token_kind.bang) return this.op("xor", operand + " 1")
+        return this.operation(token_kind.hat, t, operand, "-1")
+    }
+    if (form is expression_form.binary) {
+        if (op == token_kind.double_ampersand) return this.choice(form.left, form.right, null)
+        if (op == token_kind.double_pipe) return this.choice(form.left, null, form.right)
+        val left = this.emit_expression(form.left)
+        val right = this.emit_expression(form.right)
+        val a = form.left.result_type
+        if (a == "exception" || form.right.result_type == "exception") {
+            return this.operation(op, "int", this.exception_code(left, a), this.exception_code(right, form.right.result_type))
+        }
+        if (callable(a) && !this.program.signature(a).native) {
+            return this.operation(op, "void*", this.callback_address(left), this.callback_address(right))
+        }
+        if (pointer_type(a) && (op == token_kind.plus || op == token_kind.minus)) {
+            if (pointer_type(form.right.result_type)) {
+                val delta = this.op("sub", left + " " + right)
+                return this.op("sdiv", format(delta, " ", this.program.memory_stride(pointed_type(a))))
+            }
+            var index = this.convert(right, form.right.result_type, "int64")
+            if (op == token_kind.minus) index = this.op("sub", "0 " + index)
+            return this.scaled_address(left, index, pointed_type(a))
+        }
+        return this.operation(op, form.left.result_type, left, right, form.right.result_type)
+    }
+    if (form is expression_form.assignment) {
+        return this.assign(form.target, form.value, op, t, node.postfix, node.conditional_write)
+    }
+    if (form is expression_form.fallback) return this.fallback(form.input, form.alternative, t)
+    if (form is expression_form.conditional) return this.choice(form.condition, form.yes, form.no)
+    if (form is expression_form.conversion) {
+        if (node.binding == reference_kind.erased_value) return this.object_cast(node, form.input, t)
+        val source = form.input.form
+        if (source is expression_form.unary && form.input.anchor.kind == token_kind.ampersand && integer_type(t)) {
+            val record = this.program.record(source.operand.result_type)
+            if (record.has_value && record!!.declaration.kind == record_kind.structure) {
+                return this.convert(this.emit_expression(source.operand), "void*", t)
+            }
+        }
+        val value = this.emit_expression(form.input)
+        if (node.checked && optional_type(t) && pointer_type(optional_element(t))) {
+            val ptr = this.convert(value, form.input.result_type, optional_element(t))
+            if (node.constant != 0) return this.checked_null_pointer(ptr, t)
+            return this.convert(ptr, optional_element(t), t)
+        }
+        if (!node.tested_type.empty()) return this.checked_cast(node, value, form.input.result_type, t)
+        if (node.checked && optional_type(t)) return this.checked_number(value, form.input.result_type, t)
+        return this.convert(value, form.input.result_type, t)
+    }
+    if (form is expression_form.type_test) {
+        if (!node.tested_type.empty()) {
+            val test = this.type_test(this.emit_expression(form.input), form.input.result_type, node.tested_type)
+            return op == token_kind.bang ? this.op("xor", test + " 1") : test
+        }
+        val tag = this.tag(form.input)
+        val compare = op == token_kind.bang ? "ne" : "eq"
+        return this.op(compare, format(tag, " ", node.symbol))
+    }
+    if (form is expression_form.selection) return this.selection(node, form.subject, form.arms, form.otherwise)
+    return ""
+}
+
+fun machine_function.emit_expression(node: expression): string {
+    val actual = node.converted_from.empty() ? node.result_type : node.converted_from
+    if (!node.unwrap_from.empty()) {
+        val box = this.value(node, node.unwrap_from)
+        if (node.produces_owner() && this.program.managed(node.unwrap_from)) {
+            this.lifetime.temps.push_back(temporary_owner(box, node.unwrap_from))
+        }
+        var t = node.unwrap_from
+        var payload = box
+        while (t != actual && optional_type(t)) {
+            t = optional_element(t)
+            payload = this.unwrap(payload, t)
+        }
+        return this.convert(payload, actual, node.result_type)
+    }
+    val raw = this.value(node, actual)
+    val value = node.yields_address && !(this.program.native_record(actual) || integer_bits(actual) > 64) ? this.op("load", format(raw, " 0 ", storage_bytes(actual) * 8)) : raw
+    val materialize = actual != node.result_type && optional_type(node.result_type) && this.program.managed(actual)
+    val input = materialize && !node.produces_owner() ? this.acquire(node, value, actual) : value
+    val result = actual == node.result_type ? input : this.convert(input, actual, node.result_type)
+    if (materialize || (node.produces_owner() && this.program.managed(actual))) {
+        this.lifetime.temps.push_back(temporary_owner(result, node.result_type))
+    }
+    return result
+}

@@ -1,0 +1,14 @@
+import std.concurrency.async
+
+alignas(32) struct entry { var value: int }
+async fun values(n: int): async_generator<entry> {
+    yield entry(n)
+    await yield_now()
+    yield entry(n + 2)
+}
+
+async fun main(): awaitable<int> {
+    var total = 0
+    for await (item in values(20)) total += item.value
+    return total
+}

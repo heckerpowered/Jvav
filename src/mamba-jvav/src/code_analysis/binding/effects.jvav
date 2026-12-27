@@ -1,0 +1,172 @@
+import std.collections
+import std.text
+
+// A read is relative to a formal parameter, or to the implicit receiver
+// (usize.max_value). Remap it at each call, including reordered arguments.
+class field_read(val input: usize, val owner: string, val index: usize)
+
+private fun expression.input_slot(parameters: usize): usize? {
+    if (this.binding == reference_kind.receiver) return usize.max_value
+    if (this.binding == reference_kind.local && this.symbol < parameters) return this.symbol
+    return null
+}
+
+fun expression.forwarded_slot(input: usize, parameters: usize): usize? {
+    val call = this.form
+    if (call is expression_form.member && input == usize.max_value) return call.receiver.input_slot(parameters)
+    if (!(call is expression_form.call)) return null
+    if (input == usize.max_value) {
+        val method = call.callee.form
+        if (method is expression_form.member) return method.receiver.input_slot(parameters)
+        return usize.max_value
+    }
+    val pos = input < this.arguments_in_order.size() ? this.arguments_in_order[input] : input
+    if (pos >= call.arguments.size()) return null
+    return call.arguments[pos].input_slot(parameters)
+}
+
+fun binder.record_field_read(node: expression, owner: string, slot: usize) {
+    val access = node.form
+    if (access is expression_form.member) {
+        val source = access.receiver.input_slot(this.fn.parameters.size())
+        if (source.has_value) discard this.symbol.behavior.read_field(source!!, owner, slot)
+    } else if (this.fn.has_receiver) discard this.symbol.behavior.read_field(usize.max_value, owner, slot)
+}
+
+// Direct calls (notably super) use the implementation's own effects. Only
+// virtual calls include effects introduced by overriding implementations.
+class function_effects {
+    mut var writes_receiver = false
+    mut var allocates = false
+    mut var impure = false
+    mut var calls_abstract = false
+    val reads = vector<field_read>()
+    mut var invokes_argument = false
+    mut var copies_object = false
+
+    fun read_field(input: usize, owner: string, index: usize): bool {
+        for (item in reads) if (item.input == input && item.index == index && item.owner == owner) return false
+        reads.push_back(field_read(input, owner, index))
+        return true
+    }
+
+    fun include(edge: effect_link): bool {
+        val other = edge.callee
+        var changed = false
+        if (other.allocates && !allocates) { allocates = true; changed = true }
+        if (other.impure && !impure) { impure = true; changed = true }
+        if (other.copies_object && !copies_object) { copies_object = true; changed = true }
+        if (edge.forwards_receiver && other.calls_abstract && !calls_abstract) { calls_abstract = true; changed = true }
+        if (!edge.forwards_receiver) return changed
+        if (other.writes_receiver && !writes_receiver) {
+            val slot = edge.call.has_value ? edge.call!!.forwarded_slot(usize.max_value, edge.parameters) : usize.max_value
+            if (slot.has_value && slot!! == usize.max_value) { writes_receiver = true; changed = true }
+        }
+        val count = other.reads.size()
+        for (var i: usize = 0; i < count; i += 1) {
+            val use = other.reads[i]
+            if (edge.call.has_value) {
+                val slot = edge.call!!.forwarded_slot(use.input, edge.parameters)
+                if (slot.has_value && this.read_field(slot!!, use.owner, use.index)) changed = true
+            } else if (this.read_field(use.input, use.owner, use.index)) changed = true
+        }
+        return changed
+    }
+}
+
+class effect_link(val caller: function_effects, val callee: function_effects, val forwards_receiver: bool, val call: expression? = null, val parameters: usize = 0)
+class callback_link(val caller: error_effect, val target: function_effects, val callback: error_effect)
+
+// A read-only call can precede the body of its callee. Check the inferred
+// access after forwarding writes through methods and property getters.
+class view_call(val source: source_file, val site: token, val target: function_effects, val getter: bool)
+
+fun binder.mark_receiver_write(input: expression) {
+    if (!this.inactive && !this.probing && input.binding == reference_kind.receiver) this.symbol.behavior.writes_receiver = true
+}
+
+fun binder.forwards_receiver(input: expression): bool {
+    return input.binding == reference_kind.receiver || (input.binding == reference_kind.local && input.symbol < this.fn.parameters.size())
+}
+
+fun binder.record_call(node: expression, target: function_symbol, args: vector<expression>) {
+    if (this.inactive) return
+    val fn = target.declaration
+    if (this.fn.constant_time_function && !this.probing && (!fn.constant_time_function || fn.qualified_name() == this.fn.qualified_name() && fn.name.span.offset == this.fn.name.span.offset)) {
+        this.report(node.anchor, "constant_time requires a checked, nonrecursive callee")
+    }
+    val form = node.form
+    var forwards = fn.has_receiver
+    if (form is expression_form.call) {
+        val method = form.callee.form
+        if (method is expression_form.member) forwards = this.forwards_receiver(method.receiver)
+    }
+    for (arg in args) {
+        if (this.forwards_receiver(arg)) forwards = true
+        if (arg.binding == reference_kind.function_value) {
+            val callback = this.program.functions[arg.symbol]
+            this.program.callbacks.push_back(callback_link(this.effects, target.behavior, callback.errors))
+        }
+    }
+    val behavior = fn.virtual_method && !node.direct_call ? target.dispatch_effects : target.behavior
+    if (fn.has_receiver && !fn.view_receiver && !fn.mutable_receiver && !this.probing) {
+        val method = form is expression_form.call ? form.callee.form : form
+        if (method is expression_form.member) {
+            val receiver = method.receiver
+            val read_only = array_type(fn.owner) ? this.from_view(receiver) : receiver.is_location() && !this.writable(receiver)
+            if (read_only) this.program.view_calls.push_back(view_call(this.fn.source, node.anchor, behavior, fn.getter))
+        }
+    }
+    this.program.dependencies.push_back(effect_link(this.symbol.behavior, behavior, forwards, node, this.fn.parameters.size()))
+    if (fn.abstract_method && forwards) this.symbol.behavior.calls_abstract = true
+}
+
+fun binder.record_drop(t: string, depth: int = 0) {
+    if (depth > 48 || this.inactive) return
+    val value = optional_payload(t)
+    if (array_type(value)) { this.record_drop(array_element(value), depth + 1); return }
+    val record = this.program.record(value)
+    if (!record.has_value) return
+    val info = record!!
+    if (info.destructor.has_value) {
+        val target = this.program.functions[info.destructor!!]
+        val fn = target.declaration
+        if (depth == 0 && (fn.hidden || fn.restricted) && !this.can_access(fn.source, fn.owner, fn.restricted, fn.friends)) {
+            this.report(this.fn.name, "inaccessible destructor for '" + info.name + "'")
+        }
+        this.program.dependencies.push_back(effect_link(this.symbol.behavior, target.behavior, false))
+    }
+    if (info.declaration.kind == record_kind.reference) return
+    for (field in info.fields) {
+        if (!field.declaration.by_reference && !field.declaration.parameter_only) this.record_drop(field.value_type, depth + 1)
+    }
+}
+
+fun compilation.resolve_effects() {
+    for (symbol in this.functions) {
+        if (!symbol.declaration.virtual_method) continue
+        this.dependencies.push_back(effect_link(symbol.dispatch_effects, symbol.behavior, true))
+        for (target in symbol.targets) this.dependencies.push_back(effect_link(symbol.dispatch_effects, this.functions[target.function_index].behavior, true))
+    }
+    for (edge in this.callbacks) if (edge.target.invokes_argument) this.calls.push_back(call_edge(edge.caller, edge.callback))
+    var changed = true
+    while (changed) {
+        changed = false
+        for (edge in this.dependencies) {
+            if (edge.caller.include(edge)) changed = true
+        }
+    }
+    for (call in this.view_calls) {
+        if (call.target.writes_receiver) call.source.report(call.site.span, call.getter ? "this property requires a writable receiver" : "this method requires a writable receiver")
+    }
+    for (symbol in this.functions) {
+        val fn = symbol.declaration
+        val effect = fn.virtual_method ? symbol.dispatch_effects : symbol.behavior
+        if (fn.is_pure && effect.impure) fn.source.report(fn.name.span, "pure function may access mutable state")
+        if (fn.no_allocation && effect.allocates) fn.source.report(fn.name.span, "cannot prove noalloc for '" + fn.qualified_name() + "'")
+        if ((fn.constructor || fn.destructor) && symbol.behavior.calls_abstract) fn.source.report(fn.name.span, "cannot call an abstract method during construction or destruction")
+    }
+    for (record in this.records) {
+        if (record.initializer.behavior.calls_abstract) record.declaration.source.report(record.declaration.name.span, "cannot call an abstract method during initialization")
+    }
+}

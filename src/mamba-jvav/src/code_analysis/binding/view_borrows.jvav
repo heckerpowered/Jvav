@@ -1,0 +1,306 @@
+import std.collections
+import std.text
+
+// A view can have several possible sources after a branch. A null list
+// represents storage with a lifetime independent of the current stack frame. The positions refer to the owning function's
+// slots, never to the address of a transient expression node.
+class view_source(val slot: usize, val member: string, val start: usize, val next: view_source?)
+class view_binding(val slot: usize, val sources: view_source?, val previous: view_binding?)
+class storage_write(val slot: usize, val member: string)
+
+fun text_view(t: string): bool {
+    val base = optional_payload(t)
+    return text_type(base) && base.ends_with("_view")
+}
+
+fun merge_sources(left: view_source?, right: view_source?): view_source? {
+    var result = left
+    var current = right
+    while (current.has_value) {
+        val item = current!!
+        var previous = left
+        while (previous.has_value) {
+            val source = previous!!
+            if (source.slot == item.slot && source.member == item.member && source.start <= item.start) break
+            previous = source.next
+        }
+        if (!previous.has_value) result = view_source(item.slot, item.member, item.start, result)
+        current = item.next
+    }
+    return result
+}
+
+private fun binder.view_at(slot: usize, state: view_binding?): view_source? {
+    var current = state
+    while (current.has_value) {
+        val binding = current!!
+        if (binding.slot == slot) return binding.sources
+        current = binding.previous
+    }
+    if (slot < this.fn.parameters.size()) return view_source(slot, "", 0, null)
+    return this.symbol.locals[slot].view_owner
+}
+
+fun binder.merge_views(other: view_binding?) {
+    if (!other.has_value && !this.views.has_value) return
+    for (slot in this.visible) {
+        if (!this.program.stores_view(this.symbol.locals[slot].value_type)) continue
+        val a = this.view_at(slot, this.views)
+        val b = this.view_at(slot, other)
+        this.views = view_binding(slot, merge_sources(a, b), this.views)
+    }
+}
+
+private fun span_pair(t: string): bool = t.starts_with("std.memory.span_parts<") && t.ends_with(">")
+fun borrowed_view(t: string): bool = text_view(t) || span_type(optional_payload(t)) || span_pair(optional_payload(t))
+
+// A value aggregate carries the lifetimes of the views stored in its fields.
+// A handle to a separate object does not embed that object's fields.
+fun compilation.stores_view(t: string, depth: int = 0): bool {
+    if (borrowed_view(t)) return true
+    if (depth >= 48) return false
+    val value = optional_payload(t)
+    if (array_type(value)) return !value.ends_with("[]") && this.stores_view(array_element(value), depth + 1)
+    val record = this.record(value)
+    if (!record.has_value || record!!.declaration.kind != record_kind.structure) return false
+    for (field in record!!.fields) {
+        if (!field.declaration.parameter_only && !field.declaration.by_reference && this.stores_view(field.value_type, depth + 1)) return true
+    }
+    return false
+}
+
+fun type_syntax.readonly_elements(): bool = !this.arguments.empty() && this.arguments[0].read_only
+
+fun binder.view_sources(node: expression): view_source? {
+    val form = node.form
+    if (form is expression_form.literal || node.binding == reference_kind.receiver || node.result_type == "null" || node.result_type == "<never>") return null
+    if (node.binding == reference_kind.local) {
+        val t = this.symbol.locals[node.symbol].value_type
+        if (this.program.stores_view(t)) return this.view_at(node.symbol, this.views)
+        return view_source(node.symbol, "", this.storage_writes.size(), null)
+    }
+    if (form is expression_form.array_literal) {
+        var result: view_source? = null
+        for (element in form.elements) result = merge_sources(result, this.view_sources(element))
+        return result
+    }
+    if (form is expression_form.subscript && this.program.stores_view(form.receiver.result_type)) return this.view_sources(form.receiver)
+    if (form is expression_form.conditional) return merge_sources(this.view_sources(form.yes), this.view_sources(form.no))
+    if (form is expression_form.fallback) return merge_sources(this.view_sources(form.input), this.view_sources(form.alternative))
+    if (form is expression_form.unwrap) return this.view_sources(form.operand)
+    if (node.anchor.kind == token_kind.unsafe_keyword && form is expression_form.unary) return this.view_sources(form.operand)
+    if (form is expression_form.conversion) return this.view_sources(form.input)
+    if (form is expression_form.block_value) {
+        val result = form.result
+        return result.has_value ? this.view_sources(result!!) : null
+    }
+    if (form is expression_form.loop_value) return this.symbol.locals[node.symbol].view_owner
+    if (form is expression_form.attempt_value) {
+        var sources = this.view_sources(form.body)
+        for (handler in form.handlers) sources = merge_sources(sources, this.view_sources(handler.value))
+        return sources
+    }
+    if (form is expression_form.selection) {
+        val fallback = form.otherwise
+        var sources = fallback.has_value ? this.view_sources(fallback!!) : null
+        for (arm in form.arms) sources = merge_sources(sources, this.view_sources(arm.value))
+        return sources
+    }
+    if (form is expression_form.member) {
+        if (borrowed_view(node.result_type) && (node.binding == reference_kind.function_call || this.program.stores_view(form.receiver.result_type))) return this.view_sources(form.receiver)
+        val slot = this.root_slot(form.receiver)
+        if (slot.has_value) return view_source(slot!!, this.fn.spelling(node.anchor), this.storage_writes.size(), null)
+    }
+    if (form is expression_form.call) {
+        val callee = form.callee.form
+        if ((node.text == "slice" || node.text == "subspan" || node.text == "text_bytes") && callee is expression_form.member) return this.view_sources(callee.receiver)
+        if (node.text == "array_span" && !form.arguments.empty()) {
+            val array = form.arguments[0]
+            val sources = this.view_sources(array)
+            if (array.binding == reference_kind.local) return merge_sources(sources, view_source(array.symbol, "", this.storage_writes.size(), null))
+            return sources
+        }
+        // The pointer and length constructor borrows its pointed-to storage.
+        // The temporary span object itself never owns this memory.
+        if (node.binding == reference_kind.constructor && span_pair(node.result_type) && form.arguments.size() == 2) {
+            return merge_sources(this.view_sources(form.arguments[0]), this.view_sources(form.arguments[1]))
+        }
+        if (node.binding == reference_kind.constructor && span_type(node.result_type) && form.arguments.size() == 2) {
+            return this.address_sources(form.arguments[0])
+        }
+        if ((node.binding == reference_kind.constructor || node.binding == reference_kind.function_call && this.program.functions[node.symbol].declaration.constructor) &&
+            this.program.stores_view(node.result_type)) {
+            var result: view_source? = null
+            for (arg in form.arguments) {
+                if (this.program.stores_view(arg.result_type)) result = merge_sources(result, this.view_sources(arg))
+            }
+            return result
+        }
+        if (node.text == "to_text" && !form.arguments.empty() && text_view(node.result_type)) return this.view_sources(form.arguments[0])
+        if (node.binding == reference_kind.function_call) {
+            val target = this.program.functions[node.symbol]
+            if (this.program.stores_view(target.result_type) || target.declaration.returns_reference) {
+                var result: view_source? = null
+                if (target.declaration.has_receiver && (span_type(target.result_type) || span_pair(target.result_type) || text_type(target.declaration.owner)) && callee is expression_form.member) result = this.view_sources(callee.receiver)
+                for (var i: usize = 0; i < target.declaration.parameters.size(); i += 1) {
+                    if (!this.program.stores_view(target.locals[i].value_type) && !target.declaration.parameters[i].by_reference && !target.declaration.parameters[i].borrowed &&
+                        !(span_type(target.result_type) && target.locals[i].value_type.ends_with("[]"))) continue
+                    val pos = i < node.arguments_in_order.size() ? node.arguments_in_order[i] : i
+                    if (pos < form.arguments.size()) result = merge_sources(result, this.view_sources(form.arguments[pos]))
+                }
+                return result
+            }
+        }
+    }
+    if (node.binding == reference_kind.global_binding || node.binding == reference_kind.field) return null
+    return view_source(usize.max_value, "", this.storage_writes.size(), null)
+}
+
+fun binder.address_sources(node: expression): view_source? {
+    val form = node.form
+    if (form is expression_form.block_value) {
+        val result = form.result
+        return result.has_value ? this.address_sources(result!!) : null
+    }
+    if (form is expression_form.unary) {
+        if (node.anchor.kind == token_kind.unsafe_keyword) return this.address_sources(form.operand)
+        if (node.anchor.kind != token_kind.ampersand) return null
+        val slot = this.root_slot(form.operand)
+        if (!slot.has_value) return null
+        val source = this.symbol.locals[slot!!]
+        if (span_type(source.value_type) || (pointer_type(source.value_type) && form.operand.binding != reference_kind.local)) return this.view_at(slot!!, this.views)
+        return view_source(slot!!, "", this.storage_writes.size(), null)
+    }
+    if (form is expression_form.conversion) return this.address_sources(form.input)
+    if (form is expression_form.unwrap) return this.address_sources(form.operand)
+    if (form is expression_form.binary) return this.address_sources(form.left)
+    if (form is expression_form.conditional) return merge_sources(this.address_sources(form.yes), this.address_sources(form.no))
+    if (form is expression_form.member && span_type(form.receiver.result_type)) return this.view_sources(form.receiver)
+    if (node.binding == reference_kind.local) return this.symbol.locals[node.symbol].view_owner
+    return null
+}
+
+fun binder.check_view_lifetime(site: token, sources: view_source?, escaping: bool) {
+    var current = sources
+    while (current.has_value) {
+        val owner = current!!
+        if (owner.slot >= this.symbol.locals.size()) {
+            this.report(site, "the view may outlive its temporary storage")
+            return
+        }
+        val storage = this.symbol.locals[owner.slot]
+        val supplied = owner.slot < this.fn.parameters.size() && (borrowed_view(storage.value_type) || storage.value_type.ends_with("[]") ||
+            this.fn.parameters[owner.slot].by_reference || this.fn.parameters[owner.slot].borrowed)
+        if (!storage.in_scope || (escaping && !supplied)) {
+            this.report(site, "the view may outlive its storage")
+            return
+        }
+        for (var i = owner.start; i < this.storage_writes.size(); i += 1) {
+            val write = this.storage_writes[i]
+            if (write.slot == owner.slot && (write.member.empty() || write.member == owner.member)) {
+                this.report(site, "the string backing this view may have been reassigned")
+                return
+            }
+        }
+        current = owner.next
+    }
+}
+
+fun binder.read_view(slot: usize, site: token) {
+    this.check_view_lifetime(site, this.view_at(slot, this.views), false)
+}
+
+fun binder.write_text_member(node: expression) {
+    val form = node.form
+    val name = this.fn.spelling(node.anchor)
+    if (form is expression_form.member) {
+        val slot = this.root_slot(form.receiver)
+        if (slot.has_value) {
+            val write = storage_write(slot!!, name)
+            this.storage_writes.push_back(write)
+            if (slot!! < this.fn.parameters.size()) this.symbol.member_writes.push_back(write)
+            return
+        }
+    }
+    if (this.fn.has_receiver) this.symbol.member_writes.push_back(storage_write(usize.max_value, name))
+}
+
+fun binder.assign_view(slot: usize, sources: view_source?, site: token) {
+    if (slot < this.fn.parameters.size() && this.fn.parameters[slot].by_reference) {
+        this.check_view_lifetime(site, sources, true)
+        this.symbol.locals[slot].writes_view = true
+    }
+    this.views = view_binding(slot, sources, this.views)
+}
+
+fun binder.assign_view_element(target: expression, sources: view_source?, site: token) {
+    if (!sources.has_value) return
+    val form = target.form
+    if (form !is expression_form.subscript) return
+    val array = form.receiver
+    if (array.binding == reference_kind.local && array_type(array.result_type) && !array.result_type.ends_with("[]") && array.symbol >= this.fn.parameters.size()) {
+        val local = this.symbol.locals[array.symbol]
+        if (!local.indirect && !local.exposed_elements) {
+            var current: view_source? = sources
+            while (current.has_value) {
+                val slot = current!!.slot
+                if (slot >= this.symbol.locals.size() || this.symbol.locals[slot].block_depth > local.block_depth) {
+                    this.report(site, "the view may outlive its storage")
+                    return
+                }
+                current = current!!.next
+            }
+            // Other indices retain their previous sources, even for a write
+            // whose destination cannot be determined until runtime.
+            this.assign_view(array.symbol, merge_sources(this.view_at(array.symbol, this.views), sources), site)
+            return
+        }
+    }
+    // An existing span cannot acquire the newly stored element's lifetime.
+    this.report(site, "the view may outlive its storage")
+}
+
+fun binder.finish_views() {
+    for (var i: usize = 0; i < this.fn.parameters.size(); i += 1) {
+        val local = this.symbol.locals[i]
+        if (!local.indirect || !local.writable || !borrowed_view(local.value_type)) continue
+        local.returned_view = merge_sources(local.returned_view, this.view_at(i, this.views))
+    }
+}
+
+// Resolve a callee's view sources against the caller's actual arguments.
+// A conditional write retains the incoming source on an unwritten path.
+fun binder.apply_view_effects(node: expression, target: function_symbol, args: vector<expression>) {
+    val fn = target.declaration
+    val form = node.form
+    if (form !is expression_form.call) return
+    for (write in target.member_writes) {
+        var input: expression? = null
+        if (write.slot == usize.max_value) {
+            val callee = form.callee.form
+            if (callee is expression_form.member) input = callee.receiver
+        } else {
+            val pos = write.slot < node.arguments_in_order.size() ? node.arguments_in_order[write.slot] : write.slot
+            if (pos < args.size()) input = args[pos]
+        }
+        if (!input.has_value) continue
+        val slot = this.root_slot(input!!)
+        if (slot.has_value) this.storage_writes.push_back(storage_write(slot!!, write.member))
+    }
+    for (var i: usize = 0; i < fn.parameters.size(); i += 1) {
+        val local = target.locals[i]
+        if (!local.writes_view) continue
+        val pos = i < node.arguments_in_order.size() ? node.arguments_in_order[i] : i
+        if (pos >= args.size() || args[pos].binding != reference_kind.local) continue
+        val slot = args[pos].symbol
+        var sources: view_source? = null
+        var current = local.returned_view
+        while (current.has_value) {
+            val item = current!!
+            val index = item.slot < node.arguments_in_order.size() ? node.arguments_in_order[item.slot] : item.slot
+            if (index < args.size()) sources = merge_sources(sources, this.view_sources(args[index]))
+            current = item.next
+        }
+        this.assign_view(slot, sources, node.anchor)
+    }
+}

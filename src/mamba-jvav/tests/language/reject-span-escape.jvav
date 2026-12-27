@@ -1,0 +1,9 @@
+import std.memory
+import std.memory.buffer
+
+fun expired(): span<view byte> {
+    val data = byte[](2)
+    return data.bytes.subspan(1, 1)
+}
+
+fun main(): int = 42

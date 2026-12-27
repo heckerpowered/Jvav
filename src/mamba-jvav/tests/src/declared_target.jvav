@@ -1,0 +1,162 @@
+import std.io
+import std.io.filesystem
+import std.memory
+import std.memory.buffer
+import std.system
+import std.system.process
+import std.testing
+import std.text
+
+private fun intrinsic_sources(): path = environment.current_directory.parent.parent / "stdlib" / "intrinsic"
+
+private fun expand_target(work: workspace, tool: string, name: string): process_output {
+    return command(tool).working_directory(work.root.text).arg("--emit-machine").arg(name)
+        .arg("target.jvav").arg((intrinsic_sources() / "architecture.jvav").text).arg("entry.jvav").arg("-o").arg("-").output()
+}
+
+private fun emitted_words(work: workspace, tool: string, name: string): byte[] {
+    val result = expand_target(work, tool, name)
+    if (!result.success) println(stderr(), result.stderr)
+    assert_true(result.success)
+    return result.stdout_bytes
+}
+
+private fun check_words(work: workspace, name: string, expected: byte[]) {
+    val actual = emitted_words(work, compiler(), name)
+    val wanted = expected.bytes
+    val data = actual.bytes
+    assert_equals(expected.length, actual.length)
+    for (var i: usize = 0; i < data.length; i += 1) assert_equals(wanted[i], data[i])
+    val reference = environment.get("MAMBA_REFERENCE")
+    if (!reference.has_value) return
+    val other = emitted_words(work, reference!!, name)
+    assert_equals(expected.length, other.length)
+    val compared = other.bytes
+    for (var i: usize = 0; i < compared.length; i += 1) assert_equals(wanted[i], compared[i])
+}
+
+[test, timeout(30000)]
+fun declared_instruction_words() {
+    val work = workspace.create()
+    val target = work.root / "target.jvav"
+    (work.root / "entry.jvav").write_text("fun main(): int = 0x12345678")
+    val stack = (intrinsic_sources() / "stack32" / "stack32.jvav").read_text()
+    target.write_text(stack)
+    val normal: byte[] = {3, 0x78, 0x56, 0x34, 0x12, 0xff}
+    check_words(work, "stack32", normal)
+    val variant = stack.replace("emit<uint8>(0x03)", "emit<uint8>(opcode())") + "\nconsteval fun opcode(): uint8 = 0x4a\n"
+    target.write_text(variant)
+    val changed: byte[] = {0x4a, 0x78, 0x56, 0x34, 0x12, 0xff}
+    check_words(work, "stack32", changed)
+    target.write_text(stack.replace("push(uint32)", "pop(uint32)"))
+    val failure = expand_target(work, compiler(), "stack32")
+    assert_true(failure.exit_code == 1 && failure.stdout_bytes.length == 0 && failure.stderr.contains("underflow"))
+    target.write_text((intrinsic_sources() / "tiny8" / "tiny8.jvav").read_text())
+    val narrow: byte[] = {0x78, 0x10, 0, 8, 0x56, 0x10, 1, 8, 0x34, 0x10, 2, 8, 0x12, 0x10, 3, 8, 0, 0x3c}
+    check_words(work, "tiny8", narrow)
+}
+
+private fun rejected_expansion(work: workspace, name: string) {
+    val failure = expand_target(work, compiler(), name)
+    assert_true(failure.exit_code == 1 && failure.stdout_bytes.length == 0 && !failure.stderr.empty())
+    val reference = environment.get("MAMBA_REFERENCE")
+    if (!reference.has_value) return
+    val other = expand_target(work, reference!!, name)
+    assert_true(other.exit_code == 1 && other.stdout_bytes.length == 0 && !other.stderr.empty())
+}
+
+[test, timeout(30000)]
+fun architecture_local_records() {
+    val work = workspace.create()
+    val tiny = (intrinsic_sources() / "tiny8" / "tiny8.jvav").read_text()
+    val target = work.root / "target.jvav"
+    (work.root / "entry.jvav").write_text("fun main(): int = 0x12345678")
+    target.write_text(tiny)
+    val expected = emitted_words(work, compiler(), "tiny8")
+    val record = "struct address { val base: general; var offset: int32 }\n    fun encode(a: address): uint32 { return a.base.encoding }\n    "
+    val compute = "var a = address(destination, 8); val saved = a; a.offset += 2; assert(saved.offset == 8 && a.offset == 10); "
+    val variant = tiny.replace("override fun copy", record + "override fun copy")
+        .replace("emit<ubitint(14)>(0x1000 | (destination.encoding", compute + "emit<ubitint(14)>(0x1000 | (encode(a)")
+    assert_true(variant.contains("encode(a) << 8"))
+    target.write_text(variant)
+    check_words(work, "tiny8", expected)
+    target.write_text(variant.replace("var a =", "val a ="))
+    rejected_expansion(work, "tiny8")
+    target.write_text(variant.replace("a.offset += 2", "a.base = destination"))
+    rejected_expansion(work, "tiny8")
+    target.write_text(variant.replace("address(destination,", "address(0,"))
+    rejected_expansion(work, "tiny8")
+}
+
+[test, timeout(30000)]
+fun register_slice_writes() {
+    val work = workspace.create()
+    val tiny = (intrinsic_sources() / "tiny8" / "tiny8.jvav").read_text()
+    val target = work.root / "target.jvav"
+    (work.root / "entry.jvav").write_text("fun main(): int = 0x12345678")
+    target.write_text(tiny)
+    val expected = emitted_words(work, compiler(), "tiny8")
+    val slices = tiny.replace("architecture tiny8", "import std.intrinsic\narchitecture tiny8")
+        .replace("register r0: uint8 = 0", "register wide: uint16 = 0\n    register(write_mode.preserving) r0 = wide[0..<8]")
+        .replace("register r1: uint8 = 1", "register r1 = wide[8..<16] = 1")
+    target.write_text(slices)
+    check_words(work, "tiny8", expected)
+    target.write_text(slices.replace("preserving", "zero_extending"))
+    rejected_expansion(work, "tiny8")
+    target.write_text(tiny.replace("out destination:", "out(write_mode.sign_extending) destination:"))
+    rejected_expansion(work, "tiny8")
+}
+
+// Interpret the subset used by the arithmetic fixture. The two compilers can
+// allocate different physical registers and spill different intermediate values.
+private fun run_tiny8(words: byte[], a: uint32, b: uint32): uint32 {
+    val code = words.bytes
+    assert_true(code.length % 2 == 0)
+    val registers = uint32[](4)
+    val slots = uint32[](256)
+    for (var i = 0; i < 4; i += 1) {
+        slots[i] = (a >> (i * 8)) & 255
+        slots[4 + i] = (b >> (i * 8)) & 255
+    }
+    var carry: uint32 = 0
+    for (var i: usize = 0; i < code.length; i += 2) {
+        val lo = code[i] as int
+        val hi = code[i + 1] as int
+        val op = hi >> 2
+        val reg = hi & 3
+        val dst = (lo >> 2) & 3
+        val src = lo & 3
+        if (op == 1) registers[dst] = registers[src]
+        else if (op == 2) slots[lo] = registers[reg]
+        else if (op == 3) registers[reg] = slots[lo]
+        else if (op == 4) registers[reg] = lo as uint32
+        else if (op == 5 || op == 6) {
+            var sum = registers[dst] + registers[src]
+            if (op == 6) sum += carry
+            registers[dst] = sum & 255
+            carry = sum >> 8
+        } else {
+            assert_true(op == 15 && i + 2 == code.length)
+            return slots[8] | (slots[9] << 8) | (slots[10] << 16) | (slots[11] << 24)
+        }
+    }
+    assert_true(false)
+    return 0
+}
+
+[test, timeout(30000)]
+fun declared_register_arithmetic() {
+    val work = workspace.create()
+    val tiny = (intrinsic_sources() / "tiny8" / "tiny8.jvav").read_text()
+    val target = work.root / "target.jvav"
+    target.write_text(tiny.replace("r0, r1, r2, r3", "r2, r3, r0, r1"))
+    (work.root / "entry.jvav").write_text("fun main(a: int, b: int): int { val sum = a + b; return sum + a }")
+    val code = emitted_words(work, compiler(), "tiny8")
+    val expected: uint32 = 0x02000000
+    assert_equals(expected, run_tiny8(code, 0x00ffffff, 2))
+    val reference = environment.get("MAMBA_REFERENCE")
+    if (reference.has_value) assert_equals(expected, run_tiny8(emitted_words(work, reference!!, "tiny8"), 0x00ffffff, 2))
+    target.write_text(tiny.replace("adc(destination, right)", "add(destination, right)"))
+    val failure = expand_target(work, compiler(), "tiny8")
+    assert_true(failure.exit_code == 1 && failure.stdout_bytes.length == 0)
+}

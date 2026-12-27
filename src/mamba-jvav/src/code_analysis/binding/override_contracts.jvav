@@ -1,0 +1,118 @@
+import std.collections
+
+private fun contract_integer(node: expression): int64? {
+    val bounds = node.bounds()
+    if (bounds.has_value && bounds!!.low == bounds!!.high) return bounds!!.low
+    if (node.anchor.kind == token_kind.number && node.anchor.integer_value <= 9223372036854775807) return node.anchor.integer_value as int64
+    val form = node.form
+    if (node.anchor.kind == token_kind.minus && form is expression_form.unary) {
+        val value = contract_integer(form.operand)
+        if (value.has_value && value!! != int64.min_value) return -value!!
+    }
+    return null
+}
+
+private fun function_declaration.contract_bound(condition: expression, name: string): integer_bounds? {
+    val form = condition.form
+    if (!(form is expression_form.binary)) return null
+    val op = condition.anchor.kind
+    val forward = form.left.form is expression_form.name && this.spelling(form.left.anchor) == name
+    if (!forward && (!(form.right.form is expression_form.name) || this.spelling(form.right.anchor) != name)) return null
+    val value = contract_integer(forward ? form.right : form.left)
+    if (!value.has_value) return null
+    val n = value!!
+    if (op == token_kind.double_equals) return integer_bounds(n, n)
+    val less = op == token_kind.less || op == token_kind.less_equals
+    if (!less && op != token_kind.greater && op != token_kind.greater_equals) return null
+    val strict = op == token_kind.less || op == token_kind.greater
+    if (less == forward) {
+        if (strict && n == int64.min_value) return null
+        return integer_bounds(int64.min_value, strict ? n - 1 : n)
+    }
+    if (strict && n == int64.max_value) return null
+    return integer_bounds(strict ? n + 1 : n, int64.max_value)
+}
+
+private fun function_symbol.permitted_values(slot: usize): integer_bounds? {
+    val t = this.locals[slot].value_type
+    if (!integer_type(t)) return null
+    val domain = integer_domain(t)
+    var low = domain.has_value ? domain!!.low : 0
+    var high = domain.has_value ? domain!!.high : int64.max_value
+    val fn = this.declaration
+    val name = fn.spelling(fn.parameters[slot].name)
+    for (condition in fn.preconditions) {
+        val interval = fn.contract_bound(condition, name)
+        if (!interval.has_value) continue
+        if (interval!!.low > low) low = interval!!.low
+        if (interval!!.high < high) high = interval!!.high
+    }
+    return integer_bounds(low, high)
+}
+
+private fun integer_bounds.includes(other: integer_bounds): bool = this.low <= other.low && this.high >= other.high
+
+fun binder.check_call_bounds(node: expression, target: function_symbol, args: vector<expression>) {
+    if (this.inactive || this.probing) return
+    val fn = target.declaration
+    for (var i: usize = 0; i < node.arguments_in_order.size() && i < fn.parameters.size(); i += 1) {
+        val pos = node.arguments_in_order[i]
+        if (pos >= args.size() || !integer_type(target.locals[i].value_type)) continue
+        val name = fn.spelling(fn.parameters[i].name)
+        for (condition in fn.preconditions) {
+            if (condition.unsafe_contract) continue
+            val required = fn.contract_bound(condition, name)
+            if (!required.has_value) continue
+            val actual = args[pos].bounds()
+            if (actual.has_value && required!!.includes(actual!!)) continue
+            if (!actual.has_value && !signed_integer(args[pos].result_type) && required!!.low <= 0 && required!!.high == int64.max_value) continue
+            this.report(node.anchor, "cannot prove precondition on '" + name + "' at this call")
+            return
+        }
+    }
+}
+
+private fun function_symbol.check_override(base: function_symbol) {
+    val method = this.declaration
+    val inherited = base.declaration
+    for (var i: usize = 0; i < inherited.parameters.size() && i < method.parameters.size(); i += 1) {
+        val permitted = base.permitted_values(i)
+        val accepts = this.permitted_values(i)
+        if (permitted.has_value && accepts.has_value && !accepts!!.includes(permitted!!)) {
+            method.source.report(method.parameters[i].name.span, "an override cannot strengthen an inherited precondition")
+        }
+    }
+    for (post in inherited.postconditions) {
+        if (post.unsafe_contract) continue
+        val promised = inherited.contract_bound(post, "result")
+        if (!promised.has_value) continue
+        for (value in this.return_values) {
+            var bounds = value.bounds()
+            if (value.binding == reference_kind.local && value.symbol < method.parameters.size() && value.local_revision == 0) {
+                val allowed = this.permitted_values(value.symbol)
+                if (allowed.has_value && (!bounds.has_value || bounds!!.includes(allowed!!))) bounds = allowed
+            }
+            if (bounds.has_value && !promised!!.includes(bounds!!)) {
+                method.source.report(value.anchor.span, "cannot prove the inherited postcondition on this return")
+            }
+        }
+    }
+    if (inherited.abstract_method) return
+    var extra = this.errors.may_throw && !base.errors.may_throw
+    for (code in this.errors.raised) if (!base.errors.contains(code)) extra = true
+    if (extra) method.source.report(method.name.span, "an override may throw an exception outside the inherited contract")
+}
+
+// Compare each implementation with the exceptions of the base body before
+// adding the union of dispatch targets to callers of the virtual method.
+fun compilation.check_overrides() {
+    for (base in this.functions) {
+        if (base.targets.empty()) continue
+        for (dispatch in base.targets) {
+            val target = this.functions[dispatch.function_index]
+            if (base.declaration.owner == target.declaration.owner) continue
+            if (this.records[dispatch.type_index].name == target.declaration.owner) target.check_override(base)
+            this.calls.push_back(call_edge(base.errors, target.errors))
+        }
+    }
+}

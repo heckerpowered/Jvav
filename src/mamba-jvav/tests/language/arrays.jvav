@@ -1,0 +1,13 @@
+fun sum(a: int[]): int {
+    var n = 0
+    for (var i = 0; i < a.length; i += 1) n += a[i]
+    return n
+}
+fun main(): int {
+    var local: int16[4] = {}
+    local[1] = -5
+    local[1] += 7
+    val digits: int[] = {10, 20, 10}
+    if (digits.length != 3 || local[1] != 2 || local[0] != 0) return 1
+    return sum(digits) + local[1]
+}

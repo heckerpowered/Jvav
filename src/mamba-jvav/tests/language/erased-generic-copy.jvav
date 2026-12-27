@@ -1,0 +1,21 @@
+var copies = 0
+var drops = 0
+
+struct Packet<T>(val data: T) {
+    Packet(view other: Packet<T>) { data = other.data; copies += 1 }
+    ~Packet() { drops += 1 }
+}
+
+fun clone(ref item: object): object = item
+
+fun test() {
+    val x = Packet<int>(42)
+    ref view_of_x: object = x
+    val copy = clone(ref view_of_x)
+}
+
+fun main(): int {
+    test()
+    if (copies != 1 || drops != 2) return 1
+    return 42
+}

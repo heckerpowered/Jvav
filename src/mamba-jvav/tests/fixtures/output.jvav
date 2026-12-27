@@ -1,0 +1,6 @@
+import std.io
+
+fun main(): int {
+    println("Jvav 世界 ", -42, " ", true)
+    return 17
+}

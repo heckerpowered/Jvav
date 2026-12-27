@@ -1,0 +1,8 @@
+struct Value(val number: int) {
+    fun address(): usize { unsafe { return &this as usize } }
+}
+
+fun invalid(): usize {
+    val value = Value(42)
+    return value.address()
+}

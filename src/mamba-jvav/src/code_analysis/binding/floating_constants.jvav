@@ -1,0 +1,163 @@
+import std.collections
+import std.text
+
+// The native bootstrap seed operates on words. Keep constant evaluation
+// independent of host precision and rounding mode, including subnormals.
+private fun magnitude.assign_word(value: uint64) {
+    var n = value
+    while (n != 0) {
+        this.limbs.push_back((n & 0x3fffffff) as usize)
+        n = n >> 30
+    }
+}
+
+private fun magnitude.shift(bits: int) {
+    var count = bits
+    while (count > 0) {
+        val n = count > 29 ? 29 : count
+        this.multiply((1 as usize) << (n as usize))
+        count -= n
+    }
+}
+
+private fun magnitude.add(other: magnitude) {
+    var carry: usize = 0
+    for (var i: usize = 0; i < other.limbs.size() || carry != 0; i += 1) {
+        if (i == this.limbs.size()) this.limbs.push_back(0)
+        if (i < other.limbs.size()) carry += other.limbs[i]
+        val sum = this.limbs[i] + carry
+        this.limbs[i] = sum & 0x3fffffff
+        carry = sum >> 30
+    }
+}
+
+class binary_float(val single: bool) {
+    val fraction_bits: int get() = single ? 23 : 52
+    val bias: int get() = single ? 127 : 1023
+    val sign: uint64 get() = (1 as uint64) << (single ? 31 : 63)
+    val implicit_bit: uint64 get() = (1 as uint64) << (this.fraction_bits as uint64)
+    val infinity: uint64 get() = ((2 * this.bias + 1) as uint64) << (this.fraction_bits as uint64)
+    val nan: uint64 get() = this.infinity | (this.implicit_bit >> 1)
+
+    fun significand(bits: uint64): uint64 {
+        val fraction = bits & (this.implicit_bit - 1)
+        return (bits & this.infinity) == 0 ? fraction : this.implicit_bit | fraction
+    }
+
+    fun scale(bits: uint64): int {
+        val exponent = ((bits & this.infinity) >> (this.fraction_bits as uint64)) as int
+        return (exponent == 0 ? 1 : exponent) - this.bias - this.fraction_bits
+    }
+
+    fun round(value: decimal_literal, scale: int, negative: bool): uint64 {
+        val bits = value.encode_ratio(this.fraction_bits, this.bias, scale)
+        return (negative ? this.sign : 0) | (bits.has_value ? bits!! : this.infinity)
+    }
+
+    fun to_integer(bits: uint64, t: string): uint64 {
+        val negative = (bits & this.sign) != 0
+        val absolute = bits & ~this.sign
+        if (absolute > this.infinity || (negative && !signed_integer(t))) return 0
+        val limit = integer_limit(t, !negative)
+        val power = this.scale(bits)
+        if (power <= -64) return 0
+        var value = this.significand(bits)
+        if (power < 0) value = value >> ((-power) as uint64)
+        else if (power >= 64 || value > (limit >> (power as uint64))) value = limit
+        else value = value << (power as uint64)
+        if (value > limit) value = limit
+        return (negative ? 0 - value : value) & integer_mask(integer_bits(t))
+    }
+
+    fun arithmetic(op: token_kind, a: uint64, b: uint64): uint64 {
+        val x = a & ~this.sign
+        val y = b & ~this.sign
+        val negative = (a & this.sign) != 0
+        val opposite = ((a ^ b) & this.sign) != 0
+        val sign_bit = opposite ? this.sign : 0
+        val unordered = x > this.infinity || y > this.infinity
+        val equal = !unordered && (a == b || (x == 0 && y == 0))
+        val less = !unordered && !equal && (opposite ? negative : (negative ? x > y : x < y))
+        if (op == token_kind.double_equals) return equal ? 1 : 0
+        if (op == token_kind.bang_equals) return equal ? 0 : 1
+        if (op == token_kind.less) return less ? 1 : 0
+        if (op == token_kind.less_equals) return less || equal ? 1 : 0
+        if (op == token_kind.greater) return !unordered && !less && !equal ? 1 : 0
+        if (op == token_kind.greater_equals) return !unordered && !less ? 1 : 0
+        if (unordered) return this.nan
+        val exact = decimal_literal()
+        val left = this.significand(a)
+        val right = this.significand(b)
+        val p = this.scale(a)
+        val q = this.scale(b)
+        if (op == token_kind.slash) {
+            if ((x == 0 && y == 0) || (x == this.infinity && y == this.infinity)) return this.nan
+            if (y == 0 || x == this.infinity) return sign_bit | this.infinity
+            if (y == this.infinity) return sign_bit
+            exact.numerator.assign_word(left)
+            exact.denominator.assign_word(right)
+            return this.round(exact, p - q, opposite)
+        }
+        exact.denominator.assign_word(1)
+        if (op == token_kind.star) {
+            if (x == this.infinity || y == this.infinity) return x == 0 || y == 0 ? this.nan : sign_bit | this.infinity
+            val term = magnitude()
+            term.assign_word(left)
+            var multiplier = right
+            while (multiplier != 0) {
+                if ((multiplier & 1) != 0) exact.numerator.add(term)
+                term.multiply(2)
+                multiplier = multiplier >> 1
+            }
+            return this.round(exact, p + q, opposite)
+        }
+        val subtract = opposite != (op == token_kind.minus)
+        if (x == this.infinity && y == this.infinity && subtract) return this.nan
+        if (x == this.infinity) return a
+        if (y == this.infinity) return op == token_kind.minus ? b ^ this.sign : b
+        if (subtract && x == y) return 0
+        val scale = p < q ? p : q
+        val other = magnitude()
+        exact.numerator.assign_word(x >= y ? left : right)
+        exact.numerator.shift((x >= y ? p : q) - scale)
+        other.assign_word(x >= y ? right : left)
+        other.shift((x >= y ? q : p) - scale)
+        if (subtract) exact.numerator.subtract(other)
+        else exact.numerator.add(other)
+        return this.round(exact, scale, negative != (subtract && y > x))
+    }
+}
+
+fun expression.constant_type(): string = this.converted_from.empty() ? this.result_type : this.converted_from
+
+fun expression.numeric_constant(t: string): uint64 {
+    val source = this.constant_type()
+    if (source == t) return this.constant
+    if (integer_type(t)) {
+        if (floating_type(source)) return binary_float(source == "float").to_integer(this.constant, t)
+        return (this.signed_constant() as uint64) & integer_mask(integer_bits(t))
+    }
+    val target = binary_float(t == "float")
+    val exact = decimal_literal()
+    exact.denominator.assign_word(1)
+    if (floating_type(source)) {
+        val original = binary_float(source == "float")
+        val negative = (this.constant & original.sign) != 0
+        val absolute = this.constant & ~original.sign
+        if (absolute > original.infinity) return target.nan
+        if (absolute == original.infinity) return (negative ? target.sign : 0) | target.infinity
+        exact.numerator.assign_word(original.significand(this.constant))
+        return target.round(exact, original.scale(this.constant), negative)
+    }
+    val negative = signed_integer(source) && this.signed_constant() < 0
+    val n = this.signed_constant() as uint64
+    exact.numerator.assign_word(negative ? 0 - n : n)
+    return target.round(exact, 0, negative)
+}
+
+fun expression.floating_binary(op: token_kind, right: expression): uint64 {
+    val t = this.result_type
+    return binary_float(t == "float").arithmetic(op, this.numeric_constant(t), right.numeric_constant(t))
+}
+
+fun expression.floating_sign(): uint64 = binary_float(this.result_type == "float").sign

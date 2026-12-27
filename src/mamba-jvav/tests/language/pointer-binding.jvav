@@ -1,0 +1,13 @@
+using ptr<T>=T*
+using slot<T> = T* view
+using alias<T> = slot<T>
+
+fun main(): int {
+    var n = 1
+    var p: alias<int> = &n
+    unsafe { *p = 42 }
+    val r: ptr<int> = p
+    var q: view int* = r
+    q = null
+    return n
+}

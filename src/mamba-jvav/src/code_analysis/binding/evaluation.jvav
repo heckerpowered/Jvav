@@ -1,0 +1,486 @@
+import std.collections
+import std.text
+
+enum constant_flow { next, stop, skip, returned, unknown }
+
+// Unknown evaluation, an absent optional and an optional containing another
+// absent optional are distinct. Only the first is a null evaluator result.
+fun constant_optional(site: token, t: string, value: expression?): expression {
+    val item = expression(site, expression_form.constant_optional(value))
+    item.result_type = t
+    return item
+}
+
+fun binder.constant_boolean(condition: expression): int {
+    if (condition.fold_constant()) return condition.constant == 0 ? 0 : 1
+    val frame = constant_frame(this.program, constant_budget(), true)
+    frame.caller = this.symbol
+    val value = frame.evaluate(condition)
+    if (!value.has_value || value!!.result_type != "bool") return -1
+    return value!!.constant == 0 ? 0 : 1
+}
+
+// Frames own their local values. Evaluating the same body at another call
+// site must never see the previous arguments, even in a recursive call.
+class constant_budget {
+    var steps: usize = 0
+    var depth: usize = 0
+    var runtime_input = false
+    var observed_call = false
+    var read_field = false
+    var observe_ranges = false
+}
+
+class constant_frame(val program: compilation, val budget: constant_budget, val required: bool = false) {
+    val locals = vector<expression?>()
+    var caller: function_symbol? = null
+    var result: expression? = null
+    var receiver_value: expression? = null
+    var transfer = constant_flow.next
+
+    fun invoke(target: function_symbol, node: expression, args: vector<expression>): expression? {
+        val fn = target.declaration
+        if (budget.depth >= 128) return null
+        if (!required && !fn.constant_function) {
+            // A straight-line integer result may explain a diagnostic.
+            // Never promote that observation to a compile-time value.
+            if (!budget.observe_ranges || budget.depth != 0 || !integer_type(target.result_type) || integer_bits(target.result_type) > 64) return null
+            if (fn.virtual_method && !node.direct_call) {
+                for (choice in target.targets) if (choice.function_index != node.symbol) return null
+            }
+            if (target.behavior.writes_receiver || target.behavior.impure || fn.returns_reference) return null
+            budget.observed_call = true
+        }
+        if (fn.external || fn.asynchronous || fn.yielding) {
+            budget.runtime_input = true
+            return null
+        }
+        if (required && target.state == binding_state.declared) program.bind_body(target)
+        if (target.state != binding_state.complete) return null
+        val frame = constant_frame(program, budget, required)
+        if (fn.has_receiver && !budget.observed_call) {
+            val call = node.form
+            if (call !is expression_form.call) return null
+            val member = call.callee.form
+            if (member !is expression_form.member) return null
+            frame.receiver_value = this.evaluate(member.receiver)
+            if (!frame.receiver_value.has_value) return null
+        }
+        for (arg in args) {
+            if (arg.reference_arg || !arg.setup.empty()) return null
+        }
+        val inputs = vector<expression?>()
+        for (arg in args) {
+            val value = this.evaluate(arg)
+            if (!value.has_value && !budget.observed_call) return null
+            inputs.push_back(value)
+        }
+        for (var i: usize = 0; i < fn.parameters.size(); i += 1) {
+            if (i >= node.arguments_in_order.size()) return null
+            val pos = node.arguments_in_order[i]
+            if (pos < inputs.size()) frame.locals.push_back(inputs[pos])
+            else {
+                if (i >= target.defaults.size() || !target.defaults[i].has_value) return null
+                val value = frame.evaluate(target.defaults[i]!!)
+                if (!value.has_value) return null
+                frame.locals.push_back(value)
+            }
+        }
+        while (frame.locals.size() < target.locals.size()) frame.locals.push_back(null)
+        budget.depth += 1
+        val outcome = frame.execute(fn.body)
+        budget.depth -= 1
+        if (outcome == constant_flow.returned) return frame.result
+        return null
+    }
+
+    private fun fold(site: token, form: expression_form, t: string): expression? {
+        val value = expression(site, form)
+        value.result_type = t
+        if (!value.fold_constant()) return null
+        return value
+    }
+
+    private fun text_call(node: expression, input: expression, args: vector<expression>): expression? {
+        val base = this.evaluate(input)
+        if (!base.has_value || !text_type(base!!.result_type)) return null
+        val text = base!!.text
+        val key = node.text
+        val value = expression(node.anchor, expression_form.literal)
+        value.result_type = node.result_type
+        value.folded = true
+        if (key == "empty") {
+            value.constant = text.empty() ? 1 : 0
+            return value
+        }
+        if (key == "size" && narrow_text(base!!.result_type)) {
+            value.constant = text.size()
+            return value
+        }
+        val data = decode_units(text, base!!.result_type)
+        if (key == "size") {
+            value.constant = data.units.size()
+            return value
+        }
+        if (args.empty()) return null
+        val arg = this.evaluate(args[0])
+        if (!arg.has_value) return null
+        if (key == "is_boundary") value.constant = data.boundary(arg!!.constant) ? 1 : 0
+        else if (key == "slice" && args.size() == 2) {
+            val second = this.evaluate(args[1])
+            if (!second.has_value) return null
+            val ordered = node.arguments_in_order[0] == 0
+            val first = ordered ? arg!!.constant : second!!.constant
+            val last = ordered ? second!!.constant : arg!!.constant
+            if (first > last || !data.boundary(first) || !data.boundary(last)) return null
+            value.text = string(text.slice(data.offsets[first], data.offsets[last]))
+        } else if (key == "starts_with") value.constant = text.starts_with(arg!!.text) ? 1 : 0
+        else if (key == "ends_with") value.constant = text.ends_with(arg!!.text) ? 1 : 0
+        else if (key == "contains") value.constant = text.contains(arg!!.text) ? 1 : 0
+        else return null
+        return value
+    }
+
+    // Keep the values in field order just as for a fixed array. A reference
+    // or an initializer block needs a storage model, so leave it to runtime.
+    private fun aggregate(node: expression, args: vector<expression>): expression? {
+        val info = program.record(node.result_type)
+        if (!info.has_value || info!!.declaration.kind != record_kind.structure ||
+            !info!!.declaration.blocks.empty() || !info!!.parent.empty()) return null
+        val fields = info!!.fields
+        val inputs = vector<expression>()
+        for (arg in args) {
+            val value = this.evaluate(arg)
+            if (!value.has_value) return null
+            inputs.push_back(value!!)
+        }
+        val values = vector<expression>()
+        val result = expression(node.anchor, expression_form.array_literal(values))
+        result.result_type = node.result_type
+        for (var i: usize = 0; i < fields.size(); i += 1) {
+            val field = fields[i].declaration
+            if (field.by_reference || field.parameter_only) return null
+            val pos = i < node.arguments_in_order.size() ? node.arguments_in_order[i] : usize.max_value
+            var value: expression? = null
+            if (pos < inputs.size()) value = inputs[pos]
+            else if (field.initializer.has_value) {
+                val frame = constant_frame(program, budget, required)
+                frame.receiver_value = result
+                value = frame.evaluate(field.initializer!!)
+            }
+            if (!value.has_value) return null
+            values.push_back(value!!)
+        }
+        return result
+    }
+
+    fun evaluate(node: expression): expression? {
+        if (transfer != constant_flow.next) return null
+        if (node.converted_from == "null" && optional_type(node.result_type)) return constant_optional(node.anchor, node.result_type, null)
+        val value = this.evaluate_input(node)
+        if (!value.has_value) return null
+        var result = value!!
+        var source = node.unwrap_from
+        while (!source.empty() && source != node.constant_type() && optional_type(source)) {
+            val form = result.form
+            if (form !is expression_form.constant_optional) return null
+            val payload = form.payload
+            if (!payload.has_value) return null
+            result = payload!!
+            source = optional_element(source)
+        }
+        if (node.converted_from.empty()) return result
+        val target = optional_payload(node.result_type)
+        if (numeric_type(target) && numeric_type(node.converted_from)) {
+            val converted = expression(node.anchor, expression_form.literal)
+            converted.result_type = target
+            converted.constant = result.numeric_constant(target)
+            converted.folded = true
+            result = converted
+        }
+        if (optional_type(node.result_type)) return constant_optional(node.anchor, node.result_type, result)
+        return result
+    }
+
+    private fun evaluate_input(node: expression): expression? {
+        budget.steps += 1
+        if (budget.steps > 65536 || (budget.observed_call && budget.steps > 256) || !node.setup.empty()) return null
+        if (node.folded || node.form is expression_form.constant_optional || node.constant_type() == "null") return node
+        if (node.lowered.has_value) return this.evaluate(node.lowered!!)
+        val form = node.form
+        val op = node.anchor.kind
+        if (node.binding == reference_kind.receiver) {
+            if (!receiver_value.has_value) budget.runtime_input = true
+            return receiver_value
+        }
+        if (node.binding == reference_kind.global_binding) {
+            val item = program.globals[node.symbol]
+            if (item.constant_value.has_value) return item.constant_value
+            if (item.immutable_initializer.has_value) return this.evaluate(item.immutable_initializer!!)
+            budget.runtime_input = true
+            return null
+        }
+        if (node.binding == reference_kind.function_value && program.functions[node.symbol].captures.empty()) return node
+        if (form is expression_form.block_value) {
+            val tail = form.result
+            transfer = this.execute(form.body)
+            if (transfer != constant_flow.next) return null
+            if (tail.has_value) return this.evaluate(tail!!)
+            return this.unit(node.anchor)
+        }
+        if (form is expression_form.loop_value) {
+            this.save(node.symbol, null)
+            transfer = this.execute(form.loop)
+            if (transfer != constant_flow.next) return null
+            if (!locals[node.symbol].has_value && optional_type(node.constant_type())) return constant_optional(node.anchor, node.constant_type(), null)
+            return locals[node.symbol]
+        }
+        if (form is expression_form.selection) return this.select_value(form.subject, form.arms, form.otherwise, node.statement_match)
+        if (form is expression_form.unwrap) {
+            val input = this.evaluate(form.operand)
+            if (!input.has_value) return null
+            val option = input!!.form
+            if (option is expression_form.constant_optional) return option.payload
+            return null
+        }
+        if (form is expression_form.fallback) {
+            val input = this.evaluate(form.input)
+            if (!input.has_value) return null
+            val option = input!!.form
+            if (option !is expression_form.constant_optional) return null
+            if (!option.payload.has_value) return this.evaluate(form.alternative)
+            return node.constant_type() == form.input.result_type ? input : option.payload
+        }
+        if (node.binding == reference_kind.intrinsic && form is expression_form.member && node.text == "has_value") {
+            val receiver = this.evaluate(form.receiver)
+            if (!receiver.has_value) return null
+            val option = receiver!!.form
+            if (option is expression_form.constant_optional) return boolean_value(node.anchor, option.payload.has_value)
+            return null
+        }
+        if (node.binding == reference_kind.constructor && form is expression_form.call) return this.aggregate(node, form.arguments)
+        if (node.binding == reference_kind.field) {
+            budget.read_field = true
+            var owner = receiver_value
+            if (form is expression_form.member) owner = this.evaluate(form.receiver)
+            if (!owner.has_value) return null
+            val data = owner!!.form
+            if (data is expression_form.array_literal && node.symbol < data.elements.size()) return data.elements[node.symbol]
+            return null
+        }
+        if (node.binding == reference_kind.intrinsic && form is expression_form.call) {
+            if (node.text == "distinct_value" && form.arguments.size() == 1) {
+                val input = this.evaluate(form.arguments[0])
+                if (!input.has_value) return null
+                return retyped_constant(input!!, node.constant_type())
+            }
+            val member = form.callee.form
+            if (member is expression_form.member) return this.text_call(node, member.receiver, form.arguments)
+        }
+        if (form is expression_form.literal || node.binding == reference_kind.intrinsic && form is expression_form.name) {
+            if (node.fold_constant()) return node
+            return null
+        }
+        if (form is expression_form.array_literal) {
+            val items = vector<expression>()
+            for (item in form.elements) {
+                val value = this.evaluate(item)
+                if (!value.has_value) return null
+                items.push_back(value!!)
+            }
+            val array = expression(node.anchor, expression_form.array_literal(items))
+            array.result_type = node.result_type
+            return array
+        }
+        if (form is expression_form.subscript) {
+            val source = this.evaluate(form.receiver)
+            val index = this.evaluate(form.index)
+            if (!source.has_value || !index.has_value) return null
+            val data = source!!
+            val pos = index!!.constant
+            val elements = data.form
+            if (elements is expression_form.array_literal && pos < elements.elements.size()) return elements.elements[pos]
+            val text = data.text
+            if (wide_text(data.result_type)) {
+                val codes = decode_units(text, data.result_type).units
+                if (pos >= codes.size()) return null
+                val unit = expression(node.anchor, expression_form.literal)
+                unit.constant = codes[pos]
+                unit.result_type = node.result_type
+                unit.folded = true
+                return unit
+            }
+            if (narrow_text(data.result_type) && pos < text.size()) {
+                val unit = expression(node.anchor, expression_form.literal)
+                unit.constant = text[pos] as uint64
+                unit.result_type = node.result_type
+                unit.folded = true
+                return unit
+            }
+            return null
+        }
+        if (form is expression_form.name && node.binding == reference_kind.local) {
+            if (node.symbol < locals.size() && locals[node.symbol].has_value) return locals[node.symbol]
+            if (caller.has_value) {
+                if (node.symbol >= caller!!.locals.size()) return null
+                val local = caller!!.locals[node.symbol]
+                if (local.constant_value.has_value) return local.constant_value
+                if (local.immutable_initializer.has_value) return this.evaluate(local.immutable_initializer!!)
+                budget.runtime_input = true
+                return null
+            }
+            return null
+        }
+        if (form is expression_form.call && node.binding == reference_kind.function_call) {
+            return this.invoke(program.functions[node.symbol], node, form.arguments)
+        }
+        if (form is expression_form.unary) {
+            val item = this.evaluate(form.operand)
+            if (!item.has_value) return null
+            return this.fold(node.anchor, expression_form.unary(item!!), node.constant_type())
+        }
+        if (form is expression_form.conversion) {
+            val input = this.evaluate(form.input)
+            if (!input.has_value) return null
+            val target = node.constant_type()
+            if (!node.checked && (nominal(input!!.result_type) || nominal(target)) && underlying(input!!.result_type) == underlying(target)) {
+                return retyped_constant(input!!, target)
+            }
+            return this.fold(node.anchor, expression_form.conversion(input!!, form.type_name), node.constant_type())
+        }
+        if (form is expression_form.binary) {
+            if (node.test_null) {
+                val operand = form.left.result_type == "null" ? form.right : form.left
+                val value = this.evaluate(operand)
+                if (!value.has_value) return null
+                val option = value!!.form
+                if (option !is expression_form.constant_optional) return null
+                return boolean_value(node.anchor, option.payload.has_value == (op == token_kind.bang_equals))
+            }
+            val left = this.evaluate(form.left)
+            if (!left.has_value) return null
+            if ((op == token_kind.double_ampersand && left!!.constant == 0) || (op == token_kind.double_pipe && left!!.constant != 0)) return left
+            val right = this.evaluate(form.right)
+            if (!right.has_value) return null
+            return this.fold(node.anchor, expression_form.binary(left!!, right!!), node.constant_type())
+        }
+        if (form is expression_form.conditional) {
+            val test = this.evaluate(form.condition)
+            if (!test.has_value) return null
+            return this.evaluate(test!!.constant == 0 ? form.no : form.yes)
+        }
+        if (form is expression_form.assignment) {
+            val place = form.target
+            if (place.binding != reference_kind.local || place.symbol >= locals.size()) return null
+            val next = this.evaluate(form.value)
+            if (!next.has_value) return null
+            val before = locals[place.symbol]
+            if (op == token_kind.equals) locals[place.symbol] = next
+            else {
+                if (!before.has_value) return null
+                val site = synthetic_token(node.anchor, compound_operator(op))
+                locals[place.symbol] = this.fold(site, expression_form.binary(before!!, next!!), place.result_type)
+            }
+            return node.postfix ? before : locals[place.symbol]
+        }
+        return null
+    }
+
+    private fun loop(condition: expression, body: statement, update: expression?, first: bool): constant_flow {
+        var enter = first
+        while (budget.steps <= 65536) {
+            if (!enter) {
+                val value = this.evaluate(condition)
+                if (!value.has_value) return constant_flow.unknown
+                if (value!!.constant == 0) return constant_flow.next
+            }
+            enter = false
+            val flow = this.execute(body)
+            if (flow == constant_flow.stop) return constant_flow.next
+            if (flow != constant_flow.next && flow != constant_flow.skip) return flow
+            if (update.has_value && !this.evaluate(update!!).has_value) return constant_flow.unknown
+        }
+        return constant_flow.unknown
+    }
+
+    fun execute(node: statement): constant_flow {
+        val flow = this.run_statement(node)
+        if (transfer == constant_flow.next) return flow
+        // A nested value block may return from the function or jump to an
+        // enclosing loop. Only that loop consumes the resulting transfer.
+        val exit = transfer
+        transfer = constant_flow.next
+        return exit
+    }
+
+    private fun run_statement(node: statement): constant_flow {
+        budget.steps += 1
+        if (budget.steps > 65536 || (budget.observed_call && budget.steps > 256)) return constant_flow.unknown
+        if (node.expansion.has_value) {
+            val expanded = node.expansion!!
+            if (!node.unrolled) return this.execute(expanded)
+            val block = expanded.form
+            if (block is statement_form.block) {
+                for (body in block.statements) {
+                    val flow = this.execute(body)
+                    if (flow == constant_flow.stop) break
+                    if (flow != constant_flow.skip && flow != constant_flow.next) return flow
+                }
+                return constant_flow.next
+            }
+        }
+        val form = node.form
+        if (form is statement_form.block) {
+            for (child in form.statements) {
+                val flow = this.execute(child)
+                if (flow != constant_flow.next) return flow
+            }
+            return constant_flow.next
+        }
+        if (form is statement_form.variable) {
+            if (node.alias) return constant_flow.unknown
+            val init = this.evaluate(form.initializer)
+            if (!init.has_value) return constant_flow.unknown
+            this.save(node.local_slot, init)
+            return constant_flow.next
+        }
+        if (form is statement_form.evaluate) {
+            if (form.value.binding == reference_kind.intrinsic && form.value.text == "assume") return constant_flow.next
+            return this.evaluate(form.value).has_value ? constant_flow.next : constant_flow.unknown
+        }
+        if (form is statement_form.branch) {
+            val test = this.evaluate(form.condition)
+            if (!test.has_value) return constant_flow.unknown
+            if (test!!.constant != 0) return this.execute(form.yes)
+            val other = form.no
+            return other.has_value ? this.execute(other!!) : constant_flow.next
+        }
+        if (form is statement_form.while_loop) return this.loop(form.condition, form.body, null, false)
+        if (form is statement_form.do_loop) return this.loop(form.condition, form.body, null, true)
+        if (form is statement_form.for_loop) {
+            val flow = this.execute(form.initializer)
+            if (flow != constant_flow.next) return flow
+            return this.loop(form.condition, form.body, form.update, false)
+        }
+        if (form is statement_form.range_loop) return this.range_loop(node.local_slot, form.first, form.limit, form.closed, form.body)
+        if (form is statement_form.loop_jump) {
+            if (node.anchor.kind != token_kind.break_keyword) return constant_flow.skip
+            if (node.break_value.has_value) {
+                val value = this.evaluate(node.break_value!!)
+                if (!node.break_slot.has_value || !value.has_value) return constant_flow.unknown
+                this.save(node.break_slot!!, value)
+            }
+            return constant_flow.stop
+        }
+        if (form is statement_form.return_statement) {
+            val value = form.result
+            if (value.has_value) {
+                val output = this.evaluate(value!!)
+                if (!output.has_value) return constant_flow.unknown
+                result = output
+            }
+            return constant_flow.returned
+        }
+        return constant_flow.unknown
+    }
+}

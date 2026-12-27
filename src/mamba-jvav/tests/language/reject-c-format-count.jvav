@@ -1,0 +1,2 @@
+import C "stdio.h"
+fun main(): int = printf(c"%d")

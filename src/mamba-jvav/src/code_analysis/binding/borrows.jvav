@@ -1,0 +1,210 @@
+import std.collections
+import std.text
+
+fun compilation.retains_reference(t: string): bool {
+    val value = optional_payload(t)
+    if (value == "object" || value.ends_with("[]")) return true
+    val record = this.record(value)
+    return record.has_value && record!!.declaration.kind == record_kind.reference
+}
+
+fun binder.root_slot(node: expression): usize? {
+    if (node.lowered.has_value) return this.root_slot(node.lowered!!)
+    if (node.binding == reference_kind.local) return this.access_slot(node.symbol)
+    val form = node.form
+    if (form is expression_form.member) return this.root_slot(form.receiver)
+    if (form is expression_form.unwrap) return this.root_slot(form.operand)
+    if (form is expression_form.subscript) return this.root_slot(form.receiver)
+    if (form is expression_form.conversion) return this.root_slot(form.input)
+    return null
+}
+
+fun binder.check_borrow_source(node: expression, source: expression) {
+    if (source.element_source.has_value) {
+        if (source.stale_element()) this.report(node.anchor, "the source of this reference may have been replaced")
+        return
+    }
+    val slot = this.root_slot(source)
+    if (!slot.has_value) return
+    val local = this.symbol.locals[slot!!]
+    if (local.moved) {
+        this.report(node.anchor, "cannot use a reference after its source was moved")
+        return
+    }
+    // An alias of a whole variable follows assignments. A projection
+    // (including an optional payload) names storage in the old value.
+    if (source.binding == reference_kind.local) return
+    if (!optional_type(local.value_type) && !this.program.retains_reference(local.value_type) && !vector_type(local.value_type)) return
+    var input = source
+    while (true) {
+        val form = input.form
+        if (form is expression_form.member) input = form.receiver
+        else if (form is expression_form.subscript) input = form.receiver
+        else if (form is expression_form.unwrap) input = form.operand
+        else break
+    }
+    if (input.binding == reference_kind.local && input.local_revision != local.revision) {
+        this.report(node.anchor, "the source of this reference may have been replaced")
+    }
+}
+
+private fun function_symbol.formal_index(name: string): usize? {
+    for (var i: usize = 0; i < this.declaration.parameters.size(); i += 1) {
+        if (this.locals[i].name == name) return i
+    }
+    return null
+}
+
+fun function_symbol.actual(node: expression, name: string): expression? {
+    val form = node.form
+    val slot = this.formal_index(name)
+    if (!slot.has_value || form !is expression_form.call) return null
+    val index = slot!! < node.arguments_in_order.size() ? node.arguments_in_order[slot!!] : slot!!
+    if (index >= form.arguments.size()) return null
+    return form.arguments[index]
+}
+
+fun binder.declared_source(origin: expression, value: expression): bool {
+    val form = origin.form
+    if (form is expression_form.conditional) {
+        val flag = this.symbol.formal_index(this.fn.spelling(form.condition.anchor))
+        val truth = flag.has_value ? this.symbol.locals[flag!!].truth : -1
+        if (truth == 1) return this.declared_source(form.yes, value)
+        if (truth == 0) return this.declared_source(form.no, value)
+        return this.declared_source(form.yes, value) && this.declared_source(form.no, value)
+    }
+    val formal = this.symbol.formal_index(this.fn.spelling(origin.anchor))
+    val slot = this.root_slot(this.borrow_source(value))
+    return formal.has_value && slot.has_value && slot!! == formal!!
+}
+
+private fun binder.returns_view(call: expression, target: function_symbol, source: expression): bool {
+    val form = source.form
+    val fn = target.declaration
+    if (form is expression_form.conditional) {
+        val flag = target.actual(call, fn.spelling(form.condition.anchor))
+        val known = flag.has_value ? flag!!.known_boolean() : -1
+        if (known == 1) return this.returns_view(call, target, form.yes)
+        if (known == 0) return this.returns_view(call, target, form.no)
+        return this.returns_view(call, target, form.yes) || this.returns_view(call, target, form.no)
+    }
+    val actual = target.actual(call, fn.spelling(source.anchor))
+    return actual.has_value && this.from_view(actual!!)
+}
+
+fun binder.from_view(node: expression): bool {
+    if (node.result_type == "object" && !node.converted_from.empty() && !this.program.retains_reference(node.converted_from)) return false
+    if (node.binding == reference_kind.local) return this.symbol.locals[node.symbol].read_only_view
+    if (node.binding == reference_kind.receiver) return this.fn.view_receiver
+    val form = node.form
+    if (form is expression_form.unary && (node.anchor.kind == token_kind.star || node.anchor.kind == token_kind.ampersand ||
+        node.anchor.kind == token_kind.unsafe_keyword)) return this.from_view(form.operand)
+    if (form is expression_form.binary && pointer_type(node.result_type)) return this.from_view(form.left)
+    if (form is expression_form.conversion) {
+        if (node.tested_type == "object" && !this.program.retains_reference(form.input.result_type)) return false
+        return this.from_view(form.input)
+    }
+    if (form is expression_form.member) return this.from_view(form.receiver)
+    if (form is expression_form.subscript) return this.from_view(form.receiver)
+    if (form is expression_form.safe_access) return this.from_view(form.receiver)
+    if (node.binding == reference_kind.field) return this.fn.view_receiver
+    if (form is expression_form.unwrap) return this.from_view(form.operand)
+    if (form is expression_form.conditional) return this.from_view(form.yes) || this.from_view(form.no)
+    if (form is expression_form.fallback) return this.from_view(form.input) || this.from_view(form.alternative)
+    if (form is expression_form.block_value) {
+        val result = form.result
+        return result.has_value && this.from_view(result!!)
+    }
+    if (form is expression_form.attempt_value) {
+        if (this.from_view(form.body)) return true
+        for (handler in form.handlers) if (this.from_view(handler.value)) return true
+    }
+    if (form is expression_form.call && node.binding == reference_kind.function_call) {
+        val target = this.program.functions[node.symbol]
+        val fn = target.declaration
+        if (fn.origin.has_value) return this.returns_view(node, target, fn.origin!!)
+        val callee = form.callee.form
+        if (callee is expression_form.member && fn.has_receiver && this.from_view(callee.receiver)) return true
+        for (arg in form.arguments) if (arg.pass_address && this.from_view(arg)) return true
+    }
+    return false
+}
+
+// The vector intrinsics bypass allocator.construct_at. Apply the same
+// lifetime restriction when they place a value in independent heap storage.
+fun binder.check_heap_element(site: token, element: string) {
+    if (this.program.member_traits(element, "move_constructor").references) {
+        this.report(site, "a reference field may outlive its source in allocated storage")
+    }
+}
+
+fun binder.check_borrowed_return(value: expression, t: string) {
+    if (this.program.retains_reference(t) && this.from_view(value)) this.report(value.anchor, "a view cannot escape the call")
+    val form = value.form
+    if (form is expression_form.call && value.binding == reference_kind.constructor) {
+        for (arg in form.arguments) {
+            if (arg.reference_arg && !this.reference_origin(arg)) this.report(arg.anchor, "a reference field cannot outlive its source")
+            val item = arg.form
+            if (item is expression_form.array_literal && array_type(arg.result_type) && pointer_type(array_element(arg.result_type))) {
+                for (element in item.elements) this.check_view_lifetime(element.anchor, this.address_sources(element), true)
+            }
+        }
+    }
+    if (pointer_type(optional_payload(t))) this.check_view_lifetime(value.anchor, this.address_sources(value), true)
+    if (pointer_type(t) && form is expression_form.unary && value.anchor.kind == token_kind.ampersand) {
+        val slot = this.root_slot(form.operand)
+        if (slot.has_value && this.fn.lambda && slot!! < this.fn.parameters.size() && this.fn.parameters[slot!!].by_reference) {
+            this.report(value.anchor, "the address may outlive its call-scoped borrow")
+        }
+    }
+}
+
+// A forwarding argument may keep a writable reference inside an adapter
+// until the call completes. Compare the original places, not the temporaries.
+private fun binder.forwarded_place(arg: expression, param: parameter): expression? {
+    if (param.by_reference || arg.reference_arg || (param.writable && arg.is_location())) return arg
+    if (param.origin != argument_origin.adapter) return null
+    val form = arg.form
+    if (form is expression_form.call) {
+        for (input in form.arguments) if (input.reference_arg) return input
+    }
+    return null
+}
+
+private fun binder.overlapping_places(a: expression, b: expression): bool {
+    val x = this.root_slot(a)
+    val y = this.root_slot(b)
+    if (!x.has_value || !y.has_value || x!! != y!!) return false
+    val left = a.form
+    val right = b.form
+    if (left is expression_form.member && right is expression_form.member && a.field_owner == b.field_owner) {
+        if (a.symbol != b.symbol) return false
+        return this.overlapping_places(left.receiver, right.receiver)
+    }
+    if (left is expression_form.subscript && right is expression_form.subscript) {
+        val i = left.index.bounds()
+        val j = right.index.bounds()
+        if (i.has_value && j.has_value && (i!!.high < j!!.low || j!!.high < i!!.low)) return false
+        return this.overlapping_places(left.receiver, right.receiver)
+    }
+    return true
+}
+
+fun binder.check_argument_borrows(node: expression, target: function_symbol, args: vector<expression>) {
+    if (args.size() < 2 || this.probing || this.inactive || this.unsafe_depth > 0 || this.fn.dangerous) return
+    val params = target.declaration.parameters
+    val order = node.arguments_in_order
+    for (var i: usize = 0; i < params.size() && i < order.size(); i += 1) {
+        if (order[i] >= args.size() || !params[i].writable) continue
+        val place = this.forwarded_place(args[order[i]], params[i])
+        if (!place.has_value) continue
+        for (var j: usize = 0; j < params.size() && j < order.size(); j += 1) {
+            if (j == i || order[j] >= args.size()) continue
+            val other = this.forwarded_place(args[order[j]], params[j])
+            if (other.has_value && this.overlapping_places(place!!, other!!)) {
+                this.report(node.anchor, "a writable borrow overlaps another borrow in this call")
+                return
+            }
+        }
+    }
+}

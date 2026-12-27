@@ -1,0 +1,17 @@
+import std.format
+import std.format.integer
+import std.io
+import std.time
+
+constexpr { assert(format_int(-42, 2) == "-101010") }
+
+fun main(): int {
+    val output = string_buffer()
+    output.reserve(16)
+    if (!print(output, hex(42), " ", 1.seconds)) return 1
+    val before = output.view()
+    output.clear()
+    if (!output.print(build_string { this.print("ok") })) return 2
+    if (before != "2a 1s" || output.take() != "ok" || output.size != 0) return 3
+    return 42
+}

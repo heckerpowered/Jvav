@@ -1,0 +1,16 @@
+import std.memory
+import std.memory.buffer
+
+fun borrow(data: view byte[]): span<view byte> = data.bytes
+
+fun main(): int {
+    var values = byte[](2)
+    val saved = values
+    val read = borrow(values)
+    val write = values.writable
+    if (write.length < 2 || read.length < 2) return 1
+    write[1] = 42
+    values = byte[](1)
+    if (saved[1] != 42 || values[0] != 0) return 2
+    return read[1] as int
+}

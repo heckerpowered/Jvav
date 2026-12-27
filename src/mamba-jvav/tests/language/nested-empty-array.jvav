@@ -1,0 +1,14 @@
+enum Failure { stopped }
+
+fun items(ok: bool): int[] {
+    if (!ok) throw Failure.stopped
+    val slots: int[][2] = {}
+    return slots[1]
+}
+
+fun main(): int {
+    if ((try? items(true) ?: {1}).length != 0) return 1
+    val fallback = try? items(false) ?: {42}
+    if (fallback.length == 0) return 2
+    return fallback[0]
+}

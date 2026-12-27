@@ -1,0 +1,10 @@
+import std.memory.allocator
+
+fun identity(p: int*): int* = p
+fun invalid() {
+    val pool = allocator<int>()
+    val p = pool.allocate(1)
+    val alias = identity(p)
+    pool.deallocate(p, 1)
+    pool.deallocate(alias, 1)
+}

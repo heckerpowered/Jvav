@@ -1,0 +1,166 @@
+import std.collections
+import std.io
+
+// Named concepts contribute their own identity and each conjunct that
+// established it. Disjunctions and negations remain indivisible.
+class constraint_set {
+    val terms = vector<string>()
+
+    fun add(term: string) {
+        for (item in terms) if (item == term) return
+        terms.push_back(term)
+    }
+
+    fun include(other: constraint_set) {
+        for (term in other.terms) this.add(term)
+    }
+
+    fun stronger_than(other: constraint_set): bool {
+        if (terms.size() <= other.terms.size()) return false
+        for (wanted in other.terms) {
+            var present = false
+            for (term in terms) if (wanted == term) { present = true; break }
+            if (!present) return false
+        }
+        return true
+    }
+}
+
+fun binder.collect_terms(node: expression, terms: constraint_set) {
+    val form = node.form
+    if (form is expression_form.binary && node.anchor.kind == token_kind.double_ampersand) {
+        this.collect_terms(form.left, terms)
+        this.collect_terms(form.right, terms)
+        return
+    }
+    if (form is expression_form.name && !node.type_arguments.empty()) {
+        val predicate = this.program.predicate(this.fn.source, this.fn.spelling(node.anchor))
+        if (predicate.has_value) {
+            val args = vector<string>()
+            for (t in node.type_arguments) args.push_back(this.template_argument(t))
+            discard this.program.check_predicate(predicate!!, args, terms)
+            return
+        }
+    }
+    terms.add(format(this.fn.source.path, "#", node.anchor.span.offset))
+}
+
+// A requirement tests whether an expression is well-formed. Its value may
+// be false. A result annotation requires an exact match without conversion.
+fun binder.check_requirements(items: vector<requirement>): bool {
+    val source = this.fn.source
+    val start = source.diagnostics.size()
+    val previous = this.effects
+    val outside = this.inactive
+    val nested = this.probing
+    this.effects = error_effect()
+    this.inactive = true
+    this.probing = true
+    var valid = true
+    for (item in items) {
+        val t = this.bind_expression(item.value)
+        if (t == "<error>" || (item.expected.has_value && t != this.program.resolve_type(source, item.expected!!))) valid = false
+        if (!valid || source.diagnostics.size() != start) break
+    }
+    this.probing = nested
+    this.inactive = outside
+    this.effects = previous
+    if (source.diagnostics.size() != start) valid = false
+    source.discard_diagnostics(start)
+    return valid
+}
+
+fun compilation.predicate(source: source_file, name: string): function_declaration? {
+    for (fn in this.predicates) {
+        if (fn.spelling(fn.name) != name || (fn.hidden && source.path != fn.source.path)) continue
+        if (fn.source.scope.empty() || source.imports_module(fn.source.scope)) return fn
+    }
+    return null
+}
+
+// A recursive requirement that has not established a result is unsatisfied.
+// Probe diagnostics are local to the substitution being considered.
+fun compilation.check_predicate(fn: function_declaration, args: vector<string>, required: constraint_set? = null): bool {
+    val params = fn.patterns!!
+    if (params.names.size() != args.size()) return false
+    val key = specialized_name(fn.lookup_key(), args)
+    val cached = this.predicate_values.get(key)
+    if (cached.has_value) {
+        if (cached!! == 0) return false
+        if (required.has_value) required!!.include(this.predicate_terms[cached!! - 1])
+        return true
+    }
+    this.predicate_values[key] = 0
+    val start = fn.source.diagnostics.size()
+    val concrete = params.replay(args).predicate(fn.hidden)
+    val target = function_symbol(concrete)
+    target.declare_signature(this)
+    val probe = binder(this, target, concrete)
+    for (var i: usize = 0; i < concrete.parameters.size(); i += 1) probe.visible.push_back(i)
+    val form = concrete.body.form
+    var valid = false
+    val terms = constraint_set()
+    if (form is statement_form.return_statement) {
+        val result = form.result
+        val value = result!!
+        valid = probe.bind_expression(value) == "bool" && value.fold_constant() && value.constant != 0
+        if (valid) probe.collect_terms(value, terms)
+    }
+    if (fn.source.diagnostics.size() != start) valid = false
+    fn.source.discard_diagnostics(start)
+    if (valid) {
+        terms.add(key)
+        this.predicate_terms.push_back(terms)
+        this.predicate_values[key] = this.predicate_terms.size()
+        if (required.has_value) required!!.include(terms)
+    }
+    return valid
+}
+
+// Keep all equally ranked candidates until their requirements can be
+// compared. A later overload can dominate two earlier incomparable forms.
+fun compilation.strongest_candidate(candidates: vector<usize>): usize? {
+    if (candidates.size() == 1) return candidates[0]
+    for (index in candidates) {
+        val selected = this.functions[index].required_terms
+        var strongest = true
+        for (other in candidates) {
+            if (index != other && !selected.stronger_than(this.functions[other].required_terms)) {
+                strongest = false
+                break
+            }
+        }
+        if (strongest) return index
+    }
+    return null
+}
+
+// Instantiate constraints only after functions are visible. A record may
+// occur in a signature before the consteval predicate has been declared.
+fun compilation.check_type_predicates(record: record_symbol) {
+    if (!record.instantiation.has_value) return
+    val pattern = this.record_templates[this.type_templates[record.template_name]]
+    val header = pattern.patterns!!
+    val mapping = deduction(header)
+    mapping.initialize(record.type_arguments)
+    for (var i: usize = 0; i < header.value_types.size() && i < mapping.values.size(); i += 1) {
+        val syntax = header.value_types[i]
+        if (!syntax.has_value) continue
+        val name = pattern.spelling(syntax!!.name)
+        val predicate = this.predicate(pattern.source, name)
+        if (!predicate.has_value) continue
+        val types = vector<string>()
+        for (arg in syntax!!.arguments) types.push_back(mapping.hint(this, arg))
+        if (types.empty()) types.push_back(mapping.values[i])
+        if (!this.check_predicate(predicate!!, types)) {
+            record.instantiation!!.report(record.use_site!!.span, "type argument does not satisfy '" + name + "'")
+        }
+    }
+}
+
+fun binder.predicate_value(node: expression, fn: function_declaration): string {
+    val args = vector<string>()
+    for (t in node.type_arguments) args.push_back(this.template_argument(t))
+    if (args.size() != fn.patterns!!.names.size()) this.report(node.anchor, "wrong number of concept arguments")
+    return node.copy_constant(boolean_value(node.anchor, this.program.check_predicate(fn, args)))
+}

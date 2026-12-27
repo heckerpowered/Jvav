@@ -1,0 +1,6 @@
+import std.memory
+
+fun escape(): span<int> {
+    var local: int[3] = {}
+    return span<int>(local).split_at(1).right
+}

@@ -1,0 +1,4 @@
+import std.intrinsic.aarch64
+
+unsafe naked fun max(a: int, b: int): int { cmp(w0, w1); b_ge(missing); mov(w0, w1); label(done); ret() }
+fun main(): int { unsafe { return max(9, 21) + max(21, 7) } }

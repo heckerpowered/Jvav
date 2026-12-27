@@ -1,0 +1,4 @@
+consteval fun double_value(n: int): int = n * 2
+fun use(n: int): int = double_value(n)
+
+fun main(): int = 42

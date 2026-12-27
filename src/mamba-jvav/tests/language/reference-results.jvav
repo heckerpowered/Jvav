@@ -1,0 +1,16 @@
+struct Cell(mut ref value: int)
+fun choose<T>(mut ref first: T, mut ref second: T, flag: bool): mut ref T
+    ensures result from (flag ? first : second) {
+    if (flag) return ref first
+    return ref second
+}
+fun main(): int {
+    var a = 0
+    var b = 39
+    choose(ref a, ref b, false) += 1
+    var cell = Cell(ref b)
+    var other = cell
+    other.value++
+    cell.value++
+    return b
+}

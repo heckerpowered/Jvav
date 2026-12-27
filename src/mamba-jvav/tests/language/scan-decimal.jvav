@@ -1,0 +1,14 @@
+import std.io
+import std.io.buffer
+import std.format.integer
+import std.memory
+
+fun main(): int {
+    val input = memory_buffer(128)
+    input.write("2a 1.000000059604644775390625 9007199254740993 bad")
+    if (!input.try_scan(hex(val id: int), val x: float, val y: double)) return 1
+    if (bit_cast<uint32>(x) != 0x3f800000 || y != 9007199254740992.0) return 2
+    var kept = 7
+    if (input.scan_checked(kept) != -3 || kept != 7) return 3
+    return id
+}

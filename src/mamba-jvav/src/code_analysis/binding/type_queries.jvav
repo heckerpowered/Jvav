@@ -1,0 +1,165 @@
+import std.collections
+import std.io
+
+private fun compilation.query_context(source: source_file, site: token): binder {
+    val body = statement(site, statement_form.block(vector<statement>()))
+    val fn = function_declaration(source, site, vector<parameter>(), null, body, true, "")
+    return binder(this, function_symbol(fn), fn)
+}
+
+fun compilation.query_number(source: source_file, value: expression): usize {
+    val t = this.query_context(source, value.anchor).bind_expression(value)
+    if (!integer_type(t) || !value.fold_constant()) {
+        source.report(value.span, "expected an integer constant")
+        return 0
+    }
+    return value.constant
+}
+
+fun signed_decimal(n: int64): string {
+    if (n < 0) return "-" + format(0 - (n as uint64))
+    return format(n as uint64)
+}
+
+fun compilation.range_key(source: source_file, syntax: type_syntax, t: string): string {
+    val lo = syntax.lower_bound!!
+    val hi = syntax.upper_bound!!
+    val context = this.query_context(source, syntax.name)
+    val left = context.bind_expression(lo)
+    val right = context.bind_expression(hi)
+    if (!integer_type(t) || !integer_type(left) || !integer_type(right) || !lo.fold_constant() || !hi.fold_constant()) {
+        source.report(syntax.name.span, "expected constant integer range endpoints")
+        return "<error>"
+    }
+    val low = lo.signed_constant()
+    var high = hi.signed_constant()
+    if (syntax.open_upper && high > int64.min_value) high -= 1
+    val domain = integer_domain(t)
+    if (low > high || (syntax.open_upper && hi.signed_constant() == int64.min_value) ||
+        (domain.has_value && (low < domain!!.low || high > domain!!.high))) {
+        source.report(syntax.name.span, "invalid integer range")
+        return "<error>"
+    }
+    return format("$range<", range_base(t), ",", signed_decimal(low), ",", signed_decimal(high), ">")
+}
+
+fun compilation.resolve_query(source: source_file, syntax: type_syntax): string {
+    if (syntax.width.has_value) {
+        val width = this.query_number(source, syntax.width!!)
+        if (width == 0 || width > 8388608) {
+            source.report(syntax.name.span, "integer width outside the supported range 1..8388608")
+            return "<error>"
+        }
+        return canonical_type(format(syntax.name.text(source.text) == "bitint" ? "int" : "uint", width))
+    }
+    val value = syntax.query!!
+    val t = this.query_context(source, syntax.name).bind_expression(value)
+    if (t == "<type>" && !value.reflected_type.empty()) return value.reflected_type
+    if (nominal(t) && integer_bits(underlying(t)) <= 64) {
+        val frame = constant_frame(this, constant_budget(), true)
+        val result = frame.evaluate(value)
+        if (result.has_value) return format("$value<", t, ",", result!!.constant, ">")
+    }
+    if (t == "bool" && value.fold_constant()) return value.constant == 0 ? "false" : "true"
+    if (integer_type(t) && value.fold_constant()) return format(value.constant)
+    if (t != "<error>") source.report(syntax.name.span, "expected a compile-time type or value")
+    return "<error>"
+}
+
+fun binder.prepare_type(syntax: type_syntax) {
+    for (arg in syntax.arguments) this.prepare_type(arg)
+    if (syntax.query.has_value) {
+        discard this.bind_expression(syntax.query!!)
+        return
+    }
+    if (syntax.lower_bound.has_value) {
+        discard this.bind_expression(syntax.lower_bound!!)
+        discard this.bind_expression(syntax.upper_bound!!)
+    }
+    if (syntax.width.has_value) discard this.bind_expression(syntax.width!!)
+    if (syntax.extent.has_value) discard this.bind_expression(syntax.extent!!)
+    if (syntax.name.kind != token_kind.identifier) return
+    val slot = this.lookup(this.fn.spelling(syntax.name))
+    if (!slot.has_value) return
+    val local = this.symbol.locals[slot!!]
+    if (!local.constant_value.has_value) return
+    var value = local.constant_value!!
+    for (part in syntax.projection) {
+        if (!value.metadata.has_value) return
+        val member = expression(part, expression_form.name)
+        member.result_type = this.inspect(member, value.metadata!!, this.fn.spelling(part))
+        value = member
+    }
+    if (!value.reflected_type.empty()) {
+        syntax.prefix = ""
+        syntax.substitution = range_base(value.reflected_type)
+    }
+}
+
+class delayed_type_check(val source: source_file, val syntax: type_syntax, val actual: string)
+
+fun compilation.depends_on_query(source: source_file, syntax: type_syntax): bool {
+    if (syntax.query.has_value) return true
+    if (this.aliases.empty() || syntax.name.kind != token_kind.identifier) return false
+    val id = this.alias_names.get(this.type_name(source, string(syntax.name.text(source.text))))
+    return id.has_value && this.aliases[id!!].target.query.has_value
+}
+
+fun compilation.delayed_parameters(fn: function_declaration): bool {
+    if (fn.patterns.has_value) return false
+    for (param in fn.parameters) if (this.depends_on_query(fn.source, param.type_name)) return true
+    return false
+}
+
+fun compilation.resolve_result(symbol: function_symbol) {
+    if (!symbol.delayed_result) return
+    symbol.delayed_result = false
+    val fn = symbol.declaration
+    val result = this.resolve_type(fn.source, fn.result!!)
+    if (!symbol.result_type.empty() && symbol.result_type != result && result != "<error>") {
+        fn.source.report(fn.name.span, "inconsistent inferred return type")
+    }
+    symbol.result_type = result
+}
+
+// A recursive call may use an independent return in the same body. Leave a
+// cycle without such an anchor unresolved so the call gets a diagnostic.
+private fun function_symbol.witness(value: expression): string {
+    val form = value.form
+    val site = value.anchor
+    if (form is expression_form.literal) {
+        if (site.kind == token_kind.true_keyword || site.kind == token_kind.false_keyword) return "bool"
+        if (site.kind == token_kind.number) return site.integer_value <= 2147483647 ? "int" : "uint64"
+        if (site.kind == token_kind.string_literal) return "string"
+    }
+    if (form is expression_form.name) {
+        val name = this.declaration.spelling(site)
+        for (local in this.locals) if (local.name == name) return local.value_type
+    }
+    if (form is expression_form.conditional) {
+        val t = this.witness(form.yes)
+        return t.empty() ? this.witness(form.no) : t
+    }
+    return ""
+}
+
+fun function_symbol.return_witness(node: statement): string {
+    val form = node.form
+    if (form is statement_form.return_statement) {
+        val result = form.result
+        if (result.has_value) return this.witness(result!!)
+    }
+    if (form is statement_form.block) {
+        for (child in form.statements) {
+            val t = this.return_witness(child)
+            if (!t.empty()) return t
+        }
+    }
+    if (form is statement_form.branch) {
+        val t = this.return_witness(form.yes)
+        if (!t.empty()) return t
+        val other = form.no
+        if (other.has_value) return this.return_witness(other!!)
+    }
+    return ""
+}

@@ -1,0 +1,13 @@
+var count = 0
+fun next(): int { count += 1; return count }
+
+extern "C" dynamic import? "libSystem.B.dylib!jvav_missing"
+fun absent(n: int): int
+extern "C" dynamic import? "libSystem.B.dylib!abs"
+fun absolute(n: int): int
+
+fun main(): int {
+    if ((absent?.(next()) ?: 7) != 7 || count != 0) return 1
+    if ((absolute?.(0) ?: 1) != 0) return 2
+    return absolute?.(-42) ?: 3
+}

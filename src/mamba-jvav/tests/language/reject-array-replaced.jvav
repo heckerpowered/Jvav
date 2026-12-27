@@ -1,0 +1,1 @@
+fun main(): int { var b = int[](2); if (b.length > 1) { b = int[](1); return b[1] }; return 42 }

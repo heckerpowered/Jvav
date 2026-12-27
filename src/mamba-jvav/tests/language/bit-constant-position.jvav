@@ -1,0 +1,5 @@
+fun main(): int {
+    constexpr val lo = 4
+    val x: uint64 = 672
+    return x[lo..<lo + 8] as int
+}

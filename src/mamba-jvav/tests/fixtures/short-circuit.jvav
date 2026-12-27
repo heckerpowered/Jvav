@@ -1,0 +1,7 @@
+fun main(): int {
+    var x = 0
+    val a = false && (x = 1) > 0
+    val b = true || (x = 2) > 0
+    val y = b && !a ? (x == 0 ? 41 : 5) : 0
+    return y + (b as int)
+}

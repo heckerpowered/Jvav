@@ -1,0 +1,19 @@
+import std.io
+fun kind(n: int16): int = 1
+fun kind(n: uint16): int = 2
+fun kind(n: byte): int = 3
+fun kind(n: uint8): int = 4
+fun twice(n: int16): int16 = n + n
+fun main(): int {
+    val w: ubitint(16) = 65535
+    val n: int16 = -91
+    val tiny: byte = 255
+    val xx: uint8 = 2
+    if (kind(n) + kind(w) + kind(tiny) + kind(xx) != 10) return 1
+    if (twice(n) != -182 || n / 3 != -30 || n % 3 != -1) return 2
+    if ((n >> 1) != -46 || (w >> 1) != 32767) return 3
+    val large = int64.min_value
+    if (large / -1 != large) return 4
+    println(n, " ", w, " ", large, " ", uint64.max_value)
+    return ((42 as int16) as int64) as int
+}

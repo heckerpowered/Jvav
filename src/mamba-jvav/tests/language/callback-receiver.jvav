@@ -1,0 +1,18 @@
+import std.concurrency.sync
+
+var dropped = 0
+class Item(val id: int) {
+    ~Item() { dropped += id }
+}
+
+var state = mutex(Item(1))
+fun replace() { state = mutex(Item(2)) }
+
+fun main(): int {
+    val first = state.with_lock { item ->
+        replace()
+        dropped == 0 ? item.id : 0
+    }
+    if (first != 1 || dropped != 1) return 1
+    return state.with_lock { it.id } == 2 ? 42 : 2
+}

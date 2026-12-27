@@ -1,0 +1,16 @@
+import std.memory
+
+struct Pair(val first: uint16, val second: uint16)
+fun main(): int {
+    val bits: uint64 = 0x7ff8000000000042
+    if (bit_cast<uint64>(bit_cast<double>(bits)) != bits) return 1
+    val payload = Pair(19, 23)
+    val word = bit_cast<uint32>(payload)
+    var bytes: uint8[6] = {1, 0, 0, 0, 0, 2}
+    unsafe {
+        write_unaligned(&bytes[1], word)
+        val result = read_unaligned<Pair>(&bytes[1])
+        if (bytes[0] != 1 || bytes[5] != 2) return 2
+        return (result.first as int) + (result.second as int)
+    }
+}

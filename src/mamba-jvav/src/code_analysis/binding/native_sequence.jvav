@@ -1,0 +1,172 @@
+import std.collections
+import std.io
+import std.text
+
+class native_operand(val name: string, val value: usize)
+
+fun condition_code(name: string): usize? {
+    if (name == "eq") return 0
+    if (name == "ne") return 1
+    if (name == "cs" || name == "hs") return 2
+    if (name == "cc" || name == "lo") return 3
+    if (name == "mi") return 4
+    if (name == "pl") return 5
+    if (name == "vs") return 6
+    if (name == "vc") return 7
+    if (name == "hi") return 8
+    if (name == "ls") return 9
+    if (name == "ge") return 10
+    if (name == "lt") return 11
+    if (name == "gt") return 12
+    if (name == "le") return 13
+    return null
+}
+
+private fun physical_name(name: string): string {
+    if (name == "fp") return "x29"
+    if (name == "lr") return "x30"
+    return name
+}
+
+class native_sequence(val program: compilation, val fn: function_declaration, val target: target_architecture) {
+    val labels = hash_map<string, usize>()
+    val words = vector<usize>()
+    val branches = vector<local_branch>()
+
+    private fun operand(arg: expression): native_operand {
+        val form = arg.form
+        if (form is expression_form.literal && arg.anchor.kind == token_kind.number) return native_operand("", arg.anchor.integer_value as usize)
+        if (form is expression_form.name) {
+            val key = physical_name(fn.spelling(arg.anchor))
+            if (target.registers.contains(key)) return native_operand(key, target.registers[key])
+            val code = condition_code(key)
+            if (code.has_value) return native_operand("", code!!)
+            if (key == "ish") return native_operand("", 11)
+            if (key == "sy") return native_operand("", 15)
+            if (key == "ishst") return native_operand("", 10)
+            if (key == "ishld") return native_operand("", 9)
+        }
+        if (form is expression_form.call && fn.spelling(arg.anchor) == "lsl" && form.arguments.size() == 1) {
+            val shift = this.operand(form.arguments[0])
+            if (shift.name.empty()) return shift
+        }
+        throw encoding_error.invalid
+    }
+
+    private fun select(definition: instruction_definition, args: vector<native_operand>): encoding_scope? {
+        val scope = encoding_scope(definition, target)
+        var index: usize = 0
+        for (param in definition.operands) {
+            val t = param.kind
+            if (param.direction == "temporary") {
+                scope.values[param.name] = scope.scratch(t)
+                continue
+            }
+            if (index >= args.size()) return null
+            val arg = args[index]
+            index += 1
+            if (arg.name.empty()) {
+                val width = integer_bits(t)
+                if (width <= 0 || width > 64 || arg.value > integer_mask(width)) return null
+            } else if (!target.member(t, arg.name)) return null
+            if (!arg.name.empty() && param.early) {
+                val region = target.region(arg.name)
+                var other: usize = 0
+                for (input in definition.operands) {
+                    if (input.direction == "temporary") continue
+                    if (other >= args.size()) return null
+                    val name = args[other].name
+                    if (input.direction != "out" && !name.empty() && region.overlaps(target.region(name), param.write_mode)) return null
+                    other += 1
+                }
+            }
+            scope.values[param.name] = arg.value
+        }
+        if (index != args.size()) return null
+        return scope
+    }
+
+    private fun append(name: string, args: vector<native_operand>) {
+        for (definition in program.instructions) {
+            if (definition.target != target.name || definition.name != name) continue
+            val scope = this.select(definition, args)
+            if (!scope.has_value) continue
+            for (word in scope!!.encode(program)) words.push_back(word)
+            return
+        }
+        throw encoding_error.invalid
+    }
+
+    private fun label_name(input: expression): string {
+        if (input.form !is expression_form.name) throw encoding_error.invalid
+        val name = fn.spelling(input.anchor)
+        if (target.widths.contains(physical_name(name))) throw encoding_error.invalid
+        return name
+    }
+
+    fun add(value: expression) {
+        val call = value.form
+        if (call !is expression_form.call) throw encoding_error.invalid
+        var key = fn.spelling(value.anchor)
+        val inputs = call.arguments
+        if (key == "label") {
+            if (inputs.size() != 1) throw encoding_error.invalid
+            val name = this.label_name(inputs[0])
+            if (labels.contains(name)) throw encoding_error.invalid
+            labels[name] = words.size()
+            return
+        }
+        val args = vector<native_operand>()
+        if (key.starts_with("b_") && key != "b_cond") {
+            val code = condition_code(string(key.slice(2, key.size())))
+            if (!code.has_value) throw encoding_error.invalid
+            args.push_back(native_operand("", code!!))
+            key = "b_cond"
+        }
+        val relative = key == "b" || key == "b_cond" || key == "cbnz" || key == "cbz"
+        for (var i: usize = 0; i < inputs.size(); i += 1) {
+            val input = inputs[i]
+            val form = input.form
+            if (relative && i + 1 == inputs.size() && form is expression_form.name) {
+                branches.push_back(local_branch(words.size(), this.label_name(input), key, args))
+                words.push_back(0)
+                return
+            }
+            if (form is expression_form.address_operand) {
+                if (i + 1 != inputs.size() || form.parts.empty() || form.parts.size() > 2) throw encoding_error.invalid
+                for (part in form.parts) args.push_back(this.operand(part))
+                if (form.parts.size() == 1 && (key == "ldr" || key == "str")) args.push_back(native_operand("", 0))
+            } else args.push_back(this.operand(input))
+        }
+        if (key == "mov" && args.size() == 2) {
+            if (args[1].name.empty()) key = "movz"
+            else if (args[0].name == "sp" || args[1].name == "sp" || args[0].name == "wsp" || args[1].name == "wsp") {
+                key = "add"
+                args.push_back(native_operand("", 0))
+            }
+        }
+        this.append(key, args)
+    }
+
+    // Labels count emitted words, including multi-word instructions. Resolve
+    // them only after every instruction in this sequence has a known size.
+    fun finish(): vector<usize> {
+        for (branch in branches) {
+            if (!labels.contains(branch.label)) throw encoding_error.invalid
+            val destination = labels[branch.label]
+            val bits = branch.mnemonic == "b" ? 26 : 19
+            val limit = (1 as usize) << (bits - 1)
+            val offset = destination - branch.position
+            if (offset + limit >= 2 * limit) throw encoding_error.invalid
+            branch.args.push_back(native_operand("", offset & integer_mask(bits)))
+            val count = words.size()
+            this.append(branch.mnemonic, branch.args)
+            if (words.size() != count + 1) throw encoding_error.invalid
+            val word = words.pop_back()
+            words[branch.position] = word
+        }
+        return words
+    }
+}
+
+class local_branch(val position: usize, val label: string, val mnemonic: string, val args: vector<native_operand>)

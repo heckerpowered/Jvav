@@ -1,0 +1,7 @@
+pure fun sum(n: int): int {
+    var total = 0
+    for (var i = n; i > 0; i -= 1) {
+        total += i
+    }
+    return total
+}

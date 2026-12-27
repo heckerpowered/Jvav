@@ -1,0 +1,15 @@
+import std.collections
+
+struct Sample(val x: int, val y: int)
+
+fun main(): int {
+    val points = vector<Sample>()
+    points.push_back(Sample(2, 10))
+    points.push_back(Sample(3, 7))
+    var total = 0
+    for ((x, y) in points) total += x * y
+    val [y: height] = points[1]
+    val (width, _) = points[0]
+    points.filter { [x] -> x == 3 }.for_each { total += it.y - height }
+    return total + width - 1
+}

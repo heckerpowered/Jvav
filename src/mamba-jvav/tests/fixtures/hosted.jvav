@@ -1,0 +1,22 @@
+import std.io
+
+private fun append_first(out: string_buffer): int {
+    out.print("inner")
+    return 2
+}
+
+private fun sum(a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int, i: int, j: int): int {
+    return a + b + c + d + e + f + g + h + i + j
+}
+
+private fun signed_word(value: int64, shift: int64): bool {
+    return value < 0 && (value >> shift) == -6 && value / 3 == -8 && value % 5 == -4
+}
+
+fun main(): int {
+    if (!signed_word(-24, 2)) return 2
+    val out = string_buffer()
+    out.print("outer", append_first(out))
+    if (out.take() != "innerouter2") return 1
+    return sum(1, 2, 3, 4, 5, 6, 7, 8, -9, 15)
+}

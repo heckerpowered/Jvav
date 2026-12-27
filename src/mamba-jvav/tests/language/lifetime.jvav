@@ -1,0 +1,22 @@
+var events = 0
+class Part(val id: int) {
+    ~Part() { events = events * 10 + id }
+}
+class Pair(val a: Part, val b: Part) {
+    ~Pair() { events = events * 10 + a.id + b.id }
+}
+struct Value(var n: int)
+fun work(): int {
+    val a = Pair(Part(1), Part(2))
+    val b = a
+    if (a != b) return 1
+    return events
+}
+fun main(): int {
+    if (work() != 0 || events != 321) return 1
+    var first = Value(1)
+    var second = first
+    second.n += 41
+    if (first.n != 1) return 2
+    return second.n
+}

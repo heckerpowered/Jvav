@@ -1,0 +1,2 @@
+fun change(mut ref n: int) { n = 42 }
+fun main(): int { val n = 0; change(ref n); return n }

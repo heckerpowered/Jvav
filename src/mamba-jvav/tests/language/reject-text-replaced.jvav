@@ -1,0 +1,7 @@
+class Label { mut var name: string }
+
+fun first(label: Label, replacement: string): char8 {
+    if (label.name.size() < 1) return ' '
+    label.name = replacement
+    return label.name[0]
+}

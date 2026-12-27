@@ -1,0 +1,17 @@
+import std.collections
+fun give<T>(source: T, output: mut T): bool {
+    output = source
+    return true
+}
+fun fill(output: mut int) { output = 40 }
+fun main(): int {
+    fill(val base)
+    val data = hash_map<int, string>()
+    data[base] = "ok"
+    if (!data.try_get(base, val text)) return 1
+    if (give(output: var total, source: base)) {
+        total += text.size() as int
+        return total
+    }
+    return 2
+}

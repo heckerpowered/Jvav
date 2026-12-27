@@ -1,0 +1,16 @@
+unsafe fun sum(p: int*, count: usize): int unsafe requires __readable(p, count) {
+    var used: usize = 0
+    var result = 0
+    for (var i: usize = 0; i < count; i += 1) {
+        if ((i & 1) == 0) {
+            result += p[used]
+            used += 1
+        }
+    }
+    return result
+}
+
+fun main(): int {
+    var data: int[3] = {16, 26, 9}
+    unsafe { return sum(&data[0], 3) }
+}

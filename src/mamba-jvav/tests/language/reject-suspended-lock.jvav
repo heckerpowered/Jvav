@@ -1,0 +1,10 @@
+import std.concurrency.async
+import std.concurrency.sync
+
+async fun task(): awaitable<int> {
+    val gate = mutex()
+    val guard = gate.try_lock()
+    await yield_now()
+    return 42
+}
+async fun main(): awaitable<int> = await task()

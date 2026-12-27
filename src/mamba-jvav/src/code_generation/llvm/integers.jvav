@@ -1,0 +1,81 @@
+import std.io
+
+fun llvm_function.shift_count(value: string, source: string, target: string): string {
+    val count = integer_bits(target)
+    val t = integer_bits(source) >= 32 ? source : (signed_integer(source) ? "int" : "uint32")
+    val width = this.program.llvm_type(t)
+    val operand = this.convert(value, source, t)
+    if ((count & (count - 1)) == 0) {
+        val bits = this.instruction(format("and ", width, " ", operand, ", ", count - 1))
+        return this.convert(bits, t, target)
+    }
+    var residue = this.divide(token_kind.percent, t, operand, format(count))
+    if (signed_integer(t)) {
+        val neg = this.instruction("icmp slt " + width + " " + residue + ", 0")
+        val positive = this.instruction(format("add ", width, " ", residue, ", ", count))
+        residue = this.instruction(format("select i1 ", neg, ", ", width, " ", positive, ", ", width, " ", residue))
+    }
+    return this.convert(residue, t, target)
+}
+
+private fun llvm_function.negate_if(width: string, value: string, condition: string): string {
+    val neg = this.instruction("sub " + width + " 0, " + value)
+    return this.instruction(format("select i1 ", condition, ", ", width, " ", neg, ", ", width, " ", value))
+}
+
+// Division wider than the target's integer runtime is a loop of ordinary
+// shifts and subtractions. The loop processes the dividend from its MSB.
+private fun llvm_function.divide_large(t: string, left: string, right: string, modulus: bool): string {
+    val width = this.program.llvm_type(t)
+    val signed = signed_integer(t)
+    val neg_a = signed ? this.instruction("icmp slt " + width + " " + left + ", 0") : ""
+    val neg_b = signed ? this.instruction("icmp slt " + width + " " + right + ", 0") : ""
+    val x = signed ? this.negate_if(width, left, neg_a) : left
+    val y = signed ? this.negate_if(width, right, neg_b) : right
+    val start = this.current_block
+    val loop = this.label()
+    val done = this.label()
+    val next = "%count." + loop
+    val quot = "%quotient." + loop
+    val rem = "%residue." + loop
+    this.jump(loop)
+    this.begin(loop)
+    val count = this.instruction(format("phi i32 [ ", integer_bits(t), ", %", start, " ], [ ", next, ", %", loop, " ]"))
+    val a = this.instruction(format("phi ", width, " [ 0, %", start, " ], [ ", quot, ", %", loop, " ]"))
+    val b = this.instruction(format("phi ", width, " [ 0, %", start, " ], [ ", rem, ", %", loop, " ]"))
+    this.out.println("  ", next, " = sub i32 ", count, ", 1")
+    val index = this.instruction("zext i32 " + next + " to " + width)
+    val shifted = this.instruction(format("lshr ", width, " ", x, ", ", index))
+    val bit = this.instruction("and " + width + " " + shifted + ", 1")
+    val high = this.instruction("shl " + width + " " + b + ", 1")
+    val trial = this.instruction("or " + width + " " + high + ", " + bit)
+    val fits = this.instruction("icmp uge " + width + " " + trial + ", " + y)
+    val diff = this.instruction("sub " + width + " " + trial + ", " + y)
+    this.out.println("  ", rem, " = select i1 ", fits, ", ", width, " ", diff, ", ", width, " ", trial)
+    val flag = this.instruction("zext i1 " + fits + " to " + width)
+    val twice = this.instruction("shl " + width + " " + a + ", 1")
+    this.out.println("  ", quot, " = or ", width, " ", twice, ", ", flag)
+    this.branch(this.instruction("icmp eq i32 " + next + ", 0"), done, loop)
+    this.begin(done)
+    val result = modulus ? rem : quot
+    if (!signed) return result
+    val negative = modulus ? neg_a : this.instruction("xor i1 " + neg_a + ", " + neg_b)
+    return this.negate_if(width, result, negative)
+}
+
+fun llvm_function.divide(op: token_kind, t: string, left: string, right: string): string {
+    val width = this.program.llvm_type(t)
+    this.guard(this.instruction("icmp eq " + width + " " + right + ", 0"))
+    val mod = op == token_kind.percent
+    if (integer_bits(t) > 128) return this.divide_large(t, left, right, mod)
+    val operation = mod ? "urem" : "udiv"
+    if (!signed_integer(t)) return this.instruction(operation + " " + width + " " + left + ", " + right)
+    // Use unsigned magnitudes so INT_MIN / -1 wraps without LLVM poison.
+    val neg_a = this.instruction("icmp slt " + width + " " + left + ", 0")
+    val neg_b = this.instruction("icmp slt " + width + " " + right + ", 0")
+    val a = this.negate_if(width, left, neg_a)
+    val b = this.negate_if(width, right, neg_b)
+    val result = this.instruction(operation + " " + width + " " + a + ", " + b)
+    val negative = mod ? neg_a : this.instruction("xor i1 " + neg_a + ", " + neg_b)
+    return this.negate_if(width, result, negative)
+}

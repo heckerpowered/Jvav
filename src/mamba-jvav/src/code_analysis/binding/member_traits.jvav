@@ -1,0 +1,161 @@
+import std.io
+import std.text
+
+class lifetime_traits {
+    var implicit = true
+    var deleted = false
+    var trivial = true
+    var defaulted = false
+    var explicit_only = false
+    var references = false
+
+    fun include(child: lifetime_traits, synthesized: bool) {
+        if (child.references) references = true
+        if (!child.trivial) trivial = false
+        if (synthesized && (child.deleted || child.explicit_only)) {
+            deleted = true
+            trivial = false
+        }
+    }
+}
+
+fun compilation.member_traits(t: string, operation: string, depth: int = 0): lifetime_traits {
+    val result = lifetime_traits()
+    if (depth > 64 || t == "void") { result.trivial = false; result.deleted = true; return result }
+    if (nominal(t)) return this.member_traits(underlying(t), operation, depth + 1)
+    if (optional_type(t)) return this.member_traits(optional_element(t), operation, depth + 1)
+    if (array_type(t) && !t.ends_with("[]")) return this.member_traits(array_element(t), operation, depth + 1)
+    if (t == "string" || t == "object" || t.ends_with("[]") || vector_type(t) || callable(t)) {
+        result.trivial = false
+        return result
+    }
+    val record = this.record(t)
+    if (!record.has_value) return result
+    val info = record!!
+    if (info.declaration.kind == record_kind.reference) {
+        result.trivial = false
+        return result
+    }
+    var member = info.destructor
+    if (operation == "copy_constructor") member = info.copy_constructor
+    if (operation == "move_constructor") member = info.move_constructor
+    if (member.has_value) {
+        val declaration = this.functions[member!!].declaration
+        result.implicit = false
+        result.defaulted = declaration.defaulted
+        result.deleted = declaration.deleted
+        result.explicit_only = declaration.explicit_only
+        result.trivial = declaration.defaulted
+    } else if (operation == "copy_constructor" && (info.destructor.has_value || info.move_constructor.has_value)) {
+        result.deleted = true
+        result.trivial = false
+    }
+    val synthesized = result.implicit || result.defaulted
+    if (!info.parent.empty()) result.include(this.member_traits(info.parent, operation, depth + 1), synthesized)
+    for (field in info.fields) {
+        if (field.declaration.parameter_only) continue
+        if (field.declaration.by_reference) result.references = true
+        else result.include(this.member_traits(field.value_type, operation, depth + 1), synthesized)
+    }
+    for (variant in info.variants) {
+        for (field in variant.fields) result.include(this.member_traits(field.value_type, operation, depth + 1), synthesized)
+    }
+    return result
+}
+
+// An implicit copy can enter a generic constructor through a payload,
+// an optional field or a base. Follow only by-value edges. Mark the type
+// first because binding a custom constructor can demand the same copy.
+fun compilation.prepare_copy(t: string) {
+    if (optional_type(t)) { this.prepare_copy(optional_element(t)); return }
+    if (array_type(t)) { this.prepare_copy(array_element(t)); return }
+    val record = this.record(t)
+    if (!record.has_value || record!!.copy_requested || record!!.declaration.kind == record_kind.reference) return
+    val info = record!!
+    info.copy_requested = true
+    val id = info.copy_constructor
+    if (id.has_value) {
+        val copy = this.functions[id!!]
+        if (copy.declaration.deleted) return
+        if (copy.lazy_body) this.bind_body(copy)
+        if (!copy.declaration.defaulted) return
+    }
+    if (!info.parent.empty()) this.prepare_copy(info.parent)
+    for (field in info.fields) {
+        if (!field.declaration.by_reference && !field.declaration.parameter_only) this.prepare_copy(field.value_type)
+    }
+    for (item in info.variants) for (field in item.fields) this.prepare_copy(field.value_type)
+}
+
+fun binder.require_transfer(site: token, t: string, moving: bool, suspended: bool = false) {
+    val value = optional_payload(t)
+    val record = this.program.record(value)
+    if (!record.has_value || record!!.declaration.kind == record_kind.reference) return
+    val traits = this.program.member_traits(value, moving ? "move_constructor" : "copy_constructor")
+    if (suspended && traits.references) {
+        this.report(site, "a borrowed reference cannot outlive a suspension point")
+        return
+    }
+    if (traits.deleted || traits.explicit_only) {
+        this.report(site, "type '" + value + (moving ? "' cannot be moved" : "' cannot be copied here"))
+        return
+    }
+    val operation = moving ? record!!.move_constructor : record!!.copy_constructor
+    if (!moving && !this.probing && !this.inactive) this.program.prepare_copy(value)
+    if (!moving && (!operation.has_value || this.program.functions[operation!!].declaration.defaulted)) {
+        this.check_subobject_copies(site, record!!, 0)
+    }
+    if (!operation.has_value) return
+    if (!this.probing && !this.inactive) {
+        val target = this.program.functions[operation!!]
+        if (moving && target.lazy_body) this.program.bind_body(target)
+        this.program.calls.push_back(call_edge(this.effects, target.errors))
+    }
+    val fn = this.program.functions[operation!!].declaration
+    if ((fn.hidden || fn.restricted) && !this.can_access(fn.source, fn.owner, fn.restricted, fn.friends)) {
+        this.report(site, "inaccessible constructor for '" + value + "'")
+    }
+}
+
+fun compilation.variant_type(record: record_symbol, index: usize): string {
+    val item = record.variants[index]
+    val t = record.name + "." + item.name
+    if (this.type_names.contains(t)) return t
+    val source = record.declaration.source
+    val decl = type_declaration(source, record.declaration.members[index].name, record_kind.structure)
+    decl.instance = t
+    val info = record_symbol(decl, t)
+    info.payload_owner = record.name
+    info.payload_tag = index
+    info.linkage = format(".payload.", this.records.size())
+    for (field in item.fields) info.fields.push_back(field)
+    this.type_names[t] = this.records.size()
+    this.records.push_back(info)
+    return t
+}
+
+private fun binder.check_subobject_copies(site: token, record: record_symbol, depth: int) {
+    if (depth > 48) return
+    if (!record.parent.empty()) this.check_subobject_copy(site, record, record.parent, depth)
+    for (field in record.fields) {
+        if (!field.declaration.by_reference && !field.declaration.parameter_only) this.check_subobject_copy(site, record, field.value_type, depth)
+    }
+}
+
+private fun binder.check_subobject_copy(site: token, parent: record_symbol, t: string, depth: int) {
+    val child = this.program.record(optional_payload(t))
+    if (!child.has_value || child!!.declaration.kind != record_kind.structure) return
+    val id = child!!.copy_constructor
+    if (id.has_value) {
+        if (!this.probing && !this.inactive) this.program.calls.push_back(call_edge(this.effects, this.program.functions[id!!].errors))
+        val fn = this.program.functions[id!!].declaration
+        val caller = parent.template_name.empty() ? parent.name : parent.template_name
+        var accessible = !fn.hidden && !fn.restricted || fn.restricted && this.program.subtype(parent.name, child!!.name)
+        for (friend in fn.friends) {
+            if (!friend.signature && fn.source.qualify(friend.name) == caller) accessible = true
+        }
+        if (!accessible) this.report(site, "inaccessible copy constructor for '" + child!!.name + "'")
+        if (!fn.defaulted) return
+    }
+    this.check_subobject_copies(site, child!!, depth + 1)
+}

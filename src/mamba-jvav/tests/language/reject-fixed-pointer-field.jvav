@@ -1,0 +1,4 @@
+using slot<T> = T* view
+struct box<T>(var p: slot<T>)
+fun reset(value: mut box<int>) { value.p = null }
+fun main(): int = 42

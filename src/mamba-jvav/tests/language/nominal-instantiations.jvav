@@ -1,0 +1,15 @@
+distinct port<T> = uint16
+using serial = port<uint8>
+
+fun port<uint8>.width(): int = 8
+fun port<uint32>.width(): int = 32
+fun port<T>.number<T>(): uint16 = this as uint16
+fun select<N: serial>(): serial = N
+fun increment(value: mut serial) { value = serial((value.number() + 1) as uint16) }
+
+fun main(): int {
+    var n = select<serial(41)>()
+    increment(n)
+    if (n.width() != 8 || port<uint32>(9).width() != 32) return 1
+    return n.number() as int
+}

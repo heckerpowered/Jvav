@@ -1,0 +1,14 @@
+var trace = 0
+struct Resource(val id: int) {
+    ~Resource() { trace = trace * 10 + id }
+}
+fun exercise() {
+    var a = Resource(1)
+    a = Resource(2)
+    val b = move a
+    val c = Resource(3)
+}
+fun main(): int {
+    exercise()
+    return trace == 132 ? 42 : 1
+}

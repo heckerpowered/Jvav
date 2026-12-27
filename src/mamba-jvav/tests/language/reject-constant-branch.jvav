@@ -1,0 +1,6 @@
+fun select(constexpr enabled: bool): int {
+    if constexpr (enabled) return 42
+    return 0
+}
+
+fun main(): int = 42

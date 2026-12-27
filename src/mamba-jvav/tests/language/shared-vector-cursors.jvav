@@ -1,0 +1,25 @@
+import std.collections
+fun narrow(): int {
+    val values = vector<uint8>()
+    for (i in 1..7) values.push_back(i as uint8)
+    {
+        val current = values.ref_iterator()
+        val other = current
+        current.next_mut() += 9
+        if (other.next_ref() != 2) return 2
+        other.next_mut() = 34
+    }
+    return values[0] == 10 && values[1] == 2 && values[2] == 34 && values[3] == 4 ? 42 : 1
+}
+
+fun main(): int {
+    if (narrow() != 42) return 4
+    val values = vector<int>()
+    for (i in 10..14) values.push_back(i)
+    {
+        val current = values.move_iterator()
+        val other = current
+        if (current.next() != 10 || other.next() != 11) return 3
+    }
+    return values.size() == 3 && values[0] == 12 && values[2] == 14 ? 42 : 1
+}

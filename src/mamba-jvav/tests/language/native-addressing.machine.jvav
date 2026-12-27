@@ -1,0 +1,25 @@
+import std.intrinsic.aarch64
+
+fun combine(address: uint64, index: uint64): uint64 {
+    var first: uint64 = 0
+    var second: uint64 = 0
+    var base = address
+    ldp_post(first, second, base)
+    return add(first, second) + ldr_indexed(base, index)
+}
+
+extern "C" fun calloc(count: usize, bytes: usize): void*
+extern "C" fun free(data: void*)
+
+fun main(): int {
+    unsafe {
+        val buffer = calloc(4, 8)
+        if (buffer == null) return 2
+        val address = buffer as uint64
+        stp(12 as uint64, 13 as uint64, address)
+        stp(0 as uint64, 17 as uint64, address + 16)
+        val result = combine(address, 1)
+        free(buffer)
+        return result as int
+    }
+}

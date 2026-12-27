@@ -1,0 +1,15 @@
+import std.collections
+
+enum direction { first, last }
+
+class Table(val direction: direction = direction.first) {
+    val list = vector<int>()
+    fun append(n: int) { list.push_back(n) }
+}
+
+fun main(): int {
+    val table = Table()
+    table.append(42)
+    if (table.direction != direction.first) return 1
+    return table.list[0]
+}

@@ -1,0 +1,236 @@
+import std.collections
+import std.io
+import std.text
+
+class storage_layout(var bytes: usize, var alignment: usize) {
+    val offsets = vector<usize>()
+
+    fun append(child: storage_layout, packing: usize) {
+        val align = packing != 0 && packing < child.alignment ? packing : child.alignment
+        if (align > alignment) alignment = align
+        bytes = aligned_size(bytes, align)
+        offsets.push_back(bytes)
+        bytes += child.bytes
+    }
+}
+
+// A record made of scalar fields can use the same bytes for member access,
+// a raw pointer and an atomic view. Other records contain indirect slots.
+fun compilation.scalar_layout(record: record_symbol): storage_layout? {
+    if (record.declaration.kind != record_kind.structure || record.polymorphic || !record.parent.empty() ||
+        !record.payload_owner.empty() || record.fields.empty()) return null
+    for (field in record.fields) {
+        if (field.declaration.by_reference || field.declaration.parameter_only) return null
+        var t = underlying(field.value_type)
+        if (array_type(t) && !t.ends_with("[]")) {
+            if (record.destructor.has_value || record.copy_constructor.has_value || record.move_constructor.has_value) return null
+            t = array_element(t)
+        }
+        if (pointer_type(t) || callable(t) || t == "bool" || floating_type(t) || (integer_type(t) && integer_bits(t) <= 64)) continue
+        val other = this.record(t)
+        if (!other.has_value || other!!.declaration.kind != record_kind.enumeration || other!!.has_payload) return null
+    }
+    val result = this.layout(record.name)
+    if (result.offsets.size() != record.fields.size()) return null
+    return result
+}
+
+fun compilation.embedded_array(owner: string, t: string): bool =
+    array_type(t) && !t.ends_with("[]") && this.native_record(owner)
+
+fun compilation.native_record(t: string): bool {
+    val record = this.record(t)
+    // Nontrivial values also carry a lifetime header. Their allocation
+    // slots remain indirect so a move transfers the complete object.
+    return record.has_value && record!!.native_layout.has_value && !record!!.destructor.has_value &&
+        !record!!.copy_constructor.has_value && !record!!.move_constructor.has_value
+}
+
+fun compilation.memory_stride(t: string): usize {
+    if (this.native_record(t)) return this.record(t)!!.native_layout!!.bytes
+    return storage_bytes(t)
+}
+
+fun compilation.inline_element(collection: string, t: string): bool {
+    return (pointer_type(collection) || span_type(collection) || array_type(collection) || vector_type(collection)) && this.native_record(t)
+}
+
+fun record_symbol.field_offset(index: usize): usize {
+    if (this.native_layout.has_value && index < this.fields.size()) return this.native_layout!!.offsets[index]
+    return index * 8
+}
+
+fun aligned_size(n: usize, alignment: usize): usize {
+    if (alignment <= 1) return n
+    return (n + alignment - 1) & ~(alignment - 1)
+}
+
+fun compilation.layout(t: string, depth: int = 0): storage_layout {
+    if (nominal(t)) return this.layout(underlying(t), depth + 1)
+    if (depth > 64 || t == "void" || t == "<error>") return storage_layout(0, 1)
+    if (t == "object" || t == "string_view") return storage_layout(16, 8)
+    if (pointer_type(t) || callable(t) || t == "string" || t.ends_with("[]") || vector_type(t)) return storage_layout(8, 8)
+    if (array_type(t)) {
+        val item = this.layout(array_element(t), depth + 1)
+        val n = array_extent(t)
+        if (n == 0 || item.bytes > (usize.max_value / 8) / n) return storage_layout(0, 1)
+        return storage_layout(item.bytes * n, item.alignment)
+    }
+    if (optional_type(t)) {
+        val inner = optional_element(t)
+        val record = this.record(inner)
+        if (inner == "string" || inner.ends_with("[]") ||
+            (record.has_value && record!!.declaration.kind == record_kind.reference)) return storage_layout(8, 8)
+        val item = this.layout(inner, depth + 1)
+        return storage_layout(item.bytes + item.alignment, item.alignment)
+    }
+    if (numeric_type(t) || t == "bool") {
+        val size = storage_bytes(t)
+        return storage_layout(size, size > 16 ? 16 : size)
+    }
+    val owner = this.record(t)
+    if (!owner.has_value) return storage_layout(0, 1)
+    val record = owner!!
+    val decl = record.declaration
+    if (decl.kind == record_kind.reference) return storage_layout(8, 8)
+    if (decl.kind == record_kind.enumeration) {
+        if (!record.has_payload) return storage_layout(4, 4)
+        var maximum: usize = 0
+        var align: usize = 4
+        for (item in record.variants) {
+            val fields = storage_layout(0, 1)
+            for (field in item.fields) fields.append(this.layout(field.storage_type, depth + 1), 0)
+            val bytes = aligned_size(fields.bytes, fields.alignment)
+            if (bytes > maximum) maximum = bytes
+            if (fields.alignment > align) align = fields.alignment
+        }
+        return storage_layout(align + aligned_size(maximum, align), align)
+    }
+    this.bind_fields(record)
+    val result = storage_layout(0, 1)
+    if (!record.parent.empty()) {
+        val base = this.layout(record.parent, depth + 1)
+        if (base.bytes == 0) return base
+        result.bytes = base.bytes
+        result.alignment = base.alignment
+    } else if (record.polymorphic) {
+        result.bytes = 8
+        result.alignment = 8
+    }
+    for (field in record.fields) {
+        if (field.declaration.parameter_only) { result.offsets.push_back(0); continue }
+        val child = this.layout(field.storage_type, depth + 1)
+        if (child.bytes == 0 || child.bytes > usize.max_value / 8 - result.bytes) return storage_layout(0, 1)
+        if (decl.union_type) {
+            val alignment = decl.packing > 0 && child.alignment > decl.packing ? decl.packing : child.alignment
+            if (child.bytes > result.bytes) result.bytes = child.bytes
+            if (alignment > result.alignment) result.alignment = alignment
+            result.offsets.push_back(0)
+        } else result.append(child, decl.packing)
+    }
+    if (decl.alignment > result.alignment) result.alignment = decl.alignment
+    result.bytes = aligned_size(result.bytes, result.alignment)
+    return result
+}
+
+fun binder.queried_type(syntax: type_syntax?, operand: expression?): string {
+    if (syntax.has_value) {
+        val type_name = syntax!!
+        val local = this.lookup(this.fn.spelling(type_name.name))
+        if (local.has_value && type_name.suffix.starts_with("[")) {
+            val t = this.symbol.locals[local!!].value_type
+            if (array_type(t) || text_type(t) || span_type(t) || vector_type(t)) return sequence_element(t)
+            if (pointer_type(t)) return pointed_type(t)
+        }
+        return this.program.resolve_type(this.fn.source, type_name)
+    }
+    val value = operand!!
+    if (value.form is expression_form.name && !value.substitution.empty()) return value.substitution
+    if (value.form is expression_form.name) {
+        val name = this.fn.spelling(value.anchor)
+        if (!this.lookup(name).has_value && !this.program.global_names.contains(name + "@" + this.fn.source.path)) {
+            if (name == "object") return "object"
+            val t = this.static_receiver(value)
+            if (!t.empty()) return t
+        }
+    }
+    val outer = this.effects
+    this.effects = error_effect()
+    val t = this.bind_expression(value)
+    this.effects = outer
+    return t
+}
+
+private fun binder.query_errors(node: expression, operand: expression): string {
+    // Resolve the operand in its own effect context. No evaluation or
+    // exceptional edge from this query reaches the caller.
+    val probe = binder(this.program, this.symbol, this.fn)
+    probe.enclosing = this.enclosing
+    for (slot in this.visible) probe.visible.push_back(slot)
+    probe.inactive = true
+    probe.querying_errors = true
+    probe.unsafe_depth = this.unsafe_depth
+    probe.effects = error_effect()
+    discard probe.bind_expression(operand)
+    this.program.propagate_errors()
+    return node.truth(!probe.effects.may_throw && !probe.effects.indirect_call)
+}
+
+fun binder.query(node: expression, syntax: type_syntax?, operand: expression?, path: vector<token>): string {
+    if (node.anchor.kind == token_kind.noexcept_keyword && operand.has_value) return this.query_errors(node, operand!!)
+    var t = this.queried_type(syntax, operand)
+    if (t == "<error>") return t
+    val name = this.fn.spelling(node.anchor)
+    node.folded = true
+    if (name == "typeof") {
+        node.reflected_type = t
+        node.metadata = descriptor("type", t, 0)
+        return "<type>"
+    }
+    val layout = this.program.layout(t)
+    if (layout.bytes == 0) {
+        this.report(node.anchor, "type '" + t + "' has no finite storage layout")
+        return "<error>"
+    }
+    if (name == "sizeof") node.constant = layout.bytes
+    else if (name == "alignof") node.constant = layout.alignment
+    else for (part in path) {
+        val key = this.fn.spelling(part)
+        val owner = this.program.field_owner(t, key, false)
+        if (!owner.has_value || owner!!.declaration.kind != record_kind.structure) {
+            this.report(part, "expected a stored structure field")
+            return "<error>"
+        }
+        val record = owner!!
+        val index = field_index(record.fields, key)!!
+        if (record.fields[index].declaration.hidden && this.fn.owner != record.name) this.report(part, "inaccessible field '" + key + "'")
+        node.constant += this.program.layout(record.name).offsets[index]
+        t = record.fields[index].value_type
+    }
+    return "uint64"
+}
+
+// Only by-value edges contribute to a recursive layout. Pointers, references,
+// classes and dynamic arrays have a fixed representation even in cycles.
+private fun compilation.check_storage(owner: record_symbol, fields: vector<field_symbol>) {
+    for (field in fields) {
+        if (field.declaration.parameter_only) continue
+        var t = field.storage_type
+        while (optional_type(t) || (array_type(t) && !t.ends_with("[]"))) {
+            t = optional_type(t) ? optional_element(t) : array_element(t)
+        }
+        val child = this.record(t)
+        if (!child.has_value || child!!.declaration.kind == record_kind.reference) continue
+        if (child!!.layout_state == binding_state.binding) {
+            owner.declaration.source.report(field.declaration.name.span, "record '" + owner.name + "' contains a recursive field with no finite layout")
+        } else this.check_layout(child!!)
+    }
+}
+
+fun compilation.check_layout(record: record_symbol) {
+    if (record.layout_state != binding_state.declared) return
+    record.layout_state = binding_state.binding
+    this.check_storage(record, record.fields)
+    for (variant in record.variants) this.check_storage(record, variant.fields)
+    record.layout_state = binding_state.complete
+}

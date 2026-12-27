@@ -1,0 +1,306 @@
+import std.collections
+
+fun parser.selection(action: bool): expression {
+    val item = this.take()
+    var subject = expression(token(token_kind.true_keyword, item.span, 1, false), expression_form.literal)
+    if (this.accept(token_kind.open_parenthesis)) {
+        subject = this.parse_expression(1, true)
+        discard this.expect(token_kind.close_parenthesis, "expected ')' after match subject")
+    }
+    discard this.expect(token_kind.open_brace, "expected '{' after match subject")
+    val arms = vector<match_arm>()
+    var otherwise: expression? = null
+    while (this.kind != token_kind.close_brace) {
+        val labels = vector<expression>()
+        val names = vector<token>()
+        var guard: expression? = null
+        val binding = this.accept(token_kind.val_keyword)
+        var pattern: binding_pattern? = null
+        if (binding) pattern = this.pattern()
+        if (binding && !pattern.has_value) {
+            var path = expression(this.expect(token_kind.identifier, "expected a variant name"), expression_form.name)
+            while (this.accept(token_kind.dot)) {
+                val name = this.expect(token_kind.identifier, "expected a variant name")
+                path = expression(name, expression_form.member(path))
+            }
+            labels.push_back(path)
+            discard this.expect(token_kind.open_parenthesis, "expected '(' after a variant name")
+            do {
+                names.push_back(this.expect(token_kind.identifier, "expected a payload binding"))
+            } while (this.accept(token_kind.comma))
+            discard this.expect(token_kind.close_parenthesis, "expected ')' after payload bindings")
+        } else if (!binding && !this.accept(token_kind.else_keyword)) {
+            do {
+                val label = this.parse_expression()
+                if (this.kind == token_kind.range_closed || this.kind == token_kind.range_until) {
+                    label.closed_range = this.take().kind == token_kind.range_closed
+                    label.range_end = this.parse_expression()
+                }
+                labels.push_back(label)
+            } while (this.accept(token_kind.comma))
+        }
+        if ((pattern.has_value || !labels.empty()) && this.accept(token_kind.if_keyword)) guard = this.parse_expression()
+        discard this.expect(token_kind.minus, "expected '->' after the match label")
+        discard this.expect(token_kind.greater, "expected '->' after the match label")
+        val value = action ? expression(item, expression_form.block_value(this.parse_statement(), null)) : this.branch_value()
+        discard this.accept(token_kind.semicolon)
+        if (labels.empty() && !pattern.has_value) { otherwise = value; break }
+        val arm = match_arm(labels, value)
+        arm.pattern = pattern
+        arm.guard = guard
+        for (name in names) arm.bindings.push_back(name)
+        arms.push_back(arm)
+    }
+    discard this.expect(token_kind.close_brace, "expected '}' after match arms")
+    val result = expression(item, expression_form.selection(subject, arms, otherwise))
+    result.statement_match = action
+    return result
+}
+
+private fun parser.primary(parenthesized: bool, condition: bool): expression {
+    val item = this.current
+    val op = item.kind
+    if (op == token_kind.open_bracket && this.input.source.imports_module("std.intrinsic.aarch64")) {
+        discard this.take()
+        val parts = vector<expression>()
+        parts.push_back(this.parse_expression(1, true))
+        while (this.accept(token_kind.comma)) parts.push_back(this.parse_expression(1, true))
+        discard this.expect(token_kind.close_bracket, "expected ']' after instruction address")
+        return expression(item, expression_form.address_operand(parts))
+    }
+    if (op == token_kind.if_keyword || op == token_kind.do_keyword || op == token_kind.while_keyword ||
+        op == token_kind.for_keyword || op == token_kind.try_keyword || op == token_kind.return_keyword ||
+        op == token_kind.throw_keyword || op == token_kind.break_keyword || op == token_kind.continue_keyword) {
+        return this.control_value(parenthesized, condition)
+    }
+    if (this.next_kind() == token_kind.open_parenthesis &&
+        (op == token_kind.noexcept_keyword || this.word("sizeof") || this.word("alignof") || this.word("offsetof") || this.word("typeof"))) return this.query()
+    if (this.next_kind() == token_kind.open_brace && this.accept_word("requires")) {
+        return expression(item, expression_form.probe(this.requirements()))
+    }
+    if (this.word("match") && (this.next_kind() == token_kind.open_parenthesis || this.next_kind() == token_kind.open_brace)) return this.selection(false)
+    if (op == token_kind.open_brace && this.closure_prefix()) return this.closure()
+    if (this.accept(token_kind.open_brace)) {
+        val elements = vector<expression>()
+        while (this.kind != token_kind.close_brace) {
+            elements.push_back(this.parse_expression(1, true))
+            if (!this.accept(token_kind.comma)) break
+        }
+        discard this.expect(token_kind.close_brace, "expected '}' after array elements")
+        return expression(item, expression_form.array_literal(elements))
+    }
+    if (this.accept(token_kind.open_parenthesis)) {
+        if (this.accept(token_kind.ellipsis)) {
+            val operator_token = this.take()
+            val pack = this.parse_expression(1, true)
+            discard this.expect(token_kind.close_parenthesis, "expected ')' after the pack fold")
+            return expression(operator_token, expression_form.fold(null, pack))
+        }
+        val value = this.parse_expression(1, true)
+        discard this.expect(token_kind.close_parenthesis, "expected ')' after the expression")
+        if (!value.inner_span.has_value) value.inner_span = value.span
+        return value
+    }
+    if (this.accept(token_kind.identifier)) {
+        val name = expression(item, expression_form.name)
+        val spelling = item.text(this.input.source.text)
+        name.substitution = this.bindings.find(string(spelling))
+        if (this.kind == token_kind.less && this.has_type_arguments()) {
+            this.type_arguments(name.type_arguments)
+        }
+        return name
+    }
+    if (op != token_kind.number && op != token_kind.wide_number && op != token_kind.floating_number &&
+        op != token_kind.true_keyword && op != token_kind.false_keyword &&
+        op != token_kind.string_literal && op != token_kind.character_literal) this.fail("expected an expression")
+    return expression(this.take(), expression_form.literal)
+}
+
+private fun parser.argument_value(): expression {
+    if (this.kind != token_kind.val_keyword && this.kind != token_kind.var_keyword) return this.parse_expression(1, true)
+    val modifier = this.take()
+    val name = this.expect(token_kind.identifier, "expected an output binding name")
+    var annotation: type_syntax? = null
+    if (this.accept(token_kind.colon)) annotation = this.parse_type("expected an output type")
+    return expression(name, expression_form.output(name, annotation, modifier.kind == token_kind.var_keyword))
+}
+
+fun parser.argument_list(arguments: mut vector<expression>) {
+    while (this.kind != token_kind.close_parenthesis) {
+        var label = ""
+        var label_span: source_span? = null
+        if (this.kind == token_kind.identifier && this.next_kind() == token_kind.colon) {
+            val site = this.take()
+            label_span = site.span
+            label = string(site.text(this.input.source.text))
+            discard this.take()
+        }
+        val by_ref = this.word("ref") && this.next_kind() != token_kind.dot && this.next_kind() != token_kind.comma &&
+            this.next_kind() != token_kind.close_parenthesis && this.accept_word("ref")
+        val argument = this.argument_value()
+        argument.reference_arg = by_ref
+        argument.argument_name = label
+        argument.argument_label = label_span
+        argument.expand_pack = this.accept(token_kind.ellipsis)
+        arguments.push_back(argument)
+        if (!this.accept(token_kind.comma)) break
+    }
+    discard this.expect(token_kind.close_parenthesis, "expected ')' after the argument list")
+}
+
+private fun parser.prefix(parenthesized: bool, condition: bool): expression {
+    val item = this.current
+    if (this.accept_word("await")) return expression(item, expression_form.await_value(this.parse_expression(15, parenthesized, condition)))
+    val op = item.kind
+    if (this.increment()) {
+        discard this.take()
+        discard this.take()
+        return this.update(item, this.parse_expression(15, parenthesized, condition), false)
+    }
+    if (this.word("move") && this.next_kind() == token_kind.identifier) {
+        discard this.take()
+        val operand = this.parse_expression(15, parenthesized, condition)
+        operand.move_value = true
+        return operand
+    }
+    if (op == token_kind.ampersand || op == token_kind.star || op == token_kind.unsafe_keyword ||
+        op == token_kind.plus || op == token_kind.minus || op == token_kind.bang || op == token_kind.tilde) {
+        discard this.take()
+        return expression(item, expression_form.unary(this.parse_expression(15, parenthesized, condition)))
+    }
+    var left = this.primary(parenthesized, condition)
+    val receivers = vector<expression>()
+    val parameters = vector<expression>()
+    var suffixes = 0
+    while (true) {
+        if (suffixes > 192) this.fail("expression nesting limit exceeded")
+        suffixes += 1
+        if (this.kind == token_kind.question && (this.next_kind() == token_kind.dot ||
+            this.next_kind() == token_kind.open_bracket || this.next_kind() == token_kind.open_parenthesis) &&
+            this.current.span.offset + 1 == this.input.tokens[this.cursor + 1].span.offset) {
+            receivers.push_back(left)
+            left = expression(this.take(), expression_form.name)
+            left.implicit_local = true
+            if (this.kind == token_kind.dot && this.next_kind() == token_kind.open_parenthesis) discard this.take()
+            parameters.push_back(left)
+        }
+        if (this.accept(token_kind.dot)) {
+            val name = this.expect(token_kind.identifier, "expected a member name")
+            left = expression(name, expression_form.member(left))
+            if (this.kind == token_kind.less && this.has_type_arguments()) this.type_arguments(left.type_arguments)
+        } else if (!parenthesized && this.line_break()) break
+        else if (this.kind == token_kind.open_brace && !condition && !this.delegation && !this.line_break() &&
+            (op != token_kind.open_parenthesis || suffixes > 1) &&
+            (left.form is expression_form.name || left.form is expression_form.member || left.form is expression_form.call)) {
+            val argument = this.closure()
+            argument.trailing = true
+            left = append_trailing(left, argument)
+        } else if (this.increment()) {
+            val change = this.take()
+            discard this.take()
+            left = this.update(change, left, true)
+        } else if (this.accept(token_kind.open_parenthesis)) {
+            val arguments = vector<expression>()
+            this.argument_list(arguments)
+            left = expression(left.anchor, expression_form.call(left, arguments))
+        } else if (this.kind == token_kind.open_bracket) {
+            val bracket = this.take()
+            if (left.form is expression_form.name && !left.array_constructor && this.accept(token_kind.close_bracket)) {
+                if (this.kind != token_kind.open_parenthesis) this.fail("expected an array length in parentheses")
+                left.array_constructor = true
+                continue
+            }
+            val index = this.parse_expression(1, true)
+            if (this.kind == token_kind.range_until || this.kind == token_kind.range_closed) {
+                val inclusive = this.take().kind == token_kind.range_closed
+                val last = this.parse_expression(1, true)
+                discard this.expect(token_kind.close_bracket, "expected ']' after bit range")
+                left = expression(bracket, expression_form.bit_range(left, index, last, inclusive))
+                continue
+            }
+            left = expression(bracket, expression_form.subscript(left, index))
+            while (this.accept(token_kind.comma)) left.indices.push_back(this.parse_expression(1, true))
+            discard this.expect(token_kind.close_bracket, "expected ']' after the index")
+        } else if (this.kind == token_kind.bang && this.next_kind() == token_kind.bang) {
+            val bang = this.take()
+            discard this.take()
+            left = expression(bang, expression_form.unwrap(left))
+        } else break
+    }
+    // A safe chain includes all following suffixes and the assignment,
+    // so neither an index nor its right hand side runs for an absent receiver.
+    if (!receivers.empty() && infix_precedence(this.kind) == 1 && (parenthesized || !this.line_break())) {
+        val change = this.take()
+        left = expression(change, expression_form.assignment(left, this.parse_expression(1, parenthesized, condition)))
+        left.conditional_write = true
+    }
+    while (!receivers.empty()) {
+        val parameter = parameters.pop_back()
+        left = expression(parameter.anchor, expression_form.safe_access(receivers.pop_back(), parameter, left))
+    }
+    return left
+}
+
+fun parser.parse_expression(minimum: int = 1, parenthesized: bool = false, condition: bool = false, fallback_operand: bool = false): expression {
+    this.enter()
+    val start = this.current.span.offset
+    var left = this.prefix(parenthesized, condition)
+    var chain = 0
+    while (true) {
+        val op = this.current
+        var level = infix_precedence(op.kind)
+        if (op.kind == token_kind.question && this.next_kind() == token_kind.colon) level = 3
+        if (op.kind == token_kind.identifier && op.text(this.input.source.text) == "as") level = 14
+        if (op.kind == token_kind.minus && this.next_kind() == token_kind.greater) break
+        val negated = op.kind == token_kind.bang && this.next_kind() == token_kind.identifier
+        val type_test = this.word("is") || negated
+        if (type_test) level = 7
+        if (level < minimum && !(fallback_operand && level == 1)) break
+        if (!parenthesized && op.kind != token_kind.double_ampersand &&
+            op.kind != token_kind.double_pipe && this.line_break()) break
+        chain += 1
+        if (chain > 192) this.fail("expression nesting limit exceeded")
+        left.span = this.consumed_span(start)
+        discard this.take()
+        if (type_test) {
+            if (negated && !this.accept_word("is")) this.fail("expected 'is' after '!'")
+            if (this.kind == token_kind.identifier && this.next_kind() == token_kind.dot) {
+                val variant = this.prefix(parenthesized, condition)
+                left = expression(op, expression_form.type_test(left, variant))
+            } else {
+                val syntax = this.parse_type("expected a type after 'is'", false)
+                val variant = expression(syntax.name, expression_form.name)
+                left = expression(op, expression_form.type_test(left, variant))
+                left.tested_syntax = syntax
+            }
+        } else if (level == 14) {
+            val checked = this.accept(token_kind.question)
+            val type_name = this.parse_type("expected a type name", false)
+            left = expression(op, expression_form.conversion(left, type_name))
+            left.checked = checked
+        } else if (level == 3) {
+            discard this.take()
+            val alternative = this.parse_expression(3, parenthesized, condition, true)
+            left = expression(op, expression_form.fallback(left, alternative))
+        } else if (level == 2) {
+            val yes = this.parse_expression(1, parenthesized, condition)
+            discard this.expect(token_kind.colon, "expected ':' after the first alternative")
+            val no = this.parse_expression(1, parenthesized, condition)
+            left = expression(op, expression_form.conditional(left, yes, no))
+        } else if (level == 1) {
+            val by_ref = op.kind == token_kind.equals && this.word("ref") && this.next_kind() == token_kind.identifier && this.accept_word("ref")
+            val right = this.parse_expression(1, parenthesized, condition)
+            if (by_ref) right.reference_arg = true
+            left = expression(op, expression_form.assignment(left, right))
+        } else if (this.accept(token_kind.ellipsis)) {
+            discard this.expect(op.kind, "expected a matching fold operator")
+            left = expression(op, expression_form.fold(left, this.parse_expression(level + 1, parenthesized, condition)))
+        } else {
+            val right = this.parse_expression(level + 1, parenthesized, condition)
+            left = expression(op, expression_form.binary(left, right))
+        }
+    }
+    left.span = this.consumed_span(start)
+    this.leave()
+    return left
+}

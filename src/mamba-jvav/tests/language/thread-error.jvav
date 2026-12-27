@@ -1,0 +1,15 @@
+import std.concurrency.async
+import std.concurrency.thread
+
+enum worker_error { failed }
+fun fail_worker(): int { throw worker_error.failed }
+
+async fun main(): awaitable<int> {
+    val failed = thread { fail_worker() }
+    try { discard await failed; return 1 } catch (worker_error.failed) {}
+    try { discard failed.join(); return 2 } catch (worker_error.failed) {}
+    val n = 40
+    val good = thread { n + 2 }
+    if (await good != 42) return 3
+    return good.join()
+}

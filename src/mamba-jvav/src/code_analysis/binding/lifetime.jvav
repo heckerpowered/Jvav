@@ -1,0 +1,79 @@
+// A reference to an object with no observable teardown can share the module
+// arena lifetime. Value records with writable fields require independent storage.
+fun compilation.mark_managed() {
+    for (record in this.records) {
+        record.native_layout = this.scalar_layout(record)
+        if (record.polymorphic || record.destructor.has_value || record.copy_constructor.has_value || record.move_constructor.has_value) record.managed = true
+        if (record.copy_constructor.has_value && this.functions[record.copy_constructor!!].errors.may_throw) record.fallible_copy = true
+        if (record.move_constructor.has_value && !this.functions[record.move_constructor!!].declaration.defaulted) {
+            record.custom_move = true
+            if (this.functions[record.move_constructor!!].errors.may_throw) record.fallible_copy = true
+        }
+        if (record.declaration.kind == record_kind.structure) {
+            for (field in record.fields) if (field.declaration.writable) record.managed = true
+        }
+    }
+    var changed = true
+    while (changed) {
+        changed = false
+        for (record in this.records) {
+            var count = 0
+            for (field in record.fields) {
+                if (!this.managed(field.storage_type)) continue
+                count += 1
+                if (this.manage_child(record, field.storage_type)) changed = true
+            }
+            if (!record.parent.empty() && this.manage_child(record, record.parent)) changed = true
+            for (variant in record.variants) {
+                for (field in variant.fields) {
+                    if (this.managed(field.storage_type) && this.manage_child(record, field.storage_type)) changed = true
+                }
+            }
+            if (record.fallible_copy) this.fallible_copies = true
+            record.ordered_fields = count > 1 && (record.declaration.has_constructor ||
+                record.copy_constructor.has_value || record.move_constructor.has_value)
+        }
+    }
+}
+
+private fun compilation.manage_child(record: record_symbol, t: string): bool {
+    var changed = !record.managed
+    record.managed = true
+    if (record.declaration.kind == record_kind.reference) return changed
+    if (!record.fallible_copy && this.copy_can_fail(t)) {
+        record.fallible_copy = true
+        changed = true
+    }
+    if (!record.custom_move && this.needs_move(t)) {
+        record.custom_move = true
+        changed = true
+    }
+    return changed
+}
+
+fun compilation.copy_can_fail(t: string): bool {
+    if (optional_type(t)) return this.copy_can_fail(optional_element(t))
+    if (array_type(t)) return this.copy_can_fail(sequence_element(t))
+    val record = this.record(t)
+    return record.has_value && record!!.fallible_copy
+}
+
+fun compilation.needs_move(t: string): bool {
+    if (optional_type(t)) return this.needs_move(optional_element(t))
+    if (array_type(t)) return this.needs_move(sequence_element(t))
+    val record = this.record(t)
+    return record.has_value && record!!.custom_move
+}
+
+private fun native_region(t: string): bool = t == "std.io.file.device.file_owner" || t == "std.io.file.device.file_mapping" || t == "std.cryptography.storage.crypto_storage"
+
+fun compilation.native_owner(t: string): bool = native_region(t) || this.handle_kind(t) != frame_kind.ordinary
+
+fun compilation.managed(t: string): bool {
+    if (callable(t)) return !this.signature(t).native
+    if (t == "object") return true
+    if (optional_type(t)) return this.managed(optional_element(t))
+    if (array_type(t) || vector_type(t)) return this.managed(sequence_element(t))
+    val record = this.record(t)
+    return record.has_value && (record!!.managed || native_region(t) || completion_handle(record!!.template_name) != frame_kind.ordinary)
+}

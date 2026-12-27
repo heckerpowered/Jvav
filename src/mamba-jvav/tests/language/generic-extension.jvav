@@ -1,0 +1,12 @@
+struct Payload<T>(val data: T)
+val Payload<T>.value<T>: T get() = this.data
+val int.twice: int = this * 2
+interface Source<T> {
+    fun read(): T
+    fun add<U>(x: U, base: T = read()): T = base + (x as T)
+}
+class Counter : Source<int> { override fun read(): int = 40 }
+fun main(): int {
+    val value = Payload<int>(1).value.twice
+    return Counter().add(value)
+}

@@ -1,0 +1,7 @@
+class Counter {
+    val count: int
+    fun value(): int = count
+    Counter() { count = forward(this) }
+}
+
+fun forward(value: Counter): int = value.value()

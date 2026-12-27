@@ -1,0 +1,21 @@
+import std.collections
+
+var drops = 0
+class Item(val n: int) { ~Item() { drops += 1 } }
+
+fun sum(): int {
+    val xs = vector<Item>()
+    xs.insert(0, Item(1))
+    xs.insert(xs.size(), Item(9))
+    xs.insert(1, Item(4))
+    xs.insert(0, Item(2))
+    if (xs.size() != 4 || drops != 0) return 1
+    if (xs[0].n != 2 || xs[1].n != 1 || xs[2].n != 4 || xs[3].n != 9) return 2
+    return xs[2].n * 10 + xs[0].n
+}
+
+fun main(): int {
+    val n = sum()
+    if (drops != 4) return 3
+    return n
+}

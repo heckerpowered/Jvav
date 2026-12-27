@@ -1,0 +1,11 @@
+class Counter {
+    val first: int
+    val second: int
+    fun value(): int = first
+    Counter() { first = 20; second = forward(this) + 2 }
+}
+fun forward(value: Counter): int = value.value()
+fun main(): int {
+    val counter = Counter()
+    return counter.first + counter.second
+}

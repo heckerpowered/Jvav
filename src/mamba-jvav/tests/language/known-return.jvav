@@ -1,0 +1,21 @@
+fun direct(): int { if (1 + 1 == 2) return 20 }
+fun known(): int {
+    val value = 10
+    if (value == 10) return value
+}
+fun set(value: mut int) { value = 3 }
+
+fun main(): int {
+    var n = 1
+    set(n)
+    if (n == 1) return 1
+    var total = 0
+    for (var i = 0; i < 3; i += 1) if (i > 0) total += i
+    if (total != 3) return 2
+    unsafe {
+        val p = &n
+        *p = 4
+    }
+    if (n != 4) return 3
+    return direct() + known() + n * total
+}

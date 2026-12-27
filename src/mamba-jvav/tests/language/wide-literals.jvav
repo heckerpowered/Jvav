@@ -1,0 +1,11 @@
+using Word = bitint(128)
+using Unsigned = ubitint(128)
+fun main(): int {
+    val n: Word = 0x10000000000000002
+    val m: Word = 18446744073709551617
+    if (n - m != 1 || m >= n) return 1
+    if (n * m != 0x30000000000000002) return 2
+    val x: Unsigned = 0xffffffffffffffffffffffffffffffff
+    if (x + 1 != 0) return 3
+    return 42
+}

@@ -1,0 +1,9 @@
+struct Item(val id: int)
+fun forward(ref input: object): ref object = ref input
+
+fun main(): int {
+    val value = Item(42)
+    ref alias = forward(ref value)
+    val copy = alias
+    return (copy as Item).id
+}

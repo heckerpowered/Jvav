@@ -1,0 +1,60 @@
+import std.collections
+import std.io
+import std.testing
+
+[test]
+private fun lexer_tracks_comments_and_physical_lines() {
+    val source = source_file("lines", format("/*a", '\r', '\n', "b*/", '\r', "//x", '\n', "fun"))
+    val result = lex(source)
+    assert_true(source.diagnostics.empty())
+    assert_true(source.line_starts.size() == 4)
+    assert_true(source.line_starts[1] == 5 && source.line_starts[2] == 9 && source.line_starts[3] == 13)
+    assert_true(result.comments.size() == 2)
+    assert_true(result.comments[0].offset == 0 && result.comments[0].length == 8)
+    assert_true(result.comments[1].offset == 9 && result.comments[1].length == 3)
+    assert_equals(token_kind.function_keyword, result.tokens[0].kind)
+    assert_equals(token_kind.end_of_file, result.tokens[1].kind)
+    assert_true(result.tokens[1].span.offset == source.text.size())
+}
+
+[test]
+private fun lexer_distinguishes_ranges_members_and_floats() {
+    val source = source_file("numbers", "1..<2 3..4 1.length .5f 08.0 1.e-2 0xff 0o10 0b11 010")
+    val tokens = lex(source).tokens
+    assert_true(source.diagnostics.empty())
+    assert_equals(token_kind.range_until, tokens[1].kind)
+    assert_equals(token_kind.range_closed, tokens[4].kind)
+    assert_equals(token_kind.dot, tokens[7].kind)
+    assert_equals(token_kind.identifier, tokens[8].kind)
+    for (i in 9..11) assert_equals(token_kind.floating_number, tokens[i as usize].kind)
+    assert_true(tokens[12].integer_value == 255 && tokens[13].integer_value == 8 && tokens[14].integer_value == 3 && tokens[15].integer_value == 10)
+}
+
+[test]
+private fun lexer_retains_wide_numbers_and_string_spelling() {
+    val source = source_file("tokens", "18446744073709551615 18446744073709551616 u8\"a\\\"b\" cu\"字\" U'字' <=> <<= ...")
+    val tokens = lex(source).tokens
+    assert_true(source.diagnostics.empty())
+    assert_equals(uint64.max_value, tokens[0].integer_value)
+    assert_equals(token_kind.wide_number, tokens[1].kind)
+    assert_true(tokens[2].has_escapes && tokens[2].text(source.text) == "u8\"a\\\"b\"")
+    assert_equals(token_kind.string_literal, tokens[3].kind)
+    assert_equals(token_kind.character_literal, tokens[4].kind)
+    assert_equals(token_kind.three_way, tokens[5].kind)
+    assert_equals(token_kind.shift_left_equals, tokens[6].kind)
+    assert_equals(token_kind.ellipsis, tokens[7].kind)
+}
+
+[test]
+private fun conditional_groups_keep_physical_lines() {
+    val text = format("#if false", '\r', '\n', " @", '\n', "#if true", '\n', " x", '\n',
+        "#endif", '\n', "#else", '\n', "fun f() {}", '\n', "#endif")
+    val source = source_file("conditional", text)
+    val tokens = lex(source).tokens
+    assert_true(source.diagnostics.empty())
+    assert_equals(token_kind.function_keyword, tokens[0].kind)
+    assert_true(source.line_number(tokens[0].span.offset) == 7)
+    val missing = source_file("missing", "#if target.darwin")
+    discard lex(missing)
+    assert_true(missing.diagnostics.size() == 1 && missing.diagnostics[0].message == "Missing #endif for this #if")
+}
