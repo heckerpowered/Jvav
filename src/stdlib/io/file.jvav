@@ -62,7 +62,7 @@ enum file_error {
  */
 class mapped_file {
     /** Gets a borrowed view of the mapped bytes. An empty file yields a valid view of length zero. */
-    val bytes: span<uint8>
+    val bytes: span<byte>
     /** Keeps the underlying file mapping alive while the byte view is in use. */
     val mapping: file_mapping
 }
@@ -118,7 +118,7 @@ class file {
      * failure.
      */
     nodiscard static fun map(path: string_view, loading: file_loading): mapped_file {
-        val pool = allocator<uint8>()
+        val pool = default_allocator<byte>()
         val name = try copy_path(path, pool)
 
         var mode = 0
@@ -131,7 +131,8 @@ class file {
             val owner = jvav_open_file_mapping(name, mode, &data, &length, &status)
             pool.deallocate(name, path.size() + 1)
             if (status != 0) throw file_status_error(status)
-            return mapped_file(span<uint8>(data, length), owner)
+            check_mapping_storage(data, length)
+            return mapped_file(span<byte>(data, length), owner)
         }
     }
 
@@ -144,7 +145,7 @@ class file {
      * taken.
      */
     nodiscard static fun create(path: string_view): output_file {
-        val pool = allocator<uint8>()
+        val pool = default_allocator<byte>()
         val name = try copy_path(path, pool)
         var slot: uintptr* = null
         var status = 0
@@ -152,6 +153,7 @@ class file {
             val owner = jvav_create_file(name, &slot, &status)
             pool.deallocate(name, path.size() + 1)
             if (status != 0) throw file_status_error(status)
+            check_output_storage(slot)
             return output_file(owner, slot)
         }
     }
@@ -185,14 +187,14 @@ nodiscard fun map(path: string_view, loading: file_loading): mapped_file = try f
 nodiscard fun create(path: string_view): output_file = try file.create(path)
 
 // Keep the maximum path off the stack so Windows needs no stack probe.
-private fun copy_path(path: string_view, pool: allocator<uint8>): uint8* {
+private fun copy_path(path: string_view, pool: default_allocator<byte>): byte* {
     if (path.empty() || path.size() >= 4096) throw file_error.invalid_path
     for (var i: usize = 0; i < path.size(); i += 1) {
         if (path[i] == 0) throw file_error.invalid_path
     }
     val dst = pool.allocate(path.size() + 1)
     unsafe {
-        val bytes = span<uint8>(dst, path.size() + 1)
+        val bytes = span<byte>(dst, path.size() + 1)
         for (var i: usize = 0; i < path.size(); i += 1) bytes[i] = path[i]
         bytes[path.size()] = 0
     }

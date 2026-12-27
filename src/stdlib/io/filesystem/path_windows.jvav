@@ -1,7 +1,7 @@
 // jvav:target windows
 namespace std.io.filesystem.syntax
 
-fun separator(c: uint8): bool = c == 47 || c == 92
+fun separator(c: byte): bool = c == 47 || c == 92
 fun drive(s: string_view): bool = s.size() >= 2 && s[1] == 58 && ((s[0] >= 65 && s[0] <= 90) || (s[0] >= 97 && s[0] <= 122))
 fun slash(): string = "\\"
 fun absolute_root(size: usize): bool = size > 2

@@ -33,7 +33,7 @@ fun jvav_stream_writable(channel: stream): bool = channel == stream.output || ch
  * Reads up to `count` bytes into `data`. For a nonempty request, zero indicates end of input and
  * -1 indicates failure.
  */
-unsafe fun jvav_stream_read(channel: stream, data: uint8*, count: usize): isize {
+unsafe fun jvav_stream_read(channel: stream, data: byte*, count: usize): isize {
     if (channel != stream.input || data == null) return -1
     val count = count > 0x7fffffff ? 0x7fffffff as usize : count
     unsafe {
@@ -49,7 +49,7 @@ unsafe fun jvav_stream_read(channel: stream, data: uint8*, count: usize): isize 
  * Writes up to `count` bytes from `data`. Returns the number accepted, which can be smaller than
  * requested. Zero indicates no progress.
  */
-unsafe fun jvav_stream_write(channel: stream, data: view uint8*, count: usize): usize {
+unsafe fun jvav_stream_write(channel: stream, data: view byte*, count: usize): usize {
     if (data == null || !jvav_stream_writable(channel)) return 0
     var fd: file_descriptor = 1
     if (channel == stream.error) fd = 2

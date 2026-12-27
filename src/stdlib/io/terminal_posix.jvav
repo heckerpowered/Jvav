@@ -33,7 +33,7 @@ struct input_guard {
     ~input_guard() { discard request(0, set_settings, saved) }
 }
 private fun read_byte(): int {
-    var value: uint8 = 0
+    var value: byte = 0
     unsafe { if (read(0, &value as void*, 1) != 1) throw terminal_error.input_failed }
     return value as int
 }

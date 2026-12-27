@@ -18,7 +18,7 @@ private fun posix_error(status: isize): file_error {
     return platform_error(status)
 }
 
-fun native_open(base: uintptr, name: byte_array, access: fs_access): uintptr {
+fun native_open(base: uintptr, name: byte[], access: fs_access): uintptr {
     var flags = fs_read_flags
     if (access == fs_access.new_directory) {
         unsafe {
@@ -46,7 +46,7 @@ fun native_close(fd: uintptr): bool {
     unsafe { return __syscall3(close_number, fd, 0, 0) == 0 }
 }
 
-fun native_read(fd: uintptr, dst: span<uint8>): usize {
+fun native_read(fd: uintptr, dst: span<byte>): usize {
     val count = dst.length > 0x7fffffff ? 0x7fffffff as usize : dst.length
     unsafe {
         var n = __syscall3(read_number, fd, dst.data as uintptr, count)
@@ -76,7 +76,7 @@ fun descriptor_info(fd: uintptr): file_info {
     }
 }
 
-fun native_info(base: uintptr, name: byte_array): file_info {
+fun native_info(base: uintptr, name: byte[]): file_info {
     var record: uint64[32] = {}
     unsafe {
         val address = &record[0] as uintptr
@@ -86,7 +86,7 @@ fun native_info(base: uintptr, name: byte_array): file_info {
     }
 }
 
-fun native_mkdir(base: uintptr, name: byte_array) {
+fun native_mkdir(base: uintptr, name: byte[]) {
     unsafe {
         val status = __syscall3(fs_mkdir, base, name.bytes.data as uintptr, 0x1ff)
         if (status == -17 && native_info(base, name).is_directory()) return
@@ -94,14 +94,14 @@ fun native_mkdir(base: uintptr, name: byte_array) {
     }
 }
 
-fun native_remove(base: uintptr, name: byte_array, folder: bool) {
+fun native_remove(base: uintptr, name: byte[], folder: bool) {
     unsafe {
         val status = __syscall3(fs_unlink, base, name.bytes.data as uintptr, folder ? fs_remove_dir : 0)
         if (status < 0) throw posix_error(status)
     }
 }
 
-fun native_move(base: uintptr, source: byte_array, destination: byte_array, overwrite: bool) {
+fun native_move(base: uintptr, source: byte[], destination: byte[], overwrite: bool) {
     unsafe {
         val status = __syscall6(fs_rename, base, source.bytes.data as uintptr, base, destination.bytes.data as uintptr, overwrite ? 0 as usize : fs_no_replace, 0)
         if (status < 0) throw posix_error(status)
@@ -109,18 +109,18 @@ fun native_move(base: uintptr, source: byte_array, destination: byte_array, over
 }
 
 // Both getdirentries64 and getdents64 put d_reclen at offset 16.
-fun native_entries(fd: uintptr, storage: byte_array): usize {
+fun native_entries(fd: uintptr, storage: byte[]): usize {
     var offset: uint64 = 0
     unsafe {
         val data = storage.writable.data as uintptr
-        var n = __syscall6(fs_entries, fd, data, storage.length, &offset as uintptr, 0, 0)
-        while (n == -4) n = __syscall6(fs_entries, fd, data, storage.length, &offset as uintptr, 0, 0)
+        var n = __syscall6(fs_entries, fd, data, storage.size(), &offset as uintptr, 0, 0)
+        while (n == -4) n = __syscall6(fs_entries, fd, data, storage.size(), &offset as uintptr, 0, 0)
         if (n < 0) throw file_error.read_failed
         return n as usize
     }
 }
 
-unsafe fun entry_name(data: span<view uint8>, consumed: usize*): string {
+unsafe fun entry_name(data: span<view byte>, consumed: usize*): string {
     if (data.length <= fs_name_offset) throw file_error.read_failed
     val size = data[16] as usize | (data[17] as usize << 8)
     if (size <= fs_name_offset || size > data.length) throw file_error.read_failed

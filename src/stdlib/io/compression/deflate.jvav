@@ -1,19 +1,51 @@
 namespace std.io.compression
 
 import std.memory
+import std.math.bit
 import std.io.compression.detail
 
 constexpr val compression_workspace_size: usize = 98336
 
-private fun word_at(work: span<uint8>, base: usize, index: int): int {
-    val i = base + index as usize * 2
-    return work[i] as int | (work[i + 1] as int << 8)
+// A stored block is already byte-aligned after its flag byte. LEN and
+// NLEN are little-endian, irrespective of the workspace byte order.
+private inline fun store_payload(dst: span<byte>, src: span<view byte>) {
+    val n = src.length
+    dst[0] = n as byte
+    dst[1] = (n >> 8) as byte
+    dst[2] = ~n as byte
+    dst[3] = (~n >> 8) as byte
+    if (n != 0) {
+        val payload = dst.subspan(4, n)
+        unsafe { copy_bytes(payload.data, src.data, n) }
+    }
 }
 
-private fun put_word(work: span<uint8>, base: usize, index: int, value: int) {
-    val i = base + index as usize * 2
-    work[i] = value as uint8
-    work[i + 1] = (value >> 8) as uint8
+// Internal tables are byte-addressed and can start at an unaligned
+// workspace address. Words never cross the wire.
+private inline fun word_at(work: span<byte>, base: usize, index: int): int {
+    val pair = work.subspan(base + index as usize * 2, 2)
+    unsafe { return read_unaligned<uint16>(pair.data) as int }
+}
+
+private inline fun put_word(work: span<byte>, base: usize, index: int, value: int) {
+    val pair = work.subspan(base + index as usize * 2, 2)
+    unsafe { write_unaligned<uint16>(pair.data, value as uint16) }
+}
+
+private inline fun match_length(work: span<byte>, left: int, right: int, end: int): int {
+    var n = 0
+    // Both ranges lie inside the current input block, even for distance
+    // one. Equality is independent of native byte order.
+    unsafe {
+        while (n + 8 <= end) {
+            val a = read_unaligned<uint64>(&work.data[(left + n) as usize])
+            val b = read_unaligned<uint64>(&work.data[(right + n) as usize])
+            if (a != b) break
+            n += 8
+        }
+    }
+    while (n < end && work[(left + n) as usize] == work[(right + n) as usize]) n += 1
+    return n
 }
 
 private fun reverse_code(code: int, width: int): int {
@@ -28,15 +60,31 @@ private fun reverse_code(code: int, width: int): int {
 
 private fun length_index(length: int): int {
     if (length == 258) return 28
-    var i = 0
-    while (i < 27 && length >= length_base(i + 1)) i += 1
-    return i
+    val offset = length - 3
+    if (offset < 8) return offset
+    val bits = 29 - count_leading_zeros(offset as uint32)
+    return 4 * bits + (offset >> bits)
 }
 
 private fun distance_index(distance: int): int {
-    var i = 0
-    while (i < 29 && distance >= distance_base(i + 1)) i += 1
-    return i
+    val offset = distance - 1
+    if (offset < 4) return offset
+    val bits = 30 - count_leading_zeros(offset as uint32)
+    return 2 * bits + (offset >> bits)
+}
+
+// The high bits hold the weight. Breaking ties by node index reproduces
+// the canonical order of the original left-to-right minimum search.
+private inline fun sift(nodes: span<uint32>, start: usize, size: usize, value: uint32) {
+    var i = start
+    while (i < size / 2) {
+        var child = i * 2 + 1
+        if (child + 1 < size && nodes[child + 1] < nodes[child]) child += 1
+        if (value <= nodes[child]) break
+        nodes[i] = nodes[child]
+        i = child
+    }
+    nodes[i] = value
 }
 
 /**
@@ -46,7 +94,7 @@ private fun distance_index(distance: int): int {
  */
 struct compressor(private val format: compression_format = compression_format.zlib, private val level: int = -1) {
     private var frequencies: uint16[335] = {}
-    private var widths: uint8[335] = {}
+    private var widths: byte[335] = {}
     private var runs: int = 0
     private var literals: int = 0
     private var distances: int = 0
@@ -72,51 +120,47 @@ struct compressor(private val format: compression_format = compression_format.zl
 
     // Build a bounded tree. Halving positive weights with upward rounding
     // preserves the alphabet and eventually gives an equal-weight tree.
-    private mut fun build(work: span<uint8>, start: int, count: int, maximum: int): int {
+    private mut fun build(work: span<byte>, start: int, count: int, maximum: int): int {
         val freq = span<view uint16>(this.frequencies)
-        val widths = span<uint8>(this.widths)
-        var weights: uint16[572] = {}
+        val widths = span<byte>(this.widths)
+        var nodes: uint32[286] = {}
         var parents: uint16[572] = {}
-        val weight = span<uint16>(weights)
+        val heap = span<uint32>(nodes)
         val parent = span<uint16>(parents)
         var shift = 0
         var used = 0
         while (true) {
-            var live = 0
+            var live: usize = 0
             for (var i = 0; i < count; i += 1) {
                 val f = freq[(start + i) as usize] as int
-                weight[i as usize] = ((f + (1 << shift) - 1) >> shift) as uint16
-                if (f != 0) live += 1
+                if (f == 0) continue
+                val weight = (f + (1 << shift) - 1) >> shift
+                heap[live] = ((weight << 10) | i) as uint32
+                live += 1
             }
             // A complete code-length alphabet needs at least two leaves.
-            for (var i: usize = 0; live < 2; i += 1) {
-                if (weight[i] == 0) {
-                    weight[i] = 1
+            for (var i = 0; live < 2; i += 1) {
+                if (freq[(start + i) as usize] == 0) {
+                    heap[live] = (1024 | i) as uint32
                     live += 1
                 }
             }
+            for (var i = live / 2; i > 0; i -= 1) sift(heap, i - 1, live, heap[i - 1])
             var next = count
             while (live > 1) {
-                var a = -1
-                var b = -1
-                for (var i = 0; i < next; i += 1) {
-                    val f = weight[i as usize]
-                    if (f == 0) continue
-                    if (a < 0 || f < weight[a as usize]) {
-                        b = a
-                        a = i
-                    } else if (b < 0 || f < weight[b as usize]) b = i
-                }
-                weight[next as usize] = weight[a as usize] + weight[b as usize]
-                weight[a as usize] = 0
-                weight[b as usize] = 0
-                parent[a as usize] = next as uint16
-                parent[b as usize] = next as uint16
-                next += 1
+                val a = heap[0]
                 live -= 1
+                sift(heap, 0, live, heap[live])
+                val b = heap[0]
+                parent[(a & 1023) as usize] = next as uint16
+                parent[(b & 1023) as usize] = next as uint16
+                val sum = (a >> 10) + (b >> 10)
+                sift(heap, 0, live, (sum << 10) | next as uint32)
+                next += 1
             }
-            // Parents always have larger indices than their children.
-            weight[(next - 1) as usize] = 0
+            // Parents have larger indices. Once a depth is known the
+            // parent slot can hold it for all children still to visit.
+            parent[(next - 1) as usize] = 0
             var deepest = 0
             used = 0
             for (var i = next - 2; i >= 0; i -= 1) {
@@ -124,12 +168,12 @@ struct compressor(private val format: compression_format = compression_format.zl
                     widths[(start + i) as usize] = 0
                     continue
                 }
-                val depth = weight[parent[i as usize] as usize] as int + 1
-                weight[i as usize] = depth as uint16
+                val depth = parent[parent[i as usize] as usize] as int + 1
+                parent[i as usize] = depth as uint16
                 if (i >= count) continue
                 if (depth > deepest) deepest = depth
                 if (used == 0) used = i + 1
-                widths[(start + i) as usize] = depth as uint8
+                widths[(start + i) as usize] = depth as byte
             }
             if (deepest <= maximum) break
             shift += 1
@@ -146,14 +190,14 @@ struct compressor(private val format: compression_format = compression_format.zl
         return used
     }
 
-    private mut fun add_run(work: span<uint8>, symbol: int, extra: int) {
-        work[runs_start + this.runs as usize] = symbol as uint8
-        work[extras_start + this.runs as usize] = extra as uint8
+    private mut fun add_run(work: span<byte>, symbol: int, extra: int) {
+        work[runs_start + this.runs as usize] = symbol as byte
+        work[extras_start + this.runs as usize] = extra as byte
         span<uint16>(this.frequencies)[(alphabet_start + symbol) as usize] += 1
         this.runs += 1
     }
 
-    private mut fun encode_run(work: span<uint8>, value: int, count: int) {
+    private mut fun encode_run(work: span<byte>, value: int, count: int) {
         var n = count
         if (value != 0) {
             this.add_run(work, value, 0)
@@ -179,10 +223,10 @@ struct compressor(private val format: compression_format = compression_format.zl
         }
     }
 
-    private mut fun prepare(work: span<uint8>) {
+    private mut fun prepare(work: span<byte>) {
         this.literals = this.build(work, 0, 286, 15)
         this.distances = this.build(work, distance_start, 30, 15)
-        val sizes = span<view uint8>(this.widths)
+        val sizes = span<view byte>(this.widths)
         var last = -1
         var run = 0
         for (var i = 0; i < this.literals + this.distances; i += 1) {
@@ -204,7 +248,7 @@ struct compressor(private val format: compression_format = compression_format.zl
     // Costs exclude the common three-bit block prefix.
     private view fun cost(dynamic_tree: bool): int {
         val freq = span<view uint16>(this.frequencies)
-        val sizes = span<view uint8>(this.widths)
+        val sizes = span<view byte>(this.widths)
         var total = 0
         for (var i = 0; i < alphabet_start; i += 1) {
             if (freq[i as usize] == 0) continue
@@ -222,26 +266,26 @@ struct compressor(private val format: compression_format = compression_format.zl
         return total
     }
 
-    private mut fun byte_out(work: span<uint8>, n: uint8) {
+    private mut fun byte_out(work: span<byte>, n: byte) {
         work[pending_start + this.queued] = n
         this.queued += 1
     }
 
-    private mut fun put(work: span<uint8>, n: int, width: int) {
+    private mut fun put(work: span<byte>, n: int, width: int) {
         this.bits |= n << this.available
         this.available += width
         while (this.available >= 8) {
-            this.byte_out(work, this.bits as uint8)
+            this.byte_out(work, this.bits as byte)
             this.bits >>= 8
             this.available -= 8
         }
     }
 
-    private mut fun align_byte(work: span<uint8>) {
+    private mut fun align_byte(work: span<byte>) {
         if (this.available != 0) this.put(work, 0, 8 - this.available)
     }
 
-    private mut fun begin_stream(work: span<uint8>) {
+    private mut fun begin_stream(work: span<byte>) {
         this.started = true
         if (this.format == compression_format.zlib) {
             this.byte_out(work, 120)
@@ -260,25 +304,35 @@ struct compressor(private val format: compression_format = compression_format.zl
         }
     }
 
-    private mut fun end_stream(work: span<uint8>) {
+    private mut fun end_stream(work: span<byte>) {
         this.align_byte(work)
         if (this.format == compression_format.zlib) {
-            for (var i = 24; i >= 0; i -= 8) this.byte_out(work, (this.checksum >> i) as uint8)
+            for (var i = 24; i >= 0; i -= 8) this.byte_out(work, (this.checksum >> i) as byte)
         } else if (this.format == compression_format.gzip) {
-            for (var i = 0; i < 32; i += 8) this.byte_out(work, (~this.checksum >> i) as uint8)
-            for (var i = 0; i < 32; i += 8) this.byte_out(work, (this.size >> i) as uint8)
+            for (var i = 0; i < 32; i += 8) this.byte_out(work, (~this.checksum >> i) as byte)
+            for (var i = 0; i < 32; i += 8) this.byte_out(work, (this.size >> i) as byte)
         }
     }
 
-    private mut fun tokenize(work: span<uint8>) {
+    private mut fun tokenize(work: span<byte>) {
         // Links use position + 1. A zero ends the chain. Build all links
         // first, including positions inside matches, then reuse head storage.
-        for (var i = 0; i < block_size; i += 1) put_word(work, heads_start, i, 0)
-        for (var i = 0; i + 2 < this.used; i += 1) {
-            val pos = i as usize
-            val key = ((work[pos] as int * 251 + work[pos + 1] as int) * 251 + work[pos + 2] as int) & 16383
-            put_word(work, links_start, i, word_at(work, heads_start, key))
-            put_word(work, heads_start, key, i + 1)
+        val size = this.used as usize
+        if (size >= 3) {
+            val heads = work.subspan(heads_start, 2 * (block_size as usize))
+            val links = work.subspan(links_start, 2 * size)
+            val bytes = work.subspan(0, size)
+            unsafe {
+                fill_bytes(heads.data, 0, heads.length)
+                // Each table slot occupies two bytes. The mask bounds
+                // the head index and only complete triples have links.
+                for (var i: usize = 0; i < size - 2; i += 1) {
+                    val key = ((bytes.data[i] as int * 251 + bytes.data[i + 1] as int) * 251 + bytes.data[i + 2] as int) & 16383
+                    val head = &heads.data[2 * (key as usize)]
+                    write_unaligned<uint16>(&links.data[2 * i], read_unaligned<uint16>(head))
+                    write_unaligned<uint16>(head, (i + 1) as uint16)
+                }
+            }
         }
         this.reset()
         this.tokens = 0
@@ -294,8 +348,7 @@ struct compressor(private val format: compression_format = compression_format.zl
                 var budget = depth
                 while (prev >= 0 && budget != 0) {
                     if (work[(prev + best) as usize] == work[(pos + best) as usize]) {
-                        var n = 0
-                        while (n < end && work[(prev + n) as usize] == work[(pos + n) as usize]) n += 1
+                        val n = match_length(work, prev, pos, end)
                         if (n > best) {
                             best = n
                             distance = pos - prev
@@ -323,10 +376,10 @@ struct compressor(private val format: compression_format = compression_format.zl
         }
     }
 
-    private mut fun write_code(work: span<uint8>, index: int, dynamic_tree: bool) {
+    private mut fun write_code(work: span<byte>, index: int, dynamic_tree: bool) {
         if (dynamic_tree) {
             val code = word_at(work, links_start, index)
-            val width = span<view uint8>(this.widths)[index as usize]
+            val width = span<view byte>(this.widths)[index as usize]
             this.put(work, code, width as int)
         } else if (index >= distance_start) {
             this.put(work, reverse_code(index - distance_start, 5), 5)
@@ -340,12 +393,12 @@ struct compressor(private val format: compression_format = compression_format.zl
         }
     }
 
-    private mut fun write_alphabet(work: span<uint8>) {
+    private mut fun write_alphabet(work: span<byte>) {
         this.put(work, this.literals - 257, 5)
         this.put(work, this.distances - 1, 5)
         this.put(work, this.alphabet - 4, 4)
         for (var i = 0; i < this.alphabet; i += 1) {
-            val width = span<view uint8>(this.widths)[316 + code_order(i)]
+            val width = span<view byte>(this.widths)[316 + code_order(i)]
             this.put(work, width as int, 3)
         }
         for (var i = 0; i < this.runs; i += 1) {
@@ -358,7 +411,7 @@ struct compressor(private val format: compression_format = compression_format.zl
         }
     }
 
-    private mut fun write_tokens(work: span<uint8>, dynamic_tree: bool) {
+    private mut fun write_tokens(work: span<byte>, dynamic_tree: bool) {
         var i = 0
         while (i < this.tokens) {
             val token = word_at(work, heads_start, i)
@@ -380,7 +433,7 @@ struct compressor(private val format: compression_format = compression_format.zl
         this.write_code(work, 256, dynamic_tree)
     }
 
-    private mut fun block(work: span<uint8>, final_block: bool) {
+    private mut fun block(work: span<byte>, final_block: bool) {
         this.last = final_block
         this.put(work, final_block ? 1 : 0, 1)
         var kind = 0
@@ -398,9 +451,10 @@ struct compressor(private val format: compression_format = compression_format.zl
         this.put(work, kind, 2)
         if (kind == 0) {
             this.align_byte(work)
-            this.put(work, this.used, 16)
-            this.put(work, 65535 - this.used, 16)
-            for (var i = 0; i < this.used; i += 1) this.byte_out(work, work[i as usize])
+            val count = this.used as usize
+            val dst = work.subspan(pending_start + this.queued, 4 + count)
+            store_payload(dst, work.subspan(0, count))
+            this.queued += 4 + count
         } else {
             if (kind == 2) this.write_alphabet(work)
             this.write_tokens(work, kind == 2)
@@ -410,7 +464,7 @@ struct compressor(private val format: compression_format = compression_format.zl
     }
 
     /** Set finish for the last input and keep it set while draining the remaining output. */
-    noalloc noexcept mut fun process(dst: span<uint8>, src: span<view uint8>, work: span<uint8>, finish: bool = false): compression_progress {
+    noalloc noexcept mut fun process(dst: span<byte>, src: span<view byte>, work: span<byte>, finish: bool = false): compression_progress {
         if (work.length < compression_workspace_size) return compression_progress(0, 0, compression_status.workspace_too_small)
         if (this.level < -1 || this.level > 9) return compression_progress(0, 0, compression_status.invalid_level)
         if (!this.started) this.begin_stream(work)
@@ -432,12 +486,22 @@ struct compressor(private val format: compression_format = compression_format.zl
                 val room = (block_size - this.used) as usize
                 val n = room < src.length - read ? room : src.length - read
                 val chunk = src.subspan(read, n)
-                unsafe { copy_bytes(&work.data[this.used as usize], chunk.data, n) }
                 if (this.format == compression_format.gzip) this.checksum = update_crc(this.checksum, chunk)
                 else if (this.format == compression_format.zlib) this.checksum = update_adler(this.checksum, chunk)
-                this.used += n as int
                 this.size += n as uint32
                 read += n
+                // Whole level-zero blocks can go directly to the output.
+                // Retain the normal staging path for either partial span.
+                if (this.level == 0 && this.used == 0 && (n == room || finish) && dst.length - written >= 5 + n) {
+                    this.last = finish && read == src.length
+                    dst[written] = (this.last ? 1 : 0) as byte
+                    store_payload(dst.subspan(written + 1, n + 4), chunk)
+                    written += 5 + n
+                    if (this.last) this.end_stream(work)
+                    continue
+                }
+                unsafe { copy_bytes(&work.data[this.used as usize], chunk.data, n) }
+                this.used += n as int
             }
             val end = finish && read == src.length
             if (this.used < block_size && !end) return compression_progress(read, written, compression_status.need_input)
@@ -447,7 +511,7 @@ struct compressor(private val format: compression_format = compression_format.zl
 }
 
 /** Compresses into a disjoint destination with caller-provided scratch space. */
-noalloc fun compress(dst: span<uint8>, src: span<view uint8>, work: span<uint8>, format: compression_format = compression_format.zlib, level: int = -1): usize {
+noalloc fun compress(dst: span<byte>, src: span<view byte>, work: span<byte>, format: compression_format = compression_format.zlib, level: int = -1): usize {
     var encoder = compressor(format, level)
     val result = encoder.process(dst, src, work, true)
     if (result.status == compression_status.workspace_too_small) throw compression_error.workspace_too_small

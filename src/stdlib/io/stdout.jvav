@@ -1,0 +1,31 @@
+// jvav:target non_wasm
+namespace std.io
+
+import std.system
+
+/**
+ * Writes the values to standard output without adding a newline. No separators are inserted.
+ *
+ * **Example** `print("x = ", 42)` writes `x = 42` and leaves the cursor on the same line.
+ * `print()` writes nothing.
+ *
+ * **Returns** `true` if all values were written, or `false` on the first failure. Some
+ * output may already have been written or buffered.
+ *
+ * The stream stays locked for the entire call.
+ */
+inline fun print<T...>(items: view T...): bool = print(stdout(), items...)
+
+/**
+ * Writes the values to standard output and appends a line feed (LF). No separators are
+ * inserted.
+ *
+ * **Example** `println("x = ", 42)` writes `x = 42` followed by a line feed. `println()`
+ * writes a blank line.
+ *
+ * **Returns** `true` if all values and the line feed were written, or `false` on the first
+ * failure. Some output may already have been written or buffered.
+ *
+ * The stream stays locked for the entire call, including the line feed.
+ */
+inline fun println<T...>(items: view T...): bool = println(stdout(), items...)

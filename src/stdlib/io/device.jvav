@@ -7,9 +7,9 @@ import std.memory
 // Process storage belongs to the channel, never to a copy of stream.
 // Only the lock word and immutable capacities are used without the lock.
 /** Stores bytes read ahead from standard input. */
-var input_buffer: uint8[4096] = {}
+var input_buffer: byte[4096] = {}
 /** Stores bytes waiting to be written to standard output. */
-var output_buffer: uint8[131072] = {}
+var output_buffer: byte[131072] = {}
 /** Protects the shared state of standard input. */
 var input_lock: uint32 = 0
 /** Protects the shared state of standard output. */
@@ -34,7 +34,7 @@ inline fun jvav_stream_lock_word(channel: stream): uint32* {
  * Returns the stream's borrowed buffer pointer, or a null pointer if unbuffered. Hold the stream
  * lock while using the buffer.
  */
-fun jvav_stream_buffer(channel: stream): uint8* {
+fun jvav_stream_buffer(channel: stream): byte* {
     if (channel == stream.input) return &input_buffer[0]
     if (channel == stream.output) return &output_buffer[0]
     return null
@@ -44,9 +44,9 @@ fun jvav_stream_buffer(channel: stream): uint8* {
  * Borrows the output buffer while the caller holds the stream lock. Returns an empty span if no
  * buffer is available.
  */
-unsafe fun jvav_stream_output_buffer(channel: stream): span<uint8> {
-    if (channel == stream.output) return span<uint8>(output_buffer)
-    return span<uint8>(null, 0)
+unsafe fun jvav_stream_output_buffer(channel: stream): span<byte> {
+    if (channel == stream.output) return span<byte>(output_buffer)
+    return span<byte>(null, 0)
 }
 
 /** Returns the stream buffer capacity in bytes, or zero for an unbuffered stream. */

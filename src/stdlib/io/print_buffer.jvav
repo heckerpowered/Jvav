@@ -6,7 +6,7 @@ import std.format.integer
 // Each descriptor has data, capacity and used. A fixed buffer has no
 // destination for overflow. Streaming devices supply a prefix writer.
 /** Reports an output error without writing when a fixed buffer has no device to receive overflow. */
-unsafe fun write_print_chunk<Buffer>(output: Buffer, src: span<view uint8>): io_result
+unsafe fun write_print_chunk<Buffer>(output: value Buffer, src: span<view byte>): io_result
     unsafe requires __exclusive(output) {
     if constexpr (requires { output.device }) unsafe { return write_some(output.device, src) }
     else return io_result(0, -5)
@@ -18,12 +18,12 @@ unsafe fun write_print_chunk<Buffer>(output: Buffer, src: span<view uint8>): io_
  * On failure, some bytes may have been sent even though `used` is unchanged. Retrying the whole
  * buffer can duplicate output.
  */
-unsafe fun drain_print_buffer<Buffer>(output: Buffer): bool
+unsafe fun drain_print_buffer<Buffer>(output: value Buffer): bool
     unsafe requires __exclusive(output) {
     unsafe {
         val used = output.used
         if (used > output.capacity) return false
-        val src = span<view uint8>(output.data, used)
+        val src = span<view byte>(output.data, used)
         var offset: usize = 0
         while (offset < used) {
             val part = write_print_chunk(output, src.subspan(offset, used - offset))
@@ -45,7 +45,7 @@ unsafe fun print_value_nolock<Buffer*, char8>(channel: Buffer*, item: char8): bo
     unsafe {
         if (channel.capacity == 0) return false
         if (channel.used == channel.capacity && !drain_print_buffer(channel)) return false
-        val data = span<uint8>(channel.data, channel.capacity)
+        val data = span<byte>(channel.data, channel.capacity)
         data[channel.used] = item
         channel.used += 1
         return true
@@ -60,7 +60,7 @@ unsafe fun print_value_nolock<Buffer*, char8>(channel: Buffer*, item: char8): bo
 unsafe inline fun print_value_nolock<Buffer*, string_view>(channel: Buffer*, item: string_view): bool
     unsafe requires __exclusive(channel) {
     unsafe {
-        val data = span<uint8>(channel.data, channel.capacity)
+        val data = span<byte>(channel.data, channel.capacity)
         // A fixed-length copy lets literal output lower to wide stores.
         if (item.size() <= data.length - channel.used) {
             val dst = data.subspan(channel.used, item.size())
@@ -91,14 +91,23 @@ unsafe inline fun print_value_nolock<Buffer*, integer_format>(channel: Buffer*, 
         // Reserving the maximum width avoids a separate digit-count pass.
         val fits_uint32 = (item.value as uint64 >> 32) == 0
         if (item.base == 10 && fits_uint32 && channel.capacity - channel.used >= 10) {
-            val data = span<uint8>(channel.data, channel.capacity)
+            val data = span<byte>(channel.data, channel.capacity)
             channel.used += format_decimal(data.subspan(channel.used, 10), item.value as uint32)
             return true
         }
+        return print_sized_integer(channel, item)
+    }
+}
+
+// A short destination may have to flush, or even split one number.
+// Keep that path shared between all decimal fields of the same buffer.
+private unsafe fun print_sized_integer<Buffer>(channel: Buffer*, item: integer_format): bool
+    unsafe requires __exclusive(channel) {
+    unsafe {
         val size = formatted_size(item)
         if (size == 0 || channel.capacity == 0) return false
         if (size > channel.capacity - channel.used && !drain_print_buffer(channel)) return false
-        val data = span<uint8>(channel.data, channel.capacity)
+        val data = span<byte>(channel.data, channel.capacity)
         // Keep ordinary numbers contiguous. A tiny buffer can still emit
         // successive slices, with the sign only in the first slice.
         var remaining = size
@@ -122,7 +131,7 @@ unsafe inline fun print_value_nolock<Buffer*, integer_format>(channel: Buffer*, 
  * Keep exclusive access to the buffer. Commit or send the remaining bytes before reporting
  * success to the caller.
  */
-unsafe noexcept inline fun print_buffered<Buffer, T...>(output: Buffer, newline: bool, items: view T...): bool
+unsafe inline fun print_buffered<Buffer, T...>(output: value Buffer, newline: bool, items: view T...): bool
     unsafe requires __exclusive(output) {
     for (item in items) {
         if (!print_value_nolock(output, item)) return false
@@ -134,13 +143,13 @@ unsafe noexcept inline fun print_buffered<Buffer, T...>(output: Buffer, newline:
 // Keep formatted writes bounded even for a value larger than the local buffer.
 struct device_print_buffer<Output> {
     val device: Output
-    val data: uint8*
+    val data: byte*
     val capacity: usize
     var used: usize
 }
 
 noexcept fun print_to_stream<Output, T...>(target: Output, newline: bool, items: view T...): bool {
-    var bytes: uint8[4096] = {}
+    var bytes: byte[4096] = {}
     var buffer = device_print_buffer<Output>(target, &bytes[0], bytes.length, 0)
     unsafe {
         if (!print_buffered(&buffer, newline, items...)) return false

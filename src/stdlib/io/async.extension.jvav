@@ -3,6 +3,7 @@ namespace std.io
 import std.concurrency.async
 import std.memory
 import std.memory.buffer
+import std.io.buffer
 import std.text.utf8
 
 /** Async devices receive an owning allocation and a range inside it. Keep the
@@ -10,45 +11,63 @@ import std.text.utf8
 struct async_io_result(val bytes: usize, val error: int)
 
 concept interface async_input_stream {
-    fun read_some_async(data: byte_array, offset: usize, count: usize): awaitable<async_io_result>
+    fun read_some_async(data: byte[], offset: usize, count: usize): awaitable<async_io_result>
 }
 
 concept interface async_output_stream {
-    fun write_some_async(data: byte_array, offset: usize, count: usize): awaitable<async_io_result>
+    fun write_some_async(data: byte[], offset: usize, count: usize): awaitable<async_io_result>
 }
 
-private async fun read_range<Input>(input: Input, data: byte_array, offset: usize, count: usize): awaitable<usize> {
-    if (count == 0) return 0
-    val part = await input.read_some_async(data, offset, count)
-    if (part.bytes > count || part.error != 0) throw stream_error.read_failed
-    return part.bytes
-}
-
-fun read_async<Input>(input: Input, data: byte_array): awaitable<usize> = read_range(input, data, 0, data.length)
-
-async fun read_at_least_async<Input>(input: Input, data: byte_array, minimum: usize): awaitable<usize> {
-    if (minimum > data.length) throw stream_error.invalid_size
-    var done: usize = 0
-    while (done < minimum) {
-        val n = await read_range(input, data, done, data.length - done)
-        if (n == 0) throw stream_error.truncated
-        done += n
+private async fun read_range<Input>(input: Input, data: byte[], offset: usize, count: usize): awaitable<usize> {
+    if constexpr (typeof(Input) == typeof(byte_buffer)) {
+        if (count == 0) return 0
+        return read(input, data.writable.subspan(offset, count))
+    } else {
+        if (count == 0) return 0
+        val part = await input.read_some_async(data, offset, count)
+        if (part.bytes > count || part.error != 0) throw stream_error.read_failed
+        return part.bytes
     }
-    return done
 }
 
-async fun read_exactly_async<Input>(input: Input, data: byte_array) {
-    discard await read_at_least_async(input, data, data.length)
+fun read_async<Input>(input: Input, data: byte[]): awaitable<usize> = read_range(input, data, 0, data.size())
+
+async fun read_at_least_async<Input>(input: Input, data: byte[], minimum: usize): awaitable<usize> {
+    if constexpr (typeof(Input) == typeof(byte_buffer)) return read_at_least(input, data, minimum)
+    else {
+        if (minimum > data.size()) throw stream_error.invalid_size
+        var done: usize = 0
+        while (done < minimum) {
+            val n = await read_range(input, data, done, data.size() - done)
+            if (n == 0) throw stream_error.truncated
+            done += n
+        }
+        return done
+    }
 }
 
-private async fun write_range<Output>(output: Output, data: byte_array, count: usize, progress: write_progress?) {
-    var done: usize = 0
-    while (done < count) {
-        val part = await output.write_some_async(data, done, count - done)
-        if (part.bytes > count - done) throw stream_error.write_failed
-        done += part.bytes
+async fun read_exactly_async<Input>(input: Input, data: byte[]) {
+    if constexpr (typeof(Input) == typeof(byte_buffer)) read_exactly(input, data)
+    else {
+        discard await read_at_least_async(input, data, data.size())
+    }
+}
+
+private async fun write_range<Output>(output: Output, data: byte[], count: usize, progress: write_progress?) {
+    if constexpr (typeof(Output) == typeof(byte_buffer)) {
+        if (count == 0) return
+        val part = output.write_some(data.bytes.subspan(0, count))
         if (progress != null) progress.accepted += part.bytes
-        if (part.error != 0 || part.bytes == 0) throw stream_error.write_failed
+        if (part.error != 0 || part.bytes != count) throw stream_error.write_failed
+    } else {
+        var done: usize = 0
+        while (done < count) {
+            val part = await output.write_some_async(data, done, count - done)
+            if (part.bytes > count - done) throw stream_error.write_failed
+            done += part.bytes
+            if (progress != null) progress.accepted += part.bytes
+            if (part.error != 0 || part.bytes == 0) throw stream_error.write_failed
+        }
     }
 }
 
@@ -56,51 +75,86 @@ private async fun write_range<Output>(output: Output, data: byte_array, count: u
  * are snapshotted before returning so the operation can outlive the caller. */
 fun write_async<Output, Source>(output: Output, source: Source): awaitable<void> {
     if constexpr (typeof(Source) == typeof(write_cursor)) {
-        val copy = byte_array.copy_from(source.source.subspan(source.position, source.remaining))
-        return write_range(output, copy, copy.length, source.progress)
-    } else if constexpr (typeof(Source) == typeof(byte_array)) return write_range(output, source, source.length, null)
+        val copy = copy_of(source.source.subspan(source.position, source.remaining))
+        return write_range(output, copy, copy.size(), source.progress)
+    } else if constexpr (typeof(Source) == typeof(byte[])) return write_range(output, source, source.size(), null)
     else if constexpr (typeof(Source) == typeof(string) || typeof(Source) == typeof(string_view)) {
-        val copy = byte_array.copy_from(source.as_bytes())
-        return write_range(output, copy, copy.length, null)
+        val copy = copy_of(source.as_bytes())
+        return write_range(output, copy, copy.size(), null)
     } else {
-        val copy = byte_array.copy_from(source)
-        return write_range(output, copy, copy.length, null)
+        val copy = copy_of(source)
+        return write_range(output, copy, copy.size(), null)
     }
 }
 
-private async fun transfer_async<Output, Input>(output: Output, input: Input, count: uint64, exact: bool): awaitable<uint64> {
-    val buffer = byte_array(16384)
+// The caller-owned buffer preserves the unwritten suffix on a short write.
+// Count-only calls keep their throwing contract and own the scratch buffer.
+private async fun transfer_async<Output, Input>(output: Output, input: Input, buffer: byte[], count: uint64, exact: bool, checked: bool): awaitable<transmit_result> {
+    if (buffer.size() == 0) return transmit_result(0, -1, 0, 0)
     var done: uint64 = 0
     while (done < count) {
-        val n = count - done < buffer.length as uint64 ? (count - done) as usize : buffer.length
-        val received = await read_range(input, buffer, 0, n)
-        if (received == 0) {
-            if (exact) throw stream_error.truncated
-            return done
+        val n = count - done < buffer.size() as uint64 ? (count - done) as usize : buffer.size()
+        val part = await input.read_some_async(buffer, 0, n)
+        if (part.bytes > n || (checked && part.error != 0)) {
+            if (checked) throw stream_error.read_failed
+            return transmit_result(done, -1, 0, 0)
         }
-        await write_range(output, buffer, received, null)
-        done += received as uint64
+        var offset: usize = 0
+        while (offset < part.bytes) {
+            val left = part.bytes - offset
+            val sent = await output.write_some_async(buffer, offset, left)
+            if (sent.bytes <= left) {
+                offset += sent.bytes
+                done += sent.bytes as uint64
+            }
+            if (sent.bytes > left || sent.error != 0 || sent.bytes == 0) {
+                if (checked) throw stream_error.write_failed
+                val error = sent.bytes > left || sent.error == 0 ? -1 : sent.error
+                return transmit_result(done, error, offset, part.bytes - offset)
+            }
+        }
+        if (part.error != 0) return transmit_result(done, part.error, 0, 0)
+        if (part.bytes == 0) {
+            if (exact && checked) throw stream_error.truncated
+            return transmit_result(done, exact ? -2 : 0, 0, 0)
+        }
     }
-    return done
+    return transmit_result(done, !exact && count == uint64.max_value ? -4 : 0, 0, 0)
 }
 
-fun transmit_async<Output, Input>(output: Output, input: Input): awaitable<uint64> = transfer_async(output, input, input.remaining(), true)
-fun transmit_exactly_async<Output, Input>(output: Output, input: Input, count: uint64): awaitable<uint64> = transfer_async(output, input, count, true)
-fun transmit_at_most_async<Output, Input>(output: Output, input: Input, count: uint64): awaitable<uint64> = transfer_async(output, input, count, false)
-fun transmit_to_end_async<Output, Input>(output: Output, input: Input): awaitable<uint64> = transfer_async(output, input, uint64.max_value, false)
+/** Like transmit_buffered, retain the buffer and drain pending bytes at offset before retrying. */
+nodiscard fun transmit_buffered_async<Output, Input>(output: Output, input: Input, buffer: byte[]): awaitable<transmit_result> =
+    transfer_async(output, input, buffer, uint64.max_value, false, false)
 
-async fun read_to_end_async<Input>(input: Input): awaitable<byte_array> {
-    var data = byte_array(4096)
-    var size: usize = 0
-    while (true) {
-        if (data.length == size) data = grow_bytes(data)
-        val n = await read_range(input, data, size, data.length - size)
-        if (n == 0) return byte_array.copy_from(data.bytes.subspan(0, size))
-        size += n
+private async fun transfer_count_async<Output, Input>(output: Output, input: Input, count: uint64, exact: bool): awaitable<uint64> {
+    if constexpr (typeof(Input) == typeof(byte_buffer) && typeof(Output) == typeof(byte_buffer)) {
+        val copied = input.transfer_to(output, count, exact)
+        if (copied.has_value) return copied ?: 0
+    }
+    val result = await transfer_async(output, input, byte[](16384), count, exact, true)
+    return result.bytes
+}
+
+fun transmit_async<Output, Input>(output: Output, input: Input): awaitable<uint64> = transfer_count_async(output, input, input.remaining(), true)
+fun transmit_exactly_async<Output, Input>(output: Output, input: Input, count: uint64): awaitable<uint64> = transfer_count_async(output, input, count, true)
+fun transmit_at_most_async<Output, Input>(output: Output, input: Input, count: uint64): awaitable<uint64> = transfer_count_async(output, input, count, false)
+fun transmit_to_end_async<Output, Input>(output: Output, input: Input): awaitable<uint64> = transfer_count_async(output, input, uint64.max_value, false)
+
+async fun read_to_end_async<Input>(input: Input): awaitable<byte[]> {
+    if constexpr (typeof(Input) == typeof(byte_buffer)) return read_to_end(input)
+    else {
+        var data = byte[](4096)
+        var size: usize = 0
+        while (true) {
+            if (data.size() == size) data = grow_bytes(data)
+            val n = await read_range(input, data, size, data.size() - size)
+            if (n == 0) return copy_of(data.bytes.subspan(0, size))
+            size += n
+        }
     }
 }
 
-class async_chunk_cursor<Input>(private val input: Input, private val data: byte_array) {
+class async_chunk_cursor<Input>(private val input: Input, private val data: byte[]) {
     private mut var size: usize = 0
     private mut var ended = false
     fun has_next_async(): awaitable<bool> = fetch_chunk(this, this.input, this.data)
@@ -110,7 +164,7 @@ class async_chunk_cursor<Input>(private val input: Input, private val data: byte
         this.size = n
         this.ended = n == 0
     }
-    fun next(): span<view uint8> {
+    fun next(): span<view byte> {
         if (this.size == 0) throw stream_error.truncated
         val size = this.size
         this.size = 0
@@ -118,26 +172,32 @@ class async_chunk_cursor<Input>(private val input: Input, private val data: byte
     }
 }
 
-private async fun fetch_chunk<Input>(cursor: async_chunk_cursor<Input>, input: Input, data: byte_array): awaitable<bool> {
-    if (!cursor.ready() && !cursor.done()) cursor.prepare(await read_async(input, data))
+private async fun fetch_chunk<Input>(cursor: async_chunk_cursor<Input>, input: Input, data: byte[]): awaitable<bool> {
+    if (!cursor.ready() && !cursor.done()) {
+        if constexpr (typeof(Input) == typeof(byte_buffer)) cursor.prepare(read(input, data))
+        else cursor.prepare(await read_async(input, data))
+    }
     return cursor.ready()
 }
 
-fun chunk_range<Input>.async_iterator<Input>(): async_chunk_cursor<Input> = async_chunk_cursor<Input>(this.input, byte_array(this.size))
+fun chunk_range<Input>.async_iterator<Input>(): async_chunk_cursor<Input> = async_chunk_cursor<Input>(this.input, byte[](this.size))
 
 class async_line_cursor<Input>(private val input: Input) {
-    private val single = byte_array(1)
+    private val single = byte[](1)
     private val line = line_storage()
     fun has_next_async(): awaitable<bool> = fetch_line(this.line, this.input, this.single)
     fun next(): string = this.line.take()
 }
 
-private async fun fetch_line<Input>(line: line_storage, input: Input, single: byte_array): awaitable<bool> {
-    while (!line.finished()) {
-        if (await read_async(input, single) == 0) line.end()
-        else line.append(single.bytes[0])
+private async fun fetch_line<Input>(line: line_storage, input: Input, single: byte[]): awaitable<bool> {
+    if constexpr (typeof(Input) == typeof(byte_buffer)) return line.read_line(input)
+    else {
+        while (!line.finished()) {
+            if (await read_async(input, single) == 0) line.end()
+            else line.append(single.bytes[0])
+        }
+        return line.ready()
     }
-    return line.ready()
 }
 
 fun line_range<Input>.async_iterator<Input>(): async_line_cursor<Input> = async_line_cursor<Input>(this.input)

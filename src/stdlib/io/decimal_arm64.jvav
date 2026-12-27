@@ -36,7 +36,7 @@ private consteval fun decimal_indices(width: int): string {
 // x0..x7 are the arguments in order. Only caller-saved registers are used.
 // The first and last blocks may overlap an adjacent block. All other
 // destinations are 128-byte aligned, even across a decimal carry.
-private unsafe noexcept fun write_blocks(dst: uint8*, indices: uint8*, stride: usize, last: uint8*, prefix: uint64, low: uint64, high: uint64, bias: uint64) {
+private unsafe noexcept fun write_blocks(dst: byte*, indices: byte*, stride: usize, last: byte*, prefix: uint64, low: uint64, high: uint64, bias: uint64) {
     mov(x9, x0)
     mov(v0.d[1], x5)
     mov(v1.d[1], x6)
@@ -91,12 +91,12 @@ private unsafe noexcept fun write_blocks(dst: uint8*, indices: uint8*, stride: u
     ret()
 }
 
-private unsafe noexcept fun write_hundreds<Width: int>(dst: uint8*, first: int, groups: usize) {
+private unsafe noexcept fun write_hundreds<Width: int>(dst: byte*, first: int, groups: usize) {
     val mask: string_view = decimal_indices(Width)
     val stride = Width as usize * 100
-    var indices: uint8[1228] = {}
+    var indices: byte[1228] = {}
     for (var i: usize = 0; i < stride + 128; i += 1) {
-        indices[i] = (mask[i] - 'A') as uint8
+        indices[i] = (mask[i] - 'A') as byte
     }
     var value = first / 100
     var prefix: uint64 = 0x3030303030303030
@@ -105,7 +105,7 @@ private unsafe noexcept fun write_hundreds<Width: int>(dst: uint8*, first: int, 
         value /= 10
     }
     unsafe {
-        val last = (dst as uintptr + groups * stride - 128) as uint8*
+        val last = (dst as uintptr + groups * stride - 128) as byte*
         write_blocks(dst, &indices[0], stride, last, prefix, 0x3736353433323130, 0x0a3938, 0xc6c6c6c6c6c6c6c6)
     }
 }
@@ -125,7 +125,7 @@ private unsafe noexcept inline fun append_lines<Width: int>(buffer: mut buffered
         if (count > available) count = available
         if (count < 4) return first
         val offset = skip * width
-        var scratch: uint8[1100] = {}
+        var scratch: byte[1100] = {}
         val bytes = count * width
         if (bytes > data.length - start) return first
         if (offset >= scratch.length || 100 * width > scratch.length) return first

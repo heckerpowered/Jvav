@@ -1,3 +1,4 @@
+import std.memory.buffer
 import std.concurrency.async
 import std.io
 import std.io.buffer
@@ -12,24 +13,27 @@ class gated_device {
     val writable = async_event()
     val readable = async_event()
 
-    fun write_some_async(data: byte_array, offset: usize, count: usize): awaitable<async_io_result> =
+    fun write_some_async(data: byte[], offset: usize, count: usize): awaitable<async_io_result> =
         delayed_write(this.output, this.writable, data, offset, count)
-    fun read_some_async(data: byte_array, offset: usize, count: usize): awaitable<async_io_result> =
+    fun read_some_async(data: byte[], offset: usize, count: usize): awaitable<async_io_result> =
         delayed_read(this.output, this.readable, data, offset, count)
 }
 
-private async fun delayed_write(output: byte_buffer, gate: async_event, data: byte_array, offset: usize, count: usize): awaitable<async_io_result> {
+private async fun delayed_write(output: byte_buffer, gate: async_event, data: byte[], offset: usize, count: usize): awaitable<async_io_result> {
     await gate.wait()
     return await output.write_some_async(data, offset, count > 2 ? 2 as usize : count)
 }
 
-private async fun delayed_read(input: byte_buffer, gate: async_event, data: byte_array, offset: usize, count: usize): awaitable<async_io_result> {
+private async fun delayed_read(input: byte_buffer, gate: async_event, data: byte[], offset: usize, count: usize): awaitable<async_io_result> {
     await gate.wait()
     return await input.read_some_async(data, offset, count > 1 ? 1 as usize : count)
 }
 
 private async fun suspended_io(): awaitable<int> {
     val device = gated_device()
+    // Reject a synchronous body before it can run on an async-only device.
+    try { compress_to(device) { throw stream_error.read_failed }; return 8 }
+    catch (stream_error.write_failed) {}
     val writer = compress_to(device)
     val pending = writer.write_async("suspended")
     if (pending.done()) return 3
@@ -48,12 +52,12 @@ private async fun suspended_io(): awaitable<int> {
 
 private async fun exchange(name: string, format: compression_format) {
     val source = file.read_bytes("sample")
-    val original = memory_buffer(source.length)
+    val original = memory_buffer(source.size())
     original.write(source.bytes)
-    val compressed = memory_buffer(source.length * 2)
+    val compressed = memory_buffer(source.size() * 2)
     val writer = compress_to(compressed, format)
     val transfer = writer.transmit(original)
-    if (transfer.error != 0 || transfer.bytes != source.length as uint64) throw stream_error.write_failed
+    if (transfer.error != 0 || transfer.bytes != source.size() as uint64) throw stream_error.write_failed
     writer.finish()
     writer.finish()
     val encoded_data = compressed.read_to_end()
@@ -62,21 +66,21 @@ private async fun exchange(name: string, format: compression_format) {
     val packed = file.read_bytes(name + ".reference")
     compressed.clear()
     compressed.write(packed.bytes)
-    val reader = decompress_from(compressed, format, source.length)
-    val restored = memory_buffer(source.length)
-    if (await restored.transmit_to_end_async(reader) != source.length as uint64) throw stream_error.read_failed
+    val reader = decompress_from(compressed, format, source.size())
+    val restored = memory_buffer(source.size())
+    if (await restored.transmit_to_end_async(reader) != source.size() as uint64) throw stream_error.read_failed
     val decoded_data = restored.read_to_end()
     file.write_bytes(name + ".decoded", decoded_data.bytes)
     restored.rewind()
     compressed.clear()
     val async_writer = compress_to(compressed, format, 0)
-    if (await async_writer.transmit_async(restored) != source.length as uint64) throw stream_error.write_failed
+    if (await async_writer.transmit_async(restored) != source.size() as uint64) throw stream_error.write_failed
     await async_writer.finish_async()
     await async_writer.finish_async()
     val async_data = compressed.read_to_end()
     file.write_bytes(name + ".async", async_data.bytes)
     compressed.rewind()
-    val plain = decompress_from(compressed, format, source.length).read_to_end()
+    val plain = decompress_from(compressed, format, source.size()).read_to_end()
     file.write_bytes(name + ".sync", plain.bytes)
 }
 

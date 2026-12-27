@@ -9,17 +9,17 @@ import std.system.windows.ntdll
 
 // FileNamesInformation returns variable-length UTF-16 names. The last record
 // has a zero NextEntryOffset and ends at the I/O status block's byte count.
-fun native_entries(handle: uintptr, storage: byte_array): usize {
+fun native_entries(handle: uintptr, storage: byte[]): usize {
     var io: uint64[2] = {}
     unsafe {
-        val status = NtQueryDirectoryFile(handle, 0, null, null, &io[0] as void*, storage.writable.data as void*, storage.length as uint32, 12, 0, null, 0)
+        val status = NtQueryDirectoryFile(handle, 0, null, null, &io[0] as void*, storage.writable.data as void*, storage.size() as uint32, 12, 0, null, 0)
         if (status as uint32 == 0x80000006) return 0
         check_nt(status)
         return io[1] as usize
     }
 }
 
-unsafe fun entry_name(data: span<view uint8>, consumed: usize*): string {
+unsafe fun entry_name(data: span<view byte>, consumed: usize*): string {
     if (data.length < 12) throw file_error.read_failed
     unsafe {
         val words = data.data as view void* as view uint32*
@@ -28,8 +28,8 @@ unsafe fun entry_name(data: span<view uint8>, consumed: usize*): string {
         if (size < 12 || size > data.length || bytes == 0 || bytes > size - 12) throw file_error.read_failed
         *consumed = size
         if (bytes % 2 != 0) throw file_error.invalid_encoding
-        val text = byte_array(bytes * 2)
-        val n = WideCharToMultiByte(65001, 128, &data.data[12] as view void* as view char16*, (bytes / 2) as int, text.writable.data, text.length as int, null, null)
+        val text = byte[](bytes * 2)
+        val n = WideCharToMultiByte(65001, 128, &data.data[12] as view void* as view char16*, (bytes / 2) as int, text.writable.data, text.size() as int, null, null)
         if (n <= 0) throw file_error.invalid_encoding
         return string(string_view(text.bytes.data as view void* as view char8*, n as usize))
     }

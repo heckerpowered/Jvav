@@ -22,11 +22,11 @@ fun zip_names_limits_and_checksum() {
     assert_true(before.find("missing") == null)
     val broken = zip_archive.open(bytes.bytes)
     val cursor = broken.entry(0).open_stream()
-    val block = byte_array(4)
+    val block = byte[](4)
     assert_true(cursor.read_some(block.writable).error != 0 && cursor.failure!! == zip_error.checksum_mismatch)
     assert_true(cursor.read_some(block.writable).error != 0 && transmit(memory_buffer(4), cursor).error != 0)
     try { discard broken.entry(0).read(); fail() } catch (zip_error.checksum_mismatch) {}
-    try { discard zip_archive.open(bytes.bytes.subspan(0, bytes.length - 1)); fail() } catch (zip_error.invalid_archive) {}
+    try { discard zip_archive.open(bytes.bytes.subspan(0, bytes.size() - 1)); fail() } catch (zip_error.invalid_archive) {}
 }
 
 [test]
@@ -139,7 +139,7 @@ fun entry_streams_have_independent_cursors_and_one_active_writer() {
     val archive = zip_archive.open(bytes.bytes)
     val first = archive.entry(0).open_stream()
     val other = archive.entry(0).open_stream()
-    val block = byte_array(2)
+    val block = byte[](2)
     first.read_exactly(block.writable)
     assert_true(block.as_string() == "ab" && first.remaining() == 4 && other.remaining() == 6)
     val sink = memory_buffer(4)
@@ -148,7 +148,7 @@ fun entry_streams_have_independent_cursors_and_one_active_writer() {
     assert_true(first.remaining() == 0 && first.read(block.writable) == 0)
     assert_true(other.read_to_end().as_string() == "abcdef")
     var number = 0
-    assert_true(archive.entry(1).open_stream().scan(number) && number == 123)
+    assert_true(archive.entry(1).open_stream().try_scan(number) && number == 123)
     assert_true(archive.entry(2).open_stream().read(block.writable) == 0)
 }
 
@@ -168,7 +168,7 @@ fun scoped_zip_routes_print_and_captured_input_to_encrypted_entries() {
     val archive = zip_archive.open(bytes.bytes, password: "main")
     assert_true(archive.count == 2 && archive.comment == "notes")
     val text = archive.entry(0).open_stream()
-    val prefix = byte_array(8)
+    val prefix = byte[](8)
     text.read_exactly(prefix.writable)
     assert_true(prefix.as_string() == "hello 42")
     val tail = text.read_to_end()
@@ -217,7 +217,7 @@ fun scoped_zip_reports_failures_and_never_commits_a_partial_entry() {
 
 [test]
 fun entry_streams_split_large_writes_and_report_cancellation() {
-    val data = byte_array(65537)
+    val data = byte[](65537)
     data.writable[65536] = 42
     val target = memory_buffer(2048)
     val zip = zip_output_stream(target)
@@ -231,7 +231,7 @@ fun entry_streams_split_large_writes_and_report_cancellation() {
     val entry = zip_archive.open(bytes.bytes).entry(0)
     val progress = zip_progress()
     val input = entry.open_stream(progress: progress)
-    val block = byte_array(7)
+    val block = byte[](7)
     input.read_exactly(block.writable)
     progress.cancel()
     assert_true(input.read_some(block.writable).error != 0 && input.failure!! == zip_error.cancelled)

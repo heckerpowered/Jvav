@@ -1,0 +1,15 @@
+// jvav:target hosted
+namespace std.io.logging
+
+import std.system
+
+private val standard_logger: named_logger = logger("default", stderr())
+
+enum default_log { instance }
+constexpr val log = default_log.instance
+val default_log.trace: log_destination = standard_logger.trace
+val default_log.debug: log_destination = standard_logger.debug
+val default_log.info: log_destination = standard_logger.info
+val default_log.warning: log_destination = standard_logger.warning
+val default_log.error: log_destination = standard_logger.error
+val default_log.fatal: log_destination = standard_logger.fatal

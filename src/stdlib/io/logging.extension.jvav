@@ -4,14 +4,18 @@ namespace std.io
 import std.io.logging
 import std.system
 
-fun print<log_destination, T...>(dest: log_destination, items: view T...): bool {
-    if (!dest.enabled) return true
+forceinline fun print<log_destination, T...>(dest: log_destination, items: view T...): bool {
+    if (!dest.accepts()) return true
+    val buffer = dest.sink.buffer
+    if (buffer != null) return buffer!!.append_record(false, dest.begin(), items...)
     val channel = dest.sink.channel()
     if (channel != null) return print(try! channel!!, dest.begin(), items...)
     return dest.sink.write(format(dest.begin(), items...))
 }
-fun println<log_destination, T...>(dest: log_destination, items: view T...): bool {
-    if (!dest.enabled) return true
+forceinline fun println<log_destination, T...>(dest: log_destination, items: view T...): bool {
+    if (!dest.accepts()) return true
+    val buffer = dest.sink.buffer
+    if (buffer != null) return buffer!!.append_record(true, dest.begin(), items...)
     val channel = dest.sink.channel()
     if (channel != null) return println(try! channel!!, dest.begin(), items...)
     return dest.sink.write(format(dest.begin(), items..., '\n'))

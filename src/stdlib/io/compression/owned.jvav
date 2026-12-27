@@ -2,20 +2,36 @@ namespace std.io.compression
 
 import std.memory
 import std.memory.buffer
+import std.memory.allocator
+import std.io.compression.detail
 
-private fun transform<T>(state: mut T, data: span<view uint8>, workspace: usize, limit: usize): byte_array {
-    val work = byte_array(workspace)
-    var result = byte_array(limit < 4096 ? limit : 4096)
+// Only the codec sees this scratch area. The encoder initializes each
+// table and block before reading it. The decoder only reads the occupied
+// part of the history ring. Never return these bytes to the caller.
+class codec_workspace {
+    friend(transform, compress) private val writable: span<byte>
+    friend(transform, compress) private codec_workspace(count: usize) {
+        val data = default_allocator<byte>().allocate(count)
+        unsafe { this.writable = span<byte>(data, count) }
+    }
+    ~codec_workspace() {
+        unsafe { default_allocator<byte>().deallocate(this.writable.data, this.writable.length) }
+    }
+}
+
+private fun transform<T>(state: mut T, data: span<view byte>, workspace: usize, limit: usize): byte[] {
+    val work = codec_workspace(workspace)
+    var result = byte[](limit < 4096 ? limit : 4096)
     var input: usize = 0
     var output: usize = 0
     while (true) {
-        val part = state.process(result.writable.subspan(output, result.length - output), data.subspan(input, data.length - input), work.writable, true)
+        val part = state.process(result.writable.subspan(output, result.size() - output), data.subspan(input, data.length - input), work.writable, true)
         input += part.consumed
         output += part.written
         if (part.status == compression_status.finished) {
             if (input != data.length) throw compression_error.invalid_input
-            if (output == result.length) return result
-            return byte_array.copy_from(result.bytes.subspan(0, output))
+            if (output == result.size()) return result
+            return copy_of(result.bytes.subspan(0, output))
         }
         if (part.status == compression_status.limit_exceeded) throw compression_error.limit_exceeded
         if (part.status == compression_status.invalid_input) throw compression_error.invalid_input
@@ -23,21 +39,44 @@ private fun transform<T>(state: mut T, data: span<view uint8>, workspace: usize,
         if (part.status != compression_status.need_output) throw compression_error.codec_failure
         if (output == limit) throw compression_error.limit_exceeded
         val capacity = output > limit / 2 ? limit : output * 2
-        val larger = byte_array(capacity)
+        val larger = byte[](capacity)
         larger.put(0, result.bytes)
         result = larger
     }
 }
 
 /** Compresses one stream into an owned byte array. Use -1 for the default level or 0 through 9. */
-fun compress(data: span<view uint8>, format: compression_format = compression_format.zlib, level: int = -1): byte_array {
+fun compress(data: span<view byte>, format: compression_format = compression_format.zlib, level: int = -1): byte[] {
     if (level < -1 || level > 9) throw compression_error.invalid_level
     var encoder = compressor(format, level)
+    if (level == 0) {
+        // The last stored block (even an empty one) includes BFINAL.
+        val blocks: usize = data.length == 0 ? 1 : 1 + (data.length - 1) / (block_size as usize)
+        val wrapper: usize = format == compression_format.gzip ? 18 : format == compression_format.zlib ? 6 : 0
+        val extra = 5 * blocks + wrapper
+        if (data.length > usize.max_value - extra) throw compression_error.limit_exceeded
+        val dst = byte[](data.length + extra)
+        val work = codec_workspace(compression_workspace_size)
+        val result = encoder.process(dst.writable, data, work.writable, true)
+        if (result.status != compression_status.finished || result.written != dst.size()) throw compression_error.codec_failure
+        return dst
+    }
     return transform(encoder, data, compression_workspace_size, usize.max_value)
 }
 
 /** Rejects trailing bytes, truncated input and output beyond limit. Defaults to 8 MiB. */
-fun decompress(data: span<view uint8>, format: compression_format = compression_format.zlib, limit: usize = 8388608): byte_array {
+fun decompress(data: span<view byte>, format: compression_format = compression_format.zlib, limit: usize = 8388608): byte[] {
+    // A bounded destination can provide its own history. Large or default
+    // limits stay incremental to avoid reserving the entire limit up front.
+    if (limit <= 65536) {
+        val dst = byte[](limit)
+        val written = decompress(dst.writable, data, format)
+        if (written == limit) return dst
+        return copy_of(dst.bytes.subspan(0, written))
+    }
     var decoder = decompressor(format, limit)
     return transform(decoder, data, decompression_workspace_size, limit)
 }
+
+fun compress(data: view byte[], format: compression_format = compression_format.zlib, level: int = -1): byte[] = compress(data.bytes, format, level)
+fun decompress(data: view byte[], format: compression_format = compression_format.zlib, limit: usize = 8388608): byte[] = decompress(data.bytes, format, limit)

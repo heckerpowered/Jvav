@@ -3,7 +3,7 @@ namespace std.io.compression.detail
 import std.memory
 
 // The reflected CRC-32 polynomial, four input bits per lookup.
-fun update_crc(crc: uint32, value: uint8): uint32 {
+fun update_crc(crc: uint32, value: byte): uint32 {
     val table: uint32[16] = {
         0, 0x1db71064, 0x3b6e20c8, 0x26d930ac, 0x76dc4190, 0x6b6b51f4, 0x4db26158, 0x5005713c,
         0xedb88320, 0xf00f9344, 0xd6d6a3e8, 0xcb61b38c, 0x9b64c2b0, 0x86d3d2d4, 0xa00ae278, 0xbdbdf21c
@@ -14,13 +14,23 @@ fun update_crc(crc: uint32, value: uint8): uint32 {
     return (n >> 4) ^ codes[(n & 15) as usize]
 }
 
-fun update_crc(crc: uint32, bytes: span<view uint8>): uint32 {
+// The native ARM64 implementation consumes complete little-endian words.
+// Keep the final short tail and the portable implementation in byte order.
+private fun crc_words(crc: uint32, bytes: span<view byte>): uint32 {
     var value = crc
     for (var i: usize = 0; i < bytes.length; i += 1) value = update_crc(value, bytes[i])
     return value
 }
 
-fun update_adler(check: uint32, value: uint8): uint32 {
+fun update_crc(crc: uint32, bytes: span<view byte>): uint32 {
+    val end = bytes.length - bytes.length % 8
+    var value = crc
+    if (end != 0) value = crc_words(value, bytes.subspan(0, end))
+    for (var i = end; i < bytes.length; i += 1) value = update_crc(value, bytes[i])
+    return value
+}
+
+fun update_adler(check: uint32, value: byte): uint32 {
     var a = (check & 65535) + value as uint32
     if (a >= 65521) a -= 65521
     var b = (check >> 16) + a
@@ -31,24 +41,33 @@ fun update_adler(check: uint32, value: uint8): uint32 {
 // Each byte contributes once to A and once per remaining position to B.
 // The two sums are independent reductions. Even all-255 input fits uint32
 // when reduced every 4096 bytes.
-fun update_adler(check: uint32, bytes: span<view uint8>): uint32 {
-    if (bytes.length == 1) return update_adler(check, bytes[0])
+private fun adler_chunk(check: uint32, bytes: span<view byte>): uint32 {
     var a = check & 65535
-    var b = check >> 16
-    var start: usize = 0
-    while (start < bytes.length) {
-        val end = bytes.length - start > 4096 ? start + 4096 : bytes.length
-        b += a * ((end - start) as uint32)
-        for (var i = start; i < end; i += 1) {
-            val value = bytes[i] as uint32
-            a += value
-            b += value * ((end - i) as uint32)
-        }
-        a %= 65521
-        b %= 65521
-        start = end
+    var b = (check >> 16) + a * (bytes.length as uint32)
+    for (var i: usize = 0; i < bytes.length; i += 1) {
+        val value = bytes[i] as uint32
+        a += value
+        b += value * ((bytes.length - i) as uint32)
     }
-    return (b << 16) | a
+    return ((b % 65521) << 16) | (a % 65521)
+}
+
+// The accelerated path uses one dot product per 16-byte lane group.
+// Only pass a non-empty multiple of 64, at most 4096 bytes.
+private fun adler_blocks(check: uint32, bytes: span<view byte>): uint32 = adler_chunk(check, bytes)
+
+fun update_adler(check: uint32, bytes: span<view byte>): uint32 {
+    if (bytes.length == 1) return update_adler(check, bytes[0])
+    var sum = check
+    var start: usize = 0
+    val stop = bytes.length - bytes.length % 64
+    while (start < stop) {
+        val count = stop - start > 4096 ? 4096 : stop - start
+        sum = adler_blocks(sum, bytes.subspan(start, count))
+        start += count
+    }
+    if (start != bytes.length) sum = adler_chunk(sum, bytes.subspan(start, bytes.length - start))
+    return sum
 }
 
 // RFC 1951, sections 3.2.5 and 3.2.7. Length indices start at symbol 257.
@@ -68,8 +87,8 @@ fun distance_base(index: int): int {
 }
 
 fun code_order(index: int): usize {
-    val order: uint8[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15}
-    return span<view uint8>(order)[index as usize] as usize
+    val order: byte[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15}
+    return span<view byte>(order)[index as usize] as usize
 }
 
 fun fixed_length(symbol: int): int {

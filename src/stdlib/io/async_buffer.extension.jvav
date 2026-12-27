@@ -7,12 +7,12 @@ import std.memory.buffer
 private async fun completed_io(bytes: usize, status: int): awaitable<async_io_result> = async_io_result(bytes, status)
 
 /** Memory operations complete immediately, without entering a blocking device. */
-fun byte_buffer.read_some_async(data: byte_array, offset: usize, count: usize): awaitable<async_io_result> {
+fun byte_buffer.read_some_async(data: byte[], offset: usize, count: usize): awaitable<async_io_result> {
     val part = this.read_some(data.writable.subspan(offset, count))
     return completed_io(part.bytes, part.error)
 }
 
-fun byte_buffer.write_some_async(data: byte_array, offset: usize, count: usize): awaitable<async_io_result> {
+fun byte_buffer.write_some_async(data: byte[], offset: usize, count: usize): awaitable<async_io_result> {
     val part = this.write_some(data.bytes.subspan(offset, count))
     return completed_io(part.bytes, part.error)
 }

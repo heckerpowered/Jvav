@@ -3,7 +3,7 @@ namespace std.io.filesystem
 import std.collections
 import std.io.filesystem.syntax
 
-private fun path_byte(s: string_view, i: usize): uint8 {
+private fun path_byte(s: string_view, i: usize): byte {
     if (i >= s.size()) return 0
     return s[i]
 }
@@ -38,8 +38,10 @@ class path {
     val stem: string
     /** Last suffix including the dot. A single leading dot does not form an extension. */
     val extension: string
-    /** Parent spelling. A bare name has parent "." and a root is its own parent. */
-    val parent: string
+    /** A bare name has parent "." and a root is its own parent. */
+    val parent: path get() = path(this.parent_text)
+    /** Parent spelling without constructing another path. */
+    val parent_text: string
 
     path(value: string_view) {
         this.text = string(value)
@@ -63,7 +65,7 @@ class path {
         this.stem = string(value.slice(start, dot))
         this.extension = string(value.slice(dot, end))
         while (start > root && separator(path_byte(value, start - 1))) start -= 1
-        this.parent = start == 0 ? "." : string(value.slice(0, start))
+        this.parent_text = start == 0 ? "." : string(value.slice(0, start))
     }
 
     /** A rooted child replaces the base. No normalization is implicit. */
@@ -79,8 +81,8 @@ class path {
     fun with_name(value: string_view): path {
         check_component(value)
         if (this.name.empty()) throw path_error.invalid_component
-        if (this.parent == ".") return path(value)
-        return path.join(this.parent, value)
+        if (this.parent_text == ".") return path(value)
+        return path.join(this.parent_text, value)
     }
 
     /** Replace the last suffix with ".ext", or remove it with an empty string. */

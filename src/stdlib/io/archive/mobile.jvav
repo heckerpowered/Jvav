@@ -4,8 +4,8 @@ namespace std.io.archive
 import std.memory.buffer
 import std.concurrency.async
 
-using zip_storage = byte_array
-fun zip_bytes(data: byte_array): zip_storage = data
+using zip_storage = byte[]
+fun zip_bytes(data: byte[]): zip_storage = data
 fun zip_map(source: string): zip_storage { throw zip_error.unsupported }
 fun zip_compress(source: string, destination: string, level: int, password: string?, workers: int, progress: zip_progress, zip64: bool) { throw zip_error.unsupported }
 fun zip_extract(source: string, destination: string, password: string?, limit: usize, progress: zip_progress) { throw zip_error.unsupported }

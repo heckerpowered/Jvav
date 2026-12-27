@@ -3,35 +3,94 @@ namespace std.io
 import std.type_traits
 import std.system
 import std.memory
+import std.io.device
+import std.io.buffer
+import std.text.encoding
 import std.text.ascii
+import std.text.decimal
 import std.format.integer
 
-// The three public scanning operations hold the stream lock across the
+// The public scanning operations hold the stream lock across the
 // entire request. Other devices control their own buffering and lifetime.
-private fun next_byte<Input>(input: Input): int {
+private fun next_byte<Input>(input: value Input): int {
     if constexpr (is_same<Input, stream>()) {
         unsafe { return read_byte_nolock(input) }
+    } else if constexpr (is_same<Input, byte_buffer>()) {
+        val data = input.bytes
+        val i = input.cursor
+        if (i > input.size || input.size > data.length) return -2
+        if (i == input.size) return -1
+        input.cursor = i + 1
+        return data[i]
     } else {
-        var byte: uint8[1] = {}
-        val part = read_some(input, span<uint8>(byte))
+        var single: byte[1] = {}
+        val part = read_some(input, span<byte>(single))
         if (part.error != 0 || part.bytes > 1) return -2
         if (part.bytes == 0) return -1
-        return byte[0]
+        return single[0]
     }
 }
 
-private fun first_byte<Input>(input: Input): int {
+private fun first_byte<Input>(input: value Input): int {
     var code = next_byte(input)
     while (is_space(code)) code = next_byte(input)
     return code
 }
 
-// Keep reading after overflow so the next request begins at a token boundary.
+// Match the first byte separately so a char8 need not form a UTF-8 string.
+// A field reader may already have consumed this byte on a non-seekable device.
+private fun match_literal<Input>(input: value Input, first: int, text: string, pending: mut bool): int {
+    if (!pending) {
+        val code = is_space(first) ? next_byte(input) : first_byte(input)
+        if (code == -2) return -1
+        if (code == -1) return -2
+        if (code != first) return -3
+    }
+    pending = false
+    for (var i: usize = 1; i < text.size(); i += 1) {
+        val code = next_byte(input)
+        if (code == -2) return -1
+        if (code == -1) return -2
+        if (code != text[i]) return -3
+    }
+    return 0
+}
+
+// first_byte already validated the range. Numeric parsing never calls
+// back into a byte buffer, so publish its cursor once per field.
+private inline fun next_numeric_byte<Input>(input: value Input, cursor: mut usize): int {
+    if constexpr (is_same<Input, byte_buffer>()) {
+        if (cursor == input.size) return -1
+        val code = input.bytes[cursor]
+        cursor += 1
+        return code
+    } else return next_byte(input)
+}
+
+// After an invalid character or an overflow the rest of the same field
+// is still consumed. A device error takes precedence over a spelling
+// error, which in turn takes precedence over an out-of-range value.
+private fun finish_bad_number<Input>(input: value Input, first: int, base: int, stop: int, seen: bool, failure: int, pending: mut bool): int {
+    var code = first
+    var has_digit = seen
+    var status = failure
+    while (code >= 0 && !is_space(code)) {
+        if (has_digit && code == stop) break
+        val digit = hex_value(code)
+        if (digit < 0 || digit >= base) status = -3
+        else has_digit = true
+        code = next_byte(input)
+    }
+    if (code == -2) return -1
+    if (status == -4) pending = code >= 0 && code == stop
+    return status
+}
+
 // Accumulate the magnitude so that INT64_MIN and UINT64_MAX both fit.
-private fun scan_number<Input, T>(input: Input, value: mut T, base: int): int {
+private inline fun scan_number<Input, T>(input: value Input, value: mut T, base: int, stop: int, pending: mut bool): int {
     constexpr val signed_type = is_one_of<T, int8, int16, int, int64>()
     constexpr {
-        assert(signed_type || is_one_of<T, uint8, uint16, uint32, uint64>())
+        assert(signed_type || is_one_of<T, byte, uint8, uint16, uint32, uint64>())
     }
     var code = first_byte(input)
     if (code == -1) return -2
@@ -46,38 +105,140 @@ private fun scan_number<Input, T>(input: Input, value: mut T, base: int): int {
     }
     if (base < 2 || base > 16) return -3
     val radix = base as uint64
-    val cutoff = limit / radix
-    val last = limit % radix
-    var magnitude: uint64 = 0
-    var invalid = code < 0 || is_space(code) || (negative && !signed_type)
-    var overflow = false
-    while (code >= 0 && !is_space(code)) {
-        val parsed = hex_value(code)
-        if (parsed < 0 || parsed >= base) invalid = true
-        else if (!overflow) {
-            val digit = parsed as uint64
-            if (magnitude > cutoff || (magnitude == cutoff && digit > last)) overflow = true
-            else magnitude = magnitude * radix + digit
-        }
-        code = next_byte(input)
+    var cutoff: uint64 = 0
+    var last: uint64 = 0
+    if constexpr (sizeof(T) == 8) {
+        cutoff = limit / radix
+        last = limit % radix
     }
+    var magnitude: uint64 = 0
+    var cursor: usize = 0
+    if constexpr (is_same<Input, byte_buffer>()) cursor = input.cursor
+    var has_digit = false
+    var failure = 0
+    while (code >= 0) {
+        val parsed = base <= 10 ? code - '0' : hex_value(code)
+        if (parsed < 0 || parsed >= base) {
+            if (!is_space(code)) failure = -3
+            break
+        }
+        has_digit = true
+        val digit = parsed as uint64
+        if constexpr (sizeof(T) < 8) {
+            // Even a 32-bit maximum times 16 plus one digit fits in uint64.
+            magnitude = magnitude * radix + digit
+            if (magnitude > limit) {
+                failure = -4
+                break
+            }
+        } else {
+            if (magnitude > cutoff || (magnitude == cutoff && digit > last)) {
+                failure = -4
+                break
+            }
+            magnitude = magnitude * radix + digit
+        }
+        code = next_numeric_byte(input, cursor)
+        if (code == stop) break
+    }
+    if constexpr (is_same<Input, byte_buffer>()) input.cursor = cursor
     if (code == -2) return -1
-    if (invalid) return -3
-    if (overflow) return -4
+    if (negative && !signed_type) failure = -3
+    if (failure != 0) return finish_bad_number(input, code, base, stop, has_digit, failure, pending)
+    if (!has_digit) return -3
+    pending = code >= 0 && code == stop
     if (negative) magnitude = 0 as uint64 - magnitude
     value = magnitude as T
     return 0
 }
 
-private fun scan_one<Input, T>(input: Input, value: mut T): int {
-    if constexpr (requires { scan_radix(input, value) }) return scan_radix(input, value)
-    else return scan_number(input, value, 10)
+private fun assign_token(data: span<view byte>, value: mut string): int {
+    try {
+        value = decode_utf8(data)
+        return 0
+    } catch (encoding_error.invalid_unicode) { return -3 }
 }
 
-private fun scan_radix<Input, T>(input: Input, value: mut integer_input<T>): int =
-    scan_number(input, value.target, value.base)
+private fun scan_one<Input, string>(input: value Input, value: mut string, stop: int, pending: mut bool): int {
+    var code = first_byte(input)
+    if (code == -1) return -2
+    if (code < 0) return -1
+    if (code == stop) return -3
+    if constexpr (is_same<Input, byte_buffer>()) {
+        val data = input.bytes
+        val begin = input.cursor - 1
+        var end = input.cursor
+        while (end < input.size && end < data.length) {
+            code = data[end] as int
+            if (is_space(code) || code == stop) break
+            end += 1
+        }
+        pending = end < input.size && code == stop
+        input.cursor = end < input.size ? end + 1 : end
+        unsafe { return assign_token(span<view byte>(data.data, data.length).subspan(begin, end - begin), value) }
+    } else {
+        // Most streamed fields fit in the local buffer. Spill only once
+        // the next byte proves that the token is longer than this prefix.
+        var prefix: byte[128] = {}
+        val bytes = span<byte>(prefix)
+        var size: usize = 0
+        while (size < bytes.length && code >= 0 && !is_space(code) && code != stop) {
+            bytes[size] = code as byte
+            size += 1
+            code = next_byte(input)
+        }
+        if (code == -2) return -1
+        if (code < 0 || is_space(code) || code == stop) {
+            pending = code >= 0 && code == stop
+            return assign_token(span<view byte>(prefix).subspan(0, size), value)
+        }
+        val token = line_storage()
+        try {
+            for (var i: usize = 0; i < bytes.length; i += 1) token.append(bytes[i])
+            while (code >= 0 && !is_space(code) && code != stop) {
+                token.append(code as byte)
+                code = next_byte(input)
+            }
+            if (code == -2) return -1
+            pending = code >= 0 && code == stop
+            token.end()
+            value = token.take()
+        } catch (stream_error.invalid_encoding) { return -3 }
+        catch { return -1 }
+        return 0
+    }
+}
 
-private fun scan_one<Input, char8>(input: Input, value: mut char8): int {
+private fun scan_decimal<Input, T>(input: value Input, value: mut T, stop: int, pending: mut bool): int {
+    var code = first_byte(input)
+    if (code == -1) return -2
+    var number = decimal_input()
+    while (code >= 0 && !is_space(code)) {
+        // A sign immediately after the exponent marker belongs to the number.
+        if (code == stop && number.valid()) break
+        number.append(code)
+        code = next_byte(input)
+    }
+    if (code == -2) return -1
+    if (!number.valid()) return -3
+    pending = code >= 0 && code == stop
+    if constexpr (is_same<T, float>()) value = number.to_float() ?: return -4
+    else value = number.to_double() ?: return -4
+    return 0
+}
+
+private fun scan_one<Input, float>(input: value Input, value: mut float, stop: int, pending: mut bool): int = scan_decimal(input, value, stop, pending)
+private fun scan_one<Input, double>(input: value Input, value: mut double, stop: int, pending: mut bool): int = scan_decimal(input, value, stop, pending)
+
+private fun scan_one<Input, T>(input: value Input, value: mut T, stop: int, pending: mut bool): int {
+    if constexpr (requires { scan_radix(input, value, stop, pending) }) return scan_radix(input, value, stop, pending)
+    else return scan_number(input, value, 10, stop, pending)
+}
+
+private fun scan_radix<Input, T>(input: value Input, value: mut integer_input<T>, stop: int, pending: mut bool): int =
+    scan_number(input, value.target, value.base, stop, pending)
+
+private fun scan_one<Input, char8>(input: value Input, value: mut char8, stop: int, pending: mut bool): int {
     val code = first_byte(input)
     if (code == -1) return -2
     if (code < 0) return -1
@@ -92,7 +253,7 @@ private fun boolean_spelling(first: int): string_view {
     return string_view("false")
 }
 
-private fun scan_one<Input, bool>(input: Input, value: mut bool): int {
+private fun scan_one<Input, bool>(input: value Input, value: mut bool, stop: int, pending: mut bool): int {
     var code = first_byte(input)
     if (code == -1) return -2
     if (code < 0) return -1
@@ -101,6 +262,7 @@ private fun scan_one<Input, bool>(input: Input, value: mut bool): int {
     var matched: usize = 0
     var invalid = false
     while (code >= 0 && !is_space(code)) {
+        if (matched == expected.size() && code == stop) break
         if (matched < expected.size()) {
             if (code != expected[matched]) invalid = true
             matched += 1
@@ -109,26 +271,53 @@ private fun scan_one<Input, bool>(input: Input, value: mut bool): int {
     }
     if (code == -2) return -1
     if (invalid || matched != expected.size()) return -3
+    pending = code >= 0 && code == stop
     value = truth
     return 0
 }
 
-private noexcept fun scan_items<Input, T...>(input: Input, values: mut T...): int {
-    for (value in values) {
-        val status = scan_one(input, value)
-        if (status != 0) return status
-    }
-    return 0
+private fun next_separator<Next, Rest...>(next: Next, rest: Rest...): int {
+    if constexpr (is_literal(next) && is_same<Next, char8>()) return next as int
+    else if constexpr (is_literal(next) && is_same<Next, string>()) {
+        if (next.size() != 0) return next[0] as int
+        if constexpr (rest.length != 0) return next_separator(rest...)
+        else return -1
+    } else return -1
 }
 
-/**
- * Reads integers (decimal unless a radix is supplied), Boolean values and non-whitespace `char8` characters into the
- * supplied variables in order. Stops at the first failure and keeps earlier assignments.
- *
- * **Returns** `0` on success, `-1` for an I/O error, `-2` for end of input, `-3` for invalid
- * input or `-4` for overflow.
- */
-nodiscard fun scan_checked<Input, T...>(input: Input, values: mut T...): int {
+private noexcept fun scan_sequence<Input, First, Rest...>(input: value Input, pending: mut bool, first: First, rest: Rest...): int {
+    if constexpr (is_literal(first) && is_same<First, char8>()) {
+        val status = match_literal(input, first as int, "", pending)
+        if (status != 0) return status
+    } else if constexpr (is_literal(first) && is_same<First, string>()) {
+        if (first.size() != 0) {
+            val status = match_literal(input, first[0] as int, first, pending)
+            if (status != 0) return status
+        }
+    } else {
+        var stop = -1
+        if constexpr (rest.length != 0) stop = next_separator(rest...)
+        val status = scan_one(input, first, stop, pending)
+        if (status != 0) return status
+    }
+    if constexpr (rest.length != 0) return scan_sequence(input, pending, rest...)
+    else return 0
+}
+
+private noexcept fun scan_items<Input, T...>(input: value Input, values: T...): int {
+    var pending = false
+    if constexpr (is_one_of<string, T...>() || is_one_of<char8, T...>()) {
+        return scan_sequence(input, pending, values...)
+    } else {
+        for (value in values) {
+            val status = scan_one(input, value, -1, pending)
+            if (status != 0) return status
+        }
+        return 0
+    }
+}
+
+private fun scan_from<Input, T...>(input: value Input, values: T...): int {
     if constexpr (is_same<Input, stream>()) {
         lock_stream(input)
         val status = scan_items(input, values...)
@@ -137,19 +326,78 @@ nodiscard fun scan_checked<Input, T...>(input: Input, values: mut T...): int {
     } else return scan_items(input, values...)
 }
 
+// A device is passed by value. All other arguments are destinations
+// or literal matches, including the first argument when using stdin.
+concept scan_input<T> = is_same<T, stream>() || readable_device<T>
+
+enum scan_error { read_failed, end_of_input, invalid_input, overflow }
+
+private fun check_scan(status: int) {
+    if (status == 0) return
+    if (status == -2) throw scan_error.end_of_input
+    if (status == -3) throw scan_error.invalid_input
+    if (status == -4) throw scan_error.overflow
+    throw scan_error.read_failed
+}
+
+/** Read fields from a device or standard input. String and character literals match input bytes.
+ * For example, `scan(val a: int, "+", val b: int)` accepts both `12+34` and `12 + 34`.
+ * Throws `scan_error` on the first failure.
+ * Earlier assignments are kept. New bindings are available after the call returns normally. */
+fun scan<Input, T...>(input: value Input, values: T...) where scan_input<Input> { check_scan(scan_from(input, values...)) }
+fun scan<First, T...>(first: First, values: T...) { check_scan(scan_from(stdin(), first, values...)) }
+
+/** Read fields and match literals as in `scan`, using standard input when the device is omitted.
+ * Returns true if every field was read. Earlier assignments survive a later failure. */
+nodiscard fun try_scan<Input, T...>(input: value Input, values: T...): bool where scan_input<Input> = scan_from(input, values...) == 0
+nodiscard fun try_scan<First, T...>(first: First, values: T...): bool = scan_from(stdin(), first, values...) == 0
+
 /**
- * Reads integers (decimal unless a radix is supplied), Boolean values and non-whitespace `char8` characters into the
- * supplied variables in order.
+ * Reads fields and matches literals as in `scan`. A mismatched byte is invalid input.
+ * Stops at the first failure and keeps earlier assignments.
  *
- * **Returns** `true` if every value was read. On failure, returns `false` and keeps earlier
- * assignments. Use `scan_checked` for the error code.
+ * **Returns** `0` on success, `-1` for an I/O error, `-2` for end of input, `-3` for invalid
+ * input or `-4` for overflow.
  */
-nodiscard fun scan<Input, T...>(input: Input, values: mut T...): bool =
-    scan_checked(input, values...) == 0
+nodiscard fun scan_checked<Input, T...>(input: value Input, values: T...): int where scan_input<Input> = scan_from(input, values...)
+nodiscard fun scan_checked<First, T...>(first: First, values: T...): int = scan_from(stdin(), first, values...)
+
+// Locate a complete in-memory field before copying its prefix. On overlap
+// with unread input, retain the ordinary byte-at-a-time read/write order.
+private noexcept fun buffered_field(input: byte_buffer, dst: span<byte>, line: bool): io_result {
+    val data = input.bytes
+    val length = input.size
+    var first = input.cursor
+    if (first > length || length > data.length) return io_result(0, -1)
+    unsafe {
+        val start = data.data as uintptr + first
+        val out = dst.data as uintptr
+        if (out > start && out - start < length - first) return read_field(input, dst, line)
+    }
+    if (!line) {
+        while (first < length && is_space(data[first] as int)) first += 1
+    }
+    if (first == length) {
+        input.cursor = length
+        return io_result(0, -2)
+    }
+    var end = first
+    if (line) {
+        while (end < length && data[end] != 10) end += 1
+    } else {
+        while (end < length && !is_space(data[end] as int)) end += 1
+    }
+    input.cursor = end == length ? end : end + 1
+    if (line && end < length && end > first && data[end - 1] == 13) end -= 1
+    val total = end - first
+    val count = total > dst.length ? dst.length : total
+    if (count != 0) unsafe { move_bytes(dst.data, &data[first], count) }
+    return io_result(count, count < total ? -5 : 0)
+}
 
 // A CR is pending until we know whether it belongs to a CRLF terminator.
 // Drain an oversized field without writing outside the caller's storage.
-private noexcept fun read_field<Input>(input: Input, dst: span<uint8>, line: bool): io_result {
+private noexcept fun read_field<Input>(input: Input, dst: span<byte>, line: bool): io_result {
     var code = next_byte(input)
     if (!line) {
         while (is_space(code)) code = next_byte(input)
@@ -171,7 +419,7 @@ private noexcept fun read_field<Input>(input: Input, dst: span<uint8>, line: boo
         pending_cr = line && code == '\r'
         if (!pending_cr) {
             if (count < dst.length) {
-                dst[count] = code as uint8
+                dst[count] = code as byte
                 count += 1
             } else status = -5
         }
@@ -180,13 +428,14 @@ private noexcept fun read_field<Input>(input: Input, dst: span<uint8>, line: boo
     return io_result(count, status)
 }
 
-private fun read_field_locked<Input>(input: Input, dst: span<uint8>, line: bool): io_result {
+private fun read_field_locked<Input>(input: Input, dst: span<byte>, line: bool): io_result {
     if constexpr (is_same<Input, stream>()) {
         lock_stream(input)
         val part = read_field(input, dst, line)
         unlock_stream(input)
         return part
-    } else return read_field(input, dst, line)
+    } else if constexpr (is_same<Input, byte_buffer>()) return buffered_field(input, dst, line)
+    else return read_field(input, dst, line)
 }
 
 /**
@@ -197,7 +446,7 @@ private fun read_field_locked<Input>(input: Input, dst: span<uint8>, line: bool)
  * failure or `-2` at end of input. If `dst` is too small, the rest is discarded and `error`
  * is `-5`.
  */
-nodiscard fun scan_token<Input>(input: Input, dst: span<uint8>): io_result =
+nodiscard fun scan_token<Input>(input: Input, dst: span<byte>): io_result =
     read_field_locked(input, dst, false)
 
 /**
@@ -208,5 +457,5 @@ nodiscard fun scan_token<Input>(input: Input, dst: span<uint8>): io_result =
  * failure or `-2` at end of input. If `dst` is too small, the rest is discarded and `error`
  * is `-5`.
  */
-nodiscard fun read_line<Input>(input: Input, dst: span<uint8>): io_result =
+nodiscard fun read_line<Input>(input: Input, dst: span<byte>): io_result =
     read_field_locked(input, dst, true)

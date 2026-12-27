@@ -1,5 +1,6 @@
 namespace std.io.archive
 
+import std.cryptography
 import std.collections
 import std.io
 import std.io.compression
@@ -25,14 +26,14 @@ class zip_progress {
 }
 
 class zip_buffer : output_stream {
-    private mut var data = byte_array(256)
+    private mut var data = byte[](256)
     private mut var used: usize = 0
-    fun write_some(src: span<view uint8>): io_result {
+    fun write_some(src: span<view byte>): io_result {
         if (src.length > (isize.max_value as usize) - this.used) return io_result(0, -1)
         val next = this.used + src.length
-        if (next > this.data.length) {
-            val capacity = this.data.length * 2
-            val larger = byte_array(capacity < next ? next : capacity)
+        if (next > this.data.size()) {
+            val capacity = this.data.size() * 2
+            val larger = byte[](capacity < next ? next : capacity)
             larger.put(0, this.data.bytes.subspan(0, this.used))
             this.data = larger
         }
@@ -40,15 +41,15 @@ class zip_buffer : output_stream {
         this.used = next
         return io_result(src.length, 0)
     }
-    fun take(): byte_array = byte_array.copy_from(this.data.bytes.subspan(0, this.used))
+    fun take(): byte[] = copy_of(this.data.bytes.subspan(0, this.used))
 }
 
-private fun put16(data: byte_array, index: usize, value: usize) {
-    data.writable[index] = value as uint8
-    data.writable[index + 1] = (value >> 8) as uint8
+private fun put16(data: byte[], index: usize, value: usize) {
+    data.writable[index] = value as byte
+    data.writable[index + 1] = (value >> 8) as byte
 }
 
-private fun put32(data: byte_array, index: usize, value: usize) {
+private fun put32(data: byte[], index: usize, value: usize) {
     put16(data, index, value)
     put16(data, index + 2, value >> 16)
 }
@@ -56,16 +57,16 @@ private fun put32(data: byte_array, index: usize, value: usize) {
 private fun method_id(method: zip_method): usize = method == zip_method.stored ? 0 : 8
 
 // WinZip stores the actual compression method in both AES extra fields.
-private fun put_aes(data: byte_array, pos: usize, spec: zip_protection, method: zip_method) {
+private fun put_aes(data: byte[], pos: usize, spec: zip_protection, method: zip_method) {
     put16(data, pos, 0x9901)
     put16(data, pos + 2, 7)
     put16(data, pos + 4, spec.version)
     put16(data, pos + 6, 0x4541)
-    data.writable[pos + 8] = spec.strength as uint8
+    data.writable[pos + 8] = spec.strength as byte
     put16(data, pos + 9, method_id(method))
 }
 
-private fun put64(data: byte_array, pos: usize, value: usize) {
+private fun put64(data: byte[], pos: usize, value: usize) {
     put32(data, pos, value)
     put32(data, pos + 4, value >> 32)
 }
@@ -84,7 +85,7 @@ class zip_record(val name: string, val method: zip_method, val spec: zip_protect
     mut var packed: usize = 0
     mut var crc: uint32 = 0
 
-    fun header(central: bool): byte_array {
+    fun header(central: bool): byte[] {
         val spec = this.spec
         val base: usize = central ? 46 : 30
         val offset = central && this.local >= 0xffffffff
@@ -95,7 +96,7 @@ class zip_record(val name: string, val method: zip_method, val spec: zip_protect
         if (this.wide) extra += 16
         if (offset) extra += 8
         val notes: usize = central ? this.comment.size() : 0
-        val data = byte_array(base + this.name.size() + extra + notes)
+        val data = byte[](base + this.name.size() + extra + notes)
         val at: usize = central ? 6 : 4
         val version: usize = this.wide || offset ? 45 : 20
         put32(data, 0, central ? 0x02014b50 : 0x04034b50)
@@ -151,11 +152,11 @@ class zip_record(val name: string, val method: zip_method, val spec: zip_protect
     }
 }
 
-private fun zip_end(start: usize, length: usize, count: usize, comment: string, force: bool): byte_array {
+private fun zip_end(start: usize, length: usize, count: usize, comment: string, force: bool): byte[] {
     if (comment.size() > 65535) throw zip_error.limit_exceeded
     val wide = force || count >= 65535 || start >= 0xffffffff || length >= 0xffffffff
     val at: usize = wide ? 76 : 0
-    val data = byte_array(at + 22 + comment.size())
+    val data = byte[](at + 22 + comment.size())
     if (wide) {
         put32(data, 0, 0x06064b50)
         put64(data, 4, 44)
@@ -185,10 +186,10 @@ using zip_output_stream<Output> = basic_zip_output_stream<Output>
 
 class basic_zip_output_stream<Output> {
     private val output: Output
-    private val password: zip_secret?
+    private val password: secret_bytes?
     private val force: bool
     private val progress: zip_progress
-    private val directory = vector<byte_array>()
+    private val directory = vector<byte[]>()
     private val names = hash_set<string>()
     private mut var position: usize = 0
     private mut var busy = false
@@ -201,7 +202,7 @@ class basic_zip_output_stream<Output> {
         this.progress = progress
     }
 
-    friend(zip_entry_output_stream) private fun send(data: span<view uint8>) {
+    friend(zip_entry_output_stream) private fun send(data: span<view byte>) {
         this.progress.check()
         if (data.length > (isize.max_value as usize) - this.position) throw zip_error.limit_exceeded
         if (write_all(this.output, data).error != 0) throw stream_error.write_failed
@@ -226,8 +227,8 @@ class basic_zip_output_stream<Output> {
         this.busy = false
     }
 
-    private fun begin_encryption(secret: zip_secret): zip_cipher {
-        val salt = byte_array(16)
+    private fun begin_encryption(secret: secret_bytes): zip_cipher {
+        val salt = byte[](16)
         zip_salt(salt.writable)
         val cipher = zip_cipher(secret, salt.bytes)
         this.send(salt.bytes)
@@ -235,7 +236,7 @@ class basic_zip_output_stream<Output> {
         return cipher
     }
 
-    friend(zip_entry_output_stream) private fun payload(bytes: span<view uint8>, cipher: zip_cipher?, scratch: byte_array) {
+    friend(zip_entry_output_stream) private fun payload(bytes: span<view byte>, cipher: zip_cipher?, scratch: byte[]) {
         if (cipher == null) {
             this.send(bytes)
             return
@@ -274,7 +275,7 @@ class basic_zip_output_stream<Output> {
     /** Consume one input to EOF. Reserve ZIP64 sizes for unbounded input. */
     fun add_stream<Input>(name: string, input: Input, method: zip_method = zip_method.deflate, level: int = -1, comment: string = "", modified: int64 = -1, permissions: int = -1, size: usize? = null, password: string? = null) {
         val stream = this.entry(name, method, level, comment, modified, permissions, size, password)
-        val src = byte_array(65536)
+        val src = byte[](65536)
         while (true) {
             this.progress.check()
             val n = read(input, src.writable)
@@ -309,7 +310,7 @@ class basic_zip_output_stream<Output> {
         var cipher: zip_cipher? = null
         if (secret != null && encrypt) cipher = this.begin_encryption(secret)
         val bytes = item.packed()
-        val scratch = byte_array(cipher == null ? 0 : 65536)
+        val scratch = byte[](cipher == null ? 0 : 65536)
         for (var pos: usize = 0; pos < bytes.length; pos += 65536) {
             val left = bytes.length - pos
             this.payload(bytes.subspan(pos, left < 65536 ? left : 65536 as usize), cipher, scratch)
@@ -330,7 +331,7 @@ class basic_zip_output_stream<Output> {
 
 class zip_input(val entry: zip_entry) : input_stream {
     private mut var position: usize = 0
-    fun read_some(dst: span<uint8>): io_result {
+    fun read_some(dst: span<byte>): io_result {
         val bytes = this.entry.packed()
         val left = bytes.length - this.position
         val count = left < dst.length ? left : dst.length
@@ -370,9 +371,9 @@ class zip_entry_output_stream<Output> : output_stream {
     private val start: usize
     private val cipher: zip_cipher?
     private val progress: zip_progress
-    private val scratch: byte_array
-    private val dst: byte_array
-    private val work: byte_array
+    private val scratch: byte[]
+    private val dst: byte[]
+    private val work: byte[]
     private mut var codec: compressor
     private mut var crc: uint32 = 0xffffffff
     private mut var state = zip_entry_state.open
@@ -387,14 +388,14 @@ class zip_entry_output_stream<Output> : output_stream {
         this.start = start
         this.cipher = cipher
         this.progress = progress
-        this.scratch = byte_array(cipher == null ? 0 : 65536)
+        this.scratch = byte[](cipher == null ? 0 : 65536)
         val compressed = record.method == zip_method.deflate
-        this.dst = byte_array(compressed ? 65536 : 0)
-        this.work = byte_array(compressed ? compression_workspace_size : 0)
+        this.dst = byte[](compressed ? 65536 : 0)
+        this.work = byte[](compressed ? compression_workspace_size : 0)
         this.codec = compressor(compression_format.raw_deflate, level)
     }
 
-    private fun encode(chunk: span<view uint8>, finalizing: bool) {
+    private fun encode(chunk: span<view byte>, finalizing: bool) {
         if (this.record.method == zip_method.stored) {
             if (!chunk.empty()) this.owner.payload(chunk, this.cipher, this.scratch)
             return
@@ -410,7 +411,7 @@ class zip_entry_output_stream<Output> : output_stream {
         }
     }
 
-    friend(basic_zip_output_stream) private fun push(chunk: span<view uint8>) {
+    friend(basic_zip_output_stream) private fun push(chunk: span<view byte>) {
         if (this.state != zip_entry_state.open) throw zip_error.invalid_state
         this.state = zip_entry_state.writing
         this.progress.check()
@@ -425,7 +426,7 @@ class zip_entry_output_stream<Output> : output_stream {
         this.state = zip_entry_state.open
     }
 
-    fun write_some(src: span<view uint8>): io_result {
+    fun write_some(src: span<view byte>): io_result {
         if (this.state != zip_entry_state.open) return io_result(0, -1)
         val n = src.length < 65536 ? src.length : 65536 as usize
         try {
@@ -468,7 +469,7 @@ class zip_entry_output_stream<Output> : output_stream {
         record.packed = this.owner.offset() - this.start
         val wide = record.wide
         if (!wide && record.packed >= 0xffffffff) throw zip_error.limit_exceeded
-        val trailer = byte_array(wide ? 24 : 16)
+        val trailer = byte[](wide ? 24 : 16)
         put32(trailer, 0, 0x08074b50)
         put32(trailer, 4, record.crc as usize)
         if (wide) {

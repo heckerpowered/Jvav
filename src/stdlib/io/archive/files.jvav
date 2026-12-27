@@ -1,6 +1,7 @@
 // jvav:target desktop
 namespace std.io.archive
 
+import std.memory.buffer
 import std.collections
 import std.io
 import std.io.compression
@@ -15,29 +16,34 @@ import std.io.file.device
 import std.io.filesystem.device
 import std.memory
 
-fun zip_bytes(data: byte_array): zip_storage = zip_storage(data)
+fun zip_bytes(data: byte[]): zip_storage = zip_storage(data)
 
 class zip_storage {
     private val owner: file_mapping?
-    private val memory: byte_array?
+    private val memory: byte[]
+    private val mapped: span<view byte>
     val length: usize get() = this.bytes.length
-    val bytes: span<view uint8>
+    val bytes: span<view byte> get() {
+        if (this.owner == null) return this.memory.bytes
+        return this.mapped
+    }
 
-    zip_storage(data: byte_array) {
+    zip_storage(data: byte[]) {
         this.memory = data
         this.owner = null
-        this.bytes = data.bytes
+        unsafe { this.mapped = span<view byte>(null, 0) }
     }
 
     zip_storage(input: fs_descriptor) {
-        this.memory = null
+        this.memory = byte[](0)
         var data: uint8* = null
         var length: usize = 0
         var status = 0
         unsafe {
             this.owner = jvav_map_descriptor(input.borrow(), &data, &length, &status)
             if (status != 0) throw file_error.mapping_failed
-            this.bytes = span<view uint8>(data, length)
+            check_mapping_storage(data, length)
+            this.mapped = span<view byte>(data, length)
         }
     }
 }
@@ -68,7 +74,7 @@ private fun stage_tree(archive: zip_archive, root: fs_descriptor, prefix: string
         val attrs = zip_metadata(base)
         archive.add(prefix, "".as_bytes(), zip_method.stored, modified: attrs.modified, permissions: attrs.permissions)
     }
-    val buffer = byte_array(16384)
+    val buffer = byte[](16384)
     while (true) {
         val n = native_entries(base, buffer)
         if (n == 0) return
@@ -106,7 +112,7 @@ class zip_destination {
     val output: output_file
 
     zip_destination(parent: fs_descriptor, name: string) {
-        val suffix = byte_array(16)
+        val suffix = byte[](16)
         zip_salt(suffix.writable)
         this.parent = parent
         this.temporary = ".jvav-" + hex_encoding.encode(suffix.bytes)
@@ -146,7 +152,7 @@ private fun prepare_file(item: zip_entry, level: int): zip_entry {
     if (!item.pending || item.method == zip_method.stored) return item
     val data = item.packed()
     val packed = zip_deflate(data, level)
-    return zip_entry(item.name, item.method, item.size, packed.length, ~update_crc(0xffffffff, data), zip_bytes(packed), 0, null, item.comment, item.modified, item.permissions)
+    return zip_entry(item.name, item.method, item.size, packed.size(), ~update_crc(0xffffffff, data), zip_bytes(packed), 0, null, item.comment, item.modified, item.permissions)
 }
 
 private fun worker_file(job: mutex<zip_entry>, level: int): zip_entry {
@@ -167,7 +173,7 @@ fun zip_archive.save(destination: string, level: int = -1, password: string? = n
     if (workers < 1 || workers > 256) throw thread_error.invalid_argument
     if (level < -1 || level > 9) throw compression_error.invalid_level
     val target = path(destination)
-    val file = zip_destination(fs_descriptor(working_directory, target.parent, fs_access.directory), target.name)
+    val file = zip_destination(fs_descriptor(working_directory, target.parent_text, fs_access.directory), target.name)
     val writer = zip_output_stream<output_file>(file.output, password, zip64, progress)
     var at: usize = 0
     while (at < this.count) {

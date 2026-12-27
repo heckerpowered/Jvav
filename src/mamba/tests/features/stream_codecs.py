@@ -94,17 +94,19 @@ fun main(): int {
     constexpr val size = binary.size_of<header>()
     constexpr { assert(size == 7) }
     val a = binary.encode(h, endian: endian.big)
-    if (a.length != 7 || a.bytes[2] != 2 || a.bytes[5] != 4) return 2
+    if (a.length != 7 || a[2] != 2 || a[5] != 4) return 2
+    val buffer = byte[](7)
+    if (binary.encode_into(buffer, h, endian: endian.big) != 7 || buffer[2] != 2 || buffer[5] != 4) return 11
     val p = packet(h, -128, "猫")
     val b = binary.encode(p)
-    if (b.length != 15 || b.bytes[1] != 2 || b.bytes[11] != 3) return 3
-    val q = binary.decode<packet>(b.bytes)
+    if (b.length != 15 || b[1] != 2 || b[11] != 3) return 3
+    val q = binary.decode<packet>(b)
     if (q.id != -128 || q.h.length != 1024 || q.text != "猫") return 4
-    try { discard binary.decode<packet>(b.bytes.subspan(0, 14)); return 5 } catch (binary_error.truncated) {}
-    try { discard binary.decode<packet>(b.bytes, limits: decode_limits(max_bytes: 9)); return 6 } catch (binary_error.byte_limit) {}
+    try { discard binary.decode<packet>(span<view byte>(b).subspan(0, 14)); return 5 } catch (binary_error.truncated) {}
+    try { discard binary.decode<packet>(b, limits: decode_limits(max_bytes: 9)); return 6 } catch (binary_error.byte_limit) {}
     val c = binary.encode(varint(-1))
-    if (c.length != 1 || c.bytes[0] != 1) return 7
-    if (binary.decode_varint<int>(c.bytes) != -1) return 8
+    if (c.length != 1 || c[0] != 1) return 7
+    if (binary.decode_varint<int>(c) != -1) return 8
     val output = memory_buffer(128)
     binary.write(output, p)
     binary.write(output, h)
@@ -123,10 +125,10 @@ fun main(): int {
     val bad: uint8[2] = {0x80,0}
     try { discard binary.decode_varint<uint64>(span<view uint8>(bad)); return 1 } catch (binary_error.invalid_value) {}
     val data = binary.encode(varint(int64.min_value))
-    if (binary.decode_varint<int64>(data.bytes) != int64.min_value) return 2
+    if (binary.decode_varint<int64>(data) != int64.min_value) return 2
     val high = binary.encode(varint(uint64.max_value))
-    if (binary.decode_varint<uint64>(high.bytes) != uint64.max_value) return 3
-    try { discard binary.decode_varint<int>(high.bytes); return 4 } catch (binary_error.invalid_value) {}
+    if (binary.decode_varint<uint64>(high) != uint64.max_value) return 3
+    try { discard binary.decode_varint<int>(high); return 4 } catch (binary_error.invalid_value) {}
     try { discard json.parse("[[],[]]", limits: decode_limits(max_elements: 1)); return 5 } catch (json_error.element_limit) {}
     try { discard json.parse("[[]]", limits: decode_limits(max_depth: 1)); return 6 } catch (json_error.depth_limit) {}
     try { discard json.parse("123", limits: decode_limits(max_bytes: 2)); return 7 } catch (json_error.byte_limit) {}
@@ -141,13 +143,21 @@ fun main(): int {
     val local = ipv4(127, 0, 0, 1)
     if (local.to_string() != "127.0.0.1") return 1
     val remote = ipv6(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)
-    if (!remote.is_ipv6() || remote.packed.bytes[2] != 13 || remote.packed.bytes[3] != 184) return 2
-    if (ip_address.parse("::1").packed.bytes[15] != 1) return 3
+    val address = remote.packed
+    if (!remote.is_ipv6() || address.length != 16 || address[2] != 13 || address[3] != 184) return 2
+    val loopback = ip_address.parse("::1").packed
+    if (loopback.length != 16 || loopback[15] != 1) return 3
     if (ip_endpoint(remote, 8080).port != 8080) return 4
     try { discard ipv4(1, 256, 3, 4); return 5 } catch (network_error.invalid_host) {}
     try { discard ip_endpoint(local, 65536); return 6 } catch (network_error.invalid_port) {}
     try { discard ip_address.parse("example.com"); return 7 } catch (network_error.invalid_host) {}
     if (host_name("example.com").name != "example.com") return 8
+    if (remote.to_string() != "2001:0db8:0000:0000:0000:0000:0000:0001") return 9
+    if (ipv4(0, 9, 100, 255).to_string() != "0.9.100.255") return 10
+    if (ipv6(65535, 0, 1, 0xabcd, 10, 15, 16, 255).to_string() != "ffff:0000:0001:abcd:000a:000f:0010:00ff") return 11
+    try { discard ipv4(0, 0, -1, 255); return 12 } catch (network_error.invalid_host) {}
+    try { discard ipv6(0, 0, 0, 65536, 0, 0, 0, 0); return 13 } catch (network_error.invalid_host) {}
+    try { discard ipv6(0, 0, 0, 0, 0, 0, 0, -1); return 14 } catch (network_error.invalid_host) {}
     return 0
 }
 """)
@@ -184,7 +194,7 @@ async fun main(): awaitable<int> {
     if (!input.print("hello")) return 1
     if (await output.transmit_at_most_async(input, 3) != 3 || input.cursor != 3) return 2
     if (await output.transmit_async(input) != 2) return 3
-    val data = byte_array(5)
+    val data = byte[](5)
     await output.read_exactly_async(data)
     if (data.as_string() != "hello") return 4
     output.rewind()
@@ -219,7 +229,7 @@ fun main(): int {
     val empty = json.encode(person(1))
     if (empty != "{\"id\":1}" || !json.decode<person>(empty).name.empty()) return 3
     val bytes = binary.encode(value)
-    if (bytes.length != 8 || binary.decode<person>(bytes.bytes).name != "Amy") return 4
+    if (bytes.length != 8 || binary.decode<person>(bytes).name != "Amy") return 4
     return 0
 }
 """)
@@ -231,12 +241,12 @@ struct message(val h: header, [binary_field(max_length: 3)] val text: string)
 fun main(): int {
     val h = header(2,1024)
     val data = binary.encode(message(h,"猫"))
-    if (data.length != 10 || data.bytes[1] != 2 || data.bytes[3] != 4) return 1
-    val decoded = binary.decode<message>(data.bytes)
+    if (data.length != 10 || data[1] != 2 || data[3] != 4) return 1
+    val decoded = binary.decode<message>(data)
     if (decoded.h.kind != 2 || decoded.h.length != 1024 || decoded.text != "猫") return 2
     try { discard binary.encode(message(h, "abcd")); return 3 } catch (binary_error.byte_limit) {}
-    data.writable[6] = 4
-    try { discard binary.decode<message>(data.bytes); return 4 } catch (binary_error.byte_limit) {}
+    data[6] = 4
+    try { discard binary.decode<message>(data); return 4 } catch (binary_error.byte_limit) {}
     return 0
 }
 """)
@@ -251,10 +261,10 @@ fun main(): int {
     data.push_back(3)
     val value = packet(data, 1.5)
     val bytes = binary.encode(value, endian: endian.big)
-    if (binary.size_of(value) != 13 || bytes.bytes[0] != 2 || bytes.bytes[1] != 1 || bytes.bytes[5] != 63) return 1
-    val decoded = binary.decode<packet>(bytes.bytes, endian: endian.big)
+    if (binary.size_of(value) != 13 || bytes.length != 13 || bytes[0] != 2 || bytes[1] != 1 || bytes[5] != 63) return 1
+    val decoded = binary.decode<packet>(bytes, endian: endian.big)
     if (decoded.n != 1.5 || decoded.points[0] != 258 || decoded.points[1] != 3) return 2
-    try { discard binary.decode<packet>(bytes.bytes, limits: decode_limits(max_elements: 2)); return 3 } catch (binary_error.element_limit) {}
+    try { discard binary.decode<packet>(bytes, limits: decode_limits(max_elements: 2)); return 3 } catch (binary_error.element_limit) {}
     return 0
 }
 """)
@@ -264,9 +274,9 @@ import std.serialization.binary
 fun main(): int {
     var data: uint16[2] = {258, 3}
     val bytes = binary.encode(data, endian: endian.big)
-    if (binary.size_of<uint16[2]>() != 4 || bytes.length != 4 || bytes.bytes[0] != 1) return 1
+    if (binary.size_of<uint16[2]>() != 4 || bytes.length != 4 || bytes[0] != 1) return 1
     var result: uint16[2] = {}
-    binary.decode_into(bytes.bytes, span<uint16>(result), endian: endian.big)
+    binary.decode_into(bytes, span<uint16>(result), endian: endian.big)
     if (result[0] != 258 || result[1] != 3) return 2
     return 0
 }
@@ -283,7 +293,7 @@ fun main(): int {
     var c: int8 = 0
     var d: uint16 = 0
     var e: uint8 = 0
-    if (!scan(input, hex(ref a), b, hex(ref c), bin(ref d), oct(ref e))) return 2
+    if (!try_scan(input, hex(ref a), b, hex(ref c), bin(ref d), oct(ref e))) return 2
     if (a != 42 || b != 16 || c != -128 || d != 5 || e != 255) return 3
     if (scan_checked(input, hex(ref a), hex(ref e), b) != -4) return 4
     if (a != 32767 || e != 255 || b != 16) return 5
@@ -299,10 +309,10 @@ fun main(): int {
     val input = memory_buffer(8)
     var address = 0
 """
-    reject(scan + "discard scan(input, hex(address)); return 0 }")
-    reject(scan + "val fixed = 0; discard scan(input, hex(ref fixed)); return 0 }")
-    reject(scan + "discard scan(input, hex(ref address), address); return 0 }", "disjoint")
-    reject(scan + "discard scan(input, bin(ref address), hex(ref address)); return 0 }", "disjoint")
+    reject(scan + "discard try_scan(input, hex(address)); return 0 }")
+    reject(scan + "val fixed = 0; discard try_scan(input, hex(ref fixed)); return 0 }")
+    reject(scan + "discard try_scan(input, hex(ref address), address); return 0 }", "disjoint")
+    reject(scan + "discard try_scan(input, bin(ref address), hex(ref address)); return 0 }", "disjoint")
     run(r"""
 import std.io
 import std.format.integer
@@ -310,6 +320,397 @@ fun main(): int {
     val number = 42
     if (format(hex(number), " ", dec(number)) != "2a 42") return 1
     if (format(uint64.max_value) != "18446744073709551615") return 2
+    return 0
+}
+""")
+
+    run(r"""
+import std.serialization
+import std.serialization.binary
+import std.io
+import std.io.buffer
+import std.memory
+struct header(val code: uint16, val size: uint32)
+class short_writer(val target: byte_buffer, val limit: usize) {
+    fun write_some(data: span<view byte>): io_result {
+        val n = data.length > this.limit ? this.limit : data.length
+        return this.target.write_some(data.subspan(0, n))
+    }
+}
+fun main(): int {
+    val out = memory_buffer(1024)
+    val sink = short_writer(out, 2)
+    binary.write(sink, header(0x1122, 0x33445566), endian.big)
+    if (out.size != 6 || out.bytes[0] != 0x11 || out.bytes[5] != 0x66) return 1
+    val result = binary.read<header>(out, endian.big)
+    if (result.code != 0x1122 || result.size != 0x33445566 || out.cursor != 6) return 2
+    try { binary.write(short_writer(out, 0), 1); return 3 } catch (binary_error.write_failed) {}
+    if (out.size != 6) return 4
+    val state = decode_state()
+    val reader = binary_reader<byte_buffer>(out, decode_limits(), state)
+    val alias = reader
+    out.rewind()
+    if (reader.take<uint16>(endian.big) != 0x1122 || state.offset != 2) return 5
+    if (alias.take<uint32>(endian.big) != 0x33445566 || state.offset != 6) return 6
+    val partial: byte[3] = { 17, 34, 51 }
+    val src = span<view byte>(partial)
+    val limited = decode_state()
+    try { discard binary_reader<span<view byte>>(src, decode_limits(max_bytes: 2), limited).take<uint32>(endian.big); return 7 } catch (binary_error.byte_limit) {}
+    if (limited.offset != 2) return 8
+    val truncated = decode_state()
+    try { discard binary_reader<span<view byte>>(src, decode_limits(), truncated).take<uint32>(endian.big); return 9 } catch (binary_error.truncated) {}
+    if (truncated.offset != 3) return 10
+    return 0
+}
+""")
+
+    run(r"""
+import std.serialization.binary
+import std.io
+import std.io.buffer
+import std.memory
+fun main(): int {
+    val out = memory_buffer(1024)
+    var text = ""
+    for (i in 0..<254) text = text + "z"
+    binary.write(out, text)
+    binary.write(out, text + "x")
+    if (out.size != 513) return 1
+    if (binary.read<string>(out) != text || binary.read<string>(out) != text + "x") return 2
+    var bytes: byte[4] = {}
+    var writer = binary_writer(span<byte>(bytes), false, 0)
+    try { writer.put("hello", endian.little); return 3 } catch (binary_error.truncated) {}
+    if (writer.offset != 4 || bytes[0] != 5 || bytes[3] != 'l') return 4
+    return 0
+}
+""")
+
+    run(r"""
+import std.memory
+import std.serialization.binary
+fun main(): int {
+    val raw: byte[10] = { 0, 255, 254, 253, 252, 1, 2, 3, 4, 0 }
+    val data = span<view byte>(raw)
+    var values: int32[2] = { 0, 1 }
+    val dst = span<int32>(values)
+    try { binary.decode_into(data.subspan(1, 7), dst, endian.big); return 1 } catch (binary_error.truncated) {}
+    if (values[0] != -66052 || values[1] != 1) return 2
+    try { binary.decode_into(data.subspan(1, 9), dst, endian.big); return 3 } catch (binary_error.trailing_data) {}
+    if (values[1] != 0x01020304) return 4
+    binary.decode_into(data.subspan(1, 8), dst)
+    if (values[1] != 0x04030201) return 5
+    return 0
+}
+""")
+
+    run(r"""
+import std.io
+import std.io.buffer
+import std.memory
+import std.memory.buffer
+import std.concurrency.async
+async fun main(): awaitable<int> {
+    val input = memory_buffer(512)
+    if (!input.print("first\r\n\n猫\nfinal\r")) return 1
+    val synced = input.lines().iterator()
+    if (!synced.has_next() || !synced.has_next() || input.cursor != 7) return 2
+    input.bytes[0] = 'X'
+    if (synced.next() != "first") return 3
+    val cursor = input.lines().async_iterator()
+    if (!(await cursor.has_next_async()) || !(await cursor.has_next_async()) || input.cursor != 8) return 4
+    if (cursor.next() != "") return 5
+    if (!(await cursor.has_next_async()) || input.cursor != 12) return 6
+    input.bytes[8] = 0xff
+    if (cursor.next() != "猫") return 7
+    if (!(await cursor.has_next_async()) || cursor.next() != "final\r") return 8
+    if (await cursor.has_next_async()) return 9
+    input.clear()
+    val malformed: byte[5] = { 0xc3, 0x28, 10, 65, 10 }
+    input.write(span<view byte>(malformed))
+    val bad = input.lines().async_iterator()
+    if (!(await bad.has_next_async()) || input.cursor != 3) return 10
+    try { discard bad.next(); return 11 } catch (stream_error.invalid_encoding) {}
+    try { discard bad.next(); return 12 } catch (stream_error.truncated) {}
+    if (!(await bad.has_next_async()) || bad.next() != "A" || (await bad.has_next_async())) return 13
+    input.cursor = input.size + 1
+    try { discard await input.lines().async_iterator().has_next_async(); return 14 } catch (stream_error.read_failed) {}
+    try { discard input.read_to_end(); return 15 } catch (stream_error.read_failed) {}
+    return 0
+}
+""")
+    run(r"""
+import std.io
+import std.io.buffer
+import std.memory
+import std.memory.buffer
+import std.concurrency.async
+async fun main(): awaitable<int> {
+    val input = memory_buffer(512)
+    for (var width: usize = 0; width < 260; width += 1) {
+        input.clear()
+        for (var i: usize = 0; i < width; i += 1) input.bytes[i] = 'A'
+        input.size = width
+        input.write("\r\ntail")
+        val lines = input.lines().iterator()
+        if (!lines.has_next() || lines.next().size() != width || input.cursor != width + 2) return 1
+        val tail = await input.read_to_end_async()
+        if (tail.as_string() != "tail" || input.remaining() != 0) return 2
+        input.rewind()
+        for await (line in input.lines()) {
+            if (line.size() != width) return 3
+            break
+        }
+        if (input.cursor != width + 2) return 4
+    }
+    val src = memory_buffer(16)
+    src.write("12345")
+    val data = src.read_to_end()
+    src.clear()
+    src.write("abc")
+    try { discard await src.read_at_least_async(data, 6); return 5 } catch (stream_error.invalid_size) {}
+    if (src.cursor != 0) return 6
+    try { await src.read_exactly_async(data); return 7 } catch (stream_error.truncated) {}
+    if (src.cursor != 3 || data.as_string() != "abc45") return 8
+    src.rewind()
+    val dest = memory_buffer(1)
+    try { discard await dest.transmit_exactly_async(src, 3); return 9 } catch (stream_error.write_failed) {}
+    if (dest.size != 1 || src.cursor != 3) return 10
+    try { discard await dest.transmit_exactly_async(src, 1); return 11 } catch (stream_error.truncated) {}
+    return 0
+}
+""")
+
+    run(r"""
+import std.io
+import std.io.buffer
+import std.memory
+import std.memory.buffer
+import std.concurrency.async
+async fun main(): awaitable<int> {
+    val src = memory_buffer(32770)
+    val dst = memory_buffer(16385)
+    for (var i: usize = 0; i < src.bytes.length; i += 1) src.bytes[i] = i as byte
+    src.size = 32770
+    val short = dst.transmit_exactly(src, 32770)
+    if (short.bytes != 16385 || short.error != -5 || short.offset != 1 || short.pending != 16383) return 1
+    if (src.cursor != 32768 || dst.size != 16385 || dst.bytes[16384] != 0) return 2
+    dst.clear()
+    if (await dst.transmit_at_most_async(src, 32) != 2 || src.remaining() != 0 || dst.bytes[1] != 1) return 3
+    src.cursor = 32768
+    try { discard await dst.transmit_exactly_async(src, 3); return 4 } catch (stream_error.truncated) {}
+    if (dst.size != 4 || src.cursor != src.size) return 5
+    val part = memory_buffer(8)
+    part.write("ab")
+    val more = part.transmit_exactly(part, 4)
+    if (more.error != 0 || more.bytes != 4 || part.cursor != 4 || part.size != 6) return 6
+    // Give the two windows the same lifetime and overlap by one byte.
+    unsafe {
+        var data: byte* = null
+        val owner = jvav_io_storage(32770, &data)
+        val source = byte_buffer(owner, span<byte>(data, 32770), 0, 32770)
+        val aliased = byte_buffer(owner, span<byte>(data + 1, 32769), 0, 0)
+        for (var i: usize = 0; i < source.bytes.length; i += 1) source.bytes[i] = i as byte
+        if (await aliased.transmit_exactly_async(source, 16385) != 16385) return 7
+        if (aliased.bytes[16384] != 255 || source.cursor != 16385) return 8
+    }
+    return 0
+}
+""")
+
+    run(r"""
+import std.io.buffer
+import std.memory
+import std.memory.buffer
+import std.serialization
+import std.serialization.binary
+[binary_field(endian: endian.big)]
+struct measurement(val kind: uint8, [binary_field(endian: endian.little)] val tag: uint16, val delta: int32, val ratio: float, val stamp: double)
+struct header(val version: uint8, val kind: uint16, val length: uint32)
+struct check(val valid: bool, val length: uint32)
+fun main(): int {
+    val input = memory_buffer(27)
+    binary.write(input, 255 as uint8)
+    val item = measurement(17, 0x3344, -2, 1.5f, -2.5)
+    binary.write(input, item)
+    val h = header(3, 0x1122, 0x33445566)
+    binary.write(input, h, endian.big)
+    if (input.size != 27 || input.bytes[2] != 0x44 || input.bytes[3] != 0x33 || input.bytes[7] != 0xfe || input.bytes[8] != 0x3f) return 1
+    if (binary.read<uint8>(input) != 255) return 2
+    val decoded = binary.read<measurement>(input)
+    if (input.cursor != 20 || decoded.kind != 17 || decoded.tag != 0x3344 || decoded.delta != -2 || decoded.ratio != 1.5f || decoded.stamp != -2.5) return 3
+    val next = binary.read<header>(input, endian.big)
+    if (next.version != 3 || next.kind != h.kind || next.length != h.length || input.cursor != input.size) return 4
+    val encoded = binary.encode(item)
+    val from_bytes = binary.decode<measurement>(encoded.bytes)
+    if (from_bytes.stamp != item.stamp || from_bytes.ratio != item.ratio || from_bytes.tag != item.tag || from_bytes.delta != item.delta) return 5
+
+    val small = memory_buffer(5)
+    try { binary.write(small, h, endian.big); return 6 } catch (binary_error.write_failed) {}
+    if (small.size != 5 || small.bytes[0] != 3 || small.bytes[3] != 0x33 || small.bytes[4] != 0x44) return 7
+    try { discard binary.read<header>(small); return 8 } catch (binary_error.truncated) {}
+    if (small.cursor != 5) return 9
+    small.rewind()
+    try { discard binary.read<header>(small, limits: decode_limits(max_bytes: 5)); return 10 } catch (binary_error.byte_limit) {}
+    if (small.cursor != 5) return 11
+    small.rewind()
+    try { discard binary.read<header>(small, limits: decode_limits(max_elements: 2)); return 12 } catch (binary_error.element_limit) {}
+    if (small.cursor != 3) return 13
+    small.rewind()
+    try { discard binary.read<header>(small, limits: decode_limits(max_depth: 0)); return 14 } catch (binary_error.depth_limit) {}
+    if (small.cursor != 0) return 15
+    try { discard binary.read<check>(small); return 16 } catch (binary_error.invalid_value) {}
+    if (small.cursor != 1) return 17
+    small.cursor = 6
+    try { discard binary.read<header>(small); return 18 } catch (binary_error.read_failed) {}
+    if (small.cursor != 6) return 19
+
+    var dst: byte[3] = {}
+    var writer = binary_writer(span<byte>(dst), false, 0)
+    try { writer.put(0x12345678 as uint32, endian.big); return 20 } catch (binary_error.truncated) {}
+    if (writer.offset != 3 || dst[0] != 0x12 || dst[2] != 0x56) return 21
+    return 0
+}
+""")
+
+    run(r"""
+import std.io.buffer
+import std.memory
+import std.memory.buffer
+import std.serialization
+import std.serialization.binary
+struct narrow(val flag: ubitint(13), val offset: bitint(17), val wide: uint64)
+fun main(): int {
+    val record = narrow(7619, -1234, 0x0123456789abcdef)
+    val encoded = binary.encode(record, endian.big)
+    val result = binary.decode<narrow>(encoded.bytes, endian.big)
+    if (result.flag != record.flag || result.offset != record.offset || result.wide != record.wide) return 1
+    val input = memory_buffer(64)
+    binary.write(input, record, endian.big)
+    if (binary.read<narrow>(input, endian.big).offset != -1234 || input.cursor != encoded.bytes.length) return 2
+
+    val invalid: byte[3] = { 2, 0xc0, 0x80 }
+    val state = decode_state()
+    val reader = binary_reader<span<view byte>>(span<view byte>(invalid), decode_limits(), state)
+    try { discard reader.take<string>(endian.little); return 3 } catch (binary_error.invalid_encoding) {}
+    if (state.offset != 1) return 4
+    input.clear()
+    discard input.write_some(span<view byte>(invalid))
+    val cursor = decode_state()
+    val stream = binary_reader<byte_buffer>(input, decode_limits(), cursor)
+    try { discard stream.take<string>(endian.little); return 5 } catch (binary_error.invalid_encoding) {}
+    if (cursor.offset != 3 || input.cursor != 3) return 6
+
+    var words: uint32[4] = { 0x11111111, 0x22222222, 0x33333333, 0 }
+    unsafe {
+        val bytes = span<view byte>(&words[0] as view void* as view byte*, 12)
+        binary.decode_into(bytes, span<uint32>(words).subspan(1, 3))
+    }
+    if (words[1] != words[0] || words[2] != words[0] || words[3] != words[0]) return 7
+    return 0
+}
+""")
+
+    run(r"""
+import std.io
+import std.io.buffer
+import std.memory
+class source : input_stream {
+    mut var calls = 0
+    fun read_some(dst: span<byte>): io_result {
+        this.calls += 1
+        if (this.calls == 1 && dst.length >= 3) {
+            dst[0] = 65
+            dst[1] = 66
+            dst[2] = 67
+            return io_result(3, -7)
+        }
+        return io_result(0, 0)
+    }
+}
+class sink {
+    mut var calls = 0
+    fun flush(): bool { this.calls += 1; return true }
+}
+fun main(): int {
+    val input = source()
+    val cache = buffered(input)
+    val out = sink()
+    val reader = cache.tie(out)
+    var raw: byte[3] = {}
+    val dst = span<byte>(raw)
+    reader.read_exactly(dst.subspan(0, 1))
+    if (raw[0] != 65 || out.calls != 1 || input.calls != 1) return 1
+    val alias = reader
+    alias.read_exactly(dst.subspan(1, 2))
+    if (raw[1] != 66 || raw[2] != 67 || out.calls != 1 || input.calls != 1) return 2
+    if (alias.read_some(dst.subspan(0, 0)).error != 0 || cache.pending_error != -7) return 3
+    val error = reader.read_some(dst)
+    if (error.bytes != 0 || error.error != -7 || out.calls != 1 || input.calls != 1) return 4
+    try { alias.read_exactly(dst); return 5 } catch (stream_error.truncated) {}
+    if (out.calls != 2 || input.calls != 2) return 6
+    return 0
+}
+""")
+
+    run(r"""
+import std.io
+import std.io.buffer
+import std.memory
+fun main(): int {
+    val source = memory_buffer(260)
+    val bytes = source.bytes
+    for (var n: usize = 0; n <= 256; n += 1) {
+        source.clear()
+        for (var i: usize = 0; i < n; i += 1) bytes[i] = i as byte
+        source.size = n
+        source.read_exactly(bytes.subspan(1, n))
+        if (source.cursor != n) return 1
+        for (var i: usize = 0; i < n; i += 1) {
+            if (bytes[i + 1] != i as byte) return 2
+        }
+        source.cursor = 1
+        source.size = n + 1
+        if (source.read_at_least(bytes.subspan(0, n + 1), n) != n || source.cursor != n + 1) return 3
+        for (var i: usize = 0; i < n; i += 1) {
+            if (bytes[i] != i as byte) return 4
+        }
+        source.rewind()
+        try { source.read_exactly(bytes.subspan(0, n + 2)); return 5 } catch (stream_error.truncated) {}
+        if (source.cursor != n + 1) return 6
+    }
+    return 0
+}
+""")
+
+    run(r"""
+import std.io
+import std.io.buffer
+import std.text
+
+fun main(): int {
+    val sizes: usize[11] = {0, 1, 63, 64, 65, 128, 129, 257, 1024, 64, 2}
+    val token = line_storage()
+    val input = memory_buffer(4096)
+    for (var i: usize = 0; i < sizes.length; i += 1) {
+        val n = sizes[i]
+        val text = "q".repeat(n)
+        for (var k: usize = 0; k < n; k += 1) token.append(113)
+        token.append(13)
+        token.append(10)
+        if (!token.ready() || token.take() != text || token.ready()) return 1
+        if (!input.println(text)) return 2
+    }
+    token.append(0xc2)
+    token.append(10)
+    try { discard token.take(); return 3 } catch (stream_error.invalid_encoding) {}
+    token.append(13)
+    token.end()
+    if (token.take() != "\r") return 4
+    val cursor = input.lines().iterator()
+    for (var i: usize = 0; i < sizes.length; i += 1) {
+        if (!cursor.has_next() || cursor.next() != "q".repeat(sizes[i])) return 5
+    }
+    if (cursor.has_next()) return 6
     return 0
 }
 """)

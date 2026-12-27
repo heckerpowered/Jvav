@@ -2,6 +2,8 @@ namespace std.io
 
 import std.system
 import std.memory
+import std.memory.buffer
+import std.io.buffer
 import std.io.device
 
 /** Reports the number of bytes accepted by a read or write, including any progress before an error. */
@@ -18,7 +20,7 @@ struct io_result {
  * **Returns** For a nonempty destination, zero bytes with no error means end of input. A device
  * can provide `read_some(dst)` or specialize this function.
  */
-nodiscard fun read_some<Input>(input: Input, dst: span<uint8>): io_result where readable_device<Input> =
+nodiscard inline fun read_some<Input>(input: Input, dst: span<byte>): io_result where readable_device<Input> =
     input.read_some(dst)
 
 /**
@@ -27,7 +29,7 @@ nodiscard fun read_some<Input>(input: Input, dst: span<uint8>): io_result where 
  * **Returns** For a nonempty destination, zero bytes with no error means end of input. A device
  * can provide `read_some(dst)` or specialize this function.
  */
-nodiscard fun read_some<stream>(input: stream, dst: span<uint8>): io_result {
+nodiscard fun read_some<stream>(input: stream, dst: span<byte>): io_result {
     if (dst.length == 0) return io_result(0, 0)
     unsafe {
         val n = read(input, dst.data, dst.length)
@@ -42,7 +44,7 @@ nodiscard fun read_some<stream>(input: stream, dst: span<uint8>): io_result {
  * Check `bytes` before retrying. It includes data accepted into a device buffer even if flushing
  * later failed. A device can implement `write_some(src)` or specialize this function.
  */
-nodiscard fun write_some<Output>(output: Output, src: span<view uint8>): io_result where writable_device<Output> =
+nodiscard fun write_some<Output>(output: Output, src: span<view byte>): io_result where writable_device<Output> =
     output.write_some(src)
 
 /**
@@ -51,7 +53,7 @@ nodiscard fun write_some<Output>(output: Output, src: span<view uint8>): io_resu
  * Check `bytes` before retrying. It includes data accepted into a device buffer even if flushing
  * later failed. A device can implement `write_some(src)` or specialize this function.
  */
-nodiscard fun write_some<stream>(output: stream, src: span<view uint8>): io_result {
+nodiscard fun write_some<stream>(output: stream, src: span<view byte>): io_result {
     if (src.length == 0) return io_result(0, 0)
     var accepted: usize = 0
     unsafe {
@@ -66,7 +68,7 @@ nodiscard fun write_some<stream>(output: stream, src: span<view uint8>): io_resu
  * **Returns** The number of bytes stored and the error code. Error `-2` means the input ended
  * before the destination was full.
  */
-nodiscard fun read_exact<Input>(input: Input, dst: span<uint8>): io_result {
+nodiscard fun read_exact<Input>(input: Input, dst: span<byte>): io_result {
     var done: usize = 0
     while (done < dst.length) {
         val remaining = dst.length - done
@@ -86,7 +88,7 @@ nodiscard fun read_exact<Input>(input: Input, dst: span<uint8>): io_result {
  * **Returns** The number of bytes accepted and the error code. A write that accepts no remaining
  * bytes fails with `-1`.
  */
-nodiscard fun write_all<Output>(output: Output, src: span<view uint8>): io_result {
+nodiscard fun write_all<Output>(output: Output, src: span<view byte>): io_result {
     var done: usize = 0
     while (done < src.length) {
         val remaining = src.length - done
@@ -116,7 +118,7 @@ struct transmit_result {
     val pending: usize
 }
 
-private fun transfer<Output, Input>(output: Output, input: Input, buffer: span<uint8>,
+private fun transfer<Output, Input>(output: Output, input: Input, buffer: span<byte>,
     limit: uint64, exact: bool): transmit_result {
     if (buffer.length == 0) return transmit_result(0, -1, 0, 0)
     var done: uint64 = 0
@@ -132,7 +134,7 @@ private fun transfer<Output, Input>(output: Output, input: Input, buffer: span<u
         }
         // Expose only initialized bytes and keep the writable span for the next read.
         unsafe {
-            val src = span<view uint8>(buffer.data, part.bytes)
+            val src = span<view byte>(buffer.data, part.bytes)
             val sent = write_all(output, src)
             done += sent.bytes as uint64
             if (sent.error != 0) {
@@ -151,8 +153,10 @@ private fun transfer<Output, Input>(output: Output, input: Input, buffer: span<u
  * The buffer must be separate from both devices. After an output error, write the `pending` bytes
  * at `offset` before reading again.
  */
-nodiscard fun transmit_buffered<Output, Input>(output: Output, input: Input, buffer: span<uint8>): transmit_result =
-    transfer(output, input, buffer, ~(0 as uint64), false)
+nodiscard fun transmit_buffered<Output, Input, Buffer>(output: Output, input: Input, buffer: Buffer): transmit_result {
+    if constexpr (typeof(Buffer) == typeof(byte[])) return transfer(output, input, buffer.writable, uint64.max_value, false)
+    else return transfer(output, input, buffer, uint64.max_value, false)
+}
 
 /**
  * Copies data from `input` to `output` until end of input or an error. The destination is the
@@ -161,8 +165,11 @@ nodiscard fun transmit_buffered<Output, Input>(output: Output, input: Input, buf
  * Both devices remain open. Flush the output separately if needed.
  */
 nodiscard fun transmit_to_end<Output, Input>(output: Output, input: Input): transmit_result {
-    var buffer: uint8[16384] = {}
-    return transmit_buffered(output, input, span<uint8>(buffer))
+    if constexpr (typeof(Input) == typeof(byte_buffer) && typeof(Output) == typeof(byte_buffer)) {
+        return transfer_count(output, input, uint64.max_value, false)
+    }
+    var buffer: byte[16384] = {}
+    return transmit_buffered(output, input, span<byte>(buffer))
 }
 
 /**
@@ -170,14 +177,21 @@ nodiscard fun transmit_to_end<Output, Input>(output: Output, input: Input): tran
  * ends early.
  */
 nodiscard fun transmit_exactly<Output, Input>(output: Output, input: Input, count: uint64): transmit_result {
-    var buffer: uint8[16384] = {}
-    return transfer(output, input, span<uint8>(buffer), count, true)
+    return transfer_count(output, input, count, true)
 }
 
 /** Stop at count bytes or normal end of input, whichever comes first. */
 nodiscard fun transmit_at_most<Output, Input>(output: Output, input: Input, count: uint64): transmit_result {
-    var buffer: uint8[16384] = {}
-    return transfer(output, input, span<uint8>(buffer), count, false)
+    return transfer_count(output, input, count, false)
+}
+
+private inline fun transfer_count<Output, Input>(output: Output, input: Input, count: uint64, exact: bool): transmit_result {
+    if constexpr (typeof(Input) == typeof(byte_buffer) && typeof(Output) == typeof(byte_buffer)) {
+        val copied = input.transfer_to(output, count, exact)
+        if (copied.has_value) return transmit_result(copied ?: 0, 0, 0, 0)
+    }
+    var buffer: byte[16384] = {}
+    return transfer(output, input, span<byte>(buffer), count, exact)
 }
 
 /** Snapshot the remaining byte count before the first read. */

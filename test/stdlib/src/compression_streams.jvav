@@ -6,6 +6,8 @@ import std.io.compression
 import std.memory
 import std.memory.buffer
 import std.testing
+import std.concurrency.async
+import std.text.encoding
 
 class short_device(val storage: byte_buffer) {
     mut var fail_next = false
@@ -71,7 +73,7 @@ fun directional_stream_factories_round_trip_all_formats() {
     gzip.finish()
     val input: decompression_input_stream<byte_buffer> = gzip_input_stream(target)
     var number = 0
-    assert_true(input.scan(number) && number == 123)
+    assert_true(input.try_scan(number) && number == 123)
     target.clear()
     val zlib = zlib_output_stream(target)
     zlib.write("abc".as_bytes())
@@ -82,4 +84,59 @@ fun directional_stream_factories_round_trip_all_formats() {
     raw.write("def".as_bytes())
     raw.finish()
     assert_true(raw_deflate_input_stream(target).read_to_end().as_string() == "def")
+}
+
+enum callback_error { stop }
+
+[test]
+fun scoped_encoders_finish_on_normal_exit_only() {
+    val source = encode_utf8("hello")
+    val output = memory_buffer(256)
+    gzip_to(output) { this.write(source) }
+    assert_true(gzip_input_stream(output).read_to_end().as_string() == "hello")
+    val target = memory_buffer(256)
+    compress_to(target) { println(42) }
+    assert_true(decompress_from(target).read_to_end().as_string() == format(42, '\n'))
+    val partial = memory_buffer(256)
+    try { gzip_to(partial) { this.write(source); throw callback_error.stop }; fail() }
+    catch (callback_error.stop) {}
+    try { discard gzip_input_stream(partial).read_to_end(); fail() } catch (stream_error.read_failed) {}
+    try { gzip_to(memory_buffer(1)) {}; fail() } catch (stream_error.write_failed) {}
+}
+
+[test]
+fun owned_bytes_compose_and_invalid_utf8_is_catchable() {
+    val data = encode_utf8("hello")
+    assert_true(decompress(compress(data)).as_string() == "hello")
+    val input = memory_buffer(32)
+    input.write(data)
+    val copy = byte[](data.length)
+    input.read_exactly(copy)
+    assert_true(decode_utf8(copy) == "hello")
+    copy.writable[0] = 255
+    try { discard copy.as_string(); fail() } catch (encoding_error.invalid_unicode) {}
+}
+
+var async_checks = 0
+private async fun transfer_checks() {
+    val input = memory_buffer(32)
+    val data = encode_utf8("hello")
+    val packed = memory_buffer(128)
+    await gzip_to_async(packed) { this.write_async(data) }
+    if (gzip_input_stream(packed).read_to_end().as_string() != "hello") return
+    input.write(data)
+    val scratch = byte[](5)
+    val sync = transmit_buffered(memory_buffer(2), input, scratch)
+    input.rewind()
+    val result = await transmit_buffered_async(memory_buffer(2), input, scratch)
+    if (sync.bytes != 2 || sync.pending != 3 || sync.offset != 2 || sync.error == 0) return
+    if (result.bytes != sync.bytes || result.pending != sync.pending || result.offset != sync.offset || result.error != sync.error) return
+    if (decode_utf8(scratch.bytes.subspan(result.offset, result.pending)) != "llo") return
+    async_checks += 1
+}
+
+[test]
+fun buffered_async_transfer_preserves_the_unwritten_suffix() {
+    discard transfer_checks()
+    assert_equals(1, async_checks)
 }

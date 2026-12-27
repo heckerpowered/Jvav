@@ -9,7 +9,7 @@ unsafe noexcept fun jvav_open_file_mapping(path: view uint8*, loading: int, data
         *length = 0
         *status = map_path(path, loading, data, length)
         if (*status != 0 || *length == 0) return null
-        return own_region(*data as void*, *length, unmap_file)
+        return adopt_mapping(data, length)
     }
 }
 
@@ -20,7 +20,18 @@ unsafe noexcept fun jvav_map_descriptor(handle: uintptr, data: uint8**, length: 
         *length = 0
         *status = map_file(handle, 0, data, length)
         if (*status != 0 || *length == 0) return null
-        return own_region(*data as void*, *length, unmap_file)
+        return adopt_mapping(data, length)
+    }
+}
+
+private unsafe noexcept fun adopt_mapping(data: uint8**, length: usize*): object_header* {
+    unsafe {
+        val owner = native_region(*data as void*, *length, unmap_file)
+        if (owner == null) {
+            unmap_file(*data as void*, *length)
+            *data = null
+        }
+        return owner
     }
 }
 
@@ -45,11 +56,21 @@ unsafe noexcept fun jvav_create_file(path: view uint8*, slot: uintptr**, status:
 
 unsafe noexcept fun jvav_adopt_output(handle: uintptr, slot: uintptr**): object_header* {
     unsafe {
-        val owner = allocate_elements(1, sizeof(uintptr), 0)
+        val owner = native_elements(1, sizeof(uintptr), 0)
+        if (owner == null) {
+            var descriptor = handle
+            discard close_file(&descriptor)
+            return null
+        }
         val address = payload(owner) as void* as uintptr*
         *address = handle
+        val region = native_region(owner as void*, 0, release_file)
+        if (region == null) {
+            release_file(owner as void*, 0)
+            return null
+        }
         *slot = address
-        return own_region(owner as void*, 0, release_file)
+        return region
     }
 }
 

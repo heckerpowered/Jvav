@@ -6,7 +6,7 @@ import std.memory.buffer
 import std.testing
 
 private fun round_trip(format: compression_format, level: int) {
-    val input = byte_array(33001)
+    val input = byte[](33001)
     for (var i: usize = 0; i < input.length; i += 1) input.writable[i] = (i * i + i / 16000) as uint8
     val encoded = compress(input.bytes, format, level)
     if (level != 0) assert_true(encoded.length < input.length)
@@ -18,7 +18,7 @@ private fun round_trip(format: compression_format, level: int) {
         fail()
     } catch (compression_error.limit_exceeded) {}
     try {
-        discard decompress(encoded.bytes.subspan(0, encoded.length - 1), format)
+        discard decompress(encoded.bytes.subspan(0, encoded.size() - 1), format)
         fail()
     } catch (compression_error.invalid_input) {}
 }
@@ -32,11 +32,11 @@ fun round_trips_across_blocks_and_checks_exact_limits() {
 
 [test]
 fun zero_length_and_short_destinations() {
-    val empty = byte_array(0)
+    val empty = byte[](0)
     val encoded = compress(empty.bytes)
     val plain = decompress(encoded.bytes, limit: 0)
-    assert_equals(0 as usize, plain.length)
-    val work = byte_array(compression_workspace_size)
+    assert_equals(0 as usize, plain.size())
+    val work = byte[](compression_workspace_size)
     try {
         discard compress(empty.writable, empty.bytes, work.writable)
         fail()
@@ -56,7 +56,7 @@ fun dynamic_alphabet_and_overlapping_matches_across_one_byte_chunks() {
     // A zlib-generated dynamic block expanding to 4096 copies of 'A'.
     val encoded: uint8[28] = {120, 218, 237, 193, 1, 13, 0, 0, 0, 194, 160, 108, 239, 95, 202, 30, 14, 40, 0, 0, 0, 224, 221, 0, 255, 173, 16, 61}
     val input = span<view uint8>(encoded)
-    val history = byte_array(decompression_workspace_size)
+    val history = byte[](decompression_workspace_size)
     var decoder = decompressor(compression_format.zlib, 4096)
     var output: uint8[1] = {}
     var read: usize = 0
@@ -79,8 +79,8 @@ fun dynamic_alphabet_and_overlapping_matches_across_one_byte_chunks() {
 fun drains_gzip_and_preserves_trailing_input() {
     val raw: string_view = "hello hello hello"
     val input = raw.as_bytes()
-    val work = byte_array(compression_workspace_size)
-    val encoded = byte_array(100)
+    val work = byte[](compression_workspace_size)
+    val encoded = byte[](100)
     var encoder = compressor(compression_format.gzip)
     var read: usize = 0
     var written: usize = 0
@@ -94,7 +94,7 @@ fun drains_gzip_and_preserves_trailing_input() {
         assert_true(part.consumed + part.written > 0)
     }
     val data = encoded.bytes.subspan(0, written + 1)
-    val plain = byte_array(input.length)
+    val plain = byte[](input.length)
     var decoder = decompressor(compression_format.gzip)
     val step = decoder.process(plain.writable, data, work.writable, true)
     assert_true(step.status == compression_status.finished)
@@ -116,7 +116,7 @@ fun drains_gzip_and_preserves_trailing_input() {
 fun raw_end_marker_leaves_the_following_byte_unconsumed() {
     // Six nine-bit literals leave the entire seven-bit end marker buffered.
     val data: uint8[9] = {59, 113, 242, 212, 233, 51, 103, 1, 255}
-    val work = byte_array(decompression_workspace_size)
+    val work = byte[](decompression_workspace_size)
     var decoder = decompressor(compression_format.raw_deflate)
     var out: uint8[6] = {}
     val step = decoder.process(span<uint8>(out), span<view uint8>(data), work.writable, true)
@@ -140,32 +140,32 @@ fun resumes_a_match_across_the_history_wrap_and_current_output() {
         254, 218, 7, 228, 20, 183, 22
     }
     val src = span<view uint8>(data)
-    val work = byte_array(decompression_workspace_size)
-    val first = byte_array(32771)
-    val last = byte_array(449)
+    val work = byte[](decompression_workspace_size)
+    val first = byte[](32771)
+    val last = byte[](449)
     var decoder = decompressor(compression_format.zlib, 33220)
     val a = decoder.process(first.writable, src, work.writable, true)
     assert_true(a.status == compression_status.need_output)
-    assert_equals(first.length, a.written)
+    assert_equals(first.size(), a.written)
     val b = decoder.process(last.writable, src.subspan(a.consumed, src.length - a.consumed), work.writable, true)
     assert_true(b.status == compression_status.finished)
     assert_equals(src.length, a.consumed + b.consumed)
-    assert_equals(last.length, b.written)
-    for (var i: usize = 0; i < b.written; i += 1) assert_equals((97 + (a.written + i) % 11) as uint8, last.bytes[i])
+    assert_equals(last.size(), b.written)
+    for (var i: usize = 0; i < b.written; i += 1) assert_equals((97 + (a.written + i) % 11) as byte, last.bytes[i])
 }
 
 [test]
 fun stored_blocks_stop_at_the_limit_before_writing_an_extra_byte() {
-    val input = byte_array(8193)
+    val input = byte[](8193)
     for (var i: usize = 0; i < input.length; i += 1) input.writable[i] = 255
     val encoded = compress(input.bytes, level: 0)
-    val output = byte_array(input.length)
+    val output = byte[](input.length)
     var decoder = decompressor(compression_format.zlib, 8192)
     val result = decoder.decode_all(output.writable, encoded.bytes)
     assert_true(result.status == compression_status.limit_exceeded)
     assert_equals(8192 as usize, result.written)
-    assert_equals(255 as uint8, output.bytes[8191])
-    assert_equals(0 as uint8, output.bytes[8192])
+    assert_equals(255 as byte, output.bytes[8191])
+    assert_equals(0 as byte, output.bytes[8192])
 }
 
 private fun reject(data: span<view uint8>) {
@@ -188,4 +188,92 @@ fun rejects_reserved_blocks_bad_lengths_impossible_distances_and_truncated_trees
     reject(span<view uint8>(bad_distance))
     reject(span<view uint8>(incomplete))
     reject(span<view uint8>(oversubscribed))
+}
+
+[test]
+fun stored_blocks_have_exact_boundaries_and_use_unaligned_storage() {
+    val lengths: usize[6] = {0, 1, 16383, 16384, 16385, 32768}
+    val work = byte[](compression_workspace_size + 1)
+    for (n in lengths) {
+        val data = byte[](n)
+        for (var i: usize = 0; i < n; i += 1) data.writable[i] = (i * 37) as byte
+        val blocks: usize = n == 0 ? 1 : (n + 16383) / 16384
+        val stored = compress(data.bytes, compression_format.gzip, 0)
+        assert_equals(n + 18 + blocks * 5, stored.size())
+        val output = byte[](stored.size() + 2)
+        val written = compress(output.writable.subspan(1, stored.size()), data.bytes, work.writable.subspan(1, compression_workspace_size), compression_format.gzip, 0)
+        assert_equals(stored.size(), written)
+        assert_equals(0 as byte, output.bytes[0])
+        assert_equals(0 as byte, output.bytes[written + 1])
+        val plain = decompress(output.bytes.subspan(1, written), compression_format.gzip, limit: n)
+        assert_equals(n, plain.size())
+        for (var i: usize = 0; i < n; i += 1) assert_equals(data.bytes[i], plain.bytes[i])
+    }
+}
+
+private fun decode_chunks(data: span<view byte>, packed: span<view byte>, input_chunk: usize, output_chunk: usize) {
+    val history = byte[](decompression_workspace_size)
+    val output = byte[](data.length + 2)
+    var decoder = decompressor(compression_format.raw_deflate, data.length)
+    var pos: usize = 0
+    var offset: usize = 0
+    while (true) {
+        val n = packed.length - pos < input_chunk ? packed.length - pos : input_chunk
+        val room = data.length - offset < output_chunk ? data.length - offset : output_chunk
+        val step = decoder.process(output.writable.subspan(offset + 1, room), packed.subspan(pos, n), history.writable, pos + n == packed.length)
+        assert_true(step.consumed <= n && step.written <= room)
+        pos += step.consumed
+        offset += step.written
+        assert_equals(0 as byte, output.bytes[offset + 1])
+        if (step.status == compression_status.finished) break
+        assert_true(step.status == compression_status.need_output || step.status == compression_status.need_input)
+        assert_true(step.consumed != 0 || step.written != 0)
+    }
+    assert_equals(data.length, offset)
+    assert_equals(packed.length - 8, pos)
+    assert_equals(0 as byte, output.bytes[0])
+    for (var i: usize = 0; i < data.length; i += 1) assert_equals(data[i], output.bytes[i + 1])
+}
+
+[test]
+fun match_decoding_resumes_across_both_buffers_without_consuming_the_next_record() {
+    val data = byte[](49183)
+    for (var i: usize = 0; i < data.size(); i += 1) data.writable[i] = ((i % 221) ^ (i / 513)) as byte
+    val encoded = compress(data.bytes, compression_format.raw_deflate, 9)
+    val packed = byte[](encoded.size() + 8)
+    packed.put(0, encoded.bytes)
+    decode_chunks(data.bytes, packed.bytes, 7, 31)
+    decode_chunks(data.bytes, packed.bytes, 8, 257)
+    decode_chunks(data.bytes, packed.bytes, 271, 1021)
+    decode_chunks(data.bytes, packed.bytes, packed.size(), data.size())
+}
+
+[test]
+fun full_eight_bit_alphabet_keeps_the_last_length_and_the_end_marker_distinct() {
+    // The 256 eight-bit codes represent literals 0..253, end (256) and
+    // length three (257). Each literal is followed by a distance-one copy.
+    // Eight trailing bytes also make the final token eligible for lookahead.
+    var packed: byte[58] = {
+        13, 192, 5, 72, 0, 0, 0, 0, 160, 254,
+        255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+        131, 18, 224, 31, 224, 63, 193, 127, 191, 255,
+        18, 254, 1, 252, 243, 255, 23, 240, 239, 15,
+        1, 2, 3, 4, 5, 6, 7, 8
+    }
+    val plain: byte[32] = {
+        0, 0, 0, 0, 1, 1, 1, 1, 65, 65, 65, 65, 253, 253, 253, 253,
+        144, 144, 144, 144, 0, 0, 0, 0, 127, 127, 127, 127, 128, 128, 128, 128
+    }
+    decode_chunks(span<view byte>(plain), span<view byte>(packed), 58, 32)
+    decode_chunks(span<view byte>(plain), span<view byte>(packed), 1, 3)
+    decode_chunks(span<view byte>(plain), span<view byte>(packed), 9, 7)
+
+    // The other bit in the one-symbol distance tree is invalid.
+    packed[33] |= 32
+    var output: byte[32] = {}
+    var decoder = decompressor(compression_format.raw_deflate)
+    val step = decoder.decode_all(span<byte>(output), span<view byte>(packed))
+    assert_true(step.status == compression_status.invalid_input)
+    assert_equals(1 as usize, step.written)
 }

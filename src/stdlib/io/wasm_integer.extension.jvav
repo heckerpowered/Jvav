@@ -1,0 +1,8 @@
+// jvav:target wasm
+namespace std.io
+
+import std.format
+import std.format.integer
+
+/** Format a radix selection using the same digits as std.format. */
+fun wasm_radix_text(item: integer_format): string = format_int(item.value, item.base)

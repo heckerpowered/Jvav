@@ -2,11 +2,12 @@ import std.io
 import std.io.archive
 import std.io.filesystem
 import std.memory
+import std.memory.buffer
 import std.network.websocket
 
 private fun check_external(name: string, password: string): bool {
     val input = file.read_bytes(name)
-    val archive = zip_archive.open(input.bytes, password: password)
+    val archive = zip_archive.open(input, password: password)
     if (archive.count != 4) return false
     if (!archive.find("large")!!.encrypted || !archive.find("small")!!.encrypted) return false
     val large = zip_archive.open_file(name, password: password).find("large")!!.open_stream()
@@ -17,7 +18,7 @@ private fun check_external(name: string, password: string): bool {
     if (archive.find("你好.txt")!!.read().as_string() != "text") return false
     if (archive.find("empty")!!.read().length != 0) return false
     val saved = archive.encode()
-    file.write_bytes(name + ".saved", saved.bytes)
+    file.write_bytes(name + ".saved", saved)
     return true
 }
 
@@ -28,17 +29,17 @@ fun main(): int {
     if (!check_external("aes256.zip", "互操作-012345678901234567890123456789012345678901234567890123456789")) return 3
     val source = file.read_bytes("large")
     val archive = zip_archive()
-    archive.add("large", source.bytes, level: 9)
+    archive.add("large", source, level: 9)
     archive.add("small", "hi".as_bytes(), zip_method.stored)
     archive.add("你好.txt", "text".as_bytes(), level: 0)
     archive.add("empty", "".as_bytes(), zip_method.stored)
     val plain = archive.encode()
-    file.write_bytes("ordinary.zip", plain.bytes)
+    file.write_bytes("ordinary.zip", plain)
     val encrypted = archive.encode(password: "interop")
-    file.write_bytes("encrypted.zip", encrypted.bytes)
+    file.write_bytes("encrypted.zip", encrypted)
     val stream = file.create("stream.zip")
     val input = reader(file.open("large"))
-    val length = source.length
+    val length = source.size()
     zip_to(stream, password: "interop") {
         entry("hello.txt") { println("hello ", 42) }
         entry("payload", size: length) { discard transmit(this, input) }
@@ -48,6 +49,6 @@ fun main(): int {
     mixed.add("first", "one".as_bytes(), password: "first-key")
     mixed.add("second", "two".as_bytes())
     val separate = mixed.encode(password: "second-key")
-    file.write_bytes("mixed.zip", separate.bytes)
+    file.write_bytes("mixed.zip", separate)
     return 0
 }

@@ -1,5 +1,7 @@
+// jvav:target non_wasm
 namespace std.io.archive
 
+import std.cryptography
 import std.cryptography.primitives
 import std.cryptography.primitives.aes
 import std.cryptography.primitives.legacy
@@ -8,25 +10,21 @@ import std.memory.buffer
 
 // WinZip AES (AE-1 and AE-2) defines its own counter layout, KDF and tag.
 // https://www.winzip.com/en/support/aes-encryption/
-class zip_secret(val data: byte_array) {
-    ~zip_secret() { secure_zero(this.data.writable) }
-}
-
-fun zip_password(password: string?): zip_secret? {
+fun zip_password(password: string?): secret_bytes? {
     if (password == null) return null
     if (password.empty()) throw zip_error.password_required
-    return zip_secret(byte_array.copy_from(password.as_bytes()))
+    return secret_bytes.from_utf8(password)
 }
 
 struct zip_mac {
     private var inner: legacy_sha1
     private var outer: legacy_sha1
 
-    zip_mac(key: span<view uint8>) {
+    zip_mac(key: span<view byte>) {
         this.inner = legacy_sha1()
         this.outer = legacy_sha1()
-        var pad: uint8[64] = {}
-        val bytes = span<uint8>(pad)
+        var pad: byte[64] = {}
+        val bytes = span<byte>(pad)
         if (key.length > 64) {
             var hash = legacy_sha1()
             hash.finish(bytes, key)
@@ -34,22 +32,22 @@ struct zip_mac {
             for (var i: usize = 0; i < key.length; i += 1) bytes[i] = key[i]
         }
         for (var i: usize = 0; i < 64; i += 1) bytes[i] ^= 0x36
-        this.inner.block(span<view uint8>(pad))
+        this.inner.block(span<view byte>(pad))
         for (var i: usize = 0; i < 64; i += 1) bytes[i] ^= 0x36 ^ 0x5c
-        this.outer.block(span<view uint8>(pad))
+        this.outer.block(span<view byte>(pad))
         secure_zero(bytes)
     }
 
-    view fun digest(dst: span<uint8>, data: span<view uint8>) {
-        var tag: uint8[20] = {}
+    view fun digest(dst: span<byte>, data: span<view byte>) {
+        var tag: byte[20] = {}
         var first = this.inner
         var last = this.outer
-        first.finish(span<uint8>(tag), data)
-        last.finish(dst, span<view uint8>(tag))
-        secure_zero(span<uint8>(tag))
+        first.finish(span<byte>(tag), data)
+        last.finish(dst, span<view byte>(tag))
+        secure_zero(span<byte>(tag))
     }
 
-    mut fun block(data: span<view uint8>) { this.inner.block(data) }
+    mut fun block(data: span<view byte>) { this.inner.block(data) }
 
     mut fun clear() {
         this.inner.clear()
@@ -59,21 +57,21 @@ struct zip_mac {
 
 // PBKDF2-HMAC-SHA1, 1000 iterations fixed by the ZIP format. The result
 // contains two equally sized keys followed by the two verifier bytes.
-private fun derive(password: zip_secret, salt: span<view uint8>, size: usize): zip_secret {
-    val result = zip_secret(byte_array(size * 2 + 2))
-    val dst = result.data.writable
-    var mac = zip_mac(password.data.bytes)
-    var seed: uint8[20] = {}
-    var block: uint8[20] = {}
-    val input = span<uint8>(seed)
-    val value = span<uint8>(block)
+private fun derive(password: secret_bytes, salt: span<view byte>, size: usize): secret_bytes {
+    val result = secret_bytes.create(size * 2 + 2)
+    val dst = result.writable
+    var mac = zip_mac(password.bytes)
+    var seed: byte[20] = {}
+    var block: byte[20] = {}
+    val input = span<byte>(seed)
+    val value = span<byte>(block)
     for (var i: usize = 0; i < salt.length; i += 1) input[i] = salt[i]
     for (var offset: usize = 0; offset < dst.length; offset += 20) {
-        input[salt.length + 3] = (offset / 20 + 1) as uint8
-        mac.digest(value, span<view uint8>(seed).subspan(0, salt.length + 4))
+        input[salt.length + 3] = (offset / 20 + 1) as byte
+        mac.digest(value, span<view byte>(seed).subspan(0, salt.length + 4))
         val count = dst.length - offset < 20 ? dst.length - offset : 20 as usize
         for (var round = 0; round < 1000; round += 1) {
-            if (round != 0) mac.digest(value, span<view uint8>(block))
+            if (round != 0) mac.digest(value, span<view byte>(block))
             for (var i: usize = 0; i < count; i += 1) dst[offset + i] ^= value[i]
         }
     }
@@ -85,34 +83,34 @@ private fun derive(password: zip_secret, salt: span<view uint8>, size: usize): z
 
 // ZIP numbers the first block one and places its least significant byte first.
 class zip_cipher {
-    private val schedule: zip_secret
+    private val schedule: secret_bytes
     private mut var mac: zip_mac
-    private val tail = byte_array(64)
+    private val tail = byte[](64)
     private mut var used: usize = 0
     private mut var position: usize = 0
-    val verifier: byte_array = byte_array(2)
+    val verifier: byte[] = byte[](2)
 
-    zip_cipher(secret: zip_secret, salt: span<view uint8>) {
+    zip_cipher(secret: secret_bytes, salt: span<view byte>) {
         val size = salt.length * 2
         if (size != 16 && size != 24 && size != 32) throw zip_error.invalid_archive
         val keys = derive(secret, salt, size)
-        this.schedule = zip_secret(byte_array(16 * (size / 4 + 7)))
-        this.mac = zip_mac(keys.data.bytes.subspan(size, size))
-        this.verifier.put(0, keys.data.bytes.subspan(size * 2, 2))
-        if (!aes_expand_key(this.schedule.data.writable, keys.data.bytes.subspan(0, size))) throw zip_error.invalid_archive
+        this.schedule = secret_bytes.create(16 * (size / 4 + 7))
+        this.mac = zip_mac(keys.bytes.subspan(size, size))
+        this.verifier.put(0, keys.bytes.subspan(size * 2, 2))
+        if (!aes_expand_key(this.schedule.writable, keys.bytes.subspan(0, size))) throw zip_error.invalid_archive
     }
 
     ~zip_cipher() { this.mac.clear() }
 
-    fun transform(dst: span<uint8>, src: span<view uint8>) {
-        var counter: uint8[16] = {}
-        var block: uint8[16] = {}
-        val mask = span<uint8>(block)
+    fun transform(dst: span<byte>, src: span<view byte>) {
+        var counter: byte[16] = {}
+        var block: byte[16] = {}
+        val mask = span<byte>(block)
         var offset: usize = 0
         while (offset < src.length) {
             val index = this.position / 16 + 1
-            for (var i: usize = 0; i < 8; i += 1) counter[i] = (index >> (8 * i)) as uint8
-            if (!aes_encrypt_expanded(mask, this.schedule.data.bytes, span<view uint8>(counter))) throw zip_error.invalid_archive
+            for (var i: usize = 0; i < 8; i += 1) counter[i] = (index >> (8 * i)) as byte
+            if (!aes_encrypt_expanded(mask, this.schedule.bytes, span<view byte>(counter))) throw zip_error.invalid_archive
             val skip = this.position % 16
             val n = 16 - skip < src.length - offset ? 16 - skip : src.length - offset
             for (var i: usize = 0; i < n; i += 1) dst[offset + i] = src[offset + i] ^ mask[skip + i]
@@ -122,7 +120,7 @@ class zip_cipher {
         secure_zero(mask)
     }
 
-    fun authenticate(data: span<view uint8>) {
+    fun authenticate(data: span<view byte>) {
         var offset: usize = 0
         if (this.used != 0) {
             val space = 64 - this.used
@@ -141,37 +139,32 @@ class zip_cipher {
         this.tail.put(0, data.subspan(offset, this.used))
     }
 
-    fun tag(): byte_array {
-        val full = zip_secret(byte_array(20))
-        this.mac.digest(full.data.writable, this.tail.bytes.subspan(0, this.used))
-        return byte_array.copy_from(full.data.bytes.subspan(0, 10))
+    fun tag(): byte[] {
+        val full = secret_bytes.create(20)
+        this.mac.digest(full.writable, this.tail.bytes.subspan(0, this.used))
+        return copy_of(full.bytes.subspan(0, 10))
     }
 }
 
-class zip_protection(val version: usize, val strength: usize, val password: zip_secret?) {
-    val key_size: usize get() = (this.strength + 1) * 8
-    val overhead: usize get() = this.key_size / 2 + 12
-
-    fun verify(packet: span<view uint8>, password: string?, progress: zip_progress): zip_cipher {
-        val secret = zip_password(password) ?: this.password ?: throw zip_error.password_required
-        val salt = this.key_size / 2
-        if (packet.length < this.overhead) throw zip_error.invalid_archive
-        val cipher = zip_cipher(secret, packet.subspan(0, salt))
-        val encrypted = packet.subspan(salt + 2, packet.length - this.overhead)
-        for (var at: usize = 0; at < encrypted.length; at += 65536) {
-            progress.check()
-            val left = encrypted.length - at
-            cipher.authenticate(encrypted.subspan(at, left < 65536 ? left : 65536 as usize))
-        }
-        val verified = constant_time_equal(cipher.verifier.bytes, packet.subspan(salt, 2))
-        val authentic = constant_time_equal(cipher.tag().bytes, packet.subspan(packet.length - 10, 10))
-        if (!verified || !authentic) throw zip_error.authentication_failed
-        return cipher
+fun verify_zip_packet(spec: zip_protection, packet: span<view byte>, password: string?, progress: zip_progress): zip_cipher {
+    val secret = zip_password(password) ?: spec.password ?: throw zip_error.password_required
+    val salt = spec.key_size / 2
+    if (packet.length < spec.overhead) throw zip_error.invalid_archive
+    val cipher = zip_cipher(secret, packet.subspan(0, salt))
+    val encrypted = packet.subspan(salt + 2, packet.length - spec.overhead)
+    for (var at: usize = 0; at < encrypted.length; at += 65536) {
+        progress.check()
+        val left = encrypted.length - at
+        cipher.authenticate(encrypted.subspan(at, left < 65536 ? left : 65536 as usize))
     }
+    val verified = constant_time_equal(cipher.verifier.bytes, packet.subspan(salt, 2))
+    val authentic = constant_time_equal(cipher.tag().bytes, packet.subspan(packet.length - 10, 10))
+    if (!verified || !authentic) throw zip_error.authentication_failed
+    return cipher
 }
 
-fun zip_encrypt(src: span<view uint8>, password: zip_secret): byte_array {
-    val packet = byte_array(src.length + 28)
+fun zip_encrypt(src: span<view byte>, password: secret_bytes): byte[] {
+    val packet = byte[](src.length + 28)
     zip_salt(packet.writable.subspan(0, 16))
     val cipher = zip_cipher(password, packet.bytes.subspan(0, 16))
     packet.put(16, cipher.verifier.bytes)

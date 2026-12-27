@@ -18,8 +18,8 @@ async fun socket_transfer<Buffer>(socket: tcp_socket, data: Buffer, offset: usiz
     return result
 }
 
-fun tcp_socket.read_some_async(data: byte_array, offset: usize, count: usize): awaitable<async_io_result> =
+fun tcp_socket.read_some_async(data: byte[], offset: usize, count: usize): awaitable<async_io_result> =
     socket_transfer(this, data, offset, count, true)
 
-fun tcp_socket.write_some_async(data: byte_array, offset: usize, count: usize): awaitable<async_io_result> =
+fun tcp_socket.write_some_async(data: byte[], offset: usize, count: usize): awaitable<async_io_result> =
     socket_transfer(this, data, offset, count, false)

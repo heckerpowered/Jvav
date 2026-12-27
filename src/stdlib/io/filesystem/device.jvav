@@ -18,11 +18,11 @@ struct file_info(val kind: file_kind, val size: uint64) {
 
 enum fs_access { read, create, overwrite, append, directory, child_directory, metadata, remove_file, remove_directory, rename, mkdir, child_file, private_file, new_directory }
 
-fun checked_path(base: uintptr, name: string_view): byte_array {
+fun checked_path(base: uintptr, name: string_view): byte[] {
     if (name.empty() || name.size() >= 4096) throw file_error.invalid_path
     if (base != working_directory && rooted_name(name)) throw file_error.invalid_path
     for (var i: usize = 0; i < name.size(); i += 1) if (name[i] == 0) throw file_error.invalid_path
-    val bytes = byte_array(name.size() + 1)
+    val bytes = byte[](name.size() + 1)
     bytes.put(0, name.as_bytes())
     return bytes
 }
@@ -54,34 +54,34 @@ class fs_descriptor {
     }
 }
 
-fun read_at(base: uintptr, name: string_view): byte_array {
+fun read_at(base: uintptr, name: string_view): byte[] {
     val source = fs_descriptor(base, name, fs_access.read)
     val handle = source.borrow()
     val info = descriptor_info(handle)
     if (!info.is_file()) throw file_error.not_regular
     if (info.size > (isize.max_value as uint64)) throw file_error.too_large
-    var bytes = byte_array(info.size as usize)
+    var bytes = byte[](info.size as usize)
     var used: usize = 0
     // A descriptor can grow or shrink after stat. Probe for more input before
     // growing the buffer so a stable file needs only one allocation.
     while (true) {
-        if (used == bytes.length) {
-            var probe: uint8[1] = {}
-            if (native_read(handle, span<uint8>(probe)) == 0) break
+        if (used == bytes.size()) {
+            var probe: byte[1] = {}
+            if (native_read(handle, span<byte>(probe)) == 0) break
             if (used > (isize.max_value as usize) / 2) throw file_error.too_large
-            val bigger = byte_array(used < 4096 ? 4096 : used * 2)
+            val bigger = byte[](used < 4096 ? 4096 : used * 2)
             bigger.put(0, bytes.bytes)
             bigger.writable[used] = probe[0]
             used += 1
             bytes = bigger
         }
-        val n = native_read(handle, bytes.writable.subspan(used, bytes.length - used))
+        val n = native_read(handle, bytes.writable.subspan(used, bytes.size() - used))
         if (n == 0) break
         used += n
     }
     source.close()
-    if (used == bytes.length) return bytes
-    return byte_array.copy_from(bytes.bytes.subspan(0, used))
+    if (used == bytes.size()) return bytes
+    return copy_of(bytes.bytes.subspan(0, used))
 }
 
 fun text_at(base: uintptr, name: string_view): string {
@@ -103,7 +103,8 @@ fun mapped_at(base: uintptr, name: string_view): mapped_file {
         if (status == 5) throw file_error.too_large
         if (status != 0) throw file_error.mapping_failed
         source.close()
-        return mapped_file(span<uint8>(data, length), owner)
+        check_mapping_storage(data, length)
+        return mapped_file(span<byte>(data, length), owner)
     }
 }
 
@@ -112,11 +113,12 @@ fun output_at(base: uintptr, name: string_view, access: fs_access): output_file 
     var slot: uintptr* = null
     unsafe {
         val owner = jvav_adopt_output(handle, &slot)
+        check_output_storage(slot)
         return output_file(owner, slot)
     }
 }
 
-fun write_at(base: uintptr, name: string_view, bytes: span<view uint8>, access: fs_access) {
+fun write_at(base: uintptr, name: string_view, bytes: span<view byte>, access: fs_access) {
     val output = output_at(base, name, access)
     var offset: usize = 0
     while (offset < bytes.length) {

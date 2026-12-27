@@ -6,12 +6,12 @@ import std.memory
 import std.memory.buffer
 import std.concurrency.async
 
-using zip_storage = byte_array
-fun zip_bytes(data: byte_array): zip_storage = data
+using zip_storage = byte[]
+fun zip_bytes(data: byte[]): zip_storage = data
 fun zip_map(source: string): zip_storage { throw zip_error.unsupported }
 fun zip_compress(source: string, destination: string, level: int, password: string?, workers: int, progress: zip_progress, zip64: bool) { throw zip_error.unsupported }
 fun zip_extract(source: string, destination: string, password: string?, limit: usize, progress: zip_progress) { throw zip_error.unsupported }
 fun zip_run(op: zip_operation, token: cancellation_token?): awaitable<void> { throw zip_error.unsupported }
 
 // There is no implicit entropy provider on bare metal.
-fun zip_salt(dst: span<uint8>) { throw zip_error.random_failed }
+fun zip_salt(dst: span<byte>) { throw zip_error.random_failed }

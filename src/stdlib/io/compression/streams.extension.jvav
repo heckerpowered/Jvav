@@ -18,8 +18,8 @@ struct compression_operation {
 
 class encoding_buffer {
     val gate = compression_gate()
-    val data = byte_array(16384)
-    private val work = byte_array(compression_workspace_size)
+    val data = byte[](16384)
+    private val work = byte[](compression_workspace_size)
     private mut var codec: compressor
     private mut var end: usize = 0
     private mut var finalizing = false
@@ -48,7 +48,7 @@ class encoding_buffer {
         return count == 0 ? -1 : 0
     }
 
-    fun encode(src: span<view uint8>, finish: bool): io_result {
+    fun encode(src: span<view byte>, finish: bool): io_result {
         this.finalizing = finish
         val step = this.codec.process(this.data.writable, src, this.work.writable, finish)
         this.offset = 0
@@ -82,7 +82,7 @@ class compression_output_stream<Output> : output_stream {
     fun print<T...>(items: view T...): bool = print_to_stream(this, false, items...)
     fun println<T...>(items: view T...): bool = print_to_stream(this, true, items...)
 
-    fun write_some(src: span<view uint8>): io_result {
+    fun write_some(src: span<view byte>): io_result {
         if (!this.buffer.available(false)) return io_result(0, -1)
         val operation = compression_operation(this.buffer.gate)
         while (src.length != 0) {
@@ -109,13 +109,32 @@ class compression_output_stream<Output> : output_stream {
     }
 }
 
-fun compress_to<Output>(output: Output, format: compression_format = compression_format.zlib, level: int = -1): compression_output_stream<Output> =
-    compression_output_stream<Output>(output, format, level)
+using compression_body<Output> = compression_output_stream<Output>.() -> void
+
+/** With a synchronous body, finish only after normal return. An async-only
+ * destination requires finish_async or compress_to_async. Supplying a
+ * synchronous body for it throws write_failed before running the body.
+ * Without a body the caller finishes the stream. The destination stays open. */
+fun compress_to<Output>(output: Output, format: compression_format = compression_format.zlib, level: int = -1, body: compression_body<Output>? = null): compression_output_stream<Output> {
+    val writer = compression_output_stream<Output>(output, format, level)
+    if (body == null) return writer
+    // An async-only writer must not instantiate the synchronous drain.
+    if constexpr (requires { write_some(output, writer.buffer.data.bytes) }) {
+        val run = body!!
+        writer.run()
+        writer.finish()
+        return writer
+    } else throw stream_error.write_failed
+}
+
+fun gzip_to<Output>(output: Output, level: int = -1, body: compression_output_stream<Output>.() -> void) {
+    discard compress_to(output, compression_format.gzip, level, body)
+}
 
 class decoding_buffer {
     val gate = compression_gate()
-    val data = byte_array(16384)
-    private val history = byte_array(decompression_workspace_size)
+    val data = byte[](16384)
+    private val history = byte[](decompression_workspace_size)
     private mut var codec: decompressor
     private mut var offset: usize = 0
     private mut var end: usize = 0
@@ -130,7 +149,7 @@ class decoding_buffer {
     fun refill(): bool = this.status == compression_status.need_input && this.offset == this.end && !this.eof && this.error == 0
 
     fun accept(count: usize, error: int) {
-        if (count > this.data.length) {
+        if (count > this.data.size()) {
             this.status = compression_status.failed
             this.error = -1
             return
@@ -141,7 +160,7 @@ class decoding_buffer {
         this.eof = count == 0
     }
 
-    fun decode(dst: span<uint8>): io_result {
+    fun decode(dst: span<byte>): io_result {
         if (this.status == compression_status.finished) return io_result(0, 0)
         if (this.status != compression_status.need_input && this.status != compression_status.need_output) return io_result(0, -1)
         if (this.offset == this.end && this.error != 0) return io_result(0, this.error)
@@ -155,9 +174,9 @@ class decoding_buffer {
 
     val unread: usize get() = this.end - this.offset
 
-    fun remainder(): byte_array {
+    fun remainder(): byte[] {
         if (this.gate.busy || this.status != compression_status.finished) throw compression_error.invalid_input
-        val bytes = byte_array.copy_from(this.data.bytes.subspan(this.offset, this.end - this.offset))
+        val bytes = copy_of(this.data.bytes.subspan(this.offset, this.end - this.offset))
         this.offset = this.end
         return bytes
     }
@@ -185,9 +204,9 @@ class decompression_input_stream<Input> : input_stream {
     val remaining_input: usize get() = this.status == compression_status.finished ? this.buffer.unread : 0
 
     /** Return any bytes fetched past the member exactly once, before resuming input. */
-    fun take_remaining(): byte_array = this.buffer.remainder()
+    fun take_remaining(): byte[] = this.buffer.remainder()
 
-    fun read_some(dst: span<uint8>): io_result {
+    fun read_some(dst: span<byte>): io_result {
         if (this.buffer.gate.busy) return io_result(0, -1)
         if (dst.length == 0) return io_result(0, 0)
         val operation = compression_operation(this.buffer.gate)

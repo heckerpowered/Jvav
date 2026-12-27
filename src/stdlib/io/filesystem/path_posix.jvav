@@ -1,7 +1,7 @@
 // jvav:target posix
 namespace std.io.filesystem.syntax
 
-fun separator(c: uint8): bool = c == 47
+fun separator(c: byte): bool = c == 47
 fun drive(s: string_view): bool = false
 fun slash(): string = "/"
 fun absolute_root(size: usize): bool = size != 0

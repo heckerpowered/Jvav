@@ -13,8 +13,8 @@ private async fun drain_encoded_async<Output>(output: Output, buffer: encoding_b
     return 0
 }
 
-private async fun encode_async<Output>(output: Output, buffer: encoding_buffer, data: byte_array, offset: usize, count: usize): awaitable<async_io_result> {
-    if (!buffer.available(false) || offset > data.length || count > data.length - offset) return async_io_result(0, -1)
+private async fun encode_async<Output>(output: Output, buffer: encoding_buffer, data: byte[], offset: usize, count: usize): awaitable<async_io_result> {
+    if (!buffer.available(false) || offset > data.size() || count > data.size() - offset) return async_io_result(0, -1)
     val operation = compression_operation(buffer.gate)
     while (count != 0) {
         val error = await drain_encoded_async(output, buffer)
@@ -38,13 +38,13 @@ private async fun finish_encoded_async<Output>(output: Output, buffer: encoding_
     }
 }
 
-private async fun decode_async<Input>(input: Input, buffer: decoding_buffer, data: byte_array, offset: usize, count: usize): awaitable<async_io_result> {
-    if (buffer.gate.busy || offset > data.length || count > data.length - offset) return async_io_result(0, -1)
+private async fun decode_async<Input>(input: Input, buffer: decoding_buffer, data: byte[], offset: usize, count: usize): awaitable<async_io_result> {
+    if (buffer.gate.busy || offset > data.size() || count > data.size() - offset) return async_io_result(0, -1)
     if (count == 0) return async_io_result(0, 0)
     val operation = compression_operation(buffer.gate)
     while (true) {
         if (buffer.refill()) {
-            val received = await input.read_some_async(buffer.data, 0, buffer.data.length)
+            val received = await input.read_some_async(buffer.data, 0, buffer.data.size())
             buffer.accept(received.bytes, received.error)
         }
         val part = buffer.decode(data.writable.subspan(offset, count))
@@ -52,10 +52,20 @@ private async fun decode_async<Input>(input: Input, buffer: decoding_buffer, dat
     }
 }
 
-fun compression_output_stream<Output>.write_some_async<Output>(data: byte_array, offset: usize, count: usize): awaitable<async_io_result> =
+fun compression_output_stream<Output>.write_some_async<Output>(data: byte[], offset: usize, count: usize): awaitable<async_io_result> =
     encode_async(this.output, this.buffer, data, offset, count)
 
 fun compression_output_stream<Output>.finish_async<Output>(): awaitable<void> = finish_encoded_async(this.output, this.buffer)
 
-fun decompression_input_stream<Input>.read_some_async<Input>(data: byte_array, offset: usize, count: usize): awaitable<async_io_result> =
+fun decompression_input_stream<Input>.read_some_async<Input>(data: byte[], offset: usize, count: usize): awaitable<async_io_result> =
     decode_async(this.input, this.buffer, data, offset, count)
+
+/** Await the body before finalizing. Neither failure closes the destination. */
+async fun compress_to_async<Output>(output: Output, format: compression_format = compression_format.zlib, level: int = -1, body: compression_output_stream<Output>.() -> awaitable<void>) {
+    val writer = compress_to(output, format, level)
+    await writer.body()
+    await writer.finish_async()
+}
+
+fun gzip_to_async<Output>(output: Output, level: int = -1, body: compression_output_stream<Output>.() -> awaitable<void>): awaitable<void> =
+    compress_to_async(output, compression_format.gzip, level, body)

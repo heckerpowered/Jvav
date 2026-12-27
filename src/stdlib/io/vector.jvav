@@ -5,12 +5,12 @@ import std.system
 
 /** Native iovec layout. The caller keeps each byte range live throughout the transfer. */
 struct io_vector {
-    val data: view uint8*
+    val data: view byte*
     val length: usize
 }
 
 /** Retains the unsent suffix after a partial flush. The caller holds the stream lock. */
-unsafe fun jvav_stream_retain_output(channel: stream, buffer: span<uint8>, used: usize, sent: usize)
+unsafe fun jvav_stream_retain_output(channel: stream, buffer: span<byte>, used: usize, sent: usize)
     unsafe requires __exclusive(channel) {
     if (sent > used || used > buffer.length) return
     val remaining = used - sent

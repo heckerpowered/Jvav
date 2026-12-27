@@ -4,7 +4,7 @@ namespace std.io
 import std.io.terminal
 import std.system
 
-unsafe fun print_value_nolock<Output, styled_text>(channel: Output, item: styled_text): bool
+unsafe fun print_value_nolock<Output, styled_text>(channel: value Output, item: styled_text): bool
     unsafe requires __exclusive(channel) {
     if constexpr (typeof(Output) == typeof(stream)) return print_value_nolock(channel, try? item.render(channel) ?: item.text)
     else return print_value_nolock(channel, item.text)

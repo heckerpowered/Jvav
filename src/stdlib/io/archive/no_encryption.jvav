@@ -1,0 +1,23 @@
+// jvav:target wasm
+namespace std.io.archive
+
+import std.cryptography
+import std.memory
+
+// The browser target cannot guarantee constant-time native primitives.
+// Reject password requests before writing any entry data.
+fun zip_password(password: string?): secret_bytes? {
+    if (password != null) throw zip_error.unsupported
+    return null
+}
+
+class zip_cipher {
+    val verifier = byte[](0)
+    zip_cipher(secret: secret_bytes, salt: span<view byte>) { throw zip_error.unsupported }
+    fun transform(dst: span<byte>, src: span<view byte>) { throw zip_error.unsupported }
+    fun authenticate(data: span<view byte>) { throw zip_error.unsupported }
+    fun tag(): byte[] = throw zip_error.unsupported
+}
+
+fun verify_zip_packet(spec: zip_protection, packet: span<view byte>, password: string?, progress: zip_progress): zip_cipher = throw zip_error.unsupported
+fun zip_encrypt(src: span<view byte>, password: secret_bytes): byte[] = throw zip_error.unsupported

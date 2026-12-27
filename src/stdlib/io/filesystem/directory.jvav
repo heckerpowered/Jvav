@@ -1,6 +1,7 @@
 // jvav:target desktop
 namespace std.io.filesystem
 
+import std.memory.buffer
 import std.io.filesystem.device
 import std.io.filesystem.syntax
 import std.concurrency.coroutine
@@ -20,7 +21,7 @@ private fun make_directories(base: uintptr, value: string_view) {
     val name = checked_path(base, value)
     try { native_mkdir(base, name) }
     catch (file_error.not_found) {
-        val parent = path(value).parent
+        val parent = path(value).parent_text
         if (parent == value || parent == ".") throw file_error.not_found
         make_directories(base, parent)
         native_mkdir(base, name)
@@ -30,7 +31,7 @@ private fun make_directories(base: uintptr, value: string_view) {
 // Each iteration opens an independent directory cursor. A recursive step
 // resolves one entry against the parent descriptor and refuses final links.
 private fun walk(cursor: fs_descriptor, prefix: string, recursive: bool): generator<directory_entry> {
-    val storage = byte_array(16384)
+    val storage = byte[](16384)
     while (true) {
         val count = native_entries(cursor.borrow(), storage)
         if (count == 0) break
@@ -100,11 +101,13 @@ class directory_handle {
     fun append_file(name: string_view): output_file = output_at(this.descriptor.borrow(), name, fs_access.append)
     fun create_directory(name: string_view) { make_directories(this.descriptor.borrow(), name) }
     fun info(name: string_view): file_info = native_info(this.descriptor.borrow(), checked_path(this.descriptor.borrow(), name))
-    fun read_bytes(name: string_view): byte_array = read_at(this.descriptor.borrow(), name)
+    fun read_bytes(name: string_view): byte[] = read_at(this.descriptor.borrow(), name)
     fun read_text(name: string_view): string = text_at(this.descriptor.borrow(), name)
-    fun write_bytes(name: string_view, data: span<view uint8>) { write_at(this.descriptor.borrow(), name, data, fs_access.overwrite) }
+    fun write_bytes(name: string_view, data: span<view byte>) { write_at(this.descriptor.borrow(), name, data, fs_access.overwrite) }
+    fun write_bytes(name: string_view, data: view byte[]) { this.write_bytes(name, data.bytes) }
     fun write_text(name: string_view, text: string_view) { write_at(this.descriptor.borrow(), name, text.as_bytes(), fs_access.overwrite) }
-    fun append_bytes(name: string_view, data: span<view uint8>) { write_at(this.descriptor.borrow(), name, data, fs_access.append) }
+    fun append_bytes(name: string_view, data: span<view byte>) { write_at(this.descriptor.borrow(), name, data, fs_access.append) }
+    fun append_bytes(name: string_view, data: view byte[]) { this.append_bytes(name, data.bytes) }
     fun append_text(name: string_view, text: string_view) { write_at(this.descriptor.borrow(), name, text.as_bytes(), fs_access.append) }
     fun remove_file(name: string_view) { discard remove_at(this.descriptor.borrow(), name, false, false) }
     fun remove_if_exists(name: string_view): bool = remove_at(this.descriptor.borrow(), name, false, true)

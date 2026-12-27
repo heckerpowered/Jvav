@@ -6,7 +6,7 @@ import std.system
 
 /** Borrows one contiguous byte range until the scatter operation returns. */
 struct io_scatter {
-    val bytes: span<view uint8>
+    val bytes: span<view byte>
 }
 
 /**
@@ -31,7 +31,7 @@ private unsafe fun scatter_stream(channel: stream, parts: span<view io_scatter>,
     if (pos == parts.length) return io_scatter_status(pos, 0, 0)
     if (!jvav_stream_writable(channel)) return io_scatter_status(pos, 0, -1)
     val used = jvav_stream_size(channel)
-    var buffer = span<uint8>(null, 0)
+    var buffer = span<byte>(null, 0)
     if (used != 0) {
         unsafe { buffer = jvav_stream_output_buffer(channel) }
         if (used > buffer.length) return io_scatter_status(pos, 0, -1)

@@ -3,10 +3,11 @@ import std.io
 import std.io.archive
 import std.io.filesystem
 import std.memory
+import std.memory.buffer
 
 class counting_output : output_stream {
     mut var size: usize = 0
-    fun write_some(data: span<view uint8>): io_result {
+    fun write_some(data: span<view byte>): io_result {
         this.size += data.length
         return io_result(data.length, 0)
     }
@@ -50,8 +51,8 @@ async fun main(): awaitable<int> {
     other.add_directory("tree", recursive: false, prefix: "")
     if (other.count != 1) return 5
     val wide = other.encode(zip64: true)
-    val wide_copy = zip_archive.open(wide.bytes)
-    if (wide_copy.entry(0).read().length != file.info("first").size) return 6
+    val wide_copy = zip_archive.open(wide)
+    if (wide_copy.entry(0).read().size() != file.info("first").size) return 6
 
     await zip_archive.compress_async("tree", "encrypted.zip", password: "test", zip64: true)
     await zip_archive.extract_async("encrypted.zip", "secure", password: "test")

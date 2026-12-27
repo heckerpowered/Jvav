@@ -22,7 +22,7 @@ fun supports_ansi(channel: stream): bool {
     unsafe { return channel != stream.input && kernel32.GetConsoleMode(handle(channel), &mode) != 0 && (mode & 4) != 0 }
 }
 fun dimensions(channel: stream): terminal_size {
-    val data = byte_array(sizeof(CONSOLE_SCREEN_BUFFER_INFO))
+    val data = byte[](sizeof(CONSOLE_SCREEN_BUFFER_INFO))
     unsafe {
         val info = data.writable.data as void* as CONSOLE_SCREEN_BUFFER_INFO*
         if (GetConsoleScreenBufferInfo(handle(channel), info) == 0) throw terminal_error.unavailable
