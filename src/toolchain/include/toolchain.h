@@ -101,8 +101,7 @@ namespace jvav {
 
     fs::path tool_directory();
     fs::path compiler();
-    json::object build_executable(const fs::path& root, const fs::path& output, strings command,
-                                  bool debug, bool editor);
+    json::object build_executable(const fs::path& root, const fs::path& output, strings command, bool debug, bool editor, std::string_view subsystem = {});
     std::string environment(const char* name);
     // A zero timeout waits indefinitely. On timeout the child has been terminated and reaped.
     process_result launch(const fs::path& executable, const strings& args, const fs::path& cwd, std::chrono::milliseconds timeout = {});
@@ -112,4 +111,7 @@ namespace jvav {
     std::string command_output(const fs::path& executable, const strings& args, const fs::path& cwd, std::string_view prefix, const strings& variables);
     json::object compiler_report(const strings& args, const fs::path& cwd, bool debug = false, bool link = false);
     std::string output_flag(std::string_view format);
+    constexpr bool managed_output(std::string_view format) {
+        return format == "jvm" || format == "msil" || format == "wasm";
+    }
 }

@@ -23,6 +23,15 @@ namespace {
         }
         const auto cwd = fs::current_path();
         temporary_directory stage;
+        if (args.has("--wasm")) {
+            if (!args.forwarded.empty()) throw usage_error(message(msg::kdj_unexpected_argument, args.forwarded.front()));
+            const auto module = utf8(stage.path() / "script.wasm");
+            const auto command = compiler_command({ "--script", "--emit-wasm", utf8(source), "-o", module });
+            const auto status = launch(compiler(), command, cwd);
+            if (status.code) return status.code;
+            const auto runner = tool_directory() / "jvav-wasm" / "run.mjs";
+            return launch("node", { utf8(runner), module }, cwd).code;
+        }
 #ifdef _WIN32
         const auto program = stage.path() / "script.exe";
 #else

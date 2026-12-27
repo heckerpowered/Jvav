@@ -73,6 +73,7 @@ namespace jvav {
         if (format == "llvm") return "--emit-llvm";
         if (format == "jvm") return "--emit-jvm";
         if (format == "msil") return "--emit-msil";
+        if (format == "wasm") return "--emit-wasm";
         throw usage_error(message(msg::kdj_emit));
     }
 
@@ -140,7 +141,11 @@ namespace jvav {
 
     json::object compiler_report(const strings& args, const fs::path& cwd, bool debug, bool link) {
         report_flag optimizations("MAMBA_DEBUG_OPTIMIZATIONS", debug);
+#ifdef __APPLE__
+        report_flag frameworks("MAMBA_MACHO_FRAMEWORKS", link);
+#else
         report_flag libraries("MAMBA_ELF_LIBRARIES", link);
+#endif
         auto [status, bytes] = capture(compiler(), args, cwd);
         if (status) throw error(message(msg::kdj_report_failed));
         if (bytes.empty()) return {};

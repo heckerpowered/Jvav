@@ -14,7 +14,7 @@ namespace jvav::helicopter {
         if (!result.target.empty()) {
             const auto target = mamba::native_project_target(result.target);
             if (target.os.empty()) throw usage_error(message(msg::llvm_target, result.target));
-            if (result.emit == "jvm" || result.emit == "msil") throw usage_error(message(msg::native_target_option));
+            if (managed_output(result.emit)) throw usage_error(message(msg::native_target_option));
             result.target = target.name();
         }
         return result;
@@ -26,7 +26,7 @@ namespace jvav::helicopter {
     }
 
     std::string build_options::profile() const {
-        const auto platform = emit == "jvm" || emit == "msil" ? emit : mamba::native_project_target(target).name();
+        const auto platform = managed_output(emit) ? emit : mamba::native_project_target(target).name();
         return platform + (release ? "/release" : "/debug") + (product.empty() ? "" : "/" + product);
     }
 

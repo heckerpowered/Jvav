@@ -76,7 +76,7 @@ fun main(): int {
                     throw error(message(msg::lakers_editor_directory));
                 return directory;
             }
-            auto directory = build_directory(root, true) / (options.target.empty() ? host : options.target);
+            auto directory = build_directory(root, true) / (options.emit == "wasm" ? "wasm" : options.target.empty() ? host : options.target);
             ensure_directory(directory);
             directory /= options.release ? "release" : "debug";
             ensure_directory(directory);
@@ -90,6 +90,7 @@ fun main(): int {
             if (kind == "llvm") return ".ll";
             if (kind == "msil") return ".dll";
             if (kind == "jvm") return ".class";
+            if (kind == "wasm") return ".wasm";
             if (os == "android") return ".so";
             if (os == "ios") return ".dylib";
             if (os == "uefi") return ".efi";
@@ -111,6 +112,13 @@ fun main(): int {
             }
         }
 
+        std::string application_subsystem(const helicopter::project& project, const arguments& args) {
+            if (args.has("--subsystem")) return args.get("--subsystem");
+            if (const auto* native = project.description.if_contains("native"))
+                if (const auto* value = native->as_object().if_contains("subsystem")) return text(*value);
+            return {};
+        }
+
         fs::path emit(const helicopter::resolution& graph, strings command, const arguments& args) {
             const auto& project = graph.root;
             const auto& options = graph.build;
@@ -119,7 +127,7 @@ fun main(): int {
             const bool library = product == "library";
             const bool mixed = project.description.at("mixed").as_bool();
             const bool editor = args.has("--launch");
-            if ((editor || args.command == "run") && !options.target.empty() && options.target != mamba::host_project_target.name())
+            if ((editor || args.command == "run") && (managed_output(options.emit) || (!options.target.empty() && options.target != mamba::host_project_target.name())))
                 throw error(message(msg::lakers_target_launch));
             if (library && (editor || args.command == "run"))
                 throw error(message(msg::lakers_library));
@@ -131,13 +139,16 @@ fun main(): int {
             const bool sign = kind == "driver" && (args.has("--test-sign") || configured);
             if (mixed && kind != "executable") throw error(message(msg::lakers_mixed));
             const auto os = mamba::native_project_target(options.target).os;
+            const auto subsystem = kind == "executable" ? application_subsystem(project, args) : std::string{};
+            if (!subsystem.empty() && (os != "windows" || mixed || !mamba::valid_windows_subsystem(subsystem)))
+                throw usage_error(message(msg::windows_subsystem));
             if (kind == "driver" && (os != "windows" || editor)) throw error(message(msg::driver_options));
             append_cpu_features(command, args);
             const auto name = path_from(project.name + suffix(kind, os));
             if (name.empty() || name.has_parent_path() || name == "." || name == "..") throw error(message(msg::lakers_output_name));
             const bool direct = !options.target.empty() && kind == "executable" && !mixed;
             const bool debug = kind != "driver" && !options.release && !args.has("--no-debug") && !(direct && (os == "windows" || os == "uefi"));
-            if (kind != "jvm" && kind != "msil") {
+            if (!managed_output(kind)) {
                 command.push_back(options.release ? "-O2" : "-O0");
                 if (debug) command.push_back("-g");
             }
@@ -149,8 +160,9 @@ fun main(): int {
             const auto program = directory / name;
             json::object result;
             if (kind == "executable" && !mixed && !direct) {
-                result = build_executable(root, output, std::move(command), debug, editor);
+                result = build_executable(root, output, std::move(command), debug, editor, subsystem);
             } else {
+                if (!subsystem.empty()) command.insert(command.end(), {"--subsystem", subsystem});
                 if (kind != "executable") command.push_back(output_flag(kind));
                 command.insert(command.end(), {"-o", utf8(output)});
                 invoke(compiler(), command, root);
@@ -217,6 +229,8 @@ fun main(): int {
                 }
                 if (!native->at("redZone").as_bool()) command.push_back("--no-red-zone");
                 if (!native->at("simd").as_bool()) command.push_back("--no-simd");
+                if (const auto* policy = native->as_object().if_contains("allocationFailure"))
+                    command.insert(command.end(), {"--allocation-failure", text(*policy)});
                 const auto model = text(native->at("codeModel"));
                 if (!model.empty()) command.insert(command.end(), {"--code-model", model});
             }
@@ -321,6 +335,8 @@ fun main(): int {
                     item->graph.build.append_to(command);
                     if (!check) {
                         append_cpu_features(command, args);
+                        const auto subsystem = application_subsystem(item->graph.root, args);
+                        if (!subsystem.empty()) command.insert(command.end(), {"--subsystem", subsystem});
                         command.insert(command.end(), {item->graph.build.release ? "-O2" : "-O0", "-o", utf8(stage / item->name)});
                     }
                     invoke(compiler(), command, item->graph.root.root);
@@ -448,6 +464,7 @@ fun main(): int {
             return {};
         }
         if (artifacts && graph.build.target.empty() && graph.build.emit.empty()) {
+            if (args.has("--subsystem")) throw usage_error(message(msg::windows_subsystem));
             if (graph.root.description.contains("testSign") || graph.root.description.at("kind") == "driver")
                 throw usage_error(message(msg::lakers_sign_driver));
             return build_artifacts(graph, args);

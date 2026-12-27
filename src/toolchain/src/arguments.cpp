@@ -69,7 +69,7 @@ namespace jvav {
             const auto key = arg.substr(0, equal);
             std::string value;
             const bool language_option = key == "--locale" || key == "--language-pack";
-            if (mode == invocation::script && !language_option) {
+            if (mode == invocation::script && !language_option && arg != "--wasm") {
                 if (arg != "--version") throw usage_error(message(msg::unknown_option, key));
                 result.command = "version";
                 return result;

@@ -52,7 +52,7 @@ struct iso9660(val boot: fat16_image) {
         val esp = try this.boot.render(directory)
         val disc = try uefi_iso9660(esp.bytes)
         val output = try file.create(path)
-        val result = unsafe write_all(output, span<view uint8>(disc.bytes.data, disc.length))
+        val result = unsafe write_all(output, span<view byte>(disc.bytes.data, disc.length))
         val status = output.close()
         if (status != 0 || result.error != 0 || result.bytes != disc.length) throw image_error.write_failed
     }
