@@ -21,6 +21,9 @@ def bundled_files(root):
             platforms = re.search(r'foreach\(platform IN ITEMS ([^)]+)\)', cmake)[1]
             for platform in platforms.split():
                 yield from sorted((library / 'system' / platform / 'headers').rglob('*.jvav'))
+        elif name == '${wasm_runtime}':
+            # Runtime support files have no public API.
+            continue
         elif '$' in name:
             raise ValueError(f'Unrecognized module group {name}')
         else:

@@ -533,6 +533,8 @@ html:lang(zh) .capability-heading :is(h2, h3) { line-height: 1.2; letter-spacing
 <script defer src="integer-width.js"></script>
 <link rel="stylesheet" href="mobile.css">
 <link rel="stylesheet" href="corners.css">
+<link rel="stylesheet" href="playground.css">
+<script type="module" src="playground.js"></script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -545,6 +547,7 @@ html:lang(zh) .capability-heading :is(h2, h3) { line-height: 1.2; letter-spacing
         <a href="tutorial/index.html">Language tutorial</a>
         <a href="tutorial/imports/index.html">Standard library</a>
         <a href="reference/index.html">Reference</a>
+        <a data-play href="playground/?lang=en">Playground</a>
         <a href="download/index.html">Download</a>
       </div>
       <a class="navigation-external" href="https://github.com/heckerpowered/Jvav" target="_blank" rel="noopener noreferrer">GitHub <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M7 6h11v11"/></svg><span class="sr-only"> (opens in a new tab)</span></a>
@@ -630,6 +633,7 @@ html:lang(zh) .capability-heading :is(h2, h3) { line-height: 1.2; letter-spacing
       <p class="hero-description">Clear in semantics. Pure in computation. Explicit in effects.</p>
       <div class="hero-actions">
         <a class="button button-primary" href="download/index.html">Download Jvav <span aria-hidden="true">↓</span></a>
+        <a class="text-link" data-play href="playground/?lang=en&amp;example=mandelbrot">Try Jvav <span aria-hidden="true">→</span></a>
         <a class="text-link" href="tutorial/index.html">Start learning <span aria-hidden="true">→</span></a>
       </div>
       <figure class="state-art" id="visual" data-stage="initial" data-renderer="svg" aria-label="An illustration of a state and a computed change">

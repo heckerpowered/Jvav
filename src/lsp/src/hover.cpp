@@ -704,7 +704,9 @@ namespace jvav {
                         code = record.implicit_copy ? "copy struct " : record.is_interface ? "interface " : !record.variants.empty() ? "enum " : record.is_class ? "class " : record.is_union ? "union " : "struct ";
                         code += instance_name(record.local_name(text), it->second);
                     } else if (record.enum_owner.length) {
-                        code = std::string(record.enum_owner.text(text)) + "." + machine_signature(node.span.text(text));
+                        code = record.enum_owner.text(text);
+                        code += '.';
+                        code += machine_signature(node.span.text(text));
                     } else code = machine_signature(node.span.text(text));
                     if (record.is_annotation) code = "annotation " + code;
                     if (entry.incomplete) add_detail(instructions.chinese ? "不完整结构体 · 仅可通过指针使用" : "Incomplete structure · Use through a pointer");

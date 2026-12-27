@@ -80,6 +80,8 @@
 .summary-row { padding: .7rem 0; }
 .summary-row .identifier:has(+ a) { display: block; font-size: .79rem; color: var(--muted); }
 .summary-row small { color: var(--muted); font-size: .78rem; white-space: nowrap; }
+.brief > small { display: block; font: .77rem/1.6 var(--mono); white-space: normal; }
+.brief > small:not(:first-child) { margin-top: .65rem; }
 #results .brief p { margin: 0; font-size: .94rem; line-height: 1.65; }
 .brief > code { font-size: .86rem; line-height: 1.65; color: #575d6a; }
 #results .more { font-size: .93rem; margin-top: .4rem; }

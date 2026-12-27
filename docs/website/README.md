@@ -12,6 +12,14 @@ python3 -m http.server 4173 --bind 127.0.0.1 --directory docs/website
 
 Open [the English homepage](http://127.0.0.1:4173/) or [the Simplified Chinese homepage](http://127.0.0.1:4173/zh/). Serving the directory as the site root lets the browser resolve JavaScript modules and root-relative links.
 
+## Playground
+
+Open [the playground](playground/) directly or use **Try Jvav** on the homepage. The tutorial loads the same editor on demand. A lesson's **Run** button passes the visible source to a same-origin frame. Closing the frame releases its workers. Edited examples stay in memory until you leave the page.
+
+The static distribution lives in `playground/`. To refresh it, build the `mamba_web` target in the compiler checkout as described in `docs/wasm.md`. Copy the **contents** of its `build/web/playground/` directory here, including licenses. Publish the JavaScript and Wasm files together. The site uses no compiler service or npm build step.
+
+When changing tutorial examples or updating the compiler, run the complete examples through that distribution and compare stdout with the adjacent expected output in both languages. Keep the matching code IDs in `playground.js`. Exclude partial listings, intentional diagnostics and examples requiring a separate project or host services.
+
 ## Editing a page
 
 | Page | English | Simplified Chinese |

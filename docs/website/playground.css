@@ -1,0 +1,76 @@
+html:has(dialog[data-playground][open]) { overflow: hidden; }
+dialog[data-playground] {
+  width: min(1160px, 94vw);
+  height: min(760px, 92dvh);
+  max-width: none;
+  max-height: none;
+  margin: auto;
+  padding: 0;
+  background: white;
+  color: var(--ink);
+  border: 0;
+  border-radius: 26px;
+  box-shadow: 0 25px 85px rgb(16 29 57 / 18%);
+  overflow: hidden;
+}
+dialog[data-playground]::backdrop {
+  background: rgb(18 28 48 / 32%);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+dialog[data-playground] > div {
+  display: flex;
+  height: 60px;
+  padding: 0 14px 0 23px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font: 16px/1.3 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+dialog[data-playground] strong { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+dialog[data-playground] button {
+  background: none;
+  color: var(--muted);
+  font: 26px/1 system-ui;
+  padding: 0;
+  flex: 0 0 44px;
+  height: 44px;
+  border: 0;
+  cursor: pointer;
+}
+dialog[data-playground] button:hover { color: var(--ink); }
+dialog[data-playground] > p { position: absolute; inset: 46% 0 auto; text-align: center; color: var(--muted); }
+dialog[data-playground] a { color: var(--accent); }
+dialog[data-playground] iframe { display: block; width: 100%; height: calc(100% - 60px); border: 0; }
+.guide .run-example {
+  display: inline-flex;
+  align-items: center;
+  gap: .4rem;
+  font: 550 .84rem/1.25 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  min-height: 44px;
+  padding: 0 .45rem 0 .75rem;
+  margin-inline-start: auto;
+  border: none;
+  background: none;
+  color: var(--accent);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.guide .run-example::before { content: ""; border: .32rem solid transparent; border-left: .51rem solid currentColor; border-right: 0; }
+.guide .run-example:hover { text-decoration: underline; text-underline-offset: .2em; }
+@media (max-width: 700px), (max-height: 540px) {
+  dialog[data-playground] { width: 100%; height: 100dvh; border-radius: 0; }
+  dialog[data-playground] > div { height: 50px; padding: 0 5px 0 15px; }
+  dialog[data-playground] iframe { height: calc(100% - 50px); }
+}
+
+@media (max-width: 500px) {
+  .hero-actions:has([data-play]) {
+    display: grid;
+    grid-template-columns: auto auto;
+    justify-content: center;
+    justify-items: center;
+    gap: .4rem 1.5rem;
+  }
+  .hero-actions:has([data-play]) > .button { grid-column: 1 / -1; }
+}

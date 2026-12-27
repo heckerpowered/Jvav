@@ -115,6 +115,7 @@
           <div class="code-toolbar"><span>src/main.jvav</span><button class="copy-button" type="button" hidden data-copy="src-compile" aria-label="复制代码"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">复制</span></button></div>
           <pre tabindex="0" aria-label="src/main.jvav"><code id="src-compile"><span class="kw">import</span> std.io
 <span class="kw">import</span> std.meta
+<span class="kw">import</span> std.type_traits
 
 <span class="kw">fun</span> missing&lt;T&gt;(value: T): <span class="type">bool</span> {
     <span class="kw">if</span> <span class="kw">constexpr</span> (is_one_of&lt;T, <span class="type">string</span>, <span class="type">string_view</span>&gt;()) {
@@ -140,7 +141,6 @@
         </dl>
         <h2>要求编译期求值</h2>
         <p><code>value_product&lt;2, 3, 4&gt;()</code> 的尖括号中传入了三个整数。<code>constexpr val</code> 要求编译器算出初始值，所以 <code>count</code> 在编译时就是 24。普通的 <code>val</code> 只限制重新赋值。</p>
-        <p>如果所用的标准库已将类型判断移至 <code>std.type_traits</code>，请在 <code>import std.meta</code> 之后加上 <code>import std.type_traits</code>。</p>
         <a class="source" href="https://github.com/heckerpowered/Jvav/blob/5e115811b6fc38b792de8014d5ffb325eeceaa74/src/stdlib/README.md#template-utilities">查阅标准库 →</a>
         <p class="edition">查阅声明 &nbsp; <a href="../../reference/index.html?module=std.meta"><code>std.meta</code></a> · <a href="../../reference/index.html?module=std.type_traits"><code>std.type_traits</code></a></p>
       <nav class="lesson-pager" aria-label="章节导航">

@@ -754,7 +754,7 @@ namespace mamba::codegen {
             llvm::PassBuilder builder(&target, tuning, std::nullopt, &callbacks);
             if (optimization == llvm_optimization::O3) {
                 const auto& triple = target.getTargetTriple();
-                const bool apple_lse = triple.getArch() == llvm::Triple::aarch64 && triple.isMacOSX() && target.getMCSubtargetInfo().checkFeatures("+lse");
+                const bool apple_lse = triple.getArch() == llvm::Triple::aarch64 && triple.isMacOSX() && mc_table(target.getMCSubtargetInfo()).checkFeatures("+lse");
                 builder.registerVectorizerStartEPCallback([apple_lse](llvm::FunctionPassManager& passes, llvm::OptimizationLevel) {
                     passes.addPass(simplify_bound_updates{});
                     if (apple_lse) passes.addPass(probe_compare_exchange{});
@@ -781,7 +781,7 @@ namespace mamba::codegen {
                 }
                 elide_local_references(module, functions, optimization == llvm_optimization::O3);
                 if (optimization == llvm_optimization::O2 || optimization == llvm_optimization::O3)
-                    optimize_temporary_storage(module, functions, target.getTargetTriple().isX86() && target.getMCSubtargetInfo().checkFeatures("+bmi2"));
+                    optimize_temporary_storage(module, functions, target.getTargetTriple().isX86() && mc_table(target.getMCSubtargetInfo()).checkFeatures("+bmi2"));
                 specialize_class_initializers(module);
                 specialize_counted_loads(module);
                 functions.clear();

@@ -1299,7 +1299,8 @@ namespace mamba::detail {
                     if (type == type_symbol::boolean && result.range.hi != 0) {
                         auto success = values;
                         if (file.expression_for(where)) refine(success, where, true);
-                        std::vector<fact> inputs(std::from_range, integer_entries());
+                        const auto entries = integer_entries();
+                        std::vector<fact> inputs(entries.begin(), entries.end());
                         for (auto& value : inputs) {
                             if (value.origin == none) continue;
                             auto refined = get(success, value.origin);

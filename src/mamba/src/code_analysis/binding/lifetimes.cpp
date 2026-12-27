@@ -182,7 +182,8 @@ namespace mamba::detail {
                 const auto changed = storage(target);
                 if (!changed) return;
                 for (const auto& [owner, dependent] : projections) {
-                    if (owner.root == changed->root && std::ranges::starts_with(owner.fields, changed->fields))
+                    if (owner.root == changed->root && changed->fields.size() <= owner.fields.size() &&
+                        std::equal(changed->fields.begin(), changed->fields.end(), owner.fields.begin()))
                         state.lost.try_emplace(dependent, loss::replaced);
                 }
             }
