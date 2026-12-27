@@ -22,6 +22,10 @@ namespace jvav {
                 if (is_string_view(type)) return "A read-only " + encoding + " slice. The source must stay alive and unchanged while the view is in use.";
                 return "Immutable " + encoding + " text. Indexing reads one code unit. Equality compares the exact encoded contents.";
             }
+            if (type == type_symbol::byte_type) {
+                return chinese ? "表示二进制数据的 8 位无符号整数，取值范围为 `0` 至 `255`。重载和泛型可以区分 `byte`、`uint8` 和 `char8`。" :
+                    "An unsigned 8-bit integer for binary data. Values range from `0` through `255`. Overloads and generics distinguish `byte`, `uint8` and `char8`.";
+            }
             if (is_character(type)) {
                 if (chinese) {
                     auto result = "一个无符号的 UTF-" + std::to_string(integer_width(type)) + " 码元。";
@@ -191,7 +195,7 @@ namespace jvav {
         return entry != std::end(catalog) && entry->english == english ? entry->chinese : english;
     }
 
-    std::string analysis::documentation(std::size_t index, source_span declaration) const {
+    std::string_view analysis::documentation_body(std::size_t index, source_span declaration) const {
         const auto& comments = context.files[index].syntax.lexical.comments;
         const auto next = std::ranges::lower_bound(comments, declaration.offset, {}, &comment_span::offset);
         if (next == comments.begin()) return {};
@@ -206,7 +210,12 @@ namespace jvav {
         prefix = prefix.substr(0, prefix.find_last_not_of(" \t\r\n") + 1);
         // Native fields retain the name span, without the access specifier.
         if (!prefix.empty() && prefix != "val" && prefix != "var" && prefix != "mut var") return {};
-        const auto original = comment_text(comment.substr(3, comment.size() - 5));
+        return comment.substr(3, comment.size() - 5);
+    }
+
+    std::string analysis::documentation(std::size_t index, source_span declaration) const {
+        const auto original = comment_text(documentation_body(index, declaration));
+        if (original.empty()) return {};
         std::string_view text = original;
         if (instructions.chinese && standard_library_source(files[index].uri)) {
             // Ignore soft line breaks in the lookup key, but retain paragraph boundaries.
@@ -358,7 +367,7 @@ namespace jvav {
             if (!owner.empty()) origin = "`" + std::string(owner) + "` · ";
             if (const auto* c = header_at(file, id)) {
                 if (!c->spelling.empty()) {
-                    const auto fence = files[file].uri == cpp_header_uri ? "```cpp\n" : "```c\n";
+                    const auto fence = files[file].uri == objc_header_uri ? "```objective-c\n" : files[file].uri == cpp_header_uri ? "```cpp\n" : "```c\n";
                     description = fence + c->spelling + "\n```";
                 }
                 origin = source_label(c->uri, c->line + 1);
@@ -371,7 +380,7 @@ namespace jvav {
 
         auto use_reference = [&](std::string docs) {
             if (docs.empty()) return;
-            if (description.starts_with("```c\n") || description.starts_with("```cpp\n")) description += "\n\n" + docs;
+            if (description.starts_with("```objective-c\n") || description.starts_with("```c\n") || description.starts_with("```cpp\n")) description += "\n\n" + docs;
             else description = std::move(docs);
         };
 

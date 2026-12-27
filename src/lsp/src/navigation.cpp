@@ -1,10 +1,131 @@
 #include <analysis.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 
 namespace jvav {
     using namespace mamba;
+
+    // A separate binding is cheap for small modules of ordinary functions
+    // and constants. Richer dependencies need the original workspace context.
+    static std::optional<documents> reference_sources(const documents& sources, std::set<std::string_view> needed) {
+        std::multimap<std::string_view, documents::const_iterator> providers;
+        for (auto it = sources.begin(); it != sources.end(); ++it)
+            if (it->second.index) providers.emplace(it->second.index->scope.name, it);
+        std::vector<std::string_view> pending(needed.begin(), needed.end());
+        documents group;
+        constexpr std::size_t max_bytes = 256 * 1024;
+        std::size_t bytes = 0;
+        while (!pending.empty()) {
+            const auto [first, last] = providers.equal_range(pending.back());
+            pending.pop_back();
+            for (auto it = first; it != last; ++it) {
+                const auto& [path, source] = *it->second;
+                const auto& index = *source.index;
+                bytes += source.text()->size();
+                if (bytes > max_bytes || index.default_hash || index.extensions || index.declares_types || path.starts_with("jvav-stdlib:")) return {};
+                group.emplace(path, source).first->second.index_only = false;
+                for (const auto& name : index.scope.imports)
+                    if (needed.insert(name).second) pending.push_back(name);
+                for (const auto& name : index.preview_qualifiers)
+                    if (needed.insert(name).second) pending.push_back(name);
+            }
+        }
+        return group;
+    }
+
+    std::optional<json::array> analysis::workspace_references(const documents& sources, const std::string& uri, const json::value& params) const {
+        const auto found = std::ranges::lower_bound(files, uri, {}, &file::uri);
+        if (found == files.end() || found->uri != uri || found->index_only || found->occurrences != occurrence_state::current) return {};
+        const auto* query = found->name_at(byte_offset(found - files.begin(), params.at("position")));
+        if (!query || !query->selections.empty()) return {};
+        const auto* id = std::get_if<symbol_id>(&query->target);
+        if (!id) return {};
+        const auto& provider = files[id->file_index];
+        const auto& scope = context.files[id->file_index].scope;
+        if (provider.index_only || scope.name.starts_with("cpp.")) return {};
+        const auto& symbol = context[*id];
+        auto name = symbol.name_span;
+        const bool function = std::holds_alternative<function_symbol>(symbol.value);
+        bool top_level = true;
+        if (function) {
+            const auto& fn = context.function_syntax(*id);
+            // Constructors, operators and template families can be selected
+            // without spelling their name. A named static call cannot.
+            if ((fn.owner.length && !fn.is_static) || fn.extension || fn.is_lambda || fn.template_origin || !fn.patterns.empty() ||
+                fn.overloaded_operator != token_kind::bad_token || fn.constructor != constructor_kind::none || fn.destructor ||
+                !fn.accessor_name.empty()) return {};
+            name = fn.name;
+            top_level = !fn.owner.length && symbol.name == qualify(scope.name, name.text(*provider.text));
+        } else {
+            // A file constant has no implicit uses. Require its actual global
+            // entry to exclude locals, pattern bindings and captured variables.
+            if (!std::holds_alternative<variable_symbol>(symbol.value)) return {};
+            const auto entry = context.constants.find(qualify(scope.name, name.text(*provider.text)));
+            if (entry == context.constants.end() || entry->second != *id) return {};
+        }
+        const auto spelling = name.text(*provider.text);
+        if (spelling.empty() || query->span.text(*found->text) != spelling) return {};
+
+        std::vector<std::size_t> matches;
+        std::set<std::string_view> needed;
+        for (std::size_t i = 0; i < files.size(); ++i) {
+            const auto& file = files[i];
+            if (!file.text->contains(spelling)) continue;
+            if (file.index_only && !file.uri.starts_with("jvav-stdlib:")) {
+                if (!top_level) return {};
+                const auto source = sources.find(file.uri);
+                if (source == sources.end() || !source->second.index) return {};
+                const auto& index = *source->second.index;
+                if (index.scope.name != scope.name && !std::ranges::contains(index.scope.imports, scope.name) &&
+                    !index.preview_qualifiers.contains(scope.name)) continue;
+                if (function && !context.function_overloads(*id).empty()) return {};
+                needed.insert(index.scope.name);
+            }
+            matches.push_back(i);
+        }
+
+        // Bind unopened callers with their own imports. Keep their symbol
+        // IDs in a separate compilation and join on the original declaration.
+        std::optional<analysis> callers;
+        const occurrence* declaration = nullptr;
+        if (!needed.empty()) {
+            const auto group = reference_sources(sources, std::move(needed));
+            if (!group || !group->contains(provider.uri)) return {};
+            callers.emplace(context.files[id->file_index].syntax.language, purpose::completion);
+            callers->update(*group);
+            for (const auto& unit : callers->context.files) {
+                if (unit.syntax.has_errors() || !unit.template_definitions.empty() ||
+                    std::ranges::contains(unit.binding_diagnostics, diagnostic_severity::error, &binding_diagnostic::severity)) return {};
+            }
+            const auto origin = std::ranges::lower_bound(callers->files, provider.uri, {}, &file::uri);
+            if (origin == callers->files.end() || origin->uri != provider.uri) return {};
+            callers->ensure_occurrences(origin - callers->files.begin());
+            declaration = origin->name_at(name.offset);
+            if (!declaration || !declaration->declaration || !declaration->selections.empty()) return {};
+        }
+
+        const bool declarations = params.at("context").at("includeDeclaration").as_bool();
+        json::array result;
+        for (const auto i : matches) {
+            const auto& file = files[i];
+            const bool probe = file.index_only && !file.uri.starts_with("jvav-stdlib:");
+            if (probe && !callers) return {};
+            const auto& snapshot = probe ? *callers : *this;
+            auto index = i;
+            if (probe) {
+                const auto source = std::ranges::lower_bound(snapshot.files, file.uri, {}, &file::uri);
+                if (source == snapshot.files.end() || source->uri != file.uri) return {};
+                index = source - snapshot.files.begin();
+            }
+            snapshot.ensure_occurrences(index);
+            for (const auto& hit : snapshot.files[index].names)
+                if ((declarations || !hit.declaration) && snapshot.references(hit, probe ? *declaration : *query))
+                    result.push_back(snapshot.location(index, hit.span));
+        }
+        return result;
+    }
 
     json::array analysis::test_cases(std::size_t index) const {
         json::array result;
@@ -28,6 +149,10 @@ namespace jvav {
     }
 
     json::array analysis::workspace_symbols(std::string_view query) const {
+        std::array<unsigned char, 256> lower;
+        for (std::size_t i = 0; i < lower.size(); ++i) lower[i] = std::tolower(static_cast<int>(i));
+        auto equal = [&](unsigned char a, unsigned char b) { return lower[a] == lower[b]; };
+        auto matches = [&](std::string_view name) { return query.empty() || !std::ranges::search(name, query, equal).empty(); };
         json::array result;
         for (std::size_t i = 0; i < files.size(); ++i) {
             const auto& uri = files[i].uri;
@@ -35,15 +160,14 @@ namespace jvav {
             auto collect = [&](this auto&& self, const json::array& items, std::string_view parent) -> void {
                 for (const auto& item : items) {
                     const std::string_view name = item.at("name").as_string();
-                    auto equal = [](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); };
-                    if (query.empty() || !std::ranges::search(name, query, equal).empty()) {
+                    if (matches(name)) {
                         json::object where{{"uri", uri}, {"range", item.at("selectionRange")}};
                         result.push_back(json::object{{"name", name}, {"kind", item.at("kind")}, {"containerName", parent}, {"location", std::move(where)}});
                     }
                     if (const auto* children = item.as_object().if_contains("children")) self(children->as_array(), name);
                 }
             };
-            collect(symbols(i), context.files[i].scope.name);
+            collect(symbols(i, matches), context.files[i].scope.name);
         }
         return result;
     }

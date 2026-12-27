@@ -132,7 +132,7 @@
                 "jvav.server.target": {
                     "type": "string",
                     "default": "",
-                    "enum": ["", "x86_64_windows", "aarch64_windows", "x86_64_linux", "aarch64_linux", "x86_64_darwin", "aarch64_darwin", "x86_64_android", "aarch64_android", "aarch64_ios", "x86_64_uefi", "aarch64_uefi", "jvm", "msil"],
+                    "enum": ["", "x86_64_windows", "aarch64_windows", "x86_64_linux", "aarch64_linux", "x86_64_darwin", "aarch64_darwin", "x86_64_android", "aarch64_android", "aarch64_ios", "x86_64_uefi", "aarch64_uefi", "jvm", "msil", "wasm"],
                     "description": "Leave empty to analyze without a fixed target. Select a target to check its conditional branches and platform imports. This setting only affects the editor."
                 },
                 "jvav.server.release": {

@@ -10,6 +10,8 @@ namespace jvav {
         }
 
         constexpr instruction_reference builtins[] = {
+            builtin("is_literal", "is_literal(expression): bool",
+                    "True at compile time for a literal or a template parameter forwarding one. A variable initialized with a literal yields false."),
             builtin("__addressof", "fun __addressof(obj: C): view void*",
                     "Borrows a stable address identifying the class object. The address grants no access to its bytes. Use &obj for the address of the variable holding the reference."),
             builtin("__aligned", "__aligned(ptr: T*, bytes: usize): bool",

@@ -108,10 +108,13 @@ function buildReport(stdout) {
         const report = JSON.parse(stdout);
         const files = report?.jvavDebugOptimizations;
         const libraries = report?.jvavElfLibraries;
+        const frameworks = report?.jvavMachOFrameworks;
         if (files !== undefined && (!files || typeof files !== 'object' || Array.isArray(files))) return;
         if (libraries !== undefined && (!Array.isArray(libraries) ||
             !libraries.every(item => typeof item === 'string' && /^-l:?[a-zA-Z0-9_][a-zA-Z0-9_.+-]*$/.test(item)))) return;
-        if (files || libraries) return { files, libraries };
+        if (frameworks !== undefined && (!Array.isArray(frameworks) ||
+            !frameworks.every(item => typeof item === 'string' && /^[a-zA-Z0-9_][a-zA-Z0-9_.+-]*$/.test(item)))) return;
+        if (files || libraries || frameworks) return { files, libraries, frameworks };
     } catch (error) {
         if (!(error instanceof SyntaxError)) throw error;
     }
@@ -175,13 +178,17 @@ async function build(target, directory, tools, debug, output, signal, onOptimiza
         const env = { ...process.env, ...debugEnv };
         if (debug && onOptimizations) env.MAMBA_DEBUG_OPTIMIZATIONS = '1';
         if (linux) env.MAMBA_ELF_LIBRARIES = '1';
-        const request = { env, captureStdout: linux || (debug && !!onOptimizations) };
+        if (mac) env.MAMBA_MACHO_FRAMEWORKS = '1';
+        const request = { env, captureStdout: linux || mac || (debug && !!onOptimizations) };
         const stdout = await runTool(compiler, args, target.cwd, output, signal, request);
         if (stdout) {
             const report = buildReport(stdout);
             if (!report) output.append(stdout);
             if (report?.files) onOptimizations?.(report.files);
             if (linux && report?.libraries) link.push(...report.libraries);
+            if (mac && report?.frameworks) {
+                for (const name of report.frameworks) link.push('-Wl,-needed_framework,' + name);
+            }
         }
     } catch (error) {
         if (error.code === 'ENOENT') throw new Error('找不到 Mamba 编译器。请设置 jvav.compiler.path。');

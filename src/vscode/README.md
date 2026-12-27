@@ -46,6 +46,8 @@ The editor and compiler check supported system calls at each use. For example, `
 
 For a native library, write `import C "sqlite3.h" link "sqlite3"` or put `link "sqlite3"` on its own line among the imports. Both forms request the library when you run or debug. Use a library name without a linker flag or directory. The linker must be able to find the library.
 
+On macOS, `link "AppKit.framework"` adds a framework dependency for both single files and Lakers projects. The macOS backend of `std.ui` already requests AppKit and Foundation.
+
 Type an opening quote after `import C` or a slash inside the path to complete files and directories. Use `./` to search beside the current file. Bare names also search the configured include paths and Clang's system include directories. Header extensions do not change the C language mode.
 
 Complete supported declarations, hover for signatures and use **Go to Definition** to open the original header. Save changes to headers before querying them. The server caches declarations across Jvav edits and tracks included headers for changes. It uses the host SDK and C language mode. For C++ projects, see the mixed build settings below.
@@ -138,6 +140,7 @@ val answer = sum(10)
 
 - **Find All References** (Shift+F12) shows where a symbol is used. **Go to Symbol in Editor** lists top-level functions and variables.
 - **Signature Help** lists ordinary overloads with the selected signature first. Hover, F12 and references follow that overload. If no overload matches, you can still inspect the candidate signatures.
+- When matching `ref` and `mut ref` overloads of `*` or `[]` are available, reads use the read-only overload even on a writable variable. Writing through the result or calling a mutating method selects the writable overload. Member completion on a writable operand offers both kinds of methods.
 - **Trigger Suggest** offers keywords, types and names visible at the cursor.
 - **Go to Symbol in Workspace** searches indexed projects. **Go to Type Definition** follows a binding or a function result. **Go to Implementations** follows overrides and concrete subtypes.
 - **Show Call Hierarchy** lists direct calls that Mamba resolved. Calls through function pointers and runtime dispatch may have additional targets. **Show Type Hierarchy** shows base types, interfaces and derived types.
@@ -145,6 +148,67 @@ val answer = sum(10)
 - TextMate highlights nested type arguments in source and hover examples. Semantic highlighting distinguishes classes, structs, interfaces, enum members, namespaces, annotations, methods and functions. Your theme controls the colors.
 - **Format Document** and **Format Selection** adjust indentation and common separators using your tab settings. Formatting preserves line breaks. You can also fold blocks, expand selections and toggle line or block comments.
 - Mamba reports diagnostics as you edit. The server supports English and Simplified Chinese and uses the client locale when available. See [diagnostic language packs](https://github.com/heckerpowered/Jvav/blob/main/docs/diagnostics.md#default-language) for locale selection and custom translations.
+
+### Editor diagnostics
+
+Once the current file passes compiler checks, the language server checks for unused imports, variables, parameters and private functions. Public functions can be entry points for other projects. Prefix an intentionally unused local or parameter with `_` to suppress its unused warning.
+
+The editor also flags expressions with no effect and local assignments whose values go unread. A write can still call a function with side effects. Keep the call if you need its effects. Use `discard` to make an intentionally ignored result explicit.
+
+An information message links a shadowing variable to the earlier declaration. Hints suggest `val` for variables that never change and identify redundant imports, casts and Boolean comparisons. VS Code can fade unused names and unreachable code.
+
+To deprecate an API, put `/** @deprecated Use newName instead. */` immediately above its declaration. Start `@deprecated` on its own line in a multiline documentation comment. References show the warning and the rest of that line. These editor checks do not affect command-line builds.
+
+### Quick fixes
+
+Place the cursor on a diagnostic and press **Ctrl+.** (**⌘.** on macOS). For example, you can change a reassigned `val` to `var`, shorten an unambiguous qualified name, or insert `discard` before an ignored call. For an unused variable initialized by a call, the editor can keep the call and discard its result. Renaming a shadowing local updates its references. The editor keeps public parameter names intact so named calls still work.
+
+One diagnostic can have several fixes. For example, when a call is missing two arguments, the editor looks for values of the right types and prefers variables with matching names. You can review a named call, a positional call when there are no gaps, or alternatives that change one argument at a time.
+
+| Diagnostic | Choices when the source and types allow them |
+| --- | --- |
+| Missing or invalid syntax | Insert punctuation, a keyword or an arrow. Close a literal or comment. Correct a number, escape, full-width punctuation or misplaced modifier. |
+| Conditional compilation | Close missing `#endif` blocks, use `#if defined(...)`, define a condition, or choose which definition to keep. Explicit `#error` and `#warning` messages remain in the source. |
+| Unresolved or ambiguous name | Correct the spelling, import a namespace, qualify the reference, or create a local, private function, type or type alias. |
+| Missing or inaccessible member | Try a property or method, create a field or method in a local type, or change the visibility of its declaration. |
+| Annotation | Remove a duplicate, mark the declaration `[repeatable]`, use a constant argument, or generate an annotation declaration from literal arguments. |
+| Unused or deprecated declaration | Delete an unused private function or expose it as API. Replace a deprecated reference when its documentation recommends a compatible name. |
+| Write-only variable | Rename the variable or remove its declaration and simple assignments together. The editor keeps calls whose results can be discarded. |
+| Call arguments | Correct a label, switch to positional arguments, add missing values, initialize an output variable before the call, remove extra trailing arguments with no apparent effects, or add or remove `ref`. |
+| Invalid call | Change between optional and ordinary invocation, call a static method through its type, remove unsupported template arguments, or remove empty parentheses from a value. |
+| Overloads and lambdas | Select a signature with named arguments or conversions. Adjust the lambda parameters or infer their types from the target. |
+| Type mismatch | Convert the expression, choose a value of the expected type, construct a distinct type, change a local or return type, infer a local type, test for a value, or supply a fallback with `?:`. |
+| Array length or index | Adjust the declared length, change the initializer, or use a valid index. |
+| Invalid operator | Compare integers with zero, use a bitwise operator, use logical negation, or remove an invalid unwrap. Changing `=` to `==` removes the write. |
+| Missing or ignored result | Return the last expression, a visible value or a literal. Store, return or explicitly discard a call result. |
+| Invalid use of `void` | Keep a call without binding its result, evaluate an expression before returning, remove a return value or remove `nodiscard`. |
+| Incomplete or duplicate `match` cases | Add an explicit case, fill in missing cases, move `else` to the end, or remove a duplicate case. Review generated branch bodies and values. |
+| Control flow | Simplify a constant condition, keep the reachable branch, or move statements before a jump. |
+| Inheritance and construction | Add or remove `override`, implement a missing method, declare the type abstract, invoke a base constructor, or initialize a field. |
+| Effects and exceptions | Handle an exception at the call site or review a change to an explicit function guarantee such as `noexcept`, `pure` or `noalloc`. |
+| Template deduction and constraints | Supply type or constant arguments, convert conflicting inputs, retry deduction without explicit arguments, or reuse arguments from a compatible instance of the same template. |
+| Ownership and references | Borrow a local with `ref` or `mut ref`, copy or move a value, use its new owner, pass a writable local or a separate copy, or change a reference return to a value return. |
+| Resources | Release exclusive access with a matching function, transfer it to the caller with a postcondition, check `is_open()` before socket use, or move an operation before closing. |
+| Suspension and locks | End a lock scope before suspension, acquire the lock after resuming, supply a generator element, use a bare `yield`, remove `await`, change the function to `async`, or block the current thread with `join()`. |
+| Atomic memory ordering | Choose a valid order for a load or store. For compare-exchange, change the success order, the failure order, or both together. |
+| Contracts and bounds | Add a caller precondition, guard a statement, return early, or replace an out-of-range literal. A fallback return must respect existing result conditions. |
+| Native instructions | Choose a CPU feature, register or register bank, correct register operands and widths, or select a write mode for a register slice. |
+
+Review the alternatives individually. Choices that change ownership, synchronization, contracts, template arguments or instruction semantics have no preferred fix and stay out of **Fix All**. For example, making the original variable writable lets a call change it. Passing a writable copy keeps those changes local to the copy. Changing a function signature can require updates at other call sites.
+
+Resolve syntax errors first if type-based fixes are missing. For simple identifiers of at least three characters, spelling suggestions include up to three visible names differing by one insertion, deletion, substitution or adjacent swap.
+
+Some suggestions need a trial parse or binding pass. Open the Quick Fix menu explicitly to request them. The server tries up to 16 parses and 8 semantic checks per request. It skips these trials in conditional sources and files over 256 KiB. Semantic trials also require a project snapshot of at most 512 files and 2 MiB of source. These limits apply to generating suggestions. You can still request a custom preview.
+
+#### Try a custom edit
+
+For any Jvav diagnostic in an editable file or untitled buffer, use **Ctrl+.** (**⌘.** on macOS) and choose **Edit this line and check…**. For a shorter, single-line diagnostic, you can also replace just the marked text or insert at an empty range. These VS Code actions are available even when the language server has no ready-made edit.
+
+Enter your change to see the proposed text, the error and warning counts for this file, and up to three diagnostics near the edit or elsewhere in the file. Choose **Revise**, **Apply edit**, or cancel. If the document changes during the preview, reopen Quick Fix. The preview uses the current project snapshot and generated header declarations. It does not reload dependencies or run a build. Review changes to behavior, layout and public signatures even if the preview shows no errors.
+
+#### Clean up a file
+
+For repeated import, `var` to `val`, redundant cast and Boolean comparison fixes, the menu offers to fix all occurrences of the same kind in the file. **Source Action** also offers a combined cleanup (`source.fixAll.jvav`). It skips overlapping edits and leaves deletions of functions and statements, renames and explicit discards for individual review. A fix may be unavailable when the edit would remove comments or depend on an inactive conditional branch.
 
 ## Run tests in VS Code
 
@@ -278,7 +342,7 @@ Use **Refactor** on a call to insert inferred arguments or generate a full speci
 
 ## Documentation on hover
 
-Hover signatures use short type names, including in template arguments and exception lists. For example, `std.memory.span<uint8>` appears as `span<uint8>` and `std.cryptography.crypto_error.random_failed` appears as `crypto_error.random_failed`. The source link still shows where the declaration comes from.
+Hover signatures use short type names, including in template arguments and exception lists. For example, `std.memory.span<byte>` appears as `span<byte>` and `std.cryptography.crypto_error.random_failed` appears as `crypto_error.random_failed`. The source link still shows where the declaration comes from.
 
 Place a `/** ... */` comment immediately before a declaration. Hover over its name at the declaration or a use site to see the signature, documentation, namespace and source location. The completion list also displays documentation for functions and individual enum members.
 
@@ -335,6 +399,8 @@ Unsaved edits take precedence over the saved file. Closing a document restores i
 The server lexes and parses only files whose contents change. When a function name, signature or symbol ID changes, Mamba reuses existing syntax trees to bind affected files again, including callers that previously could not resolve the function. Adding or removing files can also change file IDs and require rebinding. Purity analysis reuses per-file results and propagates effects through calls within each project.
 
 ## Conditional compilation
+
+For [WebAssembly](../../docs/wasm.md), select **wasm** in **Jvav: Select Analysis Target**. The editor activates `#if target.wasm` and uses the WebAssembly implementation of `std.io`. Build the project with `lakers build --emit wasm`.
 
 The default **No target** setting leaves the build target open. For example, you can edit Windows driver sources on macOS and navigate to WDK declarations. A platform guard only reports an error when it fails for every applicable target. The editor dims code only when all applicable targets skip it.
 

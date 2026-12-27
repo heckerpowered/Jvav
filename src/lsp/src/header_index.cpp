@@ -191,7 +191,14 @@ namespace jvav {
 
     header_index::header_index(std::span<const std::string> includes, std::string project, std::set<fs::path> directories, std::set<fs::path> nested)
         : includes(includes.begin(), includes.end()), project(std::move(project)), directories(std::move(directories)), nested(std::move(nested)) {
-        initial_scan = std::async(std::launch::async | std::launch::deferred, [this] { build(); });
+        initial_scan = std::async(std::launch::async | std::launch::deferred, [this] {
+            try {
+                build();
+            } catch (...) {
+                close_discovery();
+                throw;
+            }
+        });
     }
 
     void header_index::invalidate(const fs::path& path) {
@@ -201,7 +208,17 @@ namespace jvav {
 
     bool header_index::pending() {
         std::lock_guard lock(access);
-        return initial_scan.valid() && initial_scan.wait_for(std::chrono::seconds(0)) == std::future_status::timeout;
+        return !dirty && initial_scan.valid() && initial_scan.wait_for(std::chrono::seconds(0)) == std::future_status::timeout;
+    }
+
+    bool header_index::supersedes_preview() {
+        std::lock_guard lock(access);
+        if (dirty) return true;
+        if (initial_scan.valid() && initial_scan.wait_for(std::chrono::seconds(0)) == std::future_status::timeout) return false;
+        // A pending lookup already included the standard catalog. Finishing
+        // a scan with no project or configured headers changes no candidates.
+        // build() appends the standard entries after all discovered files.
+        return headers.empty() || headers.front().source != origin::standard;
     }
 
     std::size_t header_index::standard_prefix_count(char initial) {
@@ -248,10 +265,28 @@ namespace jvav {
         }
     }
 
+    void header_index::close_discovery() {
+        {
+            std::lock_guard lock(progress);
+            closed = true;
+        }
+        published.notify_all();
+    }
+
+    void header_index::sort_symbols(std::vector<symbol>& entries) const {
+        std::ranges::sort(entries, [&](const auto& a, const auto& b) {
+            return std::tie(a.name, a.cpp, headers[a.file].name, a.file, a.owner, a.kind) <
+                std::tie(b.name, b.cpp, headers[b.file].name, b.file, b.owner, b.kind);
+        });
+    }
+
     void header_index::build() {
-        headers.clear();
-        symbols.clear();
-        receiver_groups.clear();
+        {
+            std::lock_guard lock(progress);
+            headers.clear();
+            symbols.clear();
+            receiver_groups.clear();
+        }
         std::set<fs::path> visited;
         std::set<std::string> configured;
         auto scan = [&](const fs::path& root, origin source, bool recursive) {
@@ -284,28 +319,30 @@ namespace jvav {
                 bytes -= size;
                 std::string text(size, '\0');
                 if (!std::ifstream(path, std::ios::binary).read(text.data(), size) || text.contains('\0')) continue;
-                headers.push_back({key, source, source == origin::include ? path : fs::path{}});
-                index_file(path, text, headers.size() - 1);
+                {
+                    std::lock_guard lock(progress);
+                    headers.push_back({key, source, source == origin::include ? path : fs::path{}});
+                    index_file(path, text, headers.size() - 1);
+                }
+                published.notify_all();
             }
         };
         for (const auto& path : includes) scan(fs::path(path).lexically_normal(), origin::include, true);
         for (const auto& directory : directories) scan(directory, origin::local, false);
         scan(project, origin::local, true);
+        close_discovery();
         for (const auto& [name, cpp, group] : standard_headers) {
             if (configured.contains(std::string(name))) continue;
             headers.push_back({std::string(name), origin::standard});
             index_standard(name, group, cpp, headers.size() - 1);
         }
-        std::ranges::sort(symbols, [&](const auto& a, const auto& b) {
-            return std::tie(a.name, a.cpp, headers[a.file].name, a.file, a.owner, a.kind) <
-                std::tie(b.name, b.cpp, headers[b.file].name, b.file, b.owner, b.kind);
-        });
+        sort_symbols(symbols);
         // A single import makes every overload available. Keep the name if
         // any one of its first parameters is a possible match.
         std::size_t count = 0;
         for (std::size_t i = 0; i < symbols.size(); ++i) {
             auto& entry = symbols[i];
-            const bool overload = count && symbols[count - 1].file == entry.file && symbols[count - 1].name == entry.name && symbols[count - 1].owner == entry.owner;
+            const bool overload = count && symbols[count - 1].same_export(entry);
             if (entry.first) {
                 const auto index = overload ? count - 1 : count;
                 auto& group = receiver_groups[{*entry.first, entry.cpp}];
@@ -418,10 +455,46 @@ namespace jvav {
         }
     }
 
-    std::vector<header_index::match> header_index::find(const fs::path& directory, std::string_view qualifier, std::string_view prefix, bool types_only, const accepts_receiver& accepts) {
-        if (accepts && pending()) {
+    std::vector<header_index::match> header_index::find_discovered(const fs::path& directory, std::string_view prefix, bool types_only) {
+        std::unique_lock lock(progress);
+        std::size_t examined = 0;
+        std::vector<symbol> matches;
+        for (;;) {
+            published.wait(lock, [&] { return closed || examined < symbols.size(); });
+            if (closed) return {};
+            // Use the same ordering and conflict checks as a full lookup.
+            // A complete file includes every overload and namespace it exports.
+            for (; examined < symbols.size(); ++examined) {
+                const auto& entry = symbols[examined];
+                if (entry.name.starts_with(prefix)) matches.push_back(entry);
+            }
+            if (matches.empty()) continue;
+            sort_symbols(matches);
+            // Namespace conflicts are checked on adjacent, distinct exports.
+            // Collapse overloads just as the final receiver index does.
+            matches.erase(std::ranges::unique(matches, &symbol::same_export).begin(), matches.end());
+            auto found = lookup(matches, directory, {}, prefix, types_only, {});
+            if (!found.empty()) return found;
+            matches.clear();
+        }
+    }
+
+    std::vector<header_index::match> header_index::find(const fs::path& directory, std::string_view qualifier, std::string_view prefix, bool types_only, const accepts_receiver& accepts, header_completion* completion) {
+        if ((accepts || completion) && pending()) {
             static const header_index standard;
-            return standard.lookup(directory, qualifier, prefix, types_only, accepts, includes);
+            auto builtins = standard.lookup(standard.symbols, directory, qualifier, prefix, types_only, accepts, includes);
+            if (accepts) return builtins;
+            if (completion->has_prefix || !builtins.empty()) {
+                completion->incomplete = true;
+                return builtins;
+            }
+            if (qualifier.empty() && !prefix.empty()) {
+                auto early = find_discovered(directory, prefix, types_only);
+                if (!early.empty()) {
+                    completion->incomplete = true;
+                    return early;
+                }
+            }
         }
         std::lock_guard lock(access);
         if (initial_scan.valid()) initial_scan.get();
@@ -429,10 +502,10 @@ namespace jvav {
             build();
             dirty = false;
         }
-        return lookup(directory, qualifier, prefix, types_only, accepts);
+        return lookup(symbols, directory, qualifier, prefix, types_only, accepts);
     }
 
-    std::vector<header_index::match> header_index::lookup(const fs::path& directory, std::string_view qualifier, std::string_view prefix, bool types_only, const accepts_receiver& accepts, std::span<const std::string> pending_includes) const {
+    std::vector<header_index::match> header_index::lookup(std::span<const symbol> entries, const fs::path& directory, std::string_view qualifier, std::string_view prefix, bool types_only, const accepts_receiver& accepts, std::span<const std::string> pending_includes) const {
         std::vector<match> result;
         std::set<std::pair<std::string_view, std::size_t>> seen;
         std::map<std::size_t, std::string> directives;
@@ -463,10 +536,10 @@ namespace jvav {
             // the same name. Keep only explicitly qualified suggestions.
             if (cpp && !qualifier.starts_with("cpp.")) {
                 auto conflicts = [&](const symbol& other) { return other.file == file && other.name == name && other.owner != owner; };
-                if ((it != symbols.begin() && conflicts(*(it - 1))) || (it + 1 != symbols.end() && conflicts(*(it + 1)))) return;
+                if ((it != entries.begin() && conflicts(*(it - 1))) || (it + 1 != entries.end() && conflicts(*(it + 1)))) return;
             }
             if (!accepts && qualifier.empty() && cpp && headers[file].source == origin::standard &&
-                it != symbols.begin() && (it - 1)->name == name && !(it - 1)->cpp && name != "clog") return;
+                it != entries.begin() && (it - 1)->name == name && !(it - 1)->cpp && name != "clog") return;
             if (!seen.emplace(name, file).second) return;
             auto [entry, inserted] = directives.try_emplace(file);
             if (inserted) entry->second = directive(*it);
@@ -476,8 +549,8 @@ namespace jvav {
             result.push_back({name, entry->second, std::move(detail), kind, cpp, unsafe});
         };
         if (!accepts) {
-            const auto first = std::ranges::lower_bound(symbols, prefix, {}, &symbol::name);
-            for (auto it = first; it != symbols.end() && it->name.starts_with(prefix); ++it) append(it, false);
+            const auto first = std::ranges::lower_bound(entries, prefix, {}, &symbol::name);
+            for (auto it = first; it != entries.end() && it->name.starts_with(prefix); ++it) append(it, false);
             return result;
         }
 
@@ -488,11 +561,11 @@ namespace jvav {
             const auto& [param, cpp] = key;
             if (!accepts(param, cpp)) continue;
             for (const auto index : group) {
-                if (symbols[index].name.starts_with(prefix)) selected.emplace_back(index, param.unsafe);
+                if (entries[index].name.starts_with(prefix)) selected.emplace_back(index, param.unsafe);
             }
         }
         std::ranges::sort(selected);
-        for (const auto& [index, unsafe] : selected) append(symbols.begin() + index, unsafe);
+        for (const auto& [index, unsafe] : selected) append(entries.begin() + index, unsafe);
         return result;
     }
 } // namespace jvav

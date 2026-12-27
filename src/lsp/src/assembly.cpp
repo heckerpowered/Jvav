@@ -111,7 +111,7 @@ namespace jvav {
         return result;
     }
 
-    void analysis::index_assembly(std::size_t index, node_id node, const assembly_expression& sequence) {
+    void analysis::index_assembly(std::size_t index, node_id node, const assembly_expression& sequence) const {
         auto& file = files[index];
         const auto& unit = context.files[index];
         const auto span = unit.syntax.tree[node].span;

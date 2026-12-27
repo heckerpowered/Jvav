@@ -233,12 +233,12 @@
         { "name": "constant.language.boolean.jvav", "match": "\\b(?:true|false)\\b" },
         { "name": "entity.name.function.call.jvav", "match": "\\b[A-Za-z_][A-Za-z_0-9]*(?=(?:<[^;{}<>\\n]+>|\\s*\\?\\.)?\\s*\\()" },
         { "name": "variable.parameter.jvav", "match": "\\b[A-Za-z_][A-Za-z_0-9]*(?=\\s*:\\s*[A-Za-z_(])" },
-        { "name": "storage.type.primitive.jvav", "match": "\\b(?:bool|char(?:8|16|32)?|float|double|never|object|usize|isize|uintptr|int|u?int(?:8|16|32|64)|u?bitint|string(?:8|16|32)?(?:_view)?|void)\\b" },
+        { "name": "storage.type.primitive.jvav", "match": "\\b(?:bool|byte|char(?:8|16|32)?|float|double|never|object|usize|isize|uintptr|int|u?int(?:8|16|32|64)|u?bitint|string(?:8|16|32)?(?:_view)?|void)\\b" },
         { "name": "variable.other.readwrite.jvav", "match": "\\b[A-Za-z_][A-Za-z_0-9]*" },
         { "name": "constant.numeric.hex.jvav", "match": "0[xX][0-9a-fA-F]+" },
         { "name": "constant.numeric.binary.jvav", "match": "0[bB][01]+(?![0-9])" },
         { "name": "constant.numeric.float.jvav", "match": "(?:[0-9]*\\.[0-9]+(?:[eE][+-]?[0-9]+)?|[0-9]+\\.?[eE][+-]?[0-9]+|[0-9]+\\.(?![.A-Za-z_]))[fF]?" },
-        { "name": "constant.numeric.octal.jvav", "match": "0[0-7]+(?![0-9])" },
+        { "name": "constant.numeric.octal.jvav", "match": "0[oO][0-7]+(?![0-9])" },
         { "name": "invalid.illegal.numeric.jvav", "match": "0(?:[bB][0-9]*|[xX]|[0-7][0-9]+)" },
         { "name": "constant.numeric.decimal.jvav", "match": "[0-9]+" },
         { "name": "keyword.operator.jvav", "match": "<=>|!!|\\?[:.]|\\+\\+|--|->|\\.\\.<?|&&|\\|\\||<<=?|>>=?|[?+*/%^&|=!<>-]=?|~" },
@@ -266,7 +266,7 @@
                 { "name": "constant.language.boolean.jvav", "match": "\\b(?:true|false)\\b" },
                 { "name": "constant.language.null.jvav", "match": "\\bnull\\b" },
                 { "name": "storage.modifier.jvav", "match": "\\b(?:view|mut|ref|volatile)\\b" },
-                { "name": "storage.type.primitive.jvav", "match": "\\b(?:bool|char(?:8|16|32)?|float|double|never|object|usize|isize|uintptr|int|u?int(?:8|16|32|64)|u?bitint|string(?:8|16|32)?(?:_view)?|void)\\b" },
+                { "name": "storage.type.primitive.jvav", "match": "\\b(?:bool|byte|char(?:8|16|32)?|float|double|never|object|usize|isize|uintptr|int|u?int(?:8|16|32|64)|u?bitint|string(?:8|16|32)?(?:_view)?|void)\\b" },
                 { "name": "entity.name.namespace.jvav", "match": "\\b[A-Za-z_][A-Za-z_0-9]*\\b(?=\\s*\\.)" },
                 { "name": "entity.name.type.jvav", "match": "\\b[A-Za-z_][A-Za-z_0-9]*\\b" },
                 { "name": "constant.numeric.decimal.jvav", "match": "\\b[0-9]+\\b" }
@@ -294,12 +294,17 @@
                     ]
                 },
                 {
+                    "name": "string.quoted.double.raw.jvav",
+                    "begin": "\\br\"",
+                    "end": "\"|$"
+                },
+                {
                     "name": "string.quoted.double.jvav",
-                    "begin": "(?:\\b(?:u8|u|U))?\"",
+                    "begin": "(?:\\b(?:u8|u|U|cu|cU|c))?\"",
                     "end": "\"|$",
                     "patterns": [
-                        { "name": "constant.character.escape.jvav", "match": "\\\\[^\\r\\n]" },
-                        { "name": "invalid.illegal.escape.jvav", "match": "\\\\$" }
+                        { "name": "constant.character.escape.jvav", "match": "\\\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[abfnrtv0'\"\\\\])" },
+                        { "name": "invalid.illegal.escape.jvav", "match": "\\\\(?:[^\\r\\n]|$)" }
                     ]
                 }
             ]

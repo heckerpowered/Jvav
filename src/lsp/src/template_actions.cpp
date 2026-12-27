@@ -1,5 +1,6 @@
 #include <analysis.h>
 #include <code_analysis/binding/operators.h>
+#include <messages.h>
 
 #include <algorithm>
 #include <stdexcept>
@@ -160,7 +161,10 @@ namespace jvav {
         }
         const auto old = name.span.text(*files[index].text);
         const std::string_view word = replacement ? std::string_view(replacement->as_string()) : old;
-        if (!family && !binding && !field && (!identifier(old) || old == "this" || old == "super")) return nullptr;
+        const bool reserved = replacement && old.starts_with("__") && std::ranges::any_of(context.files[index].syntax.syntax_diagnostics, [&](const auto& issue) {
+            return issue.reason == msg::reserved_identifier && issue.span.offset == name.span.offset && issue.span.length == name.span.length;
+        });
+        if (!family && !binding && !field && ((!reserved && !identifier(old)) || old == "this" || old == "super")) return nullptr;
         if (replacement && !identifier(word)) return nullptr;
         auto matches = [&](const name_target& target) {
             if (family) return primary_of(target) == family;
@@ -259,26 +263,12 @@ namespace jvav {
             result.push_back(json::object{ { "title", title }, { "kind", kind },
                 { "edit", json::object{ { "changes", std::move(changes) } } } });
         };
-        if (allowed("quickfix") && editable(file.uri)) {
-            suggest_import_fixes(result, index, first, last);
-            for (const auto& issue : unit.binding_diagnostics) {
-                if (issue.numeric_cast == type_symbol::error || issue.has_context()) continue;
-                const auto span = issue.span;
-                if (!span.length || span.offset > last || span.offset + span.length < first || span.offset + span.length > file.text->size()) continue;
-                auto operand = std::string(span.text(*file.text));
-                // Keep the entire offending expression as the operand of "as".
-                // An identifier, literal or existing group needs no extra pair.
-                const bool grouped = std::ranges::any_of(tree.nodes, [&](const auto& node) {
-                    if (node.span.offset != span.offset || node.span.length != span.length) return false;
-                    return std::holds_alternative<parenthesized_expression>(node.value) || std::holds_alternative<literal_expression>(node.value) ||
-                        std::holds_alternative<name_expression>(node.value) || std::holds_alternative<qualified_name_expression>(node.value);
-                });
-                if (!grouped) operand = "(" + operand + ")";
-                const auto cast = "as " + context.declarations.spelling(issue.numeric_cast);
-                const auto title = instructions.localized(is_floating(issue.numeric_cast) ? "Allow rounding" : "Convert explicitly");
-                edit("quickfix", std::string(title) + " (" + cast + ")", index, span, "(" + operand + " " + cast + ")");
-            }
-        }
+        const bool quick = allowed("quickfix");
+        const bool fix_all = only && allowed("source.fixAll.jvav");
+        if ((quick || fix_all) && editable(file.uri))
+            diagnostic_actions(result, index, action_context, first, last, quick, fix_all);
+        if (!quick && !allowed("refactor.rewrite") && !allowed("refactor.extract")) return result;
+        if (quick && editable(file.uri)) suggest_import_fixes(result, index, first, last);
         // Verifying a rewrite rebinds the entire project. Reserve that work
         // for explicit Quick Fix and Refactor requests so lightbulb refreshes
         // cannot hold up diagnostics for the next edit.
@@ -328,7 +318,10 @@ namespace jvav {
                              ", " + suffix.substr(1, suffix.size() - 2));
                     }
                 }
-            } else if (call->template_arguments.empty() && allowed("quickfix")) {
+            } else if (call->template_arguments.empty() && allowed("quickfix") && std::ranges::none_of(unit.binding_diagnostics, [&](const auto& issue) {
+                const auto* deduction = std::get_if<binding_diagnostic::template_deduction>(&issue.detail);
+                return deduction && deduction->callee.offset == call->name.offset && !diagnostic_code(issue).empty() && !file.conditional;
+            })) {
                 const auto primary = *primary_of(hit->target);
                 const auto* fn = std::get_if<function_declaration>(&definition(primary).value);
                 // Only offer a type that all occurrences of the parameter can accept.

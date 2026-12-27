@@ -291,13 +291,15 @@ namespace jvav {
             out += ".";
         }
         out += title + "(";
-        const auto explicit_parameters = std::span(fn.parameters).subspan(syntax.has_receiver() ? 1 : 0);
-        for (const auto param : explicit_parameters) {
-            if (param != explicit_parameters.front()) out += ", ";
+        const std::size_t first = syntax.has_receiver();
+        for (auto i = first; i < fn.parameters.size(); ++i) {
+            const auto param = fn.parameters[i];
+            if (i != first) out += ", ";
             const auto& info = std::get<parameter_symbol>(context[param].value);
             if (info.requires_constant) out += "constexpr ";
             if (info.reference) out += info.borrow == borrow_kind::mut ? "mut ref " : "ref ";
             out += local_name(param) + ": ";
+            if (i < syntax.parameters.size() && syntax.parameters[i].value_parameter) out += "value ";
             if (!info.reference && info.borrow != borrow_kind::none) out += info.borrow == borrow_kind::mut ? "mut " : "view ";
             const auto scalar = context[param].scalar;
             out += scalar ? decls.scalars[*scalar].name : decls.spelling(info.type);
@@ -500,11 +502,11 @@ namespace jvav {
                 };
                 out += "try";
                 if (attempt->kind == try_kind::forced) out += "!";
-                if (attempt->kind == try_kind::optional || attempt->kind == try_kind::fallback) out += "?";
+                if (attempt->kind == try_kind::optional) out += "?";
                 out += " ";
                 body(attempt->body);
                 for (const auto& handler : attempt->handlers) {
-                    out += attempt->kind == try_kind::fallback ? " ?: " : " catch ";
+                    out += " catch ";
                     if (handler.pattern) {
                         out += "(";
                         if (handler.binding) {

@@ -48,6 +48,38 @@ class LanguageEditor(Editor):
         return self.request(request, marker, instance=labels.index(title), label=title)
 
 
+def check_byte_type(editor):
+    editor.open_source("""
+import std.memory
+fun read(value: byte): byte = value
+fun example() {
+    val data = "abc".as_bytes()
+    val first: byte = read(42)
+}
+""")
+    assert "byte" in editor.labels("val first: by")
+    assert "255" in editor.hover("val first: by")
+    assert "span<view byte>" in editor.hover("val dat")
+
+
+def check_scan_fields(editor):
+    source = """import std.io
+import std.concurrency.async
+
+async fun main(): awaitable<int> {
+    scan(val input: string)
+    if (!try_scan(var score: float, val limit: double)) return 1
+    println(input)
+    if (score < 0.0F || limit < 0.0) return 2
+    return 0
+}
+"""
+    editor.open_source(source)
+    assert "val input: string" in editor.hover("println(inpu")
+    editor.open_source("import std.io\nfun main(): int { try_scan(val input: string); return 0 }", "successful call")
+    editor.open_source(source)
+
+
 def check_access(editor):
     source = """class Voice(val value: int = 5) {
     friend(expose) private val secret = 7
@@ -689,6 +721,8 @@ fun main(): int {
 if __name__ == "__main__":
     editor = LanguageEditor()
     try:
+        check_byte_type(editor)
+        check_scan_fields(editor)
         check_access(editor)
         check_dispatch(editor)
         check_values(editor)

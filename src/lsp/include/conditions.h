@@ -23,6 +23,7 @@ namespace jvav {
         bool update_body(std::string_view text, std::size_t unchanged);
         bool select_line(std::size_t line);
         void diagnostics(boost::json::array& result, std::string_view text) const;
+        void quick_fixes(boost::json::array& result, const boost::json::value& params, std::string_view text, bool chinese) const;
         std::optional<boost::json::array> complete(std::string_view text, const boost::json::value& position) const;
 
     private:

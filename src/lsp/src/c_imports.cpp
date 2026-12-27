@@ -112,15 +112,22 @@ namespace jvav {
         };
     }
 
+    bool analysis::hidden_header_name(std::string_view uri, std::string_view path) {
+        const auto name = mamba::short_name(path);
+        if (uri == objc_header_uri) return name.starts_with("_objc_") || name.starts_with("jvav_objc_");
+        return uri == cpp_header_uri && (name.starts_with("_cpp_") || name.starts_with("jvav_cpp_"));
+    }
+
     const analysis::header_symbol* analysis::header_at(std::size_t file, mamba::source_span name) const {
         const auto& uri = files[file].uri;
-        if (uri != header_uri && uri != cpp_header_uri) return nullptr;
-        const auto& cache = uri == header_uri ? headers : cpp_headers;
+        if (!is_header(uri)) return nullptr;
+        const auto& cache = uri == objc_header_uri ? objc_headers : uri == header_uri ? headers : cpp_headers;
         const auto found = cache.origins.find(name.offset);
         return found == cache.origins.end() ? nullptr : &found->second;
     }
 
-    json::array analysis::header_completions(std::size_t index, std::size_t byte, std::string_view path, bool cpp, bool angle, std::optional<header_language>* search) const {
+    json::array analysis::header_completions(std::size_t index, std::size_t byte, std::string_view path, std::string_view mode, bool angle, std::optional<header_language>* search) const {
+        const bool cpp = mode == "cpp";
         const auto split = path.find_last_of('/') + 1;
         const fs::path directory(path.substr(0, split));
         const auto prefix = path.substr(split);
@@ -133,13 +140,14 @@ namespace jvav {
 
         json::array result;
         std::set<std::string> seen;
-        auto list = [&](const fs::path& root) {
+        auto list = [&](const fs::path& root, bool frameworks = false, std::optional<fs::path> relative = {}) {
             std::error_code error;
-            fs::directory_iterator entries(root / directory, error);
+            fs::directory_iterator entries(root / relative.value_or(directory), error);
             for (; !error && entries != fs::directory_iterator{}; entries.increment(error)) {
                 const auto& entry = *entries;
                 const auto file = entry.path().filename();
-                const auto name = file.string();
+                if (frameworks && file.extension() != ".framework") continue;
+                const auto name = frameworks ? file.stem().string() : file.string();
                 if (!name.starts_with(prefix) || name.starts_with('.') || name.find_first_of("\"\\\r\n") != name.npos) continue;
                 std::error_code status;
                 const bool folder = entry.is_directory(status);
@@ -172,14 +180,29 @@ namespace jvav {
         if (!angle && !source.empty()) list(fs::path(source).parent_path());
         if (!angle && path.starts_with('.')) return result;
         for (const auto& root : *header_paths) list(root);
+        if (mode == "objc") {
+            if (!framework_directory) {
+                if (search) *search = header_language::objc;
+            } else if (!framework_directory->empty()) {
+                const fs::path root(*framework_directory);
+                if (directory.empty()) list(root, true);
+                else {
+                    const auto slash = path.find('/');
+                    const auto name = std::string(path.substr(0, slash));
+                    const auto framework_headers = root / (name + ".framework") / "Headers";
+                    list(framework_headers, false, fs::path(path.substr(slash + 1, split - slash - 1)));
+                }
+            }
+        }
         const auto& paths = cpp ? cpp_system_header_paths : system_header_paths;
         if (paths) {
             for (const auto& root : *paths) list(root);
-        } else if (search) *search = cpp ? header_language::cpp : header_language::c;
+        } else if (search && mode != "objc") *search = cpp ? header_language::cpp : header_language::c;
         return result;
     }
 
     void analysis::load_system_paths(header_language mode, const mamba::language_pack& language) {
+        if (mode == header_language::objc && !framework_directory) framework_directory = mamba::objc_framework_directory();
         const bool cpp = mode == header_language::cpp;
         auto& paths = cpp ? cpp_system_header_paths : system_header_paths;
         if (paths) return;
@@ -191,8 +214,8 @@ namespace jvav {
         }
     }
 
-    void analysis::suggest_header_imports(std::vector<import_candidate>& imports, json::array& visible, std::size_t index, std::string_view qualifier, std::string_view prefix, bool types_only, member_names existing, const receiver_argument* receiver) const {
-        if (!available_headers || (!receiver && prefix.empty() && qualifier.empty()) || prefix.starts_with("__")) return;
+    void analysis::suggest_header_imports(std::vector<import_candidate>& imports, json::array& visible, std::size_t index, std::string_view qualifier, std::string_view prefix, bool types_only, member_names existing, const receiver_argument* receiver, header_completion* completion) const {
+        if (!host_tools || !available_headers || (!receiver && prefix.empty() && qualifier.empty()) || prefix.starts_with("__")) return;
         if (!qualifier.empty() && !native_namespace(qualifier)) return;
         const auto& file = files[index];
         if (!file.uri.starts_with("file:") && !file.uri.starts_with("untitled:")) return;
@@ -230,7 +253,7 @@ namespace jvav {
                 return false;
             };
         }
-        const auto matches = available_headers->find(directory, qualifier, prefix, types_only, accepts);
+        const auto matches = available_headers->find(directory, qualifier, prefix, types_only, accepts, completion);
         if (matches.empty()) return;
 
         for (const auto& item : visible) existing.emplace(item.at("label").as_string());
@@ -285,8 +308,8 @@ namespace jvav {
             if (byte < start || byte >= start + length || tokens.kinds[i] != string_literal || length <= 2 ||
                 tokens.kinds[i - 2] != import_keyword) continue;
             const auto kind = text.substr(tokens.starts[i - 1], tokens.lengths[i - 1]);
-            if (kind != "C" && kind != "cpp") continue;
-            const auto& cache = kind == "cpp" ? cpp_headers : headers;
+            if (kind != "C" && kind != "cpp" && kind != "objc") continue;
+            const auto& cache = header_for(kind);
             const auto name = fs::path(text.substr(start + 1, length - 2)).lexically_normal();
             auto target = (fs::path(path_from_uri(files[index].uri)).parent_path() / name).lexically_normal();
             if (text[start] == '<' || !cache.dependencies.contains(target.generic_string())) {
@@ -294,7 +317,12 @@ namespace jvav {
                 const auto suffix = "/" + name.generic_string();
                 target.clear();
                 for (const auto& path : cache.direct_headers) {
-                    if (!path.ends_with(suffix)) continue;
+                    if (!path.ends_with(suffix)) {
+                        if (kind != "objc" || !name.has_parent_path()) continue;
+                        const auto first = name.begin()->string();
+                        const auto relative = name.generic_string().substr(first.size() + 1);
+                        if (!path.contains("/" + first + ".framework/") || !path.ends_with("/Headers/" + relative)) continue;
+                    }
                     if (!target.empty()) return nullptr;
                     target = path;
                 }
@@ -313,7 +341,7 @@ namespace jvav {
             if (path.empty()) continue;
             const auto normalized = fs::path(path).lexically_normal().generic_string();
             if (invalidate_index && available_headers) available_headers->invalidate(normalized);
-            for (auto* cache : { &headers, &cpp_headers }) {
+            for (auto* cache : { &headers, &cpp_headers, &objc_headers }) {
                 if (cache->error.empty() && !cache->dependencies.contains(normalized)) continue;
                 cache->dirty = true;
                 changed = true;
@@ -372,7 +400,7 @@ namespace jvav {
             for (std::size_t i = 2; i < tokens.kinds.size(); ++i) {
                 if (tokens.kinds[i - 2] != mamba::token_kind::import_keyword || tokens.kinds[i] != mamba::token_kind::string_literal) continue;
                 const auto mode = text.substr(tokens.starts[i - 1], tokens.lengths[i - 1]);
-                if (mode == "C" || mode == "cpp") return true;
+                if (mode == "C" || mode == "cpp" || mode == "objc") return true;
             }
         }
         return false;
@@ -384,6 +412,7 @@ namespace jvav {
         result->available_headers = available_headers;
         result->system_header_paths = system_header_paths;
         result->cpp_system_header_paths = cpp_system_header_paths;
+        result->framework_directory = framework_directory;
         // Only immutable generated source crosses threads. The compiler
         // session, Clang environment and origin maps stay with the worker.
         auto reuse = [](header_cache& to, const header_cache& from) {
@@ -394,22 +423,24 @@ namespace jvav {
         };
         reuse(result->headers, headers);
         reuse(result->cpp_headers, cpp_headers);
+        reuse(result->objc_headers, objc_headers);
         return result;
     }
 
     void analysis::update_preview(documents& inputs, const mamba::language_pack& language, std::string_view edited_uri) {
         const header_sources source(inputs);
-        auto reuse = [&](const header_cache& cache, bool cpp) {
+        auto reuse = [&](const header_cache& cache, std::string_view mode, std::string_view uri) {
             if (!cache.text || cache.dirty) return;
             try {
-                const auto includes = cpp ? mamba::cpp_headers(source.paths, source.texts, language) : mamba::c_headers(source.paths, source.texts, language);
-                if (includes == cache.includes) inputs[std::string(cpp ? cpp_header_uri : header_uri)].saved = cache.text;
+                const auto includes = mode == "C" ? mamba::c_headers(source.paths, source.texts, language) : mamba::host_headers(source.paths, source.texts, language, mode);
+                if (includes == cache.includes) inputs[std::string(uri)].saved = cache.text;
             } catch (const std::exception&) {
                 // The full analysis reports malformed directives.
             }
         };
-        reuse(headers, false);
-        reuse(cpp_headers, true);
+        reuse(headers, "C", header_uri);
+        reuse(cpp_headers, "cpp", cpp_header_uri);
+        reuse(objc_headers, "objc", objc_header_uri);
         update(inputs, edited_uri);
     }
 
@@ -419,26 +450,37 @@ namespace jvav {
         const auto& texts = sources.texts;
         mamba::cpp_header_index bindings;
         cpp_errors.clear();
-        auto include = [&](header_cache& cache, bool cpp) {
+        auto include = [&](header_cache& cache, std::string_view mode, std::string_view uri) {
+            const bool cpp = mode == "cpp";
+            const bool objc = mode == "objc";
             bool resolved = false;
             try {
-                auto includes = cpp ? mamba::cpp_headers(paths, texts, language) : mamba::c_headers(paths, texts, language);
+                auto includes = mode == "C" ? mamba::c_headers(paths, texts, language) : mamba::host_headers(paths, texts, language, mode);
                 resolved = true;
                 if (includes.empty()) {
                     if (cpp) cpp_environment.reset();
+                    if (objc) objc_environment.reset();
                     cache = {};
                     return;
                 }
                 if (cache.dirty || includes != cache.includes) {
                     cache = {};
                     cache.includes = std::move(includes);
-                    if (cpp) {
+                    if (objc) {
+                        objc_environment.reset();
+                        objc_environment = mamba::read_objc_headers(cache.includes, flags, language);
+                    } else if (cpp) {
                         cpp_environment.reset();
                         cpp_environment = mamba::read_cpp_headers(cache.includes, flags, language, true);
                     } else {
                         auto index = mamba::read_c_headers(cache.includes, flags, {}, language);
                         cache_declarations(cache, index);
                     }
+                }
+                if (objc && objc_environment) {
+                    auto index = mamba::bind_objc_headers(*objc_environment, texts, true);
+                    cache_declarations(cache, index.declarations);
+                    cache.error.clear();
                 }
                 if (cpp && cpp_environment) {
                     bindings = mamba::bind_cpp_headers(*cpp_environment, texts);
@@ -448,17 +490,19 @@ namespace jvav {
             } catch (const std::exception& error) {
                 if (!resolved) {
                     if (cpp) cpp_environment.reset();
+                    if (objc) objc_environment.reset();
                     cache = {};
                 }
                 cache.error = error.what();
                 cache.origins.clear();
                 cache.calls = {};
-                cache.text = std::make_shared<const std::string>(cpp ? "namespace cpp\n" : "namespace C\n");
+                cache.text = std::make_shared<const std::string>("namespace " + std::string(mode) + "\n");
             }
-            inputs[std::string(cpp ? cpp_header_uri : header_uri)].saved = cache.text;
+            inputs[std::string(uri)].saved = cache.text;
         };
-        include(headers, false);
-        include(cpp_headers, true);
+        include(headers, "C", header_uri);
+        include(cpp_headers, "cpp", cpp_header_uri);
+        include(objc_headers, "objc", objc_header_uri);
         if (!bindings.plan || !cpp_environment) return update(inputs, {}, on_tokens, check_current, observe);
         update(inputs);
 

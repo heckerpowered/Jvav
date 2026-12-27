@@ -1,4 +1,5 @@
 #include <conditions.h>
+#include <code_analysis/lexer/lexer.h>
 #include <code_analysis/standard_library.h>
 
 #include <algorithm>
@@ -77,11 +78,11 @@ namespace jvav {
             static constexpr std::string_view candidates[] = {
                 "x86_64_linux", "aarch64_linux", "x86_64_windows", "aarch64_windows",
                 "x86_64_darwin", "aarch64_darwin", "x86_64_android", "aarch64_android",
-                "aarch64_ios", "x86_64_uefi", "aarch64_uefi", "jvm", "msil", "vulkan", "provider"
+                "aarch64_ios", "x86_64_uefi", "aarch64_uefi", "jvm", "msil", "wasm", "vulkan", "provider"
             };
             std::vector<mamba::condition_issue> shared;
             for (const auto machine : candidates) {
-                const auto platform = machine == "vulkan" ? mamba::source_target::vulkan : mamba::source_target_for(machine);
+                const auto platform = mamba::source_target_for(machine);
                 if (!mamba::source_enabled(text, platform)) continue;
                 auto next = evaluate(machine);
                 if (alternatives.empty()) {
@@ -95,7 +96,7 @@ namespace jvav {
                     inactive = common_ranges(inactive, next.inactive);
                     std::erase_if(shared, [&](const auto& issue) {
                         return !std::ranges::any_of(next.issues, [&](const auto& other) {
-                            return issue.offset == other.offset && issue.warning == other.warning && issue.message == other.message;
+                            return issue.offset == other.offset && issue.reason == other.reason && issue.warning == other.warning && issue.message == other.message;
                         });
                     });
                 }
@@ -159,7 +160,130 @@ namespace jvav {
             const json::object start{{"line", issue.line}, {"character", first}};
             const json::object end{{"line", issue.line}, {"character", first + 1}};
             result.emplace_back(json::object{{"range", json::object{{"start", start}, {"end", end}}},
-                {"message", issue.message}, {"severity", issue.warning ? 2 : 1}, {"source", "Jvav"}});
+                {"message", issue.message}, {"severity", issue.warning ? 2 : 1}, {"source", "Jvav"}, {"code", "conditional-directive"}});
+        }
+    }
+
+    void condition_view::quick_fixes(json::array& result, const json::value& params, std::string_view text, bool chinese) const {
+        if (selection.issues.empty()) return;
+        const auto& request = params.at("context").as_object();
+        const auto* only = request.if_contains("only");
+        if (only && !std::ranges::contains(only->as_array(), json::value("quickfix"))) return;
+        const auto uri = std::string_view(params.at("textDocument").at("uri").as_string());
+        if (!uri.starts_with("file:") && !uri.starts_with("untitled:")) return;
+        const auto first = params.at("range").at("start").at("line").to_number<std::size_t>();
+        const auto last = params.at("range").at("end").at("line").to_number<std::size_t>();
+        const std::string newline = text.contains("\r\n") ? "\r\n" : "\n";
+        auto position = [&](std::size_t offset) {
+            const auto line = static_cast<std::size_t>(std::ranges::upper_bound(starts, offset) - starts.begin() - 1);
+            std::size_t column = 0;
+            for (unsigned char byte : text.substr(starts[line], offset - starts[line]))
+                if ((byte & 0xc0) != 0x80) column += byte >= 0xf0 ? 2 : 1;
+            return json::object{{"line", line}, {"character", column}};
+        };
+        json::array published;
+        diagnostics(published, text);
+        using kind = mamba::condition_issue::kind;
+        const auto missing = std::ranges::count(selection.issues, kind::missing_end, &mamba::condition_issue::reason);
+        bool offered_closing = false;
+        for (std::size_t i = 0; i < selection.issues.size(); ++i) {
+            const auto& issue = selection.issues[i];
+            if (issue.line < first || issue.line > last || issue.reason == kind::user_message) continue;
+            const auto end = std::min(text.size(), text.find_first_of("\r\n", issue.offset));
+            const auto start = std::min(end, text.find_first_not_of(" \t", issue.offset + 1));
+            const auto separator = std::min(end, text.find_first_of(" \t\r\n(", start));
+            const auto keyword = text.substr(start, separator - start);
+            const auto operand = std::min(end, text.find_first_not_of(" \t", separator));
+            auto tail = text.substr(operand, end - operand);
+            // Quoted condition values can contain comment delimiters. Leave
+            // trailing comments in place and skip edits through inline ones.
+            if (tail.contains('/')) {
+                const auto comment = std::visit([](const auto& tokens) -> std::optional<mamba::comment_span> {
+                    if (tokens.comments.empty()) return {};
+                    return tokens.comments.front();
+                }, mamba::lex({0, tail}));
+                if (comment) {
+                    if (tail.find_first_not_of(" \t", comment->offset + comment->length) != tail.npos) continue;
+                    tail = tail.substr(0, comment->offset);
+                }
+            }
+            tail = tail.substr(0, tail.find_last_not_of(" \t") + 1);
+            auto add = [&](std::size_t begin, std::size_t finish, std::string value, std::string_view title) {
+                const json::object range{{"start", position(begin)}, {"end", position(finish)}};
+                const json::object edit{{"range", range}, {"newText", value}};
+                const json::object workspace{{"changes", json::object{{uri, json::array{edit}}}}};
+                result.push_back(json::object{{"kind", "quickfix"}, {"title", title}, {"diagnostics", json::array{published[i]}}, {"edit", workspace}});
+            };
+            if (issue.reason == kind::missing_end) {
+                if (offered_closing) continue;
+                offered_closing = true;
+                const auto closing = text.ends_with('\n') || text.ends_with('\r') ? "#endif" + newline : newline + "#endif";
+                std::string block;
+                for (auto n = missing; n > 0; --n) block += closing;
+                add(text.size(), text.size(), std::move(block), chinese ? "在文件末尾补齐缺少的 #endif" : "Close all unterminated #if blocks at the end of the file");
+                continue;
+            }
+            if (issue.reason == kind::missing_message) {
+                add(separator, separator, " \"TODO\"", chinese ? "为指令补上消息文本" : "Add a message to the directive");
+                continue;
+            }
+            if (issue.reason == kind::nesting) {
+                if (keyword == "elif" && !tail.empty())
+                    add(start, separator, "if", chinese ? "改用 #if 开始条件块" : "Start a conditional block with #if");
+                if (tail.empty()) add(issue.offset, separator, {}, chinese ? "移除不匹配的条件指令" : "Remove the unmatched conditional directive");
+                continue;
+            }
+            if (issue.reason == kind::duplicate_definition) {
+                const auto name = tail.substr(0, tail.find_first_of(" \t="));
+                if (mamba::condition_name(name)) {
+                    const auto indent = text.substr(starts[issue.line], issue.offset - starts[issue.line]);
+                    const auto spaces = indent.substr(indent.find_last_not_of(" \t") + 1);
+                    add(issue.offset, issue.offset, "#undef " + std::string(name) + newline + std::string(spaces), chinese ? "在重新定义前添加 #undef" : "Add #undef before redefining the condition");
+                    add(issue.offset, operand + tail.size(), {}, chinese ? "保留先前的定义" : "Keep the earlier definition");
+                }
+                continue;
+            }
+            if (keyword == "ifdef" || keyword == "ifndef") {
+                if (!mamba::condition_name(tail)) continue;
+                const auto value = (keyword == "ifdef" ? "if defined(" : "if !defined(") + std::string(tail) + ")";
+                add(start, operand + tail.size(), value, (chinese ? "改为 #" : "Use #") + value);
+                continue;
+            }
+            if (keyword == "elseif" || keyword == "elsif" || (keyword == "else" && tail.starts_with("if "))) {
+                add(start, keyword == "else" ? operand + 2 : separator, "elif", chinese ? "改用 #elif" : "Use #elif");
+                continue;
+            }
+            if (keyword == "end" || keyword == "fi" || keyword == "end_if") {
+                add(start, separator, "endif", chinese ? "改用 #endif" : "Use #endif");
+                continue;
+            }
+            if (keyword == "endif" || keyword == "else") {
+                if (!tail.empty()) add(separator, operand + tail.size(), {}, chinese ? "移除指令后多余的内容" : "Remove the trailing directive operands");
+                continue;
+            }
+            if (keyword != "if" && keyword != "elif") continue;
+            if (tail.empty() || tail == "0" || tail == "1") {
+                for (const auto* value : {"true", "false"}) {
+                    const auto replacement = operand == separator ? " " + std::string(value) : std::string(value);
+                    add(operand, operand + tail.size(), replacement, (chinese ? "使用布尔条件 " : "Use Boolean condition ") + std::string(value));
+                }
+            } else if (mamba::condition_name(tail)) {
+                const auto name = std::string(tail);
+                add(operand, operand + tail.size(), "defined(" + name + ")", (chinese ? "检查是否定义了 " : "Check whether the condition is defined ") + name);
+                if (keyword == "if" && !initial.contains(tail) && std::ranges::none_of(selection.changes, [&](const auto& change) {
+                    return change.line < issue.line && change.name == tail;
+                })) {
+                    for (const auto* value : {"true", "false"}) {
+                        const auto definition = "#define " + name + " = " + value;
+                        add(issue.offset, issue.offset, definition + newline, (chinese ? "添加 " : "Insert ") + definition);
+                    }
+                }
+            } else if (tail.starts_with("target.") && tail.find_first_of(" \t&|=!()") == tail.npos) {
+                for (const auto& name : target_names) {
+                    if (!name.starts_with(tail.substr(0, std::min<std::size_t>(tail.size(), 8))) || tail == name) continue;
+                    add(operand, operand + tail.size(), name, (chinese ? "改用 " : "Use ") + name);
+                }
+            }
         }
     }
 

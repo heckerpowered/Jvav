@@ -77,7 +77,7 @@ namespace jvav {
         // Header imports expose the original source URI. Require an SDK
         // installation path so a project's own windows.h cannot opt in by name.
         std::string kit;
-        if (file.uri == header_uri || file.uri == cpp_header_uri) {
+        if (is_header(file.uri)) {
             source_span id{};
             if (fn) id = fn->name;
             else if (const auto* type = std::get_if<native_type_declaration>(&node.value)) id = type->name;

@@ -12,7 +12,7 @@ const { mixedTarget, indexMixedProject } = require('./cpp');
 let shutdown;
 
 function completionMiddleware(getClient) {
-    let pending, preview;
+    let pending, preview, continuation;
 
     function expandImports(result) {
         const items = Array.isArray(result) ? result : result?.items;
@@ -38,6 +38,14 @@ function completionMiddleware(getClient) {
         return result;
     }
 
+    // Retriggers and manual requests use the same wire format as prefetch.
+    // Expand before the language client converts items for VS Code.
+    function sendRequest(type, params, token, next) {
+        if ((typeof type === 'string' ? type : type.method) !== 'textDocument/completion') return next(type, params, token);
+        return next(type, { ...params, jvavSharedImports: 'pattern' }, token)
+            .then(result => token?.isCancellationRequested ? null : expandImports(result));
+    }
+
     function discardPreview() {
         if (!preview) return;
         clearTimeout(preview.expiry);
@@ -46,38 +54,68 @@ function completionMiddleware(getClient) {
         preview = undefined;
     }
 
-    // Overlap the first identifier lookup with VS Code's quick-suggestion
-    // scheduling. Leave triggering, filtering and visibility to the editor.
-    async function didChange(event, next) {
+    // Start while VS Code schedules quick suggestions. An incomplete list
+    // can also be retriggered by the very next character at the same cursor.
+    function didChange(event, next) {
         discardPreview();
+        const previous = continuation;
+        continuation = undefined;
+        const sent = next(event);
+        // Record an append before the old reply can settle. The server
+        // still receives the edit before the corresponding completion.
+        prefetch(event, previous, sent);
+        return sent;
+    }
+
+    function prefetch(event, previous, sent) {
         const { document, contentChanges, reason } = event;
         const version = document.version;
-        await next(event);
-        if (reason || contentChanges.length !== 1 || document.version !== version || document.languageId !== 'jvav') return;
+        if (reason || contentChanges.length !== 1 || document.languageId !== 'jvav') return;
         const change = contentChanges[0];
-        if (change.rangeLength || !/^[a-zA-Z]$/.test(change.text)) return;
+        const member = change.text === '.';
+        if (change.rangeLength || (!member && !/^\w$/.test(change.text))) return;
         const editor = vscode.window.activeTextEditor;
         if (editor?.document !== document || editor.selections.length !== 1) return;
         const start = change.range.start;
-        const before = document.lineAt(start.line).text.slice(0, start.character);
-        if (/[\w.]$/.test(before) || before.includes('//')) return;
+        const line = document.lineAt(start.line).text;
+        if (line[start.character] !== change.text || /\w/.test(line.charAt(start.character + 1))) return;
+        const before = line.slice(0, start.character);
+        if (before.includes('//')) return;
+        if (member && !/\b[a-zA-Z_]\w*$/.test(before)) return;
+        // A dot starts a distinct list. Only subsequent letters may advance
+        // an outstanding member request to the newer cursor.
+        const extendsWord = earlier => !member && earlier && earlier.version + 1 === version && earlier.position.isEqual(start) && /[\w.]$/.test(before);
+        const retrigger = previous?.uri === document.uri && extendsWord(previous);
+        // The first provider call can still be waiting when the next letter
+        // arrives. VS Code may not request another list until that call ends.
+        const following = pending?.document === document && (!pending.triggerCharacter || pending.triggerCharacter === '_' || pending.triggerCharacter === '.') && extendsWord(pending.latest ?? pending);
+        if (!member && !retrigger && !following && (/[\w.]$/.test(before) || !/[a-zA-Z]/.test(change.text))) return;
         const config = vscode.workspace.getConfiguration('editor', document);
-        const quick = config.get('quickSuggestions');
-        if (quick !== true && quick?.other !== true && quick?.other !== 'on') return;
-        if (config.get('quickSuggestionsDelay', 0) > 50) return;
+        if (member) {
+            if (config.get('suggestOnTriggerCharacters') === false) return;
+        } else {
+            const quick = config.get('quickSuggestions');
+            if (quick !== true && quick?.other !== true && quick?.other !== 'on') return;
+            if (config.get('quickSuggestionsDelay', 0) > 50) return;
+        }
         const client = getClient();
         if (!client?.isRunning() || (pending?.document === document && pending.version === version)) return;
         const position = start.translate(0, 1);
         const source = new vscode.CancellationTokenSource();
-        const context = { triggerKind: vscode.CompletionTriggerKind.Invoke };
+        const kind = vscode.CompletionTriggerKind;
+        const context = member ? { triggerKind: kind.TriggerCharacter, triggerCharacter: '.' }
+            : { triggerKind: retrigger || following ? kind.TriggerForIncompleteCompletions : kind.Invoke };
         const params = client.code2ProtocolConverter.asCompletionParams(document, position, context);
-        params.jvavSharedImports = 'pattern';
-        const result = client.sendRequest('textDocument/completion', params, source.token)
-            .then(items => source.token.isCancellationRequested ? undefined : client.protocol2CodeConverter.asCompletionResult(expandImports(items), undefined, source.token))
-            .catch(() => undefined);
+        const result = Promise.resolve(sent).then(async () => {
+            if (source.token.isCancellationRequested || document.version !== version) return;
+            const items = await client.sendRequest('textDocument/completion', params, source.token);
+            if (source.token.isCancellationRequested || document.version !== version) return;
+            return client.protocol2CodeConverter.asCompletionResult(items, undefined, source.token);
+        }).catch(() => undefined);
         // A busy editor can ask for the list several frames late. Retain at
         // most one exact match until the next edit, consumption or timeout.
-        preview = { document, version, position, source, result, expiry: setTimeout(discardPreview, 500) };
+        preview = { document, version, position, member, source, result, expiry: setTimeout(discardPreview, 500) };
+        if (following) pending.latest = { version, position, result };
     }
 
     // VS Code can cancel and reissue the same request while a project opens.
@@ -87,8 +125,11 @@ function completionMiddleware(getClient) {
         const { triggerKind, triggerCharacter } = context;
         if (!pending || pending.document !== document || pending.version !== version || !pending.position.isEqual(position) ||
             pending.triggerKind !== triggerKind || pending.triggerCharacter !== triggerCharacter) {
-            const ready = triggerKind === vscode.CompletionTriggerKind.Invoke && !triggerCharacter &&
-                preview?.document === document && preview.version === version && preview.position.isEqual(position) ? preview : undefined;
+            // VS Code can immediately retrigger a list first requested for a
+            // shorter prefix. The server uses the same identifier lookup for
+            // both requests, including an underscore inside the word.
+            const ready = preview?.document === document && (preview.member ? triggerCharacter === '.' : !triggerCharacter || triggerCharacter === '_') &&
+                preview.version === version && preview.position.isEqual(position) ? preview : undefined;
             if (ready) {
                 clearTimeout(ready.expiry);
                 preview = undefined;
@@ -99,6 +140,15 @@ function completionMiddleware(getClient) {
             request.result = Promise.resolve(ready?.result).then(items => {
                 if (items || source.token.isCancellationRequested || document.version !== version) return items;
                 return next(document, position, context, source.token);
+            }).then(async items => {
+                // Only follow consecutive appends to this identifier. Never
+                // apply an old import edit to a replacement or another line.
+                let current = { version, position };
+                while (pending === request && request.latest?.version > current.version && !source.token.isCancellationRequested) {
+                    current = request.latest;
+                    items = await current.result;
+                }
+                return { items, version: current.version, position: current.position };
             }).finally(() => {
                 if (pending === request) pending = undefined;
                 clearTimeout(request.cancel);
@@ -117,12 +167,15 @@ function completionMiddleware(getClient) {
         });
         try {
             const result = await request.result;
-            if (!token.isCancellationRequested && document.version === version) return result;
+            if (!token.isCancellationRequested && document.version === result.version) {
+                continuation = result.items?.isIncomplete ? { uri: document.uri, version: result.version, position: result.position } : undefined;
+                return result.items;
+            }
         } finally {
             listener.dispose();
         }
     }
-    return { didChange, provideCompletionItem };
+    return { didChange, provideCompletionItem, sendRequest };
 }
 
 // Watch the path across linker renames, even outside the workspace or in an
@@ -264,6 +317,88 @@ function registerTemplates(context, getClient) {
     );
 }
 
+function registerCustomFixes(context, getClient) {
+    const zh = vscode.env.language.startsWith('zh');
+    const command = 'jvav.previewFix';
+    const quick = vscode.CodeActionKind.QuickFix;
+    const selector = ['file', 'untitled'].map(scheme => ({ language: 'jvav', scheme }));
+    const provider = vscode.languages.registerCodeActionsProvider(selector, {
+        provideCodeActions(document, selection, request) {
+            if (request.only && !request.only.contains(quick)) return;
+            if (!getClient()?.initializeResult?.capabilities?.experimental?.previewFix) return;
+            const diagnostics = request.diagnostics.filter(d => d.source === 'Jvav' && d.range.intersection(selection));
+            if (!diagnostics.length) return;
+            const actions = [];
+            function add(title, range, issues) {
+                const action = new vscode.CodeAction(title, quick);
+                action.diagnostics = issues;
+                const args = { uri: document.uri.toString(), version: document.version, range, original: document.getText(range), message: issues[0].message };
+                action.command = { command, title, arguments: [args] };
+                actions.push(action);
+            }
+            const focus = diagnostics.find(d => d.range.contains(selection.start)) || diagnostics[0];
+            const range = focus.range;
+            const line = document.lineAt(range.contains(selection.start) ? selection.start.line : range.start.line).range;
+            if (range.isSingleLine && !range.isEqual(line)) {
+                const title = range.isEmpty ? (zh ? '在此插入并检查…' : 'Insert here and check…') :
+                    (zh ? '自定义替换并检查…' : 'Try a custom replacement…');
+                add(title, range, diagnostics.filter(d => d.range.isEqual(range)));
+            }
+            add(zh ? '修改这一行并检查…' : 'Edit this line and check…', line, diagnostics.filter(d => d.range.intersection(line)));
+            return actions;
+        }
+    }, { providedCodeActionKinds: [quick] });
+    const apply = zh ? '应用修改' : 'Apply edit';
+    const retry = zh ? '继续修改' : 'Revise';
+    const handler = vscode.commands.registerCommand(command, async args => {
+        const editor = vscode.window.activeTextEditor;
+        const document = editor?.document;
+        const client = getClient();
+        if (!args || !client?.isRunning() || document?.languageId !== 'jvav' || document.uri.toString() !== args.uri) return;
+        const { uri, version, range, original, message } = args;
+        const current = () => client === getClient() && !document.isClosed && document.version === version &&
+            vscode.window.activeTextEditor === editor && document.getText(range) === original;
+        const changed = () => vscode.window.showInformationMessage(zh ? '文件已更改，请重新打开快速修复。' : 'The document changed. Open Quick Fix again.');
+        let value = original;
+        try {
+            while (current()) {
+                value = await vscode.window.showInputBox({
+                    title: zh ? 'Jvav 自定义修复' : 'Jvav custom fix',
+                    prompt: message,
+                    value,
+                    validateInput: next => next === original ? (zh ? '请输入改动内容。' : 'Enter a change to preview.') : undefined
+                });
+                if (value === undefined) return;
+                if (!current()) return changed();
+                const change = { range: client.code2ProtocolConverter.asRange(range), text: value };
+                const issues = await client.sendRequest('jvav/previewFix', { textDocument: { uri, version }, change });
+                if (!current()) return changed();
+                if (!Array.isArray(issues)) throw new Error(zh ? '没有可用的预览。' : 'Preview unavailable.');
+                const errors = issues.filter(d => d.severity === 1);
+                const warnings = issues.filter(d => d.severity === 2);
+                const nearby = issues.filter(d => d.range.start.line <= range.end.line && d.range.end.line >= range.start.line);
+                const summary = zh ? '修改后，当前文件有 ' + errors.length + ' 个错误，' + warnings.length + ' 个警告。' :
+                    'After this edit the file has ' + errors.length + ' errors and ' + warnings.length + ' warnings.';
+                const detail = [JSON.stringify(original) + ' → ' + JSON.stringify(value)];
+                for (const issue of (nearby.length ? nearby : errors).slice(0, 3))
+                    detail.push((issue.range.start.line + 1) + '  ' + issue.message);
+                const options = nearby.some(d => d.severity === 1 || d.message === message) ? [retry, apply] : [apply, retry];
+                const choice = await vscode.window.showInformationMessage(summary, { modal: true, detail: detail.join('\n') }, ...options);
+                if (choice === retry) continue;
+                if (choice !== apply) return;
+                if (!current()) return changed();
+                if (!await editor.edit(edit => edit.replace(range, value))) return changed();
+                return;
+            }
+            return changed();
+        } catch (error) {
+            if (!current()) return changed();
+            return vscode.window.showErrorMessage((zh ? '无法预览修复。' : 'Could not preview the fix. ') + error.message);
+        }
+    });
+    context.subscriptions.push(provider, handler);
+}
+
 function registerProofs(context, getClient, readFile) {
     const output = vscode.window.createOutputChannel('Jvav 分析');
     context.subscriptions.push(output);
@@ -363,6 +498,7 @@ async function activate(context) {
     registerParameterHints(context, () => client);
     registerSemanticRefresh(context, () => client);
     registerTemplates(context, () => client);
+    registerCustomFixes(context, () => client);
     registerProofs(context, () => client, readFile);
     let stateListener;
     let headerWatchers = [];

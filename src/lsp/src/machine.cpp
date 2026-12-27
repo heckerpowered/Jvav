@@ -88,7 +88,7 @@ namespace jvav {
         add(false);
     }
 
-    void analysis::index_instruction_commands(std::size_t index, const machine::instruction& ins) {
+    void analysis::index_instruction_commands(std::size_t index, const machine::instruction& ins) const {
         const auto& unit = context.files[index];
         auto& names = files[index].names;
         const auto source = std::string_view(*files[index].text);

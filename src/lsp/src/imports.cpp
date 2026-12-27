@@ -41,6 +41,10 @@ namespace jvav {
         return { range(index, { end, 0 }), newline, after };
     }
 
+    json::object analysis::import_insertion::text_edit(std::string_view space) const {
+        return {{"range", range}, {"newText", before + "import " + std::string(space) + after}};
+    }
+
     void analysis::import_insertion::attach(json::object& item, std::string_view space, std::optional<std::size_t> origin) const {
         if (format == encoding::pattern) {
             item["jvavImport"] = space;
@@ -54,9 +58,15 @@ namespace jvav {
         }
         if (!item.contains("labelDetails")) item["labelDetails"] = json::object{};
         item.at("labelDetails").as_object()["description"] = space;
-        item["additionalTextEdits"] = json::array{ json::object{
-            { "range", range }, { "newText", before + "import " + std::string(space) + after }
-        } };
+        item["additionalTextEdits"] = json::array{text_edit(space)};
+    }
+
+    json::value analysis::import_insertion::finish(json::array items, bool incomplete) const {
+        // Both array and CompletionList responses carry their own edit site.
+        if (format == encoding::pattern && !items.empty())
+            items.front().as_object()["jvavImportEdit"] = json::object{{"range", range}, {"prefix", before + "import "}, {"suffix", after}};
+        if (incomplete) return json::object{{"isIncomplete", true}, {"items", std::move(items)}};
+        return items;
     }
 
     void analysis::suggest_import_fixes(json::array& result, std::size_t index, std::size_t first, std::size_t last) const {
@@ -114,6 +124,17 @@ namespace jvav {
             json::object edits{ { file.uri, std::move(changes) } };
             result.push_back(json::object{ { "title", title }, { "kind", "quickfix" },
                 { "edit", json::object{ { "changes", std::move(edits) } } } });
+            if (!imports || rewrite || (start && text[start - 1] == '.')) continue;
+            const std::string_view space = item.at("labelDetails").at("description").as_string();
+            const auto path = qualify(space, word);
+            if (!context.functions.contains(path) && !context.constants.contains(path) && !context.declarations.types.contains(path) &&
+                !std::ranges::binary_search(indexed_constants(), path, {}, &indexed_constant::path)) continue;
+            const auto qualified = (instructions.chinese ? "使用完整名称 " : "Use qualified name ") + path;
+            if (!titles.insert(qualified).second) continue;
+            json::object replace{{"range", range(index, {start, end - start})}, {"newText", path}};
+            json::object by_file{{file.uri, json::array{std::move(replace)}}};
+            result.emplace_back(json::object{{"title", qualified}, {"kind", "quickfix"},
+                {"edit", json::object{{"changes", std::move(by_file)}}}});
         }
     }
 } // namespace jvav

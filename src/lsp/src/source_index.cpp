@@ -2,10 +2,12 @@
 #include <code_analysis/lexer/lexer.h>
 #include <code_analysis/standard_library.h>
 
+#include <algorithm>
+
 namespace jvav {
     unsigned source_targets(std::string_view text) {
         unsigned mask = 0;
-        for (unsigned i = 0; i <= static_cast<unsigned>(mamba::source_target::vulkan); ++i)
+        for (unsigned i = 0; i < mamba::source_target_count; ++i)
             if (mamba::source_enabled(text, static_cast<mamba::source_target>(i))) mask |= 1u << i;
         return mask;
     }
@@ -26,8 +28,15 @@ namespace jvav {
             if (text.contains("std")) {
                 for (std::size_t i = 0; i + 2 < tokens.kinds.size(); ++i) {
                     if (tokens.kinds[i] != identifier || spelling(i) != "std") continue;
+                    // Directives already have exact edges in scope. Importing
+                    // std.io.device does not also import the parent std.io.
+                    if (i && (tokens.kinds[i - 1] == namespace_keyword || tokens.kinds[i - 1] == import_keyword)) continue;
+                    const bool rooted = i >= 2 && tokens.kinds[i - 2] == colon && tokens.kinds[i - 1] == colon &&
+                        tokens.starts[i - 2] + 1 == tokens.starts[i - 1];
                     std::string path = "std";
                     for (auto j = i + 1; j + 1 < tokens.kinds.size() && tokens.kinds[j] == dot && tokens.kinds[j + 1] == identifier; j += 2) {
+                        if (rooted && (j + 3 >= tokens.kinds.size() || tokens.kinds[j + 2] != dot || tokens.kinds[j + 3] != identifier))
+                            result->rooted_modules.insert(path);
                         path += '.';
                         path += spelling(j + 1);
                         result->qualified_namespaces.insert(path);
@@ -39,6 +48,8 @@ namespace jvav {
             // never contribute names. Extern blocks can export nested
             // declarations, so keep their providers.
             if (!result->scope.name.empty()) result->preview_names.emplace();
+            if (std::ranges::any_of(result->scope.imports, [](const auto& name) { return name.starts_with("std."); }))
+                result->import_uses.emplace();
             std::size_t depth = 0, parentheses = 0, directive_end = 0;
             for (std::size_t i = 0; i < tokens.kinds.size(); ++i) {
                 const auto kind = tokens.kinds[i];
@@ -50,6 +61,23 @@ namespace jvav {
                         path += '.';
                         path += spelling(j + 1);
                     }
+                }
+                if (kind == pure_keyword || kind == isolated_keyword || kind == noalloc_keyword || kind == noexcept_keyword)
+                    result->needs_effect_trace = true;
+                if (kind == identifier && i >= directive_end && result->import_uses) {
+                    using role = source_index::import_use::role;
+                    auto use = role::name;
+                    if (i && tokens.kinds[i - 1] == dot) {
+                        use = role::member;
+                        if (i + 1 < tokens.kinds.size()) {
+                            const auto next = tokens.kinds[i + 1];
+                            if (next == close_parenthesis || next == close_bracket || next == close_brace || next == comma || next == semicolon)
+                                use = role::member_value;
+                        }
+                    }
+                    if (i >= 2 && tokens.kinds[i - 2] == close_parenthesis && tokens.kinds[i - 1] == colon &&
+                        i + 1 < tokens.kinds.size() && tokens.kinds[i + 1] == less) use = role::result_type;
+                    result->import_uses->push_back({{tokens.starts[i], tokens.lengths[i]}, use});
                 }
                 if (kind == open_brace) ++depth;
                 if (kind == close_brace && depth) --depth;

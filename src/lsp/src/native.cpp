@@ -90,7 +90,7 @@ namespace jvav {
         return {};
     }
 
-    void analysis::index_reflection(std::size_t index) {
+    void analysis::index_reflection(std::size_t index) const {
         auto& file = files[index];
         const auto& unit = context.files[index];
         const auto& tree = unit.syntax.tree;
@@ -263,7 +263,7 @@ namespace jvav {
         return context.declarations.resolve(unit.scope, path, ambiguous);
     }
 
-    void analysis::index_layout(std::size_t index, std::size_t node, const layout_expression& layout) {
+    void analysis::index_layout(std::size_t index, std::size_t node, const layout_expression& layout) const {
         auto& file = files[index];
         const std::string_view text = *file.text;
         const auto start = context.files[index].syntax.tree.nodes[node].span.offset;
@@ -284,7 +284,7 @@ namespace jvav {
         }, lex({ layout.field.offset, layout.field.text(text) }));
     }
 
-    void analysis::index_layout_modifiers(std::size_t index, source_span declaration, source_span identifier) {
+    void analysis::index_layout_modifiers(std::size_t index, source_span declaration, source_span identifier) const {
         if (identifier.offset <= declaration.offset) return;
         auto& file = files[index];
         const std::string_view text = *file.text;
@@ -367,6 +367,7 @@ namespace jvav {
         if (fn == types.end()) return initializer_names;
         auto result = std::move(initializer_names);
         result.resize(fn->parameters.size());
+        ensure_occurrences(owner);
         const auto& source = files[owner];
         for (std::size_t i = 0; i < result.size(); ++i) {
             const auto offset = fn->parameters[i].offset;

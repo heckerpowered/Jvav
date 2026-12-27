@@ -30,9 +30,6 @@ add_custom_command(OUTPUT "${system_index}"
 )
 
 add_library(lsp_analysis STATIC
-    "${system_index}"
-    src/system_documentation.cpp
-    src/microsoft.cpp
     "${instruction_index}"
     "${documentation_index}"
     src/instructions.cpp
@@ -41,6 +38,20 @@ add_library(lsp_analysis STATIC
     src/source_index.cpp
     src/conditions.cpp
     src/analysis.cpp
+    src/diagnostics.cpp
+    src/quick_fixes.cpp
+    src/syntax_fixes.cpp
+    src/syntax_options.cpp
+    src/expression_fixes.cpp
+    src/call_fixes.cpp
+    src/declaration_fixes.cpp
+    src/effect_fixes.cpp
+    src/recovery_fixes.cpp
+    src/template_fixes.cpp
+    src/concurrency_fixes.cpp
+    src/lifetime_fixes.cpp
+    src/contract_fixes.cpp
+    src/machine_fixes.cpp
     src/c_imports.cpp
     src/header_index.cpp
     src/proof.cpp
@@ -55,9 +66,16 @@ add_library(lsp_analysis STATIC
     src/navigation.cpp
 )
 target_include_directories(lsp_analysis PUBLIC "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_link_libraries(lsp_analysis PUBLIC mamba_headers mamba mamba_messages Boost::json)
+target_link_libraries(lsp_analysis PUBLIC mamba mamba_messages Boost::json)
+if(EMSCRIPTEN)
+    # A browser workspace has no host compiler, SDK or system header paths.
+    target_include_directories(lsp_analysis PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../mamba/src")
+    target_compile_definitions(lsp_analysis PUBLIC JVAV_LSP_NO_HOST)
+    return()
+endif()
 
-target_link_libraries(lsp_analysis PRIVATE Boost::beast Boost::dll_std_fs Boost::crc)
+target_sources(lsp_analysis PRIVATE "${system_index}" src/system_documentation.cpp src/microsoft.cpp)
+target_link_libraries(lsp_analysis PUBLIC mamba_headers PRIVATE Boost::beast Boost::dll_std_fs Boost::crc)
 add_executable(lsp src/main.cpp)
 # KDJ installs the whole stdlib tree. Build-tree servers and the VSIX use
 # the same layout directly beside the executable.

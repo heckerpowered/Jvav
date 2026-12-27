@@ -19,7 +19,7 @@ async function metadata(root, bundled, compiler, { target, release, sourcesDisco
     const { command, args, env } = invocation(bundled, compiler);
     // Older custom Lakers binaries ignore this hint and return a full listing.
     if (sourcesDiscovered) env.JVAV_EDITOR_HAS_SOURCES = '1';
-    if (target) args.push(target === 'jvm' || target === 'msil' ? '--emit' : '--target', target);
+    if (target) args.push(['jvm', 'msil', 'wasm'].includes(target) ? '--emit' : '--target', target);
     if (release) args.push('--release');
     // Indexing and saving dirty inputs must never run a package's build.jvav.
     const result = await promisify(execFile)(command, ['metadata', '--json', '--sources-only', ...args], {
