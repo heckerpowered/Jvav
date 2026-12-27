@@ -1,9 +1,12 @@
 // jvav:target desktop
 namespace std.network
 
+import std.io
 import std.text.ascii
+import std.text.encoding
 import std.cryptography
 import std.memory
+import std.memory.buffer
 import std.network.wire
 import std.network.tcp
 import std.network.tls
@@ -11,9 +14,9 @@ import std.network.tls
 /** A complete response. Status and headers remain available on non-2xx responses. */
 class http_response {
     val status_code: int
-    val headers: crypto_bytes
-    val body: crypto_bytes
-    /** The final HTTP status line as received, including version and reason, without CRLF. */
+    val headers: byte[]
+    val body: byte[]
+    /** The final HTTP/1 status line without CRLF. For HTTP/2 and HTTP/3 the version and reason are synthesized. */
     val status_line: string
 
     fun is_success(): bool = this.status_code >= 200 && this.status_code < 300
@@ -29,8 +32,12 @@ class http_response {
     nodiscard fun header(name: string_view): string = http_field(this.headers, name)
 }
 
-fun http_field(owner: crypto_bytes, name: string_view): string {
-    val data = owner.bytes
+fun http_field(owner: byte[], name: string_view): string = find_http_field(owner.bytes, name)
+
+fun http_list_field(owner: byte[], name: string_view): string = find_http_field(owner.bytes, name, string_buffer())
+
+private fun find_http_field(data: span<view uint8>, name: string_view, list: string_buffer? = null): string {
+    var found = false
     var start: usize = 0
     while (start < data.length) {
         var end = start
@@ -40,11 +47,36 @@ fun http_field(owner: crypto_bytes, name: string_view): string {
         if (split == 0) break
         if (http_field_matches(line.subspan(0, split), name)) {
             val value = field_value(line, split)
-            return try crypto_bytes.copy_from(line.subspan(value.start, value.length)).to_utf8()
+            val text = http_field_text(line.subspan(value.start, value.length))
+            if (list == null) return text
+            if (found) discard list!!.print(", ")
+            discard list!!.print(text)
+            found = true
         }
         start = end + 2
     }
-    return ""
+    return list == null ? "" : list!!.take()
+}
+
+// HTTP permits opaque obs-text octets. Keep the original bytes in the
+// header buffer. For a string accessor, map invalid UTF-8 one octet per
+// code point, preserving the historical result for valid UTF-8.
+fun http_field_text(data: span<view byte>): string {
+    val text = try? decode_utf8(data)
+    if (text != null) return text!!
+    val encoded = byte[](data.length * 2)
+    var n: usize = 0
+    for (var i: usize = 0; i < data.length; i += 1) {
+        val value = data[i] as int
+        if (value < 128) encoded.writable[n] = data[i]
+        else {
+            encoded.writable[n] = (192 + value / 64) as byte
+            n += 1
+            encoded.writable[n] = (128 + value % 64) as byte
+        }
+        n += 1
+    }
+    return decode_utf8(encoded.bytes.subspan(0, n))
 }
 
 private fun field_split(line: span<view uint8>): usize {
@@ -71,6 +103,26 @@ private fun field_value(line: span<view uint8>, split: usize): wire_range {
     return wire_range(begin, end - begin)
 }
 
+// Inspect every Connection field, including comma-separated options. Unknown
+// tokens are permitted. A malformed list cannot establish persistence.
+private fun permits_reuse(value: span<view uint8>): bool {
+    var i: usize = 0
+    while (i < value.length) {
+        if (is_blank(value[i] as int) || value[i] == 44) {
+            i += 1
+            continue
+        }
+        val start = i
+        while (i < value.length && http_token(value[i] as int)) i += 1
+        if (i == start) return false
+        val option = value.subspan(start, i - start)
+        if (http_field_matches(option, "close") || http_field_matches(option, "upgrade")) return false
+        while (i < value.length && is_blank(value[i] as int)) i += 1
+        if (i < value.length && value[i] != 44) return false
+    }
+    return true
+}
+
 private fun status_code(line: span<view uint8>): int {
     if (line.length < 13 || !http_field_matches(line.subspan(0, 7), "HTTP/1.") || (line[7] != 48 && line[7] != 49) || line[8] != 32 || line[12] != 32) return 0
     var code = 0
@@ -85,22 +137,40 @@ private fun status_code(line: span<view uint8>): int {
 enum http_phase { request_line, status_line, headers, fixed_body, until_close, chunk_size, chunk_body, chunk_end, trailers, complete }
 
 class http_input {
-    var error: network_error
-    var status_line: crypto_bytes
-    var data: crypto_bytes
-    var cursor: usize
-    var end: usize
-    val line: crypto_bytes
-    var remaining: usize
-    val fields: crypto_bytes
-    var used: usize
-    var status: int
-    var length: usize
-    var chunked: bool
+    mut var error: network_error
+    mut var status_line: byte[]
+    mut var data: byte[]
+    mut var cursor: usize
+    mut var end: usize
+    val line: byte[]
+    mut var remaining: usize
+    val fields: byte[]
+    mut var used: usize
+    mut var status: int
+    mut var length: usize
+    mut var chunked: bool
     val buffer: network_buffer
 
-    private var phase = http_phase.status_line
-    private var incoming: request_head? = null
+    // Streaming consumers borrow a range from the current transport block.
+    // Do not refill that block until the caller has drained the range.
+    private mut var streaming = false
+    private mut var decoded: usize = 0
+    private mut var pending: usize = 0
+
+    fun start_stream() { this.streaming = true }
+    fun headers_ready(): bool = this.phase != http_phase.status_line && this.phase != http_phase.headers
+    fun has_payload(): bool = this.pending != 0
+
+    fun take_payload(dst: span<byte>): usize {
+        val n = this.pending < dst.length ? this.pending : dst.length
+        val owner = this.data
+        discard wire_copy(dst.subspan(0, n), owner.bytes.subspan(this.cursor - this.pending, n))
+        this.pending -= n
+        return n
+    }
+
+    private mut var phase = http_phase.status_line
+    private mut var incoming: request_head? = null
 
     // Request and response framing share the incremental decoder. Only
     // responses may use EOF as the end of a message.
@@ -109,15 +179,47 @@ class http_input {
         this.phase = http_phase.request_line
     }
 
-    private var line_size: usize = 0
-    private var cr = false
-    private var legacy = false
-    private var responses = 0
-    private var outstanding: usize = 0
+    private mut var line_size: usize = 0
+    private mut var cr = false
+    private mut var legacy = false
+    private mut var persistent = true
+    private mut var responses = 0
+    private mut var outstanding: usize = 0
 
     static fun create(limit: usize): http_input {
-        val empty = crypto_bytes.create(0)
-        return http_input(network_error.none, empty, empty, 0, 0, crypto_bytes.create(8192), 65536, crypto_bytes.create(65536), 0, 0, ~(0 as usize), false, network_buffer.create(limit))
+        val empty = byte[](0)
+        return http_input(network_error.none, empty, empty, 0, 0, byte[](8192), 65536, byte[](65536), 0, 0, ~(0 as usize), false, network_buffer.create(limit))
+    }
+
+    // Connection-local parsers never publish the scratch buffers. Start
+    // small and promote each buffer once, retaining every partial line.
+    // Public constructors keep their original buffers and fixed bounds.
+    private mut var compact = false
+    private mut var extended_line: byte[]? = null
+    private mut var extended_fields: byte[]? = null
+
+    friend(http_job, exchange_async, http_body_stream, receive_request, open_http_stream, open_http_stream_async) private static fun for_connection(limit: usize): http_input {
+        val empty = byte[](0)
+        val input = http_input(network_error.none, empty, empty, 0, 0, byte[](256), 65536, byte[](512), 0, 0, ~(0 as usize), false, network_buffer.create(limit))
+        input.compact = true
+        return input
+    }
+
+    private inline fun line_storage(): byte[] = this.extended_line ?: this.line
+    friend(dispatch_request, stream_response) private inline fun field_storage(): byte[] = this.extended_fields ?: this.fields
+
+    private fun grow_line(): bool {
+        if (!this.compact || this.extended_line != null) return false
+        val full = byte[](8192)
+        if (!wire_copy(full.writable, this.line.bytes)) return false
+        this.extended_line = full
+        return true
+    }
+
+    private fun grow_fields() {
+        val full = byte[](65536)
+        discard wire_copy(full.writable, this.fields.bytes)
+        this.extended_fields = full
     }
 
     fun fail(error: network_error): bool {
@@ -127,7 +229,7 @@ class http_input {
 
     fun available(socket: tcp_socket): bool {
         if (this.cursor < this.end) return true
-        if (this.data.size() == 0) this.data = crypto_bytes.create(16384)
+        if (this.data.size() == 0) this.data = byte[](16384)
         val data = this.data
         val result = socket.read_some(data.writable)
         if (result.error != 0) return this.fail(network_error.read_failed)
@@ -137,7 +239,7 @@ class http_input {
         return true
     }
 
-    fun available(stream: mut tls_stream): bool {
+    fun available(stream: tls_stream): bool {
         if (this.cursor < this.end) return true
         this.data = stream.read_block()
         this.error = stream.transport.error
@@ -147,8 +249,7 @@ class http_input {
     }
 
     private fun field(n: usize, trailer: bool): bool {
-        val scratch = this.line
-        val storage = this.fields
+        val scratch = this.line_storage()
         if (n + 2 > this.remaining) return this.fail(network_error.limit_exceeded)
         this.remaining -= n + 2
         val line = scratch.bytes.subspan(0, n)
@@ -158,7 +259,9 @@ class http_input {
         val range = field_value(line, split)
         val value = line.subspan(range.start, range.length)
         if (this.incoming != null && !this.incoming!!.field(name, value, trailer)) return false
-        if (http_field_matches(name, "content-length")) {
+        if (this.incoming == null && http_field_matches(name, "connection")) {
+            if (trailer || !permits_reuse(value)) this.persistent = false
+        } else if (http_field_matches(name, "content-length")) {
             if (trailer || this.chunked || this.length != ~(0 as usize) || value.length == 0) return false
             this.length = 0
             for (var i: usize = 0; i < value.length; i += 1) {
@@ -170,6 +273,8 @@ class http_input {
             this.chunked = true
         }
         if (!trailer) {
+            if (this.compact && this.extended_fields == null && this.used + n + 2 > this.fields.size()) this.grow_fields()
+            val storage = this.field_storage()
             var w = wire_writer(storage.writable, this.used, true)
             w.bytes(line)
             w.u16(0x0d0a)
@@ -181,14 +286,14 @@ class http_input {
 
     private fun begin_body(count: usize, chunk: bool): bool {
         this.phase = chunk ? http_phase.chunk_body : http_phase.fixed_body
-        if (count > this.buffer.limit - this.buffer.size) return this.fail(network_error.limit_exceeded)
+        if (count > this.buffer.limit - this.decoded) return this.fail(network_error.limit_exceeded)
         this.outstanding = count
         if (count == 0) this.phase = chunk ? http_phase.trailers : http_phase.complete
         return true
     }
 
     private fun chunk(n: usize): bool {
-        val scratch = this.line
+        val scratch = this.line_storage()
         val line = scratch.bytes.subspan(0, n)
         var count: usize = 0
         var i: usize = 0
@@ -205,18 +310,19 @@ class http_input {
     private fun finish_line(n: usize, head: bool): bool {
         if (this.phase == http_phase.request_line) {
             this.phase = http_phase.headers
-            val scratch = this.line
+            val scratch = this.line_storage()
             return this.incoming!!.start(scratch.bytes.subspan(0, n))
         }
         if (this.phase == http_phase.status_line) {
             this.responses += 1
             if (this.responses > 16) return false
-            val scratch = this.line
+            val scratch = this.line_storage()
             val line = scratch.bytes.subspan(0, n)
             this.status = status_code(line)
             if (this.status < 100 || this.status == 101 || this.status > 599) return false
             this.legacy = line[7] == 48
-            if (this.status >= 200) this.status_line = crypto_bytes.copy_from(line)
+            if (this.legacy) this.persistent = false
+            if (this.status >= 200) this.status_line = copy_of(line)
             this.used = 0
             this.length = ~(0 as usize)
             this.chunked = false
@@ -247,11 +353,19 @@ class http_input {
         else if (head || this.status == 204 || this.status == 304) this.phase = http_phase.complete
         else if (this.chunked) this.phase = http_phase.chunk_size
         else if (this.length != ~(0 as usize)) return this.begin_body(this.length, false)
-        else this.phase = http_phase.until_close
+        else {
+            this.persistent = false
+            this.phase = http_phase.until_close
+        }
         return true
     }
 
     fun complete(): bool = this.phase == http_phase.complete
+
+    // A fixed-length stream can finish parsing before its last bytes have
+    // been copied out. Extra transport bytes cannot belong to a future request.
+    fun reusable(): bool = this.incoming == null && this.persistent && this.error == network_error.none &&
+        this.complete() && this.pending == 0 && this.cursor == this.end
 
     fun rejection_status(): int {
         if (this.incoming == null) return 400
@@ -261,35 +375,69 @@ class http_input {
         return 413
     }
 
+    // Hold one view for a run of header bytes. A split CRLF must leave
+    // the LF to consume(), even if it arrives in the next transport block.
+    private fun read_line_bytes(src: span<view byte>): bool {
+        val scratch = this.line_storage()
+        val dest = scratch.writable
+        var pos = this.cursor
+        var n = this.line_size
+        while (pos < this.end) {
+            val c = src[pos]
+            if (c == 13) {
+                this.cr = true
+                pos += 1
+                break
+            }
+            if (n == dest.length) {
+                this.cursor = pos
+                this.line_size = n
+                if (this.grow_line()) return true
+                this.cursor += 1
+                return this.fail(network_error.limit_exceeded)
+            }
+            if ((c < 32 && c != 9) || c >= 127) {
+                this.cursor = pos + 1
+                this.line_size = n
+                return this.fail(network_error.invalid_response)
+            }
+            dest[n] = c
+            pos += 1
+            n += 1
+        }
+        this.cursor = pos
+        this.line_size = n
+        return true
+    }
+
     // A transport supplies one block at a time. Preserve partial lines and
     // chunk lengths across arbitrary TCP reads and authenticated TLS records.
     fun consume(head: bool): bool {
         val owner = this.data
         val src = owner.bytes
-        while (this.cursor < this.end && !this.complete()) {
+        val reading_headers = this.streaming && !this.headers_ready()
+        while (this.cursor < this.end && !this.complete() && this.pending == 0) {
+            if (reading_headers && this.headers_ready()) break
             if (this.phase == http_phase.until_close || this.outstanding != 0) {
                 var n = this.end - this.cursor
                 if (this.outstanding != 0 && n > this.outstanding) n = this.outstanding
-                if (!this.buffer.append(src.subspan(this.cursor, n))) return this.fail(network_error.limit_exceeded)
+                if (n > this.buffer.limit - this.decoded) return this.fail(network_error.limit_exceeded)
+                if (this.streaming) this.pending = n
+                else if (!this.buffer.append(src.subspan(this.cursor, n))) return this.fail(network_error.limit_exceeded)
+                this.decoded += n
                 this.cursor += n
                 if (this.phase == http_phase.until_close) continue
                 this.outstanding -= n
                 if (this.outstanding == 0) this.phase = this.phase == http_phase.chunk_body ? http_phase.chunk_end : http_phase.complete
                 continue
             }
-            val c = src[this.cursor]
-            this.cursor += 1
             if (this.cr) {
+                val c = src[this.cursor]
+                this.cursor += 1
                 this.cr = false
                 if (c != 10 || !this.finish_line(this.line_size, head)) return this.fail(network_error.invalid_response)
                 this.line_size = 0
-            } else if (c == 13) this.cr = true
-            else {
-                if (this.line_size == this.line.size()) return this.fail(network_error.limit_exceeded)
-                if ((c < 32 && c != 9) || c >= 127) return this.fail(network_error.invalid_response)
-                this.line.writable[this.line_size] = c
-                this.line_size += 1
-            }
+            } else if (!this.read_line_bytes(src)) return false
         }
         return true
     }
@@ -310,7 +458,7 @@ class http_input {
     }
 
     fun response(): http_response {
-        val fields = this.fields
-        return http_response(this.status, crypto_bytes.copy_from(fields.bytes.subspan(0, this.used)), this.buffer.bytes(), try this.status_line.to_utf8())
+        val fields = this.field_storage()
+        return http_response(this.status, copy_of(fields.bytes.subspan(0, this.used)), this.buffer.to_byte_array(), try this.status_line.to_utf8())
     }
 }

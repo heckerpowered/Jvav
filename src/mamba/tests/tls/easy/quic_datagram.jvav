@@ -1,0 +1,184 @@
+import std.network
+import std.network.tls
+import std.network.udp
+import std.memory.buffer
+import std.cryptography
+import std.io
+
+private fun initial_ping(dst: byte[], src: byte[], number: usize, size: usize, token: byte[] = byte[](0)): byte[] {
+    val header = quic_output()
+    quic_long_header(0xc3, 1, dst, src, 0).write(header)
+    header.vector(token)
+    header.number(16384 + size - header.size - 2, 2)
+    header.number(number, 4)
+    val payload = byte[](size - header.size - 16)
+    payload.writable[0] = 1
+    return quic_keys.initial(dst, false).seal(header.bytes(), number, payload)
+}
+
+private fun receive(socket: udp_socket): byte[] {
+    if (!socket.readable(1000)) throw network_error.read_failed
+    val data = byte[](1472)
+    val result = socket.receive_from(data.writable)
+    if (result.error != 0 || result.truncated) throw network_error.read_failed
+    return copy_of(data.bytes.subspan(0, result.bytes))
+}
+
+private fun opened(socket: udp_socket, id: byte[], src: byte[]): quic_input {
+    val h = parse_quic(quic_input(receive(socket)))
+    if (h.level != 0 || !h.dst.fixed_time_equals(src)) throw network_error.protocol_error
+    return quic_input(quic_keys.initial(id, true).open(h.packet, h.offset, 0).payload)
+}
+
+private fun acknowledged(socket: udp_socket, id: byte[], src: byte[], number: usize, ect0: usize = 0): bool {
+    val input = opened(socket, id, src)
+    if (input.integer() != (ect0 == 0 ? 2 : 3)) return false
+    val ack = quic_ack.read(input, false)
+    if (ect0 != 0 && (input.integer() != ect0 || input.integer() != 0 || input.integer() != 0)) return false
+    return ack.largest == number && !ack.contains(0) && input.remaining == 0
+}
+
+// One damaged packet must not consume a slot or suppress separate
+// valid Initials. Packets for a different DCID are ignored even if valid.
+private fun coalesced(server: h3_listener): int {
+    val remote = udp_socket.bind("127.0.0.1", 0)
+    val id = quic_cid()
+    val src = quic_cid()
+    val router = http_router()
+    server.receive(initial_ping(id, src, 0, 1199), "127.0.0.1", remote.port, router)
+    if (remote.readable(10)) return 1
+    val datagram = quic_output()
+    val first = initial_ping(id, src, 0, 300)
+    first.writable[299] = (first.bytes[299] as int ^ 1) as byte
+    datagram.put(first)
+    datagram.put(initial_ping(quic_cid(), src, 4, 300))
+    datagram.put(initial_ping(id, src, 1, 300))
+    datagram.put(initial_ping(id, src, 2, 300))
+    server.receive(datagram.bytes(), "127.0.0.1", remote.port, router, 2)
+    if (!acknowledged(remote, id, src, 1, 1) || !acknowledged(remote, id, src, 2, 2) || remote.readable(10)) return 2
+    discard remote.close()
+    return 0
+}
+
+// The small Initial containing ClientHello cannot supply enough credit
+// by itself for a padded ServerHello. RFC 9000 section 8.1 counts the
+// entire attributable UDP payload, including a discarded first packet.
+private fun amplification_credit(server: h3_listener): int {
+    val remote = udp_socket.bind("127.0.0.1", 0)
+    val id = quic_cid()
+    val options = tls_options.with_ca_file("root.pem")
+    options.group = tls_group_x25519
+    val client = quic_connection(remote, "127.0.0.1", server.socket.port, id, id, null, options)
+    quic_connect(client, "localhost", options)
+    val src = client.local_id
+    val crypto = quic_output()
+    crypto.integer(6)
+    crypto.integer(0)
+    crypto.vector(client.hello)
+    val header = quic_output()
+    quic_long_header(0xc3, 1, id, src, 0).write(header)
+    header.integer(0)
+    header.integer(crypto.size + 20)
+    header.number(1, 4)
+    val valid = quic_keys.initial(id, false).seal(header.bytes(), 1, crypto.bytes())
+    if (valid.size() >= 400) return 6
+    val first = initial_ping(id, src, 0, 1200 - valid.size())
+    first.writable[first.size() - 1] ^= 1
+    val datagram = quic_output()
+    datagram.put(first)
+    datagram.put(valid)
+    server.receive(datagram.bytes(), "127.0.0.1", remote.port, http_router())
+    if (!acknowledged(remote, id, src, 1) || !remote.readable(500)) return 7
+    val hello = receive(remote)
+    if (hello.size() != 1200) return 8
+    val h = parse_quic(quic_input(hello))
+    val plain = quic_input(quic_keys.initial(id, true).open(h.packet, h.offset, 1).payload)
+    if (h.level != 0 || plain.integer() != 6 || plain.integer() != 0 || plain.vector().bytes[0] != 2) return 9
+    discard remote.close()
+    return 0
+}
+
+private fun retry_token(server: h3_listener): int {
+    val remote = udp_socket.bind("127.0.0.1", 0)
+    val other = udp_socket.bind("127.0.0.1", 0)
+    val id = quic_cid()
+    val src = quic_cid()
+    val router = http_router()
+    server.require_retry = true
+    // A stale NEW_TOKEN can cause one Retry, even with two Initials.
+    val datagram = quic_output()
+    datagram.put(initial_ping(id, src, 0, 600, byte[](32)))
+    datagram.put(initial_ping(id, src, 1, 600, byte[](32)))
+    server.receive(datagram.bytes(), "127.0.0.1", remote.port, router)
+    val reply = receive(remote)
+    val retry = quic_long_header.read(reply)
+    if (retry.first < 240 || !retry.dst.fixed_time_equals(src) || remote.readable(10)) return 3
+    val token = copy_of(reply.bytes.subspan(retry.payload, reply.size() - retry.payload - 16))
+    val second = initial_ping(retry.src, src, 2, 1200, token)
+    // Retry binds the original port. The same offer from another port
+    // must receive INVALID_TOKEN without consuming the connection slot.
+    server.receive(second, "127.0.0.1", other.port, router)
+    val close = opened(other, retry.src, src)
+    if (close.integer() != 28 || close.integer() != 11 || close.integer() != 0 || close.vector().size() != 0) return 4
+    server.receive(second, "127.0.0.1", remote.port, router)
+    if (!acknowledged(remote, retry.src, src, 2)) return 5
+    discard remote.close()
+    discard other.close()
+    return 0
+}
+
+// The 3x limit is cumulative. One byte less than the next packet's
+// credit must leave that CRYPTO frame queued without allocating a number.
+private fun amplification_limit(identity: tls_server): bool {
+    val local = udp_socket.bind("127.0.0.1", 0)
+    val remote = udp_socket.bind("127.0.0.1", 0)
+    val id = quic_cid()
+    val c = quic_connection(local, "127.0.0.1", remote.port, id, id, identity, null)
+    c.crypto(c.initial, byte[](5250))
+    c.received = 1200
+    c.flush()
+    for (var i = 0; i < 3; i += 1) if (receive(remote).size() != 1200) return false
+    if (c.sent != 3600 || c.initial.next != 3 || remote.readable(0)) return false
+    c.received += 399
+    c.flush()
+    if (c.sent != 3600 || c.initial.next != 3 || remote.readable(0)) return false
+    c.received += 1
+    c.flush()
+    if (c.sent != 4800 || c.initial.next != 4 || receive(remote).size() != 1200 || remote.readable(0)) return false
+    c.address_verified = true
+    c.flush()
+    if (c.sent != 6000 || c.initial.next != 5 || receive(remote).size() != 1200) return false
+    discard local.close()
+    discard remote.close()
+    return true
+}
+
+private fun unfragmented(address: string): bool {
+    val local = udp_socket.bind(address, 0)
+    if (!local.prevent_fragmentation() || !local.enable_ecn()) return false
+    val path = byte[](1200)
+    if (local.send_ect0_to(address, local.port, path.bytes) != 0 || !local.readable(500)) return false
+    val marked = local.receive_from(path.writable)
+    if (marked.error != 0 || marked.truncated || marked.bytes != path.size() || marked.ecn != 2) return false
+    if (local.send_to(address, local.port, path.bytes) != 0 || !local.readable(500)) return false
+    val packet = local.receive_from(path.writable)
+    if (packet.error != 0 || packet.truncated || packet.bytes != path.size() || packet.ecn != 0) return false
+    return local.close() == 0 && !local.prevent_fragmentation()
+}
+
+fun main(): int {
+    if (!unfragmented("127.0.0.1") || !unfragmented("::1")) return 55
+    val identity = tls_server.from_ed25519_files("leaf.pem", "seed.bin")
+    if (!amplification_limit(identity)) return 56
+    val socket = udp_socket.bind("127.0.0.1", 0)
+    val result = coalesced(h3_listener(socket, identity, 2))
+    if (result != 0) return result
+    val token = retry_token(h3_listener(socket, identity, 1))
+    if (token != 0) return token
+    identity.group = tls_group_x25519
+    val credit = amplification_credit(h3_listener(socket, identity, 1))
+    if (credit != 0) return credit
+    discard socket.close()
+    println("QUIC IPv4/IPv6 no-fragment options, coalesced Initials, amplification bounds, destination IDs and Retry passed")
+    return 0
+}

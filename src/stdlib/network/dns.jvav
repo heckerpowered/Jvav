@@ -39,7 +39,7 @@ private fun failed(status: dns_status): dns_result = dns_result(status, 0, 0, 0)
  * Encodes a single recursive IN A or AAAA query. Supply a fresh unpredictable ID and an ASCII
  * hostname without a trailing dot. Returns the size in bytes, or zero without writing on error.
  */
-nodiscard fun dns_query(dst: span<uint8>, name: span<view uint8>, id: uint16, kind: uint16): usize {
+nodiscard fun dns_query(dst: span<byte>, name: span<view byte>, id: uint16, kind: uint16): usize {
     if ((kind != dns_a && kind != dns_aaaa) || !hostname_valid(name) || dst.length < 18 + name.length) return 0
     var w = wire_writer(dst, 0, true)
     w.u16(id as usize)
@@ -64,7 +64,7 @@ nodiscard fun dns_query(dst: span<uint8>, name: span<view uint8>, id: uint16, ki
 
 // Each pointer jumps before this component and decreases the end of the
 // readable prefix. No pointer can point back into its own expansion.
-private fun read_name(reader: mut wire_reader, out: span<uint8>): usize {
+private fun read_name(reader: mut wire_reader, out: span<byte>): usize {
     var start = reader.pos
     var pos = start
     var limit = reader.limit
@@ -121,11 +121,11 @@ private fun earlier(a: uint32, b: uint32): uint32 {
 
 // Validate all sections before copying any address. An answer can precede
 // its CNAME in the packet, so follow the chain independently of RR order.
-private fun answers(dst: span<uint8>, packet: span<view uint8>, question: span<view uint8>, kind: uint16, first: usize, count: usize, total: usize, commit: bool): dns_result {
-    var current: uint8[253] = {}
-    var alias: uint8[253] = {}
-    var owner: uint8[253] = {}
-    val current_buf = span<uint8>(current)
+private fun answers(dst: span<byte>, packet: span<view byte>, question: span<view byte>, kind: uint16, first: usize, count: usize, total: usize, commit: bool): dns_result {
+    var current: byte[253] = {}
+    var alias: byte[253] = {}
+    var owner: byte[253] = {}
+    val current_buf = span<byte>(current)
     if (!wire_copy(current_buf, question)) return failed(dns_status.invalid_argument)
     var size = question.length
     var ttl: uint32 = 0x7fffffff
@@ -135,20 +135,20 @@ private fun answers(dst: span<uint8>, packet: span<view uint8>, question: span<v
         var r = wire_reader(packet, first, packet.length, true)
         var found: usize = 0
         var next: usize = 0
-        val wanted = span<view uint8>(current).subspan(0, size)
+        val wanted = span<view byte>(current).subspan(0, size)
         for (var i: usize = 0; i < total; i += 1) {
-            val n = read_name(r, span<uint8>(owner))
+            val n = read_name(r, span<byte>(owner))
             val rr_type = r.u16()
             val rr_class = r.u16()
             val lifetime = r.u32() as uint32
             val data = r.vector(2)
             if (!r.ok) return failed(dns_status.malformed)
-            if (i < count && rr_class == 1 && hostname_equal(wanted, span<view uint8>(owner).subspan(0, n))) {
+            if (i < count && rr_class == 1 && hostname_equal(wanted, span<view byte>(owner).subspan(0, n))) {
                 if (rr_type == 5) {
                     if (next != 0 || found != 0) return failed(dns_status.malformed)
                     var target = wire_reader(packet, data.start, data.end(), true)
-                    next = read_name(target, span<uint8>(alias))
-                    if (!target.done() || !hostname_valid(span<view uint8>(alias).subspan(0, next))) return failed(dns_status.malformed)
+                    next = read_name(target, span<byte>(alias))
+                    if (!target.done() || !hostname_valid(span<view byte>(alias).subspan(0, next))) return failed(dns_status.malformed)
                     ttl = earlier(ttl, lifetime)
                 } else if (rr_type == kind as usize) {
                     if (next != 0 || data.length != width) return failed(dns_status.malformed)
@@ -162,7 +162,7 @@ private fun answers(dst: span<uint8>, packet: span<view uint8>, question: span<v
         if (!r.done()) return failed(dns_status.malformed)
         if (found != 0) return dns_result(dns_status.success, found, ttl, 0)
         if (next == 0) return failed(dns_status.no_address)
-        if (!wire_copy(current_buf, span<view uint8>(alias).subspan(0, next))) return failed(dns_status.malformed)
+        if (!wire_copy(current_buf, span<view byte>(alias).subspan(0, next))) return failed(dns_status.malformed)
         size = next
     }
     return failed(dns_status.alias_limit)
@@ -174,7 +174,7 @@ private fun answers(dst: span<uint8>, packet: span<view uint8>, question: span<v
  * in wire order, four bytes for A or sixteen for AAAA. Require the expected resolver endpoint
  * in the transport. This primitive does not authenticate DNSSEC or trust additional addresses.
  */
-nodiscard fun dns_addresses(dst: span<uint8>, packet: span<view uint8>, name: span<view uint8>, id: uint16, kind: uint16): dns_result {
+nodiscard fun dns_addresses(dst: span<byte>, packet: span<view byte>, name: span<view byte>, id: uint16, kind: uint16): dns_result {
     if ((kind != dns_a && kind != dns_aaaa) || !hostname_valid(name)) return failed(dns_status.invalid_argument)
     if (packet.length < 12 || packet.length > 65535) return failed(dns_status.malformed)
     var r = wire_reader(packet, 0, packet.length, true)
@@ -184,12 +184,12 @@ nodiscard fun dns_addresses(dst: span<uint8>, packet: span<view uint8>, name: sp
     val count = r.u16()
     val authority = r.u16()
     val total = count + authority + r.u16()
-    var query: uint8[253] = {}
-    val n = read_name(r, span<uint8>(query))
+    var query: byte[253] = {}
+    val n = read_name(r, span<byte>(query))
     val qtype = r.u16()
     val qclass = r.u16()
     if (!r.ok) return failed(dns_status.malformed)
-    if (!hostname_equal(name, span<view uint8>(query).subspan(0, n)) || qtype != kind as usize || qclass != 1) return failed(dns_status.unmatched)
+    if (!hostname_equal(name, span<view byte>(query).subspan(0, n)) || qtype != kind as usize || qclass != 1) return failed(dns_status.unmatched)
     if ((flags & 512) != 0) return failed(dns_status.truncated)
     if ((flags & 15) != 0) return dns_result(dns_status.server_error, 0, 0, (flags & 15) as uint8)
     val checked = answers(dst, packet, name, kind, r.pos, count, total, false)

@@ -1,0 +1,307 @@
+// jvav:target desktop
+namespace std.network
+
+import std.collections
+import std.cryptography
+import std.cryptography.primitives
+import std.cryptography.primitives.random
+import std.cryptography.primitives.hmac
+import std.memory
+import std.memory.buffer
+import std.network.wire
+import std.network.udp
+
+// A listener can recognize a stateless reset token after forgetting
+// connection state. The key is independent of the address-token key.
+class quic_reset_key {
+    private val key = secret_bytes.create(32)
+
+    quic_reset_key() {
+        if (!secure_random(this.key.writable)) throw network_error.handshake_failed
+    }
+
+    fun token(id: byte[]): byte[] {
+        val full = secret_bytes.create(32)
+        hmac_sha256(full.writable, this.key.bytes, id.bytes)
+        return copy_of(full.bytes.subspan(0, 16))
+    }
+
+    fun packet(id: byte[], size: usize): byte[]? {
+        if (size <= 22 || id.size() != 8) return null
+        // Always smaller than the triggering datagram, including when
+        // both endpoints have discarded the connection.
+        val n: usize = size > 42 ? 41 : size - 1
+        val result = byte[](n)
+        if (!secure_random(result.writable)) return null
+        result.writable[0] = ((result.bytes[0] as int & 63) | 64) as byte
+        result.put(n - 16, this.token(id).bytes)
+        return result
+    }
+}
+
+class quic_identifier(val sequence: usize, val id: byte[], val token: byte[]) {
+    mut var selected = false
+    private mut var address = ""
+    private mut var port = 0
+    private mut var previous_address = ""
+    private mut var previous_port = 0
+
+    // Selecting an ID is not evidence of transmission. Keep the previous
+    // endpoint as well when a NAT rebinds a path without changing the ID.
+    fun sent(address: string, port: int) {
+        this.selected = true
+        if (this.port == port && this.address == address) return
+        this.previous_address = this.address
+        this.previous_port = this.port
+        this.address = address
+        this.port = port
+    }
+
+    fun sent_to(address: string, port: int): bool =
+        port != 0 && ((this.port == port && this.address == address) || (this.previous_port == port && this.previous_address == address))
+}
+
+class quic_ids(val initial: byte[]) {
+    val local = vector<quic_identifier>()
+    val remote = vector<quic_identifier>()
+    mut var local_limit: usize = 2
+    mut var peer_token = byte[](0)
+    mut var preferred: quic_identifier? = null
+    private mut var issued: usize = 1
+    private mut var retired_before: usize = 0
+    private mut var handshake_destination: byte[]? = null
+    private val retired = vector<usize>()
+
+    fun accepts(id: byte[]): bool {
+        if (this.local.empty()) return wire_equal(this.initial.bytes, id.bytes)
+        for (entry in this.local) if (wire_equal(entry.id.bytes, id.bytes)) return true
+        return false
+    }
+
+    fun initialize(c: quic_connection) {
+        val first = quic_identifier(0, c.remote_id, this.peer_token)
+        first.selected = true
+        if (this.handshake_destination != null && wire_equal(this.handshake_destination!!.bytes, first.id.bytes)) first.sent(c.address, c.port)
+        this.handshake_destination = null
+        this.remote.push_back(first)
+        if (this.preferred != null) this.remote.push_back(this.preferred!!)
+        this.local.push_back(quic_identifier(0, this.initial, c.resets.token(this.initial)))
+        this.supply(c)
+    }
+
+    fun sent(id: byte[], path: quic_path) {
+        if (this.remote.empty()) this.handshake_destination = id
+        else for (item in this.remote) {
+            if (wire_equal(item.id.bytes, id.bytes)) {
+                item.sent(path.address, path.port)
+                return
+            }
+        }
+    }
+
+    private fun supply(c: quic_connection) {
+        while (this.local.size() < this.local_limit && this.local.size() < 4 && this.issued < 1024) {
+            val id = quic_cid()
+            val entry = quic_identifier(this.issued, id, c.resets.token(id))
+            this.local.push_back(entry)
+            this.issued += 1
+            val frame = quic_output()
+            frame.integer(24)
+            frame.integer(entry.sequence)
+            frame.integer(0)
+            frame.number(id.size(), 1)
+            frame.put(id)
+            frame.put(entry.token)
+            c.queue(c.application, frame.bytes())
+        }
+    }
+
+    fun retire(c: quic_connection, sequence: usize, destination: byte[]) {
+        if (sequence >= this.issued) c.fail(10)
+        for (var i: usize = 0; i < this.local.size(); i += 1) {
+            val entry = this.local[i]
+            if (entry.sequence != sequence) continue
+            if (wire_equal(entry.id.bytes, destination.bytes)) c.fail(10)
+            discard this.local.remove_at(i)
+            this.supply(c)
+            return
+        }
+    }
+
+    private fun request_retirement(c: quic_connection, sequence: usize) {
+        val frame = quic_output()
+        frame.integer(25)
+        frame.integer(sequence)
+        c.queue(c.application, frame.bytes())
+    }
+
+    private fun cancel_probe(c: quic_connection, id: quic_identifier) {
+        val path = c.candidate ?: return
+        if (path.identifier == null || path.identifier!! != id) return
+        if (c.server == null) { c.candidate = null; return }
+        // A peer can retire an ID while changing address. Keep validating
+        // that same address with a spare, even if it arrives later.
+        path.identifier = null
+        path.needs_id = true
+    }
+
+    fun receive(c: quic_connection, entry: quic_identifier, prior: usize) {
+        if (c.remote_id.size() == 0) c.fail(10)
+        if (prior > entry.sequence || entry.id.size() == 0 || entry.id.size() > 20 || entry.token.size() != 16) c.fail(7)
+        if (entry.sequence < this.retired_before) {
+            this.request_retirement(c, entry.sequence)
+            return
+        }
+        // A repeated NEW_CONNECTION_ID can still advance Retire Prior
+        // To. Never resurrect an ID we retired while changing paths.
+        var duplicate = false
+        for (old in this.retired) if (old == entry.sequence) duplicate = true
+        for (item in this.remote) {
+            if (item.sequence == entry.sequence) {
+                if (!item.id.fixed_time_equals(entry.id) || !item.token.fixed_time_equals(entry.token)) c.fail(10)
+                duplicate = true
+            } else if (item.id.fixed_time_equals(entry.id) || item.token.fixed_time_equals(entry.token)) c.fail(10)
+        }
+        var replace = false
+        if (prior > this.retired_before) {
+            this.retired_before = prior
+            var j = this.retired.size()
+            while (j > 0) {
+                j -= 1
+                if (this.retired[j] < prior) discard this.retired.swap_remove(j)
+            }
+            var i = this.remote.size()
+            while (i > 0) {
+                i -= 1
+                if (this.remote[i].sequence >= prior) continue
+                val old = this.remote.remove_at(i)
+                this.request_retirement(c, old.sequence)
+                if (old.id.fixed_time_equals(c.remote_id)) replace = true
+                this.cancel_probe(c, old)
+            }
+        }
+        if (!duplicate) {
+            if (this.remote.size() >= 4) c.fail(9)
+            this.remote.push_back(entry)
+        }
+        if (replace) {
+            val replacement = this.alternate()
+            if (replacement == null) { c.fail(16); return }
+            this.cancel_probe(c, replacement!!)
+            replacement!!.selected = true
+            c.remote_id = replacement!!.id
+        }
+    }
+
+    fun alternate(): quic_identifier? {
+        for (entry in this.remote) if (!entry.selected) return entry
+        return null
+    }
+
+    fun abandon(c: quic_connection, entry: quic_identifier) {
+        for (var i: usize = 0; i < this.remote.size(); i += 1) {
+            if (this.remote[i] != entry) continue
+            discard this.remote.remove_at(i)
+            if (this.retired.size() >= 1024) c.fail(9)
+            this.retired.push_back(entry.sequence)
+            this.request_retirement(c, entry.sequence)
+            return
+        }
+    }
+
+    fun switch_to(c: quic_connection, entry: quic_identifier) {
+        if (entry.id.fixed_time_equals(c.remote_id)) return
+        var available = false
+        for (item in this.remote) if (entry == item) available = true
+        if (!available) return
+        var i = this.remote.size()
+        while (i > 0) {
+            i -= 1
+            if (!this.remote[i].id.fixed_time_equals(c.remote_id)) continue
+            this.abandon(c, this.remote[i])
+            break
+        }
+        entry.selected = true
+        c.remote_id = entry.id
+    }
+
+    fun reset(packet: byte[], address: string, port: int): bool {
+        if (packet.size() < 21) return false
+        val token = packet.bytes.subspan(packet.size() - 16, 16)
+        var matched = false
+        for (entry in this.remote) {
+            if (entry.token.size() == 16 && entry.sent_to(address, port) && constant_time_equal(entry.token.bytes, token)) matched = true
+        }
+        return matched
+    }
+}
+
+class quic_path(val address: string, val port: int, val started_us: int64, private val client_probe: bool = false) {
+    mut var local: udp_socket? = null
+    mut var received: usize = 0
+    mut var sent: usize = 0
+    mut var validated = false
+    mut var mtu_validated = false
+    mut var migrating = false
+    mut var probed_previous = false
+    mut var non_probing = false
+    mut var next_probe_us: int64 = 0
+    val responses = vector<byte[]>()
+    // The peer's Destination CID is our local ID. Only a rebinding
+    // with that same ID can use the existing outbound ID on another path.
+    mut var inbound_id: byte[]? = null
+    mut var needs_id = false
+    mut var identifier: quic_identifier? = null
+    private val probes = vector<byte[]>()
+    private val expanded = vector<bool>()
+
+    // RFC 9000 section 14. Configure every QUIC socket, including the
+    // replacement socket used for a locally initiated migration.
+    static fun prepare(socket: udp_socket): bool {
+        if (!socket.prevent_fragmentation()) return false
+        discard socket.enable_ecn()
+        return true
+    }
+
+    fun queue_response(data: byte[]) {
+        // Keep validation state bounded while the path is congested.
+        if (this.responses.size() >= 16) discard this.responses.remove_at(0)
+        val frame = quic_output()
+        frame.integer(27)
+        frame.put(data)
+        this.responses.push_back(frame.bytes())
+    }
+
+    fun sent_response() { discard this.responses.remove_at(0) }
+
+    fun matches(address: string, port: int): bool = this.port == port && this.address == address
+
+    fun permits(size: usize): bool = this.client_probe || this.validated || this.sent + size <= 3 * this.received
+
+    fun challenge(padded: bool, now: int64, delay: int64): byte[] {
+        val nonce = quic_cid()
+        if (this.probes.size() >= 8) {
+            discard this.probes.remove_at(0)
+            discard this.expanded.remove_at(0)
+        }
+        this.probes.push_back(nonce)
+        this.expanded.push_back(padded)
+        this.next_probe_us = now + delay
+        val frame = quic_output()
+        frame.integer(26)
+        frame.put(nonce)
+        return frame.bytes()
+    }
+
+    fun response(nonce: byte[]) {
+        for (var i: usize = 0; i < this.probes.size(); i += 1) {
+            if (!this.probes[i].fixed_time_equals(nonce)) continue
+            this.validated = true
+            if (this.expanded[i]) this.mtu_validated = true
+            else this.next_probe_us = 0
+            discard this.probes.swap_remove(i)
+            discard this.expanded.swap_remove(i)
+            return
+        }
+    }
+}

@@ -1,0 +1,353 @@
+// jvav:target desktop
+namespace std.network
+
+import std.collections
+import std.cryptography
+import std.cryptography.primitives.x509
+import std.cryptography.primitives.sha2
+import std.memory
+import std.memory.buffer
+import std.network.host
+import std.network.tls
+import std.network.wire
+import std.text.encoding
+
+private fun parameter(out: quic_output, id: usize, value: usize) {
+    val encoded = quic_output()
+    encoded.integer(value)
+    out.parameter(id, encoded.bytes())
+}
+
+// Advertise only the streams and bytes this implementation can buffer.
+private fun transport_parameters(c: quic_connection): byte[] {
+    val out = quic_output()
+    if (c.server != null) {
+        out.parameter(0, c.original)
+        out.parameter(2, c.resets.token(c.local_id))
+        if (c.retry_id != null) out.parameter(16, c.retry_id!!)
+    }
+    out.parameter(15, c.local_id)
+    parameter(out, 1, 30000)
+    parameter(out, 3, 1472)
+    parameter(out, 4, 16777216)
+    parameter(out, 5, 8519680)
+    parameter(out, 6, 8519680)
+    parameter(out, 7, 65536)
+    if (c.server != null) parameter(out, 8, c.receive_bidi)
+    parameter(out, 9, c.receive_uni)
+    parameter(out, 14, 4)
+    return out.bytes()
+}
+
+// RFC 9000 section 21.5.6. A server can suggest a path, but a public
+// service cannot redirect even the validation probe into a private
+// network. Link-local addresses also need an interface scope we lack.
+enum quic_address_scope { internet, local, loopback, unsupported }
+
+private fun address_scope(address: byte[]): quic_address_scope {
+    val ip = address.bytes
+    if (ip.length == 4) {
+        if (ip[0] == 127) return quic_address_scope.loopback
+        if (ip[0] == 0 || ip[0] >= 224 || (ip[0] == 169 && ip[1] == 254)) return quic_address_scope.unsupported
+        if (ip[0] == 10 || (ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31) ||
+            (ip[0] == 192 && ip[1] == 168) || (ip[0] == 100 && ip[1] >= 64 && ip[1] <= 127)) return quic_address_scope.local
+        return quic_address_scope.internet
+    }
+    if (ip.length == 16) {
+        if (ip[0] >= 32 && ip[0] < 64) return quic_address_scope.internet
+        if (ip[0] == 252 || ip[0] == 253) return quic_address_scope.local
+        if (ip[15] == 1) {
+            for (var i: usize = 0; i < 15; i += 1) if (ip[i] != 0) return quic_address_scope.unsupported
+            return quic_address_scope.loopback
+        }
+    }
+    return quic_address_scope.unsupported
+}
+
+private fun preferred_endpoint(current: byte[], address: byte[], port: usize): ip_endpoint? {
+    if (port == 0) return null
+    if (!wire_equal(current.bytes, address.bytes)) {
+        val scope = address_scope(address)
+        if (scope == quic_address_scope.unsupported || scope != address_scope(current)) return null
+    }
+    return ip_endpoint(ip_address(address), port as int)
+}
+
+private fun accept_parameters(c: quic_connection, message: byte[]) {
+    try { read_parameters(c, message) }
+    catch {
+        if (c.close_code != usize.max_value) throw network_error.protocol_error
+        c.fail(8)
+    }
+}
+
+private fun read_parameters(c: quic_connection, message: byte[]) {
+    val input = quic_input(message)
+    input.offset = 4
+    if (c.server != null) {
+        discard input.take(34)
+        discard input.take(input.number(1))
+        discard input.take(input.number(2))
+        discard input.take(input.number(1))
+    }
+    val extensions = quic_input(input.take(input.number(2)))
+    while (extensions.remaining != 0) {
+        val kind = extensions.number(2)
+        val value = extensions.take(extensions.number(2))
+        if (kind != 57) continue
+        val params = quic_input(value)
+        val ids = vector<usize>()
+        var source = false
+        var original = false
+        var retried = false
+        val limits = c.session.limits
+        while (params.remaining != 0) {
+            val id = params.integer()
+            for (previous in ids) if (id == previous) throw network_error.protocol_error
+            if (ids.size() >= 128) throw network_error.limit_exceeded
+            ids.push_back(id)
+            val bytes = params.vector()
+            if (id == 15) {
+                if (!wire_equal(bytes.bytes, c.remote_id.bytes)) throw network_error.protocol_error
+                source = true
+            } else if (id == 0) {
+                if (c.server != null || !wire_equal(bytes.bytes, c.original.bytes)) throw network_error.protocol_error
+                original = true
+            } else if (id == 16) {
+                if (c.server != null || c.retry_id == null || !wire_equal(c.retry_id!!.bytes, bytes.bytes)) throw network_error.protocol_error
+                retried = true
+            } else if (c.server != null && (id == 2 || id == 13)) throw network_error.protocol_error
+            else if ((id == 12 && bytes.size() != 0) || (id == 2 && bytes.size() != 16)) throw network_error.protocol_error
+            else if (id == 2) c.ids.peer_token = bytes
+            else if (id == 12) c.disable_migration = true
+            else if (id == 13) {
+                val r = quic_input(bytes)
+                val v4 = r.take(4)
+                val port4 = r.number(2)
+                val v6 = r.take(16)
+                val port6 = r.number(2)
+                val length = r.number(1)
+                if (length == 0 || length > 20 || c.remote_id.size() == 0) throw network_error.protocol_error
+                val cid = r.take(length)
+                if (wire_equal(cid.bytes, c.remote_id.bytes)) throw network_error.protocol_error
+                c.ids.preferred = quic_identifier(1, cid, r.take(16))
+                if (r.remaining != 0) throw network_error.protocol_error
+                val current = numeric_address(c.address)
+                val ipv4_peer = preferred_endpoint(current, v4, port4)
+                val ipv6_peer = preferred_endpoint(current, v6, port6)
+                c.preferred = current.size() == 4 ? (ipv4_peer ?: ipv6_peer) : (ipv6_peer ?: ipv4_peer)
+            }
+            else if (id == 1 || id >= 3 && id <= 11 || id == 14) {
+                val r = quic_input(bytes)
+                val n = r.integer()
+                if (r.remaining != 0 || (id == 3 && n < 1200) || (id == 10 && n > 20) || (id == 11 && n >= 16384) || (id == 14 && n < 2)) throw network_error.protocol_error
+                if ((id == 8 || id == 9) && n > 1152921504606846976) throw network_error.protocol_error
+                if (id == 1) limits.idle_ms = n
+                if (id == 3) limits.udp = n
+                if (id == 4) limits.max_data = n
+                if (id == 5) limits.local = n
+                if (id == 6) limits.remote = n
+                if (id == 7) limits.uni = n
+                if (id == 8) limits.bidi_count = n
+                if (id == 9) limits.uni_count = n
+                if (id == 14) limits.ids = n
+                if (id == 14) c.ids.local_limit = n
+                if (id == 4) c.max_data = n
+                if ((id == 5 && c.server != null) || (id == 6 && c.server == null)) c.max_stream_data = n
+                if (id == 7) c.max_uni_data = n
+                if (id == 8) c.max_streams = n
+                if (id == 9) c.max_uni_streams = n
+                if (id == 10) c.recovery.delay_exponent = n as int
+                if (id == 11) c.recovery.max_delay_us = n as int64 * 1000
+            }
+        }
+        limits.fixed_path = c.disable_migration
+        if (!source || (c.server == null && (!original || retried != (c.retry_id != null)))) throw network_error.protocol_error
+        if (c.ids.preferred != null && c.ids.preferred!!.token.fixed_time_equals(c.ids.peer_token)) throw network_error.protocol_error
+        return
+    }
+    c.fail(0x16d)
+}
+
+private fun install_keys(space: quic_space, state: view tls_state) {
+    if (!quic_suite(state.suite)) throw network_error.handshake_failed
+    space.inbound = quic_keys(span<view byte>(state.inbound.secret).subspan(0, tls_hash_size(state.suite)), state.suite)
+    space.outbound = quic_keys(span<view byte>(state.outbound.secret).subspan(0, tls_hash_size(state.suite)), state.suite)
+    space.prepare_keys()
+}
+
+fun quic_connect(c: quic_connection, host: string, policy: tls_options) {
+    if (!quic_suite(policy.suite)) throw network_error.handshake_failed
+    val flight = begin_client(c.state, host, policy, hex_encoding.decode("026833"), transport_parameters(c))
+    if (flight.size == 0) throw network_error.handshake_failed
+    c.flight = flight
+    c.hello = copy_of(flight.client.bytes.subspan(0, flight.size))
+    c.session.name = flight.name
+    if (c.session.ticket != null) {
+        val early = c.session.request != null && c.session.request!!.fits(c.session.ticket!!)
+        c.hello = c.session.ticket!!.offer(c.hello, early, c.state)
+        if (early) c.session.early_keys = c.session.ticket!!.keys(c.hello)
+        else c.session.request = null
+        sha256(span<byte>(c.state.binding), c.hello.bytes)
+    }
+    c.crypto(c.initial, c.hello)
+}
+
+private fun reply_handshake(c: quic_connection, client: byte[], server: tls_server) {
+    if (!quic_suite(server.suite) || server.chain.der.size() > 262056) throw network_error.handshake_failed
+    val out = byte[](5120)
+    if (c.state.phase == tls_phase.retry_client_hello) {
+        if (!tls_accept_retry_client_hello(c.state, c.hello.bytes, client.bytes)) throw network_error.handshake_failed
+        c.hello = byte[](0)
+    } else {
+        val retry = tls_write_hello_retry(c.state, out.writable, client.bytes, server.suite, server.group)
+        if (retry != 0) {
+            c.session.requested_share = true
+            c.hello = client
+            c.crypto(c.initial, copy_of(out.bytes.subspan(0, retry)))
+            return
+        }
+    }
+    val offer = tls_read_client_hello(client.bytes, server.suite, server.group)
+    if (!offer.valid) c.fail(0x128)
+    if (!tls_protocol_offered(client.bytes.subspan(offer.protocols.start, offer.protocols.length), "h3".as_bytes())) c.fail(0x178)
+    accept_parameters(c, client)
+    // TLS compatibility mode is specific to record-based transports.
+    if (offer.session_id.length != 0) c.fail(10)
+    c.session.name = copy_of(client.bytes.subspan(offer.server_name.start, offer.server_name.length))
+    if (!offer.psk_dhe) c.session.server = null
+    if (c.session.server != null) c.session.ticket = c.session.server!!.select(c, client, offer)
+    if (c.session.accepted) c.session.early_keys = c.session.ticket!!.keys(client)
+    var n: usize = 0
+    if (c.session.ticket != null) n = tls_reply_server_hello(c.state, out.writable, client.bytes, server.suite, server.group, c.session.ticket!!.psk.bytes)
+    else n = tls_reply_server_hello(c.state, out.writable, client.bytes, server.suite, server.group)
+    if (n == 0) throw network_error.handshake_failed
+    install_keys(c.handshake, c.state)
+    c.crypto(c.initial, copy_of(out.bytes.subspan(0, n)))
+    val messages = network_buffer.create(278528)
+    val ext = tls_write_extensions(out.writable, false, "h3".as_bytes(), transport_parameters(c), c.session.accepted)
+    if (!tls_commit_extensions(c.state, client.bytes, out.bytes.subspan(0, ext), true).valid) throw network_error.handshake_failed
+    discard messages.append(out.bytes.subspan(0, ext))
+    if (!c.state.resumed) {
+        val der = server.chain.der
+        val cert = byte[](der.size() + 88)
+        val size = tls_write_certificate(cert.writable, der.bytes)
+        val scratch = byte[](der.size())
+        val identity = tls_commit_local_certificate(c.state, cert.bytes.subspan(0, size), scratch.writable)
+        if (identity.status != x509_status.success) throw network_error.invalid_certificate
+        discard messages.append(cert.bytes.subspan(0, size))
+        val signed = tls_sign_server(c.state, out.writable, scratch.bytes.subspan(identity.spki.start, identity.spki.length), server.scheme, server.key.bytes)
+        if (signed == 0) throw network_error.invalid_key
+        discard messages.append(out.bytes.subspan(0, signed))
+    }
+    c.session.retain(c.state)
+    val finished = tls_send_finished(c.state, out.writable, true)
+    if (finished == 0 || !messages.append(out.bytes.subspan(0, finished))) throw network_error.handshake_failed
+    c.crypto(c.handshake, messages.bytes())
+}
+
+private fun quic_handshake_message(c: quic_connection, space: quic_space, message: byte[]) {
+    if (space.level == 0) {
+        if (c.server != null) reply_handshake(c, message, c.server!!)
+        else if (tls_is_hello_retry(message.bytes)) {
+            val next = c.flight!!.retry(c.state, c.hello.bytes, message)
+            if (next.size() == 0) throw network_error.handshake_failed
+            c.session.decide(c, false)
+            c.hello = c.session.ticket == null ? next : c.session.ticket!!.offer(next, false, c.state)
+            sha256(span<byte>(c.state.binding), c.hello.bytes)
+            c.crypto(c.initial, c.hello)
+        } else {
+            var accepted = false
+            if (c.session.ticket != null) accepted = tls_accept_server_hello(c.state, c.hello.bytes, message.bytes, c.flight!!.keys.writable, c.session.ticket!!.psk.bytes)
+            else accepted = tls_accept_server_hello(c.state, c.hello.bytes, message.bytes, c.flight!!.keys.writable)
+            if (!accepted) throw network_error.handshake_failed
+            install_keys(c.handshake, c.state)
+        }
+        return
+    }
+    if (space.level == 2) {
+        if (c.server != null || message.bytes[0] != 4) c.fail(0x10a)
+        c.session.receive(c, message)
+        return
+    }
+    if (c.state.phase == tls_phase.encrypted_extensions) {
+        val selected = tls_commit_extensions(c.state, c.hello.bytes, message.bytes, true)
+        if (!selected.valid) throw network_error.handshake_failed
+        if (!wire_equal(message.bytes.subspan(selected.protocol.start, selected.protocol.length), "h3".as_bytes())) c.fail(0x178)
+        accept_parameters(c, message)
+        c.session.decide(c, selected.early)
+    } else if (c.state.phase == tls_phase.certificate) {
+        val flight = c.flight!!
+        val reference = flight.ip.size() != 0 ? flight.ip : flight.name
+        val size = tls_certificate_size(message.bytes)
+        if (size == 0 || size > 262144) throw network_error.invalid_certificate
+        val chain = byte[](size)
+        val now = unix_seconds()
+        if (now < 0) throw network_error.certificate_time
+        val identity = tls_accept_certificate(c.state, message.bytes, chain.writable, c.policy!!.roots.der.bytes, reference.bytes, flight.ip.size() != 0, now)
+        if (identity.status != x509_status.success) throw certificate_error(identity.status)
+        c.public_key = copy_of(chain.bytes.subspan(identity.spki.start, identity.spki.length))
+    } else if (c.state.phase == tls_phase.certificate_verify) {
+        if (!tls_commit_certificate_verify(c.state, c.public_key.bytes, message.bytes)) throw network_error.authentication_failed
+    } else {
+        if (c.server == null) c.session.retain(c.state)
+        if (!tls_accept_finished(c.state, message.bytes)) throw network_error.authentication_failed
+        if (c.server == null) {
+            val out = byte[](52)
+            val n = tls_send_finished(c.state, out.writable, true)
+            if (n == 0) throw network_error.handshake_failed
+            c.crypto(c.handshake, copy_of(out.bytes.subspan(0, n)))
+        }
+        if (c.state.phase != tls_phase.application) throw network_error.handshake_failed
+        install_keys(c.application, c.state)
+        c.session.complete(c)
+        c.flight = null
+        c.state.clear()
+        c.ready = true
+        if (c.server != null) c.queue(c.application, hex_encoding.decode("1e"))
+        c.ids.initialize(c)
+        c.control()
+    }
+}
+
+// QUIC owns key updates and the end of early data. Neither TLS message
+// can appear at any encryption level, even immediately after Finished.
+private fun forbidden_quic_message(kind: byte): bool = kind == tls_key_update || kind == 5
+
+fun quic_crypto_input(c: quic_connection, space: quic_space, offset: usize, data: byte[]) {
+    val buffer = space.crypto
+    if (offset > 4611686018427387903 - data.size()) c.fail(7)
+    if (data.size() == 0) return
+    if (offset == buffer.end_offset && space.consumed == buffer.content.size && forbidden_quic_message(data.bytes[0])) c.fail(0x10a)
+    if (space.level < 2 && (c.ready || (space.level == 0 && c.handshake.inbound != null)) && offset + data.size() > buffer.end_offset) c.fail(10)
+    try { buffer.add(offset, data, false) }
+    catch (network_error.limit_exceeded) { c.fail(13) }
+    while (buffer.content.size - space.consumed >= 4) {
+        val header = buffer.content.data.bytes.subspan(space.consumed, 4)
+        if (forbidden_quic_message(header[0])) c.fail(0x10a)
+        val size = tls_message_size(header)
+        if (size > 278528) c.fail(13)
+        if (size < 4) c.fail(0x132)
+        if (size > buffer.content.size - space.consumed) return
+        val message = copy_of(buffer.content.data.bytes.subspan(space.consumed, size))
+        space.consumed += size
+        try { quic_handshake_message(c, space, message) }
+        catch (error: network_error) {
+            if (c.close_code == usize.max_value) {
+                val alert = c.state.error
+                c.close_code = alert == 0 ? 0x128 : 0x100 + alert as usize
+            }
+            throw error
+        }
+        // RFC 9001 section 4.1.3. The contiguous prefix can end exactly
+        // at the level boundary while a later fragment is still buffered.
+        if (space.level != 2 && space.consumed < buffer.largest && (c.ready || (space.level == 0 && c.handshake.inbound != null))) {
+            if (space.consumed < buffer.content.size && forbidden_quic_message(buffer.content.data.bytes[space.consumed])) c.fail(0x10a)
+            c.fail(10)
+        }
+    }
+    if (space.level == 2 && space.consumed != 0) {
+        buffer.consume(space.consumed)
+        space.consumed = 0
+    }
+}

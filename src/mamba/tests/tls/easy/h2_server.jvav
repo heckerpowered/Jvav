@@ -1,0 +1,40 @@
+import std.system
+import std.network
+import std.network.tls
+import std.io
+import std.concurrency.async
+
+private val done = async_event()
+
+private async fun drain(ctx: http_context) {
+    done.set()
+    await sleep(30)
+    ctx.text("finished")
+}
+
+private fun listen(): http_server {
+    if (environment.get("JVAV_H2_TLS") == null) return http.listen(port: 0)
+    var identity = tls_server.from_ed25519_files("leaf.pem", "seed.bin")
+    if (environment.get("JVAV_H2_CCM8") != null) {
+        if (environment.get("JVAV_H2_HYBRID") == null) identity.group = tls_group_x25519
+        identity.suite = tls_aes_128_ccm_8_sha256
+    }
+    return https.listen(port: 0, identity: identity)
+}
+
+async fun main(): awaitable<int> {
+    val server = listen()
+    if (!println(server.port) || !stdout().flush()) return 1
+    val running = server.run_async {
+        get("/") { text("hello world") }
+        post("/") { text("hello world") }
+        post("/echo") { bytes(this.request.body) }
+        get("/cookie") { text(this.request.header("cookie")) }
+        get_async("/drain") { drain(this) }
+        get("/stop") { done.set(); text("done") }
+    }
+    await done.wait()
+    await server.stop_async()
+    await running
+    return 0
+}

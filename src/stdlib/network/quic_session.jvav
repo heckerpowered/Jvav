@@ -1,0 +1,382 @@
+// jvav:target desktop
+namespace std.network
+
+import std.collections
+import std.concurrency.sync
+import std.cryptography
+import std.cryptography.primitives.random
+import std.cryptography.primitives.sha2
+import std.cryptography.primitives.tls13
+import std.memory
+import std.memory.buffer
+import std.network.tls
+import std.network.wire
+import std.time
+import std.text
+
+// RFC 9000 section 7.4.1. Retain only values eligible for early data.
+// Connection IDs, reset tokens and ACK parameters are handshake-specific.
+class quic_limits {
+    mut var max_data: usize = 0
+    mut var local: usize = 0
+    mut var remote: usize = 0
+    mut var uni: usize = 0
+    mut var bidi_count: usize = 0
+    mut var uni_count: usize = 0
+    mut var ids: usize = 2
+    mut var udp: usize = 65527
+    mut var idle_ms: usize = 0
+    mut var fixed_path = false
+    mut var fields = usize.max_value
+    mut var capacity: usize = 0
+    mut var blocked: usize = 0
+    mut var settings = false
+
+    fun compatible(previous: quic_limits): bool =
+        this.max_data >= previous.max_data && this.local >= previous.local && this.remote >= previous.remote &&
+        this.uni >= previous.uni && this.bidi_count >= previous.bidi_count && this.uni_count >= previous.uni_count && this.ids >= previous.ids
+}
+
+class quic_ticket(val identity: byte[], val psk: secret_bytes, val name: byte[], val add: usize, val expires: instant, val until: instant, val early: bool, val limits: quic_limits, val suite: uint16) {
+    private val created = instant.now()
+
+    fun age(): usize = (instant.now() - this.created).milliseconds as usize
+    fun valid(): bool = !this.expires.expired() && !this.until.expired()
+
+    fun fresh(obfuscated: usize): bool {
+        val age = (obfuscated + 4294967296 - this.add) % 4294967296
+        val elapsed = this.age()
+        return age <= elapsed + 10000 && elapsed <= age + 10000
+    }
+
+    private fun digest(input: span<view byte>): byte[] {
+        val hash = byte[](this.psk.size())
+        if (this.psk.size() == 48) sha384(hash.writable, input)
+        else sha256(hash.writable, input)
+        return hash
+    }
+
+    private fun secret(label: string_view, transcript: span<view byte>): secret_bytes {
+        val early = secret_bytes.create(this.psk.size())
+        val result = secret_bytes.create(this.psk.size())
+        val hash = this.digest(transcript)
+        if (!tls13_early_secret(early.writable, this.psk.bytes)) throw network_error.handshake_failed
+        if (!tls13_derive_secret(result.writable, early.bytes, label, hash.bytes)) throw network_error.handshake_failed
+        return result
+    }
+
+    fun keys(hello: byte[]): quic_keys {
+        val traffic = this.secret("c e traffic", hello.bytes)
+        return quic_keys(traffic.bytes, this.suite)
+    }
+
+    fun binder(prefix: span<view byte>, state: view tls_state): byte[] {
+        val key = this.secret("res binder", "".as_bytes())
+        // The transcript is empty on the first offer. After a retry it
+        // includes message_hash and HelloRetryRequest. Hash a copy so the
+        // completed ClientHello will be committed exactly once.
+        val hash = byte[](this.psk.size())
+        if (this.psk.size() == 48) {
+            var copy = state.transcript384
+            copy.update(prefix)
+            copy.digest(hash.writable)
+            copy.clear()
+        } else {
+            var copy = state.transcript256
+            copy.update(prefix)
+            copy.digest(hash.writable)
+            copy.clear()
+        }
+        val binder = byte[](this.psk.size())
+        if (!tls13_finished(binder.writable, key.bytes, hash.bytes)) throw network_error.handshake_failed
+        return binder
+    }
+
+    // The binder hashes the final handshake and extension lengths, but
+    // ends immediately before the vector of binders (RFC 9846 section 4.3.11).
+    fun offer(hello: byte[], early: bool, state: view tls_state): byte[] {
+        val reader = quic_input(hello)
+        reader.offset = 38
+        discard reader.take(reader.number(1))
+        discard reader.take(reader.number(2))
+        discard reader.take(reader.number(1))
+        val offset = reader.offset
+        val extensions = reader.take(reader.number(2))
+        if (reader.remaining != 0 || this.identity.size() > 16384) throw network_error.handshake_failed
+        val extra = quic_output()
+        if (early) extra.number(0x002a0000, 4)
+        extra.number(41, 2)
+        val binders = 3 + this.psk.size()
+        extra.number(8 + binders + this.identity.size(), 2)
+        extra.number(6 + this.identity.size(), 2)
+        extra.number(this.identity.size(), 2)
+        extra.put(this.identity)
+        extra.number((this.age() + this.add) % 4294967296, 4)
+        val out = quic_output()
+        out.number(1, 1)
+        out.number(hello.size() - 4 + extra.size + binders, 3)
+        out.put(copy_of(hello.bytes.subspan(4, offset - 4)))
+        out.number(extensions.size() + extra.size + binders, 2)
+        out.put(extensions)
+        out.put(extra.bytes())
+        val value = this.binder(out.bytes().bytes, state)
+        out.number(value.size() + 1, 2)
+        out.number(value.size(), 1)
+        out.put(value)
+        return out.bytes()
+    }
+}
+
+private fun ticket_psk(master: secret_bytes, nonce: byte[]): secret_bytes =
+    quic_label(master.bytes, "resumption", master.size(), nonce.bytes)
+
+class quic_cached_token(val origin: http_origin, val port: int, val token: byte[], val expires: instant)
+class quic_cached_ticket(val origin: http_origin, val port: int, val ticket: quic_ticket)
+
+// Independent of the connection cache. Removing a candidate before a
+// dial prevents simultaneous requests from sharing a ticket.
+class quic_client_tickets(val capacity: usize) {
+    private val gate = basic_mutex()
+    private val entries = vector<quic_cached_ticket>()
+    private val tokens = vector<quic_cached_token>()
+    private val used = vector<byte[]>()
+
+    fun remember(origin: http_origin, port: int, token: byte[]) {
+        if (this.capacity == 0 || token.size() > 1080) return
+        val guard = this.gate.lock()
+        for (known in this.tokens) if (known.token.fixed_time_equals(token)) return
+        for (previous in this.used) if (previous.fixed_time_equals(token)) return
+        if (this.tokens.size() >= this.capacity) discard this.tokens.remove_at(0)
+        this.tokens.push_back(quic_cached_token(origin, port, token, instant.now() + seconds(120)))
+    }
+
+    fun take_token(target: http_url, policy: tls_options, port: int): byte[] {
+        val guard = this.gate.lock()
+        var i = this.tokens.size()
+        while (i != 0) {
+            i -= 1
+            val entry = this.tokens[i]
+            if (entry.expires.expired()) { discard this.tokens.remove_at(i); continue }
+            if (entry.port != port || !entry.origin.matches(target) || !entry.origin.accepts(policy)) continue
+            discard this.tokens.remove_at(i)
+            if (this.used.size() >= this.capacity) discard this.used.remove_at(0)
+            this.used.push_back(entry.token)
+            return entry.token
+        }
+        return byte[](0)
+    }
+
+    fun save(origin: http_origin, port: int, ticket: quic_ticket) {
+        if (this.capacity == 0 || !ticket.valid()) return
+        val guard = this.gate.lock()
+        if (this.entries.size() >= this.capacity) discard this.entries.remove_at(0)
+        this.entries.push_back(quic_cached_ticket(origin, port, ticket))
+    }
+
+    fun take(target: http_url, policy: tls_options, port: int): quic_ticket? {
+        val guard = this.gate.lock()
+        var i = this.entries.size()
+        while (i != 0) {
+            i -= 1
+            val entry = this.entries[i]
+            if (!entry.ticket.valid()) { discard this.entries.remove_at(i); continue }
+            if (entry.port == port && entry.origin.matches(target) && entry.origin.accepts(policy)) {
+                discard this.entries.remove_at(i)
+                return entry.ticket
+            }
+        }
+        return null
+    }
+}
+
+// Only the listener's receive loop accesses this bounded, in-memory
+// ticket store. A verified ticket is consumed before any early STREAM
+// frame is accepted. Restarting the listener invalidates all tickets.
+class quic_server_tickets {
+    private val entries = vector<quic_ticket>()
+    mut var allow_early = false
+
+    fun issue(master: secret_bytes, name: byte[], until: instant, suite: uint16, requested_share: bool): byte[] {
+        val id = byte[](32)
+        val nonce = quic_cid()
+        val age = byte[](4)
+        if (!secure_random(id.writable) || !secure_random(age.writable)) throw network_error.handshake_failed
+        // A client that needed another share is likely to need it on
+        // reconnect too. Preserve resumption without inviting replayable
+        // requests that would be rejected on the next HelloRetryRequest.
+        val early = this.allow_early && !requested_share
+        val ticket = quic_ticket(id, ticket_psk(master, nonce), name, quic_input(age).number(4), instant.now() + seconds(300), until, early, quic_limits(), suite)
+        if (this.entries.size() >= 128) discard this.entries.remove_at(0)
+        this.entries.push_back(ticket)
+        val body = quic_output()
+        body.number(300, 4)
+        body.put(age)
+        body.number(nonce.size(), 1)
+        body.put(nonce)
+        body.number(id.size(), 2)
+        body.put(id)
+        if (ticket.early) {
+            body.number(8, 2)
+            body.number(42, 2)
+            body.number(4, 2)
+            body.number(4294967295, 4)
+        } else body.number(0, 2)
+        val out = quic_output()
+        out.number(4, 1)
+        out.number(body.size, 3)
+        out.put(body.bytes())
+        return out.bytes()
+    }
+
+    fun select(c: quic_connection, hello: byte[], offer: tls_client_offer): quic_ticket? {
+        if (!offer.psk_dhe || offer.identities.length == 0) return null
+        val identities = quic_input(hello)
+        identities.offset = offer.identities.start
+        val id = identities.take(identities.number(2))
+        val age = identities.number(4)
+        var i = this.entries.size()
+        while (i != 0) {
+            i -= 1
+            val entry = this.entries[i]
+            if (!entry.valid()) { discard this.entries.remove_at(i); continue }
+            if (entry.suite != c.server!!.suite || !entry.identity.fixed_time_equals(id) || !entry.name.fixed_time_equals(c.session.name)) continue
+            val input = quic_input(hello)
+            input.offset = offer.binders.start
+            val binder = input.take(input.number(1))
+            val expected = entry.binder(hello.bytes.subspan(0, offer.binders.start - 2), c.state)
+            if (!binder.fixed_time_equals(expected)) c.fail(0x133)
+            discard this.entries.remove_at(i)
+            c.session.accepted = this.allow_early && entry.early && offer.early && entry.fresh(age)
+            return entry
+        }
+        return null
+    }
+}
+
+// No request stream or QPACK state is committed until TLS authenticates
+// acceptance. An explicit rejection leaves stream zero available at 1-RTT.
+class h3_early_request(val method: string, val limit: usize, val bytes: byte[], val cost: usize) {
+    mut var sent = false
+    mut var accepted = false
+
+    fun fits(ticket: quic_ticket): bool {
+        val limits = ticket.limits
+        return ticket.early && limits.settings && limits.bidi_count != 0 && limits.remote >= this.bytes.size() &&
+            limits.max_data >= this.bytes.size() && limits.fields >= this.cost
+    }
+
+    static fun create(request: http_request, limit: usize, fields: vector<http_field_pair>): h3_early_request? {
+        if ((request.method != "GET" && request.method != "HEAD") || request.body.size() != 0) return null
+        var cost: usize = 0
+        for (field in fields) {
+            if (field.sensitive || (!field.name.starts_with(":") && field.name != "accept" && field.name != "accept-encoding" && field.name != "user-agent")) return null
+            cost += field.cost
+        }
+        if (cost > 65536) return null
+        val out = quic_output()
+        out.parameter(1, qpack_encode(fields))
+        if (out.size > 1050) return null
+        return h3_early_request(request.method, limit, out.bytes(), cost)
+    }
+}
+
+class quic_session {
+    mut var addresses: quic_retry_tokens? = null
+    mut var server: quic_server_tickets? = null
+    mut var client: quic_client_tickets? = null
+    mut var origin: http_origin? = null
+    mut var ticket: quic_ticket? = null
+    mut var name = byte[](0)
+    mut var until: instant = instant.now() + seconds(300)
+    mut var resumed = false
+    mut var accepted = false
+    mut var requested_share = false
+    mut var request: h3_early_request? = null
+    mut var early_keys: quic_keys? = null
+    mut var early_flight: quic_flight? = null
+    mut var previous: quic_limits? = null
+    mut var rejected_before: usize = 0
+    mut var early_until_us: int64 = 0
+    mut var receiving_early = false
+    mut var buffered = vector<quic_packet>()
+    fun buffer(packet: quic_packet) { this.buffered.push_back(packet) }
+    fun release_buffer() { this.buffered.clear() }
+    val limits = quic_limits()
+
+    fun decide(c: quic_connection, early: bool) {
+        val request = this.request ?: return
+        this.early_keys = null
+        if (!early) {
+            this.rejected_before = c.application.next
+            c.recovery.discard_space(c.application)
+            this.early_flight = null
+            this.request = null
+            return
+        }
+        val previous = this.ticket!!.limits
+        if (!this.limits.compatible(previous)) c.fail(10)
+        this.previous = previous
+        // Further requests may be issued at 1-RTT before the new SETTINGS
+        // arrive. Keep the remembered field limit until they replace it.
+        c.field_limit = previous.fields
+        this.accepted = true
+        request.accepted = true
+        val stream = c.stream(0)
+        stream.limit = request.limit
+        stream.method = request.method
+        c.next_stream = 4
+        c.sent_data = request.bytes.size()
+        val sender = c.sender(0)
+        sender.offset = c.sent_data
+        sender.finished = true
+        this.early_flight!!.bind(sender)
+        this.early_flight = null
+        this.request = null
+    }
+    private mut var master: secret_bytes? = null
+    private mut var resumption: secret_bytes? = null
+
+    fun retain(state: view tls_state) {
+        if (state.phase != tls_phase.server_finished) throw network_error.handshake_failed
+        this.master = secret_bytes.copy_from(span<view byte>(state.pending).subspan(0, tls_hash_size(state.suite)))
+    }
+
+    fun complete(c: quic_connection) {
+        val digest = byte[](tls_hash_size(c.state.suite))
+        val master = this.master!!
+        this.master = null
+        if (!c.state.transcript_hash(digest.writable)) throw network_error.handshake_failed
+        val secret = secret_bytes.create(digest.size())
+        if (!tls13_derive_secret(secret.writable, master.bytes, "res master", digest.bytes)) throw network_error.handshake_failed
+        this.resumed = c.state.resumed
+        if (this.resumed && this.ticket != null) this.until = this.ticket!!.until
+        if (this.accepted && c.server != null) this.early_until_us = c.now_us + 3 * c.recovery.pto_us(true)
+        if (this.addresses != null) c.queue(c.application, this.addresses!!.offer(c.address))
+        if (this.server != null) c.crypto(c.application, this.server!!.issue(secret, this.name, this.until, c.state.suite, this.requested_share))
+        if (this.client != null) this.resumption = secret
+        this.ticket = null
+    }
+
+    fun receive(c: quic_connection, message: byte[]) {
+        if (!tls_ticket_valid(message.bytes)) c.fail(0x132)
+        val r = quic_input(message)
+        r.offset = 4
+        val lifetime = r.number(4)
+        val add = r.number(4)
+        val nonce = r.take(r.number(1))
+        val id = r.take(r.number(2))
+        val ext = quic_input(r.take(r.number(2)))
+        var early = false
+        while (ext.remaining != 0) {
+            val kind = ext.number(2)
+            val data = ext.take(ext.number(2))
+            if (kind == 42) {
+                if (quic_input(data).number(4) != 4294967295) c.fail(10)
+                early = true
+            }
+        }
+        if (this.client == null || this.resumption == null || this.origin == null || lifetime == 0 || id.size() > 16384) return
+        val ticket = quic_ticket(id, ticket_psk(this.resumption!!, nonce), this.name, add, instant.now() + seconds(lifetime as int64), this.until, early, this.limits, c.policy!!.suite)
+        this.client!!.save(this.origin!!, c.handshake_port, ticket)
+    }
+}

@@ -1,0 +1,860 @@
+// jvav:target desktop
+namespace std.network
+
+import std.collections
+import std.time
+import std.concurrency.thread
+import std.concurrency.async
+import std.io
+import std.format.integer
+import std.memory
+import std.memory.buffer
+import std.network.tcp
+import std.network.tcp.events
+import std.network.tcp.device
+import std.network.tls
+import std.network.wire
+import std.text.encoding
+
+private fun h2_word(data: byte[], offset: usize): int {
+    val p = data.bytes
+    return ((p[offset] as int & 127) << 24) | (p[offset + 1] as int << 16) | (p[offset + 2] as int << 8) | p[offset + 3] as int
+}
+
+private fun h2_put(data: byte[], offset: usize, n: int) {
+    val p = data.writable
+    p[offset] = (n >> 24) as byte
+    p[offset + 1] = (n >> 16) as byte
+    p[offset + 2] = (n >> 8) as byte
+    p[offset + 3] = n as byte
+}
+
+private fun h2_number(n: int): byte[] {
+    val data = byte[](4)
+    h2_put(data, 0, n)
+    return data
+}
+
+private fun h2_frame(kind: int, flags: int, id: int, data: byte[]): byte[] {
+    val frame = byte[](9 + data.size())
+    h2_put(frame, 0, data.size() as int << 8)
+    frame.writable[3] = kind as byte
+    frame.writable[4] = flags as byte
+    h2_put(frame, 5, id)
+    frame.put(9, data.bytes)
+    return frame
+}
+
+class h2_stream(val id: int, val limit: usize, val method: string) {
+    val body: network_buffer = network_buffer.create(this.limit)
+    mut var fields: message_fields? = null
+    mut var send_credit: int64 = 65535
+    mut var receive_credit = 65535
+    mut var opened = false
+    mut var sent_end = false
+    mut var received_end = false
+    mut var reset = false
+    mut var error = network_error.none
+    val complete = async_event()
+}
+
+private fun h2_preface(): byte[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_utf8()
+
+// Keep the bytes following a fragmented connection preface for the
+// selected protocol. A cleartext HTTP/1.1 method may also start with P.
+async fun select_h2(peer: http_peer): awaitable<bool> {
+    if (peer.secure != null && !peer.secure!!.transport.negotiated_h2) return false
+    val prefix = h2_preface()
+    while (peer.end < prefix.size()) {
+        if (peer.secure != null) {
+            val part = await peer.secure!!.read_async()
+            if (part.size() == 0) throw network_error.unexpected_eof
+            if (part.size() > peer.data.size() - peer.end) {
+                val larger = byte[](peer.end + part.size())
+                larger.put(0, peer.data.bytes.subspan(0, peer.end))
+                peer.data = larger
+            }
+            peer.data.put(peer.end, part.bytes)
+            peer.end += part.size()
+        } else {
+            val part = await socket_transfer(peer.socket, peer.data, peer.end, peer.data.size() - peer.end, true)
+            if (part.error != 0 || part.bytes == 0) throw network_error.read_failed
+            peer.end += part.bytes
+        }
+        for (var i: usize = 0; i < peer.end && i < prefix.size(); i += 1) {
+            if (peer.data.bytes[i] != prefix.bytes[i]) {
+                if (peer.secure != null) throw network_error.protocol_error
+                return false
+            }
+        }
+    }
+    peer.cursor = prefix.size()
+    return true
+}
+
+// A single reader owns HPACK state. Writers serialize whole header blocks,
+// but release the writer while waiting for flow control on any one stream.
+class h2_session(val peer: http_peer, val router: http_router?, val origin: http_origin? = null, val alternatives: h3_pool? = null) {
+    mut var blocking = false
+    val executor = this_thread.id()
+    mut var used = instant.now()
+    mut var concurrent: usize = 100
+    val decoder = hpack_decoder()
+    val encoder = hpack_encoder()
+    mut var field_limit: usize = usize.max_value
+    mut var goaway = 2147483647
+    mut var promised = 0
+    mut var shutdown_sent = false
+    private mut var discarded = vector<int>()
+    private mut var awaiting_ack = vector<int>()
+    private mut var reset_writers: usize = 0
+    private mut var reset_sequence = 0
+    mut var streams = vector<h2_stream>()
+    mut var last = 0
+    mut var last_opened = 0
+    mut var initial: int64 = 65535
+    mut var credit: int64 = 65535
+    mut var receive_credit = 65535
+    mut var writing = false
+    mut var closed = false
+    mut var draining = false
+    mut var changed = async_event()
+    mut var settings = false
+    mut var acknowledged = false
+    mut var failure = 1
+    mut var handlers: usize = 0
+    mut var reader = false
+    mut var pooled = false
+    mut var reading_idle = false
+    val synchronous: bool get() = this.blocking && !this.reading_idle
+
+    ~h2_session() {
+        if (this.origin != null && this.peer.socket.is_open()) discard (this.peer.secure?.retire() ?: this.peer.socket.close())
+    }
+
+    fun signal() {
+        val event = this.changed
+        this.changed = async_event()
+        event.set()
+    }
+
+    fun find(id: int): h2_stream? {
+        for (stream in this.streams) if (stream.id == id) return stream
+        return null
+    }
+
+    fun add(stream: h2_stream) { this.streams.push_back(stream) }
+
+    // A reset can cross in-flight DATA and HEADERS. Continue accounting
+    // for connection credit and decoding HPACK, without sending another reset.
+    fun ignore(id: int) {
+        if (this.discarded.size() >= 1024) this.fail(11)
+        this.discarded.push_back(id)
+    }
+
+    fun ignored(id: int): bool {
+        for (closed in this.discarded) if (closed == id) return true
+        for (closed in this.awaiting_ack) if (closed == id) return true
+        return false
+    }
+
+    fun begin_reset(id: int) {
+        this.ignore(id)
+        this.reset_writers += 1
+    }
+
+    // RFC 9113 section 5.1. An acknowledged PING proves the peer
+    // processed the preceding resets. Keep later resets in a separate
+    // batch until their own acknowledgement, including concurrent writes.
+    fun reset_sent(): byte[]? {
+        this.reset_writers -= 1
+        if (this.reset_writers != 0 || !this.awaiting_ack.empty() || this.discarded.size() < 64 || this.draining) return null
+        this.awaiting_ack = this.discarded
+        this.discarded = vector<int>()
+        this.reset_sequence += 1
+        val data = byte[](8)
+        h2_put(data, 4, this.reset_sequence)
+        return data
+    }
+
+    fun ping_ack(data: byte[]) {
+        if (this.awaiting_ack.empty()) return
+        if (data.bytes[0] < 128 && data.bytes[4] < 128 && h2_word(data, 0) == 0 && h2_word(data, 4) == this.reset_sequence) this.awaiting_ack.clear()
+    }
+
+    fun idle(id: int): bool {
+        if ((id & 1) == 0) return id > this.promised
+        return id > (this.router == null ? this.last_opened : this.last)
+    }
+
+    // Reserving an ID does not open a stream on the wire. Keep the
+    // local queue bounded independently of the current SETTINGS limit.
+    fun can_reserve(): bool = !this.closed && !this.draining && this.last < 2147483647 && this.streams.size() < 100
+
+    fun may_open(stream: h2_stream): bool {
+        if (this.router != null) return true
+        var active: usize = 0
+        for (other in this.streams) {
+            if (other.reset) continue
+            if (other.opened) active += 1
+            else if (other.id < stream.id) return false
+        }
+        return active < this.concurrent
+    }
+
+    fun remove(stream: h2_stream) {
+        for (var i: usize = 0; i < this.streams.size(); i += 1) {
+            if (this.streams[i] == stream) {
+                discard this.streams.swap_remove(i)
+                break
+            }
+        }
+        this.used = instant.now()
+        stream.complete.set()
+        this.signal()
+        if (this.blocking && this.pooled && this.streams.empty() && !this.reader && !this.draining && !this.closed) discard h2_pump(this)
+    }
+
+    fun fail(code: int) {
+        this.failure = code
+        throw network_error.protocol_error
+    }
+
+    fun close_idle() {
+        if (this.executor != this_thread.id() || !this.streams.empty() || this.closed || this.shutdown_sent) return
+        h2_goaway(this, 0).join()
+        h2_finish(this).join()
+    }
+
+    fun abort() {
+        this.closed = true
+        this.peer.interrupt()
+        for (stream in this.streams) {
+            stream.error = network_error.protocol_error
+            stream.complete.set()
+        }
+        this.signal()
+    }
+}
+
+private async fun h2_read(s: h2_session, size: usize): awaitable<byte[]> {
+    val peer = s.peer
+    val data = byte[](size)
+    var offset: usize = 0
+    while (offset < size) {
+        if (peer.cursor == peer.end) {
+            peer.cursor = 0
+            if (s.synchronous && peer.secure != null) {
+                peer.data = peer.secure!!.read()
+                peer.end = peer.data.size()
+            } else if (s.synchronous) {
+                val part = peer.socket.read_some(peer.data.writable)
+                if (part.error != 0) throw network_error.read_failed
+                peer.end = part.bytes
+            } else if (peer.secure != null) {
+                val tls = peer.secure!!
+                peer.data = await next_tls_fragment(tls)
+                peer.end = peer.data.size()
+                if (peer.end != 0 && tls.transport.kind != tls_application_data) {
+                    if (!tls_accept_post_handshake(tls.state, peer.data.bytes)) throw network_error.protocol_error
+                    peer.end = 0
+                    continue
+                }
+            } else {
+                val part = await socket_transfer(peer.socket, peer.data, 0, peer.data.size(), true)
+                if (part.error != 0) throw network_error.read_failed
+                peer.end = part.bytes
+            }
+            if (peer.end == 0) throw network_error.unexpected_eof
+        }
+        var n = peer.end - peer.cursor
+        if (n > size - offset) n = size - offset
+        data.put(offset, peer.data.bytes.subspan(peer.cursor, n))
+        peer.cursor += n
+        offset += n
+    }
+    return data
+}
+
+private async fun h2_write(s: h2_session, data: byte[]) {
+    while (s.writing && !s.closed) await s.changed.wait()
+    if (s.closed) throw network_error.closed
+    s.writing = true
+    val peer = s.peer
+    var ok = true
+    if (s.synchronous && peer.secure != null) {
+        try { peer.secure!!.write(data) }
+        catch { ok = false }
+    } else if (s.synchronous) ok = peer.socket.write_all(data.bytes).error == 0
+    else if (peer.secure == null) ok = await socket_write(peer.socket, data, data.size())
+    else {
+        // Inbound records can be partially read while another stream sends.
+        // Never use the inbound record allocation as the outbound scratch.
+        val tls = peer.secure!!
+        val record = byte[](16645)
+        var offset: usize = 0
+        while (offset < data.size() && ok) {
+            if (tls.state.update_requested || tls.state.outbound.sequence >= tls_record_limit - 1) {
+                val n = tls_send_key_update(tls.state, record.writable, false)
+                if (n == 0 || !await socket_write(peer.socket, record, n)) { ok = false; break }
+            }
+            var count = data.size() - offset
+            if (count > 16384) count = 16384
+            val n = tls_send_data(tls.state, record.writable, data.bytes.subspan(offset, count), 0)
+            if (n == 0 || !await socket_write(peer.socket, record, n)) ok = false
+            offset += count
+        }
+    }
+    s.writing = false
+    s.signal()
+    if (!ok) {
+        s.abort()
+        throw network_error.write_failed
+    }
+}
+
+private async fun h2_send(s: h2_session, stream: h2_stream, fields: vector<http_field_pair>, body: byte[]) {
+    // HPACK mutations and the corresponding complete field block have
+    // the same ordering, even when an earlier stream is flow controlled.
+    while (!s.closed && !stream.reset && (s.writing || !s.may_open(stream))) {
+        if (s.blocking) await h2_receive(s)
+        else await s.changed.wait()
+    }
+    if (s.closed || stream.reset) return
+    var size: usize = 0
+    for (field in fields) {
+        size += field.cost
+        if (size > 65536 || size > s.field_limit) {
+            stream.error = network_error.limit_exceeded
+            if (s.router == null) { stream.reset = true; s.remove(stream) }
+            else await h2_reset(s, stream.id, 11)
+            return
+        }
+    }
+    val encoded = s.encoder.encode(fields)
+    val block = network_buffer.create(132000)
+    var offset: usize = 0
+    while (offset < encoded.size()) {
+        var n = encoded.size() - offset
+        if (n > 16384) n = 16384
+        var flags = 0
+        if (offset == 0 && body.size() == 0) flags = 1
+        if (offset + n == encoded.size()) flags += 4
+        val part = copy_of(encoded.bytes.subspan(offset, n))
+        if (!block.append(h2_frame(offset == 0 ? 1 : 9, flags, stream.id, part).bytes)) throw network_error.limit_exceeded
+        offset += n
+    }
+    stream.opened = true
+    if (s.router == null) s.last_opened = stream.id
+    if (body.size() == 0) stream.sent_end = true
+    await h2_write(s, block.bytes())
+    offset = 0
+    while (offset < body.size() && !stream.reset && !s.closed) {
+        if (s.writing || stream.send_credit <= 0 || s.credit <= 0) {
+            if (s.blocking) await h2_receive(s)
+            else await s.changed.wait()
+            continue
+        }
+        var n = body.size() - offset
+        if (n > 16384) n = 16384
+        if (n > s.credit as usize) n = s.credit as usize
+        if (n > stream.send_credit as usize) n = stream.send_credit as usize
+        s.credit -= n as int64
+        stream.send_credit -= n as int64
+        val part = copy_of(body.bytes.subspan(offset, n))
+        offset += n
+        stream.sent_end = offset == body.size()
+        await h2_write(s, h2_frame(0, stream.sent_end ? 1 : 0, stream.id, part))
+    }
+}
+
+async fun answer_h2(s: h2_session, stream: h2_stream) {
+    s.handlers += 1
+    s.peer.waiting = false
+    try {
+        val fields = stream.fields!!
+        val ctx = fields.context(stream.body.bytes())
+        var response = ctx.response
+        if (ctx.request.early_data && ((fields.method != "GET" && fields.method != "HEAD") || stream.body.size != 0 || fields.credentials)) {
+            response = server_response.failure(425)
+        } else {
+            try { await s.router!!.dispatch(ctx) }
+            catch { response = server_response.failure(500) }
+        }
+        var head = try? response.encode(false, s.peer.h3_port)
+        if (head == null) {
+            response = server_response.failure(500)
+            head = response.encode(false, s.peer.h3_port)
+        }
+        val headers = binary_fields(head!!, null, "")
+        val data = fields.method == "HEAD" ? byte[](0) : response.content()
+        await h2_send(s, stream, headers, data)
+    } catch { s.abort() }
+    s.remove(stream)
+    s.handlers -= 1
+    s.peer.waiting = s.handlers == 0
+    if (s.peer.stopping && s.peer.waiting) await shutdown_h2(s)
+    s.signal()
+}
+
+private async fun h2_reset(s: h2_session, id: int, code: int) {
+    if (s.ignored(id)) return
+    val stream = s.find(id)
+    s.begin_reset(id)
+    if (stream != null) {
+        stream.reset = true
+        if (stream.error == network_error.none) stream.error = network_error.protocol_error
+        s.remove(stream)
+    }
+    await h2_write(s, h2_frame(3, 0, id, h2_number(code)))
+    val ping = s.reset_sent()
+    if (ping != null) await h2_write(s, h2_frame(6, 0, 0, ping!!))
+}
+
+private async fun h2_end(s: h2_session, stream: h2_stream) {
+    if (!stream.fields!!.valid_body(stream.method, stream.body.size, true)) {
+        await h2_reset(s, stream.id, 1)
+        return
+    }
+    stream.received_end = true
+    if (s.router != null) discard answer_h2(s, stream)
+    else if (stream.sent_end) s.remove(stream)
+    else s.signal()
+}
+
+// A promise can cross SETTINGS_ENABLE_PUSH=0. RFC 9113 section 8.4
+// distinguishes cancelling a valid push from rejecting an invalid one.
+private fun h2_promise_valid(s: h2_session, decoded: vector<http_field_pair>): bool {
+    val origin = s.origin ?: return false
+    val fields = message_fields()
+    if (!fields.accept(decoded, true, false) || (fields.method != "GET" && fields.method != "HEAD")) return false
+    if (!fields.valid_body(fields.method, 0, true)) return false
+    var explicit_authority = false
+    for (field in decoded) {
+        if (field.name == ":authority") explicit_authority = true
+        if (field.name == "trailer") return false
+    }
+    val secure = http_equal(fields.scheme, "https")
+    if (!explicit_authority || secure != (origin.policy != null)) return false
+    val url = try? http_url.parse((secure ? "https://" : "http://") + fields.authority + "/")
+    return url != null && http_equal(url!!.host, origin.host) && url!!.port == origin.port
+}
+
+private async fun h2_headers(s: h2_session, id: int, flags: int, data: byte[], start: usize, end: usize, dependency: int, promised: int) {
+    val block = network_buffer.create(131072)
+    if (!block.append(data.bytes.subspan(start, end - start))) s.fail(11)
+    var more = (flags & 4) == 0
+    while (more) {
+        val header = await h2_read(s, 9)
+        if (header.bytes[3] != 9 || h2_word(header, 5) != id) s.fail(1)
+        val count = h2_word(header, 0) >> 8
+        if (count > 16384 || header.bytes[0] != 0) s.fail(6)
+        val part = await h2_read(s, count as usize)
+        if (!block.append(part.bytes)) s.fail(11)
+        more = (header.bytes[4] as int & 4) == 0
+    }
+    // Opening a stream closes lower idle IDs even when we subsequently
+    // reset it for excessive field size. Retain the ID for late DATA.
+    var current = s.find(id)
+    if (promised == 0 && current == null && !s.ignored(id)) {
+        if (id == s.last) s.fail(5)
+        if (s.router == null || id < s.last || (id & 1) == 0) s.fail(1)
+        s.last = id
+    }
+    var decoded: vector<http_field_pair>? = null
+    try { decoded = s.decoder.decode(block.bytes()) }
+    catch (network_error.limit_exceeded) {
+        if (!s.decoder.oversized) s.fail(9)
+    }
+    catch { s.fail(9) }
+    if (promised != 0) {
+        s.promised = promised
+        val code = decoded == null ? 11 : (h2_promise_valid(s, decoded!!) ? 8 : 1)
+        await h2_reset(s, promised, code)
+        return
+    }
+    if (s.ignored(id)) return
+    if (decoded == null) { await h2_reset(s, id, 11); return }
+    if (dependency == id) {
+        await h2_reset(s, id, 1)
+        return
+    }
+    if (current == null) {
+        if (s.peer.stopping || s.streams.size() >= 100) { await h2_reset(s, id, 7); return }
+        val stream = h2_stream(id, 8388608, "")
+        stream.send_credit = s.initial
+        s.add(stream)
+        current = stream
+    }
+    val stream = current!!
+    if (stream.received_end) { await h2_reset(s, id, 5); return }
+    val trailers = stream.fields != null
+    val last = (flags & 1) != 0
+    val fields = message_fields()
+    if ((trailers && !last) || !fields.accept(decoded!!, s.router != null, trailers)) {
+        await h2_reset(s, id, 1)
+        return
+    }
+    if (!trailers && s.router == null && fields.code() < 200) {
+        if (last) await h2_reset(s, id, 1)
+        return
+    }
+    if (!trailers) {
+        stream.fields = fields
+        if (s.alternatives != null) s.alternatives!!.learn(s.origin!!, fields.code(), fields.regular.bytes())
+    }
+    s.signal()
+    if (last) await h2_end(s, stream)
+}
+
+private async fun h2_data(s: h2_session, id: int, flags: int, data: byte[], start: usize, end: usize) {
+    val current = s.find(id)
+    if (s.idle(id)) s.fail(1)
+    val n = data.size() as int
+    s.receive_credit -= n
+    if (s.receive_credit < 0) s.fail(3)
+    if (s.receive_credit <= 32767) {
+        val increment = 65535 - s.receive_credit
+        s.receive_credit = 65535
+        await h2_write(s, h2_frame(8, 0, 0, h2_number(increment)))
+    }
+    if (s.ignored(id)) return
+    // Once the peer resets a stream, we cannot send another frame on
+    // it. A half-closed stream still has a writable local direction.
+    if (current == null) s.fail(5)
+    val stream = current!!
+    if (stream.received_end) { await h2_reset(s, id, 5); return }
+    if (stream.fields == null) { await h2_reset(s, id, 1); return }
+    stream.receive_credit -= n
+    if (stream.receive_credit < 0) { await h2_reset(s, id, 3); return }
+    if (!stream.fields!!.valid_body(stream.method, stream.body.size + (end - start), false)) { await h2_reset(s, id, 1); return }
+    if (!stream.body.append(data.bytes.subspan(start, end - start))) {
+        stream.error = network_error.limit_exceeded
+        await h2_reset(s, id, 8)
+        return
+    }
+    s.signal()
+    if ((flags & 1) != 0) await h2_end(s, stream)
+    else if (stream.receive_credit <= 32767) {
+        val increment = 65535 - stream.receive_credit
+        stream.receive_credit = 65535
+        await h2_write(s, h2_frame(8, 0, id, h2_number(increment)))
+    }
+}
+
+private fun h2_settings(s: h2_session, data: byte[]) {
+    val p = data.bytes
+    for (var i: usize = 0; i < p.length; i += 6) {
+        val setting = p[i] as int * 256 + p[i + 1] as int
+        val value = h2_word(data, i + 2)
+        val high = p[i + 2] >= 128
+        if (setting == 1) s.encoder.resize(high ? 4096 as usize : value as usize)
+        if (setting == 6) s.field_limit = high ? usize.max_value : value as usize
+        if (setting == 2 && (high || value > 1 || (s.router == null && value != 0))) s.fail(1)
+        if (setting == 3) s.concurrent = high || value > 100 ? 100 as usize : value as usize
+        if (setting == 4) {
+            if (high) s.fail(3)
+            for (stream in s.streams) {
+                stream.send_credit += value as int64 - s.initial
+                if (stream.send_credit > 2147483647) s.fail(3)
+            }
+            s.initial = value as int64
+        }
+        if (setting == 5 && (high || value < 16384 || value > 16777215)) s.fail(1)
+    }
+    s.settings = true
+    s.signal()
+}
+
+// An ALTSVC on stream zero must identify the authenticated origin. On a
+// request stream the origin is implicit and the Origin field must be empty.
+private fun h2_alternative(s: h2_session, id: int, data: byte[]) {
+    val cache = s.alternatives ?: return
+    if (data.size() < 2) return
+    val n = (data.bytes[0] as usize << 8) | data.bytes[1] as usize
+    if (n > data.size() - 2) return
+    val origin = s.origin!!
+    if (id == 0) {
+        if (!http_field_matches(data.bytes.subspan(2, n), "https://" + origin.authority)) return
+    } else if (n != 0 || s.find(id) == null) return
+    cache.update(origin, http_field_text(data.bytes.subspan(n + 2, data.size() - n - 2)), 0)
+}
+
+private async fun h2_read_frame(s: h2_session) {
+    val header = await h2_read(s, 9)
+    val n = h2_word(header, 0) >> 8
+    val kind = header.bytes[3] as int
+    val flags = header.bytes[4] as int
+    val id = h2_word(header, 5)
+    val ack = (flags & 1) != 0
+    if (!s.settings && (kind != 4 || ack)) s.fail(1)
+    if (header.bytes[0] != 0 || n > 16384) s.fail(6)
+    if ((kind <= 3 && id == 0) || ((kind == 4 || kind == 6 || kind == 7) && id != 0) || kind == 9) s.fail(1)
+    if (s.router == null && (kind == 1 || kind == 5) && s.idle(id)) s.fail(1)
+    if (kind == 5) {
+        // RFC 9113 section 6.6. A request can still be uploading after
+        // the response ends, but it can no longer carry a push promise.
+        if (s.router != null || s.acknowledged || (id & 1) == 0) s.fail(1)
+        val parent = s.find(id)
+        if (parent == null ? !s.ignored(id) : parent!!.received_end) s.fail(1)
+    }
+    if ((kind == 3 && n != 4) || (kind == 4 && (n % 6 != 0 || (ack && n != 0))) || (kind == 6 && n != 8) || (kind == 7 && n < 8) || (kind == 8 && n != 4)) s.fail(6)
+    val data = await h2_read(s, n as usize)
+    if (kind == 10) h2_alternative(s, id, data)
+    else if (kind == 0 || kind == 1 || kind == 5) {
+        var start: usize = 0
+        var end = data.size()
+        if ((flags & 8) != 0) {
+            if (n == 0) s.fail(6)
+            val pad = data.bytes[0] as usize
+            if (pad >= end) s.fail(1)
+            end -= pad
+            start = 1
+        }
+        var dependency = 0
+        var promised = 0
+        if (kind == 1 && (flags & 32) != 0) {
+            if (end - start < 5) s.fail(6)
+            dependency = h2_word(data, start)
+            start += 5
+        } else if (kind == 5) {
+            if (end - start < 4) s.fail(6)
+            promised = h2_word(data, start)
+            if (promised <= s.promised || (promised & 1) != 0) s.fail(1)
+            start += 4
+        }
+        if (kind == 0) await h2_data(s, id, flags, data, start, end)
+        else await h2_headers(s, id, flags, data, start, end, dependency, promised)
+    } else if (kind == 2) {
+        if (n != 5 || id == h2_word(data, 0)) {
+            val code = n != 5 ? 6 : 1
+            if (s.find(id) == null) s.fail(code)
+            await h2_reset(s, id, code)
+        }
+    } else if (kind == 3) {
+        if (s.idle(id)) s.fail(1)
+        val stream = s.find(id)
+        if (stream != null) {
+            stream.reset = true
+            if (!stream.received_end || h2_word(data, 0) != 0 || data.bytes[0] >= 128) stream.error = network_error.protocol_error
+            s.remove(stream)
+        }
+    } else if (kind == 4) {
+        if (ack) s.acknowledged = true
+        else {
+            while (s.writing && !s.closed) await s.changed.wait()
+            h2_settings(s, data)
+            await h2_write(s, h2_frame(4, 1, 0, byte[](0)))
+        }
+    } else if (kind == 6) {
+        if (ack) s.ping_ack(data)
+        else await h2_write(s, h2_frame(6, 1, 0, data))
+    } else if (kind == 7) {
+        val last = h2_word(data, 0)
+        if (last > s.goaway) s.fail(1)
+        s.goaway = last
+        s.draining = true
+        // Only locally initiated streams above this boundary were
+        // unprocessed. Earlier exchanges may still complete normally.
+        if (s.router == null) {
+            var i = s.streams.size()
+            while (i != 0) {
+                i -= 1
+                val stream = s.streams[i]
+                if (stream.opened && stream.id <= last) continue
+                s.ignore(stream.id)
+                stream.reset = true
+                stream.error = network_error.connect_failed
+                s.remove(stream)
+            }
+        }
+    } else if (kind == 8) {
+        val increment = h2_word(data, 0) as int64
+        if (id == 0) {
+            if (increment == 0) s.fail(1)
+            s.credit += increment
+            if (s.credit > 2147483647) s.fail(3)
+        } else {
+            if (s.idle(id)) s.fail(1)
+            val stream = s.find(id)
+            if (stream == null) return
+            if (increment == 0) await h2_reset(s, id, 1)
+            else {
+                stream.send_credit += increment
+                if (stream.send_credit > 2147483647) await h2_reset(s, id, 3)
+            }
+        }
+        s.signal()
+    }
+}
+
+private async fun h2_goaway(s: h2_session, code: int) {
+    s.shutdown_sent = true
+    s.draining = true
+    val reason = byte[](8)
+    // The last stream identifier always belongs to the other endpoint.
+    h2_put(reason, 0, s.router == null ? s.promised : s.last)
+    h2_put(reason, 4, code)
+    await h2_write(s, h2_frame(7, 0, 0, reason))
+}
+
+// Complete the encrypted write direction before interrupting the reader.
+// The reader can still be waiting in the TLS transport's record buffer.
+private async fun h2_finish(s: h2_session) {
+    while (s.writing && !s.closed) await s.changed.wait()
+    if (s.closed) return
+    s.closed = true
+    val tls = s.peer.secure
+    var sent = true
+    if (tls != null && !tls!!.state.write_closed) {
+        val record = byte[](64)
+        val n = tls_send_close(tls!!.state, record.writable)
+        if (n == 0) sent = false
+        else if (s.blocking) sent = s.peer.socket.write_all(record.bytes.subspan(0, n)).error == 0
+        else sent = await socket_write(s.peer.socket, record, n)
+    }
+    s.peer.interrupt()
+    s.signal()
+    if (!sent) throw network_error.close_failed
+}
+
+async fun shutdown_h2(s: h2_session) {
+    if (s.closed) return
+    if (!s.shutdown_sent) try? await h2_goaway(s, 0)
+    if (s.handlers == 0) try? await h2_finish(s)
+}
+
+// Blocking exchanges drive the reader themselves, including while waiting
+// for flow-control credit. Use the same connection error path as the pump.
+private async fun h2_receive(s: h2_session) {
+    try { await h2_read_frame(s) }
+    catch (error: network_error) {
+        if (s.closed) return
+        if (!s.shutdown_sent && error == network_error.protocol_error) {
+            try? await h2_goaway(s, s.failure)
+        }
+        if (s.peer.secure != null && s.peer.secure!!.state.read_closed && s.streams.empty()) {
+            try? await h2_finish(s)
+            return
+        }
+        s.abort()
+    }
+}
+
+private async fun h2_pump(s: h2_session) {
+    s.reader = true
+    // An idle HTTP/2 connection still receives PING, SETTINGS, GOAWAY
+    // and in-flight frames. Keep one reader for the lifetime of a pooled
+    // connection. Synchronous requests drive their own reads, so wait
+    // without consuming bytes until their scheduler has a turn.
+    if (s.blocking) await yield_now()
+    while (!s.closed) {
+        if (s.router == null && s.streams.empty() && (!s.pooled || s.draining)) break
+        if (s.blocking) {
+            if (!s.streams.empty()) break
+            val peer = s.peer
+            if (peer.cursor == peer.end && jvav_tcp_idle(peer.socket.handle)) {
+                if (!await wait_for_input(peer.socket)) { s.abort(); break }
+                continue
+            }
+            s.reading_idle = true
+        }
+        await h2_receive(s)
+        s.reading_idle = false
+    }
+    s.reader = false
+    s.signal()
+}
+
+async fun serve_h2(peer: http_peer, router: http_router) {
+    val session = h2_session(peer, router)
+    await h2_write(session, h2_frame(4, 0, 0, hex_encoding.decode("000300000064000600010000")))
+    peer.h2 = session
+    await h2_pump(session)
+    peer.h2 = null
+    while (session.handlers != 0) await session.changed.wait()
+}
+
+// The response owns the connection as long as an unread stream can still
+// receive frames. A new request can share it before that stream finishes.
+class h2_body(val connection: http_connection, val stream: h2_stream) {
+    mut var offset: usize = 0
+
+    fun take(dst: span<byte>): usize {
+        if (this.stream.error != network_error.none) throw this.stream.error
+        val buffer = this.stream.body
+        var n = buffer.size - this.offset
+        if (n > dst.length) n = dst.length
+        discard wire_copy(dst.subspan(0, n), buffer.data.bytes.subspan(this.offset, n))
+        this.offset += n
+        return n
+    }
+
+    fun available(): bool = this.stream.received_end || this.stream.error != network_error.none || this.offset < this.stream.body.size
+
+    fun close() {
+        if (!this.stream.received_end && !this.stream.reset && this.stream.error == network_error.none) {
+            discard h2_reset(this.connection.multiplex!!, this.stream.id, 8)
+        }
+    }
+}
+
+async fun h2_ready(body: h2_body) {
+    val session = body.connection.multiplex!!
+    while (!body.available()) {
+        if (session.blocking) await h2_receive(session)
+        else await session.changed.wait()
+    }
+}
+
+private async fun h2_request(connection: http_connection, target: http_url, request: http_request, limit: usize): awaitable<h2_stream> {
+    val s = connection.multiplex!!
+    val head = request.encode_target(target.authority, target.target)
+    val fields = binary_fields(head, target, request.method)
+    if (!s.can_reserve()) throw network_error.connect_failed
+    val first = s.last == 0
+    val id = first ? 1 : s.last + 2
+    s.last = id
+    val stream = h2_stream(id, limit, request.method)
+    stream.send_credit = s.initial
+    s.add(stream)
+    try {
+        if (first) {
+            val start = network_buffer.create(128)
+            discard start.append(h2_preface().bytes)
+            discard start.append(h2_frame(4, 0, 0, hex_encoding.decode("000200000000000600010000")).bytes)
+            await h2_write(s, start.bytes())
+        }
+        if (!s.blocking && !s.reader) discard h2_pump(s)
+        await h2_send(s, stream, fields, request.body)
+        if (stream.received_end && !stream.reset && s.find(stream.id) != null) s.remove(stream)
+        while (stream.fields == null && stream.error == network_error.none) {
+            if (s.blocking) await h2_receive(s)
+            else await s.changed.wait()
+        }
+    } catch {
+        s.abort()
+        throw network_error.protocol_error
+    }
+    if (stream.error != network_error.none) throw stream.error
+    return stream
+}
+
+async fun collect_h2(connection: http_connection, target: http_url, request: http_request, limit: usize): awaitable<http_response> {
+    val stream = await h2_request(connection, target, request, limit)
+    val session = connection.multiplex!!
+    if (session.blocking) {
+        while (!stream.received_end && stream.error == network_error.none) await h2_receive(session)
+    } else await stream.complete.wait()
+    if (stream.error != network_error.none) throw stream.error
+    val fields = stream.fields!!
+    val line = "HTTP/2.0 " + fields.status + " " + http_reason(fields.code())
+    return http_response(fields.code(), fields.regular.bytes(), stream.body.bytes(), line)
+}
+
+async fun stream_h2(connection: http_connection, target: http_url, request: http_request, limit: usize): awaitable<http_stream_response> {
+    val stream = await h2_request(connection, target, request, limit)
+    val fields = stream.fields!!
+    val line = "HTTP/2.0 " + fields.status + " " + http_reason(fields.code())
+    return http_stream_response(fields.code(), fields.regular.bytes(), line, http_body_stream(h2_body(connection, stream)))
+}

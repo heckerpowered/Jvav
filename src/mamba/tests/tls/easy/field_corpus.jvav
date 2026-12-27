@@ -1,0 +1,83 @@
+import std.collections
+import std.io
+import std.io.filesystem
+import std.memory.buffer
+import std.network
+
+// Each story starts with fresh compression contexts. Its field sections
+// share those contexts in file order. The fixture carries opaque bytes.
+private fun vector_bytes(input: quic_input): byte[] = input.take(input.number(4))
+
+private fun expect(actual: vector<http_field_pair>, fields: vector<http_field_pair>) {
+    if (actual.size() != fields.size()) throw network_error.invalid_header
+    for (var i: usize = 0; i < fields.size(); i += 1) {
+        if (!actual[i].same_name(fields[i]) || !actual[i].same_value(fields[i])) throw network_error.invalid_header
+    }
+}
+
+private fun dynamic(sender: qpack_encoder, receiver: qpack_decoder, fields: vector<http_field_pair>, id: usize) {
+    val encoded = sender.encode(id, fields)
+    val instructions = field_reader(encoded.instructions)
+    receiver.receive(instructions)
+    if (instructions.pos != encoded.instructions.size()) throw network_error.protocol_error
+    val section = qpack_section(encoded.block)
+    val actual = section.decode(receiver.table)
+    if (actual == null) throw network_error.protocol_error
+    expect(actual!!, fields)
+    if (section.required != 0) {
+        val feedback = field_writer()
+        feedback.integer(128, 127, id)
+        sender.receive(field_reader(feedback.data.bytes()))
+    }
+}
+
+private fun story(input: quic_input, result: quic_output) {
+    val mode = input.number(1)
+    val count = input.number(4)
+    val hpack = hpack_decoder()
+    val encoder = hpack_encoder()
+    val sender = qpack_encoder(4096, 8)
+    val receiver = qpack_decoder(4096)
+    for (var i: usize = 0; i < count; i += 1) {
+        try {
+            val limit = input.number(4)
+            val block = vector_bytes(input)
+            val fields = vector<http_field_pair>()
+            val size = input.number(4)
+            for (var j: usize = 0; j < size; j += 1) {
+                val name = vector_bytes(input)
+                val value = vector_bytes(input)
+                fields.push_back(http_field_pair(name, value))
+            }
+            if (mode == 0) {
+                hpack.resize(limit)
+                expect(hpack.decode(block), fields)
+                continue
+            }
+            if (mode == 2) {
+                expect(qpack_decode(block), fields)
+                dynamic(sender, receiver, fields, i * 4)
+            }
+            val encoded = mode == 2 ? qpack_encode(fields) : encoder.encode(fields)
+            result.number(encoded.size(), 4)
+            result.put(encoded)
+        } catch (reason: network_error) {
+            println("field section ", i)
+            throw reason
+        }
+    }
+}
+
+fun main(): int {
+    val input = quic_input(file.read_bytes("fields.bin"))
+    val result = quic_output()
+    var index: usize = 0
+    while (input.remaining != 0) {
+        try { story(input, result) }
+        catch { println("story ", index); return 1 }
+        index += 1
+    }
+    if (index == 0) return 2
+    file.write_bytes("encoded.bin", result.bytes())
+    return 0
+}

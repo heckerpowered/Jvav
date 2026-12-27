@@ -20,9 +20,9 @@ async fun main(): awaitable<int> {
     val request = http_request.create("HEAD", base)
     try request.add_header("Accept", "text/plain")
     val head = try client.send(request)
-    if (head.body.size() != 0 || (try head.header("content-length")) != "123") return 5
+    if (head.body.length != 0 || (try head.header("content-length")) != "123") return 5
     val binary = try client.get_bytes(base)
-    if (binary.size() != 17000 || binary.bytes[16999] != 255) return 6
+    if (binary.length != 17000 || binary[16999] != 255) return 6
     client.max_response_bytes = 64
     try {
         discard client.get(base)

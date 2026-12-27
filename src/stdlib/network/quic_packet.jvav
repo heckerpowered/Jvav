@@ -1,0 +1,228 @@
+// jvav:target desktop
+namespace std.network
+
+import std.memory
+import std.memory.buffer
+import std.text.encoding
+import std.cryptography
+import std.cryptography.primitives.aes
+import std.cryptography.primitives.aes_gcm
+import std.cryptography.primitives.aes_ccm
+import std.cryptography.primitives.chacha20
+import std.cryptography.primitives.chacha20_poly1305
+import std.network.tls
+import std.cryptography.primitives.hkdf
+import std.cryptography.primitives.tls13
+import std.cryptography.primitives.random
+
+// QUIC variable-length integers use the top two bits for the encoded width.
+class quic_input(val data: byte[]) {
+    mut var offset: usize = 0
+    val remaining: usize get() = this.data.size() - this.offset
+
+    fun number(width: usize): usize {
+        if (width > this.remaining || width > 8) throw network_error.protocol_error
+        var result: usize = 0
+        for (var i: usize = 0; i < width; i += 1) {
+            result = result * 256 + this.data.bytes[this.offset] as usize
+            this.offset += 1
+        }
+        return result
+    }
+
+    fun integer(): usize {
+        val first = this.number(1)
+        val width: usize = (1 as usize) << ((first / 64) as int)
+        return ((first % 64) << ((width as int - 1) * 8)) + this.number(width - 1)
+    }
+
+    fun take(n: usize): byte[] {
+        if (n > this.remaining) throw network_error.protocol_error
+        val start = this.offset
+        this.offset += n
+        return copy_of(this.data.bytes.subspan(start, n))
+    }
+
+    fun vector(): byte[] = this.take(this.integer())
+}
+
+class quic_output {
+    private val out: network_buffer = network_buffer.create(16777216)
+    val size: usize get() = this.out.size
+    fun bytes(): byte[] = this.out.bytes()
+
+    fun put(data: byte[]) {
+        if (!this.out.append(data.bytes)) throw network_error.limit_exceeded
+    }
+
+    fun number(value: usize, width: usize) {
+        var n = value
+        val bytes = byte[](width)
+        for (var i = width; i != 0; i -= 1) {
+            bytes.writable[i - 1] = (n % 256) as byte
+            n /= 256
+        }
+        if (n != 0) throw network_error.protocol_error
+        this.put(bytes)
+    }
+
+    fun integer(n: usize) {
+        if (n < 64) this.number(n, 1)
+        else if (n < 16384) this.number(n + 16384, 2)
+        else if (n < 1073741824) this.number(n + 2147483648, 4)
+        else if (n < 4611686018427387904) this.number(n | 0xc000000000000000, 8)
+        else throw network_error.protocol_error
+    }
+
+    fun vector(data: byte[]) {
+        this.integer(data.size())
+        this.put(data)
+    }
+
+    fun parameter(id: usize, data: byte[]) {
+        this.integer(id)
+        this.vector(data)
+    }
+}
+
+fun quic_cid(): byte[] {
+    val id = byte[](8)
+    if (!secure_random(id.writable)) throw network_error.handshake_failed
+    return id
+}
+
+fun quic_suite(suite: uint16): bool = suite == tls_aes_128_gcm_sha256 || suite == tls_aes_256_gcm_sha384 || suite == tls_chacha20_poly1305_sha256 || suite == tls_aes_128_ccm_sha256
+
+fun quic_label(secret: span<view byte>, label: string_view, n: usize, context: span<view byte> = "".as_bytes()): secret_bytes {
+    val result = secret_bytes.create(n)
+    if (secret.length == 48) {
+        if (!tls13_expand_label_sha384(result.writable, secret, label.as_bytes(), context)) throw network_error.handshake_failed
+    } else if (!tls13_expand_label_sha256(result.writable, secret, label.as_bytes(), context)) throw network_error.handshake_failed
+    return result
+}
+
+class quic_packet(val number: usize, val payload: byte[], val reserved: bool = false)
+
+// Initial packets always use AES-128-GCM. Later levels use the negotiated
+// TLS suite with QUIC labels, nonces and separate header protection.
+class quic_keys {
+    private val traffic: secret_bytes
+    private val key: secret_bytes
+    private val iv: secret_bytes
+    private val hp: secret_bytes
+    val suite: uint16
+    private mut var packets: usize = 0
+
+    quic_keys(secret: span<view byte>, suite: uint16 = tls_aes_128_gcm_sha256) {
+        if (!quic_suite(suite) || secret.length != tls_hash_size(suite)) throw network_error.handshake_failed
+        val size: usize = suite == tls_aes_256_gcm_sha384 || suite == tls_chacha20_poly1305_sha256 ? 32 : 16
+        this.suite = suite
+        this.traffic = secret_bytes.copy_from(secret)
+        this.key = quic_label(secret, "quic key", size)
+        this.iv = quic_label(secret, "quic iv", 12)
+        this.hp = quic_label(secret, "quic hp", size)
+    }
+
+    private quic_keys(secret: secret_bytes, hp: secret_bytes, suite: uint16) {
+        this.suite = suite
+        this.traffic = secret
+        this.key = quic_label(secret.bytes, "quic key", hp.size())
+        this.iv = quic_label(secret.bytes, "quic iv", 12)
+        this.hp = hp
+    }
+
+    // RFC 9001 sections 6 and 6.6. Use a conservative integral limit
+    // for CCM and leave room for an encrypted CONNECTION_CLOSE.
+    fun next_keys(): quic_keys = quic_keys(quic_label(this.traffic.bytes, "quic ku", this.traffic.size()), this.hp, this.suite)
+    val usage_limit: usize get() = this.suite == tls_aes_128_ccm_sha256 ? 2097152 : (this.suite == tls_chacha20_poly1305_sha256 ? 4611686018427387904 : 8388608)
+    val integrity_limit: usize get() = this.suite == tls_aes_128_ccm_sha256 ? 2097152 : (this.suite == tls_chacha20_poly1305_sha256 ? 68719476736 : 4503599627370496)
+    val needs_update: bool get() = this.packets >= this.usage_limit / 2
+    val last_packet: bool get() = this.packets + 1 >= this.usage_limit
+
+    static fun initial(id: byte[], server: bool): quic_keys {
+        val salt = hex_encoding.decode("38762cf7f55934b34d179ae6a4c80cadccbb7f0a")
+        val root = secret_bytes.create(32)
+        hkdf_extract_sha256(root.writable, salt.bytes, id.bytes)
+        val secret = quic_label(root.bytes, server ? "server in" : "client in", 32)
+        return quic_keys(secret.bytes)
+    }
+
+    private fun nonce(number: usize): byte[] {
+        val nonce = copy_of(this.iv.bytes)
+        var n = number
+        for (var i: usize = 12; i > 4; i -= 1) {
+            nonce.writable[i - 1] = (nonce.bytes[i - 1] as int ^ (n % 256) as int) as byte
+            n /= 256
+        }
+        return nonce
+    }
+
+    private fun mask(packet: byte[], offset: usize, opening: bool): usize {
+        if (offset == 0 || offset > packet.size() || packet.size() - offset < 20) throw network_error.protocol_error
+        val sample = packet.bytes.subspan(offset + 4, 16)
+        val mask = byte[](this.suite == tls_chacha20_poly1305_sha256 ? 64 : 16)
+        if (this.suite == tls_chacha20_poly1305_sha256) {
+            val counter = sample[0] as uint32 | (sample[1] as uint32 << 8) | (sample[2] as uint32 << 16) | (sample[3] as uint32 << 24)
+            if (!chacha20_block(mask.writable, this.hp.bytes, sample.subspan(4, 12), counter)) throw network_error.protocol_error
+        } else if (!aes_encrypt_block(mask.writable, this.hp.bytes, sample)) throw network_error.protocol_error
+        val first = packet.bytes[0] as int
+        val unmasked = first ^ (mask.bytes[0] as int & (first >= 128 ? 15 : 31))
+        packet.writable[0] = unmasked as byte
+        val length = ((opening ? unmasked : first) & 3) as usize + 1
+        for (var i: usize = 0; i < length; i += 1) {
+            packet.writable[offset + i] = (packet.bytes[offset + i] as int ^ mask.bytes[1 + i] as int) as byte
+        }
+        return length
+    }
+
+    private fun protect(dst: span<byte>, nonce: span<view byte>, header: span<view byte>, input: span<view byte>, writing: bool): bool {
+        val key = this.key
+        if (writing) {
+            if (this.suite == tls_chacha20_poly1305_sha256) return chacha20_poly1305_seal(dst, key.bytes, nonce, header, input)
+            if (this.suite == tls_aes_128_ccm_sha256) return aes_ccm_seal(dst, key.bytes, nonce, header, input)
+            return aes_gcm_seal(dst, key.bytes, nonce, header, input)
+        }
+        if (this.suite == tls_chacha20_poly1305_sha256) return chacha20_poly1305_open(dst, key.bytes, nonce, header, input)
+        if (this.suite == tls_aes_128_ccm_sha256) return aes_ccm_open(dst, key.bytes, nonce, header, input)
+        return aes_gcm_open(dst, key.bytes, nonce, header, input)
+    }
+
+    fun seal(header: byte[], number: usize, plaintext: byte[]): byte[] {
+        if (header.size() < 2 || header.size() < 2 + header.bytes[0] as usize % 4) throw network_error.protocol_error
+        if (number >= 4611686018427387904 || this.packets >= this.usage_limit) throw network_error.limit_exceeded
+        this.packets += 1
+        val packet = byte[](header.size() + plaintext.size() + 16)
+        packet.put(0, header.bytes)
+        val nonce = this.nonce(number)
+        if (!this.protect(packet.writable.subspan(header.size(), plaintext.size() + 16), nonce.bytes, header.bytes, plaintext.bytes, true)) throw network_error.protocol_error
+        discard this.mask(packet, header.size() - 1 - (header.bytes[0] as usize % 4), false)
+        return packet
+    }
+
+    fun open(packet: byte[], offset: usize, expected: usize): quic_packet {
+        return this.decrypt(this.unmask(packet, offset), offset, expected)
+    }
+
+    fun unmask(packet: byte[], offset: usize): byte[] {
+        val buf = copy_of(packet.bytes)
+        discard this.mask(buf, offset, true)
+        return buf
+    }
+
+    fun decrypt(buf: byte[], offset: usize, expected: usize): quic_packet {
+        if (offset == 0 || offset > buf.size() || buf.size() - offset < 20) throw network_error.protocol_error
+        val width = buf.bytes[0] as usize % 4 + 1
+        val window: usize = (1 as usize) << (width as int * 8)
+        val r = quic_input(buf)
+        r.offset = offset
+        var number = expected - expected % window + r.number(width)
+        if (number + window / 2 <= expected && number < 4611686018427387904 - window) number += window
+        else if (number > expected + window / 2 && number >= window) number -= window
+        if (number >= 4611686018427387904) throw network_error.protocol_error
+        val data = byte[](r.remaining - 16)
+        val nonce = this.nonce(number)
+        if (!this.protect(data.writable, nonce.bytes, buf.bytes.subspan(0, r.offset), buf.bytes.subspan(r.offset, r.remaining), false)) throw network_error.authentication_failed
+        val first = buf.bytes[0] as int
+        return quic_packet(number, data, (first & (first >= 128 ? 12 : 24)) != 0)
+    }
+}

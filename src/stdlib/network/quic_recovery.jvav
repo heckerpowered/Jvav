@@ -1,0 +1,431 @@
+// jvav:target desktop
+namespace std.network
+
+import std.collections
+import std.memory.buffer
+
+class quic_ack_range(val first: usize, val last: usize)
+
+// Decode the whole ACK before applying any ranges. A malformed tail
+// cannot release outstanding data or contribute a partial RTT sample.
+class quic_ack(val largest: usize, val delay: usize) {
+    val ranges = vector<quic_ack_range>()
+    mut var ecn: quic_ecn_counts? = null
+
+    static fun read(r: quic_input, ecn: bool): quic_ack {
+        val largest = r.integer()
+        val ack = quic_ack(largest, r.integer())
+        val count = r.integer()
+        if (count > r.remaining / 2) throw network_error.protocol_error
+        var last = largest
+        for (var i: usize = 0; i <= count; i += 1) {
+            if (i != 0) {
+                val gap = r.integer()
+                if (gap + 2 > last) throw network_error.protocol_error
+                last -= gap + 2
+            }
+            val size = r.integer()
+            if (size > last) throw network_error.protocol_error
+            ack.ranges.push_back(quic_ack_range(last - size, last))
+            last -= size
+        }
+        if (ecn) ack.ecn = quic_ecn_counts(r.integer(), r.integer(), r.integer())
+        return ack
+    }
+
+    fun contains(number: usize): bool {
+        for (range in this.ranges) {
+            if (number > range.last) return false
+            if (number >= range.first) return true
+        }
+        return false
+    }
+}
+
+// A probe can carry the same frame under a fresh packet number. Each
+// transmission consumes congestion credit, but delivery is shared.
+class quic_flight(val space: quic_space, val data: byte[], val mtu_probe: bool = false) {
+    // The sender emits one frame per packet, followed by optional padding.
+    // ACK ranges are regenerated, and path validation owns its own retries.
+    val eliciting: bool get() = this.data.bytes[0] != 2 && this.data.bytes[0] != 3
+    val repeatable: bool get() = !this.mtu_probe && this.eliciting && this.data.bytes[0] != 26 && this.data.bytes[0] != 27
+    private mut var accepted = false
+    private mut var sender: quic_sender? = null
+    mut var copies: usize = 0
+    val delivered: bool get() = this.accepted || (this.sender != null && this.sender!!.reset && this.data.bytes[0] != 4)
+
+    // Count an offset only once even if a PTO probe transmits it again.
+    fun bind(sender: quic_sender) {
+        this.sender = sender
+        sender.outstanding += 1
+    }
+
+    // Only STREAM frames can outgrow a new path. The original offset
+    // and FIN belong to the byte range, not to a particular transmission.
+    fun split_stream(pending: mut vector<quic_flight>) {
+        val input = quic_input(this.data)
+        val kind = input.integer()
+        val id = input.integer()
+        val offset = input.integer()
+        val bytes = input.vector()
+        if (this.sender == null) throw network_error.protocol_error
+        val owner = this.sender!!
+        if ((kind != 14 && kind != 15) || bytes.size() <= 1050 || input.remaining != 0) throw network_error.protocol_error
+        for (var part = 0; part < 2; part += 1) {
+            val start: usize = part == 0 ? 0 : 1050
+            val length: usize = part == 0 ? 1050 : bytes.size() - 1050
+            val frame = quic_output()
+            frame.integer(part == 0 ? 14 : kind)
+            frame.integer(id)
+            frame.integer(offset + start)
+            frame.vector(copy_of(bytes.bytes.subspan(start, length)))
+            val next = quic_flight(this.space, frame.bytes())
+            next.bind(owner)
+            pending.insert(part as usize, next)
+        }
+        this.acknowledge()
+    }
+
+    fun acknowledge() {
+        if (this.delivered) return
+        this.accepted = true
+        if (this.sender != null) this.sender!!.outstanding -= 1
+    }
+}
+
+class quic_sent(val frame: quic_flight, val number: usize, val bytes: usize, val sent_us: int64, previous: int64, val marked: bool) {
+    mut var previous_delivery: int64 = previous
+}
+
+class quic_ack_time(val space: quic_space, val number: usize, val sent_us: int64)
+
+// RFC 9002. All timer inputs are monotonic microseconds measured from
+// one connection-local epoch. The clock and socket live in the caller.
+class quic_recovery {
+    mut var mtu = quic_mtu()
+    private val outstanding = vector<quic_sent>()
+    private val retransmissions = vector<quic_flight>()
+    // Retain a bounded history of recently lost transmissions. A reordered
+    // ACK can still retire the shared data, but cannot release bytes twice.
+    private val recent_losses = vector<quic_sent>()
+    private val ack_times = vector<quic_ack_time>()
+    private mut var inflight: usize = 0
+    private mut var eliciting: usize = 0
+    private mut var window: usize = 12000
+    private mut var threshold = usize.max_value
+    private mut var avoidance: usize = 0
+    private mut var recovery_start: int64 = -1
+    private mut var first_sample: int64 = -1
+    private mut var min_rtt: int64 = 0
+    private mut var latest: int64 = 0
+    private mut var smoothed: int64 = 333000
+    private mut var variance: int64 = 166500
+    private mut var backoff = 0
+    private mut var first_loss: int64 = -1
+    private mut var last_delivery: int64 = -1
+    private mut var pacing_time: int64 = 0
+    private mut var budget: usize = 12000
+    mut var delay_exponent: int = 3
+    mut var max_delay_us: int64 = 25000
+
+    val bytes_in_flight: usize get() = this.inflight
+    val awaiting_ack: bool get() = this.eliciting != 0
+    val congestion_window: usize get() = this.window
+    val smoothed_us: int64 get() = this.smoothed
+    val variation_us: int64 get() = this.variance
+    val probe_count: int get() = this.backoff
+    val pending: bool get() = !this.retransmissions.empty()
+
+    fun pto_us(application: bool): int64 {
+        val uncertainty: int64 = this.variance < 250 ? 1000 : 4 * this.variance
+        return this.smoothed + uncertainty + (application ? this.max_delay_us : 0)
+    }
+
+    private fun sample(now: int64, elapsed: int64, encoded_delay: usize, application: bool, confirmed: bool) {
+        this.latest = elapsed > 0 ? elapsed : 1
+        if (this.first_sample < 0) {
+            this.min_rtt = this.latest
+            this.smoothed = this.latest
+            this.variance = this.latest / 2
+            this.first_sample = now
+            return
+        }
+        if (this.latest < this.min_rtt) this.min_rtt = this.latest
+        var adjusted = this.latest
+        if (application) {
+            // Before confirmation a peer may have waited for its keys.
+            // A delay as long as the sample cannot pass the min_rtt test.
+            var delay = confirmed ? this.max_delay_us : adjusted
+            if (encoded_delay <= (delay as usize >> this.delay_exponent)) delay = (encoded_delay as int64) << this.delay_exponent
+            if (adjusted - this.min_rtt >= delay) adjusted -= delay
+        }
+        // Verified RFC 9002 erratum 7539 uses the previous smoothed RTT.
+        var diff = this.smoothed - adjusted
+        if (diff < 0) diff = -diff
+        this.variance = (3 * this.variance + diff) / 4
+        this.smoothed = (7 * this.smoothed + adjusted) / 8
+    }
+
+    // Refill at 1.25 times the current window per smoothed RTT. Never
+    // release a burst larger than the initial window after an idle period.
+    fun permit(now: int64, bytes: usize): bool {
+        if (now > this.pacing_time) {
+            var delta = now - this.pacing_time
+            if (delta > this.smoothed) delta = this.smoothed
+            val refill = delta as usize * this.window * 5 / (4 * this.smoothed as usize)
+            if (refill != 0) {
+                this.budget += refill
+                if (this.budget > 12000) this.budget = 12000
+                this.pacing_time = now
+            }
+        }
+        return this.inflight + bytes <= this.window && bytes <= this.budget
+    }
+
+    fun sent(frame: quic_flight, number: usize, bytes: usize, now: int64, marked: bool = false) {
+        if (marked) frame.space.ecn.sent()
+        if (frame.eliciting) {
+            frame.space.last_sent_us = now
+            this.eliciting += 1
+        }
+        if (frame.mtu_probe) this.mtu.sent(number, now, this.smoothed, this.pto_us(true))
+        frame.copies += 1
+        this.inflight += bytes
+        this.budget = this.budget > bytes ? this.budget - bytes : 0
+        this.outstanding.push_back(quic_sent(frame, number, bytes, now, this.last_delivery, marked))
+    }
+
+    // An unpadded ACK consumes no congestion credit. Its timestamp still
+    // matters when it is the largest of several newly acknowledged packets
+    // and another packet was ack-eliciting (RFC 9002 section 5.1).
+    fun sent_ack(space: quic_space, number: usize, now: int64) {
+        if (!this.awaiting_ack) return
+        if (this.ack_times.size() >= 256) discard this.ack_times.remove_at(0)
+        this.ack_times.push_back(quic_ack_time(space, number, now))
+    }
+
+    private fun remove(i: usize): quic_sent {
+        val packet = this.outstanding.remove_at(i)
+        this.inflight -= packet.bytes
+        if (packet.frame.eliciting) this.eliciting -= 1
+        packet.frame.copies -= 1
+        return packet
+    }
+
+    // A discarded encryption level cannot experience congestion loss.
+    fun discard_space(space: quic_space) {
+        var i = this.outstanding.size()
+        while (i > 0) {
+            i -= 1
+            if (this.outstanding[i].frame.space == space) discard this.remove(i)
+        }
+        i = this.retransmissions.size()
+        while (i > 0) {
+            i -= 1
+            if (this.retransmissions[i].space == space) discard this.retransmissions.remove_at(i)
+        }
+        i = this.recent_losses.size()
+        while (i > 0) {
+            i -= 1
+            if (this.recent_losses[i].frame.space == space) discard this.recent_losses.swap_remove(i)
+        }
+        i = this.ack_times.size()
+        while (i > 0) {
+            i -= 1
+            if (this.ack_times[i].space == space) discard this.ack_times.remove_at(i)
+        }
+        this.backoff = 0
+    }
+
+    private fun increase(bytes: usize) {
+        if (this.window < this.threshold) this.window += bytes
+        else {
+            this.avoidance += bytes
+            while (this.avoidance >= this.window) {
+                this.avoidance -= this.window
+                this.window += this.mtu.maximum
+            }
+        }
+        // Bound per-connection bookkeeping even with very large peers.
+        if (this.window > 4194304) this.window = 4194304
+    }
+
+    private fun lost(packet: quic_sent, now: int64) {
+        val frame = packet.frame
+        if (frame.repeatable && !frame.delivered) {
+            if (this.recent_losses.size() >= 128) discard this.recent_losses.remove_at(0)
+            this.recent_losses.push_back(packet)
+            if (frame.copies == 0) this.retransmissions.push_back(frame)
+        }
+        if (packet.marked) frame.space.ecn.lost(packet.number)
+        this.congestion(packet.sent_us, now)
+    }
+
+    // RFC 9002 appendix B. Loss and an increase in validated CE counts
+    // share a recovery interval, including when reported by the same ACK.
+    private fun congestion(sent_us: int64, now: int64) {
+        if (sent_us <= this.recovery_start) return
+        this.recovery_start = now
+        this.window /= 2
+        val floor = 2 * this.mtu.maximum
+        if (this.window < floor) this.window = floor
+        this.threshold = this.window
+        this.avoidance = 0
+    }
+
+    private fun loss_delay(): int64 {
+        val rtt = this.latest > this.smoothed ? this.latest : this.smoothed
+        val delay = (rtt * 9 + 7) / 8
+        return delay < 1000 ? 1000 : delay
+    }
+
+    // A packet threshold or timer can declare loss only after a later
+    // packet in the same number space has been acknowledged.
+    fun detect(now: int64) {
+        val delay = this.loss_delay()
+        var i: usize = 0
+        while (i < this.outstanding.size()) {
+            val packet = this.outstanding[i]
+            val largest = packet.frame.space.largest_acked
+            if (largest == usize.max_value || packet.number >= largest || (largest - packet.number < 3 && now - packet.sent_us < delay)) {
+                i += 1
+                continue
+            }
+            discard this.remove(i)
+            // An oversized probe can be dropped by a smaller link. It
+            // consumed flight credit but is not evidence of congestion.
+            if (packet.frame.mtu_probe) {
+                this.mtu.lost(packet.number, now)
+                continue
+            }
+            if (packet.bytes > 1200) this.mtu.reduce(now)
+            this.lost(packet, now)
+            if (!packet.frame.eliciting || this.first_sample < 0 || packet.sent_us < this.first_sample) continue
+            if (this.first_loss < 0 || this.first_loss < packet.previous_delivery) this.first_loss = packet.sent_us
+            if (packet.sent_us - this.first_loss > 3 * this.pto_us(true)) {
+                this.window = 2 * this.mtu.maximum
+                this.first_sample = -1
+                this.first_loss = -1
+            }
+        }
+    }
+
+    fun confirm(space: quic_space, ack: quic_ack, now: int64, limited: bool, validated: bool, confirmed: bool = true) {
+        if (ack.largest >= space.next) throw network_error.protocol_error
+        if (space.level == 2) this.mtu.confirm(ack, now)
+        val advancing = space.largest_acked == usize.max_value || ack.largest > space.largest_acked
+        if (advancing) space.largest_acked = ack.largest
+        var marked: usize = 0
+        val newly = vector<quic_sent>()
+        var previous: int64 = -1
+        var largest_sent: int64 = -1
+        var eliciting = false
+        var late: int64 = -1
+        var remaining = this.ack_times.size()
+        while (remaining > 0) {
+            remaining -= 1
+            val packet = this.ack_times[remaining]
+            if (packet.space != space || !ack.contains(packet.number)) continue
+            if (packet.number == ack.largest) largest_sent = packet.sent_us
+            if (packet.sent_us > late) late = packet.sent_us
+            discard this.ack_times.remove_at(remaining)
+        }
+        remaining = this.recent_losses.size()
+        while (remaining > 0) {
+            remaining -= 1
+            val packet = this.recent_losses[remaining]
+            if (packet.frame.space == space && ack.contains(packet.number)) {
+                if (packet.marked) marked += 1
+                packet.frame.acknowledge()
+                if (packet.sent_us > late) late = packet.sent_us
+                if (packet.number == ack.largest) largest_sent = packet.sent_us
+                eliciting = true
+            }
+            if (packet.frame.delivered) discard this.recent_losses.remove_at(remaining)
+        }
+        if (late >= 0 && late >= this.first_loss) this.first_loss = -1
+        var i: usize = 0
+        while (i < this.outstanding.size()) {
+            val packet = this.outstanding[i]
+            if (packet.sent_us >= late && late > previous) previous = late
+            if (packet.frame.space != space || !ack.contains(packet.number)) {
+                // A delivery between two losses interrupts a period of
+                // persistent congestion, even within a single sparse ACK.
+                if (packet.previous_delivery < previous) packet.previous_delivery = previous
+                i += 1
+                continue
+            }
+            if (packet.marked) marked += 1
+            packet.frame.acknowledge()
+            newly.push_back(this.remove(i))
+            previous = packet.sent_us
+            if (packet.frame.eliciting) eliciting = true
+            if (packet.number == ack.largest) largest_sent = packet.sent_us
+        }
+        if (newly.empty() && late < 0) return
+        if (late > previous) previous = late
+        if (previous > this.last_delivery) this.last_delivery = previous
+        if (eliciting && largest_sent >= 0) this.sample(now, now - largest_sent, ack.delay, space.level == 2, confirmed)
+        if (validated && eliciting) this.backoff = 0
+        if (advancing && space.ecn.validate(ack, marked) && largest_sent >= 0) this.congestion(largest_sent, now)
+        this.detect(now)
+        if (limited) return
+        for (packet in newly) if (!packet.frame.mtu_probe && packet.sent_us > this.recovery_start) this.increase(packet.bytes)
+    }
+
+    fun retry(): quic_flight? {
+        while (!this.retransmissions.empty()) {
+            val frame = this.retransmissions.remove_at(0)
+            if (!frame.delivered && frame.copies == 0) return frame
+        }
+        return null
+    }
+
+    // One timer per path. Do not declare the whole flight lost when only
+    // the acknowledgment might have gone missing.
+    fun probe(now: int64, confirmed: bool): quic_flight? {
+        var deadline = int64.max_value
+        var candidate: quic_flight? = null
+        for (packet in this.outstanding) {
+            val space = packet.frame.space
+            if (space.largest_acked != usize.max_value && packet.number < space.largest_acked) return null
+            if (!packet.frame.eliciting || (space.level == 2 && !confirmed)) continue
+            val time = space.last_sent_us + (this.pto_us(space.level == 2) << this.backoff)
+            if (time < deadline) {
+                deadline = time
+                candidate = packet.frame
+            }
+        }
+        if (candidate == null || deadline > now) return null
+        if (!candidate!!.repeatable || candidate!!.delivered || candidate!!.data.size() > 1159) {
+            val ping = byte[](1)
+            ping.writable[0] = 1
+            return quic_flight(candidate!!.space, ping)
+        }
+        return candidate
+    }
+
+    // Carry undelivered frames onto a new path without importing RTT
+    // samples or congestion events from the previous path.
+    fun migrate(): quic_recovery {
+        val next = quic_recovery()
+        next.delay_exponent = this.delay_exponent
+        next.max_delay_us = this.max_delay_us
+        for (frame in this.retransmissions) next.retransmissions.push_back(frame)
+        for (packet in this.outstanding) {
+            packet.frame.copies -= 1
+            if (packet.frame.repeatable && !packet.frame.delivered && packet.frame.copies == 0) next.retransmissions.push_back(packet.frame)
+        }
+        this.retransmissions.clear()
+        this.outstanding.clear()
+        this.recent_losses.clear()
+        this.ack_times.clear()
+        this.inflight = 0
+        this.eliciting = 0
+        return next
+    }
+
+    fun sent_probe() {
+        if (this.backoff < 16) this.backoff += 1
+    }
+}

@@ -1,3 +1,5 @@
+import std.memory.buffer
+import std.text.encoding
 import std.network
 import std.cryptography
 
@@ -15,10 +17,10 @@ fun main(): int {
     if (!ml_dsa.verify_data(signer.public_key, "test", signature)) return 1
     if (!(try signed_message(ml_dsa_algorithm.ml_dsa_44)) || !(try signed_message(ml_dsa_algorithm.ml_dsa_87))) return 2
     try {
-        discard ml_dsa.from_seed(crypto_bytes.create(31))
+        discard ml_dsa.from_seed(secret_bytes.create(31))
         return 3
     } catch (crypto_error.invalid_length) {}
-    val bad = try crypto_bytes.from_hex("0d0a")
+    val bad = try hex_encoding.decode("0d0a")
     val request = http_request.create("GET", "https://localhost/")
     try {
         request.add_header("Accept", bad.to_utf8())

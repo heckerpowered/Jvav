@@ -1,0 +1,136 @@
+import std.network
+import std.network.tls
+import std.network.wire
+import std.memory
+import std.memory.buffer
+import std.cryptography
+import std.cryptography.primitives.sha2
+import std.text.encoding
+import std.time
+
+private fun hello(client: mut tls_state, keys: secret_bytes, suite: uint16): byte[] {
+    val dst = byte[](4096)
+    val n = tls_begin_client(client, dst.writable, keys.writable, "localhost".as_bytes(), hex_encoding.decode("026833").bytes, suite, tls_group_x25519, tls_signature_policy.supported, byte[](0))
+    return copy_of(dst.bytes.subspan(0, n))
+}
+
+// The local client always sends its key. Simulate a peer advertising
+// X25519 with an empty key_share vector, preserving the other extensions.
+private fun with_empty_shares(message: byte[]): byte[] {
+    val reader = quic_input(message)
+    reader.offset = 38
+    discard reader.take(reader.number(1))
+    discard reader.take(reader.number(2))
+    discard reader.take(reader.number(1))
+    val ext = reader.offset
+    val n = reader.number(2)
+    val output = quic_output()
+    output.number(1, 1)
+    output.number(message.size() - 4 - 36, 3)
+    output.put(copy_of(message.bytes.subspan(4, ext - 4)))
+    output.number(n - 36, 2)
+    output.put(reader.take(n - 42))
+    output.put(hex_encoding.decode("003300020000"))
+    return output.bytes()
+}
+
+private fun ticket(suite: uint16): quic_ticket {
+    val expiry = instant.now() + seconds(300)
+    return quic_ticket(hex_encoding.decode("010203"), secret_bytes.create(tls_hash_size(suite)), byte[](0), 123, expiry, expiry, true, quic_limits(), suite)
+}
+
+private fun request_share(suite: uint16): bool {
+    var client = tls_init()
+    var server = tls_init()
+    val keys = secret_bytes.create(32)
+    val normal = hello(client, keys, suite)
+    val entry = ticket(suite)
+    val first = entry.offer(with_empty_shares(normal), true, client)
+    val dst = byte[](512)
+    if (tls_write_hello_retry(server, dst.writable, normal.bytes, suite, tls_group_x25519) != 0) return false
+    val n = tls_write_hello_retry(server, dst.writable, first.bytes, suite, tls_group_x25519)
+    val retry = copy_of(dst.bytes.subspan(0, n))
+    if (n == 0 || !tls_is_hello_retry(retry.bytes)) return false
+    if (tls_write_hello_retry(server, dst.writable, first.bytes, suite, tls_group_x25519) != 0) return false
+    tls_append_retry(client, first.bytes, retry.bytes)
+    val second = entry.offer(normal, false, client)
+    sha256(span<byte>(client.binding), second.bytes)
+    if (!tls_accept_retry_client_hello(server, first.bytes, second.bytes)) return false
+    val offer = tls_read_client_hello(second.bytes, suite, tls_group_x25519)
+    if (!offer.valid || offer.early || offer.binders.length != entry.psk.size() + 1) return false
+    val binder = entry.binder(second.bytes.subspan(0, offer.binders.start - 2), server)
+    if (!wire_equal(binder.bytes, second.bytes.subspan(offer.binders.start + 1, binder.size()))) return false
+    val size = tls_reply_server_hello(server, dst.writable, second.bytes, suite, tls_group_x25519, entry.psk.bytes)
+    if (size == 0 || !tls_accept_server_hello(client, second.bytes, dst.bytes.subspan(0, size), keys.writable, entry.psk.bytes)) return false
+    val a = byte[](entry.psk.size())
+    val b = byte[](entry.psk.size())
+    val ok = client.resumed && server.resumed && client.transcript_hash(a.writable) && server.transcript_hash(b.writable) && wire_equal(a.bytes, b.bytes)
+    client.clear()
+    server.clear()
+    return ok
+}
+
+private fun rejects_change(kind: int): bool {
+    val suite = tls_aes_128_gcm_sha256
+    var client = tls_init()
+    var server = tls_init()
+    val normal = hello(client, secret_bytes.create(32), suite)
+    val entry = ticket(suite)
+    val first = entry.offer(with_empty_shares(normal), true, client)
+    val dst = byte[](512)
+    val n = tls_write_hello_retry(server, dst.writable, first.bytes, suite, tls_group_x25519)
+    if (n == 0) return false
+    tls_append_retry(client, first.bytes, dst.bytes.subspan(0, n))
+    var second = entry.offer(normal, kind == 0, client)
+    val parsed = tls_read_client_hello(second.bytes, suite, tls_group_x25519)
+    if (!parsed.valid) return false
+    if (kind == 1) second.writable[6] = (second.bytes[6] as int ^ 1) as byte
+    if (kind == 2) second.writable[parsed.server_name.start] = 97
+    if (kind == 3) second.writable[parsed.identities.start + 2] = 4
+    if (kind == 4) second = normal
+    if (kind == 5) first.writable[6] = (first.bytes[6] as int ^ 1) as byte
+    if (kind == 6) second = first
+    if (tls_accept_retry_client_hello(server, first.bytes, second.bytes)) return false
+    return server.phase == tls_phase.failed && server.error == (kind == 5 ? tls_unexpected_message : tls_illegal_parameter)
+}
+
+private fun cookie_retry(extensions: string_view, valid: bool): bool {
+    val suite = tls_aes_128_gcm_sha256
+    var client = tls_init()
+    val normal = hello(client, secret_bytes.create(32), suite)
+    val entry = ticket(suite)
+    val first = entry.offer(normal, true, client)
+    sha256(span<byte>(client.binding), first.bytes)
+    val fields = hex_encoding.decode(extensions)
+    val retry = quic_output()
+    retry.number(2, 1)
+    retry.number(40 + fields.size(), 3)
+    retry.put(hex_encoding.decode("0303cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c00130100"))
+    retry.number(fields.size(), 2)
+    retry.put(fields)
+    val dst = byte[](4096)
+    val n = tls_echo_cookie(client, dst.writable, first.bytes, retry.bytes().bytes)
+    if (!valid) return n == 0 && client.error == tls_illegal_parameter
+    if (n != normal.size() + 9 || !client.matches_binding(dst.bytes.subspan(0, n))) return false
+    if (!wire_equal(dst.bytes.subspan(n - 9, 9), hex_encoding.decode("002c00050003010203").bytes)) return false
+    val second = entry.offer(copy_of(dst.bytes.subspan(0, n)), false, client)
+    val parsed = tls_read_client_hello(second.bytes, suite, tls_group_x25519, true)
+    if (!parsed.valid || parsed.early || parsed.identities.length == 0) return false
+    if (tls_read_client_hello(second.bytes, suite, tls_group_x25519).valid) return false
+    sha256(span<byte>(client.binding), second.bytes)
+    return tls_echo_cookie(client, dst.writable, second.bytes, retry.bytes().bytes) == 0 && client.error == tls_unexpected_message
+}
+
+fun main(): int {
+    if (!request_share(tls_aes_128_gcm_sha256)) return 1
+    if (!request_share(tls_aes_256_gcm_sha384)) return 2
+    for (var i = 0; i < 7; i += 1) if (!rejects_change(i)) return 10 + i
+    if (!cookie_retry("002b00020304002c00050003010203", true)) return 20
+    if (!cookie_retry("002b00020304002c00020000", false)) return 21
+    if (!cookie_retry("002b00020303002c00050003010203", false)) return 22
+    if (!cookie_retry("002b0002030400330002001d", false)) return 23
+    if (!cookie_retry("002b00020304002c00050003010203002c00050003010203", false)) return 24
+    if (!cookie_retry("002c00050003010203", false)) return 25
+    if (!cookie_retry("002b00020304002c00050006010203", false)) return 26
+    return 0
+}

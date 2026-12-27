@@ -1,0 +1,101 @@
+import std.network
+import std.collections
+import std.text.encoding
+import std.memory.buffer
+
+private fun instructions(decoder: qpack_decoder, data: string_view) {
+    val input = field_reader(hex_encoding.decode(data))
+    decoder.receive(input)
+    if (input.pos != input.data.size()) throw network_error.unexpected_eof
+}
+
+private fun rejected(table: qpack_table, data: string_view): bool {
+    try { discard qpack_section(hex_encoding.decode(data)).decode(table) }
+    catch (network_error.protocol_error) { return true }
+    return false
+}
+
+private fun appendix(): int {
+    // RFC 9204 B.1 through B.5 use a single compression context.
+    val decoder = qpack_decoder(220)
+    val table = decoder.table
+    val first = qpack_section(hex_encoding.decode("0000510b2f696e6465782e68746d6c")).decode(table)!!
+    if (first[0].name != ":path" || first[0].value != "/index.html") return 1
+    val second = qpack_section(hex_encoding.decode("03811011"))
+    if (second.decode(table) != null || second.required != 2) return 2
+    val partial = field_reader(hex_encoding.decode("3fbd01c00f777777"), true)
+    decoder.receive(partial)
+    if (partial.pos != 3 || table.count != 0) return 3
+    instructions(decoder, "c00f7777772e6578616d706c652e636f6dc10c2f73616d706c652f70617468")
+    val fields = second.decode(table)!!
+    if (fields.size() != 2 || fields[0].value != "www.example.com" || fields[1].value != "/sample/path") return 4
+    instructions(decoder, "4a637573746f6d2d6b65790c637573746f6d2d76616c7565")
+    if (table.count != 3 || table.at(2).field.name != "custom-key") return 5
+    val fourth = qpack_section(hex_encoding.decode("050080c181"))
+    if (fourth.decode(table) != null) return 6
+    instructions(decoder, "02")
+    val decoded = fourth.decode(table)!!
+    if (decoded[0].value != "www.example.com" || decoded[1].value != "/" || decoded[2].value != "custom-value") return 7
+    instructions(decoder, "810d637573746f6d2d76616c756532")
+    if (table.count != 5 || table.first != 1 || table.at(4).field.value != "custom-value2") return 8
+    if (!rejected(table, "020080") || !rejected(table, "000080") || !rejected(table, "0000ff24")) return 9
+    if (!rejected(table, "0d00") || !rejected(table, "0080") || !rejected(table, "060081")) return 10
+    if (!rejected(table, "06800001766a0178")) return 11
+    val name = qpack_section(hex_encoding.decode("0680080176")).decode(table)!![0]
+    if (!name.never_index || name.name != "custom-key" || name.value != "v") return 12
+    try { instructions(decoder, "3fbe01"); return 13 } catch (network_error.protocol_error) {}
+    try { instructions(decoder, "04"); return 14 } catch (network_error.protocol_error) {}
+    return 0
+}
+
+private fun feedback(): int {
+    val sender = qpack_encoder(128, 1)
+    val receiver = qpack_decoder(128)
+    val fields = vector<http_field_pair>()
+    fields.push_back(http_field_pair("content-type", "text/html"))
+    fields.push_back(http_field_pair("cookie", "private"))
+    val a = sender.encode(4, fields)
+    val blocked = qpack_section(a.block)
+    if (blocked.decode(receiver.table) != null || blocked.required != 1) return 15
+    val b = sender.encode(8, fields)
+    if (b.instructions.size() != 0 || qpack_decode(b.block)[0].value != "text/html") return 16
+    receiver.receive(field_reader(a.instructions))
+    val reply = blocked.decode(receiver.table)!!
+    if (reply.size() != 2 || !reply[1].never_index || receiver.table.count != 1) return 17
+    sender.receive(field_reader(hex_encoding.decode("84")))
+    if (sender.known != 1) return 18
+    val c = sender.encode(8, fields)
+    if (c.instructions.size() != 0 || qpack_section(c.block).decode(receiver.table)!![0].value != "text/html") return 19
+    sender.receive(field_reader(hex_encoding.decode("48")))
+    try { sender.receive(field_reader(hex_encoding.decode("88"))); return 20 } catch (network_error.protocol_error) {}
+    try { sender.receive(field_reader(hex_encoding.decode("00"))); return 21 } catch (network_error.protocol_error) {}
+    try { sender.receive(field_reader(hex_encoding.decode("01"))); return 22 } catch (network_error.protocol_error) {}
+    val wrapping = qpack_encoder(64, 0)
+    val decoder = qpack_decoder(64)
+    for (var i: usize = 0; i < 17; i += 1) {
+        val lines = vector<http_field_pair>()
+        val value = i % 2 == 0 ? "one" : "two"
+        lines.push_back(http_field_pair("server", value))
+        val added = wrapping.encode(12, lines)
+        decoder.receive(field_reader(added.instructions))
+        if (qpack_decode(added.block)[0].value != value || decoder.table.count != i + 1) return 23
+        wrapping.receive(field_reader(hex_encoding.decode("01")))
+        val known = wrapping.encode(12, lines)
+        val section = qpack_section(known.block)
+        if (section.decode(decoder.table)!![0].value != value || section.required != i + 1) return 24
+        wrapping.receive(field_reader(hex_encoding.decode("8c")))
+    }
+    return 0
+}
+
+fun main(): int {
+    val result = appendix()
+    if (result != 0) return result
+    val wire = field_writer()
+    wire.integer(0, 31, 4611686018427387903)
+    val input = field_reader(wire.data.bytes())
+    if (input.integer(input.next(), 31) != 4611686018427387903) return 25
+    val overflow = field_reader(hex_encoding.decode("1fffffffffffffffff7f"))
+    try { discard overflow.integer(overflow.next(), 31); return 26 } catch (network_error.protocol_error) {}
+    return feedback()
+}

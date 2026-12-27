@@ -1,4 +1,4 @@
-// jvav:target desktop
+// jvav:target network_values
 namespace std.network
 
 import std.io
@@ -6,6 +6,8 @@ import std.text.ascii
 import std.network.hostname
 
 using url = http_url
+
+fun format_url(base: http_url): string = format(base.secure ? "https://" : "http://", base.authority, base.target)
 
 private fun encode_component(text: string_view): string {
     val digits = "0123456789ABCDEF"

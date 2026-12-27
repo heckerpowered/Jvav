@@ -1,3 +1,5 @@
+import std.memory.buffer
+import std.text.encoding
 import std.network
 import std.cryptography
 import std.io
@@ -8,7 +10,7 @@ fun main(): int {
     val server = try tls_server.from_ed25519_files("leaf.pem", "seed.bin")
     val listener = try server.listen("127.0.0.1", 0)
     if (!println(listener.port) || !stdout().flush()) return 1
-    val nl = try (try crypto_bytes.from_hex("0d0a")).to_utf8()
+    val nl = try (try hex_encoding.decode("0d0a")).to_utf8()
     val ok = "HTTP/1.1 200 OK" + nl
     val missing = "HTTP/1.1 404 Not Found" + nl + "Content-Length: 3" + nl + nl + "bad"
     for (var i = 0; i < 15; i += 1) {
@@ -18,8 +20,8 @@ fun main(): int {
         if (i == 0) {
             if (!text.starts_with("GET /?q=1 HTTP/1.1" + nl) || text.contains("#hidden")) return 2
             try stream.write("HTTP/1.1 103 Early Hints" + nl + nl + ok + "Transfer-Encoding: chunked" + nl + nl + "1;v=x" + nl)
-            try stream.write(try crypto_bytes.from_hex("e40d0a350d0abd"))
-            try stream.write(try crypto_bytes.from_hex("a0e5a5bd0d0a300d0a"))
+            try stream.write(try hex_encoding.decode("e40d0a350d0abd"))
+            try stream.write(try hex_encoding.decode("a0e5a5bd0d0a300d0a"))
             try stream.write("X-End: yes" + nl + nl)
         } else if (i == 1) {
             if (!text.starts_with("POST /submit ") || !text.contains("Content-Length: 6" + nl) || !text.contains("Content-Type: text/plain" + nl)) return 3
@@ -34,7 +36,7 @@ fun main(): int {
             try stream.write(ok + "Content-Length: 123" + nl + nl)
         } else if (i == 5) {
             try stream.write(ok + "Content-Length: 17000" + nl + nl)
-            val bytes = crypto_bytes.create(17000)
+            val bytes = byte[](17000)
             bytes.writable[16999] = 255
             try stream.write(bytes)
         } else if (i == 6) {

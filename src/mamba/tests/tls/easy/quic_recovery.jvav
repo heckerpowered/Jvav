@@ -1,0 +1,433 @@
+import std.network
+import std.collections
+import std.memory.buffer
+import std.text.encoding
+
+private fun send(recovery: quic_recovery, space: quic_space, now: int64): quic_flight {
+    val frame = quic_flight(space, hex_encoding.decode("01"))
+    recovery.sent(frame, space.next, 1200, now)
+    space.next += 1
+    return frame
+}
+
+private fun ack(number: usize, delay: usize = 0): quic_ack {
+    val result = quic_ack(number, delay)
+    result.ranges.push_back(quic_ack_range(number, number))
+    return result
+}
+
+private fun ranges(): int {
+    val space = quic_space(2)
+    for (var i: usize = 0; i < 7; i += 1) {
+        if (i != 2 && i != 4 && space.received(i, 100)) return 1
+    }
+    val wire = quic_input(space.acknowledgment(180))
+    if (wire.integer() != 2) return 2
+    val decoded = quic_ack.read(wire, false)
+    if (decoded.delay != 10 || decoded.largest != 6 || decoded.ranges.size() != 3 || wire.remaining != 0) return 3
+    for (var i: usize = 0; i < 7; i += 1) {
+        if (decoded.contains(i) != (i != 2 && i != 4)) return 4
+    }
+    if (space.received(2) || !space.received(3) || space.received(4)) return 5
+    val joined = quic_input(space.acknowledgment(180))
+    discard joined.integer()
+    if (quic_ack.read(joined, false).ranges.size() != 1) return 6
+    try { discard quic_ack.read(quic_input(hex_encoding.decode("00000001")), false); return 7 } catch (network_error.protocol_error) {}
+    try { discard quic_ack.read(quic_input(hex_encoding.decode("010001000000")), false); return 8 } catch (network_error.protocol_error) {}
+    try { discard quic_ack.read(quic_input(hex_encoding.decode("01000000")), true); return 9 } catch (network_error.protocol_error) {}
+    return 0
+}
+
+private fun ecn_counts(): int {
+    val app = quic_space(2)
+    if (app.received(5, 100, 0) || !app.received(5, 200, 3)) return 40
+    if (quic_input(app.acknowledgment(100)).integer() != 2) return 41
+    if (app.received(3, 110, 2) || app.received(7, 120, 1) || app.received(8, 130, 3)) return 42
+    if (!app.received(7, 131, 2) || !app.received(3, 131, 3)) return 43
+    val ack = quic_input(app.acknowledgment(138))
+    if (ack.integer() != 3) return 44
+    val ranges = quic_ack.read(ack, false)
+    if (ranges.delay != 1 || ranges.ranges.size() != 3 || ranges.largest != 8) return 45
+    if (ack.integer() != 1 || ack.integer() != 1 || ack.integer() != 1 || ack.remaining != 0) return 46
+    // The replay history rolls over. Cumulative counts must not.
+    for (var i: usize = 9; i < 600; i += 1) discard app.received(i, 150, 2)
+    if (!app.received(7, 200, 3) || app.received(600)) return 47
+    val later = quic_input(app.acknowledgment(0))
+    if (later.integer() != 3 || quic_ack.read(later, false).largest != 600) return 48
+    if (later.integer() != 592 || later.integer() != 1 || later.integer() != 1 || later.remaining != 0) return 49
+    val initial = quic_space(0)
+    discard initial.received(1, 100, 0)
+    if (quic_input(initial.acknowledgment(100)).integer() != 2) return 50
+    return 0
+}
+
+private fun samples(): int {
+    val recovery = quic_recovery()
+    val space = quic_space(2)
+    if (recovery.pto_us(false) != 999000 || recovery.pto_us(true) != 1024000) return 10
+    discard send(recovery, space, 0)
+    recovery.confirm(space, ack(0, 1234), 100000, false, true)
+    if (recovery.smoothed_us != 100000 || recovery.variation_us != 50000 || recovery.congestion_window != 13200) return 11
+    discard send(recovery, space, 120000)
+    recovery.confirm(space, ack(1, 2500), 240000, true, true)
+    if (recovery.smoothed_us != 100000 || recovery.variation_us != 37500 || recovery.congestion_window != 13200) return 12
+    discard send(recovery, space, 250000)
+    recovery.confirm(space, ack(2, 4611686018427387903), 383000, true, true)
+    if (recovery.smoothed_us != 101000 || recovery.variation_us != 30125) return 13
+    try { recovery.confirm(space, ack(3), 400000, false, true); return 14 } catch (network_error.protocol_error) {}
+    return 0
+}
+
+private fun losses(): int {
+    val recovery = quic_recovery()
+    val app = quic_space(2)
+    val handshake = quic_space(1)
+    val other = send(recovery, handshake, 0)
+    val first = send(recovery, app, 0)
+    val second = send(recovery, app, 100)
+    discard send(recovery, app, 200)
+    discard send(recovery, app, 300)
+    recovery.confirm(app, ack(3), 100300, false, true)
+    if (recovery.bytes_in_flight != 3600 || recovery.congestion_window != 6000 || recovery.retry()!! != first) return 15
+    recovery.detect(112599)
+    if (recovery.pending) return 16
+    recovery.detect(112600)
+    if (recovery.retry()!! != second || recovery.congestion_window != 6000) return 17
+    recovery.detect(120000)
+    if (recovery.bytes_in_flight != 1200 || other.delivered) return 18
+    recovery.discard_space(handshake)
+    if (recovery.bytes_in_flight != 0 || recovery.congestion_window != 6000) return 19
+    discard send(recovery, app, 150000)
+    recovery.confirm(app, ack(4), 250000, false, true)
+    if (recovery.congestion_window != 6000) return 20
+    return 0
+}
+
+private fun probes(): int {
+    val recovery = quic_recovery()
+    val app = quic_space(2)
+    val original = send(recovery, app, 0)
+    if (recovery.probe(1023999, true) != null || recovery.probe(1024000, false) != null) return 21
+    val probe = recovery.probe(1024000, true)
+    if (probe == null || probe!! != original || recovery.pending) return 22
+    recovery.sent(probe!!, app.next, 1200, 1024000)
+    app.next += 1
+    recovery.sent_probe()
+    if (recovery.probe(3071999, true) != null || recovery.congestion_window != 12000 || recovery.bytes_in_flight != 2400) return 23
+    recovery.confirm(app, ack(1), 1034000, true, true)
+    if (!original.delivered || recovery.bytes_in_flight != 0 || recovery.pending || recovery.probe_count != 0) return 24
+    return 0
+}
+
+private fun persistent(): int {
+    val recovery = quic_recovery()
+    val space = quic_space(2)
+    discard send(recovery, space, 0)
+    recovery.confirm(space, ack(0), 10000, true, true)
+    discard send(recovery, space, 11000)
+    discard send(recovery, space, 150000)
+    discard send(recovery, space, 201000)
+    discard send(recovery, space, 230000)
+    recovery.confirm(space, ack(4), 240000, true, true)
+    if (recovery.congestion_window != 2400 || recovery.bytes_in_flight != 0) return 25
+    val burst = quic_recovery()
+    for (var i = 0; i < 10; i += 1) {
+        if (!burst.permit(0, 1200)) return 26
+        discard send(burst, space, 0)
+    }
+    if (burst.permit(0, 1)) return 27
+    burst.discard_space(space)
+    if (burst.permit(0, 1) || !burst.permit(333000, 1200)) return 28
+    return 0
+}
+
+private fun padding(): int {
+    val recovery = quic_recovery()
+    val initial = quic_space(0)
+    val padded = quic_flight(initial, hex_encoding.decode("0200000000"))
+    recovery.sent(padded, 0, 1200, 0)
+    initial.next += 1
+    if (recovery.bytes_in_flight != 1200 || recovery.awaiting_ack || recovery.probe(1100000, false) != null) return 29
+    recovery.confirm(initial, ack(0), 100000, true, true)
+    if (recovery.bytes_in_flight != 0 || recovery.smoothed_us != 333000) return 30
+    discard send(recovery, initial, 120000)
+    recovery.sent(quic_flight(initial, hex_encoding.decode("0200000000")), 2, 1200, 130000)
+    initial.next += 1
+    val both = quic_ack(2, 0)
+    both.ranges.push_back(quic_ack_range(1, 2))
+    recovery.confirm(initial, both, 150000, true, true)
+    if (recovery.smoothed_us != 20000 || recovery.awaiting_ack) return 31
+    val app = quic_space(2)
+    val challenge = quic_flight(app, hex_encoding.decode("1a0000000000000000"))
+    recovery.sent(challenge, 0, 1200, 150000)
+    app.next += 1
+    val probe = recovery.probe(250000, true)
+    if (probe == null || probe!!.data.bytes[0] != 1) return 32
+    if (recovery.migrate().pending || recovery.awaiting_ack) return 33
+    return 0
+}
+
+private fun ack_timing(): int {
+    val recovery = quic_recovery()
+    val app = quic_space(2)
+    discard send(recovery, app, 0)
+    recovery.sent_ack(app, 1, 10000)
+    app.next += 1
+    if (recovery.bytes_in_flight != 1200) return 40
+    val pair = quic_ack(1, 0)
+    pair.ranges.push_back(quic_ack_range(0, 1))
+    recovery.confirm(app, pair, 110000, false, true)
+    if (recovery.smoothed_us != 100000 || recovery.variation_us != 50000 || recovery.congestion_window != 13200) return 41
+    // An ACK of an ACK alone never supplies a sample. A later range
+    // filling the hole must not resample an already acknowledged largest.
+    discard send(recovery, app, 120000)
+    recovery.sent_ack(app, 3, 130000)
+    app.next += 1
+    recovery.confirm(app, ack(3), 140000, true, true)
+    if (recovery.smoothed_us != 100000 || !recovery.awaiting_ack) return 42
+    val combined = quic_ack(3, 0)
+    combined.ranges.push_back(quic_ack_range(2, 3))
+    recovery.confirm(app, combined, 150000, true, true)
+    if (recovery.smoothed_us != 100000 || recovery.variation_us != 50000 || recovery.awaiting_ack) return 43
+    // The peer can take longer than max_ack_delay before confirmation.
+    discard send(recovery, app, 160000)
+    recovery.confirm(app, ack(4, 10000), 340000, true, true, false)
+    if (recovery.smoothed_us != 100000 || recovery.variation_us != 37500) return 44
+    discard send(recovery, app, 350000)
+    recovery.confirm(app, ack(5, 10000), 530000, true, true, true)
+    if (recovery.smoothed_us != 106875 || recovery.variation_us != 41875) return 45
+    return 0
+}
+
+private fun sparse_ack(): int {
+    val recovery = quic_recovery()
+    val space = quic_space(2)
+    discard send(recovery, space, 0)
+    recovery.confirm(space, ack(0), 10000, true, true)
+    discard send(recovery, space, 11000)
+    discard send(recovery, space, 120000)
+    discard send(recovery, space, 230000)
+    discard send(recovery, space, 250000)
+    val sparse = ack(4)
+    sparse.ranges.push_back(quic_ack_range(2, 2))
+    recovery.confirm(space, sparse, 260000, true, true)
+    if (recovery.congestion_window != 6000 || recovery.bytes_in_flight != 0) return 34
+    return 0
+}
+
+private fun late_ack(repeated: bool): int {
+    val recovery = quic_recovery()
+    val app = quic_space(2)
+    val sender = quic_sender(0, 1200)
+    sender.finished = true
+    val original = send(recovery, app, 0)
+    original.bind(sender)
+    for (var i = 1; i <= 3; i += 1) discard send(recovery, app, i as int64 * 100)
+    val ranges = quic_ack(3, 0)
+    ranges.ranges.push_back(quic_ack_range(1, 3))
+    recovery.confirm(app, ranges, 100300, false, true)
+    if (!recovery.pending || sender.acknowledged || recovery.bytes_in_flight != 0) return 35
+    if (repeated) {
+        val copy = recovery.retry()!!
+        recovery.sent(copy, app.next, 1200, 101000)
+        app.next += 1
+    }
+    recovery.confirm(app, ack(0), 102000, false, true)
+    if (!sender.acknowledged || !original.delivered || recovery.retry() != null) return 36
+    if (recovery.congestion_window != 6000 || recovery.bytes_in_flight != (repeated ? 1200 as usize : 0 as usize)) return 37
+    recovery.confirm(app, ack(0), 103000, false, true)
+    if (repeated) recovery.confirm(app, ack(4), 200000, false, true)
+    if (sender.outstanding != 0 || recovery.bytes_in_flight != 0) return 38
+    return 0
+}
+
+private fun marked(recovery: quic_recovery, space: quic_space, time_us: int64) {
+    val frame = quic_flight(space, hex_encoding.decode("01"))
+    recovery.sent(frame, space.next, 100, time_us, true)
+    space.next += 1
+}
+
+private fun feedback(number: usize, ect0: usize, ce: usize, ect1: usize = 0): quic_ack {
+    val result = ack(number)
+    result.ecn = quic_ecn_counts(ect0, ect1, ce)
+    return result
+}
+
+private fun validation(): int {
+    val decoded = quic_ack.read(quic_input(hex_encoding.decode("03000000020103")), true)
+    if (decoded.ecn == null || decoded.ecn!!.ect0 != 2 || decoded.ecn!!.ect1 != 1 || decoded.ecn!!.ce != 3) return 80
+    for (var i = 0; i < 4; i += 1) {
+        val path = quic_ecn()
+        path.sent()
+        if (i == 0) discard path.validate(ack(0), 1)
+        if (i == 1) discard path.validate(feedback(0, 0, 0), 1)
+        if (i == 2) discard path.validate(feedback(0, 0, 0, 1), 1)
+        if (i == 3) discard path.validate(feedback(0, 2, 0), 1)
+        if (path.marking || path.capable) return 81
+    }
+    val unknown = quic_ecn()
+    for (var i = 0; i < 10; i += 1) unknown.sent()
+    if (unknown.marking) return 82
+    discard unknown.validate(feedback(9, 10, 0), 2)
+    if (!unknown.capable) return 83
+    unknown.new_path(10)
+    for (var i: usize = 10; i < 20; i += 1) { unknown.sent(); unknown.lost(i) }
+    discard unknown.validate(feedback(19, 20, 0), 1)
+    if (unknown.marking || unknown.capable) return 84
+    unknown.new_path(20)
+    unknown.sent()
+    discard unknown.validate(feedback(20, 11, 0), 1)
+    if (!unknown.capable) return 85
+    unknown.sent()
+    discard unknown.validate(feedback(21, 10, 2), 1)
+    if (unknown.marking) return 86
+    val changed = quic_ecn()
+    changed.sent()
+    discard changed.validate(feedback(0, 1, 0), 1)
+    for (var i = 1; i < 30; i += 1) changed.sent()
+    discard changed.validate(feedback(19, 2, 0), 1)
+    for (var i: usize = 0; i < 19; i += 1) changed.lost(i)
+    if (!changed.capable) return 93
+    for (var i: usize = 20; i < 29; i += 1) changed.lost(i)
+    discard changed.validate(feedback(30, 2, 0), 0)
+    if (!changed.capable) return 94
+    changed.lost(29)
+    if (changed.marking) return 95
+    return 0
+}
+
+private fun congestion_feedback(): int {
+    val r = quic_recovery()
+    val app = quic_space(2)
+    marked(r, app, 0)
+    marked(r, app, 100)
+    marked(r, app, 200)
+    r.confirm(app, feedback(1, 2, 0), 5000, true, true)
+    if (!app.ecn.capable || r.congestion_window != 12000) return 87
+    // An older ACK without counters can still acknowledge packet zero.
+    r.confirm(app, ack(0), 5100, true, true)
+    if (!app.ecn.capable || r.bytes_in_flight != 100) return 88
+    marked(r, app, 5200)
+    r.confirm(app, feedback(2, 2, 1), 5500, true, true)
+    if (r.congestion_window != 6000) return 89
+    r.confirm(app, feedback(3, 2, 2), 6000, true, true)
+    if (r.congestion_window != 6000 || !app.ecn.marking) return 90
+    marked(r, app, 6100)
+    r.confirm(app, feedback(4, 2, 3), 7000, true, true)
+    if (r.congestion_window != 3000) return 91
+    marked(r, app, 7100)
+    r.confirm(app, ack(5), 8000, true, true)
+    if (app.ecn.marking || r.congestion_window != 3000) return 92
+    return 0
+}
+
+private fun discovery(): int {
+    val mtu = quic_mtu()
+    if (mtu.maximum != 1200 || mtu.candidate(0, 1200, false) != 0) return 60
+    val v6 = quic_mtu()
+    if (v6.candidate(0, 65527, true) != 1452) return 61
+    val search = quic_mtu()
+    if (search.candidate(0, 1400, false) != 1400) return 62
+    for (var i = 0; i < 3; i += 1) {
+        val now = i as int64 * 16000000
+        search.sent(i as usize, now, 25000, 50000)
+        if (search.candidate(now + 15999999, 1400, false) != 0) return 63
+        if (search.candidate(now + 16000000, 1400, false) != (i < 2 ? 1400 : 1300)) return 64
+    }
+    search.sent(3, 48000000, 25000, 50000)
+    search.confirm(ack(2), 48001000)
+    if (search.maximum != 1200) return 65
+    search.confirm(ack(3), 48002000)
+    if (search.maximum != 1300 || search.candidate(48024000, 1400, false) != 0) return 66
+    if (search.candidate(48025000, 1400, false) != 1350) return 67
+    search.reduce(49000000)
+    search.confirm(ack(3), 50000000)
+    if (search.maximum != 1200 || search.candidate(648999999, 1400, false) != 0) return 68
+    if (search.candidate(649000000, 1400, false) != 1400) return 69
+    return 0
+}
+
+private fun discovery_loss(): int {
+    val recovery = quic_recovery()
+    val space = quic_space(2)
+    val mtu = recovery.mtu
+    if (mtu.candidate(0, 65527, false) != 1472) return 70
+    val ping = quic_flight(space, hex_encoding.decode("01"), true)
+    recovery.sent(ping, 0, 1472, 0)
+    space.next = 1
+    // Keep the following data packets within the time threshold. Only
+    // the probe reaches the three-packet loss threshold.
+    for (var i = 1; i < 4; i += 1) discard send(recovery, space, 1000 + i as int64)
+    recovery.confirm(space, ack(3), 8000, true, true)
+    if (recovery.congestion_window != 12000 || recovery.pending || recovery.bytes_in_flight != 2400) return 71
+    if (mtu.candidate(9000, 65527, false) != 0 || mtu.candidate(333000, 65527, false) != 1472) return 72
+    recovery.sent(ping, 4, 1472, 340000)
+    space.next = 5
+    val next = recovery.migrate()
+    next.confirm(space, ack(4), 345000, true, true)
+    if (next.mtu.maximum != 1200 || next.congestion_window != 12000) return 73
+    val unsent = quic_space(2)
+    unsent.next = 8
+    unsent.unsent(6)
+    if (unsent.sent_ranges(ack(6)) || unsent.sent_ranges(ack(8)) || !unsent.sent_ranges(ack(7))) return 74
+    return 0
+}
+
+private fun smaller_path(): int {
+    val owner = quic_sender(4, 4096)
+    val original = byte[](1400)
+    for (var i: usize = 0; i < original.size(); i += 1) original.writable[i] = (i % 251) as byte
+    owner.append(original, true)
+    val frame = quic_flight(quic_space(2), owner.next(4096, 1412)!!)
+    frame.bind(owner)
+    val pending = vector<quic_flight>()
+    frame.split_stream(pending)
+    if (!frame.delivered || pending.size() != 2 || owner.acknowledged || owner.offset != 1400) return 75
+    var offset: usize = 0
+    for (var i: usize = 0; i < 2; i += 1) {
+        val part = pending[i]
+        val data = quic_input(part.data)
+        if (part.data.size() > 1159 || data.integer() != 14 + i || data.integer() != 4 || data.integer() != offset) return 76
+        val bytes = data.vector()
+        for (var j: usize = 0; j < bytes.size(); j += 1) if (bytes.bytes[j] != original.bytes[offset + j]) return 77
+        offset += bytes.size()
+        part.acknowledge()
+        if (owner.acknowledged != (i == 1)) return 78
+    }
+    if (offset != original.size()) return 79
+    return 0
+}
+
+fun main(): int {
+    val path = validation()
+    if (path != 0) return path
+    val signal = congestion_feedback()
+    if (signal != 0) return signal
+    val size = discovery()
+    if (size != 0) return size
+    val loss = discovery_loss()
+    if (loss != 0) return loss
+    val reduced = smaller_path()
+    if (reduced != 0) return reduced
+    val a = ranges()
+    if (a != 0) return a
+    val feedback = ecn_counts()
+    if (feedback != 0) return feedback
+    val b = samples()
+    if (b != 0) return b
+    val c = losses()
+    if (c != 0) return c
+    val d = probes()
+    if (d != 0) return d
+    val e = persistent()
+    if (e != 0) return e
+    val f = padding()
+    if (f != 0) return f
+    val g = sparse_ack()
+    if (g != 0) return g
+    val h = late_ack(false)
+    if (h != 0) return h
+    val timing = ack_timing()
+    if (timing != 0) return timing
+    return late_ack(true)
+}

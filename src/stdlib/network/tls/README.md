@@ -1,12 +1,16 @@
 # TLS 1.3 and DNS primitives
 
-Import `std.network.tls` and `std.memory` for record and handshake processing. The protocol, certificate checks and [cryptography](../../cryptography/primitives/README.md) are implemented in Jvav. Hosted exchange functions obtain randomness from `std.cryptography.primitives.random`. The application drives I/O and provides the verification time, identity, trust anchors and buffer storage. OpenSSL is a test peer only.
+Import `std.network.tls` and `std.memory` for record and handshake processing. The protocol, certificate checks and [cryptography](../../cryptography/primitives/README.md) are implemented in Jvav. Hosted exchange functions obtain randomness from `std.cryptography.primitives.random`. The application drives I/O and provides the verification time, identity, trust anchors and buffer storage. OpenSSL and GnuTLS are test peers only.
 
-This is an experimental, certificate-authenticated [TLS 1.3](https://www.rfc-editor.org/rfc/rfc9846.html) profile for a full one-round-trip handshake. It supports the three [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html) hybrid groups. ClientHello selects one group and one suite. There is no implicit classical fallback. The profile excludes HelloRetryRequest, PSK resumption, early data, client certificates, post-handshake authentication and certificate compression. Clients validate and discard session tickets. For automatic DNS, CA file loading, authenticated streams and HTTPS requests, use the hosted [`std.network` APIs](../README.md).
+This experimental [TLS 1.3](https://www.rfc-editor.org/rfc/rfc9846.html) profile authenticates the server with certificates. It supports the three [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html) hybrid groups and explicitly selected X25519, P-256 or P-384. ClientHello selects one group and one suite. There is no implicit classical fallback. A server can send one HelloRetryRequest for an advertised group that lacks a share. The Jvav client offers a share for its only group, so it can accept a cookie challenge but cannot switch groups on a retry. Client certificates, post-handshake authentication and certificate compression are outside this profile.
+
+TLS over TCP performs a full handshake and discards validated session tickets. The [QUIC integration](../quic_session.jvav) separately supports resumption with a fresh key share, SHA-256 or SHA-384 PSK binders and opt-in HTTP/3 early data. It excludes AES-128-CCM-8. QUIC carries handshake messages in CRYPTO frames and updates its own packet keys instead of using TLS records. See the [early data contract](../README.md#reusing-an-http3-connection) before enabling it.
+
+For automatic DNS, CA file loading, authenticated streams and HTTPS requests, use the hosted [`std.network` APIs](../README.md).
 
 ## Buffers and ownership
 
-All sizes are byte counts. Use `span<uint8>` for outputs, `span<view uint8>` for inputs and disjoint storage. A [`wire_range`](../wire.jvav) refers to the original bytes by offset and length. Keep those bytes unchanged while using a range. Check status before reading any output.
+All sizes are byte counts. Use `span<byte>` for outputs, `span<view byte>` for inputs and disjoint storage. A [`wire_range`](../wire.jvav) refers to the original bytes by offset and length. Keep those bytes unchanged while using a range. Check status before reading any output.
 
 | Storage | Required size |
 | --- | --- |
@@ -20,11 +24,16 @@ All sizes are byte counts. Use `span<uint8>` for outputs, `span<view uint8>` for
 
 Use one mutable `tls_state` per connection. Initialize it with `tls_init()`. Never copy a live state, reset its counters, reuse an ephemeral key or reinstall a used traffic secret. Keep unique ownership of outgoing bytes until all bytes are written. Retry a partial write from its unsent suffix. Generating another record advances the sequence number again.
 
-| Group from `std.cryptography.primitives.hybrid` | Client share | Server share | Private storage |
+| Group | Client share | Server share | Private storage |
 | --- | ---: | ---: | ---: |
 | `x25519_mlkem768` | 1216 | 1120 | 2432 |
 | `secp256r1_mlkem768` | 1249 | 1153 | 2432 |
 | `secp384r1_mlkem1024` | 1665 | 1665 | 3216 |
+| `tls_group_x25519` | 32 | 32 | 32 |
+| `tls_group_secp256r1` | 65 | 65 | 32 |
+| `tls_group_secp384r1` | 97 | 97 | 48 |
+
+Import `std.cryptography.primitives.hybrid` for the first three identifiers and `std.network.tls` for the last three.
 
 The [record module](record.jvav) supports AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305, AES-128-CCM and AES-128-CCM-8. The hash is SHA-384 for AES-256-GCM and SHA-256 for the rest. A hybrid key exchange can authenticate with a traditional or ML-DSA certificate. The default `tls_signature_policy.supported` permits both. Pass `tls_signature_policy.mldsa_only` as the final argument to `tls_begin_client` or `tls_write_client_hello` to offer only ML-DSA and require it on CertificateVerify and every presented certificate. The local trust bundle remains an independent input.
 
@@ -34,8 +43,8 @@ The [Hello codecs](hello.jvav), [authentication messages](authentication.jvav) a
 
 ### Client
 
-1. Call `tls_begin_client(state, dst, storage, name, protocols, suite, group)`. A positive result is the ClientHello size. Keep the original ClientHello through EncryptedExtensions. Pass an ASCII DNS name for SNI or empty input for a binary IP identity. The ALPN list is a sequence of one-byte lengths followed by protocol bytes. Empty input omits ALPN.
-2. Frame ClientHello with `tls_plaintext` and send it. Receive the plaintext ServerHello and call `tls_accept_server_hello(state, client, server, storage)`. This erases the client's private storage even on failure. On earlier cancellation erase it yourself.
+1. Call `tls_begin_client(state, dst, storage, name, protocols, suite, group)`. A positive result is the ClientHello size. Keep the most recently sent ClientHello through EncryptedExtensions. Pass an ASCII DNS name for SNI or empty input for a binary IP identity. The ALPN list is a sequence of one-byte lengths followed by protocol bytes. Empty input omits ALPN.
+2. Frame ClientHello with `tls_plaintext` and send it. If the first reply is a HelloRetryRequest (`tls_is_hello_retry`), use `tls_echo_cookie(state, dst, client, retry)` to validate the challenge and produce a new ClientHello. A zero result means failure. Send the replacement in a plaintext record and use it as `client` for subsequent calls. Receive the plaintext ServerHello and call `tls_accept_server_hello(state, client, server, storage)`. This erases the client's private storage even on failure. On earlier cancellation erase it yourself.
 3. Process protected handshake records. Call `tls_commit_extensions(state, client, message)`. Check `valid` and the selected protocol in the returned range. Enforce any application requirement for ALPN before using the connection.
 4. Call `tls_accept_certificate(state, message, storage, roots, reference, ip, now)`. Size storage with `tls_certificate_size(message)`. On `x509_status.short_buffer`, allocate the returned `length` and retry the same message. Require `x509_status.success` before proceeding. Keep the indicated SubjectPublicKeyInfo bytes in certificate storage through the next step.
 5. Call `tls_commit_certificate_verify(state, spki, message)` and `tls_accept_finished(state, message)` in that order. Both must succeed. Each uses the transcript from before its own message.
@@ -43,7 +52,7 @@ The [Hello codecs](hello.jvav), [authentication messages](authentication.jvav) a
 
 ### Server
 
-1. Inspect ClientHello with `tls_read_client_hello(client, suite, group)`. Check `valid` before using its SNI, ALPN or signature lists. Select a compatible local certificate and protocol. Call `tls_reply_server_hello(state, dst, client, suite, group)` and send the result in a plaintext record.
+1. To support peers that advertise your group without a key share, first call `tls_write_hello_retry(state, dst, client, suite, group)` with space for the reply. When it returns a positive length, send that many bytes in a plaintext handshake record and retain both ClientHello messages. Require `tls_accept_retry_client_hello(state, first, second)` and use the second message as `client` thereafter. Inspect ClientHello with `tls_read_client_hello(client, suite, group)`. Check `valid` before using its SNI, ALPN or signature lists. Select a compatible local certificate and protocol. Call `tls_reply_server_hello(state, dst, client, suite, group)` and send the result in a plaintext record.
 2. Create EncryptedExtensions with `tls_write_extensions` and commit it with `tls_commit_extensions`. Pass a single raw protocol identifier or empty input to omit ALPN. Acknowledge SNI only when offered.
 3. Encode the local leaf-first chain with `tls_write_certificate`. Call `tls_commit_local_certificate(state, message, storage)` and keep the indicated public key. This local operation is restricted to the server role.
 4. Call `tls_sign_server(state, dst, spki, scheme, key)` with an Ed25519 seed or an expanded ML-DSA private key. It signs and commits CertificateVerify. An external signer can instead use `tls_signature_input`, `tls_write_certificate_verify` and `tls_commit_certificate_verify`.

@@ -9,7 +9,7 @@ fun dns_socket_timeout(error: int): bool = error == 10060
 /** Identifies WSAEMSGSIZE for a datagram larger than the receive buffer. */
 fun dns_socket_truncated(error: int): bool = error == 10040
 
-private unsafe fun datagram_exchange(fd: uintptr, peer: span<uint8>, response: span<uint8>, query: span<view uint8>, timeout_ms: int): isize {
+private unsafe fun datagram_exchange(fd: uintptr, peer: span<byte>, response: span<byte>, query: span<view byte>, timeout_ms: int): isize {
     var interval = timeout_ms
     unsafe {
         if (setsockopt(fd, 0xffff, 0x1005, &interval, 4) != 0 || setsockopt(fd, 0xffff, 0x1006, &interval, 4) != 0) return -(WSAGetLastError() as isize)
@@ -24,7 +24,7 @@ private unsafe fun datagram_exchange(fd: uintptr, peer: span<uint8>, response: s
 }
 
 /** Sends and receives a single datagram on a fresh connected socket. Returns a byte count or negative Winsock status. */
-fun dns_datagram(peer: span<uint8>, response: span<uint8>, query: span<view uint8>, timeout_ms: int): isize {
+fun dns_datagram(peer: span<byte>, response: span<byte>, query: span<view byte>, timeout_ms: int): isize {
     var family = 2
     if (peer.length == 28) family = inet6_family
     var data: uint64[64] = {}

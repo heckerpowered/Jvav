@@ -13,25 +13,33 @@ import std.cryptography.primitives.legacy
 fun websocket_accept(key: string_view): string {
     if (key.size() != 24) throw network_error.invalid_header
     val message = key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-    val digest = byte_array(20)
+    val digest = byte[](20)
     var hash = legacy_sha1()
     hash.finish(digest.writable, message.as_bytes())
     return base64.encode(digest.bytes)
 }
 
 private fun header_contains(value: string_view, expected: string_view): bool {
-    for (token in split(value, ",")) if (http_equal(trim_view(token), expected)) return true
+    var first: usize = 0
+    while (first < value.size()) {
+        val comma = first + find(value.slice(first, value.size()), ",")
+        if (http_equal(trim_view(value.slice(first, comma)), expected)) return true
+        if (comma == value.size()) break
+        first = comma + 1
+    }
     return false
 }
 
 fun check_upgrade(response: string_view, key: string_view): bool {
-    val lines = split(response, "\r\n")
-    if (lines.empty() || !starts_with(lines[0], "HTTP/1.1 101 ")) return false
+    if (!starts_with(response, "HTTP/1.1 101 ")) return false
     var upgrade = false
     var connection = false
     var accepted = false
-    for (var i: usize = 1; i < lines.size(); i += 1) {
-        val line = lines[i]
+    var end = find(response, "\r\n")
+    while (end < response.size()) {
+        val first = end + 2
+        end = first + find(response.slice(first, response.size()), "\r\n")
+        val line = response.slice(first, end)
         if (line.empty()) break
         val colon = find(line, ":")
         if (colon == 0 || colon == line.size()) return false

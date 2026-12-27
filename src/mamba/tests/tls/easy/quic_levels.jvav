@@ -1,0 +1,107 @@
+import std.network
+import std.network.udp
+import std.network.tls
+import std.memory.buffer
+import std.text.encoding
+import std.io
+
+// RFC 9000 Table 3 and section 12.5. Provide complete frames, including
+// valid stream directions, so a payload error cannot mask a level error.
+private fun frame(kind: usize, from_client: bool): byte[] {
+    val out = quic_output()
+    out.integer(kind)
+    if (kind == 2 || kind == 3) out.put(byte[](kind == 2 ? 4 : 7))
+    if (kind == 4 || kind == 28) out.put(byte[](3))
+    if (kind == 5 || kind == 6 || kind == 17 || kind == 21 || kind == 29) out.put(byte[](2))
+    if (kind == 7) out.put(hex_encoding.decode("0101"))
+    if (kind >= 8 && kind <= 15) {
+        out.integer(from_client ? 2 : 3)
+        if ((kind & 4) != 0) out.integer(0)
+        if ((kind & 2) != 0) out.integer(1)
+        out.integer(33)
+    }
+    if (kind == 16 || (kind >= 18 && kind <= 23 && kind != 21)) out.integer(0)
+    if (kind == 24) {
+        out.put(hex_encoding.decode("010008"))
+        out.put(quic_cid())
+        out.put(byte[](16))
+    }
+    if (kind == 25) out.integer(1)
+    if (kind == 26 || kind == 27) out.put(byte[](8))
+    return out.bytes()
+}
+
+private fun allowed(level: int, kind: usize): bool {
+    if (level == 0 || level == 1) return kind <= 3 || kind == 6 || kind == 28
+    if (level == 3) return kind != 2 && kind != 3 && kind != 6 && kind != 7 && kind != 25 && kind != 27 && kind != 30
+    return true
+}
+
+private fun check(socket: udp_socket, remote: udp_socket, server: tls_server, level: int, kind: usize): bool {
+    val early = level == 3
+    val id = quic_cid()
+    var identity: tls_server? = null
+    if (early) identity = server
+    val c = quic_connection(socket, "127.0.0.1", remote.port, id, id, identity, null)
+    val incoming = quic_keys.initial(id, !early)
+    val outgoing = quic_keys.initial(id, early)
+    val data = frame(kind, early)
+    val header = quic_output()
+    var space = c.application
+    if (level == 0) space = c.initial
+    if (level == 1) space = c.handshake
+    space.next = 1
+    space.inbound = incoming
+    space.outbound = outgoing
+    c.address_verified = true
+    if (level >= 2) {
+        c.next_stream = 4
+        c.ready = true
+        c.ids.initialize(c)
+    }
+    if (early) {
+        c.session.accepted = true
+        c.session.early_keys = incoming
+        c.session.early_until_us = c.now_us + 1000000
+    }
+    if (level == 2) {
+        header.number(67, 1)
+        header.put(c.local_id)
+    } else {
+        quic_long_header(early ? 211 : (level == 0 ? 195 : 227), 1, c.local_id, id, 0).write(header)
+        if (level == 0) header.integer(0)
+        header.integer(20 + data.size())
+    }
+    header.number(0, 4)
+    val packet = incoming.seal(header.bytes(), 0, data)
+    val h = parse_quic(quic_input(packet))
+    if (h.level != level) return false
+    try { process_quic(c, h, "127.0.0.1", remote.port) }
+    catch (network_error.protocol_error) {}
+    if (space.expected != 1) return false
+    if (!allowed(level, kind)) return c.closed && !c.application_error && c.close_code == 10 && c.frame_type == kind
+    return c.close_code == usize.max_value && c.closed == (kind == 28 || kind == 29)
+}
+
+fun main(): int {
+    val socket = udp_socket.bind("127.0.0.1", 0)
+    val remote = udp_socket.bind("127.0.0.1", 0)
+    if (!socket.is_open() || !remote.is_open()) return 1
+    val server = tls_server.from_ed25519_files("leaf.pem", "seed.bin")
+    var failures = 0
+    val buffer = byte[](1472)
+    for (var level = 0; level <= 3; level += 1) {
+        for (var kind: usize = 0; kind <= 30; kind += 1) {
+            if (!check(socket, remote, server, level, kind)) {
+                println("QUIC frame ", kind, " failed at level ", level)
+                failures += 1
+            }
+            while (remote.readable(0)) if (remote.receive_from(buffer.writable).error != 0) return 2
+        }
+    }
+    discard remote.close()
+    discard socket.close()
+    if (failures != 0) return 3
+    println("QUIC passed 31 frame types at each of four encryption levels")
+    return 0
+}

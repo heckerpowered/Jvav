@@ -1,3 +1,5 @@
+import std.memory.buffer
+import std.text.encoding
 import std.network
 import std.concurrency.async
 import std.cryptography
@@ -18,7 +20,7 @@ async fun main(): awaitable<int> {
     val second = client.get_string_async(endpoint / "second")
     val other = await next
     discard await other.read_async()
-    val nl = crypto_bytes.from_hex("0d0a").to_utf8()
+    val nl = hex_encoding.decode("0d0a").to_utf8()
     val ok = "HTTP/1.1 200 OK" + nl
     await other.write_async(ok + "Content-Length: 3" + nl + nl + "two")
     await other.close_async()

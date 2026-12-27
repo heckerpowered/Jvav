@@ -13,13 +13,13 @@ constexpr val tls_finished: uint8 = 20
 constexpr val tls_key_update: uint8 = 24
 
 /** Returns the handshake message size including its four-byte header, or zero for a partial header. */
-fun tls_message_size(header: span<view uint8>): usize {
+fun tls_message_size(header: span<view byte>): usize {
     if (header.length < 4) return 0
     return 4 + (header[1] as usize << 16) + (header[2] as usize << 8) + header[3] as usize
 }
 
 /** Checks the type and exact framing of one complete message, including the handshake header. */
-fun tls_message_valid(message: span<view uint8>, kind: uint8): bool =
+fun tls_message_valid(message: span<view byte>, kind: uint8): bool =
     message.length >= 4 && message[0] == kind && tls_message_size(message) == message.length
 
 /** Starts a handshake message at offset zero. Pair with tls_message_end. */
@@ -60,7 +60,7 @@ private fun ends_epoch(kind: uint8): bool =
  * the first buffered bytes, then resume at consumed within this record with used=0. A message
  * preceding a possible key change must end at the record boundary. Use disjoint buffers.
  */
-nodiscard fun tls_collect(dst: span<uint8>, used: usize, fragment: span<view uint8>): tls_fragment {
+nodiscard fun tls_collect(dst: span<byte>, used: usize, fragment: span<view byte>): tls_fragment {
     if (dst.length < 4 || used > dst.length) return tls_fragment(tls_fragment_status.too_large, 0, used)
     if (fragment.length == 0 || fragment.length > 16384) return tls_fragment(tls_fragment_status.unexpected_message, 0, used)
     var n = used
@@ -72,7 +72,7 @@ nodiscard fun tls_collect(dst: span<uint8>, used: usize, fragment: span<view uin
     }
     if (n < 4) return tls_fragment(tls_fragment_status.incomplete, i, n)
     var size: usize = 0
-    unsafe { size = tls_message_size(span<view uint8>(dst.data, 4)) }
+    unsafe { size = tls_message_size(span<view byte>(dst.data, 4)) }
     if (size > dst.length) return tls_fragment(tls_fragment_status.too_large, i, n)
     if (used >= size) return tls_fragment(tls_fragment_status.unexpected_message, 0, used)
     var count = size - n
@@ -89,7 +89,7 @@ nodiscard fun tls_collect(dst: span<uint8>, used: usize, fragment: span<view uin
  * Checks one vector of Extension entries without its length prefix. Rejects duplicates,
  * truncated entries and more than 128 extensions. Type-specific checks belong to each message.
  */
-fun tls_extensions_valid(data: span<view uint8>, list: wire_range): bool {
+fun tls_extensions_valid(data: span<view byte>, list: wire_range): bool {
     if (!list.fits(data.length)) return false
     var reader = wire_reader(data, list.start, list.end(), true)
     var count = 0
@@ -114,15 +114,15 @@ fun tls_extension_begin(writer: mut wire_writer, kind: usize): usize {
 }
 
 /** Encodes the KeyUpdate handshake message, to be sent alone under the current write key. */
-nodiscard fun tls_write_key_update(dst: span<uint8>, request: bool): usize {
+nodiscard fun tls_write_key_update(dst: span<byte>, request: bool): usize {
     var writer = wire_writer(dst, 0, true)
     tls_message_begin(writer, tls_key_update)
     writer.u8(request as usize)
     return tls_message_end(writer)
 }
 
-/** Checks a NewSessionTicket before discarding it. This profile never resumes a session. */
-nodiscard fun tls_ticket_valid(message: span<view uint8>): bool {
+/** Checks NewSessionTicket framing. QUIC additionally validates its early_data limit. */
+nodiscard fun tls_ticket_valid(message: span<view byte>): bool {
     if (!tls_message_valid(message, tls_new_session_ticket)) return false
     var r = wire_reader(message, 4, message.length, true)
     val lifetime = r.u32()

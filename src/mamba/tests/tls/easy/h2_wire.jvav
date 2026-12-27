@@ -1,0 +1,134 @@
+import std.network
+import std.network.tls
+import std.concurrency.async
+import std.system
+import std.system.command_line
+import std.memory.buffer
+
+private async fun refused(client: http_client, url: http_url): awaitable<bool> {
+    try { discard await client.get_async(url) }
+    catch (network_error.protocol_error) { return true }
+    catch (network_error.connect_failed) { return true }
+    return false
+}
+
+// h2specd launches a new client per case and inspects its wire response.
+// Several cases deliberately end the connection before an HTTP response.
+private async fun h2specd_client(target: http_url, blocking: bool): awaitable<int> {
+    if (target.host != "127.0.0.1") return 17
+    val client = http_client(tls_options.with_ca_file("root.pem"), protocol: http_protocol.http2)
+    try {
+        if (blocking) discard client.get(target)
+        else discard await client.get_async(target)
+    } catch (error: network_error) {
+        if (error != network_error.connect_failed && error != network_error.protocol_error && error != network_error.read_failed) return 18
+    }
+    // Keep the pool alive while the peer verifies frames following FIN.
+    await sleep(75)
+    client.close_idle_connections()
+    return 0
+}
+
+async fun main(): awaitable<int> {
+    val args = arguments()
+    if (args.size() == 2 && (args[0] == "sync" || args[0] == "async")) return await h2specd_client(http_url.parse(args[1]), args[0] == "sync")
+    val port = environment.get("JVAV_H2_PORT")!!
+    val mode = environment.get("JVAV_H2_CASE")!!
+    if (mode == "close-tls" || mode == "close-tls-sync") {
+        val secure = http_url.parse("https://127.0.0.1:" + port + "/")
+        val policy = tls_options.with_ca_file("root.pem")
+        if (environment.get("JVAV_H2_HYBRID") == null) policy.group = tls_group_x25519
+        policy.suite = tls_aes_128_ccm_8_sha256
+        val tls_client = http_client(policy, protocol: http_protocol.http2)
+        val response = mode == "close-tls" ? await tls_client.get_async(secure) : tls_client.get(secure)
+        if (response.text() != "ok") return 14
+        tls_client.close_idle_connections()
+        return 0
+    }
+    val url = http_url.parse("http://127.0.0.1:" + port + "/")
+    val client = http_client(protocol: http_protocol.http2)
+    if (mode == "slots" || mode == "slots-sync" || mode == "slots-goaway" || mode == "slots-idle") {
+        if (mode == "slots-sync") {
+            for (var i = 0; i < 3; i += 1) if (client.get(url).text() != "ok") return 21
+        } else {
+            if ((await client.get_async(url)).text() != "ok") return 22
+            if (mode == "slots") {
+                val a = client.get_async(url)
+                val b = client.get_async(url)
+                if ((await a).text() != "ok" || (await b).text() != "ok") return 23
+            } else if (!await refused(client, url)) return 24
+        }
+        client.close_idle_connections()
+        return 0
+    }
+    if (mode == "idle" || mode == "idle-sync" || mode == "partial" || mode == "partial-sync") {
+        val blocking = mode == "idle-sync" || mode == "partial-sync"
+        val first = blocking ? client.get(url) : await client.get_async(url)
+        if (first.text() != "ok") return 19
+        await sleep(220)
+        if (mode == "idle" || mode == "idle-sync") {
+            val next = blocking ? client.get(url) : await client.get_async(url)
+            if (next.text() != "ok") return 20
+        }
+        client.close_idle_connections()
+        return 0
+    }
+    if (mode == "close-sync") {
+        if (client.get(url).text() != "ok") return 12
+        client.close_idle_connections()
+        return 0
+    }
+    if (mode == "blocking") {
+        try { discard client.get(url) }
+        catch (network_error.protocol_error) { return 0 }
+        catch (network_error.connect_failed) { return 0 }
+        return 11
+    }
+    if (mode == "invalid") return await refused(client, url) ? 0 : 1
+    if (mode == "reset") {
+        if (!await refused(client, url)) return 2
+        val next = await client.get_async(url)
+        if (next.status_code != 200 || next.header("x-late") != "yes") return 3
+        return 0
+    }
+    if (mode == "drain") {
+        // Prime the shared connection before starting two concurrent streams.
+        val first = await client.get_async(url)
+        if (first.status_code != 200) return 4
+        val kept = client.get_async(url)
+        val rejected = refused(client, url)
+        if (!await rejected) return 5
+        val result = await kept
+        if (result.text() != "ok") return 6
+        return 0
+    }
+    if (mode == "window" || mode == "window-sync") {
+        val data = byte[](100000)
+        val response = mode == "window" ? await client.post_async(url, data, "application/octet-stream") : client.post(url, data, "application/octet-stream")
+        return response.status_code == 200 && response.text() == "ok" ? 0 : 15
+    }
+    if (mode == "promise-ended" || mode == "promise-ended-sync") {
+        val data = byte[](100000)
+        try {
+            if (mode == "promise-ended") discard await client.post_async(url, data, "application/octet-stream")
+            else discard client.post(url, data, "application/octet-stream")
+        } catch (network_error.protocol_error) { return 0 }
+        return 25
+    }
+    if (mode == "early") {
+        val data = byte[](100000)
+        val response = await client.post_async(url, data, "application/octet-stream")
+        if (response.status_code != 413) return 7
+        return 0
+    }
+    val result = await client.get_async(url)
+    if (mode == "conditional") return result.status_code == 304 && result.body.size() == 0 ? 0 : 13
+    if (result.status_code != 200 || result.text() != "ok") return 8
+    if (mode == "close" || mode == "promise") client.close_idle_connections()
+    if (mode == "octets" && result.header("x") != "ÿ") return 9
+    if (mode == "resize") {
+        val next = await client.get_async(url)
+        if (next.status_code != 200 || next.text() != "ok") return 10
+    }
+    return 0
+}

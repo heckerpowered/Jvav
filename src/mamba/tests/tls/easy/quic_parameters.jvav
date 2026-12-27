@@ -1,0 +1,174 @@
+import std.network
+import std.network.tls
+import std.network.udp
+import std.memory.buffer
+import std.cryptography
+import std.text.encoding
+import std.io
+
+// Exercise the CRYPTO stream at its real encryption levels. Neither peer
+// can skip the ClientHello and ServerHello transcript for EncryptedExtensions.
+private val client_ids = "0f082021222324252627"
+private val server_ids = "000810111213141516170f082021222324252627"
+
+class parameters(val socket: udp_socket, val policy: tls_options, val identity: tls_server, val share: byte[]) {
+    val original = hex_encoding.decode("1011121314151617")
+    val source = hex_encoding.decode("2021222324252627")
+    mut var tested = 0
+    mut var failures = 0
+
+    private fun check(c: quic_connection, space: quic_space, message: byte[], expected: usize, offset: usize = 0) {
+        this.tested += 1
+        var rejected = false
+        try { quic_crypto_input(c, space, offset, message) }
+        catch (error: network_error) { rejected = true }
+        if (rejected != (expected != 0) || (rejected && c.close_code != expected)) {
+            println("QUIC handshake case ", this.tested, " expected ", expected, " got ", c.close_code)
+            this.failures += 1
+        }
+    }
+
+    fun client_hello(params: byte[]?, expected: usize, alpn: string_view = "026833", session: usize = 0, excess: bool? = null) {
+        val c = quic_connection(this.socket, "127.0.0.1", 443, this.original, this.source, this.identity, null)
+        val message = byte[](4096)
+        val n = tls_write_client_hello(message.writable, byte[](32).bytes, byte[](session).bytes, "localhost".as_bytes(), hex_encoding.decode(alpn).bytes, this.identity.suite, this.identity.group, this.share.bytes, tls_signature_policy.supported, params)
+        if (n == 0) throw network_error.handshake_failed
+        val hello = copy_of(message.bytes.subspan(0, n))
+        if (excess != null) this.initial_boundary(c, hello, excess!!, expected)
+        else this.check(c, c.initial, hello, expected)
+    }
+
+    fun extensions(params: byte[]?, expected: usize, alpn: string_view = "h3", retry: byte[]? = null, preferred: int = 0, address: string = "127.0.0.1", excess: bool? = null, destination: string = "127.0.0.1") {
+        val c = quic_connection(this.socket, address, 443, this.original, this.source, null, this.policy, retry)
+        quic_connect(c, "localhost", this.policy)
+        var server = tls_init()
+        val message = byte[](4096)
+        val n = tls_reply_server_hello(server, message.writable, c.hello.bytes, this.identity.suite, this.identity.group)
+        if (n == 0) throw network_error.handshake_failed
+        server.clear()
+        val hello = copy_of(message.bytes.subspan(0, n))
+        if (excess != null) {
+            this.initial_boundary(c, hello, excess!!, expected)
+            return
+        }
+        quic_crypto_input(c, c.initial, 0, hello)
+        val size = tls_write_extensions(message.writable, false, alpn.as_bytes(), params)
+        if (size == 0) throw network_error.handshake_failed
+        this.check(c, c.handshake, copy_of(message.bytes.subspan(0, size)), expected)
+        if (expected != 0) return
+        val port = c.preferred?.port ?: 0
+        if (port != preferred || (preferred != 0 && !c.preferred!!.address.packed.fixed_time_equals(numeric_address(destination)))) {
+            println("QUIC incorrect preferred address for ", address, ", expected port ", preferred, " got ", port)
+            this.failures += 1
+        }
+    }
+
+    // RFC 9001 section 4.1.3. A sparse tail is still unconsumed data
+    // when TLS advances from Initial to Handshake. Reordering wholly
+    // within the ClientHello or ServerHello remains valid.
+    private fun initial_boundary(c: quic_connection, hello: byte[], excess: bool, expected: usize) {
+        val n = hello.size()
+        if (n < 8) throw network_error.handshake_failed
+        if (excess) quic_crypto_input(c, c.initial, n + 8, hex_encoding.decode("aabb"))
+        quic_crypto_input(c, c.initial, 4, copy_of(hello.bytes.subspan(4, n - 4)))
+        this.check(c, c.initial, copy_of(hello.bytes.subspan(0, 4)), expected)
+        if (!excess) {
+            this.check(c, c.initial, hello, 0)
+            this.check(c, c.initial, hex_encoding.decode("01"), 10, n)
+        }
+    }
+
+    fun both(extra: string, expected: usize) {
+        this.client_hello(hex_encoding.decode(client_ids + extra), expected)
+        this.extensions(hex_encoding.decode(server_ids + extra), expected)
+    }
+}
+
+fun main(): int {
+    val socket = udp_socket.bind("127.0.0.1", 0)
+    if (!socket.is_open()) return 1
+    val identity = tls_server.from_ed25519_files("leaf.pem", "seed.bin")
+    identity.group = tls_group_x25519
+    val policy = tls_options.with_ca_file("root.pem")
+    policy.group = identity.group
+    var state = tls_init()
+    val client = begin_client(state, "localhost", policy, hex_encoding.decode("026833"), byte[](0))
+    val offer = tls_read_client_hello(client.client.bytes.subspan(0, client.size), policy.suite, policy.group)
+    if (!offer.valid) return 2
+    val cases = parameters(socket, policy, identity, copy_of(client.client.bytes.subspan(offer.share.start, offer.share.length)))
+    state.clear()
+    // RFC 9000 sections 7.3, 7.4, 18.1 and 18.2. Unknown parameters,
+    // non-minimal integers and the exact limit 2^60 are permitted.
+    val retried = hex_encoding.decode("3031323334353637")
+    cases.both("", 0)
+    cases.both("1b03aabbcc40010480000001", 0)
+    cases.both("030244b00a01140b027fff0c000e0102", 0)
+    cases.both("0808d0000000000000000908d000000000000000", 0)
+    cases.both("030244af", 8)
+    cases.both("0a0115", 8)
+    cases.both("0b0480004000", 8)
+    cases.both("0c0100", 8)
+    cases.both("0e0101", 8)
+    cases.both("0808d000000000000001", 8)
+    cases.both("0908d000000000000001", 8)
+    cases.both("0401", 8)
+    cases.both("0400", 8)
+    cases.both("04020102", 8)
+    cases.both("1b00401b00", 8)
+    cases.both(client_ids, 8)
+    cases.client_hello(byte[](0), 8)
+    cases.client_hello(hex_encoding.decode("0f0100"), 8)
+    cases.client_hello(hex_encoding.decode(client_ids + "00081011121314151617"), 8)
+    cases.client_hello(hex_encoding.decode(client_ids + "0d00"), 8)
+    cases.client_hello(hex_encoding.decode(client_ids + "021000000000000000000000000000000000"), 8)
+    cases.client_hello(hex_encoding.decode(client_ids + "10083031323334353637"), 8)
+    cases.extensions(hex_encoding.decode(client_ids), 8)
+    cases.extensions(hex_encoding.decode("00081011121314151617"), 8)
+    cases.extensions(hex_encoding.decode(server_ids + "020100"), 8)
+    cases.extensions(hex_encoding.decode(server_ids + "0d00"), 8)
+    cases.extensions(hex_encoding.decode(server_ids + "10083031323334353637"), 8)
+    cases.extensions(hex_encoding.decode(server_ids), 8, "h3", retried)
+    cases.extensions(hex_encoding.decode(server_ids + "10083031323334353636"), 8, "h3", retried)
+    cases.extensions(hex_encoding.decode(server_ids + "10083031323334353637"), 0, "h3", retried)
+    // A preferred address carries a distinct connection ID and reset
+    // token. Prefer the same family and keep validation in the same scope.
+    val addresses = "7f00000120fb000000000000000000000000000000011f90"
+    val token = "000102030405060708090a0b0c0d0e0f"
+    val preferred = "0d31" + addresses + "083031323334353637" + token
+    cases.extensions(hex_encoding.decode(server_ids + "0c00" + preferred), 0, preferred: 8443)
+    cases.extensions(hex_encoding.decode(server_ids + preferred), 0, preferred: 8080, address: "::1", destination: "::1")
+    cases.extensions(hex_encoding.decode(server_ids + preferred), 0, preferred: 8443, address: "127.0.0.2")
+    cases.extensions(hex_encoding.decode(server_ids + preferred), 0, address: "192.0.2.1")
+    cases.extensions(hex_encoding.decode(server_ids + preferred), 0, address: "2001:db8::1")
+    val tail = "083031323334353637" + token
+    val ipv4_only = "000000000000000000000000000000000000" + tail
+    cases.extensions(hex_encoding.decode(server_ids + "0d317f00000120fb" + ipv4_only), 0, preferred: 8443, address: "::1")
+    cases.extensions(hex_encoding.decode(server_ids + "0d31000000000000000000000000000000000000000000011f90" + tail), 0, preferred: 8080, destination: "::1")
+    cases.extensions(hex_encoding.decode(server_ids + "0d31c000020220fb" + ipv4_only), 0, preferred: 8443, address: "192.0.2.1", destination: "192.0.2.2")
+    cases.extensions(hex_encoding.decode(server_ids + "0d31c0a8010120fb" + ipv4_only), 0, address: "192.0.2.1")
+    cases.extensions(hex_encoding.decode(server_ids + "0d31a9fe010120fb" + ipv4_only), 0, address: "192.0.2.1")
+    cases.extensions(hex_encoding.decode(server_ids + "0d31e000000120fb" + ipv4_only), 0, address: "192.0.2.1")
+    cases.extensions(hex_encoding.decode(server_ids + "0d31000000000000fe8000000000000000000000000000011f90" + tail), 0, address: "2001:db8::1")
+    cases.extensions(hex_encoding.decode(server_ids + preferred + "0210" + token), 8)
+    cases.extensions(hex_encoding.decode(server_ids + "0d29" + addresses + "00" + token), 8)
+    cases.extensions(hex_encoding.decode(server_ids + "0d31" + addresses + "082021222324252627" + token), 8)
+    cases.extensions(hex_encoding.decode(server_ids + "0d30" + addresses + "0830313233343536370102030405060708090a0b0c0d0e0f"), 8)
+    cases.extensions(hex_encoding.decode(server_ids + "0d32" + addresses + "083031323334353637" + token + "00"), 8)
+    // RFC 9001 section 8 assigns distinct alerts to missing transport
+    // parameters, failed protocol negotiation and middlebox mode.
+    cases.client_hello(null, 0x16d)
+    cases.extensions(null, 0x16d)
+    cases.client_hello(hex_encoding.decode(client_ids), 0x178, "")
+    cases.client_hello(hex_encoding.decode(client_ids), 0x178, "026832")
+    cases.extensions(hex_encoding.decode(server_ids), 0x178, "")
+    cases.extensions(hex_encoding.decode(server_ids), 0x178, "h2")
+    cases.client_hello(hex_encoding.decode(client_ids), 10, "026833", 32)
+    cases.client_hello(hex_encoding.decode(client_ids), 10, excess: true)
+    cases.extensions(hex_encoding.decode(server_ids), 10, excess: true)
+    cases.client_hello(hex_encoding.decode(client_ids), 0, excess: false)
+    cases.extensions(hex_encoding.decode(server_ids), 0, excess: false)
+    discard socket.close()
+    if (cases.failures != 0) return 3
+    println("QUIC transport parameters and TLS negotiation passed ", cases.tested, " cases")
+    return 0
+}

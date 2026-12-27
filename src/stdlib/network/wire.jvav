@@ -17,7 +17,7 @@ struct wire_range {
  * Check done() before accepting a complete message or a nested length-delimited field.
  */
 struct wire_reader {
-    val data: span<view uint8>
+    val data: span<view byte>
     var pos: usize
     val limit: usize
     var ok: bool
@@ -61,7 +61,7 @@ struct wire_reader {
  * cursor without truncating lengths. Discard the partial message if ok becomes false.
  */
 struct wire_writer {
-    val data: span<uint8>
+    val data: span<byte>
     var pos: usize
     var ok: bool
 
@@ -82,7 +82,7 @@ struct wire_writer {
         }
         val pos = this.reserve(width)
         if (!this.ok) return
-        for (var i: usize = 0; i < width; i += 1) this.data[pos + i] = (value >> (8 * (width - 1 - i))) as uint8
+        for (var i: usize = 0; i < width; i += 1) this.data[pos + i] = (value >> (8 * (width - 1 - i))) as byte
     }
     mut fun u8(value: usize) { this.put_uint(value, 1) }
     mut fun u16(value: usize) { this.put_uint(value, 2) }
@@ -90,12 +90,12 @@ struct wire_writer {
     mut fun u32(value: usize) { this.put_uint(value, 4) }
 
     /** Copies input from storage disjoint from the destination. */
-    mut fun bytes(src: span<view uint8>) {
+    mut fun bytes(src: span<view byte>) {
         val pos = this.reserve(src.length)
-        if (!this.ok) return
-        for (var i: usize = 0; i < src.length; i += 1) this.data[pos + i] = src[i]
+        if (!this.ok || src.length == 0) return
+        unsafe { copy_bytes(&this.data[pos], src.data, src.length) }
     }
-    mut fun vector(src: span<view uint8>, width: usize) {
+    mut fun vector(src: span<view byte>, width: usize) {
         this.put_uint(src.length, width)
         this.bytes(src)
     }
@@ -114,17 +114,16 @@ struct wire_writer {
 }
 
 /** Compares public wire values, stopping at the first difference. */
-fun wire_equal(a: span<view uint8>, b: span<view uint8>): bool {
+fun wire_equal(a: span<view byte>, b: span<view byte>): bool {
     if (a.length != b.length) return false
-    for (var i: usize = 0; i < a.length; i += 1) {
-        if (a[i] != b[i]) return false
-    }
-    return true
+    if (a.length == 0) return true
+    unsafe { return compare_bytes(a.data, b.data, a.length) == 0 }
 }
 
 /** Copies an entire value to a disjoint buffer. Short destinations are unchanged. */
-nodiscard fun wire_copy(dst: span<uint8>, src: span<view uint8>): bool {
+nodiscard fun wire_copy(dst: span<byte>, src: span<view byte>): bool {
     if (dst.length < src.length) return false
-    for (var i: usize = 0; i < src.length; i += 1) dst[i] = src[i]
+    if (src.length == 0) return true
+    unsafe { copy_bytes(dst.data, src.data, src.length) }
     return true
 }

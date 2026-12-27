@@ -1,0 +1,95 @@
+// jvav:target network_values
+namespace std.network.tcp.device
+
+import std.memory
+
+private fun ipv4(text: string_view, start: usize, out: span<byte>): bool {
+    var i = start
+    for (var part: usize = 0; part < 4; part += 1) {
+        val first = i
+        var n = 0
+        while (i < text.size()) {
+            val c = text[i]
+            if (c < 48 || c > 57) break
+            if (i != first && n == 0) return false
+            n = n * 10 + c as int - 48
+            if (n > 255) return false
+            i += 1
+        }
+        if (i == first) return false
+        out[part] = n as byte
+        if (part == 3) return i == text.size()
+        if (i >= text.size() || text[i] != 46) return false
+        i += 1
+    }
+    return false
+}
+
+private fun hex_digit(c: int): int {
+    if (c >= 48 && c <= 57) return c - 48
+    if (c >= 65 && c <= 70) return c - 55
+    if (c >= 97 && c <= 102) return c - 87
+    return -1
+}
+
+private fun ipv6(text: string_view, out: span<byte>): bool {
+    var i: usize = 0
+    var used: usize = 0
+    var gap: usize = 17
+    if (text.size() < 2) return false
+    if (text[0] == 58) {
+        if (text[1] != 58) return false
+        gap = 0
+        i = 2
+    }
+    while (i < text.size()) {
+        if (used > 14) return false
+        val first = i
+        var n = 0
+        while (i < text.size()) {
+            val digit = hex_digit(text[i] as int)
+            if (digit < 0) break
+            if (i - first == 4) return false
+            n = n * 16 + digit
+            i += 1
+        }
+        if (first == i) return false
+        if (i < text.size() && text[i] == 46) {
+            if (used > 12 || !ipv4(text, first, out.subspan(used, 4))) return false
+            used += 4
+            break
+        }
+        out[used] = (n >> 8) as byte
+        out[used + 1] = n as byte
+        used += 2
+        if (i >= text.size()) break
+        if (text[i] != 58) return false
+        i += 1
+        if (i >= text.size()) return false
+        if (text[i] == 58) {
+            if (gap != 17) return false
+            gap = used
+            i += 1
+        }
+    }
+    if (gap == 17) return used == 16
+    if (used == 16) return false
+    // Expand the single :: backwards so overlapping suffix bytes survive.
+    var end: usize = 16
+    while (used > gap) {
+        end -= 1
+        used -= 1
+        out[end] = out[used]
+        out[used] = 0
+    }
+    return true
+}
+
+/** Writes the network-order octets into a zeroed buffer. Returns 4, 16, or 0 for invalid input. */
+fun parse_numeric_address(text: string_view, out: span<byte>): usize {
+    if (text.empty() || text.size() > 45 || out.length < 16) return 0
+    if (ipv4(text, 0, out.subspan(0, 4))) return 4
+    for (var i: usize = 0; i < 4; i += 1) out[i] = 0
+    if (ipv6(text, out.subspan(0, 16))) return 16
+    return 0
+}

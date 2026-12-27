@@ -1,0 +1,154 @@
+// jvav:target desktop
+namespace std.network
+
+import std.collections
+import std.memory
+import std.memory.buffer
+
+class quic_fragment(val offset: usize, val bytes: network_buffer) {
+    val end: usize get() = this.offset + this.bytes.size
+}
+
+// The contiguous prefix is delivered exactly once. Limit both outstanding
+// bytes and holes, and reject any change of final size (RFC 9000 section 4).
+class quic_buffer(val limit: usize) {
+    mut var content: network_buffer = network_buffer.create(this.limit)
+    private mut var gaps = vector<quic_fragment>()
+    private mut var final_size: usize = usize.max_value
+    mut var largest: usize = 0
+    private mut var consumed: usize = 0
+    val end_offset: usize get() = this.consumed + this.content.size
+    val complete: bool get() = this.end_offset == this.final_size
+    val final_known: bool get() = this.final_size != usize.max_value
+
+    // RESET_STREAM commits the same final offset as a FIN, including
+    // bytes lost in transit. Missing data is never delivered afterwards.
+    fun reset(size: usize) {
+        if (size < this.largest || (this.final_known && size != this.final_size)) throw network_error.protocol_error
+        this.final_size = size
+        this.largest = size
+        this.gaps.clear()
+        this.consumed = size
+        this.content = network_buffer.create(this.limit)
+    }
+
+    // Release complete instructions on long-lived unidirectional streams.
+    // Offsets on the wire remain absolute, including after compaction.
+    fun consume(n: usize) {
+        if (n > this.content.size) throw network_error.protocol_error
+        if (n == 0) return
+        val next = network_buffer.create(this.limit)
+        if (!next.append(this.content.data.bytes.subspan(n, this.content.size - n))) throw network_error.limit_exceeded
+        this.consumed += n
+        this.content = next
+    }
+
+    fun add(offset: usize, data: byte[], fin: bool) {
+        if (offset > 4611686018427387903 || data.size() > 4611686018427387903 - offset) throw network_error.protocol_error
+        if (offset + data.size() > this.consumed + this.limit) throw network_error.limit_exceeded
+        val end = offset + data.size()
+        if (end > this.final_size || (fin && (end < this.largest || (this.final_size != usize.max_value && end != this.final_size)))) throw network_error.protocol_error
+        if (fin) this.final_size = end
+        if (end > this.largest) this.largest = end
+        if (end <= this.end_offset || data.size() == 0) return
+        if (offset <= this.end_offset) {
+            if (!this.content.append(data.bytes.subspan(this.end_offset - offset, end - this.end_offset))) throw network_error.limit_exceeded
+            this.merge(this.content, this.consumed, 0)
+            return
+        }
+
+        // Keep disjoint ranges in offset order. Retransmissions and adjacent
+        // chunks must not consume the budget for independent holes.
+        var i: usize = 0
+        while (i < this.gaps.size() && this.gaps[i].end < offset) i += 1
+        if (i < this.gaps.size() && this.gaps[i].offset <= offset) {
+            val part = this.gaps[i]
+            if (end <= part.end) return
+            if (!part.bytes.append(data.bytes.subspan(part.end - offset, end - part.end))) throw network_error.limit_exceeded
+            this.merge(part.bytes, part.offset, i + 1)
+            return
+        }
+        val joined = network_buffer.create(this.limit)
+        if (!joined.append(data.bytes)) throw network_error.limit_exceeded
+        this.merge(joined, offset, i)
+        if (this.gaps.size() >= 256) throw network_error.limit_exceeded
+        this.gaps.insert(i, quic_fragment(offset, joined))
+    }
+
+    private fun merge(target: mut network_buffer, start: usize, index: usize) {
+        while (index < this.gaps.size() && this.gaps[index].offset <= start + target.size) {
+            val part = this.gaps.remove_at(index)
+            val skip = start + target.size - part.offset
+            if (skip < part.bytes.size && !target.append(part.bytes.data.bytes.subspan(skip, part.bytes.size - skip))) throw network_error.limit_exceeded
+        }
+    }
+}
+
+// Credit counts new stream offsets, never retransmitted bytes. Hold data
+// until both connection and stream credit permit the next STREAM frame.
+class quic_sender(val id: usize, initial: usize) {
+    mut var maximum: usize = initial
+    private val chunks = vector<byte[]>()
+    private mut var cursor: usize = 0
+    private mut var pending: usize = 0
+    val queued: usize get() = this.pending
+    private mut var ending = false
+    private mut var blocked_at: usize = usize.max_value
+    mut var offset: usize = 0
+    mut var finished = false
+    mut var reset = false
+    mut var outstanding: usize = 0
+    val acknowledged: bool get() = (this.finished || this.reset) && this.outstanding == 0
+    val waiting: bool get() = !this.finished && !this.reset && (!this.chunks.empty() || this.ending)
+
+    fun append(bytes: byte[], fin: bool) {
+        if (this.ending || this.reset || this.finished) throw network_error.closed
+        if (this.chunks.size() >= 4096) throw network_error.limit_exceeded
+        if (bytes.size() > 0) this.chunks.push_back(bytes)
+        this.pending += bytes.size()
+        this.ending = fin
+    }
+
+    fun stop() {
+        this.chunks.clear()
+        this.pending = 0
+        this.outstanding = 0
+        this.reset = true
+    }
+
+    fun next(credit: usize, max_payload: usize = 1050): byte[]? {
+        if (!this.waiting) return null
+        val frame = quic_output()
+        if (!this.chunks.empty() && this.offset == this.maximum) {
+            if (this.blocked_at == this.maximum) return null
+            this.blocked_at = this.maximum
+            frame.integer(21)
+            frame.integer(this.id)
+            frame.integer(this.maximum)
+            return frame.bytes()
+        }
+        var bytes = byte[](0)
+        if (!this.chunks.empty()) {
+            if (credit == 0) return null
+            val chunk = this.chunks[0]
+            var n = chunk.size() - this.cursor
+            if (n > max_payload) n = max_payload
+            if (n > credit) n = credit
+            if (n > this.maximum - this.offset) n = this.maximum - this.offset
+            bytes = copy_of(chunk.bytes.subspan(this.cursor, n))
+            this.cursor += n
+            if (this.cursor == chunk.size()) {
+                discard this.chunks.remove_at(0)
+                this.cursor = 0
+            }
+        }
+        this.finished = this.ending && this.chunks.empty()
+        frame.integer(this.finished ? 15 : 14)
+        frame.integer(this.id)
+        frame.integer(this.offset)
+        frame.vector(bytes)
+        this.offset += bytes.size()
+        this.pending -= bytes.size()
+        return frame.bytes()
+    }
+}

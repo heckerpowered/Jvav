@@ -106,6 +106,14 @@ unsafe noexcept fun jvav_tcp_write(handle: uintptr, data: view uint8*, count: us
     }
 }
 
+// Probe an exclusively owned idle stream without consuming any bytes.
+// Only EAGAIN is reusable. EOF, errors and unsolicited data retire the stream.
+noexcept fun jvav_tcp_idle(handle: uintptr): bool {
+    var probe: uint8 = 0
+    var received: usize = 0
+    unsafe { return jvav_tcp_read(handle, &probe, 1, &received, dont_wait | 2) == would_block } // MSG_PEEK
+}
+
 // Interrupt a pending server read without releasing the descriptor.
 noexcept fun jvav_tcp_interrupt(handle: uintptr) {
     unsafe { discard __syscall3(shutdown_number, handle, 2, 0) }

@@ -1,0 +1,544 @@
+import std.network
+import std.network.udp
+import std.network.tls
+import std.memory.buffer
+import std.text.encoding
+import std.cryptography
+import std.time
+import std.io
+import std.collections
+
+// Two loopback endpoints with deterministic test traffic keys. Each
+// negative case checks the encrypted close sent back on the socket.
+private fun closes(wire: string_view, expected: usize, application: bool = false, first: usize = 67, uni: usize = 3): bool {
+    val incoming = udp_socket.bind("127.0.0.1", 0)
+    val remote = udp_socket.bind("127.0.0.1", 0)
+    if (!incoming.is_open() || !remote.is_open()) return false
+    val id = quic_cid()
+    val c = quic_connection(incoming, "127.0.0.1", remote.port, id, id, null, null)
+    c.application.inbound = quic_keys.initial(id, true)
+    c.application.outbound = quic_keys.initial(id, false)
+    c.next_stream = 4
+    c.ready = true
+    c.ids.initialize(c)
+    c.max_uni_streams = uni
+    c.control()
+    val head = quic_output()
+    head.number(first, 1)
+    head.put(c.local_id)
+    head.number(0, 4)
+    val packet = quic_keys.initial(id, true).seal(head.bytes(), 0, hex_encoding.decode(wire))
+    val header = parse_quic(quic_input(packet))
+    try { process_quic(c, header, "127.0.0.1", remote.port) }
+    catch (network_error.protocol_error) {}
+    if (!c.closed || !remote.readable(1000)) return false
+    val data = byte[](1472)
+    val received = remote.receive_from(data.writable)
+    if (received.error != 0 || received.truncated) return false
+    val response = parse_quic(quic_input(copy_of(data.bytes.subspan(0, received.bytes))))
+    val plain = quic_keys.initial(id, false).open(response.packet, response.offset, 0)
+    val frame = quic_input(plain.payload)
+    val kind = frame.integer()
+    val code = frame.integer()
+    if (kind != (application ? 29 : 28) || code != expected) {
+        println("unexpected QUIC close for ", wire, " kind ", kind, " code ", code)
+        return false
+    }
+    if (!application) discard frame.integer()
+    if (frame.vector().size() != 0 || frame.remaining != 0) return false
+    discard incoming.close()
+    discard remote.close()
+    return true
+}
+
+private fun key_phases(): int {
+    val id = quic_cid()
+    val read = quic_keys.initial(id, true)
+    val write = quic_keys.initial(id, false)
+    val ping = hex_encoding.decode("01")
+    val space = quic_space(2)
+    space.inbound = read
+    space.outbound = write
+    if (space.update_keys(false) || !space.update_keys(true) || !space.phase) return 1
+    val old = read.seal(hex_encoding.decode("4300000001"), 1, ping)
+    if (space.open(old, 1).number != 1 || space.received(1) || space.update_keys(true)) return 2
+    val second = read.next_keys()
+    val newer = second.seal(hex_encoding.decode("4700000003"), 3, ping)
+    if (space.open(newer, 1).number != 3 || space.received(3) || !space.phase || space.update_keys(true)) return 3
+    val reordered = read.seal(hex_encoding.decode("4300000002"), 2, ping)
+    if (space.open(reordered, 1).number != 2 || space.received(2) || space.invalid_update) return 4
+    val outbound = space.outbound!!.seal(hex_encoding.decode("4700000000"), 0, ping)
+    if (write.next_keys().open(outbound, 1, 0).number != 0) return 5
+    space.next = 1
+    space.largest_acked = 0
+    if (!space.update_keys(true) || space.phase) return 6
+    val updated = second.next_keys().seal(hex_encoding.decode("4300000004"), 4, ping)
+    if (space.open(updated, 1).number != 4 || space.received(4) || space.invalid_update) return 7
+    val wrong_epoch = second.seal(hex_encoding.decode("4700000005"), 5, ping)
+    discard space.open(wrong_epoch, 1)
+    if (!space.invalid_update) return 8
+    return 0
+}
+
+private fun addresses(): int {
+    val tokens = quic_retry_tokens()
+    val now = instant.now()
+    val frame = quic_input(tokens.offer("127.0.0.1", now))
+    if (frame.integer() != 7) return 9
+    val token = frame.vector()
+    if (frame.remaining != 0 || tokens.redeem("127.0.0.2", token, now)) return 10
+    if (!tokens.redeem("127.0.0.1", token, now) || tokens.redeem("127.0.0.1", token, now)) return 11
+    val next = quic_input(tokens.offer("127.0.0.1", now))
+    discard next.integer()
+    if (tokens.redeem("127.0.0.1", next.vector(), now + seconds(120))) return 12
+    val cache = quic_client_tickets(8)
+    val policy = tls_options.with_ca_file("root.pem")
+    val url = http_url.parse("https://localhost/")
+    val origin = http_origin(url.host, url.port, url.authority, policy)
+    cache.remember(origin, 8443, token)
+    cache.remember(origin, 8443, token)
+    if (cache.take_token(url, policy, 443).size() != 0 || cache.take_token(http_url.parse("https://example.com/"), policy, 8443).size() != 0) return 13
+    if (!cache.take_token(url, policy, 8443).fixed_time_equals(token)) return 14
+    cache.remember(origin, 8443, token)
+    if (cache.take_token(url, policy, 8443).size() != 0) return 15
+    return 0
+}
+
+// RFC 9002 sections 6.2.4 and 7.5. The first loss halves the window
+// below bytes in flight. Queued retransmissions must not block the PTO.
+private fun blocked_probe(rebinding: bool): bool {
+    val socket = udp_socket.bind("127.0.0.1", 0)
+    val remote = udp_socket.bind("127.0.0.1", 0)
+    val id = quic_cid()
+    val c = quic_connection(socket, "127.0.0.1", remote.port, id, id, null, null)
+    val app = c.application
+    app.outbound = quic_keys.initial(id, false)
+    c.ready = true
+    for (var i: usize = 0; i < 10; i += 1) {
+        c.recovery.sent(quic_flight(app, hex_encoding.decode("01")), i, 1200, 0)
+        app.next += 1
+    }
+    val ack = quic_ack(3, 0)
+    ack.ranges.push_back(quic_ack_range(1, 3))
+    c.recovery.confirm(app, ack, 10000, false, true)
+    if (!c.recovery.pending || c.recovery.bytes_in_flight <= c.recovery.congestion_window) return false
+    val nonce = hex_encoding.decode("0102030405060708")
+    if (rebinding) {
+        c.respond(c.primary, nonce)
+        if (app.next != 10 || c.primary.responses.size() != 1) return false
+    }
+    app.last_sent_us = -2000000
+    c.flush()
+    if (c.recovery.probe_count != 1 || !remote.readable(1000)) return false
+    val data = byte[](1472)
+    val received = remote.receive_from(data.writable)
+    if (received.error != 0 || received.truncated) return false
+    val packet = parse_quic(quic_input(copy_of(data.bytes.subspan(0, received.bytes))))
+    val plain = quic_keys.initial(id, false).open(packet.packet, packet.offset, 10)
+    if (plain.number != 10 || !c.primary.responses.empty()) return false
+    if (!rebinding) return plain.payload.bytes[0] == 1
+    if (received.bytes != 1200 || c.recovery.bytes_in_flight != 8400) return false
+    return plain.payload.bytes[0] == 27 && copy_of(plain.payload.bytes.subspan(1, 8)).fixed_time_equals(nonce)
+}
+
+private fun packet_limit(): bool {
+    val socket = udp_socket.bind("127.0.0.1", 0)
+    val remote = udp_socket.bind("127.0.0.1", 0)
+    val id = quic_cid()
+    val c = quic_connection(socket, "127.0.0.1", remote.port, id, id, null, null)
+    c.application.outbound = quic_keys.initial(id, false)
+    c.application.next = 4611686018427387902
+    c.ready = true
+    c.queue(c.application, hex_encoding.decode("01"))
+    c.queue(c.application, hex_encoding.decode("01"))
+    try { c.flush(); return false }
+    catch (network_error.limit_exceeded) {}
+    if (!c.closed || c.final_packet != null || !remote.readable(500)) return false
+    val data = byte[](1472)
+    val packet = remote.receive_from(data.writable)
+    if (packet.error != 0 || packet.truncated || remote.readable(10)) return false
+    val h = parse_quic(quic_input(copy_of(data.bytes.subspan(0, packet.bytes))))
+    val opened = quic_keys.initial(id, false).open(h.packet, h.offset, 4611686018427387902)
+    discard socket.close()
+    discard remote.close()
+    return opened.number == 4611686018427387902 && opened.payload.fixed_time_equals(hex_encoding.decode("01"))
+}
+
+// The application stream is first in the scheduler and can consume all
+// connection credit. An outstanding insertion must still be deliverable.
+private fun encoder_credit(): bool {
+    val socket = udp_socket.bind("127.0.0.1", 0)
+    val remote = udp_socket.bind("127.0.0.1", 0)
+    if (!socket.is_open() || !remote.is_open()) return false
+    val id = quic_cid()
+    val c = quic_connection(socket, "127.0.0.1", remote.port, id, id, null, null)
+    c.application.outbound = quic_keys.initial(id, false)
+    c.ready = true
+    c.encoder = qpack_encoder(4096, 8)
+    c.max_data = 64
+    c.max_stream_data = 512
+    c.max_uni_streams = 3
+    c.max_uni_data = 1
+    c.write(0, byte[](512), true)
+    c.control()
+    val encoder = c.sender(c.control_id + 4)
+    val fields = vector<http_field_pair>()
+    fields.push_back(http_field_pair("content-type", "text/html"))
+    val by_stream = quic_input(encode_h3(c, 4, fields, byte[](0)))
+    if (by_stream.integer() != 1 || qpack_decode(by_stream.vector())[0].value != "text/html" || encoder.queued != 1) return false
+    encoder.maximum = 256
+    c.max_data = 8
+    val by_connection = quic_input(encode_h3(c, 8, fields, byte[](0)))
+    if (by_connection.integer() != 1 || qpack_decode(by_connection.vector())[0].value != "text/html" || encoder.queued != 1) return false
+    c.max_data = 64
+    val encoded = quic_input(encode_h3(c, 12, fields, byte[](0)))
+    if (encoded.integer() != 1 || encoded.vector().bytes[0] != 2) return false
+    val reserved = encoder.queued
+    if (reserved <= 1 || c.encoder_credit() != 64 - reserved) return false
+    c.flush()
+    if (c.sent_data != 64 || encoder.queued != 0 || encoder.offset != reserved || c.encoder_credit() != 0) return false
+    discard socket.close()
+    discard remote.close()
+    return true
+}
+
+// RFC 9114 sections 4.1 and 4.1.1. A rejection permits retry even for
+// non-idempotent methods. Check the actual RESET_STREAM and final size.
+private fun cancellation(identity: tls_server?, stop: bool, code: usize, expected: usize, response_first: bool = false): bool {
+    val socket = udp_socket.bind("127.0.0.1", 0)
+    val remote = udp_socket.bind("127.0.0.1", 0)
+    val id = quic_cid()
+    val c = quic_connection(socket, "127.0.0.1", remote.port, id, id, identity, null)
+    c.application.outbound = quic_keys.initial(id, false)
+    c.address_verified = true
+    c.ready = true
+    c.next_stream = 4
+    val stream = c.stream(0)
+    val response = hex_encoding.decode("01030000d900026f6b")
+    stream.method = "POST"
+    if (identity != null) {
+        stream.input.add(0, byte[](5), true)
+        c.account(5)
+        stream.dispatched = true
+    } else if (response_first) receive_h3(c, 0, 0, response, true)
+    val sender = c.sender(0)
+    sender.offset = 73
+    sender.append(byte[](50), true)
+    if (stop) stop_h3(c, 0, code)
+    else reset_h3(c, 0, code, identity == null ? 0 : 5)
+    if (expected == usize.max_value) {
+        // A late RESET_STREAM with an unknown or connection-only code
+        // behaves like H3_NO_ERROR. Keep the response in progress.
+        return !stream.reset && !sender.reset && sender.queued == 50
+    }
+    if (!sender.reset || sender.queued != 0) return false
+    if (identity == null && stop) {
+        if (!response_first) receive_h3(c, 0, 0, response, true)
+        if (stream.reset || !stream.dispatched || stream.headers!!.code() != 200 || stream.payload.size != 2) return false
+    } else if (!stream.reset) return false
+    c.flush()
+    if (!remote.readable(500)) return false
+    val data = byte[](1472)
+    val packet = remote.receive_from(data.writable)
+    if (packet.error != 0 || packet.truncated) return false
+    val h = parse_quic(quic_input(copy_of(data.bytes.subspan(0, packet.bytes))))
+    val opened = quic_keys.initial(id, false).open(h.packet, h.offset, 0)
+    val frame = quic_input(opened.payload)
+    if (frame.integer() != 4 || frame.integer() != 0 || frame.integer() != expected || frame.integer() != 73 || frame.remaining != 0) return false
+    discard socket.close()
+    discard remote.close()
+    return true
+}
+
+private fun challenge_nonce(peer: udp_socket, id: byte[], expanded: bool, destination: byte[]? = null): byte[]? {
+    if (!peer.readable(500)) return null
+    val data = byte[](1472)
+    val packet = peer.receive_from(data.writable)
+    if (packet.error != 0 || packet.truncated || (expanded ? packet.bytes != 1200 : packet.bytes > 108)) return null
+    val h = parse_quic(quic_input(copy_of(data.bytes.subspan(0, packet.bytes))))
+    val opened = quic_keys.initial(id, false).open(h.packet, h.offset, 0)
+    if (destination != null && !h.dst.fixed_time_equals(destination!!)) return null
+    if (opened.payload.size() < 9 || opened.payload.bytes[0] != 26) return null
+    for (var i: usize = 9; i < opened.payload.size(); i += 1) if (opened.payload.bytes[i] != 0) return null
+    return copy_of(opened.payload.bytes.subspan(1, 8))
+}
+
+// RFC 9000 sections 9.6.2 and 21.5.3. Only the padded challenge may
+// reach the other address before validation. Other writes stay on the
+// primary path, even when the old socket receives a mismatching nonce.
+private fun preferred_path(): bool {
+    val socket = udp_socket.bind("127.0.0.1", 0)
+    val old = udp_socket.bind("127.0.0.1", 0)
+    val peer = udp_socket.bind("::1", 0)
+    val id = quic_cid()
+    val next = quic_cid()
+    val c = quic_connection(socket, "127.0.0.1", old.port, id, id, null, null)
+    c.application.outbound = quic_keys.initial(id, false)
+    c.ids.preferred = quic_identifier(1, next, c.resets.token(next))
+    c.ids.initialize(c)
+    c.preferred = ip_endpoint(ip_address.parse("::1"), peer.port)
+    c.ready = true
+    c.flush()
+    val path = c.candidate ?: return false
+    val nonce = challenge_nonce(peer, id, true, next) ?: return false
+    val wrong = copy_of(nonce.bytes)
+    wrong.writable[0] = wrong.bytes[0] ^ 1
+    path.response(wrong)
+    c.queue(c.application, hex_encoding.decode("01"))
+    c.flush()
+    if (path.validated || peer.readable(0) || !old.readable(500) || !socket.is_open()) return false
+    if (c.port != old.port || !c.remote_id.fixed_time_equals(id)) return false
+    path.response(nonce)
+    c.flush()
+    if (c.primary != path || c.candidate != null || socket.is_open() || !c.socket.is_open()) return false
+    if (!c.remote_id.fixed_time_equals(next) || c.handshake_port != old.port || !peer.readable(500)) return false
+    discard c.socket.close()
+    discard peer.close()
+    discard old.close()
+    return true
+}
+
+// RFC 9000 sections 8.2 and 9.3. Probe both paths. A small probe can
+// validate a peer address, but cannot establish the minimum path MTU.
+private fun revalidation(identity: tls_server, small: bool): bool {
+    val socket = udp_socket.bind("127.0.0.1", 0)
+    val old = udp_socket.bind("127.0.0.1", 0)
+    val next = udp_socket.bind("127.0.0.1", 0)
+    val id = quic_cid()
+    val c = quic_connection(socket, "127.0.0.1", old.port, id, id, identity, null)
+    c.application.outbound = quic_keys.initial(id, false)
+    c.address_verified = true
+    c.ready = true
+    val path = c.source("127.0.0.1", next.port, c.local_id)!!
+    path.received = small ? 36 : 1200
+    path.non_probing = true
+    c.observe(path, 7)
+    val previous = challenge_nonce(old, id, true) ?: return false
+    val proposed = challenge_nonce(next, id, !small) ?: return false
+    if (previous.fixed_time_equals(proposed) || c.port != old.port) return false
+    // A second copy from a third address cannot replace the path being
+    // validated or extend the lifetime of the connection.
+    val duplicate = quic_keys.initial(id, true)
+    c.application.inbound = duplicate
+    if (c.application.received(7)) return false
+    val header = quic_output()
+    header.number(67, 1)
+    header.put(c.local_id)
+    header.number(7, 4)
+    val packet = duplicate.seal(header.bytes(), 7, hex_encoding.decode("01"))
+    val last = c.last
+    process_quic(c, parse_quic(quic_input(packet)), "127.0.0.1", socket.port)
+    if (c.candidate == null || c.candidate!! != path || c.last != last) return false
+    path.response(previous)
+    if (path.validated) return false
+    path.response(proposed)
+    if (!path.validated || path.mtu_validated == small) return false
+    if (small) {
+        c.flush()
+        val expanded = challenge_nonce(next, id, true) ?: return false
+        if (expanded.fixed_time_equals(proposed) || c.port != old.port) return false
+        path.response(expanded)
+    } else {
+        c.primary.non_probing = true
+        c.observe(c.primary, 9)
+        c.observe(path, 8)
+        if (c.port != old.port) return false
+    }
+    c.observe(path, 10)
+    if (c.port != next.port || c.candidate != null || !c.primary.mtu_validated) return false
+    discard socket.close()
+    discard old.close()
+    discard next.close()
+    return true
+}
+
+private fun rotated_probe(peer: udp_socket, destination: byte[], keys: quic_keys): bool {
+    val data = byte[](1472)
+    if (!peer.readable(500)) return false
+    val packet = peer.receive_from(data.writable)
+    if (packet.error != 0 || packet.truncated || packet.bytes != 1200) return false
+    val h = parse_quic(quic_input(copy_of(data.bytes.subspan(0, packet.bytes))))
+    return h.dst.fixed_time_equals(destination) && keys.open(h.packet, h.offset, 0).payload.bytes[0] == 26
+}
+
+// The peer changes its address and destination CID before supplying
+// a spare ID. A subsequent probe abandons that path and needs another
+// unused CID, even if the peer uses the same new destination again.
+private fun changing_path(identity: tls_server): bool {
+    val socket = udp_socket.bind("127.0.0.1", 0)
+    val old = udp_socket.bind("127.0.0.1", 0)
+    val first = udp_socket.bind("127.0.0.1", 0)
+    val second = udp_socket.bind("127.0.0.1", 0)
+    val id = quic_cid()
+    val c = quic_connection(socket, "127.0.0.1", old.port, id, id, identity, null)
+    val keys = quic_keys.initial(id, false)
+    c.application.outbound = keys
+    c.address_verified = true
+    c.ready = true
+    c.ids.initialize(c)
+    val dst = c.ids.local[1].id
+    val pending = c.source(c.address, first.port, dst) ?: return false
+    pending.received = 1200
+    pending.non_probing = true
+    c.observe(pending, 1)
+    c.respond(pending, byte[](8))
+    discard c.application.received(1)
+    c.acknowledge(c.application)
+    if (!c.application.pending_ack || first.readable(0) || !c.remote_id.fixed_time_equals(id)) return false
+    val a = quic_identifier(1, quic_cid(), byte[](16))
+    val b = quic_identifier(2, quic_cid(), c.resets.token(id))
+    c.ids.receive(c, a, 0)
+    c.ids.receive(c, b, 0)
+    c.flush()
+    if (!rotated_probe(first, a.id, keys) || c.application.pending_ack) return false
+    val newer = c.source(c.address, second.port, dst) ?: return false
+    newer.received = 1200
+    newer.non_probing = true
+    c.observe(newer, 3)
+    if (!rotated_probe(second, b.id, keys) || c.ids.remote.size() != 2) return false
+    val late = c.source(c.address, first.port, dst) ?: return false
+    late.non_probing = true
+    c.observe(late, 2)
+    if (c.candidate == null || c.candidate!! != newer || !newer.migrating) return false
+    if (!c.remote_id.fixed_time_equals(id) || c.ids.alternate() != null) return false
+    // Retire Prior To rotates both IDs without falling back to the
+    // same ID on the primary and still-unvalidated paths.
+    val primary = quic_identifier(3, quic_cid(), c.resets.token(a.id))
+    val spare = quic_identifier(4, quic_cid(), c.resets.token(b.id))
+    c.ids.receive(c, primary, 2)
+    c.ids.receive(c, spare, 3)
+    c.observe(newer, 4)
+    if (!c.remote_id.fixed_time_equals(primary.id) || newer.identifier == null || newer.identifier!! != spare) return false
+    discard socket.close()
+    discard old.close()
+    discard first.close()
+    discard second.close()
+    return true
+}
+
+// RFC 9000 section 5.1.1. When the client uses no CID, the server
+// cannot wait for a spare, even if the NAT rebinds the same packet
+// on which the client first uses a previously issued server CID.
+private fun empty_destination(identity: tls_server): bool {
+    val socket = udp_socket.bind("127.0.0.1", 0)
+    val old = udp_socket.bind("127.0.0.1", 0)
+    val next = udp_socket.bind("127.0.0.1", 0)
+    val id = quic_cid()
+    val c = quic_connection(socket, "127.0.0.1", old.port, id, byte[](0), identity, null)
+    val keys = quic_keys.initial(id, false)
+    c.application.outbound = keys
+    c.address_verified = true
+    c.ready = true
+    c.ids.initialize(c)
+    val path = c.source(c.address, next.port, c.ids.local[1].id) ?: return false
+    path.received = 1200
+    path.non_probing = true
+    c.observe(path, 1)
+    if (!next.readable(500)) return false
+    val data = byte[](1472)
+    val packet = next.receive_from(data.writable)
+    if (packet.error != 0 || packet.bytes != 1200) return false
+    val plain = keys.open(copy_of(data.bytes.subspan(0, packet.bytes)), 1, 0)
+    if (plain.payload.bytes[0] != 26) return false
+    path.response(copy_of(plain.payload.bytes.subspan(1, 8)))
+    c.observe(path, 2)
+    if (c.port != next.port || c.remote_id.size() != 0) return false
+    discard socket.close()
+    discard old.close()
+    discard next.close()
+    return true
+}
+
+// Grant one unidirectional stream at a time. Repeated scheduler turns
+// must not generate more STREAMS_BLOCKED for an unchanged limit.
+private fun critical_credit(): bool {
+    val socket = udp_socket.bind("127.0.0.1", 0)
+    val remote = udp_socket.bind("127.0.0.1", 0)
+    val id = quic_cid()
+    val c = quic_connection(socket, "127.0.0.1", remote.port, id, id, null, null)
+    val keys = quic_keys.initial(id, false)
+    c.application.outbound = keys
+    c.ready = true
+    c.max_data = 128
+    c.max_uni_data = 64
+    c.control()
+    val data = byte[](1472)
+    var number: usize = 0
+    for (var limit: usize = 0; limit <= 3; limit += 1) {
+        c.max_uni_streams = limit
+        c.flush()
+        c.flush()
+        var blocked = false
+        var sent = false
+        while (number < c.application.next) {
+            if (!remote.readable(500)) return false
+            val packet = remote.receive_from(data.writable)
+            if (packet.error != 0 || packet.truncated) return false
+            val h = parse_quic(quic_input(copy_of(data.bytes.subspan(0, packet.bytes))))
+            val opened = keys.open(h.packet, h.offset, number)
+            if (opened.number != number) return false
+            number += 1
+            val frame = quic_input(opened.payload)
+            val kind = frame.integer()
+            if (kind == 23) {
+                if (blocked || frame.integer() != limit) return false
+                blocked = true
+            } else {
+                if (sent || kind != 14 || limit == 0 || frame.integer() != (limit - 1) * 4 + 2 || frame.integer() != 0) return false
+                val stream = quic_input(frame.vector())
+                if (stream.integer() != (limit == 1 ? 0 : limit)) return false
+                if (limit == 1 && stream.integer() != 4) return false
+                sent = true
+            }
+            if (frame.remaining != 0) return false
+        }
+        if (blocked != (limit < 3) || sent != (limit > 0)) return false
+    }
+    discard socket.close()
+    discard remote.close()
+    return number == 6
+}
+
+fun main(): int {
+    val phases = key_phases()
+    if (phases != 0) return phases
+    val tokens = addresses()
+    if (tokens != 0) return tokens
+    if (!closes("", 10) || !closes("01", 10, false, 75)) return 16
+    if (!closes("1f", 7) || !closes("4001", 10) || !closes("80000001", 10) || !closes("c000000000000001", 10) || !closes("40", 7)) return 17
+    if (!closes("0200000000", 10) || !closes("0200000001", 7) || !closes("0300000000", 7)) return 18
+    if (!closes("0700", 7) || !closes("1a00", 7) || !closes("1b", 7)) return 19
+    if (!closes("0a0005", 7) || !closes("0e00ffffffffffffffff0101", 7)) return 20
+    if (!closes("0802", 5) || !closes("0804", 5) || !closes("0801", 0x103, true)) return 21
+    if (!closes("04020000", 5) || !closes("050300", 5) || !closes("050400", 5)) return 22
+    if (!closes("110300", 5) || !closes("110400", 5) || !closes("150200", 5)) return 23
+    if (!closes("12d000000000000001", 7) || !closes("13d000000000000001", 7)) return 24
+    if (!closes("16d000000000000001", 7) || !closes("17d000000000000001", 7)) return 25
+    if (!closes("18010000", 7) || !closes("18010015", 7) || !closes("19ff", 7)) return 26
+    if (!closes("1904", 10) || !closes("1900", 10)) return 27
+    if (!closes("0e00808200000100", 3) || !closes("04000080820001", 3)) return 28
+    if (!closes("0a00010104000000", 6) || !closes("0400000204000001", 6)) return 29
+    if (!closes("084043", 4) || !closes("06800440000100", 13)) return 30
+    if (!closes("050200", 0x104, true) || !closes("0a03010004030001", 0x104, true)) return 31
+    if (!closes("06000418000000", 0x10a)) return 32
+    if (!blocked_probe(false) || !blocked_probe(true)) return 33
+    if (!packet_limit()) return 34
+    if (!encoder_credit()) return 35
+    val identity = tls_server.from_ed25519_files("leaf.pem", "seed.bin")
+    if (!cancellation(identity, true, 0x10b, 0x10c) || !cancellation(identity, false, 0x10b, 0x10c)) return 36
+    if (!cancellation(null, true, 0x100, 0x100) || !cancellation(null, true, 0x10b, 0x10b)) return 37
+    if (!cancellation(null, true, 0x10c, 0x10c, true) || !cancellation(null, false, 0x10b, 0x10c)) return 38
+    if (!revalidation(identity, false) || !revalidation(identity, true)) return 39
+    if (!closes("050200", 5, uni: 0) || !closes("050600", 5, uni: 1) || !closes("050a00", 5, uni: 2)) return 40
+    if (!closes("110201", 5, uni: 0) || !closes("110601", 5, uni: 1) || !closes("110a01", 5, uni: 2)) return 41
+    if (!closes("1303050a00", 0x104, true, uni: 0) || !closes("1301110601050600", 0x104, true, uni: 2)) return 42
+    if (!closes("050100", 0x103, true) || !closes("110100", 0x103, true)) return 43
+    if (!critical_credit()) return 44
+    if (!changing_path(identity)) return 45
+    if (!empty_destination(identity)) return 46
+    if (!preferred_path()) return 47
+    if (!cancellation(identity, false, 0x100, usize.max_value)) return 48
+    if (!cancellation(identity, false, 0x21, usize.max_value) || !cancellation(identity, false, 0x109, usize.max_value)) return 49
+    println("QUIC key phases, token scope, encrypted transport errors, blocked PTO, dual-path validation and HTTP/3 cancellation passed")
+    return 0
+}

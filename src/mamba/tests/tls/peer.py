@@ -4,7 +4,7 @@ import ctypes as c
 import time
 
 
-GROUPS = {0x11ec: 'X25519MLKEM768', 0x11eb: 'SecP256r1MLKEM768', 0x11ed: 'SecP384r1MLKEM1024'}
+GROUPS = {0x0017: 'secp256r1', 0x0018: 'secp384r1', 0x001d: 'X25519', 0x11ec: 'X25519MLKEM768', 0x11eb: 'SecP256r1MLKEM768', 0x11ed: 'SecP384r1MLKEM1024'}
 SUITES = {0x1301: 'TLS_AES_128_GCM_SHA256', 0x1302: 'TLS_AES_256_GCM_SHA384', 0x1303: 'TLS_CHACHA20_POLY1305_SHA256', 0x1304: 'TLS_AES_128_CCM_SHA256', 0x1305: 'TLS_AES_128_CCM_8_SHA256'}
 
 
@@ -39,7 +39,8 @@ class Peer:
         lib.peer_init(self.state)
         self.suite = suite
         self.group = group
-        self.private = c.create_string_buffer(3216 if group == 0x11ed else 2432)
+        sizes = {0x0017: 32, 0x0018: 48, 0x001d: 32, 0x11ed: 3216}
+        self.private = c.create_string_buffer(sizes.get(group, 2432))
         self.out = c.create_string_buffer(131072)
         self.message = c.create_string_buffer(131072)
         self.used = 0

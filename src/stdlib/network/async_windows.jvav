@@ -32,7 +32,7 @@ class socket_event {
     ~socket_event() { unsafe { if (handle != 0) discard WSACloseEvent(handle) } }
 }
 
-private fun submit<Buffer>(socket: tcp_socket, data: Buffer, offset: usize, count: usize, reading: bool, storage: byte_array, event: socket_event): int {
+private fun submit<Buffer>(socket: tcp_socket, data: Buffer, offset: usize, count: usize, reading: bool, storage: byte[], event: socket_event): int {
     unsafe {
         val block = storage.writable.data
         // 64-bit OVERLAPPED, followed by a DWORD for WSARecv flags.
@@ -47,7 +47,7 @@ private fun submit<Buffer>(socket: tcp_socket, data: Buffer, offset: usize, coun
     }
 }
 
-private fun completed(socket: tcp_socket, storage: byte_array): async_io_result {
+private fun completed(socket: tcp_socket, storage: byte[]): async_io_result {
     var n: uint32 = 0
     var flags: uint32 = 0
     unsafe {
@@ -58,9 +58,20 @@ private fun completed(socket: tcp_socket, storage: byte_array): async_io_result 
 
 async fun transfer_socket<Buffer>(socket: tcp_socket, data: Buffer, offset: usize, count: usize, reading: bool): awaitable<async_io_result> {
     if (count == 0) return async_io_result(0, 0)
+    return await transfer_or_wait(socket, data, offset, count, reading)
+}
+
+// A zero-byte overlapped WSARecv signals readiness without consuming
+// input or changing the blocking mode of a synchronous connection.
+async fun wait_for_input(socket: tcp_socket): awaitable<bool> {
+    val result = await transfer_or_wait(socket, byte[](1), 0, 0, true)
+    return result.error == 0
+}
+
+private async fun transfer_or_wait<Buffer>(socket: tcp_socket, data: Buffer, offset: usize, count: usize, reading: bool): awaitable<async_io_result> {
     val event = socket_event()
     if (event.handle == 0) return async_io_result(0, -1)
-    val storage = byte_array(40)
+    val storage = byte[](40)
     // Register first so a failed registration can never strand live kernel I/O.
     val watch = subscribe_socket(event.handle, !reading)
     if (watch == null) return async_io_result(0, -1)
@@ -123,9 +134,9 @@ private fun new_socket(ipv6: bool): tcp_socket {
     }
 }
 
-private fun begin_connect(socket: tcp_socket, address: span<view uint8>, port: int, event: socket_event): int {
-    var peer: uint8[28] = {}
-    val length = jvav_ip_endpoint(address, port, span<uint8>(peer))
+private fun begin_connect(socket: tcp_socket, address: span<view byte>, port: int, event: socket_event): int {
+    var peer: byte[28] = {}
+    val length = jvav_ip_endpoint(address, port, span<byte>(peer))
     if (length < 0 || port == 0 || event.handle == 0) return -1
     unsafe {
         if (WSAEventSelect(socket.handle, event.handle, 16) != 0) return -1

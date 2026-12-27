@@ -100,6 +100,11 @@ def failures(lib, leaf, root, key):
         assert server.control(22)[:1] == b'\x15' and not server.control(22)
     for suite, group in [(0x1302, 0x11ec), (0x1301, 0x11ed), (0x1301, 29)]:
         assert not Peer(lib, suite, group).server(hello)
+    for group in (0x0017, 0x0018, 0x001d):
+        classical = Peer(lib, group=group)
+        offer = classical.client()
+        assert not Peer(lib).server(offer)
+        assert not Peer(lib, group=group).server(hello)
     server = Peer(lib)
     assert not server.server(hello, capacity=8) and server.phase == 0
     reply = server.server(hello)
@@ -166,7 +171,7 @@ def check(lib, openssl, directory):
     root = pki.issue('Jvav test CA', ca=True)
     ed = pki.issue('localhost', root)
     ed_key = signing_key(lib, pki, ed, 0x807)
-    for suite, group, scheme in [(0x1301, 0x11ec, 0x807), (0x1302, 0x11ed, 0x906), (0x1303, 0x11eb, 0x905), (0x1304, 0x11ec, 0x904), (0x1305, 0x11ec, 0x807)]:
+    for suite, group, scheme in [(0x1301, 0x11ec, 0x807), (0x1302, 0x11ed, 0x906), (0x1303, 0x11eb, 0x905), (0x1304, 0x11ec, 0x904), (0x1305, 0x11ec, 0x807), (0x1301, 0x0017, 0x807), (0x1302, 0x0018, 0x807), (0x1303, 0x001d, 0x807)]:
         if scheme == 0x807:
             round_trip(lib, suite, group, ed.der, root.der, scheme, ed_key)
         else:

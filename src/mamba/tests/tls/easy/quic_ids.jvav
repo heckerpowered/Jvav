@@ -1,0 +1,126 @@
+import std.cryptography
+import std.io
+import std.memory.buffer
+import std.network
+import std.network.udp
+
+private fun connection(socket: udp_socket, key: quic_reset_key): quic_connection {
+    val remote = quic_cid()
+    val c = quic_connection(socket, "127.0.0.1", 443, remote, remote, null, null)
+    c.ids.peer_token = key.token(remote)
+    c.ids.sent(remote, c.primary)
+    c.ids.initialize(c)
+    return c
+}
+
+private fun identifier(key: quic_reset_key, sequence: usize): quic_identifier {
+    val id = quic_cid()
+    return quic_identifier(sequence, id, key.token(id))
+}
+
+private fun retire(socket: udp_socket, key: quic_reset_key): int {
+    val c = connection(socket, key)
+    val a = c.remote_id
+    val b = identifier(key, 1)
+    val d = identifier(key, 2)
+    c.ids.receive(c, b, 0)
+    c.ids.receive(c, b, 0)
+    if (c.ids.remote.size() != 2 || c.ids.alternate() == null || c.ids.alternate()!! != b) return 1
+    val first = key.packet(a, 64)!!
+    val second = key.packet(b.id, 42)!!
+    if (!c.ids.reset(first, c.address, c.port) || c.ids.reset(second, c.address, c.port)) return 2
+    if (c.ids.reset(first, c.address, 444) || c.ids.reset(first, "127.0.0.2", c.port)) return 3
+    val probe = quic_path(c.address, 444, 0)
+    c.candidate = probe
+    probe.identifier = b
+    c.ids.sent(b.id, probe)
+    if (!c.ids.reset(second, c.address, 444) || c.ids.reset(second, c.address, 443)) return 4
+    c.ids.receive(c, d, 2)
+    if (c.candidate != null || !c.remote_id.fixed_time_equals(d.id) || c.ids.remote.size() != 1) return 5
+    if (c.ids.reset(first, c.address, c.port) || c.ids.reset(second, c.address, 444)) return 6
+    val third = key.packet(d.id, 25)!!
+    if (c.ids.reset(third, c.address, c.port)) return 7
+    c.ids.sent(d.id, c.primary)
+    if (!c.ids.reset(third, c.address, c.port)) return 8
+    c.ids.receive(c, b, 0)
+    if (c.ids.remote.size() != 1 || c.ids.alternate() != null) return 9
+    c.ids.sent(d.id, probe)
+    if (!c.ids.reset(third, c.address, 443) || !c.ids.reset(third, c.address, 444)) return 10
+    val next = identifier(key, 3)
+    c.ids.receive(c, next, 0)
+    c.ids.switch_to(c, next)
+    if (c.ids.reset(third, c.address, 444) || c.ids.remote.size() != 1) return 11
+    c.ids.receive(c, d, 0)
+    if (c.ids.remote.size() != 1) return 12
+    return 0
+}
+
+// A delayed copy of a locally retired ID can still raise Retire Prior
+// To. Apply that information without making the old ID available again.
+private fun retirement_floor(socket: udp_socket, key: quic_reset_key): bool {
+    val c = connection(socket, key)
+    val first = identifier(key, 1)
+    val second = identifier(key, 2)
+    val third = identifier(key, 3)
+    c.ids.receive(c, first, 0)
+    c.ids.receive(c, second, 0)
+    c.ids.receive(c, third, 0)
+    c.ids.abandon(c, second)
+    c.ids.receive(c, second, 1)
+    if (c.ids.remote.size() != 2 || !c.remote_id.fixed_time_equals(first.id)) return false
+    c.ids.receive(c, second, 2)
+    c.ids.receive(c, first, 0)
+    return c.ids.remote.size() == 1 && c.remote_id.fixed_time_equals(third.id) && c.ids.alternate() == null
+}
+
+private fun local_ids(socket: udp_socket, key: quic_reset_key): int {
+    val c = connection(socket, key)
+    if (c.ids.local.size() != 2) return 13
+    val first = c.local_id
+    val other = c.ids.local[1]
+    if (!c.ids.accepts(first) || !c.ids.accepts(other.id)) return 14
+    c.ids.retire(c, 0, other.id)
+    if (c.ids.local.size() != 2 || c.ids.accepts(first) || !c.ids.accepts(other.id)) return 15
+    c.ids.retire(c, 0, other.id)
+    if (c.ids.local.size() != 2 || c.ids.local[1].sequence != 2) return 16
+    try { c.ids.retire(c, 1, other.id); return 17 }
+    catch (network_error.protocol_error) { if (c.close_code != 10) return 18 }
+    return 0
+}
+
+private fun invalid(socket: udp_socket, key: quic_reset_key, index: int): bool {
+    val c = connection(socket, key)
+    val b = identifier(key, 1)
+    c.ids.receive(c, b, 0)
+    try {
+        if (index == 0) c.ids.receive(c, identifier(key, 1), 0)
+        if (index == 1) c.ids.receive(c, quic_identifier(2, quic_cid(), b.token), 0)
+        if (index == 2) c.ids.receive(c, quic_identifier(2, b.id, key.token(quic_cid())), 0)
+        if (index == 3) c.ids.receive(c, identifier(key, 2), 3)
+        if (index == 4) {
+            c.ids.receive(c, identifier(key, 2), 0)
+            c.ids.receive(c, identifier(key, 3), 0)
+            c.ids.receive(c, identifier(key, 4), 0)
+        }
+    } catch (network_error.protocol_error) {
+        if (index == 3) return c.close_code == 7
+        if (index == 4) return c.close_code == 9
+        return c.close_code == 10
+    }
+    return false
+}
+
+fun main(): int {
+    val socket = udp_socket.bind("127.0.0.1", 0)
+    val key = quic_reset_key()
+    val a = retire(socket, key)
+    if (a != 0) return a
+    val b = local_ids(socket, key)
+    if (b != 0) return b
+    for (var i = 0; i < 5; i += 1) if (!invalid(socket, key, i)) return 20 + i
+    if (key.packet(quic_cid(), 22) != null || key.packet(quic_cid(), 23)!!.size() != 22) return 26
+    if (!retirement_floor(socket, key)) return 27
+    discard socket.close()
+    println("QUIC ID rotation, retirement, path-specific reset tokens and connection ID limits passed")
+    return 0
+}

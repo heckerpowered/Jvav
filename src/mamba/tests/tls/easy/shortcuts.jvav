@@ -1,3 +1,5 @@
+import std.memory.buffer
+import std.text.encoding
 import std.network
 import std.concurrency.async
 import std.cryptography
@@ -22,7 +24,7 @@ async fun main(): awaitable<int> {
         header("X-Request", "json")
     }
     if (response.status_code != 201 || response.text() != "created") return 4
-    val data = crypto_bytes.from_utf8("original")
+    val data = encode_utf8("original")
     val request = http_request.create("PUT", target)
     request.set_body(data, "application/octet-stream")
     val pending = request.send_async()

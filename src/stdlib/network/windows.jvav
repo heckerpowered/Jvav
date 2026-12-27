@@ -1,12 +1,17 @@
 // jvav:target windows
 namespace std.network.tcp.device
 
+constexpr val datagram_too_large: int = 10040 // WSAEMSGSIZE
+
 /** Identifies IPv6 addresses in the target system's socket interface. */
 constexpr val inet6_family: int = 23
 /** Gets the byte offset of the family field in a native socket address. */
 constexpr val family_offset: usize = 0
 
+struct socket_poll(var fd: uintptr, var events: int16, var revents: int16)
+
 extern "system" {
+    fun WSAPoll(descriptors: socket_poll*, count: uint32, timeout_ms: int): int
     /**
      * Initializes Winsock and returns zero on success. Pair each successful call with
      * `WSACleanup`.
@@ -43,6 +48,12 @@ extern "system" {
     fun CancelIoEx(handle: uintptr, operation: void*): int
     /** Releases a Winsock socket. Zero indicates success. */
     fun closesocket(fd: uintptr): int
+}
+
+// Do not change blocking mode on a socket shared by sync and overlapped I/O.
+noexcept fun jvav_tcp_idle(handle: uintptr): bool {
+    var probe = socket_poll(handle, 0x0100, 0) // POLLRDNORM
+    unsafe { return WSAPoll(&probe, 1, 0) == 0 }
 }
 
 // Each socket holds one Winsock reference. An accepted connection can

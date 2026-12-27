@@ -1,0 +1,1262 @@
+// jvav:target desktop
+namespace std.network
+
+import std.collections
+import std.cryptography
+import std.memory
+import std.memory.buffer
+import std.network.tls
+import std.network.udp
+import std.network.wire
+import std.time
+import std.text
+import std.text.encoding
+
+// RFC 9114 section 6.1 recommends room for 100 requests. Reserve
+// separate slots for the peer's unidirectional streams and our own
+// control, encoder and decoder streams.
+private val h3_request_slots: usize = 100
+private val h3_uni_slots: usize = 16
+private val h3_critical_streams: usize = 3
+
+class quic_space(val level: int) {
+    val ecn = quic_ecn()
+    mut var inbound: quic_keys? = null
+    mut var outbound: quic_keys? = null
+    mut var next: usize = 0
+    mut var expected: usize = 0
+    mut var largest_acked = usize.max_value
+    mut var crypto_sent: usize = 0
+    mut var last_sent_us: int64 = 0
+    mut var pending_ack = false
+    private val skipped = vector<usize>()
+
+    // A failed send still consumed its nonce. Do not let an ACK assert
+    // delivery of a packet rejected locally by the UDP layer.
+    fun unsent(number: usize) {
+        if (this.skipped.size() >= 32) throw network_error.write_failed
+        this.skipped.push_back(number)
+    }
+
+    fun sent_ranges(ack: quic_ack): bool {
+        if (ack.largest >= this.next) return false
+        for (number in this.skipped) if (ack.contains(number)) return false
+        return true
+    }
+    private mut var latest_us: int64 = 0
+    private mut var ect0: usize = 0
+    private mut var ect1: usize = 0
+    private mut var ce: usize = 0
+    mut var consumed: usize = 0
+    val crypto = quic_buffer(278528)
+    private val history = byte[](256)
+    mut var phase = false
+    private mut var receiving_phase = false
+    private mut var previous: quic_keys? = null
+    private mut var following: quic_keys? = null
+    private mut var changed = instant.now()
+    private mut var first_current: usize = 0
+    private mut var old_end: usize = 0
+    private mut var updates: usize = 0
+    private mut var first_sent: usize = 0
+    mut var invalid_update = false
+
+    fun prepare_keys() {
+        if (this.level == 2 && this.following == null && this.inbound != null) this.following = this.inbound!!.next_keys()
+    }
+
+    fun expire_keys(pto_ms: int64) {
+        if (this.previous != null && (instant.now() - this.changed).milliseconds >= 3 * pto_ms) this.previous = null
+    }
+
+    private fun update_writing() {
+        this.first_sent = this.next
+        this.outbound = this.outbound!!.next_keys()
+        this.phase = !this.phase
+        this.updates += 1
+    }
+
+    // Locally initiated changes move the write side only. Read keys
+    // change once a peer packet proves that the peer has also advanced.
+    fun update_keys(confirmed: bool): bool {
+        if (this.level != 2 || !confirmed || this.outbound == null || this.phase != this.receiving_phase) return false
+        if (this.updates != 0 && (this.largest_acked == usize.max_value || this.largest_acked < this.first_sent)) return false
+        this.prepare_keys()
+        this.update_writing()
+        return true
+    }
+
+    fun open(packet: byte[], offset: usize): quic_packet {
+        val current = this.inbound!!
+        if (this.level != 2) return current.open(packet, offset, this.expected)
+        val buf = current.unmask(packet, offset)
+        val phase = (buf.bytes[0] as int & 4) != 0
+        if (phase == this.receiving_phase) {
+            val result = current.decrypt(buf, offset, this.expected)
+            if (result.number < this.old_end) this.invalid_update = true
+            if (result.number < this.first_current) this.first_current = result.number
+            return result
+        }
+        this.prepare_keys()
+        val incoming = this.following!!
+        if (this.previous != null) {
+            val late = try? this.previous!!.decrypt(buf, offset, this.expected)
+            if (late != null) {
+                if (late!!.number >= this.first_current) this.invalid_update = true
+                if (late!!.number >= this.old_end) this.old_end = late!!.number + 1
+                return late!!
+            }
+        }
+        val result = incoming.decrypt(buf, offset, this.expected)
+        if (result.number < this.expected || this.outbound == null) {
+            this.invalid_update = true
+            return result
+        }
+        if (this.phase != phase) this.update_writing()
+        this.previous = current
+        this.changed = instant.now()
+        this.first_current = result.number
+        this.old_end = this.expected
+        this.inbound = incoming
+        this.receiving_phase = phase
+        this.following = incoming.next_keys()
+        return result
+    }
+
+    fun duplicate(number: usize): bool =
+        number < this.expected && (this.expected - number >= 256 || this.history.bytes[number % 256] != 0)
+
+    fun received(number: usize, now: int64 = 0, ecn: int = -1): bool {
+        if (this.duplicate(number)) return true
+        if (number >= this.expected) {
+            var start = this.expected
+            if (number - start > 255) start = number - 255
+            while (start <= number) {
+                this.history.writable[start % 256] = 0
+                start += 1
+            }
+            this.expected = number + 1
+            this.latest_us = now
+        }
+        this.history.writable[number % 256] = 1
+        // One IP marking applies to each processed packet in a coalesced
+        // datagram. The totals outlive the sliding replay window.
+        if (ecn == 2) this.ect0 += 1
+        if (ecn == 1) this.ect1 += 1
+        if (ecn == 3) this.ce += 1
+        return false
+    }
+
+    // ACKs repeat recent ranges so losing an ACK does not force a
+    // retransmission. The replay window bounds range count and size.
+    fun acknowledgment(now: int64): byte[] {
+        if (this.expected == 0) throw network_error.protocol_error
+        val largest = this.expected - 1
+        val floor: usize = this.expected > 256 ? this.expected - 256 : 0
+        val ranges = vector<quic_ack_range>()
+        var pos = this.expected
+        while (pos > floor) {
+            if (this.history.bytes[(pos - 1) % 256] == 0) { pos -= 1; continue }
+            val last = pos - 1
+            while (pos > floor && this.history.bytes[(pos - 1) % 256] != 0) pos -= 1
+            ranges.push_back(quic_ack_range(pos, last))
+        }
+        val ack = quic_output()
+        val feedback = this.ect0 != 0 || this.ect1 != 0 || this.ce != 0
+        ack.integer(feedback ? 3 : 2)
+        ack.integer(largest)
+        var delay: usize = 0
+        if (this.level == 2 && now > this.latest_us) delay = (now - this.latest_us) as usize / 8
+        ack.integer(delay)
+        ack.integer(ranges.size() - 1)
+        for (var i: usize = 0; i < ranges.size(); i += 1) {
+            if (i != 0) ack.integer(ranges[i - 1].first - ranges[i].last - 2)
+            ack.integer(ranges[i].last - ranges[i].first)
+        }
+        if (feedback) {
+            ack.integer(this.ect0)
+            ack.integer(this.ect1)
+            ack.integer(this.ce)
+        }
+        return ack.bytes()
+    }
+}
+
+class quic_connection {
+    mut var socket: udp_socket
+    mut var address: string
+    mut var port: int
+    val handshake_port: int
+    mut var preferred: ip_endpoint? = null
+    val resets: quic_reset_key
+    mut var primary: quic_path
+    mut var candidate: quic_path? = null
+    mut var disable_migration = false
+    private mut var newest_path_packet: usize = 0
+    val original: byte[]
+    val local_id = quic_cid()
+    val ids = quic_ids(this.local_id)
+    mut var retry_id: byte[]? = null
+    mut var token = byte[](0)
+    fun initial_destination(id: byte[]): bool {
+        if (this.retry_id != null) return wire_equal(id.bytes, this.retry_id!!.bytes)
+        return wire_equal(id.bytes, this.original.bytes)
+    }
+    mut var remote_id: byte[]
+    val server: tls_server?
+    val policy: tls_options?
+    val initial = quic_space(0)
+    val handshake = quic_space(1)
+    val application = quic_space(2)
+    mut var state = tls_init()
+    val session = quic_session()
+    mut var ready = false
+    mut var settings = false
+    val decoder = qpack_decoder(4096)
+    mut var encoder = qpack_encoder(0, 0)
+    mut var field_limit: usize = usize.max_value
+    mut var blocked: usize = 0
+    mut var close_code: usize = usize.max_value
+    mut var application_error = false
+    mut var frame_type: usize = 0
+    mut var peer_control: usize = usize.max_value
+    mut var peer_encoder: usize = usize.max_value
+    mut var peer_decoder: usize = usize.max_value
+    mut var goaway: usize = usize.max_value
+    mut var push_limit: usize = usize.max_value
+    mut var closed = false
+    mut var read_error = network_error.none
+    mut var final_packet: byte[]? = null
+    mut var cutoff = usize.max_value
+    private mut var closing_us: int64 = 0
+    mut var sent_since_receive = false
+    mut var flight: client_flight? = null
+    mut var hello = byte[](0)
+    mut var public_key = byte[](0)
+    mut var last = instant.now()
+    mut var address_verified = false
+    mut var rejected_packets: usize = 0
+    mut var received: usize = 0
+    mut var sent: usize = 0
+    mut var max_streams: usize = 0
+    mut var max_stream_data: usize = 0
+    mut var max_uni_data: usize = 0
+    mut var max_uni_streams: usize = 0
+    mut var max_data: usize = 0
+    private mut var blocked_at: usize = usize.max_value
+    private val senders = vector<quic_sender>()
+    private mut var turn: usize = 0
+    mut var next_stream: usize = 0
+    mut var waiting_requests: usize = 0
+    private mut var streams_blocked_at = usize.max_value
+    private mut var uni_blocked_at = usize.max_value
+
+    fun notify_streams_blocked(unidirectional: bool = false) {
+        val maximum = unidirectional ? this.max_uni_streams : this.max_streams
+        if ((unidirectional ? this.uni_blocked_at : this.streams_blocked_at) == maximum) return
+        val frame = quic_output()
+        frame.integer(unidirectional ? 23 : 22)
+        frame.integer(maximum)
+        this.queue(this.application, frame.bytes())
+        if (unidirectional) this.uni_blocked_at = maximum
+        else this.streams_blocked_at = maximum
+    }
+    mut var sent_data: usize = 0
+    mut var read_data: usize = 0
+    private mut var released: usize = 0
+    private mut var receive_max: usize = 16777216
+    private mut var opened_bidi: usize = 0
+    private mut var opened_uni: usize = 0
+    mut var receive_bidi: usize = h3_request_slots
+    mut var receive_uni: usize = h3_uni_slots
+    private val epoch = instant.now()
+    val now_us: int64 get() = (instant.now() - this.epoch).nanoseconds / 1000
+    mut var recovery = quic_recovery()
+    private val pending = vector<quic_flight>()
+    private mut var handshake_ack = false
+    private mut var anti_deadlock_us: int64 = 0
+    val confirmed: bool get() = this.ready && (this.server != null || this.handshake.inbound == null)
+    private mut var streams = vector<h3_stream>()
+    mut var router: http_router? = null
+    mut var active: usize = 0
+
+    quic_connection(socket: udp_socket, address: string, port: int, original: byte[], remote: byte[], server: tls_server?, policy: tls_options?, retry: byte[]? = null, resets: quic_reset_key? = null) {
+        this.socket = socket
+        this.resets = resets ?: quic_reset_key()
+        this.primary = quic_path(address, port, 0)
+        this.primary.validated = true
+        this.primary.mtu_validated = true
+        this.address = address
+        this.port = port
+        this.handshake_port = port
+        this.original = original
+        this.remote_id = remote
+        this.server = server
+        this.policy = policy
+        this.retry_id = retry
+        val id = retry ?: original
+        this.initial.inbound = quic_keys.initial(id, server == null)
+        this.initial.outbound = quic_keys.initial(id, server != null)
+    }
+
+    ~quic_connection() { this.state.clear() }
+
+    private fun find_stream(id: usize): h3_stream? {
+        for (stream in this.streams) if (stream.id == id) return stream
+        return null
+    }
+
+    // Opening a higher peer-initiated stream implicitly opens its lower
+    // siblings. Absence below the high-water mark means already closed.
+    fun retired(id: usize): bool {
+        val count = id % 4 == 0 ? this.opened_bidi : this.opened_uni
+        return id / 4 < count && this.find_stream(id) == null
+    }
+
+    // HTTP/3 never opens a server-initiated bidirectional stream. At
+    // the server this is a reference to an unopened local QUIC stream.
+    // At the client it is a remote stream forbidden by HTTP/3.
+    fun reject_server_stream() {
+        if (this.server != null) this.fail(5)
+        this.fail(0x103, true)
+    }
+
+    fun stream(id: usize): h3_stream {
+        val known = this.find_stream(id)
+        if (known != null) return known!!
+        val kind = id % 4
+        if (kind == 1) this.reject_server_stream()
+        if (kind == this.control_id) this.fail(5)
+        var count = kind == 0 ? this.opened_bidi : this.opened_uni
+        if (id / 4 < count) throw network_error.closed
+        val maximum = kind == 0 ? this.receive_bidi : this.receive_uni
+        if (id / 4 >= maximum && (kind != 0 || this.server != null)) this.fail(4)
+        if (id / 4 - count >= (kind == 0 ? h3_request_slots : h3_uni_slots) || this.streams.size() + (id / 4 - count) >= h3_request_slots + h3_uni_slots) this.fail(0x107, true)
+        while (count <= id / 4) {
+            this.streams.push_back(h3_stream(count * 4 + kind))
+            count += 1
+        }
+        if (kind == 0) this.opened_bidi = count
+        else this.opened_uni = count
+        return this.streams[this.streams.size() - 1]
+    }
+
+    fun account(n: usize) {
+        if (n > this.receive_max - this.read_data) this.fail(3)
+        this.read_data += n
+    }
+
+    fun release(stream: h3_stream, offset: usize) {
+        if (offset <= stream.released) return
+        this.released += offset - stream.released
+        stream.released = offset
+        if (this.receive_max - this.released <= 8388608) {
+            this.receive_max = this.released + 16777216
+            if (this.receive_max > 4611686018427387903) this.receive_max = 4611686018427387903
+            val update = quic_output()
+            update.integer(16)
+            update.integer(this.receive_max)
+            this.queue(this.application, update.bytes())
+        }
+    }
+
+    private fun retire_streams() {
+        var bidi = false
+        var uni = false
+        var i = this.streams.size()
+        while (i != 0) {
+            i -= 1
+            val stream = this.streams[i]
+            if (!stream.input.complete || stream.section != null) continue
+            if (stream.id % 4 == 0) {
+                if (!stream.reset && !stream.dispatched) continue
+                if (this.server == null && !stream.claimed) continue
+                val sender = this.sender(stream.id)
+                if (!sender.acknowledged) continue
+                for (var j: usize = 0; j < this.senders.size(); j += 1) {
+                    if (this.senders[j] != sender) continue
+                    discard this.senders.swap_remove(j)
+                    if (this.turn >= this.senders.size()) this.turn = 0
+                    break
+                }
+                if (this.server != null && this.receive_bidi < 1152921504606846976) { this.receive_bidi += 1; bidi = true }
+            } else if (this.receive_uni < 1152921504606846976) { this.receive_uni += 1; uni = true }
+            this.release(stream, stream.input.largest)
+            discard this.streams.swap_remove(i)
+        }
+        if (bidi) this.grant_streams(18, this.receive_bidi)
+        if (uni) this.grant_streams(19, this.receive_uni)
+    }
+
+    private fun grant_streams(kind: usize, maximum: usize) {
+        val frame = quic_output()
+        frame.integer(kind)
+        frame.integer(maximum)
+        this.queue(this.application, frame.bytes())
+    }
+
+    fun queue(space: quic_space, data: byte[], sender: quic_sender? = null) {
+        if (this.pending.size() >= 17000) throw network_error.limit_exceeded
+        val frame = quic_flight(space, data)
+        if (sender != null) frame.bind(sender!!)
+        this.pending.push_back(frame)
+    }
+
+    // Retain the original ClientHello, source ID and next packet number
+    // across Retry. Only Initial keys and loss recovery are restarted.
+    fun retry(id: byte[], token: byte[]) {
+        if (token.size() > 1080) throw network_error.connect_failed
+        this.retry_id = id
+        this.token = token
+        this.remote_id = id
+        this.recovery = quic_recovery()
+        this.pending.clear()
+        this.initial.crypto_sent = 0
+        this.initial.inbound = quic_keys.initial(id, true)
+        this.initial.outbound = quic_keys.initial(id, false)
+        this.crypto(this.initial, this.hello)
+        this.start_flight()
+    }
+
+    fun start_flight() {
+        this.flush()
+        val early = this.session.request ?: return
+        val frame = quic_output()
+        frame.integer(15)
+        frame.integer(0)
+        frame.integer(0)
+        frame.vector(early.bytes)
+        early.sent = true
+        val flight = quic_flight(this.application, frame.bytes())
+        this.session.early_flight = flight
+        if (!this.send_frame(flight)) throw network_error.write_failed
+    }
+
+    fun crypto(space: quic_space, bytes: byte[]) {
+        var offset: usize = 0
+        while (offset < bytes.size()) {
+            var n = bytes.size() - offset
+            var limit: usize = 1050
+            if (space.level == 0 && this.server == null && this.token.size() > 50) limit = 1100 - this.token.size()
+            if (n > limit) n = limit
+            val frame = quic_output()
+            frame.integer(6)
+            frame.integer(space.crypto_sent)
+            frame.vector(copy_of(bytes.bytes.subspan(offset, n)))
+            this.queue(space, frame.bytes())
+            space.crypto_sent += n
+            offset += n
+        }
+    }
+
+    val control_id: usize get() = this.server == null ? 2 : 3
+
+    // MAX_STREAM_DATA and STOP_SENDING can open a peer-initiated
+    // bidirectional stream, never a local stream. The three critical
+    // streams are created at handshake completion as credit permits.
+    fun check_send_stream(id: usize) {
+        val kind = id % 4
+        if (kind == 1) this.reject_server_stream()
+        if (kind >= 2) {
+            if (kind != this.control_id || !this.ready || id / 4 >= this.max_uni_streams || id / 4 >= h3_critical_streams) this.fail(5)
+        } else if (this.server == null && id >= this.next_stream) this.fail(5)
+    }
+
+    fun control() {
+        // SETTINGS_QPACK_MAX_TABLE_CAPACITY, MAX_FIELD_SECTION_SIZE and
+        // QPACK_BLOCKED_STREAMS, followed by a reserved setting (0x21).
+        this.write(this.control_id, hex_encoding.decode("00040c015000068001000007082100"), false)
+        this.write(this.control_id + 4, hex_encoding.decode("02"), false)
+        this.write(this.control_id + 8, hex_encoding.decode("03"), false)
+    }
+
+    val has_request_slot: bool get() = this.next_stream / 4 < this.max_streams && this.senders.size() < h3_request_slots + h3_critical_streams && this.streams.size() < h3_request_slots + h3_uni_slots
+
+    fun sender(id: usize): quic_sender {
+        for (sender in this.senders) if (sender.id == id) return sender
+        if (this.senders.size() >= h3_request_slots + h3_critical_streams) throw network_error.limit_exceeded
+        val result = quic_sender(id, id % 4 == 0 ? this.max_stream_data : this.max_uni_data)
+        this.senders.push_back(result)
+        return result
+    }
+
+    fun write(id: usize, data: byte[], fin: bool) {
+        this.sender(id).append(data, fin)
+    }
+
+    // An entire QPACK instruction must fit before a field section can
+    // depend on it. Queued bytes still consume future MAX_DATA credit.
+    fun encoder_credit(): usize {
+        if (this.encoder.maximum == 0 || this.max_uni_streams < 2) return 0
+        val encoder = this.sender(this.control_id + 4)
+        val connection = this.max_data - this.sent_data
+        val stream = encoder.maximum - encoder.offset
+        val available = connection < stream ? connection : stream
+        return available > encoder.queued ? available - encoder.queued : 0
+    }
+
+    fun resume_sections() {
+        // A handler may open a new stream. Avoid retaining an iterator
+        // over the connection's vector while dispatching it.
+        for (var i: usize = 0; i < this.streams.size(); i += 1) {
+            val stream = this.streams[i]
+            if (stream.section != null && stream.section!!.required <= this.decoder.table.count) advance_message(this, stream)
+        }
+    }
+
+    // During path validation, application data may already travel to a
+    // new destination. Do not import the previous path's discovered MTU.
+    private val datagram_limit: usize get() = this.candidate == null ? this.recovery.mtu.maximum : 1200
+
+    private fun probe_mtu(now: int64) {
+        if (!this.confirmed || this.candidate != null || this.application.outbound == null) return
+        val size = this.recovery.mtu.candidate(now, this.session.limits.udp, this.address.contains(":"))
+        if (size == 0) return
+        for (sender in this.senders) {
+            if (sender.queued <= 1200) continue
+            if (!this.recovery.permit(now, size)) return
+            // The short header contains the flags, destination ID and
+            // four-byte packet number. The AEAD adds a 16-byte tag.
+            val ping = byte[](size - this.remote_id.size() - 21)
+            ping.writable[0] = 1
+            discard this.send_frame(quic_flight(this.application, ping, true))
+            return
+        }
+    }
+
+    private fun schedule_stream(): bool {
+        var waiting = false
+        val available = this.max_data - this.sent_data
+        var reserved: usize = 0
+        // RFC 9204 section 2.1.3. Other streams must not consume the last
+        // connection credit for an instruction they need to decode. Leave
+        // the initial one-byte stream type alone until an instruction exists.
+        if (this.encoder.maximum != 0 && this.max_uni_streams >= 2) {
+            val encoder = this.sender(this.control_id + 4)
+            if (encoder.offset != 0 || encoder.queued > 1) reserved = encoder.queued < available ? encoder.queued : available
+        }
+        for (var i: usize = 0; i < this.senders.size(); i += 1) {
+            val sender = this.senders[this.turn]
+            this.turn = (this.turn + 1) % this.senders.size()
+            if (!sender.waiting) continue
+            if (sender.id % 4 != 0 && sender.id / 4 >= this.max_uni_streams) {
+                if (this.uni_blocked_at == this.max_uni_streams) continue
+                this.notify_streams_blocked(true)
+                return true
+            }
+            waiting = true
+            val old = sender.offset
+            // Reserve 41 bytes for a short header and tag, and up to
+            // 19 for STREAM with a full-size stream ID and offset.
+            val frame = sender.next(sender.id == this.control_id + 4 ? available : available - reserved, this.datagram_limit - 60)
+            if (frame == null) continue
+            this.sent_data += sender.offset - old
+            this.queue(this.application, frame!!, sender)
+            return true
+        }
+        if (waiting && this.sent_data == this.max_data && this.blocked_at != this.max_data) {
+            val frame = quic_output()
+            frame.integer(20)
+            frame.integer(this.max_data)
+            this.blocked_at = this.max_data
+            this.queue(this.application, frame.bytes())
+            return true
+        }
+        return false
+    }
+
+    fun fail(code: usize, application: bool = false) {
+        this.close_code = code
+        this.application_error = application
+        throw network_error.protocol_error
+    }
+
+    val idle_interval_ms: int64 get() {
+        if (!this.ready) return 5000
+        var interval: int64 = 30000
+        val peer = this.session.limits.idle_ms
+        if (peer != 0 && peer < 30000) interval = peer as int64
+        val floor = (3 * this.recovery.pto_us(true) + 999) / 1000
+        return interval < floor ? floor : interval
+    }
+
+    fun expired(now: instant): bool = (now - this.last).milliseconds >= this.idle_interval_ms
+
+    private fun has_pending_request(): bool {
+        for (stream in this.streams) {
+            if (stream.id % 4 == 0 && !stream.dispatched && !stream.reset) return true
+        }
+        return false
+    }
+
+    // Allow a probe timeout for a new request to reach an idle peer.
+    fun reusable(now: instant): bool {
+        if (!this.ready || this.closed || this.goaway != usize.max_value) return false
+        val remaining = this.idle_interval_ms - (now - this.last).milliseconds
+        return remaining > 0 && (remaining * 1000 > this.recovery.pto_us(true) || this.has_pending_request())
+    }
+
+    // RFC 9114 section 5.1. Defer idle expiry only while the client
+    // awaits a response. A lost PING is handled by ordinary PTO probes.
+    private fun keep_response_open() {
+        if (this.server != null || !this.ready || this.sent_since_receive || this.recovery.awaiting_ack || !this.pending.empty()) return
+        val elapsed = (instant.now() - this.last).milliseconds
+        val interval = this.idle_interval_ms
+        if (elapsed * 2 < interval || elapsed >= interval || !this.has_pending_request()) return
+        this.queue(this.application, hex_encoding.decode("01"))
+    }
+
+    private fun close_at(space: quic_space) {
+        if (space.outbound == null) return
+        val out = quic_output()
+        val application = this.application_error && space.level == 2
+        out.integer(application ? 29 : 28)
+        var code = this.close_code
+        if (code == usize.max_value) code = 10
+        if (this.application_error && !application) code = 12
+        out.integer(code)
+        if (!application) out.integer(this.application_error ? 0 : this.frame_type)
+        out.integer(0)
+        discard this.transmit(space, out.bytes())
+    }
+
+    fun close_with_error() {
+        if (this.closed) return
+        this.closed = true
+        // The peer may not yet have keys for the highest encryption level.
+        if (!this.confirmed) {
+            try? this.close_at(this.initial)
+            try? this.close_at(this.handshake)
+        }
+        try? this.close_at(this.application)
+    }
+
+    fun receive_goaway(last: usize) {
+        this.goaway = last
+        if (this.server != null) return
+        for (stream in this.streams) {
+            if (stream.id % 4 != 0 || stream.id < last || stream.dispatched || stream.reset) continue
+            abandon_h3(this, stream, 0x10c)
+        }
+    }
+
+    private fun goaway_frame() {
+        if (this.cutoff != usize.max_value || !this.ready) return
+        this.cutoff = this.server == null ? 0 : this.opened_bidi * 4
+        val id = quic_output()
+        id.integer(this.cutoff)
+        val frame = quic_output()
+        frame.parameter(7, id.bytes())
+        this.write(this.control_id, frame.bytes(), false)
+        this.closing_us = this.now_us
+    }
+
+    private fun finish() {
+        this.close_code = 0x100
+        this.application_error = true
+        this.close_with_error()
+    }
+
+    // Stream credit may arrive after the pool timeout. A queued request
+    // owns this connection, but does not extend the QUIC idle deadline.
+    fun pool_idle(): bool = this.waiting_requests == 0 && this.candidate == null && !this.has_pending_request()
+
+    fun close_idle() {
+        if (this.closed || !this.ready || !this.pool_idle()) return
+        this.goaway_frame()
+        this.flush()
+        this.finish()
+    }
+
+    // Keep serving ACKs, loss recovery and MAX_DATA during shutdown. Wait
+    // for handlers and reliable delivery, with a bound for departed peers.
+    fun shutdown() {
+        if (this.closed) return
+        if (!this.ready) { this.finish(); return }
+        this.goaway_frame()
+        this.flush()
+        if (this.active != 0) { this.closing_us = this.now_us; return }
+        var wait = 3 * this.recovery.pto_us(true)
+        if (wait < 1000000) wait = 1000000
+        if (this.now_us - this.closing_us < wait) {
+            for (sender in this.senders) if (sender.waiting || sender.outstanding != 0) return
+            if (this.has_pending_request()) return
+        }
+        this.finish()
+    }
+
+    fun source(address: string, port: int, dst: byte[]): quic_path? {
+        if (this.primary.matches(address, port)) return this.primary
+        if (!this.confirmed) return null
+        if (this.candidate != null && this.candidate!!.matches(address, port)) return this.candidate
+        if (this.server == null) return null
+        val path = quic_path(address, port, this.now_us)
+        path.inbound_id = dst
+        // A peer that chose a zero-length CID cannot issue another one.
+        // All paths to that peer omit the field (RFC 9000 section 5.1.1).
+        path.needs_id = this.remote_id.size() != 0 && !(this.primary.inbound_id ?: this.local_id).fixed_time_equals(dst)
+        return path
+    }
+
+    // RFC 9000 sections 9.3 and 9.5. Select a path only after reading
+    // its frames. A reordered packet or probe from a third address must
+    // not replace the destination of newer non-probing traffic.
+    fun observe(path: quic_path, number: usize, destination: byte[]? = null) {
+        if (this.server != null) {
+            val latest = path.non_probing && number >= this.newest_path_packet
+            if (latest) {
+                this.newest_path_packet = number
+                if (destination != null) path.inbound_id = destination
+            }
+            val proposed = this.candidate
+            if (path != this.primary && (proposed == null || proposed!! != path)) {
+                if (proposed != null && !latest) return
+                if (proposed != null) this.abandon_path(proposed!!)
+                this.candidate = path
+            }
+            if (latest && this.candidate != null) this.candidate!!.migrating = path != this.primary
+        }
+        this.validate_path()
+    }
+
+    // RFC 9000 section 9.6.1. Probe only after confirmation and keep
+    // sending application data on the original path until validation.
+    private fun start_preferred_path() {
+        val endpoint = this.preferred ?: return
+        this.preferred = null
+        val address = endpoint.address.to_string()
+        if (this.primary.matches(address, endpoint.port) || this.server != null) return
+        val entry = this.ids.alternate() ?: return
+        val path = quic_path(address, endpoint.port, this.now_us, true)
+        if (endpoint.address.is_ipv6() != this.address.contains(":")) {
+            val socket = udp_socket.bind(endpoint.address.is_ipv6() ? "::" : "0.0.0.0", 0)
+            if (!quic_path.prepare(socket)) return
+            path.local = socket
+        }
+        path.identifier = entry
+        this.candidate = path
+    }
+
+    fun abandon_path(path: quic_path) {
+        if (this.candidate == null || this.candidate!! != path) return
+        this.candidate = null
+        if (path.local != null) discard path.local!!.close()
+        val entry = path.identifier ?: return
+        if (entry.selected && !entry.id.fixed_time_equals(this.remote_id)) this.ids.abandon(this, entry)
+    }
+
+    // Only validated paths can become the default for non-probing frames.
+    // A port-only rebinding can retain the server's congestion state.
+    private fun select_path(path: quic_path) {
+        if (path.identifier != null) {
+            this.ids.switch_to(this, path.identifier!!)
+            if (!this.remote_id.fixed_time_equals(path.identifier!!.id)) { this.abandon_path(path); return }
+        }
+        if (path.local != null) {
+            val previous = this.socket
+            this.socket = path.local!!
+            path.local = null
+            discard previous.close()
+        }
+        if (this.address != path.address || this.server == null) this.recovery = this.recovery.migrate()
+        else this.recovery.mtu = quic_mtu()
+        this.application.ecn.new_path(this.application.next)
+        this.primary = path
+        this.address = path.address
+        this.port = path.port
+        this.candidate = null
+        if (this.server == null) {
+            this.disable_migration = false
+            this.queue(this.application, hex_encoding.decode("01"))
+        } else if (this.session.addresses != null) this.queue(this.application, this.session.addresses!!.offer(this.address))
+    }
+
+    private fun validate_path() {
+        if (this.preferred != null && this.confirmed && this.candidate == null) this.start_preferred_path()
+        val path = this.candidate ?: return
+        val client = this.server == null
+        val now = this.now_us
+        var interval = this.recovery.pto_us(true)
+        if (interval < 1024000) interval = 1024000
+        if (now - path.started_us >= 3 * interval) {
+            this.abandon_path(path)
+            return
+        }
+        // RFC 9000 section 9.3.3. A non-probing packet from a new
+        // address also calls for an independent challenge on the old
+        // path. A newer non-probing packet there can cancel the move.
+        if (!client && path.migrating && !path.probed_previous) {
+            if (!this.recovery.permit(now, 1200)) return
+            val check = this.primary.challenge(true, now, interval)
+            if (!this.send_frame(quic_flight(this.application, check), this.primary)) return
+            path.probed_previous = true
+        }
+        // NEW_CONNECTION_ID may arrive with a probe or in a later packet.
+        // Wait for a spare without sending the primary ID on that path.
+        if (path.needs_id) {
+            path.identifier = this.ids.alternate() ?: return
+            path.needs_id = false
+        }
+        if (path.mtu_validated && (path.migrating || client)) {
+            this.select_path(path)
+            return
+        }
+        if (path.mtu_validated || now < path.next_probe_us) return
+        if (client) {
+            try { this.probe_local(path, interval) }
+            catch (network_error.write_failed) { this.abandon_path(path) }
+            return
+        }
+        if (!path.permits(50)) return
+        if (!this.recovery.permit(now, 1200)) return
+        val frame = path.challenge(path.permits(1200), now, interval)
+        discard this.send_frame(quic_flight(this.application, frame), path)
+    }
+
+    private fun probe_local(path: quic_path, interval: int64) {
+        if (!this.recovery.permit(this.now_us, 1200)) return
+        val frame = path.challenge(true, this.now_us, interval)
+        discard this.send_frame(quic_flight(this.application, frame), path)
+    }
+
+    fun respond(path: quic_path, data: byte[]) {
+        path.queue_response(data)
+        discard this.respond_pending(path)
+    }
+
+    private fun respond_pending(path: quic_path, probe: bool = false): bool {
+        if (path.responses.empty()) return false
+        if (!probe && !this.recovery.permit(this.now_us, 1200)) return false
+        if (!this.send_frame(quic_flight(this.application, path.responses[0]), path)) return false
+        path.sent_response()
+        return true
+    }
+
+    private fun transmit(space: quic_space, data: byte[], destination: quic_path? = null, mark: bool = false): bool {
+        var path = this.primary
+        if (destination != null) path = destination!!
+        else if (space.level == 2 && this.candidate != null && this.candidate!!.migrating) path = this.candidate!!
+        if (path.needs_id) return false
+        val number = space.next
+        // RFC 9000 section 12.3 reserves the last possible sending number
+        // for silent termination. Even CONNECTION_CLOSE would consume it.
+        if (number >= 4611686018427387903) { this.closed = true; throw network_error.limit_exceeded }
+        if (space.outbound != null && !this.closed) {
+            if (space.outbound!!.needs_update) discard space.update_keys(this.confirmed)
+            if (space.outbound!!.last_packet) {
+                this.close_code = 15
+                this.close_with_error()
+                throw network_error.limit_exceeded
+            }
+        }
+        val header = quic_output()
+        var destination_id = this.remote_id
+        val initial = space.level == 0
+        val ack_only = data.bytes[0] == 2 || data.bytes[0] == 3
+        var padding: usize = 0
+        val early = space.level == 2 && space.outbound == null
+        if (space.level != 2 || early) {
+            header.number(early ? 211 : (initial ? 195 : 227), 1)
+            header.number(1, 4)
+            header.number(this.remote_id.size(), 1)
+            header.put(this.remote_id)
+            header.number(this.local_id.size(), 1)
+            header.put(this.local_id)
+            if (initial) header.vector(this.token)
+            // Each datagram contains one packet. Only a server Initial
+            // carrying just an ACK may omit the 1200-byte padding.
+            if (initial && (this.server == null || !ack_only) && header.size + 22 + data.size() < 1200) padding = 1200 - header.size - 22 - data.size()
+            header.number(16384 + data.size() + padding + 20, 2)
+        } else {
+            header.number(space.phase ? 71 : 67, 1)
+            if (path != this.primary && path.identifier != null) destination_id = path.identifier!!.id
+            header.put(destination_id)
+            if (destination != null && path.permits(1200)) padding = 1200 - header.size - 20 - data.size()
+        }
+        header.number(number % 4294967296, 4)
+        if (!path.permits(header.size + data.size() + padding + 16)) return false
+        if (this.server != null && !this.address_verified && this.retry_id == null && !this.ready && this.handshake.expected == 0 && this.sent + header.size + data.size() + padding + 16 > this.received * 3) return false
+        val payload = byte[](data.size() + padding)
+        payload.put(0, data.bytes)
+        val keys = early ? this.session.early_keys!! : space.outbound!!
+        val packet = keys.seal(header.bytes(), number, payload)
+        space.next += 1
+        val socket = path.local ?: this.socket
+        var result = 0
+        if (mark) {
+            result = socket.send_ect0_to(path.address, path.port, packet.bytes)
+            if (result != 0 && !udp_socket.too_large(result)) {
+                // The datagram was not accepted by the socket. Retry that
+                // same sealed packet once without ancillary data.
+                space.ecn.disable()
+                result = socket.send_to(path.address, path.port, packet.bytes)
+            }
+        } else result = socket.send_to(path.address, path.port, packet.bytes)
+        if (result != 0) {
+            space.unsent(number)
+            if (packet.size() <= 1200 || !udp_socket.too_large(result)) throw network_error.write_failed
+            this.recovery.mtu.reduce(this.now_us)
+            return false
+        }
+        this.ids.sent(destination_id, path)
+        this.sent += packet.size()
+        path.sent += packet.size()
+        if (this.closed) this.final_packet = packet
+        else if (!this.sent_since_receive && !ack_only) {
+            this.sent_since_receive = true
+            this.last = instant.now()
+        }
+        if (this.server == null && space.level == 1) this.drop_keys(this.initial)
+        return true
+    }
+
+    fun acknowledge(space: quic_space) {
+        // The client's Initial ACK is padded to 1200 bytes. PADDING
+        // consumes congestion credit even though ACK alone does not.
+        if (space == this.initial && this.server == null) {
+            space.pending_ack = true
+            if (!this.recovery.permit(this.now_us, 1200)) return
+            val ack = quic_flight(space, space.acknowledgment(this.now_us))
+            if (this.send_frame(ack)) space.pending_ack = false
+            return
+        }
+        val number = space.next
+        // Address validation or a missing CID can temporarily block
+        // even an ACK. Rebuild it with the current delay when unblocked.
+        space.pending_ack = !this.transmit(space, space.acknowledgment(this.now_us))
+        if (!space.pending_ack) this.recovery.sent_ack(space, number, this.now_us)
+    }
+
+    fun drop_keys(space: quic_space) {
+        if (space.inbound == null && space.outbound == null) return
+        space.inbound = null
+        space.outbound = null
+        space.pending_ack = false
+        this.recovery.discard_space(space)
+        var i = this.pending.size()
+        while (i != 0) {
+            i -= 1
+            if (this.pending[i].space == space) discard this.pending.remove_at(i)
+        }
+    }
+
+    fun confirm(space: quic_space, ack: quic_ack) {
+        if (!space.sent_ranges(ack)) this.fail(10)
+        if (space.level == 2 && this.session.rejected_before != 0) {
+            for (range in ack.ranges) if (range.first < this.session.rejected_before) this.fail(10)
+        }
+        if (space == this.handshake) this.handshake_ack = true
+        var limited = this.pending.empty() && !this.recovery.pending
+        if (limited) {
+            for (sender in this.senders) {
+                if (sender.waiting && sender.offset < sender.maximum && this.sent_data < this.max_data) limited = false
+            }
+        }
+        this.recovery.confirm(space, ack, this.now_us, limited, this.server != null || this.confirmed || this.handshake_ack, this.confirmed)
+    }
+
+    private fun send_frame(frame: quic_flight, path: quic_path? = null, probe: bool = false): bool {
+        val number = frame.space.next
+        val before = this.sent
+        // Probe ECN with ordinary 1-RTT traffic. Loss recovery, path
+        // validation and size probes must work on an ECN-intolerant path.
+        val mark = frame.space == this.application && frame.space.ecn.marking && this.confirmed && this.candidate == null &&
+            path == null && !probe && !frame.mtu_probe && frame.eliciting
+        if (!this.transmit(frame.space, frame.data, path, mark)) return false
+        this.recovery.sent(frame, number, this.sent - before, this.now_us, mark && frame.space.ecn.marking)
+        return true
+    }
+
+    private fun send_probe(frame: quic_flight): bool {
+        // After rebinding the peer may still send ordinary packets to
+        // our old address. PATH_RESPONSE is itself ack-eliciting, so it
+        // can probe the window and validate the new path in one packet.
+        if (frame.space == this.application) {
+            if (this.candidate != null && this.respond_pending(this.candidate!!, true)) return true
+            if (this.respond_pending(this.primary, true)) return true
+        }
+        return this.send_frame(frame, probe: true)
+    }
+
+    private fun probe(now: int64) {
+        var frame = this.recovery.probe(now, this.confirmed)
+        if (frame == null && this.server == null && !this.confirmed && !this.handshake_ack && !this.recovery.awaiting_ack) {
+            // An ACK of our last Initial may leave the server blocked by
+            // its amplification limit even when we have no more data.
+            val space = this.handshake.outbound == null ? this.initial : this.handshake
+            val delay = this.recovery.pto_us(false) << this.recovery.probe_count
+            if (now - this.anti_deadlock_us >= delay && space.outbound != null) frame = quic_flight(space, hex_encoding.decode("01"))
+        }
+        if (frame != null && this.send_probe(frame!!)) {
+            this.recovery.sent_probe()
+            this.anti_deadlock_us = now
+        }
+    }
+
+    fun flush() {
+        if (this.closed) return
+        this.keep_response_open()
+        val now = this.now_us
+        this.validate_path()
+        if (this.ready) this.retire_streams()
+        if (this.ready && now > this.session.early_until_us) this.session.early_keys = null
+        this.application.expire_keys((this.recovery.pto_us(true) + 999) / 1000)
+        this.recovery.detect(now)
+        if (this.initial.pending_ack) this.acknowledge(this.initial)
+        if (this.handshake.pending_ack) this.acknowledge(this.handshake)
+        if (this.application.pending_ack) this.acknowledge(this.application)
+        discard this.respond_pending(this.primary)
+        if (this.candidate != null) discard this.respond_pending(this.candidate!!)
+        // A loss can reduce the window below the bytes still in flight.
+        // Waiting for queued retransmissions here would also block the
+        // probe needed to reopen the window (RFC 9002 section 7.5).
+        this.probe(now)
+        this.probe_mtu(now)
+        while (this.recovery.permit(this.now_us, 1200)) {
+            val retry = this.recovery.retry()
+            if (retry != null) this.pending.insert(0, retry!!)
+            if (this.pending.empty() && !this.schedule_stream()) break
+            val frame = this.pending[0]
+            if (!frame.delivered) {
+                if (frame.data.size() > 1159) {
+                    if (frame.data.size() + 41 > this.datagram_limit) {
+                        discard this.pending.remove_at(0)
+                        frame.split_stream(this.pending)
+                        continue
+                    }
+                    if (!this.recovery.permit(this.now_us, frame.data.size() + 41)) break
+                }
+                if (!this.send_frame(frame)) break
+            }
+            discard this.pending.remove_at(0)
+        }
+    }
+}
+
+private fun read_frames(c: quic_connection, space: quic_space, payload: byte[], path: quic_path, destination: byte[]): bool {
+    val r = quic_input(payload)
+    var eliciting = false
+    while (r.remaining > 0) {
+        // Frame types, unlike other QUIC integers, require minimal encoding.
+        val start = r.offset
+        val kind = r.integer()
+        c.frame_type = kind
+        if (kind > 30) c.fail(7)
+        if (r.offset != start + 1) c.fail(10)
+        if (kind == 0) continue
+        // RFC 9000 section 12.5 also excludes RETIRE_CONNECTION_ID.
+        // A 0-RTT sender cannot know an ID issued during this handshake.
+        if (c.session.receiving_early && (kind == 2 || kind == 3 || kind == 6 || kind == 7 || kind == 25 || kind == 27 || kind == 30)) c.fail(10)
+        if (kind != 24 && kind != 26 && kind != 27) path.non_probing = true
+        if (kind == 2 || kind == 3) {
+            val ack = try? quic_ack.read(r, kind == 3)
+            if (ack == null) c.fail(7)
+            c.confirm(space, ack!!)
+            continue
+        }
+        if (kind == 28 || kind == 29) {
+            if (kind == 29 && space.level != 2) c.fail(10)
+            discard r.integer()
+            if (kind == 28) discard r.integer()
+            discard r.vector()
+            c.closed = true
+            return false
+        }
+        eliciting = true
+        if (kind == 1) continue
+        if (kind == 6) {
+            val offset = r.integer()
+            quic_crypto_input(c, space, offset, r.vector())
+            continue
+        }
+        if (space.level != 2) c.fail(10)
+        if (kind >= 8 && kind <= 15) {
+            val id = r.integer()
+            var offset: usize = 0
+            if ((kind & 4) != 0) offset = r.integer()
+            var n = r.remaining
+            if ((kind & 2) != 0) n = r.integer()
+            receive_h3(c, id, offset, r.take(n), (kind & 1) != 0)
+        } else if (kind == 4 || kind == 5) {
+            val id = r.integer()
+            val code = r.integer()
+            if (kind == 4) reset_h3(c, id, code, r.integer())
+            else stop_h3(c, id, code)
+        } else if (kind == 7) {
+            if (c.server != null) c.fail(10)
+            val token = r.vector()
+            if (token.size() == 0) c.fail(7)
+            if (c.session.client != null && c.session.origin != null) c.session.client!!.remember(c.session.origin!!, c.handshake_port, token)
+        } else if (kind == 16) {
+            val n = r.integer()
+            if (n > c.max_data) c.max_data = n
+        } else if (kind == 17) {
+            val stream_id = r.integer()
+            val n = r.integer()
+            c.check_send_stream(stream_id)
+            if (stream_id % 4 == 0) {
+                if (c.retired(stream_id)) continue
+                discard c.stream(stream_id)
+            }
+            val sender = c.sender(stream_id)
+            if (n > sender.maximum) sender.maximum = n
+        } else if (kind == 21) {
+            val id = r.integer()
+            discard r.integer()
+            if (id % 4 == c.control_id || (id % 4 == 0 && c.server == null && id >= c.next_stream)) c.fail(5)
+            if (id % 4 == 1) c.reject_server_stream()
+            if (!c.retired(id)) discard c.stream(id)
+        } else if (kind == 18 || kind == 19) {
+            val n = r.integer()
+            if (n > 1152921504606846976) c.fail(7)
+            if (kind == 18 && n > c.max_streams) c.max_streams = n
+            if (kind == 19 && n > c.max_uni_streams) c.max_uni_streams = n
+        } else if (kind == 20) discard r.integer()
+        else if (kind == 22 || kind == 23) {
+            if (r.integer() > 1152921504606846976) c.fail(7)
+        }
+        else if (kind == 24) {
+            val sequence = r.integer()
+            val retire = r.integer()
+            val size = r.number(1)
+            if (size == 0 || size > 20) c.fail(7)
+            val id = r.take(size)
+            c.ids.receive(c, quic_identifier(sequence, id, r.take(16)), retire)
+        } else if (kind == 25) c.ids.retire(c, r.integer(), destination)
+        else if (kind == 26) c.respond(path, r.take(8))
+        else if (kind == 27) {
+            val nonce = r.take(8)
+            c.primary.response(nonce)
+            if (c.candidate != null) c.candidate!!.response(nonce)
+        }
+        else if (kind == 30 && c.server == null) c.drop_keys(c.handshake)
+        else c.fail(10)
+    }
+    return eliciting
+}
+
+class quic_header(val level: int, val dst: byte[], val src: byte[], val packet: byte[], val offset: usize, val token: byte[]? = null)
+
+// RFC 9000 section 12.2. Coalescing preserves packet boundaries.
+// A later packet cannot switch the datagram to another connection.
+class quic_datagram(data: byte[]) {
+    private val input = quic_input(data)
+    private mut var destination: byte[]? = null
+
+    fun next(): quic_header? {
+        while (this.input.remaining != 0) {
+            val header = try? parse_quic(this.input)
+            if (header == null) return null
+            val h = header!!
+            if (this.destination == null) this.destination = h.dst
+            else if (!wire_equal(this.destination!!.bytes, h.dst.bytes)) continue
+            return h
+        }
+        return null
+    }
+}
+
+fun parse_quic(r: quic_input): quic_header {
+    val start = r.offset
+    val first = r.number(1)
+    if ((first & 64) == 0) throw network_error.protocol_error
+    if (first < 128) {
+        val dst = r.take(8)
+        val size = r.data.size() - start
+        r.offset = r.data.size()
+        return quic_header(2, dst, byte[](0), copy_of(r.data.bytes.subspan(start, size)), 9)
+    }
+    if (r.number(4) != 1 || (first & 48) == 48) throw network_error.protocol_error
+    val dst = r.take(r.number(1))
+    val src = r.take(r.number(1))
+    if (dst.size() > 20 || src.size() > 20) throw network_error.protocol_error
+    val level = (first & 16) != 0 ? 3 : ((first & 32) == 0 ? 0 : 1)
+    var token: byte[]? = null
+    if (level == 0) token = r.vector()
+    val length = r.integer()
+    if (length > r.remaining) throw network_error.protocol_error
+    val offset = r.offset - start
+    r.offset += length
+    return quic_header(level, dst, src, copy_of(r.data.bytes.subspan(start, offset + length)), offset, token)
+}
+
+fun process_quic(c: quic_connection, h: quic_header, address: string, port: int, via: quic_path? = null, ecn: int = -1) {
+    if (c.closed || (!c.ids.accepts(h.dst) && !(c.server != null && (h.level == 0 || h.level == 3) && c.initial_destination(h.dst)))) return
+    var space = c.application
+    if (h.level == 0) space = c.initial
+    if (h.level == 1) space = c.handshake
+    val early = h.level == 3
+    var packet: quic_packet? = null
+    if (early) {
+        if (c.server == null || !c.session.accepted || c.session.early_keys == null) return
+        if (c.ready && c.now_us > c.session.early_until_us) return
+        if (!c.ready && c.session.buffered.size() >= 64) return
+        packet = try? c.session.early_keys!!.open(h.packet, h.offset, space.expected)
+    } else {
+        if (space.inbound == null) return
+        packet = try? space.open(h.packet, h.offset)
+    }
+    if (packet == null) {
+        c.rejected_packets += 1
+        val keys = early ? c.session.early_keys!! : space.inbound!!
+        if (c.rejected_packets >= keys.integrity_limit) {
+            c.close_code = 15
+            c.close_with_error()
+        }
+        return
+    }
+    if (c.server == null && h.level == 0) {
+        if (h.token != null && h.token!!.size() != 0) {
+            c.close_code = 10
+            c.close_with_error()
+            throw network_error.protocol_error
+        }
+        if (space.expected == 0) c.remote_id = h.src
+    }
+    if (h.level != 2 && !wire_equal(h.src.bytes, c.remote_id.bytes)) return
+    if (packet!!.reserved || space.invalid_update || packet!!.payload.size() == 0) {
+        c.close_code = space.invalid_update ? 14 : 10
+        c.close_with_error()
+        throw network_error.protocol_error
+    }
+    // Select a new path only for a fresh, authenticated packet. A
+    // duplicate can arrive on another address during path validation.
+    if (space.duplicate(packet!!.number)) return
+    val path = via ?: c.source(address, port, h.dst) ?: return
+    discard space.received(packet!!.number, c.now_us, ecn)
+    c.sent_since_receive = false
+    c.last = instant.now()
+    path.received += h.packet.size()
+    path.non_probing = false
+    if (early && !c.ready) {
+        c.session.buffer(packet!!)
+        return
+    }
+    var ack = false
+    try {
+        c.session.receiving_early = early
+        ack = read_frames(c, space, packet!!.payload, path, h.dst)
+        c.session.receiving_early = false
+        if (c.ready && !c.session.buffered.empty()) {
+            var acknowledge = false
+            c.session.receiving_early = true
+            for (pending in c.session.buffered) {
+                if (read_frames(c, c.application, pending.payload, path, h.dst)) acknowledge = true
+                if (c.closed) break
+            }
+            c.session.release_buffer()
+            c.session.receiving_early = false
+            if (acknowledge && !c.closed) c.acknowledge(c.application)
+        }
+        if (h.level == 2 && !c.closed) c.observe(path, packet!!.number, h.dst)
+    }
+    catch (error: network_error) {
+        if (c.close_code == usize.max_value) c.close_code = 7
+        c.close_with_error()
+        throw error
+    }
+    if (ack && !c.closed) c.acknowledge(space)
+    if (h.level == 1 && c.server != null) c.drop_keys(c.initial)
+    if (c.ready && c.server != null) c.drop_keys(c.handshake)
+    c.flush()
+}

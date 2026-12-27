@@ -1,0 +1,183 @@
+namespace std.network.tls
+
+import std.memory
+import std.network.wire
+import std.cryptography.primitives.sha2
+
+// RFC 9846 section 4.1. Replace ClientHello1 with a synthetic
+// message_hash. ClientHello2 and ServerHello are appended by the usual
+// handshake path, so PSK binders can use the same transcript prefix.
+fun tls_append_retry(state: mut tls_state, first: span<view byte>, retry: span<view byte>) {
+    var message: byte[52] = {}
+    val size = tls_hash_size(state.suite)
+    message[0] = 254
+    message[3] = size as byte
+    val hash = span<byte>(message).subspan(4, size)
+    if (size == 48) sha384(hash, first)
+    else sha256(hash, first)
+    sha256(span<byte>(state.binding), first)
+    state.append_message(span<view byte>(message).subspan(0, 4 + size))
+    state.append_message(retry)
+}
+
+private fun client_extensions(hello: span<view byte>): wire_range {
+    var r = wire_reader(hello, 38, hello.length, true)
+    discard r.vector(1)
+    discard r.vector(2)
+    discard r.vector(1)
+    val extensions = r.vector(2)
+    return r.done() ? extensions : wire_range(0, 0)
+}
+
+// An updated offer may drop tickets that use an incompatible hash. Ages
+// and binders change, but clients must not add or reorder identities.
+private fun same_tickets(first: span<view byte>, old: wire_range, second: span<view byte>, next: wire_range, size: usize): bool {
+    var before = wire_reader(first, old.start, old.end(), true)
+    val ids = before.vector(2)
+    val macs = before.vector(2)
+    var names = wire_reader(first, ids.start, ids.end(), true)
+    var binders = wire_reader(first, macs.start, macs.end(), true)
+    var after = wire_reader(second, next.start, next.end(), true)
+    var kept = wire_range(0, 0)
+    var values = wire_range(0, 0)
+    if (next.length != 0) {
+        kept = after.vector(2)
+        values = after.vector(2)
+    }
+    var remaining = wire_reader(second, kept.start, kept.end(), true)
+    var updated = wire_reader(second, values.start, values.end(), true)
+    while (names.remaining() != 0) {
+        val name = names.vector(2)
+        discard names.u32()
+        val length = binders.vector(1).length
+        if (remaining.remaining() != 0) {
+            val pos = remaining.pos
+            val current = remaining.vector(2)
+            if (wire_equal(first.subspan(name.start, name.length), second.subspan(current.start, current.length))) {
+                discard remaining.u32()
+                if (updated.vector(1).length != length) return false
+                continue
+            }
+            remaining.pos = pos
+        }
+        if (length == size) return false
+    }
+    return before.done() && names.done() && binders.done() && after.done() && remaining.done() && updated.done()
+}
+
+private fun next_extension(r: mut wire_reader, first: bool): usize {
+    while (r.remaining() != 0) {
+        val kind = r.u16()
+        if (kind != 21 && (!first || kind != 42)) return kind
+        discard r.vector(2)
+    }
+    return usize.max_value
+}
+
+private fun same_offer(first: span<view byte>, second: span<view byte>, size: usize): bool {
+    val old = client_extensions(first)
+    val next = client_extensions(second)
+    if (old.start < 6 || old.start != next.start) return false
+    if (!wire_equal(first.subspan(4, old.start - 6), second.subspan(4, next.start - 6))) return false
+    var a = wire_reader(first, old.start, old.end(), true)
+    var b = wire_reader(second, next.start, next.end(), true)
+    while (true) {
+        val previous = next_extension(a, true)
+        val current = next_extension(b, false)
+        if (previous == 41 && current == usize.max_value) return same_tickets(first, a.vector(2), second, wire_range(0, 0), size)
+        if (previous != current) return false
+        if (current == usize.max_value) return a.done() && b.done()
+        val left = a.vector(2)
+        val right = b.vector(2)
+        if (current == 51) {
+            // The full offer parser already validated the requested
+            // group. A second ClientHello can only have that one share.
+            var list = wire_reader(second, right.start, right.end(), true)
+            discard list.u16()
+            discard list.u16()
+            discard list.vector(2)
+            if (!list.done()) return false
+        } else if (current == 41) {
+            if (!same_tickets(first, left, second, right, size)) return false
+        } else if (!wire_equal(first.subspan(left.start, left.length), second.subspan(right.start, right.length))) return false
+    }
+}
+
+/** Check ClientHello2 against the exact first offer and requested group.
+ * No early data can follow a retry. Use the second offer for the rest of the handshake. */
+nodiscard fun tls_accept_retry_client_hello(state: mut tls_state, first: span<view byte>, second: span<view byte>): bool {
+    if (state.phase != tls_phase.retry_client_hello || !state.serving || !state.matches_binding(first)) return state.fail(tls_unexpected_message)
+    val offer = tls_read_client_hello(second, state.suite, state.group)
+    if (!offer.valid || offer.early || !same_offer(first, second, tls_hash_size(state.suite))) return state.fail(tls_illegal_parameter)
+    sha256(span<byte>(state.binding), second)
+    state.phase = tls_phase.initial
+    return true
+}
+
+private fun read_cookie(first: span<view byte>, retry: span<view byte>, suite: uint16): wire_range {
+    val none = wire_range(0, 0)
+    if (!tls_message_valid(retry, tls_server_hello) || !tls_is_hello_retry(retry)) return none
+    var r = wire_reader(retry, 4, retry.length, true)
+    if (r.u16() != 0x0303) return none
+    discard r.take(32)
+    val session = r.vector(1)
+    var original = wire_reader(first, 38, first.length, true)
+    val expected = original.vector(1)
+    if (!original.ok || !wire_equal(first.subspan(expected.start, expected.length), retry.subspan(session.start, session.length))) return none
+    if (r.u16() != suite as usize || r.u8() != 0) return none
+    val extensions = r.vector(2)
+    if (!r.done() || !tls_extensions_valid(retry, extensions)) return none
+    var ext = wire_reader(retry, extensions.start, extensions.end(), true)
+    var version = false
+    var cookie = none
+    while (ext.remaining() != 0) {
+        val kind = ext.u16()
+        val bytes = ext.vector(2)
+        var body = wire_reader(retry, bytes.start, bytes.end(), true)
+        if (kind == 43) version = body.u16() == 0x0304
+        else if (kind == 44) cookie = body.vector(2)
+        else return none
+        if (!body.done()) return none
+    }
+    return ext.done() && version ? cookie : none
+}
+
+/** Echo a cookie in the original ClientHello. A Jvav client includes its
+ * only supported share, so the peer cannot request a different key share.
+ * Use disjoint output storage. If resuming, append a fresh PSK offer to
+ * the result and bind the complete second message before ServerHello. */
+nodiscard fun tls_echo_cookie(state: mut tls_state, dst: span<byte>, first: span<view byte>, retry: span<view byte>): usize {
+    if (state.phase != tls_phase.server_hello || !state.matches_binding(first)) {
+        discard state.fail(tls_unexpected_message)
+        return 0
+    }
+    val cookie = read_cookie(first, retry, state.suite)
+    val ext = client_extensions(first)
+    if (cookie.length == 0 || ext.start < 6 || !tls_read_client_hello(first, state.suite, state.group).valid) {
+        discard state.fail(tls_illegal_parameter)
+        return 0
+    }
+    var w = wire_writer(dst, 0, true)
+    tls_message_begin(w, tls_client_hello)
+    w.bytes(first.subspan(4, ext.start - 6))
+    val length = w.reserve(2)
+    var r = wire_reader(first, ext.start, ext.end(), true)
+    while (r.remaining() != 0) {
+        val start = r.pos
+        val kind = r.u16()
+        discard r.vector(2)
+        // Early data is forbidden after a retry. Its original binder
+        // also covers a different transcript and cannot be reused.
+        if (kind != 41 && kind != 42) w.bytes(first.subspan(start, r.pos - start))
+    }
+    w.u16(44)
+    w.u16(cookie.length + 2)
+    w.vector(retry.subspan(cookie.start, cookie.length), 2)
+    w.finish(length, 2)
+    val n = tls_message_end(w)
+    if (n == 0) return 0
+    tls_append_retry(state, first, retry)
+    state.phase = tls_phase.retry_server_hello
+    unsafe { sha256(span<byte>(state.binding), span<view byte>(dst.data, n)) }
+    return n
+}

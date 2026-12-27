@@ -1,0 +1,222 @@
+import std.network.tls
+import std.network
+import std.system
+import std.time
+import std.concurrency.async
+import std.io
+import std.text
+import std.memory.buffer
+import std.cryptography
+
+private val finished = async_event()
+
+private async fun drain(ctx: http_context) {
+    finished.set()
+    await sleep(30)
+    ctx.bytes(byte[](100000))
+}
+
+private async fun response_frames(port: string, modes: string): awaitable<int> {
+    val policy = tls_options.with_ca_file("root.pem")
+    val url = http_url.parse("https://127.0.0.1:" + port + "/")
+    for (var i: usize = 0; i < modes.size(); i += 1) {
+        val mode = modes[i]
+        val client = http_client(policy, protocol: http_protocol.http3)
+        if (mode == 'e') {
+            val response = await client.get_async(url)
+            if (response.status_code != 304 || response.body.size() != 0) return 90
+            client.close_idle_connections()
+            continue
+        }
+        if (mode != 'g' && mode != 'v') {
+            var failed = false
+            try { discard await client.get_async(url) }
+            catch (network_error.protocol_error) { failed = mode == 'u' || mode == 'c' }
+            catch (network_error.invalid_response) { failed = mode == 's' }
+            catch (network_error.limit_exceeded) { failed = mode == 'l' }
+            if (!failed) return 100 + i as int
+        }
+        if (mode == 'g' || mode == 'v' || mode == 's' || mode == 'l') {
+            val next = await client.get_async(url)
+            if (next.status_code != 200 || next.text() != "ok") return 150 + i as int
+            client.close_idle_connections()
+        }
+    }
+    return 0
+}
+
+private async fun alternatives(port: string): awaitable<int> {
+    val client = http_client.with_ca_file("root.pem")
+    val base = http_url.parse("https://127.0.0.1:" + port + "/")
+    // Invalid ALTSVC origins and lengths cannot change protocol selection.
+    for (var i = 0; i < 2; i += 1) {
+        if (!(await client.get_async(base)).status_line.starts_with("HTTP/2")) return 21
+    }
+    val wrong = await client.get_async(base / "wrong")
+    if (!wrong.status_line.starts_with("HTTP/3") || wrong.status_code != 421) return 22
+    if (!(await client.get_async(base)).status_line.starts_with("HTTP/2")) return 23
+    if ((await client.get_async(base)).text() != "alternate") return 24
+    client.close_idle_connections()
+    val stream = client.get_stream(base)
+    if (!stream.status_line.starts_with("HTTP/1.1")) return 25
+    stream.body_stream.close()
+    val last = client.get(base)
+    if (!last.status_line.starts_with("HTTP/3") || last.text() != "alternate") return 26
+    client.close_idle_connections()
+    println("HTTP/1.1 Alt-Svc, HTTP/2 ALTSVC origins, 421 and HTTP/3 Alt-Used passed")
+    return 0
+}
+
+private async fun stream_credit(first: string, second: string): awaitable<int> {
+    val client = http_client(tls_options.with_ca_file("root.pem"), idle_timeout: milliseconds(150), protocol: http_protocol.http3)
+    val stopped = http_url.parse("https://127.0.0.1:" + first + "/")
+    try { discard await client.get_async(stopped); return 31 }
+    catch (network_error.read_failed) {}
+    client.close_idle_connections()
+    val base = http_url.parse("https://127.0.0.1:" + second + "/")
+    val a = client.get_async(base)
+    val b = client.get_async(base)
+    val c = client.get_async(base)
+    if ((await a).text() != "ok" || (await b).text() != "ok" || (await c).text() != "ok") return 32
+    try {
+        discard await client.get_async(base) {
+            for (var i = 0; i < 12; i += 1) header("x-large", "0123456789abcdef")
+        }
+        return 34
+    } catch (network_error.limit_exceeded) {}
+    if ((await client.get_async(base)).text() != "ok") return 33
+    client.close_idle_connections()
+    return 0
+}
+
+private fun aio_suite(mode: string): uint16 {
+    if (mode == "aes256") return tls_aes_256_gcm_sha384
+    if (mode == "chacha") return tls_chacha20_poly1305_sha256
+    return tls_aes_128_gcm_sha256
+}
+
+private async fun aio_echo(client: http_client, url: http_url, tag: int): awaitable<bool> {
+    val data = byte[](100000)
+    for (var i: usize = 0; i < data.size(); i += 1) data.writable[i] = ((i + tag as usize) % 251) as byte
+    val response = await client.post_async(url, data, "application/octet-stream")
+    return response.status_code == 200 && response.status_line.starts_with("HTTP/3") && response.body.fixed_time_equals(data) && response.header("x-peer") == "aioquic"
+}
+
+private async fun aio_client(port: string, mode: string): awaitable<int> {
+    val host = environment.get("JVAV_AIO_IPV6") == null ? "127.0.0.1" : "[::1]"
+    val url = http_url.parse("https://" + host + ":" + port + "/echo")
+    val options = tls_options.with_ca_file("root.pem")
+    options.group = tls_group_x25519
+    options.suite = aio_suite(mode)
+    val client = http_client(options, protocol: http_protocol.http3)
+    if (!await aio_echo(client, url, 1)) return 41
+    if (environment.get("JVAV_AIO_IDLE") != null) {
+        // Give the peer time for PING and GOAWAY, or for expiry after
+        // the delayed response. The next exchange needs a fresh connection.
+        await sleep(1000)
+        if (!await aio_echo(client, url, 2)) return 44
+        client.close_idle_connections()
+        return 0
+    }
+    if (environment.get("JVAV_AIO_PREFERRED") == null && !await client.migrate_http3_async(url, ipv4(127, 0, 0, 1))) return 42
+    val a = aio_echo(client, url, 2)
+    val b = aio_echo(client, url, 3)
+    val c = aio_echo(client, url, 4)
+    if (!await a || !await b || !await c) return 43
+    client.close_idle_connections()
+    return 0
+}
+
+async fun main(): awaitable<int> {
+    val aio = environment.get("JVAV_TEST_AIO") ?: ""
+    val aio_port = environment.get("JVAV_AIO_PORT")
+    if (aio_port != null) return await aio_client(aio_port!!, aio)
+    val zero = environment.get("JVAV_H3_ZERO")
+    if (zero != null) return await stream_credit(zero!!, environment.get("JVAV_H3_ONE")!!)
+    val origin = environment.get("JVAV_ALT_TCP")
+    if (origin != null) return await alternatives(origin!!)
+    val modes = environment.get("JVAV_H3_MODES")
+    if (modes != null) return await response_frames(environment.get("JVAV_H3_PORT")!!, modes!!)
+    val peer = environment.get("JVAV_TEST_PEER")
+    if (peer != null) {
+        val url = http_url.parse("https://127.0.0.1:" + peer!! + "/echo")
+        val policy = tls_options.with_ca_file("root.pem")
+        val h2 = http_client(policy, protocol: http_protocol.http2)
+        val h3 = http_client(policy, protocol: http_protocol.http3)
+        val data = byte[](100000)
+        for (var i: usize = 0; i < data.size(); i += 1) data.writable[i] = (i % 251) as byte
+        val a = await h2.post_async(url, data, "application/octet-stream")
+        println(a.status_line)
+        if (a.status_code != 200 || !a.header("X-Protocol").starts_with("HTTP/2") || !a.body.fixed_time_equals(data)) return 2
+        val udp = environment.get("JVAV_TEST_UDP") ?: peer!!
+        val endpoint = http_url.parse("https://127.0.0.1:" + udp + "/echo")
+        val b = await h3.post_async(endpoint, data, "application/octet-stream")
+        println(b.status_line)
+        if (b.status_code != 200 || !b.header("X-Protocol").starts_with("HTTP/3") || !b.body.fixed_time_equals(data)) return 3
+        if (environment.get("JVAV_TEST_RETRY") == null) {
+            if (environment.get("JVAV_TEST_FLOW") != null) {
+                val address = b.header("X-Connection")
+                val payload = byte[](196608)
+                for (var i = 0; i < 102; i += 1) {
+                    payload.writable[0] = i as byte
+                    val response = await h3.post_async(endpoint, payload, "application/octet-stream")
+                    if (response.status_code != 200 || !response.body.fixed_time_equals(payload)) return 11
+                    if (address.empty() || response.header("X-Connection") != address) return 12
+                }
+                println("HTTP/3 client reused a connection for 102 more streams and 20054016 bytes in each direction")
+            }
+            h3.close_idle_connections()
+            val resumed = await h3.get_async(endpoint)
+            if (resumed.header("X-Resumed") != "yes" || !resumed.header("X-Early").empty()) return 4
+            println("HTTP/3 client resumed")
+            val early = http_client(policy, protocol: http_protocol.http3, allow_http3_early_data: true)
+            val first = await early.get_async(endpoint)
+            if (!first.header("X-Early").empty()) return 5
+            early.close_idle_connections()
+            val accepted = await early.get_async(endpoint)
+            if (accepted.header("X-Early") != "yes" || accepted.header("X-Resumed") != "yes") return 6
+            // The first response may arrive before the server has received
+            // our Finished and issued its next NewSessionTicket.
+            val confirmed = await early.get_async(endpoint)
+            if (confirmed.header("X-Resumed") != "yes") return 10
+            early.close_idle_connections()
+            val ordinary = await early.post_async(endpoint, data, "application/octet-stream")
+            if (!ordinary.header("X-Early").empty() || ordinary.header("X-Resumed") != "yes" || !ordinary.body.fixed_time_equals(data)) return 7
+            early.close_idle_connections()
+            val retry = await early.get_async(http_url.parse("https://127.0.0.1:" + udp + "/too-early"))
+            if (retry.status_code != 200 || retry.header("X-Retried") != "yes") return 8
+            early.close_idle_connections()
+            val rejected = await early.get_async(endpoint)
+            if (rejected.status_code != 200 || !rejected.header("X-Early").empty() || rejected.header("X-Resumed") != "yes") return 9
+            println("HTTP/3 early data, POST exclusion, 425 retry and TLS rejection passed")
+        }
+        return 0
+    }
+    var identity = tls_server.from_ed25519_files("leaf.pem", "seed.bin")
+    if (environment.get("JVAV_TEST_P256") != null) identity.group = tls_group_secp256r1
+    val spec = environment.get("JVAV_TEST_H3SPEC") ?: ""
+    if (!spec.empty()) identity.group = tls_group_x25519
+    if (!aio.empty()) {
+        identity.group = tls_group_x25519
+        identity.suite = aio_suite(aio)
+    }
+    val loopback: ip_address = spec == "6" ? ipv6(0, 0, 0, 0, 0, 0, 0, 1) : ipv4(127, 0, 0, 1)
+    val server = https.listen(address: loopback, port: 0, identity: identity)
+    if (environment.get("JVAV_TEST_RETRY") != null) server.require_quic_retry()
+    server.enable_http3_early_data()
+    val running = server.run_async {
+        get("/resume") { text(this.request.early_data ? "early" : "resumed") }
+        post("/echo") { bytes(this.request.body) }
+        get("/wide") {
+            for (var i = 0; i < 12; i += 1) this.response.header("x-large", "0123456789abcdef")
+            text("wide")
+        }
+        get_async("/drain") { drain(this) }
+        get("/stop") { text("done"); finished.set() }
+    }
+    if (!println(server.port) || !stdout().flush()) return 1
+    await finished.wait()
+    await server.stop_async()
+    await running
+    return 0
+}

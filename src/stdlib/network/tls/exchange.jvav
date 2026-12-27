@@ -2,91 +2,119 @@
 namespace std.network.tls
 
 import std.memory
+import std.memory.buffer
 import std.network.wire
 import std.cryptography.primitives
 import std.cryptography.primitives.sha2
 import std.cryptography.primitives.hybrid
 import std.cryptography.primitives.keygen
+import std.cryptography.primitives.x25519
+import std.cryptography.primitives.nist
 import std.cryptography.primitives.random
 import std.cryptography.primitives.ed25519
 import std.cryptography.primitives.mldsa
 
 /** Exact caller-owned private storage required until ServerHello is consumed, or zero for an unknown group. */
 fun tls_client_private_size(group: uint16): usize {
-    val sizes = tls13_hybrid_layout(group)
+    val sizes = tls_share_layout(group)
     return sizes.scalar_size + sizes.dk_size
 }
 
-private fun fresh_scalar(group: uint16, dst: span<uint8>): bool {
-    if (group == x25519_mlkem768) return secure_random(dst)
-    var point: uint8[97] = {}
-    if (group == secp256r1_mlkem768) return p256_keygen(span<uint8>(point).subspan(0, 65), dst)
-    if (group == secp384r1_mlkem1024) return p384_keygen(span<uint8>(point), dst)
+private fun fresh_scalar(group: uint16, dst: span<byte>): bool {
+    if (group == x25519_mlkem768 || group == tls_group_x25519) return secure_random(dst)
+    var point: byte[97] = {}
+    if (group == secp256r1_mlkem768 || group == tls_group_secp256r1) return p256_keygen(span<byte>(point).subspan(0, 65), dst)
+    if (group == secp384r1_mlkem1024 || group == tls_group_secp384r1) return p384_keygen(span<byte>(point), dst)
     return false
 }
 
+private fun ecdhe_share(group: uint16, dst: span<byte>, key: span<view byte>): bool {
+    if (group == tls_group_secp256r1) return p256_public_key(dst, key)
+    if (group == tls_group_secp384r1) return p384_public_key(dst, key)
+    if (group != tls_group_x25519) return false
+    x25519_public_key(dst, key)
+    return true
+}
+
+private fun ecdhe_agree(group: uint16, dst: span<byte>, key: span<view byte>, peer: span<view byte>): hybrid_status {
+    var valid = false
+    if (group == tls_group_secp256r1) valid = p256_shared_secret(dst, key, peer)
+    else if (group == tls_group_secp384r1) valid = p384_shared_secret(dst, key, peer)
+    else if (group == tls_group_x25519) valid = x25519_shared_secret(dst, key, peer)
+    else return hybrid_status.internal_error
+    return valid ? hybrid_status.success : hybrid_status.illegal_parameter
+}
+
 /**
- * Generates a complete ClientHello with fresh random, session ID and ephemeral hybrid keys.
+ * Generates a complete ClientHello with fresh random, session ID and ephemeral keys.
  * Supply separate output and exact-size private storage. Retain the original message and
  * storage until tls_accept_server_hello. On cancellation wipe storage with secure_zero.
  * The result is a handshake message without a record header, or zero on failure. Set policy
- * to mldsa_only to require ML-DSA signatures as well as the hybrid key exchange.
+ * to mldsa_only to require ML-DSA signatures.
  */
-nodiscard fun tls_begin_client(state: mut tls_state, dst: span<uint8>, storage: span<uint8>, name: span<view uint8>, protocols: span<view uint8>, suite: uint16, group: uint16, policy: tls_signature_policy = tls_signature_policy.supported): usize {
-    val layout = tls13_hybrid_layout(group)
+nodiscard fun tls_begin_client(state: mut tls_state, dst: span<byte>, storage: span<byte>, name: span<view byte>, protocols: span<view byte>, suite: uint16, group: uint16, policy: tls_signature_policy = tls_signature_policy.supported, quic_parameters: byte[]? = null): usize {
+    val layout = tls_share_layout(group)
     if (state.phase != tls_phase.initial || layout.point_size == 0 || storage.length != tls_client_private_size(group) || tls_hash_size(suite) == 0) return 0
-    var random: uint8[64] = {}
-    var seed: uint8[64] = {}
-    var share: uint8[1665] = {}
+    var random: byte[64] = {}
+    var seed: byte[64] = {}
+    var share: byte[1665] = {}
     val n = layout.point_size + layout.ek_size
     val dk = storage.subspan(layout.scalar_size, layout.dk_size)
-    var ok = secure_random(span<uint8>(random)) && secure_random(span<uint8>(seed)) && fresh_scalar(group, storage.subspan(0, layout.scalar_size))
+    var ok = secure_random(span<byte>(random)) && (layout.dk_size == 0 || secure_random(span<byte>(seed))) && fresh_scalar(group, storage.subspan(0, layout.scalar_size))
     if (ok) {
         unsafe {
-            val key = span<view uint8>(storage.data, layout.scalar_size)
-            ok = tls13_hybrid_client_share(group, span<uint8>(share).subspan(0, n), dk, key, span<view uint8>(seed))
+            val key = span<view byte>(storage.data, layout.scalar_size)
+            val public_key = span<byte>(share).subspan(0, n)
+            if (layout.dk_size == 0) ok = ecdhe_share(group, public_key, key)
+            else ok = tls13_hybrid_client_share(group, public_key, dk, key, span<view byte>(seed))
         }
     }
-    secure_zero(span<uint8>(seed))
+    secure_zero(span<byte>(seed))
     var size: usize = 0
     if (ok) {
-        val bytes = span<view uint8>(random)
-        size = tls_write_client_hello(dst, bytes.subspan(0, 32), bytes.subspan(32, 32), name, protocols, suite, group, span<view uint8>(share).subspan(0, n), policy)
+        val bytes = span<view byte>(random)
+        size = tls_write_client_hello(dst, bytes.subspan(0, 32), bytes.subspan(32, quic_parameters == null ? 32 as usize : 0 as usize), name, protocols, suite, group, span<view byte>(share).subspan(0, n), policy, quic_parameters)
     }
     if (size == 0) {
         secure_zero(storage)
         if (!ok) discard state.fail(tls_internal_error)
         return 0
     }
-    unsafe { sha256(span<uint8>(state.binding), span<view uint8>(dst.data, size)) }
+    unsafe { sha256(span<byte>(state.binding), span<view byte>(dst.data, size)) }
     state.phase = tls_phase.server_hello
     state.group = group
     state.suite = suite
     return size
 }
 
-private fun finish_client_exchange(state: mut tls_state, client: span<view uint8>, server: span<view uint8>, storage: span<view uint8>): bool {
-    if (state.phase != tls_phase.server_hello) return state.fail(tls_unexpected_message)
+private fun finish_client_exchange(state: mut tls_state, client: span<view byte>, server: span<view byte>, storage: span<view byte>, psk: span<view byte>): bool {
+    if (!state.waiting_for_server_hello() || (state.phase == tls_phase.retry_server_hello && tls_is_hello_retry(server))) return state.fail(tls_unexpected_message)
     val selected = tls_read_server_hello(server)
     if (!selected.valid || selected.group != state.group || selected.suite != state.suite || !state.matches_binding(client)) return state.fail(tls_illegal_parameter)
-    val layout = tls13_hybrid_layout(selected.group)
+    val layout = tls_share_layout(selected.group)
     if (storage.length != layout.scalar_size + layout.dk_size) return state.fail(tls_internal_error)
     val share = server.subspan(selected.share.start, selected.share.length)
-    var shared: uint8[80] = {}
-    val n = layout.scalar_size + 32
-    val status = tls13_hybrid_finish(selected.group, span<uint8>(shared).subspan(0, n), storage.subspan(0, layout.scalar_size), storage.subspan(layout.scalar_size, layout.dk_size), share)
+    var shared: byte[80] = {}
+    val n = tls_shared_size(layout)
+    val output = span<byte>(shared).subspan(0, n)
+    val key = storage.subspan(0, layout.scalar_size)
+    val status = layout.dk_size == 0 ? ecdhe_agree(selected.group, output, key, share) : tls13_hybrid_finish(selected.group, output, key, storage.subspan(layout.scalar_size, layout.dk_size), share)
     var ok = false
-    if (status == hybrid_status.success) ok = tls_start_handshake(state, client, server, span<view uint8>(shared).subspan(0, n), false)
+    if (status == hybrid_status.success) ok = tls_start_handshake(state, client, server, span<view byte>(shared).subspan(0, n), false, psk)
     else if (status == hybrid_status.illegal_parameter) discard state.fail(tls_illegal_parameter)
     else discard state.fail(tls_internal_error)
-    secure_zero(span<uint8>(shared))
+    secure_zero(span<byte>(shared))
     return ok
 }
 
 /** Consumes the exact private storage from tls_begin_client and erases it on every return path. */
-nodiscard fun tls_accept_server_hello(state: mut tls_state, client: span<view uint8>, server: span<view uint8>, storage: span<uint8>): bool {
+nodiscard fun tls_accept_server_hello(state: mut tls_state, client: span<view byte>, server: span<view byte>, storage: span<byte>): bool {
+    return tls_accept_server_hello(state, client, server, storage, client.subspan(0, 0))
+}
+
+nodiscard fun tls_accept_server_hello(state: mut tls_state, client: span<view byte>, server: span<view byte>, storage: span<byte>, psk: span<view byte>): bool {
     var ok = false
-    unsafe { ok = finish_client_exchange(state, client, server, span<view uint8>(storage.data, storage.length)) }
+    unsafe { ok = finish_client_exchange(state, client, server, span<view byte>(storage.data, storage.length), psk) }
     secure_zero(storage)
     return ok
 }
@@ -96,38 +124,47 @@ nodiscard fun tls_accept_server_hello(state: mut tls_state, client: span<view ui
  * header. Fresh ephemeral keys and the combined secret are erased before return. On success
  * handshake traffic keys are active. Send the ServerHello itself in a plaintext record.
  */
-nodiscard fun tls_reply_server_hello(state: mut tls_state, dst: span<uint8>, client: span<view uint8>, suite: uint16, group: uint16): usize {
+nodiscard fun tls_reply_server_hello(state: mut tls_state, dst: span<byte>, client: span<view byte>, suite: uint16, group: uint16): usize {
+    return tls_reply_server_hello(state, dst, client, suite, group, client.subspan(0, 0))
+}
+
+nodiscard fun tls_reply_server_hello(state: mut tls_state, dst: span<byte>, client: span<view byte>, suite: uint16, group: uint16, psk: span<view byte>): usize {
     if (state.phase != tls_phase.initial) return 0
     val offer = tls_read_client_hello(client, suite, group)
     if (!offer.valid) {
         discard state.fail(tls_handshake_failure)
         return 0
     }
-    val layout = tls13_hybrid_layout(group)
-    var random: uint8[32] = {}
-    var coins: uint8[32] = {}
-    var key: uint8[48] = {}
-    var share: uint8[1665] = {}
-    var shared: uint8[80] = {}
+    val layout = tls_share_layout(group)
+    var random: byte[32] = {}
+    var coins: byte[32] = {}
+    var key: byte[48] = {}
+    var share: byte[1665] = {}
+    var shared: byte[80] = {}
     val size = layout.point_size + layout.ct_size
-    val n = layout.scalar_size + 32
+    val n = tls_shared_size(layout)
     var result = hybrid_status.internal_error
-    if (secure_random(span<uint8>(random)) && secure_random(span<uint8>(coins)) && fresh_scalar(group, span<uint8>(key).subspan(0, layout.scalar_size))) {
-        result = tls13_hybrid_server_share(group, span<uint8>(share).subspan(0, size), span<uint8>(shared).subspan(0, n), span<view uint8>(key).subspan(0, layout.scalar_size), client.subspan(offer.share.start, offer.share.length), span<view uint8>(coins))
+    if (secure_random(span<byte>(random)) && (layout.dk_size == 0 || secure_random(span<byte>(coins))) && fresh_scalar(group, span<byte>(key).subspan(0, layout.scalar_size))) {
+        val public_key = span<byte>(share).subspan(0, size)
+        val output = span<byte>(shared).subspan(0, n)
+        val scalar = span<view byte>(key).subspan(0, layout.scalar_size)
+        val peer = client.subspan(offer.share.start, offer.share.length)
+        if (layout.dk_size != 0) result = tls13_hybrid_server_share(group, public_key, output, scalar, peer, span<view byte>(coins))
+        else if (ecdhe_share(group, public_key, scalar)) result = ecdhe_agree(group, output, scalar, peer)
     }
-    secure_zero(span<uint8>(key))
-    secure_zero(span<uint8>(coins))
+    secure_zero(span<byte>(key))
+    secure_zero(span<byte>(coins))
     var count: usize = 0
     if (result == hybrid_status.success) {
         val session = client.subspan(offer.session_id.start, offer.session_id.length)
-        count = tls_write_server_hello(dst, span<view uint8>(random), session, suite, group, span<view uint8>(share).subspan(0, size))
+        count = tls_write_server_hello(dst, span<view byte>(random), session, suite, group, span<view byte>(share).subspan(0, size), psk.length != 0)
         if (count != 0) {
             unsafe {
-                if (!tls_start_handshake(state, client, span<view uint8>(dst.data, count), span<view uint8>(shared).subspan(0, n), true)) count = 0
+                if (!tls_start_handshake(state, client, span<view byte>(dst.data, count), span<view byte>(shared).subspan(0, n), true, psk)) count = 0
             }
         }
     }
-    secure_zero(span<uint8>(shared))
+    secure_zero(span<byte>(shared))
     if (result != hybrid_status.success) {
         if (result == hybrid_status.illegal_parameter) discard state.fail(tls_illegal_parameter)
         else discard state.fail(tls_internal_error)
@@ -140,7 +177,7 @@ nodiscard fun tls_reply_server_hello(state: mut tls_state, dst: span<uint8>, cli
  * secret key. ML-DSA uses fresh hedging randomness and an empty context. Other signing devices
  * can use tls_signature_input, tls_write_certificate_verify and tls_commit_certificate_verify.
  */
-nodiscard fun tls_sign_server(state: mut tls_state, dst: span<uint8>, spki: span<view uint8>, scheme: uint16, key: span<view uint8>): usize {
+nodiscard fun tls_sign_server(state: mut tls_state, dst: span<byte>, spki: span<view byte>, scheme: uint16, key: span<view byte>): usize {
     if (!state.serving || state.phase != tls_phase.certificate_verify || (state.signatures & tls_signature_bit(scheme)) == 0) return 0
     var size: usize = 0
     if (scheme == 0x0807 && key.length == 32) size = 64
@@ -148,24 +185,24 @@ nodiscard fun tls_sign_server(state: mut tls_state, dst: span<uint8>, spki: span
     if (scheme == 0x0905 && key.length == 4032) size = 3309
     if (scheme == 0x0906 && key.length == 4896) size = 4627
     if (size == 0 || dst.length < size + 8 || !state.matches_binding(spki)) return 0
-    var input: uint8[146] = {}
-    val n = tls_signature_input(state, span<uint8>(input))
+    var input: byte[146] = {}
+    val n = tls_signature_input(state, span<byte>(input))
     if (n == 0) return 0
-    val data = span<view uint8>(input).subspan(0, n)
-    var signature: uint8[4627] = {}
-    val out = span<uint8>(signature).subspan(0, size)
+    val data = span<view byte>(input).subspan(0, n)
+    var signature: byte[4627] = {}
+    val out = span<byte>(signature).subspan(0, size)
     var ok = false
     if (scheme == 0x0807) ok = ed25519_sign(out, key, data)
     else {
-        var random: uint8[32] = {}
-        if (secure_random(span<uint8>(random))) ok = mldsa_sign(out, key, data, data.subspan(0, 0), span<view uint8>(random))
-        secure_zero(span<uint8>(random))
+        var random: byte[32] = {}
+        if (secure_random(span<byte>(random))) ok = mldsa_sign(out, key, data, data.subspan(0, 0), span<view byte>(random))
+        secure_zero(span<byte>(random))
     }
     if (!ok) return 0
-    val length = tls_write_certificate_verify(dst, scheme, span<view uint8>(signature).subspan(0, size))
+    val length = tls_write_certificate_verify(dst, scheme, span<view byte>(signature).subspan(0, size))
     if (length == 0) return 0
     unsafe {
-        if (!tls_commit_certificate_verify(state, spki, span<view uint8>(dst.data, length))) return 0
+        if (!tls_commit_certificate_verify(state, spki, span<view byte>(dst.data, length))) return 0
     }
     return length
 }

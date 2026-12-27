@@ -1,6 +1,7 @@
 // jvav:target desktop
 namespace std.network
 
+import std.memory.buffer
 import std.concurrency.async
 import std.network.worker
 import std.network.tcp.events
@@ -8,20 +9,26 @@ import std.cryptography
 import std.network.hostname
 import std.network.tcp
 
-private fun address_bytes<Parts...>(width: usize, components: Parts...): crypto_bytes {
-    val data = crypto_bytes.create(Parts.length * width)
+private inline fun address_bytes<Parts...>(width: usize, components: Parts...): byte[] {
+    // The valid ranges are 0xff and 0xffff. Test the combined high
+    // bits before allocating, including the sign bit of negative inputs.
+    var bits = 0
+    for (part in components) bits |= part
+    if ((bits as uint32) > (width == 1 ? 255 : 65535) as uint32) throw network_error.invalid_host
+    val data = byte[](Parts.length * width)
+    val bytes = data.writable
     var pos: usize = 0
     for (part in components) {
-        if (part < 0 || part > (width == 1 ? 255 : 65535)) throw network_error.invalid_host
         if (width == 2) {
-            data.writable[pos] = (part >> 8) as uint8
+            bytes[pos] = (part >> 8) as byte
             pos += 1
         }
-        data.writable[pos] = part as uint8
+        bytes[pos] = part as byte
         pos += 1
     }
     return data
 }
+
 
 /** Octets in written order. Components are checked before narrowing. */
 class ipv4 : ip_address {

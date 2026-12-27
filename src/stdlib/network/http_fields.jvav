@@ -1,0 +1,170 @@
+// jvav:target desktop
+namespace std.network
+
+import std.collections
+import std.memory
+import std.memory.buffer
+import std.text.ascii
+import std.text
+import std.text.encoding
+import std.io
+
+// Fields common to the two binary HTTP mappings. Preserve ordering and
+// duplicates. Pseudo-fields cannot appear after any regular field.
+class message_fields {
+    mut var credentials = false
+    mut var forwarded_early = false
+    mut var method = ""
+    mut var target = ""
+    mut var scheme = ""
+    mut var authority = ""
+    mut var status = ""
+    mut var length: usize = usize.max_value
+    val regular: network_buffer = network_buffer.create(65536)
+
+    fun accept(fields: vector<http_field_pair>, request: bool, trailers: bool): bool {
+        var pseudo = !trailers
+        var host = ""
+        val cookies = network_buffer.create(65536)
+        var cookie = false
+        for (field in fields) {
+            val name = field.name
+            val value = field.value
+            if (name.empty()) return false
+            if (!value.empty() && (value[0] == 32 || value[0] == 9 || value.as_bytes()[value.size() - 1] == 32 || value.as_bytes()[value.size() - 1] == 9)) return false
+            for (var i: usize = 0; i < value.size(); i += 1) {
+                if ((value[i] < 32 && value[i] != 9) || value[i] == 127) return false
+            }
+            if (name[0] == 58) {
+                if (!pseudo || value.empty()) return false
+                if (!request && name == ":status" && this.status.empty()) this.status = value
+                else if (!request) return false
+                else if (name == ":method" && this.method.empty()) this.method = value
+                else if (name == ":path" && this.target.empty()) this.target = value
+                else if (name == ":scheme" && this.scheme.empty()) this.scheme = value
+                else if (name == ":authority" && this.authority.empty()) this.authority = value
+                else return false
+                continue
+            }
+            pseudo = false
+            for (var i: usize = 0; i < name.size(); i += 1) {
+                if (is_upper(name[i] as int) || !http_token(name[i] as int)) return false
+            }
+            if (name == "connection" || name == "upgrade" || name == "keep-alive" || name == "transfer-encoding" || name == "proxy-connection") return false
+            if (name == "te" && (!request || !http_equal(value, "trailers"))) return false
+            if (name == "authorization" || name == "proxy-authorization" || name == "cookie") this.credentials = true
+            if (name == "early-data") {
+                if (!request || trailers) return false
+                this.forwarded_early = true
+            }
+            if (name == "cookie" && !trailers) {
+                if (cookie && !cookies.append("; ".as_bytes())) return false
+                if (!cookies.append(field.value_bytes.bytes)) return false
+                cookie = true
+                continue
+            }
+            if (name == "host") {
+                if (trailers || !host.empty() || value.empty()) return false
+                host = value
+            }
+            if (name == "content-length") {
+                if (trailers || this.length != usize.max_value || value.empty()) return false
+                var n: usize = 0
+                for (var i: usize = 0; i < value.size(); i += 1) {
+                    if (!is_digit(value[i] as int) || n > 99999999999999999) return false
+                    n = n * 10 + (value[i] as usize - 48)
+                }
+                this.length = n
+            }
+            if (!trailers && (!this.regular.append(field.name_bytes.bytes) || !this.regular.append(": ".as_bytes()) || !this.regular.append(field.value_bytes.bytes) || !this.regular.append("\r\n".as_bytes()))) return false
+        }
+        if (trailers) return true
+        if (cookie && (!this.regular.append("cookie: ".as_bytes()) || !this.regular.append(cookies.bytes().bytes) || !this.regular.append("\r\n".as_bytes()))) return false
+        if (!request) {
+            val code = this.code()
+            if (code < 100 || code > 599 || code == 101) return false
+            if (code < 200 || code == 204) return this.length == usize.max_value
+            return code != 205 || this.length == 0 || this.length == usize.max_value
+        }
+        val explicit_authority = !this.authority.empty()
+        if (!explicit_authority) this.authority = host
+        else if (host.empty()) {
+            if (!this.regular.append(("host: " + this.authority + "\r\n").as_bytes())) return false
+        }
+        if (this.method.empty() || this.authority.empty()) return false
+        val prefix = http_equal(this.scheme, "https") ? "https://" : "http://"
+        val origin = try? http_url.parse(prefix + this.authority + "/")
+        if (origin == null || origin!!.authority != this.authority) return false
+        if (!host.empty() && !http_equal(this.authority, host)) {
+            val given = try? http_url.parse(prefix + host + "/")
+            if (given == null || given!!.authority != host || !http_equal(origin!!.host, given!!.host) || origin!!.port != given!!.port) return false
+        }
+        for (var i: usize = 0; i < this.method.size(); i += 1) if (!http_token(this.method.as_bytes()[i] as int)) return false
+        if (this.method == "CONNECT") return explicit_authority && this.scheme.empty() && this.target.empty() && this.authority.as_bytes()[this.authority.size() - 1] != 93 && this.authority.index_of(":") < this.authority.size()
+        if (!http_equal(this.scheme, "http") && !http_equal(this.scheme, "https")) return false
+        return (!this.target.empty() && this.target.as_bytes()[0] == 47 && valid_request_target(this.target)) || (this.method == "OPTIONS" && this.target == "*")
+    }
+
+    // HEAD and 304 can report the length of the selected representation.
+    // Reject excess DATA before exposing it to a streaming reader.
+    fun valid_body(method: string, received: usize, complete: bool): bool {
+        if (!this.status.empty()) {
+            val code = this.code()
+            if (method == "HEAD" || code == 204 || code == 205 || code == 304) return received == 0
+        }
+        if (this.length == usize.max_value) return true
+        return complete ? received == this.length : received <= this.length
+    }
+
+    fun code(): int {
+        val text = this.status
+        if (text.size() != 3) return 0
+        var n = 0
+        for (var i: usize = 0; i < 3; i += 1) {
+            if (!is_digit(text[i] as int)) return 0
+            n = n * 10 + (text[i] as int - 48)
+        }
+        return n
+    }
+
+    fun context(body: byte[], early: bool = false): http_context {
+        val split = this.target.index_of("?")
+        var query = ""
+        if (split < this.target.size()) query = string(this.target.slice(split + 1, this.target.size()))
+        return http_context(server_request(this.method, string(this.target.slice(0, split)), query, this.regular.bytes(), body, early || this.forwarded_early))
+    }
+}
+
+// Reuse the checked request/response encoder to keep the field policies of
+// all versions aligned. Framing and routing fields are encoded separately.
+fun binary_fields(head: byte[], target: http_url?, method: string): vector<http_field_pair> {
+    val fields = vector<http_field_pair>()
+    val text = head.as_string()
+    var start = text.index_of("\r\n") + 2
+    if (target == null) fields.push_back(http_field_pair(":status", string(text.slice(9, 12))))
+    else {
+        fields.push_back(http_field_pair(":method", method))
+        fields.push_back(http_field_pair(":scheme", target!!.secure ? "https" : "http"))
+        fields.push_back(http_field_pair(":authority", target!!.authority))
+        fields.push_back(http_field_pair(":path", target!!.target))
+    }
+    while (start + 2 < text.size()) {
+        var end = start
+        while (end < text.size() && text[end] != 58) end += 1
+        if (end >= text.size()) throw network_error.invalid_header
+        val key = encode_utf8(text.slice(start, end))
+        for (var i: usize = 0; i < key.size(); i += 1) key.writable[i] = to_lower(key.bytes[i] as int) as byte
+        val name = key.as_string()
+        start = end + 1
+        while (start < text.size() && (text[start] == 32 || text[start] == 9)) start += 1
+        end = start
+        while (end < text.size() && text[end] != 13) end += 1
+        var until = end
+        while (until > start && (text.as_bytes()[until - 1] == 32 || text.as_bytes()[until - 1] == 9)) until -= 1
+        if (name != "connection" && name != "host" && name != "keep-alive" && name != "proxy-connection" && name != "upgrade") {
+            fields.push_back(http_field_pair(name, string(text.slice(start, until))))
+        }
+        start = end + 2
+    }
+    return fields
+}

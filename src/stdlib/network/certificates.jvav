@@ -1,6 +1,8 @@
 // jvav:target desktop
 namespace std.network
 
+import std.memory.buffer
+import std.text.encoding
 import std.cryptography
 import std.network.host
 import std.network.wire
@@ -21,14 +23,14 @@ fun certificate_error(status: x509_status): network_error {
 
 // Distribution bundles can include human-readable descriptions between PEM blocks.
 // Accept that format only at the configured system path. Application bundles stay strict.
-private fun system_certificates(path: string_view): crypto_bytes {
+private fun system_certificates(path: string_view): byte[] {
     if (path.empty()) throw network_error.unknown_authority
     val mapped = try file.open(path)
     val data = as_bytes(mapped.bytes)
     val src = data.bytes
-    val begin = crypto_bytes.from_utf8("-----BEGIN CERTIFICATE-----")
-    val end = crypto_bytes.from_utf8("-----END CERTIFICATE-----")
-    val der = crypto_bytes.create(data.size())
+    val begin = encode_utf8("-----BEGIN CERTIFICATE-----")
+    val end = encode_utf8("-----END CERTIFICATE-----")
+    val der = byte[](data.size())
     var pos: usize = 0
     var start = src.length
     var used: usize = 0
@@ -46,28 +48,28 @@ private fun system_certificates(path: string_view): crypto_bytes {
         while (pos < src.length && (src[pos] == 10 || src[pos] == 13)) pos += 1
     }
     if (used == 0 || start != src.length) throw network_error.invalid_certificate
-    return crypto_bytes.copy_from(der.bytes.subspan(0, used))
+    return copy_of(der.bytes.subspan(0, used))
 }
 
 /** A leaf-first certificate chain or a separate, caller-trusted bundle of CA certificates. */
 class certificates {
-    val der: crypto_bytes
+    val der: byte[]
 
     nodiscard static fun from_pem<T>(pem: T): certificates {
         val input = as_bytes(pem)
-        val decoded = crypto_bytes.create(input.size())
+        val decoded = byte[](input.size())
         val size = x509_decode_pem(decoded.writable, input.bytes)
         if (size == 0) throw network_error.invalid_certificate
-        return certificates(crypto_bytes.copy_from(decoded.bytes.subspan(0, size)))
+        return certificates(copy_of(decoded.bytes.subspan(0, size)))
     }
 
-    nodiscard static fun from_der(data: crypto_bytes): certificates {
+    nodiscard static fun from_der(data: byte[]): certificates {
         var reader = wire_reader(data.bytes, 0, data.size(), true)
         while (reader.remaining() != 0) {
             if (der_expect(reader, 48).length == 0) throw network_error.invalid_certificate
         }
         if (!reader.done() || data.size() == 0) throw network_error.invalid_certificate
-        return certificates(crypto_bytes.copy_from(data.bytes))
+        return certificates(copy_of(data.bytes))
     }
 
     /** Reads a PEM or DER file into independent storage. */
@@ -87,7 +89,7 @@ class certificates {
     nodiscard fun verify(host: string_view, roots: certificates): bool {
         val ip = numeric_address(host)
         var name = ip
-        if (ip.size() == 0) name = crypto_bytes.from_utf8(host)
+        if (ip.size() == 0) name = encode_utf8(host)
         val now = unix_seconds()
         if (now < 0) return false
         return x509_verify_chain(this.der.bytes, roots.der.bytes, name.bytes, ip.size() != 0, now) == x509_status.success

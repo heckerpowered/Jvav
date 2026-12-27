@@ -1,6 +1,9 @@
 // jvav:target desktop
 namespace std.network
 
+import std.memory
+import std.memory.buffer
+import std.text.encoding
 import std.concurrency.async
 import std.network.tls
 import std.network.tcp
@@ -8,43 +11,57 @@ import std.network.host
 import std.cryptography.primitives.x509
 import std.cryptography
 
-class client_flight(val ip: crypto_bytes, val name: crypto_bytes, val client: crypto_bytes, val keys: crypto_bytes, val size: usize)
+class client_flight(val ip: byte[], val name: byte[], val client: byte[], val keys: secret_bytes, val size: usize) {
+    fun retry(state: mut tls_state, first: span<view byte>, message: byte[]): byte[] {
+        val dst = byte[](this.size + message.size())
+        val n = tls_echo_cookie(state, dst.writable, first, message.bytes)
+        return copy_of(dst.bytes.subspan(0, n))
+    }
+}
 
-private fun begin_client(state: mut tls_state, host: string_view, options: tls_options, protocols: crypto_bytes): client_flight {
+fun begin_client(state: mut tls_state, host: string_view, options: tls_options, protocols: byte[], quic_parameters: byte[]? = null): client_flight {
     val ip = numeric_address(host)
-    var name = crypto_bytes.create(0)
-    if (ip.size() == 0) name = crypto_bytes.from_utf8(host)
-    val client = crypto_bytes.create(4096)
-    val keys = crypto_bytes.create(tls_client_private_size(options.group))
+    var name = byte[](0)
+    if (ip.size() == 0) name = encode_utf8(host)
+    val client = byte[](4096)
+    val keys = secret_bytes.create(tls_client_private_size(options.group))
     var policy = tls_signature_policy.supported
     if (options.require_ml_dsa) policy = tls_signature_policy.mldsa_only
-    val n = tls_begin_client(state, client.writable, keys.writable, name.bytes, protocols.bytes, options.suite, options.group, policy)
+    val n = tls_begin_client(state, client.writable, keys.writable, name.bytes, protocols.bytes, options.suite, options.group, policy, quic_parameters)
     return client_flight(ip, name, client, keys, n)
 }
 
-private fun verify_server(io: tls_transport, state: mut tls_state, flight: client_flight, options: tls_options, message: crypto_bytes, chain: crypto_bytes): crypto_bytes {
+private fun verify_server(io: tls_transport, state: mut tls_state, flight: client_flight, options: tls_options, message: byte[], chain: byte[]): byte[] {
     var reference = flight.name
     if (flight.ip.size() != 0) reference = flight.ip
     val now = unix_seconds()
-    if (now < 0) { discard io.fail(network_error.certificate_time); return crypto_bytes.create(0) }
+    if (now < 0) { discard io.fail(network_error.certificate_time); return byte[](0) }
     val identity = tls_accept_certificate(state, message.bytes, chain.writable, options.roots.der.bytes, reference.bytes, flight.ip.size() != 0, now)
-    if (identity.status != x509_status.success) { discard io.fail(certificate_error(identity.status)); return crypto_bytes.create(0) }
-    return crypto_bytes.copy_from(chain.bytes.subspan(identity.spki.start, identity.spki.length))
+    if (identity.status != x509_status.success) { discard io.fail(certificate_error(identity.status)); return byte[](0) }
+    return copy_of(chain.bytes.subspan(identity.spki.start, identity.spki.length))
 }
 
-private fun client_handshake(io: mut tls_transport, state: mut tls_state, host: string_view, options: tls_options, protocols: crypto_bytes): bool {
+private fun client_handshake(io: mut tls_transport, state: mut tls_state, host: string_view, options: tls_options, protocols: byte[]): bool {
     val flight = begin_client(state, host, options, protocols)
-    val client = flight.client
-    val n = flight.size
+    var client = flight.client
+    var n = flight.size
     if (!io.send_message(state, client, n, true)) return false
+    var server = io.next(state)
+    if (tls_is_hello_retry(server.bytes)) {
+        client = flight.retry(state, client.bytes.subspan(0, n), server)
+        n = client.size()
+        if (n == 0 || !io.send_message(state, client, n, true)) return false
+        server = io.next(state)
+    }
     val hello = client.bytes.subspan(0, n)
-    val server = io.next(state)
     if (!tls_accept_server_hello(state, hello, server.bytes, flight.keys.writable)) return false
     val extensions = io.next(state)
     val selected = tls_commit_extensions(state, hello, extensions.bytes)
     if (!selected.valid) return false
+    val choice = selected.protocol
+    io.negotiated_h2 = choice.length == 2 && extensions.bytes[choice.start] == 104 && extensions.bytes[choice.start + 1] == 50
     val message = io.next(state)
-    val chain = crypto_bytes.create(tls_certificate_size(message.bytes))
+    val chain = byte[](tls_certificate_size(message.bytes))
     val key = verify_server(io, state, flight, options, message, chain)
     if (io.error != network_error.none) return false
     val cv = io.next(state)
@@ -54,19 +71,27 @@ private fun client_handshake(io: mut tls_transport, state: mut tls_state, host: 
     return io.send(tls_send_finished(state, io.record.writable))
 }
 
-private async fun handshake_async(stream: tls_stream, host: string, options: tls_options, protocols: crypto_bytes): awaitable<bool> {
+private async fun handshake_async(stream: tls_stream, host: string, options: tls_options, protocols: byte[]): awaitable<bool> {
     val io = stream.transport
     val flight = begin_client(stream.state, host, options, protocols)
-    val client = flight.client
-    val n = flight.size
+    var client = flight.client
+    var n = flight.size
     if (!await send_tls_message(stream, client, n, true)) return false
-    val server = await next_tls_fragment(stream)
+    var server = await next_tls_fragment(stream)
+    if (tls_is_hello_retry(server.bytes)) {
+        client = flight.retry(stream.state, client.bytes.subspan(0, n), server)
+        n = client.size()
+        if (n == 0 || !await send_tls_message(stream, client, n, true)) return false
+        server = await next_tls_fragment(stream)
+    }
     if (!tls_accept_server_hello(stream.state, client.bytes.subspan(0, n), server.bytes, flight.keys.writable)) return false
     val extensions = await next_tls_fragment(stream)
     val selected = tls_commit_extensions(stream.state, client.bytes.subspan(0, n), extensions.bytes)
     if (!selected.valid) return false
+    val choice = selected.protocol
+    io.negotiated_h2 = choice.length == 2 && extensions.bytes[choice.start] == 104 && extensions.bytes[choice.start + 1] == 50
     val message = await next_tls_fragment(stream)
-    val chain = crypto_bytes.create(tls_certificate_size(message.bytes))
+    val chain = byte[](tls_certificate_size(message.bytes))
     val key = verify_server(io, stream.state, flight, options, message, chain)
     if (io.error != network_error.none) return false
     val cv = await next_tls_fragment(stream)
@@ -76,7 +101,7 @@ private async fun handshake_async(stream: tls_stream, host: string, options: tls
     return await send_tls_record(io, tls_send_finished(stream.state, io.record.writable))
 }
 
-private async fun start_client(socket: tcp_socket, host: string, options: tls_options, protocols: crypto_bytes): awaitable<tls_stream> {
+private async fun start_client(socket: tcp_socket, host: string, options: tls_options, protocols: byte[]): awaitable<tls_stream> {
     if (!socket.is_open()) throw network_error.connect_failed
     val stream = tls_stream(tls_transport.create(socket), tls_init())
     val ok = await handshake_async(stream, host, options, protocols)
@@ -85,7 +110,7 @@ private async fun start_client(socket: tcp_socket, host: string, options: tls_op
 
 private async fun connect_client(host: string, port: int, options: tls_options): awaitable<tls_stream> {
     val socket = await connect_tcp_async(host, port)
-    return await start_client(socket, host, options, crypto_bytes.create(0))
+    return await start_client(socket, host, options, byte[](0))
 }
 
 fun finish_connection(io: mut tls_transport, state: mut tls_state, ok: bool): tls_stream {
@@ -106,8 +131,8 @@ class tls_client {
     nodiscard static fun connect_async(host: string_view, port: int, options: tls_options): awaitable<tls_stream> =
         connect_client(string(host), port, tls_options(options.roots, options.group, options.suite, options.require_ml_dsa))
     nodiscard static fun authenticate_async(socket: tcp_socket, host: string_view, options: tls_options): awaitable<tls_stream> =
-        start_client(socket, string(host), tls_options(options.roots, options.group, options.suite, options.require_ml_dsa), crypto_bytes.create(0))
-    nodiscard static fun start_async(socket: tcp_socket, host: string, options: tls_options, protocols: crypto_bytes): awaitable<tls_stream> =
+        start_client(socket, string(host), tls_options(options.roots, options.group, options.suite, options.require_ml_dsa), byte[](0))
+    nodiscard static fun start_async(socket: tcp_socket, host: string, options: tls_options, protocols: byte[]): awaitable<tls_stream> =
         start_client(socket, host, options, protocols)
 
     nodiscard static fun connect(host: string_view, port: int = 443): tls_stream {
@@ -122,10 +147,10 @@ class tls_client {
 
     /** Takes ownership of the connected socket, including on failure. Use the intended service identity. */
     nodiscard static fun authenticate(socket: tcp_socket, host: string_view, options: tls_options): tls_stream {
-        return try start(socket, host, options, crypto_bytes.create(0))
+        return try start(socket, host, options, byte[](0))
     }
 
-    nodiscard static fun start(socket: tcp_socket, host: string_view, options: tls_options, protocols: crypto_bytes): tls_stream {
+    nodiscard static fun start(socket: tcp_socket, host: string_view, options: tls_options, protocols: byte[]): tls_stream {
         if (!socket.is_open()) throw network_error.connect_failed
         val io = tls_transport.create(socket)
         var state = tls_init()

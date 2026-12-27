@@ -11,7 +11,7 @@ fun dns_socket_timeout(error: int): bool = error == would_block
 /** Datagram reads on these targets return the copied length. One extra receive byte detects truncation. */
 fun dns_socket_truncated(error: int): bool = false
 
-private unsafe fun datagram_exchange(fd: uintptr, peer: span<uint8>, response: span<uint8>, query: span<view uint8>, timeout_ms: int): isize {
+private unsafe fun datagram_exchange(fd: uintptr, peer: span<byte>, response: span<byte>, query: span<view byte>, timeout_ms: int): isize {
     // timeval consists of 64-bit seconds and a microsecond field. On little-endian Darwin
     // the upper four bytes of the second slot are padding. All supported POSIX ABIs are 64-bit.
     var interval: int64[2] = {(timeout_ms / 1000) as int64, (timeout_ms % 1000) as int64 * 1000}
@@ -31,7 +31,7 @@ private unsafe fun datagram_exchange(fd: uintptr, peer: span<uint8>, response: s
 }
 
 /** Sends and receives a single datagram on a fresh connected socket. Returns a byte count or negative errno. */
-fun dns_datagram(peer: span<uint8>, response: span<uint8>, query: span<view uint8>, timeout_ms: int): isize {
+fun dns_datagram(peer: span<byte>, response: span<byte>, query: span<view byte>, timeout_ms: int): isize {
     var family: usize = 2
     if (peer.length == 28) family = inet6_family as usize
     unsafe {

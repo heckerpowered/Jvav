@@ -1,0 +1,60 @@
+import std.io
+import std.memory.buffer
+import std.network
+import std.system
+
+// Exchange QPACK instructions and field sections with an independent
+// encoder/decoder. No uncompressed fields cross the subprocess boundary.
+private fun number(): usize {
+    val bytes = byte[](4)
+    read_exactly(stdin(), bytes)
+    return quic_input(bytes).number(4)
+}
+
+private fun read_block(): byte[] {
+    val count = number()
+    if (count > 131072) throw network_error.limit_exceeded
+    val bytes = byte[](count)
+    if (count != 0) read_exactly(stdin(), bytes)
+    return bytes
+}
+
+private fun send_block(out: quic_output, bytes: byte[]) {
+    out.number(bytes.size(), 4)
+    out.put(bytes)
+}
+
+fun main(): int {
+    val capacity = number()
+    val blocked = number()
+    val decoder = qpack_decoder(capacity)
+    val encoder = qpack_encoder(capacity, blocked)
+    while (true) {
+        val id = number()
+        val previous = field_reader(read_block())
+        encoder.receive(previous)
+        if (previous.pos != previous.data.size()) return 1
+        if (id == 4294967295) return 0
+        val instructions = field_reader(read_block())
+        val section = qpack_section(read_block())
+        // Deliver HEADERS ahead of the encoder stream, then unblock.
+        var fields = section.decode(decoder.table)
+        val waiting = fields == null
+        val before = decoder.table.count
+        decoder.receive(instructions)
+        if (instructions.pos != instructions.data.size()) return 2
+        if (waiting) fields = section.decode(decoder.table)
+        if (fields == null) return 3
+        val feedback = field_writer()
+        if (decoder.table.count != before) feedback.integer(0, 63, decoder.table.count - before)
+        if (section.required != 0) feedback.integer(128, 127, id)
+        val encoded = encoder.encode(id, fields!!)
+        val out = quic_output()
+        out.number(waiting ? 1 as usize : 0 as usize, 1)
+        send_block(out, feedback.data.bytes())
+        send_block(out, encoded.instructions)
+        send_block(out, encoded.block)
+        write(stdout(), out.bytes())
+        if (!stdout().flush()) return 4
+    }
+}

@@ -1,0 +1,74 @@
+// jvav:target desktop
+namespace std.network
+
+// RFC 9000 sections 14.3 and 14.4, RFC 8899 sections 5 and 6.3.
+// Sizes are UDP payload bytes. The handshake establishes the base size.
+// Probe only when there is useful data to send, never as a keepalive.
+class quic_mtu {
+    private mut var confirmed: usize = 1200
+    private mut var ceiling: usize = 0
+    private mut var target: usize = 0
+    private mut var attempts = 0
+    private mut var pending = usize.max_value
+    private mut var next_us: int64 = 0
+    private mut var timeout_us: int64 = 0
+
+    val maximum: usize get() = this.confirmed
+
+    // The first attempt tests the path's configured ceiling. If it
+    // repeatedly fails, bisect the remaining interval to within 32 bytes.
+    fun candidate(now: int64, peer_limit: usize, ipv6: bool): usize {
+        if (this.pending != usize.max_value) {
+            if (now < this.timeout_us) return 0
+            this.lost(this.pending, now)
+        }
+        if (now < this.next_us) return 0
+        if (this.target == 0) {
+            val local: usize = ipv6 ? 1452 : 1472
+            this.ceiling = peer_limit < local ? peer_limit : local
+            this.target = this.ceiling
+        }
+        return this.target > this.confirmed ? this.target : 0
+    }
+
+    fun sent(number: usize, now: int64, rtt_us: int64, pto_us: int64) {
+        this.pending = number
+        this.attempts += 1
+        this.next_us = now + rtt_us
+        val timeout = 3 * pto_us
+        this.timeout_us = now + (timeout > 16000000 ? timeout : 16000000)
+    }
+
+    fun confirm(ack: quic_ack, now: int64) {
+        if (this.pending == usize.max_value || !ack.contains(this.pending)) return
+        this.confirmed = this.target
+        this.advance(now)
+    }
+
+    fun lost(number: usize, now: int64) {
+        if (this.pending != number) return
+        this.pending = usize.max_value
+        if (this.attempts < 3) return
+        this.ceiling = this.target - 1
+        this.advance(now)
+    }
+
+    private fun advance(now: int64) {
+        this.pending = usize.max_value
+        this.attempts = 0
+        if (this.ceiling <= this.confirmed + 32) {
+            this.target = 0
+            this.next_us = now + 600000000
+            return
+        }
+        this.target = (this.ceiling + this.confirmed + 1) / 2
+    }
+
+    // Repacketize immediately after a large data loss or a local
+    // message-too-long error. Delayed ACKs cannot restore the old size.
+    fun reduce(now: int64) {
+        this.confirmed = 1200
+        this.ceiling = 1200
+        this.advance(now)
+    }
+}

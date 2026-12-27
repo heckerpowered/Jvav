@@ -1,18 +1,17 @@
 namespace std.network.tls
 
 import std.memory
+import std.memory.buffer
 import std.network.wire
 import std.cryptography.primitives.der
 
-/** Selected protocol is a range in the EncryptedExtensions message. An empty range indicates no ALPN. */
-struct tls_extension_selection {
-    var valid: bool
-    var acknowledged_name: bool
-    var protocol: wire_range
-}
+/** Selected protocol is a range in EncryptedExtensions. An empty range
+ * indicates no ALPN. When invalid, rejected_protocol distinguishes a
+ * well-formed but unoffered protocol from malformed extension data. */
+struct tls_extension_selection(var valid: bool, var acknowledged_name: bool, var protocol: wire_range, var early: bool, var rejected_protocol: bool = false)
 
 /** Writes EncryptedExtensions. Supply a single raw ALPN identifier or an empty span to omit it. */
-nodiscard fun tls_write_extensions(dst: span<uint8>, acknowledge_name: bool, protocol: span<view uint8>): usize {
+nodiscard fun tls_write_extensions(dst: span<byte>, acknowledge_name: bool, protocol: span<view byte>, quic_parameters: byte[]? = null, early: bool = false): usize {
     if (protocol.length > 255) return 0
     var w = wire_writer(dst, 0, true)
     tls_message_begin(w, tls_encrypted_extensions)
@@ -27,13 +26,22 @@ nodiscard fun tls_write_extensions(dst: span<uint8>, acknowledge_name: bool, pro
         w.vector(protocol, 1)
         w.finish(entry, 2)
     }
+    if (early) {
+        if (quic_parameters == null) return 0
+        w.u16(42)
+        w.u16(0)
+    }
+    if (quic_parameters != null) {
+        w.u16(57)
+        w.vector(quic_parameters!!.bytes, 2)
+    }
     w.finish(extensions, 2)
     return tls_message_end(w)
 }
 
 /** Checks EncryptedExtensions against the original SNI and ALPN offer. Unsolicited selections are rejected. */
-nodiscard fun tls_read_extensions(message: span<view uint8>, offered_name: bool, protocols: span<view uint8>): tls_extension_selection {
-    var result = tls_extension_selection(false, false, wire_range(0, 0))
+nodiscard fun tls_read_extensions(message: span<view byte>, offered_name: bool, protocols: span<view byte>, quic: bool = false, allow_early: bool = false): tls_extension_selection {
+    var result = tls_extension_selection(false, false, wire_range(0, 0), false)
     if (!tls_message_valid(message, tls_encrypted_extensions)) return result
     var r = wire_reader(message, 4, message.length, true)
     val extensions = r.vector(2)
@@ -50,8 +58,17 @@ nodiscard fun tls_read_extensions(message: span<view uint8>, offered_name: bool,
             val names = body.vector(2)
             var names_reader = wire_reader(message, names.start, names.end(), true)
             val name = names_reader.vector(1)
-            if (!names_reader.done() || !tls_protocol_offered(protocols, message.subspan(name.start, name.length))) return result
+            if (!names_reader.done() || !body.done() || name.length == 0) return result
+            if (!tls_protocol_offered(protocols, message.subspan(name.start, name.length))) {
+                result.rejected_protocol = true
+                return result
+            }
             result.protocol = name
+        } else if (kind == 42 && quic && allow_early) {
+            result.early = true
+        } else if (kind == 57 && quic) {
+            // RFC 9001 transport parameters are parsed by the QUIC endpoint.
+            discard body.take(data.length)
         } else if (kind == 10) {
             val groups = body.vector(2)
             if (groups.length == 0 || groups.length % 2 != 0) return result
@@ -66,7 +83,7 @@ nodiscard fun tls_read_extensions(message: span<view uint8>, offered_name: bool,
  * Encodes a leaf-first sequence of concatenated DER certificates as a server Certificate.
  * Includes an empty request context and no per-entry extensions. Input and output are disjoint.
  */
-nodiscard fun tls_write_certificate(dst: span<uint8>, chain: span<view uint8>): usize {
+nodiscard fun tls_write_certificate(dst: span<byte>, chain: span<view byte>): usize {
     if (chain.length == 0) return 0
     var r = wire_reader(chain, 0, chain.length, true)
     var w = wire_writer(dst, 0, true)
@@ -86,7 +103,7 @@ nodiscard fun tls_write_certificate(dst: span<uint8>, chain: span<view uint8>): 
 }
 
 /** Checks the entire server Certificate framing and returns required DER storage in bytes, or zero. */
-nodiscard fun tls_certificate_size(message: span<view uint8>): usize {
+nodiscard fun tls_certificate_size(message: span<view byte>): usize {
     if (!tls_message_valid(message, tls_certificate)) return 0
     var r = wire_reader(message, 4, message.length, true)
     if (r.u8() != 0) return 0
@@ -113,7 +130,7 @@ nodiscard fun tls_certificate_size(message: span<view uint8>): usize {
  * Each CertificateEntry must contain exactly one DER SEQUENCE. This profile requests no
  * certificate extensions. Zero leaves the destination unchanged. Trust is checked separately.
  */
-nodiscard fun tls_read_certificate(dst: span<uint8>, message: span<view uint8>): usize {
+nodiscard fun tls_read_certificate(dst: span<byte>, message: span<view byte>): usize {
     val size = tls_certificate_size(message)
     if (size == 0 || dst.length < size) return 0
     var entries = wire_reader(message, 8, message.length, true)
@@ -141,7 +158,7 @@ fun tls_signature_bit(scheme: uint16): uint32 {
 }
 
 /** Reads a SignatureScheme vector body and keeps only the supported algorithms. */
-fun tls_signature_mask(list: span<view uint8>): uint32 {
+fun tls_signature_mask(list: span<view byte>): uint32 {
     if (list.length % 2 != 0) return 0
     var mask: uint32 = 0
     var r = wire_reader(list, 0, list.length, true)
@@ -150,7 +167,7 @@ fun tls_signature_mask(list: span<view uint8>): uint32 {
 }
 
 /** Encodes a CertificateVerify signature. The signer must sign the exact input from tls_signature_input. */
-nodiscard fun tls_write_certificate_verify(dst: span<uint8>, scheme: uint16, signature: span<view uint8>): usize {
+nodiscard fun tls_write_certificate_verify(dst: span<byte>, scheme: uint16, signature: span<view byte>): usize {
     if (signature.length == 0 || (tls_signature_bit(scheme) & 8191) == 0) return 0
     var w = wire_writer(dst, 0, true)
     tls_message_begin(w, tls_certificate_verify)

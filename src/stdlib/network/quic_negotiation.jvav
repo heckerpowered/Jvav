@@ -1,0 +1,171 @@
+// jvav:target desktop
+namespace std.network
+
+import std.cryptography
+import std.collections
+import std.cryptography.primitives.aes_gcm
+import std.cryptography.primitives.random
+import std.memory
+import std.memory.buffer
+import std.network.wire
+import std.text.encoding
+import std.time
+
+// Only the version-independent part of a long header may be interpreted
+// before selecting a version. In particular, do not impose v1 CID limits.
+class quic_long_header(val first: usize, val version: usize, val dst: byte[], val src: byte[], val payload: usize) {
+    static fun read(data: byte[]): quic_long_header {
+        val r = quic_input(data)
+        val first = r.number(1)
+        if (first < 128) throw network_error.protocol_error
+        val version = r.number(4)
+        val dst = r.take(r.number(1))
+        val src = r.take(r.number(1))
+        return quic_long_header(first, version, dst, src, r.offset)
+    }
+
+    fun write(out: quic_output) {
+        out.number(this.first, 1)
+        out.number(this.version, 4)
+        out.number(this.dst.size(), 1)
+        out.put(this.dst)
+        out.number(this.src.size(), 1)
+        out.put(this.src)
+    }
+}
+
+fun quic_versions(h: quic_long_header): byte[] {
+    if (h.version == 0 || h.version == 1) throw network_error.protocol_error
+    val random = byte[](5)
+    if (!secure_random(random.writable)) throw network_error.handshake_failed
+    val out = quic_output()
+    quic_long_header(random.bytes[0] as usize | 192, 0, h.src, h.dst, 0).write(out)
+    out.number(1, 4)
+    // Reserved version to exercise clients' unknown-version handling.
+    for (var i: usize = 1; i < 5; i += 1) out.number((random.bytes[i] as usize & 240) | 10, 1)
+    return out.bytes()
+}
+
+// RFC 9001 section 5.8. The public v1 integrity constants protect Retry
+// packets. Address tokens use a separate secret local to each listener.
+fun quic_retry_tag(original: byte[], packet: byte[]): byte[] {
+    val key = hex_encoding.decode("be0c690b9f66575a1d766b54e368c84e")
+    val nonce = hex_encoding.decode("461599d35d632bf2239825bb")
+    val pseudo = quic_output()
+    pseudo.number(original.size(), 1)
+    pseudo.put(original)
+    pseudo.put(packet)
+    val tag = byte[](16)
+    if (!aes_gcm_seal(tag.writable, key.bytes, nonce.bytes, pseudo.bytes().bytes, "".as_bytes())) throw network_error.handshake_failed
+    return tag
+}
+
+class quic_address_token(val address: string, val value: byte[], val expires: instant)
+
+// A future connection may use a different UDP port. NEW_TOKEN uses
+// single-use random handles bound to the IP on this listener. The length
+// distinguishes them from encrypted, port-bound Retry tokens.
+class quic_retry_tokens {
+    private val unused = vector<quic_address_token>()
+
+    fun offer(address: string, now: instant = instant.now()): byte[] {
+        val value = byte[](32)
+        if (!secure_random(value.writable)) throw network_error.handshake_failed
+        if (this.unused.size() >= 256) discard this.unused.remove_at(0)
+        this.unused.push_back(quic_address_token(address, value, now + seconds(120)))
+        val frame = quic_output()
+        frame.integer(7)
+        frame.vector(value)
+        return frame.bytes()
+    }
+
+    fun redeem(address: string, value: byte[], now: instant = instant.now()): bool {
+        if (value.size() != 32) return false
+        var i = this.unused.size()
+        while (i != 0) {
+            i -= 1
+            val token = this.unused[i]
+            if (now >= token.expires) { discard this.unused.remove_at(i); continue }
+            if (address != token.address || !token.value.fixed_time_equals(value)) continue
+            discard this.unused.remove_at(i)
+            return true
+        }
+        return false
+    }
+
+    private val key = secret_bytes.create(16)
+    private val epoch = instant.now()
+
+    quic_retry_tokens() {
+        if (!secure_random(this.key.writable)) throw network_error.handshake_failed
+    }
+
+    private fun binding(address: string_view, port: int, client: byte[], retry: byte[]): byte[] {
+        val out = quic_output()
+        out.vector(encode_utf8(address))
+        out.number(port as usize, 2)
+        out.vector(client)
+        out.vector(retry)
+        return out.bytes()
+    }
+
+    fun issue(address: string_view, port: int, original: byte[], client: byte[]): byte[] {
+        val retry = quic_cid()
+        val bound = this.binding(address, port, client, retry)
+        val nonce = byte[](12)
+        if (!secure_random(nonce.writable)) throw network_error.handshake_failed
+        val body = quic_output()
+        body.number((instant.now() - this.epoch).milliseconds as usize, 8)
+        body.put(original)
+        val sealed = byte[](body.size + 16)
+        if (!aes_gcm_seal(sealed.writable, this.key.bytes, nonce.bytes, bound.bytes, body.bytes().bytes)) throw network_error.handshake_failed
+        val out = quic_output()
+        quic_long_header(240, 1, client, retry, 0).write(out)
+        out.put(nonce)
+        out.put(sealed)
+        out.put(quic_retry_tag(original, out.bytes()))
+        return out.bytes()
+    }
+
+    fun is_retry(token: byte[]): bool = token.size() >= 44 && token.size() <= 56
+
+    fun validate(address: string_view, port: int, client: byte[], retry: byte[], token: byte[]): byte[]? {
+        if (!this.is_retry(token)) return null
+        val bound = this.binding(address, port, client, retry)
+        val plain = byte[](token.size() - 28)
+        if (!aes_gcm_open(plain.writable, this.key.bytes, token.bytes.subspan(0, 12), bound.bytes, token.bytes.subspan(12, token.size() - 12))) return null
+        val input = quic_input(plain)
+        val stamp = input.number(8)
+        val now = (instant.now() - this.epoch).milliseconds as usize
+        if (stamp > now || now - stamp > 10000) return null
+        return input.take(input.remaining)
+    }
+}
+
+// Return true if the datagram is a Retry, Version Negotiation or unknown
+// version packet and must not enter the protected packet parser.
+fun quic_negotiate(c: quic_connection, data: byte[]): bool {
+    if (data.size() == 0 || data.bytes[0] < 128) return false
+    val h = try? quic_long_header.read(data)
+    if (h == null) return true
+    val header = h!!
+    if (header.version == 1 && header.first < 240) return false
+    if (c.server != null || c.initial.expected != 0 || c.retry_id != null || c.ready || !wire_equal(header.dst.bytes, c.local_id.bytes)) return true
+    if (header.version == 0) {
+        if (!wire_equal(header.src.bytes, c.original.bytes)) return true
+        val versions = quic_input(data)
+        versions.offset = header.payload
+        if (versions.remaining == 0 || versions.remaining % 4 != 0) return true
+        while (versions.remaining != 0) if (versions.number(4) == 1) return true
+        c.closed = true
+        throw network_error.connect_failed
+    }
+    if (header.version != 1 || header.src.size() > 20 || wire_equal(header.src.bytes, c.original.bytes)) return true
+    if (data.size() <= header.payload + 16) return true
+    val end = data.size() - 16
+    val tag = quic_retry_tag(c.original, copy_of(data.bytes.subspan(0, end)))
+    if (!tag.fixed_time_equals(copy_of(data.bytes.subspan(end, 16)))) return true
+    val token = copy_of(data.bytes.subspan(header.payload, end - header.payload))
+    c.retry(header.src, token)
+    return true
+}

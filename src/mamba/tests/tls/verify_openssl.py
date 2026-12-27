@@ -182,7 +182,7 @@ def check(lib, openssl, directory):
     schemes = pki.run('list', '-tls-signature-algorithms').decode().strip().lower().split(':')
     root = pki.issue('Jvav interop CA', ca=True)
     suites = pki.run('ciphers', '-s', '-tls1_3', '-ciphersuites', ':'.join(SUITES.values())).decode().strip().split(':')
-    for suite, group, algorithm, scheme in [(0x1301, 0x11ec, 'Ed25519', 0x0807), (0x1302, 0x11ed, 'P-384', 0x0503), (0x1303, 0x11eb, 'RSA', 0x0804), (0x1304, 0x11ec, 'Ed25519', 0x0807), (0x1305, 0x11ec, 'Ed25519', 0x0807)]:
+    for suite, group, algorithm, scheme in [(0x1301, 0x11ec, 'Ed25519', 0x0807), (0x1302, 0x11ed, 'P-384', 0x0503), (0x1303, 0x11eb, 'RSA', 0x0804), (0x1304, 0x11ec, 'Ed25519', 0x0807), (0x1305, 0x11ec, 'Ed25519', 0x0807), (0x1301, 0x0017, 'Ed25519', 0x0807), (0x1302, 0x0018, 'Ed25519', 0x0807), (0x1303, 0x001d, 'Ed25519', 0x0807)]:
         if SUITES[suite] not in suites and suite in (0x1304, 0x1305):
             print('OpenSSL does not advertise', SUITES[suite], 'skipping this TLS interop pair')
             continue

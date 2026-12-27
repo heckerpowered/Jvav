@@ -1,4 +1,8 @@
 import std.network
+import std.memory.buffer
+import std.network.websocket
+import std.text
+import std.text.encoding
 
 fun main(): int {
     val base = "http://127.0.0.1:TEST_PORT"
@@ -19,7 +23,7 @@ fun main(): int {
     if ((try http.get_string(base + "/chunks")) != "你好") return 6
     if ((try http.post_string(base, "你好", "text/plain")) != "received") return 7
     val head = try http.send(http_request.create("HEAD", base))
-    if (head.status_line != "HTTP/1.1 200 " || head.body.size() != 0) return 8
+    if (head.status_line != "HTTP/1.1 200 " || head.body.length != 0) return 8
     try {
         discard http.get(base + "/short")
         return 9
@@ -32,5 +36,55 @@ fun main(): int {
         discard http.get(base + "/bad")
         return 11
     } catch (network_error.invalid_response) {}
+    val large = http.get(base + "/long")
+    if (large.header("X-Long") != repeat("a", 8184) || large.header("X-After") != "done" || large.text() != "ok") return 12
+    val streamed = http_url.parse(base + "/many").get_stream()
+    if (streamed.header("X-First") != "first" || streamed.header("X-Last") != "last") return 13
+    streamed.body_stream.close()
+    try { discard http.get(base + "/line-limit"); return 14 } catch (network_error.limit_exceeded) {}
+    try { discard http.get(base + "/total-limit"); return 15 } catch (network_error.limit_exceeded) {}
+
+    val input = http_input.create(64)
+    if (input.line.size() != 8192 || input.fields.size() != 65536) return 16
+    val key = "dGhlIHNhbXBsZSBub25jZQ=="
+    val upgrade = "HTTP/1.1 101 OK\r\nUpgrade: Other, WebSocket\r\nConnection: keep-alive,  Upgrade\t\r\n"
+    val accept = "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"
+    if (!check_upgrade(upgrade + accept + "\r\n", key)) return 17
+    if (check_upgrade(upgrade + accept + accept + "\r\n", key)) return 18
+    if (check_upgrade(upgrade + "Sec-WebSocket-Protocol: other\r\n" + accept + "\r\n", key)) return 19
+    if (check_upgrade(upgrade + "bad\r\n" + accept + "\r\n", key)) return 20
+    if (!check_upgrade(upgrade + accept + "\r\nbad", key)) return 21
+    return check_http_boundaries()
+}
+
+private fun check_http_boundaries(): int {
+    val head = request_head()
+    if (!head.start("GET /item HTTP/1.1".as_bytes()) || head.method != "GET" || head.path != "/item" || !head.query.empty()) return 22
+    if (!head.start("GET /a%2Fb?q=x?y HTTP/1.1".as_bytes()) || head.path != "/a%2Fb" || head.query != "q=x?y") return 23
+    if (head.start("GET /%xx HTTP/1.1".as_bytes()) || head.start("GET / HTTP/1.0".as_bytes())) return 24
+    val bad = encode_utf8("GET / HTTP/1.1")
+    bad.writable[13] = 255
+    try { discard head.start(bad.bytes); return 25 } catch (encoding_error.invalid_unicode) {}
+
+    val wire = "HTTP/1.1 200 OK\r\nX-List: one\r\nX-List: two\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n"
+    val input = http_input.create(64)
+    for (var i: usize = 0; i < wire.size(); i += 1) {
+        input.data = encode_utf8(wire.slice(i, i + 1))
+        input.cursor = 0
+        input.end = 1
+        if (!input.consume(false) || input.cursor != 1) return 26
+    }
+    if (!input.complete()) return 27
+    val response = input.response()
+    if (response.text() != "hi" || response.header("x-list") != "one" || http_list_field(response.headers, "x-list") != "one, two") return 28
+
+    val broken = http_input.create(64)
+    broken.data = encode_utf8("HTTP/1.1 200 OK\r\nX: a\nb")
+    broken.end = broken.data.size()
+    if (broken.consume(false) || broken.error != network_error.invalid_response || broken.cursor != broken.end - 1) return 29
+    val large = http_input.create(64)
+    large.data = encode_utf8(repeat("a", 8194))
+    large.end = large.data.size()
+    if (large.consume(false) || large.error != network_error.limit_exceeded || large.cursor != 8193) return 30
     return 0
 }

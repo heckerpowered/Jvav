@@ -1,6 +1,7 @@
 // jvav:target desktop
 namespace std.network
 
+import std.memory.buffer
 import std.io.file
 import std.concurrency.async
 import std.network.tcp
@@ -12,7 +13,7 @@ import std.cryptography.primitives.x509
 /** A reusable server identity. Each accepted connection has an independent TLS state. */
 class tls_server {
     val chain: certificates
-    val key: crypto_bytes
+    val key: secret_bytes
     val scheme: uint16
     var group: uint16
     var suite: uint16
@@ -35,14 +36,14 @@ class tls_server {
     nodiscard static fun from_ed25519_files(chain_path: string_view, seed_path: string_view): tls_server {
         val chain = try certificates.load(chain_path)
         val seed = try file.open(seed_path)
-        return try create(chain, ed25519(as_bytes(seed.bytes)))
+        return try create(chain, ed25519(secret_bytes.copy_from(seed.bytes)))
     }
 
     /** Loads a chain and the raw 32-byte seed for its ML-DSA signing key. */
     nodiscard static fun from_ml_dsa_files(chain_path: string_view, seed_path: string_view, algorithm: ml_dsa_algorithm = ml_dsa_algorithm.ml_dsa_65): tls_server {
         val chain = try certificates.load(chain_path)
         val seed = try file.open(seed_path)
-        val key = try ml_dsa.from_seed(as_bytes(seed.bytes), algorithm)
+        val key = try ml_dsa.from_seed(secret_bytes.copy_from(seed.bytes), algorithm)
         return try create(chain, key)
     }
 
@@ -88,27 +89,34 @@ class tls_listener {
     }
 }
 
-class server_identity(val message: crypto_bytes, val size: usize, val key: crypto_bytes)
+class server_identity(val message: byte[], val size: usize, val key: byte[])
 
 private fun prepare_identity(server: tls_server, io: tls_transport, state: mut tls_state): server_identity? {
     val chain = server.chain.der
     if (chain.size() > 262144 - 88) { discard io.fail(network_error.limit_exceeded); return null }
-    val message = crypto_bytes.create(chain.size() + 88)
+    val message = byte[](chain.size() + 88)
     val n = tls_write_certificate(message.writable, chain.bytes)
-    val scratch = crypto_bytes.create(chain.size())
+    val scratch = byte[](chain.size())
     val id = tls_commit_local_certificate(state, message.bytes.subspan(0, n), scratch.writable)
     if (id.status != x509_status.success) { discard io.fail(network_error.invalid_certificate); return null }
-    return server_identity(message, n, crypto_bytes.copy_from(scratch.bytes.subspan(id.spki.start, id.spki.length)))
+    return server_identity(message, n, copy_of(scratch.bytes.subspan(id.spki.start, id.spki.length)))
 }
 
 private fun server_handshake(server: tls_server, io: mut tls_transport, state: mut tls_state): bool {
-    val client = io.next(state)
+    var client = io.next(state)
     if (client.size() == 0) return false
-    val hello = crypto_bytes.create(4096)
+    val hello = byte[](4096)
+    val retry = tls_write_hello_retry(state, hello.writable, client.bytes, server.suite, server.group)
+    if (retry != 0) {
+        if (!io.send_message(state, hello, retry, true)) return false
+        val first = client
+        client = io.next(state)
+        if (!tls_accept_retry_client_hello(state, first.bytes, client.bytes)) return false
+    }
     val size = tls_reply_server_hello(state, hello.writable, client.bytes, server.suite, server.group)
     if (!io.send_message(state, hello, size, true)) return false
-    val out = crypto_bytes.create(5120)
-    val ext = tls_write_extensions(out.writable, false, crypto_bytes.create(0).bytes)
+    val out = byte[](5120)
+    val ext = tls_write_extensions(out.writable, false, byte[](0).bytes)
     if (!tls_commit_extensions(state, client.bytes, out.bytes.subspan(0, ext)).valid) return false
     if (!io.send_message(state, out, ext, false)) return false
     val identity = prepare_identity(server, io, state)
@@ -128,22 +136,39 @@ private async fun accept_tls(server: tls_server, listener: tcp_listener): awaita
     return await authenticate_server(server, socket)
 }
 
-private async fun authenticate_server(server: tls_server, socket: tcp_socket): awaitable<tls_stream> {
+async fun authenticate_server(server: tls_server, socket: tcp_socket, http: bool = false): awaitable<tls_stream> {
     if (!socket.is_open()) throw network_error.connect_failed
     val stream = tls_stream(tls_transport.create(socket), tls_init())
-    val ok = await server_handshake_async(server, stream)
+    val ok = await server_handshake_async(server, stream, http)
     return await finish_tls_async(stream, ok)
 }
 
-private async fun server_handshake_async(server: tls_server, stream: tls_stream): awaitable<bool> {
+private async fun server_handshake_async(server: tls_server, stream: tls_stream, http: bool): awaitable<bool> {
     val io = stream.transport
-    val client = await next_tls_fragment(stream)
+    var client = await next_tls_fragment(stream)
     if (client.size() == 0) return false
-    val hello = crypto_bytes.create(4096)
+    val hello = byte[](4096)
+    val retry = tls_write_hello_retry(stream.state, hello.writable, client.bytes, server.suite, server.group)
+    if (retry != 0) {
+        if (!await send_tls_message(stream, hello, retry, true)) return false
+        val first = client
+        client = await next_tls_fragment(stream)
+        if (!tls_accept_retry_client_hello(stream.state, first.bytes, client.bytes)) return false
+    }
     val size = tls_reply_server_hello(stream.state, hello.writable, client.bytes, server.suite, server.group)
     if (!await send_tls_message(stream, hello, size, true)) return false
-    val out = crypto_bytes.create(5120)
-    val ext = tls_write_extensions(out.writable, false, crypto_bytes.create(0).bytes)
+    val out = byte[](5120)
+    var protocol = byte[](0)
+    if (http) {
+        val offer = tls_read_client_hello(client.bytes, server.suite, server.group)
+        val names = client.bytes.subspan(offer.protocols.start, offer.protocols.length)
+        if (tls_protocol_offered(names, "h2".as_bytes())) {
+            protocol = "h2".to_utf8()
+            io.negotiated_h2 = true
+        } else if (tls_protocol_offered(names, "http/1.1".as_bytes())) protocol = "http/1.1".to_utf8()
+        else if (names.length != 0) return false
+    }
+    val ext = tls_write_extensions(out.writable, false, protocol.bytes)
     if (!tls_commit_extensions(stream.state, client.bytes, out.bytes.subspan(0, ext)).valid) return false
     if (!await send_tls_message(stream, out, ext, false)) return false
     val identity = prepare_identity(server, io, stream.state)

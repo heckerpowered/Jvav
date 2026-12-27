@@ -1,0 +1,72 @@
+// jvav:target desktop
+namespace std.network
+
+class quic_ecn_counts(val ect0: usize, val ect1: usize, val ce: usize)
+
+enum quic_ecn_state { testing, unknown, capable, failed }
+
+// RFC 9000 section 13.4.2 and appendix A.4. The remote counts are
+// cumulative for a packet number space. The trial is local to a path.
+class quic_ecn {
+    private mut var status = quic_ecn_state.testing
+    private mut var total: usize = 0
+    private mut var reported: usize = 0
+    private mut var congestion: usize = 0
+    private mut var watch_from: usize = 0
+    private mut var trials = 0
+    private mut var losses = 0
+
+    val marking: bool get() = this.status == quic_ecn_state.testing || this.status == quic_ecn_state.capable
+    val capable: bool get() = this.status == quic_ecn_state.capable
+
+    fun new_path(next: usize) {
+        this.status = quic_ecn_state.testing
+        this.watch_from = next
+        this.trials = 0
+        this.losses = 0
+    }
+
+    fun disable() { this.status = quic_ecn_state.failed }
+
+    fun sent() {
+        this.total += 1
+        if (this.status != quic_ecn_state.testing) return
+        this.trials += 1
+        if (this.trials == 10) this.status = quic_ecn_state.unknown
+    }
+
+    fun lost(number: usize) {
+        if (number < this.watch_from || this.status == quic_ecn_state.failed) return
+        this.losses += 1
+        if (this.losses == 10) this.disable()
+    }
+
+    // Called once per advancing ACK. An older ACK can release data but
+    // must not fail validation. Only ECT(0) is sent, so a positive ECT(1)
+    // count is invalid. Lost ACKs can leave gaps in the reported totals.
+    fun validate(ack: quic_ack, marked: usize): bool {
+        if (this.status == quic_ecn_state.failed || this.total == 0 || ack.largest < this.watch_from) return false
+        if (ack.ecn == null) {
+            if (marked != 0) this.disable()
+            return false
+        }
+        val feedback = ack.ecn!!
+        if (feedback.ect1 != 0 || feedback.ect0 < this.reported || feedback.ce < this.congestion ||
+            feedback.ect0 + feedback.ce > this.total || feedback.ect0 + feedback.ce < this.reported + this.congestion + marked) {
+            this.disable()
+            return false
+        }
+        val experienced = feedback.ce > this.congestion
+        if (marked != 0) {
+            // A route can start dropping marked datagrams after a successful
+            // trial. Keep watching, but exclude holes preceding this delivery
+            // and don't let an unmarked PTO probe clear the loss count.
+            this.watch_from = ack.largest + 1
+            this.losses = 0
+            if (feedback.ect0 > this.reported) this.status = quic_ecn_state.capable
+        }
+        this.reported = feedback.ect0
+        this.congestion = feedback.ce
+        return experienced && this.capable
+    }
+}

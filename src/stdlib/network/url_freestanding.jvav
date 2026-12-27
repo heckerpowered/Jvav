@@ -1,0 +1,17 @@
+// jvav:target freestanding
+namespace std.network
+
+import std.io
+
+/** URL values are available without a socket provider. */
+class http_url(val secure: bool, val host: string, val port: int, val authority: string, val target: string) {
+    fun to_string(): string = format_url(this)
+    operator /(base: http_url, part: string_view): http_url = append_segment(base, part)
+    operator /(base: http_url, part: int): http_url = append_segment(base, format(part))
+}
+
+fun https(host: string_view, port: int = 443, build: url_builder.() -> void): http_url =
+    http_url(true, url_host(host), port, url_authority(string(host), port, 443), make_target(build))
+
+fun http(host: string_view, port: int = 80, build: url_builder.() -> void): http_url =
+    http_url(false, url_host(host), port, url_authority(string(host), port, 80), make_target(build))

@@ -1,0 +1,52 @@
+import std.memory.buffer
+import std.io
+import std.io.filesystem
+import std.io.buffer
+import std.network
+import std.concurrency.async
+
+private fun read_prefix(target: http_url): bool {
+    val body = target.get_stream().body_stream
+    val prefix = byte[](1)
+    return body.read(prefix) == 1 && prefix.as_string() == "a"
+}
+
+async fun main(): awaitable<int> {
+    val base = http("127.0.0.1", port: TEST_PORT)
+    val url = (base / "file").to_string()
+    val name = "saved.bin"
+    http.download(url, name) { header("X-Source", "test") }
+    if (file.read_text(name) != "hello") return 1
+    if (http.upload(url, name).status_code != 201) return 2
+    await http.download_async(url, name)
+    val bytes = file.read_bytes(name)
+    if (bytes.length != 32769 || bytes.bytes[32768] != 255) return 3
+    if ((await http.upload_async(url, name)).text() != "ok") return 4
+    file.write_text(name, "keep")
+    try { await base.download_async(name); return 5 } catch (network_error.http_status) {}
+    try { base.download(name, limit: 2); return 6 } catch (network_error.limit_exceeded) {}
+    try { await base.download_async(name); return 7 } catch (network_error.unexpected_eof) {}
+    if (file.read_text(name) != "keep") return 8
+    val response = base.get_stream()
+    response.ensure_success()
+    val out = memory_buffer(100)
+    val result = transmit_to_end(out, response.body_stream)
+    response.body_stream.close()
+    if (result.error != 0 || result.bytes != 6 || out.read_to_end().as_string() != "stream") return 9
+    val pending = await base.get_stream_async()
+    val destination = memory_buffer(20)
+    if (await transmit_to_end_async(destination, pending.body_stream) != 5) return 10
+    await pending.body_stream.close_async()
+    if (destination.read_to_end().as_string() != "world") return 11
+    val saved = await base.get_bytes_async()
+    file.write_bytes(name, saved)
+    if (file.read_text(name) != "end") return 12
+    val early = await base.get_stream_async()
+    if (early.header("Content-Length") != "4") return 13
+    if (await (base / "continue").get_string_async() != "ok") return 14
+    if ((await early.body_stream.read_to_end_async()).as_string() != "tail") return 15
+    await early.body_stream.close_async()
+    if (!read_prefix(base)) return 16
+    if (await base.get_string_async() != "closed") return 17
+    return 0
+}

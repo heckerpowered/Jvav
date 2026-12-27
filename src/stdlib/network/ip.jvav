@@ -1,0 +1,77 @@
+// jvav:target network_values
+namespace std.network
+
+import std.memory
+import std.memory.buffer
+import std.io
+import std.detail.string_storage
+import std.network.tcp.device
+
+/** Failures from the hosted network APIs. A failed TLS connection is never reused. */
+enum network_error {
+    none,
+    invalid_host,
+    name_not_found,
+    dns_failed,
+    dns_timeout,
+    invalid_port,
+    connect_failed,
+    listen_failed,
+    invalid_certificate,
+    unknown_authority,
+    certificate_time,
+    identity_mismatch,
+    invalid_key,
+    handshake_failed,
+    authentication_failed,
+    protocol_error,
+    unexpected_eof,
+    read_failed,
+    write_failed,
+    closed,
+    close_failed,
+    limit_exceeded,
+    invalid_url,
+    invalid_header,
+    invalid_response,
+    http_status
+}
+
+/** An IPv4 or IPv6 address in network byte order. */
+class ip_address(val packed: byte[]) {
+    /** Parse numeric text without consulting DNS. */
+    static fun parse(text: string_view): ip_address {
+        val bytes = numeric_address(text)
+        if (bytes.size() == 0) throw network_error.invalid_host
+        return ip_address(bytes)
+    }
+
+    fun is_ipv6(): bool = this.packed.size() == 16
+
+    /** Returns a numeric address without a port. IPv6 uses eight hexadecimal groups. */
+    nodiscard fun to_string(): string {
+        val owner = this.packed
+        val bytes = owner.bytes
+        if (bytes.length == 4) return format(bytes[0] as int, ".", bytes[1] as int, ".", bytes[2] as int, ".", bytes[3] as int)
+        if (bytes.length != 16) throw network_error.invalid_host
+        // Eight groups of four hexadecimal digits with seven separators.
+        var result = ""
+        unsafe {
+            val out = span<byte>(jvav_string_storage(39, &result), 39)
+            val digits: string_view = "0123456789abcdef"
+            for (var i: usize = 0; i < 16; i += 1) {
+                val pos = 2 * i + i / 2
+                if (i != 0 && i % 2 == 0) out[pos - 1] = 58
+                out[pos] = digits[(bytes[i] >> 4) as usize] as byte
+                out[pos + 1] = digits[(bytes[i] & 15) as usize] as byte
+            }
+        }
+        return result
+    }
+}
+
+fun numeric_address(name: string_view): byte[] {
+    var bytes: byte[16] = {}
+    val size = parse_numeric_address(name, span<byte>(bytes))
+    return copy_of(span<view byte>(bytes).subspan(0, size))
+}

@@ -2,8 +2,16 @@
 namespace std.network.udp
 
 import std.network.tcp.device
+import std.system.windows.ws2ipdef
+
+struct udp_buffer(var length: uint32, var data: uintptr)
+struct udp_message(var name: uintptr, var name_length: int, var buffers: uintptr, var count: uint32, var control: udp_buffer, var flags: uint32)
+struct udp_traffic_class(var length: usize, var level: int, var kind: int, var value: uint32)
+using receive_message = extern "system" (uintptr, udp_message*, uint32*, void*, void*) -> int
 
 extern "system" import "ws2_32.dll" {
+    fun WSAIoctl(fd: uintptr, code: uint32, input: uint32*, input_length: uint32, output: receive_message*, output_length: uint32, returned: uint32*, operation: void*, callback: void*): int
+    fun WSASendMsg(fd: uintptr, message: udp_message*, flags: uint32, sent: uint32*, operation: void*, callback: void*): int
     fun sendto(fd: uintptr, data: view uint8*, count: int, flags: int, address: uint8*, length: int): int
     fun recvfrom(fd: uintptr, data: uint8*, count: int, flags: int, address: uint8*, length: int*): int
 }
@@ -37,6 +45,20 @@ unsafe fun udp_send(fd: uintptr, data: view uint8*, count: usize, peer: uint8*, 
     }
 }
 
+unsafe fun udp_send_ect0(fd: uintptr, data: view uint8*, count: usize, peer: uint8*, length: int): int {
+    unsafe {
+        val ipv6 = length == 28
+        var buffer = udp_buffer(count as uint32, data as uintptr)
+        // WSA_CMSG_LEN(sizeof(INT)) excludes trailing alignment padding.
+        var control = udp_traffic_class(20, ipv6 ? 41 : 0, ipv6 ? IPV6_ECN : IP_ECN, 2)
+        val ancillary = udp_buffer(sizeof(udp_traffic_class) as uint32, &control as uintptr)
+        var msg = udp_message(peer as uintptr, length, &buffer as uintptr, 1, ancillary, 0)
+        var n: uint32 = 0
+        if (WSASendMsg(fd, &msg, 0, &n, null, null) != 0) return WSAGetLastError()
+        return n as usize == count ? 0 : -1
+    }
+}
+
 unsafe fun udp_receive(fd: uintptr, data: uint8*, capacity: usize, peer: uint8*, size: int*): isize {
     unsafe {
         val n = recvfrom(fd, data, capacity as int, 0, peer, size)
@@ -44,5 +66,59 @@ unsafe fun udp_receive(fd: uintptr, data: uint8*, capacity: usize, peer: uint8*,
         val error = WSAGetLastError()
         if (error == 10040) return capacity as isize
         return -error as isize
+    }
+}
+
+fun udp_readable(handle: uintptr, timeout_ms: int): bool {
+    var fd = socket_poll(handle, 0x0100, 0)
+    unsafe { return WSAPoll(&fd, 1, timeout_ms) > 0 && (fd.revents as int & 0x0100) != 0 }
+}
+
+unsafe fun udp_prevent_fragmentation(fd: uintptr, ipv6: bool): bool {
+    var enabled = 1
+    unsafe {
+        if (ipv6 && setsockopt(fd, 41, IPV6_DONTFRAG, &enabled, 4) != 0) return false
+        val ipv4 = setsockopt(fd, 0, IP_DONTFRAGMENT, &enabled, 4)
+        return ipv6 || ipv4 == 0
+    }
+}
+
+// Winsock supplies WSARecvMsg through the socket's service provider.
+unsafe fun udp_collect_ecn(fd: uintptr, ipv6: bool): udp_ecn_receiver? {
+    var id: uint32[4] = {0xf689d7c8, 0x436b6f1f, 0x4fe5538a, 0x22c351e3}
+    var read: receive_message = null
+    var length: uint32 = 0
+    var enabled = 1
+    unsafe {
+        if (WSAIoctl(fd, 0xc8000006, &id[0], 16, &read, sizeof(uintptr) as uint32, &length, null, null) != 0 || read == null) return null
+        // The receive options IP_RECVECN and IPV6_RECVECN share their
+        // numeric values with the matching ancillary message types.
+        if (setsockopt(fd, ipv6 ? 41 : 0, ipv6 ? IPV6_ECN : IP_ECN, &enabled, 4) != 0) return null
+        if (ipv6) discard setsockopt(fd, 0, IP_ECN, &enabled, 4)
+    }
+    return udp_ecn_receiver(read)
+}
+
+class udp_ecn_receiver(private val read: receive_message) {
+    unsafe fun receive(fd: uintptr, data: uint8*, capacity: usize, peer: uint8*, size: int*, ecn: int*): isize {
+        unsafe {
+            var buffer = udp_buffer(capacity as uint32, data as uintptr)
+            var control = udp_traffic_class(0, 0, 0, 0)
+            val ancillary = udp_buffer(sizeof(udp_traffic_class) as uint32, &control as uintptr)
+            var msg = udp_message(peer as uintptr, *size, &buffer as uintptr, 1, ancillary, 0)
+            var n: uint32 = 0
+            val read = this.read
+            if (read(fd, &msg, &n, null, null) != 0) {
+                val error = WSAGetLastError()
+                if (error != 10040) return -error as isize
+                n = capacity as uint32
+            }
+            *size = msg.name_length
+            if (control.length <= 16 || control.length > msg.control.length as usize) return n as isize
+            if ((control.level == 0 && control.kind == IP_ECN) || (control.level == 41 && control.kind == IPV6_ECN)) {
+                *ecn = control.value as int & 3
+            }
+            return n as isize
+        }
     }
 }

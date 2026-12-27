@@ -1,0 +1,102 @@
+import std.network
+import std.network.tls
+import std.network.udp
+import std.memory.buffer
+import std.collections
+import std.cryptography
+import std.text.encoding
+import std.time
+import std.io
+
+private fun early(method: string, field: string = "", body: bool = false): h3_early_request? {
+    val url = http_url.parse("https://localhost/")
+    val request = http_request.create(method, url)
+    if (!field.empty()) request.add_header(field, "value")
+    if (body) request.set_body("body", "text/plain")
+    return h3_early_request.create(request, 1024, binary_fields(request.encode(url), url, method))
+}
+
+private fun eligible(): bool {
+    if (early("GET") == null || early("HEAD") == null || early("GET", "Accept") == null) return false
+    if (early("GET", "Authorization") != null || early("GET", "Cookie") != null || early("GET", "Proxy-Authorization") != null) return false
+    if (early("GET", "X-Custom") != null || early("GET", "", true) != null) return false
+    return early("POST") == null && early("PUT") == null && early("DELETE") == null
+}
+
+// Set distinct remembered limits. Reducing any one of the seven protected
+// parameters violates RFC 9000 section 7.4.1, even on a tiny request.
+private fun limits(previous: quic_limits, reduced: int) {
+    previous.local = reduced == 1 ? 399 : 400
+    previous.remote = reduced == 2 ? 499 : 500
+    previous.uni = reduced == 3 ? 599 : 600
+    previous.max_data = reduced == 4 ? 699 : 700
+    previous.bidi_count = reduced == 5 ? 9 : 10
+    previous.uni_count = reduced == 6 ? 10 : 11
+    previous.ids = reduced == 7 ? 2 : 3
+}
+
+private fun offered(socket: udp_socket, reduced: int = 0): quic_connection {
+    val id = quic_cid()
+    val c = quic_connection(socket, "127.0.0.1", 443, id, id, null, null)
+    val previous = quic_limits()
+    limits(previous, 0)
+    limits(c.session.limits, reduced)
+    previous.fields = 256
+    previous.capacity = 100
+    previous.blocked = 2
+    previous.settings = true
+    val expiry = instant.now() + seconds(60)
+    val ticket = quic_ticket(id, secret_bytes.create(32), byte[](0), 0, expiry, expiry, true, previous, tls_aes_128_gcm_sha256)
+    val request = early("GET")!!
+    if (!request.fits(ticket)) throw network_error.limit_exceeded
+    c.session.ticket = ticket
+    c.session.request = request
+    request.sent = true
+    c.application.next = 1
+    c.session.early_flight = quic_flight(c.application, hex_encoding.decode("0f000000"))
+    return c
+}
+
+private fun settings(socket: udp_socket, encoded: string_view, accept: bool): bool {
+    val c = offered(socket)
+    c.session.decide(c, true)
+    try { receive_h3(c, 3, 0, hex_encoding.decode(encoded), false) }
+    catch (network_error.protocol_error) { return !accept && c.application_error && c.close_code == 0x109 }
+    return accept && c.settings && c.session.previous == null
+}
+
+fun main(): int {
+    val socket = udp_socket.bind("127.0.0.1", 0)
+    if (!socket.is_open()) return 1
+    if (!eligible()) return 2
+    for (var reduced = 1; reduced <= 7; reduced += 1) {
+        val c = offered(socket, reduced)
+        try { c.session.decide(c, true); return 3 }
+        catch (network_error.protocol_error) { if (c.close_code != 10 || c.application_error) return 4 }
+    }
+    val rejected = offered(socket)
+    rejected.session.decide(rejected, false)
+    if (rejected.next_stream != 0 || rejected.session.accepted || rejected.session.request != null || rejected.session.early_flight != null) return 5
+    val ack = quic_ack(0, 0)
+    ack.ranges.push_back(quic_ack_range(0, 0))
+    try { rejected.confirm(rejected.application, ack); return 6 }
+    catch (network_error.protocol_error) { if (rejected.close_code != 10) return 7 }
+    // Reject a reduction or omission of any remembered non-default setting.
+    if (!settings(socket, "0004080140640702064100", true) || !settings(socket, "0004080140650703064101", true)) return 8
+    if (!settings(socket, "0004080140630702064100", false) || !settings(socket, "0004050702064100", false)) return 9
+    if (!settings(socket, "0004080140640701064100", false) || !settings(socket, "000406014064064100", false)) return 10
+    if (!settings(socket, "00040801406407020640ff", false) || !settings(socket, "0004050140640702", false)) return 11
+    val pending = offered(socket)
+    pending.session.decide(pending, true)
+    if (pending.next_stream != 4 || !pending.session.accepted) return 12
+    // A second request can cross the new peer SETTINGS after the handshake.
+    val fields = vector<http_field_pair>()
+    for (var i = 0; i < 5; i += 1) fields.push_back(http_field_pair("x-before-settings", "0123456789"))
+    try { discard encode_h3(pending, 4, fields, byte[](0)); return 13 }
+    catch (network_error.limit_exceeded) {}
+    receive_h3(pending, 3, 0, hex_encoding.decode("0004080140640702064200"), false)
+    if (encode_h3(pending, 4, fields, byte[](0)).size() == 0) return 14
+    discard socket.close()
+    println("QUIC early request policy, remembered limits, rejection and HTTP/3 settings transitions passed")
+    return 0
+}

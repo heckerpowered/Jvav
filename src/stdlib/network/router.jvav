@@ -1,19 +1,22 @@
 // jvav:target desktop
 namespace std.network
 
+import std.text.encoding
 import std.collections
 import std.concurrency.async
 import std.cryptography
 import std.io
+import std.memory.buffer
 import std.serialization.json
 import std.text
 
 /** A complete request. Path and query retain their original percent encoding.
- * The query excludes the question mark. Headers and body belong to this request. */
-class server_request(val method: string, val path: string, val query: string, private val fields: crypto_bytes, val body: crypto_bytes) {
+ * The query excludes the question mark. Headers and body belong to this request.
+ * early_data indicates a request partly delivered before the TLS handshake
+ * or marked by a forwarding intermediary. Treat that request as replayable. */
+class server_request(val method: string, val path: string, val query: string, private val fields: byte[], val body: byte[], val early_data: bool = false) {
     /** The first matching field, ignoring ASCII case. Absent fields yield an empty string. */
     fun header(name: string_view): string {
-        // The request decoder accepts ASCII fields only.
         try { return http_field(this.fields, name) }
         catch { return "" }
     }
@@ -29,14 +32,14 @@ private fun encode_reply<T>(value: T): string = json.encode(value)
  * it after the handler finishes, including any returned asynchronous work. */
 class http_context(val request: server_request) {
     val response = server_response()
-    fun text(value: string_view, status: int = 200) { this.response.send(status, "text/plain; charset=utf-8", crypto_bytes.from_utf8(value)) }
-    fun html(value: string_view, status: int = 200) { this.response.send(status, "text/html; charset=utf-8", crypto_bytes.from_utf8(value)) }
-    fun bytes(value: crypto_bytes, status: int = 200) { this.response.send(status, "application/octet-stream", value) }
+    fun text(value: string_view, status: int = 200) { this.response.send(status, "text/plain; charset=utf-8", encode_utf8(value)) }
+    fun html(value: string_view, status: int = 200) { this.response.send(status, "text/html; charset=utf-8", encode_utf8(value)) }
+    fun bytes(value: byte[], status: int = 200) { this.response.send(status, "application/octet-stream", value) }
     fun json<T>(value: T, status: int = 200) {
-        try { this.response.send(status, "application/json", crypto_bytes.from_utf8(encode_reply(value))) }
+        try { this.response.send(status, "application/json", encode_utf8(encode_reply(value))) }
         catch { this.response.invalid = true }
     }
-    fun no_content() { this.response.send(204, "", crypto_bytes.create(0)) }
+    fun no_content() { this.response.send(204, "", byte[](0)) }
     fun not_found() { this.text("Not Found", 404) }
 }
 
@@ -46,19 +49,20 @@ class server_response {
     private mut var selected = false
     friend(http_context) private mut var invalid = false
     private mut var code = 204
-    private mut var data: crypto_bytes = crypto_bytes.create(0)
+    private mut var data: byte[] = byte[](0)
+    private mut var advertised = false
 
     /** Framing, connection and content type headers are owned by the server. */
     fun header(name: string_view, value: string_view) {
-        if (!valid_http_field(name, value) || http_equal(name, "content-type") || name.size() > 8192 || value.size() > 8192 || this.fields.size() + name.size() + value.size() + 4 > 65536) {
+        if (!valid_http_field(name, value) || http_equal(name, "early-data") || http_equal(name, "content-type") || name.size() > 8192 || value.size() > 8192 || this.fields.size() + name.size() + value.size() + 4 > 65536) {
             this.invalid = true
             return
         }
-        try { this.fields = this.fields + name + ": " + value + http_crlf() }
-        catch { this.invalid = true }
+        if (http_equal(name, "alt-svc")) this.advertised = true
+        this.fields = format(this.fields, name, ": ", value, "\r\n")
     }
 
-    friend(http_context) private fun send(code: int, media: string, data: crypto_bytes) {
+    friend(http_context) private fun send(code: int, media: string, data: byte[]) {
         if (this.selected || code < 200 || code > 599 || ((code == 204 || code == 205 || code == 304) && data.size() != 0)) this.invalid = true
         this.selected = true
         this.code = code
@@ -66,28 +70,29 @@ class server_response {
         this.data = data
     }
 
-    friend(serve_requests, send_response) private static fun failure(code: int): server_response {
+    friend(serve_requests, send_response, answer_h2, answer_h3) private static fun failure(code: int): server_response {
         val result = server_response()
-        result.send(code, "text/plain; charset=utf-8", crypto_bytes.from_utf8(http_reason(code)))
+        result.send(code, "text/plain; charset=utf-8", encode_utf8(http_reason(code)))
         return result
     }
 
-    friend(send_response) private fun encode(close: bool): crypto_bytes {
+    friend(send_response, answer_h2, answer_h3) private fun encode(close: bool, h3_port: int = 0): byte[] {
         if (this.invalid) throw network_error.invalid_response
         val nl = http_crlf()
         val head = string_buffer()
         discard head.print("HTTP/1.1 ", this.code, " ", http_reason(this.code), nl, this.fields)
+        if (!this.advertised && h3_port != 0 && this.code != 421) discard head.print("Alt-Svc: h3=\":", h3_port, "\"; ma=86400", nl)
         if (close) discard head.print("Connection: close", nl)
         if (!this.media.empty()) discard head.print("Content-Type: ", this.media, nl)
         if (this.code != 204 && this.code != 304) discard head.print("Content-Length: ", this.data.size(), nl)
         discard head.print(nl)
-        return crypto_bytes.from_utf8(head.take())
+        return encode_utf8(head.take())
     }
 
-    friend(send_response) private fun content(): crypto_bytes = this.data
+    friend(send_response, answer_h2, answer_h3) private fun content(): byte[] = this.data
 }
 
-private fun http_reason(code: int): string {
+fun http_reason(code: int): string {
     if (code == 200) return "OK"
     if (code == 201) return "Created"
     if (code == 202) return "Accepted"
@@ -97,8 +102,10 @@ private fun http_reason(code: int): string {
     if (code == 405) return "Method Not Allowed"
     if (code == 413) return "Content Too Large"
     if (code == 414) return "URI Too Long"
-    if (code == 431) return "Request Header Fields Too Large"
     if (code == 417) return "Expectation Failed"
+    if (code == 421) return "Misdirected Request"
+    if (code == 425) return "Too Early"
+    if (code == 431) return "Request Header Fields Too Large"
     if (code == 500) return "Internal Server Error"
     return ""
 }
@@ -151,7 +158,7 @@ class http_router {
         this.sealed = true
     }
 
-    friend(dispatch_request) private fun dispatch(context: http_context): awaitable<void> {
+    friend(dispatch_request, answer_h2, answer_h3) private fun dispatch(context: http_context): awaitable<void> {
         val request = context.request
         val method = request.method == "HEAD" ? "GET" : request.method
         var allow = ""

@@ -3,6 +3,8 @@ namespace std.network.udp
 
 import std.network.tcp.device
 import std.system.posix
+import std.system.posix.types
+import std.system.posix.poll
 
 unsafe fun udp_open(peer: uint8*, length: int, handle: uintptr*, port: int*): int {
     val family = length == 28 ? inet6_family : 2
@@ -34,10 +36,75 @@ unsafe fun udp_send(fd: uintptr, data: view uint8*, count: usize, peer: uint8*, 
     }
 }
 
+// Attach IP_TOS or IPV6_TCLASS to this datagram only. A QUIC listener
+// shares its socket across many paths with independent ECN validation.
+struct udp_send_buffer(val data: uintptr, val size: usize)
+
+unsafe fun udp_send_ect0(fd: uintptr, data: view uint8*, count: usize, peer: uint8*, length: int): int {
+    unsafe {
+        var buffer = udp_send_buffer(data as uintptr, count)
+        val ipv6 = length == 28
+        var control = udp_traffic_class((class_header + 4) as udp_control_size, ipv6 ? 41 : 0, ipv6 ? class_message : 3, 2)
+        var msg = udp_message(peer as uintptr, length, &buffer as uintptr, 1, &control as uintptr, sizeof(udp_traffic_class) as udp_control_size, 0)
+        var n: isize = -4
+        while (n == -4) n = __syscall3(sendmsg_number, fd, &msg as uintptr, send_flags)
+        if (n < 0) return -n as int
+        return n as usize == count ? 0 : -1
+    }
+}
+
 unsafe fun udp_receive(fd: uintptr, data: uint8*, capacity: usize, peer: uint8*, size: int*): isize {
     unsafe {
         var n: isize = -4
         while (n == -4) n = __syscall6(recvfrom_number, fd, data as uintptr, capacity, 0, peer as uintptr, size as uintptr)
         return n
+    }
+}
+
+fun udp_readable(handle: uintptr, timeout_ms: int): bool {
+    var fd = pollfd(handle as int, 1, 0)
+    unsafe { return poll(&fd, 1, timeout_ms) > 0 && (fd.revents as int & POLLIN) != 0 }
+}
+
+unsafe fun udp_prevent_fragmentation(fd: uintptr, ipv6: bool): bool {
+    var value = no_fragment_value
+    unsafe {
+        if (ipv6 && __syscall6(setsockopt_number, fd, 41, ipv6_no_fragment, &value as uintptr, 4, 0) != 0) return false
+        // IPv6 sockets can also carry mapped IPv4 traffic. Darwin uses
+        // the IPv6 setting for both, Linux has a separate IPv4 option.
+        val ipv4 = __syscall6(setsockopt_number, fd, 0, ipv4_no_fragment, &value as uintptr, 4, 0)
+        return ipv6 || ipv4 == 0
+    }
+}
+
+unsafe fun udp_collect_ecn(fd: uintptr, ipv6: bool): udp_ecn_receiver? {
+    var enabled = 1
+    unsafe {
+        val level: usize = ipv6 ? 41 : 0
+        if (__syscall6(setsockopt_number, fd, level, ipv6 ? receive_class : receive_tos, &enabled as uintptr, 4, 0) != 0) return null
+        // Also request TOS on an IPv6 socket that can receive mapped IPv4 traffic.
+        if (ipv6) discard __syscall6(setsockopt_number, fd, 0, receive_tos, &enabled as uintptr, 4, 0)
+    }
+    return udp_ecn_receiver()
+}
+
+class udp_ecn_receiver {
+    unsafe fun receive(fd: uintptr, data: uint8*, capacity: usize, peer: uint8*, size: int*, ecn: int*): isize {
+        unsafe {
+            var buffer = iovec(data as void*, capacity)
+            // The socket requests one traffic class per datagram. IPv4
+            // delivers one byte and IPv6 a native int on these targets.
+            var control = udp_traffic_class(0, 0, 0, 0)
+            var msg = udp_message(peer as uintptr, *size, &buffer as uintptr, 1, &control as uintptr, sizeof(udp_traffic_class) as udp_control_size, 0)
+            var n: isize = -4
+            while (n == -4) n = __syscall3(recvmsg_number, fd, &msg as uintptr, 0)
+            if (n < 0) return n
+            *size = msg.name_length
+            if ((msg.flags & control_truncated) != 0 || control.length > msg.control_length || control.length as usize <= class_header) return n
+            if ((control.level == 0 && control.kind == tos_message) || (control.level == 41 && control.kind == class_message)) {
+                *ecn = control.value as int & 3
+            }
+            return n
+        }
     }
 }

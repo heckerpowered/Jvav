@@ -1,9 +1,25 @@
 namespace std.network.tls
 
 import std.memory
+import std.memory.buffer
 import std.network.wire
 import std.network.hostname
 import std.cryptography.primitives.hybrid
+
+/** RFC 9846 NamedGroup values for peers using ECDHE. These are explicit
+ * selections. An offer of a hybrid group never negotiates a different group. */
+constexpr val tls_group_secp256r1: uint16 = 0x0017
+constexpr val tls_group_secp384r1: uint16 = 0x0018
+constexpr val tls_group_x25519: uint16 = 0x001d
+
+fun tls_share_layout(group: uint16): hybrid_layout {
+    if (group == tls_group_x25519) return hybrid_layout(32, 32, 0, 0, 0, false)
+    if (group == tls_group_secp256r1) return hybrid_layout(65, 32, 0, 0, 0, false)
+    if (group == tls_group_secp384r1) return hybrid_layout(97, 48, 0, 0, 0, false)
+    return tls13_hybrid_layout(group)
+}
+
+fun tls_shared_size(layout: hybrid_layout): usize = layout.dk_size == 0 ? layout.scalar_size : layout.scalar_size + 32
 
 /** Client signature offer. mldsa_only restricts both handshake and presented certificate signatures. */
 enum tls_signature_policy {
@@ -11,7 +27,7 @@ enum tls_signature_policy {
     mldsa_only
 }
 
-/** Ranges into one complete ClientHello. valid means the requested suite and hybrid share were offered. */
+/** Ranges into one complete ClientHello. valid means the requested suite and key share were offered. */
 struct tls_client_offer {
     var valid: bool
     var session_id: wire_range
@@ -20,18 +36,23 @@ struct tls_client_offer {
     var share: wire_range
     var signatures: wire_range
     var certificate_signatures: wire_range
+    var identities: wire_range
+    var binders: wire_range
+    var psk_dhe: bool
+    var early: bool
 }
 
-/** Ranges into one complete ServerHello. Only TLS 1.3 and RFC 10024 groups are accepted. */
+/** Ranges into one complete ServerHello. The selected group must match the ClientHello. */
 struct tls_server_selection {
     var valid: bool
     var session_id: wire_range
     var suite: uint16
     var group: uint16
     var share: wire_range
+    var resumed: bool
 }
 
-private fun contains_u16(data: span<view uint8>, list: wire_range, item: usize): bool {
+private fun contains_u16(data: span<view byte>, list: wire_range, item: usize): bool {
     if (list.length % 2 != 0 || !list.fits(data.length)) return false
     var r = wire_reader(data, list.start, list.end(), true)
     while (r.remaining() > 0) {
@@ -41,7 +62,7 @@ private fun contains_u16(data: span<view uint8>, list: wire_range, item: usize):
 }
 
 /** Checks a nonempty ALPN ProtocolNameList body. Each protocol has a one-byte length prefix. */
-fun tls_protocols_valid(protocols: span<view uint8>): bool {
+fun tls_protocols_valid(protocols: span<view byte>): bool {
     if (protocols.length == 0 || protocols.length > 65533) return false
     var r = wire_reader(protocols, 0, protocols.length, true)
     while (r.remaining() > 0) {
@@ -51,7 +72,7 @@ fun tls_protocols_valid(protocols: span<view uint8>): bool {
 }
 
 /** Returns true when the exact protocol byte string is on the supplied ALPN list. */
-fun tls_protocol_offered(protocols: span<view uint8>, protocol: span<view uint8>): bool {
+fun tls_protocol_offered(protocols: span<view byte>, protocol: span<view byte>): bool {
     if (!tls_protocols_valid(protocols)) return false
     var r = wire_reader(protocols, 0, protocols.length, true)
     while (r.remaining() > 0) {
@@ -74,13 +95,13 @@ private fun write_schemes(w: mut wire_writer, policy: tls_signature_policy) {
 }
 
 /**
- * Encodes a complete ClientHello offering one explicitly chosen hybrid group and suite.
+ * Encodes a complete ClientHello offering one explicitly chosen group and suite.
  * random must be 32 fresh bytes. Supply an ASCII SNI name or an empty span for IP addresses.
  * protocols is an ALPN list of length-prefixed names, or empty to omit ALPN. Use disjoint
  * storage. Returns the handshake size including the header, or zero to discard the output.
  */
-nodiscard fun tls_write_client_hello(dst: span<uint8>, random: span<view uint8>, session: span<view uint8>, name: span<view uint8>, protocols: span<view uint8>, suite: uint16, group: uint16, share: span<view uint8>, policy: tls_signature_policy = tls_signature_policy.supported): usize {
-    val layout = tls13_hybrid_layout(group)
+nodiscard fun tls_write_client_hello(dst: span<byte>, random: span<view byte>, session: span<view byte>, name: span<view byte>, protocols: span<view byte>, suite: uint16, group: uint16, share: span<view byte>, policy: tls_signature_policy = tls_signature_policy.supported, quic_parameters: byte[]? = null): usize {
+    val layout = tls_share_layout(group)
     if (random.length != 32 || session.length > 32 || tls_hash_size(suite) == 0 || layout.point_size == 0) return 0
     if (share.length != layout.point_size + layout.ek_size || (name.length != 0 && !tls_dns_name(name))) return 0
     if (protocols.length != 0 && !tls_protocols_valid(protocols)) return 0
@@ -117,6 +138,16 @@ nodiscard fun tls_write_client_hello(dst: span<uint8>, random: span<view uint8>,
         w.vector(protocols, 2)
         w.finish(alpn, 2)
     }
+    if (quic_parameters != null) {
+        // A QUIC peer can issue a ticket only if resumption modes were
+        // offered. Require a fresh key exchange even when resuming.
+        w.u16(45)
+        w.u16(2)
+        w.u8(1)
+        w.u8(1)
+        w.u16(57)
+        w.vector(quic_parameters!!.bytes, 2)
+    }
     val shares = tls_extension_begin(w, 51)
     w.u16(4 + share.length)
     w.u16(group as usize)
@@ -127,8 +158,8 @@ nodiscard fun tls_write_client_hello(dst: span<uint8>, random: span<view uint8>,
 }
 
 // Check that all shares occur once and in supported_groups order.
-private fun read_shares(offer: mut tls_client_offer, data: span<view uint8>, groups: wire_range, shares: wire_range, group: uint16): bool {
-    if (groups.length == 0 || groups.length % 2 != 0 || shares.length == 0) return false
+private fun read_shares(offer: mut tls_client_offer, data: span<view byte>, groups: wire_range, shares: wire_range, group: uint16, retry: bool): bool {
+    if (groups.length == 0 || groups.length % 2 != 0 || shares.start == 0) return false
     var supported = wire_reader(data, groups.start, groups.end(), true)
     var keys = wire_reader(data, shares.start, shares.end(), true)
     var count = 0
@@ -148,14 +179,18 @@ private fun read_shares(offer: mut tls_client_offer, data: span<view uint8>, gro
         if (!found) return false
         if (id == group as usize) offer.share = key
     }
-    val layout = tls13_hybrid_layout(group)
-    return keys.done() && layout.point_size != 0 && offer.share.length == layout.point_size + layout.ek_size
+    val layout = tls_share_layout(group)
+    if (!keys.done() || layout.point_size == 0) return false
+    if (retry) return offer.share.length == 0 && contains_u16(data, groups, group as usize)
+    return offer.share.length == layout.point_size + layout.ek_size
 }
 
-private fun read_offer(offer: mut tls_client_offer, data: span<view uint8>, extensions: wire_range, group: uint16): bool {
+private fun read_offer(offer: mut tls_client_offer, data: span<view byte>, extensions: wire_range, group: uint16, retry: bool, allow_cookie: bool): bool {
     if (!tls_extensions_valid(data, extensions)) return false
     var r = wire_reader(data, extensions.start, extensions.end(), true)
     var version = false
+    var modes = false
+    var quic = false
     var groups = wire_range(0, 0)
     var shares = wire_range(0, 0)
     while (r.remaining() != 0) {
@@ -184,23 +219,45 @@ private fun read_offer(offer: mut tls_client_offer, data: span<view uint8>, exte
             val protocols = body.vector(2)
             if (!tls_protocols_valid(data.subspan(protocols.start, protocols.length))) return false
             offer.protocols = protocols
-        } else if (kind == 42 || kind == 44) {
-            // No early data or second ClientHello in this one-round-trip profile.
-            return false
-        } else {
-            if (kind == 41 && !r.done()) return false
+        } else if (kind == 45) {
+            val list = body.vector(1)
+            if (list.length == 0) return false
+            modes = true
+            for (var i = list.start; i < list.end(); i += 1) if (data[i] == 1) offer.psk_dhe = true
+        } else if (kind == 41) {
+            if (!r.done() || !modes) return false
+            offer.identities = body.vector(2)
+            offer.binders = body.vector(2)
+            if (!body.done() || offer.identities.length == 0) return false
+            var identities = wire_reader(data, offer.identities.start, offer.identities.end(), true)
+            var binders = wire_reader(data, offer.binders.start, offer.binders.end(), true)
+            while (identities.remaining() != 0) {
+                if (identities.vector(2).length == 0 || binders.vector(1).length < 32) return false
+                discard identities.u32()
+            }
+            if (!identities.done() || !binders.done()) return false
+        } else if (kind == 42) offer.early = true
+        else if (kind == 44) {
+            if (!allow_cookie || body.vector(2).length == 0) return false
+        }
+        else {
+            if (kind == 57) quic = true
             continue
         }
         if (!body.done()) return false
     }
+    if (offer.early && (!quic || offer.identities.length == 0)) return false
     if (offer.certificate_signatures.length == 0) offer.certificate_signatures = offer.signatures
-    return r.done() && version && offer.signatures.length != 0 && read_shares(offer, data, groups, shares, group)
+    return r.done() && version && offer.signatures.length != 0 && read_shares(offer, data, groups, shares, group, retry)
 }
 
 /** Validates a complete ClientHello for a particular suite and group. Never falls back to a classical group. */
-nodiscard fun tls_read_client_hello(message: span<view uint8>, suite: uint16, group: uint16): tls_client_offer {
+nodiscard fun tls_read_client_hello(message: span<view byte>, suite: uint16, group: uint16, allow_cookie: bool = false): tls_client_offer =
+    parse_client_hello(message, suite, group, false, allow_cookie)
+
+private fun parse_client_hello(message: span<view byte>, suite: uint16, group: uint16, retry: bool, allow_cookie: bool): tls_client_offer {
     val none = wire_range(0, 0)
-    var offer = tls_client_offer(false, none, none, none, none, none, none)
+    var offer = tls_client_offer(false, none, none, none, none, none, none, none, none, false, false)
     if (!tls_message_valid(message, tls_client_hello) || tls_hash_size(suite) == 0) return offer
     var r = wire_reader(message, 4, message.length, true)
     if (r.u16() != 0x0303) return offer
@@ -211,19 +268,52 @@ nodiscard fun tls_read_client_hello(message: span<view uint8>, suite: uint16, gr
     val extensions = r.vector(2)
     if (!r.done() || offer.session_id.length > 32 || compression.length != 1 || message[compression.start] != 0) return offer
     if (!contains_u16(message, suites, suite as usize)) return offer
-    val valid = read_offer(offer, message, extensions, group)
+    val valid = read_offer(offer, message, extensions, group, retry, allow_cookie)
     offer.valid = valid
     return offer
 }
 
-private fun is_retry(random: span<view uint8>): bool {
-    val marker: uint8[32] = {0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c}
-    return wire_equal(random, span<view uint8>(marker))
+private val retry_random: byte[32] = {0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c}
+
+private fun is_retry(random: span<view byte>): bool = wire_equal(random, span<view byte>(retry_random))
+
+fun tls_is_hello_retry(message: span<view byte>): bool =
+    message.length >= 38 && message[0] == tls_server_hello && is_retry(message.subspan(6, 32))
+
+/** Writes one group request when the selected group was advertised without a share.
+ * A zero return leaves the ordinary ServerHello path available. Retain ClientHello1
+ * for tls_accept_retry_client_hello before performing a key exchange. */
+nodiscard fun tls_write_hello_retry(state: mut tls_state, dst: span<byte>, client: span<view byte>, suite: uint16, group: uint16): usize {
+    if (state.phase != tls_phase.initial || state.suite != 0) return 0
+    val offer = parse_client_hello(client, suite, group, true, false)
+    if (!offer.valid) return 0
+    var w = wire_writer(dst, 0, true)
+    tls_message_begin(w, tls_server_hello)
+    w.u16(0x0303)
+    w.bytes(span<view byte>(retry_random))
+    w.vector(client.subspan(offer.session_id.start, offer.session_id.length), 1)
+    w.u16(suite as usize)
+    w.u8(0)
+    w.u16(12)
+    w.u16(43)
+    w.u16(2)
+    w.u16(0x0304)
+    w.u16(51)
+    w.u16(2)
+    w.u16(group as usize)
+    val n = tls_message_end(w)
+    if (n == 0) return 0
+    state.suite = suite
+    state.group = group
+    state.serving = true
+    state.phase = tls_phase.retry_client_hello
+    unsafe { tls_append_retry(state, client, span<view byte>(dst.data, n)) }
+    return n
 }
 
 /** Encodes a ServerHello with an exact echo of the client's legacy session ID and fresh random. */
-nodiscard fun tls_write_server_hello(dst: span<uint8>, random: span<view uint8>, session: span<view uint8>, suite: uint16, group: uint16, share: span<view uint8>): usize {
-    val layout = tls13_hybrid_layout(group)
+nodiscard fun tls_write_server_hello(dst: span<byte>, random: span<view byte>, session: span<view byte>, suite: uint16, group: uint16, share: span<view byte>, resumed: bool = false): usize {
+    val layout = tls_share_layout(group)
     if (random.length != 32 || is_retry(random) || session.length > 32 || tls_hash_size(suite) == 0) return 0
     if (layout.point_size == 0 || share.length != layout.point_size + layout.ct_size) return 0
     var w = wire_writer(dst, 0, true)
@@ -241,14 +331,19 @@ nodiscard fun tls_write_server_hello(dst: span<uint8>, random: span<view uint8>,
     w.u16(group as usize)
     w.vector(share, 2)
     w.finish(shares, 2)
+    if (resumed) {
+        w.u16(41)
+        w.u16(2)
+        w.u16(0)
+    }
     w.finish(extensions, 2)
     return tls_message_end(w)
 }
 
 /** Parses an ordinary TLS 1.3 ServerHello. The caller must also bind the result to the original offer. */
-nodiscard fun tls_read_server_hello(message: span<view uint8>): tls_server_selection {
+nodiscard fun tls_read_server_hello(message: span<view byte>): tls_server_selection {
     val none = wire_range(0, 0)
-    var result = tls_server_selection(false, none, 0, 0, none)
+    var result = tls_server_selection(false, none, 0, 0, none, false)
     if (!tls_message_valid(message, tls_server_hello)) return result
     var r = wire_reader(message, 4, message.length, true)
     if (r.u16() != 0x0303) return result
@@ -269,10 +364,13 @@ nodiscard fun tls_read_server_hello(message: span<view uint8>): tls_server_selec
         else if (kind == 51) {
             result.group = body.u16() as uint16
             result.share = body.vector(2)
+        } else if (kind == 41) {
+            if (body.u16() != 0) return result
+            result.resumed = true
         } else return result
         if (!body.done()) return result
     }
-    val layout = tls13_hybrid_layout(result.group)
+    val layout = tls_share_layout(result.group)
     result.valid = ext.done() && version && layout.point_size != 0 && result.share.length == layout.point_size + layout.ct_size
     return result
 }

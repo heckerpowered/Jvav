@@ -1,0 +1,639 @@
+// jvav:target desktop
+namespace std.network
+
+import std.collections
+import std.memory
+import std.memory.buffer
+import std.network.udp
+import std.network.wire
+import std.network.tls
+import std.concurrency.async
+import std.concurrency.thread
+import std.time
+import std.text
+import std.text.encoding
+import std.io
+
+class h3_stream(val id: usize) {
+    val input = quic_buffer(this.id % 4 == 0 ? 8519680 as usize : 65536 as usize)
+    mut var early = false
+    mut var claimed = false
+    mut var released: usize = 0
+    mut var reset = false
+    mut var section: qpack_section? = null
+    mut var stream_type: usize = usize.max_value
+    mut var receive_limit: usize = this.id % 4 == 0 ? 8519680 : 65536
+    mut var dispatched = false
+    mut var headers: message_fields? = null
+    mut var cursor: usize = 0
+    mut var remaining: usize = 0
+    mut var kind: usize = 0
+    mut var trailers = false
+    mut var limit: usize = 8388608
+    mut var method = ""
+    val payload: network_buffer = network_buffer.create(8388608)
+    fun append_data(bytes: span<view byte>): bool = this.payload.append(bytes)
+    mut var error = network_error.none
+}
+
+fun encode_h3(c: quic_connection, id: usize, fields: vector<http_field_pair>, data: byte[]): byte[] {
+    var size: usize = 0
+    for (line in fields) {
+        size += line.cost
+        if (size > c.field_limit || size > 65536) throw network_error.limit_exceeded
+    }
+    val encoded = c.encoder.encode(id, fields, c.encoder_credit())
+    if (encoded.instructions.size() != 0) c.write(c.control_id + 4, encoded.instructions, false)
+    val output = quic_output()
+    output.parameter(1, encoded.block)
+    if (data.size() != 0) output.parameter(0, data)
+    return output.bytes()
+}
+
+// A QUIC fragment can stop inside either variable-length integer or
+// anywhere within a DATA frame. Publish final headers before waiting for FIN.
+private fun advance_h3(c: quic_connection, stream: h3_stream, request: bool) {
+    val buffer = stream.input.content
+    while (stream.cursor < buffer.size) {
+        if (stream.remaining == 0) {
+            var n = buffer.size - stream.cursor
+            if (n > 16) n = 16
+            val r = quic_input(copy_of(buffer.data.bytes.subspan(stream.cursor, n)))
+            val kind = try? r.integer()
+            val length = try? r.integer()
+            if (kind == null || length == null) break
+            stream.kind = kind!!
+            stream.remaining = length!!
+            stream.cursor += r.offset
+            if (stream.kind == 0) {
+                if (stream.headers == null || stream.trailers) c.fail(0x105, true)
+                if (!stream.headers!!.valid_body(stream.method, stream.payload.size + stream.remaining, false)) throw network_error.invalid_response
+                if (stream.remaining > stream.limit - stream.payload.size) throw network_error.limit_exceeded
+            } else if (stream.kind == 1) {
+                if (stream.trailers) c.fail(0x105, true)
+                if (stream.remaining < 2) c.fail(0x200, true)
+                if (stream.remaining > 131072) throw network_error.limit_exceeded
+            } else if (stream.kind == 5 && !request) {
+                if (stream.remaining == 0) c.fail(0x106, true)
+            } else if (stream.kind <= 9 || stream.kind == 13) c.fail(0x105, true)
+        }
+        var n = buffer.size - stream.cursor
+        if (n > stream.remaining) n = stream.remaining
+        if (stream.kind == 5) {
+            // No push credit was advertised. Distinguish a missing or
+            // truncated ID from a complete ID outside that credit.
+            if (n == 0) break
+            val width = (1 as usize) << (buffer.data.bytes[stream.cursor] as int >> 6)
+            if (stream.remaining < width) c.fail(0x106, true)
+            if (n < width) break
+            c.fail(0x108, true)
+        }
+        if (stream.kind == 1) {
+            if (n < stream.remaining) break
+            val field = message_fields()
+            val section = stream.section ?: qpack_section(copy_of(buffer.data.bytes.subspan(stream.cursor, n)))
+            var fields: vector<http_field_pair>? = null
+            try { fields = section.decode(c.decoder.table) }
+            catch (reason: network_error) {
+                // RFC 9204 section 7.4 scopes a representation exceeding
+                // a decoder limit to this stream. An invalid index still
+                // means that the connection's compression state is lost.
+                if (section.value_too_large) {
+                    stream.error = network_error.limit_exceeded
+                    abandon_h3(c, stream, 0x200)
+                    return
+                }
+                if (reason == network_error.limit_exceeded) throw reason
+                c.fail(0x200, true)
+            }
+            if (fields == null) {
+                if (stream.section == null) {
+                    if (c.blocked >= 8) c.fail(0x200, true)
+                    stream.section = section
+                    c.blocked += 1
+                }
+                return
+            }
+            if (stream.section != null) {
+                c.blocked -= 1
+                stream.section = null
+            }
+            if (section.required != 0) qpack_feedback(c, 128, 127, stream.id)
+            if (!field.accept(fields!!, request, stream.headers != null)) throw network_error.invalid_response
+            if (stream.headers != null) stream.trailers = true
+            else if (request || field.code() >= 200) stream.headers = field
+        } else if (stream.kind == 0 && !stream.append_data(buffer.data.bytes.subspan(stream.cursor, n))) throw network_error.limit_exceeded
+        stream.remaining -= n
+        stream.cursor += n
+    }
+    if (!stream.input.complete) return
+    if (stream.cursor != buffer.size || stream.remaining != 0) c.fail(0x106, true)
+    if (stream.headers == null) {
+        if (request) {
+            abandon_h3(c, stream, 0x10d)
+            return
+        }
+        throw network_error.invalid_response
+    }
+    if (!stream.headers!!.valid_body(stream.method, stream.payload.size, true)) throw network_error.invalid_response
+    stream.dispatched = true
+}
+
+async fun answer_h3(c: quic_connection, stream: h3_stream) {
+    c.active += 1
+    try {
+        val fields = stream.headers!!
+        val ctx = fields.context(stream.payload.bytes(), stream.early)
+        var response = ctx.response
+        if (ctx.request.early_data && ((fields.method != "GET" && fields.method != "HEAD") || stream.payload.size != 0 || fields.credentials)) {
+            response = server_response.failure(425)
+        } else {
+            try { await c.router!!.dispatch(ctx) }
+            catch { response = server_response.failure(500) }
+        }
+        var head = try? response.encode(false)
+        if (head == null) {
+            response = server_response.failure(500)
+            head = response.encode(false)
+        }
+        val headers = binary_fields(head!!, null, "")
+        val body = fields.method == "HEAD" ? byte[](0) : response.content()
+        if (!c.closed && !stream.reset) {
+            try { c.write(stream.id, encode_h3(c, stream.id, headers, body), true) }
+            catch (network_error.limit_exceeded) { abandon_h3(c, stream, 0x107) }
+            c.flush()
+        }
+    } catch {
+        c.close_code = 0x102
+        c.application_error = true
+        c.close_with_error()
+    }
+    c.active -= 1
+}
+
+private fun qpack_feedback(c: quic_connection, flags: int, mask: int, n: usize) {
+    val out = field_writer()
+    out.integer(flags, mask, n)
+    c.write(c.control_id + 8, out.data.bytes(), false)
+}
+
+// RFC 9114 section 7.2.4. Remember settings only after validating every
+// identifier, including unknown identifiers, for duplicates.
+private fun h3_settings(c: quic_connection, r: quic_input) {
+    if (c.settings) c.fail(0x105, true)
+    val seen = vector<usize>()
+    var capacity: usize = 0
+    var blocked: usize = 0
+    var limit = usize.max_value
+    var explicit_limit = false
+    while (r.remaining != 0) {
+        val id = r.integer()
+        val value = r.integer()
+        if (id >= 2 && id <= 5) c.fail(0x109, true)
+        if (seen.size() >= 128) c.fail(0x107, true)
+        for (n in seen) if (id == n) c.fail(0x109, true)
+        seen.push_back(id)
+        if (id == 1) capacity = value
+        if (id == 6) { limit = value; explicit_limit = true }
+        if (id == 7) blocked = value
+    }
+    if (c.session.previous != null) {
+        val old = c.session.previous!!
+        if (old.capacity > capacity || old.blocked > blocked || old.fields > limit || (old.fields != usize.max_value && !explicit_limit)) c.fail(0x109, true)
+        c.session.previous = null
+    }
+    val limits = c.session.limits
+    limits.settings = true
+    limits.capacity = capacity
+    limits.blocked = blocked
+    limits.fields = limit
+    c.encoder = qpack_encoder(capacity, blocked)
+    c.field_limit = limit
+    c.settings = true
+}
+
+private fun control_frame(c: quic_connection, frame: usize, r: quic_input) {
+    if (frame == 4) h3_settings(c, r)
+    else if (frame == 7) {
+        val last = r.integer()
+        if (r.remaining != 0) c.fail(0x106, true)
+        if (last > c.goaway || (c.server == null && last % 4 != 0)) c.fail(0x108, true)
+        c.receive_goaway(last)
+    } else if (frame == 13 && c.server != null) {
+        val maximum = r.integer()
+        if (r.remaining != 0) c.fail(0x106, true)
+        if (c.push_limit != usize.max_value && maximum < c.push_limit) c.fail(0x108, true)
+        c.push_limit = maximum
+    } else if (frame == 3) {
+        discard r.integer()
+        if (r.remaining != 0) c.fail(0x106, true)
+        // Neither endpoint issues a push promise.
+        c.fail(0x108, true)
+    } else if (frame <= 9 || frame == 13) c.fail(0x105, true)
+}
+
+private fun control_stream(c: quic_connection, stream: h3_stream) {
+    val buf = stream.input.content
+    if (buf.size == 0 && !stream.input.complete) return
+    val input = quic_input(buf.bytes())
+    if (stream.stream_type == usize.max_value) {
+        val type_id = try? input.integer()
+        if (type_id == null) return
+        val kind = type_id!!
+        if (kind == 1) {
+            if (c.server != null) c.fail(0x103, true)
+            // A push stream header includes the push ID. A peer may
+            // close an incomplete unidirectional header (section 6.2).
+            val push = try? input.integer()
+            if (push == null) return
+            c.fail(0x108, true)
+        }
+        stream.stream_type = kind
+        if (kind == 0) {
+            if (c.peer_control != usize.max_value) c.fail(0x103, true)
+            c.peer_control = stream.id
+        } else if (kind == 2) {
+            if (c.peer_encoder != usize.max_value) c.fail(0x103, true)
+            c.peer_encoder = stream.id
+        } else if (kind == 3) {
+            if (c.peer_decoder != usize.max_value) c.fail(0x103, true)
+            c.peer_decoder = stream.id
+        }
+    }
+    val kind = stream.stream_type
+    if (kind > 3) {
+        stream.input.consume(buf.size)
+        return
+    }
+    if (stream.input.complete) c.fail(0x104, true)
+    if (kind != 0) {
+        // A Huffman code has at most 30 bits per byte. Even a complete
+        // insertion must fit in the advertised dynamic table. Avoid
+        // waiting forever for an impossible literal beyond stream credit.
+        val reader = field_reader(input.data, true, c.decoder.maximum * 4)
+        reader.pos = input.offset
+        val before = c.decoder.table.count
+        try {
+            if (kind == 2) c.decoder.receive(reader)
+            else c.encoder.receive(reader)
+        } catch { c.fail(kind == 2 ? 0x201 : 0x202, true) }
+        stream.input.consume(reader.pos)
+        if (c.decoder.table.count > before) {
+            qpack_feedback(c, 0, 63, c.decoder.table.count - before)
+            if (c.blocked != 0) c.resume_sections()
+        }
+        return
+    }
+    var consumed = input.offset
+    while (input.remaining > 0) {
+        // Discard unrecognized extension payloads as their bytes arrive.
+        // Their declared size can exceed an entire stream credit window.
+        if (stream.remaining != 0) {
+            var count = input.remaining
+            if (count > stream.remaining) count = stream.remaining
+            input.offset += count
+            stream.remaining -= count
+            consumed = input.offset
+            continue
+        }
+        val frame = try? input.integer()
+        if (frame == null) break
+        val length = try? input.integer()
+        if (length == null) break
+        if (!c.settings && frame!! != 4) c.fail(0x10a, true)
+        if (frame!! > 9 && frame!! != 13) {
+            stream.remaining = length!!
+            consumed = input.offset
+            continue
+        }
+        if (length!! > 65520) c.fail(0x107, true)
+        if (length!! > input.remaining) break
+        val r = quic_input(input.take(length!!))
+        try { control_frame(c, frame!!, r) }
+        catch {
+            if (c.close_code == usize.max_value) c.fail(0x106, true)
+            throw network_error.protocol_error
+        }
+        consumed = input.offset
+    }
+    stream.input.consume(consumed)
+}
+
+fun cancel_section(c: quic_connection, stream: h3_stream) {
+    if (stream.section != null) {
+        c.blocked -= 1
+        stream.section = null
+    }
+    if (!stream.dispatched && !stream.reset) qpack_feedback(c, 64, 63, stream.id)
+    stream.reset = true
+}
+
+private fun reset_sender(c: quic_connection, stream: h3_stream, code: usize) {
+    val sender = c.sender(stream.id)
+    if (sender.acknowledged || sender.reset) return
+    sender.stop()
+    val reset = quic_output()
+    reset.integer(4)
+    reset.integer(stream.id)
+    reset.integer(code)
+    reset.integer(sender.offset)
+    c.queue(c.application, reset.bytes(), sender)
+}
+
+fun abandon_h3(c: quic_connection, stream: h3_stream, code: usize) {
+    cancel_section(c, stream)
+    if (!stream.input.complete) {
+        val stop = quic_output()
+        stop.integer(5)
+        stop.integer(stream.id)
+        stop.integer(code)
+        c.queue(c.application, stop.bytes())
+    }
+    reset_sender(c, stream, code)
+}
+
+fun stop_h3(c: quic_connection, id: usize, code: usize) {
+    c.check_send_stream(id)
+    if (id % 4 >= 2) c.fail(0x104, true)
+    if (c.retired(id)) return
+    val stream = c.stream(id)
+    // STOP_SENDING ends only the upload. Even if a server uses a code
+    // other than H3_NO_ERROR, the response can arrive on either side of
+    // this frame. A reset of the response is handled separately.
+    if (c.server == null) {
+        reset_sender(c, stream, code)
+        return
+    }
+    // A rejection promises the client that a retry cannot repeat an
+    // application side effect (RFC 9114 section 4.1.1).
+    abandon_h3(c, stream, stream.dispatched ? 0x10c : code)
+}
+
+// RFC 9114 section 8. Unknown and connection-only errors carry no
+// application meaning on a request stream. The transport still resets
+// the indicated direction and accounts for its final size.
+private fun request_stream_error(code: usize): usize {
+    if (code == 0x101 || code == 0x102 || code == 0x107 || code == 0x200) return code
+    if (code >= 0x10b && code <= 0x110) return code
+    return 0x100
+}
+
+fun reset_h3(c: quic_connection, id: usize, code: usize, size: usize) {
+    if (id % 4 == c.control_id || (id % 4 == 0 && c.server == null && id >= c.next_stream)) c.fail(5)
+    if (id % 4 == 1) c.reject_server_stream()
+    if (c.retired(id)) return
+    val stream = c.stream(id)
+    if (size > stream.receive_limit) c.fail(3)
+    val previous = stream.input.largest
+    try { stream.input.reset(size) }
+    catch (network_error.protocol_error) { c.fail(6) }
+    c.account(size - previous)
+    c.release(stream, size)
+    if (id % 4 != 0) {
+        if (stream.stream_type <= 3) c.fail(0x104, true)
+        stream.reset = true
+        return
+    }
+    if (stream.reset || stream.dispatched && c.server == null) return
+    val reason = request_stream_error(code)
+    if (c.server != null && reason == 0x100 && stream.dispatched) return
+    cancel_section(c, stream)
+    // Only a STOP_SENDING with H3_REQUEST_REJECTED permits a client
+    // to use that code. A response reset alone is not such a request.
+    reset_sender(c, stream, stream.dispatched || (c.server == null && reason == 0x10b) ? 0x10c : reason)
+}
+
+private fun consume_h3(c: quic_connection, stream: h3_stream) {
+    val used = stream.input.end_offset - stream.input.content.size
+    c.release(stream, used)
+    val window: usize = stream.id % 4 == 0 ? 8519680 : 65536
+    if (!stream.input.final_known && used + window / 2 >= stream.receive_limit) {
+        stream.receive_limit = used + window
+        if (stream.receive_limit > 4611686018427387903) stream.receive_limit = 4611686018427387903
+        val update = quic_output()
+        update.integer(17)
+        update.integer(stream.id)
+        update.integer(stream.receive_limit)
+        c.queue(c.application, update.bytes())
+    }
+}
+
+fun advance_message(c: quic_connection, stream: h3_stream) {
+    if (stream.dispatched || stream.reset) return
+    try { advance_h3(c, stream, c.server != null) }
+    catch (reason: network_error) {
+        if (c.close_code != usize.max_value) throw reason
+        stream.error = reason
+        abandon_h3(c, stream, reason == network_error.limit_exceeded ? 0x10c : 0x10e)
+        return
+    }
+    if (stream.cursor != 0) {
+        stream.input.consume(stream.cursor)
+        stream.cursor = 0
+        consume_h3(c, stream)
+    }
+    if (stream.dispatched && c.server != null) discard answer_h3(c, stream)
+}
+
+fun receive_h3(c: quic_connection, id: usize, offset: usize, data: byte[], fin: bool) {
+    if (id % 4 == 1) c.reject_server_stream()
+    if (id % 4 == 0 && c.server == null && id >= c.next_stream) c.fail(5)
+    if (id % 4 >= 2 && id % 4 == c.control_id) c.fail(5)
+    if (c.retired(id)) return
+    val stream = c.stream(id)
+    if (c.session.receiving_early) stream.early = true
+    val previous = stream.input.largest
+    if (offset > 4611686018427387903 || data.size() > 4611686018427387903 - offset) c.fail(7)
+    if (offset + data.size() > stream.receive_limit) c.fail(3)
+    try { stream.input.add(offset, data, fin) }
+    catch (network_error.protocol_error) { c.fail(6) }
+    c.account(stream.input.largest - previous)
+    if (id % 4 == 0 && c.server != null && id >= c.cutoff && !stream.reset) abandon_h3(c, stream, 0x10b)
+    if (stream.reset) {
+        c.release(stream, stream.input.largest)
+        return
+    }
+    if (id % 4 != 0) {
+        control_stream(c, stream)
+        consume_h3(c, stream)
+        return
+    }
+    advance_message(c, stream)
+}
+
+// Retain only routing IDs and the already protected close, never the
+// traffic keys or request bodies. A draining connection sends nothing.
+class quic_linger(val ids: quic_ids, val initial: byte[], val address: string, val port: int, val packet: byte[]?, val expires: instant) {
+    private mut var received: usize = 0
+    private mut var threshold: usize = 1
+
+    fun handle(socket: udp_socket, address: string, port: int, header: quic_header): bool {
+        if (this.address != address || this.port != port) return false
+        if (!this.ids.accepts(header.dst) && !(header.level == 0 && wire_equal(header.dst.bytes, this.initial.bytes))) return false
+        if (this.packet == null) return true
+        this.received += 1
+        if (this.received >= this.threshold && this.packet!!.size() <= 3 * header.packet.size()) {
+            discard socket.send_to(address, port, this.packet!!.bytes)
+            if (this.threshold < 1073741824) this.threshold *= 2
+        }
+        return true
+    }
+}
+
+class h3_listener(val socket: udp_socket, val identity: tls_server, val capacity: usize) {
+    private mut var peers = vector<quic_connection>()
+    private val linger = vector<quic_linger>()
+    private mut var stopping = false
+    private val tokens = quic_retry_tokens()
+    private val resets = quic_reset_key()
+    val tickets = quic_server_tickets()
+    mut var require_retry = false
+
+    private fun find_connection(address: string, port: int, h: quic_header): quic_connection? {
+        for (c in this.peers) {
+            if (h.level == 2 && c.confirmed && c.ids.accepts(h.dst)) return c
+            if (c.port != port || c.address != address) continue
+            if (c.ids.accepts(h.dst) || ((h.level == 0 || h.level == 3) && c.initial_destination(h.dst))) return c
+        }
+        return null
+    }
+
+    private fun unknown_short_packet(address: string, port: int, h: quic_header) {
+        val reset = this.resets.packet(h.dst, h.packet.size())
+        if (reset != null) discard this.socket.send_to(address, port, reset!!.bytes)
+    }
+
+    private fun accept_initial(address: string, port: int, h: quic_header, length: usize): quic_connection? {
+        var original = h.dst
+        var retry: byte[]? = null
+        var validated = false
+        if (h.token != null && h.token!!.size() > 0) {
+            val previous = this.tokens.validate(address, port, h.src, h.dst, h.token!!)
+            if (previous != null) {
+                original = previous!!
+                retry = h.dst
+                validated = true
+            } else if (this.tokens.is_retry(h.token!!)) {
+                // An Initial using an invalid Retry token cannot be
+                // retried again. Close without allocating a listener slot.
+                val rejected = quic_connection(this.socket, address, port, h.dst, h.src, this.identity, null)
+                rejected.received = length
+                rejected.close_code = 11
+                rejected.close_with_error()
+                return null
+            } else validated = this.tokens.redeem(address, h.token!!)
+        }
+        if (!validated && (this.require_retry || this.peers.size() > this.capacity / 2)) {
+            val response = this.tokens.issue(address, port, h.dst, h.src)
+            discard this.socket.send_to(address, port, response.bytes)
+            return null
+        }
+        val c = quic_connection(this.socket, address, port, original, h.src, this.identity, null, retry, this.resets)
+        c.address_verified = validated
+        c.session.addresses = this.tokens
+        c.session.server = this.tickets
+        this.peers.push_back(c)
+        return c
+    }
+
+    fun receive(data: byte[], address: string, port: int, router: http_router, ecn: int = -1) {
+        // The token is at the very end of the UDP datagram, not a
+        // constituent packet. Check before parsing a potential header.
+        for (c in this.peers) {
+            if (c.ids.reset(data, address, port)) {
+                c.closed = true
+                return
+            }
+        }
+        if (data.size() >= 1200 && data.bytes[0] >= 128) {
+            val header = quic_long_header.read(data)
+            if (header.version == 0) return
+            if (header.version != 1) {
+                discard this.socket.send_to(address, port, quic_versions(header).bytes)
+                return
+            }
+        }
+        val packets = quic_datagram(data)
+        var credited: quic_connection? = null
+        while (true) {
+            val h = packets.next() ?: return
+            val undersized = h.level == 0 && data.size() < 1200
+            var found = this.find_connection(address, port, h)
+            if (found == null) {
+                if (undersized || credited != null) continue
+                for (entry in this.linger) if (entry.handle(this.socket, address, port, h)) return
+                if (this.stopping) return
+                if (h.level == 2) { this.unknown_short_packet(address, port, h); return }
+                if (h.level != 0 || h.dst.size() < 8 || this.peers.size() >= this.capacity) continue
+                // Authenticate before redeeming a single-use token. If this
+                // packet cannot be opened, still try the rest of the datagram.
+                val initial = try? quic_keys.initial(h.dst, false).open(h.packet, h.offset, 0)
+                if (initial == null) continue
+                found = this.accept_initial(address, port, h, data.size())
+            }
+            val c = found ?: return
+            // RFC 9000 section 8.1. Count an attributable datagram
+            // exactly once, including coalesced packets we discarded.
+            if (credited == null) {
+                c.received += data.size()
+                credited = c
+            } else if (credited!! != c) return
+            if (undersized) continue
+            c.router = router
+            try { process_quic(c, h, address, port, null, ecn) }
+            catch { c.closed = true }
+            if (c.closed) return
+        }
+    }
+
+    fun update(stopping: bool): bool {
+        this.stopping = stopping
+        val now = instant.now()
+        var i = this.linger.size()
+        while (i != 0) {
+            i -= 1
+            if (now >= this.linger[i].expires) discard this.linger.swap_remove(i)
+        }
+        i = this.peers.size()
+        while (i != 0) {
+            i -= 1
+            val c = this.peers[i]
+            if (!c.closed && c.expired(now)) c.closed = true
+            if (!c.closed) {
+                try {
+                    if (stopping) c.shutdown()
+                    else c.flush()
+                }
+                catch { c.closed = true }
+            }
+            if (c.active == 0 && c.closed) {
+                if (!stopping) {
+                    if (this.linger.size() >= 256) discard this.linger.remove_at(0)
+                    val expires = now + milliseconds((3 * c.recovery.pto_us(true) + 999) / 1000)
+                    this.linger.push_back(quic_linger(c.ids, c.retry_id ?: c.original, c.address, c.port, c.final_packet, expires))
+                }
+                discard this.peers.swap_remove(i)
+            }
+        }
+        return this.peers.empty()
+    }
+}
+
+async fun serve_h3(listener: h3_listener, state: http_server_state, router: http_router) {
+    val data = byte[](1472)
+    while (true) {
+        val stopping = state.stopping.token.cancelled()
+        if (stopping && listener.update(true)) break
+        var received = 0
+        while (received < 32 && listener.socket.readable(0)) {
+            val peer = listener.socket.receive_from(data.writable)
+            if (peer.error != 0) break
+            if (!peer.truncated) try? listener.receive(copy_of(data.bytes.subspan(0, peer.bytes)), peer.address, peer.port, router, peer.ecn)
+            received += 1
+        }
+        if (!stopping) discard listener.update(false)
+        if (received == 0) await sleep(2)
+        else await yield_now()
+    }
+    discard listener.socket.close()
+}

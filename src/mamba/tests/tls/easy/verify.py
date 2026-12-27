@@ -22,7 +22,8 @@ def build(args, directory, name, port=0):
     source = directory / (name + '.jvav')
     source.write_text((HERE / source.name).read_text().replace('TEST_PORT', str(port)))
     exe = directory / name
-    result = subprocess.run([args.compiler.resolve(), '-O' + args.O, source, '-o', exe], capture_output=True, text=True, timeout=180)
+    timeout = 180 if args.O == '0' else 900
+    result = subprocess.run([args.compiler.resolve(), '-O' + args.O, source, '-o', exe], capture_output=True, text=True, timeout=timeout)
     if result.returncode:
         raise RuntimeError(result.stderr + result.stdout)
     return exe
@@ -117,6 +118,10 @@ def plain_http(args, work):
             b'HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nab',
             b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nab',
             b'HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n',
+            b'HTTP/1.1 200 OK\r\nX-Long: ' + b'a' * 8184 + b'\r\nX-After: done\r\nContent-Length: 2\r\n\r\nok',
+            b'HTTP/1.1 200 OK\r\nX-First: first\r\n' + b'X-Tag: v\r\n' * 128 + b'X-Last: last\r\nContent-Length: 0\r\n\r\n',
+            b'HTTP/1.1 200 OK\r\nX-Long: ' + b'a' * 8185 + b'\r\n\r\n',
+            b'HTTP/1.1 200 OK\r\n' + (b'X-Many: ' + b'a' * 4086 + b'\r\n') * 16 + b'Z: x\r\n\r\n',
         ]
         for i, reply in enumerate(replies):
             with listener.accept()[0] as conn:
@@ -127,10 +132,63 @@ def plain_http(args, work):
                     assert read_exact(conn, 6) == '你好'.encode()
                 if i == 3:
                     assert data.startswith(b'HEAD / HTTP/1.1\r\n')
-                conn.sendall(reply)
+                if i == 7:
+                    # Split across the small scratch space and across CRLF.
+                    conn.sendall(reply[:271])
+                    conn.sendall(reply[271:8210])
+                    conn.sendall(reply[8210:])
+                else:
+                    conn.sendall(reply)
 
     run_http_peer(args, work, 'http', serve)
     print('Plain HTTP, original status lines, framing, limits and scheme separation passed')
+
+
+def downloads(args, work):
+    binary = bytes(range(256)) * 128 + b'\xff'
+    def serve(listener):
+        replies = [
+            b'200 OK\r\nContent-Length: 5\r\n\r\nhello',
+            b'201 Created\r\nContent-Length: 0\r\n\r\n',
+            b'200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8000\r\n' + binary[:-1] + b'\r\n1\r\n\xff\r\n0\r\nX-End: yes\r\n\r\n',
+            b'200 OK\r\nContent-Length: 2\r\n\r\nok',
+            b'404 Missing\r\nContent-Length: 0\r\n\r\n',
+            b'200 OK\r\nContent-Length: 3\r\n\r\nbig',
+            b'200 OK\r\nContent-Length: 5\r\n\r\nbad',
+            b'200 OK\r\nConnection: close\r\n\r\nstream',
+            b'200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nwo\r\n3\r\nrld\r\n0\r\n\r\n',
+            b'200 OK\r\nContent-Length: 3\r\n\r\nend',
+        ]
+        for index, reply in enumerate(replies):
+            with listener.accept()[0] as conn:
+                head = read_head(conn)
+                if index == 0:
+                    assert b'X-Source: test\r\n' in head
+                if index in (1, 3):
+                    assert head.startswith(b'PUT /file HTTP/1.1\r\n')
+                    expected = b'hello' if index == 1 else binary
+                    assert read_exact(conn, len(expected)) == expected
+                conn.sendall(b'HTTP/1.1 ' + reply)
+        # Release the body only after the client has inspected the headers.
+        with listener.accept()[0] as first:
+            read_head(first)
+            first.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n')
+            with listener.accept()[0] as second:
+                assert read_head(second).startswith(b'GET /continue HTTP/1.1\r\n')
+                second.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok')
+            first.sendall(b'tail')
+        # A one-byte read followed by scope exit must release the connection
+        # while the caller is still alive, without waiting for the rest.
+        with listener.accept()[0] as partial:
+            read_head(partial)
+            partial.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\nabc')
+            assert partial.recv(1) == b''
+        with listener.accept()[0] as next_request:
+            read_head(next_request)
+            next_request.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nclosed')
+    run_http_peer(args, work, 'download', serve)
+    assert not list(work.glob('.jvav-download-*'))
+    print('Streaming HTTP, file uploads, limits and failed download cleanup passed')
 
 
 def shortcuts(args, work):
@@ -278,6 +336,7 @@ def main():
         reactor(args, work)
         plain_http(args, work)
         shortcuts(args, work)
+        downloads(args, work)
         pki = PKI(args.openssl, work)
         root = pki.issue('Root', ca=True)
         leaf = pki.issue('localhost', root)

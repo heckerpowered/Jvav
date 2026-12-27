@@ -1,0 +1,128 @@
+import std.network
+import std.text.encoding
+import std.memory.buffer
+import std.cryptography
+import std.collections
+
+private fun invalid(block: string_view): bool {
+    try { discard hpack_decoder().decode(hex_encoding.decode(block)) }
+    catch (network_error.protocol_error) { return true }
+    return false
+}
+
+// RFC 7541 C.1 and C.2
+private fun representations(): int {
+    val out = field_writer()
+    out.integer(0, 31, 10)
+    out.integer(0, 31, 1337)
+    out.integer(0, 255, 42)
+    if (!out.data.bytes().fixed_time_equals(hex_encoding.decode("0a1f9a0a2a"))) return 1
+    val reader = field_reader(out.data.bytes())
+    if (reader.integer(reader.next(), 31) != 10 || reader.integer(reader.next(), 31) != 1337 || reader.integer(reader.next(), 255) != 42) return 2
+    val decoder = hpack_decoder()
+    val indexed = decoder.decode(hex_encoding.decode("400a637573746f6d2d6b65790d637573746f6d2d686561646572"))[0]
+    val path = decoder.decode(hex_encoding.decode("040c2f73616d706c652f70617468"))[0]
+    val password = decoder.decode(hex_encoding.decode("100870617373776f726406736563726574"))
+    val method = decoder.decode(hex_encoding.decode("82"))[0]
+    if (indexed.name != "custom-key" || indexed.value != "custom-header" || path.name != ":path" || path.value != "/sample/path") return 3
+    if (!password[0].never_index || password[0].value != "secret" || method.name != ":method" || method.value != "GET") return 4
+    if (!hpack_decoder().decode(hpack_encode(password))[0].never_index) return 5
+    if (decoder.decode(hex_encoding.decode("be"))[0].value != indexed.value) return 6
+    return 0
+}
+
+// C.3 and C.4. Check the encoder against the independent wire image too.
+private fun requests(compressed: bool): int {
+    val decoder = hpack_decoder()
+    val encoder = hpack_encoder()
+    val a = decoder.decode(hex_encoding.decode(compressed ? "828684418cf1e3c2e5f23a6ba0ab90f4ff" : "828684410f7777772e6578616d706c652e636f6d"))
+    if (a.size() != 4 || a[0].value != "GET" || a[1].value != "http" || a[2].value != "/" || a[3].value != "www.example.com") return 7
+    val b = decoder.decode(hex_encoding.decode(compressed ? "828684be5886a8eb10649cbf" : "828684be58086e6f2d6361636865"))
+    if (b.size() != 5 || b[3].value != a[3].value || b[4].value != "no-cache") return 8
+    val c = decoder.decode(hex_encoding.decode(compressed ? "828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf" : "828785bf400a637573746f6d2d6b65790c637573746f6d2d76616c7565"))
+    if (c.size() != 5 || c[1].value != "https" || c[2].value != "/index.html" || c[4].name != "custom-key" || c[4].value != "custom-value") return 9
+    if (!encoder.encode(a).fixed_time_equals(hex_encoding.decode("828684418cf1e3c2e5f23a6ba0ab90f4ff"))) return 10
+    if (!encoder.encode(b).fixed_time_equals(hex_encoding.decode("828684be5886a8eb10649cbf"))) return 11
+    if (!encoder.encode(c).fixed_time_equals(hex_encoding.decode("828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf"))) return 12
+    return 0
+}
+
+// C.5 and C.6. Only the last three inserted fields fit after evictions.
+private fun responses(compressed: bool): int {
+    val decoder = hpack_decoder(256)
+    val a = decoder.decode(hex_encoding.decode(compressed ? "488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3" : "4803333032580770726976617465611d4d6f6e2c203231204f637420323031332032303a31333a323120474d546e1768747470733a2f2f7777772e6578616d706c652e636f6d"))
+    if (a.size() != 4 || a[0].value != "302" || a[1].value != "private" || a[2].value != "Mon, 21 Oct 2013 20:13:21 GMT" || a[3].value != "https://www.example.com") return 13
+    val b = decoder.decode(hex_encoding.decode(compressed ? "4883640effc1c0bf" : "4803333037c1c0bf"))
+    if (b.size() != 4 || b[0].value != "307" || b[1].value != a[1].value || b[2].value != a[2].value || b[3].value != a[3].value) return 14
+    val c = decoder.decode(hex_encoding.decode(compressed ? "88c16196d07abe941054d444a8200595040b8166e084a62d1bffc05a839bd9ab77ad94e7821dd7f2e6c7b335dfdfcd5b3960d5af27087f3672c1ab270fb5291f9587316065c003ed4ee5b1063d5007" : "88c1611d4d6f6e2c203231204f637420323031332032303a31333a323220474d54c05a04677a69707738666f6f3d4153444a4b48514b425a584f5157454f50495541585157454f49553b206d61782d6167653d333630303b2076657273696f6e3d31"))
+    if (c.size() != 6 || c[0].value != "200" || c[2].value != "Mon, 21 Oct 2013 20:13:22 GMT" || c[4].value != "gzip") return 15
+    if (c[5].name != "set-cookie" || c[5].value != "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1") return 16
+    val table = decoder.decode(hex_encoding.decode("bebfc0"))
+    if (table[0].value != c[5].value || table[1].value != "gzip" || table[2].name != "date") return 17
+    try { discard decoder.decode(hex_encoding.decode("c1")); return 18 } catch (network_error.protocol_error) {}
+    return 0
+}
+
+private fun octets(): int {
+    // Every symbol in Appendix B except EOS in increasing order.
+    val alphabet = hex_encoding.decode("ffc7fffd8fffffe2fffffe3fffffe4fffffe5fffffe6fffffe7fffffe8ffffeafffffff3fffffa7fffffabffffffdfffffebfffffecfffffedfffffeefffffefffffff0ffffff1ffffff2fffffffbfffffcffffffd3fffffd7fffffdbfffffdffffffe3fffffe7fffffebfffffed4fe3f9ffaffcabf1febfafefe7fdfd2cbb00089969b71d79fb9f7fff20ffbff3ff50ddbd7f061c58f265cd9f469d5af66dddbf871e5f9cff7ff7fffc3ff9ffe45fff4719242cb34e6e9d68a6a3d7dac426defe3cfaf7fffbfe7ffbffdffffffcfffe6ffff4bfff9ffffa3fffd3ffff53fffd5ffffb3fffeb7fffdaffffb7ffff73fffeeffffdeffffebffffbfffffd9ffffdbfffebffffe0ffffeeffffc3ffff8bffff1ffffe4fffee7fffb1ffff97fffd9ffffcdffff9fffffbffffdafffeeffff4ffffb7fffee7fffe8ffffd3fffdeffffd5fffeeffffbdffffe1fffdfffff7fffff5ffffecffff07fff87fffe0ffff17fffedffff87ffff77fffeffffeaffff8bfffe3ffff93ffff87fffcbffff37ffff1fffff83ffffe1fffebfffe3ffff3fffff2ffffa3ffffd9fffff17ffffc7fffff27ffffdefffffbffffff2fffff8fffffb7fff97fff8fffffe6fffffc1fffff87ffffe7fffffc5ffffe5fffe4ffff2fffffd1fffff4ffffffefffffe3fffffc9fffff97fffb3ffffcffffb7fffcdffff4ffff9ffffd1ffffcffffeaffffafffffddffffeffffff4fffff5fffffabffffa7ffffd7fffff9bffffecfffffb7fffff3fffffe8fffffd3fffffabfffff5fffffff7ffffecfffffdbfffffbbfffff7ffffff0fffffbbf")
+    val coded = field_writer()
+    coded.integer(128, 127, alphabet.size())
+    discard coded.data.append(alphabet.bytes)
+    val all = field_reader(coded.data.bytes()).text()
+    if (all.size() != 256) return 19
+    for (var i: usize = 0; i < all.size(); i += 1) if (all.bytes[i] != i as byte) return 20
+    val decoder = hpack_decoder(36)
+    val data = decoder.decode(hex_encoding.decode("4001780380fffe"))
+    if (data[0].cost != 36 || !data[0].same_value(decoder.decode(hex_encoding.decode("be"))[0])) return 21
+    if (!hpack_decoder().decode(hpack_encode(data))[0].same_value(data[0])) return 22
+    if (!qpack_decode(qpack_encode(data))[0].same_value(data[0])) return 23
+    discard decoder.decode(hex_encoding.decode("4001780400010203"))
+    try { discard decoder.decode(hex_encoding.decode("be")); return 24 } catch (network_error.protocol_error) {}
+    val fields = vector<http_field_pair>()
+    fields.push_back(http_field_pair(":status", "200"))
+    fields.push_back(data[0])
+    val message = message_fields()
+    if (!message.accept(fields, false, false) || !message.regular.bytes().fixed_time_equals(hex_encoding.decode("783a2080fffe0d0a"))) return 25
+    return 0
+}
+
+private fun capacity(): int {
+    val encoder = hpack_encoder()
+    val decoder = hpack_decoder()
+    val fields = vector<http_field_pair>()
+    fields.push_back(http_field_pair("x", "a"))
+    discard decoder.decode(encoder.encode(fields))
+    if (!encoder.encode(fields).fixed_time_equals(hex_encoding.decode("be"))) return 26
+    encoder.resize(0)
+    encoder.resize(64)
+    val resized = encoder.encode(fields)
+    if (!resized.fixed_time_equals(hex_encoding.decode("203f214001780161")) || decoder.decode(resized)[0].value != "a") return 27
+    encoder.resize(0)
+    if (!encoder.encode(fields).fixed_time_equals(hex_encoding.decode("200001780161"))) return 28
+    if (!invalid("80") || !invalid("be") || !invalid("8220") || !invalid("3fe21f")) return 29
+    if (!invalid("0084ffffffff00") || !invalid("0081ff00") || !invalid("00810000") || !invalid("ff80")) return 30
+    return 0
+}
+
+fun main(): int {
+    // A SETTINGS reduction followed by an increase still requires the
+    // intervening smaller value to be sent before the first field.
+    val limits = hpack_decoder()
+    limits.resize(0)
+    limits.resize(4096)
+    try { discard limits.decode(hex_encoding.decode("82")); return 70 } catch (network_error.protocol_error) {}
+    try { discard limits.decode(hex_encoding.decode("2182")); return 71 } catch (network_error.protocol_error) {}
+    if (limits.decode(hex_encoding.decode("203fe11f82"))[0].value != "GET") return 72
+    limits.resize(8192)
+    if (limits.decode(hex_encoding.decode("82"))[0].value != "GET") return 73
+
+    var code = representations()
+    if (code == 0) code = requests(false)
+    if (code == 0) code = requests(true)
+    if (code == 0) code = responses(false)
+    if (code == 0) code = responses(true)
+    if (code == 0) code = octets()
+    if (code == 0) code = capacity()
+    return code
+}

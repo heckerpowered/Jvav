@@ -1,0 +1,292 @@
+// jvav:target desktop
+namespace std.network
+
+import std.memory.buffer
+import std.concurrency.async
+import std.cryptography
+import std.io
+import std.io.filesystem
+import std.io.filesystem.device
+import std.memory
+import std.network.tcp
+import std.network.worker
+import std.network.wire
+import std.utility.uuid
+
+/** Headers are available before reading the body. Copies share one forward-only cursor. */
+class http_stream_response(val status_code: int, val headers: byte[], val status_line: string, val body_stream: http_body_stream) {
+    fun is_success(): bool = this.status_code >= 200 && this.status_code < 300
+    fun ensure_success() { if (!this.is_success()) throw network_error.http_status }
+    fun header(name: string_view): string = http_field(this.headers, name)
+}
+
+/** Drain with transmit_to_end or its async counterpart. A short Content-Length,
+ * malformed chunk or exceeded limit is an error, never a successful EOF. */
+class http_body_stream : input_stream {
+    private val quic: h3_body?
+    private val binary: h2_body?
+    private val input: http_input
+    private mut var connection: http_connection?
+    private mut var pool: http_pool?
+    private mut var busy = false
+    private mut var closed = false
+
+    http_body_stream(socket: tcp_socket, tls: tls_stream?, input: http_input)
+        : this(http_connection(socket, tls, null), input, null) {}
+
+    friend(stream_response) private http_body_stream(connection: http_connection, input: http_input, pool: http_pool?) {
+        this.binary = null
+        this.quic = null
+        this.input = input
+        this.connection = connection
+        this.pool = pool
+    }
+
+    friend(h3_response_stream) private http_body_stream(data: h3_body) {
+        this.binary = null
+        this.quic = data
+        this.input = http_input.for_connection(0)
+        this.connection = null
+        this.pool = null
+    }
+
+    friend(stream_h2) private http_body_stream(body: h2_body) {
+        this.binary = body
+        this.quic = null
+        this.input = http_input.for_connection(0)
+        this.connection = null
+        this.pool = null
+    }
+
+    // A drained stream can outlive its transport. Later reads see EOF and
+    // closing this response must never close another request's connection.
+    friend(stream_response) private fun release_if_complete() {
+        val pool = this.pool ?: return
+        val peer = this.connection ?: return
+        if (pool.recycle(peer, this.input)) {
+            this.connection = null
+            this.pool = null
+        }
+    }
+
+    private fun detach(): http_connection? {
+        if (this.busy) throw network_error.closed
+        this.closed = true
+        if (this.binary != null) this.binary!!.close()
+        if (this.quic != null) this.quic!!.close()
+        val peer = this.connection
+        this.connection = null
+        this.pool = null
+        return peer
+    }
+
+    fun close() {
+        val peer = this.detach() ?: return
+        peer.close()
+    }
+
+    /** The original transport or framing error when read_some reports failure. */
+    val error: network_error get() = this.input.error
+
+    fun close_async(): awaitable<void> = close_http_connection_async(this.detach())
+
+    fun read_some(dst: span<byte>): io_result {
+        if (this.busy || this.closed) return io_result(0, -1)
+        if (dst.length == 0) return io_result(0, 0)
+        if (this.binary != null) {
+            try {
+                val body = this.binary!!
+                if (!body.available()) h2_ready(body).join()
+                return io_result(body.take(dst), 0)
+            } catch (reason: network_error) { discard this.input.fail(reason) }
+            catch { discard this.input.fail(network_error.read_failed) }
+            return io_result(0, -1)
+        }
+        if (this.quic != null) {
+            try {
+                val body = this.quic!!
+                if (!body.available()) h3_ready(body, false, false).join()
+                return io_result(body.take(dst), 0)
+            } catch (reason: network_error) { discard this.input.fail(reason) }
+            catch { discard this.input.fail(network_error.read_failed) }
+            return io_result(0, -1)
+        }
+        val peer = this.connection ?: return io_result(0, 0)
+        if (!receive_http(peer, this.input, false)) return io_result(0, -1)
+        val n = this.input.take_payload(dst)
+        this.release_if_complete()
+        return io_result(n, 0)
+    }
+
+    fun read_some_async(data: byte[], offset: usize, count: usize): awaitable<async_io_result> {
+        if (this.busy || this.closed) throw network_error.closed
+        this.busy = true
+        return read_http_body(this, this.binary, this.quic, this.connection, this.input, data, offset, count)
+    }
+
+    friend(read_http_body) private fun done() {
+        this.busy = false
+        this.release_if_complete()
+    }
+}
+
+private async fun read_http_body(owner: http_body_stream, binary: h2_body?, quic: h3_body?, peer: http_connection?, input: http_input, data: byte[], offset: usize, count: usize): awaitable<async_io_result> {
+    var result = async_io_result(0, -1)
+    if (offset <= data.size() && count <= data.size() - offset) {
+        if (count == 0) result = async_io_result(0, 0)
+        else if (binary != null) {
+            try {
+                await h2_ready(binary!!)
+                result = async_io_result(binary!!.take(data.writable.subspan(offset, count)), 0)
+            } catch (reason: network_error) { discard input.fail(reason) }
+            catch { discard input.fail(network_error.read_failed) }
+        } else if (quic != null) {
+            try {
+                await h3_ready(quic!!, false, false)
+                result = async_io_result(quic!!.take(data.writable.subspan(offset, count)), 0)
+            } catch (reason: network_error) { discard input.fail(reason) }
+            catch { discard input.fail(network_error.read_failed) }
+        } else if (peer == null) result = async_io_result(0, 0)
+        else {
+            try {
+                if (await receive_http_async(peer!!, input, false)) {
+                    result = async_io_result(input.take_payload(data.writable.subspan(offset, count)), 0)
+                }
+            } catch { discard input.fail(network_error.read_failed) }
+        }
+    }
+    owner.done()
+    return result
+}
+
+private fun needs_input(input: http_input, headers: bool): bool {
+    if (input.error != network_error.none || input.complete()) return false
+    return headers ? !input.headers_ready() : !input.has_payload()
+}
+
+fun receive_http(peer: http_connection, input: http_input, head: bool, headers: bool = false): bool {
+    val tls = peer.tls
+    while (needs_input(input, headers)) {
+        if (input.cursor == input.end) {
+            if (tls != null) {
+                if (!input.available(tls!!)) return input.finish_input()
+            } else if (!input.available(peer.socket)) return input.finish_input()
+        }
+        if (!input.consume(head)) return false
+    }
+    return input.error == network_error.none
+}
+
+async fun receive_http_async(peer: http_connection, input: http_input, head: bool, headers: bool = false): awaitable<bool> {
+    val tls = peer.tls
+    while (needs_input(input, headers)) {
+        if (input.cursor == input.end) {
+            if (tls != null) {
+                input.data = await tls.read_async()
+                input.end = input.data.size()
+            } else {
+                if (input.data.size() == 0) input.data = byte[](16384)
+                val part = await socket_transfer(peer.socket, input.data, 0, input.data.size(), true)
+                if (part.error != 0) return input.fail(network_error.read_failed)
+                input.end = part.bytes
+            }
+            input.cursor = 0
+            if (input.end == 0) return input.finish_input()
+        }
+        if (!input.consume(head)) return false
+    }
+    return input.error == network_error.none
+}
+
+private fun stream_response(input: http_input, peer: http_connection, pool: http_pool?): http_stream_response {
+    val fields = input.field_storage()
+    val body = http_body_stream(peer, input, pool)
+    val headers = copy_of(fields.bytes.subspan(0, input.used))
+    if (pool != null && pool!!.protocol == http_protocol.automatic) pool!!.transport.learn(peer.origin!!, input.status, headers)
+    body.release_if_complete()
+    return http_stream_response(input.status, headers, input.status_line.to_utf8(), body)
+}
+
+fun open_http_stream(target: http_url, request: http_request, options: tls_options?, limit: usize, pool: http_pool? = null): http_stream_response {
+    if (request.method != "GET" || request.body.size() != 0) throw network_error.invalid_header
+    if (pool != null) {
+        val reply = exchange_h3(target, request, options, limit, pool, true, true).join()
+        if (reply.response != null) return h3_response_stream(reply.response!!, reply.body!!)
+    }
+    val peer = send_http_request(target, request, options, pool)
+    if (peer.multiplex != null) return stream_h2(peer, target, request, limit).join()
+    val input = http_input.for_connection(limit)
+    input.start_stream()
+    if (!receive_http(peer, input, false, true)) throw input.error
+    return stream_response(input, peer, pool)
+}
+
+async fun open_http_stream_async(target: http_url, request: http_request, options: tls_options?, limit: usize, pool: http_pool? = null): awaitable<http_stream_response> {
+    if (request.method != "GET" || request.body.size() != 0) throw network_error.invalid_header
+    val reply = await exchange_h3(target, request, options, limit, pool, false, true)
+    if (reply.response != null) return h3_response_stream(reply.response!!, reply.body!!)
+    val peer = await send_http_request_async(target, request, options, pool)
+    if (peer.multiplex != null) return await stream_h2(peer, target, request, limit)
+    val input = http_input.for_connection(limit)
+    input.start_stream()
+    if (!await receive_http_async(peer, input, false, true)) throw input.error
+    return stream_response(input, peer, pool)
+}
+
+// Publish in the same directory only after the framing, transport and local
+// close have all succeeded. A failure leaves an existing destination intact.
+class download_file(private val parent: fs_descriptor, private val name: string, private val temporary: string, val output: output_file) {
+    private mut var published = false
+    ~download_file() {
+        if (!this.published) {
+            discard this.output.close()
+            try? discard_download(this.parent, this.temporary)
+        }
+    }
+    fun publish() {
+        if (this.output.close() != 0) throw file_error.close_failed
+        move_at(this.parent.borrow(), this.temporary, this.name, true)
+        this.published = true
+    }
+}
+
+private fun discard_download(parent: fs_descriptor, temporary: string) {
+    discard remove_at(parent.borrow(), temporary, false, true)
+}
+
+private fun begin_download(destination: string_view): download_file {
+    val target = path(destination)
+    val parent = fs_descriptor(working_directory, target.parent_text, fs_access.directory)
+    val temporary = ".jvav-download-" + uuid_v4().to_string()
+    return download_file(parent, target.name, temporary, output_at(parent.borrow(), temporary, fs_access.private_file))
+}
+
+fun save_download(response: http_stream_response, destination: string_view) {
+    response.ensure_success()
+    val target = begin_download(destination)
+    val result = transmit_to_end(target.output, response.body_stream)
+    if (response.body_stream.error != network_error.none) throw response.body_stream.error
+    if (result.error != 0) throw stream_error.write_failed
+    response.body_stream.close()
+    target.publish()
+}
+
+async fun save_download_async(pending: awaitable<http_stream_response>, destination: string) {
+    val response = await pending
+    response.ensure_success()
+    val target = begin_download(destination)
+    val data = byte[](16384)
+    while (true) {
+        val part = await response.body_stream.read_some_async(data, 0, data.size())
+        if (response.body_stream.error != network_error.none) throw response.body_stream.error
+        if (part.error != 0) throw stream_error.read_failed
+        if (part.bytes == 0) break
+        write(target.output, data.bytes.subspan(0, part.bytes))
+    }
+    await response.body_stream.close_async()
+    target.publish()
+}
+
+
+private fun h3_response_stream(reply: http_response, body: h3_body): http_stream_response =
+    http_stream_response(reply.status_code, reply.headers, reply.status_line, http_body_stream(body))

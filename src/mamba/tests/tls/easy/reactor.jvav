@@ -11,7 +11,7 @@ async fun main(): awaitable<int> {
     val clients = vector<tcp_socket>()
     val peers = vector<tcp_socket>()
     val pending = vector<awaitable<usize>>()
-    val buffers = vector<byte_array>()
+    val buffers = vector<byte[]>()
     for (var i = 0; i < 64; i += 1) {
         val accepting = listener.accept_async()
         if (!listener.is_open() || listener.close() == 0) return 1
@@ -19,24 +19,24 @@ async fun main(): awaitable<int> {
         val peer = await accepting
         clients.push_back(client)
         peers.push_back(peer)
-        val data = byte_array(8)
+        val data = byte[](8)
         buffers.push_back(data)
         pending.push_back(peer.read_async(data))
     }
     if (!listener.is_open() || listener.close() != 0) return 2
     try { discard await wait_for(pending[0], 5); return 3 } catch (async_error.timeout) {}
     if (peers[0].close() == 0) return 4
-    try { discard await peers[0].read_async(byte_array(8)); return 5 } catch (stream_error.read_failed) {}
+    try { discard await peers[0].read_async(byte[](8)); return 5 } catch (stream_error.read_failed) {}
     await peers[0].write_async("a")
-    val reply = byte_array(1)
+    val reply = byte[](1)
     await clients[0].read_exactly_async(reply)
     if (reply.bytes[0] != 97) return 6
     // Fill the send buffer before draining the peer. The other direction
     // already has an outstanding read on this descriptor.
-    val large = byte_array(8388608)
+    val large = byte[](8388608)
     large.writable[large.length - 1] = 42
     val sending = peers[1].write_async(large)
-    val received = byte_array(large.length)
+    val received = byte[](large.length)
     await clients[1].read_exactly_async(received)
     await sending
     if (received.bytes[received.length - 1] != 42) return 12

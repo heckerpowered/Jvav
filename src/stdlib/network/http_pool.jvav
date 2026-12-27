@@ -1,0 +1,257 @@
+// jvav:target desktop
+namespace std.network
+
+import std.memory.buffer
+import std.text.encoding
+import std.collections
+import std.concurrency.async
+import std.concurrency.sync
+import std.cryptography
+import std.network.tcp
+import std.network.tcp.device
+import std.network.wire
+import std.time
+import std.concurrency.thread
+
+// Never retain a request, its headers or its path in the idle cache.
+class http_origin(val host: string, val port: int, val authority: string, val policy: tls_options?) {
+    fun matches(target: http_url): bool = (this.policy != null) == target.secure &&
+        this.port == target.port && http_equal(this.host, target.host) && http_equal(this.authority, target.authority)
+
+    fun accepts(options: tls_options?): bool {
+        val saved = this.policy ?: return true
+        val current = options ?: return false
+        return saved.group == current.group && saved.suite == current.suite &&
+            saved.require_ml_dsa == current.require_ml_dsa && wire_equal(saved.roots.der.bytes, current.roots.der.bytes)
+    }
+}
+
+// Only one exchange owns the transport between checkout and return. Neither
+// the transport nor the idle list keeps a reference back to the client.
+class http_connection(val socket: tcp_socket, val tls: tls_stream?, val origin: http_origin?) {
+    mut var multiplex: h2_session? = null
+
+    fun close() {
+        if (this.tls != null) this.tls!!.close()
+        else if (this.socket.close() != 0) throw network_error.close_failed
+    }
+
+    fun idle(): bool {
+        if (!this.socket.is_open() || this.socket.read_pending || this.socket.write_pending) return false
+        if (this.tls != null) {
+            val stream = this.tls!!
+            val io = stream.transport
+            if (stream.state.read_closed || stream.state.write_closed || io.error != network_error.none ||
+                io.offset != io.end || io.buffered_size() != 0) return false
+        }
+        return jvav_tcp_idle(this.socket.handle)
+    }
+
+    // Abandoned exchanges and stale transports must not perform a blocking
+    // TLS shutdown in a destructor or on the asynchronous event thread.
+    ~http_connection() {
+        // A body stream built directly around a caller's socket shares its lifetime.
+        if (this.origin == null || !this.socket.is_open()) return
+        // The idle reader can still own a registered socket wait or a TLS
+        // record. Wake it before the session releases the transport.
+        if (this.multiplex?.reader ?: false) {
+            jvav_tcp_interrupt(this.socket.handle)
+            return
+        }
+        discard (this.tls?.retire() ?: this.socket.close())
+    }
+}
+
+class idle_http_connection(val connection: http_connection, val since: instant)
+
+class http_pool(private val capacity: usize, private val timeout: duration, val protocol: http_protocol = http_protocol.automatic, val allow_http3_early_data: bool = false) {
+    val reusable: bool get() = this.capacity != 0
+    val transport = h3_pool(this.capacity, this.timeout)
+    private val gate = basic_mutex()
+    private mut var sessions = vector<http_connection>()
+
+    // A session belongs to one event loop. Foreign threads can drop a pool
+    // reference, but cannot drive its I/O or fire its completion events.
+    fun share(connection: http_connection) {
+        if (this.capacity == 0) return
+        val guard = this.gate.lock()
+        if (this.sessions.size() >= this.capacity) discard this.sessions.remove_at(0)
+        this.sessions.push_back(connection)
+    }
+
+    private fun shared(target: http_url, options: tls_options?, blocking: bool): http_connection? {
+        val guard = this.gate.lock()
+        var i = this.sessions.size()
+        while (i != 0) {
+            i -= 1
+            val connection = this.sessions[i]
+            val session = connection.multiplex!!
+            if (session.blocking != blocking || session.executor != this_thread.id() || session.reading_idle) continue
+            if (session.closed || session.draining || (session.streams.empty() && instant.now() - session.used >= this.timeout)) {
+                discard this.sessions.remove_at(i)
+                continue
+            }
+            if (connection.origin!!.matches(target) && connection.origin!!.accepts(options) && session.can_reserve()) return connection
+        }
+        return null
+    }
+    private mut var entries = vector<idle_http_connection>()
+
+    // Remove before probing. Never hold the pool lock across a socket call,
+    // certificate comparison, user callback or suspension.
+    private fun extract(target: http_url, now: instant): idle_http_connection? {
+        val guard = this.gate.lock()
+        if (this.entries.size() == 0) return null
+        if (now - this.entries[0].since >= this.timeout) return this.entries.remove_at(0)
+        var i = this.entries.size()
+        while (i != 0) {
+            i -= 1
+            if (this.entries[i].connection.origin!!.matches(target)) return this.entries.remove_at(i)
+        }
+        return null
+    }
+
+    friend(send_http_request, send_http_request_async) private fun take(target: http_url, options: tls_options?, blocking: bool): http_connection? {
+        val shared = this.shared(target, options, blocking)
+        if (shared != null) return shared
+        while (true) {
+            val now = instant.now()
+            val item = this.extract(target, now) ?: return null
+            if (now - item.since >= this.timeout) continue
+            val connection = item.connection
+            if (connection.origin!!.accepts(options) && connection.idle()) return connection
+        }
+    }
+
+    private fun insert(connection: http_connection): idle_http_connection? {
+        val guard = this.gate.lock()
+        val entry = idle_http_connection(connection, instant.now())
+        this.entries.push_back(entry)
+        if (this.entries.size() > this.capacity) return this.entries.remove_at(0)
+        return null
+    }
+
+    friend(http_job, exchange_async, http_body_stream) private fun recycle(connection: http_connection, input: http_input): bool {
+        if (this.capacity == 0 || !input.reusable() || connection.origin == null || !connection.socket.is_open()) return false
+        // Release evicted transports after unlocking. Cache failures must
+        // not turn a completed request into a retryable-looking failure.
+        try { discard this.insert(connection) }
+        catch { return false }
+        return true
+    }
+
+    private fun drain_h2(): vector<http_connection> {
+        val guard = this.gate.lock()
+        val previous = this.sessions
+        this.sessions = vector<http_connection>()
+        return previous
+    }
+
+    private fun drain(): vector<idle_http_connection> {
+        val guard = this.gate.lock()
+        val previous = this.entries
+        this.entries = vector<idle_http_connection>()
+        return previous
+    }
+
+    fun close_idle() {
+        this.transport.close_idle()
+        val sessions = this.drain_h2()
+        val entries = this.drain()
+        var failed = false
+        for (connection in sessions) {
+            try { connection.multiplex!!.close_idle() }
+            catch { failed = true }
+        }
+        for (entry in entries) {
+            try { entry.connection.close() }
+            catch { failed = true }
+        }
+        if (failed) throw network_error.close_failed
+    }
+}
+
+fun connection_policy(options: tls_options?, pooled: bool): tls_options {
+    val policy = options ?: tls_options.create()
+    if (!pooled) return policy
+    // The public options and the trust bundle's backing bytes can change.
+    // Retain exactly the policy used for this handshake.
+    val roots = certificates(copy_of(policy.roots.der.bytes))
+    return tls_options(roots, policy.group, policy.suite, policy.require_ml_dsa)
+}
+
+private fun http_protocols(pool: http_pool?): byte[] {
+    if (pool != null && pool!!.protocol == http_protocol.http1) return hex_encoding.decode("08687474702f312e31")
+    if (pool != null && pool!!.protocol == http_protocol.http2) return hex_encoding.decode("026832")
+    return hex_encoding.decode("02683208687474702f312e31")
+}
+
+private fun negotiated_connection(socket: tcp_socket, stream: tls_stream?, origin: http_origin, pool: http_pool?, blocking: bool): http_connection {
+    val connection = http_connection(socket, stream, origin)
+    val required = pool != null && pool!!.protocol == http_protocol.http2
+    if (stream == null ? required : stream!!.transport.negotiated_h2) {
+        val peer = http_peer(socket)
+        peer.secure = stream
+        val cache = (pool != null && pool!!.protocol == http_protocol.automatic && origin.policy != null) ? pool!!.transport : null
+        connection.multiplex = h2_session(peer, null, origin, cache)
+        connection.multiplex!!.blocking = blocking
+        connection.multiplex!!.pooled = pool != null && pool!!.reusable
+        if (pool != null) pool.share(connection)
+    } else if (required) throw network_error.protocol_error
+    return connection
+}
+
+private fun new_connection(target: http_url, options: tls_options?, pool: http_pool?): http_connection {
+    var policy: tls_options? = null
+    if (target.secure) policy = connection_policy(options, pool != null)
+    val socket = connect_tcp(target.host, target.port)
+    var stream: tls_stream? = null
+    if (policy != null) stream = tls_client.start(socket, target.host, policy!!, http_protocols(pool))
+    return negotiated_connection(socket, stream, http_origin(target.host, target.port, target.authority, policy), pool, true)
+}
+
+private async fun new_connection_async(target: http_url, options: tls_options?, pool: http_pool?): awaitable<http_connection> {
+    var policy: tls_options? = null
+    if (target.secure) policy = connection_policy(options, pool != null)
+    val socket = await connect_tcp_async(target.host, target.port)
+    var stream: tls_stream? = null
+    if (policy != null) stream = await tls_client.start_async(socket, target.host, policy!!, http_protocols(pool))
+    return negotiated_connection(socket, stream, http_origin(target.host, target.port, target.authority, policy), pool, false)
+}
+
+fun send_http_request(target: http_url, request: http_request, options: tls_options?, pool: http_pool?): http_connection {
+    val head = request.encode_target(target.authority, target.target, pool != null && pool!!.reusable)
+    var cached: http_connection? = null
+    if (pool != null) cached = pool.take(target, options, true)
+    val peer = cached ?: new_connection(target, options, pool)
+    if (peer.multiplex != null) return peer
+    if (peer.tls != null) {
+        peer.tls!!.write(head)
+        if (request.body.size() != 0) peer.tls!!.write(request.body)
+    } else if (peer.socket.write_all(head.bytes).error != 0 || peer.socket.write_all(request.body.bytes).error != 0) {
+        throw network_error.write_failed
+    }
+    return peer
+}
+
+async fun send_http_request_async(target: http_url, request: http_request, options: tls_options?, pool: http_pool?): awaitable<http_connection> {
+    val head = request.encode_target(target.authority, target.target, pool != null && pool!!.reusable)
+    var cached: http_connection? = null
+    if (pool != null) cached = pool.take(target, options, false)
+    if (cached == null) cached = await new_connection_async(target, options, pool)
+    val peer = cached!!
+    if (peer.multiplex != null) return peer
+    if (peer.tls != null) {
+        await peer.tls!!.write_async(head)
+        if (request.body.size() != 0) await peer.tls!!.write_async(request.body)
+    } else if (!await socket_write(peer.socket, head, head.size()) || !await socket_write(peer.socket, request.body, request.body.size())) {
+        throw network_error.write_failed
+    }
+    return peer
+}
+
+async fun close_http_connection_async(peer: http_connection?) {
+    if (peer == null || !peer.socket.is_open()) return
+    if (peer.tls != null) await peer.tls!!.close_async()
+    else if (peer.socket.close() != 0) throw network_error.close_failed
+}

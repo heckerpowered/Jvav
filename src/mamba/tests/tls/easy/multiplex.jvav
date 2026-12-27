@@ -1,0 +1,134 @@
+import std.memory.buffer
+import std.text
+import std.network
+import std.network.worker
+import std.network.tls
+import std.io
+import std.io.buffer
+import std.concurrency.async
+
+private val waiting = async_event()
+private val resume = async_event()
+
+async fun blocked(ctx: http_context) {
+    waiting.set()
+    await resume.wait()
+    ctx.text("first")
+}
+
+// A blocking client must not occupy the scheduler that dispatches the server.
+class blocking_requests(val client: http_client, val base: http_url, val version: string) {
+    fun run(): bool {
+        val response = this.client.get_stream(this.base)
+        if (!response.status_line.starts_with(this.version)) return false
+        response.body_stream.close()
+        val post = this.client.post(this.base / "echo", "sync", "text/plain")
+        return post.status_code == 201 && post.text() == "sync" && post.status_line.starts_with(this.version)
+    }
+}
+
+private async fun suite_round_trip(suite: uint16): awaitable<bool> {
+    var identity = tls_server.from_ed25519_files("leaf.pem", "seed.bin")
+    identity.suite = suite
+    var policy = tls_options.with_ca_file("root.pem")
+    policy.suite = suite
+    val server = https.listen(port: 0, identity: identity)
+    server.enable_http3_early_data()
+    val running = server.run_async { get("/") { text(this.request.early_data ? "resumed" : "full") } }
+    val client = http_client(policy, protocol: http_protocol.http3, allow_http3_early_data: true)
+    val base = https("127.0.0.1", port: server.port)
+    val full = await client.get_async(base)
+    client.close_idle_connections()
+    val resumed = await client.get_async(base)
+    client.close_idle_connections()
+    await server.stop_async()
+    await running
+    return full.status_code == 200 && full.text() == "full" && resumed.status_code == 200 && resumed.text() == "resumed"
+}
+
+async fun main(): awaitable<int> {
+    val identity = tls_server.from_ed25519_files("leaf.pem", "seed.bin")
+    val server = https.listen(port: 0, identity: identity)
+    val running = server.run_async {
+        get("/") { text("ok") }
+        get("/choices") {
+            this.response.header("Alt-Svc", "h2=\":443\", h3=\"other.test:443\", h3=\":443\"; ma=2")
+            this.response.header("Alt-Svc", format("h3=\"", this.request.header("host"), "\"; ext=\"\\\",;ma=0\"; MA=60"))
+            this.response.header("Age", "3")
+            text("choices")
+        }
+        get("/used") { text(this.request.header("Alt-Used")) }
+        get("/clear") {
+            this.response.header("Alt-Svc", "h3=\":443\"")
+            this.response.header("Alt-Svc", "clear")
+            text("clear")
+        }
+        get("/wrong") {
+            this.response.header("Alt-Svc", format("h3=\"", this.request.header("host"), "\""))
+            text("wrong", 421)
+        }
+        post("/echo") { bytes(this.request.body, 201) }
+        get_async("/blocked") { blocked(this) }
+        get("/release") { resume.set(); text("second") }
+    }
+    val client = http_client.with_ca_file("root.pem")
+    val base = https("127.0.0.1", port: server.port)
+    val first = await client.get_async(base)
+    println(first.status_line)
+    if (!first.status_line.starts_with("HTTP/2") || first.header("Alt-Svc").empty() || first.text() != "ok") return 1
+    val next = await client.post_async(base / "echo", "payload", "text/plain")
+    println(next.status_line)
+    if (!next.status_line.starts_with("HTTP/3") || next.status_code != 201 || next.text() != "payload") return 2
+    if (!await client.migrate_http3_async(base, ipv4(127, 0, 0, 1))) return 12
+    val pending = client.get_async(base / "blocked")
+    await waiting.wait()
+    val release = await client.get_async(base / "release")
+    if (release.text() != "second" || (await pending).text() != "first") return 3
+    val stream = await client.get_stream_async(base)
+    val destination = memory_buffer(20)
+    if (await transmit_to_end_async(destination, stream.body_stream) != 2) return 4
+    await stream.body_stream.close_async()
+    if (destination.read_to_end().as_string() != "ok") return 5
+    client.max_response_bytes = 1
+    try { discard await client.get_async(base); return 6 } catch (network_error.limit_exceeded) {}
+    val policy = tls_options.with_ca_file("root.pem")
+    val direct = http_client(policy, protocol: http_protocol.http3)
+    if (!(await direct.get_async(base)).status_line.starts_with("HTTP/3")) return 7
+    val discovery = http_client(policy)
+    val choices = await discovery.get_stream_async(base / "choices")
+    if (!choices.status_line.starts_with("HTTP/2")) return 20
+    await choices.body_stream.close_async()
+    val alternative = await discovery.get_async(base / "used")
+    if (!alternative.status_line.starts_with("HTTP/3") || alternative.text() != base.authority) return 21
+    if ((await discovery.get_async(base / "wrong")).status_code != 421) return 22
+    if (!(await discovery.get_async(base)).status_line.starts_with("HTTP/2")) return 23
+    if (!(await discovery.get_async(base / "clear")).status_line.starts_with("HTTP/3")) return 24
+    if (!(await discovery.get_async(base)).status_line.starts_with("HTTP/2")) return 25
+    discovery.close_idle_connections()
+    val http1 = http_client(policy, protocol: http_protocol.http1)
+    val hint = await http1.get_async(base)
+    if (!hint.status_line.starts_with("HTTP/1.1") || hint.header("Alt-Svc") != format("h3=\":", server.port, "\"; ma=86400")) return 26
+    if ((await http1.get_async(base / "clear")).header("Alt-Svc") != "h3=\":443\"") return 27
+    http1.close_idle_connections()
+    val h2 = http_client(policy, protocol: http_protocol.http2)
+    if (!(await h2.get_async(base)).status_line.starts_with("HTTP/2")) return 8
+    if (!await run_network_job(blocking_requests(h2, base, "HTTP/2"))) return 10
+    if (!await run_network_job(blocking_requests(direct, base, "HTTP/3"))) return 11
+    val plain = http.listen(port: 0)
+    val plain_task = plain.run_async { get("/") { text("plain") } }
+    val clear = await h2.get_async(http("127.0.0.1", port: plain.port))
+    if (!clear.status_line.starts_with("HTTP/2") || clear.text() != "plain") return 9
+    await plain.stop_async()
+    await plain_task
+    direct.close_idle_connections()
+    h2.close_idle_connections()
+    client.close_idle_connections()
+    await server.stop_async()
+    await running
+    if (!await suite_round_trip(tls_aes_128_gcm_sha256)) return 13
+    if (!await suite_round_trip(tls_aes_256_gcm_sha384)) return 14
+    if (!await suite_round_trip(tls_chacha20_poly1305_sha256)) return 15
+    if (!await suite_round_trip(tls_aes_128_ccm_sha256)) return 16
+    println("Four QUIC TLS suites with full and resumed handshakes passed")
+    return 0
+}

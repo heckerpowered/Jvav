@@ -1,0 +1,70 @@
+import std.network
+import std.io
+import std.text
+import std.memory.buffer
+import std.io.buffer
+import std.concurrency.async
+import std.network.worker
+
+private val waiting = async_event()
+private val resume = async_event()
+
+private async fun blocked(ctx: http_context) {
+    waiting.set()
+    await resume.wait()
+    ctx.text("first")
+}
+
+class h2_blocking(val client: http_client, val base: http_url) {
+    fun run(): bool {
+        val res = this.client.get_stream(this.base)
+        if (!res.status_line.starts_with("HTTP/2")) return false
+        res.body_stream.close()
+        val reply = this.client.post(this.base / "echo", "sync", "text/plain")
+        return reply.text() == "sync" && reply.status_code == 201
+    }
+}
+
+async fun main(): awaitable<int> {
+    val identity = tls_server.from_ed25519_files("leaf.pem", "seed.bin")
+    val server = https.listen(port: 0, identity: identity)
+    val running = server.run_async {
+        get("/") { text("ok") }
+        post("/echo") { bytes(this.request.body, 201) }
+        get_async("/blocked") { blocked(this) }
+        get("/release") { resume.set(); text("second") }
+    }
+    // Keep later requests on h2 even when the server advertises h3.
+    val client = http_client(tls_options.with_ca_file("root.pem"), protocol: http_protocol.http2)
+    val base = https("127.0.0.1", port: server.port)
+    val response = await client.get_async(base)
+    println(response.status_line)
+    if (!response.status_line.starts_with("HTTP/2") || response.text() != "ok") return 1
+    val pending = client.get_async(base / "blocked")
+    await waiting.wait()
+    val release = await client.get_async(base / "release")
+    val first = await pending
+    if (!release.status_line.starts_with("HTTP/2") || !first.status_line.starts_with("HTTP/2") || release.text() != "second" || first.text() != "first") return 2
+    val stream = await client.get_stream_async(base)
+    val destination = memory_buffer(20)
+    if (!stream.status_line.starts_with("HTTP/2") || await transmit_to_end_async(destination, stream.body_stream) != 2) return 3
+    await stream.body_stream.close_async()
+    if (destination.read_to_end().as_string() != "ok") return 4
+    val legacy = http_client(tls_options.with_ca_file("root.pem"), protocol: http_protocol.http1)
+    val fallback = await legacy.get_async(base)
+    if (!fallback.status_line.starts_with("HTTP/1.1") || fallback.text() != "ok") return 7
+    legacy.close_idle_connections()
+    val h2 = http_client(tls_options.with_ca_file("root.pem"), protocol: http_protocol.http2)
+    if (!await run_network_job(h2_blocking(h2, base))) return 5
+    val plain = http.listen(port: 0)
+    val task = plain.run_async { get("/") { text("plain") } }
+    val result = await h2.get_async(http("127.0.0.1", port: plain.port))
+    if (!result.status_line.starts_with("HTTP/2") || result.text() != "plain") return 6
+    await plain.stop_async()
+    await task
+    client.close_idle_connections()
+    h2.close_idle_connections()
+    await server.stop_async()
+    await running
+    return 0
+}

@@ -1,0 +1,123 @@
+// jvav:target desktop
+namespace std.network
+
+import std.memory
+import std.memory.buffer
+import std.network.wire
+import std.text
+import std.text.ascii
+import std.text.encoding
+
+// RFC 7838. Follow the first fresh, same-host h3 alternative in server
+// preference order. Parse the entire list since "clear" overrides any
+// alternative in the same response, including one on an earlier field line.
+class h3_advertisement(private val host: string, private val value: byte[]) {
+    private mut var cursor: usize = 0
+    private mut var lifetime: int64 = 0
+    private mut var selected = 0
+
+    val port: int get() = this.selected
+    val age: int64 get() = this.lifetime
+
+    private fun peek(): int = this.cursor < this.value.size() ? this.value.bytes[this.cursor] as int : -1
+
+    private fun accept(code: int): bool {
+        if (this.peek() != code) return false
+        this.cursor += 1
+        return true
+    }
+
+    private fun blanks() {
+        while (is_blank(this.peek())) this.cursor += 1
+    }
+
+    private fun token(): string {
+        val start = this.cursor
+        while (http_token(this.peek())) this.cursor += 1
+        if (this.cursor == start) throw network_error.invalid_header
+        return decode_utf8(this.value.bytes.subspan(start, this.cursor - start))
+    }
+
+    private fun quoted(): string {
+        if (!this.accept(34)) throw network_error.invalid_header
+        val start = this.cursor
+        var n: usize = 0
+        while (!this.accept(34)) {
+            discard this.accept(92)
+            val c = this.peek()
+            if ((c < 32 && c != 9) || c == 127) throw network_error.invalid_header
+            this.value.writable[start + n] = c as byte
+            n += 1
+            this.cursor += 1
+        }
+        return http_field_text(this.value.bytes.subspan(start, n))
+    }
+
+    private fun same_host_port(authority: string): int {
+        if (authority.empty()) return 0
+        var i: usize = 0
+        if (authority[0] != 58) {
+            val host = alternative_host(this.host)
+            i = host.size()
+            if (i >= authority.size() || !http_field_matches(authority.as_bytes().subspan(0, i), host)) return 0
+        }
+        if (authority.as_bytes()[i] != 58) return 0
+        var port = 0
+        for (i += 1; i < authority.size(); i += 1) {
+            val c = authority[i] as int
+            if (!is_digit(c)) return 0
+            port = port * 10 + c - 48
+            if (port > 65535) return 0
+        }
+        return port
+    }
+
+    fun parse(seconds_old: int64) {
+        while (true) {
+            this.blanks()
+            if (this.cursor == this.value.size()) return
+            if (this.accept(44)) continue
+            val id = this.token()
+            if (id == "clear" && this.peek() != 61) {
+                this.blanks()
+                if (this.cursor != this.value.size() && this.peek() != 44) throw network_error.invalid_header
+                this.selected = 0
+                return
+            }
+            if (!this.accept(61)) throw network_error.invalid_header
+            val authority = this.quoted()
+            this.blanks()
+            var age: int64 = 86400
+            var explicit_age = false
+            while (this.accept(59)) {
+                this.blanks()
+                val name = this.token()
+                if (!this.accept(61)) throw network_error.invalid_header
+                val parameter = this.peek() == 34 ? this.quoted() : this.token()
+                if (http_equal(name, "ma")) {
+                    age = explicit_age ? 0 : alternative_seconds(parameter)
+                    explicit_age = true
+                }
+                this.blanks()
+            }
+            if (this.cursor < this.value.size() && !this.accept(44)) throw network_error.invalid_header
+            if (this.selected == 0 && id == "h3" && age > seconds_old) {
+                this.selected = this.same_host_port(authority)
+                this.lifetime = age - seconds_old
+            }
+        }
+    }
+}
+
+fun alternative_host(host: string): string = host.contains(":") ? "[" + host + "]" : host
+
+fun alternative_seconds(value: string): int64 {
+    if (value.empty()) return -1
+    var seconds: int64 = 0
+    for (var i: usize = 0; i < value.size(); i += 1) {
+        if (!is_digit(value[i] as int)) return -1
+        if (seconds < 2147483648) seconds = seconds * 10 + value[i] as int64 - 48
+        if (seconds > 2147483648) seconds = 2147483648
+    }
+    return seconds
+}

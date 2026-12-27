@@ -7,16 +7,21 @@ import std.network
 import std.network.tcp.device
 import std.cryptography
 
-/** A zero-byte datagram is valid. Ignore the sender when error is nonzero. */
-class udp_datagram(val address: string, val port: int, val bytes: usize, val truncated: bool, val error: int)
+/** A zero-byte datagram is valid. Ignore the sender when error is nonzero.
+ * With enable_ecn(), ecn is 0 for Not-ECT, 1 for ECT(1), 2 for ECT(0)
+ * and 3 for CE. A value of -1 means no marking information was received. */
+class udp_datagram(val address: string, val port: int, val bytes: usize, val truncated: bool, val error: int, val ecn: int = -1)
 
 /** Blocking UDP endpoint. Copies share one socket. The last reference closes it. */
 class udp_socket {
-    private var handle: uintptr
+    private mut var handle: uintptr
+    private val ipv6: bool
+    private mut var feedback: udp_ecn_receiver? = null
     val port: int
     val error: int
 
-    private udp_socket(handle: uintptr, port: int, error: int) {
+    private udp_socket(handle: uintptr, port: int, error: int, ipv6: bool = false) {
+        this.ipv6 = ipv6
         this.handle = handle
         this.port = port
         this.error = error
@@ -24,76 +29,127 @@ class udp_socket {
 
     ~udp_socket() { discard this.close() }
 
+    /** Wait at most timeout_ms milliseconds for a datagram. A readable
+     * indication belongs to the single consumer of this socket. */
+    fun readable(timeout_ms: int): bool {
+        if (!this.is_open() || timeout_ms < 0) return false
+        return udp_readable(this.handle, timeout_ms)
+    }
+
     fun is_open(): bool = this.handle != ~(0 as uintptr)
 
+    /** Returns whether send_to rejected a datagram because of its size. */
+    static fun too_large(error: int): bool = error == datagram_too_large
+
+    /** Asks the IP layer to reject oversized datagrams instead of
+     * fragmenting them. Applies to all users of this socket until close.
+     * Returns false if the socket is closed or the system refused the option. */
+    fun prevent_fragmentation(): bool {
+        if (!this.is_open()) return false
+        unsafe { return udp_prevent_fragmentation(this.handle, this.ipv6) }
+    }
+
+    /** Requests per-datagram ECN feedback before the first receive. If the
+     * system cannot provide the marking, ordinary receives remain available. */
+    fun enable_ecn(): bool {
+        if (!this.is_open()) return false
+        if (this.feedback == null) unsafe { this.feedback = udp_collect_ecn(this.handle, this.ipv6) }
+        return this.feedback != null
+    }
+
     static fun bind(endpoint: ip_endpoint): udp_socket {
-        var peer: uint8[28] = {}
-        val length = jvav_ip_endpoint(endpoint.address.packed.bytes, endpoint.port, span<uint8>(peer))
-        return udp_socket.open(span<uint8>(peer), length)
+        var peer: byte[28] = {}
+        val length = jvav_ip_endpoint(endpoint.address.packed.bytes, endpoint.port, span<byte>(peer))
+        return udp_socket.open(span<byte>(peer), length)
     }
 
     /** Binds a numeric IPv4 or IPv6 address. Pass port zero to let the system select it. */
     static fun bind(address: string_view, port: int): udp_socket {
-        var peer: uint8[28] = {}
-        val length = jvav_ip_endpoint(address, port, span<uint8>(peer))
-        return udp_socket.open(span<uint8>(peer), length)
+        var peer: byte[28] = {}
+        val length = jvav_ip_endpoint(address, port, span<byte>(peer))
+        return udp_socket.open(span<byte>(peer), length)
     }
 
-    private static fun open(peer: span<uint8>, length: int): udp_socket {
+    private static fun open(peer: span<byte>, length: int): udp_socket {
         if (length < 0) return udp_socket(~(0 as uintptr), 0, -1)
         var handle = ~(0 as uintptr)
         var assigned = 0
         unsafe {
             val status = udp_open(&peer[0], length, &handle, &assigned)
-            return udp_socket(handle, assigned, status)
+            return udp_socket(handle, assigned, status, length == 28)
         }
     }
 
-    nodiscard fun send_to(endpoint: ip_endpoint, data: span<view uint8>): int {
+    nodiscard fun send_to(endpoint: ip_endpoint, data: span<view byte>): int {
         if (!this.is_open() || endpoint.port == 0 || data.length > 65535) return -1
-        var peer: uint8[28] = {}
-        val length = jvav_ip_endpoint(endpoint.address.packed.bytes, endpoint.port, span<uint8>(peer))
-        return this.send(span<uint8>(peer), length, data)
+        var peer: byte[28] = {}
+        val length = jvav_ip_endpoint(endpoint.address.packed.bytes, endpoint.port, span<byte>(peer))
+        return this.send(span<byte>(peer), length, data)
     }
 
     /** Sends one complete datagram. Returns zero on success or an error code. */
-    nodiscard fun send_to(address: string_view, port: int, data: span<view uint8>): int {
+    nodiscard fun send_to(address: string_view, port: int, data: span<view byte>): int {
         if (!this.is_open() || port == 0 || data.length > 65535) return -1
-        var peer: uint8[28] = {}
-        val length = jvav_ip_endpoint(address, port, span<uint8>(peer))
-        return this.send(span<uint8>(peer), length, data)
+        var peer: byte[28] = {}
+        val length = jvav_ip_endpoint(address, port, span<byte>(peer))
+        return this.send(span<byte>(peer), length, data)
     }
 
-    private fun send(peer: span<uint8>, length: int, data: span<view uint8>): int {
+    /** Sends one datagram with the ECT(0) codepoint. Use only with a
+     * transport that validates ECN feedback and responds to congestion.
+     * Returns a nonzero error if the system cannot send with that marking. */
+    nodiscard fun send_ect0_to(endpoint: ip_endpoint, data: span<view byte>): int {
+        if (!this.is_open() || endpoint.port == 0 || data.length > 65535) return -1
+        var peer: byte[28] = {}
+        val length = jvav_ip_endpoint(endpoint.address.packed.bytes, endpoint.port, span<byte>(peer))
+        return this.send(span<byte>(peer), length, data, true)
+    }
+
+    nodiscard fun send_ect0_to(address: string_view, port: int, data: span<view byte>): int {
+        if (!this.is_open() || port == 0 || data.length > 65535) return -1
+        var peer: byte[28] = {}
+        val length = jvav_ip_endpoint(address, port, span<byte>(peer))
+        return this.send(span<byte>(peer), length, data, true)
+    }
+
+    private fun send(peer: span<byte>, length: int, data: span<view byte>, ect0: bool = false): int {
         if (length < 0) return -1
-        var empty: uint8 = 0
+        var empty: byte = 0
         unsafe {
+            if (ect0) {
+                if (data.length == 0) return udp_send_ect0(this.handle, &empty, 0, &peer[0], length)
+                return udp_send_ect0(this.handle, data.data, data.length, &peer[0], length)
+            }
             if (data.length == 0) return udp_send(this.handle, &empty, 0, &peer[0], length)
             return udp_send(this.handle, data.data, data.length, &peer[0], length)
         }
     }
 
     /** Consumes one datagram, copying only the prefix that fits. */
-    nodiscard fun receive_from(dst: span<uint8>): udp_datagram {
+    nodiscard fun receive_from(dst: span<byte>): udp_datagram {
         if (!this.is_open()) return udp_datagram("", 0, 0, false, -1)
         // One extra byte distinguishes exact fits from truncated messages, even on Darwin.
         val capacity: usize = dst.length >= 65535 ? 65535 : dst.length + 1
-        val packet = byte_array(capacity)
-        var peer: uint8[28] = {}
+        val packet = byte[](capacity)
+        var peer: byte[28] = {}
         var size = 28
         var n: isize = 0
-        unsafe { n = udp_receive(this.handle, packet.writable.data, capacity, &peer[0], &size) }
+        var ecn = -1
+        unsafe {
+            if (this.feedback == null) n = udp_receive(this.handle, packet.writable.data, capacity, &peer[0], &size)
+            else n = this.feedback!!.receive(this.handle, packet.writable.data, capacity, &peer[0], &size, &ecn)
+        }
         if (n < 0) return udp_datagram("", 0, 0, false, -n as int)
         if (size != 16 && size != 28) return udp_datagram("", 0, 0, false, -1)
-        val remote = span<view uint8>(peer)
+        val remote = span<view byte>(peer)
         var address = remote.subspan(4, 4)
         if (size == 28) address = remote.subspan(8, 16)
-        val host = ip_address(crypto_bytes.copy_from(address)).to_string()
+        val host = ip_address(copy_of(address)).to_string()
         val port = peer[2] as int * 256 + peer[3] as int
         val truncated = n as usize > dst.length
         val copied = truncated ? dst.length : n as usize
         if (copied != 0) unsafe { copy_bytes(dst.data, packet.bytes.data, copied) }
-        return udp_datagram(host, port, copied, truncated, 0)
+        return udp_datagram(host, port, copied, truncated, 0, ecn)
     }
 
     /** Retry a failed close only if is_open() still reports true. */

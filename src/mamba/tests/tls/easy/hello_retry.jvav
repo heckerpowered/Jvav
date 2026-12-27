@@ -1,0 +1,17 @@
+import std.network
+import std.network.tls
+import std.concurrency.async
+import std.system
+
+async fun main(): awaitable<int> {
+    val port = environment.get("JVAV_COOKIE_PORT")!!
+    val url = http_url.parse("https://127.0.0.1:" + port + "/")
+    val options = tls_options.with_ca_file("root.pem")
+    if (environment.get("JVAV_COOKIE_SHA384") != null) options.suite = tls_aes_256_gcm_sha384
+    val client = http_client(options, protocol: http_protocol.http1)
+    val sync = environment.get("JVAV_COOKIE_MODE")!! == "sync"
+    val response = sync ? client.get(url) : await client.get_async(url)
+    if (response.status_code != 200 || response.text() != "ok") return 1
+    client.close_idle_connections()
+    return 0
+}

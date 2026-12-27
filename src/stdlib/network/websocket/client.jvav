@@ -1,6 +1,7 @@
 // jvav:target desktop
 namespace std.network.websocket
 
+import std.memory.buffer
 import std.network
 import std.network.tcp
 import std.cryptography
@@ -13,11 +14,11 @@ import std.runtime
 
 enum websocket_kind { text, binary, close }
 
-class websocket_message(val kind: websocket_kind, val data: crypto_bytes) {
+class websocket_message(val kind: websocket_kind, val data: byte[]) {
     fun text(): string = this.data.to_utf8()
 }
 
-private fun valid_close(data: span<view uint8>): bool {
+private fun valid_close(data: span<view byte>): bool {
     if (data.length == 0) return true
     if (data.length < 2) return false
     val code = data[0] as int * 256 + data[1] as int
@@ -31,7 +32,7 @@ class websocket {
     private val socket: tcp_socket
     private val secure: tls_stream?
     private val limit: usize
-    private var buffer: crypto_bytes = crypto_bytes.create(0)
+    private var buffer: byte[] = byte[](0)
     private var offset: usize = 0
 
     private websocket(socket: tcp_socket, secure: tls_stream?, limit: usize) {
@@ -50,7 +51,7 @@ class websocket {
         else if (starts_with(url, "wss://")) target = "https" + url.slice(3, url.size())
         else throw network_error.invalid_url
         val parsed = http_url.parse(target)
-        val nonce = crypto_bytes.create(16)
+        val nonce = byte[](16)
         if (!secure_random(nonce.writable)) throw network_error.handshake_failed
         val key = base64.encode(nonce.bytes)
         val request = "GET " + parsed.target + " HTTP/1.1\r\nHost: " + parsed.authority + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " + key + "\r\n\r\n"
@@ -70,7 +71,7 @@ class websocket {
         throw error
     }
 
-    private fun write(data: crypto_bytes) {
+    private fun write(data: byte[]) {
         if (!this.socket.is_open()) throw network_error.closed
         if (this.secure.has_value) {
             val stream = this.secure ?: fastfail()
@@ -78,16 +79,16 @@ class websocket {
         } else if (this.socket.write_all(data.bytes).error != 0) this.fail(network_error.write_failed)
     }
 
-    private fun read_byte(): uint8 {
+    private fun read_byte(): byte {
         if (this.offset == this.buffer.size()) {
             if (this.secure.has_value) {
                 val stream = this.secure ?: fastfail()
                 this.buffer = stream.read()
             } else {
-                val chunk = crypto_bytes.create(8192)
+                val chunk = byte[](8192)
                 val result = this.socket.read_some(chunk.writable)
                 if (result.error != 0) this.fail(network_error.read_failed)
-                this.buffer = crypto_bytes.copy_from(chunk.bytes.subspan(0, result.bytes))
+                this.buffer = copy_of(chunk.bytes.subspan(0, result.bytes))
             }
             this.offset = 0
             if (this.buffer.size() == 0) this.fail(network_error.unexpected_eof)
@@ -99,8 +100,8 @@ class websocket {
     }
 
     private fun upgrade(request: string_view, key: string_view) {
-        this.write(crypto_bytes.from_utf8(request))
-        val head = crypto_bytes.create(16384)
+        this.write(encode_utf8(request))
+        val head = byte[](16384)
         var last: uint32 = 0
         for (var i: usize = 0; i < head.size(); i += 1) {
             val c = this.read_byte()
@@ -116,15 +117,15 @@ class websocket {
         this.fail(network_error.limit_exceeded)
     }
 
-    private fun frame(opcode: int, data: span<view uint8>) {
+    private fun frame(opcode: int, data: span<view byte>) {
         val n = data.length
         if (n > usize.max_value / 2) throw network_error.limit_exceeded
         val extra: usize = n < 126 ? 0 : (n <= 65535 ? 2 : 8)
-        val out = crypto_bytes.create(6 + extra + n)
+        val out = byte[](6 + extra + n)
         val bytes = out.writable
-        bytes[0] = (128 | opcode) as uint8
-        bytes[1] = extra == 0 ? (128 | n as int) as uint8 : (extra == 2 ? 254 : 255) as uint8
-        for (var i: usize = 0; i < extra; i += 1) bytes[1 + extra - i] = (n >> (8 * i as int)) as uint8
+        bytes[0] = (128 | opcode) as byte
+        bytes[1] = extra == 0 ? (128 | n as int) as byte : (extra == 2 ? 254 : 255) as byte
+        for (var i: usize = 0; i < extra; i += 1) bytes[1 + extra - i] = (n >> (8 * i as int)) as byte
         val mask = bytes.subspan(2 + extra, 4)
         if (!secure_random(mask)) this.fail(network_error.write_failed)
         for (var i: usize = 0; i < n; i += 1) bytes[6 + extra + i] = data[i] ^ mask[i % 4]
@@ -132,7 +133,7 @@ class websocket {
     }
 
     fun send_text(text: string_view) { this.frame(1, text.as_bytes()) }
-    fun send_binary(data: span<view uint8>) { this.frame(2, data) }
+    fun send_binary(data: span<view byte>) { this.frame(2, data) }
 
     private fun shutdown() {
         if (this.secure.has_value) {
@@ -144,7 +145,7 @@ class websocket {
     /** Sends a close frame and releases the connection without waiting for a reply. */
     fun close() {
         if (!this.socket.is_open()) return
-        val empty = crypto_bytes.create(0)
+        val empty = byte[](0)
         this.frame(8, empty.bytes)
         this.shutdown()
     }
@@ -175,7 +176,7 @@ class websocket {
                 if (length < 126 || (second == 127 && length <= 65535) || length > usize.max_value / 2) this.fail(network_error.protocol_error)
             }
             if (opcode < 8 && length > this.limit - message.size) this.fail(network_error.limit_exceeded)
-            val data = crypto_bytes.create(length)
+            val data = byte[](length)
             for (var i: usize = 0; i < length; i += 1) data.writable[i] = this.read_byte()
             if (opcode == 8) {
                 if (!valid_close(data.bytes)) this.fail(network_error.protocol_error)
