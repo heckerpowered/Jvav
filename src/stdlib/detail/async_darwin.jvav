@@ -84,9 +84,11 @@ unsafe noexcept fun wait_event(delay: uint64): uintptr {
     unsafe {
         var timeout = event_timeout((delay / 1000000000) as int64, (delay % 1000000000) as int64)
         var limit: event_timeout* = null
-        if (delay != uint64.max_value) limit = &timeout
+        if (delay != 0 && delay != uint64.max_value) limit = &timeout
+        // A zero delay polls existing events without scheduling a timer (KEVENT_FLAG_IMMEDIATE).
+        val flags: uint32 = delay == 0 ? 1 : 0
         var event = queue_event(0, 0, 0, 0, 0, 0, 0, 0)
-        val count = kevent64(queue, null, 0, &event, 1, 0, limit)
+        val count = kevent64(queue, null, 0, &event, 1, flags, limit)
         if (count < 0 && *__error() != 4) fastfail()
         if (count <= 0) return 0
         return event.key

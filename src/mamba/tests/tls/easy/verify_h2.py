@@ -13,7 +13,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 
 from verify import PKI, build
-from h2_frames import check_client, check_closed, check_fields, check_shutdown, check_window
+from h2_frames import check_client, check_closed, check_fields, check_reset_and_padding, check_shutdown, check_window
 
 
 def check_h2specd(exe, binary, report, mode, leaf=None):
@@ -92,6 +92,7 @@ def check_server(exe, h2spec, report):
             port = int(server.stdout.readline())
             check_fields(port)
             check_closed(port)
+            check_reset_and_padding(port)
             check_window(port)
             run_h2spec(h2spec, port, report)
             check_shutdown(port)

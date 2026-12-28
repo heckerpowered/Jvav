@@ -1,13 +1,13 @@
 // jvav:target desktop
 namespace std.network
 
+import std.network.interfaces.detail
 import std.memory.buffer
 import std.io
 import std.text.encoding
 import std.network.host
 import std.network.dns
 import std.network.hostname
-import std.network.tcp.device
 import std.network.tcp
 import std.cryptography
 import std.memory
@@ -51,36 +51,8 @@ class dns {
         if (host.size() == 0 || host.size() > 253) throw network_error.invalid_host
         val input = encode_utf8(host)
         if (!tls_dns_name(input.bytes)) throw network_error.invalid_host
-        val name = byte[](host.size() + 1)
-        discard wire_copy(name.writable, input.bytes)
         val addresses = byte[](17 * 64)
-        var count: usize = 0
-        if (!start_resolving()) throw network_error.name_not_found
-        unsafe {
-            var hints = native_address(0, 0, 1, 6, 0, null, null, null)
-            var first: native_address* = null
-            if (getaddrinfo(name.writable.data, null, &hints, &first) == 0 && first != null) {
-                var cursor = first
-                while (cursor != null && count < 64) {
-                    var offset: usize = 4
-                    var width: usize = 0
-                    if (cursor.family == 2 && cursor.length >= 16) width = 4
-                    if (cursor.family == inet6_family && cursor.length >= 28) {
-                        width = 16
-                        offset = 8
-                    }
-                    if (width != 0 && cursor.address != null) {
-                        val raw = span<view byte>(cursor.address, offset + width)
-                        addresses.writable[count * 17] = width as uint8
-                        discard wire_copy(addresses.writable.subspan(count * 17 + 1, width), raw.subspan(offset, width))
-                        count += 1
-                    }
-                    cursor = cursor.next as native_address*
-                }
-                freeaddrinfo(first)
-            }
-        }
-        finish_resolving()
+        val count = resolve_addresses(host, addresses)
         if (count == 0) throw network_error.name_not_found
         return ip_addresses(addresses, count)
     }
@@ -132,12 +104,12 @@ class dns {
 }
 
 /** Resolves the name and tries each address until a TCP connection succeeds. */
-nodiscard fun connect_tcp(host: string_view, port: int): tcp_socket {
+nodiscard fun connect_tcp(host: string_view, port: int, local: ip_endpoint? = null, via: network_interface? = null): tcp_socket {
     if (port < 1 || port > 65535) throw network_error.invalid_port
     val addresses = try dns.get_host_addresses(host)
     for (var i: usize = 0; i < addresses.count; i += 1) {
         val address = try addresses.at(i)
-        val socket = tcp_connect(address.packed.bytes, port)
+        val socket = connect_candidate(address, port, local, via)
         if (socket.error == 0) return socket
     }
     throw network_error.connect_failed

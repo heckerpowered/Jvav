@@ -12,6 +12,7 @@
 #include <code_analysis/parser/parse_members.h>
 #include <code_analysis/parser/parse_task.h>
 #include <code_analysis/parser/syntax_children.h>
+#include <code_analysis/standard_library.h>
 
 #include <algorithm>
 #include <bit>
@@ -131,11 +132,21 @@ namespace mamba::detail {
             std::vector<instruction_set> instruction_sets;
             std::vector<std::string_view> local_names;
             std::span<const template_pattern> active_patterns;
+            std::optional<bool> bundled_source;
+
             std::set<std::string_view>* case_identifiers = nullptr;
             std::string_view active_parameter_pack;
             // Reserve a receiver before the arguments so resolving a call to
             // a later sibling method preserves expression postorder.
             std::vector<std::pair<node_id, node_id>>* sibling_calls = nullptr;
+
+            void check_reserved_identifier(const token& name) {
+                // Check the source once, only if it uses a reserved name.
+                // Applications can declare their own functions in std.
+                if (!bundled_source.has_value())
+                    bundled_source = std::ranges::contains(all_library_sources(), source, &library_source::text);
+                if (!*bundled_source) output.warn_reserved_identifier(name);
+            }
 
             bool type_parameter(std::string_view name) const {
                 return std::ranges::any_of(active_patterns, [&](const auto& pattern) {
@@ -223,7 +234,7 @@ namespace mamba::detail {
 
             token_read expect(token_kind expected, message_id<0> message, token_kind alternative = bad_token) {
                 if (current.kind == expected) {
-                    if (expected == identifier && current.text(source).starts_with("__")) output.warn_reserved_identifier(current);
+                    if (expected == identifier && current.text(source).starts_with("__")) check_reserved_identifier(current);
                     return take();
                 }
                 report(message, syntax_diagnostic::expected_token{expected, {previous_end, 0}, alternative});
@@ -2935,6 +2946,8 @@ namespace mamba::detail {
                     co_await take();
                     continue;
                 }
+                const auto first_condition = contracts.conditions.size();
+                const auto first_owner = contracts.ownership.size();
                 for (;;) {
                     const auto begin = current.offset;
                     const bool release = post && current.kind == bang;
@@ -3000,6 +3013,15 @@ namespace mamba::detail {
                     contracts.conditions.push_back({ post, left, op, right, { begin, previous_end - begin }, guard, false, safety });
                     if (current.kind != double_ampersand) break;
                     co_await take();
+                }
+                if (current.kind == else_keyword && (co_await next_kind()) == throw_keyword) {
+                    if (post || safety || first_condition == contracts.conditions.size() || first_owner != contracts.ownership.size())
+                        report(msg::contract_failure);
+                    co_await take();
+                    co_await take();
+                    const auto failure = co_await parse_path(msg::contract_failure, false);
+                    for (auto j = first_condition; j < contracts.conditions.size(); ++j)
+                        contracts.conditions[j].failure = failure;
                 }
             }
             if (interface_member && current.kind != open_brace && current.kind != equals) {
@@ -4025,15 +4047,20 @@ namespace mamba::detail {
             }
             const auto keyword = co_await take();
             const auto start = keyword.offset;
-            if (current.kind == bang || current.kind == question) {
-                const auto op = co_await take();
+            if (current.kind != open_brace) {
+                const auto kind = current.kind;
+                if (kind == bang || kind == question) co_await take();
                 const auto operand = co_await parse_expression(prefix, mode);
-                co_return add(start, try_expression{ op.kind == bang ? try_kind::forced : try_kind::optional, operand, {} });
+                auto& nodes = output.tree.nodes;
+                nodes[operand.index].checked_prefix = true;
+                auto inner = operand;
+                while (const auto* group = std::get_if<parenthesized_expression>(&nodes[inner.index].value))
+                    inner = group->expression;
+                nodes[inner.index].checked_prefix = true;
+                if (kind == bang || kind == question)
+                    co_return add(start, try_expression{ kind == bang ? try_kind::forced : try_kind::optional, operand, {} });
+                co_return operand;
             }
-
-            // Plain prefix try marks ordinary propagation. Keep the operand
-            // intact so ownership, nodiscard and exception inference apply.
-            if (current.kind != open_brace) co_return co_await parse_expression(prefix, mode);
 
             try_expression attempt{ statement ? try_kind::statement : try_kind::value, {}, {} };
             if (statement) attempt.body = co_await parse_block();
@@ -5239,7 +5266,7 @@ namespace mamba::detail {
                 } else if (!qualified.qualifier.length && first.text(source) == "__atomic_fetch_xor" && call) {
                     instruction = instruction_kind::atomic_fetch_xor;
                 } else {
-                    output.warn_reserved_identifier(first);
+                    check_reserved_identifier(first);
                 }
             }
             if (!call) {

@@ -305,12 +305,12 @@ class quic_session {
 
     fun decide(c: quic_connection, early: bool) {
         val request = this.request ?: return
+        this.request = null
         this.early_keys = null
         if (!early) {
             this.rejected_before = c.application.next
             c.recovery.discard_space(c.application)
             this.early_flight = null
-            this.request = null
             return
         }
         val previous = this.ticket!!.limits
@@ -320,18 +320,26 @@ class quic_session {
         // arrive. Keep the remembered field limit until they replace it.
         c.field_limit = previous.fields
         this.accepted = true
+        // TLS can accept early data before congestion credit permits
+        // sending any. Leave stream zero available for the normal request.
+        if (!request.sent) return
         request.accepted = true
         val stream = c.stream(0)
         stream.limit = request.limit
         stream.method = request.method
         c.next_stream = 4
+        if (this.early_flight == null) {
+            // A copy was sent before Retry. Preserve stream zero and its
+            // exact bytes if the new flight could not fit another copy.
+            c.write(0, request.bytes, true)
+            return
+        }
         c.sent_data = request.bytes.size()
         val sender = c.sender(0)
         sender.offset = c.sent_data
         sender.finished = true
         this.early_flight!!.bind(sender)
         this.early_flight = null
-        this.request = null
     }
     private mut var master: secret_bytes? = null
     private mut var resumption: secret_bytes? = null

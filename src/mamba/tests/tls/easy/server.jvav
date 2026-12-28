@@ -11,23 +11,28 @@ fun main(): int {
     val listener = try server.listen("127.0.0.1", 0)
     if (!println(listener.port) || !stdout().flush()) return 1
     val nl = try (try hex_encoding.decode("0d0a")).to_utf8()
-    val ok = "HTTP/1.1 200 OK" + nl
-    val missing = "HTTP/1.1 404 Not Found" + nl + "Content-Length: 3" + nl + nl + "bad"
-    for (var i = 0; i < 15; i += 1) {
+    // HTTP/1.1 persists by default. Declare the last response on each
+    // socket before the client can return it to the pool.
+    val close = "Connection: close" + nl
+    val status = "HTTP/1.1 200 OK" + nl
+    val ok = status + close
+    val missing = "HTTP/1.1 404 Not Found" + nl + close + "Content-Length: 3" + nl + nl + "bad"
+    for (var i = 1; i < 15; i += 1) {
         val stream = try listener.accept()
         val raw = try stream.read()
         val text = try raw.to_utf8()
-        if (i == 0) {
+        if (i == 1) {
             if (!text.starts_with("GET /?q=1 HTTP/1.1" + nl) || text.contains("#hidden")) return 2
-            try stream.write("HTTP/1.1 103 Early Hints" + nl + nl + ok + "Transfer-Encoding: chunked" + nl + nl + "1;v=x" + nl)
+            try stream.write("HTTP/1.1 103 Early Hints" + nl + nl + status + "Transfer-Encoding: chunked" + nl + nl + "1;v=x" + nl)
             try stream.write(try hex_encoding.decode("e40d0a350d0abd"))
             try stream.write(try hex_encoding.decode("a0e5a5bd0d0a300d0a"))
             try stream.write("X-End: yes" + nl + nl)
-        } else if (i == 1) {
-            if (!text.starts_with("POST /submit ") || !text.contains("Content-Length: 6" + nl) || !text.contains("Content-Type: text/plain" + nl)) return 3
+            // The next request must reuse this connection after the trailer.
+            val post = try (try stream.read()).to_utf8()
+            if (!post.starts_with("POST /submit ") || !post.contains("Content-Length: 6" + nl) || !post.contains("Content-Type: text/plain" + nl)) return 3
             val body = try stream.read()
             if ((try body.to_utf8()) != "你好") return 4
-            try stream.write("HTTP/1.1 201 Created" + nl + "X-Test:   ok " + nl + "Content-Length: 6" + nl + nl)
+            try stream.write("HTTP/1.1 201 Created" + nl + close + "X-Test:   ok " + nl + "Content-Length: 6" + nl + nl)
             try stream.write(body)
         } else if (i == 2 || i == 3) {
             try stream.write(missing)
@@ -52,7 +57,10 @@ fun main(): int {
             try stream.write(ok + nl + "done")
         } else if (i == 10) {
             if (!text.starts_with("GET /api ") || !text.contains("Accept: application/json" + nl)) return 8
-            try stream.write(ok + "Content-Length: 12" + nl + nl + "{\"value\":42}")
+            try stream.write(status + "Content-Length: 12" + nl + nl + "{\"value\":42}")
+            val again = try (try stream.read()).to_utf8()
+            if (!again.starts_with("GET /api ")) return 11
+            try stream.write(ok + "Content-Length: 12" + nl + nl + "{\"value\":43}")
         } else if (i == 11) {
             if (!text.starts_with("POST /api ") || !text.contains("Content-Type: text/plain" + nl)) return 9
             val body = try stream.read()

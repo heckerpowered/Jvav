@@ -21,15 +21,20 @@ class network_buffer {
     fun append(part: span<view byte>): bool {
         if (part.length > this.limit - this.size) return false
         val total = this.size + part.length
-        if (total > this.data.size()) {
-            val old = this.data
+        val data = this.data
+        if (total <= data.size()) {
+            discard wire_copy(data.writable.subspan(this.size, part.length), part)
+        } else if (this.size == 0 && data.size() == 0) {
+            this.data = copy_of(part)
+        } else {
             var capacity = this.limit
-            if (old.size() <= this.limit / 2) capacity = old.size() * 2
+            if (data.size() <= this.limit / 2) capacity = data.size() * 2
             if (capacity < total) capacity = total
-            this.data = byte[](capacity)
-            discard wire_copy(this.data.writable, old.bytes.subspan(0, this.size))
+            val next = byte[](capacity)
+            discard wire_copy(next.writable, data.bytes.subspan(0, this.size))
+            discard wire_copy(next.writable.subspan(this.size, part.length), part)
+            this.data = next
         }
-        discard wire_copy(this.data.writable.subspan(this.size, part.length), part)
         this.size = total
         return true
     }

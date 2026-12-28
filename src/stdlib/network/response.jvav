@@ -18,6 +18,13 @@ class http_response {
     val body: byte[]
     /** The final HTTP/1 status line without CRLF. For HTTP/2 and HTTP/3 the version and reason are synthesized. */
     val status_line: string
+    /** Final HTTP/2 field block on a collected response, separate from the initial headers. */
+    mut var trailers: byte[]? = null
+
+    nodiscard fun trailer(name: string_view): string {
+        val fields = this.trailers ?: return ""
+        return http_field(fields, name)
+    }
 
     fun is_success(): bool = this.status_code >= 200 && this.status_code < 300
 
@@ -32,20 +39,22 @@ class http_response {
     nodiscard fun header(name: string_view): string = http_field(this.headers, name)
 }
 
-fun http_field(owner: byte[], name: string_view): string = find_http_field(owner.bytes, name)
+inline fun http_field(owner: byte[], name: string_view): string = find_http_field(owner.bytes, name)
 
 fun http_list_field(owner: byte[], name: string_view): string = find_http_field(owner.bytes, name, string_buffer())
 
-private fun find_http_field(data: span<view uint8>, name: string_view, list: string_buffer? = null): string {
+private inline fun find_http_field(data: span<view uint8>, name: string_view, list: string_buffer? = null): string {
     var found = false
     var start: usize = 0
     while (start < data.length) {
-        var end = start
-        while (end < data.length && data[end] != 13) end += 1
-        val line = data.subspan(start, end - start)
-        val split = field_split(line)
+        // CR cannot be part of a field name. A missing colon therefore
+        // stops the scan before the next line, even in a truncated block.
+        val split = field_split(data.subspan(start, data.length - start))
         if (split == 0) break
-        if (http_field_matches(line.subspan(0, split), name)) {
+        var end = start + split + 1
+        while (end < data.length && data[end] != 13) end += 1
+        if (http_field_matches(data.subspan(start, split), name)) {
+            val line = data.subspan(start, end - start)
             val value = field_value(line, split)
             val text = http_field_text(line.subspan(value.start, value.length))
             if (list == null) return text
@@ -248,11 +257,10 @@ class http_input {
         return this.end != 0
     }
 
-    private fun field(n: usize, trailer: bool): bool {
-        val scratch = this.line_storage()
+    private fun field(line: span<view byte>, trailer: bool): bool {
+        val n = line.length
         if (n + 2 > this.remaining) return this.fail(network_error.limit_exceeded)
         this.remaining -= n + 2
-        val line = scratch.bytes.subspan(0, n)
         val split = field_split(line)
         if (split == 0) return false
         val name = line.subspan(0, split)
@@ -292,9 +300,8 @@ class http_input {
         return true
     }
 
-    private fun chunk(n: usize): bool {
-        val scratch = this.line_storage()
-        val line = scratch.bytes.subspan(0, n)
+    private fun chunk(line: span<view byte>): bool {
+        val n = line.length
         var count: usize = 0
         var i: usize = 0
         while (i < n && line[i] != 59) {
@@ -307,17 +314,15 @@ class http_input {
         return this.begin_body(count, true)
     }
 
-    private fun finish_line(n: usize, head: bool): bool {
+    private fun finish_line(line: span<view byte>, head: bool): bool {
+        val n = line.length
         if (this.phase == http_phase.request_line) {
             this.phase = http_phase.headers
-            val scratch = this.line_storage()
-            return this.incoming!!.start(scratch.bytes.subspan(0, n))
+            return this.incoming!!.start(line)
         }
         if (this.phase == http_phase.status_line) {
             this.responses += 1
             if (this.responses > 16) return false
-            val scratch = this.line_storage()
-            val line = scratch.bytes.subspan(0, n)
             this.status = status_code(line)
             if (this.status < 100 || this.status == 101 || this.status > 599) return false
             this.legacy = line[7] == 48
@@ -329,12 +334,12 @@ class http_input {
             this.phase = http_phase.headers
             return true
         }
-        if (this.phase == http_phase.chunk_size) return this.chunk(n)
+        if (this.phase == http_phase.chunk_size) return this.chunk(line)
         if (this.phase == http_phase.chunk_end) {
             this.phase = http_phase.chunk_size
             return n == 0
         }
-        if (n != 0) return this.field(n, this.phase == http_phase.trailers)
+        if (n != 0) return this.field(line, this.phase == http_phase.trailers)
         if (this.phase == http_phase.trailers) {
             this.phase = http_phase.complete
             return true
@@ -375,13 +380,23 @@ class http_input {
         return 413
     }
 
-    // Hold one view for a run of header bytes. A split CRLF must leave
-    // the LF to consume(), even if it arrives in the next transport block.
-    private fun read_line_bytes(src: span<view byte>): bool {
-        val scratch = this.line_storage()
-        val dest = scratch.writable
+    // Stop before the LF, which may arrive in another transport block.
+    private fun read_line_bytes(src: span<view byte>, dest: span<byte>): bool {
         var pos = this.cursor
         var n = this.line_size
+        // Copy only complete groups of printable ASCII. Rescan the first
+        // exceptional group below so CR, tabs and errors retain their offsets.
+        if (pos <= this.end && this.end <= src.length && n <= dest.length) unsafe {
+            if (src.data != dest.data || pos >= n) {
+                while (this.end - pos >= 8 && dest.length - n >= 8) {
+                    val word = read_unaligned<uint64>(src.data + pos)
+                    if (((word | (word - 0x2020202020202020) | (word + 0x0101010101010101)) & 0x8080808080808080) != 0) break
+                    move_bytes(dest.data + n, src.data + pos, 8)
+                    pos += 8
+                    n += 8
+                }
+            }
+        }
         while (pos < this.end) {
             val c = src[pos]
             if (c == 13) {
@@ -410,6 +425,27 @@ class http_input {
         return true
     }
 
+    // Consecutive lines share one scratch owner. Growth returns to consume
+    // before using the replacement buffer, with the partial line intact.
+    private fun read_lines(src: span<view byte>, head: bool, headers_only: bool): bool {
+        val scratch = this.line_storage()
+        val dest = scratch.writable
+        while (this.cursor < this.end) {
+            if (!this.cr) {
+                if (!this.read_line_bytes(src, dest)) return false
+                if (!this.cr || this.cursor == this.end) return true
+            }
+            val c = src[this.cursor]
+            this.cursor += 1
+            this.cr = false
+            if (c != 10 || !this.finish_line(dest.subspan(0, this.line_size), head)) return this.fail(network_error.invalid_response)
+            this.line_size = 0
+            if (this.complete() || this.outstanding != 0 || this.phase == http_phase.until_close) break
+            if (headers_only && this.headers_ready()) break
+        }
+        return true
+    }
+
     // A transport supplies one block at a time. Preserve partial lines and
     // chunk lengths across arbitrary TCP reads and authenticated TLS records.
     fun consume(head: bool): bool {
@@ -431,13 +467,7 @@ class http_input {
                 if (this.outstanding == 0) this.phase = this.phase == http_phase.chunk_body ? http_phase.chunk_end : http_phase.complete
                 continue
             }
-            if (this.cr) {
-                val c = src[this.cursor]
-                this.cursor += 1
-                this.cr = false
-                if (c != 10 || !this.finish_line(this.line_size, head)) return this.fail(network_error.invalid_response)
-                this.line_size = 0
-            } else if (!this.read_line_bytes(src)) return false
+            if (!this.read_lines(src, head, reading_headers)) return false
         }
         return true
     }

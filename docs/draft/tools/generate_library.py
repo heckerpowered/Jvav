@@ -29,7 +29,8 @@ GROUPS = {
     "streams": "system/streams system/provider",
     "process": "system/process/process system/process/streams system/process/print.extension",
     "io": "io/io",
-    "network": "network/tcp network/device",
+    "network": "network/ip network/interface network/mac network/raw network/raw_socket network/address network/resolver network/udp/socket network/tcp network/device "
+               "network/mqtt network/ftp network/smtp network/grpc",
     "device": "io/device io/provider io/posix io/windows",
     "syscalls": "system/posix/syscall system/posix/linux_arm64 system/posix/linux_x86_64 "
                 "system/posix/darwin_arm64 system/posix/darwin_x86_64",
@@ -114,7 +115,8 @@ def synopsis(source, *, show_constants=False):
                 body = None
             continue
         extension_property = not scope and re.match(r"val \w+(?:\[\])*\.\w+\s*:", code)
-        if re.match(r"(?:friend\(.*\) +)?private ", line) or (not show_constants and not scope and not extension_property and re.match(r"(?:constexpr )?(val|var) ", line)):
+        internal = re.match(r"(?:friend\(.*\) +)?private ", line) or re.search(r"\bfun\s+__", code)
+        if internal or (not show_constants and not scope and not extension_property and re.match(r"(?:constexpr )?(val|var) ", line)):
             if depth > scope:
                 body = scope
             continue
@@ -284,6 +286,8 @@ def main():
             if name == "managed":
                 code += "\n\n" + managed_index(module)
             namespace = re.search(r"^namespace ([\w.]+)$", code, re.M)
+            if namespace and "detail" in namespace[1].split("."):
+                continue
             anchor = ""
             if namespace and namespace[1] not in namespaces:
                 namespaces.add(namespace[1])

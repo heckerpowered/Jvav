@@ -41,6 +41,31 @@ namespace mamba::codegen {
         return value;
     }
 
+    // One extra sign bit represents the union of the int64 and uint64
+    // domains. In particular a negative operand never wraps to unsigned.
+    static llvm::Value* contract_test(llvm::IRBuilder<>& builder, const runtime_check& test, auto input) {
+        auto* wide = builder.getIntNTy(65);
+        auto operand = [&](const contract_operand& term) -> llvm::Value* {
+            if (const auto* literal = std::get_if<decimal_bound>(&term)) {
+                auto* value = llvm::ConstantInt::get(wide, literal->magnitude);
+                return literal->negative ? builder.CreateNeg(value) : value;
+            }
+            const auto [value, type] = input(term);
+            return builder.CreateIntCast(value, wide, !is_unsigned_integer(type));
+        };
+        auto* left = operand(test.left);
+        auto* right = operand(test.right);
+        switch (test.operation) {
+            case less: return builder.CreateICmpSLT(left, right);
+            case less_equals: return builder.CreateICmpSLE(left, right);
+            case greater: return builder.CreateICmpSGT(left, right);
+            case greater_equals: return builder.CreateICmpSGE(left, right);
+            case double_equals: return builder.CreateICmpEQ(left, right);
+            case bang_equals: return builder.CreateICmpNE(left, right);
+            default: throw std::logic_error("invalid precondition comparison");
+        }
+    }
+
     llvm::Value* function_emitter::emit_expression(node_id node, llvm::Value* destination) {
         // Evaluate long left-associative chains without recursing down their
         // left side. A folded subtree is already a complete value.
@@ -120,6 +145,11 @@ namespace mamba::codegen {
             if (bound.narrowed_from != type_symbol::error && bound.transfer == value_transfer::none) {
                 if (bound.throws_empty) check_presence(bound.narrowed_from, value, false, node);
                 value = optional_payload(bound.narrowed_from, value);
+            }
+            for (const auto& test : file.source.checks_for(node)) {
+                if (!test.range()) continue;
+                auto* valid = contract_test(builder, test, [&](const auto&) { return std::pair{value, bound.type}; });
+                require_value(valid, test.failure, node);
             }
             if (bound.conversion == implicit_conversion::interface_wrap || bound.conversion == implicit_conversion::borrow_erased) {
                 if (external) temporary_owners.erase(temporary_owners.begin() + guard);
@@ -1985,6 +2015,24 @@ namespace mamba::codegen {
         for (auto index : std::views::reverse(transfers)) temporary_owners.erase(temporary_owners.begin() + index);
         arguments.erase(std::remove(arguments.begin(), arguments.end(), nullptr), arguments.end());
         pending_references.resize(live);
+        // The caller still owns all temporaries until every check passes.
+        for (const auto& test : file.source.checks_for(node)) {
+            if (test.range()) continue;
+            auto argument = [&](std::size_t i) {
+                if (arguments[i]) return arguments[i];
+                // Constant parameters have no physical argument slot.
+                return emit_expression(call.arguments[i]);
+            };
+            auto* valid = contract_test(builder, test, [&](const contract_operand& term) {
+                const auto i = std::get<std::size_t>(term);
+                return std::pair{argument(i), std::get<parameter_symbol>(compilation[fn.parameters[i]].value).type};
+            });
+            if (test.guard) {
+                auto* flag = argument(test.guard->parameter);
+                valid = builder.CreateOr(valid, test.guard->when_true ? builder.CreateNot(flag) : flag);
+            }
+            require_value(valid, test.failure, node);
+        }
         if (indirect) arguments.push_back(destination);
         if (field_storage) {
             if (call.base_init) retain(destination);

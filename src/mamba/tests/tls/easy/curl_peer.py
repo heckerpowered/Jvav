@@ -1,5 +1,7 @@
 """Run libcurl with strict protocol selection, certificate checks and no proxy."""
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
 import io
 import os
 import subprocess
@@ -36,29 +38,49 @@ def transfer(curl, work, url, version, force, body):
     return curl.getinfo(CurlInfo.NUM_CONNECTS), curl.getinfo(CurlInfo.CONN_ID)
 
 
+def check_listener(work, app, protocols, lengths, timeout):
+    env = dict(os.environ, JVAV_TEST_RETRY='1')
+    for key in ('JVAV_TEST_PEER', 'JVAV_H3_MODES', 'JVAV_TEST_H3SPEC', 'JVAV_TEST_AIO'):
+        env.pop(key, None)
+    with subprocess.Popen([app], cwd=work, env=env, stdout=subprocess.PIPE, text=True) as server:
+        try:
+            port = int(server.stdout.readline())
+            base = f'https://127.0.0.1:{port}'
+            with ExitStack() as resources:
+                clients = [resources.enter_context(closing(Curl())) for _ in protocols]
+                connections = {}
+                with ThreadPoolExecutor(max_workers=len(clients)) as workers:
+                    for index, length in enumerate(lengths):
+                        # One request per handle at a time. Distinct binary
+                        # payloads make a response on the wrong stream visible.
+                        pending = {}
+                        for curl, (version, force) in zip(clients, protocols):
+                            pattern = bytes((i + index + int(version)) % 256 for i in range(256))
+                            data = (pattern * (1 + length // 256))[:length]
+                            pending[version] = workers.submit(transfer, curl, work, base + '/echo', version, force, data)
+                        for version, future in pending.items():
+                            connected, current = future.result()
+                            if index == 0:
+                                assert connected == 1
+                                connections[version] = current
+                            else:
+                                assert connected == 0 and connections[version] == current
+                version, force = protocols[-1]
+                assert transfer(clients[-1], work, base + '/stop', version, force, None) == (0, connections[version])
+                # Keep all other connections open while the listener drains.
+                assert server.wait(timeout=timeout) == 0
+        finally:
+            if server.poll() is None:
+                server.terminate()
+
+
 def check_curl(work, app):
-    for version, force in [(CurlHttpVersion.V2_0, CurlHttpVersion.V2_PRIOR_KNOWLEDGE), (CurlHttpVersion.V3, CurlHttpVersion.V3ONLY)]:
-        env = dict(os.environ, JVAV_TEST_RETRY='1')
-        for key in ('JVAV_TEST_PEER', 'JVAV_H3_MODES', 'JVAV_TEST_H3SPEC', 'JVAV_TEST_AIO'):
-            env.pop(key, None)
-        with subprocess.Popen([app], cwd=work, env=env, stdout=subprocess.PIPE, text=True) as server:
-            curl = Curl()
-            try:
-                port = int(server.stdout.readline())
-                base = f'https://127.0.0.1:{port}'
-                identity = None
-                for index, length in enumerate((1, 16384, 65536, 100000)):
-                    data = bytes((i + index) % 251 for i in range(length))
-                    connected, current = transfer(curl, work, base + '/echo', version, force, data)
-                    if index == 0:
-                        assert connected == 1
-                        identity = current
-                    else:
-                        assert connected == 0 and identity == current
-                assert transfer(curl, work, base + '/stop', version, force, None) == (0, identity)
-                assert server.wait(timeout=15) == 0
-                print(f'libcurl {version.name} passed CA verification, five exchanges and connection reuse', flush=True)
-            finally:
-                curl.close()
-                if server.poll() is None:
-                    server.terminate()
+    protocols = [(CurlHttpVersion.V1_1, CurlHttpVersion.V1_1), (CurlHttpVersion.V2_0, CurlHttpVersion.V2_PRIOR_KNOWLEDGE), (CurlHttpVersion.V3, CurlHttpVersion.V3ONLY)]
+    for version, force in protocols[1:]:
+        check_listener(work, app, [(version, force)], (1, 16384, 65536, 100000), 15)
+        print(f'libcurl {version.name} passed CA verification, five exchanges and connection reuse', flush=True)
+
+    # Cross frame and flow-control boundaries, then the HTTP/3 body limit.
+    lengths = (0, 1, 16383, 16384, 16385, 65535, 65536, 65537, 1048577, 8388608, 4)
+    check_listener(work, app, protocols, lengths, 10)
+    print(f'libcurl HTTP/1.1, HTTP/2 and HTTP/3 passed {len(protocols) * len(lengths)} echoes in parallel on one listener, reuse and shutdown', flush=True)

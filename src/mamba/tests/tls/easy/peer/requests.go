@@ -131,6 +131,23 @@ func checkRequests(addr string, cfg *tls.Config) {
 		}
 	}
 
+	// RFC 9114 erratum 7014. Leading empty segments belong to the path.
+	for _, route := range []struct{ path, status string }{
+		{"/resume", "200"},
+		{"//resume", "404"},
+		{"//resume?k=1", "404"},
+		{"///resume", "404"},
+		{"//", "404"},
+		{"/%2Fresume", "404"},
+		{"/resume?x=//", "200"},
+	} {
+		request := header(fmt.Sprintf("0000d1d750016151%02x%x", len(route.path), route.path))
+		stream := sendRequest(ctx, conn, request)
+		expectH3Status(stream, route.status)
+		_, err = io.Copy(io.Discard, stream)
+		check(err)
+	}
+
 	// A future dynamic entry holds this POST while another stream completes.
 	// The server has received no encoder instructions yet.
 	post := func(block string) *quic.Stream {
@@ -149,7 +166,9 @@ func checkRequests(addr string, cfg *tls.Config) {
 	// Capacity 64 and Insert With Name Reference to static :authority.
 	writeControl(ctx, conn, []byte{2, 0x3f, 0x21, 0xc0, 1, 'a'})
 	readEcho(blocked)
-	_, err = control.Write([]byte{4, 0})
+	// Erratum 7780 permits decreasing and repeated GOAWAY push IDs.
+	// Duplicate SETTINGS must still be the first control stream error.
+	_, err = control.Write([]byte{7, 1, 7, 7, 1, 1, 7, 1, 1, 7, 1, 0, 4, 0})
 	check(err)
 	select {
 	case <-ctx.Done():
@@ -161,5 +180,6 @@ func checkRequests(addr string, cfg *tls.Config) {
 			panic(fmt.Sprintf("unexpected error after unknown frame: %v", cause))
 		}
 	}
+	fmt.Println("HTTP/3 path routing and nonincreasing GOAWAY push IDs passed")
 	fmt.Printf("%d HTTP/3 request errors, stream reuse, QPACK unblocking and large extension passed\n", len(cases))
 }

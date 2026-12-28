@@ -1,0 +1,191 @@
+// jvav:target desktop
+namespace std.network.raw
+
+import std.memory
+import std.memory.buffer
+import std.network
+import std.network.interfaces.detail
+import std.network.raw.detail
+import std.network.tcp.device
+import std.network.udp
+
+enum ip_protocol { icmp, icmpv6 }
+
+/** One received IP payload. The source address and payload own their bytes. */
+class ip_datagram(val source: ip_address, val payload: byte[])
+
+/** Exchange IP payloads without a transport wrapper. The host supplies the header for send_to.
+ * References share a socket. The last reference releases it automatically. */
+class raw_ip_socket {
+    private mut var handle: uintptr = ~(0 as uintptr)
+    private val ipv6: bool
+
+    private raw_ip_socket(ipv6: bool) { this.ipv6 = ipv6 }
+    ~raw_ip_socket() { discard this.close() }
+
+    /** Selects IPv4 for ICMP and IPv6 for ICMPv6. macOS uses the restricted ICMPv4 datagram API. */
+    static fun open(protocol: ip_protocol, via: network_interface? = null): raw_ip_socket {
+        if (protocol == ip_protocol.icmp) return raw_ip_socket.open(1, false, via)
+        return raw_ip_socket.open(58, true, via)
+    }
+
+    /** Accepts protocol numbers 1 through 254 subject to host permissions and protocol support.
+     * An explicit interface must support the requested family. */
+    static fun open(protocol: int, ipv6: bool = false, via: network_interface? = null): raw_ip_socket = raw_ip_socket.create(protocol, ipv6, via, false)
+
+    private static fun create(protocol: int, ipv6: bool, via: network_interface?, header: bool): raw_ip_socket {
+        if (protocol < 1 || protocol > 254 || (protocol == 1 && ipv6) || (protocol == 58 && !ipv6)) throw network_error.protocol_not_supported
+        val index = selected_index(via, ipv6, null)
+        if (index < 0) throw network_error.interface_not_found
+        val socket = raw_ip_socket(ipv6)
+        socket.handle = open_ip_socket(protocol, ipv6, index, header)
+        return socket
+    }
+
+    /** Send a complete packet through a dedicated socket. The host decides whether
+     * to accept the header's source address. */
+    static fun send_packet(packet: ipv4_packet, via: network_interface? = null) {
+        val data = packet.encode()
+        raw_ip_socket.send_encoded(data, false, via)
+    }
+
+    /** Send an IPv6 packet on hosts supporting a user-supplied base header. */
+    static fun send_packet(packet: ipv6_packet, via: network_interface? = null) {
+        val data = packet.encode()
+        raw_ip_socket.send_encoded(data, true, via)
+    }
+
+    /** Accepts exactly one complete wire packet, without link padding. The IPv4 header
+     * checksum must be valid. Upper-layer payload bytes are not interpreted. */
+    static fun send_packet(data: span<view byte>, via: network_interface? = null) {
+        if (data.length == 0) throw network_error.protocol_error
+        if ((data[0] >> 4) == 4) {
+            val packet = ipv4_packet.decode(data) ?: throw network_error.protocol_error
+            if (20 + packet.options.size() + packet.payload.size() != data.length) throw network_error.protocol_error
+            raw_ip_socket.send_packet(packet, via)
+        } else {
+            val packet = ipv6_packet.decode(data) ?: throw network_error.protocol_error
+            if (40 + packet.payload.size() != data.length) throw network_error.protocol_error
+            raw_ip_socket.send_packet(packet, via)
+        }
+    }
+
+    private static fun send_encoded(data: byte[], ipv6: bool, via: network_interface?) {
+        // Read routing fields from the same snapshot passed to the host.
+        val protocol = (ipv6 ? data.bytes[6] : data.bytes[9]) as int
+        val width: usize = ipv6 ? 16 : 4
+        val destination: usize = ipv6 ? 24 : 16
+        val socket = raw_ip_socket.create(protocol, ipv6, via, true)
+        include_ip_header(socket.handle, ipv6, data)
+        socket.transmit(data.bytes.subspan(destination, width), data.bytes, true)
+    }
+
+    /** Sends one complete payload, including any protocol-specific header and checksum. */
+    fun send_to(destination: ip_address, payload: span<view byte>) {
+        if (!this.is_open()) throw network_error.closed
+        this.transmit(destination.packed.bytes, payload, false)
+    }
+
+    private fun transmit(destination: span<view byte>, payload: span<view byte>, includes_header: bool) {
+        var peer: byte[28] = {}
+        val length = __ip_endpoint(destination, 0, span<byte>(peer))
+        if (length != (this.ipv6 ? 28 : 16)) throw network_error.invalid_host
+        // Packet encoders already account for the full header, including IPv4 options.
+        if (!includes_header && payload.length > (this.ipv6 ? 65535 : 65515) as usize) throw network_error.limit_exceeded
+        var empty: byte = 0
+        unsafe {
+            // This adapter calls sendto directly. The socket selects the protocol.
+            val status = udp_send(this.handle, payload.length == 0 ? &empty : payload.data, payload.length, &peer[0], length)
+            if (status != 0) throw network_error.write_failed
+        }
+    }
+
+    /** Wait up to timeout_ms milliseconds for a packet. Use one reader per socket. */
+    fun readable(timeout_ms: int): bool {
+        if (!this.is_open() || timeout_ms < 0) return false
+        return udp_readable(this.handle, timeout_ms)
+    }
+
+    /** Blocks for one packet. Removes the native IPv4 header, including options.
+     * IPv6 raw sockets already deliver just the upper-layer payload. */
+    fun receive_from(): ip_datagram {
+        if (!this.is_open()) throw network_error.closed
+        val data = byte[](65536)
+        var peer: byte[28] = {}
+        var size = 28
+        var count: isize = 0
+        unsafe { count = udp_receive(this.handle, data.writable.data, data.size(), &peer[0], &size) }
+        if (count < 0 || size != (this.ipv6 ? 28 : 16)) throw network_error.read_failed
+        if (count > 65535) throw network_error.limit_exceeded
+        val address = span<view byte>(peer)
+        val length = count as usize
+        var start: usize = 0
+        if (!this.ipv6) {
+            // Darwin can present ip_len and ip_off in host order. Use the read count.
+            if (length < 20 || (data.bytes[0] >> 4) != 4) throw network_error.protocol_error
+            start = (data.bytes[0] as usize & 15) * 4
+            if (start < 20 || start > length) throw network_error.protocol_error
+        }
+        val source = this.ipv6 ? address.subspan(8, 16) : address.subspan(4, 4)
+        return ip_datagram(ip_address(copy_of(source)), copy_of(data.bytes.subspan(start, length - start)))
+    }
+
+    fun is_open(): bool = this.handle != ~(0 as uintptr)
+
+    /** Optional early release for all references. Zero means success. */
+    nodiscard fun close(): int {
+        var fd = this.handle
+        unsafe {
+            val status = __tcp_close(&fd)
+            this.handle = fd
+            return status
+        }
+    }
+}
+
+/** Ethernet II endpoint. References share the device until the last reference is released. */
+class raw_ethernet_socket {
+    private val device: ethernet_device
+    private val receive_type: uint16
+    val source: mac_address
+
+    private raw_ethernet_socket(device: ethernet_device, source: mac_address, receive_type: uint16) {
+        this.receive_type = receive_type
+        this.device = device
+        this.source = source
+    }
+
+    /** Zero selects send-only operation. A nonzero EtherType enables reception of local
+     * unicast frames of that type. Windows requires an existing Npcap installation. */
+    static fun open(nic: network_interface, receive_type: uint16 = 0): raw_ethernet_socket {
+        if (receive_type != 0 && receive_type < 1536) throw network_error.protocol_error
+        if (nic.is_loopback || !nic.is_up || nic.index == 0) throw network_error.protocol_not_supported
+        val source = nic.ethernet_address ?: throw network_error.invalid_mac_address
+        return raw_ethernet_socket(ethernet_device.open(nic, receive_type), source, receive_type)
+    }
+
+    /** Sends a complete Ethernet II frame with this interface's source address, without FCS. */
+    fun send_frame(frame: ethernet_frame) {
+        if (!this.is_open()) throw network_error.closed
+        if (!(frame.source == this.source)) throw network_error.invalid_mac_address
+        val data = frame.encode()
+        this.device.send(data.bytes)
+    }
+
+    /** Blocks for one matching frame. Calls must be serialized with close and other reads. */
+    fun receive_frame(): ethernet_frame {
+        if (!this.is_open()) throw network_error.closed
+        if (this.receive_type == 0) throw network_error.invalid_socket_option
+        while (true) {
+            val data = this.device.receive(this.source)
+            if (data.size() < 14) continue
+            if (data.bytes[12] != (this.receive_type >> 8) as byte || data.bytes[13] != this.receive_type as byte) continue
+            val frame = ethernet_frame.decode(data.bytes) ?: throw network_error.protocol_error
+            if (frame.destination == this.source && !(frame.source == this.source)) return frame
+        }
+    }
+
+    fun is_open(): bool = this.device.is_open()
+    /** Optional early release for all references. Zero means success. */
+    nodiscard fun close(): int = this.device.close()
+}

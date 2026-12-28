@@ -1,0 +1,20 @@
+// jvav:target linux
+namespace std.system.posix.netdb
+
+/** A node in the native resolver's list. All pointers expire when the head is freed. */
+struct addrinfo {
+    var ai_flags: int
+    var ai_family: int
+    var ai_socktype: int
+    var ai_protocol: int
+    var ai_addrlen: uint32
+    var ai_addr: void*
+    var ai_canonname: char*
+    var ai_next: addrinfo*
+}
+
+extern "C" import "libc.so.6" {
+    /** On success, release the returned list once with freeaddrinfo. */
+    fun getaddrinfo(node: view char*, service: view char*, hints: view addrinfo*, result: addrinfo**): int
+    fun freeaddrinfo(result: addrinfo*)
+}

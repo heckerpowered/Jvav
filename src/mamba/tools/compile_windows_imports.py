@@ -32,9 +32,8 @@ def main(output, root):
     for source in [*root.glob("*.jvav"), *root.glob("headers/*.jvav"), *root.glob("wdk/*.jvav")]:
         for dll, name in declarations(source):
             libraries[(source.parent.name == "wdk", dll)].add(name)
-    # The stack probe and resolver use compiler/provider-specific declarations.
+    # The compiler emits the stack probe directly.
     libraries[False, "KERNELBASE.DLL"].add("__chkstk")
-    libraries[False, "WS2_32.DLL"].update(("getaddrinfo", "freeaddrinfo"))
     with output.open("w", encoding="utf-8") as index:
         for (kernel, dll), names in sorted(libraries.items()):
             index.write(f'{{ "{dll}", {str(kernel).lower()}, {{\n')

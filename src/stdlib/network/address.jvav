@@ -1,6 +1,9 @@
 // jvav:target desktop
 namespace std.network
 
+import std.network.interfaces.detail
+import std.network.tcp.device
+import std.memory
 import std.memory.buffer
 import std.concurrency.async
 import std.network.worker
@@ -14,7 +17,7 @@ private inline fun address_bytes<Parts...>(width: usize, components: Parts...): 
     // bits before allocating, including the sign bit of negative inputs.
     var bits = 0
     for (part in components) bits |= part
-    if ((bits as uint32) > (width == 1 ? 255 : 65535) as uint32) throw network_error.invalid_host
+    if ((bits as uint32) > (width == 1 ? 255: 65535) as uint32) throw network_error.invalid_host
     val data = byte[](Parts.length * width)
     val bytes = data.writable
     var pos: usize = 0
@@ -31,14 +34,24 @@ private inline fun address_bytes<Parts...>(width: usize, components: Parts...): 
 
 
 /** Octets in written order. Components are checked before narrowing. */
-class ipv4 : ip_address {
-    ipv4(a: int, b: int, c: int, d: int) : super(address_bytes(1, a, b, c, d)) {}
+class ipv4: ip_address {
+    static fun any(): ipv4 = ipv4(0, 0, 0, 0)
+    /** Limited broadcast destination for the local network. */
+    static fun broadcast(): ipv4 = ipv4(255, 255, 255, 255)
+    ipv4(a: int, b: int, c: int, d: int): super(address_bytes(1, a, b, c, d)) {}
 }
 
 /** Eight 16-bit groups in network order. */
-class ipv6 : ip_address {
-    ipv6(a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int) : super(address_bytes(2, a, b, c, d, e, f, g, h)) {}
+class ipv6: ip_address {
+    static fun any(): ipv6 = ipv6(0, 0, 0, 0, 0, 0, 0, 0)
+    ipv6(a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int): super(address_bytes(2, a, b, c, d, e, f, g, h)) {}
 }
+
+/** TCP destination port, 1 through 65535 inclusive. */
+using remote_port = int[1..65535]
+
+/** Local port, including zero to let the system choose a port. */
+using local_port = int[0..65535]
 
 class ip_endpoint {
     val address: ip_address
@@ -60,24 +73,40 @@ class host_name {
 
 /** Typed network entry points. Address values never trigger name resolution. */
 struct tcp {
-    static fun connect_async(endpoint: ip_endpoint): awaitable<tcp_socket> = tcp.connect_async(endpoint.address, endpoint.port)
-    static fun connect_async(address: ip_address, port: int): awaitable<tcp_socket> = connect_numeric(address, port)
-    static fun connect_async(host: host_name, port: int): awaitable<tcp_socket> = connect_tcp_async(host.name, port)
-
-    static fun connect(host: host_name, port: int): tcp_socket = connect_tcp(host.name, port)
-    static fun connect(endpoint: ip_endpoint): tcp_socket = tcp.connect(endpoint.address, endpoint.port)
-    static fun connect(address: ip_address, port: int): tcp_socket {
-        if (port < 1 || port > 65535) throw network_error.invalid_port
-        val socket = tcp_connect(address.packed.bytes, port)
+    /** A local address requests an ephemeral source port. An endpoint can fix it.
+     * The interface applies to every candidate connection, not system DNS queries. */
+    static fun connect(endpoint: ip_endpoint, local: ip_endpoint? = null, via: network_interface? = null): tcp_socket = try tcp.connect(endpoint.address, endpoint.port, local, via)
+    static fun connect(endpoint: ip_endpoint, local: ip_address, via: network_interface? = null): tcp_socket = tcp.connect(endpoint, ip_endpoint(local, 0), via)
+    static fun connect(host: host_name, port: int, local: ip_endpoint? = null, via: network_interface? = null): tcp_socket requires port >= 1 && port <= 65535 else throw network_error.invalid_port = connect_tcp(host.name, port, local, via)
+    static fun connect(host: host_name, port: int, local: ip_address, via: network_interface? = null): tcp_socket requires port >= 1 && port <= 65535 else throw network_error.invalid_port = tcp.connect(host, port, ip_endpoint(local, 0), via)
+    static fun connect(address: ip_address, port: int, local: ip_endpoint? = null, via: network_interface? = null): tcp_socket requires port >= 1 && port <= 65535 else throw network_error.invalid_port {
+        val socket = connect_candidate(address, port, local, via)
         if (socket.error != 0) throw network_error.connect_failed
         return socket
     }
-    static fun listen(endpoint: ip_endpoint): tcp_listener = tcp.listen(endpoint.address, endpoint.port)
-    static fun listen(address: ip_address, port: int): tcp_listener {
-        if (port < 0 || port > 65535) throw network_error.invalid_port
-        val listener = tcp_listen(address.packed.bytes, port)
-        if (listener.error != 0) throw network_error.listen_failed
-        return listener
+    static fun connect(address: ip_address, port: int, local: ip_address, via: network_interface? = null): tcp_socket requires port >= 1 && port <= 65535 else throw network_error.invalid_port = tcp.connect(address, port, ip_endpoint(local, 0), via)
+
+    static fun connect_async(endpoint: ip_endpoint, local: ip_endpoint? = null, via: network_interface? = null): awaitable<tcp_socket> = try tcp.connect_async(endpoint.address, endpoint.port, local, via)
+    static fun connect_async(endpoint: ip_endpoint, local: ip_address, via: network_interface? = null): awaitable<tcp_socket> = tcp.connect_async(endpoint, ip_endpoint(local, 0), via)
+    static fun connect_async(host: host_name, port: int, local: ip_endpoint? = null, via: network_interface? = null): awaitable<tcp_socket> requires port >= 1 && port <= 65535 else throw network_error.invalid_port = connect_tcp_async(host.name, port, local, via)
+    static fun connect_async(host: host_name, port: int, local: ip_address, via: network_interface? = null): awaitable<tcp_socket> requires port >= 1 && port <= 65535 else throw network_error.invalid_port = tcp.connect_async(host, port, ip_endpoint(local, 0), via)
+    static fun connect_async(address: ip_address, port: int, local: ip_endpoint? = null, via: network_interface? = null): awaitable<tcp_socket> requires port >= 1 && port <= 65535 else throw network_error.invalid_port = connect_numeric(address, port, local, via)
+    static fun connect_async(address: ip_address, port: int, local: ip_address, via: network_interface? = null): awaitable<tcp_socket> requires port >= 1 && port <= 65535 else throw network_error.invalid_port = tcp.connect_async(address, port, ip_endpoint(local, 0), via)
+
+    static fun listen(endpoint: ip_endpoint, via: network_interface? = null): tcp_listener = try tcp.listen(endpoint.address, endpoint.port, via)
+    static fun listen(address: ip_address, port: int, via: network_interface? = null): tcp_listener requires port >= 0 && port <= 65535 else throw network_error.invalid_port {
+        val index = selected_index(via, address.is_ipv6(), address)
+        if (index < 0) throw network_error.listen_failed
+        val local = listener_address(address, via)
+        var peer: byte[28] = {}
+        val length = __ip_endpoint(local.packed.bytes, port, span<byte>(peer))
+        if (length < 0) throw network_error.listen_failed
+        var handle = uintptr.max_value
+        var bound = 0
+        unsafe {
+            if (open_socket(&peer[0], length, &handle, &bound, index) != 0) throw network_error.listen_failed
+        }
+        return tcp_listener(handle, bound, 0)
     }
 }
 
@@ -87,9 +116,9 @@ fun tcp_listener.accept(): tcp_socket {
     return socket
 }
 
-private async fun connect_numeric(address: ip_address, port: int): awaitable<tcp_socket> {
+private async fun connect_numeric(address: ip_address, port: int, local: ip_endpoint?, via: network_interface?): awaitable<tcp_socket> {
     if (port < 1 || port > 65535) throw network_error.invalid_port
-    val socket = await connect_address(address, port)
+    val socket = await connect_address(address, port, connection_index(address, local, via), source_address(local))
     if (socket.error != 0) throw network_error.connect_failed
     return socket
 }
@@ -99,21 +128,21 @@ class resolve_job(val name: string) {
 }
 
 // Only the operating system resolver needs a blocking worker.
-async fun connect_tcp_async(host: string, port: int): awaitable<tcp_socket> {
+async fun connect_tcp_async(host: string, port: int, local: ip_endpoint? = null, via: network_interface? = null): awaitable<tcp_socket> {
     if (port < 1 || port > 65535) throw network_error.invalid_port
     val literal = numeric_address(host)
-    if (literal.size() != 0) return await tcp.connect_async(ip_address(literal), port)
+    if (literal.size() != 0) return await tcp.connect_async(ip_address(literal), port, local, via)
     val addresses = await run_network_job(resolve_job(host))
     for (var i: usize = 0; i < addresses.count; i += 1) {
         val address = addresses.at(i)
-        val socket = await connect_address(address, port)
+        val socket = await connect_address(address, port, connection_index(address, local, via), source_address(local))
         if (socket.error == 0) return socket
     }
     throw network_error.connect_failed
 }
 
 private async fun accept_one(listener: tcp_listener): awaitable<tcp_socket> {
-    if (!listener.is_open() || listener.accept_pending) throw network_error.listen_failed
+    if (!listener.is_open() ||  listener.accept_pending) throw network_error.listen_failed
     listener.accept_pending = true
     val peer = await accept_socket_async(listener)
     listener.accept_pending = false

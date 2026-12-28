@@ -1,0 +1,88 @@
+// jvav:target linux
+namespace std.network.raw.detail
+
+import std.memory
+import std.memory.buffer
+import std.network
+import std.network.sockets.detail
+import std.network.tcp.device
+import std.system.posix
+import std.system.posix.ifaddrs
+import std.system.posix.fcntl
+
+unsafe fun create_ip_socket(family: int, protocol: int, header: bool = false): isize {
+    // SOCK_RAW | SOCK_CLOEXEC
+    unsafe { return __syscall3(socket_number, family as usize, (3 | O_CLOEXEC) as usize, protocol as usize) }
+}
+
+fun include_ip_header(fd: uintptr, ipv6: bool, data: byte[]) {
+    if (ipv6) set_integer(fd, ipv6_options, 36, 1) // IPV6_HDRINCL
+    else set_integer(fd, ipv4_options, 3, 1) // IP_HDRINCL
+}
+
+fun open_ethernet(nic: network_interface, receive_type: uint16): uintptr {
+    // SOCK_DGRAM lets the kernel supply the interface MAC. Protocol zero disables reception.
+    unsafe {
+        val socket = __syscall3(socket_number, AF_PACKET as usize, datagram_flags, 0)
+        if (socket < 0) throw open_error(-socket as int)
+        val fd = socket as uintptr
+        var target: uint32[5] = {}
+        target[0] = AF_PACKET as uint32
+        target[1] = nic.index
+        val address = span<byte>(&target[0] as void* as byte*, 20)
+        address[2] = (receive_type >> 8) as byte
+        address[3] = receive_type as byte
+        var length: uint32 = 20
+        var status = __syscall3(bind_number, fd, &target[0] as uintptr, 20)
+        if (status == 0) status = __syscall3(getsockname_number, fd, &target[0] as uintptr, &length as uintptr)
+        // sockaddr_ll.sll_hatype must be ARPHRD_ETHER even on six-byte links.
+        if (status == 0 && length >= 12 && (target[2] & 65535) == 1) return fd
+        discard __syscall3(close_number, fd, 0, 0)
+        if (status != 0) throw open_error(-status as int)
+        throw network_error.protocol_not_supported
+    }
+}
+
+fun send_ethernet(fd: uintptr, index: uint32, data: span<view byte>) {
+    // sockaddr_ll uses native family and index, but network byte order for EtherType.
+    var target: uint32[5] = {}
+    target[0] = AF_PACKET as uint32
+    target[1] = index
+    unsafe {
+        val address = span<byte>(&target[0] as void* as byte*, 20)
+        address[2] = data[12]
+        address[3] = data[13]
+        address[11] = 6
+        for (var i: usize = 0; i < 6; i += 1) address[12 + i] = data[i]
+        val payload = data.subspan(14, data.length - 14)
+        var n: isize = -4
+        while (n == -4) n = __syscall6(sendto_number, fd, payload.data as uintptr, payload.length, send_flags, &target[0] as uintptr, 20)
+        if (n < 0 || n as usize != payload.length) throw network_error.write_failed
+    }
+}
+
+class ethernet_input {
+    fun prepare(fd: uintptr) {}
+
+    fun read(fd: uintptr, local: mac_address): byte[] {
+        val data = byte[](65536 + 14)
+        var peer: uint32[5] = {}
+        unsafe {
+            val payload = data.writable.subspan(14, 65536)
+            val address = span<view byte>(&peer[0] as view void* as view byte*, 20)
+            while (true) {
+                var length: uint32 = 20
+                val count = __syscall6(recvfrom_number, fd, payload.data as uintptr, 65536, 0, &peer[0] as uintptr, &length as uintptr)
+                if (count == -4) continue
+                if (count < 0 || length < 18) throw network_error.read_failed
+                // Only PACKET_HOST has this interface as its unicast destination.
+                if (address[10] != 0 || address[11] != 6) continue
+                if (count >= 65536) throw network_error.limit_exceeded
+                discard local.write_to(data.writable)
+                data.put(6, address.subspan(12, 6))
+                data.put(12, address.subspan(2, 2))
+                return copy_of(data.bytes.subspan(0, 14 + count as usize))
+            }
+        }
+    }
+}

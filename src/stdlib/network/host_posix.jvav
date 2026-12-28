@@ -1,0 +1,24 @@
+// jvav:target desktop_posix
+namespace std.network.host
+
+import std.memory.buffer
+import std.network.host.detail
+import std.system.posix.netdb
+import std.system.posix.sys.socket
+import std.system.posix.time
+
+fun unix_seconds(): int64 {
+    unsafe { return time(null) }
+}
+
+fun resolve_addresses(host: string_view, addresses: byte[]): usize {
+    val name = terminated_name(host)
+    unsafe {
+        var hints = addrinfo(0, AF_UNSPEC, SOCK_STREAM, 6, 0, null, null, null)
+        var first: addrinfo* = null
+        if (getaddrinfo(name.bytes.data as view void* as view char*, null, &hints, &first) != 0 || first == null) return 0
+        val count = copy_addresses(first, addresses, AF_INET, AF_INET6)
+        freeaddrinfo(first)
+        return count
+    }
+}

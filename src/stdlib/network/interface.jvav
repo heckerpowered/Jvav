@@ -1,0 +1,76 @@
+// jvav:target desktop
+namespace std.network
+
+import std.network.interfaces.detail
+import std.collections
+import std.memory.buffer
+import std.network.wire
+
+/** A snapshot of one network interface. Names and indices can be reused after removal.
+ * Obtain a new snapshot to observe address or link changes. */
+class network_interface {
+    private val info: adapter_snapshot
+    private network_interface(info: adapter_snapshot) { this.info = info }
+
+    /** System name on POSIX and friendly name on Windows. */
+    val name: string get() = this.info.name
+    val description: string get() = this.info.description
+    /** The IPv4 index, or the IPv6 index for an IPv6-only adapter. */
+    val index: uint32 get() = this.info.v4 != 0 ? this.info.v4 : this.info.v6
+    val is_up: bool get() = this.info.up
+    val is_loopback: bool get() = this.info.loopback
+    /** Capability reported by the host. An individual multicast join can still fail. */
+    val supports_multicast: bool get() = this.info.multicast
+    /** Link MTU in bytes, or zero when unavailable. */
+    val mtu: uint32 get() = this.info.mtu
+    /** Link-layer address bytes in wire order. Empty when unavailable. */
+    val mac_address: byte[] get() = copy_of(this.info.mac.bytes)
+    /** Null when the device has no six-octet address. */
+    val ethernet_address: mac_address? get() = this.info.ethernet_address()
+    /** Local unicast addresses, independent of the native enumeration buffer. */
+    val addresses: vector<ip_address> get() {
+        val result = vector<ip_address>()
+        for (var i: usize = 0; i < this.info.addresses.size(); i += 1) {
+            val address = this.info.addresses[i]
+            result.push_back(ip_address(copy_of(address.packed.bytes)))
+        }
+        return result
+    }
+
+    fun has_address(address: ip_address): bool {
+        for (item in this.info.addresses) {
+            if (wire_equal(item.packed.bytes, address.packed.bytes)) return true
+        }
+        return false
+    }
+
+    /** Zero means the system did not report an index for this family. */
+    fun index_for(ipv6: bool): uint32 = ipv6 ? this.info.v6 : this.info.v4
+
+    /** Includes down and loopback interfaces, in unspecified order. */
+    static fun get_interfaces(): vector<network_interface> {
+        val result = vector<network_interface>()
+        val entries = list_adapters()
+        for (entry in entries) result.push_back(network_interface(entry))
+        return result
+    }
+
+    /** Exact name match. Throws interface_not_found if no adapter matches. */
+    static fun by_name(name: string_view): network_interface {
+        val entries = list_adapters()
+        for (entry in entries) {
+            if (entry.name == name) return network_interface(entry)
+        }
+        throw network_error.interface_not_found
+    }
+
+    /** Accepts either family index. Zero never selects the default interface. */
+    static fun by_index(index: uint32): network_interface {
+        if (index == 0) throw network_error.interface_not_found
+        val entries = list_adapters()
+        for (entry in entries) {
+            if (entry.v4 == index || entry.v6 == index) return network_interface(entry)
+        }
+        throw network_error.interface_not_found
+    }
+}

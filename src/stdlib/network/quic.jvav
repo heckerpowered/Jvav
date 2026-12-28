@@ -210,6 +210,34 @@ class quic_connection {
     val application = quic_space(2)
     mut var state = tls_init()
     val session = quic_session()
+    /** Opt in before the handshake. Only negotiated application-data frames are supported. */
+    val datagrams: bool
+    mut var peer_datagram_limit: usize = 0
+    private val incoming_datagrams = vector<byte[]>()
+
+    /** Queue one unreliable message for flush(). The conservative size works after path migration.
+     * False means no peer support, handshake incomplete, or a full output queue. */
+    nodiscard fun send_datagram(data: byte[]): bool {
+        if (this.closed) throw network_error.closed
+        if (!this.datagrams || !this.ready || this.peer_datagram_limit == 0 || this.pending.size() >= 64) return false
+        if (data.size() > 1156) throw network_error.limit_exceeded
+        val out = quic_output()
+        out.integer(0x31)
+        out.vector(data)
+        if (out.size > this.peer_datagram_limit) throw network_error.limit_exceeded
+        this.queue(this.application, out.bytes())
+        return true
+    }
+
+    /** Poll messages delivered by process_quic. A full 64-message queue drops new arrivals. */
+    nodiscard fun receive_datagram(): byte[]? {
+        if (this.incoming_datagrams.empty()) return null
+        return this.incoming_datagrams.remove_at(0)
+    }
+
+    friend(read_frames) private fun accept_datagram(data: byte[]) {
+        if (this.incoming_datagrams.size() < 64) this.incoming_datagrams.push_back(data)
+    }
     mut var ready = false
     mut var settings = false
     val decoder = qpack_decoder(4096)
@@ -274,13 +302,13 @@ class quic_connection {
     mut var recovery = quic_recovery()
     private val pending = vector<quic_flight>()
     private mut var handshake_ack = false
-    private mut var anti_deadlock_us: int64 = 0
     val confirmed: bool get() = this.ready && (this.server != null || this.handshake.inbound == null)
     private mut var streams = vector<h3_stream>()
     mut var router: http_router? = null
     mut var active: usize = 0
 
-    quic_connection(socket: udp_socket, address: string, port: int, original: byte[], remote: byte[], server: tls_server?, policy: tls_options?, retry: byte[]? = null, resets: quic_reset_key? = null) {
+    quic_connection(socket: udp_socket, address: string, port: int, original: byte[], remote: byte[], server: tls_server?, policy: tls_options?, retry: byte[]? = null, resets: quic_reset_key? = null, datagrams: bool = false) {
+        this.datagrams = datagrams
         this.socket = socket
         this.resets = resets ?: quic_reset_key()
         this.primary = quic_path(address, port, 0)
@@ -419,8 +447,17 @@ class quic_connection {
     }
 
     fun start_flight() {
+        // Retry starts a new flight without resetting packet numbers or
+        // forgetting whether any copy of the request reached the network.
+        this.session.early_flight = null
         this.flush()
-        val early = this.session.request ?: return
+    }
+
+    // Schedule 0-RTT after the Initials through the same pacing and
+    // congestion checks as 1-RTT data (RFC 9002 section 7).
+    private fun schedule_early(): bool {
+        val early = this.session.request ?: return false
+        if (this.session.early_keys == null || this.session.early_flight != null) return false
         val frame = quic_output()
         frame.integer(15)
         frame.integer(0)
@@ -429,7 +466,8 @@ class quic_connection {
         early.sent = true
         val flight = quic_flight(this.application, frame.bytes())
         this.session.early_flight = flight
-        if (!this.send_frame(flight)) throw network_error.write_failed
+        this.pending.push_back(flight)
+        return true
     }
 
     fun crypto(space: quic_space, bytes: byte[]) {
@@ -525,6 +563,7 @@ class quic_connection {
     }
 
     private fun schedule_stream(): bool {
+        if (!this.ready) return this.schedule_early()
         var waiting = false
         val available = this.max_data - this.sent_data
         var reserved: usize = 0
@@ -979,18 +1018,13 @@ class quic_connection {
     }
 
     private fun probe(now: int64) {
-        var frame = this.recovery.probe(now, this.confirmed)
-        if (frame == null && this.server == null && !this.confirmed && !this.handshake_ack && !this.recovery.awaiting_ack) {
-            // An ACK of our last Initial may leave the server blocked by
-            // its amplification limit even when we have no more data.
+        var validation: quic_space? = null
+        if (this.server == null && !this.confirmed && !this.handshake_ack) {
             val space = this.handshake.outbound == null ? this.initial : this.handshake
-            val delay = this.recovery.pto_us(false) << this.recovery.probe_count
-            if (now - this.anti_deadlock_us >= delay && space.outbound != null) frame = quic_flight(space, hex_encoding.decode("01"))
+            if (space.outbound != null) validation = space
         }
-        if (frame != null && this.send_probe(frame!!)) {
-            this.recovery.sent_probe()
-            this.anti_deadlock_us = now
-        }
+        val frame = this.recovery.probe(now, this.confirmed, validation)
+        if (frame != null && this.send_probe(frame!!)) this.recovery.sent_probe()
     }
 
     fun flush() {
@@ -1012,7 +1046,9 @@ class quic_connection {
         // probe needed to reopen the window (RFC 9002 section 7.5).
         this.probe(now)
         this.probe_mtu(now)
-        while (this.recovery.permit(this.now_us, 1200)) {
+        // RFC 9002 section 7.7. Refill once per turn. On a short path,
+        // packet encryption alone can otherwise buy another full burst.
+        while (this.recovery.permit(now, 1200)) {
             val retry = this.recovery.retry()
             if (retry != null) this.pending.insert(0, retry!!)
             if (this.pending.empty() && !this.schedule_stream()) break
@@ -1024,7 +1060,7 @@ class quic_connection {
                         frame.split_stream(this.pending)
                         continue
                     }
-                    if (!this.recovery.permit(this.now_us, frame.data.size() + 41)) break
+                    if (!this.recovery.permit(now, frame.data.size() + 41)) break
                 }
                 if (!this.send_frame(frame)) break
             }
@@ -1041,7 +1077,7 @@ private fun read_frames(c: quic_connection, space: quic_space, payload: byte[], 
         val start = r.offset
         val kind = r.integer()
         c.frame_type = kind
-        if (kind > 30) c.fail(7)
+        if (kind > 30 && kind != 0x30 && kind != 0x31) c.fail(7)
         if (r.offset != start + 1) c.fail(10)
         if (kind == 0) continue
         // RFC 9000 section 12.5 also excludes RETIRE_CONNECTION_ID.
@@ -1070,6 +1106,15 @@ private fun read_frames(c: quic_connection, space: quic_space, payload: byte[], 
             continue
         }
         if (space.level != 2) c.fail(10)
+        if (kind == 0x30 || kind == 0x31) {
+            if (!c.datagrams || c.session.receiving_early) c.fail(10)
+            var length = r.remaining
+            if (kind == 0x31) length = r.integer()
+            if (length > r.remaining) c.fail(7)
+            if (r.offset - start + length > 65535) c.fail(10)
+            c.accept_datagram(r.take(length))
+            continue
+        }
         if (kind >= 8 && kind <= 15) {
             val id = r.integer()
             var offset: usize = 0
@@ -1258,5 +1303,7 @@ fun process_quic(c: quic_connection, h: quic_header, address: string, port: int,
     if (ack && !c.closed) c.acknowledge(space)
     if (h.level == 1 && c.server != null) c.drop_keys(c.initial)
     if (c.ready && c.server != null) c.drop_keys(c.handshake)
-    c.flush()
+    // Advance the handshake immediately. At 1-RTT both endpoints flush
+    // after the receive batch so queued ACKs can update RTT before we send.
+    if (h.level != 2) c.flush()
 }

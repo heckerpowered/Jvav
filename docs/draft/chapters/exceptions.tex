@@ -8,9 +8,38 @@
 
 \pnum Raising an exception abandons the remaining operations on the current path up to the matching handler (\clause{except.handle}). If no handler matches in this invocation, an ordinary call propagates the same value to the caller. An ordinary call needs no marker. Side effects already performed remain in effect.
 
-\pnum The prefix \code{try} in \code{try file.open(path)} makes propagation explicit. It preserves the operand's value and exception set. An enclosing handler may catch the exception.
+\pnum The prefix \code{try} in \code{try file.open(path)} makes propagation explicit. It preserves the operand's value and propagates exceptions from evaluation and any checks (\clause{except.checked}). An enclosing handler may catch the exception.
 
 \pnum Throwing and handling an exception do not by themselves violate purity. For equal arguments a pure function must give the same outcome whenever it completes, including the type and value of any escaping exception.
+\end{draftclause}
+
+\begin{draftclause}{Checked arguments and range conversions}{except.checked}
+
+\pnum Ordinary calls still require a static proof of each precondition (\clause{effect.contract}). A checked call requests a run-time check for an ordinary precondition that the implementation cannot prove or disprove. The same rule applies to a conversion to a range type required by the immediate context of the checked expression.
+
+\pnum A sequence of ordinary \code{requires} comparisons may end in one \code{else throw} naming a member of an enumeration without payloads. It applies to each comparison in that sequence. Run-time checks support comparisons of by-value integer parameters and integer constants, including guards on Boolean parameters. Comparisons involving symbolic function calls still require static proof. A failed range conversion throws \code{check\_failure}.
+
+\begin{lstlisting}[language=Jvav]
+using remote_port = int[1..65535]
+
+fun dial(p: int)
+    requires p >= 1 && p <= 65535 else throw network_error.invalid_port {
+    // ...
+}
+
+fun start(raw: int) {
+    dial(443)
+    try dial(raw)
+    val checked: remote_port = try raw
+    dial(checked)
+}
+\end{lstlisting}
+
+\pnum For each obligation, a proof of success removes the check and its failure from the exception set. A proof of failure makes the program ill-formed, even under \code{try}. For example, \code{try dial(0)} is ill-formed. An undecided obligation requires a side-effect-free check on the evaluated values. If no such check is available, the call or conversion remains ill-formed.
+
+\pnum Select the overload before checking its contract. Evaluate the receiver and arguments once in their usual order. Check argument ranges before narrowing and ordinary preconditions in declaration order before entering the callee. The first failed check throws the enum value named by \code{else throw}, or the built-in exception \code{check\_failure} if none is specified. Effects of earlier evaluations remain visible. A successful conversion establishes the range for subsequent uses of the resulting value.
+
+\pnum The check applies to the immediate operation. It does not extend to nested calls, the body of the callee or a \code{try} block. It cannot discharge \code{unsafe requires}, lifetime, aliasing, ownership or synchronization obligations. The exception set includes every possible check failure along with the exceptions from evaluation and the call (\clause{except.infer}). The same checks apply under \code{try?} and \code{try!}, with their usual handling of escaping exceptions (\clause{except.optional}).
 \end{draftclause}
 
 \begin{draftclause}{Inferred exception sets}{except.infer}

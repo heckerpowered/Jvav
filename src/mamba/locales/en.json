@@ -19,6 +19,7 @@
     "requires_all_zero": "requires true admits $1 == 0. Handle that case before this operation",
     "unknown_divisor": "requires true admits all inputs. Cannot prove that this divisor is nonzero",
     "contract_number": "expected a decimal integer with a magnitude of at most 64 bits",
+    "contract_failure": "expected a payload-free enum member after an ordinary requires clause",
     "contract_operand": "expected a by-value integer parameter of at most 64 bits or a valid result operand",
     "contract_function": "a contract call requires a symbolically evaluable constexpr function with integer arguments and an integer result",
     "contract_domain": "cannot prove that the contract call is defined for all inputs reaching this condition",
@@ -988,5 +989,5 @@
     "invalid_intrinsic": "__fence requires an enum with five members",
     "external_enum": "external functions cannot pass or return enum values",
     "qualified_name": "fully qualified name '$1'. Prefer '$2' with namespace '$3' in scope",
-    "reserved_identifier": "identifiers beginning with '__' are reserved for implementation instructions"
+    "reserved_identifier": "identifiers beginning with '__' are reserved for compiler instructions and standard library internals"
 }

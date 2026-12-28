@@ -3,10 +3,11 @@ import std.io
 import std.memory.buffer
 import std.network
 import std.network.udp
+import std.time
 
-private fun connection(socket: udp_socket, key: quic_reset_key): quic_connection {
+private fun connection(socket: udp_socket, key: quic_reset_key, port: int = 443): quic_connection {
     val remote = quic_cid()
-    val c = quic_connection(socket, "127.0.0.1", 443, remote, remote, null, null)
+    val c = quic_connection(socket, "127.0.0.1", port, remote, remote, null, null)
     c.ids.peer_token = key.token(remote)
     c.ids.sent(remote, c.primary)
     c.ids.initialize(c)
@@ -110,6 +111,20 @@ private fun invalid(socket: udp_socket, key: quic_reset_key, index: int): bool {
     return false
 }
 
+private fun drain_after_reset(socket: udp_socket, key: quic_reset_key): bool {
+    val peer = udp_socket.bind("127.0.0.1", 0)
+    val c = connection(socket, key, peer.port)
+    val closing = quic_linger(c.ids, c.original, c.address, c.port, byte[](41), instant.now() + seconds(3))
+    val reset = key.packet(c.remote_id, 64)!!
+    val header = quic_header(2, c.local_id, byte[](0), byte[](1200), 9)
+    if (closing.receive_reset(reset, c.address, socket.port)) return false
+    if (!closing.handle(socket, c.address, c.port, header) || !peer.readable(500)) return false
+    if (peer.receive_from(byte[](64).writable).bytes != 41) return false
+    if (!closing.receive_reset(reset, c.address, c.port)) return false
+    if (!closing.handle(socket, c.address, c.port, header) || peer.readable(50)) return false
+    return peer.close() == 0
+}
+
 fun main(): int {
     val socket = udp_socket.bind("127.0.0.1", 0)
     val key = quic_reset_key()
@@ -120,6 +135,7 @@ fun main(): int {
     for (var i = 0; i < 5; i += 1) if (!invalid(socket, key, i)) return 20 + i
     if (key.packet(quic_cid(), 22) != null || key.packet(quic_cid(), 23)!!.size() != 22) return 26
     if (!retirement_floor(socket, key)) return 27
+    if (!drain_after_reset(socket, key)) return 28
     discard socket.close()
     println("QUIC ID rotation, retirement, path-specific reset tokens and connection ID limits passed")
     return 0

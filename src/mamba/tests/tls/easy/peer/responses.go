@@ -78,8 +78,11 @@ func serveResponses(cfg *tls.Config) {
 		{"empty stream before SETTINGS", "g", "", true, 0},
 		{"partial stream type before SETTINGS", "g", "40", true, 0},
 		{"partial push header before SETTINGS", "g", "0140", true, 0},
+		{"larger nonzero QPACK capacity after 0-RTT", "r", "000406014065064100", false, 0x202},
+		{"lower field limit after 0-RTT", "r", "0004060140640640ff", false, 0x109},
+		{"omitted field limit after 0-RTT", "r", "000403014064", false, 0x109},
 	}
-	listener, err := quic.ListenAddr("127.0.0.1:0", cfg, nil)
+	listener, err := quic.ListenAddr("127.0.0.1:0", cfg, &quic.Config{Allow0RTT: true})
 	check(err)
 	defer listener.Close()
 	var modes string
@@ -112,17 +115,40 @@ func writeControl(ctx context.Context, c *quic.Conn, data []byte) *quic.SendStre
 	return st
 }
 
-func serveResponse(listener *quic.Listener, test responseCase) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
+func writeOK(st *quic.Stream) {
+	_, err := st.Write([]byte{1, 3, 0, 0, 0xd9, 0, 2, 'o', 'k'})
+	check(err)
+	check(st.Close())
+}
+
+func primeSettings(ctx context.Context, listener *quic.Listener) {
 	c, err := listener.Accept(ctx)
 	check(err)
 	defer c.CloseWithError(0x100, "")
 	st := requestStream(ctx, c)
+	// Set QPACK table capacity 100 and field section size 256.
+	writeControl(ctx, c, []byte{0, 4, 6, 1, 0x40, 100, 6, 0x41, 0})
+	writeOK(st)
+	expectResponseClose(ctx, c, "initial settings", 0x100)
+}
+
+func serveResponse(listener *quic.Listener, test responseCase) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if test.mode == "r" {
+		primeSettings(ctx, listener)
+	}
+	c, err := listener.Accept(ctx)
+	check(err)
+	defer c.CloseWithError(0x100, "")
+	if test.mode == "r" && (!c.ConnectionState().Used0RTT || !c.ConnectionState().TLS.DidResume) {
+		panic(test.name + ": the peer did not resume with early data")
+	}
+	st := requestStream(ctx, c)
 	data, err := hex.DecodeString(test.wire)
 	check(err)
 	control := []byte{0, 4, 0}
-	if test.mode == "u" || test.mode == "g" {
+	if test.mode == "u" || test.mode == "g" || test.mode == "r" {
 		u := writeControl(ctx, c, data)
 		if test.fin {
 			check(u.Close())
@@ -153,22 +179,24 @@ func serveResponse(listener *quic.Listener, test responseCase) {
 		writeControl(ctx, c, control)
 	}
 	if streamError || test.mode == "g" {
-		_, err = st.Write([]byte{1, 3, 0, 0, 0xd9, 0, 2, 'o', 'k'})
-		check(err)
-		check(st.Close())
+		writeOK(st)
 	}
+	expected := test.code
+	if test.mode == "v" || test.mode == "e" || streamError || test.mode == "g" {
+		expected = 0x100
+	}
+	expectResponseClose(ctx, c, test.name, expected)
+}
+
+func expectResponseClose(ctx context.Context, c *quic.Conn, name string, expected uint64) {
 	select {
 	case <-ctx.Done():
-		panic(test.name + ": missing close")
+		panic(name + ": missing close")
 	case <-c.Context().Done():
-		expected := test.code
-		if test.mode == "v" || test.mode == "e" || streamError || test.mode == "g" {
-			expected = 0x100
-		}
 		var appErr *quic.ApplicationError
 		cause := context.Cause(c.Context())
 		if !errors.As(cause, &appErr) || !appErr.Remote || uint64(appErr.ErrorCode) != expected {
-			panic(fmt.Sprintf("%s: got %v instead of application error 0x%x", test.name, cause, expected))
+			panic(fmt.Sprintf("%s: got %v instead of application error 0x%x", name, cause, expected))
 		}
 	}
 }

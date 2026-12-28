@@ -2,6 +2,7 @@
 namespace std.network
 
 import std.collections
+import std.format.integer
 import std.memory
 import std.memory.buffer
 import std.text.ascii
@@ -12,6 +13,7 @@ import std.io
 // Fields common to the two binary HTTP mappings. Preserve ordering and
 // duplicates. Pseudo-fields cannot appear after any regular field.
 class message_fields {
+    private mut var expectation = 0
     mut var credentials = false
     mut var forwarded_early = false
     mut var method = ""
@@ -22,7 +24,7 @@ class message_fields {
     mut var length: usize = usize.max_value
     val regular: network_buffer = network_buffer.create(65536)
 
-    fun accept(fields: vector<http_field_pair>, request: bool, trailers: bool): bool {
+    fun accept(fields: vector<http_field_pair>, request: bool, trailers: bool, keep_trailers: bool = false): bool {
         var pseudo = !trailers
         var host = ""
         val cookies = network_buffer.create(65536)
@@ -52,6 +54,7 @@ class message_fields {
             }
             if (name == "connection" || name == "upgrade" || name == "keep-alive" || name == "transfer-encoding" || name == "proxy-connection") return false
             if (name == "te" && (!request || !http_equal(value, "trailers"))) return false
+            if (name == "expect" && request && !trailers) this.read_expectation(value)
             if (name == "authorization" || name == "proxy-authorization" || name == "cookie") this.credentials = true
             if (name == "early-data") {
                 if (!request || trailers) return false
@@ -76,7 +79,8 @@ class message_fields {
                 }
                 this.length = n
             }
-            if (!trailers && (!this.regular.append(field.name_bytes.bytes) || !this.regular.append(": ".as_bytes()) || !this.regular.append(field.value_bytes.bytes) || !this.regular.append("\r\n".as_bytes()))) return false
+            if (trailers && !keep_trailers) continue
+            if (!this.regular.append(field.name_bytes.bytes) || !this.regular.append(": ".as_bytes()) || !this.regular.append(field.value_bytes.bytes) || !this.regular.append("\r\n".as_bytes())) return false
         }
         if (trailers) return true
         if (cookie && (!this.regular.append("cookie: ".as_bytes()) || !this.regular.append(cookies.bytes().bytes) || !this.regular.append("\r\n".as_bytes()))) return false
@@ -103,6 +107,31 @@ class message_fields {
         if (this.method == "CONNECT") return explicit_authority && this.scheme.empty() && this.target.empty() && this.authority.as_bytes()[this.authority.size() - 1] != 93 && this.authority.index_of(":") < this.authority.size()
         if (!http_equal(this.scheme, "http") && !http_equal(this.scheme, "https")) return false
         return (!this.target.empty() && this.target.as_bytes()[0] == 47 && valid_request_target(this.target)) || (this.method == "OPTIONS" && this.target == "*")
+    }
+
+    // Expect is a list. Combining repeated fields does not require
+    // multiple interim responses. An unsupported member takes precedence.
+    private fun read_expectation(value: string_view) {
+        var offset: usize = 0
+        while (offset < value.size() && this.expectation != 417) {
+            val c = value[offset]
+            if (c == 44 || c == 32 || c == 9) { offset += 1; continue }
+            val start = offset
+            var end = offset
+            while (offset < value.size() && value[offset] != 44) {
+                if (value[offset] != 32 && value[offset] != 9) end = offset + 1
+                offset += 1
+            }
+            this.expectation = http_equal(value.slice(start, end), "100-continue") ? 100 : 417
+        }
+    }
+
+    // RFC 9110 section 10.1.1. The peer may be waiting for our response
+    // before sending DATA. A CONNECT stream can also remain open indefinitely.
+    fun initial_status(more: bool): int {
+        if (this.method == "CONNECT") return 501
+        if (this.expectation == 100 && (!more || this.length == 0)) return 0
+        return this.expectation
     }
 
     // HEAD and 304 can report the length of the selected representation.
@@ -133,6 +162,12 @@ class message_fields {
         if (split < this.target.size()) query = string(this.target.slice(split + 1, this.target.size()))
         return http_context(server_request(this.method, string(this.target.slice(0, split)), query, this.regular.bytes(), body, early || this.forwarded_early))
     }
+}
+
+fun status_fields(code: int): vector<http_field_pair> {
+    val fields = vector<http_field_pair>()
+    fields.push_back(http_field_pair(":status", format(code)))
+    return fields
 }
 
 // Reuse the checked request/response encoder to keep the field policies of

@@ -35,6 +35,8 @@ constexpr val bind_number: syscall_number = 104
 constexpr val listen_number: syscall_number = 106
 /** Identifies the kernel entry for `getsockname` operations on this target. */
 constexpr val getsockname_number: syscall_number = 32
+/** Identifies the kernel entry for `getpeername` operations on this target. */
+constexpr val getpeername_number: syscall_number = 31
 /** Identifies the kernel entry for `setsockopt` operations on this target. */
 constexpr val setsockopt_number: syscall_number = 105
 /** Identifies the kernel entry for `accept` operations on this target. */

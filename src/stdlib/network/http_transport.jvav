@@ -22,10 +22,10 @@ import std.time
 enum http_protocol { automatic, http1, http2, http3 }
 
 fun listen_http(address: ip_address, port: int, capacity: usize): http_server =
-    http_server(tcp.listen(address, port), null, capacity)
+    http_server(try tcp.listen(address, port), null, capacity)
 
 fun listen_https(address: ip_address, port: int, identity: tls_server, capacity: usize): http_server {
-    var listener = tcp.listen(address, port)
+    var listener = try tcp.listen(address, port)
     if (!quic_suite(identity.suite) || capacity == 0) return http_server(listener, identity, capacity)
     var socket = udp_socket.bind(ip_endpoint(address, listener.port))
     // An ephemeral TCP port may already have a UDP owner. Keep explicit
@@ -43,6 +43,8 @@ fun listen_https(address: ip_address, port: int, identity: tls_server, capacity:
 }
 
 class h3_endpoint(val origin: http_origin, val port: int, val expires: instant)
+
+private val h3_event_thread = this_thread.id()
 
 // Eviction can run on a different thread. Only the original event loop
 // may touch the QUIC state or drive I/O. Do not retain the pool in its task.
@@ -173,7 +175,9 @@ class h3_pool(private val capacity: usize, private val timeout: duration) {
     fun add(origin: http_origin, c: quic_connection) {
         if (this.capacity == 0) return
         val entry = h3_cached(origin, this_thread.id(), c)
-        discard watch_h3(c, entry.watch, this.timeout.nanoseconds)
+        // Timers resume on the event thread. Worker-owned connections
+        // make progress in find() and during synchronous reads instead.
+        if (entry.executor == h3_event_thread) discard watch_h3(c, entry.watch, this.timeout.nanoseconds)
         val guard = this.gate.lock()
         if (this.connections.size() >= this.capacity) discard this.connections.remove_at(0)
         this.connections.push_back(entry)
@@ -228,16 +232,21 @@ private fun receive_on(c: quic_connection, data: byte[], blocking: bool, via: qu
     return true
 }
 
-// Keep receiving control frames, tickets and ACKs between requests.
-// Poll a bounded batch on the owning scheduler. There is no suspension
-// between testing a socket and consuming its datagram.
+// Only the first read may wait. Share the same bounded batch during a
+// transfer and between requests, then service timers and queued writes.
+private fun poll_h3(c: quic_connection, buffer: byte[], blocking: bool): bool {
+    var received = false
+    for (var i = 0; i < 32 && !c.closed; i += 1) {
+        if (!quic_receive(c, buffer, blocking && i == 0)) break
+        received = true
+    }
+    c.flush()
+    return received
+}
+
 private fun service_h3(c: quic_connection, buffer: byte[]) {
-    try {
-        for (var i = 0; i < 32 && !c.closed; i += 1) {
-            if (!quic_receive(c, buffer, false)) break
-        }
-        c.flush()
-    } catch (error: network_error) {
+    try { discard poll_h3(c, buffer, false) }
+    catch (error: network_error) {
         c.read_error = error
         c.closed = true
     } catch {
@@ -280,9 +289,9 @@ async fun migrate_h3(pool: http_pool?, options: tls_options, target: http_url, a
     c.candidate = path
     val buffer = byte[](1472)
     try {
+        c.flush()
         while (c.candidate != null && c.candidate!! == path && !c.closed) {
-            c.flush()
-            if (!quic_receive(c, buffer, false)) await sleep(2)
+            if (!poll_h3(c, buffer, false)) await sleep(2)
         }
     } catch {
         c.abandon_path(path)
@@ -308,8 +317,7 @@ private async fun dial_h3(target: http_url, port: int, policy: tls_options, bloc
     val start = instant.now()
     while (!c.ready) {
         if (c.closed || (instant.now() - start).milliseconds > 4000) throw network_error.connect_failed
-        c.flush()
-        if (!quic_receive(c, data, blocking) && !blocking) await sleep(2)
+        if (!poll_h3(c, data, blocking) && !blocking) await c.socket.wait_datagram()
     }
     return c
 }
@@ -319,6 +327,10 @@ private async fun dial_h3(target: http_url, port: int, policy: tls_options, bloc
 class h3_result(val response: http_response?, val body: h3_body?)
 
 class h3_body(val connection: quic_connection, val stream: h3_stream, val blocking: bool) {
+    // An unpooled handshake belongs to just this request. The server
+    // cannot observe a local UDP close, so retire the connection on the
+    // wire once the final response has arrived or the stream is closed.
+    friend(exchange_h3) private mut var exclusive = false
     private mut var offset: usize = 0
 
     fun available(): bool = this.offset < this.stream.payload.size || this.stream.dispatched || this.stream.reset
@@ -334,10 +346,17 @@ class h3_body(val connection: quic_connection, val stream: h3_stream, val blocki
         return n
     }
 
+    friend(exchange_h3, h3_ready) private fun release_completed() {
+        if (this.exclusive && this.stream.dispatched) try? this.connection.close_idle()
+    }
+
     fun close() {
-        if (this.stream.dispatched || this.stream.reset || this.connection.closed) return
-        abandon_h3(this.connection, this.stream, 0x10c)
-        this.connection.flush()
+        if (this.connection.closed) return
+        if (!this.stream.dispatched && !this.stream.reset) {
+            abandon_h3(this.connection, this.stream, 0x10c)
+            this.connection.flush()
+        }
+        if (this.exclusive) this.connection.close_idle()
     }
 }
 
@@ -349,10 +368,10 @@ async fun h3_ready(body: h3_body, headers: bool, collect: bool) {
         if (stream.error != network_error.none) throw stream.error
         if (c.read_error != network_error.none) throw c.read_error
         if (stream.id >= c.goaway || stream.reset || c.closed || c.expired(instant.now())) throw network_error.read_failed
-        c.flush()
-        if (!quic_receive(c, data, body.blocking) && !body.blocking) await sleep(2)
+        if (!poll_h3(c, data, body.blocking) && !body.blocking) await c.socket.wait_datagram()
     }
     if (stream.error != network_error.none) throw stream.error
+    body.release_completed()
 }
 
 struct h3_credit_wait {
@@ -377,8 +396,7 @@ private async fun h3_request_stream(c: quic_connection, blocking: bool, fields: 
             if (c.read_error != network_error.none) throw c.read_error
             if (c.closed || c.expired(instant.now()) || c.goaway != usize.max_value) throw network_error.read_failed
             if (c.next_stream / 4 >= c.max_streams) c.notify_streams_blocked()
-            c.flush()
-            if (!quic_receive(c, data, blocking) && !blocking) await sleep(2)
+            if (!poll_h3(c, data, blocking) && !blocking) await c.socket.wait_datagram()
         }
     }
     if (c.goaway != usize.max_value || c.closed) throw network_error.read_failed
@@ -390,6 +408,7 @@ private async fun h3_request_stream(c: quic_connection, blocking: bool, fields: 
     stream.limit = limit
     stream.method = request.method
     c.write(stream.id, data, true)
+    c.flush()
     return stream
 }
 
@@ -453,6 +472,8 @@ async fun exchange_h3(target: http_url, request: http_request, options: tls_opti
         stream = await h3_request_stream(c, blocking, fields, request, limit)
         reader = h3_body(c, stream, blocking)
     }
+    reader.exclusive = !pool!!.reusable
+    reader.release_completed()
     val headers = stream.headers!!
     val code = headers.code()
     val line = "HTTP/3.0 " + headers.status + " " + http_reason(code)

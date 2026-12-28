@@ -32,6 +32,7 @@ namespace mamba {
         if (value == import_failure) return "dynamic_import_error";
         if (value == empty_optional) return "empty_optional";
         if (value == bad_cast) return "bad_cast";
+        if (value == check_failure) return "check_failure";
         const auto& type = context.declarations.definition(value.type);
         return type.name + "." + type.members.at(value.ordinal);
     }
@@ -45,7 +46,7 @@ namespace mamba {
     }
 
     std::optional<exception_value> decode_exception(const compilation_context& context, std::int32_t code) {
-        for (auto value : { import_failure, empty_optional, bad_cast })
+        for (auto value : { import_failure, empty_optional, bad_cast, check_failure })
             if (exception_code(context, value) == code) return value;
         const auto& enums = context.declarations.enums;
         for (std::size_t i = 0; i < enums.size(); ++i) {
@@ -277,6 +278,7 @@ namespace mamba::detail {
                     }
                 }
                 if (bound && allocation_error) include_allocation(node, value, *bound, result);
+                for (const auto& check : file.checks_for(node)) result.insert(check.failure);
                 if (bound && bound->throws_empty) result.insert(empty_optional);
                 if (bound && bound->throws_bad_cast) result.insert(bad_cast);
                 if (call && !call->checked_conversion) {
@@ -455,6 +457,7 @@ namespace mamba::detail {
     }
 
     static void propagate_exceptions(compilation_context& context, std::size_t worker_count, std::vector<exception_work>& work, std::optional<std::size_t> consumer, std::span<const unsigned char> static_imports = {}, const incremental_analysis* cache = nullptr, std::optional<std::span<const symbol_id>> resumable = {}) {
+        plan_runtime_checks(context);
         const bool active = context.allocation_error || std::ranges::any_of(context.files, [](const auto& file) { return file.syntax.has_exception_syntax; });
         // An independent, non-resumable consumer has no external callers,
         // including those through erased coroutine handles. Its callees

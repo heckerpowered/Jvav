@@ -284,7 +284,7 @@ def posix(platform, arch, root):
         if not header or name not in symbols or not log and (not identifier(name) or name.startswith("_")):
             continue
         if platform in ("darwin", "linux") and name in ("getaddrinfo", "freeaddrinfo"):
-            # These have typed declarations in the desktop DNS provider.
+            # headers/addrinfo.jvav provides a typed list for each desktop platform.
             continue
         if name in result or node.storage_class == cindex.StorageClass.STATIC:
             continue

@@ -3,6 +3,8 @@ namespace std.network.tcp
 
 import std.memory
 import std.network.tcp.device
+import std.network
+import std.network.sockets.detail
 
 /**
  * Represents a TCP connection shared by all references. Check `error` after connecting or
@@ -20,6 +22,36 @@ class tcp_socket {
     val error: int
     mut var read_pending = false
     mut var write_pending = false
+
+    /** Local address and assigned port, or null when unavailable. */
+    val local_endpoint: ip_endpoint? get() = socket_endpoint(this.handle, false)
+    /** Connected peer address and port, or null when unavailable. */
+    val remote_endpoint: ip_endpoint? get() = socket_endpoint(this.handle, true)
+
+    /** Allow small writes without waiting for previous data to be acknowledged. */
+    mut var no_delay: bool
+        get() = get_integer(this.handle, tcp_options, no_delay_option) != 0
+        set(enabled) { set_integer(this.handle, tcp_options, no_delay_option, enabled ? 1 : 0) }
+
+    /** Probe idle connections using the system intervals. */
+    mut var keep_alive: bool
+        get() = get_integer(this.handle, socket_options, keep_alive_option) != 0
+        set(enabled) { set_integer(this.handle, socket_options, keep_alive_option, enabled ? 1 : 0) }
+
+    /** Request a positive send buffer size in bytes. Reads report the size chosen by the host. */
+    mut var send_buffer_size: int
+        get() = get_integer(this.handle, socket_options, send_buffer_option)
+        set(bytes) { set_buffer_size(this.handle, send_buffer_option, bytes) }
+
+    /** Request a positive receive buffer size in bytes. Reads report the size chosen by the host. */
+    mut var receive_buffer_size: int
+        get() = get_integer(this.handle, socket_options, receive_buffer_option)
+        set(bytes) { set_buffer_size(this.handle, receive_buffer_option, bytes) }
+
+    /** Unicast IPv4 TTL or IPv6 hop limit. Assign values from 1 through 255. */
+    mut var ttl: int
+        get() = get_hops(this.handle, socket_is_ipv6(this.handle))
+        set(limit) { set_hops(this.handle, socket_is_ipv6(this.handle), limit) }
 }
 
 /**
@@ -39,6 +71,9 @@ class tcp_listener {
     /** Gets the status of the operation that produced this result. Zero indicates success. */
     val error: int
     mut var accept_pending = false
+
+    /** Local address and assigned port, or null when unavailable. */
+    val local_endpoint: ip_endpoint? get() = socket_endpoint(this.handle, false)
 }
 
 /** Reports how many bytes were sent or received and whether the transfer failed. */
@@ -61,7 +96,7 @@ nodiscard fun tcp_connect(address: string_view, port: int): tcp_socket {
     }
     var handle = ~(0 as uintptr)
     unsafe {
-        val status = jvav_tcp_connect(address, port, &handle)
+        val status = __tcp_connect(address, port, &handle)
         return tcp_socket(handle, status)
     }
 }
@@ -74,7 +109,7 @@ nodiscard fun tcp_connect(address: string_view, port: int): tcp_socket {
 nodiscard fun tcp_connect(address: span<view byte>, port: int): tcp_socket {
     var handle = ~(0 as uintptr)
     unsafe {
-        val status = jvav_tcp_connect(address, port, &handle)
+        val status = __tcp_connect(address, port, &handle)
         return tcp_socket(handle, status)
     }
 }
@@ -92,7 +127,7 @@ nodiscard fun tcp_listen(address: string_view, port: int): tcp_listener {
     var handle = ~(0 as uintptr)
     var bound_port = 0
     unsafe {
-        val status = jvav_tcp_listen(address, port, &handle, &bound_port)
+        val status = __tcp_listen(address, port, &handle, &bound_port)
         return tcp_listener(handle, bound_port, status)
     }
 }
@@ -102,7 +137,7 @@ nodiscard fun tcp_listen(address: span<view byte>, port: int): tcp_listener {
     var handle = ~(0 as uintptr)
     var bound_port = 0
     unsafe {
-        val status = jvav_tcp_listen(address, port, &handle, &bound_port)
+        val status = __tcp_listen(address, port, &handle, &bound_port)
         return tcp_listener(handle, bound_port, status)
     }
 }
@@ -127,7 +162,7 @@ nodiscard fun tcp_accept(listener: tcp_listener): tcp_socket {
     if (!listener.is_open()) return tcp_socket(~(0 as uintptr), -1)
     var handle = ~(0 as uintptr)
     unsafe {
-        val status = jvav_tcp_accept(listener.handle, &handle)
+        val status = __tcp_accept(listener.handle, &handle)
         return tcp_socket(handle, status)
     }
 }
@@ -144,7 +179,7 @@ nodiscard fun tcp_socket.read_some(dst: span<byte>): tcp_transfer {
     if (dst.length == 0) return tcp_transfer(0, 0)
     var received: usize = 0
     unsafe {
-        val status = jvav_tcp_read(this.handle, dst.data, dst.length, &received)
+        val status = __tcp_read(this.handle, dst.data, dst.length, &received)
         return tcp_transfer(received, status)
     }
 }
@@ -159,7 +194,7 @@ nodiscard fun tcp_socket.write_some(src: span<view byte>): tcp_transfer {
     if (src.length == 0) return tcp_transfer(0, 0)
     var sent: usize = 0
     unsafe {
-        val status = jvav_tcp_write(this.handle, src.data, src.length, &sent)
+        val status = __tcp_write(this.handle, src.data, src.length, &sent)
         return tcp_transfer(sent, status)
     }
 }
@@ -213,7 +248,7 @@ nodiscard fun tcp_socket.write_text(text: string_view): tcp_transfer {
  */
 nodiscard fun tcp_socket.shutdown_write(): int {
     if (!this.is_open()) return -1
-    return jvav_tcp_shutdown_write(this.handle)
+    return __tcp_shutdown_write(this.handle)
 }
 
 /**
@@ -225,7 +260,7 @@ nodiscard fun tcp_socket.close(): int {
     if (this.read_pending || this.write_pending) return -1
     var handle = this.handle
     unsafe {
-        val status = jvav_tcp_close(&handle)
+        val status = __tcp_close(&handle)
         this.handle = handle
         return status
     }
@@ -240,7 +275,7 @@ nodiscard fun tcp_listener.close(): int {
     if (this.accept_pending) return -1
     var handle = this.handle
     unsafe {
-        val status = jvav_tcp_close(&handle)
+        val status = __tcp_close(&handle)
         this.handle = handle
         return status
     }

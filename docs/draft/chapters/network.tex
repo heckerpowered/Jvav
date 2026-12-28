@@ -8,4 +8,56 @@
 
 \end{draftclause}
 
+\begin{draftclause}{Network interfaces and local endpoints}{lib.network.interface}
+
+\pnum On macOS, Linux and Windows, \code{network\_interface.get\_interfaces()} in \code{std.network} returns a snapshot in unspecified order, including loopback and inactive interfaces reported by the system. Each entry supplies a name, description, index, link status, loopback flag and unicast addresses. The MTU is in bytes, or zero if unavailable. An unavailable link-layer address is an empty byte array. The snapshot owns its data. Refresh it after a configuration change, since names and indices can be reused.
+
+\pnum \code{by\_name} matches the system name exactly, using the friendly name on Windows. \code{by\_index} accepts either family's nonzero index. The primary index is the IPv4 index if present, otherwise the IPv6 index. Lookup failure throws \code{network\_error.interface\_not\_found}. A failed system query throws \code{network\_error.interface\_query\_failed}.
+
+\pnum Integer destination ports for \code{tcp.connect} and \code{tcp.connect\_async} range from \code{1..65535} (\code{remote\_port}). \code{tcp.listen} accepts \code{0..65535} (\code{local\_port}), where zero requests a system-assigned port. For an undecided port, \code{try tcp.connect(remote, raw)} throws \code{network\_error.invalid\_port} on check failure. Alternatively, validate once with \code{val p: remote\_port = try raw} and reuse \code{p} in multiple calls (\clause{except.checked}).
+
+\pnum In \code{tcp.connect} and \code{tcp.connect\_async}, \code{local} specifies a source address or an \code{ip\_endpoint}. An address alone requests an available source port. An endpoint supplies its own port, where zero also requests an available port. \code{via} selects an interface for each candidate connection. It does not select the system resolver's interface. Omitting both arguments leaves the choice to the system.
+
+\begin{lstlisting}[language=Jvav]
+val nic = network_interface.by_name(name)
+val listener = tcp.listen(ipv4.any(), 0, via: nic)
+val socket = tcp.connect(remote, 443, local: source, via: nic)
+val packets = udp_socket.bind(source, 0, via: nic)
+\end{lstlisting}
+
+\pnum \code{tcp.listen} and the \code{std.network.udp} operation \code{udp\_socket.bind} accept \code{via} with the local address and port. A concrete local address must belong to the selected interface and have the socket's address family. \code{ipv4.any()} and \code{ipv6.any()} select a wildcard of that family. On Windows a TCP listener with a wildcard and \code{via} binds the sole matching unicast address. If the choice is absent or ambiguous the operation fails. Select an explicit address to disambiguate.
+
+\pnum A requested binding is applied before connection or listening. A failed binding never causes a retry without that restriction. If no candidate succeeds, the typed TCP operation throws \code{network\_error.connect\_failed} or \code{network\_error.listen\_failed}. UDP returns a closed socket with a nonzero \code{error}. Support for the required socket options depends on the host kernel and permissions.
+\end{draftclause}
+
+\begin{draftclause}{Ethernet frames and IP payloads}{lib.network.raw}
+
+\pnum The codecs in \code{std.network.raw} operate on bytes in memory. An \code{ethernet\_frame} includes an Ethernet II header and payload, excluding the preamble and frame check sequence. An \code{icmpv4\_message} excludes the IPv4 header. Encoding computes its checksum and decoding verifies it.
+
+\pnum On desktop targets, \code{raw\_ethernet\_socket.open(nic)} requires an active non-loopback Ethernet interface. The source of a frame passed to \code{send\_frame} shall match the sender's \code{source}. The Windows implementation loads an installed Npcap library on demand.
+
+\pnum \code{raw\_ip\_socket.open} accepts \code{ip\_protocol.icmp} for IPv4 or \code{ip\_protocol.icmpv6} for IPv6. The numeric overload accepts protocol numbers from 1 through 254 with the corresponding address family. An explicit \code{via} constrains the outgoing interface. \code{send\_to} takes the destination address and the bytes following the IP header. The host supplies the header.
+
+\pnum A numeric protocol selector does not require an upper-layer message type. For example, \code{raw\_ip\_socket.open(1)} accepts ICMPv4 bytes through \code{send\_to}. The \code{internet\_checksum} function returns the one's complement of the folded sum of network-order 16-bit words, padding an odd final byte on the right with zero.
+
+\pnum The static \code{raw\_ip\_socket.send\_packet} operation accepts an \code{ipv4\_packet}, an \code{ipv6\_packet}, or the network-order bytes of exactly one IP packet. Byte input requires a valid IPv4 header checksum when applicable. The operation derives the protocol and destination from the supplied header and sends through a dedicated socket. If present, \code{via} selects the outgoing interface. The standard library does not check whether the header's source address belongs to the host or the selected interface and does not bind the socket to that address. The operation leaves the caller's buffer unchanged. The host decides whether to accept the source address and may recompute fields or refuse the operation. On macOS complete IPv6 sends throw \code{network\_error.protocol\_not\_supported}.
+
+\pnum Host permissions and protocol restrictions apply. A successful send indicates local acceptance only. The last reference automatically releases the resource. Optional early \code{close()} affects every reference and returns zero on success.
+
+\pnum In \code{std.network.raw}, \code{vlan\_tag} represents the tag control information, inner EtherType and payload after an outer VLAN EtherType. \code{arp\_packet} represents Ethernet/IPv4 requests or replies. \code{ipv4\_packet} preserves padded options and verifies the header checksum on decode. \code{ipv6\_packet} preserves extension headers in the payload. The packet codecs exclude trailing link padding and do not reassemble fragments.
+
+\pnum The default \code{receive\_type} of zero selects send-only Ethernet operation. For a nonzero EtherType, \code{receive\_frame()} waits for a complete unicast frame of that outer type addressed to the local interface. The IP operation \code{readable(timeout\_ms)} waits up to the given number of milliseconds. \code{receive\_from()} blocks and returns the source address and upper-layer payload. The returned bytes have independent storage. Serialize reads and closure on each socket.
+
+\end{draftclause}
+
+\begin{draftclause}{QUIC datagrams and application clients}{lib.network.clients}
+
+\pnum The experimental \code{quic\_connection} transport accepts \code{datagrams: true} at construction. After handshake and peer negotiation, \code{send\_datagram} queues at most 1156 payload bytes for a subsequent flush, subject to the peer frame limit. It returns false when unavailable or backlogged. Loss does not trigger retransmission. \code{receive\_datagram()} removes a received message, or returns null when none is queued. The input queue holds 64 messages and drops further arrivals while full.
+
+\pnum Desktop clients under \code{std.network} include \code{mqtt.mqtt\_client} for MQTT 3.1.1 clean sessions at QoS 0, \code{ftp.ftp\_client} for anonymous binary downloads over EPSV and \code{smtp.smtp\_client} for one-recipient submission of a complete seven-bit message to a relay. MQTT and SMTP default to implicit TLS. FTP uses plaintext. Calls on one connection are serialized.
+
+\pnum \code{grpc.grpc\_client.unary} uses HTTP/2 and one uncompressed serialized message per direction. The application supplies the protobuf encoding. A completed remote error carries a nonzero status. Collected HTTP/2 responses expose the trailing field block separately from the initial headers.
+
+\end{draftclause}
+
 \input{chapters/generated/network}

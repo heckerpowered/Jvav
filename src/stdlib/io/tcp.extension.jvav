@@ -46,7 +46,7 @@ unsafe fun write_print_chunk<tcp_print_buffer*>(output: tcp_print_buffer*, src: 
     unsafe requires __exclusive(output) {
     var sent: usize = 0
     unsafe {
-        val status = jvav_tcp_write(output.handle, src.data, src.length, &sent)
+        val status = __tcp_write(output.handle, src.data, src.length, &sent)
         return io_result(sent, status)
     }
 }

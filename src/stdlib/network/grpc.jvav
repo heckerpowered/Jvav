@@ -1,0 +1,80 @@
+// jvav:target desktop
+namespace std.network.grpc
+
+import std.network
+import std.network.wire
+import std.memory
+import std.memory.buffer
+import std.text.ascii
+import std.text.encoding
+
+/** A nonzero status reports a remote call failure. HTTP transport failures throw. */
+class grpc_response(val status: int, val message: string, val payload: byte[], val response: http_response) {
+    fun is_success(): bool = this.status == 0
+}
+
+private fun grpc_message(text: string_view): string {
+    val bytes = byte[](text.size())
+    var end: usize = 0
+    for (var i: usize = 0; i < text.size(); i += 1) {
+        var ch = text.as_bytes()[i]
+        if (ch == 37 && text.size() - i >= 3) {
+            val hi = hex_value(text[i + 1] as int)
+            val lo = hex_value(text[i + 2] as int)
+            if (hi >= 0 && lo >= 0) {
+                ch = (hi * 16 + lo) as byte
+                i += 2
+            }
+        }
+        bytes.writable[end] = ch
+        end += 1
+    }
+    return (try? decode_utf8(bytes.bytes.subspan(0, end))) ?: string(text)
+}
+
+/** Unary gRPC over HTTP/2. The application supplies serialized protobuf bytes. */
+class grpc_client {
+    private val client: http_client
+
+    grpc_client() : this(tls_options.create()) {}
+
+    grpc_client(options: tls_options) {
+        this.client = http_client(options, protocol: http_protocol.http2)
+    }
+
+    /** Use a full method URL ending in /package.Service/Method. No message compression. */
+    nodiscard fun unary(target: http_url, payload: byte[]): grpc_response {
+        if (payload.size() > 0xffffffff || payload.size() > usize.max_value - 5) throw network_error.limit_exceeded
+        val request = byte[](payload.size() + 5)
+        var w = wire_writer(request.writable, 0, true)
+        w.u8(0)
+        w.vector(payload.bytes, 4)
+        val response = this.client.post(target, request, "application/grpc+proto")
+        return grpc_client.decode(response)
+    }
+
+    /** Accepts a normal unary response or a trailers-only error response. */
+    nodiscard static fun decode(response: http_response): grpc_response {
+        if (response.status_code != 200) throw network_error.http_status
+        val content = response.header("content-type")
+        if (content != "application/grpc" && content != "application/grpc+proto") throw network_error.invalid_response
+        val fields = response.trailers ?: response.headers
+        val status = http_list_field(fields, "grpc-status")
+        if (status.size() == 0 || status.size() > 2) throw network_error.invalid_response
+        var code = 0
+        for (var i: usize = 0; i < status.size(); i += 1) {
+            val ch = status[i] as int
+            if (ch < 48 || ch > 57) throw network_error.invalid_response
+            code = code * 10 + ch - 48
+        }
+        val message = grpc_message(http_field(fields, "grpc-message"))
+        if (response.trailers == null && response.body.size() != 0) throw network_error.invalid_response
+        if (response.trailers != null && !response.header("grpc-status").empty()) throw network_error.invalid_response
+        if (code != 0) return grpc_response(code, message, byte[](0), response)
+        var r = wire_reader(response.body.bytes, 0, response.body.size(), true)
+        if (r.u8() != 0) throw network_error.protocol_not_supported
+        val data = r.vector(4)
+        if (!r.done()) throw network_error.invalid_response
+        return grpc_response(0, message, copy_of(response.body.bytes.subspan(data.start, data.length)), response)
+    }
+}

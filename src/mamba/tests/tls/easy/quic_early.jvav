@@ -35,9 +35,9 @@ private fun limits(previous: quic_limits, reduced: int) {
     previous.ids = reduced == 7 ? 2 : 3
 }
 
-private fun offered(socket: udp_socket, reduced: int = 0): quic_connection {
+private fun offered(socket: udp_socket, reduced: int = 0, sent: bool = true, port: int = 443): quic_connection {
     val id = quic_cid()
-    val c = quic_connection(socket, "127.0.0.1", 443, id, id, null, null)
+    val c = quic_connection(socket, "127.0.0.1", port, id, id, null, null)
     val previous = quic_limits()
     limits(previous, 0)
     limits(c.session.limits, reduced)
@@ -51,18 +51,72 @@ private fun offered(socket: udp_socket, reduced: int = 0): quic_connection {
     if (!request.fits(ticket)) throw network_error.limit_exceeded
     c.session.ticket = ticket
     c.session.request = request
+    if (!sent) return c
     request.sent = true
     c.application.next = 1
     c.session.early_flight = quic_flight(c.application, hex_encoding.decode("0f000000"))
     return c
 }
 
-private fun settings(socket: udp_socket, encoded: string_view, accept: bool): bool {
-    val c = offered(socket)
+// A long address token leaves room for only 20 CRYPTO bytes in each
+// Initial. Ten full datagrams consume the entire initial window.
+private fun congested_flight(socket: udp_socket, decision: int): bool {
+    val remote = udp_socket.bind("127.0.0.1", 0)
+    val c = offered(socket, sent: false, port: remote.port)
+    val request = c.session.request!!
+    c.session.early_keys = quic_keys.initial(c.original, true)
+    c.token = byte[](1080)
+    c.crypto(c.initial, byte[](200))
+    c.start_flight()
+    if (request.sent || c.initial.next != 10 || c.application.next != 0 || c.recovery.bytes_in_flight != 12000) return false
+    if (decision != 0) {
+        c.session.decide(c, decision > 0)
+        if (c.session.request != null || c.session.accepted != (decision > 0) || request.accepted || c.next_stream != 0) return false
+    }
+    val ack = quic_ack(9, 0)
+    ack.ranges.push_back(quic_ack_range(0, 9))
+    c.recovery.confirm(c.initial, ack, c.now_us + 20000, false, false, false)
+    if (!c.recovery.permit(c.now_us + 333000, 1200)) return false
+    c.flush()
+    c.flush()
+    if (decision != 0) return !request.sent && c.application.next == 0
+    return request.sent && c.application.next == 1 && c.session.early_flight != null
+}
+
+// Retry can consume the new window after a request was already sent
+// on the original flight. The peer may have buffered that first copy.
+private fun congested_retry(socket: udp_socket): bool {
+    val remote = udp_socket.bind("127.0.0.1", 0)
+    val c = offered(socket, sent: false, port: remote.port)
+    val request = c.session.request!!
+    c.session.early_keys = quic_keys.initial(c.original, true)
+    c.hello = byte[](200)
+    c.crypto(c.initial, c.hello)
+    c.start_flight()
+    if (!request.sent || c.application.next != 1) return false
+    val original = c.session.early_flight!!.data
+    c.retry(quic_cid(), byte[](1080))
+    if (c.initial.next != 11 || c.application.next != 1 || c.session.early_flight != null) return false
+    c.max_stream_data = 500
+    c.max_data = 700
     c.session.decide(c, true)
+    if (!request.accepted || c.next_stream != 4 || c.sent_data != 0) return false
+    c.drop_keys(c.initial)
+    if (!c.recovery.permit(c.now_us + 333000, 1200)) return false
+    c.flush()
+    if (c.application.next != 1) return false
+    val sender = c.sender(0)
+    val replay = sender.next(700) ?: return false
+    return replay.fixed_time_equals(original) && sender.finished && sender.next(700) == null
+}
+
+private fun settings(socket: udp_socket, encoded: string_view, error: usize = 0, capacity: usize = 100, accepted: bool = true): bool {
+    val c = offered(socket)
+    c.session.ticket!!.limits.capacity = capacity
+    c.session.decide(c, accepted)
     try { receive_h3(c, 3, 0, hex_encoding.decode(encoded), false) }
-    catch (network_error.protocol_error) { return !accept && c.application_error && c.close_code == 0x109 }
-    return accept && c.settings && c.session.previous == null
+    catch (network_error.protocol_error) { return error != 0 && c.application_error && c.close_code == error && !c.settings }
+    return error == 0 && c.settings && c.session.previous == null
 }
 
 fun main(): int {
@@ -81,11 +135,12 @@ fun main(): int {
     ack.ranges.push_back(quic_ack_range(0, 0))
     try { rejected.confirm(rejected.application, ack); return 6 }
     catch (network_error.protocol_error) { if (rejected.close_code != 10) return 7 }
-    // Reject a reduction or omission of any remembered non-default setting.
-    if (!settings(socket, "0004080140640702064100", true) || !settings(socket, "0004080140650703064101", true)) return 8
-    if (!settings(socket, "0004080140630702064100", false) || !settings(socket, "0004050702064100", false)) return 9
-    if (!settings(socket, "0004080140640701064100", false) || !settings(socket, "000406014064064100", false)) return 10
-    if (!settings(socket, "00040801406407020640ff", false) || !settings(socket, "0004050140640702", false)) return 11
+    // RFC 9114 section 7.2.4.2. Other limits can grow, but reducing
+    // or omitting a non-default setting is a connection error.
+    if (!settings(socket, "0004080140640702064100") || !settings(socket, "0004080140640703064101")) return 8
+    if (!settings(socket, "0004080140630702064100", 0x109) || !settings(socket, "0004050702064100", 0x109)) return 9
+    if (!settings(socket, "0004080140640701064100", 0x109) || !settings(socket, "000406014064064100", 0x109)) return 10
+    if (!settings(socket, "00040801406407020640ff", 0x109) || !settings(socket, "0004050140640702", 0x109)) return 11
     val pending = offered(socket)
     pending.session.decide(pending, true)
     if (pending.next_stream != 4 || !pending.session.accepted) return 12
@@ -96,6 +151,14 @@ fun main(): int {
     catch (network_error.limit_exceeded) {}
     receive_h3(pending, 3, 0, hex_encoding.decode("0004080140640702064200"), false)
     if (encode_h3(pending, 4, fields, byte[](0)).size() == 0) return 14
+    // RFC 9204 section 3.2.3. Only a remembered capacity of zero can
+    // increase after acceptance. Rejected early data imposes no limits.
+    if (!settings(socket, "0004080140650703064101", 0x202)) return 15
+    if (!settings(socket, "0004080140650703064101", capacity: 0) || !settings(socket, "0004050702064100", capacity: 0)) return 16
+    if (!settings(socket, "0004080140650703064101", accepted: false) || !settings(socket, "000400", accepted: false)) return 17
+    if (!congested_flight(socket, 0)) return 18
+    if (!congested_flight(socket, 1) || !congested_flight(socket, -1)) return 19
+    if (!congested_retry(socket)) return 20
     discard socket.close()
     println("QUIC early request policy, remembered limits, rejection and HTTP/3 settings transitions passed")
     return 0

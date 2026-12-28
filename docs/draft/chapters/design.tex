@@ -137,7 +137,7 @@ pure noalloc fun clamp(x: int, lo: int, hi: int): int
 
 \pnum A definition may establish properties without a written specifier. These include purity, isolation, absence of allocation, absence of escaping exceptions and absence of a normal exit. A requirement to use the result (\code{nodiscard}) needs an explicit declaration.
 
-\pnum An integer divisor must be nonzero for division or remainder to succeed. A fixed array index must lie in the array. A call must satisfy the callee's preconditions after substitution of the arguments. A check in the body can establish any of these facts on the paths that reach the operation.
+\pnum An integer divisor must be nonzero for division or remainder to succeed. A fixed array index must lie in the array. A call must satisfy the callee's preconditions after substitution of the arguments, by proof or by the checks in \clause{except.checked}. A check in the body can establish any of these facts on the paths that reach the operation.
 
 \pnum Ordinary preconditions require an explicit declaration, regardless of the function's visibility. A suggested condition imposes no obligation on callers and supplies no assumption to the definition. In an ordinary function without a precondition, a possibly zero integer divisor alone does not make the definition ill-formed. A provably zero divisor is ill-formed (\clause{expr.integer}).
 

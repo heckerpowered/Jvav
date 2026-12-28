@@ -1,19 +1,25 @@
 // jvav:target desktop_posix
 namespace std.network.udp
 
+import std.concurrency.completion
+import std.network.interfaces.detail
+import std.network.udp.detail
 import std.network.tcp.device
 import std.system.posix
 import std.system.posix.types
 import std.system.posix.poll
+import std.system.posix.sys.socket
 
-unsafe fun udp_open(peer: uint8*, length: int, handle: uintptr*, port: int*): int {
-    val family = length == 28 ? inet6_family : 2
+unsafe fun udp_open(peer: uint8*, length: int, handle: uintptr*, port: int*, index: int = 0): int {
+    if (index < 0) return -1
+    val family = length == 28 ? AF_INET6 : AF_INET
     unsafe {
         val socket = __syscall3(socket_number, family as usize, datagram_flags, 17)
         if (socket < 0) return -socket as int
         val fd = socket as uintptr
         var size = length
         var status = prepare_socket(fd)
+        if (status == 0 && index != 0) status = bind_interface(fd, length == 28, index, true)
         if (status == 0) status = -__syscall3(bind_number, fd, peer as uintptr, length as usize) as int
         if (status == 0) status = -__syscall3(getsockname_number, fd, peer as uintptr, &size as uintptr) as int
         if (status != 0 || size != length) {
@@ -38,14 +44,13 @@ unsafe fun udp_send(fd: uintptr, data: view uint8*, count: usize, peer: uint8*, 
 
 // Attach IP_TOS or IPV6_TCLASS to this datagram only. A QUIC listener
 // shares its socket across many paths with independent ECN validation.
-struct udp_send_buffer(val data: uintptr, val size: usize)
-
 unsafe fun udp_send_ect0(fd: uintptr, data: view uint8*, count: usize, peer: uint8*, length: int): int {
     unsafe {
-        var buffer = udp_send_buffer(data as uintptr, count)
+        constexpr { assert(sizeof(const_iovec) == sizeof(iovec)) }
+        var buffer = const_iovec(data as view void*, count)
         val ipv6 = length == 28
-        var control = udp_traffic_class((class_header + 4) as udp_control_size, ipv6 ? 41 : 0, ipv6 ? class_message : 3, 2)
-        var msg = udp_message(peer as uintptr, length, &buffer as uintptr, 1, &control as uintptr, sizeof(udp_traffic_class) as udp_control_size, 0)
+        var control = udp_traffic_class<cmsghdr>(cmsghdr((sizeof(cmsghdr) + 4) as control_length, ipv6 ? 41 : 0, ipv6 ? class_message : 3), 2)
+        var msg = msghdr(peer as void*, length as uint32, &buffer as void* as iovec*, 1, &control as void*, sizeof(udp_traffic_class<cmsghdr>) as control_length, 0)
         var n: isize = -4
         while (n == -4) n = __syscall3(sendmsg_number, fd, &msg as uintptr, send_flags)
         if (n < 0) return -n as int
@@ -94,17 +99,19 @@ class udp_ecn_receiver {
             var buffer = iovec(data as void*, capacity)
             // The socket requests one traffic class per datagram. IPv4
             // delivers one byte and IPv6 a native int on these targets.
-            var control = udp_traffic_class(0, 0, 0, 0)
-            var msg = udp_message(peer as uintptr, *size, &buffer as uintptr, 1, &control as uintptr, sizeof(udp_traffic_class) as udp_control_size, 0)
+            var control = udp_traffic_class<cmsghdr>(cmsghdr(0, 0, 0), 0)
+            var msg = msghdr(peer as void*, *size as uint32, &buffer, 1, &control as void*, sizeof(udp_traffic_class<cmsghdr>) as control_length, 0)
             var n: isize = -4
             while (n == -4) n = __syscall3(recvmsg_number, fd, &msg as uintptr, 0)
             if (n < 0) return n
-            *size = msg.name_length
-            if ((msg.flags & control_truncated) != 0 || control.length > msg.control_length || control.length as usize <= class_header) return n
-            if ((control.level == 0 && control.kind == tos_message) || (control.level == 41 && control.kind == class_message)) {
+            *size = msg.msg_namelen as int
+            if ((msg.msg_flags & control_truncated) != 0 || control.header.cmsg_len > msg.msg_controllen || control.header.cmsg_len as usize <= sizeof(cmsghdr)) return n
+            if ((control.header.cmsg_level == 0 && control.header.cmsg_type == tos_message) || (control.header.cmsg_level == 41 && control.header.cmsg_type == class_message)) {
                 *ecn = control.value as int & 3
             }
             return n
         }
     }
 }
+
+fun udp_subscribe(handle: uintptr): socket_watch? = subscribe_socket(handle, false)

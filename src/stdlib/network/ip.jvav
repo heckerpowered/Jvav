@@ -34,7 +34,16 @@ enum network_error {
     invalid_url,
     invalid_header,
     invalid_response,
-    http_status
+    http_status,
+    interface_not_found,
+    interface_query_failed,
+    invalid_mac_address,
+    invalid_socket_option,
+    socket_option_failed,
+    permission_denied,
+    protocol_not_supported,
+    driver_unavailable,
+    socket_open_failed
 }
 
 /** An IPv4 or IPv6 address in network byte order. */
@@ -47,6 +56,13 @@ class ip_address(val packed: byte[]) {
     }
 
     fun is_ipv6(): bool = this.packed.size() == 16
+
+    /** IPv4 224.0.0.0/4 or IPv6 ff00::/8. */
+    fun is_multicast(): bool {
+        val bytes = this.packed.bytes
+        if (bytes.length == 4) return (bytes[0] as int & 240) == 224
+        return bytes.length == 16 && bytes[0] == 255
+    }
 
     /** Returns a numeric address without a port. IPv6 uses eight hexadecimal groups. */
     nodiscard fun to_string(): string {

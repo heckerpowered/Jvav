@@ -61,7 +61,12 @@ namespace mamba {
     }
 
     std::string describe_contract(const compilation_context& context, symbol_id id, const comparison_contract& test) {
-        return (test.postcondition ? "ensures " : test.safety ? "unsafe requires " : "requires ") + describe_condition(context, id, test);
+        auto result = (test.postcondition ? "ensures " : test.safety ? "unsafe requires " : "requires ") + describe_condition(context, id, test);
+        const auto& failures = context.files[id.file_index].contract_failures;
+        if (test.failure.length) {
+            if (const auto it = failures.find(test.failure.offset); it != failures.end()) result += " else throw " + exception_name(context, it->second);
+        }
+        return result;
     }
 
     void compilation_context::require_portable_storage(bool utf8_storage) const {
@@ -864,6 +869,7 @@ namespace mamba::detail {
             unsigned proof_attempts = 0;
             std::set<std::pair<key, key>> resource_warnings;
             bool diagnosing = false;
+            bool planning_checks = false;
             std::optional<symbol_id> current_function;
             std::optional<proof::sum_loop> sum_loop;
             std::vector<fact> entry_arguments;
@@ -1001,12 +1007,15 @@ namespace mamba::detail {
             void suggest_call_requirement(binding_diagnostic& issue, node_id node, const call_expression& call, const function_symbol& signature, std::span<const fact> inputs, std::span<const comparison_contract> conditions, const comparison_contract& condition, std::optional<contract_guard> guard) const {
                 const auto left = operand(condition.left, inputs, {});
                 const auto right = operand(condition.right, inputs, {});
+                const auto inverse = negated(condition.operation);
+                const bool checkable = !condition.safety && (!inverse || !proves(left, *inverse, right)) &&
+                    !std::holds_alternative<contract_call>(condition.left) && !std::holds_alternative<contract_call>(condition.right);
                 const auto a = entry_operand(left);
                 const auto b = entry_operand(right);
                 if (current_function && a && b && *a != *b && (!condition.guard || guard) &&
                     (std::holds_alternative<key>(*a) || std::holds_alternative<key>(*b))) {
                     const comparison_contract test{false, *a, condition.operation, *b, tree[node].span, guard};
-                    issue.detail = binding_diagnostic::input_requirement{node, describe_condition(context, *current_function, test)};
+                    issue.detail = binding_diagnostic::input_requirement{node, describe_condition(context, *current_function, test), {}, {}, checkable};
                     return;
                 }
                 // A relation between two arguments can be repaired at either
@@ -1025,7 +1034,7 @@ namespace mamba::detail {
                         auto test = context[*id].name;
                         test += comparison_sign(op);
                         test += other.range.lo.str();
-                        issue.detail = binding_diagnostic::input_requirement{node, std::move(test), id};
+                        issue.detail = binding_diagnostic::input_requirement{node, std::move(test), id, {}, checkable};
                         return;
                     }
                     const auto& parameter = context[signature.parameters[*slot]];
@@ -1085,14 +1094,40 @@ namespace mamba::detail {
                     condition += spelling + " <= " + range.hi.str();
                 }
                 if (condition.empty()) return;
-                issue.detail = binding_diagnostic::input_requirement{where, std::move(condition), local};
+                issue.detail = binding_diagnostic::input_requirement{where, std::move(condition), local, {}, true};
             }
 
-            void check_range(const symbol& target, const fact& value, node_id where) {
+            // Plan before exception inference. The final proof pass may see
+            // tighter facts, but must never silently drop an unplanned check.
+            bool checked(node_id node, runtime_check test) {
+                if (planning_checks) {
+                    auto& tests = source.runtime_checks[node.index];
+                    if (!std::ranges::contains(tests, test)) tests.push_back(std::move(test));
+                    return true;
+                }
+                return std::ranges::contains(source.checks_for(node), test);
+            }
+
+            node_id checked_value(node_id node) const {
+                if (const auto* attempt = std::get_if<try_expression>(&tree[node].value);
+                    attempt && (attempt->kind == try_kind::forced || attempt->kind == try_kind::optional)) return attempt->body;
+                return node;
+            }
+
+            void check_range(const symbol& target, const fact& value, node_id where, bool checked_call = false) {
                 if (!target.scalar) return;
                 const auto& scalar = context.declarations.scalars[*target.scalar];
                 const auto range = bounds(scalar);
                 if (contains(range, value.range)) return;
+                const auto input = checked_value(where);
+                if (diagnosing && !collecting && (checked_call || tree[input].checked_prefix) &&
+                    !scalar.distinct() && value.range.hi >= range.lo && value.range.lo <= range.hi &&
+                    file.expression_for(input) && is_integer(type(input)) && integer_width(type(input)) <= 64) {
+                    if (planning_checks && current_function && proof::implied(context, *current_function, where, {proof::check::range, nullptr, &scalar})) return;
+                    const bool lower = value.range.lo >= range.lo || checked(input, {result_operand{}, greater_equals, literal(range.lo), {}, check_failure});
+                    const bool upper = value.range.hi <= range.hi || checked(input, {result_operand{}, less_equals, literal(range.hi), {}, check_failure});
+                    if (lower && upper) return;
+                }
                 auto* issue = contract_error(where, msg::unproven_range, scalar.name, { proof::check::range, nullptr, &scalar });
                 if (issue && is_integer(scalar.base) && integer_width(scalar.base) <= 64) suggest_range(*issue, where, value, range);
             }
@@ -1766,6 +1801,11 @@ namespace mamba::detail {
 
             void assign(state& values, key id, fact value, node_id where, bool increment = false) {
                 check_range(source.symbols[id], value, where);
+                if (source.symbols[id].scalar && tree[checked_value(where)].checked_prefix) {
+                    const auto valid = bounds(context.declarations.scalars[*source.symbols[id].scalar]);
+                    value.range.lo = std::max(value.range.lo, valid.lo);
+                    value.range.hi = std::min(value.range.hi, valid.hi);
+                }
                 if (value.ptr.lifetime < scope(id)) error(where, msg::address_escape);
                 replace_counter(values, id, value, increment);
                 const auto type = symbol_type(id);
@@ -3491,7 +3531,7 @@ namespace mamba::detail {
                         const auto value = captured_left && i == 0 ? *captured_left : captured_right && i == 1 ? *captured_right :
                             copy ? (outer.empty() ? inputs[*copy] : outer[*copy]) :
                             evaluator ? invoke(values, arg, *evaluator, inputs) : evaluate(values, arg);
-                        check_range(context[signature.parameters[i]], value, arg);
+                        check_range(context[signature.parameters[i]], value, arg, tree[node].checked_prefix && !copy && !evaluator);
                         inputs[i] = value;
                         if (const auto id = name(arg); id != none && scope(id) != none)
                             if (const auto at = values.find(id); at != values.end()) inputs[i].resource = at->second.resource;
@@ -3581,7 +3621,7 @@ namespace mamba::detail {
                         forget(values, a.root);
                 }
                 invalidate_aliases(values);
-                if (!signature.is_noexcept()) record_exception(values);
+                if (!signature.is_noexcept() || !source.checks_for(node).empty()) record_exception(values);
                 apply_ownership(values, call, function.contracts, inputs);
                 auto result = read(values, node);
                 if (!effects.returned_constants.empty() && result.range.lo != result.range.hi)
@@ -3713,6 +3753,21 @@ namespace mamba::detail {
                             continue;
                         }
                         const proof::obligation goal{ proof::check::precondition, &condition };
+                        if (tree[node].checked_prefix && diagnosing && !proves(left, condition.operation, right) &&
+                            !std::holds_alternative<contract_call>(condition.left) && !std::holds_alternative<contract_call>(condition.right)) {
+                            const auto inverse = negated(condition.operation);
+                            const bool conditional = condition.guard && inputs[condition.guard->parameter].range.lo != inputs[condition.guard->parameter].range.hi;
+                            if (conditional || !inverse || !proves(left, *inverse, right)) {
+                                if (collecting) continue;
+                                if (planning_checks && current_function && proof::implied(context, *current_function, node, goal)) continue;
+                                auto failure = check_failure;
+                                if (condition.failure.length) {
+                                    const auto& failures = context.files[target->file_index].contract_failures;
+                                    if (const auto it = failures.find(condition.failure.offset); it != failures.end()) failure = it->second;
+                                }
+                                if (checked(node, {condition.left, condition.operation, condition.right, condition.guard, failure})) continue;
+                            }
+                        }
                         if (require(values, node, left, condition.operation, right, guard, goal)) continue;
                         binding_diagnostic* issue;
                         if (current_function && context.function_syntax(*current_function).contracts.accepts_all &&
@@ -3951,6 +4006,7 @@ namespace mamba::detail {
             fact evaluate(state& values, node_id node, key array_scope = none) {
                 if (chain && !chain->active) return {};
                 auto value = evaluate_node(values, node, array_scope);
+                if (!source.checks_for(node).empty()) record_exception(values);
                 check_precision(node, value);
                 if (const auto* input = file.expression_for(node); input && is_pointer(input->type) &&
                     is_pointer(input->conversion_target) && pointee(input->conversion_target) == type_symbol::void_type) {
@@ -3963,6 +4019,14 @@ namespace mamba::detail {
 
             fact evaluate_node(state& values, node_id node, key array_scope) {
                 const auto& syntax = tree[node].value;
+                if (const auto* query = std::get_if<noexcept_expression>(&syntax); query && diagnosing && !collecting && tree[query->operand].checked_prefix && file.expression_for(query->operand)) {
+                    // Inspect the operand in isolation, without applying its effects.
+                    auto saved = std::exchange(exceptional, std::nullopt);
+                    auto copy = values;
+                    evaluate(copy, query->operand);
+                    exceptional = std::move(saved);
+                    return fact{ domain(type_symbol::boolean) };
+                }
                 if (const auto* control = std::get_if<control_expression>(&syntax)) return evaluate_control(values, node, *control);
                 const auto* bound_value = file.expression_for(node);
                 if (bound_value && ((bound_value->transfer != value_transfer::none && context.declarations.indirect_result(bound_value->type)) ||
@@ -4484,6 +4548,16 @@ namespace mamba::detail {
                 return result;
             }
 
+            void plan_checks() {
+                planning_checks = true;
+                check_constant_initializers();
+                for (const auto& [index, graph] : source.control_flow) {
+                    const auto* fn = std::get_if<function_declaration>(&tree.nodes[index].value);
+                    if (fn ? !fn->machine_target.empty() : !std::holds_alternative<block_statement>(tree.nodes[index].value)) continue;
+                    run({index});
+                }
+            }
+
             void check_constant_initializers() {
                 current_function.reset();
                 entry_arguments.clear();
@@ -4905,6 +4979,20 @@ namespace mamba::detail {
             }
         }
         return converged;
+    }
+
+    void plan_runtime_checks(compilation_context& context) {
+        std::vector<std::optional<file_layout>> layouts(context.files.size());
+        for (key i = 0; i < context.files.size(); ++i) layouts[i].emplace(context.files[i]);
+        for (key i = 0; i < context.files.size(); ++i) {
+            auto& file = context.files[i];
+            file.runtime_checks.clear();
+            if (!file.syntax.has_exception_syntax || file.syntax.has_errors() ||
+                std::ranges::any_of(file.binding_diagnostics, [](const auto& d) { return d.severity == diagnostic_severity::error; }) ||
+                !std::ranges::any_of(file.syntax.tree.nodes, &syntax_node::checked_prefix)) continue;
+            std::vector<binding_diagnostic> ignored;
+            memory_checker(context, layouts, i, file.evaluated, ignored).plan_checks();
+        }
     }
 
     void check_memory(compilation_context& context, std::size_t worker_count) {

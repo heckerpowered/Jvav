@@ -21,7 +21,12 @@ private async fun response_frames(port: string, modes: string): awaitable<int> {
     val url = http_url.parse("https://127.0.0.1:" + port + "/")
     for (var i: usize = 0; i < modes.size(); i += 1) {
         val mode = modes[i]
-        val client = http_client(policy, protocol: http_protocol.http3)
+        val client = http_client(policy, protocol: http_protocol.http3, allow_http3_early_data: mode == 'r')
+        if (mode == 'r') {
+            // Cache the peer's SETTINGS and ticket before the 0-RTT attempt.
+            if ((await client.get_async(url)).text() != "ok") return 91
+            client.close_idle_connections()
+        }
         if (mode == 'e') {
             val response = await client.get_async(url)
             if (response.status_code != 304 || response.body.size() != 0) return 90
@@ -31,7 +36,7 @@ private async fun response_frames(port: string, modes: string): awaitable<int> {
         if (mode != 'g' && mode != 'v') {
             var failed = false
             try { discard await client.get_async(url) }
-            catch (network_error.protocol_error) { failed = mode == 'u' || mode == 'c' }
+            catch (network_error.protocol_error) { failed = mode == 'u' || mode == 'c' || mode == 'r' }
             catch (network_error.invalid_response) { failed = mode == 's' }
             catch (network_error.limit_exceeded) { failed = mode == 'l' }
             if (!failed) return 100 + i as int
@@ -153,7 +158,8 @@ async fun main(): awaitable<int> {
         val b = await h3.post_async(endpoint, data, "application/octet-stream")
         println(b.status_line)
         if (b.status_code != 200 || !b.header("X-Protocol").starts_with("HTTP/3") || !b.body.fixed_time_equals(data)) return 3
-        if (environment.get("JVAV_TEST_RETRY") == null) {
+        // A relayed path tracks a single client address and exchange.
+        if (udp == peer!! && environment.get("JVAV_TEST_RETRY") == null) {
             if (environment.get("JVAV_TEST_FLOW") != null) {
                 val address = b.header("X-Connection")
                 val payload = byte[](196608)

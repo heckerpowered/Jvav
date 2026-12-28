@@ -171,7 +171,7 @@ throw      true       try        val        var        while
 noalloc    isolated   noreturn   nodiscard  discard    static
 \end{lstlisting}
 
-\pnum Names beginning with \code{\_\_} are reserved for implementation instructions. Declaring or using such a name outside an implementation instruction warrants a warning.
+\pnum Names beginning with \code{\_\_} are reserved for implementation instructions and standard library internals. Outside the standard library, declaring such a name or using it other than as an implementation instruction warrants a warning.
 
 \pnum Identifiers are case-sensitive. The keyword \code{mut} introduces a mutable borrow. In a parameter declaration, \code{view T} borrows a value for reading. For a pointer, \code{view T*} qualifies the pointee and \code{view (T*)} borrows the pointer itself.
 
@@ -328,7 +328,7 @@ val estimate: double = area
 
 \pnum With an interval, \code{using} declares a closed interval over a built-in integer of at most 64 bits. Each endpoint may be a decimal integer or a limit of a built-in integer type (\clause{types.integer}). An omitted endpoint denotes the corresponding extreme of the underlying type. At least one endpoint must appear. The interval must be nonempty and within the underlying domain.
 
-\pnum A range value can stand for its underlying integer. Initialization, assignment, argument passing and return into a range additionally require static proof of membership. Arithmetic produces ordinary integers. Ranges preserve the underlying representation and are restricted to by-value scalar bindings and function results.
+\pnum A range value can stand for its underlying integer. Initialization, assignment, argument passing and return into a range additionally require static proof of membership or a check under \clause{except.checked}. Arithmetic produces ordinary integers. Ranges preserve the underlying representation and are restricted to by-value scalar bindings and function results.
 
 \pnum Both \code{distinct} and \code{using} may take template parameters. Resolve the right-hand side in the declaration's scope after substituting the template arguments. An alias without an interval denotes the resulting type, including any access restrictions. For \code{distinct}, the same template with the same completed arguments designates the same type. Different arguments designate different types even if the underlying representations agree.
 

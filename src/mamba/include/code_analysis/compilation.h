@@ -160,6 +160,7 @@ namespace mamba {
             // When the function promises a result range, only offer fallback
             // literals that satisfy its postconditions.
             std::vector<decimal_bound> fallbacks{};
+            bool runtime_checkable = false;
         };
         struct integer_operand { node_id operand; std::vector<decimal_bound> values; std::string parameter{}; };
         using integer_choices = std::vector<integer_operand>;
@@ -306,7 +307,29 @@ namespace mamba {
         bool keep = false;
     };
 
+    // A range uses result_operand for the unconverted value. Call checks
+    // refer to parameter slots after named/default arguments are evaluated.
+    struct runtime_check {
+        contract_operand left;
+        token_kind operation;
+        contract_operand right;
+        std::optional<contract_guard> guard;
+        exception_value failure;
+
+        bool range() const { return std::holds_alternative<result_operand>(left); }
+        bool operator==(const runtime_check&) const = default;
+    };
+
     struct compilation_unit_result {
+        std::unordered_map<std::size_t, exception_value> contract_failures;
+        std::unordered_map<std::size_t, std::vector<runtime_check>> runtime_checks;
+        std::span<const runtime_check> checks_for(node_id node) const {
+            if (runtime_checks.empty()) return {};
+            const auto it = runtime_checks.find(node.index);
+            if (it == runtime_checks.end()) return {};
+            return it->second;
+        }
+
         // Indexed by the source name offset, like reflected annotations.
         std::unordered_map<std::size_t, native_symbol_attributes> native_symbols;
         std::unordered_map<std::size_t, std::vector<bound_annotation>> annotations;

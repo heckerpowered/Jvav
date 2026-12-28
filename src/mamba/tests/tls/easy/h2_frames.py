@@ -382,6 +382,31 @@ def check_closed(port):
     print('HTTP/2 closed streams, 132 outstanding resets, late HPACK and connection credit passed', flush=True)
 
 
+def check_reset_and_padding(port):
+    # RFC 9113 sections 6.1 and 7. An unknown reset code affects only
+    # that stream. Padding consumes both windows but is not content.
+    prefix = b'\x83\x86' + literal(b':path', b'/echo') + literal(b':authority', b'localhost')
+    chunk = bytes(range(256)) * 63
+    body = chunk * 2 + b'ok'
+    padded = bytes([255]) + chunk + bytes(255)
+    with session(port) as conn:
+        conn.sendall(headers(prefix, 4) + frame(RST, 0, 1, number(0xffffffff)))
+        fields = prefix + literal(b'content-length', str(len(body)).encode())
+        conn.sendall(headers(b'\x03' + fields + bytes(3), flags=12, stream=3) + frame(0, 8, 3, padded) * 2)
+        assert receive(conn) == (WINDOW, 0, 0, number(32768))
+        assert receive(conn) == (WINDOW, 0, 3, number(32768))
+        conn.sendall(frame(0, 1, 3, b'ok'))
+        expect(conn, HEADERS, 3)
+        received = bytearray()
+        while True:
+            flags, data = expect(conn, 0, 3)
+            received.extend(data)
+            if flags & 1:
+                break
+        assert received == body
+    print('HTTP/2 unknown reset code, padded HEADERS and DATA, both windows and echo passed', flush=True)
+
+
 def check_window(port):
     request = b'\x82\x86\x84' + literal(b':authority', b'localhost')
     with session(port, setting(4, 5)) as conn:
@@ -401,26 +426,76 @@ def check_window(port):
     print('HTTP/2 negative and zero stream credit, PING and resumed DATA passed', flush=True)
 
 
+def open_upload():
+    request = b'\x83\x86' + literal(b':path', b'/echo') + literal(b':authority', b'localhost')
+    return headers(request + literal(b'content-length', b'4'), flags=4) + frame(0, 0, 1, b'bo')
+
+
 def drain(conn):
     conn.sendall(PREFACE + frame(SETTINGS))
     expect(conn, SETTINGS, 0)
     request = b'\x82\x86' + literal(b':path', b'/drain') + literal(b':authority', b'localhost')
-    conn.sendall(frame(SETTINGS, 1) + headers(request))
-    finished = False
-    goaway_seen = False
-    while not (finished and goaway_seen):
+    conn.sendall(frame(SETTINGS, 1) + open_upload() + headers(request, stream=3))
+    get = b'\x82\x86\x84' + literal(b':authority', b'localhost')
+    boundaries = []
+    responses = {}
+    ping_seen = False
+    upload_finished = False
+    refused = False
+    while not (refused and 1 in responses):
         kind, flags, stream, data = receive(conn)
         if kind == GOAWAY:
-            assert stream == 0 and data[:8] == number(1) + number(0)
-            goaway_seen = True
+            assert stream == 0 and flags == 0 and data[4:8] == number(0)
+            boundaries.append(int.from_bytes(data[:4], 'big'))
+            assert boundaries == [0x7fff_ffff, 5][:len(boundaries)], boundaries
+        elif kind == PING:
+            assert boundaries == [0x7fff_ffff] and not ping_seen
+            assert stream == flags == 0 and len(data) == 8
+            ping_seen = True
+            # Simulate stream 5 crossing the first GOAWAY. A different
+            # PING ACK cannot confirm the shutdown round trip.
+            conn.sendall(frame(PING, 1, 0, b'unlinked') + headers(get, stream=5) + frame(PING, 1, 0, data))
+        elif kind == RST:
+            assert stream == 7 and data == number(7) and upload_finished
+            refused = True
         elif kind == 0:
-            assert stream == 1 and flags == 1 and data == b'finished'
-            finished = True
+            assert stream not in responses and flags == 1
+            responses[stream] = data
         else:
             assert kind in (HEADERS, SETTINGS)
+        if not upload_finished and len(boundaries) == 2 and 3 in responses and 5 in responses:
+            # Only an incomplete body remains. Stream 7 is beyond the
+            # final boundary, while stream 1 must still be served.
+            conn.sendall(headers(get, stream=7) + frame(0, 1, 1, b'dy'))
+            upload_finished = True
+    assert ping_seen and boundaries == [0x7fff_ffff, 5]
+    assert responses == {1: b'body', 3: b'finished', 5: b'hello world'}, responses
 
 
 def check_shutdown(port):
-    with socket.create_connection(('127.0.0.1', port), timeout=6) as conn:
-        drain(conn)
-    print('HTTP/2 graceful GOAWAY during an active handler passed', flush=True)
+    with session(port) as abandoned, session(port) as idle:
+        abandoned.sendall(open_upload() + frame(PING, data=b'accepted'))
+        assert receive(abandoned) == (PING, 1, 0, b'accepted')
+        with socket.create_connection(('127.0.0.1', port), timeout=6) as conn:
+            drain(conn)
+            assert conn.recv(1) == b''
+        # Even an idle session can have its first HEADERS in transit.
+        # Deliver them before confirming receipt of the first GOAWAY.
+        initial = receive(idle)
+        assert initial == (GOAWAY, 0, 0, number(0x7fff_ffff) + number(0)), initial
+        flags, ping = expect(idle, PING, 0)
+        assert flags == 0 and len(ping) == 8
+        idle.sendall(open_upload() + frame(PING, 1, 0, ping))
+        assert receive(idle) == (GOAWAY, 0, 0, number(1) + number(0))
+        idle.sendall(frame(0, 1, 1, b'dy'))
+        expect(idle, HEADERS, 1)
+        assert expect(idle, 0, 1) == (1, b'body')
+        assert idle.recv(1) == b''
+        # Neither acknowledge the shutdown PING nor finish sending the
+        # request. A departed peer must not keep the server alive.
+        assert receive(abandoned) == (GOAWAY, 0, 0, number(0x7fff_ffff) + number(0))
+        assert receive(abandoned)[:3] == (PING, 0, 0)
+        assert receive(abandoned) == (GOAWAY, 0, 0, number(1) + number(0))
+        assert abandoned.recv(1) == b''
+    print('HTTP/2 two-stage GOAWAY, in-flight HEADERS, delayed upload and abandoned peer passed', flush=True)
+    print('HTTP/2 idle shutdown with first HEADERS in transit passed', flush=True)

@@ -86,5 +86,66 @@ private fun check_http_boundaries(): int {
     large.data = encode_utf8(repeat("a", 8194))
     large.end = large.data.size()
     if (large.consume(false) || large.error != network_error.limit_exceeded || large.cursor != 8193) return 30
+    return check_http_components()
+}
+
+private fun check_http_components(): int {
+    val target = make_target {
+        query("a/b", "x +%")
+        path(".", "..", "图/a", -12, "a~b")
+        query("id", 23)
+        query(".", ".")
+    }
+    if (target != "/%2E/%2E%2E/%E5%9B%BE%2Fa/-12/a~b?a%2Fb=x%20%2B%25&id=23&.=.") return 31
+    val base = http_url.parse("https://example.test/?q=a+b")
+    if (append_segment(base, "a/b").to_string() != "https://example.test/a%2Fb?q=a+b") return 32
+    if (make_target { path(repeat("x", 8191)) }.size() != 8192) return 33
+    try { discard make_target { path(repeat("x", 8192)) }; return 34 } catch (network_error.invalid_url) {}
+
+    val alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&'*+-.^_`|~"
+    for (var c = -1; c <= 256; c += 1) {
+        var expected = false
+        for (var i: usize = 0; i < alphabet.size(); i += 1) {
+            if (alphabet[i] as int == c) expected = true
+        }
+        if (http_token(c) != expected) return 35
+    }
+    val fields = encode_utf8("No: unrelated\r\nX-NAME: \t first \t\r\nx-Name:\t\r\nx-name: last")
+    if (http_field(fields, "x-name") != "first" || http_list_field(fields, "x-NAME") != "first, , last") return 42
+    if (http_field(fields, "x") != "" || http_field(fields, "x-names") != "") return 43
+    val truncated = encode_utf8("Test: 1\r\nNo-colon\r\nX-Name: hidden\r\n")
+    if (http_field(truncated, "x-name") != "") return 44
+    val invalid = encode_utf8("Bad Name: 2\r\nTest: 3\r\n")
+    if (http_list_field(invalid, "test") != "") return 45
+    val opaque = encode_utf8("A: x\r\n")
+    opaque.writable[3] = 255
+    if (http_field(opaque, "a") != "ÿ") return 46
+    return check_http_splits()
+}
+
+private fun check_http_splits(): int {
+    val data = encode_utf8("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nX-Foo:\tone\r\ntRaNsFeR-EnCoDiNg: CHUNKED\r\n\r\n2\r\nhi\r\n1\r\n!\r\n0\r\nEnd: yes\r\n\r\n")
+    for (var split: usize = 0; split <= data.size(); split += 1) {
+        val input = http_input.create(8)
+        input.data = data
+        input.end = split
+        if (!input.consume(false) || input.cursor != split) return 36
+        input.end = data.size()
+        if (!input.consume(false) || !input.complete() || input.cursor != data.size()) return 37
+        val response = input.response()
+        if (response.status_code != 200 || response.text() != "hi!" || response.header("x-foo") != "one") return 38
+    }
+    // Stop at the invalid byte even when a full word precedes or includes it.
+    for (var offset: usize = 0; offset < 24; offset += 1) {
+        val invalid = http_input.create(8)
+        invalid.data = encode_utf8("HTTP/1.1 200 OK\r\nX: abcdefghijklmnopqrstuvwxyz\r\n\r\n")
+        val index = 20 + offset
+        invalid.data.writable[index] = (offset % 2 == 0 ? 127 : 31) as byte
+        invalid.end = invalid.data.size()
+        if (invalid.consume(false) || invalid.error != network_error.invalid_response || invalid.cursor != index + 1) return 41
+    }
+    val input = network_buffer(64, byte[](8), 0)
+    if (!input.append("123456789".as_bytes()) || input.data.size() != 16) return 39
+    if (!input.append("a".as_bytes()) || input.bytes().to_utf8() != "123456789a") return 40
     return 0
 }

@@ -2,11 +2,13 @@
 namespace std.network.tcp.device
 
 import std.system.posix
+import std.system.posix.sys.socket
+import std.system.posix.fcntl
 
 constexpr val datagram_too_large: int = 40 // EMSGSIZE
 
 /** Identifies IPv6 addresses in the target system's socket interface. */
-constexpr val inet6_family: int = 30
+constexpr val inet6_family: int = AF_INET6
 /** Gets the byte offset of the family field in a native socket address. */
 constexpr val family_offset: usize = 1
 /** Identifies the socket option that restricts a listener to IPv6. */
@@ -20,26 +22,10 @@ constexpr val send_flags: usize = 0
 
 // Datagram creation and socket timeout ABI shared by numeric-address transports.
 constexpr val datagram_flags: usize = 2
-constexpr val socket_level: usize = 0xffff
+constexpr val socket_level: usize = SOL_SOCKET as usize
 constexpr val send_timeout_option: usize = 0x1005
 constexpr val receive_timeout_option: usize = 0x1006
 constexpr val would_block: int = 35
-
-// IP_DONTFRAG and IPV6_DONTFRAG.
-constexpr val ipv4_no_fragment: usize = 28
-constexpr val ipv6_no_fragment: usize = 62
-constexpr val no_fragment_value: int = 1
-
-// recvmsg uses different count widths and control message alignment on each ABI.
-using udp_control_size = uint32
-struct udp_message(var name: uintptr, var name_length: int, var buffers: uintptr, var count: int, var control: uintptr, var control_length: udp_control_size, var flags: int)
-struct udp_traffic_class(var length: udp_control_size, var level: int, var kind: int, var value: uint32)
-constexpr val receive_tos: usize = 27
-constexpr val receive_class: usize = 35
-constexpr val tos_message: int = 27
-constexpr val class_message: int = 36
-constexpr val control_truncated: int = 32
-constexpr val class_header: usize = 12
 
 /**
  * Prevents descriptor inheritance across exec and suppresses SIGPIPE for this socket. Returns
@@ -59,7 +45,7 @@ unsafe noexcept fun accept_socket(fd: uintptr): isize {
 }
 
 constexpr val dont_wait: usize = 128
-constexpr val nonblocking: int = 4
+constexpr val nonblocking: int = O_NONBLOCK
 constexpr val in_progress: int = 36
 constexpr val socket_error_option: int = 4103
 
@@ -71,7 +57,7 @@ unsafe noexcept fun send_nonblocking(handle: uintptr, data: view uint8*, count: 
         if (flags < 0) return -flags as int
         val set = __syscall3(fcntl_number, handle, 4, flags as uintptr | nonblocking as uintptr)
         if (set < 0) return -set as int
-        val status = jvav_tcp_write(handle, data, count, sent, dont_wait)
+        val status = __tcp_write(handle, data, count, sent, dont_wait)
         val restored = __syscall3(fcntl_number, handle, 4, flags as uintptr)
         if (restored < 0) return -restored as int
         return status

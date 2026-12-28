@@ -900,6 +900,52 @@ namespace mamba::managed {
 
             // depth counts live values below this expression. Two words per
             // value cover double, duplication and the temporaries used by !/~.
+            // The VM has no 65-bit scalar. For a mixed comparison, resolve
+            // a negative signed operand first, then compare unsigned words.
+            void require_comparison(const runtime_check& test, auto slot) {
+                const auto success = body.labels++;
+                const auto failed = body.labels++;
+                if (test.guard) {
+                    const auto [type, index] = slot(contract_operand{test.guard->parameter});
+                    emit(opcode::load, type, index);
+                    emit(test.guard->when_true ? opcode::if_false : opcode::if_true, boolean, success);
+                }
+                auto unsigned_word = [&](const contract_operand& term) {
+                    if (const auto* n = std::get_if<decimal_bound>(&term)) return !n->negative && n->magnitude > INT64_MAX;
+                    const auto type = slot(term).first;
+                    return integer_width(type) == 64 && is_unsigned_integer(type);
+                };
+                const bool left = unsigned_word(test.left);
+                const bool right = unsigned_word(test.right);
+                const auto word = integer_type(64, left || right);
+                auto load = [&](const contract_operand& term) {
+                    if (const auto* n = std::get_if<decimal_bound>(&term)) {
+                        const auto type = integer_type(64, unsigned_word(term));
+                        scalar(type, sized_integer{type, (n->negative ? "-" : "") + std::to_string(n->magnitude)});
+                    } else {
+                        const auto [type, index] = slot(term);
+                        emit(opcode::load, type, index);
+                        if (integer_width(type) <= 32) emit(opcode::widen, type);
+                    }
+                };
+                if (left != right) {
+                    load(left ? test.right : test.left);
+                    emit(opcode::small_integer, integer_type(64), 0);
+                    emit(opcode::less, integer_type(64));
+                    const auto op = test.operation;
+                    const bool pass = op == bang_equals || (left ? op == greater || op == greater_equals : op == less || op == less_equals);
+                    emit(opcode::if_true, boolean, pass ? success : failed);
+                }
+                load(test.left);
+                load(test.right);
+                emit(binary_operation(test.operation), word);
+                emit(opcode::if_true, boolean, success);
+                emit(opcode::label, void_type, failed);
+                scalar(integer, exception_code(context, test.failure));
+                propagate();
+                emit(opcode::label, void_type, success);
+            }
+
             void expression(node_id node, std::size_t depth = 0, bool by_value = false) {
                 body.max_stack = std::max(body.max_stack, 2 * (depth + 2));
                 std::vector<node_id> parents;
@@ -923,6 +969,13 @@ namespace mamba::managed {
                 } else value(node, input, depth);
                 for (;;) {
                     const auto& current = *file.expression_for(node);
+                    for (const auto& test : file.source.checks_for(node)) {
+                        if (!test.range()) continue;
+                        const auto input = local(current.type);
+                        emit(opcode::store, current.type, input);
+                        require_comparison(test, [&](const auto&) { return std::pair{current.type, input}; });
+                        emit(opcode::load, current.type, input);
+                    }
                     // The native ABI passes trivial structures in registers and
                     // needs no transfer annotation. Wasm must copy their slots
                     // at value boundaries too, while leaving borrows intact.
@@ -1906,10 +1959,13 @@ namespace mamba::managed {
                     // On a stack machine, reorder only after evaluating all
                     // explicit arguments. Nested calls can use their own locals.
                     std::vector<std::size_t> saved;
-                    if (!call->evaluation_order.empty()) {
+                    const auto checks = file.source.checks_for(node);
+                    const bool checked = std::ranges::any_of(checks, [](const auto& check) { return !check.range(); });
+                    if (!call->evaluation_order.empty() || checked) {
                         saved.resize(call->arguments.size());
-                        for (const auto i : call->evaluation_order) {
-                            if (parameters[i].requires_constant) continue;
+                        for (std::size_t step = 0; step < call->arguments.size(); ++step) {
+                            const auto i = call->parameter_at(step);
+                            if (parameters[i].requires_constant && !checked) continue;
                             const auto arg = call->arguments[i];
                             if (const auto copy = file.syntax.tree.copied_argument(arg)) {
                                 saved[i] = saved[*copy];
@@ -1921,6 +1977,13 @@ namespace mamba::managed {
                             else expression(arg, depth, by_value(i));
                             saved[i] = local(type);
                             emit(opcode::store, type, saved[i]);
+                        }
+                        for (const auto& test : checks) {
+                            if (test.range()) continue;
+                            require_comparison(test, [&](const contract_operand& term) {
+                                const auto i = std::get<std::size_t>(term);
+                                return std::pair{file.expression_for(call->arguments[i])->converted_type(), saved[i]};
+                            });
                         }
                     }
                     for (std::size_t i = 0; i < call->arguments.size(); ++i) {

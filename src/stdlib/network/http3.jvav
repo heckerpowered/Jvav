@@ -121,7 +121,19 @@ private fun advance_h3(c: quic_connection, stream: h3_stream, request: bool) {
             if (section.required != 0) qpack_feedback(c, 128, 127, stream.id)
             if (!field.accept(fields!!, request, stream.headers != null)) throw network_error.invalid_response
             if (stream.headers != null) stream.trailers = true
-            else if (request || field.code() >= 200) stream.headers = field
+            else if (request) {
+                stream.headers = field
+                val status = field.initial_status(!stream.input.complete)
+                if (status != 0) {
+                    c.write(stream.id, encode_h3(c, stream.id, status_fields(status), byte[](0)), status != 100)
+                    if (status != 100) {
+                        // STOP_SENDING terminates just the request direction.
+                        // Keep the final response queued until acknowledged.
+                        stop_receiving_h3(c, stream, 0x100)
+                        return
+                    }
+                }
+            } else if (field.code() >= 200) stream.headers = field
         } else if (stream.kind == 0 && !stream.append_data(buffer.data.bytes.subspan(stream.cursor, n))) throw network_error.limit_exceeded
         stream.remaining -= n
         stream.cursor += n
@@ -200,6 +212,9 @@ private fun h3_settings(c: quic_connection, r: quic_input) {
     if (c.session.previous != null) {
         val old = c.session.previous!!
         if (old.capacity > capacity || old.blocked > blocked || old.fields > limit || (old.fields != usize.max_value && !explicit_limit)) c.fail(0x109, true)
+        // RFC 9204 section 3.2.3 also forbids an increase from a nonzero
+        // capacity. That value determines the Required Insert Count modulus.
+        if (old.capacity != 0 && capacity != old.capacity) c.fail(0x202, true)
         c.session.previous = null
     }
     val limits = c.session.limits
@@ -340,7 +355,7 @@ private fun reset_sender(c: quic_connection, stream: h3_stream, code: usize) {
     c.queue(c.application, reset.bytes(), sender)
 }
 
-fun abandon_h3(c: quic_connection, stream: h3_stream, code: usize) {
+private fun stop_receiving_h3(c: quic_connection, stream: h3_stream, code: usize) {
     cancel_section(c, stream)
     if (!stream.input.complete) {
         val stop = quic_output()
@@ -349,6 +364,10 @@ fun abandon_h3(c: quic_connection, stream: h3_stream, code: usize) {
         stop.integer(code)
         c.queue(c.application, stop.bytes())
     }
+}
+
+fun abandon_h3(c: quic_connection, stream: h3_stream, code: usize) {
+    stop_receiving_h3(c, stream, code)
     reset_sender(c, stream, code)
 }
 
@@ -427,6 +446,10 @@ fun advance_message(c: quic_connection, stream: h3_stream) {
         abandon_h3(c, stream, reason == network_error.limit_exceeded ? 0x10c : 0x10e)
         return
     }
+    if (stream.reset) {
+        c.release(stream, stream.input.largest)
+        return
+    }
     if (stream.cursor != 0) {
         stream.input.consume(stream.cursor)
         stream.cursor = 0
@@ -464,16 +487,25 @@ fun receive_h3(c: quic_connection, id: usize, offset: usize, data: byte[], fin: 
 // Retain only routing IDs and the already protected close, never the
 // traffic keys or request bodies. A draining connection sends nothing.
 class quic_linger(val ids: quic_ids, val initial: byte[], val address: string, val port: int, val packet: byte[]?, val expires: instant) {
+    private mut var draining = this.packet == null
     private mut var received: usize = 0
     private mut var threshold: usize = 1
 
+    fun receive_reset(data: byte[], address: string, port: int): bool {
+        if (!this.ids.reset(data, address, port)) return false
+        this.draining = true
+        return true
+    }
+
     fun handle(socket: udp_socket, address: string, port: int, header: quic_header): bool {
-        if (this.address != address || this.port != port) return false
         if (!this.ids.accepts(header.dst) && !(header.level == 0 && wire_equal(header.dst.bytes, this.initial.bytes))) return false
-        if (this.packet == null) return true
+        // This CID still belongs to the old connection. Discard packets
+        // from a different address instead of issuing a stateless reset.
+        if (this.draining || this.address != address || this.port != port) return true
+        val close = this.packet!!
         this.received += 1
-        if (this.received >= this.threshold && this.packet!!.size() <= 3 * header.packet.size()) {
-            discard socket.send_to(address, port, this.packet!!.bytes)
+        if (this.received >= this.threshold && close.size() <= 3 * header.packet.size()) {
+            discard socket.send_to(address, port, close.bytes)
             if (this.threshold < 1073741824) this.threshold *= 2
         }
         return true
@@ -489,6 +521,8 @@ class h3_listener(val socket: udp_socket, val identity: tls_server, val capacity
     val tickets = quic_server_tickets()
     mut var require_retry = false
 
+    friend(serve_h3) private fun idle(): bool = this.peers.empty() && this.linger.empty()
+
     private fun find_connection(address: string, port: int, h: quic_header): quic_connection? {
         for (c in this.peers) {
             if (h.level == 2 && c.confirmed && c.ids.accepts(h.dst)) return c
@@ -499,6 +533,9 @@ class h3_listener(val socket: udp_socket, val identity: tls_server, val capacity
     }
 
     private fun unknown_short_packet(address: string, port: int, h: quic_header) {
+        // Enough bytes for the short header, the listener's CID and
+        // a header protection sample starting four bytes after the CID.
+        if (h.packet.size() < h.offset + 20) return
         val reset = this.resets.packet(h.dst, h.packet.size())
         if (reset != null) discard this.socket.send_to(address, port, reset!!.bytes)
     }
@@ -541,10 +578,12 @@ class h3_listener(val socket: udp_socket, val identity: tls_server, val capacity
         // constituent packet. Check before parsing a potential header.
         for (c in this.peers) {
             if (c.ids.reset(data, address, port)) {
+                c.final_packet = null
                 c.closed = true
                 return
             }
         }
+        for (entry in this.linger) if (entry.receive_reset(data, address, port)) return
         if (data.size() >= 1200 && data.bytes[0] >= 128) {
             val header = quic_long_header.read(data)
             if (header.version == 0) return
@@ -632,8 +671,9 @@ async fun serve_h3(listener: h3_listener, state: http_server_state, router: http
             received += 1
         }
         if (!stopping) discard listener.update(false)
-        if (received == 0) await sleep(2)
-        else await yield_now()
+        if (received != 0) await yield_now()
+        else if (listener.idle()) await listener.socket.wait_datagram(state.stopping.token)
+        else await listener.socket.wait_datagram()
     }
     discard listener.socket.close()
 }

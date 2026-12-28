@@ -1,0 +1,42 @@
+// jvav:target windows
+namespace std.network.sockets.detail
+
+import std.system.windows.winsock2
+import std.system.windows.ws2ipdef
+
+constexpr val socket_options: int = SOL_SOCKET
+constexpr val tcp_options: int = IPPROTO_TCP
+constexpr val ipv4_options: int = IPPROTO_IP
+constexpr val ipv6_options: int = IPPROTO_IPV6
+constexpr val no_delay_option: int = TCP_NODELAY
+constexpr val keep_alive_option: int = SO_KEEPALIVE
+constexpr val broadcast_option: int = SO_BROADCAST
+constexpr val send_buffer_option: int = SO_SNDBUF
+constexpr val receive_buffer_option: int = SO_RCVBUF
+constexpr val ipv4_ttl_option: int = IP_TTL
+constexpr val ipv6_hops_option: int = IPV6_UNICAST_HOPS
+constexpr val ipv4_multicast_if: int = IP_MULTICAST_IF
+constexpr val ipv4_multicast_ttl: int = IP_MULTICAST_TTL
+constexpr val ipv4_join: int = IP_ADD_MEMBERSHIP
+constexpr val ipv4_leave: int = IP_DROP_MEMBERSHIP
+constexpr val ipv6_multicast_if: int = IPV6_MULTICAST_IF
+constexpr val ipv6_multicast_hops: int = IPV6_MULTICAST_HOPS
+constexpr val ipv6_join: int = IPV6_JOIN_GROUP
+constexpr val ipv6_leave: int = IPV6_LEAVE_GROUP
+constexpr val ipv4_multicast_ttl_size: int = 4
+
+unsafe fun socket_name(fd: uintptr, remote: bool, address: byte*, length: int*): bool {
+    unsafe {
+        if (remote) return getpeername(fd, address as void*, length) == 0
+        return getsockname(fd, address, length) == 0
+    }
+}
+
+unsafe fun write_option(fd: uintptr, level: int, option: int, value: int*, size: int): bool {
+    unsafe { return setsockopt(fd, level, option, value, size) == 0 }
+}
+
+unsafe fun read_option(fd: uintptr, level: int, option: int, value: int*, expected: int): bool {
+    var size = expected
+    unsafe { return getsockopt(fd, level, option, value as void* as char*, &size) == 0 && size == expected }
+}

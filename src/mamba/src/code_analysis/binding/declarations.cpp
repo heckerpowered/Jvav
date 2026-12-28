@@ -675,6 +675,21 @@ namespace mamba::detail {
                         output.binding_diagnostics.push_back({ clause.span, output.syntax.language(msg::invalid_resource_contract) });
                 }
                 for (const auto& condition : declaration.contracts.conditions) {
+                    if (condition.failure.length && !output.contract_failures.contains(condition.failure.offset)) {
+                        const auto name = path_name(condition.failure.text(source));
+                        const auto dot = name.rfind('.');
+                        bool ambiguous = false;
+                        const auto& types = file.semantics.context.declarations;
+                        const auto type = dot == name.npos ? type_symbol::error : types.resolve(output.scope, name.substr(0, dot), ambiguous);
+                        if (!ambiguous && is_enum_type(type)) {
+                            const auto& members = types.definition(type).members;
+                            const auto member = std::ranges::find(members, name.substr(dot + 1));
+                            if (member != members.end()) output.contract_failures.emplace(condition.failure.offset,
+                                exception_value{ type, static_cast<std::int32_t>(member - members.begin()) });
+                        }
+                        if (!output.contract_failures.contains(condition.failure.offset))
+                            output.binding_diagnostics.push_back({condition.failure, output.syntax.language(msg::contract_failure)});
+                    }
                     if (condition.guard) {
                         if (condition.guard->parameter >= parameters.size()) {
                             output.binding_diagnostics.push_back({ condition.span, output.syntax.language(msg::contract_guard) });

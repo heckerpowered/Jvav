@@ -139,13 +139,18 @@ foreach(module IN ITEMS
     memory/pages_posix memory/pages_mobile memory/pages_windows memory/pages_cache memory/pages_provider
     math/integer math/floating math/hosted math/conversion math/bit math/random math/distribution math/complex
     memory/bytes memory/representation memory/span memory/resource memory/allocator memory/default_terminate memory/default_propagate memory/linear memory/indirect memory/buffer detail/type_traits type_traits/type_traits meta/meta
+    network/interface network/interface_detail network/interface_posix network/interface_darwin network/interface_linux network/interface_windows
+    network/mac network/raw network/raw_socket network/raw_posix network/raw_linux network/raw_darwin network/raw_windows
+    network/options network/options_posix network/options_linux network/options_darwin network/options_windows
     network/tcp network/async_posix network/async_windows network/device network/posix network/darwin network/linux network/windows
     network/wire network/hostname network/dns network/dns_hosted network/dns_posix network/dns_windows
-    network/host_darwin network/host_linux network/host_windows network/ip network/numeric network/url_freestanding network/resolver network/worker network/address network/url network/certificates
+    network/host network/host_posix network/host_darwin network/host_linux network/host_windows
+    network/ip network/numeric network/url_freestanding network/resolver network/worker network/address network/url network/certificates
     network/stream network/client network/server network/http network/http_pool network/hpack network/http_fields network/http2 network/qpack network/quic_packet network/quic_session network/quic_tls network/quic_stream network/quic_mtu network/quic_ecn network/quic_recovery network/quic_negotiation network/quic_path network/quic network/http3 network/alt_svc network/http_transport network/http_stream network/response network/http_server network/router
     network/tls/record network/tls/handshake network/tls/hello network/tls/retry network/tls/authentication
     network/tls/state network/tls/exchange network/tls/traffic
-    network/udp/socket network/udp/posix network/udp/windows network/websocket/handshake network/websocket/client
+    network/udp/socket network/udp/control network/udp/posix network/udp/darwin network/udp/linux network/udp/windows network/websocket/handshake network/websocket/client
+    network/grpc network/protocol_stream network/ftp network/smtp network/mqtt
     concurrency/sync concurrency/sync_scope concurrency/sync_darwin concurrency/sync_linux concurrency/sync_windows concurrency/spin_mutex
     concurrency/thread_pool concurrency/parallel concurrency/pool_posix concurrency/pool_darwin concurrency/pool_linux concurrency/pool_windows
     concurrency/completion concurrency/thread concurrency/thread_device concurrency/thread_posix concurrency/thread_linux concurrency/thread_darwin concurrency/thread_windows

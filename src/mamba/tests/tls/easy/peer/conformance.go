@@ -144,6 +144,7 @@ func checkFrames(addr string, cfg *tls.Config) {
 		{"closed control stream", true, "000400", true, 0x104},
 		{"second SETTINGS", true, "0004000400", false, 0x105},
 		{"invalid GOAWAY length", true, "0004000700", false, 0x106},
+		{"increasing client GOAWAY", true, "000400070107070101070101070100070102", false, 0x108},
 		{"decreasing MAX_PUSH_ID", true, "0004000d01010d0100", false, 0x108},
 		{"reserved setting", true, "0004020200", false, 0x109},
 		{"duplicate setting", true, "00040406010602", false, 0x109},

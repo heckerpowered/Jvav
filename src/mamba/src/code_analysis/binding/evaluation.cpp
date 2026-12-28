@@ -104,6 +104,21 @@ namespace mamba::detail {
                 throw failure::operation;
             }
 
+            static void check(const runtime_check& test, auto input) {
+                // Fold both sides in a common domain wide enough for every
+                // unsigned parameter and every negative decimal literal.
+                auto integer = [&](const contract_operand& operand) {
+                    const auto wide = integer_type(128, false);
+                    if (const auto* n = std::get_if<decimal_bound>(&operand))
+                        return sized_integer{wide, (n->negative ? "-" : "") + std::to_string(n->magnitude)};
+                    const auto& value = input(operand);
+                    if (const auto* n = std::get_if<std::int32_t>(&value)) return sized_integer{wide, std::to_string(*n)};
+                    if (const auto* n = std::get_if<sized_integer>(&value)) return sized_integer{wide, n->decimal};
+                    throw failure::dynamic;
+                };
+                if (!std::get<bool>(fold_integer(test.operation, integer(test.left), integer(test.right)))) throw test.failure;
+            }
+
             constant_value call(const function_body& file, node_id node, const call_expression& call, frame& locals, unsigned depth,
                                 const frame* outer = nullptr, const function_symbol* enclosing = nullptr) {
                 const auto type = file.expression_for(node)->type;
@@ -248,6 +263,12 @@ namespace mamba::detail {
                         value = this->call(file, arg, *evaluate, locals, depth + 1, &arguments, &function);
                     } else value = expression(file, arg, locals, depth);
                     arguments.emplace(function.parameters[i].index, std::move(value));
+                }
+                for (const auto& test : file.source.checks_for(node)) {
+                    if (test.range()) continue;
+                    auto argument = [&](std::size_t index) -> const constant_value& { return arguments.at(function.parameters[index].index); };
+                    if (test.guard && std::get<bool>(argument(test.guard->parameter)) != test.guard->when_true) continue;
+                    check(test, [&](const contract_operand& term) -> const constant_value& { return argument(std::get<std::size_t>(term)); });
                 }
                 if (dependencies && declaration.has_receiver() && (function.parameters.size() == 2 || function.parameters.size() == 3) &&
                     is_build_dependency(context[*target].name)) {
@@ -543,6 +564,8 @@ namespace mamba::detail {
 
             constant_value expression(const function_body& file, node_id node, frame& locals, unsigned depth) {
                 auto result = value(file, node, locals, depth);
+                for (const auto& test : file.source.checks_for(node))
+                    if (test.range()) check(test, [&](const auto&) -> const constant_value& { return result; });
                 return file.expression_for(node)->convert(result);
             }
 

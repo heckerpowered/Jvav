@@ -1,0 +1,21 @@
+// jvav:target linux
+namespace std.system.posix.sys.socket
+
+import std.system.posix.types
+
+using control_length = usize
+
+// sendmsg reads the payload without modifying it.
+struct const_iovec(val iov_base: view void*, val iov_len: usize)
+
+struct msghdr {
+    var msg_name: void*
+    var msg_namelen: uint32
+    var msg_iov: iovec*
+    var msg_iovlen: usize
+    var msg_control: void*
+    var msg_controllen: control_length
+    var msg_flags: int
+}
+
+struct cmsghdr(var cmsg_len: control_length, var cmsg_level: int, var cmsg_type: int)

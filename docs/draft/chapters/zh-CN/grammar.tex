@@ -234,7 +234,7 @@ separator  = ";" | lineBreak
 contract   = precondition | "ensures" post { "&&" post } | resultSource
 resultSource = "ensures" "result" "from" source
 source     = name | "(" name { "," name } ")" | "(" name "?" name ":" name ")"
-precondition = "requires" ( "true" | pre { "&&" pre } )
+precondition = "requires" ( "true" | pre { "&&" pre } [ "else" "throw" path ] )
            | "unsafe" "requires" safety { "&&" safety }
 pre        = guarded | exclusive
 post       = relation | [ "!" ] exclusive

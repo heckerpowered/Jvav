@@ -8,9 +8,38 @@
 
 \pnum 抛出异常后，执行转入匹配的处理器（\clause{except.handle}），跳过当前路径上在此之前尚未执行的操作。若本次调用中没有匹配的处理器，普通调用将同一异常值传给调用方。普通调用无需标记。已经发生的副作用仍然有效。
 
-\pnum 在 \code{try file.open(path)} 中，前缀 \code{try} 显式标记异常传播。它保留操作数的值和异常集合。外围处理器仍可捕获该异常。
+\pnum 在 \code{try file.open(path)} 中，前缀 \code{try} 显式标记异常传播。它保留操作数的值，传播求值和检查（\clause{except.checked}）产生的异常。外围处理器仍可捕获该异常。
 
 \pnum 抛出和处理异常本身均不违反纯度要求。对于相同的实参，纯函数每次完成时的结果必须相同。这项要求也适用于向外传播的异常的类型和值。
+\end{draftclause}
+
+\begin{draftclause}{带检查的实参与范围转换}{except.checked}
+
+\pnum 普通调用仍须静态证明每个前置条件（\clause{effect.contract}）。带检查的调用对既不能证明也不能否定的普通前置条件请求运行时检查。若带检查表达式的直接上下文要求转换到范围类型，也适用这条规则。
+
+\pnum 普通 \code{requires} 的比较序列可在末尾指定一次 \code{else throw}，后接无载荷枚举的成员名，适用于该序列的每项比较。运行时检查支持按值传入的整数形参和整数常量之间的比较，以及布尔形参守卫。含符号函数调用的比较仍须静态证明。范围转换失败抛出 \code{check\_failure}。
+
+\begin{lstlisting}[language=Jvav]
+using remote_port = int[1..65535]
+
+fun dial(p: int)
+    requires p >= 1 && p <= 65535 else throw network_error.invalid_port {
+    // ...
+}
+
+fun start(raw: int) {
+    dial(443)
+    try dial(raw)
+    val checked: remote_port = try raw
+    dial(checked)
+}
+\end{lstlisting}
+
+\pnum 对每项义务分别判定。已证明成立时，省去检查，异常集合也不计入该检查的失败。已证明违反时，即使写了 \code{try}，程序也不合式。例如，\code{try dial(0)} 不合式。判定结果未知时，须能用已求得的值进行无副作用的检查。无法进行这种检查时，调用或转换仍不合式。
+
+\pnum 先选定重载，再检查其契约。按通常顺序对接收者和实参各求值一次。在窄化前检查实参范围，在进入函数体前按声明顺序检查普通前置条件。首次失败时抛出相应 \code{else throw} 指定的枚举值。未指定时，抛出内建异常 \code{check\_failure}。此前求值产生的副作用仍然有效。范围转换成功后，后续使用所得值时可利用该范围。
+
+\pnum 检查仅适用于直接标记的操作，不扩展到嵌套调用、被调用函数体或整个 \code{try} 块。它不能免除 \code{unsafe requires}、生存期、别名、所有权或同步义务。除求值和调用本身的异常外，异常集合还计入可能失败的检查（\clause{except.infer}）。\code{try?} 和 \code{try!} 也执行这些检查，随后按各自的规则处理逸出异常（\clause{except.optional}）。
 \end{draftclause}
 
 \begin{draftclause}{异常集合的推导}{except.infer}

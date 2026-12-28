@@ -2,25 +2,52 @@
 namespace std.network
 
 import std.io
+import std.memory
+import std.detail.string_storage
 import std.text.ascii
 import std.network.hostname
 
 using url = http_url
 
-fun format_url(base: http_url): string = format(base.secure ? "https://" : "http://", base.authority, base.target)
+fun format_url(base: http_url): string = (base.secure ? "https://" : "http://") + base.authority + base.target
 
-private fun encode_component(text: string_view): string {
-    val digits = "0123456789ABCDEF"
-    val out = string_buffer()
+private inline fun unreserved(b: char8): bool = is_alnum(b as int) || b == '-' || b == '.' || b == '_' || b == '~'
+
+// Each escaped UTF-8 byte expands to exactly three ASCII characters.
+private fun encode_component<T>(text: view T): string {
+    var length = text.size()
     for (var i: usize = 0; i < text.size(); i += 1) {
-        val b = text[i]
-        if (is_alnum(b as int) || b == '-' || b == '.' || b == '_' || b == '~') discard out.print(b)
-        else discard out.print('%', digits[(b >> 4) as usize], digits[(b & 15) as usize])
+        if (!unreserved(text[i])) {
+            if (length > usize.max_value - 2) string_size_overflow()
+            length += 2
+        }
     }
-    return out.take()
+    if (length == text.size()) {
+        if constexpr (typeof(T) == typeof(string)) return text
+        else return string(text)
+    }
+    val digits: string_view = "0123456789ABCDEF"
+    var result = ""
+    unsafe {
+        val out = span<byte>(allocate_string_storage(length, &result), length)
+        var pos: usize = 0
+        for (var i: usize = 0; i < text.size(); i += 1) {
+            val b = text[i]
+            if (unreserved(b)) {
+                out[pos] = b
+                pos += 1
+            } else {
+                out[pos] = '%'
+                out[pos + 1] = digits[(b >> 4) as usize]
+                out[pos + 2] = digits[(b & 15) as usize]
+                pos += 3
+            }
+        }
+    }
+    return result
 }
 
-private fun segment(text: string_view): string {
+private fun segment<T>(text: view T): string {
     if (text == ".") return "%2E"
     if (text == "..") return "%2E%2E"
     return encode_component(text)
@@ -33,15 +60,25 @@ class url_builder {
     private mut var has_query = false
     private mut var has_path = false
 
+    private inline fun append_segment<T>(item: view T) {
+        if constexpr (typeof(T).kind == "integer") discard this.segments.print("/", item)
+        else if constexpr (typeof(T) == typeof(string)) discard this.segments.print("/", segment(item))
+        else discard this.segments.print("/", segment(format(item)))
+    }
+
     fun path<Parts...>(parts: Parts...) {
         for (part in parts) {
-            discard this.segments.print("/", segment(format(part)))
+            this.append_segment(part)
             this.has_path = true
         }
     }
 
     fun query<T>(name: string_view, value: T) {
-        discard this.parameters.print(this.has_query ? "&" : "?", encode_component(name), "=", encode_component(format(value)))
+        val prefix = this.has_query ? "&" : "?"
+        val key = encode_component(name)
+        if constexpr (typeof(T).kind == "integer") discard this.parameters.print(prefix, key, "=", value)
+        else if constexpr (typeof(T) == typeof(string)) discard this.parameters.print(prefix, key, "=", encode_component(value))
+        else discard this.parameters.print(prefix, key, "=", encode_component(format(value)))
         this.has_query = true
     }
 
@@ -79,7 +116,7 @@ fun append_segment(base: http_url, part: string_view): http_url {
     val target = base.target
     var i: usize = 0
     while (i < target.size() && target[i] != '?') i += 1
-    val path = i == 1 ? "" : string(target.slice(0, i))
+    val path = target.slice(0, i == 1 ? 0 : i)
     val next = path + "/" + segment(part) + target.slice(i, target.size())
     if (next.size() > 8192) throw network_error.invalid_url
     return http_url(base.secure, base.host, base.port, base.authority, next)

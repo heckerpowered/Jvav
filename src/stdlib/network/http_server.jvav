@@ -99,7 +99,7 @@ class http_peer(val socket: tcp_socket) {
     mut var end: usize = 0
 
     fun interrupt() {
-        if (this.socket.is_open()) jvav_tcp_interrupt(this.socket.handle)
+        if (this.socket.is_open()) __tcp_interrupt(this.socket.handle)
     }
 }
 

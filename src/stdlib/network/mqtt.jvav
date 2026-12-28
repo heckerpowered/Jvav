@@ -1,0 +1,156 @@
+// jvav:target desktop
+namespace std.network.mqtt
+
+import std.network
+import std.network.protocols.detail
+import std.network.wire
+import std.memory
+import std.memory.buffer
+import std.text.encoding
+import std.text.utf8
+import std.collections
+
+class mqtt_message(val topic: string, val payload: byte[], val retained: bool)
+
+private fun valid_topic(name: span<view byte>, filter: bool): bool {
+    if (name.length == 0 || name.length > 65535 || !is_valid_utf8(name)) return false
+    for (var i: usize = 0; i < name.length; i += 1) {
+        val ch = name[i]
+        if (ch == 0) return false
+        if (ch != 35 && ch != 43) continue
+        if (!filter || (i != 0 && name[i - 1] != 47)) return false
+        if (i + 1 < name.length && (ch == 35 || name[i + 1] != 47)) return false
+    }
+    return true
+}
+
+private fun packet(kind: byte, body: byte[]): byte[] {
+    var length = body.size()
+    if (length > 268435455) throw network_error.limit_exceeded
+    var header: byte[5] = {}
+    header[0] = kind
+    var count: usize = 1
+    while (true) {
+        val digit = (length % 128) as byte
+        length /= 128
+        header[count] = length == 0 ? digit : (digit | 128) as byte
+        count += 1
+        if (length == 0) break
+    }
+    val data = byte[](count + body.size())
+    data.put(0, span<view byte>(header).subspan(0, count))
+    data.put(count, body.bytes)
+    return data
+}
+
+/** Blocking MQTT 3.1.1 with a clean session, QoS 0 and no periodic keepalive.
+ * Serialize calls on each connection. Use disconnect for an orderly shutdown. */
+class mqtt_client {
+    private val channel: protocol_stream
+    private val pending = vector<mqtt_message>()
+    private mut var next_id: usize = 1
+    private mut var pending_bytes: usize = 0
+
+    private mqtt_client(channel: protocol_stream) { this.channel = channel }
+
+    static fun connect(host: string_view, client_id: string_view, port: int = 8883, secure: bool = true): mqtt_client {
+        if (client_id.empty() || client_id.size() > 65535 || !is_valid_utf8(client_id.as_bytes())) throw network_error.protocol_error
+        for (var i: usize = 0; i < client_id.size(); i += 1) {
+            if (client_id[i] == 0) throw network_error.protocol_error
+        }
+        val body = byte[](12 + client_id.size())
+        var w = wire_writer(body.writable, 0, true)
+        w.vector("MQTT".as_bytes(), 2)
+        w.u8(4)
+        w.u8(2)
+        w.u16(0)
+        w.vector(client_id.as_bytes(), 2)
+        val channel = protocol_stream.connect(host, port, secure)
+        val client = mqtt_client(channel)
+        channel.write(packet(0x10, body))
+        if (channel.read_byte() != 0x20 || client.remaining_length() != 2 || channel.read_byte() != 0) channel.fail(network_error.protocol_error)
+        if (channel.read_byte() != 0) channel.fail(network_error.connect_failed)
+        return client
+    }
+
+    private fun remaining_length(): usize {
+        var length: usize = 0
+        var place: usize = 1
+        for (var i = 0; i < 4; i += 1) {
+            val digit = this.channel.read_byte() as usize
+            length += (digit & 127) * place
+            if (digit < 128) {
+                if (i > 0 && digit == 0) this.channel.fail(network_error.protocol_error)
+                if (length > 8388608) this.channel.fail(network_error.limit_exceeded)
+                return length
+            }
+            place *= 128
+        }
+        discard this.channel.socket.close()
+        throw network_error.protocol_error
+    }
+
+    fun publish(topic: string_view, payload: byte[], retain: bool = false) {
+        if (!valid_topic(topic.as_bytes(), false)) throw network_error.protocol_error
+        if (payload.size() > 8388608 - topic.size() - 2) throw network_error.limit_exceeded
+        val body = byte[](topic.size() + 2 + payload.size())
+        var w = wire_writer(body.writable, 0, true)
+        w.vector(topic.as_bytes(), 2)
+        w.bytes(payload.bytes)
+        this.channel.write(packet(retain ? 0x31 : 0x30, body))
+    }
+
+    /** Waits for SUBACK. Retained publications may precede the acknowledgment. */
+    fun subscribe(filter: string_view) {
+        if (!valid_topic(filter.as_bytes(), true)) throw network_error.protocol_error
+        val id = this.next_id
+        this.next_id = id == 65535 ? 1 as usize : id + 1
+        val body = byte[](filter.size() + 5)
+        var w = wire_writer(body.writable, 0, true)
+        w.u16(id)
+        w.vector(filter.as_bytes(), 2)
+        w.u8(0)
+        this.channel.write(packet(0x82, body))
+        while (true) {
+            val kind = this.channel.read_byte()
+            val length = this.remaining_length()
+            if (kind == 0x90) {
+                if (length != 3) this.channel.fail(network_error.protocol_error)
+                val high = this.channel.read_byte() as usize
+                if (high * 256 + this.channel.read_byte() as usize != id) this.channel.fail(network_error.protocol_error)
+                val granted = this.channel.read_byte()
+                if (granted == 0x80) throw network_error.invalid_response
+                if (granted != 0) this.channel.fail(network_error.protocol_error)
+                return
+            }
+            if (this.pending.size() >= 64 || length > 8388608 - this.pending_bytes) this.channel.fail(network_error.limit_exceeded)
+            this.pending.push_back(this.publication(kind, length))
+            this.pending_bytes += length
+        }
+    }
+
+    private fun publication(kind: byte, length: usize): mqtt_message {
+        if ((kind != 0x30 && kind != 0x31) || length < 3) this.channel.fail(network_error.protocol_error)
+        val body = this.channel.read_exact(length)
+        var r = wire_reader(body.bytes, 0, length, true)
+        val field = r.vector(2)
+        val name = body.bytes.subspan(field.start, field.length)
+        if (!r.ok || !valid_topic(name, false)) this.channel.fail(network_error.protocol_error)
+        return mqtt_message(decode_utf8(name), copy_of(body.bytes.subspan(r.pos, r.remaining())), kind == 0x31)
+    }
+
+    nodiscard fun receive(): mqtt_message {
+        if (!this.pending.empty()) {
+            val message = this.pending.remove_at(0)
+            this.pending_bytes -= 2 + message.topic.size() + message.payload.size()
+            return message
+        }
+        val kind = this.channel.read_byte()
+        return this.publication(kind, this.remaining_length())
+    }
+
+    fun disconnect() {
+        this.channel.write(packet(0xe0, byte[](0)))
+        this.channel.close()
+    }
+}

@@ -1,0 +1,71 @@
+// jvav:target network_values
+namespace std.network
+
+import std.memory
+import std.text.ascii
+import std.detail.string_storage
+
+/** Six octets in wire order. A value never borrows the adapter's storage. */
+struct mac_address(val a: byte, val b: byte, val c: byte, val d: byte, val e: byte, val f: byte) {
+    static fun broadcast(): mac_address = mac_address(255, 255, 255, 255, 255, 255)
+
+    /** Returns null for missing addresses and link addresses of any other width. */
+    static fun from_bytes(data: span<view byte>): mac_address? {
+        if (data.length != 6) return null
+        return mac_address(data[0], data[1], data[2], data[3], data[4], data[5])
+    }
+
+    /** Accepts six hexadecimal pairs separated consistently by colons or hyphens. */
+    static fun parse(text: string_view): mac_address {
+        if (text.size() != 17) throw network_error.invalid_mac_address
+        val separator = text[2]
+        if (separator != 58 && separator != 45) throw network_error.invalid_mac_address
+        var data: byte[6] = {}
+        val octets = span<byte>(data)
+        for (var i: usize = 0; i < octets.length; i += 1) {
+            val pos = i * 3
+            if (i != 0 && text.as_bytes()[pos - 1] != separator) throw network_error.invalid_mac_address
+            val high = hex_value(text.as_bytes()[pos] as int)
+            val low = hex_value(text.as_bytes()[pos + 1] as int)
+            if (high < 0 || low < 0) throw network_error.invalid_mac_address
+            octets[i] = (high * 16 + low) as byte
+        }
+        return mac_address(data[0], data[1], data[2], data[3], data[4], data[5])
+    }
+
+    fun is_broadcast(): bool = this.a == 255 && this.b == 255 && this.c == 255 && this.d == 255 && this.e == 255 && this.f == 255
+    /** The group bit is also set on the broadcast address. */
+    fun is_multicast(): bool = (this.a as int & 1) != 0
+    fun is_locally_administered(): bool = (this.a as int & 2) != 0
+
+    /** Writes exactly six octets into the beginning of dst, or nothing if it is too short. */
+    nodiscard fun write_to(dst: span<byte>): bool {
+        if (dst.length < 6) return false
+        dst[0] = this.a
+        dst[1] = this.b
+        dst[2] = this.c
+        dst[3] = this.d
+        dst[4] = this.e
+        dst[5] = this.f
+        return true
+    }
+
+    fun to_string(): string {
+        var data: byte[6] = {}
+        discard this.write_to(span<byte>(data))
+        val digits: string_view = "0123456789abcdef"
+        var result = ""
+        unsafe {
+            val out = span<byte>(allocate_string_storage(17, &result), 17)
+            for (var i: usize = 0; i < 6; i += 1) {
+                val pos = i * 3
+                if (i != 0) out[pos - 1] = 58
+                out[pos] = digits[(data[i] >> 4) as usize] as byte
+                out[pos + 1] = digits[(data[i] & 15) as usize] as byte
+            }
+        }
+        return result
+    }
+}
+
+operator ==(left: mac_address, right: mac_address): bool = left.a == right.a && left.b == right.b && left.c == right.c && left.d == right.d && left.e == right.e && left.f == right.f

@@ -44,7 +44,7 @@ nodiscard fun dns_exchange_udp(address: string_view, port: int, response: span<b
     if (port <= 0 || port > 65535 || timeout_ms <= 0 || query.length < 12 || query.length > 512) return dns_exchange_result(dns_status.invalid_argument, 0, 0)
     if (response.length < 12) return dns_exchange_result(dns_status.short_buffer, 0, 0)
     var peer: byte[28] = {}
-    val length = jvav_ip_endpoint(address, port, span<byte>(peer))
+    val length = __ip_endpoint(address, port, span<byte>(peer))
     if (length < 0) return dns_exchange_result(dns_status.invalid_argument, 0, 0)
     var packet: byte[513] = {}
     val n = dns_datagram(span<byte>(peer).subspan(0, length as usize), span<byte>(packet), query, timeout_ms)

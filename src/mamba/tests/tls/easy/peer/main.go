@@ -65,6 +65,8 @@ func main() {
 	if len(os.Args) == 3 {
 		if os.Args[1] == os.Args[2] {
 			addr := "127.0.0.1:" + os.Args[1]
+			checkH3Expectations(addr, cfg)
+			checkH2Expectations(addr, cfg)
 			checkFrames(addr, cfg)
 			checkRequests(addr, cfg)
 			migration(addr, cfg)

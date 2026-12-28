@@ -11,9 +11,70 @@ from time import monotonic
 
 
 ECN_PATHS = ('preserve', 'ce', 'all_ce', 'strip', 'drop', 'remark', 'late_strip', 'late_drop', 'late_remark')
+RETRY_PATHS = ('server-retry', 'client-token')
+FLIGHT_PATHS = RETRY_PATHS + tuple(f'{side}-{kind}' for side in ('client', 'server') for kind in ('initial', 'handshake', 'short', 'burst', 'repeat', 'reorder'))
 
 
-def _forward(sock, rebound, server, done, constrained):
+def packet_types(data):
+    # Multiple encryption levels can share a UDP datagram. Only parse
+    # public headers. The first short header consumes the remaining bytes.
+    from aioquic.buffer import Buffer
+    from aioquic.quic.packet import pull_quic_header
+    offset = 0
+    while offset < len(data):
+        if not data[offset] & 128:
+            yield 'short'
+            return
+        header = pull_quic_header(Buffer(data=data[offset:]))
+        assert header.version == 1 and header.packet_length > 0
+        kind = header.packet_type.name.lower()
+        yield 'token' if kind == 'initial' and header.token else kind
+        offset += header.packet_length
+
+
+class Flight:
+    """Select a specific flight by its on-wire direction and packet type."""
+
+    def __init__(self, mode):
+        side, self.kind = mode.split('-')
+        self.direction = int(side == 'server')
+        self.large = 0
+        self.held = None
+        self.events = []
+
+    def forward(self, sock, target, seq, data):
+        if self.kind in ('burst', 'reorder'):
+            if not data[0] & 128 and len(data) >= 1000:
+                self.large += 1
+                if self.kind == 'burst' and 6 <= self.large <= 8:
+                    self.events.append(seq)
+                    return
+                if self.kind == 'reorder' and self.large == 5:
+                    self.held = data
+                    self.events.append(seq)
+                    return
+                if self.held is not None:
+                    sock.sendto(data, target)
+                    data, self.held = self.held, None
+        elif not self.events:
+            wanted = 'initial' if self.kind == 'repeat' else self.kind
+            if wanted in packet_types(data):
+                self.events.append(seq)
+                if self.kind != 'repeat':
+                    return
+                sock.sendto(data, target)
+        sock.sendto(data, target)
+
+    def check(self, role, mode, retries):
+        assert len(self.events) == (3 if self.kind == 'burst' else 1) and self.held is None, (role, mode, self.events)
+        if mode in RETRY_PATHS:
+            assert retries >= (2 if self.kind == 'retry' else 1), (role, mode, retries)
+        else:
+            assert retries == 0, (role, mode, retries)
+        print(f'QUIC {role} flight {mode} passed, affected datagrams {self.events}, Retry {retries}', flush=True)
+
+
+def _forward(sock, rebound, server, done, constrained, flight):
     outgoing = sock
     migrated = 0
     client = None
@@ -55,6 +116,12 @@ def _forward(sock, rebound, server, done, constrained):
             target, direction = server, 0
         counts[direction] += 1
         seq = counts[direction]
+        if flight is not None:
+            if direction == flight.direction:
+                flight.forward(sock, target, seq, data)
+            else:
+                sock.sendto(data, target)
+            continue
         if constrained is not None:
             # Admit the first large padded probe. Then reduce the path
             # to the QUIC base MTU in the Jvav sender's direction only.
@@ -162,15 +229,19 @@ def udp_path(port, mode, sender):
                 raise AssertionError(f'ECN fallback failed for {role} {mode} {marked=} {plain=}')
             print(f'QUIC {role} ECN {mode} passed, {marked} marked datagrams, {plain} subsequent unmarked data packets', flush=True)
             return
-        if mode not in ('mtu', 'impaired'):
+        flight = Flight(mode) if mode in FLIGHT_PATHS else None
+        if flight is None and mode not in ('mtu', 'impaired'):
             raise ValueError(f'Unknown UDP path {mode}')
         constrained = sender if mode == 'mtu' else None
-        worker = executor.submit(_forward, sock, rebound, server, done, constrained)
+        worker = executor.submit(_forward, sock, rebound, server, done, constrained, flight)
         try:
             yield sock.getsockname()[1]
         finally:
             done.set()
             dropped, duplicated, reordered, retries, migrated, probe, resumed = worker.result(timeout=5)
+        if flight is not None:
+            flight.check(role, mode, retries)
+            return
         if constrained is not None:
             if not 1200 < probe <= 1472 or not dropped[constrained] or not resumed:
                 raise AssertionError(f'Missing path MTU transition {probe=} {dropped=} {resumed=}')

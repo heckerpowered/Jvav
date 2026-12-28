@@ -1,0 +1,27 @@
+// jvav:target desktop_posix
+namespace std.network.sockets.detail
+
+import std.system.posix
+import std.system.posix.sys.socket
+
+constexpr val socket_options: int = SOL_SOCKET
+constexpr val tcp_options: int = 6
+constexpr val ipv4_options: int = 0
+constexpr val ipv6_options: int = 41
+constexpr val no_delay_option: int = 1
+
+unsafe fun socket_name(fd: uintptr, remote: bool, address: byte*, length: int*): bool {
+    unsafe {
+        if (remote) return __syscall3(getpeername_number, fd, address as uintptr, length as uintptr) == 0
+        return __syscall3(getsockname_number, fd, address as uintptr, length as uintptr) == 0
+    }
+}
+
+unsafe fun write_option(fd: uintptr, level: int, option: int, value: int*, size: int): bool {
+    unsafe { return setsockopt(fd as int, level, option, value as view void*, size as uint32) == 0 }
+}
+
+unsafe fun read_option(fd: uintptr, level: int, option: int, value: int*, expected: int): bool {
+    var size = expected as uint32
+    unsafe { return getsockopt(fd as int, level, option, value as void*, &size) == 0 && size == expected as uint32 }
+}

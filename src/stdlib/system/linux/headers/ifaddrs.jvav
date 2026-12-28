@@ -1,0 +1,26 @@
+// jvav:target linux
+namespace std.system.posix.ifaddrs
+
+constexpr val SO_BINDTOIFINDEX: usize = 62
+constexpr val AF_PACKET: int = 17
+constexpr val SIOCGIFMTU: usize = 0x8921
+constexpr val IFF_UP: uint32 = 1
+constexpr val IFF_LOOPBACK: uint32 = 8
+constexpr val IFF_MULTICAST: uint32 = 0x1000
+
+struct ifaddrs {
+    var ifa_next: ifaddrs*
+    var ifa_name: char8*
+    var ifa_flags: uint32
+    var ifa_addr: byte*
+    var ifa_netmask: byte*
+    var ifa_dstaddr: byte*
+    var ifa_data: void*
+}
+
+extern "C" import "libc.so.6" {
+    /** Free the head once with freeifaddrs. All nested pointers are borrowed. */
+    fun getifaddrs(result: ifaddrs**): int
+    fun freeifaddrs(head: ifaddrs*)
+    fun if_nametoindex(name: view char8*): uint32
+}

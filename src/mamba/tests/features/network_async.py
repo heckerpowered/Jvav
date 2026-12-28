@@ -26,7 +26,7 @@ async fun request(client: http_client): awaitable<int> {
 async fun main(): awaitable<int> {
     val listener = tcp_listener(~(0 as uintptr), 0, -1)
     try { discard await listener.accept_async(); return 1 } catch (network_error.listen_failed) {}
-    try { discard await tcp.connect_async(ipv4(127, 0, 0, 1), 0); return 2 } catch (network_error.invalid_port) {}
+    try { discard await (try tcp.connect_async(ipv4(127, 0, 0, 1), listener.port)); return 2 } catch (network_error.invalid_port) {}
     val closed = tcp_socket(~(0 as uintptr), -1)
     val pending = closed.read_some_async(byte[](1), 0, 1)
     val failure = await pending

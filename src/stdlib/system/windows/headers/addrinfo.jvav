@@ -1,0 +1,20 @@
+// jvav:target windows
+namespace std.system.windows.ws2tcpip
+
+/** A node in the native resolver's list. All pointers expire when the head is freed. */
+struct ADDRINFOA {
+    var ai_flags: int
+    var ai_family: int
+    var ai_socktype: int
+    var ai_protocol: int
+    var ai_addrlen: usize
+    var ai_canonname: char*
+    var ai_addr: void*
+    var ai_next: ADDRINFOA*
+}
+
+extern "system" import "ws2_32.dll" {
+    /** On success, release the returned list once with freeaddrinfo. */
+    fun getaddrinfo(node: view char*, service: view char*, hints: view ADDRINFOA*, result: ADDRINFOA**): int
+    fun freeaddrinfo(result: ADDRINFOA*)
+}

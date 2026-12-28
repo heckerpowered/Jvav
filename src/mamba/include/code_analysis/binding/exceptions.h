@@ -8,6 +8,7 @@ namespace mamba {
     inline constexpr exception_value import_failure{ type_symbol::void_type, 0 };
     inline constexpr exception_value empty_optional{ type_symbol::void_type, 1 };
     inline constexpr exception_value bad_cast{ type_symbol::void_type, 2 };
+    inline constexpr exception_value check_failure{ type_symbol::void_type, 3 };
     inline constexpr auto import_failure_code = std::numeric_limits<std::int32_t>::max();
 
     // The code is local to a linked program. Zero means normal completion.
@@ -39,12 +40,13 @@ namespace mamba {
             for (std::size_t j = 0; j < enums[i].members.size(); ++j)
                 visit(exception_value{ type, static_cast<std::int32_t>(j) });
         }
-        for (auto value : { import_failure, empty_optional, bad_cast }) visit(value);
+        for (auto value : { import_failure, empty_optional, bad_cast, check_failure }) visit(value);
     }
 
     namespace detail {
         // Effects of the operation itself, excluding evaluation of operands.
         exception_set operation_exceptions(const compilation_context& context, const compilation_unit_result& file, node_id node, bool explicit_throw);
+        void plan_runtime_checks(compilation_context& context);
         void infer_exceptions(compilation_context& context, std::size_t worker_count = 0);
     }
 }

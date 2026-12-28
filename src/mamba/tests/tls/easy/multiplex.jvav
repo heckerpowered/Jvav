@@ -1,11 +1,14 @@
 import std.memory.buffer
 import std.text
+import std.text.encoding
 import std.network
 import std.network.worker
 import std.network.tls
+import std.network.udp
 import std.io
 import std.io.buffer
 import std.concurrency.async
+import std.time
 
 private val waiting = async_event()
 private val resume = async_event()
@@ -27,6 +30,30 @@ class blocking_requests(val client: http_client, val base: http_url, val version
     }
 }
 
+// The event loop must not start a second reader for a synchronous
+// worker. Leave a queued QUIC PING as an observable check for stray I/O.
+class worker_sessions(val base: http_url, val policy: tls_options, val pool: h3_pool, val port: int) {
+    fun run(): bool {
+        val cache = http_pool(1, seconds(30), http_protocol.http2)
+        val request = http_request.create("GET", this.base)
+        val first = send_http_request(this.base, request, this.policy, cache)
+        if (collect_h2(first, this.base, request, 32).join().text() != "ok") return false
+        val second = send_http_request(this.base, request, this.policy, cache)
+        if (collect_h2(second, this.base, request, 32).join().text() != "ok") return false
+        val reused = first == second && !second.multiplex!!.reader
+        cache.close_idle()
+        val socket = udp_socket.bind("127.0.0.1", 0)
+        if (!socket.is_open()) return false
+        val id = quic_cid()
+        val c = quic_connection(socket, "127.0.0.1", this.port, id, id, null, this.policy)
+        c.application.outbound = quic_keys.initial(id, false)
+        c.ready = true
+        c.queue(c.application, hex_encoding.decode("01"))
+        this.pool.add(http_origin(this.base.host, this.base.port, this.base.authority, this.policy), c)
+        return reused
+    }
+}
+
 private async fun suite_round_trip(suite: uint16): awaitable<bool> {
     var identity = tls_server.from_ed25519_files("leaf.pem", "seed.bin")
     identity.suite = suite
@@ -44,6 +71,34 @@ private async fun suite_round_trip(suite: uint16): awaitable<bool> {
     await server.stop_async()
     await running
     return full.status_code == 200 && full.text() == "full" && resumed.status_code == 200 && resumed.text() == "resumed"
+}
+
+private async fun unpooled_requests_release_server_capacity(): awaitable<bool> {
+    val identity = tls_server.from_ed25519_files("leaf.pem", "seed.bin")
+    val policy = tls_options.with_ca_file("root.pem")
+    val server = https.listen(port: 0, identity: identity, max_connections: 2)
+    val running = server.run_async { get("/") { text("ok") } }
+    val base = https("127.0.0.1", port: server.port)
+    val client = http_client(policy, max_idle_connections: 0, protocol: http_protocol.http3)
+    // A new socket for every request must not leave the previous peer
+    // occupying a slot until the transport's idle timeout.
+    var correct = true
+    for (var i = 0; i < 4; i += 1) {
+        val message = await client.get_async(base)
+        if (message.text() != "ok") correct = false
+        val stream = await client.get_stream_async(base)
+        val data = await stream.body_stream.read_to_end_async()
+        await stream.body_stream.close_async()
+        if (data.as_string() != "ok") correct = false
+    }
+    await server.stop_async()
+    await running
+    val idle = https.listen(port: 0, identity: identity)
+    val accepting = idle.run_async { get("/") { text("never") } }
+    await yield_now()
+    await idle.stop_async()
+    await accepting
+    return correct
 }
 
 async fun main(): awaitable<int> {
@@ -112,8 +167,18 @@ async fun main(): awaitable<int> {
     http1.close_idle_connections()
     val h2 = http_client(policy, protocol: http_protocol.http2)
     if (!(await h2.get_async(base)).status_line.starts_with("HTTP/2")) return 8
+    val remote = udp_socket.bind("127.0.0.1", 0)
+    if (!remote.is_open()) return 30
+    val pool = h3_pool(1, seconds(30))
+    val owned = await run_network_job(worker_sessions(base, policy, pool, remote.port))
+    await sleep(40)
+    if (remote.readable(0)) return 28
+    if (!owned) return 29
+    discard remote.close()
+    pool.close_idle()
     if (!await run_network_job(blocking_requests(h2, base, "HTTP/2"))) return 10
     if (!await run_network_job(blocking_requests(direct, base, "HTTP/3"))) return 11
+    println("Synchronous HTTP/2 and HTTP/3 connections stayed on their worker")
     val plain = http.listen(port: 0)
     val plain_task = plain.run_async { get("/") { text("plain") } }
     val clear = await h2.get_async(http("127.0.0.1", port: plain.port))
@@ -125,6 +190,7 @@ async fun main(): awaitable<int> {
     client.close_idle_connections()
     await server.stop_async()
     await running
+    if (!await unpooled_requests_release_server_capacity()) return 31
     if (!await suite_round_trip(tls_aes_128_gcm_sha256)) return 13
     if (!await suite_round_trip(tls_aes_256_gcm_sha384)) return 14
     if (!await suite_round_trip(tls_chacha20_poly1305_sha256)) return 15

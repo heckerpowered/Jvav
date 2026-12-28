@@ -1,0 +1,104 @@
+// jvav:target windows
+namespace std.network.interfaces.detail
+
+import std.network
+import std.collections
+import std.memory
+import std.memory.buffer
+import std.system.windows.iphlpapi
+import std.system.windows.iptypes
+import std.system.windows.kernel32
+import std.system.windows.winbase
+import std.system.windows.winsock2
+import std.system.windows.ws2ipdef
+
+private unsafe fun adapter_text(text: char16*): string {
+    if (text == null) return ""
+    unsafe {
+        val units = lstrlenW(text)
+        if (units == 0) return ""
+        val bytes = byte[](units as usize * 3)
+        val size = WideCharToMultiByte(65001, 0, text, units, bytes.writable.data, bytes.size() as int, null, null)
+        if (size <= 0) throw network_error.interface_query_failed
+        return string(string_view(bytes.bytes.data as view void* as view char8*, size as usize))
+    }
+}
+
+private unsafe fun read_adapter(row: IP_ADAPTER_ADDRESSES_PREFIX*): adapter_snapshot {
+    unsafe {
+        if (row.Length < sizeof(IP_ADAPTER_ADDRESSES_PREFIX) as uint32) throw network_error.interface_query_failed
+        val entry = adapter_snapshot(adapter_text(row.FriendlyName), adapter_text(row.Description), row.IfIndex, row.Ipv6IfIndex, row.OperStatus == 1, row.IfType == 24, (row.Flags & IP_ADAPTER_NO_MULTICAST as uint32) == 0, row.Mtu)
+        val width = row.PhysicalAddressLength as usize
+        if (width <= 8) entry.mac = copy_of(span<view byte>(row.PhysicalAddress).subspan(0, width))
+        var current = row.FirstUnicastAddress
+        while (current != null) {
+            if (current.Length < sizeof(IP_ADAPTER_UNICAST_ADDRESS_PREFIX) as uint32) throw network_error.interface_query_failed
+            val address = current.Address
+            current = current.Next
+            if (address.lpSockaddr == null || address.iSockaddrLength < 16) continue
+            val bytes = span<view byte>(address.lpSockaddr as byte*, address.iSockaddrLength as usize)
+            if (bytes[0] as int == AF_INET) entry.addresses.push_back(ip_address(copy_of(bytes.subspan(4, 4))))
+            else if (bytes[0] as int == AF_INET6 && bytes.length >= 28) entry.addresses.push_back(ip_address(copy_of(bytes.subspan(8, 16))))
+        }
+        return entry
+    }
+}
+
+fun list_adapters(): vector<adapter_snapshot> {
+    val entries = vector<adapter_snapshot>()
+    var size: uint32 = 15360
+    for (var attempt = 0; attempt < 3; attempt += 1) {
+        val data = byte[](size as usize)
+        unsafe {
+            // Include inactive adapters. Skip anycast, multicast and DNS lists.
+            val status = GetAdaptersAddresses(0, 0x10e, null, data.writable.data as void*, &size)
+            if (status == 111) continue
+            if (status == 232) return entries
+            if (status != 0) throw network_error.interface_query_failed
+            var row = data.writable.data as void* as IP_ADAPTER_ADDRESSES_PREFIX*
+            while (row != null) {
+                if (row.IfIndex != 0 || row.Ipv6IfIndex != 0) entries.push_back(read_adapter(row))
+                row = row.Next
+            }
+            return entries
+        }
+    }
+    throw network_error.interface_query_failed
+}
+
+// IP_UNICAST_IF selects egress only. Never bind a TCP listener to all
+// adapters when an interface was requested.
+fun listener_address(address: ip_address, via: network_interface?): ip_address {
+    if (via == null || !unspecified(address.packed.bytes)) return address
+    var selected: ip_address? = null
+    val choices = via!!.addresses
+    for (item in choices) {
+        if (item.is_ipv6() != address.is_ipv6()) continue
+        if (selected != null) throw network_error.listen_failed
+        selected = item
+    }
+    if (selected == null) throw network_error.listen_failed
+    return selected!!
+}
+
+unsafe noexcept fun bind_interface(fd: uintptr, ipv6: bool, index: int, datagram: bool): int {
+    unsafe {
+        val level = ipv6 ? IPPROTO_IPV6 : IPPROTO_IP
+        // Only IPv4 UNICAST_IF takes the interface index in network order.
+        var outgoing = ipv6 ? index as uint32 : htonl(index as uint32)
+        if (setsockopt(fd, level, ipv6 ? IPV6_UNICAST_IF : IP_UNICAST_IF, &outgoing as void* as int*, 4) != 0) return WSAGetLastError()
+        if (!datagram) return 0
+        var enabled = 1
+        var incoming = index
+        if (setsockopt(fd, level, ipv6 ? IPV6_IFLIST : IP_IFLIST, &enabled, 4) != 0) return WSAGetLastError()
+        if (setsockopt(fd, level, ipv6 ? IPV6_ADD_IFLIST : IP_ADD_IFLIST, &incoming, 4) != 0) return WSAGetLastError()
+        return 0
+    }
+}
+
+unsafe noexcept fun bind_local_address(fd: uintptr, address: byte*, length: int): int {
+    unsafe {
+        if (bind(fd, address, length) != 0) return WSAGetLastError()
+        return 0
+    }
+}

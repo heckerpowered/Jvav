@@ -1,0 +1,16 @@
+// jvav:target windows
+namespace std.system.windows.winsock2
+
+// Socket provider extensions obtained through WSAIoctl.
+constexpr val SIO_GET_EXTENSION_FUNCTION_POINTER: uint32 = 0xc8000006
+constexpr val FIONBIO: int = 0x8004667e as int
+constexpr val WSAEWOULDBLOCK: int = 10035
+constexpr val WSAENOTSOCK: int = 10038
+constexpr val WSAEMSGSIZE: int = 10040
+constexpr val WSAECONNRESET: int = 10054
+constexpr val WSAETIMEDOUT: int = 10060
+
+// WSASendMsg only reads the bytes despite the unqualified WSABUF pointer.
+struct WSABUF_VIEW(val len: uint32, val buf: view char*)
+struct WSACMSGHDR(var cmsg_len: usize, var cmsg_level: int, var cmsg_type: int)
+using LPFN_WSARECVMSG = extern "system" (uintptr, WSAMSG*, uint32*, void*, extern "system" (uint32, uint32, void*, uint32) -> void) -> int

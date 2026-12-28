@@ -8,4 +8,56 @@
 
 \end{draftclause}
 
+\begin{draftclause}{网络接口与本地端点}{lib.network.interface}
+
+\pnum 在 macOS、Linux 和 Windows 上，\code{std.network} 中的 \code{network\_interface.get\_interfaces()} 按未指定的顺序返回快照，包含系统报告的回环接口和未启用的接口。每一项提供名称、描述、索引、启用状态、回环标志和单播地址。最大传输单元（MTU）以字节为单位，无法取得时为零。无法取得链路层地址时返回空字节数组。快照持有自己的数据。名称和索引可能被复用，配置变化后应重新获取快照。
+
+\pnum \code{by\_name} 精确匹配系统名称，在 Windows 上使用友好名称。\code{by\_index} 接受任一地址族的非零索引。主索引优先使用 IPv4 索引，缺少时使用 IPv6 索引。找不到接口时抛出 \code{network\_error.interface\_not\_found}，系统查询失败时抛出 \code{network\_error.interface\_query\_failed}。
+
+\pnum \code{tcp.connect} 和 \code{tcp.connect\_async} 的整数目标端口范围为 \code{1..65535}（\code{remote\_port}）。\code{tcp.listen} 接受 \code{0..65535}（\code{local\_port}），零表示由系统分配端口。若无法静态确定端口是否合法，写作 \code{try tcp.connect(remote, raw)}，检查失败抛出 \code{network\_error.invalid\_port}。也可先用 \code{val p: remote\_port = try raw} 检查一次，再将 \code{p} 传给多次调用（\clause{except.checked}）。
+
+\pnum 在 \code{tcp.connect} 和 \code{tcp.connect\_async} 中，\code{local} 指定源地址或 \code{ip\_endpoint}。只指定地址时由系统分配源端口。指定端点时使用其中的端口，零同样表示请求可用端口。\code{via} 为每个候选连接指定接口，不影响系统解析器选择接口。两者均省略时由系统选择。
+
+\begin{lstlisting}[language=Jvav]
+val nic = network_interface.by_name(name)
+val listener = tcp.listen(ipv4.any(), 0, via: nic)
+val socket = tcp.connect(remote, 443, local: source, via: nic)
+val packets = udp_socket.bind(source, 0, via: nic)
+\end{lstlisting}
+
+\pnum \code{tcp.listen} 和 \code{std.network.udp} 中的 \code{udp\_socket.bind} 在本地地址和端口之外还接受 \code{via}。指定具体本地地址时，它须属于所选接口，且地址族须与套接字一致。\code{ipv4.any()} 和 \code{ipv6.any()} 分别表示相应地址族的通配地址。在 Windows 上，若 TCP 监听同时指定通配地址和 \code{via}，则绑定该接口上唯一匹配的单播地址。没有匹配项或存在多个候选地址时操作失败。可显式指定地址以消除歧义。
+
+\pnum 在连接或监听前应用绑定要求。绑定失败时不得去掉该要求重试。若没有候选项成功，类型化 TCP 操作抛出 \code{network\_error.connect\_failed} 或 \code{network\_error.listen\_failed}。UDP 返回已关闭的套接字，其 \code{error} 非零。所需套接字选项是否可用取决于宿主内核和权限。
+\end{draftclause}
+
+\begin{draftclause}{以太网帧与 IP 载荷}{lib.network.raw}
+
+\pnum \code{std.network.raw} 中的编解码操作处理内存中的字节。\code{ethernet\_frame} 包含以太网 II 帧头和载荷，不含前导码和帧校验序列。\code{icmpv4\_message} 不含 IPv4 头。编码时计算校验和，解码时验证校验和。
+
+\pnum 在桌面目标上，\code{raw\_ethernet\_socket.open(nic)} 要求指定已启用的非回环以太网接口。传给 \code{send\_frame} 的帧的源地址须与发送器的 \code{source} 相同。Windows 实现按需加载已安装的 Npcap 库。
+
+\pnum \code{raw\_ip\_socket.open} 接受用于 IPv4 的 \code{ip\_protocol.icmp} 或用于 IPv6 的 \code{ip\_protocol.icmpv6}。数值重载接受 1 至 254 的协议号和相应的地址族。显式指定 \code{via} 会限定出接口。\code{send\_to} 接受目的地址和 IP 头之后的字节。由宿主提供 IP 头。
+
+\pnum 使用数值协议号时，无须构造预定义的上层消息对象。例如，\code{raw\_ip\_socket.open(1)} 可通过 \code{send\_to} 直接发送 ICMPv4 字节。\code{internet\_checksum} 按网络字节序将输入分成 16 位字，采用回卷进位求和并对结果取反。若字节数为奇数，在末字节右侧补零。
+
+\pnum 静态操作 \code{raw\_ip\_socket.send\_packet} 接受 \code{ipv4\_packet}、\code{ipv6\_packet} 或按网络字节序表示的单个完整 IP 包。字节输入为 IPv4 时，头部校验和须有效。该操作从包头取得协议号及目的地址，并通过独立套接字发送。若指定 \code{via}，则使用该接口发送。标准库不检查包头中的源地址是否属于本机或所选接口，也不将套接字绑定到该地址。此操作保持调用方的缓冲区不变。宿主决定是否接受源地址，并可以重新计算部分字段或拒绝发送。在 macOS 上发送带自定义头的完整 IPv6 包会抛出 \code{network\_error.protocol\_not\_supported}。
+
+\pnum 操作受宿主权限和协议限制。发送成功仅表示本机已接受数据。最后一个引用释放时自动释放资源。可选的 \code{close()} 提前关闭所有引用共享的资源，成功时返回零。
+
+\pnum 在 \code{std.network.raw} 中，\code{vlan\_tag} 表示外层 VLAN 类型字段之后的标签控制信息、内层以太网类型及载荷。\code{arp\_packet} 表示以太网与 IPv4 之间的 ARP 请求或应答。\code{ipv4\_packet} 保留已填充的选项，解码时验证头部校验和。\code{ipv6\_packet} 将扩展头保留在载荷中。两种 IP 包编解码器都排除尾部链路填充，不执行分片重组。
+
+\pnum \code{receive\_type} 默认为零，表示仅发送以太网帧。指定非零以太网类型后，\code{receive\_frame()} 等待外层类型匹配且目的地址为本机接口的完整单播帧。IP 套接字的 \code{readable(timeout\_ms)} 最多等待指定的毫秒数。\code{receive\_from()} 阻塞接收并返回源地址与上层载荷。返回的字节有独立存储。同一套接字的读取与关闭操作须串行执行。
+
+\end{draftclause}
+
+\begin{draftclause}{QUIC 数据报与应用层客户端}{lib.network.clients}
+
+\pnum 实验性的 \code{quic\_connection} 在构造时接受 \code{datagrams: true}。握手完成且对端支持时，\code{send\_datagram} 将最多 1156 字节的载荷排队，等待后续刷新，并遵守对端的帧长限制。不可用或队列积压时返回假。丢失的数据报不重传。\code{receive\_datagram()} 取出一条已收到的消息，队列为空时返回空值。接收队列容纳 64 条消息，已满时丢弃新到的消息。
+
+\pnum 桌面目标的 \code{std.network} 下提供三个阻塞客户端。\code{mqtt.mqtt\_client} 支持 MQTT 3.1.1 的清洁会话和 QoS 0。\code{ftp.ftp\_client} 通过 EPSV 匿名下载二进制文件。\code{smtp.smtp\_client} 向中继提交一份包含邮件头的七位单收件人邮件。MQTT 和 SMTP 默认使用隐式 TLS。FTP 使用明文。同一连接上的调用须串行执行。
+
+\pnum \code{grpc.grpc\_client.unary} 使用 HTTP/2，双向各传递一条未压缩的序列化消息。应用负责 protobuf 编码。远端返回的调用错误带有非零状态码。完整读取的 HTTP/2 响应将尾部字段与初始头字段分开提供。
+
+\end{draftclause}
+
 \input{chapters/generated/network}

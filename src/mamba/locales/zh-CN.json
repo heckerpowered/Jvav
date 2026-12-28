@@ -19,6 +19,7 @@
     "requires_all_zero": "requires true 允许 $1 == 0，请在此操作前处理这种情况",
     "unknown_divisor": "requires true 允许所有输入，无法证明此处的除数非零",
     "contract_number": "应为绝对值至多 64 位的十进制整数",
+    "contract_failure": "仅普通 requires 条件可指定失败异常，且须指定无载荷枚举成员",
     "contract_operand": "应为至多 64 位的按值整数形参或有效的 result 操作数",
     "contract_function": "契约中只能调用支持符号求值且参数和返回值均为整数的 constexpr 函数",
     "contract_domain": "无法证明契约中的调用对到达此条件的所有输入都有定义",
@@ -988,5 +989,5 @@
     "invalid_intrinsic": "__fence 的实参必须是包含五个成员的枚举",
     "external_enum": "外部函数不能传递或返回枚举值",
     "qualified_name": "使用了全限定名 '$1'，建议在命名空间 '$3' 可见时使用短名 '$2'",
-    "reserved_identifier": "以 '__' 开头的标识符保留给实现指令"
+    "reserved_identifier": "以 '__' 开头的标识符保留给编译器指令和标准库内部实现"
 }

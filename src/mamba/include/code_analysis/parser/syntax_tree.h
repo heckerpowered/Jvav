@@ -340,6 +340,7 @@ namespace mamba {
         std::optional<contract_guard> guard{};
         bool when_result_true = false;
         bool safety = false;
+        source_span failure{};
 
         bool operator==(const comparison_contract& other) const {
             return safety == other.safety && postcondition == other.postcondition && left == other.left && operation == other.operation &&
@@ -910,6 +911,8 @@ namespace mamba {
         bool move_prefix = false;
         bool ref_prefix = false;
         bool simple_assignment_target = false;
+        // Plain try preserves the category and identity of its operand.
+        bool checked_prefix = false;
     };
 
     // Unevaluated expressions have their own postorder numbering. They must

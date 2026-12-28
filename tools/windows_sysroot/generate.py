@@ -309,7 +309,7 @@ def project(root, arch, symbols, overrides, skipped, *, wdk=False):
         if not identifier(name) or name.startswith("_") or node.storage_class == cindex.StorageClass.STATIC:
             continue
         if name in {"getaddrinfo", "freeaddrinfo"}:
-            skipped[name] = "provider-specific native_address"
+            skipped[name] = "typed declaration in headers/addrinfo.jvav"
             continue
         try:
             signature = overrides.get(name) or projection.function(node)

@@ -3,6 +3,8 @@ namespace std.network.dns.device
 
 import std.memory
 import std.system.posix
+import std.system.posix.types
+import std.system.posix.sys.socket
 import std.network.tcp.device
 
 /** Reports whether the transfer failed because a blocking socket operation timed out. */
@@ -12,15 +14,13 @@ fun dns_socket_timeout(error: int): bool = error == would_block
 fun dns_socket_truncated(error: int): bool = false
 
 private unsafe fun datagram_exchange(fd: uintptr, peer: span<byte>, response: span<byte>, query: span<view byte>, timeout_ms: int): isize {
-    // timeval consists of 64-bit seconds and a microsecond field. On little-endian Darwin
-    // the upper four bytes of the second slot are padding. All supported POSIX ABIs are 64-bit.
-    var interval: int64[2] = {(timeout_ms / 1000) as int64, (timeout_ms % 1000) as int64 * 1000}
+    var interval = timeval((timeout_ms / 1000) as int64, (timeout_ms % 1000) * 1000)
     unsafe {
         val ready = prepare_socket(fd)
         if (ready != 0) return -(ready as isize)
-        val value = &interval[0] as uintptr
-        var status = __syscall6(setsockopt_number, fd, socket_level, send_timeout_option, value, 16, 0)
-        if (status == 0) status = __syscall6(setsockopt_number, fd, socket_level, receive_timeout_option, value, 16, 0)
+        val value = &interval as uintptr
+        var status = __syscall6(setsockopt_number, fd, socket_level, send_timeout_option, value, sizeof(timeval), 0)
+        if (status == 0) status = __syscall6(setsockopt_number, fd, socket_level, receive_timeout_option, value, sizeof(timeval), 0)
         if (status == 0) status = __syscall3(connect_number, fd, peer.data as uintptr, peer.length)
         if (status < 0) return status
         val sent = __syscall6(sendto_number, fd, query.data as uintptr, query.length, send_flags, 0, 0)
@@ -32,8 +32,8 @@ private unsafe fun datagram_exchange(fd: uintptr, peer: span<byte>, response: sp
 
 /** Sends and receives a single datagram on a fresh connected socket. Returns a byte count or negative errno. */
 fun dns_datagram(peer: span<byte>, response: span<byte>, query: span<view byte>, timeout_ms: int): isize {
-    var family: usize = 2
-    if (peer.length == 28) family = inet6_family as usize
+    var family = AF_INET as usize
+    if (peer.length == 28) family = AF_INET6 as usize
     unsafe {
         val sock = __syscall3(socket_number, family, datagram_flags, 17)
         if (sock < 0) return sock

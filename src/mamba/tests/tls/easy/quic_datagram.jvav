@@ -5,14 +5,14 @@ import std.memory.buffer
 import std.cryptography
 import std.io
 
-private fun initial_ping(dst: byte[], src: byte[], number: usize, size: usize, token: byte[] = byte[](0)): byte[] {
+private fun initial_packet(dst: byte[], src: byte[], number: usize, size: usize, token: byte[] = byte[](0), frame: byte = 1): byte[] {
     val header = quic_output()
     quic_long_header(0xc3, 1, dst, src, 0).write(header)
     header.vector(token)
     header.number(16384 + size - header.size - 2, 2)
     header.number(number, 4)
     val payload = byte[](size - header.size - 16)
-    payload.writable[0] = 1
+    payload.writable[0] = frame
     return quic_keys.initial(dst, false).seal(header.bytes(), number, payload)
 }
 
@@ -45,19 +45,71 @@ private fun coalesced(server: h3_listener): int {
     val id = quic_cid()
     val src = quic_cid()
     val router = http_router()
-    server.receive(initial_ping(id, src, 0, 1199), "127.0.0.1", remote.port, router)
+    server.receive(initial_packet(id, src, 0, 1199), "127.0.0.1", remote.port, router)
     if (remote.readable(10)) return 1
     val datagram = quic_output()
-    val first = initial_ping(id, src, 0, 300)
+    val first = initial_packet(id, src, 0, 300)
     first.writable[299] = (first.bytes[299] as int ^ 1) as byte
     datagram.put(first)
-    datagram.put(initial_ping(quic_cid(), src, 4, 300))
-    datagram.put(initial_ping(id, src, 1, 300))
-    datagram.put(initial_ping(id, src, 2, 300))
+    datagram.put(initial_packet(quic_cid(), src, 4, 300))
+    datagram.put(initial_packet(id, src, 1, 300))
+    datagram.put(initial_packet(id, src, 2, 300))
     server.receive(datagram.bytes(), "127.0.0.1", remote.port, router, 2)
     if (!acknowledged(remote, id, src, 1, 1) || !acknowledged(remote, id, src, 2, 2) || remote.readable(10)) return 2
     discard remote.close()
     return 0
+}
+
+// RFC 9000 section 10.2. Keep the UDP listener open after closing one
+// connection. Late short packets addressed to its CID must not provoke a
+// stateless reset, including when their source port changed in transit.
+private fun late_datagrams(server: h3_listener, draining: bool): int {
+    val peer = udp_socket.bind("127.0.0.1", 0)
+    val other = udp_socket.bind("127.0.0.1", 0)
+    val router = http_router()
+    val id = quic_cid()
+    val src = quic_cid()
+    server.receive(initial_packet(id, src, 0, 1200), "127.0.0.1", peer.port, router)
+    val response = parse_quic(quic_input(receive(peer)))
+    if (response.level != 0 || !response.dst.fixed_time_equals(src)) return 57
+    // A peer close starts draining. A forbidden frame at Initial level
+    // makes the server initiate a close and keep its protected reply.
+    val kind: byte = draining ? 28 : 30
+    server.receive(initial_packet(id, src, 1, 1200, frame: kind), "127.0.0.1", peer.port, router)
+    val close = draining ? byte[](0) : receive(peer)
+    if (!server.update(false) || peer.readable(0)) return 58
+    val packet = byte[](1200)
+    packet.writable[0] = 67
+    packet.put(1, response.src.bytes)
+    server.receive(packet, "127.0.0.1", other.port, router)
+    if (other.readable(40)) return draining ? 60 : 59
+    for (var i = 1; i <= 5; i += 1) {
+        server.receive(packet, "127.0.0.1", peer.port, router)
+        if (!draining && (i == 1 || i == 2 || i == 4)) {
+            if (!receive(peer).fixed_time_equals(close)) return 61
+        } else if (peer.readable(10)) return 62
+    }
+    val small = copy_of(packet.bytes.subspan(0, 32))
+    for (var i = 0; i < 4; i += 1) server.receive(small, "127.0.0.1", peer.port, router)
+    if (peer.readable(20)) return 63
+    discard peer.close()
+    discard other.close()
+    return 0
+}
+
+private fun short_reset(server: h3_listener): bool {
+    val peer = udp_socket.bind("127.0.0.1", 0)
+    val router = http_router()
+    val data = byte[](29)
+    data.writable[0] = 67
+    data.put(1, quic_cid().bytes)
+    for (var n: usize = 21; n < 29; n += 1) {
+        server.receive(copy_of(data.bytes.subspan(0, n)), "127.0.0.1", peer.port, router)
+    }
+    if (peer.readable(30)) return false
+    server.receive(data, "127.0.0.1", peer.port, router)
+    val reset = receive(peer)
+    return reset.size() == 28 && (reset.bytes[0] as int & 192) == 64
 }
 
 // The small Initial containing ClientHello cannot supply enough credit
@@ -82,7 +134,7 @@ private fun amplification_credit(server: h3_listener): int {
     header.number(1, 4)
     val valid = quic_keys.initial(id, false).seal(header.bytes(), 1, crypto.bytes())
     if (valid.size() >= 400) return 6
-    val first = initial_ping(id, src, 0, 1200 - valid.size())
+    val first = initial_packet(id, src, 0, 1200 - valid.size())
     first.writable[first.size() - 1] ^= 1
     val datagram = quic_output()
     datagram.put(first)
@@ -107,14 +159,14 @@ private fun retry_token(server: h3_listener): int {
     server.require_retry = true
     // A stale NEW_TOKEN can cause one Retry, even with two Initials.
     val datagram = quic_output()
-    datagram.put(initial_ping(id, src, 0, 600, byte[](32)))
-    datagram.put(initial_ping(id, src, 1, 600, byte[](32)))
+    datagram.put(initial_packet(id, src, 0, 600, byte[](32)))
+    datagram.put(initial_packet(id, src, 1, 600, byte[](32)))
     server.receive(datagram.bytes(), "127.0.0.1", remote.port, router)
     val reply = receive(remote)
     val retry = quic_long_header.read(reply)
     if (retry.first < 240 || !retry.dst.fixed_time_equals(src) || remote.readable(10)) return 3
     val token = copy_of(reply.bytes.subspan(retry.payload, reply.size() - retry.payload - 16))
-    val second = initial_ping(retry.src, src, 2, 1200, token)
+    val second = initial_packet(retry.src, src, 2, 1200, token)
     // Retry binds the original port. The same offer from another port
     // must receive INVALID_TOKEN without consuming the connection slot.
     server.receive(second, "127.0.0.1", other.port, router)
@@ -171,6 +223,11 @@ fun main(): int {
     val identity = tls_server.from_ed25519_files("leaf.pem", "seed.bin")
     if (!amplification_limit(identity)) return 56
     val socket = udp_socket.bind("127.0.0.1", 0)
+    val closing = late_datagrams(h3_listener(socket, identity, 1), false)
+    if (closing != 0) return closing
+    val draining = late_datagrams(h3_listener(socket, identity, 1), true)
+    if (draining != 0) return draining
+    if (!short_reset(h3_listener(socket, identity, 1))) return 64
     val result = coalesced(h3_listener(socket, identity, 2))
     if (result != 0) return result
     val token = retry_token(h3_listener(socket, identity, 1))
@@ -179,6 +236,6 @@ fun main(): int {
     val credit = amplification_credit(h3_listener(socket, identity, 1))
     if (credit != 0) return credit
     discard socket.close()
-    println("QUIC IPv4/IPv6 no-fragment options, coalesced Initials, amplification bounds, destination IDs and Retry passed")
+    println("QUIC IPv4/IPv6 no-fragment options, coalesced Initials, amplification bounds, closing, draining, destination IDs and Retry passed")
     return 0
 }

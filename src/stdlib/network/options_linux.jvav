@@ -1,0 +1,18 @@
+// jvav:target linux
+namespace std.network.sockets.detail
+
+constexpr val keep_alive_option: int = 9 // SO_KEEPALIVE
+constexpr val broadcast_option: int = 6 // SO_BROADCAST
+constexpr val send_buffer_option: int = 7 // SO_SNDBUF
+constexpr val receive_buffer_option: int = 8 // SO_RCVBUF
+constexpr val ipv4_ttl_option: int = 2 // IP_TTL
+constexpr val ipv6_hops_option: int = 16 // IPV6_UNICAST_HOPS
+constexpr val ipv4_multicast_if: int = 32 // IP_MULTICAST_IF
+constexpr val ipv4_multicast_ttl: int = 33 // IP_MULTICAST_TTL
+constexpr val ipv4_join: int = 35 // IP_ADD_MEMBERSHIP
+constexpr val ipv4_leave: int = 36 // IP_DROP_MEMBERSHIP
+constexpr val ipv6_multicast_if: int = 17 // IPV6_MULTICAST_IF
+constexpr val ipv6_multicast_hops: int = 18 // IPV6_MULTICAST_HOPS
+constexpr val ipv6_join: int = 20 // IPV6_JOIN_GROUP
+constexpr val ipv6_leave: int = 21 // IPV6_LEAVE_GROUP
+constexpr val ipv4_multicast_ttl_size: int = 4

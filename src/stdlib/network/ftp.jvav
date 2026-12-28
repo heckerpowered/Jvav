@@ -1,0 +1,75 @@
+// jvav:target desktop
+namespace std.network.ftp
+
+import std.network
+import std.network.tcp
+import std.network.protocols.detail
+import std.memory
+import std.memory.buffer
+import std.text
+import std.text.ascii
+
+// RFC 2428. The host is always the control connection peer.
+private fun passive_port(text: string_view): int {
+    val start = text.index_of("(")
+    if (text.size() - start < 7) throw network_error.invalid_response
+    val separator = text[start + 1]
+    if (separator < 33 || separator > 126 || text[start + 2] != separator || text[start + 3] != separator) throw network_error.invalid_response
+    var port = 0
+    for (var i = start + 4; i + 1 < text.size(); i += 1) {
+        if (text[i] == separator && text[i + 1] == 41 && port != 0) return port
+        if (!is_digit(text[i] as int)) throw network_error.invalid_response
+        port = port * 10 + text[i] as int - 48
+        if (port > 65535) throw network_error.invalid_response
+    }
+    throw network_error.invalid_response
+}
+
+/** Blocking anonymous FTP client. Requires EPSV and binary mode. No TLS. */
+class ftp_client {
+    private val control: protocol_stream
+    private ftp_client(control: protocol_stream) { this.control = control }
+
+    static fun connect(host: string_view, port: int = 21): ftp_client {
+        val channel = protocol_stream.connect(host, port, false)
+        channel.reply().expect(220)
+        val login = channel.command("USER anonymous")
+        if (login.code == 331) channel.command("PASS anonymous@").expect(230)
+        else login.expect(230)
+        channel.command("TYPE I").expect(200)
+        return ftp_client(channel)
+    }
+
+    /** Download one file. A transfer failure ends the session to avoid stale replies. */
+    nodiscard fun download(path: string_view, limit: usize = 8388608): byte[] {
+        if (path.empty()) throw network_error.protocol_error
+        val command = "RETR " + string(path)
+        check_line(command)
+        try {
+            val peer = this.control.socket.remote_endpoint ?: throw network_error.closed
+            val passive = this.control.command("EPSV")
+            passive.expect(229)
+            val data = try tcp.connect(peer.address, passive_port(passive.text))
+            this.control.command(command).expect(125, 150)
+            val output = network_buffer.create(limit)
+            val block = byte[](16384)
+            while (true) {
+                val part = data.read_some(block.writable)
+                if (part.error != 0) this.control.fail(network_error.read_failed)
+                if (part.bytes == 0) break
+                if (!output.append(block.bytes.subspan(0, part.bytes))) this.control.fail(network_error.limit_exceeded)
+            }
+            if (data.close() != 0) this.control.fail(network_error.close_failed)
+            this.control.reply().expect(226, 250)
+            return output.bytes()
+        } catch (error: network_error) {
+            discard this.control.socket.close()
+            throw error
+        }
+    }
+
+    fun quit() {
+        this.control.command("QUIT").expect(221)
+        this.control.close()
+    }
+}

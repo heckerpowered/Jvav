@@ -173,8 +173,20 @@ fun http_equal(a: string_view, b: string_view): bool {
     return true
 }
 
+// Compile the HTTP token alphabet into two 64-bit membership masks.
+private consteval fun token_mask(base: int): uint64 {
+    var mask: uint64 = 0
+    for (var i = 0; i < 64; i += 1) {
+        val c = base + i
+        if (is_alnum(c) || c == 33 || (c >= 35 && c <= 39) || c == 42 || c == 43 || c == 45 || c == 46 || (c >= 94 && c <= 96) || c == 124 || c == 126) mask |= (1 as uint64) << i
+    }
+    return mask
+}
+
 fun http_token(c: int): bool {
-    return is_alnum(c) || c == 33 || (c >= 35 && c <= 39) || c == 42 || c == 43 || c == 45 || c == 46 || (c >= 94 && c <= 96) || c == 124 || c == 126
+    if (c < 0 || c >= 128) return false
+    val mask = c < 64 ? token_mask(0) : token_mask(64)
+    return ((mask >> (c & 63)) & 1) != 0
 }
 
 private fun valid_token(name: string_view): bool {

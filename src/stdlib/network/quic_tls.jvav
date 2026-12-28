@@ -36,6 +36,7 @@ private fun transport_parameters(c: quic_connection): byte[] {
     if (c.server != null) parameter(out, 8, c.receive_bidi)
     parameter(out, 9, c.receive_uni)
     parameter(out, 14, 4)
+    if (c.datagrams) parameter(out, 0x20, 65535)
     return out.bytes()
 }
 
@@ -137,13 +138,14 @@ private fun read_parameters(c: quic_connection, message: byte[]) {
                 val ipv6_peer = preferred_endpoint(current, v6, port6)
                 c.preferred = current.size() == 4 ? (ipv4_peer ?: ipv6_peer) : (ipv6_peer ?: ipv4_peer)
             }
-            else if (id == 1 || id >= 3 && id <= 11 || id == 14) {
+            else if (id == 1 || id >= 3 && id <= 11 || id == 14 || id == 0x20) {
                 val r = quic_input(bytes)
                 val n = r.integer()
                 if (r.remaining != 0 || (id == 3 && n < 1200) || (id == 10 && n > 20) || (id == 11 && n >= 16384) || (id == 14 && n < 2)) throw network_error.protocol_error
                 if ((id == 8 || id == 9) && n > 1152921504606846976) throw network_error.protocol_error
                 if (id == 1) limits.idle_ms = n
                 if (id == 3) limits.udp = n
+                if (id == 0x20) c.peer_datagram_limit = n
                 if (id == 4) limits.max_data = n
                 if (id == 5) limits.local = n
                 if (id == 6) limits.remote = n

@@ -141,6 +141,76 @@ private fun blocked_probe(rebinding: bool): bool {
     return plain.payload.bytes[0] == 27 && copy_of(plain.payload.bytes.subspan(1, 8)).fixed_time_equals(nonce)
 }
 
+// RFC 9002 section 6.2.2.1. The Initial carrying ClientHello was
+// acknowledged. Only 0-RTT data is still in flight, and the server
+// cannot finish validating the address without another datagram.
+private fun validation_probe(handshake_keys: bool): bool {
+    val socket = udp_socket.bind("127.0.0.1", 0)
+    val remote = udp_socket.bind("127.0.0.1", 0)
+    val id = quic_cid()
+    val c = quic_connection(socket, "127.0.0.1", remote.port, id, id, null, null)
+    c.recovery.sent(quic_flight(c.initial, hex_encoding.decode("06000100")), 0, 1200, 0)
+    c.initial.next = 1
+    c.recovery.sent(quic_flight(c.application, hex_encoding.decode("0f000000")), 0, 64, 1)
+    c.application.next = 1
+    val ack = quic_ack(0, 0)
+    ack.ranges.push_back(quic_ack_range(0, 0))
+    c.recovery.confirm(c.initial, ack, 20000, true, false, false)
+    if (handshake_keys) c.handshake.outbound = quic_keys.initial(id, true)
+    c.flush()
+    if (remote.readable(100)) return false
+    c.flush()
+    if (!remote.readable(500) || c.recovery.probe_count != 1 || c.application.next != 1) return false
+    val data = byte[](1472)
+    val received = remote.receive_from(data.writable)
+    if (received.error != 0 || received.truncated || (!handshake_keys && received.bytes < 1200)) return false
+    val header = parse_quic(quic_input(copy_of(data.bytes.subspan(0, received.bytes))))
+    if (header.level != (handshake_keys ? 1 : 0)) return false
+    val plain = quic_keys.initial(id, handshake_keys).open(header.packet, header.offset, handshake_keys ? 0 : 1)
+    return plain.payload.bytes[0] == 1 && !c.recovery.pending
+}
+
+// RFC 9002 section 7.7. Acknowledging a full initial window makes
+// room for two bursts. The scheduler may send only one per turn.
+private fun paced_batch(wire_ack: bool): bool {
+    val socket = udp_socket.bind("127.0.0.1", 0)
+    val remote = udp_socket.bind("127.0.0.1", 0)
+    if (!socket.is_open() || !remote.is_open()) return false
+    val id = quic_cid()
+    val c = quic_connection(socket, "127.0.0.1", remote.port, id, id, null, null)
+    val app = c.application
+    app.outbound = quic_keys.initial(id, false)
+    c.ready = true
+    c.max_data = 65536
+    c.max_stream_data = 65536
+    for (var i: usize = 0; i < 10; i += 1) {
+        c.recovery.sent(quic_flight(app, hex_encoding.decode("01")), i, 1200, 0)
+        app.next += 1
+    }
+    c.write(0, byte[](65536), true)
+    if (wire_ack) {
+        val keys = quic_keys.initial(id, true)
+        app.inbound = keys
+        val head = quic_output()
+        head.number(67, 1)
+        head.put(c.local_id)
+        head.number(0, 4)
+        val packet = keys.seal(head.bytes(), 0, hex_encoding.decode("0209000009"))
+        process_quic(c, parse_quic(quic_input(packet)), "127.0.0.1", remote.port)
+        if (c.recovery.bytes_in_flight != 0 || c.sent_data != 0) return false
+    } else {
+        // A one-microsecond RTT exposes refills within the send loop.
+        val ack = quic_ack(9, 0)
+        ack.ranges.push_back(quic_ack_range(0, 9))
+        c.recovery.confirm(app, ack, 1, false, true)
+        if (c.recovery.congestion_window != 24000) return false
+    }
+    c.flush()
+    discard socket.close()
+    discard remote.close()
+    return c.sent_data > 0 && c.recovery.bytes_in_flight <= 12000
+}
+
 private fun packet_limit(): bool {
     val socket = udp_socket.bind("127.0.0.1", 0)
     val remote = udp_socket.bind("127.0.0.1", 0)
@@ -449,6 +519,53 @@ private fun empty_destination(identity: tls_server): bool {
     return true
 }
 
+private fun credit_frame(remote: udp_socket, keys: quic_keys, number: usize, expected: string_view): bool {
+    if (!remote.readable(500)) return false
+    val data = byte[](1472)
+    val packet = remote.receive_from(data.writable)
+    if (packet.error != 0 || packet.truncated) return false
+    val h = parse_quic(quic_input(copy_of(data.bytes.subspan(0, packet.bytes))))
+    val opened = keys.open(h.packet, h.offset, number)
+    return opened.number == number && opened.payload.fixed_time_equals(hex_encoding.decode(expected))
+}
+
+// RFC 9000 sections 19.12 and 19.13. Alternate the limiting window
+// and run the scheduler twice to catch duplicate blocked notifications.
+private fun data_credit(): bool {
+    val socket = udp_socket.bind("127.0.0.1", 0)
+    val remote = udp_socket.bind("127.0.0.1", 0)
+    val id = quic_cid()
+    val c = quic_connection(socket, "127.0.0.1", remote.port, id, id, null, null)
+    val keys = quic_keys.initial(id, false)
+    c.application.outbound = keys
+    c.ready = true
+    c.max_stream_data = 1
+    c.write(0, hex_encoding.decode("aabbccdd"), true)
+    c.flush()
+    c.flush()
+    if (c.application.next != 1 || c.sent_data != 0 || !credit_frame(remote, keys, 0, "1400")) return false
+
+    c.max_data = 3
+    c.flush()
+    c.flush()
+    if (c.application.next != 3 || c.sent_data != 1) return false
+    if (!credit_frame(remote, keys, 1, "0e000001aa") || !credit_frame(remote, keys, 2, "150001")) return false
+
+    c.sender(0).maximum = 4
+    c.flush()
+    c.flush()
+    if (c.application.next != 5 || c.sent_data != 3) return false
+    if (!credit_frame(remote, keys, 3, "0e000102bbcc") || !credit_frame(remote, keys, 4, "1403")) return false
+
+    c.max_data = 4
+    c.flush()
+    c.flush()
+    if (c.application.next != 6 || c.sent_data != 4 || !credit_frame(remote, keys, 5, "0f000301dd")) return false
+    discard socket.close()
+    discard remote.close()
+    return true
+}
+
 // Grant one unidirectional stream at a time. Repeated scheduler turns
 // must not generate more STREAMS_BLOCKED for an unchanged limit.
 private fun critical_credit(): bool {
@@ -539,6 +656,12 @@ fun main(): int {
     if (!preferred_path()) return 47
     if (!cancellation(identity, false, 0x100, usize.max_value)) return 48
     if (!cancellation(identity, false, 0x21, usize.max_value) || !cancellation(identity, false, 0x109, usize.max_value)) return 49
+    if (!validation_probe(false) || !validation_probe(true)) return 50
+    if (!paced_batch(false)) return 51
+    if (!paced_batch(true)) return 52
+    if (!data_credit()) return 53
+    println("QUIC DATA_BLOCKED, STREAM_DATA_BLOCKED and resumed offsets passed")
+    println("QUIC pacing and batched ACK processing passed")
     println("QUIC key phases, token scope, encrypted transport errors, blocked PTO, dual-path validation and HTTP/3 cancellation passed")
     return 0
 }

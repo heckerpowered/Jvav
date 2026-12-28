@@ -11,7 +11,7 @@ import tempfile
 import time
 
 from verify import PKI, build, endpoint_options, process
-from udp_path import ECN_PATHS, udp_path
+from udp_path import ECN_PATHS, FLIGHT_PATHS, RETRY_PATHS, udp_path
 
 
 def interop(work, app, peer, flow=False, path=None):
@@ -21,7 +21,7 @@ def interop(work, app, peer, flow=False, path=None):
     if flow:
         env["JVAV_TEST_FLOW"] = "1"
     timeout = 200 if flow else 50
-    if path is not None:
+    if path is not None and (path not in FLIGHT_PATHS or path in RETRY_PATHS):
         env["JVAV_TEST_RETRY"] = "1"
     else:
         env.pop("JVAV_TEST_RETRY", None)
@@ -218,6 +218,8 @@ def main():
             from quic_ecn import check_ecn
             check_ecn(work, app)
             asyncio.run(check_aioquic(work, app, leaf))
+            for mode in FLIGHT_PATHS:
+                interop(work, app, peer, path=mode)
         hello_retry(work, app, peer)
         stream_credit(work, app, peer)
         alternatives(work, app, peer)

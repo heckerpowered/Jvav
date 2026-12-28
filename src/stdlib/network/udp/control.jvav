@@ -1,0 +1,6 @@
+// jvav:target desktop
+namespace std.network.udp.detail
+
+// The control message length excludes padding. The buffer passed to the
+// socket includes the trailing padding required by the target header.
+struct udp_traffic_class<Header>(var header: Header, var value: uint32)

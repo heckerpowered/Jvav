@@ -1,0 +1,33 @@
+// jvav:target windows
+namespace std.system.windows.iptypes
+
+import std.system.windows.winsock2
+
+// Only the common prefixes are used. Follow Next, never stride by sizeof.
+struct IP_ADAPTER_UNICAST_ADDRESS_PREFIX {
+    var Length: uint32
+    var Flags: uint32
+    var Next: IP_ADAPTER_UNICAST_ADDRESS_PREFIX*
+    var Address: SOCKET_ADDRESS
+}
+
+struct IP_ADAPTER_ADDRESSES_PREFIX {
+    var Length: uint32
+    var IfIndex: uint32
+    var Next: IP_ADAPTER_ADDRESSES_PREFIX*
+    var AdapterName: char*
+    var FirstUnicastAddress: IP_ADAPTER_UNICAST_ADDRESS_PREFIX*
+    var FirstAnycastAddress: void*
+    var FirstMulticastAddress: void*
+    var FirstDnsServerAddress: void*
+    var DnsSuffix: char16*
+    var Description: char16*
+    var FriendlyName: char16*
+    var PhysicalAddress: byte[8]
+    var PhysicalAddressLength: uint32
+    var Flags: uint32
+    var Mtu: uint32
+    var IfType: uint32
+    var OperStatus: uint32
+    var Ipv6IfIndex: uint32
+}

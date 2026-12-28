@@ -96,11 +96,17 @@ fun fetch(url: string_view): http_response {
 
 `http_protocol.automatic` is the default. Other values are `http1`, `http2` and `http3`. The protocol library presents decoded headers and a synthesized status line such as `HTTP/3.0 200 OK`. HTTP/2 and HTTP/3 carry a numeric status on the wire. Header case and order can change. Closing a partially read response cancels its stream. Redirects and decompression remain under caller control.
 
+When an HTTP/2 or HTTP/3 client sends `Expect: 100-continue` and waits to upload a body, the built-in listener sends an interim 100 response. It answers unsupported expectations with 417 and CONNECT requests with 501. The listener stops the unfinished upload on that stream and keeps the connection available for other requests.
+
 ### Reusing HTTP/2 and HTTP/3 connections
 
 Requests to one origin can share a connection on the calling scheduler. HTTP/2 waits for the peer's concurrent stream limit before opening a stream. HTTP/3 requests can share the handshake and wait for QUIC stream credit. The scheduler continues to process control frames while a pooled connection is idle. Calling `close_idle_connections()` sends GOAWAY on idle HTTP/2 and HTTP/3 sessions on that scheduler. A later HTTP/3 connection can still resume with a matching, unexpired session ticket. Changing the origin, alternate port or TLS policy prevents that ticket from being reused. A TLS HelloRetryRequest rules out early data for the current handshake. After requesting a different key share, a Jvav server issues a ticket for 1-RTT resumption only. QUIC Retry validates the network path and is separate from a TLS HelloRetryRequest.
 
-Call `await client.migrate_http3_async(target, address)` with a new local IP address to probe another path for an existing connection. The address family must match. Migration requires a confirmed handshake, a spare connection ID and permission from the peer. A false result means that the new path was not selected. A server can also advertise a preferred port on the connected IP. The client validates that path before switching and keeps the original authority. On supported platforms the UDP receiver reports ECN counts in acknowledgments. QUIC tests ECT(0) on each path and stops marking when feedback is missing or inconsistent. Larger transfers use padded PING probes before increasing the UDP payload above 1200 bytes.
+Call `await client.migrate_http3_async(target, address)` with a new local IP address to probe another path for an existing connection. The address family must match. Migration requires a confirmed handshake, a spare connection ID and permission from the peer. A false result means that the new path was not selected.
+
+A QUIC peer can advertise a preferred server address. The client prefers its current address family and can probe the other family on a separate socket. A change of IP requires a matching network scope (loopback, private or public). The client keeps the original authority and continues using the original path until the new path is validated. If validation times out, the original path stays in use.
+
+On supported platforms the UDP receiver reports ECN counts in acknowledgments. QUIC tests ECT(0) on each path and stops marking when feedback is missing or inconsistent. Larger transfers use padded PING probes before increasing the UDP payload above 1200 bytes.
 
 To require address validation before allocating connection state, call `server.require_quic_retry()` before `run_async`.
 
@@ -144,6 +150,8 @@ The built-in HTTP/1.1 listener accepts origin-form targets, one Host field, and 
 
 To coordinate shutdown, save the task returned by `run_async`, then call `await server.stop_async()` and await the saved task on the same scheduler. Stopping wakes the accept loop and interrupts idle reads. It waits for active handlers, writes and connection cleanup. A handler can signal a supervisor to stop the server. Awaiting shutdown inside that same handler would wait for itself.
 
+The HTTP/2 server announces shutdown with GOAWAY even on an idle connection. It waits up to one second for a PING acknowledgment so that requests already in transit can arrive. A second GOAWAY identifies the last accepted stream. The server allows another second for incomplete uploads and waits for dispatched handlers to finish. New streams beyond the final boundary are refused.
+
 ## Typed endpoints and asynchronous TCP
 
 Import `std.network`, `std.network.tcp`, `std.io`, `std.memory.buffer` and `std.concurrency.async` for the following operations.
@@ -170,6 +178,158 @@ val count = await pending
 ```
 
 A nonempty read can finish with fewer bytes than requested. A zero result on that read indicates EOF. For a fixed-size message use `await peer.read_exactly_async(buffer)`. If a `wait_for` deadline expires, the original task still owns the pending read and can be awaited again.
+
+## Socket options and multicast
+
+Import `std.network` for addresses, `std.network.tcp` for TCP and `std.network.udp` for datagrams. On macOS, Linux and Windows, each option property reads or updates the system socket shared by all references. For example, on a connected TCP socket:
+
+```jvav
+client.no_delay = true
+client.keep_alive = true
+client.receive_buffer_size = 65536
+val actual = client.receive_buffer_size
+```
+
+| Property | Meaning |
+| --- | --- |
+| `local_endpoint` | Read-only local address and assigned port of a TCP connection, listener or UDP socket. A wildcard binding can still have an unspecified address. |
+| `remote_endpoint` | Read-only peer address and port of a TCP connection. |
+| `no_delay`, `keep_alive` | Disable Nagle buffering or enable idle connection probes on TCP. |
+| `send_buffer_size`, `receive_buffer_size` | Positive TCP or UDP buffer sizes in bytes. Reading returns the size chosen by the system, which may differ from the request. |
+| `ttl` | IPv4 unicast TTL or IPv6 unicast hop limit from 1 through 255. |
+| `broadcast` | Permit IPv4 UDP broadcast. Use `ipv4.broadcast()` for the limited broadcast destination. |
+| `multicast_ttl` | Separate UDP multicast limit from 0 through 255. Zero keeps traffic local to the host. |
+| `multicast_interface` | Outgoing multicast interface. Null requests the bound interface or system default. |
+
+Endpoint queries return null when unavailable. Invalid option values and IPv6 broadcast access throw `network_error.invalid_socket_option`. Reading or writing options on closed sockets throws `network_error.closed`. A failed system option request throws `network_error.socket_option_failed`. A multicast interface lookup can also report `interface_query_failed` or `interface_not_found`.
+
+Use `nic.supports_multicast` to check the interface snapshot. Join a group to receive datagrams. Selecting the outgoing interface is a separate operation.
+
+```jvav
+val socket = udp_socket.bind(ipv4.any(), 0)
+val group = ipv4(239, 255, 0, 1)
+if (socket.error == 0 && socket.join_group(group, via: nic)) {
+    // Receive datagrams sent to the group at socket.port.
+    discard socket.leave_group(group, via: nic)
+}
+discard socket.close()
+```
+
+The group must match the socket family. Omit `via` to use the interface requested at bind time, or the system default if none was requested. An explicit interface cannot override a conflicting binding. IPv4 uses the first nonzero IPv4 address from the snapshot. IPv6 uses the interface index. Reuse the same snapshot when leaving. Closing the socket releases its memberships. Use `socket.multicast_interface = nic` for outgoing multicast, or assign null to restore the bound interface or system default.
+
+## Link addresses and packet bytes
+
+`network_interface.mac_address` still returns bytes of the original width. `ethernet_address` returns a `mac_address` only for six-octet addresses. `mac_address.parse("02:00:00:00:00:01")` also accepts consistent hyphens and uppercase digits. Invalid text throws `network_error.invalid_mac_address`.
+
+The codecs in `std.network.raw` work on bytes in memory. `ethernet_frame.decode` expects Ethernet II without a preamble or FCS and keeps padding in the payload. `icmpv4_message.decode` expects just the ICMPv4 message, verifies the checksum and preserves the type-specific fields in the body. Each decoder copies the payload and returns null on invalid framing. `encode()` returns a new byte array. These operations do not open a device or transmit packets.
+
+## Sending Ethernet frames and IP payloads
+
+On desktop targets, choose the layer that owns the header. The Ethernet sender takes a complete Ethernet II frame. For IP, `send_to` takes the destination and the bytes following the host-supplied IP header. The static `raw_ip_socket.send_packet` takes a complete IP packet. The host selects the route, constrained by `via` when specified.
+
+```jvav
+import std.network
+import std.network.raw
+import std.memory.buffer
+
+fun send_frame(nic: network_interface, destination: mac_address, payload: byte[]) {
+    val link = raw_ethernet_socket.open(nic)
+    val frame = ethernet_frame(destination, link.source, 0x88b5, payload)
+    link.send_frame(frame)
+}
+
+fun send_message(nic: network_interface, destination: ip_address, message: icmpv4_message) {
+    val ip = raw_ip_socket.open(ip_protocol.icmp, via: nic)
+    val payload = message.encode()
+    ip.send_to(destination, payload.bytes)
+}
+```
+
+Both senders release their resources automatically when the last reference goes away. An optional `close()` affects every alias and returns zero on success. A successful send means local acceptance only. A failed send throws. Neither operation waits for a reply.
+
+Ethernet requires an active non-loopback adapter with a six-byte address. The frame source must match `link.source`. Linux uses packet sockets, macOS uses BPF, and Windows loads an existing Npcap installation only when opening an Ethernet sender. Missing Npcap raises `network_error.driver_unavailable`.
+
+For IP, `ip_protocol.icmp` selects IPv4 and `ip_protocol.icmpv6` selects IPv6. The numeric overload accepts protocol numbers 1 through 254 with `ipv6` defaulting to false. Host permissions and protocol restrictions apply. macOS uses its restricted ICMPv4 datagram socket for requests such as echo. This socket adds no UDP header.
+
+### Handwritten ICMP and IP headers
+
+An ICMP message can be any byte buffer. Protocol number 1 identifies ICMPv4 in the IPv4 header. The message type, code, checksum and body are independent of the protocol selector. This example encodes a local echo request without using the message class or protocol enum.
+
+```jvav
+import std.network
+import std.network.raw
+import std.memory.buffer
+
+fun local_echo() {
+    val local = ipv4(127, 0, 0, 1)
+    val message = byte[](8)
+    message.clear()
+    message.writable[0] = 8
+    message.writable[7] = 1
+    val sum = internet_checksum(message.bytes)
+    message.writable[2] = (sum >> 8) as byte
+    message.writable[3] = sum as byte
+    val ip = raw_ip_socket.open(1)
+    ip.send_to(local, message.bytes)
+}
+```
+
+To choose the IPv4 header as well, replace the final two statements with `raw_ip_socket.send_packet(ipv4_packet(local, local, 1, message, ttl: 32))`. If you already have a complete packet in network byte order, pass `packet_bytes.bytes` directly. The byte overload requires the exact IP length and a valid IPv4 header checksum. The payload remains opaque to the library. An ICMPv6 checksum also needs the IPv6 pseudo-header.
+
+Each complete send opens a dedicated socket. Supply `via` to select the outgoing interface. The source address is taken from the packet header, and the host decides whether to accept it. The library does not check source address ownership or bind the socket to that address. Raw socket permissions and host restrictions apply, including to ICMP on macOS. Linux, macOS and Windows have IPv4 adapters. Linux and Windows request IPv6 header inclusion where available. macOS reports `protocol_not_supported` for complete IPv6 sends. The host can rewrite fields such as total length, identification and checksum. No Ethernet header is required.
+
+## Receiving frames and IP payloads
+
+`raw_ethernet_socket.open(nic)` retains its send-only default. Set `receive_type` to an outer EtherType to opt into local unicast reception. `receive_frame()` blocks until a matching, complete frame arrives. It skips outgoing, multicast, broadcast and truncated frames. A driver may remove VLAN tags or padding before delivery. No promiscuous mode is requested.
+
+```jvav
+import std.network
+import std.network.raw
+import std.memory.buffer
+
+fun next_tag(nic: network_interface): vlan_tag? {
+    val link = raw_ethernet_socket.open(nic, receive_type: 0x8100)
+    val frame = link.receive_frame()
+    return vlan_tag.decode(frame.payload.bytes)
+}
+
+fun next_message(ip: raw_ip_socket): ip_datagram? {
+    if (!ip.readable(1000)) return null
+    return ip.receive_from()
+}
+```
+
+The timeout is in milliseconds. Serialize reads and close operations. Each IP result owns its source address and payload. The host chooses which messages are delivered. Match a reply to the request in your protocol. For IPv4 the adapter removes the native header including options. IPv6 sockets supply the upper-layer payload directly.
+
+| In-memory codec | Input and result |
+| --- | --- |
+| `vlan_tag` | One tag following the outer EtherType, including priority, drop eligibility, VLAN ID 0–4094, inner EtherType and payload |
+| `arp_packet` | Ethernet/IPv4 request or reply, ignoring trailing padding |
+| `ipv4_packet` | Header with checksum and up to 40 bytes of padded options, followed by payload |
+| `ipv6_packet` | Base header and payload, including any extension headers, without jumbograms |
+
+The IP codecs operate on complete wire packets. Pass only the upper-layer bytes to `raw_ip_socket.send_to`. The codecs do not reassemble fragments.
+
+## Experimental QUIC datagrams
+
+The low-level `quic_connection` constructor accepts `datagrams: true` before the handshake. The [RFC 9221](https://www.rfc-editor.org/rfc/rfc9221.html) extension defaults to off. It applies to the transport only. HTTP/3 still uses its existing stream mapping.
+
+After negotiation, `send_datagram(bytes)` queues one message for `flush()`. It returns false before the handshake finishes, without peer support, or when the output queue has 64 pending frames. The payload limit is 1156 bytes and the encoded frame must fit the advertised peer limit. Oversize messages throw `network_error.limit_exceeded`. The transport accounts for congestion but never retransmits a lost datagram. Drive packet processing as usual and poll `receive_datagram()` for a message or null. At most 64 incoming messages are queued. No early datagrams are accepted.
+
+## Blocking application clients
+
+Each client owns its connection resources. Serialize operations and use the protocol shutdown method when the peer should receive a final command.
+
+| Import | Operation | Scope |
+| --- | --- | --- |
+| `std.network.mqtt` | `mqtt_client.connect(host, client_id)`, `subscribe(filter)`, `publish(topic, bytes)`, `receive()`, `disconnect()` | MQTT 3.1.1 clean session, QoS 0, no authentication or keepalive, 8 MiB remaining-length limit. Implicit TLS on port 8883 by default. |
+| `std.network.ftp` | `ftp_client.connect(host)`, `download(path)`, `quit()` | Anonymous plaintext FTP on port 21. Binary transfers with EPSV to the control peer only. Default download limit 8 MiB. |
+| `std.network.smtp` | `smtp_client.connect(host, client_name)`, `send(sender, recipient, message)`, `quit()` | Implicit TLS on port 465 by default. Requires a relay that accepts unauthenticated mail. Supply headers and body as a complete 7-bit message, at most 8 MiB and 998 bytes per line. |
+| `std.network.grpc` | `grpc_client().unary(target, bytes)` | [Unary gRPC over HTTP/2](https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md). Use a full `http_url` with the method path and supply serialized protobuf bytes. No compression, streaming or stub generation. |
+
+For plaintext MQTT and SMTP explicitly set both `port` and `secure: false`. No STARTTLS upgrade is attempted. Reconnect after a failed FTP transfer or SMTP transaction. Do not automatically repeat a submission after a lost final reply, since the relay might already have accepted it.
+
+The gRPC result carries `status`, `message`, `payload` and the original `response`. Check `is_success()` before decoding the payload. The HTTP client keeps HTTP/2 trailing fields separate on collected responses. Use `response.trailer(name)` to retrieve the first matching field.
 
 ## JSON and request bodies
 
@@ -223,7 +383,11 @@ fun fetch_pages(): string {
 }
 ```
 
-Each client manages separate HTTP/1.1, HTTP/2 and HTTP/3 caches. The default entry limit is eight per cache. The client checks expiration before reuse. While the scheduler runs, an HTTP/3 task also services acknowledgments, loss recovery and idle expiry. HTTP/1.1 has no background timer. Set `max_idle_connections` to zero or `idle_timeout` to a nonpositive duration to disable reuse. The separate `timeout` limits asynchronous waits. Calling `close_idle_connections()` closes the current idle set. Active requests can finish and return connections afterwards.
+Each client manages separate HTTP/1.1, HTTP/2 and HTTP/3 caches. The default entry limit is eight per cache. The client checks expiration before reuse. Set `max_idle_connections` to zero or `idle_timeout` to a nonpositive duration to disable reuse. The separate `timeout` limits asynchronous waits. Calling `close_idle_connections()` closes the current idle set. Active requests can finish and return connections afterwards.
+
+HTTP/2 and HTTP/3 connections belong to the thread that opened them. While the event loop runs, it processes idle control frames on its own connections and also handles QUIC loss recovery and idle expiry. A worker making synchronous requests services its own connections during calls. Keep related requests on the same thread to reuse a connection. HTTP/1.1 has no background timer.
+
+On macOS and Linux, asynchronous HTTP/3 reads wake when a datagram arrives. Streams on the same UDP socket share a readiness notification. A timer still advances loss recovery on active connections. A listener with no peers or retained close packets can sleep until input or shutdown. Windows and failed readiness registrations use the timer. With connection reuse disabled, the client signals QUIC closure after the final response or when the application closes its body stream.
 
 In HTTP/1.1 each request has exclusive use of its connection. Reuse requires a matching scheme, host, port and Host field. HTTPS also requires the same trusted roots, group, cipher suite and signature policy. The client follows HTTP/1.1 [persistence rules](https://www.rfc-editor.org/rfc/rfc9112.html#section-9.3) and always retires HTTP/1.0 connections. A response with `Connection: close`, a body delimited by connection closure, a framing error or extra bytes cannot be reused.
 

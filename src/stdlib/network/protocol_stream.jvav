@@ -1,0 +1,139 @@
+// jvav:target desktop
+namespace std.network.protocols.detail
+
+import std.network
+import std.network.tcp
+import std.memory
+import std.memory.buffer
+import std.text.encoding
+import std.text.ascii
+import std.text
+
+/** One blocking transport. A read may span several TCP segments or TLS records. */
+class protocol_stream {
+    val socket: tcp_socket
+    private val secure: tls_stream?
+    private mut var block = byte[](0)
+    private mut var offset: usize = 0
+
+    private protocol_stream(socket: tcp_socket, secure: tls_stream?) {
+        this.socket = socket
+        this.secure = secure
+    }
+
+    static fun connect(host: string_view, port: int, secure: bool): protocol_stream {
+        if (!secure) return protocol_stream(connect_tcp(host, port), null)
+        val stream = tls_client.connect(host, port)
+        return protocol_stream(stream.transport.socket, stream)
+    }
+
+    fun close() {
+        if (!this.socket.is_open()) return
+        if (this.secure != null) this.secure!!.close()
+        else if (this.socket.close() != 0) throw network_error.close_failed
+    }
+
+    fun fail(error: network_error) {
+        discard this.socket.close()
+        throw error
+    }
+
+    fun write(bytes: byte[]) {
+        if (!this.socket.is_open()) throw network_error.closed
+        if (this.secure != null) {
+            try { this.secure!!.write(bytes) }
+            catch (error: network_error) { this.fail(error) }
+        } else if (this.socket.write_all(bytes.bytes).error != 0) this.fail(network_error.write_failed)
+    }
+
+    private fun refill() {
+        if (!this.socket.is_open()) throw network_error.closed
+        if (this.offset < this.block.size()) return
+        if (this.secure != null) {
+            try { this.block = this.secure!!.read() }
+            catch (error: network_error) { this.fail(error) }
+        } else {
+            val data = byte[](8192)
+            val result = this.socket.read_some(data.writable)
+            if (result.error != 0) this.fail(network_error.read_failed)
+            this.block = copy_of(data.bytes.subspan(0, result.bytes))
+        }
+        this.offset = 0
+        if (this.block.size() == 0) this.fail(network_error.unexpected_eof)
+    }
+
+    fun read_byte(): byte {
+        this.refill()
+        val result = this.block.bytes[this.offset]
+        this.offset += 1
+        return result
+    }
+
+    fun read_exact(length: usize): byte[] {
+        val bytes = byte[](length)
+        var pos: usize = 0
+        while (pos < length) {
+            this.refill()
+            val available = this.block.size() - this.offset
+            val n = available < length - pos ? available : length - pos
+            bytes.put(pos, this.block.bytes.subspan(this.offset, n))
+            this.offset += n
+            pos += n
+        }
+        return bytes
+    }
+
+    private fun line(): string {
+        val data = byte[](4096)
+        var pos: usize = 0
+        while (true) {
+            val ch = this.read_byte()
+            if (ch == 13) {
+                if (this.read_byte() != 10) this.fail(network_error.protocol_error)
+                return http_field_text(data.bytes.subspan(0, pos))
+            }
+            if (ch == 10 || ch == 0) this.fail(network_error.protocol_error)
+            if (pos == data.size()) this.fail(network_error.limit_exceeded)
+            data.writable[pos] = ch
+            pos += 1
+        }
+    }
+
+    /** SMTP and FTP use a three-digit code with a hyphen on multiline replies. */
+    fun reply(): protocol_reply {
+        val first = this.line()
+        if (first.size() < 3) this.fail(network_error.invalid_response)
+        var code = 0
+        for (var i: usize = 0; i < 3; i += 1) {
+            if (!is_digit(first[i] as int)) this.fail(network_error.invalid_response)
+            code = code * 10 + first[i] as int - 48
+        }
+        if (first.size() == 3 || first[3] == 32) return protocol_reply(code, first)
+        if (first[3] != 45) this.fail(network_error.invalid_response)
+        for (var i = 0; i < 128; i += 1) {
+            val line = this.line()
+            if (line.size() >= 3 && line[0] == first[0] && line[1] == first[1] && line[2] == first[2] && (line.size() == 3 || line[3] == 32)) return protocol_reply(code, line)
+        }
+        discard this.socket.close()
+        throw network_error.limit_exceeded
+    }
+
+    fun command(text: string_view): protocol_reply {
+        check_line(text)
+        this.write(encode_utf8(string(text) + "\r\n"))
+        return this.reply()
+    }
+}
+
+class protocol_reply(val code: int, val text: string) {
+    fun expect(code: int, alternative: int = -1) {
+        if (this.code != code && this.code != alternative) throw network_error.invalid_response
+    }
+}
+
+fun check_line(text: string_view) {
+    if (text.size() > 510) throw network_error.limit_exceeded
+    for (var i: usize = 0; i < text.size(); i += 1) {
+        if (text[i] == 0 || text[i] == 10 || text[i] == 13) throw network_error.protocol_error
+    }
+}

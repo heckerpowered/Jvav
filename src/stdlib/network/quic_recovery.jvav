@@ -48,7 +48,7 @@ class quic_flight(val space: quic_space, val data: byte[], val mtu_probe: bool =
     // The sender emits one frame per packet, followed by optional padding.
     // ACK ranges are regenerated, and path validation owns its own retries.
     val eliciting: bool get() = this.data.bytes[0] != 2 && this.data.bytes[0] != 3
-    val repeatable: bool get() = !this.mtu_probe && this.eliciting && this.data.bytes[0] != 26 && this.data.bytes[0] != 27
+    val repeatable: bool get() = !this.mtu_probe && this.eliciting && this.data.bytes[0] != 26 && this.data.bytes[0] != 27 && this.data.bytes[0] != 0x30 && this.data.bytes[0] != 0x31
     private mut var accepted = false
     private mut var sender: quic_sender? = null
     mut var copies: usize = 0
@@ -121,6 +121,7 @@ class quic_recovery {
     private mut var smoothed: int64 = 333000
     private mut var variance: int64 = 166500
     private mut var backoff = 0
+    private mut var validation_started_us: int64 = -1
     private mut var first_loss: int64 = -1
     private mut var last_delivery: int64 = -1
     private mut var pacing_time: int64 = 0
@@ -186,6 +187,7 @@ class quic_recovery {
         if (marked) frame.space.ecn.sent()
         if (frame.eliciting) {
             frame.space.last_sent_us = now
+            if (frame.space.level != 2) this.validation_started_us = -1
             this.eliciting += 1
         }
         if (frame.mtu_probe) this.mtu.sent(number, now, this.smoothed, this.pto_us(true))
@@ -383,7 +385,7 @@ class quic_recovery {
 
     // One timer per path. Do not declare the whole flight lost when only
     // the acknowledgment might have gone missing.
-    fun probe(now: int64, confirmed: bool): quic_flight? {
+    fun probe(now: int64, confirmed: bool, validation: quic_space? = null): quic_flight? {
         var deadline = int64.max_value
         var candidate: quic_flight? = null
         for (packet in this.outstanding) {
@@ -396,13 +398,24 @@ class quic_recovery {
                 candidate = packet.frame
             }
         }
-        if (candidate == null || deadline > now) return null
-        if (!candidate!!.repeatable || candidate!!.delivered || candidate!!.data.size() > 1159) {
-            val ping = byte[](1)
-            ping.writable[0] = 1
-            return quic_flight(candidate!!.space, ping)
+        if (candidate == null) {
+            // RFC 9002 section 6.2.2.1. Even if 0-RTT packets are in
+            // flight, they cannot arm an application PTO before handshake
+            // confirmation. Start the client's validation timer instead.
+            if (validation == null || confirmed) return null
+            if (this.validation_started_us < 0) this.validation_started_us = now
+            if (now - this.validation_started_us < (this.pto_us(false) << this.backoff)) return null
+            return ping(validation!!)
         }
+        if (deadline > now) return null
+        if (!candidate!!.repeatable || candidate!!.delivered || candidate!!.data.size() > 1159) return ping(candidate!!.space)
         return candidate
+    }
+
+    private static fun ping(space: quic_space): quic_flight {
+        val data = byte[](1)
+        data.writable[0] = 1
+        return quic_flight(space, data)
     }
 
     // Carry undelivered frames onto a new path without importing RTT

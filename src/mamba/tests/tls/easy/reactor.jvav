@@ -15,7 +15,7 @@ async fun main(): awaitable<int> {
     for (var i = 0; i < 64; i += 1) {
         val accepting = listener.accept_async()
         if (!listener.is_open() || listener.close() == 0) return 1
-        val client = await tcp.connect_async(local, listener.port)
+        val client = await (try tcp.connect_async(local, listener.port))
         val peer = await accepting
         clients.push_back(client)
         peers.push_back(peer)
@@ -48,6 +48,6 @@ async fun main(): awaitable<int> {
         if ((await peers[idx].read_async(reply)) != 0) return 9
         if (peers[idx].close() != 0) return 10
     }
-    try { discard await tcp.connect_async(local, listener.port); return 11 } catch (network_error.connect_failed) {}
+    try { discard await (try tcp.connect_async(local, listener.port)); return 11 } catch (network_error.connect_failed) {}
     return 0
 }

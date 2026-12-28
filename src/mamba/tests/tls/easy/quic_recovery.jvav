@@ -103,6 +103,26 @@ private fun losses(): int {
     return 0
 }
 
+// RFC 9002 section 7.4. An ACK in this packet number space rules out
+// missing peer keys as a reason to disregard loss of a later packet.
+private fun loss_after_ack(): bool {
+    for (var level = 0; level < 3; level += 1) {
+        val space = quic_space(level)
+        val recovery = quic_recovery()
+        discard send(recovery, space, 0)
+        recovery.confirm(space, ack(0), 10000, true, true, false)
+        val missing = send(recovery, space, 11000)
+        discard send(recovery, space, 11100)
+        discard send(recovery, space, 11200)
+        discard send(recovery, space, 11300)
+        recovery.confirm(space, ack(4), 21300, true, true, false)
+        val retry = recovery.retry() ?: return false
+        if (retry != missing || recovery.bytes_in_flight != 2400 || recovery.congestion_window != 6000) return false
+        if (recovery.pending) return false
+    }
+    return true
+}
+
 private fun probes(): int {
     val recovery = quic_recovery()
     val app = quic_space(2)
@@ -117,6 +137,29 @@ private fun probes(): int {
     recovery.confirm(app, ack(1), 1034000, true, true)
     if (!original.delivered || recovery.bytes_in_flight != 0 || recovery.pending || recovery.probe_count != 0) return 24
     return 0
+}
+
+// No application PTO until confirmation. When only 0-RTT is in flight,
+// use the current handshake level and the non-application PTO duration.
+private fun validation_timer(): int {
+    val recovery = quic_recovery()
+    val app = quic_space(2)
+    val initial = quic_space(0)
+    val handshake = quic_space(1)
+    discard send(recovery, app, 0)
+    if (recovery.probe(3000000, false, initial) != null || recovery.probe(3998999, false, initial) != null) return 101
+    val first = recovery.probe(3999000, false, initial) ?: return 102
+    if (first.space != initial || first.data.bytes[0] != 1 || recovery.pending) return 103
+    recovery.sent(first, 0, 1200, 3999000)
+    initial.next = 1
+    recovery.sent_probe()
+    recovery.confirm(initial, ack(0), 4009000, true, false, false)
+    if (recovery.probe_count != 1 || recovery.probe(4009000, false, handshake) != null) return 104
+    if (recovery.probe(4068999, false, handshake) != null || recovery.probe(4069000, false) != null) return 105
+    val second = recovery.probe(4069000, false, handshake) ?: return 106
+    if (second.space != handshake || recovery.bytes_in_flight != 1200 || recovery.pending) return 107
+    val confirmed = recovery.probe(4069000, true) ?: return 108
+    return confirmed.space == app ? 0 : 109
 }
 
 private fun persistent(): int {
@@ -417,8 +460,11 @@ fun main(): int {
     if (b != 0) return b
     val c = losses()
     if (c != 0) return c
+    if (!loss_after_ack()) return 90
     val d = probes()
     if (d != 0) return d
+    val timer = validation_timer()
+    if (timer != 0) return timer
     val e = persistent()
     if (e != 0) return e
     val f = padding()

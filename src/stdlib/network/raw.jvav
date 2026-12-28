@@ -1,0 +1,203 @@
+// jvav:target network_values
+namespace std.network.raw
+
+import std.network
+import std.network.wire
+import std.memory
+import std.memory.buffer
+
+/** Ethernet II header and payload, without preamble or FCS. The payload includes any
+ * supplied padding. For tagged frames ether_type is the outer tag protocol identifier. */
+class ethernet_frame(val destination: mac_address, val source: mac_address, val ether_type: uint16, val payload: byte[]) {
+    /** Copies the payload. Returns null for truncated headers and IEEE 802.3 length fields. */
+    static fun decode(data: span<view byte>): ethernet_frame? {
+        if (data.length < 14) return null
+        val kind = data[12] as int * 256 + data[13] as int
+        if (kind < 1536) return null
+        val dst = mac_address.from_bytes(data.subspan(0, 6)) ?: return null
+        val src = mac_address.from_bytes(data.subspan(6, 6)) ?: return null
+        return ethernet_frame(dst, src, kind as uint16, copy_of(data.subspan(14, data.length - 14)))
+    }
+
+    /** Preserves payload bytes exactly. Does not add link padding or a checksum. */
+    fun encode(): byte[] {
+        if (this.ether_type < 1536) throw network_error.protocol_error
+        if (this.payload.size() > usize.max_value - 14) throw network_error.limit_exceeded
+        val result = byte[](14 + this.payload.size())
+        val out = result.writable
+        discard this.destination.write_to(out)
+        discard this.source.write_to(out.subspan(6, 6))
+        out[12] = (this.ether_type >> 8) as byte
+        out[13] = this.ether_type as byte
+        result.put(14, this.payload.bytes)
+        return result
+    }
+}
+
+/** Internet checksum over network-order bytes, zero-padding an odd final byte.
+ * Clear the checksum field before computing it. Store the result high byte first. */
+fun internet_checksum(data: span<view byte>): uint16 {
+    // Fold at each word so long messages never overflow the accumulator.
+    var sum = 0
+    for (var i: usize = 0; i < data.length; i += 2) {
+        sum += data[i] as int * 256
+        if (i + 1 < data.length) sum += data[i + 1] as int
+        sum = (sum & 65535) + (sum >> 16)
+    }
+    return (65535 - sum) as uint16
+}
+
+/** ICMPv4 message without the IPv4 header. Body starts immediately after the checksum
+ * and includes all type-specific fields. ICMPv6 requires a different checksum. */
+class icmpv4_message(val message_type: byte, val code: byte, val body: byte[]) {
+    /** Validates the common header and checksum and copies the body. Type-specific validation belongs to the caller. */
+    static fun decode(data: span<view byte>): icmpv4_message? {
+        if (data.length < 4 || data.length > 65515 || internet_checksum(data) != 0) return null
+        return icmpv4_message(data[0], data[1], copy_of(data.subspan(4, data.length - 4)))
+    }
+
+    /** Computes the checksum. The message must fit in IPv4 with a minimum 20-byte header. */
+    fun encode(): byte[] {
+        if (this.body.size() > 65511) throw network_error.limit_exceeded
+        val result = byte[](4 + this.body.size())
+        val out = result.writable
+        out[0] = this.message_type
+        out[1] = this.code
+        out[2] = 0
+        out[3] = 0
+        result.put(4, this.body.bytes)
+        val checksum = internet_checksum(result.bytes)
+        out[2] = (checksum >> 8) as byte
+        out[3] = checksum as byte
+        return result
+    }
+}
+
+/** One 802.1Q tag. The enclosing Ethernet frame carries the tag protocol identifier.
+ * VLAN 0 is a priority tag. VLAN 4095 is reserved. */
+class vlan_tag(val vlan_id: uint16, val ether_type: uint16, val payload: byte[], val priority: byte = 0, val drop_eligible: bool = false) {
+    static fun decode(data: span<view byte>): vlan_tag? {
+        var r = wire_reader(data, 0, data.length, true)
+        val flags = r.u16()
+        val kind = r.u16()
+        if (!r.ok || kind < 1536 || (flags & 4095) == 4095) return null
+        return vlan_tag((flags & 4095) as uint16, kind as uint16, copy_of(data.subspan(4, r.remaining())), (flags >> 13) as byte, (flags & 4096) != 0)
+    }
+
+    fun encode(): byte[] {
+        if (this.vlan_id >= 4095 || this.priority > 7 || this.ether_type < 1536) throw network_error.protocol_error
+        if (this.payload.size() > usize.max_value - 4) throw network_error.limit_exceeded
+        val bytes = byte[](4 + this.payload.size())
+        var w = wire_writer(bytes.writable, 0, true)
+        w.u16((this.priority as usize << 13) | (this.drop_eligible ? 4096 : 0) as usize | this.vlan_id as usize)
+        w.u16(this.ether_type as usize)
+        w.bytes(this.payload.bytes)
+        return bytes
+    }
+}
+
+/** ARP for Ethernet and IPv4. Decode ignores Ethernet padding. */
+class arp_packet(val operation: uint16, val sender_mac: mac_address, val sender_ip: ip_address, val target_mac: mac_address, val target_ip: ip_address) {
+    static fun decode(data: span<view byte>): arp_packet? {
+        if (data.length < 28) return null
+        var r = wire_reader(data, 0, 28, true)
+        if (r.u16() != 1 || r.u16() != 0x0800 || r.u8() != 6 || r.u8() != 4) return null
+        val op = r.u16()
+        if (op != 1 && op != 2) return null
+        val sender = mac_address.from_bytes(data.subspan(8, 6)) ?: return null
+        val target = mac_address.from_bytes(data.subspan(18, 6)) ?: return null
+        return arp_packet(op as uint16, sender, ip_address(copy_of(data.subspan(14, 4))), target, ip_address(copy_of(data.subspan(24, 4))))
+    }
+
+    /** Operation 1 requests an address, 2 replies. */
+    fun encode(): byte[] {
+        if (this.operation != 1 && this.operation != 2) throw network_error.protocol_error
+        if (this.sender_ip.packed.size() != 4 || this.target_ip.packed.size() != 4) throw network_error.invalid_host
+        val bytes = byte[](28)
+        var w = wire_writer(bytes.writable, 0, true)
+        w.u16(1)
+        w.u16(0x0800)
+        w.u8(6)
+        w.u8(4)
+        w.u16(this.operation as usize)
+        discard this.sender_mac.write_to(bytes.writable.subspan(8, 6))
+        bytes.put(14, this.sender_ip.packed.bytes)
+        discard this.target_mac.write_to(bytes.writable.subspan(18, 6))
+        bytes.put(24, this.target_ip.packed.bytes)
+        return bytes
+    }
+}
+
+/** IPv4 wire packet. Options include padding to a four-byte boundary.
+ * flags_offset holds the three flag bits and the 13-bit offset in eight-byte units. */
+class ipv4_packet(val source: ip_address, val destination: ip_address, val protocol: byte, val payload: byte[], val ttl: byte = 64, val traffic_class: byte = 0, val identification: uint16 = 0, val flags_offset: uint16 = 0, val options: byte[] = byte[](0)) {
+    /** Verifies the header checksum and excludes any trailing link padding. */
+    static fun decode(data: span<view byte>): ipv4_packet? {
+        if (data.length < 20 || (data[0] >> 4) != 4) return null
+        val header = (data[0] as usize & 15) * 4
+        var r = wire_reader(data, 2, data.length, true)
+        val length = r.u16()
+        if (header < 20 || header > length || length > data.length || internet_checksum(data.subspan(0, header)) != 0) return null
+        val id = r.u16()
+        val flags = r.u16()
+        if ((flags & 0x8000) != 0) return null
+        val src = ip_address(copy_of(data.subspan(12, 4)))
+        val dst = ip_address(copy_of(data.subspan(16, 4)))
+        return ipv4_packet(src, dst, data[9], copy_of(data.subspan(header, length - header)), data[8], data[1], id as uint16, flags as uint16, copy_of(data.subspan(20, header - 20)))
+    }
+
+    fun encode(): byte[] {
+        if (this.source.packed.size() != 4 || this.destination.packed.size() != 4) throw network_error.invalid_host
+        if (this.options.size() > 40 || this.options.size() % 4 != 0 || (this.flags_offset & 0x8000) != 0) throw network_error.protocol_error
+        val header = 20 + this.options.size()
+        if (this.payload.size() > 65535 - header) throw network_error.limit_exceeded
+        val bytes = byte[](header + this.payload.size())
+        var w = wire_writer(bytes.writable, 0, true)
+        w.u8(64 + header / 4)
+        w.u8(this.traffic_class as usize)
+        w.u16(bytes.size())
+        w.u16(this.identification as usize)
+        w.u16(this.flags_offset as usize)
+        w.u8(this.ttl as usize)
+        w.u8(this.protocol as usize)
+        w.u16(0)
+        w.bytes(this.source.packed.bytes)
+        w.bytes(this.destination.packed.bytes)
+        w.bytes(this.options.bytes)
+        val checksum = internet_checksum(bytes.bytes.subspan(0, header))
+        bytes.writable[10] = (checksum >> 8) as byte
+        bytes.writable[11] = checksum as byte
+        w.bytes(this.payload.bytes)
+        return bytes
+    }
+}
+
+/** IPv6 base header. Payload includes extension headers. Jumbograms are unsupported. */
+class ipv6_packet(val source: ip_address, val destination: ip_address, val next_header: byte, val payload: byte[], val hop_limit: byte = 64, val traffic_class: byte = 0, val flow_label: uint32 = 0) {
+    static fun decode(data: span<view byte>): ipv6_packet? {
+        if (data.length < 40 || (data[0] >> 4) != 6) return null
+        var r = wire_reader(data, 0, data.length, true)
+        val first = r.u32()
+        val length = r.u16()
+        if (length > data.length - 40 || (length == 0 && data[6] == 0)) return null
+        val src = ip_address(copy_of(data.subspan(8, 16)))
+        val dst = ip_address(copy_of(data.subspan(24, 16)))
+        return ipv6_packet(src, dst, data[6], copy_of(data.subspan(40, length)), data[7], (first >> 20) as byte, (first & 0xfffff) as uint32)
+    }
+
+    fun encode(): byte[] {
+        if (this.source.packed.size() != 16 || this.destination.packed.size() != 16) throw network_error.invalid_host
+        if (this.flow_label > 0xfffff || (this.payload.size() == 0 && this.next_header == 0)) throw network_error.protocol_error
+        if (this.payload.size() > 65535) throw network_error.limit_exceeded
+        val bytes = byte[](40 + this.payload.size())
+        var w = wire_writer(bytes.writable, 0, true)
+        w.u32(0x60000000 as usize | (this.traffic_class as usize << 20) | this.flow_label as usize)
+        w.u16(this.payload.size())
+        w.u8(this.next_header as usize)
+        w.u8(this.hop_limit as usize)
+        w.bytes(this.source.packed.bytes)
+        w.bytes(this.destination.packed.bytes)
+        w.bytes(this.payload.bytes)
+        return bytes
+    }
+}

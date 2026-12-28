@@ -1,45 +1,35 @@
 // jvav:target windows
 namespace std.network.host
 
-import std.network.tcp.device
+import std.memory.buffer
+import std.network.host.detail
 import std.system.windows
 import std.system.windows.kernel32
-
-// Native addrinfo on supported 64-bit targets. The two pointer fields differ in order.
-struct native_address {
-    var flags: int
-    var family: int
-    var kind: int
-    var protocol: int
-    var length: usize
-    var canonical: uint8*
-    var address: uint8*
-    var next: void*
-}
-
-extern "system" {
-    fun getaddrinfo(name: uint8*, service: void*, hints: native_address*, result: native_address**): int
-    fun freeaddrinfo(result: native_address*)
-}
-
-// The original entry point takes an aligned 64-bit tick count.
-unsafe fun GetSystemTimeAsFileTime(result: uint64*) {
-    unsafe { kernel32.GetSystemTimeAsFileTime(result as void* as FILETIME*) }
-}
+import std.system.windows.winsock2
+import std.system.windows.ws2tcpip
 
 fun unix_seconds(): int64 {
-    var ticks: uint64 = 0
-    unsafe { GetSystemTimeAsFileTime(&ticks) }
+    var value = FILETIME(0, 0)
+    unsafe { GetSystemTimeAsFileTime(&value) }
+    val ticks = (value.dwHighDateTime as uint64 << 32) | value.dwLowDateTime as uint64
     return (ticks / 10000000) as int64 - 11644473600
 }
 
-fun start_resolving(): bool {
-    var data: uint64[64] = {}
-    unsafe { return WSAStartup(0x0202, &data[0]) == 0 }
-}
-
-fun finish_resolving() {
-    unsafe { discard WSACleanup() }
+fun resolve_addresses(host: string_view, addresses: byte[]): usize {
+    val name = terminated_name(host)
+    var startup: uint64[64] = {}
+    var count: usize = 0
+    unsafe {
+        if (WSAStartup(0x0202, &startup[0]) != 0) return 0
+        var hints = ADDRINFOA(0, AF_UNSPEC, SOCK_STREAM, IPPROTO_TCP, 0, null, null, null)
+        var first: ADDRINFOA* = null
+        if (getaddrinfo(name.bytes.data as view void* as view char*, null, &hints, &first) == 0 && first != null) {
+            count = copy_addresses(first, addresses, AF_INET, AF_INET6)
+            freeaddrinfo(first)
+        }
+        discard WSACleanup()
+    }
+    return count
 }
 
 fun ca_bundle_path(): string_view = ""

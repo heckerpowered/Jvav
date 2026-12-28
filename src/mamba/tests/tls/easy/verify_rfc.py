@@ -13,7 +13,7 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 
-from udp_path import ECN_PATHS
+from udp_path import ECN_PATHS, FLIGHT_PATHS
 
 
 HERE = Path(__file__).resolve().parent
@@ -59,6 +59,27 @@ def counts(directory, impaired_runs):
     h2 = (directory / 'http2.log').read_text()
     results['h2_client_frames'] = int(re.search(r'(?m)^(\d+) independent HTTP/2 client frame sequences passed$', h2)[1])
     results['h3_client_frames'] = int(re.search(r'(?m)^(\d+) independent HTTP/3 client frame sequences passed$', output)[1])
+    results['h2_server_fields'] = int(re.search(r'(?m)^(\d+) additional HTTP/2 server field sequences passed$', h2)[1])
+    results['h3_wire_errors'] = int(re.search(r'(?m)^(\d+) HTTP/3 wire error codes passed$', output)[1])
+    results['h3_request_errors'] = int(re.search(r'(?m)^(\d+) HTTP/3 request errors,', output)[1])
+    if 'HTTP/2 unknown reset code, padded HEADERS and DATA, both windows and echo passed' not in h2:
+        raise RuntimeError('missing HTTP/2 reset and padding checks')
+    if 'HTTP/2 idle shutdown with first HEADERS in transit passed' not in h2:
+        raise RuntimeError('missing HTTP/2 idle connection shutdown check')
+    if 'QUIC DATA_BLOCKED, STREAM_DATA_BLOCKED and resumed offsets passed' not in output:
+        raise RuntimeError('missing QUIC connection and stream credit checks')
+    if 'HTTP/3 path routing and nonincreasing GOAWAY push IDs passed' not in output:
+        raise RuntimeError('missing HTTP/3 path and GOAWAY checks')
+    mixed = re.search(r'(?m)^libcurl HTTP/1\.1, HTTP/2 and HTTP/3 passed (\d+) echoes in parallel on one listener, reuse and shutdown$', output)
+    if not mixed or int(mixed[1]) < 33 or 'QUIC pacing and batched ACK processing passed' not in output:
+        raise RuntimeError('missing QUIC pacing or mixed protocol checks')
+    results['mixed_echoes'] = int(mixed[1])
+    for protocol in (2, 3):
+        checks = re.search(rf'(?m)^(\d+) HTTP/{protocol} open upload checks passed ', output)
+        if not checks or int(checks[1]) < 5:
+            raise RuntimeError(f'missing HTTP/{protocol} open request stream checks')
+        results[f'h{protocol}_open_uploads'] = int(checks[1])
+    results['quic_frame_types_per_level'] = int(re.search(r'QUIC passed (\d+) frame types at each of four encryption levels', output)[1])
     results['quic_handshake'] = int(re.search(r'QUIC transport parameters and TLS negotiation passed (\d+) cases', output)[1])
     hpack = re.search(r'HPACK passed (\d+) external blocks and (\d+) independently decoded Jvav blocks', output)
     results['hpack_external'], results['hpack_jvav'] = int(hpack[1]), int(hpack[2])
@@ -78,6 +99,11 @@ def counts(directory, impaired_runs):
     if set(variants) != expected or len(variants) != len(expected):
         raise RuntimeError('incomplete ECN path checks')
     results['ecn_paths'] = len(variants)
+    flights = re.findall(r'(?m)^QUIC (client|server) flight ([a-z-]+) passed,', output)
+    expected = {(role, mode) for role in ('client', 'server') for mode in FLIGHT_PATHS}
+    if set(flights) != expected or len(flights) != len(expected):
+        raise RuntimeError('incomplete QUIC flight checks')
+    results['flight_paths'] = len(flights)
     preferred = re.findall(r'(?m)^aioquic preferred address (\S+) to (\S+) (\w+),', output)
     hosts = ('127.0.0.1', '::1')
     expected = {(source, target, mode) for source in hosts for target in hosts for mode in ('migrate', 'retry', 'timeout')}

@@ -1,0 +1,14 @@
+// jvav:target windows
+namespace std.system.windows.minwinbase
+
+import std.system.windows
+
+/** Keep this record and its event alive until the operation completes.
+ * Offset and OffsetHigh share storage with the native Pointer member. */
+struct OVERLAPPED {
+    var Internal: uintptr
+    var InternalHigh: uintptr
+    var Offset: DWORD
+    var OffsetHigh: DWORD
+    var hEvent: HANDLE
+}
