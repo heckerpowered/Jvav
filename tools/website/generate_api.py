@@ -1,4 +1,4 @@
-"""Generate the offline API index from the sources bundled by Mamba."""
+"""Generate the public API reference from the sources bundled by Mamba."""
 
 import argparse
 import json
@@ -207,6 +207,80 @@ class Source:
                         yield from self.declarations(body + 1, end, name)
 
 
+# Some modules share declarations between library files without exposing a
+# supported application interface. Keep public OS bindings and intrinsics.
+IMPLEMENTATION_MODULES = {
+    'std.concurrency.atomic.representation', 'std.concurrency.completion',
+    'std.cryptography.storage', 'std.io.filesystem.syntax',
+    'std.network.host', 'std.network.tcp.events', 'std.network.worker',
+    'std.system.host', 'std.testing.runner', 'std.text.unicode.data',
+    'std.time.clock', 'std.ui.host',
+}
+
+# In mixed namespaces select the public entry points, including their members
+# and overloads. Platform adapters and protocol state machines live beside them.
+PUBLIC_ROOTS = {
+    'std.memory.pages': {'map_pages', 'try_map_pages', 'unmap_pages', 'page_bytes'},
+    'std.memory.resource': {'heap', 'try_allocate_bytes', 'allocation_starts_zeroed'},
+    'std.network': {
+        'dns', 'dns_answer', 'dns_record', 'host_name', 'ip_address', 'ip_addresses',
+        'ip_endpoint', 'ipv4', 'ipv6', 'network_error', 'network_interface',
+        'connect_tcp', 'connect_tcp_async', 'tcp', 'tcp_listener',
+        'http', 'https', 'http_url', 'https_url', 'url', 'url_builder',
+        'http_body_stream', 'http_client', 'http_protocol', 'http_request', 'http_response',
+        'http_stream_response', 'request_headers', 'send', 'send_async',
+        'http_context', 'http_router', 'http_server', 'http_server_error',
+        'server_request', 'server_response', 'listen_http', 'listen_https',
+        'certificates', 'tls_client', 'tls_listener', 'tls_options', 'tls_server', 'tls_stream',
+    },
+    'std.network.udp': {'udp_datagram', 'udp_socket'},
+    'std.system.command_line': {'arguments', 'argument_error'},
+    'std.system.dynamic_library': {'dynamic_library', 'library_error', 'library_symbol'},
+    'std.system.signal': {'signal_listener', 'signal_error', 'system_signal'},
+}
+
+IMPLEMENTATION_NAMES = {
+    'std.concurrency.thread': {'pool_item', 'pool_state'},
+    'std.io': {
+        'socket_transfer', 'wasm_radix_text', 'line_storage',
+        'device_print_buffer', 'file_print_buffer', 'memory_print_buffer', 'process_print_buffer',
+        'stream_print_buffer', 'tcp_print_buffer', 'drain_print_buffer', 'write_print_chunk',
+        'print_buffered', 'print_to_stream', 'print_unbuffered_nolock', 'print_one_nolock',
+    },
+    'std.io.file': {'mapped_file.mapping', 'output_file.owner', 'output_file.slot'},
+    'std.network': {'http_body_stream.http_body_stream', 'tls_stream.transport', 'tls_stream.state'},
+    'std.network.tcp': {
+        'tcp_socket.handle', 'tcp_socket.read_pending', 'tcp_socket.write_pending',
+        'tcp_listener.handle', 'tcp_listener.accept_pending',
+    },
+    'std.network.websocket': {'check_upgrade'},
+}
+
+
+def public_declarations(module, rows, modules):
+    if module in IMPLEMENTATION_MODULES or 'device' in module.split('.'):
+        return
+    roots = PUBLIC_ROOTS.get(module)
+    hidden = IMPLEMENTATION_NAMES.get(module, ())
+    for row in rows:
+        name, kind, signature, _, source = row[:5]
+        root = name.partition('.')[0]
+        if roots is not None and root not in roots:
+            continue
+        if name.startswith('jvav_') or root in hidden or name in hidden:
+            continue
+        if module == 'std.concurrency.thread' and source.startswith('concurrency/pool_'):
+            continue
+        # Expose file_info and file_kind under their public aliases, including
+        # the fields, methods and enumerators declared in the device layer.
+        if kind == 'using' and signature == f'using {name} = {module}.device.{name}':
+            for member in modules[module + '.device']:
+                if member[0].partition('.')[0] == name:
+                    yield member
+            continue
+        yield row
+
+
 def generate(root, output):
     library = root / 'src/stdlib'
     # Prefer the language server's wording when it has a translation for this exact comment.
@@ -224,15 +298,23 @@ def generate(root, output):
             if row[3] in translations:
                 row.append(translations[row[3]])
             records.append(row)
-    modules = {key: sorted(values, key=lambda r: r[0].casefold()) for key, values in sorted(modules.items()) if values}
-    if not modules:
+    write_index(modules, output)
+
+
+def write_index(modules, output):
+    public = {}
+    for module, rows in sorted(modules.items()):
+        entries = sorted(public_declarations(module, rows, modules), key=lambda r: r[0].casefold())
+        if entries:
+            public[module] = entries
+    if not public:
         raise ValueError('No API declarations found')
     output.parent.mkdir(parents=True, exist_ok=True)
     # One file works over file:// as well as HTTP. Keep platform bindings out of
     # the initial document and load them only on the reference page.
-    serialized = json.dumps(modules, ensure_ascii=False, separators=(',', ':\n'))
+    serialized = json.dumps(public, ensure_ascii=False, separators=(',', ':\n'))
     output.write_text('window.jvavLibrary = ' + serialized + ';\n', encoding='utf-8')
-    print(f'Generated {len(modules)} namespaces and {sum(map(len, modules.values()))} declarations in {output}')
+    print(f'Generated {len(public)} namespaces and {sum(map(len, public.values()))} declarations in {output}')
 
 
 if __name__ == '__main__':
