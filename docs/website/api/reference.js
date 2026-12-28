@@ -334,7 +334,7 @@
   const contracts = {
     'std.concurrency.coroutine':'lib.coroutine lib.generator', 'std.build.link':'lib.build.link',
     'std.collections':'lib.iterable', 'std.collections.sequence':'lib.iterable', 'std.text':'lib.search',
-    'std.format':'lib.format', 'std.io':'lib.stream lib.transfer lib.print', 'std.io.device':'lib.device',
+    'std.format':'lib.format', 'std.io':'lib.stream lib.transfer lib.print',
     'std.math':'lib.numbers', 'std.math.bit':'lib.bits', 'std.memory':'lib.span lib.bytes storage.safety',
     'std.memory.allocator':'lib.allocator', 'std.type_traits':'lib.type.traits', 'std.meta':'lib.meta',
     'std.network.tcp':'lib.tcp', 'std.concurrency.async':'lib.async', 'std.concurrency.atomic':'atomics.order atomics.values',
@@ -751,11 +751,6 @@
 
   function modulePage(module) {
     context(module);
-    if (module === 'std.network.tcp.device') {
-      const note = element('p', text('Low-level socket operations and platform constants. For connections, listeners and streams, see ', '这里列出底层套接字操作和平台常量。建立连接、监听端口和读写数据，请参阅 '));
-      note.append(moduleLink('std.network.tcp'), text('.', '。'));
-      results.append(note);
-    }
     const entries = Array.from(modules.get(module).values()).filter(g => !g.owner);
     directory(entries, moduleSections[module] || []);
     const children = Array.from(modules.keys()).filter(key => key.startsWith(module + '.'));
@@ -1051,6 +1046,19 @@
     input.focus();
     input.select();
   });
+  // Old device bookmarks now open the API that owns the operation.
+  const device = params.has('symbol')
+    ? params.get('symbol').match(/^(std\..+?)\.device\.(.+)$/)
+    : params.get('module')?.match(/^(std\..+)\.device$/);
+  if (device) {
+    if (device[1] === 'std.io.filesystem' && /^file_(info|kind)(\.|$)/.test(device[2])) {
+      params.set('symbol', device[1] + '.' + device[2]);
+    } else {
+      params.delete('symbol');
+      params.set('module', device[1]);
+    }
+    if (location.protocol !== 'file:') history.replaceState(null, '', '?' + params);
+  }
   input.value = params.get('q') || '';
   render(params);
 })();
