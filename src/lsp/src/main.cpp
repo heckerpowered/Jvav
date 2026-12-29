@@ -219,14 +219,16 @@ namespace jvav {
                 wake.notify_one();
             }
 
-            void enqueue(const json::object& request, bool immediate = false) {
+            enum class timing { keep_deadline, expedite_batch };
+
+            void enqueue(const json::object& request, timing when = timing::keep_deadline) {
                 std::lock_guard lock(mutex);
-                enqueue_locked(request, immediate);
+                enqueue_locked(request, when);
             }
 
             std::shared_ptr<const json::array> request_tokens(const revision& edit, const json::object& request) {
                 std::lock_guard lock(mutex);
-                if (!edit.tokens) enqueue_locked(request, true);
+                if (!edit.tokens) enqueue_locked(request, timing::expedite_batch);
                 return edit.tokens;
             }
 
@@ -288,9 +290,9 @@ namespace jvav {
             }
 
         private:
-            void enqueue_locked(const json::object& request, bool immediate) {
+            void enqueue_locked(const json::object& request, timing when) {
                 if (!pending) pending = batch{ {}, {}, clock::now() };
-                if (immediate) pending->due = clock::now();
+                if (when == timing::expedite_batch) pending->due = clock::now();
                 pending->requests.push_back(request);
                 wake.notify_one();
             }
@@ -499,8 +501,14 @@ namespace jvav {
                 // the prefix. An edit can introduce a previously absent name.
                 bool same_dependencies(const documents& sources) const {
                     return std::ranges::equal(sources, inputs, [&](const auto& a, const auto& b) {
-                        return a.first == b.first && (a.first == uri || (a.second.text() == b.second.text() &&
-                            a.second.index_only == b.second.index_only && a.second.signatures.target == b.second.signatures.target));
+                        const auto& [source_uri, current] = a;
+                        const auto& [saved_uri, saved] = b;
+                        if (source_uri != saved_uri) return false;
+                        if (source_uri == uri) return true;
+
+                        return current.text() == saved.text() &&
+                               current.index_only == saved.index_only &&
+                               current.signatures.target == saved.signatures.target;
                     });
                 }
             };
@@ -899,15 +907,20 @@ namespace jvav {
                 return analysis::needs_headers(catalog.sources) ? nullptr : &catalog;
             }
 
+            // An empty preview array leaves the request pending. An object
+            // already carries its own isIncomplete flag, even with no items.
+            static std::optional<json::value> preview_response(std::optional<json::value> items) {
+                if (!items || !items->is_array()) return items;
+                if (items->as_array().empty()) return std::nullopt;
+                return json::object{{"isIncomplete", true}, {"items", std::move(*items)}};
+            }
+
             std::optional<json::value> complete_from_catalog(const json::value& params) {
                 auto* catalog = current_catalog();
                 if (!catalog) return {};
                 if (const auto qualifier = analysis::preview_qualifier(typing->text(), params))
                     return catalog->preview->startup_members(catalog->sources, typing->uri, params, *qualifier, language);
-                auto items = catalog->preview->complete_startup(catalog->sources, typing->uri, params, language);
-                if (!items || !items->is_array()) return items;
-                if (items->as_array().empty()) return {};
-                return json::object{{"isIncomplete", true}, {"items", std::move(*items)}};
+                return preview_response(catalog->preview->complete_startup(catalog->sources, typing->uri, params, language));
             }
 
             std::optional<json::value> complete_pending(const json::value& params) {
@@ -917,12 +930,9 @@ namespace jvav {
                 auto matches = [&]() -> std::optional<json::value> {
                     if (!typing->choices) return {};
                     auto items = typing->choices->complete(params);
-                    if (!items || !typing->preview || (typing->preview_prefix.empty() && typing->choices->complete_members())) return items;
-                    if (items->is_array()) {
-                        if (items->as_array().empty()) return {};
-                        return json::object{{"isIncomplete", true}, {"items", std::move(*items)}};
-                    }
-                    return items;
+                    if (!items || !typing->preview) return items;
+                    if (typing->preview_prefix.empty() && typing->choices->complete_members()) return items;
+                    return preview_response(std::move(items));
                 };
                 if (auto items = matches()) return items;
 
@@ -1255,7 +1265,7 @@ namespace jvav {
                                 return;
                             }
                             if (cancels_stale_requests) {
-                                queue.enqueue(message, true);
+                                queue.enqueue(message, analysis_queue::timing::expedite_batch);
                                 return;
                             }
                         } else if (cancels_stale_requests && (name == "textDocument/signatureHelp" || name == "textDocument/hover") && typing->can_preview(params)) {
@@ -1268,7 +1278,7 @@ namespace jvav {
                             }
                             // Start the exact analysis now, but keep reading the
                             // next keystroke or completion request while it runs.
-                            queue.enqueue(message, true);
+                            queue.enqueue(message, analysis_queue::timing::expedite_batch);
                             return;
                         } else if (cancels_stale_requests && token_request(name) && !typing->edit->analyzed) {
                             if (auto tokens = queue.request_tokens(*typing->edit, message))

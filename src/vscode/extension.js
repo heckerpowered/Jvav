@@ -48,7 +48,7 @@ function completionMiddleware(getClient) {
 
     function discardPreview() {
         if (!preview) return;
-        clearTimeout(preview.expiry);
+        clearTimeout(preview.expiryTimer);
         preview.source.cancel();
         preview.source.dispose();
         preview = undefined;
@@ -84,12 +84,22 @@ function completionMiddleware(getClient) {
         if (member && !/\b[a-zA-Z_]\w*$/.test(before)) return;
         // A dot starts a distinct list. Only subsequent letters may advance
         // an outstanding member request to the newer cursor.
-        const extendsWord = earlier => !member && earlier && earlier.version + 1 === version && earlier.position.isEqual(start) && /[\w.]$/.test(before);
+        const extendsWord = earlier =>
+            !member && earlier && earlier.version + 1 === version &&
+            earlier.position.isEqual(start) && /[\w.]$/.test(before);
+
         const retrigger = previous?.uri === document.uri && extendsWord(previous);
         // The first provider call can still be waiting when the next letter
         // arrives. VS Code may not request another list until that call ends.
-        const following = pending?.document === document && (!pending.triggerCharacter || pending.triggerCharacter === '_' || pending.triggerCharacter === '.') && extendsWord(pending.latest ?? pending);
-        if (!member && !retrigger && !following && (/[\w.]$/.test(before) || !/[a-zA-Z]/.test(change.text))) return;
+        const following = pending?.document === document &&
+            (!pending.triggerCharacter || pending.triggerCharacter === '_' || pending.triggerCharacter === '.') &&
+            extendsWord(pending.latest ?? pending);
+
+        const continuing = retrigger || following;
+        if (!member && !continuing) {
+            if (/[\w.]$/.test(before) || !/[a-zA-Z]/.test(change.text)) return;
+        }
+
         const config = vscode.workspace.getConfiguration('editor', document);
         if (member) {
             if (config.get('suggestOnTriggerCharacters') === false) return;
@@ -98,13 +108,14 @@ function completionMiddleware(getClient) {
             if (quick !== true && quick?.other !== true && quick?.other !== 'on') return;
             if (config.get('quickSuggestionsDelay', 0) > 50) return;
         }
+
         const client = getClient();
         if (!client?.isRunning() || (pending?.document === document && pending.version === version)) return;
         const position = start.translate(0, 1);
         const source = new vscode.CancellationTokenSource();
         const kind = vscode.CompletionTriggerKind;
         const context = member ? { triggerKind: kind.TriggerCharacter, triggerCharacter: '.' }
-            : { triggerKind: retrigger || following ? kind.TriggerForIncompleteCompletions : kind.Invoke };
+            : { triggerKind: continuing ? kind.TriggerForIncompleteCompletions : kind.Invoke };
         const params = client.code2ProtocolConverter.asCompletionParams(document, position, context);
         const result = Promise.resolve(sent).then(async () => {
             if (source.token.isCancellationRequested || document.version !== version) return;
@@ -114,8 +125,21 @@ function completionMiddleware(getClient) {
         }).catch(() => undefined);
         // A busy editor can ask for the list several frames late. Retain at
         // most one exact match until the next edit, consumption or timeout.
-        preview = { document, version, position, member, source, result, expiry: setTimeout(discardPreview, 500) };
+        preview = { document, version, position, member, source, result, expiryTimer: setTimeout(discardPreview, 500) };
         if (following) pending.latest = { version, position, result };
+    }
+
+    // A preview belongs to exactly one document version and cursor. A dot
+    // requests members, while an underscore continues an identifier.
+    function takePreview(document, version, position, triggerCharacter) {
+        if (preview?.document !== document) return;
+        const matchesTrigger = preview.member ? triggerCharacter === '.' : !triggerCharacter || triggerCharacter === '_';
+        if (!matchesTrigger || preview.version !== version || !preview.position.isEqual(position)) return;
+
+        const ready = preview;
+        clearTimeout(ready.expiryTimer);
+        preview = undefined;
+        return ready;
     }
 
     // VS Code can cancel and reissue the same request while a project opens.
@@ -123,17 +147,11 @@ function completionMiddleware(getClient) {
         if (token.isCancellationRequested) return;
         const version = document.version;
         const { triggerKind, triggerCharacter } = context;
-        if (!pending || pending.document !== document || pending.version !== version || !pending.position.isEqual(position) ||
-            pending.triggerKind !== triggerKind || pending.triggerCharacter !== triggerCharacter) {
-            // VS Code can immediately retrigger a list first requested for a
-            // shorter prefix. The server uses the same identifier lookup for
-            // both requests, including an underscore inside the word.
-            const ready = preview?.document === document && (preview.member ? triggerCharacter === '.' : !triggerCharacter || triggerCharacter === '_') &&
-                preview.version === version && preview.position.isEqual(position) ? preview : undefined;
-            if (ready) {
-                clearTimeout(ready.expiry);
-                preview = undefined;
-            }
+        const sameRequest = pending && pending.document === document &&
+            pending.version === version && pending.position.isEqual(position) &&
+            pending.triggerKind === triggerKind && pending.triggerCharacter === triggerCharacter;
+        if (!sameRequest) {
+            const ready = takePreview(document, version, position, triggerCharacter);
             const source = ready?.source ?? new vscode.CancellationTokenSource();
             const request = { document, version, position, triggerKind, triggerCharacter, source, readers: 0 };
             pending = request;
@@ -151,16 +169,16 @@ function completionMiddleware(getClient) {
                 return { items, version: current.version, position: current.position };
             }).finally(() => {
                 if (pending === request) pending = undefined;
-                clearTimeout(request.cancel);
+                clearTimeout(request.cancelTimer);
                 source.dispose();
             });
         }
         const request = pending;
-        clearTimeout(request.cancel);
+        clearTimeout(request.cancelTimer);
         request.readers++;
         const listener = token.onCancellationRequested(() => {
             if (--request.readers) return;
-            request.cancel = setTimeout(() => {
+            request.cancelTimer = setTimeout(() => {
                 if (pending === request) pending = undefined;
                 request.source.cancel();
             }, 0);
@@ -695,7 +713,9 @@ async function activate(context) {
                     if (!item.defines) continue;
                     for (const file of item.sources) definitions.set(vscode.Uri.file(file).toString(), item.defines);
                 }
+                // Keep the workspace scan for standalone projects after applying defines.
                 if (!plan.packages.length && !plan.missing.length) continue;
+
                 const members = [];
                 for (const file of [...plan.sources, ...plan.packages.flatMap(item => item.sources)]) {
                     if (!file.endsWith('.jvav')) continue;
