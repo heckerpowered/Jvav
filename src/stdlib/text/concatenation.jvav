@@ -17,7 +17,7 @@ private inline fun append_utf8(dst: span<byte>, start: usize, text: string_view)
 private inline fun append_bytes(dst: span<byte>, start: usize, bytes: span<view byte>): usize {
     if (bytes.length != 0) unsafe {
         val out = dst.subspan(start, bytes.length)
-        copy_bytes(out.data, bytes.data, bytes.length)
+        copy_string_fragment(out.data, bytes.data, bytes.length)
     }
     return start + bytes.length
 }
@@ -26,21 +26,34 @@ private inline fun append_bytes(dst: span<byte>, start: usize, bytes: span<view 
 fun join<A>(fields: vector<string, A>, separator: string_view): string {
     val n = fields.size()
     if (n == 0) return ""
-    var size: usize = 0
+    if (n == 1) return fields[0]
+    if (separator.size() != 0 && n - 1 > usize.max_value / separator.size()) string_size_overflow()
+    var size = (n - 1) * separator.size()
     for (var i: usize = 0; i < n; i += 1) {
-        if (i != 0) size = checked_sum(size, separator.size())
         size = checked_sum(size, fields[i].size())
     }
     if (size == 0) return ""
     // Owning fields already contain UTF-8. Check the separator only when used.
-    if (n > 1 && !is_valid_utf8(separator.as_bytes())) throw encoding_error.invalid_unicode
+    val bytes = separator.as_bytes()
+    if (!is_valid_utf8(bytes)) throw encoding_error.invalid_unicode
     var result = ""
     unsafe {
         val out = span<byte>(allocate_string_storage(size, &result), size)
-        var pos: usize = 0
-        for (var i: usize = 0; i < n; i += 1) {
-            if (i != 0) pos = append_utf8(out, pos, separator)
-            pos = append_utf8(out, pos, fields[i])
+        var pos = append_utf8(out, 0, fields[0])
+        if (bytes.length == 0) {
+            for (var i: usize = 1; i < n; i += 1) pos = append_utf8(out, pos, fields[i])
+        } else if (bytes.length == 1) {
+            val delimiter = bytes[0]
+            for (var i: usize = 1; i < n; i += 1) {
+                if (pos >= size) fastfail()
+                out[pos] = delimiter
+                pos = append_utf8(out, pos + 1, fields[i])
+            }
+        } else {
+            for (var i: usize = 1; i < n; i += 1) {
+                pos = append_bytes(out, pos, bytes)
+                pos = append_utf8(out, pos, fields[i])
+            }
         }
         if (pos != size) fastfail()
     }
@@ -92,49 +105,54 @@ inline fun replace(text: string_view, pattern: string_view, replacement: string_
     val length = text.size()
     val first = find(text, pattern)
     if (first == length) return decode_utf8(text.as_bytes())
-    if (pattern.size() == 1 && pattern[0] < 128 && length >= 32 && is_valid_utf8(text.as_bytes()) && is_valid_utf8(replacement.as_bytes()))
+    if (pattern.size() == 1 && pattern[0] < 128 && length >= 32 &&
+        is_valid_utf8(text.as_bytes()) && is_valid_utf8(replacement.as_bytes())) {
         return replace_ascii(text.as_bytes(), pattern[0] as byte, replacement.as_bytes())
+    }
+
     // The sizing pass also supplies offsets for the copy pass. Once the
     // bounded cache fills or an offset no longer fits, resume searching.
     var hits: uint16[128] = {}
     val positions = span<uint16>(hits)
-    var saved: usize = 0
-    var size = length
+    var cached_count: usize = 0
+    var output_size = length
     if (pattern.size() != replacement.size()) {
         var match_at = first
         while (match_at != length) {
-            size = checked_sum(size - pattern.size(), replacement.size())
+            output_size = checked_sum(output_size - pattern.size(), replacement.size())
             val next = match_at + pattern.size()
             match_at = next + find(text.slice(next, length), pattern)
-            val slot = saved
+            val slot = cached_count
             if (slot < positions.length && match_at <= uint16.max_value) {
                 positions[slot] = match_at as uint16
-                saved += 1
+                cached_count += 1
             }
         }
     }
-    if (size == 0) return ""
+    if (output_size == 0) return ""
+
     var result = ""
     unsafe {
-        val out = span<byte>(allocate_string_storage(size, &result), size)
-        var start: usize = 0
-        var pos: usize = 0
+        val out = span<byte>(allocate_string_storage(output_size, &result), output_size)
+        var read_pos: usize = 0
+        var write_pos: usize = 0
         val bytes = text.as_bytes()
-        var index: usize = 0
+        var cache_index: usize = 0
         var match_at = first
         while (match_at != length) {
-            pos = append_bytes(out, pos, bytes.subspan(start, match_at - start))
-            pos = append_utf8(out, pos, replacement)
-            start = match_at + pattern.size()
-            val slot = index
-            if (slot < saved && slot < positions.length) {
+            write_pos = append_bytes(out, write_pos, bytes.subspan(read_pos, match_at - read_pos))
+            write_pos = append_utf8(out, write_pos, replacement)
+            read_pos = match_at + pattern.size()
+
+            val slot = cache_index
+            if (slot < cached_count && slot < positions.length) {
                 match_at = positions[slot] as usize
-                index += 1
-            } else match_at = start + find(text.slice(start, length), pattern)
+                cache_index += 1
+            } else match_at = read_pos + find(text.slice(read_pos, length), pattern)
         }
-        pos = append_bytes(out, pos, bytes.subspan(start, length - start))
-        if (pos != size) fastfail()
-        if (!is_valid_utf8(span<view byte>(out.data, size))) throw encoding_error.invalid_unicode
+        write_pos = append_bytes(out, write_pos, bytes.subspan(read_pos, length - read_pos))
+        if (write_pos != output_size) fastfail()
+        if (!is_valid_utf8(span<view byte>(out.data, output_size))) throw encoding_error.invalid_unicode
     }
     return result
 }

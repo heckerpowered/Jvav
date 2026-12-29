@@ -1,5 +1,21 @@
 namespace std.text
 
+private inline noalloc constexpr fun matches_edge(text: string_view, pattern: string_view, tail: bool): bool {
+    val count = pattern.size()
+    val size = text.size()
+    if (count > size) return false
+    val first = tail ? size - count : 0 as usize
+    if (!text.is_boundary(tail ? first : count)) return false
+    if (count > 8) return text.slice(first, first + count) == pattern
+    var difference = 0
+    for (var i: usize = 0; i < pattern.size(); i += 1) {
+        val index = first + i
+        if (index >= text.size()) return false
+        difference |= (text[index] as int) ^ (pattern[i] as int)
+    }
+    return difference == 0
+}
+
 /**
  * Returns `true` if the text begins with the specified prefix. An empty prefix always matches.
  *
@@ -7,8 +23,12 @@ namespace std.text
  * exactly.
  */
 inline noalloc constexpr fun starts_with<Text, Prefix>(text: Text, prefix: Prefix): bool {
-    val end = prefix.size()
-    return text.is_boundary(end) && text.slice(0, end) == prefix
+    if constexpr ((typeof(Text) == typeof(string) || typeof(Text) == typeof(string_view)) && (typeof(Prefix) == typeof(string) || typeof(Prefix) == typeof(string_view))) {
+        return matches_edge(text, prefix, false)
+    } else {
+        val end = prefix.size()
+        return text.is_boundary(end) && text.slice(0, end) == prefix
+    }
 }
 
 /**
@@ -17,11 +37,15 @@ inline noalloc constexpr fun starts_with<Text, Prefix>(text: Text, prefix: Prefi
  * Both inputs must use the same encoding. Matching is exact and case-sensitive.
  */
 inline noalloc constexpr fun ends_with<Text, Suffix>(text: Text, suffix: Suffix): bool {
-    val size = text.size()
-    val count = suffix.size()
-    if (count > size) return false
-    val first = size - count
-    return text.is_boundary(first) && text.slice(first, size) == suffix
+    if constexpr ((typeof(Text) == typeof(string) || typeof(Text) == typeof(string_view)) && (typeof(Suffix) == typeof(string) || typeof(Suffix) == typeof(string_view))) {
+        return matches_edge(text, suffix, true)
+    } else {
+        val size = text.size()
+        val count = suffix.size()
+        if (count > size) return false
+        val first = size - count
+        return text.is_boundary(first) && text.slice(first, size) == suffix
+    }
 }
 
 private inline noalloc constexpr fun find_utf8(text: string_view, pattern: string_view): usize {

@@ -1,5 +1,7 @@
 import std.detail.native
 import std.memory
+import std.concurrency.atomic
+import std.runtime
 
 // Transfer one owned handle to std.io.buffer. Recycled storage must not
 // expose bytes from an earlier allocation.
@@ -30,5 +32,68 @@ unsafe noexcept fun jvav_try_string_storage(capacity: usize, result: object_head
         if (owner == null) return null
         *result = owner
         return payload(owner)
+    }
+}
+
+// Mix two independent words per step. Overlap the final block if
+// necessary. No load crosses the end of the key.
+private inline noexcept fun hash_string_bytes(data: span<view byte>): usize {
+    val n = data.length
+    var hash: uint64 = n as uint64
+    if (n >= 8 && n <= 16) {
+        unsafe {
+            hash ^= read_unaligned<uint64>(data.data) * (0x9e3779b97f4a7c15 as uint64)
+            hash += read_unaligned<uint64>(&data[n - 8])
+        }
+    } else if (n >= 4 && n < 8) {
+        unsafe {
+            hash ^= read_unaligned<uint32>(data.data) as uint64 << 32
+            hash += read_unaligned<uint32>(&data[n - 4]) as uint64
+        }
+    } else if (n < 4) {
+        hash = 0
+        for (var i: usize = 0; i < n; i += 1) hash = hash * 31 + data[i]
+    } else {
+        var left = n as uint64
+        var right = ~left
+        var cursor: usize = 0
+        unsafe {
+            while (cursor < n - 16) {
+                val x = read_unaligned<uint64>(&data[cursor])
+                val y = read_unaligned<uint64>(&data[cursor + 8])
+                left = ((left << 29) | (left >> 35)) + (x * (0x9e3779b97f4a7c15 as uint64))
+                right = ((right << 31) | (right >> 33)) + (y * (0x94d049bb133111eb as uint64))
+                cursor += 16
+            }
+            left = (left ^ read_unaligned<uint64>(&data[n - 16])) * (0x9e3779b97f4a7c15 as uint64)
+            right = (right ^ read_unaligned<uint64>(&data[n - 8])) * (0x94d049bb133111eb as uint64)
+        }
+        hash = left ^ ((right << 27) | (right >> 37))
+    }
+    val mixed = (hash ^ (hash >> 30)) * (0xbf58476d1ce4e5b9 as uint64)
+    return (mixed ^ (mixed >> 32)) as usize
+}
+
+// The payload starts just past its owner. Literals and heap strings
+// start with a zero hash, but literals have no allocation size and
+// must never be written. Concurrent misses store the same value.
+// A zero hash just causes a recomputation. A table needing more than
+// 32 bits for its index always computes the full hash.
+unsafe noexcept fun jvav_string_bucket_hash(data: view byte*, length: usize, mask: usize): usize {
+    if (length == 0) return 0
+    unsafe {
+        val text = span<view byte>(data, length)
+        if constexpr (alignof(usize) == 8) {
+            val header = (data as uintptr - sizeof(extended_header)) as extended_header*
+            if (mask <= 0xffffffff) {
+                val prefix = header as void* as string_hash_prefix*
+                val bits = __atomic_load(&prefix.key_hash, memory_order.relaxed)
+                if (bits != 0) return bits as usize
+                val computed = hash_string_bytes(text) as uint32
+                if (header.bytes != 0) __atomic_store(&prefix.key_hash, computed, memory_order.relaxed)
+                return computed as usize
+            }
+        }
+        return hash_string_bytes(text)
     }
 }

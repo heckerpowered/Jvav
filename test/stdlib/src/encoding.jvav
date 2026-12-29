@@ -64,3 +64,36 @@ fun invalid_digits_are_rejected_at_any_position_in_a_block() {
         try { discard base64url.decode(bad); fail() } catch (encoding_error.invalid_base64) {}
     }
 }
+
+[test]
+fun split_preserves_empty_and_owned_fields_across_block_edges() {
+    val empty = split("", ",")
+    assert_true(empty.size() == 1 && empty[0].empty())
+    try { discard split("x", ""); fail() } catch (text_error.empty_separator) {}
+    for (var n: usize = 0; n <= 260; n += 1) {
+        val part = "x".repeat(n)
+        var source = "," + part + ",,界😀,"
+        val fields = source.split(",")
+        source = "changed"
+        assert_true(fields.size() == 5 && fields[0].empty() && fields[2].empty() && fields[4].empty())
+        assert_true(fields[1] == part && fields[3] == "界😀")
+        assert_true(fields.join("§") == "§" + part + "§§界😀§")
+    }
+    val dense = ",".repeat(256).split(",")
+    assert_true(dense.size() == 257 && dense.join(".") == ".".repeat(256))
+}
+
+[test]
+fun join_copies_each_byte_at_short_widths_and_sparse_separators() {
+    val sample = "123456789abcdefghijklmnop"
+    for (var n: usize = 0; n <= sample.size(); n += 1) {
+        val piece = string(sample.slice(0, n))
+        val fields = ("猫" + piece + "猫" + piece + "猫").split("猫")
+        assert_true(fields.size() == 4 && fields[1] == piece && fields[2] == piece)
+        assert_true(fields.join("") == piece + piece)
+        assert_true(fields.join(piece) == piece.repeat(5))
+    }
+    val sparse = "😀".repeat(300)
+    val pair = (sparse + "," + sparse).split(",")
+    assert_true(pair.size() == 2 && pair.join("界") == sparse + "界" + sparse)
+}

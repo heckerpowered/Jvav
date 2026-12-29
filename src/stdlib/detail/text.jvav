@@ -2,6 +2,7 @@ namespace std.detail.native
 
 import std.memory
 import std.runtime
+import std.detail.string_storage
 import std.text.utf8
 
 // Handles store byte counts, including for UTF-16 and UTF-32. A null handle
@@ -20,15 +21,15 @@ unsafe noexcept fun join(left: view uint8*, a: usize, right: view uint8*, b: usi
     unsafe { return try_join(left, a, right, b, null) }
 }
 
-unsafe noexcept fun try_join(left: view uint8*, a: usize, right: view uint8*, b: usize, status: int*): object_header* {
+unsafe inline noexcept fun try_join(left: view uint8*, a: usize, right: view uint8*, b: usize, status: int*): object_header* {
     if (a == 0 && b == 0) return null
     unsafe {
         if (b > ~(0 as usize) - a) return allocation_overflow(status)
         val owner = try_allocate_elements(a + b, 1, 0, status)
         if (owner == null) return null
         val data = payload(owner)
-        if (a != 0) copy_bytes(data, left, a)
-        if (b != 0) copy_bytes((data as uintptr + a) as uint8*, right, b)
+        copy_string_fragment(data, left, a)
+        copy_string_fragment((data as uintptr + a) as uint8*, right, b)
         return owner
     }
 }

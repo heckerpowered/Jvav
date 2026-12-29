@@ -19,8 +19,9 @@ namespace mamba::codegen {
         }
         auto* zero = llvm::ConstantInt::get(word, 0);
         auto* data = llvm::ConstantDataArray::getString(context, bytes, false);
+        // Clear the entire first word, including the memoized key slot on 64-bit targets.
         auto* header = llvm::ConstantStruct::getAnon(context, {
-            builder.getInt32(0), zero, size, zero, data
+            zero, zero, size, zero, data
         });
         auto* object = new llvm::GlobalVariable(module, header->getType(), true,
                                                 llvm::GlobalValue::PrivateLinkage, header, ".string");

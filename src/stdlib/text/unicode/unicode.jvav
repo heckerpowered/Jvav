@@ -21,7 +21,7 @@ private inline fun unit_at(table: string32_view, i: usize): int {
 
 // tools/unicode/generate.py interns 128-scalar pages. Each entry points
 // to four UTF-16 units holding break properties, canonical combining
-// class, decomposition length/flags, and the offset in mapped_scalars.
+// class and quick checks, decomposition length/flags, and the offset in mapped_scalars.
 private inline fun record(cp: int): usize {
     val page = unit_at(character_pages(), (cp >> 7) as usize) as usize
     return unit_at(character_entries(), page + ((cp & 127) as usize)) as usize
@@ -55,7 +55,7 @@ class normalization_buffer(val compatibility: bool) {
     private val points = vector<int>()
     private var ordered: bool = true
 
-    private fun append(cp: int, cls: int) {
+    private inline fun append(cp: int, cls: int) {
         if (cls != 0 && !this.points.empty() && (this.points[this.points.size() - 1] >> 21) > cls) this.ordered = false
         this.points.push_back(cp | (cls << 21))
     }
@@ -66,6 +66,10 @@ class normalization_buffer(val compatibility: bool) {
             this.append(0x110000, 0)
             return
         }
+        this.expand_scalar(cp)
+    }
+
+    private inline fun expand_scalar(cp: int) {
         if (cp < 128) {
             this.append(cp, 0)
             return
@@ -81,12 +85,22 @@ class normalization_buffer(val compatibility: bool) {
         val at = record(cp)
         val flags = unit_at(table, at + 2)
         if (flags == 0 || (flags >= 128 && !this.compatibility)) {
-            this.append(cp, unit_at(table, at + 1))
+            this.append(cp, unit_at(table, at + 1) & 255)
             return
         }
         val start = unit_at(table, at + 3) as usize
         val scalars = mapped_scalars()
-        for (var i: usize = 0; i < (flags & 127) as usize; i += 1) this.expand(unit_at(scalars, start + i))
+        for (var i: usize = 0; i < (flags & 127) as usize; i += 1) this.expand_mapping(unit_at(scalars, start + i))
+    }
+
+    private fun expand_mapping(cp: int) { this.expand_scalar(cp) }
+
+    friend(normalize) private fun load(text: string_view) {
+        if (text.size() >= 64) this.points.reserve(text.size() / 2)
+        var pos: usize = 0
+        while (pos < text.size()) {
+            this.expand_scalar(code_point_iterator.read_scalar(text, pos) as int)
+        }
     }
 
     private fun order(first: usize, end: usize) {
@@ -189,11 +203,50 @@ class normalization_buffer(val compatibility: bool) {
     }
 }
 
+// ASCII is invariant in all four forms. Stop on the first non-ASCII
+// word so mixed text pays only for checking its leading ASCII run.
+private inline fun ascii_only(text: string_view): bool {
+    val data = text.as_bytes()
+    var pos: usize = 0
+    unsafe {
+        while (data.length - pos >= 8) {
+            if ((read_unaligned<uint64>(data.data + pos) & 0x8080808080808080) != 0) return false
+            pos += 8
+        }
+    }
+    while (pos < data.length) {
+        if (data[pos] >= 128) return false
+        pos += 1
+    }
+    return true
+}
+
+// A positive quick check is sufficient only when the combining
+// classes are in canonical order. A possible composition still
+// needs full normalization, even with classes already sorted.
+private inline fun quick_normalized(text: string_view, form: normalization_form): bool {
+    // Bits 8 through 11 follow the order of ICU's quick-check properties.
+    val mask = form == normalization_form.nfd ? 0x100 : form == normalization_form.nfkd ? 0x200 : form == normalization_form.nfc ? 0x400 : 0x800
+    val table = character_details()
+    var last = 0
+    var i: usize = 0
+    while (i < text.size()) {
+        val cp = code_point_iterator.read_scalar(text, i) as int
+        val props = cp < 128 ? 0 : unit_at(table, record(cp) + 1)
+        if ((props & mask) != 0) return false
+        val cls = props & 255
+        if (cls != 0 && cls < last) return false
+        last = cls
+    }
+    return true
+}
+
 /** Normalize UTF-8 using Unicode 17.0. NFC is the default. Compatibility
  * forms also fold distinctions such as full-width and ligature forms. */
 fun normalize(text: string_view, form: normalization_form = normalization_form.nfc): string {
+    if (ascii_only(text) || quick_normalized(text, form)) unsafe { return copy_valid_utf8(text.as_bytes()) }
     val buffer = normalization_buffer(form == normalization_form.nfkc || form == normalization_form.nfkd)
-    for (point in code_points(text)) buffer.expand(point as int)
+    buffer.load(text)
     return buffer.finish(form == normalization_form.nfc || form == normalization_form.nfkc)
 }
 
@@ -226,7 +279,8 @@ struct grapheme_iterator(private val text: string) {
         var pictographic = false
         var join = false
         while (this.offset < this.text.size()) {
-            val cp = code_point_at(this.text, this.offset) ?: fastfail()
+            var next = this.offset
+            val cp = code_point_iterator.read_scalar(this.text, next)
             val info = attributes(cp as int)
             if (this.offset != start && !joined(left, info, regional, join, conjunct)) break
             left = info & 31
@@ -237,7 +291,7 @@ struct grapheme_iterator(private val text: string) {
             if (indic == 0) conjunct = 0
             else if (indic == 1) conjunct = 1
             else if (indic == 3 && conjunct != 0) conjunct = 2
-            this.offset += (cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4) as usize
+            this.offset = next
         }
         return string(this.text.slice(start, this.offset))
     }

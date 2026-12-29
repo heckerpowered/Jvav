@@ -52,8 +52,8 @@ constexpr fun to_upper(code: int): int {
  */
 constexpr fun hex_value(code: int): int {
     if (is_digit(code)) return code - '0'
-    val upper = to_upper(code)
-    if (upper >= 'A' && upper <= 'F') return upper - 'A' + 10
+    val lower = code | 0x20
+    if (lower >= 'a' && lower <= 'f') return lower - 'a' + 10
     return -1
 }
 

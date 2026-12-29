@@ -169,26 +169,23 @@ private fun decode64(text: string_view, url: bool): byte[] {
 /** Standard alphabet. Requires canonical padding and zero unused bits. */
 class base64 {
     static fun encode(data: view byte[]): string = encode(data.bytes)
-    static fun encode(data: span<view byte>): string = encode64(data, true)
+    static fun encode(data: span<view byte>): string = encode64(data, padded: true)
     static fun encode(text: string_view): string = encode(text.as_bytes())
-    static fun decode(text: string_view): byte[] = decode64(text, false)
+    static fun decode(text: string_view): byte[] = decode64(text, url: false)
 }
 
 /** URL-safe alphabet without padding. Rejects whitespace and the standard alphabet's + and /. */
 class base64url {
     static fun encode(data: view byte[]): string = encode(data.bytes)
-    static fun encode(data: span<view byte>): string = encode64(data, false)
+    static fun encode(data: span<view byte>): string = encode64(data, padded: false)
     static fun encode(text: string_view): string = encode(text.as_bytes())
-    static fun decode(text: string_view): byte[] = decode64(text, true)
+    static fun decode(text: string_view): byte[] = decode64(text, url: true)
 }
 
 /** Strict UTF-8. Invalid input throws before constructing a string. */
 fun decode_utf8(data: span<view byte>): string {
     if (!is_valid_utf8(data)) throw encoding_error.invalid_unicode
-    if (data.length == 0) return ""
-    var text = ""
-    unsafe { copy_bytes(allocate_string_storage(data.length, &text), data.data, data.length) }
-    return text
+    unsafe { return copy_valid_utf8(data) }
 }
 
 fun decode_utf8(data: view byte[]): string = decode_utf8(data.bytes)
@@ -196,37 +193,59 @@ fun decode_utf8(data: view byte[]): string = decode_utf8(data.bytes)
 fun encode_utf8(text: string_view): byte[] = copy_of(text.as_bytes())
 
 // Explicit byte order. A BOM is treated like any other scalar.
-private fun put_unit(dst: span<byte>, unit: uint32, big_endian: bool) {
+private inline fun put_unit(dst: span<byte>, unit: uint32, big_endian: bool) {
     for (var i: usize = 0; i < dst.length; i += 1) {
         val index = big_endian ? dst.length - 1 - i : i
         dst[index] = (unit >> (8 * i as int)) as byte
     }
 }
 
-private fun wide_encode(text: string_view, width: usize, big_endian: bool): byte[] {
-    var units = code_point_count(text)
-    if (width == 2) {
-        for (var i: usize = 0; i < text.size(); i += 1) if (text[i] >= 240) units += 1
+private inline fun wide_encode(text: string_view, width: usize, big_endian: bool): byte[] {
+    var units: usize = 0
+    var high: byte = 0
+    // Count one unit per scalar plus the low surrogate for each
+    // four-byte UTF-8 sequence when the destination is UTF-16.
+    // Even a block ending at a four-byte lead adds at most one
+    // extra unit beyond its byte count. Keep partial sums in bytes.
+    var start: usize = 0
+    while (start < text.size()) {
+        val end = text.size() - start >= 128 ? start + 128 : text.size()
+        var total: byte = 0
+        var bits: byte = 0
+        for (var j = start; j < end && j < text.size(); j += 1) {
+            val lead = text[j]
+            bits |= lead as byte
+            total += ((lead & 0xc0) != 0x80) as byte
+            if (width == 2) total += (lead >= 240) as byte
+        }
+        high |= bits
+        units += total as usize
+        start = end
     }
     if (units > usize.max_value / width) string_size_overflow()
     val out = byte[](units * width)
+    val bytes = out.writable
+    if (high < 128) {
+        for (var j: usize = 0; j < text.size(); j += 1) put_unit(bytes.subspan(j * width, width), text[j] as uint32, big_endian)
+        return out
+    }
     var pos: usize = 0
-    for (var i: usize = 0; i < text.size(); i += 1) {
-        if (!text.is_boundary(i)) continue
-        var scalar = code_point_at(text, i) ?: fastfail()
+    var i: usize = 0
+    while (i < text.size()) {
+        var scalar = code_point_iterator.read_scalar(text, i)
         if (width == 2 && scalar >= 65536) {
             scalar -= 65536
-            put_unit(out.writable.subspan(pos, 2), 0xd800 + (scalar >> 10), big_endian)
+            put_unit(bytes.subspan(pos, 2), 0xd800 + (scalar >> 10), big_endian)
             pos += 2
             scalar = 0xdc00 + (scalar & 1023)
         }
-        put_unit(out.writable.subspan(pos, width), scalar, big_endian)
+        put_unit(bytes.subspan(pos, width), scalar, big_endian)
         pos += width
     }
     return out
 }
 
-private fun read_unit(data: span<view byte>, big_endian: bool): uint32 {
+private inline fun read_unit(data: span<view byte>, big_endian: bool): uint32 {
     var value: uint32 = 0
     for (var i: usize = 0; i < data.length; i += 1) {
         val index = big_endian ? i : data.length - 1 - i
@@ -235,9 +254,10 @@ private fun read_unit(data: span<view byte>, big_endian: bool): uint32 {
     return value
 }
 
-private fun wide_decode(data: span<view byte>, width: usize, big_endian: bool): string {
+private inline fun wide_decode(data: span<view byte>, width: usize, big_endian: bool): string {
     if (data.length % width != 0 || data.length / width > usize.max_value / 4) throw encoding_error.invalid_unicode
     val out = byte[](data.length / width * 4)
+    val bytes = out.writable
     var pos: usize = 0
     var i: usize = 0
     while (i < data.length) {
@@ -250,15 +270,18 @@ private fun wide_decode(data: span<view byte>, width: usize, big_endian: bool): 
             value = 65536 + ((value - 0xd800) << 10) + (low - 0xdc00)
             i += width
         }
-        val n = encode_scalar(out.writable.subspan(pos, out.size() - pos), value)
+        val n = encode_scalar(bytes.subspan(pos, bytes.length - pos), value)
         if (n == 0) throw encoding_error.invalid_unicode
         pos += n
     }
-    return decode_utf8(out.bytes.subspan(0, pos))
+    // encode_scalar rejects surrogates and values beyond Unicode.
+    // Every byte in the written prefix is now part of a complete scalar.
+    unsafe { return copy_valid_utf8(out.bytes.subspan(0, pos)) }
 }
 
 fun encode_utf16(text: string_view, big_endian: bool = false): byte[] = wide_encode(text, 2, big_endian)
 fun encode_utf32(text: string_view, big_endian: bool = false): byte[] = wide_encode(text, 4, big_endian)
+
 fun decode_utf16(data: span<view byte>, big_endian: bool = false): string = wide_decode(data, 2, big_endian)
 fun decode_utf16(data: view byte[], big_endian: bool = false): string = wide_decode(data.bytes, 2, big_endian)
 

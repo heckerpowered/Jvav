@@ -228,3 +228,256 @@ fun main(): int {
     return 0
 }
 """)
+
+    run(r"""
+import std.text.ascii
+
+fun expected_digit(c: int): int {
+    if (c >= 48 && c <= 57) return c - 48
+    if (c >= 65 && c <= 70) return c - 55
+    if (c >= 97 && c <= 102) return c - 87
+    return -1
+}
+
+fun main(): int {
+    for (var i = 0; i < 256; i += 1) {
+        val c = i as char8
+        val d = expected_digit(i)
+        if (hex_value(i) != d || c.hex_value() != d) return 1
+        if (i.is_hex_digit() != (d >= 0) || c.is_hex_digit() != (d >= 0)) return 2
+        if (c.is_ascii() != (i < 128)) return 3
+        if (c.is_alpha() != ((i >= 65 && i <= 90) || (i >= 97 && i <= 122))) return 4
+    }
+    if (hex_value(int.min_value) != -1 || hex_value(int.max_value) != -1) return 5
+    if (is_hex_digit(0x141) || is_hex_digit(-159) || is_alpha(0x161) || is_ascii(-1)) return 6
+    return 0
+}
+""")
+
+    run(r"""
+import std.text
+import std.collections
+
+enum stopped { early }
+
+fun check(count: usize, stop: int): int {
+    val left = "猫a".repeat(count)
+    val right = "b😺".repeat(count)
+    var total = 0
+    for (var i = 0; i < 64; i += 1) {
+        val text = (i & 1) == 0 ? left : right
+        if (text.starts_with("猫") && text.ends_with("a")) total += 1
+        if (i == stop) throw stopped.early
+        if (!text.ends_with("😺") || !text.starts_with("b")) continue
+        total += 2
+    }
+    return total
+}
+
+fun keep(first: bool, values: mut vector<string>) {
+    val left = "a".repeat(73)
+    val right = "b".repeat(137)
+    val text = first ? left : right
+    if (text.starts_with("a") || text.ends_with("b")) values.push_back(text)
+}
+
+fun main(): int {
+    if (check(0, -1) != 0 || check(1, -1) != 96 || check(1200, -1) != 96) return 1
+    val values = vector<string>()
+    for (var i = 0; i < 64; i += 1) {
+        try { discard check(17, i); return 2 } catch (stopped.early) {}
+        keep((i & 1) == 0, values)
+    }
+    for (var i: usize = 0; i < values.size(); i += 1) {
+        val expected = (i & 1) == 0 ? "a".repeat(73) : "b".repeat(137)
+        if (values[i] != expected) return 3
+    }
+    return 0
+}
+""")
+
+    run(r"""
+import std.text
+import std.memory
+import std.memory.buffer
+
+private fun edges(text: string_view): bool = text.starts_with("é\0") && text.ends_with("猫")
+
+constexpr {
+    assert("😺abc猫".starts_with("😺abc"))
+    assert("😺abc猫".ends_with("abc猫"))
+    assert(!"😺abc猫".ends_with("abc"))
+}
+
+fun main(): int {
+    for (var length: usize = 0; length < 33; length += 1) {
+        val p = "a".repeat(length)
+        val text = p + "😃" + p
+        if (!text.starts_with(p) || !text.ends_with(p)) return 8
+        if (!text.starts_with(p + "😃") || !text.ends_with("😃" + p)) return 9
+        if (text.starts_with(p + "x") || text.ends_with("x" + p)) return 10
+        if (p.starts_with(text) || p.ends_with(text)) return 11
+    }
+    if (!edges("é\0猫") || edges("") || edges("é\0犬")) return 1
+    if (!u"a😃猫".ends_with(u"😃猫") || !U"a😃猫".starts_with(U"a😃")) return 2
+    if (u"a😃猫".size() != 4 || U"a😃猫".size() != 3) return 3
+    if (!"".starts_with("") || !"".ends_with("") || "".ends_with("x")) return 4
+    for (var n: usize = 1; n < 1024; n *= 2) {
+        val value = "é\0".repeat(n) + "猫"
+        if (!edges(value) || value.size() != n * 3 + 3) return 5
+        val data = byte[](value.size())
+        val bytes = data.writable
+        for (var i: usize = 0; i < bytes.length; i += 1) bytes[i] = (i & 255) as byte
+        val saved = data.bytes
+        val other = byte[](value.size())
+        unsafe { copy_bytes(other.writable.data, saved.data, saved.length) }
+        bytes[0] = 77
+        if (saved[0] != 77 || other.bytes[0] != 0) return 6
+        for (var i: usize = 1; i < other.bytes.length; i += 1) {
+            if (other.bytes[i] != (i & 255) as byte) return 7
+        }
+    }
+    return 0
+}
+""")
+
+    run(r"""
+import std.collections
+import std.text
+
+fun main(): int {
+    val empty = vector<string>()
+    if (empty.join("🍐") != "") return 1
+    for (var n: usize = 0; n <= 65; n += 1) {
+        val left = "a".repeat(n)
+        val right = "b".repeat(65 - n)
+        val fields = vector<string>()
+        fields.push_back(left)
+        if (fields.join("🍐") != left) return 2
+        fields.push_back("")
+        fields.push_back(right)
+        if (fields.join("") != left + right) return 3
+        val binary = fields.join("\0")
+        if (binary.size() != 67 || binary != left + "\0\0" + right) return 4
+        if (fields.join("é猫") != left + "é猫é猫" + right) return 5
+        val text = left + "猫" + right
+        if (text.size() != 68 || !text.starts_with(left) || !text.ends_with(right)) return 6
+        if (text.replace("猫", "xy") != left + "xy" + right) return 7
+    }
+    return 0
+}
+""")
+
+    run(r"""
+import std.text
+import std.text.utf8
+import std.text.encoding
+import std.text.unicode
+import std.memory
+import std.memory.buffer
+
+fun rejects(data: byte[], wide: bool, big: bool): bool {
+    try {
+        if (wide) discard decode_utf32(data, big)
+        else discard decode_utf16(data, big)
+    } catch (encoding_error.invalid_unicode) { return true }
+    return false
+}
+
+fun main(): int {
+    val values: uint32[9] = {0, 0x7f, 0x80, 0x7ff, 0x800, 0xd7ff, 0xe000, 0x10000, 0x10ffff}
+    val widths: usize[9] = {1, 1, 2, 2, 3, 3, 3, 4, 4}
+    val original = "\0\u007f\u0080\u07ff\u0800\ud7ff\ue000\U00010000\U0010ffff"
+    val bytes = byte[](original.size())
+    var pos: usize = 0
+    for (var i: usize = 0; i < values.length; i += 1) {
+        val cp = values[i]
+        val width = widths[i]
+        val part = bytes.writable.subspan(pos, width)
+        for (var n: usize = 0; n < width; n += 1) {
+            if (encode_scalar(part.subspan(0, n), cp) != 0) return 1
+            for (var j: usize = 0; j < part.length; j += 1) if (part[j] != 0) return 2
+        }
+        if (encode_scalar(part, cp) != width) return 3
+        pos += width
+    }
+    if (encode_scalar(bytes.writable, 0xd800) != 0 || encode_scalar(bytes.writable, 0x110000) != 0 || decode_utf8(bytes) != original) return 4
+    for (var mode = 0; mode < 2; mode += 1) {
+        val big = mode != 0
+        val u16 = encode_utf16(original, big)
+        val u32 = encode_utf32(original, big)
+        if (u16.size() != 22 || u32.size() != 36) return 5
+        if (decode_utf16(u16, big) != original || decode_utf32(u32, big) != original) return 6
+        if (!rejects(hex_encoding.decode(big ? "d801" : "01d8"), false, big)) return 7
+        if (!rejects(hex_encoding.decode(big ? "dc01" : "01dc"), false, big)) return 8
+        if (!rejects(hex_encoding.decode(big ? "00110000" : "00001100"), true, big)) return 9
+        if (!rejects(hex_encoding.decode(big ? "0000dfff" : "ffdf0000"), true, big)) return 10
+    }
+    val plain = "Z\u0000中文⛄"
+    if (normalize(plain, normalization_form.nfkc) != plain) return 11
+    if (normalize("z\u0315\u0327") != "z\u0327\u0315") return 12
+    if (normalize("\u00c5\u0301") != "\u01fa") return 13
+    if (normalize("Å", normalization_form.nfkd) != "A\u030a") return 14
+    if (normalize("𝑪", normalization_form.nfkc) != "C") return 15
+    for (var n: usize = 0; n <= 400; n += 1) {
+        val text = "a".repeat(n) + "🌍汉ß"
+        if (code_point_count(text) != n + 3) return 16
+        if (code_point_at(text, n)!! != 0x1f30d || code_point_at(text, n + 2) != null) return 17
+        if (decode_utf16(encode_utf16(text)) != text || decode_utf32(encode_utf32(text, true), true) != text) return 18
+    }
+    return 0
+}
+""")
+
+    run(r"""
+import std.text
+import std.collections
+
+fun main(): int {
+    for (var n: usize = 0; n < 257; n += 1) {
+        val left = "x".repeat(n) + "🦊"
+        val right = "猫".repeat(n)
+        val line = "," + left + ",,," + right + ","
+        val parts = line.split(",")
+        if (parts.size() != 6 || parts[0] != "" || parts[1] != left) return 1
+        if (parts[2] != "" || parts[3] != "" || parts[4] != right || parts[5] != "") return 2
+        val binary = (left + "\0" + "\x01-\0\0" + right).split("\0")
+        if (binary.size() != 4 || binary[0] != left || binary[1] != "\x01-" || !binary[2].empty() || binary[3] != right) return 7
+        val whole = left.split(",")
+        if (whole.size() != 1 || whole[0] != left) return 3
+        val empty = ",".repeat(n).split(",")
+        if (empty.size() != n + 1) return 4
+        for (field in empty) if (!field.empty()) return 5
+        val mixed = (left + "🇯🇵" + right).split("🇯🇵")
+        if (mixed.size() != 2 || mixed[0] != left || mixed[1] != right) return 6
+    }
+    return 0
+}
+""")
+
+    run(r"""
+enum failure { expected }
+fun repeat(word: string, fail: bool): string {
+    if (fail) throw failure.expected
+    return word + word
+}
+fun replace(word: mut string, fail: bool) { word = repeat(word, fail) }
+fun main(): int {
+    var word = repeat("文", false)
+    val first = word
+    try { replace(word, true); return 1 } catch (failure.expected) {}
+    if (word != first || word != "文文") return 2
+    replace(word, false)
+    if (first != "文文" || word != "文文文文") return 3
+    val result = (word = first + "字")
+    word = word + first
+    if (result != "文文字" || word != "文文字文文") return 4
+    var wide = u"😀"
+    var rune = U"😀"
+    val saved = wide
+    wide = u"文"
+    rune = U"文字"
+    if (saved.size() != 2 || wide.size() != 1 || rune.size() != 2) return 5
+    return 0
+}
+""")

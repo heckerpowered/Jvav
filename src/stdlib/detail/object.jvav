@@ -26,6 +26,13 @@ struct compact_header {
     var layout: uint32
 }
 
+// When usize has 8-byte alignment, the word after state is padding.
+// Keep the original payload offset on targets without that padding.
+struct string_hash_prefix {
+    var state: uint32
+    var key_hash: uint32
+}
+
 struct extended_header {
     var state: uint32
     var bytes: usize
@@ -42,7 +49,7 @@ unsafe noexcept fun extended(owner: object_header*): extended_header* {
 
 // Arrays, text and regions share this payload convention.
 unsafe noexcept fun payload(owner: object_header*): uint8* {
-    unsafe { return (owner as uintptr + sizeof(extended_header)) as uint8* }
+    unsafe { return (owner as void* as uint8*) + sizeof(extended_header) }
 }
 
 // The native helpers are linked from a separate compilation with its own
@@ -136,6 +143,10 @@ unsafe noexcept fun try_allocate_elements(length: usize, stride: usize, child_st
         if (p == null) return null
         if (p as uintptr % alignof(extended_header) != 0) fastfail()
         p.state = elements_tag
+        if constexpr (alignof(usize) == 8) {
+            val prefix = p as void* as string_hash_prefix*
+            prefix.key_hash = 0
+        }
         p.bytes = bytes
         p.length = length
         p.child_stride = child_stride

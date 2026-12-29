@@ -1,12 +1,18 @@
 namespace std.detail.string_storage
 
+import std.memory
 import std.memory.allocator
 import std.runtime
+import std.text.utf8
 
 // The caller supplies an empty string slot. Fill every byte of the new
 // payload before publishing it, and do not retain the returned pointer.
 extern "C" unsafe fun jvav_string_storage(capacity: usize, result: string*): byte*
 extern "C" unsafe fun jvav_try_string_storage(capacity: usize, result: string*, status: int*): byte*
+
+// Borrow a whole owning string. A nonempty payload must start immediately
+// after the native header. The runtime can remember a private bucket hash.
+extern "C" unsafe fun jvav_string_bucket_hash(data: view byte*, length: usize, mask: usize): usize
 
 unsafe fun allocate_string_storage(capacity: usize, result: string*): byte* {
     unsafe {
@@ -23,4 +29,56 @@ unsafe fun allocate_string_storage(capacity: usize, result: string*): byte* {
 fun string_size_overflow() {
     if constexpr (propagates_allocation_failure) throw allocation_error.size_overflow
     else fastfail()
+}
+
+// Short ASCII records are common in buffered output. Test the two
+// ends without crossing the fragment, then fall back to full UTF-8
+// validation if either word contains a non-ASCII byte.
+inline noalloc noexcept fun valid_string_fragment(data: span<view byte>): bool {
+    if (data.length >= 16 && data.length <= 32) {
+        unsafe {
+            val a = read_unaligned<uint64>(data.data) | read_unaligned<uint64>(data.data + 8)
+            val b = read_unaligned<uint64>(data.data + (data.length - 16)) | read_unaligned<uint64>(data.data + (data.length - 8))
+            if (((a | b) & 0x8080808080808080) == 0) return true
+        }
+    }
+    if (data.length >= 8 && data.length <= 16) {
+        unsafe {
+            val bits = read_unaligned<uint64>(data.data) | read_unaligned<uint64>(data.data + (data.length - 8))
+            if ((bits & 0x8080808080808080) == 0) return true
+        }
+    }
+    return is_valid_utf8(data)
+}
+
+// Copy a fragment into disjoint, unpublished string storage. For short
+// fragments two word copies cover the range without reading past either
+// end. Bytes in the overlap are written twice with the same value.
+unsafe inline noexcept fun copy_string_fragment(dst: byte*, src: view byte*, count: usize) {
+    unsafe {
+        if (count >= 8) {
+            if (count > 32) copy_bytes(dst, src, count)
+            else if (count >= 16) {
+                copy_bytes(dst, src, 16)
+                copy_bytes(&dst[count - 16], &src[count - 16], 16)
+            } else {
+                copy_bytes(dst, src, 8)
+                copy_bytes(&dst[count - 8], &src[count - 8], 8)
+            }
+        } else if (count >= 4) {
+            copy_bytes(dst, src, 4)
+            copy_bytes(&dst[count - 4], &src[count - 4], 4)
+        } else if (count >= 2) {
+            copy_bytes(dst, src, 2)
+            copy_bytes(&dst[count - 2], &src[count - 2], 2)
+        } else if (count != 0) dst[0] = src[0]
+    }
+}
+
+// The caller has already validated the entire span as UTF-8.
+unsafe inline fun copy_valid_utf8(data: span<view byte>): string {
+    if (data.length == 0) return ""
+    var text = ""
+    unsafe { copy_string_fragment(allocate_string_storage(data.length, &text), data.data, data.length) }
+    return text
 }

@@ -117,3 +117,32 @@ fun short_utf8_tails_are_checked_after_unaligned_ascii_blocks() {
         data[n + 3] = 0
     }
 }
+
+[test]
+fun detects_malformed_units_on_either_side_of_overlapping_utf8_blocks() {
+    var storage: byte[528] = {}
+    val data = span<byte>(storage)
+    val text = span<view byte>(storage).subspan(1, 527)
+    data[1] = 0xc2
+    data[2] = 0x80
+    for (var size: usize = 32; size <= 524; size += 1) {
+        val bytes = text.subspan(0, size)
+        data[size - 3] = 0xf0
+        data[size - 2] = 0x90
+        data[size - 1] = 0x80
+        data[size] = 0x80
+        assert_true(is_valid_utf8(bytes))
+        data[size - 2] = 0x8f
+        assert_false(is_valid_utf8(bytes))
+        data[size - 2] = 0x90
+        data[size] = 0
+        assert_false(is_valid_utf8(bytes))
+        data[size - 3] = 0
+        data[size - 2] = 0
+        data[size - 1] = 0
+        assert_true(is_valid_utf8(bytes))
+        data[size / 2] = 0xbf
+        assert_false(is_valid_utf8(bytes))
+        data[size / 2] = 0
+    }
+}

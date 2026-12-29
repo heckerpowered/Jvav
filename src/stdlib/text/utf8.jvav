@@ -2,27 +2,43 @@ namespace std.text.utf8
 
 import std.memory
 import std.runtime
+import std.math.bit
 
 // A byte must be a continuation exactly when a lead byte among the
 // preceding three still needs it. Checking positions independently lets
 // the optimizer vectorize mixed-width input without reading beyond it.
-private inline noalloc noexcept fun invalid_unit(a: byte, b: byte, c: byte, current: byte): byte {
-    val required = (a >= 0xf0) as byte | (b >= 0xe0) as byte | (c >= 0xc0) as byte
+private inline noalloc noexcept fun invalid_unit(prev3: byte, prev2: byte, prev1: byte, current: byte): byte {
+    val required = (prev3 >= 0xf0) as byte | (prev2 >= 0xe0) as byte | (prev1 >= 0xc0) as byte
     val continuation = ((current & 0xc0) == 0x80) as byte
     val bad_lead = ((current & 0xfe) == 0xc0) as byte | (current > 0xf4) as byte
-    val low = ((c == 0xe0) as byte & (current < 0xa0) as byte) | ((c == 0xf0) as byte & (current < 0x90) as byte)
-    val high = ((c == 0xed) as byte & (current >= 0xa0) as byte) | ((c == 0xf4) as byte & (current >= 0x90) as byte)
-    return (required ^ continuation) | bad_lead | low | high
+    val too_low = ((prev1 == 0xe0) as byte & (current < 0xa0) as byte) | ((prev1 == 0xf0) as byte & (current < 0x90) as byte)
+    val too_high = ((prev1 == 0xed) as byte & (current >= 0xa0) as byte) | ((prev1 == 0xf4) as byte & (current >= 0x90) as byte)
+    return (required ^ continuation) | bad_lead | too_low | too_high
 }
 
 private noalloc noexcept fun valid_multibyte(data: span<view byte>): bool {
     val count = data.length
-    if (count < 3) return false
+    if (count < 35) return valid_tail(data, 0)
     if (data[count - 1] >= 0xc0 || data[count - 2] >= 0xe0 || data[count - 3] >= 0xf0) return false
-    if (invalid_unit(0, 0, 0, data[0]) != 0 || invalid_unit(0, 0, data[0], data[1]) != 0 || invalid_unit(0, data[0], data[1], data[2]) != 0) return false
+    if (invalid_unit(0, 0, 0, data[0]) != 0) return false
+    if (invalid_unit(0, 0, data[0], data[1]) != 0) return false
+    if (invalid_unit(0, data[0], data[1], data[2]) != 0) return false
+
     var i: usize = 3
     while (i < count) {
-        val end = count - i >= 256 ? i + 256 : count
+        // Process complete vector groups. The final group may overlap
+        // bytes already checked. Each position depends only on its three
+        // preceding bytes, so a repeated check has no observable effect.
+        if (count - i <= 4) {
+            while (i < count) {
+                if (invalid_unit(data[i - 3], data[i - 2], data[i - 1], data[i]) != 0) return false
+                i += 1
+            }
+            return true
+        }
+        if (count - i < 32) i = count - 32
+        val step = count - i >= 256 ? 256 as usize : (count - i) & ~(31 as usize)
+        val end = i + step
         var bad: byte = 0
         for (var j = i; j < end; j += 1) {
             bad |= invalid_unit(data[j - 3], data[j - 2], data[j - 1], data[j])
@@ -64,6 +80,53 @@ private inline noalloc noexcept fun valid_tail(data: span<view byte>, start: usi
     return true
 }
 
+private noalloc noexcept fun valid_short(data: span<view byte>, start: usize): bool {
+    if (data.length - start >= 48) return valid_multibyte(data.subspan(start, data.length - start))
+    var pos = start
+    val probe: uint16[1] = { 1 }
+    unsafe {
+        while (data.length - pos >= 8) {
+            val word = read_unaligned<uint64>(data.data + pos)
+            val bytes = *(&probe[0] as view void* as view byte*) != 0 ? word : byteswap(word)
+            val high = bytes & 0x8080808080808080
+            if (high == 0) {
+                pos += 8
+                continue
+            }
+
+            // Two three-byte characters. E0 and ED need separate bounds on the first continuation.
+            if ((bytes & 0xc0c0f0c0c0f0) == 0x8080e08080e0 &&
+                (bytes as byte - 0xe1) as byte < 12 &&
+                ((bytes >> 24) as byte - 0xe1) as byte < 12) {
+                pos += 6
+                continue
+            }
+
+            // Four two-byte characters. Subtracting two flags the first
+            // overlong lead byte C0 or C1 in its own 16-bit lane.
+            if ((bytes & 0xc0e0c0e0c0e0c0e0) == 0x80c080c080c080c0) {
+                val leads = bytes & 0x001f001f001f001f
+                if (((leads - 0x0002000200020002) & 0x8000800080008000) != 0) return false
+                pos += 8
+                continue
+            }
+
+            // Two four-byte characters. Each prefix spans F0 90 through F4 8F.
+            // Treat each continuation as six bits.
+            if ((bytes & 0xc0c0c0f8c0c0c0f8) == 0x808080f0808080f0) {
+                val first_prefix = ((bytes & 0xff) << 8) | ((bytes >> 8) & 63)
+                val second_prefix = (((bytes >> 32) & 0xff) << 8) | ((bytes >> 40) & 63)
+                if (first_prefix < 0xf010 || first_prefix > 0xf40f ||
+                    second_prefix < 0xf010 || second_prefix > 0xf40f) return false
+                pos += 8
+                continue
+            }
+            return valid_tail(data, pos + (count_trailing_zeros(high) >> 3) as usize)
+        }
+        return valid_tail(data, pos)
+    }
+}
+
 /** Returns true for well-formed UTF-8, including an empty input or embedded zeros. */
 noalloc noexcept fun is_valid_utf8(data: span<view byte>): bool {
     val count = data.length
@@ -86,60 +149,60 @@ noalloc noexcept fun is_valid_utf8(data: span<view byte>): bool {
             continue
         }
         if (count - i >= 8) {
-            // Bounds are checked above. Only the high bits are inspected,
-            // so this test is independent of alignment and byte order.
+            // For a short ASCII tail the last word can safely overlap
+            // the first. No load starts before the current range.
             unsafe {
-                val word = read_unaligned<uint64>(data.data + i)
-                if ((word & 0x8080808080808080) == 0) {
+                val head = read_unaligned<uint64>(data.data + i)
+                if ((head & 0x8080808080808080) == 0) {
+                    if (count - i <= 16) {
+                        val tail = read_unaligned<uint64>(data.data + (count - 8))
+                        if ((tail & 0x8080808080808080) == 0) return true
+                        return valid_tail(data, i + 8)
+                    }
                     i += 8
                     continue
                 }
+                return valid_short(data, i)
+            }
+        } else if (count - i >= 4) {
+            unsafe {
+                val head = read_unaligned<uint32>(data.data + i)
+                val tail = read_unaligned<uint32>(data.data + (count - 4))
+                if (((head | tail) & 0x80808080) == 0) return true
             }
         }
-        // After the first multibyte lead, scan the short tail once.
+        // Use the block loop only when it amortizes the setup cost.
+        if (count - i >= 48) return valid_multibyte(data.subspan(i, count - i))
         return valid_tail(data, i)
     }
     return true
-}
-
-// Advance using the lead byte. The input is a validated string view and
-// the caller supplies a boundary. The iterator keeps that invariant.
-private inline noalloc fun read_scalar(text: string_view, position: mut usize): uint32 {
-    val offset = position
-    if (offset >= text.size()) fastfail()
-    val lead = text[offset] as uint32
-    if (lead < 128) {
-        position = offset + 1
-        return lead
-    }
-    if (offset + 1 >= text.size()) fastfail()
-    val second = text[offset + 1] as uint32 & 63
-    if (lead < 224) {
-        position = offset + 2
-        return ((lead & 31) << 6) | second
-    }
-    if (offset + 2 >= text.size()) fastfail()
-    val third = text[offset + 2] as uint32 & 63
-    if (lead < 240) {
-        position = offset + 3
-        return ((lead & 15) << 12) | (second << 6) | third
-    }
-    if (offset + 3 >= text.size()) fastfail()
-    position = offset + 4
-    return ((lead & 7) << 18) | (second << 12) | (third << 6) | (text[offset + 3] as uint32 & 63)
 }
 
 /** Decodes a scalar at a UTF-8 code-unit boundary. Returns null for an invalid position. */
 inline noalloc fun code_point_at(text: string_view, offset: usize): uint32? {
     if (offset >= text.size() || (text[offset] & 0xc0) == 0x80) return null
     var position = offset
-    return read_scalar(text, position)
+    return code_point_iterator.read_scalar(text, position)
 }
 
 /** Counts Unicode scalars, including embedded NUL. Combining marks count separately. */
 noalloc fun code_point_count(text: string_view): usize {
+    if (text.size() < 32) {
+        var total: byte = 0
+        for (var j: usize = 0; j < text.size(); j += 1) total += ((text[j] & 0xc0) != 0x80) as byte
+        return total as usize
+    }
     var count: usize = 0
-    for (var i: usize = 0; i < text.size(); i += 1) count += ((text[i] & 0xc0) != 0x80) as usize
+    var i: usize = 0
+    // Count lead bytes in bounded groups so each SIMD lane can
+    // accumulate in a byte before widening the group total.
+    while (i < text.size()) {
+        val end = text.size() - i >= 192 ? i + 192 : text.size()
+        var total: byte = 0
+        for (var j = i; j < end && j < text.size(); j += 1) total += ((text[j] & 0xc0) != 0x80) as byte
+        count += total as usize
+        i = end
+    }
     return count
 }
 
@@ -152,6 +215,33 @@ struct code_point_range(private val text: string) {
 
 struct code_point_iterator(private val text: string) {
     private var offset: usize = 0
+
+    // Advance using the lead byte. The input is a validated string view and
+    // the caller supplies a boundary. The iterator keeps that invariant.
+    friend(code_point_at, std.text.encoding.wide_encode, std.text.unicode.normalization_buffer, std.text.unicode.quick_normalized, std.text.unicode.grapheme_iterator) private static inline noalloc fun read_scalar(text: string_view, position: mut usize): uint32 {
+        val offset = position
+        if (offset >= text.size()) fastfail()
+        val lead = text[offset] as uint32
+        if (lead < 128) {
+            position = offset + 1
+            return lead
+        }
+        if (offset + 1 >= text.size()) fastfail()
+        val second = text[offset + 1] as uint32 & 63
+        if (lead < 224) {
+            position = offset + 2
+            return ((lead & 31) << 6) | second
+        }
+        if (offset + 2 >= text.size()) fastfail()
+        val third = text[offset + 2] as uint32 & 63
+        if (lead < 240) {
+            position = offset + 3
+            return ((lead & 15) << 12) | (second << 6) | third
+        }
+        if (offset + 3 >= text.size()) fastfail()
+        position = offset + 4
+        return ((lead & 7) << 18) | (second << 12) | (third << 6) | (text[offset + 3] as uint32 & 63)
+    }
 
     view fun has_next(): bool = this.offset < this.text.size()
 
@@ -166,19 +256,28 @@ struct code_point_iterator(private val text: string) {
 /** Writes one scalar, returning its byte length or zero without modifying dst on failure. */
 noalloc fun encode_scalar(dst: span<byte>, value: uint32): usize {
     if (value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff)) return 0
-    var n: usize = 1
-    if (value >= 0x10000) n = 4
-    else if (value >= 0x800) n = 3
-    else if (value >= 128) n = 2
-    if (dst.length < n) return 0
-    var rest = value
-    for (var i = n; i > 1; i -= 1) {
-        dst[i - 1] = (128 | (rest & 63)) as byte
-        rest >>= 6
+    if (value < 0x80) {
+        if (dst.length < 1) return 0
+        dst[0] = value as byte
+        return 1
     }
-    if (n == 2) rest |= 192
-    if (n == 3) rest |= 224
-    if (n == 4) rest |= 240
-    dst[0] = rest as byte
-    return n
+    if (value < 0x800) {
+        if (dst.length < 2) return 0
+        dst[1] = ((value & 63) | 128) as byte
+        dst[0] = ((value >> 6) | 192) as byte
+        return 2
+    }
+    if (value < 0x10000) {
+        if (dst.length < 3) return 0
+        dst[2] = ((value & 63) | 128) as byte
+        dst[1] = (((value >> 6) & 63) | 128) as byte
+        dst[0] = ((value >> 12) | 224) as byte
+        return 3
+    }
+    if (dst.length < 4) return 0
+    dst[3] = ((value & 63) | 128) as byte
+    dst[2] = (((value >> 6) & 63) | 128) as byte
+    dst[1] = (((value >> 12) & 63) | 128) as byte
+    dst[0] = ((value >> 18) | 240) as byte
+    return 4
 }

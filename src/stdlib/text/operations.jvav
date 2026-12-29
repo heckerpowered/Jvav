@@ -1,8 +1,11 @@
 namespace std.text
 
 import std.text.ascii
+import std.math.bit
 import std.collections
 import std.runtime
+import std.memory
+import std.detail.string_storage
 
 enum text_error { empty_separator }
 
@@ -21,6 +24,35 @@ fun string_view.trim(): string = trim(this)
 inline fun string.index_of(pattern: string_view): usize = find(this, pattern)
 inline fun string_view.index_of(pattern: string_view): usize = find(this, pattern)
 
+private inline fun owned_field(text: string_view, begin: usize, end: usize): string {
+    // Both ends follow a whole separator or are UTF-8 string boundaries.
+    unsafe { return copy_valid_utf8(text.as_bytes().subspan(begin, end - begin)) }
+}
+
+// Set the top bit of each matching byte. Limiting the addition to
+// seven bits per operand keeps carries out of the adjacent lane.
+private inline noalloc fun delimiter_bits(word: uint64, pattern: uint64): uint64 {
+    val delta = word ^ pattern
+    val low: uint64 = 0x7f7f7f7f7f7f7f7f
+    return ~(((delta & low) + low) | delta | low)
+}
+
+private noalloc fun ascii_fields(text: string_view, delimiter: byte): usize {
+    var fields: usize = 1
+    // A block has at most 128 matches, so even the sum fits in one byte.
+    var offset: usize = 0
+    while (text.size() - offset >= 128) {
+        val end = offset + 128
+        if (end > text.size()) fastfail()
+        var hits: byte = 0
+        for (var i = offset; i < end; i += 1) hits += (text[i] == delimiter) as byte
+        fields += hits as usize
+        offset = end
+    }
+    for (var i = offset; i < text.size(); i += 1) fields += (text[i] == delimiter) as usize
+    return fields
+}
+
 /** Non-overlapping matches. Empty fields are preserved, including at both ends. */
 fun split(text: string_view, separator: string_view): vector<string> {
     if (separator.empty()) throw text_error.empty_separator
@@ -30,22 +62,42 @@ fun split(text: string_view, separator: string_view): vector<string> {
         // An ASCII byte cannot be inside a multibyte scalar. The endpoints
         // are therefore also safe slice boundaries.
         val delimiter = separator[0]
-        if (text.size() >= 128) {
-            var fields: usize = 1
-            for (var i: usize = 0; i < text.size(); i += 1) fields += (text[i] == delimiter) as usize
-            result.reserve(fields)
+        val fields = text.size() >= 32 ? ascii_fields(text, delimiter) : 0
+        if (fields != 0) result.reserve(fields)
+        if (fields == 1) {
+            result.push_back(owned_field(text, 0, text.size()))
+            return result
         }
-        for (var i: usize = 0; i < text.size(); i += 1) {
-            if (text[i] != delimiter) continue
-            result.push_back(string(text.slice(start, i)))
-            start = i + 1
+        // For long fields the block search below skips most bytes.
+        if (fields == 0 || fields > text.size() / 96) {
+            var offset: usize = 0
+            val order: uint16[1] = { 1 }
+            val mask = (delimiter as uint64) * 0x0101010101010101
+            val bytes = text.as_bytes()
+            val little = unsafe *(&order[0] as view void* as view byte*) != 0
+            while (bytes.length - offset >= 8) {
+                val word = unsafe read_unaligned<uint64>(bytes.data + offset)
+                var hits = delimiter_bits(little ? word : byteswap<64>(word), mask)
+                while (hits != 0) {
+                    val i = offset + (count_trailing_zeros(hits) >> 3) as usize
+                    result.push_back(owned_field(text, start, i))
+                    start = i + 1
+                    hits &= hits - 1
+                }
+                offset += 8
+            }
+            for (var i = offset; i < text.size(); i += 1) {
+                if (text[i] != delimiter) continue
+                result.push_back(owned_field(text, start, i))
+                start = i + 1
+            }
+            result.push_back(owned_field(text, start, text.size()))
+            return result
         }
-        result.push_back(string(text.slice(start, text.size())))
-        return result
     }
     while (start <= text.size()) {
         val end = start + find(text.slice(start, text.size()), separator)
-        result.push_back(string(text.slice(start, end)))
+        result.push_back(owned_field(text, start, end))
         if (end == text.size()) break
         start = end + separator.size()
     }

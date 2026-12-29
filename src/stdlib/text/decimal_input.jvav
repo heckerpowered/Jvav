@@ -60,6 +60,7 @@ struct decimal_input() {
                 return
             }
         }
+
         if (this.phase != decimal_phase.whole && this.phase != decimal_phase.fraction) {
             if (this.phase == decimal_phase.invalid) return
             if (this.phase == decimal_phase.exponent_mark && (code == '+' || code == '-')) {
@@ -67,11 +68,15 @@ struct decimal_input() {
                 this.phase = decimal_phase.exponent_sign
                 return
             }
-            if (!is_digit(code)) { this.phase = decimal_phase.invalid; return }
+            if (!is_digit(code)) {
+                this.phase = decimal_phase.invalid
+                return
+            }
             this.phase = decimal_phase.exponent_digits
-            if (this.exponent < 1000000000) this.exponent = this.exponent * 10 + (code - 48)
+            if (this.exponent < 1000000000) this.exponent = this.exponent * 10 + (code - '0')
             return
         }
+
         if (!is_digit(code)) {
             if (code == '.' && this.phase == decimal_phase.whole) this.phase = decimal_phase.fraction
             else if (code == 'e' || code == 'E') this.phase = decimal_phase.exponent_mark
@@ -80,10 +85,11 @@ struct decimal_input() {
         }
         this.has_digit = true
         if (this.phase == decimal_phase.fraction) this.scale -= 1
+
         // The first six significant digits are exact even in binary32.
         if (this.digits < 6) {
             if (this.digits == 0 && code == '0') return
-            this.leading = this.leading * 10 + (code - 48) as uint64
+            this.leading = this.leading * 10 + (code - '0') as uint64
             this.digits += 1
             return
         }
@@ -96,9 +102,9 @@ struct decimal_input() {
         }
         if (this.pending_zeros != 0) this.materialize_zeros()
         if (this.digits < 19) {
-            this.leading = this.leading * 10 + (code - 48) as uint64
+            this.leading = this.leading * 10 + (code - '0') as uint64
             this.digits += 1
-        } else this.append_wide(code - 48)
+        } else this.append_wide(code - '0')
     }
 
     view fun valid(): bool = this.has_digit && (this.phase == decimal_phase.whole || this.phase == decimal_phase.fraction || this.phase == decimal_phase.exponent_digits)
@@ -115,13 +121,27 @@ struct decimal_input() {
         var scale = this.decimal_scale()
         if (scale + this.digits > 309) return null
         if (scale + this.digits < -323) return bits
-        while (scale > 0) { numerator *= 10; scale -= 1 }
-        while (scale < 0) { denominator *= 10; scale += 1 }
+        while (scale > 0) {
+            numerator *= 10
+            scale -= 1
+        }
+        while (scale < 0) {
+            denominator *= 10
+            scale += 1
+        }
 
+        // Normalize the ratio in base two, stopping at the subnormal exponent.
         var power = 0
-        while (numerator >= denominator * 2) { denominator *= 2; power += 1 }
-        while (numerator < denominator && power > 1 - bias) { numerator *= 2; power -= 1 }
+        while (numerator >= denominator * 2) {
+            denominator *= 2
+            power += 1
+        }
+        while (numerator < denominator && power > 1 - bias) {
+            numerator *= 2
+            power -= 1
+        }
         if (power > bias) return null
+
         var mantissa: uint64 = 0
         for (var j = 0; j < precision; j += 1) {
             mantissa *= 2
@@ -131,7 +151,9 @@ struct decimal_input() {
             }
             numerator *= 2
         }
-        if (numerator > denominator || (numerator == denominator && (this.sticky || (mantissa & 1) != 0))) mantissa += 1
+        val round_up = numerator > denominator ||
+            (numerator == denominator && (this.sticky || (mantissa & 1) != 0))
+        if (round_up) mantissa += 1
         val unit: uint64 = 1
         val hidden = unit << (precision - 1)
         if (power == bias && mantissa == hidden * 2) return null
