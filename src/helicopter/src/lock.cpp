@@ -249,42 +249,47 @@ namespace jvav::helicopter {
     resolution restore(const fs::path& root, request options) {
         options.build.workspace = root;
         const auto script = root / "build.jvav";
-        const auto lock = root / "jvav.lock";
+        const auto lock_path = root / "jvav.lock";
         const auto pending = root / ".lakers" / "install.pending";
+
         const bool writable = !options.locked && !options.read_only;
         std::optional<workspace_lock> guard;
         if (writable) guard.emplace(state_directory(root) / "install.lock");
-        std::optional<std::string> old;
-        if (fs::exists(lock)) old = read_file(lock);
+        std::optional<std::string> saved_lock;
+        if (fs::exists(lock_path)) saved_lock = read_file(lock_path);
+
         auto item = load(root, options.build);
         // Resolve dependencies and select the lock profile for the product,
         // even when the caller did not pass --target.
         if (const auto* native = item.description.if_contains("native"); native && options.build.target.empty())
             options.build.target = text(native->at("target"));
-        project_lock previous(old, options.build);
+        project_lock lock_model(saved_lock, options.build);
         if (fs::exists(pending)) {
             if (!writable) throw error(message(msg::heli_interrupted));
             // The last successful script replacement determines which graph survived.
             request recovery;
             recovery.build = options.build;
             recovery.offline = options.offline;
-            const auto recovered = resolve(load(root, options.build), recovery, previous.select(recovery));
-            old = previous.encode_graph(recovered);
-            replace_file(lock, *old);
+            const auto recovered = resolve(load(root, options.build), recovery, lock_model.select(recovery));
+            saved_lock = lock_model.encode_graph(recovered);
+            replace_file(lock_path, *saved_lock);
             fs::remove(pending);
-            previous = project_lock(old, options.build);
+            lock_model = project_lock(saved_lock, options.build);
         }
 
-        const auto original = item.script;
-        const auto selected = previous.select(options);
+        const auto original_script = item.script;
+        const auto selected = lock_model.select(options);
         edit(item, options, selected.direct);
         auto graph = resolve(std::move(item), options, selected);
-        const bool changed = original != graph.root.script;
-        const bool needs_lock = (writable || options.locked) && (changed || old || !graph.packages.empty() || graph.root.source_root() != root);
-        const auto next = needs_lock ? previous.encode_graph(graph) : std::string{};
-        if (options.locked && needs_lock && old != next) throw error(message(msg::heli_stale));
+
+        const bool script_changed = original_script != graph.root.script;
+        const bool needs_lock = (writable || options.locked) &&
+            (script_changed || saved_lock || !graph.packages.empty() || graph.root.source_root() != root);
+        const auto next_lock = needs_lock ? lock_model.encode_graph(graph) : std::string{};
+        if (options.locked && needs_lock && saved_lock != next_lock) throw error(message(msg::heli_stale));
         if (options.install_runtimes && !options.read_only) install_runtimes(graph, options.offline);
-        require_unchanged(script, original);
+
+        require_unchanged(script, original_script);
         for (const auto& [name, p] : graph.packages) {
             require_unchanged(p.root / "build.jvav", p.script);
             if (read_runtimes(p.source_root()) != p.runtimes) throw error(message(msg::heli_changed));
@@ -293,12 +298,16 @@ namespace jvav::helicopter {
         if (fs::exists(pending)) throw error(message(msg::heli_changed));
         if (options.read_only && !options.locked) return graph;
 
-        if (old ? !fs::exists(lock) || read_file(lock) != *old : fs::exists(lock)) throw error(message(msg::heli_changed));
+        const bool lock_changed = saved_lock
+            ? !fs::exists(lock_path) || read_file(lock_path) != *saved_lock
+            : fs::exists(lock_path);
+        if (lock_changed) throw error(message(msg::heli_changed));
         if (!needs_lock || options.locked) return graph;
-        if (changed) {
-            commit(lock, pending, old, next, graph.root, original);
-        } else if (old != next) {
-            replace_file(lock, next);
+
+        if (script_changed) {
+            commit(lock_path, pending, saved_lock, next_lock, graph.root, original_script);
+        } else if (saved_lock != next_lock) {
+            replace_file(lock_path, next_lock);
         }
         return graph;
     }
