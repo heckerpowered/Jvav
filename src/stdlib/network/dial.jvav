@@ -1,0 +1,203 @@
+// jvav:target desktop
+namespace std.network
+
+import std.concurrency.async
+import std.concurrency.sync
+import std.concurrency.thread
+import std.collections
+import std.memory
+import std.memory.buffer
+import std.network.worker
+import std.network.tcp
+import std.network.tcp.events
+import std.network.interfaces.detail
+import std.time
+
+constexpr val address_delay_ms = 50
+constexpr val max_pending_addresses = 2
+
+// Each transport can have at most two live address attempts. Preserve
+// system order within a family, advancing immediately on failure.
+class connection_candidates(private val addresses: ip_addresses?, val first_start: instant, val preferred_ipv6: bool? = null) {
+    val count: usize = this.addresses?.count ?: 0
+    private mut var v4: usize = 0
+    private mut var v6: usize = 0
+    private mut var want_v6 = this.preferred_ipv6 ?: (this.count != 0 && this.addresses!!.ipv6_at(0))
+    mut var due = this.first_start
+    mut var started: usize = 0
+    mut var pending = 0
+    mut var failures: usize = 0
+    mut var error = network_error.none
+
+    val exhausted: bool get() = this.started == this.count && this.pending == 0
+    val available: bool get() = this.started < this.count && this.pending < max_pending_addresses
+    fun ready(now: instant, other: connection_candidates): bool =
+        this.available && (now >= this.due || (this.started == 0 && other.exhausted))
+
+    // Two monotone cursors alternate families without copying the list.
+    private fun next(ipv6: bool): usize {
+        val list = this.addresses!!
+        var index = ipv6 ? this.v6 : this.v4
+        while (index < this.count && list.ipv6_at(index) != ipv6) index += 1
+        val cursor = index < this.count ? index + 1 : index
+        if (ipv6) this.v6 = cursor
+        else this.v4 = cursor
+        return index
+    }
+
+    fun start(now: instant): ip_address {
+        var index = this.next(this.want_v6)
+        if (index == this.count) index = this.next(!this.want_v6)
+        else this.want_v6 = !this.want_v6
+        this.started += 1
+        this.pending += 1
+        this.due = now + milliseconds(address_delay_ms)
+        return this.addresses!!.at(index)
+    }
+}
+
+class resolve_job(val name: string) {
+    fun run(): ip_addresses = dns.get_host_addresses(this.name)
+}
+
+// Awaitables belong to one event loop. Never publish a task to another
+// scheduler, even if both run on the same thread.
+class pending_resolution(val name: string, val owner: uintptr, val loop: uintptr, val result: awaitable<ip_addresses>)
+private val resolving = vector<pending_resolution>()
+private val resolver_gate = basic_mutex()
+
+private async fun retire_lookup(lookup: pending_resolution) {
+    try { discard await lookup.result } catch {}
+    val guard = resolver_gate.lock()
+    for (var i: usize = 0; i < resolving.size(); i += 1) {
+        if (resolving[i] == lookup) {
+            discard resolving.swap_remove(i)
+            return
+        }
+    }
+}
+
+// System resolver answers have no portable TTL. Share only outstanding
+// work. A caller timing out must not cancel another caller's lookup.
+fun resolve_shared(host: string): awaitable<ip_addresses> {
+    val owner = this_thread.id()
+    val loop = unsafe jvav_async_enter(0)
+    unsafe { if (loop != 0) discard jvav_async_enter(loop) }
+    {
+        val guard = resolver_gate.lock()
+        for (item in resolving) {
+            if (item.owner == owner && item.loop == loop && item.name == host && !item.result.done()) return item.result
+        }
+    }
+    val job = run_network_job(resolve_job(host))
+    if (job.done()) return job
+    val lookup = pending_resolution(host, owner, loop, job)
+    {
+        val guard = resolver_gate.lock()
+        resolving.push_back(lookup)
+    }
+    discard retire_lookup(lookup)
+    return job
+}
+
+class tcp_attempts(val queue: connection_candidates, val port: int, val local: ip_endpoint?, val via: network_interface?) {
+    val cancel = cancellation_source()
+    mut var changed = async_event()
+    mut var winner: tcp_socket? = null
+}
+
+private async fun try_tcp(attempts: tcp_attempts, address: ip_address) {
+    try {
+        val socket = await connect_address(address, attempts.port, connection_index(address, attempts.local, attempts.via), source_address(attempts.local), attempts.cancel.token)
+        if (socket.error == 0 && attempts.winner == null && !attempts.cancel.token.cancelled()) attempts.winner = socket
+    } catch {
+        // An unusable address must not prevent the next family from connecting.
+    }
+    attempts.queue.pending -= 1
+    attempts.queue.due = instant.now()
+    attempts.changed.set()
+}
+
+async fun dial_addresses(addresses: ip_addresses, port: int, local: ip_endpoint?, via: network_interface?, stop: cancellation_token?): awaitable<tcp_socket> {
+    if (stop != null) stop.throw_if_cancelled()
+    // Concurrent binds to a fixed local port would compete with each other.
+    if (addresses.count <= 1 || (local != null && local!!.port != 0)) {
+        val source = source_address(local)
+        for (var i: usize = 0; i < addresses.count; i += 1) {
+            val address = addresses.at(i)
+            val socket = await connect_address(address, port, connection_index(address, local, via), source, stop)
+            if (stop != null) stop.throw_if_cancelled()
+            if (socket.error == 0) return socket
+        }
+        throw network_error.connect_failed
+    }
+    val queue = connection_candidates(addresses, instant.now())
+    val attempts = tcp_attempts(queue, port, local, via)
+    while (attempts.winner == null && !queue.exhausted) {
+        if (stop != null && stop.cancelled()) break
+        if (attempts.changed.wait().done()) attempts.changed = async_event()
+        val now = instant.now()
+        if (queue.available && now >= queue.due) discard try_tcp(attempts, queue.start(now))
+        if (attempts.changed.wait().done()) continue
+        if (queue.available) try? await wait_until(attempts.changed.wait(), queue.due, stop)
+        else if (stop != null) discard await when_any(attempts.changed.wait(), stop.wait())
+        else await attempts.changed.wait()
+    }
+    if (queue.pending != 0) attempts.cancel.cancel()
+    while (queue.pending != 0) {
+        attempts.changed = async_event()
+        await attempts.changed.wait()
+    }
+    if (stop != null) stop.throw_if_cancelled()
+    if (attempts.winner == null) throw network_error.connect_failed
+    return attempts.winner!!
+}
+
+// Unlike a DNS waiter, this caller owns the dial. Cancel and drain all
+// registrations before reporting a timeout so a bound port can be reused.
+private fun finish_dial(task: awaitable<tcp_socket>, cancel: cancellation_source, deadline: instant, stop: cancellation_token?): awaitable<tcp_socket> =
+    drain_dial(task, cancel, wait_until(task, deadline, stop))
+
+private async fun drain_dial(task: awaitable<tcp_socket>, cancel: cancellation_source, limited: awaitable<tcp_socket>): awaitable<tcp_socket> {
+    try { return await limited }
+    catch (reason: async_error) {
+        cancel.cancel()
+        try { discard await task } catch {}
+        throw reason
+    }
+}
+
+private async fun dial_numeric(address: ip_address, port: int, local: ip_endpoint?, via: network_interface?, stop: cancellation_token?): awaitable<tcp_socket> {
+    val socket = await connect_address(address, port, connection_index(address, local, via), source_address(local), stop)
+    if (stop != null) stop.throw_if_cancelled()
+    if (socket.error != 0) throw network_error.connect_failed
+    return socket
+}
+
+async fun connect_numeric(address: ip_address, port: int, local: ip_endpoint?, via: network_interface?, timeout: duration?, stop: cancellation_token?): awaitable<tcp_socket> {
+    if (port < 1 || port > 65535) throw network_error.invalid_port
+    if (stop != null) stop.throw_if_cancelled()
+    if (timeout == null) return await dial_numeric(address, port, local, via, stop)
+    if (timeout!!.nanoseconds <= 0) throw async_error.timeout
+    val deadline = instant.now() + timeout!!
+    val cancel = cancellation_source()
+    return await finish_dial(dial_numeric(address, port, local, via, cancel.token), cancel, deadline, stop)
+}
+
+async fun connect_tcp_async(host: string, port: int, local: ip_endpoint? = null, via: network_interface? = null, timeout: duration? = null, stop: cancellation_token? = null): awaitable<tcp_socket> {
+    if (port < 1 || port > 65535) throw network_error.invalid_port
+    if (stop != null) stop.throw_if_cancelled()
+    val literal = numeric_address(host)
+    if (literal.size() != 0) return await connect_numeric(ip_address(literal), port, local, via, timeout, stop)
+    if (timeout == null) {
+        val lookup = resolve_shared(host)
+        val addresses = stop == null ? await lookup : await wait_for(lookup, stop!!)
+        return await dial_addresses(addresses, port, local, via, stop)
+    }
+    if (timeout!!.nanoseconds <= 0) throw async_error.timeout
+    val deadline = instant.now() + timeout!!
+    val addresses = await wait_until(resolve_shared(host), deadline, stop)
+    if (deadline.expired()) throw async_error.timeout
+    val cancel = cancellation_source()
+    return await finish_dial(dial_addresses(addresses, port, local, via, cancel.token), cancel, deadline, stop)
+}

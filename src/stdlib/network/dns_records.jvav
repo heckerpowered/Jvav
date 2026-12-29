@@ -1,0 +1,368 @@
+// jvav:target desktop
+namespace std.network
+
+import std.collections
+import std.cryptography.primitives.random
+import std.memory
+import std.memory.buffer
+import std.network.dns
+import std.network.hostname
+import std.network.wire
+import std.text.encoding
+
+private fun dns_type_code(record: dns_record): uint16 {
+    if (record == dns_record.a) return 1
+    if (record == dns_record.ns) return 2
+    if (record == dns_record.cname) return 5
+    if (record == dns_record.soa) return 6
+    if (record == dns_record.ptr) return 12
+    if (record == dns_record.mx) return 15
+    if (record == dns_record.txt) return 16
+    if (record == dns_record.aaaa) return 28
+    if (record == dns_record.srv) return 33
+    if (record == dns_record.svcb) return 64
+    if (record == dns_record.https) return 65
+    if (record == dns_record.caa) return 257
+    throw network_error.dns_failed
+}
+
+private fun dns_type(code: uint16): dns_record? {
+    if (code == 1) return dns_record.a
+    if (code == 2) return dns_record.ns
+    if (code == 5) return dns_record.cname
+    if (code == 6) return dns_record.soa
+    if (code == 12) return dns_record.ptr
+    if (code == 15) return dns_record.mx
+    if (code == 16) return dns_record.txt
+    if (code == 28) return dns_record.aaaa
+    if (code == 33) return dns_record.srv
+    if (code == 64) return dns_record.svcb
+    if (code == 65) return dns_record.https
+    if (code == 257) return dns_record.caa
+    return null
+}
+
+class dns_packet_question(val name: string, val type_code: uint16, val class_code: uint16) {
+    val kind: dns_record? get() = dns_type(this.type_code)
+}
+
+class dns_mx(val preference: uint16, val exchange: string)
+class dns_srv(val priority: uint16, val weight: uint16, val port: uint16, val target: string)
+class dns_soa(val primary: string, val mailbox: string, val serial: uint32, val refresh_seconds: uint32, val retry_seconds: uint32, val expire_seconds: uint32, val minimum_seconds: uint32)
+class dns_caa(val flags: byte, val tag: string, val value: byte[])
+class dns_service_parameter(val key: uint16, val value: byte[])
+class dns_service_binding(val priority: uint16, val target: string, val parameters: vector<dns_service_parameter>)
+
+/** An owned RR. Unknown types retain their numeric code and original RDATA, which
+ * may contain offsets into the original packet. Typed fields apply to IN records.
+ * target covers CNAME, PTR and NS. TXT chunks preserve binary data and boundaries.
+ * binding covers HTTPS and SVCB. The OPT TTL field contains flags, version and RCODE. */
+class dns_resource_record(val name: string, val type_code: uint16, val class_code: uint16, val ttl_seconds: uint32, val data: byte[] = byte[](0), val address: ip_address? = null, val target: string? = null, val mx: dns_mx? = null, val txt: vector<byte[]>? = null, val srv: dns_srv? = null, val soa: dns_soa? = null, val binding: dns_service_binding? = null, val caa: dns_caa? = null) {
+    val kind: dns_record? get() = dns_type(this.type_code)
+}
+
+private fun dns_domain(r: mut wire_reader, compressed: bool = true): string {
+    var text: byte[253] = {}
+    val n = dns_read_name(r, span<byte>(text), compressed)
+    if (!r.ok) throw network_error.dns_failed
+    if (n == 0) return "."
+    try { return decode_utf8(span<view byte>(text).subspan(0, n)) }
+    catch { throw network_error.dns_failed }
+}
+
+private fun dns_octets(r: mut wire_reader, width: usize): byte[] {
+    val value = r.vector(width)
+    if (!r.ok) throw network_error.dns_failed
+    return copy_of(r.data.subspan(value.start, value.length))
+}
+
+private fun dns_binding(r: mut wire_reader): dns_service_binding {
+    val priority = r.u16() as uint16
+    val target = dns_domain(r, false)
+    val parameters = vector<dns_service_parameter>()
+    var last = -1
+    while (r.remaining() != 0) {
+        val key = r.u16() as int
+        if (key <= last || key == 65535) throw network_error.dns_failed
+        parameters.push_back(dns_service_parameter(key as uint16, dns_octets(r, 2)))
+        last = key
+    }
+    return dns_service_binding(priority, target, parameters)
+}
+
+private fun check_caa_tag(tag: span<view byte>) {
+    if (tag.length == 0) throw network_error.dns_failed
+    for (c in tag) {
+        if ((c < 48 || c > 57) && (c < 65 || c > 90) && (c < 97 || c > 122)) throw network_error.dns_failed
+    }
+}
+
+private fun dns_resource(r: mut wire_reader, age_seconds: uint32): dns_resource_record {
+    val name = dns_domain(r)
+    val code = r.u16() as uint16
+    val group = r.u16() as uint16
+    var ttl = r.u32() as uint32
+    val part = r.vector(2)
+    if (!r.ok) throw network_error.dns_failed
+    if (code != 41) ttl = ttl > 0x7fffffff || ttl <= age_seconds ? 0 as uint32 : ttl - age_seconds
+    val raw = copy_of(r.data.subspan(part.start, part.length))
+    if (group != 1) return dns_resource_record(name, code, group, ttl, raw)
+    if (code == 1 || code == 28) {
+        if (part.length != (code == 1 ? 4 as usize : 16 as usize)) throw network_error.dns_failed
+        return dns_resource_record(name, code, group, ttl, raw, address: ip_address(raw))
+    }
+
+    // Keep absolute offsets for compressed names but never consume the next record.
+    var field = wire_reader(r.data, part.start, part.end(), true)
+    var item: dns_resource_record? = null
+    if (code == 2 || code == 5 || code == 12) {
+        item = dns_resource_record(name, code, group, ttl, raw, target: dns_domain(field))
+    } else if (code == 15) {
+        val preference = field.u16() as uint16
+        item = dns_resource_record(name, code, group, ttl, raw, mx: dns_mx(preference, dns_domain(field)))
+    } else if (code == 16) {
+        if (field.done()) throw network_error.dns_failed
+        val chunks = vector<byte[]>()
+        while (field.remaining() != 0) chunks.push_back(dns_octets(field, 1))
+        item = dns_resource_record(name, code, group, ttl, raw, txt: chunks)
+    } else if (code == 33) {
+        val priority = field.u16() as uint16
+        val weight = field.u16() as uint16
+        val port = field.u16() as uint16
+        item = dns_resource_record(name, code, group, ttl, raw, srv: dns_srv(priority, weight, port, dns_domain(field, false)))
+    } else if (code == 6) {
+        val primary = dns_domain(field)
+        val mailbox = dns_domain(field)
+        val serial = field.u32() as uint32
+        val refresh = field.u32() as uint32
+        val retry = field.u32() as uint32
+        val expire = field.u32() as uint32
+        val minimum = field.u32() as uint32
+        item = dns_resource_record(name, code, group, ttl, raw, soa: dns_soa(primary, mailbox, serial, refresh, retry, expire, minimum))
+    } else if (code == 64 || code == 65) {
+        item = dns_resource_record(name, code, group, ttl, raw, binding: dns_binding(field))
+    } else if (code == 257) {
+        val flags = field.u8() as byte
+        val tag = dns_octets(field, 1)
+        check_caa_tag(tag.bytes)
+        val value = field.take(field.remaining())
+        item = dns_resource_record(name, code, group, ttl, raw, caa: dns_caa(flags, decode_utf8(tag), copy_of(field.data.subspan(value.start, value.length))))
+    } else return dns_resource_record(name, code, group, ttl, raw)
+    if (!field.done()) throw network_error.dns_failed
+    return item!!
+}
+
+private fun dns_section(r: mut wire_reader, count: usize, age_seconds: uint32): vector<dns_resource_record> {
+    val items = vector<dns_resource_record>()
+    for (var i: usize = 0; i < count; i += 1) items.push_back(dns_resource(r, age_seconds))
+    return items
+}
+
+private fun dns_min_ttl(items: view vector<dns_resource_record>, initial: uint32): uint32 {
+    var ttl = initial
+    for (var i: usize = 0; i < items.size(); i += 1) {
+        val item = items[i]
+        if (item.type_code != 41 && item.ttl_seconds < ttl) ttl = item.ttl_seconds
+    }
+    return ttl
+}
+
+// Emit names without compression. A pointer in the original RDATA referred to
+// a position in another packet, so all supported name fields are rebuilt.
+private fun write_dns_name(w: mut wire_writer, name: string_view) {
+    val text = name.as_bytes()
+    val n = dns_label_length(text)
+    if (text.length == 0 || n > 253) throw network_error.invalid_host
+    var start: usize = 0
+    for (var i: usize = 0; n != 0 && i <= n; i += 1) {
+        if (i == n || text[i] == 46) {
+            if (i == start || i - start > 63) throw network_error.invalid_host
+            w.vector(text.subspan(start, i - start), 1)
+            start = i + 1
+        } else if (text[i] == 0) throw network_error.invalid_host
+    }
+    w.u8(0)
+}
+
+private fun write_dns_data(w: mut wire_writer, item: dns_resource_record) {
+    val code = item.type_code
+    if (item.class_code != 1 || item.kind == null) {
+        w.bytes(item.data.bytes)
+    } else if (code == 1 || code == 28) {
+        val address = item.address ?: throw network_error.dns_failed
+        if (address.packed.size() != (code == 1 ? 4 as usize : 16 as usize)) throw network_error.dns_failed
+        w.bytes(address.packed.bytes)
+    } else if (code == 2 || code == 5 || code == 12) {
+        val target = item.target ?: throw network_error.dns_failed
+        write_dns_name(w, target)
+    } else if (code == 15) {
+        val mx = item.mx ?: throw network_error.dns_failed
+        w.u16(mx.preference as usize)
+        write_dns_name(w, mx.exchange)
+    } else if (code == 16) {
+        val chunks = item.txt ?: throw network_error.dns_failed
+        if (chunks.empty()) throw network_error.dns_failed
+        for (chunk in chunks) w.vector(chunk.bytes, 1)
+    } else if (code == 33) {
+        val srv = item.srv ?: throw network_error.dns_failed
+        w.u16(srv.priority as usize)
+        w.u16(srv.weight as usize)
+        w.u16(srv.port as usize)
+        write_dns_name(w, srv.target)
+    } else if (code == 6) {
+        val soa = item.soa ?: throw network_error.dns_failed
+        write_dns_name(w, soa.primary)
+        write_dns_name(w, soa.mailbox)
+        w.u32(soa.serial as usize)
+        w.u32(soa.refresh_seconds as usize)
+        w.u32(soa.retry_seconds as usize)
+        w.u32(soa.expire_seconds as usize)
+        w.u32(soa.minimum_seconds as usize)
+    } else if (code == 64 || code == 65) {
+        val binding = item.binding ?: throw network_error.dns_failed
+        w.u16(binding.priority as usize)
+        write_dns_name(w, binding.target)
+        var last = -1
+        for (parameter in binding.parameters) {
+            if (parameter.key as int <= last || parameter.key == 65535) throw network_error.dns_failed
+            last = parameter.key as int
+            w.u16(parameter.key as usize)
+            w.vector(parameter.value.bytes, 2)
+        }
+    } else if (code == 257) {
+        val caa = item.caa ?: throw network_error.dns_failed
+        check_caa_tag(caa.tag.as_bytes())
+        w.u8(caa.flags as usize)
+        w.vector(caa.tag.as_bytes(), 1)
+        w.bytes(caa.value.bytes)
+    }
+}
+
+private fun write_dns_section(w: mut wire_writer, items: vector<dns_resource_record>) {
+    for (item in items) {
+        write_dns_name(w, item.name)
+        w.u16(item.type_code as usize)
+        w.u16(item.class_code as usize)
+        w.u32(item.ttl_seconds as usize)
+        val start = w.reserve(2)
+        write_dns_data(w, item)
+        w.finish(start, 2)
+        if (!w.ok) throw network_error.limit_exceeded
+    }
+}
+
+/** A DNS message without TCP length framing. Names have no trailing dot except
+ * for the root itself. No decoding operation implicitly follows a referral. */
+class dns_packet(val id: uint16, val flags: uint16, val questions: vector<dns_packet_question>, val answers: vector<dns_resource_record>, val authority: vector<dns_resource_record>, val additional: vector<dns_resource_record>) {
+    /** The minimum remaining TTL of ordinary resource records. Zero for empty answers. */
+    val ttl_seconds: uint32 get() {
+        if (this.answers.empty()) return 0
+        val ttl = dns_min_ttl(this.answers, uint32.max_value)
+        if (ttl == uint32.max_value) return 0
+        return dns_min_ttl(this.additional, dns_min_ttl(this.authority, ttl))
+    }
+
+    val rcode: int get() {
+        val low = this.flags as int & 15
+        for (var i: usize = 0; i < this.additional.size(); i += 1) {
+            val item = this.additional[i]
+            if (item.type_code == 41) return low | ((item.ttl_seconds >> 24) as int << 4)
+        }
+        return low
+    }
+
+    friend(dns, dns_udp_job) private static fun random_id(): uint16 {
+        var bytes: byte[2] = {}
+        if (!secure_random(span<byte>(bytes))) throw network_error.dns_failed
+        return (bytes[0] as uint16 << 8) | bytes[1] as uint16
+    }
+
+    /** Encodes one recursive IN query. The default ID is for an already
+     * correlated exchange. The UDP client supplies a fresh random ID. */
+    static fun query(host: string_view, record: dns_record, id: uint16 = 0): byte[] {
+        val text = host.as_bytes()
+        val n = dns_label_length(text)
+        if (text.length == 0 || n > 253) throw network_error.invalid_host
+        val message = byte[](n == 0 ? 17 as usize : 18 + n)
+        var w = wire_writer(message.writable, 0, true)
+        w.u16(id as usize)
+        w.u16(256)
+        w.u16(1)
+        w.u16(0)
+        w.u16(0)
+        w.u16(0)
+        for (c in text) if (c < 33 || c > 126) throw network_error.invalid_host
+        write_dns_name(w, host)
+        w.u16(dns_type_code(record) as usize)
+        w.u16(1)
+        if (!w.ok || w.pos != message.size()) throw network_error.dns_failed
+        return message
+    }
+
+    /** Serializes a complete unframed message without compression. Typed IN
+     * fields are authoritative. Unknown records require opaque, pointer-free
+     * RDATA. Exceeding a length field or 65535 octets throws limit_exceeded. */
+    fun encode(): byte[] {
+        val message = byte[](65535)
+        var w = wire_writer(message.writable, 0, true)
+        w.u16(this.id as usize)
+        w.u16(this.flags as usize)
+        w.u16(this.questions.size())
+        w.u16(this.answers.size())
+        w.u16(this.authority.size())
+        w.u16(this.additional.size())
+        for (q in this.questions) {
+            write_dns_name(w, q.name)
+            w.u16(q.type_code as usize)
+            w.u16(q.class_code as usize)
+            if (!w.ok) throw network_error.limit_exceeded
+        }
+        write_dns_section(w, this.answers)
+        write_dns_section(w, this.authority)
+        write_dns_section(w, this.additional)
+        if (!w.ok) throw network_error.limit_exceeded
+        return copy_of(message.bytes.subspan(0, w.pos))
+    }
+
+    /** Decodes all sections with bounded name expansion and validates known IN
+     * record lengths. Throws dns_failed for malformed wire data. */
+    static fun parse(data: span<view byte>, age_seconds: uint32 = 0): dns_packet {
+        if (data.length < 12 || data.length > 65535) throw network_error.dns_failed
+        var r = wire_reader(data, 0, data.length, true)
+        val id = r.u16() as uint16
+        val flags = r.u16() as uint16
+        val count = r.u16()
+        val a = r.u16()
+        val ns = r.u16()
+        val ar = r.u16()
+        val questions = vector<dns_packet_question>()
+        for (var i: usize = 0; i < count; i += 1) {
+            val name = dns_domain(r)
+            val code = r.u16() as uint16
+            val group = r.u16() as uint16
+            if (!r.ok) throw network_error.dns_failed
+            questions.push_back(dns_packet_question(name, code, group))
+        }
+        val answers = dns_section(r, a, age_seconds)
+        val authority = dns_section(r, ns, age_seconds)
+        val additional = dns_section(r, ar, age_seconds)
+        if (!r.done()) throw network_error.dns_failed
+        return dns_packet(id, flags, questions, answers, authority, additional)
+    }
+
+    /** Validates a complete reply against the ID, question name, class and type.
+     * NXDOMAIN throws name_not_found. NOERROR can return an empty answer section.
+     * age_seconds deducts elapsed whole seconds from TTL values, saturating at zero. */
+    static fun answer(data: span<view byte>, host: string_view, record: dns_record, id: uint16 = 0, age_seconds: uint32 = 0): dns_packet {
+        val packet = dns_packet.parse(data, age_seconds)
+        if (packet.id != id || (packet.flags as int & 0xfa40) != 0x8000 || packet.questions.size() != 1) throw network_error.dns_failed
+        val q = packet.questions[0]
+        val expected = host.as_bytes()
+        val name = q.name.as_bytes()
+        if (q.class_code != 1 || q.type_code != dns_type_code(record) || host.empty()) throw network_error.dns_failed
+        if (!hostname_equal(expected.subspan(0, dns_label_length(expected)), name.subspan(0, dns_label_length(name)))) throw network_error.dns_failed
+        if (packet.rcode == 3) throw network_error.name_not_found
+        if (packet.rcode != 0) throw network_error.dns_failed
+        return packet
+    }
+}

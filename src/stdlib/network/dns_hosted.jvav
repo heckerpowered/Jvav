@@ -26,8 +26,8 @@ struct dns_exchange_result {
 
 /** Creates an IN A or AAAA query with a fresh transaction ID from the system random source. */
 nodiscard fun dns_random_query(dst: span<byte>, name: span<view byte>, kind: uint16): dns_question {
-    if ((kind != dns_a && kind != dns_aaaa) || !hostname_valid(name)) return dns_question(dns_status.invalid_argument, 0, 0)
-    if (dst.length < 18 + name.length) return dns_question(dns_status.short_buffer, 0, 0)
+    if ((kind != dns_a && kind != dns_aaaa) || !dns_name_valid(name)) return dns_question(dns_status.invalid_argument, 0, 0)
+    if (dst.length < 18 + dns_label_length(name)) return dns_question(dns_status.short_buffer, 0, 0)
     var bytes: byte[2] = {}
     if (!secure_random(span<byte>(bytes))) return dns_question(dns_status.entropy_failure, 0, 0)
     val id = (bytes[0] as uint16 << 8) | bytes[1] as uint16

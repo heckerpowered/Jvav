@@ -1,6 +1,7 @@
 // jvav:target desktop_posix
 namespace std.network.host
 
+import std.network
 import std.memory.buffer
 import std.network.host.detail
 import std.system.posix.netdb
@@ -11,14 +12,30 @@ fun unix_seconds(): int64 {
     unsafe { return time(null) }
 }
 
-fun resolve_addresses(host: string_view, addresses: byte[]): usize {
+class resolver_list(val first: addrinfo*) {
+    ~resolver_list() { unsafe { freeaddrinfo(this.first) } }
+}
+
+fun resolve_addresses(host: string_view): ip_addresses {
     val name = terminated_name(host)
     unsafe {
         var hints = addrinfo(0, AF_UNSPEC, SOCK_STREAM, 6, 0, null, null, null)
         var first: addrinfo* = null
-        if (getaddrinfo(name.bytes.data as view void* as view char*, null, &hints, &first) != 0 || first == null) return 0
-        val count = copy_addresses(first, addresses, AF_INET, AF_INET6)
-        freeaddrinfo(first)
-        return count
+        val status = getaddrinfo(name.bytes.data as view void* as view char*, null, &hints, &first)
+        if (status == resolver_again) throw network_error.dns_temporary_failure
+        if (status == resolver_no_name || status == resolver_no_data) throw network_error.name_not_found
+        if (status != 0) throw network_error.dns_failed
+        if (first == null) throw network_error.name_not_found
+        val list = resolver_list(first)
+        return resolved_addresses(list.first, AF_INET, AF_INET6)
     }
+}
+
+// Compatibility for callers supplying bounded 17-byte records.
+fun resolve_addresses(host: string_view, addresses: byte[]): usize {
+    val result = (try? resolve_addresses(host)) ?: return 0
+    val capacity = addresses.size() / 17
+    val count = result.count < capacity ? result.count : capacity
+    addresses.put(0, result.storage.bytes.subspan(0, count * 17))
+    return count
 }

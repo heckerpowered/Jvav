@@ -1,6 +1,7 @@
 // jvav:target windows
 namespace std.network.host
 
+import std.network
 import std.memory.buffer
 import std.network.host.detail
 import std.system.windows
@@ -15,20 +16,40 @@ fun unix_seconds(): int64 {
     return (ticks / 10000000) as int64 - 11644473600
 }
 
-fun resolve_addresses(host: string_view, addresses: byte[]): usize {
+class resolver_winsock {
+    ~resolver_winsock() { unsafe { discard WSACleanup() } }
+}
+
+class resolver_list(val first: ADDRINFOA*) {
+    ~resolver_list() { unsafe { freeaddrinfo(this.first) } }
+}
+
+fun resolve_addresses(host: string_view): ip_addresses {
     val name = terminated_name(host)
-    var startup: uint64[64] = {}
-    var count: usize = 0
     unsafe {
-        if (WSAStartup(0x0202, &startup[0]) != 0) return 0
+        var startup: uint64[64] = {}
+        if (WSAStartup(0x0202, &startup[0]) != 0) throw network_error.dns_failed
+        val winsock = resolver_winsock()
         var hints = ADDRINFOA(0, AF_UNSPEC, SOCK_STREAM, IPPROTO_TCP, 0, null, null, null)
         var first: ADDRINFOA* = null
-        if (getaddrinfo(name.bytes.data as view void* as view char*, null, &hints, &first) == 0 && first != null) {
-            count = copy_addresses(first, addresses, AF_INET, AF_INET6)
-            freeaddrinfo(first)
-        }
-        discard WSACleanup()
+        val status = getaddrinfo(name.bytes.data as view void* as view char*, null, &hints, &first)
+        // WSATRY_AGAIN, WSAETIMEDOUT, WSAHOST_NOT_FOUND and WSANO_DATA.
+        if (status == 11002) throw network_error.dns_temporary_failure
+        if (status == 10060) throw network_error.dns_timeout
+        if (status == 11001 || status == 11004) throw network_error.name_not_found
+        if (status != 0) throw network_error.dns_failed
+        if (first == null) throw network_error.name_not_found
+        val list = resolver_list(first)
+        return resolved_addresses(list.first, AF_INET, AF_INET6)
     }
+}
+
+// Compatibility for callers supplying bounded 17-byte records.
+fun resolve_addresses(host: string_view, addresses: byte[]): usize {
+    val result = (try? resolve_addresses(host)) ?: return 0
+    val capacity = addresses.size() / 17
+    val count = result.count < capacity ? result.count : capacity
+    addresses.put(0, result.storage.bytes.subspan(0, count * 17))
     return count
 }
 

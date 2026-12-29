@@ -5,21 +5,60 @@ import std.network.tcp
 import std.network.tcp.events
 import std.concurrency.async
 import std.memory.buffer
+import std.time
+
+private fun transfer_deadline(timeout: duration): instant {
+    val now = instant.now()
+    if (timeout.nanoseconds <= 0) return now
+    return now + timeout
+}
 
 // Keep the socket and allocation alive until the operation has completed.
-async fun socket_transfer<Buffer>(socket: tcp_socket, data: Buffer, offset: usize, count: usize, reading: bool): awaitable<async_io_result> {
+async fun socket_transfer<Buffer>(socket: tcp_socket, data: Buffer, offset: usize, count: usize, reading: bool, deadline: instant? = null, stop: cancellation_token? = null): awaitable<async_io_result> {
     if (!socket.is_open() || offset > data.bytes.length || count > data.bytes.length - offset) return async_io_result(0, -1)
     if (reading ? socket.read_pending : socket.write_pending) return async_io_result(0, -1)
+    if (count == 0) return async_io_result(0, 0)
+    if (stop != null) stop.throw_if_cancelled()
+    if (deadline != null && deadline.expired()) throw async_error.timeout
     if (reading) socket.read_pending = true
     else socket.write_pending = true
-    val result = await transfer_socket(socket, data, offset, count, reading)
+    val operation = transfer_socket(socket, data, offset, count, reading, deadline, stop)
+    // Release the direction before propagating a timeout or cancellation.
+    discard try? await operation
     if (reading) socket.read_pending = false
     else socket.write_pending = false
-    return result
+    return operation.result()
 }
 
 fun tcp_socket.read_some_async(data: byte[], offset: usize, count: usize): awaitable<async_io_result> =
     socket_transfer(this, data, offset, count, true)
 
+/** Wait for one read until a monotonic deadline or cancellation. A timeout or
+ * cancellation raises async_error.timeout or async_error.cancelled with no
+ * bytes consumed and no outstanding access to the buffer. */
+fun tcp_socket.read_some_async(data: byte[], deadline: instant? = null, stop: cancellation_token? = null): awaitable<async_io_result> =
+    socket_transfer(this, data, 0, data.size(), true, deadline, stop)
+fun tcp_socket.read_some_async(data: byte[], timeout: duration, stop: cancellation_token? = null): awaitable<async_io_result> =
+    socket_transfer(this, data, 0, data.size(), true, transfer_deadline(timeout), stop)
+fun tcp_socket.read_some_async(data: byte[], offset: usize, count: usize, deadline: instant, stop: cancellation_token? = null): awaitable<async_io_result> =
+    socket_transfer(this, data, offset, count, true, deadline, stop)
+fun tcp_socket.read_some_async(data: byte[], offset: usize, count: usize, timeout: duration, stop: cancellation_token? = null): awaitable<async_io_result> =
+    socket_transfer(this, data, offset, count, true, transfer_deadline(timeout), stop)
+fun tcp_socket.read_some_async(data: byte[], offset: usize, count: usize, stop: cancellation_token): awaitable<async_io_result> =
+    socket_transfer(this, data, offset, count, true, null, stop)
+
 fun tcp_socket.write_some_async(data: byte[], offset: usize, count: usize): awaitable<async_io_result> =
     socket_transfer(this, data, offset, count, false)
+
+/** Wait for one write. A completed send wins over later cancellation. Retry
+ * only the suffix after result.bytes, using the same absolute deadline. */
+fun tcp_socket.write_some_async(data: byte[], deadline: instant? = null, stop: cancellation_token? = null): awaitable<async_io_result> =
+    socket_transfer(this, data, 0, data.size(), false, deadline, stop)
+fun tcp_socket.write_some_async(data: byte[], timeout: duration, stop: cancellation_token? = null): awaitable<async_io_result> =
+    socket_transfer(this, data, 0, data.size(), false, transfer_deadline(timeout), stop)
+fun tcp_socket.write_some_async(data: byte[], offset: usize, count: usize, deadline: instant, stop: cancellation_token? = null): awaitable<async_io_result> =
+    socket_transfer(this, data, offset, count, false, deadline, stop)
+fun tcp_socket.write_some_async(data: byte[], offset: usize, count: usize, timeout: duration, stop: cancellation_token? = null): awaitable<async_io_result> =
+    socket_transfer(this, data, offset, count, false, transfer_deadline(timeout), stop)
+fun tcp_socket.write_some_async(data: byte[], offset: usize, count: usize, stop: cancellation_token): awaitable<async_io_result> =
+    socket_transfer(this, data, offset, count, false, null, stop)

@@ -37,10 +37,11 @@ private fun failed(status: dns_status): dns_result = dns_result(status, 0, 0, 0)
 
 /**
  * Encodes a single recursive IN A or AAAA query. Supply a fresh unpredictable ID and an ASCII
- * hostname without a trailing dot. Returns the size in bytes, or zero without writing on error.
+ * hostname with an optional trailing dot. Returns the size in bytes, or zero without writing on error.
  */
 nodiscard fun dns_query(dst: span<byte>, name: span<view byte>, id: uint16, kind: uint16): usize {
-    if ((kind != dns_a && kind != dns_aaaa) || !hostname_valid(name) || dst.length < 18 + name.length) return 0
+    val length = dns_label_length(name)
+    if ((kind != dns_a && kind != dns_aaaa) || !dns_name_valid(name) || dst.length < 18 + length) return 0
     var w = wire_writer(dst, 0, true)
     w.u16(id as usize)
     w.u16(256)
@@ -49,8 +50,8 @@ nodiscard fun dns_query(dst: span<byte>, name: span<view byte>, id: uint16, kind
     w.u16(0)
     w.u16(0)
     var start: usize = 0
-    for (var i: usize = 0; i <= name.length; i += 1) {
-        if (i == name.length || name[i] == 46) {
+    for (var i: usize = 0; i <= length; i += 1) {
+        if (i == length || name[i] == 46) {
             w.vector(name.subspan(start, i - start), 1)
             start = i + 1
         }
@@ -64,7 +65,11 @@ nodiscard fun dns_query(dst: span<byte>, name: span<view byte>, id: uint16, kind
 
 // Each pointer jumps before this component and decreases the end of the
 // readable prefix. No pointer can point back into its own expansion.
-private fun read_name(reader: mut wire_reader, out: span<byte>): usize {
+/** Reads one DNS name without its root dot. On malformed input or insufficient
+ * space the reader fails. HTTPS TargetName disallows compression. */
+[primitive]
+fun dns_read_name(reader: mut wire_reader, out: span<byte>, compressed: bool = true): usize {
+    if (reader.limit > reader.data.length) reader.ok = false
     var start = reader.pos
     var pos = start
     var limit = reader.limit
@@ -79,7 +84,7 @@ private fun read_name(reader: mut wire_reader, out: span<byte>): usize {
             return length
         }
         if (b >= 192) {
-            if (pos == limit || jumps >= 128) break
+            if (!compressed || pos == limit || jumps >= 128) break
             val target = ((b & 63) << 8) | reader.data[pos] as usize
             if (target < 12 || target >= start) break
             if (!jumped) reader.pos = pos + 1
@@ -91,11 +96,11 @@ private fun read_name(reader: mut wire_reader, out: span<byte>): usize {
         } else {
             if (b > 63 || b > limit - pos) break
             if (length != 0) {
-                if (length >= 253) break
+                if (length >= 253 || length >= out.length) break
                 out[length] = 46
                 length += 1
             }
-            if (b > 253 - length) break
+            if (b > 253 - length || b > out.length - length) break
             for (var i: usize = 0; i < b; i += 1) {
                 val c = reader.data[pos + i]
                 // A literal dot inside a wire label is not a label separator.
@@ -137,7 +142,7 @@ private fun answers(dst: span<byte>, packet: span<view byte>, question: span<vie
         var next: usize = 0
         val wanted = span<view byte>(current).subspan(0, size)
         for (var i: usize = 0; i < total; i += 1) {
-            val n = read_name(r, span<byte>(owner))
+            val n = dns_read_name(r, span<byte>(owner))
             val rr_type = r.u16()
             val rr_class = r.u16()
             val lifetime = r.u32() as uint32
@@ -147,7 +152,7 @@ private fun answers(dst: span<byte>, packet: span<view byte>, question: span<vie
                 if (rr_type == 5) {
                     if (next != 0 || found != 0) return failed(dns_status.malformed)
                     var target = wire_reader(packet, data.start, data.end(), true)
-                    next = read_name(target, span<byte>(alias))
+                    next = dns_read_name(target, span<byte>(alias))
                     if (!target.done() || !hostname_valid(span<view byte>(alias).subspan(0, next))) return failed(dns_status.malformed)
                     ttl = earlier(ttl, lifetime)
                 } else if (rr_type == kind as usize) {
@@ -175,7 +180,8 @@ private fun answers(dst: span<byte>, packet: span<view byte>, question: span<vie
  * in the transport. This primitive does not authenticate DNSSEC or trust additional addresses.
  */
 nodiscard fun dns_addresses(dst: span<byte>, packet: span<view byte>, name: span<view byte>, id: uint16, kind: uint16): dns_result {
-    if ((kind != dns_a && kind != dns_aaaa) || !hostname_valid(name)) return failed(dns_status.invalid_argument)
+    val labels = name.subspan(0, dns_label_length(name))
+    if ((kind != dns_a && kind != dns_aaaa) || !hostname_valid(labels)) return failed(dns_status.invalid_argument)
     if (packet.length < 12 || packet.length > 65535) return failed(dns_status.malformed)
     var r = wire_reader(packet, 0, packet.length, true)
     if (r.u16() != id as usize) return failed(dns_status.unmatched)
@@ -185,14 +191,14 @@ nodiscard fun dns_addresses(dst: span<byte>, packet: span<view byte>, name: span
     val authority = r.u16()
     val total = count + authority + r.u16()
     var query: byte[253] = {}
-    val n = read_name(r, span<byte>(query))
+    val n = dns_read_name(r, span<byte>(query))
     val qtype = r.u16()
     val qclass = r.u16()
     if (!r.ok) return failed(dns_status.malformed)
-    if (!hostname_equal(name, span<view byte>(query).subspan(0, n)) || qtype != kind as usize || qclass != 1) return failed(dns_status.unmatched)
+    if (!hostname_equal(labels, span<view byte>(query).subspan(0, n)) || qtype != kind as usize || qclass != 1) return failed(dns_status.unmatched)
     if ((flags & 512) != 0) return failed(dns_status.truncated)
     if ((flags & 15) != 0) return dns_result(dns_status.server_error, 0, 0, (flags & 15) as uint8)
-    val checked = answers(dst, packet, name, kind, r.pos, count, total, false)
+    val checked = answers(dst, packet, labels, kind, r.pos, count, total, false)
     if (checked.status != dns_status.success) return checked
-    return answers(dst, packet, name, kind, r.pos, count, total, true)
+    return answers(dst, packet, labels, kind, r.pos, count, total, true)
 }

@@ -24,6 +24,14 @@ fun hostname_valid(name: span<view byte>): bool {
     return length != 0 && !hyphen
 }
 
+/** The terminal root label is already present in DNS wire names. */
+fun dns_label_length(name: span<view byte>): usize {
+    if (name.length != 0 && name[name.length - 1] == 46) return name.length - 1
+    return name.length
+}
+
+fun dns_name_valid(name: span<view byte>): bool = hostname_valid(name.subspan(0, dns_label_length(name)))
+
 /** Compares two ASCII names without interpreting wildcard syntax. */
 fun hostname_equal(a: span<view byte>, b: span<view byte>): bool {
     if (a.length != b.length) return false

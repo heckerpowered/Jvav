@@ -150,6 +150,7 @@ foreach(module IN ITEMS
     network/tcp network/async_posix network/async_windows network/device network/posix network/darwin network/linux network/windows
     network/wire network/hostname network/dns network/dns_hosted network/dns_posix network/dns_windows
     network/host network/host_posix network/host_darwin network/host_linux network/host_windows
+    network/dial network/dns_records
     network/ip network/numeric network/url_freestanding network/resolver network/worker network/address network/url network/certificates
     network/stream network/client network/server network/http network/http_pool network/hpack network/http_fields network/http2 network/qpack network/quic_packet network/quic_session network/quic_tls network/quic_stream network/quic_mtu network/quic_ecn network/quic_recovery network/quic_negotiation network/quic_path network/quic network/http3 network/alt_svc network/http_transport network/http_stream network/response network/http_server network/router
     network/tls/record network/tls/handshake network/tls/hello network/tls/retry network/tls/authentication
