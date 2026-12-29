@@ -278,3 +278,117 @@ fun bad(input: string): usize {
     return view_again.length
 }
 """, "may have been reassigned")
+
+    run(r"""
+import std.memory
+import std.cryptography.primitives
+
+fun main(): int {
+    var scratch: byte[4200] = {}
+    val data = span<byte>(scratch)
+    for (var pos: usize = 1; pos <= 32; pos += 1) {
+        for (var n: usize = 0; n <= 4096; n += (n < 256 ? (1 as usize) : (128 as usize))) {
+            for (var i: usize = pos - 1; i <= pos + n; i += 1) data[i] = 165
+            secure_zero(data.subspan(pos, n))
+            if (data[pos - 1] != 165 || data[pos + n] != 165) return 1
+            for (var i: usize = 0; i < n; i += 1) if (data[pos + i] != 0) return 2
+        }
+    }
+    return 0
+}
+""")
+
+    run(r"""
+import std.memory
+import std.text.utf8
+
+fun main(): int {
+    val valid: byte[12] = {0xe1, 0x80, 0x80, 0xec, 0xbf, 0xbf, 0xe0, 0xa0, 0x80, 0xed, 0x9f, 0xbf}
+    val invalid: byte[12] = {0xe1, 0x80, 0x80, 0xec, 0x7f, 0xbf, 0xe0, 0xa0, 0x80, 0xed, 0x9f, 0xbf}
+    for (var n: usize = 0; n <= 12; n += 1) {
+        if (is_valid_utf8(span<view byte>(valid).subspan(0, n)) != (n % 3 == 0)) return 1
+        if (n > 3 && is_valid_utf8(span<view byte>(invalid).subspan(0, n))) return 2
+    }
+    val pairs: byte[8] = {0xc2, 0x80, 0xdf, 0xbf, 0xc2, 0x80, 0xdf, 0xbf}
+    val overlong: byte[8] = {0xc2, 0x80, 0xdf, 0xbf, 0xc1, 0xbf, 0xdf, 0xbf}
+    val extremes: byte[8] = {0xf0, 0x90, 0x80, 0x80, 0xf4, 0x8f, 0xbf, 0xbf}
+    val large: byte[8] = {0xf0, 0x90, 0x80, 0x80, 0xf4, 0x90, 0x80, 0x80}
+    val small: byte[8] = {0xf0, 0x8f, 0xbf, 0xbf, 0xf4, 0x8f, 0xbf, 0xbf}
+    if (!is_valid_utf8(span<view byte>(pairs)) || is_valid_utf8(span<view byte>(overlong))) return 3
+    if (!is_valid_utf8(span<view byte>(extremes)) || is_valid_utf8(span<view byte>(large))) return 4
+    if (is_valid_utf8(span<view byte>(small))) return 5
+    return 0
+}
+""")
+
+    run(r"""
+import std.cryptography
+import std.memory
+import std.memory.buffer
+
+fun copied_slice(raw: byte[]): secret_bytes {
+    val copy = secret_bytes.copy_from(raw.bytes.subspan(1, 33))
+    val alias = copy
+    alias.writable[0] = 0xff
+    return copy
+}
+
+fun main(): int {
+    val raw = byte[](35)
+    for (var i = 0; i < raw.length; i += 1) raw[i] = i as byte
+    val copy = copied_slice(raw)
+    if (raw[1] != 1 || copy.bytes[0] != 0xff || copy.size() != 33) return 1
+    raw[33] = 0
+    if (copy.bytes[32] != 33 || copy.bytes[1] != 2) return 2
+    val blank = secret_bytes.create(65)
+    for (var i: usize = 0; i < blank.size(); i += 1) if (blank.bytes[i] != 0) return 3
+    if (secret_bytes.create(0).size() != 0 || secret_bytes.copy_from(raw.bytes.subspan(2, 0)).size() != 0) return 4
+    if (secret_bytes.from_utf8("火山").to_hex() != "e781abe5b1b1") return 5
+    if (secret_bytes.from_hex("e781AbE5b1b1").to_utf8() != "火山") return 6
+    try { discard secret_bytes.from_hex("01zz"); return 7 } catch (crypto_error.invalid_hex) {}
+    try { discard secret_bytes.from_hex("ff").to_utf8(); return 8 } catch (crypto_error.invalid_utf8) {}
+    return 0
+}
+""")
+
+    run(r"""
+import std.memory
+
+private fun compare_at(count: usize, left: usize, right: usize): int {
+    var x: byte[1056] = {}
+    var y: byte[1056] = {}
+    unsafe {
+        val a = &x[0] + left
+        val b = &y[0] + right
+        a[count] = 1
+        b[count] = 2
+        if (compare_bytes(a, b, count) != 0 || compare_bytes(b, a, count) != 0) return 1
+        if (count == 0) return 0
+        for (var i: usize = 0; i < count; i += 1) {
+            a[i] = 127
+            b[i] = 128
+            if (i + 1 < count) a[i + 1] = 255
+            if (compare_bytes(a, b, count) != -1 || compare_bytes(b, a, count) != 1) return 2
+            a[i] = 0
+            b[i] = 0
+            if (i + 1 < count) a[i + 1] = 0
+        }
+        if (compare_bytes(a, a, count) != 0 || compare_bytes(a, b, count) != 0) return 3
+        if (compare_bytes(a, a + 1, count) != -1 || compare_bytes(a + 1, a, count) != 1) return 4
+    }
+    return 0
+}
+
+fun main(): int {
+    for (var n: usize = 0; n < 273; n += 1) {
+        val status = compare_at(n, (n * 3) & 15, (n * 7 + 1) & 15)
+        if (status != 0) return status
+    }
+    for (var n: usize = 511; n <= 513; n += 1) {
+        if (compare_at(n, 0, 15) != 0) return 5
+        if (compare_at(n, 15, 0) != 0) return 6
+        if (compare_at(n + 511, 0, 0) != 0) return 7
+    }
+    return 0
+}
+""")

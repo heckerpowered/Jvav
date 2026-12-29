@@ -226,6 +226,37 @@ fun main(): int {
 }
 """
 
+SECRET_BYTES = """import std.memory
+import std.memory.allocator
+import std.memory.resource
+import std.memory.buffer
+import std.cryptography
+
+fun main(): int {
+    deny_after(100)
+    val input = byte[](65)
+    input[1] = 42
+    if (secret_bytes.create(0).size() != 0 || secret_bytes.copy_from(input.bytes.subspan(1, 0)).size() != 0) return 1
+    val before = live_blocks()
+    // Fail the allocation for the payload, then the allocation for its enclosing object.
+    for (var n = 0; n < 2; n += 1) {
+        deny_after(n)
+        try { discard secret_bytes.from_array(input); return 2 } catch (allocation_error.out_of_memory) {}
+        if (live_blocks() != before || input[1] != 42) return 3
+        deny_after(n)
+        try { discard secret_bytes.create(65); return 4 } catch (allocation_error.out_of_memory) {}
+        if (live_blocks() != before) return 5
+    }
+    deny_after(100)
+    try { discard secret_bytes.create(usize.max_value); return 6 } catch (allocation_error.out_of_memory) {}
+    if (live_blocks() != before) return 7
+    val data = secret_bytes.from_array(input)
+    if (data.bytes[1] != 42) return 8
+    return 0
+}
+"""
+
+
 FRAMES = """import std.memory.allocator
 import std.memory.resource
 import std.concurrency.async
@@ -311,12 +342,13 @@ unsafe noexcept fun try_allocate_bytes""")
         return address
     }""")
     resource = resource.replace("val address = reserve_bytes(bytes, alignment, false)", "val address = reserve_bytes(bytes, alignment, false)\n            if (address != null) blocks += 1")
-    resource = resource.replace("var item = (address as uintptr - sizeof(slot))", "blocks -= 1\n            var item = (address as uintptr - sizeof(slot))")
+    resource = resource.replace("if (address == null) return", "if (address == null) return\n        blocks -= 1")
     detail = memory.parent / "detail"
     for opt in ("-O0", "-O2"):
         execute(FAILURE, disabled, opt)
         execute(RECOVER, resource, opt)
         execute(STORAGE, resource, opt)
+        execute(SECRET_BYTES, resource, opt)
         execute(FRAMES, resource, opt)
         execute(ROLLBACK, resource, opt)
         execute(SATURATION, resource, opt, detail / "object.jvav", detail / "settlement.jvav", detail / "text.jvav")

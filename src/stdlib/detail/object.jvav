@@ -506,7 +506,9 @@ unsafe noexcept fun try_new_zeroed_array(count: usize, stride: usize, status: in
         if (owner == null) return null
         val bytes = count * stride
         if constexpr (requires { allocation_starts_zeroed(bytes) }) {
-            if (allocation_starts_zeroed(bytes)) return owner
+            // The allocation includes the checked header size. A payload at
+            // the cache limit can already be in a fresh, zero-filled mapping.
+            if (allocation_starts_zeroed(sizeof(extended_header) + bytes)) return owner
         }
         if (bytes != 0) fill_bytes(payload(owner), 0, bytes)
         return owner
@@ -548,17 +550,32 @@ unsafe noexcept fun new_finalizable_array(count: int, stride: uint64, destroy: d
 }
 
 unsafe noexcept fun try_new_finalizable_array(count: int, stride: uint64, destroy: destructor, status: int*): object_header* {
+    if (count < 0) fastfail()
+    unsafe { return try_finalizable_storage(count as usize, stride, destroy, status) }
+}
+
+// Native buffers have a pointer-sized byte count. Keep the cleanup
+// callback in the same allocation without narrowing the count to int.
+unsafe noexcept fun native_finalizable_bytes(length: usize, destroy: destructor): object_header* {
+    unsafe {
+        var status = 0
+        if constexpr (propagates_allocation_failure) return try_finalizable_storage(length, 1, destroy, &status)
+        else return try_finalizable_storage(length, 1, destroy, null)
+    }
+}
+
+private unsafe noexcept fun try_finalizable_storage(count: usize, stride: uint64, destroy: destructor, status: int*): object_header* {
     val padding = alignof(array_finalizer) - 1
     val limit = ~(0 as usize) - sizeof(extended_header) - sizeof(array_finalizer) - padding
-    if (count < 0 || stride == 0) fastfail()
-    if (stride > limit as uint64 || count as usize > limit / (stride as usize)) {
+    if (stride == 0) fastfail()
+    if (stride > limit as uint64 || count > limit / (stride as usize)) {
         unsafe { return allocation_overflow(status) }
     }
-    val size = (count as usize * stride as usize + padding) & ~padding
+    val size = (count * stride as usize + padding) & ~padding
     unsafe {
         val owner = try_allocate_elements(size + sizeof(array_finalizer), 1, array_finalizer_tag, status)
         if (owner == null) return null
-        extended(owner).length = count as usize
+        extended(owner).length = count
         *array_cleanup(owner) = array_finalizer(destroy)
         return owner
     }

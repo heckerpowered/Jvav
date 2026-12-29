@@ -30,17 +30,22 @@ class secret_bytes {
     /** Borrows the same storage for read-only algorithms. Keep the owner alive. */
     val bytes: span<view byte>
 
-    private secret_bytes(length: usize) {
-        var data: byte* = null
+    private secret_bytes(owner: crypto_storage, data: byte*, length: usize) {
+        this.storage = owner
         unsafe {
-            this.storage = allocate_crypto_storage(length, &data)
             this.writable = span<byte>(data, length)
             this.bytes = span<view byte>(data, length)
         }
     }
 
     /** Allocates a zero-filled result of the requested byte length. */
-    nodiscard static fun create(length: usize): secret_bytes = secret_bytes(length)
+    nodiscard static inline fun create(length: usize): secret_bytes {
+        var data: byte* = null
+        unsafe {
+            val owner = allocate_crypto_storage(length, &data)
+            return secret_bytes(owner, data, length)
+        }
+    }
 
     /** Encodes text as UTF-8 without a terminator. Embedded zero bytes are preserved. */
     nodiscard static fun from_utf8(text: string_view): secret_bytes = copy_from(text.as_bytes())
@@ -67,12 +72,12 @@ class secret_bytes {
     nodiscard static fun from_array<T>(data: view T): secret_bytes = copy_from(span<view byte>(data))
 
     /** Copies a borrowed byte range into independent storage. */
-    nodiscard static fun copy_from(data: span<view byte>): secret_bytes {
-        val result = create(data.length)
-        if (data.length != 0) {
-            unsafe { copy_bytes(result.writable.data, data.data, data.length) }
+    nodiscard static inline fun copy_from(data: span<view byte>): secret_bytes {
+        var bytes: byte* = null
+        unsafe {
+            val owner = allocate_crypto_storage(data.length, &bytes, data.data)
+            return secret_bytes(owner, bytes, data.length)
         }
-        return result
     }
 
     /** Returns the number of bytes. */

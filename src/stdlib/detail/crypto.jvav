@@ -3,30 +3,31 @@ import std.cryptography.primitives
 import std.memory
 import std.memory.allocator
 
-// The region owns the original pointer and length, independently of any
-// slices handed to callers. Its destructor runs on the last release.
-private noexcept fun wipe_and_free(data: void*, length: usize) {
-    val pool = allocator<byte>()
-    unsafe {
-        secure_zero(span<byte>(data as byte*, length))
-        pool.deallocate(data as byte*, length)
-    }
+// The array finalizer receives the original payload and length even
+// when the last user only kept a slice. Its owner frees the whole block.
+private noexcept fun wipe_bytes(data: void*, length: usize) {
+    unsafe { secure_zero(span<byte>(data as byte*, length)) }
 }
 
 unsafe noexcept fun jvav_crypto_storage(length: usize, data: byte**): object_header* {
-    val pool = allocator<byte>()
-    var bytes: byte* = null
-    if constexpr (propagates_allocation_failure) bytes = pool.try_allocate(length)
-    else bytes = pool.allocate(length)
+    unsafe { return jvav_init_crypto_storage(length, data, null) }
+}
+
+unsafe noexcept fun jvav_init_crypto_storage(length: usize, data: byte**, source: view byte*): object_header* {
     unsafe {
-        *data = bytes
-        if (bytes == null) return null
-        fill_bytes(bytes, 0, length)
-        val owner = native_region(bytes, length, wipe_and_free)
-        if (owner == null) {
-            wipe_and_free(bytes, length)
-            *data = null
+        *data = null
+        // An empty range needs no storage. Only the propagating class
+        // return ABI reserves a null owner for allocation failure.
+        if constexpr (!propagates_allocation_failure) {
+            if (length == 0) return null
         }
+        val owner = native_finalizable_bytes(length, wipe_bytes)
+        if (owner == null) return null
+        val bytes = payload(owner)
+        if (length == 0) return owner
+        if (source == null) fill_bytes(bytes, 0, length)
+        else copy_bytes(bytes, source, length)
+        *data = bytes
         return owner
     }
 }
