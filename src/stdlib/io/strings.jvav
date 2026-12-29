@@ -9,7 +9,8 @@ import std.detail.string_storage
 
 struct string_output(val data: byte*, val capacity: usize, var used: usize)
 
-private inline fun output_size<T>(item: view T): usize {
+// Exact plain-text byte count. A printer without a size must run just once.
+inline fun __print_value_size<T>(item: view T): usize {
     if constexpr (typeof(T) == typeof(string) || typeof(T) == typeof(string_view)) return item.size()
     else if constexpr (typeof(T) == typeof(integer_format)) return formatted_size(item)
     else if constexpr (typeof(T) == typeof(bool)) return item ? 4 : 5
@@ -24,7 +25,7 @@ private inline fun output_size<T>(item: view T): usize {
 private inline fun required_bytes<T...>(newline: bool, items: view T...): usize {
     var count: usize = newline ? 1 : 0
     for (item in items) {
-        val n = output_size(item)
+        val n = __print_value_size(item)
         if (n == usize.max_value) return n
         if (n > usize.max_value - count) string_size_overflow()
         count += n
@@ -37,12 +38,13 @@ class string_buffer {
     private mut var storage: string = ""
     private mut var address: uintptr = 0
     private mut var shared = false
+    private mut var partial_utf8 = false
     private mut var length: usize = 0
 
     val size: usize get() = length
     val capacity: usize get() = storage.size()
 
-    view fun reserve(bytes: usize) {
+    inline view fun reserve(bytes: usize) {
         if (bytes <= capacity) return
         var next: string = ""
         unsafe {
@@ -61,19 +63,25 @@ class string_buffer {
             shared = false
         }
         length = 0
+        partial_utf8 = false
     }
     /** Return stable text. A full buffer shares the immutable payload and detaches on clear. */
     view fun view(): string {
         if (length != capacity) return this.to_string()
+        this.finish_chunks()
         shared = true
         return storage
     }
-    view fun to_string(): string {
+    inline view fun to_string(): string {
         if (length == 0) return ""
-        unsafe { return string(string_view(address as view char8*, length)) }
+        this.finish_chunks()
+        var text = ""
+        unsafe { copy_string_fragment(allocate_string_storage(length, &text), address as view byte*, length) }
+        return text
     }
-    fun take(): string {
+    inline fun take(): string {
         if (length == capacity) {
+            this.finish_chunks()
             val text = storage
             storage = ""
             address = 0
@@ -86,7 +94,7 @@ class string_buffer {
         return text
     }
 
-    private view fun grow(count: usize) {
+    private inline view fun grow(count: usize) {
         if (length + count > capacity) {
             var bytes = length + count
             if (capacity <= usize.max_value / 2 && capacity * 2 > bytes) bytes = capacity * 2
@@ -94,11 +102,20 @@ class string_buffer {
         }
     }
 
-    friend(write_print_chunk) private view fun append_chunk(src: span<view byte>): bool {
+    // Normal appends have already checked their complete output. Only
+    // the low-level chunk writer can split one UTF-8 scalar across writes.
+    private view fun finish_chunks() {
+        if (!partial_utf8) return
+        unsafe { if (!is_valid_utf8(span<view byte>(address as view byte*, length))) fastfail() }
+        partial_utf8 = false
+    }
+
+    friend(write_print_chunk) private view fun append_chunk(src: span<view byte>, partial: bool = false): bool {
         if (src.length > usize.max_value - length) return false
         this.grow(src.length)
         unsafe { copy_bytes((address + length) as byte*, src.data, src.length) }
         length += src.length
+        if (partial) partial_utf8 = true
         return true
     }
 
@@ -136,7 +153,7 @@ class string_buffer {
 
     // Match format-then-write for logs. A custom printer can reenter the
     // destination, so finish its text before modifying this buffer.
-    friend(print, println) private inline view fun append_record<T...>(newline: bool, items: view T...): bool {
+    friend(print, println, std.io.logging.log_record) private inline view fun append_record<T...>(newline: bool, items: view T...): bool {
         val count = required_bytes(newline, items...)
         if (count == usize.max_value) {
             if (newline) return this.append(false, format(items..., '\n'))
@@ -147,13 +164,29 @@ class string_buffer {
         return true
     }
 
+    // A record only lends its short, validated prefix to built-in printers.
+    // Copy it before printing, then validate just the new body.
+    friend(std.io.logging.log_record) private inline view fun append_prefixed<T...>(prefix: span<view byte>, newline: bool, items: view T...): bool {
+        val count = required_bytes(newline, items...)
+        if (count > usize.max_value - prefix.length) string_size_overflow()
+        if (count + prefix.length > usize.max_value - length) return false
+        if (!this.append_sized_bytes(prefix, count, newline, items...)) fastfail()
+        return true
+    }
+
     private inline view fun append_sized<T...>(count: usize, newline: bool, items: view T...): bool {
-        if (count == 0) return true
-        this.grow(count)
+        unsafe { return this.append_sized_bytes(span<view byte>(null, 0), count, newline, items...) }
+    }
+
+    private inline view fun append_sized_bytes<T...>(prefix: span<view byte>, count: usize, newline: bool, items: view T...): bool {
+        if (count == 0 && prefix.length == 0) return true
+        this.grow(count + prefix.length)
         unsafe {
-            var output = string_output(address as byte*, capacity, length)
+            if (prefix.length != 0) copy_string_fragment((address + length) as byte*, prefix.data, prefix.length)
+            val start = length + prefix.length
+            var output = string_output(address as byte*, capacity, start)
             if (!print_buffered(&output, newline, items...)) return false
-            if (output.used != length + count || !is_valid_utf8(span<view byte>((address + length) as byte*, count))) return false
+            if (output.used != start + count || !valid_string_fragment(span<view byte>((address + start) as byte*, count))) return false
             length = output.used
         }
         return true
@@ -187,7 +220,7 @@ inline fun format<T...>(items: view T...): string {
             val data = allocate_string_storage(count, &text)
             var output = string_output(data, count, 0)
             if (!print_buffered(&output, false, items...) || output.used != count) fastfail()
-            if (!is_valid_utf8(span<view byte>(data, count))) fastfail()
+            if (!valid_string_fragment(span<view byte>(data, count))) fastfail()
         }
         return text
     }
@@ -231,7 +264,7 @@ struct string_stream {
 unsafe fun write_print_chunk<string_stream*>(output: string_stream*, src: span<view byte>): io_result
     unsafe requires __exclusive(output) {
     unsafe {
-        if (!output.target.append_chunk(src)) return io_result(0, -5)
+        if (!output.target.append_chunk(src, true)) return io_result(0, -5)
         return io_result(src.length, 0)
     }
 }

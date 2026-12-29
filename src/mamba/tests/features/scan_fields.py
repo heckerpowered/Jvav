@@ -257,3 +257,137 @@ fun main(): int {
     return 0
 }
 """)
+
+    run(r"""
+import std.io
+import std.io.buffer
+import std.memory
+
+fun main(): int {
+    val input = memory_buffer(128)
+    var buf: byte[32] = {}
+    val dest = span<byte>(buf)
+    for (var n: usize = 1; n <= 24; n += 1) {
+        input.clear()
+        for (var i: usize = 0; i < n; i += 1) input.write("a")
+        input.write(":猫\t")
+        input.scan(val word: string, ':', val second: string)
+        if (word.size() != n || second != "猫" || input.cursor != input.size) return 1
+        input.clear()
+        for (var i: usize = 0; i < n; i += 1) input.write("x")
+        input.write("\r\nok\n")
+        val line = input.read_line(dest.subspan(0, n - 1))
+        if (line.error != -5 || line.bytes != n - 1 || input.cursor != n + 2) return 2
+        if (input.read_line(dest).bytes != 2 || dest[1] != 'k') return 3
+        input.clear()
+        for (var i: usize = 0; i < n; i += 1) input.write("b")
+        val invalid: byte[5] = {0, 1, 0xff, 9, 89}
+        input.write(span<view byte>(invalid))
+        var kept = "retained"
+        if (input.scan_checked(kept) != -3 || kept != "retained" || input.cursor != n + 4) return 4
+        if (!input.try_scan(kept) || kept != "Y" || input.scan_checked(kept) != -2) return 5
+        input.rewind()
+        val raw = input.scan_token(dest)
+        if (raw.error != 0 || raw.bytes != n + 3 || dest[n + 2] != 255 || input.cursor != n + 4) return 6
+    }
+    input.cursor = input.size + 1
+    var untouched = "same"
+    if (input.scan_checked(untouched) != -1 || untouched != "same" || input.cursor != input.size + 1) return 7
+    return 0
+}
+""")
+
+    run(r"""
+import std.io
+import std.io.buffer
+import std.memory
+import std.text
+import std.text.encoding
+
+fun main(): int {
+    val input = memory_buffer(128)
+    val bad: byte[1] = {0x80}
+    val tail: byte[1] = {0xc2}
+    for (var n: usize = 0; n < 36; n += 1) {
+        input.clear()
+        val first = "a".repeat(n + 1)
+        val next = "b".repeat(n)
+        // A wide read for the first field can also see the malformed
+        // second field. Only the second read should report that error.
+        input.write(first)
+        input.write(" ")
+        input.write(next)
+        input.write(span<view byte>(bad))
+        input.write(" rest")
+        input.scan(val text: string)
+        if (text != first || input.cursor != first.size() + 1) return 1
+        var saved = "before"
+        if (input.scan_checked(saved) != -3 || saved != "before") return 2
+        if (!input.try_scan(saved) || saved != "rest") return 3
+        input.clear()
+        input.write(first)
+        input.write(span<view byte>(tail))
+        if (input.scan_checked(saved) != -3 || saved != "rest") return 4
+        if (input.cursor != input.size || decode_utf8(encode_utf8(first)) != first) return 5
+    }
+    return 0
+}
+""")
+
+    run(r"""
+import std.io
+import std.io.buffer
+import std.memory
+
+fun main(): int {
+    val input = memory_buffer(160)
+    val broken: byte[9] = {0xe1, 0x80, 0x80, 0xed, 0xa0, 0x80, 65, 66, 32}
+    val short: byte[9] = {0xe0, 0x9f, 0x80, 0xe2, 0x81, 0x80, 65, 66, 32}
+    for (var n: usize = 0; n < 50; n += 1) {
+        input.clear()
+        for (var i: usize = 0; i < n; i += 1) input.write("x")
+        input.write("山河湖海😀 ")
+        input.write(span<view byte>(broken))
+        input.write(span<view byte>(short))
+        input.write("山海:尾")
+        input.scan(val word: string)
+        if (word.size() != n + 16) return 1
+        var kept = "intact"
+        if (input.try_scan(kept) || kept != "intact") return 2
+        try {
+            input.scan(kept)
+            return 3
+        } catch (scan_error.invalid_input) {}
+        if (kept != "intact") return 4
+        input.scan(val left: string, ':', val right: string)
+        if (left != "山海" || right != "尾" || input.cursor != input.size) return 5
+    }
+    val sample: string_view = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz+.:!0123456789abcdefghijklmnopqrst"
+    for (var n: usize = 1; n <= sample.size(); n += 1) {
+        input.clear()
+        input.write("   ")
+        input.write(sample.as_bytes().subspan(0, n))
+        input.write(" next")
+        val first = input.scan_token(input.bytes)
+        if (first.error != 0 || first.bytes != n || input.cursor != n + 4) return 6
+        for (var i: usize = 0; i < n; i += 1) {
+            if (i >= sample.size() || input.bytes[i] != sample[i]) return 7
+        }
+        input.scan(val last: string)
+        if (last != "next") return 8
+        input.clear()
+        input.write("ab")
+        input.write(sample.as_bytes().subspan(0, n))
+        input.write("\r\nrest")
+        input.cursor = 2
+        val part = input.read_line(input.bytes.subspan(0, n - 1))
+        if (part.error != -5 || part.bytes != n - 1 || input.cursor != n + 4) return 9
+        for (var i: usize = 0; i < part.bytes; i += 1) {
+            if (i >= sample.size() || input.bytes[i] != sample[i]) return 10
+        }
+        input.scan(val rest: string)
+        if (rest != "rest") return 11
+    }
+    return 0
+}
+""")

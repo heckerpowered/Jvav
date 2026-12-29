@@ -3,9 +3,14 @@ namespace std.io
 
 import std.io.terminal
 import std.system
+import std.type_traits
 
-unsafe fun print_value_nolock<Output, styled_text>(channel: value Output, item: styled_text): bool
+// String and buffer output ignores the style, including ANSI escapes.
+inline fun __print_value_size<styled_text>(item: view styled_text): usize = item.text.size()
+
+unsafe inline fun print_value_nolock<Output, styled_text>(channel: value Output, item: styled_text): bool
     unsafe requires __exclusive(channel) {
     if constexpr (typeof(Output) == typeof(stream)) return print_value_nolock(channel, try? item.render(channel) ?: item.text)
+    else if constexpr (is_same<Output, string_output*>() || is_same<Output, string_stream*>()) return print_value_nolock(channel, string_view(item.text))
     else return print_value_nolock(channel, item.text)
 }

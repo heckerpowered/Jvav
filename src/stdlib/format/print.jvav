@@ -110,6 +110,45 @@ inline fun formatted_size(item: integer_format): usize {
     return size
 }
 
+// Spread the low eight digits over eight byte-sized lanes in network order.
+private inline fun radix_group(value: uint64, shift: int): uint64 {
+    var digits: uint64 = 0
+    if (shift == 1) {
+        // The eight copies start nine bits apart, so they cannot carry
+        // into each other. Take the high bit of each little-endian byte.
+        val lanes = ((value & 255) * 0x8040201008040201 >> 7) & 0x0101010101010101
+        digits = byteswap(lanes | 0x3030303030303030)
+    } else if (shift == 2) {
+        val low = value & 0xffff
+        val halves = (low | (low << 24)) & 0x000000ff000000ff
+        val pairs = (halves | (halves << 12)) & 0x000f000f000f000f
+        digits = ((pairs | (pairs << 6)) & 0x0303030303030303) | 0x3030303030303030
+    } else if (shift == 3) {
+        val low = value & 0xffffff
+        val halves = (low | (low << 20)) & 0x00000fff00000fff
+        val pairs = (halves | (halves << 10)) & 0x003f003f003f003f
+        digits = ((pairs | (pairs << 5)) & 0x0707070707070707) | 0x3030303030303030
+    } else {
+        val low = value & 0xffffffff
+        val halves = (low | (low << 16)) & 0x0000ffff0000ffff
+        val pairs = (halves | (halves << 8)) & 0x00ff00ff00ff00ff
+        val nibbles = (pairs | (pairs << 4)) & 0x0f0f0f0f0f0f0f0f
+        // Adding six sets bit four exactly for digits 10 through 15.
+        val letters = ((nibbles + 0x0606060606060606) & 0x1010101010101010) >> 4
+        digits = nibbles + 0x3030303030303030 + letters * 39
+    }
+    return digits
+}
+
+private inline fun write_radix_group(dst: span<byte>, value: uint64, shift: int) {
+    val digits = radix_group(value, shift)
+    val probe: uint16[1] = { 1 }
+    unsafe {
+        val little = *(&probe[0] as view void* as view byte*) != 0
+        write_unaligned<uint64>(dst.data, little ? byteswap(digits) : digits)
+    }
+}
+
 // A two-byte span lets the backend combine both stores without assuming
 // alignment or a particular byte order.
 private inline fun write_decimal_pair(dst: span<byte>, value: uint64) {
@@ -246,6 +285,34 @@ inline fun format_into(dst: span<byte>, item: integer_format, trailing: usize, f
         var word = magnitude(item.value)
         if (trailing > (63 / shift) as usize) word = 0
         else word >>= trailing as int * shift
+        if (dst.length - begin >= 8) {
+            // The leading store may overlap a preceding full block. Its
+            // bytes are identical, including zero padding of wide slices.
+            val skip = dst.length - begin - 8
+            val top: uint64 = skip <= (63 / shift) as usize ? word >> (skip as int * shift) : 0
+            var end = dst.length
+            while (end > begin + 8) {
+                end -= 8
+                write_radix_group(dst.subspan(end, 8), word, shift)
+                word >>= 8 * shift
+            }
+            write_radix_group(dst.subspan(begin, 8), top, shift)
+            return true
+        }
+        if (dst.length - begin >= 4) {
+            // Two four-byte stores cover four to seven digits. Any
+            // overlap contains identical bytes from the same group.
+            val probe: uint16[1] = { 1 }
+            val digits = radix_group(word, shift)
+            val first_word = (digits >> ((dst.length - begin - 4) as int * 8)) as uint32
+            val last_word = digits as uint32
+            unsafe {
+                val little = *(&probe[0] as view void* as view byte*) != 0
+                write_unaligned<uint32>(dst.subspan(begin, 4).data, little ? byteswap(first_word) : first_word)
+                write_unaligned<uint32>(dst.subspan(dst.length - 4, 4).data, little ? byteswap(last_word) : last_word)
+            }
+            return true
+        }
         var pos = dst.length
         while (pos > begin) {
             pos -= 1
@@ -255,15 +322,18 @@ inline fun format_into(dst: span<byte>, item: integer_format, trailing: usize, f
         }
         return true
     }
+    if (base == 10) {
+        var value = magnitude(item.value)
+        if (trailing >= decimal_thresholds.length) value = 0
+        else if (trailing != 0) value /= decimal_thresholds[trailing]
+        write_decimal(dst.subspan(begin, dst.length - begin), value)
+        return true
+    }
     var trailing = trailing
     var remaining = item.value
     while (trailing != 0 && remaining != 0) {
         remaining /= base
         trailing -= 1
-    }
-    if (base == 10) {
-        write_decimal(dst.subspan(begin, dst.length - begin), magnitude(remaining))
-        return true
     }
     // Staying nonpositive keeps the minimum int64 representable.
     if (remaining > 0) remaining = -remaining

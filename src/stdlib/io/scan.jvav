@@ -3,9 +3,12 @@ namespace std.io
 import std.type_traits
 import std.system
 import std.memory
+import std.math.bit
 import std.io.device
 import std.io.buffer
 import std.text.encoding
+import std.text.utf8
+import std.detail.string_storage
 import std.text.ascii
 import std.text.decimal
 import std.format.integer
@@ -32,9 +35,26 @@ private fun next_byte<Input>(input: value Input): int {
 }
 
 private fun first_byte<Input>(input: value Input): int {
-    var code = next_byte(input)
-    while (is_space(code)) code = next_byte(input)
-    return code
+    if constexpr (is_same<Input, byte_buffer>()) {
+        val data = input.bytes
+        val limit = input.size
+        var i = input.cursor
+        if (i > limit || limit > data.length) return -2
+        while (i < limit) {
+            val code = data[i] as int
+            i += 1
+            if (!is_space(code)) {
+                input.cursor = i
+                return code
+            }
+        }
+        input.cursor = limit
+        return -1
+    } else {
+        var code = next_byte(input)
+        while (is_space(code)) code = next_byte(input)
+        return code
+    }
 }
 
 // Match the first byte separately so a char8 need not form a UTF-8 string.
@@ -152,7 +172,55 @@ private inline fun scan_number<Input, T>(input: value Input, value: mut T, base:
     return 0
 }
 
-private fun assign_token(data: span<view byte>, value: mut string): int {
+// A zero byte after XOR signals LF or a literal. For whitespace the
+// threshold is 33. A lower control byte can be a false positive.
+private inline noexcept fun separator_bits(word: uint64, line: bool, stop: int): uint64 {
+    val test = line ? word ^ 0x0a0a0a0a0a0a0a0a : word
+    val step: uint64 = line ? 0x0101010101010101 : 0x2121212121212121
+    var hits = (test - step) & ~test
+    if (stop >= 0) {
+        val diff = word ^ (stop as uint64 * 0x0101010101010101)
+        hits |= (diff - 0x0101010101010101) & ~diff
+    }
+    return hits & 0x8080808080808080
+}
+
+// For token reads, ascii reports whether we can skip a second validation pass.
+private inline noexcept fun field_end(data: span<byte>, first: usize, length: usize, line: bool, stop: int, ascii: mut bool): usize {
+    var i = first
+    var bits: uint64 = 0
+    ascii = false
+    val probe: uint16[1] = { 1 }
+    if (first <= length && length <= data.length) unsafe {
+        while (length - i >= 8) {
+            val word = read_unaligned<uint64>(data.data + i)
+            bits |= word
+            val hits = separator_bits(word, line, stop)
+            if (hits != 0) {
+                // Subtraction can set extra flags above the first match.
+                // Only little-endian words put the earliest byte first.
+                if (*(&probe[0] as view void* as view byte*) != 0) {
+                    i += (count_trailing_zeros(hits) >> 3) as usize
+                    if (line) return i
+                }
+                break
+            }
+            i += 8
+        }
+    }
+    while (i < length && i < data.length) {
+        val code = data[i] as int
+        if (line ? code == 10 : is_space(code) || code == stop) break
+        bits |= code as uint64
+        i += 1
+    }
+    // A wide read can include the next field. A set bit only means that
+    // validation is needed. Every byte in this token was inspected.
+    ascii = (bits & 0x8080808080808080) == 0
+    return i
+}
+
+private inline fun assign_token(data: span<view byte>, value: mut string): int {
     try {
         value = decode_utf8(data)
         return 0
@@ -160,23 +228,32 @@ private fun assign_token(data: span<view byte>, value: mut string): int {
 }
 
 private fun scan_one<Input, string>(input: value Input, value: mut string, stop: int, pending: mut bool): int {
-    var code = first_byte(input)
-    if (code == -1) return -2
-    if (code < 0) return -1
-    if (code == stop) return -3
     if constexpr (is_same<Input, byte_buffer>()) {
         val data = input.bytes
-        val begin = input.cursor - 1
-        var end = input.cursor
-        while (end < input.size && end < data.length) {
-            code = data[end] as int
-            if (is_space(code) || code == stop) break
-            end += 1
+        val length = input.size
+        var begin = input.cursor
+        if (begin > length || length > data.length) return -1
+        while (begin < length && is_space(data[begin] as int)) begin += 1
+        if (begin == length) {
+            input.cursor = length
+            return -2
         }
-        pending = end < input.size && code == stop
-        input.cursor = end < input.size ? end + 1 : end
-        unsafe { return assign_token(span<view byte>(data.data, data.length).subspan(begin, end - begin), value) }
+        var ascii = false
+        val end = field_end(data, begin, length, false, stop, ascii)
+        input.cursor = end == length ? end : end + 1
+        if (end == begin) return -3
+        pending = end < length && end < data.length && data[end] as int == stop
+        unsafe {
+            val token = span<view byte>(data.data, data.length).subspan(begin, end - begin)
+            if (!ascii && !is_valid_utf8(token)) return -3
+            value = copy_valid_utf8(token)
+            return 0
+        }
     } else {
+        var code = first_byte(input)
+        if (code == -1) return -2
+        if (code < 0) return -1
+        if (code == stop) return -3
         // Most streamed fields fit in the local buffer. Spill only once
         // the next byte proves that the token is longer than this prefix.
         var prefix: byte[128] = {}
@@ -362,6 +439,31 @@ nodiscard fun try_scan<First, T...>(first: First, values: T...): bool = scan_fro
 nodiscard fun scan_checked<Input, T...>(input: value Input, values: T...): int where scan_input<Input> = scan_from(input, values...)
 nodiscard fun scan_checked<First, T...>(first: First, values: T...): int = scan_from(stdin(), first, values...)
 
+// Capture both ends before storing to preserve leftward overlap.
+private unsafe inline noexcept fun move_ends<Width: int>(dst: byte*, src: view byte*, count: usize) {
+    var first: byte[Width] = {}
+    var last: byte[Width] = {}
+    val offset = count - Width as usize
+    unsafe {
+        copy_bytes(&first[0], src, Width as usize)
+        copy_bytes(&last[0], src + offset, Width as usize)
+        copy_bytes(dst, &first[0], Width as usize)
+        copy_bytes(dst + offset, &last[0], Width as usize)
+    }
+}
+
+private unsafe inline noexcept fun move_field(dst: byte*, src: view byte*, count: usize) {
+    unsafe {
+        if (count == 1) { *dst = *src }
+        else if (count > 64) move_bytes(dst, src, count)
+        else if (count >= 32) move_ends<32>(dst, src, count)
+        else if (count >= 16) move_ends<16>(dst, src, count)
+        else if (count >= 8) move_ends<8>(dst, src, count)
+        else if (count >= 4) move_ends<4>(dst, src, count)
+        else if (count >= 2) move_ends<2>(dst, src, count)
+    }
+}
+
 // Locate a complete in-memory field before copying its prefix. On overlap
 // with unread input, retain the ordinary byte-at-a-time read/write order.
 private noexcept fun buffered_field(input: byte_buffer, dst: span<byte>, line: bool): io_result {
@@ -381,17 +483,13 @@ private noexcept fun buffered_field(input: byte_buffer, dst: span<byte>, line: b
         input.cursor = length
         return io_result(0, -2)
     }
-    var end = first
-    if (line) {
-        while (end < length && data[end] != 10) end += 1
-    } else {
-        while (end < length && !is_space(data[end] as int)) end += 1
-    }
+    var ignored = false
+    var end = field_end(data, first, length, line, -1, ignored)
     input.cursor = end == length ? end : end + 1
     if (line && end < length && end > first && data[end - 1] == 13) end -= 1
     val total = end - first
     val count = total > dst.length ? dst.length : total
-    if (count != 0) unsafe { move_bytes(dst.data, &data[first], count) }
+    if (count != 0) unsafe { move_field(dst.data, &data[first], count) }
     return io_result(count, count < total ? -5 : 0)
 }
 

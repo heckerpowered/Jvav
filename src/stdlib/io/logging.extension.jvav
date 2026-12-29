@@ -7,7 +7,7 @@ import std.system
 forceinline fun print<log_destination, T...>(dest: log_destination, items: view T...): bool {
     if (!dest.accepts()) return true
     val buffer = dest.sink.buffer
-    if (buffer != null) return buffer!!.append_record(false, dest.begin(), items...)
+    if (buffer != null) return dest.record().write_to(buffer!!, false, items...)
     val channel = dest.sink.channel()
     if (channel != null) return print(try! channel!!, dest.begin(), items...)
     return dest.sink.write(format(dest.begin(), items...))
@@ -15,7 +15,7 @@ forceinline fun print<log_destination, T...>(dest: log_destination, items: view 
 forceinline fun println<log_destination, T...>(dest: log_destination, items: view T...): bool {
     if (!dest.accepts()) return true
     val buffer = dest.sink.buffer
-    if (buffer != null) return buffer!!.append_record(true, dest.begin(), items...)
+    if (buffer != null) return dest.record().write_to(buffer!!, true, items...)
     val channel = dest.sink.channel()
     if (channel != null) return println(try! channel!!, dest.begin(), items...)
     return dest.sink.write(format(dest.begin(), items..., '\n'))

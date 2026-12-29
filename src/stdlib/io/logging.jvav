@@ -4,6 +4,9 @@ namespace std.io.logging
 import std.io
 import std.time
 import std.system
+import std.memory
+import std.text.utf8
+import std.detail.string_storage
 
 enum log_level { trace, debug, info, warning, error, fatal, off }
 
@@ -31,13 +34,112 @@ private fun record_time(): timestamp = timestamp.now()
 /** Prefix context. Read the clock only on first use within a record. */
 class log_record(val name: string, val level: string) {
     private mut var time: timestamp? = null
-    private val prefix: string_buffer = string_buffer()
+    // Short text stays in the record. A larger prefix uses an exact
+    // allocation until another write needs a growable buffer. Switch to
+    // that buffer before invoking any printer that can reenter this record.
+    private mut var buffer: string_buffer? = null
+    private mut var stored = ""
+    private mut var used: usize = 0
+    private mut var inline_bytes: byte[32] = {}
+
     val timestamp: timestamp get {
         if (time == null) time = record_time()
         return time!!
     }
-    inline fun print<T...>(items: view T...): bool = prefix.append(false, items...)
-    fun finish(): string = prefix.take()
+
+    private fun grow_prefix(): string_buffer {
+        val result = string_buffer()
+        if (used != 0) {
+            unsafe { discard result.print(string_view(&inline_bytes[0] as view char8*, used)) }
+            used = 0
+        } else if (!stored.empty()) {
+            discard result.print(stored)
+            stored = ""
+        }
+        buffer = result
+        return result
+    }
+
+    inline fun print<T...>(items: view T...): bool {
+        val current = buffer
+        if (current != null) return current.append(false, items...)
+        var text_only = true
+        var count: usize = 0
+        for (item in items) {
+            if constexpr (typeof(item) == typeof(string) || typeof(item) == typeof(string_view)) {
+                if (item.size() > usize.max_value - count) string_size_overflow()
+                count += item.size()
+            } else text_only = false
+        }
+        if (!text_only) return this.grow_prefix().append(false, items...)
+        if (count == 0) return true
+        if (count > usize.max_value - used) return false
+        if (!stored.empty()) return this.grow_prefix().append(false, items...)
+        val total = used + count
+        var next = ""
+        unsafe {
+            var data = &inline_bytes[0]
+            if (total > inline_bytes.length) {
+                data = allocate_string_storage(total, &next)
+                if (used != 0) copy_string_fragment(data, &inline_bytes[0], used)
+            }
+            val dst = span<byte>(data, total)
+            var pos = used
+            for (item in items) {
+                if constexpr (typeof(item) == typeof(string) || typeof(item) == typeof(string_view)) {
+                    val src = item.as_bytes()
+                    if (src.length != 0) {
+                        copy_string_fragment(dst.subspan(pos, src.length).data, src.data, src.length)
+                        pos += src.length
+                    }
+                }
+            }
+            val fragment = span<view byte>(data, total).subspan(used, count)
+            if (total <= inline_bytes.length) {
+                if (!valid_string_fragment(fragment)) return false
+            } else if (!is_valid_utf8(fragment)) return false
+        }
+        if (total <= inline_bytes.length) used = total
+        else {
+            stored = next
+            used = 0
+        }
+        return true
+    }
+
+    // Only built-in printers can use this view while the record is live.
+    // A custom printer can reenter this record and must see an empty prefix.
+    friend(std.io.print, std.io.println) private inline fun write_to<T...>(out: string_buffer, newline: bool, items: view T...): bool {
+        if (buffer == null && stored.empty()) {
+            var plain = true
+            for (item in items) if (__print_value_size(item) == usize.max_value) plain = false
+            if (plain) {
+                val n = used
+                used = 0
+                unsafe {
+                    val prefix = span<view byte>(&inline_bytes[0], n)
+                    return out.append_prefixed(prefix, newline, items...)
+                }
+            }
+        }
+        return out.append_record(newline, this.finish(), items...)
+    }
+
+    fun finish(): string {
+        val current = buffer
+        if (current != null) return current.take()
+        if (used == 0) {
+            if (stored.empty()) return ""
+            val text = stored
+            stored = ""
+            return text
+        }
+        unsafe {
+            val text = string(string_view(&inline_bytes[0] as view char8*, used))
+            used = 0
+            return text
+        }
+    }
 }
 
 class log_sink {
@@ -58,11 +160,12 @@ class output_sink<Output>(private val output: Output) : log_sink() {
 struct log_destination(val sink: log_sink, val name: string, val level: log_level, val threshold: log_level, private val prefix: log_record.() -> void) {
     val enabled: bool get() = this.accepts()
     friend(std.io.print, std.io.println) private inline fun accepts(): bool = priority(level) >= priority(threshold)
-    fun begin(): string {
+    inline fun begin(): string = this.record().finish()
+    friend(std.io.print, std.io.println) private inline fun record(): log_record {
         val record = log_record(name, level_text(level))
         val write = prefix
         record.write()
-        return record.finish()
+        return record
     }
 }
 
@@ -76,9 +179,9 @@ class named_logger(val name: string, private val sink: log_sink, val level: log_
 }
 
 private fun as_prefix(action: log_record.() -> void): log_record.() -> void = action
-private val standard_prefix = as_prefix { this.print("[", level, "] [", name, "] ") }
+private inline fun standard_prefix(): log_record.() -> void = as_prefix { this.print("[", level, "] [", name, "] ") }
 
-fun logger<Output>(name: string, output: Output, level: log_level = log_level.info, prefix: log_record.() -> void = standard_prefix): named_logger {
+fun logger<Output>(name: string, output: Output, level: log_level = log_level.info, prefix: log_record.() -> void = standard_prefix()): named_logger {
     val sink: log_sink = output_sink<Output>(output)
     if constexpr (typeof(Output) == typeof(string_buffer)) sink.buffer = output
     return named_logger(name, sink, level, prefix)

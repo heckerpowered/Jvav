@@ -96,3 +96,168 @@ fun digits(value: uint8): int = count_leading_zeros<uint8>(value)
 fun show(value: int64): string = hexadecimal(value)
 fun main(): int = digits(3) == 6 && show(4660) == "1234" ? 0 : 1
 """)
+
+    run(r"""
+import std.format
+import std.format.integer
+import std.memory
+
+fun write_slice(value: int64, length: usize, trailing: usize, first: bool): bool {
+    var storage: byte[80] = {}
+    val bytes = span<byte>(storage)
+    bytes[0] = '#'
+    bytes[length + 1] = '#'
+    if (!format_into(bytes.subspan(1, length), integer_format(value, 2), trailing, first)) return false
+    if (bytes[0] != '#' || bytes[length + 1] != '#') return false
+    val begin: usize = first && value < 0 ? 1 : 0
+    if (begin != 0 && bytes[1] != '-') return false
+    val bits = value == int64.min_value ? (1 as uint64) << 63 : value as uint64
+    for (var i = begin; i < length; i += 1) {
+        val shift = length - 1 - i + trailing
+        val on = shift < 64 && ((bits >> (shift as int)) & 1) != 0
+        if (bytes[i + 1] != (on ? '1' : '0')) return false
+    }
+    return true
+}
+
+fun main(): int {
+    for (var n: usize = 1; n <= 73; n += 1) {
+        if (!write_slice(0x6b7f8421e053daa5, n, 0, false)) return 1
+        if (!write_slice(0x6b7f8421e053daa5, n, 7, true)) return 2
+        if (!write_slice(int64.min_value, n, 0, true)) return 3
+        if (!write_slice(int64.min_value, n, 63, false)) return 4
+        if (!write_slice(int64.min_value, n, 64, false)) return 5
+    }
+    return 0
+}
+""")
+
+    run(r"""
+import std.format.integer
+import std.memory
+
+fun check_slice(value: int64, base: int, length: usize, trailing: usize, first: bool): bool {
+    var storage: byte[80] = {}
+    val bytes = span<byte>(storage)
+    bytes[0] = '#'
+    bytes[length + 1] = '#'
+    if (!format_into(bytes.subspan(1, length), integer_format(value, base), trailing, first)) return false
+    if (bytes[0] != '#' || bytes[length + 1] != '#') return false
+    val begin: usize = first && value < 0 ? 1 : 0
+    if (begin != 0 && bytes[1] != '-') return false
+    val alphabet: string_view = "0123456789abcdef"
+    val radix = base as uint64
+    var remaining = value < 0 ? (0 as uint64) - (value as uint64) : value as uint64
+    for (var n: usize = 0; n < trailing && remaining != 0; n += 1) remaining /= radix
+    for (var i = length; i > begin; i -= 1) {
+        val digit = (remaining % radix) as usize
+        if (digit >= alphabet.size() || bytes[i] != alphabet[digit]) return false
+        remaining /= radix
+    }
+    return true
+}
+
+fun main(): int {
+    for (var base = 2; base <= 16; base *= 2) {
+        for (var n: usize = 1; n <= 73; n += 1) {
+            if (!check_slice(0x6b7f8421e053daa5, base, n, 0, false)) return 1
+            if (!check_slice(-0x1f0977237a8bfcde, base, n, 3, true)) return 2
+            if (!check_slice(int64.min_value, base, n, 0, true)) return 3
+            if (!check_slice(int64.min_value, base, n, 63, false)) return 4
+            if (!check_slice(int64.min_value, base, n, usize.max_value, false)) return 5
+        }
+    }
+    for (var trailing: usize = 0; trailing <= 21; trailing += 1) {
+        if (!check_slice(int64.min_value, 10, 22, trailing, true)) return 6
+        if (!check_slice(1234567890123456789, 10, 7, trailing, false)) return 7
+    }
+    if (!check_slice(-99999, 10, 13, usize.max_value, true)) return 8
+    return 0
+}
+""")
+
+    run(r"""
+import std.io
+import std.text
+import std.format.integer
+
+fun main(): int {
+    for (var n: usize = 0; n <= 65; n += 1) {
+        val pad = "a".repeat(n)
+        if (format(pad, "") != pad) return 1
+        if (format(pad, 23, ":", hex(31)) != pad + "23:1f") return 2
+        for (var i: usize = 0; i <= n; i += 1) {
+            val left = "a".repeat(i)
+            val right = "b".repeat(n - i)
+            if (format(left, "猫", right) != left + "猫" + right) return 3
+            // The two bytes of a scalar can arrive from separate items.
+            if (format(left, 0xc3 as char8, 0xa9 as char8, right) != left + "é" + right) return 4
+            val text = format(left, 0 as char8, right)
+            if (text.size() != n + 1 || i >= text.size()) return 5
+            if (text[i] != 0) return 6
+        }
+    }
+    return 0
+}
+""")
+
+    run(r"""
+import std.io
+import std.text
+import std.format.integer
+
+private fun escaped(n: usize): string_buffer {
+    val b = string_buffer()
+    val s = "y".repeat(n)
+    discard b.print(s)
+    return b
+}
+
+fun main(): int {
+    for (var n: usize = 0; n <= 84; n += 1) {
+        val b = string_buffer()
+        if (b.size != 0 || b.capacity != 0) return 1
+        val alias = b
+        val x = "x".repeat(n)
+        if (!b.print(x) || alias.capacity != n || b.size != n) return 2
+        val old = b.view()
+        val another = alias.view()
+        if (!b.print("α") || b.to_string() != x + "α") return 3
+        if (old != x || another != x || b.size != n + 2) return 4
+        alias.reserve(256)
+        val frozen = b.view()
+        b.clear()
+        if (b.capacity != 256 || b.size != 0) return 5
+        if (!alias.print("new") || b.take() != "new" || b.capacity != 256) return 6
+        if (old != x || frozen != x + "α") return 7
+
+        val second = escaped(n)
+        val y = "y".repeat(n)
+        val snapshot = second.view()
+        second.clear()
+        if (second.capacity != 0 || !second.print(x) || second.take() != x) return 8
+        if (second.capacity != 0 || snapshot != y) return 9
+        if (!second.print(x) || second.take() != x || second.capacity != 0) return 10
+        second.reserve(n + 1)
+        if (!second.print(x)) return 11
+        val taken = second.take()
+        if (taken != x || second.capacity != n + 1 || second.size != 0) return 12
+        if (!second.print("z") || taken != x) return 13
+        val grown = string_buffer()
+        for (var k: usize = 0; k < n; k += 1) {
+            if (!grown.print('x')) return 14
+            if (grown.view().size() != k + 1) return 15
+        }
+        if (grown.take() != x) return 16
+        val built = build_string {
+            this.print(x, "😀")
+            this.print(17, hex(255))
+        }
+        if (built != x + "😀17ff") return 17
+        if (!grown.print("ok")) return 18
+        if (grown.print('\xc3') || grown.to_string() != "ok") return 19
+        if (!grown.print('\xc3', '\xa9') || grown.take() != "oké") return 20
+    }
+    return 0
+}
+""")
