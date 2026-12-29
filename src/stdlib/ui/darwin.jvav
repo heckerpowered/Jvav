@@ -156,8 +156,8 @@ private fun stack_view(host: mut appkit_window, items: control_list, horizontal:
             val child = match (items[i]) {
                 control.text -> create(objc_getClass(c"NSTextField"), selector(c"labelWithString:"), cocoa_string(send, content))
                 control.button -> button_view(host, label, action)
-                control.row -> stack_view(host, children, true, spacing)
-                control.column -> stack_view(host, children, false, spacing)
+                control.row -> stack_view(host, children, horizontal: true, gap: spacing)
+                control.column -> stack_view(host, children, horizontal: false, gap: spacing)
             }
             add(stack, selector(c"addArrangedSubview:"), require_object(child))
         }
@@ -191,7 +191,7 @@ private fun show(host: mut appkit_window, description: window_description) {
         set(host.handle, selector(c"setDelegate:"), host.target)
         set(host.handle, selector(c"setTitle:"), cocoa_string(send, description.title))
         val content = require_object(get(host.handle, selector(c"contentView")))
-        val stack = stack_view(host, description.children, false, 0)
+        val stack = stack_view(host, description.children, horizontal: false, gap: 0)
         set(content, selector(c"addSubview:"), stack)
         pin(send, stack, content, c"topAnchor")
         pin(send, stack, content, c"leadingAnchor")
@@ -212,20 +212,23 @@ private fun dispatch(host: appkit_window, mode: void*) {
         val deadline = get(objc_getClass(c"NSDate"), selector(c"distantFuture"))
         val click = selector(c"buttonClicked:")
         val close = selector(c"windowWillClose:")
+
         host.actions.active = true
         while (objc_getAssociatedObject(host.target, close) == null) {
             val pool = objc_autoreleasePoolPush()
             val event = next(host.app, selector(c"nextEventMatchingMask:untilDate:inMode:dequeue:"), usize.max_value, deadline, mode, true)
             if (event != null) deliver(host.app, selector(c"sendEvent:"), event)
             perform(host.app, selector(c"updateWindows"))
+
             val sender = objc_getAssociatedObject(host.target, click)
-            var index: isize = -1
+            var button_index: isize = -1
             if (sender != null) {
-                index = integer(sender, selector(c"tag"))
+                button_index = integer(sender, selector(c"tag"))
                 objc_setAssociatedObject(host.target, click, null, 0)
             }
             objc_autoreleasePoolPop(pool)
-            if (index >= 0 && index as usize < host.buttons.size()) host.buttons[index as usize].invoke(host.actions)
+
+            if (button_index >= 0 && button_index as usize < host.buttons.size()) host.buttons[button_index as usize].invoke(host.actions)
         }
     }
 }

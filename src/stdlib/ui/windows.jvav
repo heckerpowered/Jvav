@@ -158,8 +158,8 @@ private fun layout(host: mut win32_window, dpi: uint32, items: control_list, hor
         val child = match (items[i]) {
             control.text -> widget(host, dpi, x, y, content, null)
             control.button -> widget(host, dpi, x, y, label, action)
-            control.row -> layout(host, dpi, children, true, spacing, x, y)
-            control.column -> layout(host, dpi, children, false, spacing, x, y)
+            control.row -> layout(host, dpi, children, horizontal: true, gap: spacing, left: x, top: y)
+            control.column -> layout(host, dpi, children, horizontal: false, gap: spacing, left: x, top: y)
         }
         if (horizontal) {
             width = add_extent(width, child.width)
@@ -182,11 +182,15 @@ private fun dispatch(host: win32_window) {
             val status = GetMessageW(&msg, 0, 0, 0)
             if (status < 0) throw ui_error.native_failure
             if (status == 0) return
+
+            // window_proc posts zero for close and a control ID for a button click.
             if (msg.hwnd == hwnd && msg.message == WM_APP) {
                 if (msg.wParam == 0) return
                 val id = msg.wParam as usize
-                if (id < first_button_id || id - first_button_id >= host.buttons.size()) continue
-                if (GetDlgItem(hwnd, id as int) == msg.lParam as uintptr) host.buttons[id - first_button_id].invoke(host.actions)
+                if (id < first_button_id) continue
+                val button_index = id - first_button_id
+                if (button_index >= host.buttons.size()) continue
+                if (GetDlgItem(hwnd, id as int) == msg.lParam as uintptr) host.buttons[button_index].invoke(host.actions)
             } else if (IsDialogMessageW(hwnd, &msg) == 0) {
                 discard TranslateMessage(&msg)
                 discard DispatchMessageW(&msg)
@@ -202,7 +206,7 @@ fun present(description: window_description) {
         val dpi = GetDpiForSystem()
         create_frame(host, description, dpi)
         val margin = pixels(12, dpi)
-        discard layout(host, dpi, description.children, false, 0, margin, margin)
+        discard layout(host, dpi, description.children, horizontal: false, gap: 0, left: margin, top: margin)
         dispatch(host)
     }
 }
