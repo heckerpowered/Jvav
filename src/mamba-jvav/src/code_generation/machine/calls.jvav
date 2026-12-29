@@ -453,7 +453,8 @@ private fun machine_function.intrinsic(node: expression, receiver: expression?, 
     if (key == "print" || key == "println" || key == "buffer_print" || key == "buffer_println" || key == "format") {
         return this.output(key, base, args)
     }
-    val find = key == "starts_with" || key == "ends_with" || key == "contains"
+    val search_mode = text_search_mode(key)
+    val find = !search_mode.empty()
     val call = string_buffer()
     call.print(".rt.", find ? "find" : key)
     if (member) call.print(" ", base)
@@ -465,7 +466,7 @@ private fun machine_function.intrinsic(node: expression, receiver: expression?, 
             call.print(" ", text)
         } else call.print(" ", value)
     }
-    if (find) call.print(key == "starts_with" ? " 0" : (key == "ends_with" ? " 1" : " 2"))
+    if (find) call.print(" ", search_mode)
     val result = this.op("call", call.take())
     if (node.can_fail) this.check_error()
     return result

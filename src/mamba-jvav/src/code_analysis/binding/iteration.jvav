@@ -65,30 +65,35 @@ fun binder.bind_iteration(node: statement, name: token, source: expression, body
         this.report(source.anchor, "expected an iterable value")
         return normal
     }
-    val start = this.visible.size()
+
+    val scope_start = this.visible.size()
     val init = cursor_call!!
-    val t = init.result_type
-    val slot = this.symbol.locals.size()
-    this.symbol.locals.push_back(local_symbol("", t, true))
+    val cursor_type = init.result_type
+    val cursor_slot = this.symbol.locals.size()
+    this.symbol.locals.push_back(local_symbol("", cursor_type, true))
     val cursor = statement(node.anchor, statement_form.variable(node.anchor, null, init))
-    cursor.local_slot = slot
-    val has = this.protocol_call(local_value(node.anchor, slot, t), node.asynchronous ? "has_next_async" : "has_next")
-    val next = this.protocol_call(local_value(node.anchor, slot, t), "next")
-    if (!has.has_value || !next.has_value) {
+    cursor.local_slot = cursor_slot
+
+    val has_next_call = this.protocol_call(local_value(node.anchor, cursor_slot, cursor_type), node.asynchronous ? "has_next_async" : "has_next")
+    val next_call = this.protocol_call(local_value(node.anchor, cursor_slot, cursor_type), "next")
+    if (!has_next_call.has_value || !next_call.has_value) {
         this.report(source.anchor, "expected an iterator with has_next() and next()")
         return normal
     }
-    val test = node.asynchronous ? expression(node.anchor, expression_form.await_value(has!!)) : has!!
-    val item = statement(node.anchor, statement_form.variable(name, null, next!!))
+
+    val condition = node.asynchronous ? expression(node.anchor, expression_form.await_value(has_next_call!!)) : has_next_call!!
+    val item = statement(node.anchor, statement_form.variable(name, null, next_call!!))
     item.pattern = node.pattern
     item.alias = node.alias
     item.writable_alias = node.writable_alias
+
     val statements = vector<statement>()
     statements.push_back(item)
     statements.push_back(body)
-    val loop = statement(node.anchor, statement_form.while_loop(test, statement(node.anchor, statement_form.block(statements))))
+    val loop = statement(node.anchor, statement_form.while_loop(condition, statement(node.anchor, statement_form.block(statements))))
     val flow = this.bind_statement(loop)
-    this.restore_scope(start)
+    this.restore_scope(scope_start)
+
     val block = vector<statement>()
     block.push_back(cursor)
     block.push_back(loop)

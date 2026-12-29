@@ -6,6 +6,15 @@ fun compilation.serialized_heap(fn: function_declaration): bool {
     return name == "allocate" || name == "deallocate" || name == "trim"
 }
 
+// The two text runtimes use the same mode numbers.
+// An empty string leaves the operation to its ordinary lowering path.
+fun text_search_mode(key: string): string {
+    if (key == "starts_with") return "0"
+    if (key == "ends_with") return "1"
+    if (key == "contains") return "2"
+    return ""
+}
+
 fun valid_entry(program: compilation): bool {
     val index = program.names.get("main")
     if (!index.has_value) return false

@@ -116,13 +116,23 @@ private fun parser.primary(parenthesized: bool, condition: bool): expression {
     return expression(this.take(), expression_form.literal)
 }
 
-private fun parser.argument_value(): expression {
-    if (this.kind != token_kind.val_keyword && this.kind != token_kind.var_keyword) return this.parse_expression(1, true)
-    val modifier = this.take()
-    val name = this.expect(token_kind.identifier, "expected an output binding name")
-    var annotation: type_syntax? = null
-    if (this.accept(token_kind.colon)) annotation = this.parse_type("expected an output type")
-    return expression(name, expression_form.output(name, annotation, modifier.kind == token_kind.var_keyword))
+private fun parser.argument_value(by_ref: bool): expression {
+    if (this.kind == token_kind.val_keyword || this.kind == token_kind.var_keyword) {
+        val modifier = this.take()
+        val name = this.expect(token_kind.identifier, "expected an output binding name")
+        var annotation: type_syntax? = null
+        if (this.accept(token_kind.colon)) annotation = this.parse_type("expected an output type")
+        return expression(name, expression_form.output(name, annotation, modifier.kind == token_kind.var_keyword))
+    }
+    val first = this.parse_expression(1, true)
+    if (by_ref || (this.kind != token_kind.range_closed && this.kind != token_kind.range_until)) return first
+    val separator = this.take()
+    val member = expression(separator, expression_form.member(first))
+    val args = vector<expression>()
+    args.push_back(this.parse_expression(1, true))
+    val interval = expression(separator, expression_form.call(member, args))
+    interval.span = this.consumed_span(first.span.offset)
+    return interval
 }
 
 fun parser.argument_list(arguments: mut vector<expression>) {
@@ -137,7 +147,7 @@ fun parser.argument_list(arguments: mut vector<expression>) {
         }
         val by_ref = this.word("ref") && this.next_kind() != token_kind.dot && this.next_kind() != token_kind.comma &&
             this.next_kind() != token_kind.close_parenthesis && this.accept_word("ref")
-        val argument = this.argument_value()
+        val argument = this.argument_value(by_ref)
         argument.reference_arg = by_ref
         argument.argument_name = label
         argument.argument_label = label_span

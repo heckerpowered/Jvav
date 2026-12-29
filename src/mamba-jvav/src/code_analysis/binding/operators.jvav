@@ -93,18 +93,18 @@ fun binder.operator_call(site: token, name: string, args: vector<expression>): e
 fun synthetic_token(site: token, kind: token_kind): token = token(kind, site.span, 0, false)
 
 fun boolean_value(site: token, truth: bool): expression {
-    val result = expression(synthetic_token(site, truth ? token_kind.true_keyword : token_kind.false_keyword), expression_form.literal)
-    result.bound = true
-    result.result_type = "bool"
-    result.constant = truth ? 1 : 0
-    return result
+    val node = expression(synthetic_token(site, truth ? token_kind.true_keyword : token_kind.false_keyword), expression_form.literal)
+    node.bound = true
+    node.result_type = "bool"
+    node.constant = truth ? 1 : 0
+    return node
 }
 
 private fun boolean_binary(site: token, op: token_kind, a: expression, b: expression): expression {
-    val result = expression(synthetic_token(site, op), expression_form.binary(a, b))
-    result.result_type = "bool"
-    result.bound = true
-    return result
+    val node = expression(synthetic_token(site, op), expression_form.binary(a, b))
+    node.result_type = "bool"
+    node.bound = true
+    return node
 }
 
 private fun ordering_test(site: token, input: expression, tag: usize): expression {
@@ -146,14 +146,14 @@ fun binder.overloaded_binary(node: expression, name: string, a: expression, b: e
 }
 
 private fun compared_component(site: token, operand: expression, owner: string, field: field_symbol, i: usize): expression {
-    val result = expression(site, expression_form.member(operand))
-    result.symbol = i
-    result.binding = reference_kind.field
-    result.field_owner = owner
-    result.indirect_field = field.declaration.by_reference
-    result.result_type = field.value_type
-    result.bound = true
-    return result
+    val node = expression(site, expression_form.member(operand))
+    node.symbol = i
+    node.binding = reference_kind.field
+    node.field_owner = owner
+    node.indirect_field = field.declaration.by_reference
+    node.result_type = field.value_type
+    node.bound = true
+    return node
 }
 
 private fun binder.compare_fields(record: record_symbol, a: expression, b: expression): expression {

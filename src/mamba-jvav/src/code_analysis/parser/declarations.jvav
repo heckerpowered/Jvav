@@ -563,7 +563,7 @@ fun parser.record(output: mut declarations, hidden: bool, attributes: annotation
                 fn.hidden = hidden
                 members.functions.push_back(fn)
             } else if (this.word(decl.spelling(name)) && this.next_kind() == token_kind.open_parenthesis) {
-                val fn = this.function(decl.qualified_name(), hidden, false, true)
+                val fn = this.function(decl.qualified_name(), hidden, constructing: true)
                 fn.friends = friends
                 fn.attributes = labels
                 fn.restricted = restricted
@@ -571,7 +571,7 @@ fun parser.record(output: mut declarations, hidden: bool, attributes: annotation
                 if (!fn.copying && !fn.moving) decl.has_constructor = true
                 members.functions.push_back(fn)
             } else if (this.starts_function()) {
-                val method = this.function(decl.qualified_name(), hidden, false, false, contract)
+                val method = this.function(decl.qualified_name(), hidden, contract: contract)
                 method.friends = friends
                 method.attributes = labels
                 method.restricted = restricted
@@ -636,7 +636,7 @@ fun parser.external_declarations(output: mut declarations) {
     val group = this.accept(token_kind.open_brace)
     while (!group || !this.accept(token_kind.close_brace)) {
         if (group && this.accept(token_kind.semicolon)) continue
-        val fn = this.function("", false, true)
+        val fn = this.function("", hidden: false, external: true)
         if (!library.symbol.empty()) fn.linkage = library.symbol
         if (dynamic) this.dynamic_declaration(fn, library.name, optional)
         output.functions.push_back(fn)

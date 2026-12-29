@@ -382,10 +382,10 @@ fun llvm_function.intrinsic(node: expression, receiver: expression?, args: vecto
         val view = this.instruction(format("call ptr @jv.slice(ptr ", this.scaled_text(base, t, true), ", i64 ", start, ", i64 ", end, ")"))
         return this.scaled_text(view, t, false)
     }
-    if (key == "starts_with" || key == "ends_with" || key == "contains") {
+    val search_mode = text_search_mode(key)
+    if (!search_mode.empty()) {
         this.module.needs_text = true
-        val mode = key == "starts_with" ? "0" : (key == "ends_with" ? "1" : "2")
-        return this.instruction("call i1 @jv.find(ptr " + base + ", ptr " + first + ", i32 " + mode + ")")
+        return this.instruction("call i1 @jv.find(ptr " + base + ", ptr " + first + ", i32 " + search_mode + ")")
     }
     return this.emit_ascii(key, first)
 }

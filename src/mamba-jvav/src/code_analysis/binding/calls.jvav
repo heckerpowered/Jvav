@@ -406,7 +406,11 @@ fun binder.bind_call(node: expression, callee: expression, args: vector<expressi
         return this.bind_function(node, callee.optional_import!!, args)
     }
     if (callee.array_constructor) return this.array_constructor(node, callee, args)
-    if (target is expression_form.member) return this.method(node, callee, target.receiver, args, name, callee.type_arguments)
+    if (target is expression_form.member) {
+        val member = node.anchor.kind == token_kind.range_closed ? "range_to" :
+            node.anchor.kind == token_kind.range_until ? "range_until" : name
+        return this.method(node, callee, target.receiver, args, member, callee.type_arguments)
+    }
     if (callee.implicit_local || target !is expression_form.name || this.value_receiver(name)) {
         discard this.bind_expression(callee)
         return this.indirect_call(node, callee, args)

@@ -15,13 +15,13 @@ fun binder.stage(node: expression, input: expression, alias: bool = false): expr
 }
 
 fun local_value(site: token, slot: usize, t: string): expression {
-    val result = expression(site, expression_form.name)
-    result.result_type = t
-    result.binding = reference_kind.local
-    result.symbol = slot
-    result.implicit_local = true
-    result.bound = true
-    return result
+    val node = expression(site, expression_form.name)
+    node.result_type = t
+    node.binding = reference_kind.local
+    node.symbol = slot
+    node.implicit_local = true
+    node.bound = true
+    return node
 }
 
 fun expression.replace_with(value: expression): string {

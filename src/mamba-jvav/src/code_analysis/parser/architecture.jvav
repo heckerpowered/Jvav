@@ -197,7 +197,7 @@ fun parser.architecture_declaration(output: mut declarations) {
         } else if (this.accept_word("register")) this.register_declaration(target)
         else if (this.accept(token_kind.val_keyword)) this.register_group_declaration(target)
         else if (this.kind == token_kind.struct_keyword) this.record(target.records, false)
-        else if (this.starts_function()) target.hooks.push_back(this.function(name, false, contract: true))
+        else if (this.starts_function()) target.hooks.push_back(this.function(name, hidden: false, contract: true))
         else this.fail("expected an architecture member")
     }
     discard this.take()

@@ -314,7 +314,7 @@ fun binder.bind_statement(node: statement): exits {
         if (form.value.produces_owner()) this.record_drop(form.value.result_type)
         if (!node.discarded && form.value.binding == reference_kind.function_call &&
             this.program.functions[form.value.symbol].declaration.must_use) {
-            this.report(node.anchor, "nodiscard value must be used or explicitly discarded")
+            this.fn.source.warn(node.anchor.span, "use the result of the nodiscard call or explicitly discard it")
         }
         return normal
     }
