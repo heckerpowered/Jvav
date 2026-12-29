@@ -163,3 +163,59 @@ fun main(): int {
     return 0
 }
 """)
+    run("""
+import std.collections
+import std.concurrency.thread
+import std.concurrency.async
+
+enum test_failure { stopped }
+
+fun checked_square(n: int): int {
+    if (n == 9) throw test_failure.stopped
+    return n * n
+}
+
+fun main(): int {
+    val values = vector<int>()
+    val pool = thread_pool(3)
+    val stage = values.as_parallel(pool)
+    if (stage.sum() != 0 || !stage.map { it + 1 }.to_vector().empty()) return 1
+    values.push_back(int.max_value)
+    values.push_back(1)
+    if (stage.sum() != int.min_value) return 2
+    values.clear()
+    for (n in 1..5) values.push_back(n)
+    if ((stage.reduce { a, b -> a - b } ?: 0) != -5) return 3
+    for (n in 6..4121) values.push_back(n)
+    if (stage.sum() != 8493381) return 4
+    val bias = 5
+    val a = stage.map { it + bias }.take(4099).to_vector()
+    if (a.size() != 4099 || a.version() != a.size()) return 5
+    for (var i: usize = 0; i < a.size(); i += 1) {
+        if (a[i] != (i as int) + 6) return 6
+    }
+    val owner = this_thread.id()
+    val ids = stage.map { n -> this_thread.id() }.take(23).to_vector()
+    for (id in ids) if (id == owner) return 7
+    val prefix = stage.map { checked_square(it) }.take(8).to_vector()
+    if (prefix[7] != 64 || prefix.size() != 8) return 8
+    try {
+        discard stage.map { checked_square(it) }.take(30).to_vector()
+        return 9
+    } catch (test_failure.stopped) {}
+    if (stage.map { it - 1 }.take(10).to_vector()[9] != 9) return 10
+    val unrolled = stage.unordered().map { it + 1 }.take(97).to_vector()
+    if (unrolled.size() != 97 || unrolled.sum() != 4850) return 11
+    val v = vector<uint64>()
+    v.push_back(uint64.max_value)
+    v.push_back(2)
+    if (v.as_parallel(pool).sum() != 1) return 12
+    val f = vector<double>()
+    f.push_back(1.0e20)
+    f.push_back(1.0)
+    f.push_back(-1.0e20)
+    f.push_back(1.0)
+    if (f.as_parallel(pool).sum() != 0.0) return 13
+    return 0
+}
+""")

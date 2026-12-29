@@ -3,7 +3,22 @@ namespace std.concurrency.thread
 
 import std.collections
 import std.concurrency.async
+import std.concurrency.coroutine
+import std.concurrency.thread.device
+import std.memory
 import std.runtime
+import std.type_traits
+
+// Fixed-width integer addition wraps, so changing the grouping leaves
+// the result unchanged. A contiguous loop can use a vector reduction.
+private fun sum_integers<T, A>(values: view vector<T, A>): T where is_integer<T>() {
+    val count = values.size()
+    if (count == 0) return 0 as T
+    val items = unsafe span<view T>(&values[0], count)
+    var total: T = 0
+    for (var i: usize = 0; i < count; i += 1) total += items[i]
+    return total
+}
 
 // The caller owns queue management. Only the element and transform cross
 // the worker boundary, never the cursor or the scheduler.
@@ -17,6 +32,7 @@ private fun dispatch_pair<T, F: (T, T) -> T>(pool: thread_pool, combine: value F
  * before releasing captures, including on break or exception. */
 class parallel_window<T> {
     private val pending: vector<awaitable<T>> = vector<awaitable<T>>()
+    friend(map_blocks) private fun reserve(count: usize) { this.pending.reserve(count) }
     fun push(task: awaitable<T>) { this.pending.push_back(task) }
     fun size(): usize = this.pending.size()
     fun pop(ordered: bool): awaitable<T> {
@@ -30,6 +46,41 @@ class parallel_window<T> {
     ~parallel_window() {
         for (task in pending) try? task.join()
     }
+}
+
+// A materializing consumer knows how many items it will use. Give each
+// worker private storage, so no cursor or source buffer crosses a wait.
+private fun transform_block<T, U, F: (T) -> U>(operation: thread_action<F>, items: vector<T>): coroutine<vector<U>> {
+    val action = operation.action
+    yield
+    return items.map_integers<U, F>(action)
+}
+
+private fun map_blocks<T, A, U, F: (T) -> U>(values: vector<T, A>, pool: thread_pool, width: usize, ordered: bool, action: value F, count: usize): vector<U> {
+    val output = vector<U>()
+    val input = values.iterator()
+    val window = parallel_window<vector<U>>()
+    val operation = thread_action<F>(action)
+    window.reserve(width)
+    // Cap scratch storage even for long inputs. Split the final wave as
+    // evenly as possible, leaving at least one item for each available job.
+    var parts = width
+    var left = count
+    while (left != 0 || window.size() != 0) {
+        while (left != 0 && window.size() < width) {
+            val share = (left - 1) / parts + 1
+            val length = share < 1024 ? share : 1024
+            if (share <= 1024) parts -= 1
+            val chunk = vector<T>()
+            chunk.reserve(length)
+            chunk.collect_integers(input, length)
+            window.push(pool.enqueue(transform_block<T, U, F>(operation, chunk)))
+            left -= length
+        }
+        val ready = window.pop(ordered).join()
+        output.append_copies(ready)
+    }
+    return output
 }
 
 /** A traversal submits at most width elements ahead of the consumer. */
@@ -72,6 +123,15 @@ struct parallel_map<T, A, U, F>(private val source: vector<T, A>, private val po
     fun iterator(): parallel_cursor<T, A, U, F> = parallel_cursor<T, A, U, F>(this.source.iterator(), this.pool, this.width, this.ordered, this.action, this.limit)
     fun take(count: usize): parallel_map<T, A, U, F> = parallel_map<T, A, U, F>(this.source, this.pool, this.width, this.ordered, this.action, count < this.limit ? count : this.limit)
     fun to_vector(): vector<U> {
+        // A throwing callback must still report failure at its own element
+        // and use the per-element admission window.
+        if constexpr (is_integer<T>() && is_integer<U>() && is_trivially_copyable<F>()) {
+            if (this.width != 0 && this.pool != null && this_thread.id() == dispatch_thread && noexcept((this.action)(0 as T))) {
+                val size = this.source.size()
+                val count = size < this.limit ? size : this.limit
+                if (count > this.width) return map_blocks<T, A, U, F>(this.source, this.pool!!, this.width, this.ordered, this.action, count)
+            }
+        }
         val output = vector<U>()
         for (item in this) output.push_back(item)
         return output
@@ -127,7 +187,13 @@ struct parallel_sequence<T, A>(private val source: vector<T, A>, private val poo
         }
         return values[0]
     }
-    fun sum(): T = this.reduce { left, right -> left + right } ?: (0 as T)
+    fun sum(): T {
+        if constexpr (is_integer<T>()) {
+            return sum_integers(this.source)
+        } else {
+            return this.reduce { left, right -> left + right } ?: (0 as T)
+        }
+    }
 }
 
 // Only the event thread may subscribe to worker completions. A nested

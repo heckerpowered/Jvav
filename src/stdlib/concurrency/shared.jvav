@@ -46,19 +46,23 @@ class shared_views<T> {
     private var team: usize = 0
     private var last_team: usize = 1
     // With one writer, replay short batches at publication instead of
-    // touching up to two 128-key blocks for each edit. The tail of the
-    // block list holds pairs of keys, separate from later block deltas.
+    // touching up to two 128-key blocks for each edit. The front of the
+    // block list holds up to 256 pairs (2 KiB). Blocks touched after
+    // the log fills use the remaining entries, one per dirty block.
     private var logged_words: usize = 0
 
-    private inline fun log_capacity(): usize = this.writers == 1 ? 64 : 0
+    private inline fun log_capacity(): usize = this.writers == 1 ? 512 : 0
     private fun block_capacity(): usize = this.block_count + this.log_capacity()
 
     /** Requires 1 to 2^32−1 roots and 1 to 2^31−1 writers and slots per
      * writer. The source may change independently after construction. */
     shared_views(values: vector<T>, writers: usize, slots: usize) {
         val keys = values.size()
-        if (keys == 0 || keys > 0xffffffff || writers == 0 || writers > 0x7fffffff || slots == 0 || slots > 0x7fffffff) fastfail()
+        if (keys == 0 || keys > 0xffffffff) fastfail()
+        if (writers == 0 || writers > 0x7fffffff) fastfail()
+        if (slots == 0 || slots > 0x7fffffff) fastfail()
         if (writers > ~(0 as usize) / slots || writers > ~(0 as usize) / row_step) fastfail()
+
         this.writers = writers
         this.width = slots
         this.keys = keys
@@ -84,12 +88,14 @@ class shared_views<T> {
         }
     }
 
-    private unsafe fun discard_rows() {
+    private unsafe fun discard_rows(): bool {
+        var changed = false
         this.logged_words = 0
         unsafe {
             for (var i: usize = 0; i < this.writers; i += 1) {
                 val row = &this.rows[i * row_step]
                 if (row.slots == null) continue
+                changed = true
                 allocator<uint32>().deallocate(row.slots, this.width)
                 allocator<int32>().deallocate(row.delta, this.keys)
                 allocator<uint8>().deallocate(row.dirty, this.block_count)
@@ -98,6 +104,7 @@ class shared_views<T> {
                 row.used = 0
             }
         }
+        return changed
     }
 
     /** Replace every row and its published counts with one common key
@@ -107,15 +114,38 @@ class shared_views<T> {
     fun reset(keys: vector<uint32>) {
         if (keys.size() != this.width) fastfail()
         unsafe {
-            if (this.snapshot == null) this.snapshot = default_allocator<uint32>().allocate(this.width)
-            this.discard_rows()
+            val first_reset = this.snapshot == null
+            if (first_reset) this.snapshot = default_allocator<uint32>().allocate(this.width)
+            val had_private_rows = this.discard_rows()
+
             // Slot count is positive and validated above. No operation
             // can change the vector while this view is being traversed.
             val sequence = span<view uint32>(&keys[0], this.width)
             val snapshot = this.snapshot
+            // With no private rows, the published counts still describe the
+            // validated snapshot. Compare bytes, since callers may reuse a
+            // vector after changing its contents.
+            val counts_match_snapshot = !first_reset && !had_private_rows
+            if (counts_match_snapshot && compare_bytes(snapshot as void* as byte*, sequence.data as view void* as view byte*, this.width * sizeof(uint32)) == 0) return
+
             val totals = this.totals
             val writers = this.writers as int64
             val limit = this.keys
+            // On a sparse snapshot, adjusting the previous counts avoids
+            // touching every key in the domain. No row may have diverged.
+            if (counts_match_snapshot && limit / 4 >= this.width) {
+                for (var i: usize = 0; i < sequence.length; i += 1) {
+                    val next = sequence[i] as usize
+                    val old = snapshot[i] as usize
+                    if (old == next) continue
+                    if (next >= limit) fastfail()
+                    totals[old] -= writers
+                    totals[next] += writers
+                    snapshot[i] = next as uint32
+                }
+                return
+            }
+
             fill_bytes(totals as void* as uint8*, 0, limit * sizeof(int64))
             for (var i: usize = 0; i < sequence.length; i += 1) {
                 val key = sequence[i] as usize
@@ -163,7 +193,7 @@ class shared_views<T> {
             val length = remaining < block_width ? remaining : block_width
             fill_bytes(&row.delta[start] as void* as uint8*, 0, length * sizeof(int32))
             row.dirty[block] = 1
-            row.blocks[row.used] = block as uint32
+            row.blocks[this.log_capacity() + row.used] = block as uint32
             row.used += 1
         }
     }
@@ -183,13 +213,14 @@ class shared_views<T> {
             val used = this.logged_words
             if (used < this.log_capacity()) {
                 val log = row.blocks
-                val offset = this.block_count + used
-                log[offset] = old as uint32
-                log[offset + 1] = key as uint32
+                log[used] = old as uint32
+                log[used + 1] = key as uint32
                 this.logged_words = used + 2
             } else {
-                this.mark(row, old)
-                this.mark(row, key)
+                if (row.used != this.block_count) {
+                    this.mark(row, old)
+                    this.mark(row, key)
+                }
                 val delta = row.delta
                 delta[old] -= 1
                 delta[key] += 1
@@ -254,7 +285,7 @@ class shared_views<T> {
                 if (row.used == 0) continue
                 if (row.used * team * 2 < this.block_count) {
                     for (var j: usize = 0; j < row.used; j += 1) {
-                        val block = row.blocks[j] as usize
+                        val block = row.blocks[this.log_capacity() + j] as usize
                         if (block % team == rank) this.merge_block(row, block)
                     }
                 } else {
@@ -277,9 +308,8 @@ class shared_views<T> {
         unsafe {
             val totals = this.totals
             val log = this.rows[0].blocks
-            val start = this.block_count
-            val end = start + this.logged_words
-            for (var i = start; i < end; i += 2) {
+            val end = this.logged_words
+            for (var i: usize = 0; i < end; i += 2) {
                 totals[log[i] as usize] -= 1
                 totals[log[i + 1] as usize] += 1
             }
@@ -356,7 +386,7 @@ class shared_views<T> {
 
     ~shared_views() {
         unsafe {
-            this.discard_rows()
+            discard this.discard_rows()
             if (this.snapshot != null) allocator<uint32>().deallocate(this.snapshot, this.width)
             allocator<view_row>().deallocate(this.rows, this.writers * row_step)
             allocator<int64>().deallocate(this.totals, this.keys)
