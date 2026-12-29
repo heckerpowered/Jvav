@@ -1,0 +1,56 @@
+namespace stdlib_tests.build_declarations
+
+import std.build
+import std.build.link
+import std.testing
+
+[test]
+fun declarations_count_utf8_bytes_and_keep_snapshots_independent() {
+    val context = build_context(0)
+    assert_true(context.declarations() == "!")
+    val lib = context.library("库", "")
+    lib.description = "a:b\n猫"
+    lib.license = "MIT"
+    lib.dependency(path: "目录:一")
+    val app = context.application("app", "v1")
+    app.dependency(lib)
+    val before = context.declarations()
+    app.version = "v2"
+    app.define("x", "猫")
+    assert_true(context.declarations() == "!P3:app2:v215:L3:库S1:x3:猫L3:库0:14:P10:目录:一7:a:b\n猫3:MIT")
+    assert_true(before == "!P3:app2:v16:L3:库L3:库0:14:P10:目录:一7:a:b\n猫3:MIT")
+}
+
+[test]
+fun build_settings_keep_tag_order_and_empty_fields() {
+    val app = executable("demo")
+    assert_true(app.build_data() == "")
+    app.allocation_failure = propagate_allocation_failure
+    app.environment = freestanding
+    app.code_model = kernel_model
+    app.target = "abc"
+    app.red_zone = false
+    app.subsystem = console_subsystem
+    app.linker_script = "a:b"
+    assert_true(app.build_data() == "M9:propagateH3:abc12:freestanding6:kernel01U7:consoleR3:a:b")
+    val ctx = build_context(0)
+    ctx.driver("dev").test_sign()
+    assert_true(ctx.declarations() == "!W3:dev5:0.1.025:KH14:x86_64_windows0:0:11")
+}
+
+[test]
+fun elf_layout_keeps_full_width_addresses_and_rejects_duplicate_sections() {
+    val image = elf_layout()
+    image.address = 0x8000000000000000
+    image.load_address = 0x2000
+    image.section(".text", align: 4096) { keep(".text", ".text.*") }
+    assert_true(image.diagnostic() == "")
+    val snapshot = image.script()
+    image.section(".data", load_address: 0x4000) { include(".data") }
+    assert_true(image.diagnostic() == "")
+    val prefix = "ENTRY(_start) SECTIONS { . = 0x8000000000000000; .text  : AT(ADDR(.text) - 0x8000000000000000 + 0x2000) ALIGN(0x1000) { KEEP(*(.text)) KEEP(*(.text.*)) } "
+    assert_true(snapshot == prefix + "}")
+    assert_true(image.script() == prefix + ".data  : AT(0x4000) ALIGN(0x1) { *(.data) } }")
+    image.section(".text") { include(".other") }
+    assert_true(image.diagnostic() == "invalid or duplicate section .text")
+}

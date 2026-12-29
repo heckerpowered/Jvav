@@ -1,6 +1,8 @@
 namespace std.build
 
 import std.format
+import std.io
+import std.runtime
 import std.collections
 
 /** Architectures and native output settings for project and library declarations. */
@@ -16,17 +18,19 @@ constexpr val console_subsystem: string = "console"
 constexpr val windows_subsystem: string = "windows"
 
 // Lengths count UTF-8 bytes. Paths and revisions may contain quotes, colons and line breaks.
-private fun build_field(value: string): string = decimal(value.size() as int64) + ":" + value
+private fun build_field(data: string, tag: string, value: string): string = format(data, tag, value.size() as int64, ":", value)
+private fun build_field(data: string, tag: string, first: string, second: string): string = format(data, tag, first.size() as int64, ":", first, second.size() as int64, ":", second)
 
 private fun native_settings(target: string, environment: string, red_zone: bool, simd: bool, code_model: string, allocation_failure: string): string {
     var settings = ""
-    if (allocation_failure != "") settings = "M" + build_field(allocation_failure)
+    if (allocation_failure != "") settings = build_field("", "M", allocation_failure)
+
     if (target == "" && environment == "" && red_zone && simd && code_model == "") return settings
-    var result = settings + "H" + build_field(target) + build_field(environment) + build_field(code_model)
-    if (red_zone) result = result + "1"
-    else result = result + "0"
-    if (simd) return result + "1"
-    return result + "0"
+    // H carries three length-prefixed strings followed by two single-byte flags.
+    val target_bytes = target.size() as int64
+    val environment_bytes = environment.size() as int64
+    val model_bytes = code_model.size() as int64
+    return format(settings, "H", target_bytes, ":", target, environment_bytes, ":", environment, model_bytes, ":", code_model, red_zone ? "1" : "0", simd ? "1" : "0")
 }
 
 /** Describes the requested build, including when checking a project without emitting code. */
@@ -139,10 +143,11 @@ class project {
     var subsystem: string
 
     fun build_data(): string {
-        var data = this.dependency_data + native_settings(this.target, this.environment, this.red_zone, this.simd, this.code_model, this.allocation_failure)
-        if (this.subsystem != "") data = data + "U" + build_field(this.subsystem)
+        val settings = native_settings(this.target, this.environment, this.red_zone, this.simd, this.code_model, this.allocation_failure)
+        var data = settings.empty() ? this.dependency_data : this.dependency_data + settings
+        if (this.subsystem != "") data = build_field(data, "U", this.subsystem)
         if (this.linker_script == "") return data
-        return data + "R" + build_field(this.linker_script)
+        return build_field(data, "R", this.linker_script)
     }
 
     /** Ask Lakers to sign the driver with a local test certificate. Only driver builds use the key. */
@@ -152,7 +157,7 @@ class project {
 
     /** Compiles a library declared in the same build before the application. */
     fun dependency(target: library) {
-        this.dependency_data = this.dependency_data + "L" + build_field(target.name)
+        this.dependency_data = build_field(this.dependency_data, "L", target.name)
     }
 
     /**
@@ -160,43 +165,43 @@ class project {
      * containing this `build.jvav`.
      */
     fun dependency(path: string) {
-        this.dependency_data = this.dependency_data + "P" + build_field(path)
+        this.dependency_data = build_field(this.dependency_data, "P", path)
     }
 
     /** Adds a Git source package. The root lock pins the resolved commit until an explicit update. */
     fun dependency(git: string, rev: string = "HEAD") {
-        this.dependency_data = this.dependency_data + "G" + build_field(git) + build_field(rev)
+        this.dependency_data = build_field(this.dependency_data, "G", git, rev)
     }
 
     /** Fetches a named source package from the Jvav Git repository. The lock pins the commit selected by `rev`. */
     fun package(name: string, rev: string = "HEAD") {
-        this.dependency_data = this.dependency_data + "N" + build_field(name) + build_field(rev)
+        this.dependency_data = build_field(this.dependency_data, "N", name, rev)
     }
 
     /** Reruns the build script when a file or directory tree changes. Relative paths start at the package directory. */
     fun rerun_if_changed(path: string) {
-        this.dependency_data = this.dependency_data + "F" + build_field(path)
+        this.dependency_data = build_field(this.dependency_data, "F", path)
     }
 
     /** Reruns the build script when the environment variable is set, unset or changes value. */
     fun rerun_if_env_changed(name: string) {
-        this.dependency_data = this.dependency_data + "E" + build_field(name)
+        this.dependency_data = build_field(this.dependency_data, "E", name)
     }
 
     /** Defines a boolean condition for this package's sources. Omitting the value enables the condition. */
     fun define(name: string, value: bool = true) {
-        if (value) this.dependency_data = this.dependency_data + "T" + build_field(name)
-        else this.dependency_data = this.dependency_data + "B" + build_field(name)
+        if (value) this.dependency_data = build_field(this.dependency_data, "T", name)
+        else this.dependency_data = build_field(this.dependency_data, "B", name)
     }
 
     /** Defines an integer condition for this package's sources. */
     fun define(name: string, value: int64) {
-        this.dependency_data = this.dependency_data + "I" + build_field(name) + build_field(decimal(value))
+        this.dependency_data = build_field(this.dependency_data, "I", name, decimal(value))
     }
 
     /** Defines a string condition for this package's sources. */
     fun define(name: string, value: string) {
-        this.dependency_data = this.dependency_data + "S" + build_field(name) + build_field(value)
+        this.dependency_data = build_field(this.dependency_data, "S", name, value)
     }
 
     /** Runs the script on every request for a package description while reusing its compiled program. */
@@ -231,11 +236,14 @@ class library {
     /** Empty or terminate_allocation_failure stops on exhaustion. propagate_allocation_failure throws allocation_error. */
     var allocation_failure: string
 
-    fun build_data(): string = this.dependency_data + native_settings(this.target, this.environment, this.red_zone, this.simd, this.code_model, this.allocation_failure)
+    fun build_data(): string {
+        val settings = native_settings(this.target, this.environment, this.red_zone, this.simd, this.code_model, this.allocation_failure)
+        return settings.empty() ? this.dependency_data : this.dependency_data + settings
+    }
 
     /** Adds a library declared in the same build. */
     fun dependency(target: library) {
-        this.dependency_data = this.dependency_data + "L" + build_field(target.name)
+        this.dependency_data = build_field(this.dependency_data, "L", target.name)
     }
 
     /**
@@ -243,43 +251,43 @@ class library {
      * containing this `build.jvav`.
      */
     fun dependency(path: string) {
-        this.dependency_data = this.dependency_data + "P" + build_field(path)
+        this.dependency_data = build_field(this.dependency_data, "P", path)
     }
 
     /** Adds a Git source package. The root lock pins the resolved commit until an explicit update. */
     fun dependency(git: string, rev: string = "HEAD") {
-        this.dependency_data = this.dependency_data + "G" + build_field(git) + build_field(rev)
+        this.dependency_data = build_field(this.dependency_data, "G", git, rev)
     }
 
     /** Fetches a named source package from the Jvav Git repository. The lock pins the commit selected by `rev`. */
     fun package(name: string, rev: string = "HEAD") {
-        this.dependency_data = this.dependency_data + "N" + build_field(name) + build_field(rev)
+        this.dependency_data = build_field(this.dependency_data, "N", name, rev)
     }
 
     /** Reruns the build script when a file or directory tree changes. Relative paths start at the package directory. */
     fun rerun_if_changed(path: string) {
-        this.dependency_data = this.dependency_data + "F" + build_field(path)
+        this.dependency_data = build_field(this.dependency_data, "F", path)
     }
 
     /** Reruns the build script when the environment variable is set, unset or changes value. */
     fun rerun_if_env_changed(name: string) {
-        this.dependency_data = this.dependency_data + "E" + build_field(name)
+        this.dependency_data = build_field(this.dependency_data, "E", name)
     }
 
     /** Defines a boolean condition for this package's sources. Omitting the value enables the condition. */
     fun define(name: string, value: bool = true) {
-        if (value) this.dependency_data = this.dependency_data + "T" + build_field(name)
-        else this.dependency_data = this.dependency_data + "B" + build_field(name)
+        if (value) this.dependency_data = build_field(this.dependency_data, "T", name)
+        else this.dependency_data = build_field(this.dependency_data, "B", name)
     }
 
     /** Defines an integer condition for this package's sources. */
     fun define(name: string, value: int64) {
-        this.dependency_data = this.dependency_data + "I" + build_field(name) + build_field(decimal(value))
+        this.dependency_data = build_field(this.dependency_data, "I", name, decimal(value))
     }
 
     /** Defines a string condition for this package's sources. */
     fun define(name: string, value: string) {
-        this.dependency_data = this.dependency_data + "S" + build_field(name) + build_field(value)
+        this.dependency_data = build_field(this.dependency_data, "S", name, value)
     }
 
     /** Runs the script on every request for a package description while reusing its compiled program. */
@@ -308,14 +316,20 @@ class build_targets {
     }
 
     fun encode(): string {
-        var result = "!"
+        if (this.applications.empty() && this.libraries.empty()) return "!"
+        val result = string_buffer()
+        var prefix = "!"
         for (entry in this.applications) {
             val app = entry.item
-            result = result + entry.tag + build_field(app.name) + build_field(app.version) + build_field(app.build_data())
+            val data = app.build_data()
+            if (!result.print(prefix, entry.tag, app.name.size() as int64, ":", app.name, app.version.size() as int64, ":", app.version, data.size() as int64, ":", data)) fastfail()
+            prefix = ""
         }
         for (lib in this.libraries) {
-            result = result + "L" + build_field(lib.name) + build_field(lib.version) + build_field(lib.build_data()) + build_field(lib.description) + build_field(lib.license)
+            val data = lib.build_data()
+            if (!result.print(prefix, "L", lib.name.size() as int64, ":", lib.name, lib.version.size() as int64, ":", lib.version, data.size() as int64, ":", data, lib.description.size() as int64, ":", lib.description, lib.license.size() as int64, ":", lib.license)) fastfail()
+            prefix = ""
         }
-        return result
+        return result.take()
     }
 }
