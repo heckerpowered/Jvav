@@ -31,7 +31,7 @@ The loader resolves `vm_roundtrip.sys` beside its own executable, creates the de
 
 Exit code 0 indicates successful initialization, stop and cleanup request. Code 2 indicates incorrect arguments. Code 1 indicates a failure. If unloading fails, the driver may remain active. Inspect the reported service state before retrying. The loader leaves an existing service untouched, accepts no driver path, installs no certificates and makes no boot policy changes.
 
-## Boot the JVX demo on AMD
+## Boot the JVX demo on Intel or AMD
 
 With the same test machine precautions, run the following command instead of `--run`.
 
@@ -39,9 +39,11 @@ With the same test machine precautions, run the following command instead of `--
 .\vm_loader.exe --demo
 ```
 
-The [boot sequence](vm_roundtrip/src/jvx.jvav) defines eight fictional JVX mnemonics. Each supplies an opcode and a 16-bit AX result. The sequence appears to bring up a machine from POST through kernel startup, but the guest stays in real mode throughout. It needs AMD SVM, nested paging and enabled NX. Intel retains the original `--run` program.
+The [boot sequence](vm_roundtrip/src/jvx.jvav) defines eight fictional JVX mnemonics. Each supplies an opcode and a 16-bit AX result. The sequence appears to bring up a machine from POST through kernel startup, but the guest stays in real mode throughout. Both `--run` and `--demo` select Intel VMX or AMD SVM at runtime.
 
 Each eight-byte slot starts with `0F 0B 4A 58 op` (UD2, ASCII JX and an opcode). The first run stops at the invalid opcode. The driver retries at the same instruction with the JVX decoder enabled. Each of the eight expected exception exits supplies one UTF-16 code unit in AX. The real x86 instruction `MOV [addr], AX` in the remaining three bytes writes it into a separate writable, non-executable guest page at 0x1000. A final HLT at 0x40 ends the program. The driver rejects unexpected exits and checks every store.
+
+On Intel, the driver launches once with `VMLAUNCH` and uses `VMRESUME` for the retry and each subsequent store. It checks the exception vector, type and guest RIP before advancing past the five-byte JVX prefix. It loads AX before resuming. On AMD, the driver writes AX and the next RIP into the VMCB before each `VMRUN`. Both paths check the generated store address and reject unassigned opcodes.
 
 The loader selects this program by creating the temporary `JvavVmJvx` service. After restoring the CPU state, the driver publishes the 16 output bytes as the `BootScreen` binary value on that service key. The loader reads it before requesting unload and deletion, then displays the message. Console output uses UTF-16 and redirected output uses UTF-8. The demo requires a matching loader and driver.
 
@@ -51,7 +53,7 @@ The loader selects this program by creating the temporary `JvavVmJvx` service. A
 
 | Path | Entry and exit | Success |
 | --- | --- | --- |
-| [Intel VMX](../../src/stdlib/system/windows/virtualization/vmx.jvav) | `VMXON`, `VMCLEAR`, `VMPTRLD`, configure EPT and unrestricted guest mode, `VMLAUNCH`, then `VMREAD` at the host return label | Exit reason 12, RIP 3 and EAX 0x4A56 |
+| [Intel VMX](../../src/stdlib/system/windows/virtualization/vmx.jvav) | `VMXON`, `VMCLEAR`, `VMPTRLD`, configure EPT and unrestricted guest mode, `VMLAUNCH`, then `VMREAD` after returning to the host | Exit reason 12, RIP 3 and EAX 0x4A56 |
 | [AMD SVM](../../src/stdlib/system/windows/virtualization/svm.jvav) | Save EFER and VM_HSAVE_PA, enable SVM, configure NPT, then `CLGI`, `VMRUN`, `STGI` and inspect the VMCB | EXITCODE 0x78, RIP 3 and RAX 0x4A56 |
 
 The driver converts the WDK allocation to one bounded span after checking for allocation failure. Ordinary Jvav functions initialize the guest and the VMCB. Intel receives the first two pages and AMD receives the first page. Hardware access, volatile exit-state reads and calls without a verifiable kernel contract still require explicit safety guarantees.
@@ -60,7 +62,10 @@ The success path requires all three comparisons. Intel clears the VMCS, leaves V
 
 ## Limits
 
-Intel declines any reported hypervisor. On AMD, the driver can also run as a [nested virtualization](https://learn.microsoft.com/en-us/virtualization/hyper-v-on-windows/tlfs/nested-virtualization) example in a guest that reports the [Hyper-V `Hv#1` interface](https://learn.microsoft.com/en-us/virtualization/hyper-v-on-windows/tlfs/feature-discovery) without the `CreatePartitions` privilege. The guest must expose SVM, nested paging and at least two ASIDs. The driver still declines disabled or already active SVM.
+For [nested virtualization](https://learn.microsoft.com/en-us/virtualization/hyper-v-on-windows/tlfs/nested-virtualization), use an x64 Hyper-V guest with virtualization extensions exposed to that VM. When a hypervisor is present, both paths require the [`Hv#1` interface](https://learn.microsoft.com/en-us/virtualization/hyper-v-on-windows/tlfs/feature-discovery) and reject partitions with the [`CreatePartitions` privilege](https://learn.microsoft.com/en-us/virtualization/hyper-v-on-windows/tlfs/datatypes/hv_partition_privilege_mask). This check excludes the usual Hyper-V root partition. It is independent of the Windows account running the loader.
+
+- Intel requires firmware-authorized VMX, true controls, unrestricted guest mode, four-level write-back EPT and single-context INVEPT. The driver declines an active VMX owner or an enabled CR4.CET bit.
+- AMD requires SVM, nested paging and at least two ASIDs. The driver declines disabled or already active SVM. The demo also requires enabled NX.
 
 The driver assumes conventional x64 kernel segments, ordinary unencrypted page addresses, and a compatible processor and firmware. There is no kernel exception recovery for a processor fault during the transition. Disassembly establishes the emitted code and control flow. Only a hardware run can establish a successful VM entry, exit and restoration.
 

@@ -45,7 +45,7 @@ private unsafe fun configure_vmcs(eptp: uint64, cr0_fixed: uint64, cr4_fixed: ui
     }
 }
 
-unsafe fun intel_roundtrip(pages: span<uint64>, physical: uint64, expected_ax: uint16): NTSTATUS {
+unsafe fun intel_roundtrip(pages: span<uint64>, physical: uint64, code: span<uint64>, count: usize, expected_ax: uint16): NTSTATUS {
     unsafe {
         val original = host_cr4()
         if ((original & 0x802000) != 0 || (read_msr(0x3a) & 5) != 5) return STATUS_NOT_SUPPORTED
@@ -72,7 +72,7 @@ unsafe fun intel_roundtrip(pages: span<uint64>, physical: uint64, expected_ax: u
         change_cr4(enabled)
         if (vmx_on(&root) != 0) {
             if (clear_vmcs(&vmcs) != 0 && load_vmcs(&vmcs) != 0) {
-                if (configure_vmcs(eptp, cr0_fixed, cr4_fixed) && invalidate_ept(eptp) != 0 && launch_vmx() == expected_ax)
+                if (configure_vmcs(eptp, cr0_fixed, cr4_fixed) && invalidate_ept(eptp) != 0 && run_vmx_guest(code, count, expected_ax))
                     status = STATUS_SUCCESS
                 if (invalidate_ept(eptp) == 0) status = STATUS_UNSUCCESSFUL
                 if (clear_vmcs(&vmcs) == 0) status = STATUS_UNSUCCESSFUL
@@ -83,6 +83,36 @@ unsafe fun intel_roundtrip(pages: span<uint64>, physical: uint64, expected_ax: u
         change_cr4(original)
         return status
     }
+}
+
+private unsafe fun run_vmx_guest(code: span<uint64>, count: usize, expected_ax: uint16): bool {
+    unsafe {
+        val initial = enter_vmx(0, 0)
+        if (initial < 0) return false
+        if (count == 0) return initial == expected_ax && halted_at(3)
+
+        // The first UD2 is deliberately unhandled. Resume at the same RIP
+        // once before supplying the first AX result, just as on SVM.
+        if (!invalid_opcode_at(0)) return false
+        var guest_ax = 0
+        for (var slot: usize = 0; slot < count; slot += 1) {
+            val ip = slot * 8
+            if (enter_vmx(1, guest_ax) != guest_ax || !invalid_opcode_at(ip)) return false
+            guest_ax = __decode_ax(code, slot)
+            if (guest_ax < 0 || !write_vmcs(0x681e, ip + 5)) return false
+        }
+        // The last resume executes the final store before HLT.
+        return enter_vmx(1, guest_ax) == guest_ax && halted_at(count * 8)
+    }
+}
+
+private unsafe fun invalid_opcode_at(ip: uint64): bool {
+    // Exception or NMI exit, valid hardware exception vector 6, no error code.
+    unsafe { return vmcs_equals(0x4402, 0) && vmcs_equals(0x4404, 0x80000306) && vmcs_equals(0x681e, ip) }
+}
+
+private unsafe fun halted_at(ip: uint64): bool {
+    unsafe { return vmcs_equals(0x4402, 12) && vmcs_equals(0x681e, ip) }
 }
 
 // Windows x64 passes two scalar arguments in RCX and RDX. VMX instructions
@@ -127,6 +157,18 @@ private unsafe naked fun write_vmcs(field_id: uint64, value: uint64): bool {
     vmwrite(rcx, rdx)
     seta(al)
     movzx(eax, al)
+    ret()
+}
+
+private unsafe naked fun vmcs_equals(field_id: uint64, expected: uint64): bool {
+    vmread(rax, rcx)
+    jbe(failed)
+    cmp(rax, rdx)
+    sete(al)
+    movzx(eax, al)
+    ret()
+    label(failed)
+    xor(eax, eax)
     ret()
 }
 
@@ -216,9 +258,11 @@ private unsafe naked fun host_segments(): int {
     ret()
 }
 
-// VM exit restores the host RSP and jumps to returned. The fixed guest
-// changes only AX. Return the observed EAX or -1 on failure.
-private unsafe naked fun launch_vmx(): int {
+// VMX leaves AX in the live register, outside the VMCS. The fixed guest
+// changes only AX. Refresh the host continuation on every entry because
+// VMLAUNCH and VMRESUME can be called from different stack frames.
+private unsafe naked fun enter_vmx(resume: int, guest_ax: int): int {
+    mov(r8d, ecx)
     sgdt([rsp + 8])
     sidt([rsp + 18])
     // All scratch slots are inside the caller's 32-byte home area.
@@ -237,8 +281,13 @@ private unsafe naked fun launch_vmx(): int {
     mov(ecx, 0x6c16)
     vmwrite(rcx, rax)
     jbe(failed)
-    xor(eax, eax)
+    mov(eax, edx)
+    test(r8d, r8d)
+    jnz(resume_guest)
     vmlaunch()
+    jmp(failed)
+    label(resume_guest)
+    vmresume()
     jmp(failed)
     label(returned)
     lgdt([rsp + 8])
@@ -257,16 +306,6 @@ private unsafe naked fun launch_vmx(): int {
     rdmsr()
     mov(gs, word([rsp + 34]))
     wrmsr()
-    mov(ecx, 0x4402)
-    vmread(rax, rcx)
-    jbe(failed)
-    cmp(eax, 12)
-    jne(failed)
-    mov(ecx, 0x681e)
-    vmread(rax, rcx)
-    jbe(failed)
-    cmp(rax, 3)
-    jne(failed)
     mov(eax, r11d)
     ret()
     label(failed)

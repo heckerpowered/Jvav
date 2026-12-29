@@ -59,8 +59,6 @@ unsafe fun amd_roundtrip(vmcb: span<uint64>, physical: uint64, code: span<uint64
     }
 }
 
-// Upper half of the read-only code page holds one AX value per opcode.
-constexpr val ax_table: usize = 256
 constexpr val exit_invalid_opcode: uint64 = 0x46
 constexpr val exit_hlt: uint64 = 0x78
 
@@ -75,12 +73,9 @@ private unsafe fun run_sequence(state: volatile uint64*, code: span<uint64>, phy
             enter_svm(physical)
             val ip = state[0x578 / 8]
             if (state[0x70 / 8] != exit_invalid_opcode || ip != slot * 8) return false
-            val instruction = code[slot]
-            if ((instruction & 0xffffffff) != 0x584a0b0f) return false
-            val opcode = (instruction >> 32) & 0xff
-            val entry = code[ax_table + opcode]
-            if (entry == 0) return false
-            state[0x5f8 / 8] = entry & 0xffff
+            val ax = __decode_ax(code, slot)
+            if (ax < 0) return false
+            state[0x5f8 / 8] = ax as uint64
             state[0x578 / 8] = ip + 5
         }
 

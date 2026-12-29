@@ -67,7 +67,7 @@ private unsafe fun read_boot_screen(screen: span<uint8>): DWORD {
 }
 
 private fun print_boot_screen(screen: span<view uint8>): int {
-    println("JVX BIOS v1.0     AMD SVM     16-bit real mode")
+    println("JVX BIOS v1.0     16-bit real mode")
     println("JVX off    #UD at 0000:0000")
     println("JVX on     POST  ENABLE_A20  LGDT  LIDT  INIT_APIC")
     println("           START_APS  MOUNT_ROOT  START_KERNEL")
@@ -161,7 +161,7 @@ fun main(): int {
             println("Usage: vm_loader.exe --run | --demo")
             println("Loads and unloads the adjacent vm_roundtrip.sys on a dedicated Windows test machine.")
             println("  --run   Run the Intel VMX or AMD SVM round trip.")
-            println("  --demo  Boot the JVX demonstration ROM (AMD SVM only).")
+            println("  --demo  Boot the JVX demonstration ROM on Intel VMX or AMD SVM.")
             if (args.size() == 1 && args[0] == "--help") return 0
             return 2
         }

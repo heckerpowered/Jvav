@@ -2,9 +2,10 @@
 namespace std.system.windows.virtualization.detail
 
 import std.intrinsic.x86_64
+import std.memory
 
-// 1 = Intel VMX, 2 = AMD SVM with nested paging. Only the AMD path
-// accepts nested virtualization. Never change firmware authorization or a feature lock.
+// 1 = Intel VMX, 2 = AMD SVM with nested paging. Keep the vendor in R8D
+// across the common partition checks because CPUID overwrites EAX through EDX.
 unsafe naked fun virtualization_vendor(): int {
     push(rbx)
     xor(eax, eax)
@@ -19,12 +20,10 @@ unsafe naked fun virtualization_vendor(): int {
     jne(unavailable)
     mov(eax, 1)
     cpuid()
-    and(ecx, 0x80000020)
-    cmp(ecx, 0x20)
-    jne(unavailable)
-    mov(eax, 1)
-    pop(rbx)
-    ret()
+    test(ecx, 0x20)
+    jz(unavailable)
+    mov(r8d, 1)
+    jmp(check_partition)
     label(check_amd)
     cmp(ebx, 0x68747541)
     jne(unavailable)
@@ -34,8 +33,10 @@ unsafe naked fun virtualization_vendor(): int {
     jne(unavailable)
     mov(eax, 1)
     cpuid()
+    mov(r8d, 2)
+    label(check_partition)
     test(ecx, 0x80000000)
-    jz(check_svm)
+    jz(check_features)
 
     // Hyper-V TLFS: require the Hv#1 interface and decline partitions
     // with CreatePartitions privilege (bit 32 of the privilege mask).
@@ -52,7 +53,9 @@ unsafe naked fun virtualization_vendor(): int {
     test(ebx, 1)
     jnz(unavailable)
 
-    label(check_svm)
+    label(check_features)
+    cmp(r8d, 1)
+    je(available)
     mov(eax, 0x80000000)
     cpuid()
     cmp(eax, 0x8000000a)
@@ -67,13 +70,29 @@ unsafe naked fun virtualization_vendor(): int {
     jz(unavailable)
     cmp(ebx, 2)
     jb(unavailable)
-    mov(eax, 2)
+    label(available)
+    mov(eax, r8d)
     pop(rbx)
     ret()
     label(unavailable)
     xor(eax, eax)
     pop(rbx)
     ret()
+}
+
+// The upper half of the read-only guest page holds one AX value per opcode.
+constexpr val ax_table: usize = 256
+
+// Only accept the generated UD2, JX, opcode and MOV [0x1000 + 2*slot], AX.
+// Bit 16 in the table distinguishes an assigned zero from a missing opcode.
+fun __decode_ax(code: span<uint64>, slot: usize): int {
+    val instruction = code[slot]
+    val destination = 0x1000 + 2 * slot
+    if ((instruction & 0xffffff00ffffffff) != ((destination << 48) | 0x0000a300584a0b0f)) return -1
+    val opcode = (instruction >> 32) & 0xff
+    val entry = code[ax_table + opcode]
+    if ((entry >> 16) != 1) return -1
+    return (entry & 0xffff) as int
 }
 
 unsafe naked fun mask_interrupts(): uint64 {

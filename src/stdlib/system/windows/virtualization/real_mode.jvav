@@ -26,13 +26,13 @@ unsafe fun run_real_mode(value: uint16): NTSTATUS {
 }
 
 /**
- * Runs one to max_ax_instructions virtual instructions in an isolated AMD SVM guest.
+ * Runs one to max_ax_instructions virtual instructions in an Intel VMX or AMD SVM guest.
  * Each opcode has one result for the entire run. The guest stores AX after every
  * instruction. Output must have exactly one word per instruction and changes only
  * after all guest stores and the final HLT have been verified.
  *
  * The same caller requirements as the single-value overload apply. Keep both spans
- * valid and disjoint until return. Requires nested paging and NX. No callback or
+ * valid and disjoint until return. Requires EPT on Intel or nested paging and NX on AMD. No callback or
  * caller-provided native code executes during the hardware transition.
  */
 unsafe fun run_real_mode(instructions: span<view ax_instruction>, output: span<uint16>): NTSTATUS {
@@ -63,7 +63,7 @@ private unsafe fun run_on_processor(value: uint16, instructions: span<view ax_in
     unsafe {
         val vendor = virtualization_vendor()
         val sequence = !instructions.empty()
-        if (vendor == 0 || (sequence && vendor != 2)) return STATUS_NOT_SUPPORTED
+        if (vendor == 0) return STATUS_NOT_SUPPORTED
         val size: usize = sequence ? 0x8000 : 0x7000
         val region = MmAllocateContiguousMemory(size, 0x7fffffffffffffff)
         if (region == null) return STATUS_INSUFFICIENT_RESOURCES
@@ -74,14 +74,16 @@ private unsafe fun run_on_processor(value: uint16, instructions: span<view ax_in
         words[1536] = (physical + 0x4000) | 7
         words[2048] = (physical + 0x5000) | 7
         words[2560] = (physical + 0x6000) | ((vendor == 1 ? 0x35 : 5) as uint64)
-        if (sequence) words[2561] = (physical + 0x7000) | 0x8000000000000007
+        // EPT grants read/write with WB memory type and no execute permission.
+        // AMD NPT uses the NX bit instead.
+        if (sequence) words[2561] = (physical + 0x7000) | ((vendor == 1 ? 0x33 : 0x8000000000000007) as uint64)
 
         val code = words.subspan(3072, 512)
         var status: NTSTATUS = STATUS_INVALID_PARAMETER
         if (!sequence) code[0] = 0xf4000000 | ((value as uint64) << 8) | 0xb8
         if (!sequence || assemble_sequence(code, instructions, &words[3584] as uint16*)) {
             val flags = mask_interrupts()
-            status = vendor == 1 ? intel_roundtrip(words.subspan(0, 1024), physical, value) : amd_roundtrip(words.subspan(0, 512), physical, code, instructions.length, value)
+            status = vendor == 1 ? intel_roundtrip(words.subspan(0, 1024), physical, code, instructions.length, value) : amd_roundtrip(words.subspan(0, 512), physical, code, instructions.length, value)
             restore_flags(flags)
             if (status == STATUS_SUCCESS && sequence)
                 status = collect_stores(&words[3584] as volatile uint16*, instructions, output)
