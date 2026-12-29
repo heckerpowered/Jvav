@@ -24,33 +24,36 @@ private fun unescape_quotes(text: string_view): string {
 }
 
 private fun read_field(text: string_view, offset: mut usize): string {
-    if (offset < text.size() && text[offset] == '"') {
-        offset += 1
+    val quoted = offset < text.size() && text[offset] == '"'
+    if (!quoted) {
         val start = offset
-        var escaped = false
         while (offset < text.size()) {
             val c = text[offset]
+            if (c == ',' || c == '\r' || c == '\n') break
+            if (c == '"') throw csv_error.unexpected_quote
             offset += 1
-            if (c != '"') continue
-            if (offset < text.size() && text[offset] == '"') {
-                escaped = true
-                offset += 1
-                continue
-            }
-            val field = text.slice(start, offset - 1)
-            if (escaped) return unescape_quotes(field)
-            return string(field)
         }
-        throw csv_error.unclosed_quote
+        return string(text.slice(start, offset))
     }
+
+    offset += 1
     val start = offset
+    var has_doubled_quote = false
     while (offset < text.size()) {
         val c = text[offset]
-        if (c == ',' || c == '\r' || c == '\n') break
-        if (c == '"') throw csv_error.unexpected_quote
         offset += 1
+        if (c != '"') continue
+        if (offset < text.size() && text[offset] == '"') {
+            has_doubled_quote = true
+            offset += 1
+            continue
+        }
+
+        val field = text.slice(start, offset - 1)
+        if (has_doubled_quote) return unescape_quotes(field)
+        return string(field)
     }
-    return string(text.slice(start, offset))
+    throw csv_error.unclosed_quote
 }
 
 /**
