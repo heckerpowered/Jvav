@@ -73,3 +73,81 @@ fun retry_continues_after_the_accepted_prefix() {
     second.write(cursor)
     assert_true(second.bytes[0] == 40 && second.bytes[1] == 50 && cursor.remaining == 0)
 }
+
+[binary_field(endian: endian.big)]
+struct ordered_record(val a: uint16, [binary_field(endian: endian.little)] val b: uint32)
+struct limited_record(val id: uint16, [binary_field(max_length: 3)] val name: string)
+
+[test]
+fun binary_writes_match_sizing_and_keep_the_partial_offset_on_failure() {
+    val message = limited_record(0x1234, "猫")
+    val bytes = binary.encode(message)
+    assert_true(bytes.length == 6 && binary.encoded_size(message) == 6)
+    var counter = binary_writer(span<byte>(null, 0), true, usize.max_value - 4)
+    try { counter.put(message, endian.little); fail() } catch (binary_error.byte_limit) {}
+    assert_true(counter.offset == usize.max_value)
+    var data: byte[5] = {}
+    var writer = binary_writer(span<byte>(data), false, 0)
+    try { writer.put(message, endian.little); fail() } catch (binary_error.truncated) {}
+    assert_true(writer.offset == 5)
+    for (var i: usize = 0; i < 5; i += 1) assert_true(data[i] == bytes.bytes[i])
+    val buffer = memory_buffer(32)
+    binary.write(buffer, message)
+    try { binary.write(buffer, limited_record(7, "猫x")); fail() } catch (binary_error.byte_limit) {}
+    assert_true(buffer.size == 6 && buffer.cursor == 0)
+}
+
+[test]
+fun binary_record_writes_preserve_endian_overrides_and_short_writes() {
+    val item = ordered_record(0x1234, 0x01020304)
+    val bytes = binary.encode(item)
+    assert_true(bytes.length == 6 && bytes.bytes[0] == 0x12 && bytes.bytes[2] == 4)
+    for (var n: usize = 0; n <= 6; n += 1) {
+        val output = memory_buffer(n + 1)
+        binary.write(output, 9 as uint8)
+        if (n == 6) binary.write(output, item)
+        else {
+            try { binary.write(output, item); fail() } catch (binary_error.write_failed) {}
+        }
+        assert_true(output.size == n + 1 && output.cursor == 0 && output.bytes[0] == 9)
+        for (var i: usize = 0; i < n; i += 1) assert_true(output.bytes[i + 1] == bytes.bytes[i])
+    }
+}
+
+private fun require_varint(value: uint64, length: usize) {
+    val encoded = binary.encode(varint(value))
+    assert_true(encoded.bytes.length == length && binary.encoded_size(varint(value)) == length)
+    assert_true(binary.decode_varint<uint64>(encoded.bytes) == value)
+    val target = byte[](12)
+    target.writable[0] = 67
+    target.writable[length + 1] = 71
+    assert_true(binary.encode_into(target.writable.subspan(1, length), varint(value)) == length)
+    assert_true(target.bytes[0] == 67 && target.bytes[length + 1] == 71)
+    for (var i: usize = 0; i < encoded.bytes.length; i += 1) {
+        assert_true((encoded.bytes[i] >= 128) == (i + 1 < length))
+        assert_true(encoded.bytes[i] == target.bytes[i + 1])
+    }
+    for (var cut: usize = 0; cut < length; cut += 1) {
+        val partial = byte[](length)
+        var writer = binary_writer(partial.writable.subspan(0, cut), false, 0)
+        try { writer.put(varint(value), endian.little); fail() } catch (binary_error.truncated) {}
+        assert_true(writer.offset == cut)
+        for (var i: usize = 0; i < cut; i += 1) {
+            if (i >= encoded.bytes.length || i >= partial.bytes.length) fail()
+            assert_true(partial.bytes[i] == encoded.bytes[i])
+        }
+    }
+}
+
+[test]
+fun variable_integers_cover_each_seven_bit_boundary_and_partial_output() {
+    require_varint(0, 1)
+    for (var i = 1; i <= 9; i += 1) {
+        val boundary = (1 as uint64) << (i * 7)
+        require_varint(boundary - 1, i as usize)
+        require_varint(boundary, (i + 1) as usize)
+    }
+    require_varint(uint64.max_value, 10)
+    assert_true(binary.decode_varint<int64>(binary.encode(varint(int64.max_value))) == int64.max_value)
+    assert_true(binary.decode_varint<int64>(binary.encode(varint(-1))) == -1)
+}

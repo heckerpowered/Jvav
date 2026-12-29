@@ -123,15 +123,16 @@ private fun transfer<Output, Input>(output: Output, input: Input, buffer: span<b
     if (buffer.length == 0) return transmit_result(0, -1, 0, 0)
     var done: uint64 = 0
     while (done < limit) {
-        var count = buffer.length
-        if (limit - done < count as uint64) count = (limit - done) as usize
-        val part = read_some(input, buffer.subspan(0, count))
-        if (part.bytes > count) return transmit_result(done, -1, 0, 0)
+        var read_limit = buffer.length
+        if (limit - done < read_limit as uint64) read_limit = (limit - done) as usize
+        val part = read_some(input, buffer.subspan(0, read_limit))
+        if (part.bytes > read_limit) return transmit_result(done, -1, 0, 0)
         if (part.bytes == 0) {
             if (part.error != 0) return transmit_result(done, part.error, 0, 0)
             if (exact) return transmit_result(done, -2, 0, 0)
             return transmit_result(done, 0, 0, 0)
         }
+
         // Expose only initialized bytes and keep the writable span for the next read.
         unsafe {
             val src = span<view byte>(buffer.data, part.bytes)
@@ -154,8 +155,8 @@ private fun transfer<Output, Input>(output: Output, input: Input, buffer: span<b
  * at `offset` before reading again.
  */
 nodiscard fun transmit_buffered<Output, Input, Buffer>(output: Output, input: Input, buffer: Buffer): transmit_result {
-    if constexpr (typeof(Buffer) == typeof(byte[])) return transfer(output, input, buffer.writable, uint64.max_value, false)
-    else return transfer(output, input, buffer, uint64.max_value, false)
+    if constexpr (typeof(Buffer) == typeof(byte[])) return transfer(output, input, buffer.writable, uint64.max_value, exact: false)
+    else return transfer(output, input, buffer, uint64.max_value, exact: false)
 }
 
 /**
@@ -166,7 +167,7 @@ nodiscard fun transmit_buffered<Output, Input, Buffer>(output: Output, input: In
  */
 nodiscard fun transmit_to_end<Output, Input>(output: Output, input: Input): transmit_result {
     if constexpr (typeof(Input) == typeof(byte_buffer) && typeof(Output) == typeof(byte_buffer)) {
-        return transfer_count(output, input, uint64.max_value, false)
+        return transfer_count(output, input, uint64.max_value, exact: false)
     }
     var buffer: byte[16384] = {}
     return transmit_buffered(output, input, span<byte>(buffer))
@@ -177,12 +178,12 @@ nodiscard fun transmit_to_end<Output, Input>(output: Output, input: Input): tran
  * ends early.
  */
 nodiscard fun transmit_exactly<Output, Input>(output: Output, input: Input, count: uint64): transmit_result {
-    return transfer_count(output, input, count, true)
+    return transfer_count(output, input, count, exact: true)
 }
 
 /** Stop at count bytes or normal end of input, whichever comes first. */
 nodiscard fun transmit_at_most<Output, Input>(output: Output, input: Input, count: uint64): transmit_result {
-    return transfer_count(output, input, count, false)
+    return transfer_count(output, input, count, exact: false)
 }
 
 private inline fun transfer_count<Output, Input>(output: Output, input: Input, count: uint64, exact: bool): transmit_result {

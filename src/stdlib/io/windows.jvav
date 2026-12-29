@@ -38,11 +38,14 @@ private fun is_console(handle: uintptr): bool {
 val output_is_terminal = is_console(output_handle)
 
 /** Returns `true` if writing a line feed should flush the stream. */
-fun jvav_stream_line_buffered(channel: stream): bool = channel == stream.output && output_is_terminal
+[primitive]
+fun stream_line_buffered(channel: stream): bool = channel == stream.output && output_is_terminal
 /** Indicates whether the channel supports reading. */
-fun jvav_stream_readable(channel: stream): bool = channel == stream.input && available(input_handle)
+[primitive]
+fun stream_readable(channel: stream): bool = channel == stream.input && available(input_handle)
 /** Indicates whether the channel supports writing. */
-fun jvav_stream_writable(channel: stream): bool {
+[primitive]
+fun stream_writable(channel: stream): bool {
     if (channel == stream.output) return available(output_handle)
     return channel == stream.error && available(error_handle)
 }
@@ -51,8 +54,9 @@ fun jvav_stream_writable(channel: stream): bool {
  * Reads up to `count` bytes into `data`. For a nonempty request, zero indicates end of input and
  * -1 indicates failure.
  */
-unsafe fun jvav_stream_read(channel: stream, data: byte*, count: usize): isize {
-    if (data == null || !jvav_stream_readable(channel)) return -1
+[primitive]
+unsafe fun stream_read(channel: stream, data: byte*, count: usize): isize {
+    if (data == null || !stream_readable(channel)) return -1
     val count = count > 0x7fffffff ? 0x7fffffff as usize : count
     var received: uint32 = 0
     unsafe {
@@ -69,8 +73,9 @@ unsafe fun jvav_stream_read(channel: stream, data: byte*, count: usize): isize {
  * Writes up to `count` bytes from `data`. Returns the number accepted, which can be smaller than
  * requested. Zero indicates no progress.
  */
-unsafe fun jvav_stream_write(channel: stream, data: view byte*, count: usize): usize {
-    if (data == null || !jvav_stream_writable(channel)) return 0
+[primitive]
+unsafe fun stream_write(channel: stream, data: view byte*, count: usize): usize {
+    if (data == null || !stream_writable(channel)) return 0
     var handle = output_handle
     if (channel == stream.error) handle = error_handle
     val count = count > 0x7fffffff ? 0x7fffffff as usize : count
@@ -82,7 +87,8 @@ unsafe fun jvav_stream_write(channel: stream, data: view byte*, count: usize): u
 }
 
 /** Writes the first nonempty range. The shared scatter loop advances past short writes. */
-unsafe fun jvav_stream_writev(channel: stream, batch: span<view io_vector>): usize {
+[primitive]
+unsafe fun stream_writev(channel: stream, batch: span<view io_vector>): usize {
     if (batch.length == 0) return 0
-    unsafe { return jvav_stream_write(channel, batch[0].data, batch[0].length) }
+    unsafe { return stream_write(channel, batch[0].data, batch[0].length) }
 }

@@ -10,7 +10,7 @@ struct io_vector {
 }
 
 /** Retains the unsent suffix after a partial flush. The caller holds the stream lock. */
-unsafe fun jvav_stream_retain_output(channel: stream, buffer: span<byte>, used: usize, sent: usize)
+unsafe fun __stream_retain_output(channel: stream, buffer: span<byte>, used: usize, sent: usize)
     unsafe requires __exclusive(channel) {
     if (sent > used || used > buffer.length) return
     val remaining = used - sent
@@ -18,5 +18,5 @@ unsafe fun jvav_stream_retain_output(channel: stream, buffer: span<byte>, used: 
     for (var i: usize = 0; i < remaining; i += 1) {
         buffer[i] = buffer[sent + i]
     }
-    jvav_stream_set_size(channel, remaining)
+    __stream_set_size(channel, remaining)
 }

@@ -29,11 +29,11 @@ private unsafe fun scatter_stream(channel: stream, parts: span<view io_scatter>,
     var offset: usize = 0
     while (pos < parts.length && parts[pos].bytes.length == 0) pos += 1
     if (pos == parts.length) return io_scatter_status(pos, 0, 0)
-    if (!jvav_stream_writable(channel)) return io_scatter_status(pos, 0, -1)
-    val used = jvav_stream_size(channel)
+    if (!stream_writable(channel)) return io_scatter_status(pos, 0, -1)
+    val used = __stream_size(channel)
     var buffer = span<byte>(null, 0)
     if (used != 0) {
-        unsafe { buffer = jvav_stream_output_buffer(channel) }
+        unsafe { buffer = __stream_output_buffer(channel) }
         if (used > buffer.length) return io_scatter_status(pos, 0, -1)
     }
     var sent: usize = 0
@@ -60,9 +60,9 @@ private unsafe fun scatter_stream(channel: stream, parts: span<view io_scatter>,
             count += 1
         }
         var n: usize = 0
-        unsafe { n = jvav_stream_writev(channel, span<view io_vector>(batch).subspan(0, count)) }
+        unsafe { n = stream_writev(channel, span<view io_vector>(batch).subspan(0, count)) }
         if (n == 0 || n > total) {
-            if (sent != 0 && sent < used) jvav_stream_retain_output(channel, buffer, used, sent)
+            if (sent != 0 && sent < used) __stream_retain_output(channel, buffer, used, sent)
             return io_scatter_status(pos, offset, -1)
         }
         if (sent < used) {
@@ -72,7 +72,7 @@ private unsafe fun scatter_stream(channel: stream, parts: span<view io_scatter>,
             }
             n -= used - sent
             sent = used
-            jvav_stream_set_size(channel, 0)
+            __stream_set_size(channel, 0)
             if (n == 0) continue
         }
         while (pos < parts.length) {

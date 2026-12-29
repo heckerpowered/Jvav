@@ -4,6 +4,13 @@ import std.io.buffer
 import std.memory
 import std.system
 
+// A fixed buffer reports a full destination on the first short write.
+// As with other devices, an empty request does not access the output.
+nodiscard inline fun write_all<byte_buffer>(output: byte_buffer, src: span<view byte>): io_result {
+    if (src.length == 0) return io_result(0, 0)
+    return output.write_some(src)
+}
+
 /** Tracks formatted bytes in a fixed block of memory with no overflow destination. */
 struct memory_print_buffer {
     /** Points to the start of the borrowed output buffer. */

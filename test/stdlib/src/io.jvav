@@ -46,3 +46,89 @@ fun partial_write_reports_progress_and_rewind_preserves_bytes() {
     buffer.clear()
     assert_true(buffer.size == 0 && buffer.cursor == 0)
 }
+
+[test]
+fun memory_scan_consumes_only_whitespace_and_the_requested_character() {
+    val input = memory_buffer(64)
+    input.write("\t\r\n A\n\tB  ")
+    input.scan(val first: char8)
+    assert_true(first == 'A' && input.cursor == 5)
+    input.scan(val second: char8)
+    assert_true(second == 'B' && input.cursor == 8)
+    var target: char8 = 'x'
+    try { input.scan(target); fail() } catch (scan_error.end_of_input) {}
+    assert_true(target == 'x' && input.cursor == input.size)
+    input.cursor += 1
+    try { input.scan(target); fail() } catch (scan_error.read_failed) {}
+    assert_true(target == 'x' && input.cursor == input.size + 1)
+    input.clear()
+    input.size = input.bytes.length + 1
+    try { input.scan(target); fail() } catch (scan_error.read_failed) {}
+    assert_true(target == 'x' && input.cursor == 0)
+}
+
+[test]
+fun scatter_to_memory_preserves_progress_at_every_capacity() {
+    val first: byte[2] = { 1, 2 }
+    val last: byte[3] = { 3, 4, 5 }
+    val empty = io_scatter(span<view byte>(null, 0))
+    val parts: io_scatter[4] = { empty, io_scatter(span<view byte>(first)), empty, io_scatter(span<view byte>(last)) }
+    for (var capacity: usize = 0; capacity <= 6; capacity += 1) {
+        val output = memory_buffer(capacity)
+        val status = scatter_write_all(output, span<view io_scatter>(parts))
+        if (capacity < 2) assert_true(status.position == 1 && status.offset == capacity && status.error == -5)
+        else if (capacity < 5) assert_true(status.position == 3 && status.offset == capacity - 2 && status.error == -5)
+        else assert_true(status.position == 4 && status.offset == 0 && status.error == 0)
+        assert_true(output.size == (capacity < 5 ? capacity : 5))
+        for (var i: usize = 0; i < output.size; i += 1) assert_true(output.bytes[i] == (i + 1) as byte)
+    }
+}
+
+[test]
+fun memory_write_all_respects_overlapping_slices_and_full_buffers() {
+    val output = memory_buffer(8)
+    for (var i: usize = 0; i < output.bytes.length; i += 1) output.bytes[i] = (i + 1) as byte
+    output.size = 2
+    val written = write_all(output, output.bytes.subspan(0, 6))
+    assert_true(written.error == 0 && written.bytes == 6 && output.size == 8)
+    for (var i: usize = 0; i < 6; i += 1) assert_true(output.bytes[i + 2] == (i + 1) as byte)
+    val empty = write_all(output, span<view byte>(null, 0))
+    assert_true(empty.bytes == 0 && empty.error == 0 && output.size == 8)
+    val short = write_all(output, output.bytes.subspan(0, 1))
+    assert_true(short.bytes == 0 && short.error == -5 && output.size == 8)
+}
+
+[test]
+fun string_output_checks_raw_units_across_argument_boundaries() {
+    val out = string_buffer()
+    assert_true(out.print("prefix "))
+    val before = out.to_string()
+    assert_false(out.println(0xc3 as char8))
+    assert_false(out.print(0x80 as char8))
+    assert_false(out.print("ok", 0xe0 as char8, 0x80 as char8, 0x80 as char8))
+    assert_true(out.to_string() == before)
+    assert_true(out.println(0xc3 as char8, 0xa9 as char8, ' ', -1, ' ', true))
+    assert_true(out.to_string() == "prefix é -1 true\n")
+    assert_true(format("a", 0xe7 as char8, 0x8c as char8, 0xab as char8, 42) == "a猫42")
+    assert_true(before == "prefix ")
+}
+
+[test]
+fun string_snapshots_after_split_utf8_chunks_are_independent() {
+    val target = string_buffer()
+    target.reserve(16)
+    val a: byte[2] = { 65, 0xe7 }
+    val b: byte[2] = { 0x8c, 0xab }
+    var stream = string_stream(null, 0, 0, target)
+    unsafe {
+        assert_true(write_print_chunk(&stream, span<view byte>(a)).bytes == 2)
+        assert_true(write_print_chunk(&stream, span<view byte>(b)).bytes == 2)
+    }
+    val snapshot = target.to_string()
+    assert_true(snapshot == "A猫")
+    assert_true(target.print("Z"))
+    assert_true(target.take() == "A猫Z")
+    assert_true(target.size == 0 && snapshot == "A猫")
+    assert_true(target.println("clear"))
+    assert_true(target.to_string() == "clear\n" && snapshot == "A猫")
+}

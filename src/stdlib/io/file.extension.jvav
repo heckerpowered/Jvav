@@ -21,18 +21,22 @@ class file_input : sized_input_stream {
      * Copies up to `dst.length` bytes from the current position and advances by the number
      * copied. At end of file the count is zero.
      */
-    fun read_some(dst: span<byte>): io_result {
-        val owner = this.file
-        val data = owner.bytes
+    inline fun read_some(dst: span<byte>): io_result = this.read_mapped(this.file.bytes, dst)
+
+    private inline fun read_mapped(data: span<byte>, dst: span<byte>): io_result {
         val start = this.position
         if (start > data.length) return io_result(0, -1)
-        var count = data.length - start
-        if (count > dst.length) count = dst.length
-        if (count != 0) {
-            unsafe { move_bytes(dst.data, &data[start], count) }
-            this.position = start + count
+        val available = data.length - start
+        if (dst.length <= available) {
+            if (dst.length == 0) return io_result(0, 0)
+            unsafe { move_bytes(dst.data, &data[start], dst.length) }
+            this.position = start + dst.length
+            return io_result(dst.length, 0)
         }
-        return io_result(count, 0)
+        if (available == 0) return io_result(0, 0)
+        unsafe { move_bytes(dst.data, &data[start], available) }
+        this.position = data.length
+        return io_result(available, 0)
     }
 }
 

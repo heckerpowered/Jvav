@@ -45,6 +45,7 @@ enum file_error {
     read_failed,
     write_failed,
     close_failed,
+    lock_failed,
     /** The shared handle was already closed. */
     closed,
     /** The operating system or filesystem does not support the requested operation. */

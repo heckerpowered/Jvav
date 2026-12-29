@@ -4,6 +4,7 @@ import std.type_traits
 import std.system
 import std.io.device
 import std.memory
+import std.detail.string_storage
 import std.format.integer
 
 /**
@@ -12,7 +13,7 @@ import std.format.integer
  */
 inline fun lock_stream(channel: stream) ensures __exclusive(channel) {
     unsafe {
-        val word = jvav_stream_lock_word(channel)
+        val word = __stream_lock_word(channel)
         while (__exchange_acquire(word, 1) != 0) {}
         __assume(__exclusive(channel))
     }
@@ -23,7 +24,7 @@ unsafe inline fun unlock_stream(channel: stream)
     unsafe requires __exclusive(channel)
     ensures !__exclusive(channel) {
     unsafe {
-        __store_release(jvav_stream_lock_word(channel), 0)
+        __store_release(__stream_lock_word(channel), 0)
         __assume(!__exclusive(channel))
     }
 }
@@ -39,25 +40,25 @@ unsafe inline fun unlock_stream(channel: stream)
 unsafe fun read_nolock(channel: stream, dst: byte*, count: usize): isize
     unsafe requires __exclusive(channel) && __writable(dst, count) {
     if (count == 0) return 0
-    if (dst == null || !jvav_stream_readable(channel)) return -1
-    val capacity = jvav_stream_capacity(channel)
-    var size = jvav_stream_size(channel)
-    var cursor = jvav_stream_cursor(channel)
+    if (dst == null || !stream_readable(channel)) return -1
+    val capacity = __stream_capacity(channel)
+    var size = __stream_size(channel)
+    var cursor = __stream_cursor(channel)
     if (cursor > size || size > capacity) return -1
     if (cursor == size && count >= capacity) {
-        unsafe { return jvav_stream_read(channel, dst, count) }
+        unsafe { return stream_read(channel, dst, count) }
     }
     var buffer: byte* = null
-    unsafe { buffer = jvav_stream_buffer(channel) }
+    unsafe { buffer = __stream_buffer(channel) }
     if (buffer == null) return -1
     if (cursor == size) {
         var received: isize = 0
-        unsafe { received = jvav_stream_read(channel, buffer, capacity) }
+        unsafe { received = stream_read(channel, buffer, capacity) }
         if (received <= 0) return received
         cursor = 0
         size = received as usize
         if (size > capacity) return -1
-        jvav_stream_set_size(channel, size)
+        __stream_set_size(channel, size)
     }
     if (cursor >= size) return -1
     unsafe { __assume(__readable(buffer, size)) }
@@ -67,7 +68,7 @@ unsafe fun read_nolock(channel: stream, dst: byte*, count: usize): isize
         cursor += 1
         n += 1
     }
-    jvav_stream_set_cursor(channel, cursor)
+    __stream_set_cursor(channel, cursor)
     return n as isize
 }
 
@@ -123,25 +124,25 @@ fun read_byte(channel: stream): int {
  */
 unsafe fun flush_nolock(channel: stream): bool
     unsafe requires __exclusive(channel) {
-    if (!jvav_stream_writable(channel)) return false
-    val used = jvav_stream_size(channel)
+    if (!stream_writable(channel)) return false
+    val used = __stream_size(channel)
     if (used == 0) return true
     var buffer = span<byte>(null, 0)
-    unsafe { buffer = jvav_stream_output_buffer(channel) }
+    unsafe { buffer = __stream_output_buffer(channel) }
     if (used > buffer.length) return false
 
     var sent: usize = 0
     while (sent < used) {
         val remaining = used - sent
         var n: usize = 0
-        unsafe { n = jvav_stream_write(channel, &buffer[sent], remaining) }
+        unsafe { n = stream_write(channel, &buffer[sent], remaining) }
         if (n == 0 || n > remaining) {
-            if (sent != 0) jvav_stream_retain_output(channel, buffer, used, sent)
+            if (sent != 0) __stream_retain_output(channel, buffer, used, sent)
             return false
         }
         sent += n
     }
-    jvav_stream_set_size(channel, 0)
+    __stream_set_size(channel, 0)
     return true
 }
 
@@ -167,15 +168,15 @@ private fun reserve_output(channel: stream, capacity: usize, requested: usize): 
     // Keep a value contiguous when it fits. Larger values use successive tails.
     var minimum = requested
     if (minimum > capacity) minimum = 1
-    var used = jvav_stream_size(channel)
+    var used = __stream_size(channel)
     if (used > capacity) return empty
     if (minimum > capacity - used) {
         if (!flush_nolock(channel)) return empty
-        used = jvav_stream_size(channel)
+        used = __stream_size(channel)
         if (used > capacity || minimum > capacity - used) return empty
     }
     var buffer = empty
-    unsafe { buffer = jvav_stream_output_buffer(channel) }
+    unsafe { buffer = __stream_output_buffer(channel) }
     if (buffer.length != capacity) return empty
     return buffer.subspan(used, capacity - used)
 }
@@ -186,8 +187,8 @@ private fun commit_output(channel: stream, capacity: usize, tail: span<byte>, wr
     requires __exclusive(channel) {
     if (tail.length > capacity || written > tail.length) return false
     val end = capacity - tail.length + written
-    jvav_stream_set_size(channel, end)
-    if (end == capacity || (newline && jvav_stream_line_buffered(channel))) {
+    __stream_set_size(channel, end)
+    if (end == capacity || (newline && stream_line_buffered(channel))) {
         return flush_nolock(channel)
     }
     return true
@@ -206,13 +207,13 @@ unsafe fun write_nolock(channel: stream, data: view byte*, count: usize, accepte
     if (accepted == null) return false
     *accepted = 0
     if (count == 0) return true
-    if (data == null || !jvav_stream_writable(channel)) return false
-    val capacity = jvav_stream_capacity(channel)
+    if (data == null || !stream_writable(channel)) return false
+    val capacity = __stream_capacity(channel)
     var done: usize = 0
     if (capacity == 0) {
         while (done < count) {
             var n: usize = 0
-            unsafe { n = jvav_stream_write(channel, &data[done], count - done) }
+            unsafe { n = stream_write(channel, &data[done], count - done) }
             if (n == 0 || n > count - done) return false
             done += n
             *accepted = done
@@ -220,7 +221,7 @@ unsafe fun write_nolock(channel: stream, data: view byte*, count: usize, accepte
         return true
     }
 
-    val lines = jvav_stream_line_buffered(channel)
+    val lines = stream_line_buffered(channel)
     while (done < count) {
         val tail = reserve_output(channel, capacity, count - done)
         if (tail.length == 0) return false
@@ -273,10 +274,10 @@ unsafe fun write(channel: stream, data: view byte*, count: usize, accepted: usiz
  */
 unsafe fun write_byte_nolock(channel: stream, value: byte): bool
     unsafe requires __exclusive(channel) {
-    if (!jvav_stream_writable(channel)) return false
-    val capacity = jvav_stream_capacity(channel)
+    if (!stream_writable(channel)) return false
+    val capacity = __stream_capacity(channel)
     if (capacity == 0) {
-        unsafe { return jvav_stream_write(channel, &value, 1) == 1 }
+        unsafe { return stream_write(channel, &value, 1) == 1 }
     }
     val tail = reserve_output(channel, capacity, 1)
     if (tail.length == 0) return false
@@ -456,8 +457,8 @@ unsafe fun print_value_nolock<Output, T>(channel: value Output, item: T): bool
 unsafe fun print_value_nolock<stream, integer_format>(channel: stream, item: integer_format): bool
     unsafe requires __exclusive(channel) {
     val size = formatted_size(item)
-    if (size == 0 || !jvav_stream_writable(channel)) return false
-    val capacity = jvav_stream_capacity(channel)
+    if (size == 0 || !stream_writable(channel)) return false
+    val capacity = __stream_capacity(channel)
     if (capacity == 0) {
         // Snapshot the two scalars before calling a provider through its mutable stream pointer.
         return print_unbuffered_nolock(channel, integer_format(item.value, item.base), size)
@@ -630,7 +631,7 @@ fun copy_utf8(dst: span<byte>, text: string_view, start: usize, lines: bool): us
             val to = dst.data as uintptr
             val from = src.data as uintptr
             if ((to >= from && to - from >= size) || (from > to && from - to >= size)) {
-                copy_bytes(dst.data, src.data, size)
+                copy_string_fragment(dst.data, src.data, size)
                 return size
             }
         }
@@ -685,11 +686,11 @@ private unsafe inline fun print_text_nolock(channel: stream, item: string_view, 
         if (!newline) return true
         return write_byte_nolock(channel, '\n')
     }
-    if (!jvav_stream_writable(channel)) return false
-    val capacity = jvav_stream_capacity(channel)
+    if (!stream_writable(channel)) return false
+    val capacity = __stream_capacity(channel)
     if (capacity == 0) return scatter_text_nolock(channel, item, newline)
-    val lines = jvav_stream_line_buffered(channel)
-    val used = jvav_stream_size(channel)
+    val lines = stream_line_buffered(channel)
+    val used = __stream_size(channel)
     if (used > capacity) return false
     val free = capacity - used
     if (item.size() >= free || (newline && item.size() == free - 1)) {
@@ -698,17 +699,17 @@ private unsafe inline fun print_text_nolock(channel: stream, item: string_view, 
         return !newline || write_byte_nolock(channel, '\n')
     }
     var buffer = span<byte>(null, 0)
-    unsafe { buffer = jvav_stream_output_buffer(channel) }
+    unsafe { buffer = __stream_output_buffer(channel) }
     if (buffer.length != capacity) return false
     val dst = buffer.subspan(used, item.size())
     val n = copy_utf8(dst, item, 0, lines)
     if (n == 0 || n > dst.length) return false
     if (!lines && newline) {
         buffer[used + n] = '\n'
-        jvav_stream_set_size(channel, used + n + 1)
+        __stream_set_size(channel, used + n + 1)
         return true
     }
-    jvav_stream_set_size(channel, used + n)
+    __stream_set_size(channel, used + n)
     if (lines && dst[n - 1] == '\n') {
         if (!flush_nolock(channel) || !print_text_chunks_nolock(channel, item, n, capacity, true)) return false
     }
@@ -865,15 +866,15 @@ inline fun println<stream, T...>(channel: stream, items: view T...): bool {
 private unsafe noexcept fun print_parts_nolock(channel: stream, parts: string*, count: usize, total: usize, newline: bool): bool
     unsafe requires __exclusive(channel) {
     if (total == 0) return !newline || write_byte_nolock(channel, '\n')
-    if (!jvav_stream_writable(channel)) return false
-    val capacity = jvav_stream_capacity(channel)
-    val used = jvav_stream_size(channel)
+    if (!stream_writable(channel)) return false
+    val capacity = __stream_capacity(channel)
+    val used = __stream_size(channel)
     if (used > capacity) return false
     val free = capacity - used
     val full = total >= free || (newline && total == free - 1)
     unsafe {
         __assume(__readable(parts, count))
-        if (capacity == 0 || (full && !jvav_stream_line_buffered(channel))) {
+        if (capacity == 0 || (full && !stream_line_buffered(channel))) {
             // At most 64 operands per compiler group, plus the optional LF.
             var ranges: io_scatter[65] = {}
             if (count >= ranges.length) return false

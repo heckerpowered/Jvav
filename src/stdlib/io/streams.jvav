@@ -152,28 +152,40 @@ class line_storage {
         this.ended = true
         this.available = this.size != 0
     }
-    private fun append_large(value: byte) {
-        if (this.extended == null) {
-            val grown = byte[](this.local.length * 2)
-            grown.put(0, span<view byte>(this.local))
+    // Reuse the inline prefix even after a long line. Copy those bytes
+    // once, only if the current line also needs more room.
+    private fun spill() {
+        if (this.extended == null) this.extended = byte[](this.local.length * 2)
+        this.extended!!.put(0, span<view byte>(this.local))
+    }
+
+    private inline fun append_large(value: byte) {
+        if (this.size == this.local.length) this.spill()
+        val data = this.extended!!
+        if (this.size < data.size()) data.writable[this.size] = value
+        else {
+            val grown = grow_bytes(data)
+            grown.writable[this.size] = value
             this.extended = grown
         }
-        if (this.size == this.extended!!.size()) this.extended = grow_bytes(this.extended!!)
-        this.extended!!.writable[this.size] = value
     }
     forceinline fun append(value: byte) {
         val pos = this.size
+        if (pos < this.local.length && value != 10) {
+            span<byte>(this.local)[pos] = value
+            this.size = pos + 1
+            return
+        }
         if (value == 10) {
             if (pos != 0) {
                 val last = pos - 1
-                val previous = this.extended == null ? span<view byte>(this.local)[last] : this.extended!!.bytes[last]
+                val previous = last < this.local.length ? span<view byte>(this.local)[last] : this.extended!!.bytes[last]
                 if (previous == 13) this.size = last
             }
             this.available = true
             return
         }
-        if (this.extended == null && pos < this.local.length) span<byte>(this.local)[pos] = value
-        else this.append_large(value)
+        this.append_large(value)
         this.size = pos + 1
     }
     // A device can only promise a short read. A byte buffer exposes its
@@ -201,7 +213,7 @@ class line_storage {
         val lf = end != remaining.length
         var count = end
         if (lf && count != 0 && remaining[count - 1] == 13) count -= 1
-        if (this.extended == null && count <= this.local.length) {
+        if (count <= this.local.length) {
             if (count != 0) unsafe { copy_bytes(&this.local[0], remaining.data, count) }
         } else {
             if (this.extended == null || count > this.extended!!.size()) {
@@ -226,7 +238,7 @@ class line_storage {
         this.available = false
         this.size = 0
         try {
-            if (this.extended == null) return decode_utf8(span<view byte>(this.local).subspan(0, n))
+            if (n <= this.local.length) return decode_utf8(span<view byte>(this.local).subspan(0, n))
             return decode_utf8(this.extended!!.bytes.subspan(0, n))
         }
         catch (encoding_error.invalid_unicode) { throw stream_error.invalid_encoding }

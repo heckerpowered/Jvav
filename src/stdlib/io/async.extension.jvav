@@ -93,12 +93,13 @@ private async fun transfer_async<Output, Input>(output: Output, input: Input, bu
     if (buffer.size() == 0) return transmit_result(0, -1, 0, 0)
     var done: uint64 = 0
     while (done < count) {
-        val n = count - done < buffer.size() as uint64 ? (count - done) as usize : buffer.size()
-        val part = await input.read_some_async(buffer, 0, n)
-        if (part.bytes > n || (checked && part.error != 0)) {
+        val read_limit = count - done < buffer.size() as uint64 ? (count - done) as usize : buffer.size()
+        val part = await input.read_some_async(buffer, 0, read_limit)
+        if (part.bytes > read_limit || (checked && part.error != 0)) {
             if (checked) throw stream_error.read_failed
             return transmit_result(done, -1, 0, 0)
         }
+
         var offset: usize = 0
         while (offset < part.bytes) {
             val left = part.bytes - offset
@@ -113,6 +114,7 @@ private async fun transfer_async<Output, Input>(output: Output, input: Input, bu
                 return transmit_result(done, error, offset, part.bytes - offset)
             }
         }
+
         if (part.error != 0) return transmit_result(done, part.error, 0, 0)
         if (part.bytes == 0) {
             if (exact && checked) throw stream_error.truncated
@@ -124,21 +126,21 @@ private async fun transfer_async<Output, Input>(output: Output, input: Input, bu
 
 /** Like transmit_buffered, retain the buffer and drain pending bytes at offset before retrying. */
 nodiscard fun transmit_buffered_async<Output, Input>(output: Output, input: Input, buffer: byte[]): awaitable<transmit_result> =
-    transfer_async(output, input, buffer, uint64.max_value, false, false)
+    transfer_async(output, input, buffer, uint64.max_value, exact: false, checked: false)
 
 private async fun transfer_count_async<Output, Input>(output: Output, input: Input, count: uint64, exact: bool): awaitable<uint64> {
     if constexpr (typeof(Input) == typeof(byte_buffer) && typeof(Output) == typeof(byte_buffer)) {
         val copied = input.transfer_to(output, count, exact)
         if (copied.has_value) return copied ?: 0
     }
-    val result = await transfer_async(output, input, byte[](16384), count, exact, true)
+    val result = await transfer_async(output, input, byte[](16384), count, exact, checked: true)
     return result.bytes
 }
 
-fun transmit_async<Output, Input>(output: Output, input: Input): awaitable<uint64> = transfer_count_async(output, input, input.remaining(), true)
-fun transmit_exactly_async<Output, Input>(output: Output, input: Input, count: uint64): awaitable<uint64> = transfer_count_async(output, input, count, true)
-fun transmit_at_most_async<Output, Input>(output: Output, input: Input, count: uint64): awaitable<uint64> = transfer_count_async(output, input, count, false)
-fun transmit_to_end_async<Output, Input>(output: Output, input: Input): awaitable<uint64> = transfer_count_async(output, input, uint64.max_value, false)
+fun transmit_async<Output, Input>(output: Output, input: Input): awaitable<uint64> = transfer_count_async(output, input, input.remaining(), exact: true)
+fun transmit_exactly_async<Output, Input>(output: Output, input: Input, count: uint64): awaitable<uint64> = transfer_count_async(output, input, count, exact: true)
+fun transmit_at_most_async<Output, Input>(output: Output, input: Input, count: uint64): awaitable<uint64> = transfer_count_async(output, input, count, exact: false)
+fun transmit_to_end_async<Output, Input>(output: Output, input: Input): awaitable<uint64> = transfer_count_async(output, input, uint64.max_value, exact: false)
 
 async fun read_to_end_async<Input>(input: Input): awaitable<byte[]> {
     if constexpr (typeof(Input) == typeof(byte_buffer)) return read_to_end(input)

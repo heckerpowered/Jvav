@@ -24,7 +24,7 @@ var input_cursor: usize = 0
 var output_size: usize = 0
 
 /** Returns the address of the lock shared by all copies of this stream. */
-inline fun jvav_stream_lock_word(channel: stream): uint32* {
+inline fun __stream_lock_word(channel: stream): uint32* {
     if (channel == stream.input) return &input_lock
     if (channel == stream.output) return &output_lock
     return &error_lock
@@ -34,7 +34,7 @@ inline fun jvav_stream_lock_word(channel: stream): uint32* {
  * Returns the stream's borrowed buffer pointer, or a null pointer if unbuffered. Hold the stream
  * lock while using the buffer.
  */
-fun jvav_stream_buffer(channel: stream): byte* {
+fun __stream_buffer(channel: stream): byte* {
     if (channel == stream.input) return &input_buffer[0]
     if (channel == stream.output) return &output_buffer[0]
     return null
@@ -44,27 +44,27 @@ fun jvav_stream_buffer(channel: stream): byte* {
  * Borrows the output buffer while the caller holds the stream lock. Returns an empty span if no
  * buffer is available.
  */
-unsafe fun jvav_stream_output_buffer(channel: stream): span<byte> {
+unsafe fun __stream_output_buffer(channel: stream): span<byte> {
     if (channel == stream.output) return span<byte>(output_buffer)
     return span<byte>(null, 0)
 }
 
 /** Returns the stream buffer capacity in bytes, or zero for an unbuffered stream. */
-fun jvav_stream_capacity(channel: stream): usize {
+fun __stream_capacity(channel: stream): usize {
     if (channel == stream.input) return input_buffer.length
     if (channel == stream.output) return output_buffer.length
     return 0
 }
 
 /** Returns the number of valid bytes in the buffer. The caller must have exclusive access. */
-unsafe fun jvav_stream_size(channel: stream): usize unsafe requires __exclusive(channel) {
+unsafe fun __stream_size(channel: stream): usize unsafe requires __exclusive(channel) {
     if (channel == stream.input) return input_size
     if (channel == stream.output) return output_size
     return 0
 }
 
 /** Returns the byte offset of the next read. The caller must have exclusive access. */
-unsafe fun jvav_stream_cursor(channel: stream): usize unsafe requires __exclusive(channel) {
+unsafe fun __stream_cursor(channel: stream): usize unsafe requires __exclusive(channel) {
     if (channel == stream.input) return input_cursor
     return 0
 }
@@ -73,12 +73,12 @@ unsafe fun jvav_stream_cursor(channel: stream): usize unsafe requires __exclusiv
  * Sets the valid byte count while the caller has exclusive access. Keep it within the buffer
  * capacity.
  */
-unsafe fun jvav_stream_set_size(channel: stream, size: usize) unsafe requires __exclusive(channel) {
+unsafe fun __stream_set_size(channel: stream, size: usize) unsafe requires __exclusive(channel) {
     if (channel == stream.input) input_size = size
     if (channel == stream.output) output_size = size
 }
 
 /** Sets the next read position in bytes. Keep it within the valid data and hold exclusive access. */
-unsafe fun jvav_stream_set_cursor(channel: stream, cursor: usize) unsafe requires __exclusive(channel) {
+unsafe fun __stream_set_cursor(channel: stream, cursor: usize) unsafe requires __exclusive(channel) {
     if (channel == stream.input) input_cursor = cursor
 }

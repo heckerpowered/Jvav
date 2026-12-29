@@ -91,14 +91,17 @@ class byte_buffer : sized_input_stream, output_stream {
         val data = this.bytes
         val start = this.size
         if (start > data.length) return io_result(0, -1)
-        var count = data.length - start
-        if (count > src.length) count = src.length
-        if (count != 0) {
-            unsafe { move_bytes(&data[start], src.data, count) }
-            this.size = start + count
+        if (src.length == 0) return io_result(0, 0)
+        val available = data.length - start
+        if (available == 0) return io_result(0, -5)
+        if (src.length <= available) {
+            unsafe { move_bytes(&data[start], src.data, src.length) }
+            this.size = start + src.length
+            return io_result(src.length, 0)
         }
-        if (count < src.length) return io_result(count, -5)
-        return io_result(count, 0)
+        unsafe { move_bytes(&data[start], src.data, available) }
+        this.size = data.length
+        return io_result(available, -5)
     }
 
     // Only replace a complete transfer. A short write must still consume
@@ -251,7 +254,7 @@ class buffered_stream : output_stream, flushable_stream {
  * Capacity is in bytes and defaults to 131072. Passing zero selects a one-byte buffer.
  */
 nodiscard fun buffered_output(channel: stream, capacity: usize = 131072): buffered_stream {
-    val capacity: usize = !jvav_stream_writable(channel) ? 0 : capacity == 0 ? 1 : capacity
+    val capacity: usize = !stream_writable(channel) ? 0 : capacity == 0 ? 1 : capacity
     var data: byte* = null
     unsafe {
         val owner = allocate_buffer_storage(capacity, &data)
@@ -271,7 +274,7 @@ fun drain_output(channel: stream, data: span<byte>, size: usize): io_result {
     if (ready) {
         while (sent < size) {
             var n: usize = 0
-            unsafe { n = jvav_stream_write(channel, &data[sent], size - sent) }
+            unsafe { n = stream_write(channel, &data[sent], size - sent) }
             if (n == 0 || n > size - sent) break
             sent += n
         }
