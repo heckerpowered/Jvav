@@ -14,6 +14,7 @@ import std.system.windows.namedpipeapi
 import std.system.windows.processenv
 import std.system.windows.winternl
 import std.system.windows.winbase
+import std.system.windows.winnt
 import std.time
 
 extern "system" import "kernel32.dll!CompareStringOrdinal" fun CompareStringOrdinal(a: view char16*, n: int, b: view char16*, m: int, ignore_case: int): int
@@ -457,4 +458,24 @@ fun terminate_observed(info: process_sample) {
         if (GetLastError() == 5) throw process_error.access_denied
         throw process_error.kill_failed
     }
+}
+
+fun native_priority(info: process_sample): int {
+    val owner = checked_handle(info, 0)
+    val priority = unsafe GetPriorityClass(owner.handle)
+    if (priority == 0) throw process_error.query_failed
+    return priority as int
+}
+fun native_io(info: process_sample): process_io {
+    val owner = checked_handle(info, 0)
+    var data = IO_COUNTERS(0, 0, 0, 0, 0, 0)
+    unsafe { if (GetProcessIoCounters(owner.handle, &data) == 0) throw process_error.query_failed }
+    return process_io(data.ReadTransferCount, data.WriteTransferCount)
+}
+fun native_limits(info: process_sample): process_limits {
+    val owner = checked_handle(info, 0x400)
+    var low: uintptr = 0
+    var high: uintptr = 0
+    unsafe { if (GetProcessWorkingSetSize(owner.handle, &low, &high) == 0) throw process_error.query_failed }
+    return process_limits(null, null, resource_limit(low as uint64, high as uint64))
 }

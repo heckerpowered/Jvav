@@ -1,0 +1,4 @@
+// jvav:target linux
+namespace std.system.process.device
+
+extern "C" import "libc.so.6!prlimit" fun process_limit(pid: int, kind: int, value: view uint64*, old: uint64*): int

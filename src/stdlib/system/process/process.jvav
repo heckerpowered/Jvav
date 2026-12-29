@@ -9,6 +9,11 @@ import std.memory.buffer
 import std.time
 
 enum process_error { invalid_argument, start_failed, wait_failed, still_running, kill_failed, pipe_failed, invalid_encoding, output_too_large, not_found, access_denied, query_failed, exit_code_unavailable }
+/** Native I/O byte counters. The accounting boundary depends on the host. */
+struct process_io(val read_bytes: uint64, val written_bytes: uint64)
+struct resource_limit(val soft: uint64, val hard: uint64)
+struct process_limits(val open_files: resource_limit?, val stack_bytes: resource_limit?, val working_set_bytes: resource_limit?)
+
 enum redirect { inherit, pipe, null_device }
 
 /** A signal termination on POSIX has exit_code 128 + signal. */
@@ -99,9 +104,9 @@ class command {
         val out = process_buffer()
         val err = process_buffer()
         while (child.stdout.is_open() || child.stderr.is_open()) {
-            val a = out.pump(child.stdout)
-            val b = err.pump(child.stderr)
-            if (!a && !b) pause_wait()
+            val out_progress = out.pump(child.stdout)
+            val err_progress = err.pump(child.stderr)
+            if (!out_progress && !err_progress) pause_wait()
         }
         return process_output(child.wait().exit_code, out.finish(), err.finish())
     }
@@ -148,7 +153,7 @@ class process {
     }
 
     /** Enumerate visible processes in unspecified order. A process may exit during enumeration. */
-    static fun get_processes(): vector<process> = process.collect(null)
+    static fun processes(): vector<process> = process.collect(null)
     static fun get_processes_by_name(name: string_view): vector<process> = process.collect(checked_text(name))
 
     private static fun collect(name: string?): vector<process> {
@@ -176,6 +181,32 @@ class process {
 
     val name: string get() = this.snapshot().name
     val parent_id: uint32 get() = this.snapshot().parent
+    /** Look up the recorded parent. Null when no such process is visible. */
+    val parent: process? get() {
+        val current = this.snapshot()
+        if (current.parent == 0 || current.parent == current.id) return null
+        try {
+            val candidate = read_process(current.parent)
+            if (candidate.started != null && current.started != null && candidate.started!! > current.started!!) return null
+            return process(candidate)
+        } catch (process_error.not_found) { return null }
+    }
+    fun children(): vector<process> {
+        val current = this.snapshot()
+        val result = vector<process>()
+        if (observed_exit(current)) return result
+        for (item in list_processes()) {
+            if (item.parent == current.id && item.id != current.id) result.push_back(process(item))
+        }
+        if (observed_exit(current)) throw process_error.not_found
+        return result
+    }
+    val cpu_time: duration get() = this.total_processor_time
+    /** POSIX nice value or Windows priority class. */
+    val priority: int get() = native_priority(this.snapshot())
+    val io_statistics: process_io get() = native_io(this.snapshot())
+    val limits: process_limits get() = native_limits(this.snapshot())
+
     val start_time: timestamp get() {
         val started = this.snapshot().started
         if (started == null) throw process_error.access_denied
@@ -322,4 +353,29 @@ private async fun await_timeout(child: process, source: uintptr, limit: int64): 
         await sleep(nanoseconds(left < 1000000 ? left : 1000000))
     }
     return true
+}
+
+
+/** Structured ownership of directly launched children. No shell or inherited
+ * descendants. Dropping the group waits for pending children without killing them. */
+class process_group {
+    private val members = vector<process>()
+    fun spawn(settings: command): process {
+        this.members.reserve(this.members.size() + 1)
+        val child = settings.spawn()
+        this.members.push_back(child)
+        return child
+    }
+    /** Results follow launch order. A failed wait keeps the children for retry. */
+    fun wait(): vector<process_result> {
+        val results = vector<process_result>()
+        for (child in this.members) results.push_back(child.wait())
+        this.members.clear()
+        return results
+    }
+    ~process_group() {
+        for (child in this.members) {
+            try { discard child.wait() } catch {}
+        }
+    }
 }

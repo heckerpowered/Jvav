@@ -9,6 +9,7 @@ import std.memory.allocator
 import std.memory.buffer
 import std.time
 import std.system.posix.types
+import std.system.posix.sys.resource
 import std.system.posix.unistd
 import std.system.posix.fcntl
 import std.system.posix.poll
@@ -301,5 +302,15 @@ fun launch(program: string, args: vector<string>, directory: string, keys: vecto
         if (actions.output >= 0 && posix_spawn_file_actions_adddup2(storage, actions.output, 1) != 0) throw process_error.pipe_failed
         if (actions.error >= 0 && posix_spawn_file_actions_adddup2(storage, actions.error, 2) != 0) throw process_error.pipe_failed
         return native_child(spawn_program(program, storage, argv.data, env.data))
+    }
+}
+
+fun native_priority(info: process_sample): int {
+    unsafe {
+        *process_errno() = 0
+        val value = getpriority(0, info.id)
+        if (value == -1 && *process_errno() != 0) throw query_error(*process_errno())
+        if (observed_exit(info)) throw process_error.not_found
+        return value
     }
 }
