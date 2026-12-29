@@ -22,10 +22,16 @@ private fun crc_words(crc: uint32, bytes: span<view byte>): uint32 {
     return value
 }
 
+// Only pass complete 128-byte groups. The hardware implementation folds
+// eight 16-byte lanes, with a serial fallback on other targets.
+private fun crc_blocks(crc: uint32, bytes: span<view byte>): uint32 = crc_words(crc, bytes)
+
 fun update_crc(crc: uint32, bytes: span<view byte>): uint32 {
     val end = bytes.length - bytes.length % 8
     var value = crc
-    if (end != 0) value = crc_words(value, bytes.subspan(0, end))
+    val groups = end - end % 128
+    if (groups != 0) value = crc_blocks(value, bytes.subspan(0, groups))
+    if (end != groups) value = crc_words(value, bytes.subspan(groups, end - groups))
     for (var i = end; i < bytes.length; i += 1) value = update_crc(value, bytes[i])
     return value
 }

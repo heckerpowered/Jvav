@@ -1,6 +1,7 @@
 namespace std.io.compression
 
 import std.memory
+import std.math
 import std.math.bit
 import std.io.compression.detail
 
@@ -32,6 +33,109 @@ private inline fun put_word(work: span<byte>, base: usize, index: int, value: in
     unsafe { write_unaligned<uint16>(pair.data, value as uint16) }
 }
 
+// Compute the independent hashes together. Install their links in
+// input order so collisions retain the same nearest match.
+private inline fun triple(a: byte, b: byte, c: byte): usize = (((a as int * 251 + b as int) * 251 + c as int) & 16383) as usize
+
+private inline fun link_at(heads: span<byte>, links: span<byte>, key: usize, pos: usize) {
+    unsafe {
+        val head = &heads.data[2 * key]
+        write_unaligned<uint16>(&links.data[2 * pos], read_unaligned<uint16>(head))
+        write_unaligned<uint16>(head, (pos + 1) as uint16)
+    }
+}
+
+private fun build_links(work: span<byte>, size: usize, tail: usize) {
+    // Build all links before reusing head storage for tokens.
+    val count = tail < size - 2 ? tail : size - 2
+    val heads = work.subspan(heads_start, 2 * (block_size as usize))
+    val links = work.subspan(links_start, 2 * size)
+    val bytes = work.subspan(0, size)
+    unsafe {
+        fill_bytes(heads.data, 0, heads.length)
+        // Each table slot occupies two bytes. The mask bounds
+        // the head index and only complete triples have links.
+        var i: usize = 0
+        while (i + 4 <= count) {
+            val b0 = bytes.data[i]
+            val b1 = bytes.data[i + 1]
+            val b2 = bytes.data[i + 2]
+            val b3 = bytes.data[i + 3]
+            val b4 = bytes.data[i + 4]
+            val b5 = bytes.data[i + 5]
+            val k0 = triple(b0, b1, b2)
+            val k1 = triple(b1, b2, b3)
+            val k2 = triple(b2, b3, b4)
+            val k3 = triple(b3, b4, b5)
+            link_at(heads, links, k0, i)
+            link_at(heads, links, k1, i + 1)
+            link_at(heads, links, k2, i + 2)
+            link_at(heads, links, k3, i + 3)
+            i += 4
+        }
+        while (i < count) {
+            link_at(heads, links, triple(bytes.data[i], bytes.data[i + 1], bytes.data[i + 2]), i)
+            i += 1
+        }
+    }
+}
+
+// Probe 512 possible starts in a block of at least 2048 bytes. When
+// many 24-byte phrases repeat, most links would be inside long matches.
+// Adjacent hits in a single run are uninformative for the rest of the block.
+// Every candidate is checked again when emitting tokens.
+private fun repeated_phrases(work: span<byte>, length: usize): bool {
+    if (length < 2048) return false
+    val window: usize = 512 + 24 - 1
+    val input = work.subspan((length - window) / 2, window)
+    val table = work.subspan(links_start, 512)
+    unsafe {
+        fill_bytes(table.data, 0, table.length)
+        var hits = 0
+        for (var i: usize = 0; i < 512; i += 1) {
+            val bucket = triple(input.data[i], input.data[i + 1], input.data[i + 2]) & 255
+            val entry = &table.data[2 * bucket]
+            val prior = read_unaligned<uint16>(entry) as int - 1
+            if (prior >= 0 && prior + 1 < i as int && match_length(input, prior, i as int, 24) == 24) {
+                hits += 1
+                if (hits == 32) return true
+            }
+            write_unaligned<uint16>(entry, (i + 1) as uint16)
+        }
+    }
+    return false
+}
+
+// The level-one sparse dictionary keeps the two most recent starts per
+// bucket. Its 8192 four-byte entries fit in the link area.
+// Each entry contains offsets plus one, with zero for an empty slot.
+private inline fun remember_triple(work: span<byte>, index: int): uint32 {
+    val i = index as usize
+    unsafe {
+        val key = triple(work.data[i], work.data[i + 1], work.data[i + 2])
+        val slot = &work.data[links_start + 4 * (key & 8191)]
+        val old = read_unaligned<uint32>(slot)
+        write_unaligned<uint32>(slot, (old << 16) | (index + 1) as uint32)
+        return old
+    }
+}
+
+// Each position in a run of identical bytes (after the first) has
+// a distance-one match extending to the end. No later match can need
+// these dictionary entries. Check whole words to keep short runs cheap.
+private inline fun repeated_tail(work: span<byte>, size: usize): usize {
+    var pos = size
+    unsafe {
+        while (pos >= 9) {
+            val current = read_unaligned<uint64>(&work.data[pos - 8])
+            val prior = read_unaligned<uint64>(&work.data[pos - 9])
+            if (current != prior) break
+            pos -= 8
+        }
+    }
+    return pos
+}
+
 private inline fun match_length(work: span<byte>, left: int, right: int, end: int): int {
     var n = 0
     // Both ranges lie inside the current input block, even for distance
@@ -40,7 +144,12 @@ private inline fun match_length(work: span<byte>, left: int, right: int, end: in
         while (n + 8 <= end) {
             val a = read_unaligned<uint64>(&work.data[(left + n) as usize])
             val b = read_unaligned<uint64>(&work.data[(right + n) as usize])
-            if (a != b) break
+            if (a != b) {
+                val probe: uint16[1] = {1}
+                val little = *(&probe[0] as view void* as view byte*) != 0
+                val bits = little ? count_trailing_zeros(a ^ b) : count_leading_zeros(a ^ b)
+                return n + bits / 8
+            }
             n += 8
         }
     }
@@ -48,15 +157,7 @@ private inline fun match_length(work: span<byte>, left: int, right: int, end: in
     return n
 }
 
-private fun reverse_code(code: int, width: int): int {
-    var bits = code
-    var result = 0
-    for (var i = 0; i < width; i += 1) {
-        result = result * 2 + (bits & 1)
-        bits >>= 1
-    }
-    return result
-}
+private inline fun reverse_code(code: int, width: int): int = (reverse_bits(code as uint32) >> (32 - width)) as int
 
 private fun length_index(length: int): int {
     if (length == 258) return 28
@@ -90,7 +191,8 @@ private inline fun sift(nodes: span<uint32>, start: usize, size: usize, value: u
 /**
  * Incremental encoder. Calls borrow the same exclusive workspace until the
  * final output drains. A level of zero stores bytes. Higher levels search
- * more candidates in each hash chain. The default (-1) uses level six.
+ * more candidates in each hash chain. Level one can skip interior
+ * dictionary entries in repetitive blocks. The default (-1) uses level six.
  */
 struct compressor(private val format: compression_format = compression_format.zlib, private val level: int = -1) {
     private var frequencies: uint16[335] = {}
@@ -178,14 +280,22 @@ struct compressor(private val format: compression_format = compression_format.zl
             if (deepest <= maximum) break
             shift += 1
         }
-        var code = 0
-        for (var width = 1; width <= maximum; width += 1) {
-            code <<= 1
-            for (var i = start; i < start + used; i += 1) {
-                if (widths[i as usize] as int != width) continue
-                put_word(work, links_start, i, reverse_code(code, width))
-                code += 1
-            }
+        // Reuse the heap for the next canonical code of each width.
+        // Assigning in symbol order also preserves the order of ties.
+        val codes = heap.subspan(0, 16)
+        for (var i: usize = 0; i < codes.length; i += 1) codes[i] = 0
+        for (var i = start; i < start + used; i += 1) codes[widths[i as usize] as usize] += 1
+        var code: uint32 = 0
+        for (var width: usize = 1; width <= maximum as usize; width += 1) {
+            val count = codes[width]
+            codes[width] = code
+            code = (code + count) << 1
+        }
+        for (var i = start; i < start + used; i += 1) {
+            val width = widths[i as usize] as usize
+            if (width == 0) continue
+            put_word(work, links_start, i, reverse_code(codes[width] as int, width as int))
+            codes[width] += 1
         }
         return used
     }
@@ -205,11 +315,11 @@ struct compressor(private val format: compression_format = compression_format.zl
         }
         while (n >= 3) {
             if (value != 0) {
-                val step = n > 6 ? 6 : n
+                val step = n.coerce_at_most(6)
                 this.add_run(work, 16, step - 3)
                 n -= step
             } else if (n >= 11) {
-                val step = n > 138 ? 138 : n
+                val step = n.coerce_at_most(138)
                 this.add_run(work, 18, step - 11)
                 n -= step
             } else {
@@ -314,39 +424,42 @@ struct compressor(private val format: compression_format = compression_format.zl
         }
     }
 
-    private mut fun tokenize(work: span<byte>) {
-        // Links use position + 1. A zero ends the chain. Build all links
-        // first, including positions inside matches, then reuse head storage.
+    private inline mut fun tokenize(work: span<byte>, tail: usize, sparse: bool) {
         val size = this.used as usize
-        if (size >= 3) {
-            val heads = work.subspan(heads_start, 2 * (block_size as usize))
-            val links = work.subspan(links_start, 2 * size)
-            val bytes = work.subspan(0, size)
-            unsafe {
-                fill_bytes(heads.data, 0, heads.length)
-                // Each table slot occupies two bytes. The mask bounds
-                // the head index and only complete triples have links.
-                for (var i: usize = 0; i < size - 2; i += 1) {
-                    val key = ((bytes.data[i] as int * 251 + bytes.data[i + 1] as int) * 251 + bytes.data[i + 2] as int) & 16383
-                    val head = &heads.data[2 * (key as usize)]
-                    write_unaligned<uint16>(&links.data[2 * i], read_unaligned<uint16>(head))
-                    write_unaligned<uint16>(head, (i + 1) as uint16)
-                }
-            }
+        if (sparse) {
+            val slots = work.subspan(links_start, 2 * block_size as usize)
+            unsafe { fill_bytes(slots.data, 0, slots.length) }
+        } else if (size >= 3) {
+            build_links(work, size, tail)
         }
         this.reset()
         this.tokens = 0
         val freq = span<uint16>(this.frequencies)
         val depth = 1 << (this.level == -1 ? 6 : this.level)
         var pos = 0
+        var run_distance = 0
         while (pos < this.used) {
             var best = 2
             var distance = 0
-            val end = this.used - pos < 258 ? this.used - pos : 258
-            if (end >= 3) {
-                var prev = word_at(work, links_start, pos) - 1
+            val end = (this.used - pos).coerce_at_most(258)
+            if (end >= 3 && pos >= tail as int) {
+                best = end
+                distance = 1
+            } else if (end >= 3) {
+                // A DEFLATE token covers at most 258 bytes. Try the shortest
+                // distance that produced a full token, even after a literal
+                // interrupted a longer run. Check the bytes before reuse.
+                if (sparse && run_distance != 0 && work[pos as usize] == work[(pos - run_distance) as usize]) {
+                    val length = match_length(work, pos - run_distance, pos, end)
+                    if (length >= 3) {
+                        distance = run_distance
+                        best = length
+                    }
+                }
+                var slots = sparse ? remember_triple(work, pos) : 0 as uint32
+                var prev = sparse ? (slots & 65535) as int - 1 : word_at(work, links_start, pos) - 1
                 var budget = depth
-                while (prev >= 0 && budget != 0) {
+                while (prev >= 0 && budget != 0 && best < end) {
                     if (work[(prev + best) as usize] == work[(pos + best) as usize]) {
                         val n = match_length(work, prev, pos, end)
                         if (n > best) {
@@ -355,10 +468,14 @@ struct compressor(private val format: compression_format = compression_format.zl
                             if (best == end) break
                         }
                     }
-                    prev = word_at(work, links_start, prev) - 1
+                    if (sparse) {
+                        slots >>= 16
+                        prev = slots as int - 1
+                    } else prev = word_at(work, links_start, prev) - 1
                     budget -= 1
                 }
             }
+            if (sparse && best == 258 && (run_distance == 0 || distance < run_distance)) run_distance = distance
             if (distance == 0) {
                 val literal = work[pos as usize] as int
                 put_word(work, heads_start, this.tokens, literal)
@@ -371,26 +488,41 @@ struct compressor(private val format: compression_format = compression_format.zl
                 this.tokens += 2
                 freq[(257 + length_index(best)) as usize] += 1
                 freq[(distance_start + distance_index(distance)) as usize] += 1
+                // Insert early starts, then skip the rest of the match.
+                // Count only complete triples within the block.
+                if (sparse && pos + 4 < this.used && pos < tail as int) {
+                    discard remember_triple(work, pos + 1)
+                    discard remember_triple(work, pos + 2)
+                    if (best > 4 && pos + 6 < this.used) {
+                        discard remember_triple(work, pos + 3)
+                        discard remember_triple(work, pos + 4)
+                    }
+                }
                 pos += best
             }
         }
     }
 
-    private mut fun write_code(work: span<byte>, index: int, dynamic_tree: bool) {
+    // A Huffman word stores the code in the low half and its width in
+    // the high half. Both fixed and dynamic trees use at most 15 bits.
+    private inline view fun code_word(work: span<byte>, index: int, dynamic_tree: bool): int {
         if (dynamic_tree) {
             val code = word_at(work, links_start, index)
             val width = span<view byte>(this.widths)[index as usize]
-            this.put(work, code, width as int)
-        } else if (index >= distance_start) {
-            this.put(work, reverse_code(index - distance_start, 5), 5)
-        } else {
-            val width = fixed_length(index)
-            var code = index - 256
-            if (index < 144) code = index + 48
-            else if (index < 256) code = index + 256
-            else if (index >= 280) code = index - 88
-            this.put(work, reverse_code(code, width), width)
+            return code | (width as int << 16)
         }
+        if (index >= distance_start) return reverse_code(index - distance_start, 5) | (5 << 16)
+        val width = fixed_length(index)
+        var code = index - 256
+        if (index < 144) code = index + 48
+        else if (index < 256) code = index + 256
+        else if (index >= 280) code = index - 88
+        return reverse_code(code, width) | (width << 16)
+    }
+
+    private mut fun write_code(work: span<byte>, index: int, dynamic_tree: bool) {
+        val word = this.code_word(work, index, dynamic_tree)
+        this.put(work, word & 65535, word >> 16)
     }
 
     private mut fun write_alphabet(work: span<byte>) {
@@ -412,24 +544,47 @@ struct compressor(private val format: compression_format = compression_format.zl
     }
 
     private mut fun write_tokens(work: span<byte>, dynamic_tree: bool) {
+        val probe: uint16[1] = {1}
+        val little = unsafe *(&probe[0] as view void* as view byte*) != 0
+        val pending = work.subspan(pending_start, heads_start - pending_start)
+        var pos = this.queued
+        var bits = this.bits as uint64
+        var count = this.available
         var i = 0
         while (i < this.tokens) {
             val token = word_at(work, heads_start, i)
             i += 1
             if (token < 256) {
-                this.write_code(work, token, dynamic_tree)
-                continue
+                val literal = this.code_word(work, token, dynamic_tree)
+                bits |= (literal & 65535) as uint64 << count
+                count += literal >> 16
+            } else {
+                val length = token - 256
+                val distance = word_at(work, heads_start, i)
+                i += 1
+                val l = length_index(length)
+                val d = distance_index(distance)
+                val first = this.code_word(work, 257 + l, dynamic_tree)
+                val second = this.code_word(work, distance_start + d, dynamic_tree)
+                val left = (first & 65535) | ((length - length_base(l)) << (first >> 16))
+                val right = (second & 65535) | ((distance - distance_base(d)) << (second >> 16))
+                bits |= left as uint64 << count
+                count += (first >> 16) + length_bits(l)
+                bits |= right as uint64 << count
+                count += (second >> 16) + distance_bits(d)
             }
-            val length = token - 256
-            val distance = word_at(work, heads_start, i)
-            i += 1
-            val l = length_index(length)
-            val d = distance_index(distance)
-            this.write_code(work, 257 + l, dynamic_tree)
-            this.put(work, length - length_base(l), length_bits(l))
-            this.write_code(work, distance_start + d, dynamic_tree)
-            this.put(work, distance - distance_base(d), distance_bits(d))
+            // Even the longest pair fits with seven pending bits. The block
+            // costs no more than a stored block. The pending area has 32
+            // spare bytes, enough for headers and the final partial store.
+            val tail = pending.subspan(pos, 8)
+            unsafe { write_unaligned<uint64>(tail.data, little ? bits : byteswap(bits)) }
+            pos += (count >> 3) as usize
+            bits >>= count & ~7
+            count &= 7
         }
+        this.queued = pos
+        this.bits = bits as int
+        this.available = count
         this.write_code(work, 256, dynamic_tree)
     }
 
@@ -438,7 +593,9 @@ struct compressor(private val format: compression_format = compression_format.zl
         this.put(work, final_block ? 1 : 0, 1)
         var kind = 0
         if (this.level != 0) {
-            this.tokenize(work)
+            val tail = repeated_tail(work, this.used as usize)
+            if (this.level == 1 && repeated_phrases(work, tail)) this.tokenize(work, tail, true)
+            else this.tokenize(work, tail, false)
             val stored = this.used * 8 + 32 + ((14 - this.available) % 8)
             val fixed = this.cost(false)
             if (fixed <= stored) kind = 1

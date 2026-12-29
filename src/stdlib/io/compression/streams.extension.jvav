@@ -134,7 +134,8 @@ fun gzip_to<Output>(output: Output, level: int = -1, body: compression_output_st
 class decoding_buffer {
     val gate = compression_gate()
     val data = byte[](16384)
-    private val history = byte[](decompression_workspace_size)
+    // The decoder only reads history already written by an earlier call.
+    private val history = codec_workspace(decompression_workspace_size)
     private mut var codec: decompressor
     private mut var offset: usize = 0
     private mut var end: usize = 0

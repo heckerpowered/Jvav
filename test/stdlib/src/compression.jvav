@@ -1,6 +1,7 @@
 namespace stdlib_tests.compression
 
 import std.io.compression
+import std.io.compression.detail
 import std.memory
 import std.memory.buffer
 import std.testing
@@ -73,6 +74,29 @@ fun dynamic_alphabet_and_overlapping_matches_across_one_byte_chunks() {
     }
     assert_equals(input.length, read)
     assert_equals(4096 as usize, written)
+
+    // A large read may contain both a complete dynamic block and
+    // bytes from the next record. Consume only the first stream.
+    val combined = byte[](input.length + 1024)
+    combined.put(0, input)
+    val plain = byte[](4098)
+    plain.writable[0] = 29
+    plain.writable[4097] = 31
+    var whole = decompressor(compression_format.zlib, 4096)
+    val complete = whole.process(plain.writable.subspan(1, 4096), combined.bytes, history.writable, true)
+    assert_true(complete.status == compression_status.finished)
+    assert_equals(input.length, complete.consumed)
+    assert_equals(4096 as usize, complete.written)
+    assert_equals(29 as byte, plain.bytes[0])
+    assert_equals(31 as byte, plain.bytes[4097])
+    val contents = plain.bytes.subspan(1, 4096)
+    for (var i: usize = 0; i < contents.length; i += 1) assert_equals(65 as byte, contents[i])
+    var limited = decompressor(compression_format.zlib, 4095)
+    plain.writable[4096] = 37
+    val partial = limited.process(plain.writable.subspan(1, 4096), combined.bytes, history.writable, true)
+    assert_true(partial.status == compression_status.limit_exceeded)
+    assert_equals(4095 as usize, partial.written)
+    assert_equals(37 as byte, plain.bytes[4096])
 }
 
 [test]
@@ -242,10 +266,108 @@ fun match_decoding_resumes_across_both_buffers_without_consuming_the_next_record
     val encoded = compress(data.bytes, compression_format.raw_deflate, 9)
     val packed = byte[](encoded.size() + 8)
     packed.put(0, encoded.bytes)
+    decode_chunks(data.bytes, packed.bytes, 1, 1)
+    decode_chunks(data.bytes, packed.bytes, 1, 259)
     decode_chunks(data.bytes, packed.bytes, 7, 31)
     decode_chunks(data.bytes, packed.bytes, 8, 257)
     decode_chunks(data.bytes, packed.bytes, 271, 1021)
+    decode_chunks(data.bytes, packed.bytes, 1041, 4096)
+    decode_chunks(data.bytes, packed.bytes, 4096, 4103)
     decode_chunks(data.bytes, packed.bytes, packed.size(), data.size())
+}
+
+[test]
+fun crc_matches_the_byte_update_with_unaligned_groups_and_partial_tails() {
+    val data = byte[](65544)
+    for (var i: usize = 0; i < data.size(); i += 1) data.writable[i] = ((i * 103 + i / 5) ^ 29) as byte
+    val sizes: usize[19] = {0, 7, 8, 63, 64, 127, 128, 129, 255, 256, 257, 1023, 1024, 1025, 2047, 2048, 4096, 65535, 65541}
+    for (n in sizes) {
+        val part = data.bytes.subspan(3, n)
+        val initial: uint32 = 0x9d8ab715
+        var expected = initial
+        for (value in part) expected = update_crc(expected, value)
+        assert_equals(expected, update_crc(initial, part))
+        val middle = n / 3
+        val left = update_crc(initial, part.subspan(0, middle))
+        assert_equals(expected, update_crc(left, part.subspan(middle, n - middle)))
+    }
+}
+
+[test]
+fun fixed_codes_cross_every_byte_boundary_without_reading_the_next_stream() {
+    // Raw DEFLATE from zlib with Z_FIXED, including both ends of the
+    // 8-bit and 9-bit literal ranges. The final eight bytes belong to the next record.
+    val encoded: byte[] = {99, 96, 236, 235, 159, 48, 241, 223, 127, 6, 50, 105, 0, 1, 2, 3, 4, 5, 6, 7, 8}
+    val pattern: byte[] = {0, 1, 142, 143, 144, 145, 254, 255}
+    val expected = byte[](64)
+    for (var i: usize = 0; i < expected.size(); i += 1) expected.writable[i] = pattern.bytes[i % pattern.size()]
+    for (var n: usize = 1; n <= 13; n += 1) decode_chunks(expected.bytes, encoded.bytes, n, 11)
+    decode_chunks(expected.bytes, encoded.bytes, encoded.size(), expected.size())
+}
+
+[test]
+fun compression_keeps_the_repeated_tail_and_the_final_partial_word() {
+    val lengths: usize[10] = {7, 8, 9, 10, 257, 258, 259, 16383, 16384, 16385}
+    val work = byte[](compression_workspace_size + 1)
+    for (n in lengths) {
+        val data = byte[](n)
+        for (var i: usize = 0; i < n; i += 1) data.writable[i] = (i < 3 ? i : 177) as byte
+        val encoded = compress(data.bytes, compression_format.gzip, 1)
+        val buf = byte[](encoded.size() + 2)
+        val written = compress(buf.writable.subspan(1, encoded.size()), data.bytes, work.writable.subspan(1, compression_workspace_size), compression_format.gzip, 1)
+        assert_equals(encoded.size(), written)
+        assert_equals(0 as byte, buf.bytes[0])
+        assert_equals(0 as byte, buf.bytes[written + 1])
+        val plain = decompress(buf.bytes.subspan(1, written), compression_format.gzip, limit: n)
+        assert_equals(n, plain.size())
+        for (var i: usize = 0; i < n; i += 1) assert_equals(data.bytes[i], plain.bytes[i])
+    }
+}
+
+[test]
+fun fast_blocks_resume_long_matches_and_switch_back_to_literals() {
+    val lengths: usize[7] = {2047, 2048, 2049, 16383, 16384, 16385, 33027}
+    val scratch = byte[](compression_workspace_size + 2)
+    scratch.writable[0] = 19
+    scratch.writable[compression_workspace_size + 1] = 211
+    val work = scratch.writable.subspan(1, compression_workspace_size)
+    for (n in lengths) {
+        val data = byte[](n)
+        for (var i: usize = 0; i < n; i += 1) {
+            var value = (i % 19) as byte
+            if (i >= 2049 && i < 4096) value = (i % 253) as byte
+            if (i >= 16384 && i < 32768) value = (i * 47 + i / 71) as byte
+            if (i == 19 + 3 * 258 || i + 3 == n) value = 251
+            data.writable[i] = value
+        }
+        val expected = compress(data.bytes, compression_format.zlib, 1)
+        val result = byte[](expected.size() + 2)
+        var encoder = compressor(compression_format.zlib, 1)
+        var read: usize = 0
+        var written: usize = 0
+        while (true) {
+            val input = n - read > 239 ? 239 as usize : n - read
+            val room = expected.size() - written
+            val output = room > 7 ? 7 as usize : room
+            val step = encoder.process(result.writable.subspan(1 + written, output), data.bytes.subspan(read, input), work, read + input == n)
+            read += step.consumed
+            written += step.written
+            if (step.status == compression_status.finished) break
+            assert_true(step.status == compression_status.need_input || step.status == compression_status.need_output)
+            assert_true(step.consumed + step.written != 0)
+        }
+        assert_equals(n, read)
+        assert_equals(expected.size(), written)
+        assert_equals(0 as byte, result.bytes[0])
+        assert_equals(0 as byte, result.bytes[1 + written])
+        assert_equals(19 as byte, scratch.bytes[0])
+        assert_equals(211 as byte, scratch.bytes[compression_workspace_size + 1])
+        val packed = result.bytes.subspan(1, written)
+        for (var i: usize = 0; i < written; i += 1) assert_equals(expected.bytes[i], packed[i])
+        val plain = decompress(packed, compression_format.zlib, limit: n)
+        assert_equals(n, plain.size())
+        for (var i: usize = 0; i < n; i += 1) assert_equals(data.bytes[i], plain.bytes[i])
+    }
 }
 
 [test]
@@ -276,4 +398,36 @@ fun full_eight_bit_alphabet_keeps_the_last_length_and_the_end_marker_distinct() 
     val step = decoder.decode_all(span<byte>(output), span<view byte>(packed))
     assert_true(step.status == compression_status.invalid_input)
     assert_equals(1 as usize, step.written)
+}
+
+[test]
+fun long_literal_codes_resume_across_history_and_output_boundaries() {
+    // A raw DEFLATE block with 48, 120, 70 and 20 codes of lengths
+    // 7 through 10. The header ends with four zero literals. Each group
+    // emits eight literals, then four copies of length three at distance one.
+    val header: byte[36] = {
+        13, 192, 5, 96, 26, 6, 0, 0, 48, 220, 221, 221, 93, 235, 238, 238, 238, 238,
+        238, 238, 238, 238, 238, 58, 119, 119, 119, 119, 119, 151, 187, 251, 3, 0, 0, 0
+    }
+    val group: byte[14] = {0, 189, 193, 250, 134, 175, 223, 252, 251, 191, 255, 253, 239, 127}
+    val expected: byte[20] = {0, 47, 48, 167, 168, 237, 238, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255}
+    val groups: usize = 2048
+    val end = header.length + groups * group.length
+    val encoded = byte[](end + 2 + 8)
+    val plain = byte[](4 + groups * expected.length)
+    val body = encoded.writable
+    val bytes = plain.writable
+    for (var i: usize = 0; i < header.length; i += 1) body[i] = header[i]
+    for (var i: usize = 0; i < groups; i += 1) {
+        val packed = body.subspan(header.length + i * group.length, group.length)
+        val result = bytes.subspan(4 + i * expected.length, expected.length)
+        for (var j: usize = 0; j < group.length; j += 1) packed[j] = group[j]
+        for (var j: usize = 0; j < expected.length; j += 1) result[j] = expected[j]
+    }
+    // End of block, followed by eight bytes that belong to the next stream.
+    body[end] = 255
+    body[end + 1] = 1
+    decode_chunks(plain.bytes, encoded.bytes, 1023, 4095)
+    decode_chunks(plain.bytes, encoded.bytes, 4097, 16383)
+    decode_chunks(plain.bytes, encoded.bytes, 32768, 65536)
 }

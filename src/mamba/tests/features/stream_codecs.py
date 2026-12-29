@@ -1,5 +1,9 @@
 """Check stream contracts, record encodings and bounded decoding."""
 
+import json
+from pathlib import Path
+import tempfile
+
 
 def verify(run, reject):
     run(r"""
@@ -688,13 +692,15 @@ import std.io.buffer
 import std.text
 
 fun main(): int {
-    val sizes: usize[11] = {0, 1, 63, 64, 65, 128, 129, 257, 1024, 64, 2}
+    val sizes: usize[16] = {0, 1, 63, 64, 65, 128, 129, 257, 1024, 64, 2, 65, 63, 64, 127, 0}
     val token = line_storage()
     val input = memory_buffer(4096)
     for (var i: usize = 0; i < sizes.length; i += 1) {
         val n = sizes[i]
-        val text = "q".repeat(n)
-        for (var k: usize = 0; k < n; k += 1) token.append(113)
+        // Repeatedly switch between the inline prefix and a reused buffer.
+        // A different byte on each line detects a stale prefix after CRLF.
+        val text = (i % 2 == 0 ? "q" : "x").repeat(n)
+        for (var k: usize = 0; k < text.size(); k += 1) token.append(text[k] as byte)
         token.append(13)
         token.append(10)
         if (!token.ready() || token.take() != text || token.ready()) return 1
@@ -708,9 +714,266 @@ fun main(): int {
     if (token.take() != "\r") return 4
     val cursor = input.lines().iterator()
     for (var i: usize = 0; i < sizes.length; i += 1) {
-        if (!cursor.has_next() || cursor.next() != "q".repeat(sizes[i])) return 5
+        val expected = (i % 2 == 0 ? "q" : "x").repeat(sizes[i])
+        if (!cursor.has_next() || cursor.next() != expected) return 5
     }
     if (cursor.has_next()) return 6
     return 0
 }
 """)
+
+    run("""
+import std.serialization.binary
+import std.memory
+import std.memory.buffer
+
+fun main(): int {
+    val zero: uint64 = 0
+    if (binary.encoded_size(varint(zero)) != 1) return 1
+    for (var i = 0; i < 64; i += 1) {
+        val bit: uint64 = (1 as uint64) << i
+        for (var delta = 0; delta <= 1; delta += 1) {
+            val value = varint(bit - delta as uint64)
+            val n = binary.encoded_size(value)
+            if (n != binary.encode(value).size()) return 2
+            if (delta == 0 && n != (1 + i / 7) as usize) return 3
+        }
+    }
+    var writer = binary_writer(span<byte>(null, 0), true, usize.max_value - 1)
+    try { writer.put(varint(128 as uint64), endian.little); return 4 } catch (binary_error.byte_limit) {}
+    return writer.offset == usize.max_value ? 0 : 5
+}
+""")
+
+    run(r"""
+import std.network
+import std.text
+
+fun main(): int {
+    val base = http_url(true, "example.test", 443, "example.test", "/?old=%2f")
+    val first = append_segment(base, "..")
+    if (first.to_string() != "https://example.test/%2E%2E?old=%2f") return 1
+    val second = append_segment(first, "水 /")
+    if (second.target != "/%2E%2E/%E6%B0%B4%20%2F?old=%2f") return 2
+    if (base.target != "/?old=%2f") return 3
+    val encoded = make_target {
+        query("id", -123)
+        path(".", "..", "", "~+")
+        query("a b", "水&")
+        path(45, "x#?")
+        query(".", "..")
+    }
+    if (encoded != "/%2E/%2E%2E//~%2B/45/x%23%3F?id=-123&a%20b=%E6%B0%B4%26&.=..") return 4
+    if (make_target { query("", "") } != "/?=") return 5
+    if (make_target {} != "/") return 6
+    val exact = "x".repeat(8191)
+    val full = http_url(false, "a", 80, "a", "/")
+    if (append_segment(full, exact).target.size() != 8192) return 7
+    if (make_target { path(exact) }.size() != 8192) return 8
+    try { discard append_segment(full, exact + "x"); return 9 } catch (network_error.invalid_url) {}
+    try { discard make_target { path(exact, "") }; return 10 } catch (network_error.invalid_url) {}
+    val a = "a".repeat(96)
+    val b = "界".repeat(39)
+    val mixed = make_target {
+        query(a, 0 as uint64)
+        path("...", int.min_value, a)
+        query("a", b)
+        path(b)
+        query("", int.max_value)
+    }
+    val repeated = "%E7%95%8C".repeat(39)
+    if (mixed != "/.../-2147483648/" + a + "/" + repeated + "?" + a + "=0&a=" + repeated + "&=2147483647") return 11
+    val limit = make_target { query("", "a".repeat(8189)) }
+    if (limit.size() != 8192) return 12
+    try { discard make_target { query("", "a".repeat(8190)) }; return 13 } catch (network_error.invalid_url) {}
+    for (var n: usize = 28; n < 68; n += 1) {
+        val name = "k".repeat(n)
+        val value = "x".repeat(n)
+        val grown = make_target {
+            path(value)
+            query(name, "")
+            path("a b", 123)
+            query("a", "x/y")
+        }
+        if (grown != "/" + value + "/a%20b/123?" + name + "=&a=x%2Fy") return 14
+    }
+    return 0
+}
+""")
+
+    run(r"""
+import std.network
+import std.text
+import std.text.encoding
+import std.memory
+import std.memory.buffer
+
+fun main(): int {
+    val addr = ip_address.parse("192.0.2.255")
+    if (addr.is_ipv6() || addr.to_string() != "192.0.2.255") return 1
+    val short_tail = ip_address.parse("::1.2.3.4")
+    if (!short_tail.is_ipv6() || short_tail.to_string() != "0000:0000:0000:0000:0000:0000:0102:0304") return 2
+    val scoped = ip_address.parse("FE80::ffff:192.0.2.1%4294967295")
+    if (scoped.scope_id != uint32.max_value || scoped.to_string() != "fe80:0000:0000:0000:0000:ffff:c000:0201%4294967295") return 3
+    try { discard ip_address.parse("1.02.3.4"); return 4 } catch (network_error.invalid_host) {}
+    try { discard ip_address.parse("::ffff:192.0.2.256"); return 5 } catch (network_error.invalid_host) {}
+    try { discard ip_address.parse("1.2.3.4%42"); return 6 } catch (network_error.invalid_host) {}
+    try { discard ip_address.parse("::1%4294967296"); return 7 } catch (network_error.invalid_host) {}
+    try { discard ip_address.parse("::1%1%2"); return 8 } catch (network_error.invalid_host) {}
+    val longest = ip_address.parse("ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255%12")
+    if (longest.scope_id != 12 || longest.packed.size() != 16) return 9
+    val target = http_url(false, "host", 80, "host", "/a?b")
+    val get = http_request.create("GET", target)
+    if (decode_utf8(get.encode(target)) != "GET /a?b HTTP/1.1\r\nHost: host\r\nConnection: close\r\n\r\n") return 10
+    val post = http_request.create("POST", target)
+    post.add_header("X-Name", "ok")
+    val prefix = "POST /a?b HTTP/1.1\r\nHost: host\r\nConnection: close\r\nX-Name: ok\r\n"
+    if (decode_utf8(post.encode(target)) != prefix + "Content-Length: 0\r\n\r\n") return 11
+    post.set_body("水水水水", "text/plain")
+    if (decode_utf8(post.encode(target)) != prefix + "Content-Type: text/plain\r\nContent-Length: 12\r\n\r\n") return 12
+    try { post.add_header("tRaNsFeR-EnCoDiNg", "x"); return 13 } catch (network_error.invalid_header) {}
+    try { post.add_header("X", "ok\r\n"); return 14 } catch (network_error.invalid_header) {}
+    val head = request_head()
+    if (!head.start("PATCH /a?x=1?2 HTTP/1.1".as_bytes())) return 15
+    if (!head.version_known || head.method != "PATCH" || head.path != "/a" || head.query != "x=1?2") return 16
+    val other = request_head()
+    if (other.start("GET / HTTP/1.0".as_bytes()) || !other.version_known) return 17
+    if (other.start("GET / unknown".as_bytes()) || other.version_known) return 18
+    val bad = encode_utf8("GET /a HTTP/1.1")
+    bad.writable[5] = 255
+    try { discard other.start(bad.bytes); return 19 } catch (encoding_error.invalid_unicode) {}
+    val bytes = encode_utf8("X: aaa\r\nY: abcdefghijklmnop\r\nx:\t水 \r\n")
+    if (http_field(bytes, "x") != "aaa" || http_list_field(bytes, "X") != "aaa, 水") return 20
+    bytes.writable[3] = 255
+    if (http_field(bytes, "X") != "ÿaa") return 21
+    for (var k: usize = 0; k < 22; k += 1) {
+        val item = "a".repeat(k)
+        val fields = encode_utf8("Y: " + item + "\r\nX: " + item + "\r\nZ: z\r\n")
+        if (http_field(fields, "X") != item || http_field(fields, "z") != "z") return 22
+    }
+    // Exercise every alignment around the word boundaries, including
+    // the last field of a block with no trailing line break.
+    for (var k: usize = 0; k < 41; k += 1) {
+        val item = "a".repeat(k)
+        val fields = encode_utf8("Y: " + item + "\r\nX: " + item + "\t\r\nx: 水\r\nZ:" + item)
+        if (http_field(fields, "X") != item || http_field(fields, "z") != item) return 23
+        if (http_list_field(fields, "x") != item + ", 水") return 24
+    }
+    val truncated = encode_utf8("Y: 12345678\r\nBad Name: stop\r\nX: hidden\r\n")
+    if (http_field(truncated, "X") != "") return 25
+    for (name in {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "GETX", "M-TEST", "get"}) {
+        for (var i: usize = 0; i < 25; i += 1) {
+            val path = "/" + "a".repeat(i) + "%3f%2F"
+            val line = name + " " + path + "?b?c=%20 HTTP/1.1"
+            val parsed = request_head()
+            if (!parsed.start(line.as_bytes()) || parsed.method != name || parsed.path != path || parsed.query != "b?c=%20") return 26
+        }
+    }
+    for (var i: usize = 0; i < 24; i += 1) {
+        val path = "/" + "z".repeat(i)
+        for (invalid in {" ", "#", "\\", "%0x", "水", "\t"}) {
+            val target = path + invalid + "0123456789abcdef"
+            val line = "GET " + target + " HTTP/1.1"
+            if (valid_request_target(target) || other.start(line.as_bytes())) return 27
+        }
+    }
+    val limit = "/" + "x".repeat(8191)
+    if (!valid_request_target(limit) || valid_request_target(limit + "x")) return 28
+    val space = encode_utf8("GET /a b HTTP/1.1")
+    space.writable[5] = 255
+    if (other.start(space.bytes)) return 29
+    return 0
+}
+""")
+
+    run(r"""
+import std.network
+import std.text
+import std.text.encoding
+
+fun rejected(fields: string): bool {
+    val request = http_request("GET", "", fields, "", byte[](0))
+    try { discard request.encode_target("example.test", "/"); return false }
+    catch (network_error.invalid_header) { return true }
+}
+
+fun bad_route(authority: string_view, target: string_view): bool {
+    val request = http_request.create("GET", "")
+    try { discard request.encode_target(authority, target); return false }
+    catch (network_error.invalid_url) { return true }
+}
+
+fun main(): int {
+    val request = http_request.create("POST", "https://example.test/")
+    request.add_header("X-A", "")
+    request.add_header("X-B", "a\tb: c")
+    val accepted = request.headers
+    if (accepted != "X-A: \r\nX-B: a\tb: c\r\n") return 1
+    try { request.add_header("X-B", "a\nb"); return 2 } catch (network_error.invalid_header) {}
+    if (request.headers != accepted) return 3
+    val head = decode_utf8(request.encode_target("example.test", "/item?x=2"))
+    if (head != "POST /item?x=2 HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n" + accepted + "Content-Length: 0\r\n\r\n") return 4
+    if (!rejected(": value\r\n") || !rejected("A B: x\r\n") || !rejected("X: a\tbé\r\n")) return 5
+    if (!rejected("X: a\0b\r\n") || !rejected("X: \r") || !rejected("hOST: x\r\n")) return 6
+    val block = "a".repeat(8192)
+    request.add_header("X", block)
+    try { request.add_header("X", block + "a"); return 7 } catch (network_error.limit_exceeded) {}
+    if (request.headers != accepted + "X: " + block + "\r\n") return 8
+    for (var n: usize = 0; n <= 33; n += 1) {
+        val text = "a".repeat(n)
+        val path = "/" + text
+        val valid = decode_utf8(request.encode_target("x" + text, path))
+        if (!valid.starts_with("POST " + path + " HTTP/1.1\r\nHost: x" + text + "\r\n")) return 9
+        if (!bad_route("x" + text + " y", path) || !bad_route("x", path + "#12345678")) return 10
+        if (!bad_route("host", path + "\\12345678") || !bad_route("host", path + "é")) return 11
+    }
+    return 0
+}
+""")
+
+    with tempfile.TemporaryDirectory() as folder:
+        payload = Path(folder) / "sample file.bin"
+        empty = Path(folder) / "empty.bin"
+        payload.write_bytes(bytes(165))
+        empty.touch()
+        path_literal = json.dumps(payload.as_posix(), ensure_ascii=False)
+        empty_literal = json.dumps(empty.as_posix(), ensure_ascii=False)
+        run(r"""
+import std.io
+import std.io.file
+import std.memory
+import std.memory.buffer
+
+fun main(): int {
+    val origin = file.open(%s)
+    val data = origin.bytes
+    if (data.length != 165) return 7
+    val first = reader(origin)
+    val alias = first
+    val other = reader(origin)
+    for (var base: usize = 0; base <= 166; base += 1) {
+        for (var dir: usize = 0; dir < 3; dir += 1) {
+            val dest: usize = dir == 0 ? 0 : dir == 1 ? 1 : 45
+            val length: usize = dir == 0 ? 0 : dir == 1 ? 64 : 120
+            for (var i: usize = 0; i < data.length; i += 1) data[i] = (i + 1) as byte
+            alias.position = base
+            val part = first.read_some(data.subspan(dest, length))
+            val n: usize = base > 165 ? 0 : length <= 165 - base ? length : 165 - base
+            if (part.bytes != n || (part.error != 0) != (base > 165)) return 1
+            if (alias.position != base + n || other.position != 0) return 2
+            val left = base > 165 ? 0 as usize : 165 - base - n
+            if (first.remaining() != left as uint64) return 3
+            for (var i: usize = 0; i < data.length; i += 1) {
+                val k = i >= dest && i < dest + n ? base + (i - dest) : i
+                if (data[i] != (k + 1) as byte) return 4
+            }
+        }
+    }
+    first.position = usize.max_value
+    if (first.read_some(data).error == 0 || alias.position != usize.max_value) return 5
+    val end = reader(file.open(%s))
+    if (end.read_some(data).error != 0 || end.position != 0) return 6
+    return 0
+}
+""" % (path_literal, empty_literal))
+        assert payload.read_bytes() == bytes(165)

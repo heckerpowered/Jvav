@@ -168,7 +168,7 @@ foreach(module IN ITEMS
     io/filesystem/file io/filesystem/device io/filesystem/directory io/filesystem/print.extension
     io/filesystem/posix io/filesystem/darwin io/filesystem/linux io/filesystem/linux_x86_64 io/filesystem/linux_arm64
     io/filesystem/windows io/filesystem/windows_entries
-    io/compression/codec io/compression/detail io/compression/deflate io/compression/inflate io/compression/owned io/compression/streams.extension io/compression/async.extension
+    io/compression/codec io/compression/detail io/compression/deflate io/compression/inflate io/compression/owned io/compression/streams.extension io/compression/transfer.extension io/compression/async.extension
     io/archive/zip io/archive/writer io/archive/aes io/archive/no_encryption io/archive/entropy io/archive/freestanding io/archive/mobile
     io/archive/files io/archive/posix io/archive/darwin io/archive/linux io/archive/windows
     detail/string_storage detail/unicode_index text/ascii_operations text/decimal_input text/view text/utf8 text/unicode/data text/unicode/unicode text/operations text/concatenation text/encoding utility/utility utility/hash

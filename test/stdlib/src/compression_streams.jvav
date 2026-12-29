@@ -140,3 +140,47 @@ fun buffered_async_transfer_preserves_the_unwritten_suffix() {
     discard transfer_checks()
     assert_equals(1, async_checks)
 }
+
+[test]
+fun transmit_appends_a_member_without_consuming_the_trailing_data() {
+    val payload = byte[](65543)
+    val bytes = payload.writable
+    for (var i: usize = 0; i < bytes.length; i += 1) bytes[i] = (i % 251) as byte
+    val data = compress(payload.bytes, compression_format.gzip)
+    val source = memory_buffer(data.size() + 4)
+    source.write(data.bytes)
+    source.write("tail".as_bytes())
+    val target = memory_buffer(payload.size() + 2)
+    target.write("OK".as_bytes())
+    val reader = gzip_input_stream(source)
+    val sent = target.transmit_to_end(reader)
+    assert_true(sent.error == 0 && sent.bytes == 65543 && target.size == 65545 && target.cursor == 0)
+    assert_true(reader.status == compression_status.finished && reader.remaining_input == 4)
+    assert_true(reader.take_remaining().as_string() == "tail")
+    val output = target.bytes
+    assert_true(output[0] == 'O' && output[1] == 'K')
+    unsafe { assert_true(compare_bytes(output.data + 2, bytes.data, bytes.length) == 0) }
+}
+
+[test]
+fun transmit_preserves_short_write_progress_and_decoder_errors() {
+    val data = compress(byte[](65543), compression_format.gzip)
+    val source = memory_buffer(data.size())
+    source.write(data.bytes)
+    val short = memory_buffer(32771)
+    val part = short.transmit_to_end(gzip_input_stream(source))
+    assert_true(part.error == -5 && part.bytes == 32771 && part.offset == 3 && part.pending == 16381)
+
+    source.rewind()
+    val target = memory_buffer(65543)
+    val capped = gzip_input_stream(source, limit: 32771)
+    val failed = target.transmit_to_end(capped)
+    assert_true(failed.error != 0 && capped.status == compression_status.limit_exceeded && failed.bytes == target.size as uint64)
+
+    source.rewind()
+    source.size -= 1
+    target.clear()
+    val truncated = gzip_input_stream(source)
+    val broken = target.transmit_to_end(truncated)
+    assert_true(broken.error != 0 && truncated.status == compression_status.invalid_input && broken.bytes == 65543)
+}

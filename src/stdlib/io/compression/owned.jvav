@@ -9,8 +9,8 @@ import std.io.compression.detail
 // table and block before reading it. The decoder only reads the occupied
 // part of the history ring. Never return these bytes to the caller.
 class codec_workspace {
-    friend(transform, compress) private val writable: span<byte>
-    friend(transform, compress) private codec_workspace(count: usize) {
+    friend(transform, compress, decoding_buffer) private val writable: span<byte>
+    friend(transform, compress, decoding_buffer) private codec_workspace(count: usize) {
         val data = default_allocator<byte>().allocate(count)
         unsafe { this.writable = span<byte>(data, count) }
     }

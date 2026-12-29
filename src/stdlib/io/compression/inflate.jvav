@@ -6,26 +6,25 @@ import std.io.compression.detail
 
 // A complete match has at least three bytes. For disjoint ranges copy
 // both ends, never reading or writing past the logical end of the match.
-private inline fun copy_disjoint(dst: span<byte>, pos: usize, distance: usize, n: usize) {
-    val from = pos - distance
+private inline fun copy_disjoint(dst: span<byte>, pos: usize, src: span<byte>, from: usize, n: usize) {
     unsafe {
-        if (n < 4) copy_bytes(&dst.data[pos], &dst.data[from], 3)
+        if (n < 4) copy_bytes(&dst.data[pos], &src.data[from], 3)
         else if (n <= 8) {
-            copy_bytes(&dst.data[pos], &dst.data[from], 4)
-            copy_bytes(&dst.data[pos + n - 4], &dst.data[from + n - 4], 4)
+            copy_bytes(&dst.data[pos], &src.data[from], 4)
+            copy_bytes(&dst.data[pos + n - 4], &src.data[from + n - 4], 4)
         }
         else if (n <= 16) {
-            copy_bytes(&dst.data[pos], &dst.data[from], 8)
-            copy_bytes(&dst.data[pos + n - 8], &dst.data[from + n - 8], 8)
+            copy_bytes(&dst.data[pos], &src.data[from], 8)
+            copy_bytes(&dst.data[pos + n - 8], &src.data[from + n - 8], 8)
         }
         else if (n <= 32) {
-            copy_bytes(&dst.data[pos], &dst.data[from], 16)
-            copy_bytes(&dst.data[pos + n - 16], &dst.data[from + n - 16], 16)
+            copy_bytes(&dst.data[pos], &src.data[from], 16)
+            copy_bytes(&dst.data[pos + n - 16], &src.data[from + n - 16], 16)
         }
         else if (n <= 64) {
-            copy_bytes(&dst.data[pos], &dst.data[from], 32)
-            copy_bytes(&dst.data[pos + n - 32], &dst.data[from + n - 32], 32)
-        } else copy_bytes(&dst.data[pos], &dst.data[from], n)
+            copy_bytes(&dst.data[pos], &src.data[from], 32)
+            copy_bytes(&dst.data[pos + n - 32], &src.data[from + n - 32], 32)
+        } else copy_bytes(&dst.data[pos], &src.data[from], n)
     }
 }
 
@@ -39,7 +38,12 @@ private inline fun copy_prefix(dst: span<byte>, start: usize, end: usize, distan
     val from = pos - distance
     while (pos < end) {
         val n = end - pos < pos - from ? end - pos : pos - from
-        unsafe { copy_bytes(&dst.data[pos], &dst.data[from], n) }
+        if (n >= 2 && n <= 4) {
+            unsafe {
+                copy_bytes(&dst.data[pos], &dst.data[from], 2)
+                copy_bytes(&dst.data[pos + n - 2], &dst.data[from + n - 2], 2)
+            }
+        } else unsafe { copy_bytes(&dst.data[pos], &dst.data[from], n) }
         pos += n
     }
 }
@@ -75,6 +79,48 @@ private val match_distances: uint16[30] = {
     257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
 }
 
+// Resolve both Huffman codes and the length extras in one lookup
+// when possible. A zero width falls back to the original prefix entry.
+// For literals the distance base is zero and the low byte is the value.
+private fun build_match_prefixes(table: span<view uint16>, pairs: span<uint32>, bits: int) {
+    for (var i: usize = 0; i < pairs.length; i += 1) {
+        val entry = table[i & 255] as int
+        pairs[i] = entry as uint32
+        val code = entry & 511
+        val head = entry >> 12
+        if (code < 256) {
+            pairs[i] = ((head as uint32) << 27) | (code as uint32)
+            continue
+        }
+        if (code == 256 || code > 285 || head >= bits) continue
+        val value = table[256 + ((i >> head) & 63)] as int
+        val d = value & 31
+        val width = head + (value >> 11)
+        val more = (value >> 7) & 15
+        if (value == 0 || d >= 30 || width - more > bits) continue
+        val extra = (entry >> 9) & 7
+        val n = match_lengths[(code - 257) as usize] as int + (((i as int) >> (head - extra)) & ((1 << extra) - 1))
+        val base = match_distances[d as usize] as uint32
+        // Width (5), distance extras (4), base (15), length minus 3 (8).
+        pairs[i] = ((width as uint32) << 27) | ((more as uint32) << 23) | (base << 8) | ((n - 3) as uint32)
+    }
+}
+
+// The first eight bits already resolve all the short codes. Fill
+// just the nine-bit codes in wire order. A longer code stays zero.
+private fun extend_matches(pairs: span<uint32>, counts: span<view uint16>, codes: span<view byte>) {
+    val prefix = counts[0] as int
+    val first = (prefix >> 8) << 1
+    val slot = (prefix & 255) as usize
+    val packed = counts[9] as int
+    val count = packed & 511
+    for (var i = 0; i < count; i += 1) {
+        val code = unpack_symbol(codes[slot + i as usize], count - i, packed)
+        val key = (reverse_bits((first + i) as uint32) >> 23) as usize
+        pairs[key] = code < 256 ? ((9 as uint32) << 27) | (code as uint32) : prefix_entry(code, 9, false) as uint32
+    }
+}
+
 // Put the total bit count at the top of each entry. The next lookup
 // depends only on that count, not on the decoded length or distance.
 // Short length codes take at most 8+5 bits and distances at most 6+13.
@@ -88,14 +134,30 @@ private inline fun prefix_entry(code: int, width: int, dist: bool): int {
     return ((width + extra) << 12) | (extra << 9) | code
 }
 
+// RFC 1951 fixed codes form four consecutive intervals in canonical
+// order. Reverse the wire order once and inspect up to nine bits.
+private inline fun fixed_literal(bits: uint64): int {
+    val prefix = (reverse_bits(bits as uint32) >> 23) as int
+    if (prefix < 96) return prefix_entry(256 + (prefix >> 2), 7, false)
+    if (prefix < 384) return prefix_entry((prefix >> 1) - 48, 8, false)
+    if (prefix < 400) return prefix_entry((prefix >> 1) + 88, 8, false)
+    return prefix_entry(prefix - 256, 9, false)
+}
+
+private inline fun fixed_distance(bits: uint64): int = prefix_entry((reverse_bits(bits as uint32) >> 27) as int, 5, true)
+
 // The machine word already contains a complete token. Keep rare long
 // codes here too, so no input has to be committed before its match fits.
 private fun long_entry(bits: uint64, counts: span<view uint16>, codes: span<view byte>, dist: bool): int {
-    var code = 0
-    var first = 0
-    var offset: usize = 0
-    for (var width = 1; width <= 15; width += 1) {
-        code = (code << 1) | (((bits >> (width - 1)) as int) & 1)
+    // The short lookup already ruled out all codes through the
+    // prefix width. Resume at the first unresolved canonical code.
+    val prefix = counts[0] as int
+    var first = (prefix >> 8) << 1
+    var offset = (prefix & 255) as usize
+    val start = dist ? 7 : 9
+    val reversed = reverse_bits(bits as uint32)
+    for (var width = start; width <= 15; width += 1) {
+        val code = (reversed >> (32 - width)) as int
         val packed = counts[width as usize] as int
         val count = packed & 511
         if (code < first + count) {
@@ -113,7 +175,7 @@ private fun long_entry(bits: uint64, counts: span<view uint16>, codes: span<view
 // Short codes are indexed by their low bits in wire order. Each resolved
 // entry carries a symbol, its total bit count and the extra bit count.
 // Zero leaves long codes and unused prefixes to the canonical decoder.
-private fun build_prefixes(table: span<uint16>, codes: span<view byte>, counts: span<view uint16>, dist: bool) {
+private fun build_prefixes(table: span<uint16>, codes: span<view byte>, counts: span<uint16>, dist: bool) {
     for (var i: usize = 0; i < table.length; i += 1) table[i] = 0
     var slot: usize = 0
     var prefix: usize = 0
@@ -133,6 +195,11 @@ private fun build_prefixes(table: span<uint16>, codes: span<view byte>, counts: 
             prefix = (prefix & (bit - 1)) | bit
         }
     }
+    // A non-full table consumes fewer than 256 entries. Each resolved
+    // symbol takes at least one entry, so both the next symbol offset
+    // and its code fit in the unused zero-width count.
+    val first = reverse_bits(prefix as uint32) >> (dist ? 26 : 24)
+    counts[0] = ((first << 8) | slot as uint32) as uint16
 }
 
 // Canonical codes of each width form a consecutive interval. The offsets index
@@ -230,16 +297,38 @@ struct decompressor(private val format: compression_format = compression_format.
         return n
     }
 
+    private mut fun read_fixed(src: span<view byte>, dist: bool): int {
+        // Additional bits may change the symbol, so inspect it again
+        // after a refill. In particular never fetch past a short end code.
+        while (true) {
+            val entry = dist ? fixed_distance(this.bits as uint64) : fixed_literal(this.bits as uint64)
+            val width = dist ? 5 : (entry >> 12) - ((entry >> 9) & 7)
+            if (this.available >= width) {
+                this.bits >>= width
+                this.available -= width
+                return entry & (dist ? 31 : 511)
+            }
+            if (this.input == src.length) return -1
+            this.bits |= (src[this.input] as int) << this.available
+            this.input += 1
+            this.available += 8
+        }
+    }
+
     private mut fun read_symbol(src: span<view byte>, dist: bool): int {
-        if (this.width == 0 && this.phase != inflate_phase.alphabet && this.input < src.length) {
+        if (this.literal_count == 288) return this.read_fixed(src, dist)
+        val maximum = dist ? this.distances.maximum : this.literals.maximum
+        if (this.width == 0 && this.phase != inflate_phase.alphabet) {
             // Peek, then commit only the bytes the code actually spans. In
             // particular a short end marker may precede another raw stream.
-            val bits = this.bits | (src[this.input] as int << this.available)
+            val more = this.input < src.length
+            val bits = more ? this.bits | (src[this.input] as int << this.available) : this.bits
             val key = dist ? 256 + (bits & 63) : bits & 255
             val entry = span<view uint16>(this.symbols)[key as usize] as int
             if (entry != 0) {
                 val width = dist ? (entry >> 11) - ((entry >> 7) & 15) : (entry >> 12) - ((entry >> 9) & 7)
                 if (width > this.available) {
+                    if (!more) return -1
                     this.input += 1
                     this.available += 8
                     this.bits = bits
@@ -248,8 +337,10 @@ struct decompressor(private val format: compression_format = compression_format.
                 this.bits >>= width
                 return entry & (dist ? 31 : 511)
             }
+            // Do not spend the last few bits walking an incomplete code.
+            // The next chunk can resolve it with a single table lookup.
+            if (!more && this.available < maximum && this.available < (dist ? 6 : 8)) return -1
         }
-        val maximum = dist ? this.distances.maximum : this.literals.maximum
         while (this.width < maximum) {
             val bit = this.take(src, 1)
             if (bit < 0) return -1
@@ -363,8 +454,8 @@ struct decompressor(private val format: compression_format = compression_format.
     private mut fun build_alphabets() {
         val sizes = span<byte>(this.lengths)
         if (sizes[256] == 0) { this.failed = true; return }
-        if (!this.literals.build(span<uint16>(this.symbols).subspan(0, 288), sizes.subspan(0, this.literal_count as usize), false, false) ||
-            !this.distances.build(span<uint16>(this.symbols).subspan(288, 32), sizes.subspan(this.literal_count as usize, this.distance_count as usize), false, true)) {
+        if (!this.literals.build(span<uint16>(this.symbols).subspan(0, 288), sizes.subspan(0, this.literal_count as usize), codes: false, allow_empty: false) ||
+            !this.distances.build(span<uint16>(this.symbols).subspan(288, 32), sizes.subspan(this.literal_count as usize, this.distance_count as usize), codes: false, allow_empty: true)) {
             this.failed = true
             return
         }
@@ -373,8 +464,8 @@ struct decompressor(private val format: compression_format = compression_format.
         pack_symbols(sizes.subspan(0, 288), alphabet.subspan(0, 288), span<uint16>(this.literals.counts))
         pack_symbols(sizes.subspan(288, 32), alphabet.subspan(288, 32), span<uint16>(this.distances.counts))
         val codes = span<view byte>(this.lengths)
-        build_prefixes(symbols.subspan(0, 256), codes.subspan(0, 288), span<view uint16>(this.literals.counts), false)
-        build_prefixes(symbols.subspan(256, 64), codes.subspan(288, 32), span<view uint16>(this.distances.counts), true)
+        build_prefixes(symbols.subspan(0, 256), codes.subspan(0, 288), span<uint16>(this.literals.counts), false)
+        build_prefixes(symbols.subspan(256, 64), codes.subspan(288, 32), span<uint16>(this.distances.counts), true)
         this.phase = inflate_phase.symbol
     }
 
@@ -387,12 +478,10 @@ struct decompressor(private val format: compression_format = compression_format.
             this.available = 0
             this.phase = inflate_phase.stored_size
         } else if (kind == 1) {
-            val sizes = span<byte>(this.lengths)
-            for (var i: usize = 0; i < 288; i += 1) sizes[i] = fixed_length(i as int) as byte
-            for (var i: usize = 288; i < 320; i += 1) sizes[i] = 5
+            // Dynamic trees have at most 286 literal/length symbols.
             this.literal_count = 288
             this.distance_count = 32
-            this.build_alphabets()
+            this.phase = inflate_phase.symbol
         } else this.phase = inflate_phase.dynamic_counts
     }
 
@@ -416,7 +505,7 @@ struct decompressor(private val format: compression_format = compression_format.
                 sizes[code_order(this.index)] = n as byte
                 this.index += 1
             }
-            if (!this.literals.build(span<uint16>(this.symbols).subspan(0, 288), sizes.subspan(0, 19), true, false)) {
+            if (!this.literals.build(span<uint16>(this.symbols).subspan(0, 288), sizes.subspan(0, 19), codes: true, allow_empty: false)) {
                 this.failed = true
                 return false
             }
@@ -475,6 +564,10 @@ struct decompressor(private val format: compression_format = compression_format.
 
     private view fun save_history(history: span<byte>, bytes: span<view byte>) {
         val size = decompression_workspace_size
+        if (bytes.length == 1) {
+            history[(this.total - 1) % size] = bytes[0]
+            return
+        }
         val keep = bytes.length < size ? bytes.length : size
         val start = (this.total - keep) % size
         val first = keep < size - start ? keep : size - start
@@ -509,6 +602,24 @@ struct decompressor(private val format: compression_format = compression_format.
     // 0..7 initial bits plus the longest length/distance pair (15+5+15+13).
     // A miss leaves the original code for the incremental decoder.
     private mut fun read_codes(dst: span<byte>, src: span<view byte>, history: span<byte>) {
+        val fixed = this.literal_count == 288
+        if (!fixed && src.length - this.input >= 1024 && dst.length - this.output >= 4096) {
+            // Very short codes favor matches in a small table. Double it
+            // only for a dense ninth level without one- or two-bit codes.
+            // The low nine bits of each count hold the number of symbols.
+            val widths = span<view uint16>(this.literals.counts)
+            val wide = widths[1] == 0 && widths[2] == 0 && (widths[9] & 511) >= 64
+            if (wide || widths[1] != 0 || widths[2] != 0 || widths[3] != 0) {
+                this.decode_prefixes(dst, src, history, prefix_bits: wide ? 9 : 8)
+                return
+            }
+        }
+        this.decode_prefixes(dst, src, history, prefix_bits: 0)
+    }
+
+    private inline mut fun decode_prefixes(dst: span<byte>, src: span<view byte>, history: span<byte>, prefix_bits: int) {
+        val paired = prefix_bits != 0
+        val fixed = !paired && this.literal_count == 288
         val table = span<view uint16>(this.symbols)
         val prior = this.total - this.output
         val end = this.limit - prior < dst.length ? this.limit - prior : dst.length
@@ -522,38 +633,84 @@ struct decompressor(private val format: compression_format = compression_format.
         }
         val probe: uint16[1] = {1}
         val little = unsafe *(&probe[0] as view void* as view byte*) != 0
-        while (src.length - cursor >= 8 && pos < end) {
-            val raw = unsafe read_unaligned<uint64>(&src.data[cursor])
-            val bits = (little ? raw : byteswap(raw)) >> skip
-            val first = table[(bits & 255) as usize] as int
-            val entry = first != 0 ? first : long_entry(bits, span<view uint16>(this.literals.counts), span<view byte>(this.lengths), false)
-            val code = entry & 511
-            var width = entry >> 12
-            if (code < 256) {
-                dst[pos] = code as byte
-                pos += 1
+        var entries: uint32[512] = {}
+        val pairs = span<uint32>(entries).subspan(0, (1 as usize) << prefix_bits)
+        if (paired) {
+            build_match_prefixes(table, pairs, prefix_bits)
+            if (prefix_bits == 9) extend_matches(pairs, span<view uint16>(this.literals.counts), span<view byte>(this.lengths))
+        }
+        var word: uint64 = 0
+        // Each combined entry can consume another 13 distance bits.
+        // Leave 16 bits for the scalar path to inspect both short codes.
+        val max_skip = paired ? 64 - prefix_bits - 13 : 48
+        var loaded = false
+        while (pos < end) {
+            // Commit only whole bytes at refill or on exit.
+            if (!loaded || skip > max_skip) {
+                cursor += (skip >> 3) as usize
+                skip &= 7
+                if (src.length - cursor < 8) break
+                val raw = unsafe read_unaligned<uint64>(&src.data[cursor])
+                word = little ? raw : byteswap(raw)
+                loaded = true
+            }
+            val bits = word >> skip
+            val key = (bits & 255) as usize
+            val token = paired ? pairs[(bits as usize) & (pairs.length - 1)] : (fixed ? fixed_literal(bits) as uint32 : table[key] as uint32)
+            var width = (token >> 27) as int
+            var n: usize = 0
+            var distance: usize = 0
+            if (width != 0) {
+                val base = ((token >> 8) & 32767) as int
+                if (base == 0) {
+                    dst[pos] = token as byte
+                    pos += 1
+                    skip += width
+                    continue
+                }
+                val more = ((token >> 23) & 15) as int
+                distance = (base + (((bits >> (width - more)) as int) & ((1 << more) - 1))) as usize
+                n = ((token & 255) + 3) as usize
             } else {
+                val first = token as int
+                val entry = first != 0 ? first : long_entry(bits, span<view uint16>(this.literals.counts), span<view byte>(this.lengths), false)
+                val code = entry & 511
+                width = entry >> 12
+                if (code < 256) {
+                    dst[pos] = code as byte
+                    pos += 1
+                    skip += width
+                    continue
+                }
                 if (code == 256 || code > 285) break
                 val extra = (entry >> 9) & 7
-                val n = (match_lengths[(code - 257) as usize] as int + (((bits >> (width - extra)) as int) & ((1 << extra) - 1))) as usize
-                val packed = table[256 + ((bits >> width) & 63) as usize] as int
+                n = (match_lengths[(code - 257) as usize] as int + (((bits >> (width - extra)) as int) & ((1 << extra) - 1))) as usize
+                val packed = fixed ? fixed_distance(bits >> width) : table[256 + ((bits >> width) & 63) as usize] as int
                 val value = packed != 0 ? packed : long_entry(bits >> width, span<view uint16>(this.distances.counts), span<view byte>(this.lengths).subspan(288, 32), true)
-                val d = value & 31
-                if (d >= 30) break
                 width += value >> 11
+                val d = value & 31
+                if (skip + width > 64 || d >= 30) {
+                    if (skip <= 16) break
+                    loaded = false
+                    continue
+                }
                 val more = (value >> 7) & 15
-                val distance = (match_distances[d as usize] as int + (((bits >> (width - more)) as int) & ((1 << more) - 1))) as usize
-                if (n > end - pos || distance > this.window || distance > prior + pos) break
-                if (distance > pos) this.copy_match(dst, history, pos, prior + pos, distance, n)
-                else if (distance >= n) {
-                    copy_disjoint(dst, pos, distance, n)
-                } else copy_prefix(dst, pos, pos + n, distance)
-                pos += n
+                distance = (match_distances[d as usize] as int + (((bits >> (width - more)) as int) & ((1 << more) - 1))) as usize
             }
+            if (n > end - pos || distance > this.window || distance > prior + pos) break
+            if (distance > pos) {
+                // A match entirely inside one segment of the history ring
+                // is disjoint and can use the same short copies as local data.
+                val start = (prior + pos - distance) % decompression_workspace_size
+                if (distance >= pos + n && n <= decompression_workspace_size - start) copy_disjoint(dst, pos, history, start, n)
+                else this.copy_match(dst, history, pos, prior + pos, distance, n)
+            } else if (distance >= n) copy_disjoint(dst, pos, dst, pos - distance, n)
+            else copy_prefix(dst, pos, pos + n, distance)
+            pos += n
             skip += width
-            cursor += (skip >> 3) as usize
-            skip &= 7
         }
+        cursor += (skip >> 3) as usize
+        skip &= 7
         this.input = cursor
         this.available = 0
         this.bits = 0

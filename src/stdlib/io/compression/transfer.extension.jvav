@@ -1,0 +1,53 @@
+namespace std.io
+
+import std.io.buffer
+import std.io.compression
+import std.memory
+import std.memory.buffer
+
+// Independently constructed buffers may still cover the same bytes.
+// The decoder can refill its public input block while writing output.
+private inline fun separate_windows(dst: span<byte>, source: span<view byte>): bool {
+    unsafe {
+        val dst_start = dst.data as uintptr
+        val src_start = source.data as uintptr
+        if (dst_start <= src_start) return src_start - dst_start >= dst.length
+        return dst_start - src_start >= source.length
+    }
+}
+
+private fun transfer_tail(output: byte_buffer, input: decompression_input_stream<byte_buffer>, done: uint64): transmit_result {
+    var buffer: byte[16384] = {}
+    val rest = transmit_buffered(output, input, span<byte>(buffer))
+    return transmit_result(done + rest.bytes, rest.error, rest.offset, rest.pending)
+}
+
+// A complete input block can go straight to the append position. Use
+// the same buffered transfer for aliases and a short final write so
+// the source advances by the usual amount even when the output fills.
+nodiscard fun transmit_to_end<byte_buffer, decompression_input_stream<byte_buffer>>(output: byte_buffer, input: decompression_input_stream<byte_buffer>): transmit_result {
+    // Match the 16 KiB scratch buffer used by transfer_tail and transmit_to_end.
+    val block_size: usize = 16384
+    val target = output.bytes
+    if (output == input.input || output.size > target.length) return transfer_tail(output, input, 0)
+    if (target.length - output.size < block_size) return transfer_tail(output, input, 0)
+
+    val dst = target.subspan(output.size, target.length - output.size)
+    val raw = input.input
+    val source = raw.bytes
+    val decoder_buffer = input.buffer.data
+    unsafe {
+        if (!separate_windows(dst, span<view byte>(source.data, source.length))) return transfer_tail(output, input, 0)
+        if (!separate_windows(dst, decoder_buffer.bytes)) return transfer_tail(output, input, 0)
+    }
+
+    var count: usize = 0
+    while (dst.length - count >= block_size) {
+        val whole_block_bytes = (dst.length - count) & ~(block_size - 1)
+        val part = input.read_some(dst.subspan(count, whole_block_bytes))
+        count += part.bytes
+        output.size += part.bytes
+        if (part.error != 0 || part.bytes == 0 || input.status == compression_status.finished) return transmit_result(count as uint64, part.error, 0, 0)
+    }
+    return transfer_tail(output, input, count as uint64)
+}
