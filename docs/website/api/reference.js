@@ -12,6 +12,7 @@
   const toggle = document.querySelector('#filter-toggle');
   const reset = document.querySelector('#reset-search');
   const modules = new Map();
+  const modulesWithVariants = new Set();
   const symbols = new Map();
   const labels = new Set();
   const home = text('Reference', '参考手册');
@@ -29,6 +30,7 @@
       moduleSelect.add(new Option(module, module));
       const entries = new Map();
       modules.set(module, entries);
+      if (rows.some(row => row[6] !== rows[0][6])) modulesWithVariants.add(module);
       // Overloads share a link. Each retains its own target, documentation and source.
       for (const [name, kind, signature, english, file, line, platform, chinese] of rows) {
         if (!entries.has(name)) {
@@ -332,7 +334,7 @@
   const contracts = {
     'std.concurrency.coroutine':'lib.coroutine lib.generator', 'std.build.link':'lib.build.link',
     'std.collections':'lib.iterable', 'std.collections.sequence':'lib.iterable', 'std.text':'lib.search',
-    'std.format':'lib.format', 'std.io':'lib.stream lib.transfer lib.print', 'std.io.device':'lib.device',
+    'std.format':'lib.format', 'std.io':'lib.stream lib.transfer lib.print',
     'std.math':'lib.numbers', 'std.math.bit':'lib.bits', 'std.memory':'lib.span lib.bytes storage.safety',
     'std.memory.allocator':'lib.allocator', 'std.type_traits':'lib.type.traits', 'std.meta':'lib.meta',
     'std.network.tcp':'lib.tcp', 'std.concurrency.async':'lib.async', 'std.concurrency.atomic':'atomics.order atomics.values',
@@ -612,12 +614,30 @@
     const name = element('div', '');
     if (qualified) name.append(moduleLink(group.module));
     name.append(symbolLink(group, !qualified && group.owner ? group.name.slice(group.owner.name.length + 1) : group.name));
-    if (entries.length > 1) name.append(element('small', ' × ' + entries.length));
-    const entry = entries.find(e => e.doc);
-    const brief = entry?.doc.split(/\n|(?<=。)|(?<=\.)\s/)[0];
+    // A target-specific definition is not an overload on every platform.
+    const variants = new Map();
+    for (const entry of entries) {
+      if (!variants.has(entry.platform)) variants.set(entry.platform, []);
+      variants.get(entry.platform).push(entry);
+    }
     const desc = element('div', '', 'brief');
-    if (brief) addComment(desc, brief);
-    else desc.append(element('code', entries[0].signature));
+    const showTarget = modulesWithVariants.has(group.module) && (variants.size > 1 || !!entries[0].platform);
+    const showValue = group.kind === 'val' && group.entries.some(e => e.platform !== entries[0].platform);
+    if (variants.size === 1 && entries.length > 1) name.append(element('small', ' × ' + entries.length));
+    const summaries = new Map();
+    for (const [platform, declarations] of variants) {
+      const entry = declarations.find(e => e.doc);
+      const brief = !showValue && entry?.doc.split(/\n|(?<=。)|(?<=\.)\s/)[0];
+      const content = brief || declarations[0].signature;
+      if (!summaries.has(content)) summaries.set(content, {brief, targets: []});
+      const count = variants.size > 1 && declarations.length > 1 ? ' × ' + declarations.length : '';
+      summaries.get(content).targets.push((platform || text('Untagged', '未标记')) + count);
+    }
+    for (const [content, {brief, targets}] of summaries) {
+      if (showTarget) desc.append(element('small', targets.join(' · ')));
+      if (brief) addComment(desc, content);
+      else desc.append(element('code', content));
+    }
     row.append(name, desc);
     return row;
   }
@@ -703,7 +723,7 @@
     'std.collections.sequence': 'sequence', 'std.algorithm': 'bounds', 'std.text': 'fields', 'std.text.encoding': 'encoding',
     'std.text.unicode': 'unicode', 'std.io': 'scan', 'std.io.filesystem': 'files', 'std.io.buffer': 'buffers',
     'std.serialization.json': 'json', 'std.time': 'time', 'std.math': 'numbers', 'std.memory': 'span',
-    'std.network': 'http-client', 'std.concurrency.async': 'async', 'std.concurrency.thread': 'threads'
+    'std.network': 'http-client', 'std.network.tcp': 'tcp', 'std.concurrency.async': 'async', 'std.concurrency.thread': 'threads'
   };
 
   function context(module, group) {
@@ -1026,6 +1046,19 @@
     input.focus();
     input.select();
   });
+  // Old device bookmarks now open the API that owns the operation.
+  const device = params.has('symbol')
+    ? params.get('symbol').match(/^(std\..+?)\.device\.(.+)$/)
+    : params.get('module')?.match(/^(std\..+)\.device$/);
+  if (device) {
+    if (device[1] === 'std.io.filesystem' && /^file_(info|kind)(\.|$)/.test(device[2])) {
+      params.set('symbol', device[1] + '.' + device[2]);
+    } else {
+      params.delete('symbol');
+      params.set('module', device[1]);
+    }
+    if (location.protocol !== 'file:') history.replaceState(null, '', '?' + params);
+  }
   input.value = params.get('q') || '';
   render(params);
 })();

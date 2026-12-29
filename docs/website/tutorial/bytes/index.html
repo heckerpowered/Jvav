@@ -179,10 +179,10 @@
 <span class="kw">import</span> std.memory
 
 <span class="kw">fun</span> <span class="fn">main</span>(): <span class="type">int</span> {
-    <span class="kw">val</span> data = <span class="fn">byte_array</span>(<span class="num">2</span>)
+    <span class="kw">val</span> data = <span class="type">byte</span>[](<span class="num">2</span>)
     data.writable[<span class="num">0</span>] = <span class="num">7</span>
     <span class="kw">val</span> alias = data
-    <span class="kw">val</span> snapshot = byte_array.<span class="fn">copy_from</span>(data.bytes)
+    <span class="kw">val</span> snapshot = <span class="fn">copy_of</span>(data.bytes)
     alias.writable[<span class="num">0</span>] = <span class="num">9</span>
     <span class="fn">println</span>(data.bytes[<span class="num">0</span>], <span class="str">" "</span>, snapshot.bytes[<span class="num">0</span>])
     <span class="kw">return</span> <span class="num">0</span>
@@ -192,7 +192,7 @@
         <p><code>alias</code> shares storage with <code>data</code>. <code>snapshot</code> owns separate storage. A read-only view still observes changes made through another alias.</p>
         <h2>API quick reference</h2>
         <dl class="terms">
-          <div><dt><a href="../../reference/index.html?symbol=std.memory.buffer.byte_array"><code>byte_array</code></a></dt><dd>Length is in bytes. Storage starts zero-filled. Keep an owner alive while using its spans.</dd></div>
+          <div><dt><code>byte[]</code></dt><dd>Length is in bytes. Storage starts zero-filled. Keep an owner alive while using its spans.</dd></div>
           <div><dt><code>put</code></dt><dd>Copies bytes at an offset. Overlap is allowed. The destination interval must fit.</dd></div>
         </dl>
         <p class="edition">Browse declarations &nbsp; <a href="../../reference/index.html?module=std.memory.buffer"><code>std.memory.buffer</code></a> · <a href="../../reference/index.html?module=std.memory"><code>std.memory</code></a></p>

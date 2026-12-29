@@ -4,6 +4,7 @@
 
 #include <llvm/IR/IRBuilder.h>
 
+#include <type_traits>
 #include <unordered_set>
 
 namespace llvm {
@@ -12,6 +13,13 @@ namespace llvm {
 }
 
 namespace mamba::codegen {
+    // Older LLVM releases return pointers to the target's MC tables.
+    template<class T>
+    const auto& mc_table(const T& value) {
+        if constexpr (std::is_pointer_v<T>) return *value;
+        else return value;
+    }
+
     // The assembled source and its line map are immutable while the file
     // workers build IR in independent LLVM contexts.
     class native_assembly {

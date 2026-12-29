@@ -118,7 +118,7 @@
 <span class="kw">fun</span> <span class="fn">main</span>(): <span class="type">int</span> {
     <span class="kw">val</span> levels = { <span class="num">42</span>, <span class="num">101</span>, -<span class="num">1</span>, <span class="num">100</span> }
     <span class="kw">var</span> count = <span class="num">0</span>
-    <span class="kw">for</span> (i <span class="kw">in</span> <span class="num">0</span>..&lt;levels.length) {
+    <span class="kw">for</span> (<span class="kw">var</span> i = <span class="num">0</span>; i &gt;= <span class="num">0</span> &amp;&amp; i &lt; levels.length; i += <span class="num">1</span>) {
         <span class="kw">val</span> level = levels[i]
         <span class="kw">if</span> (level &lt; <span class="num">0</span> || level &gt; <span class="num">100</span>) <span class="kw">continue</span>
         <span class="fn">println</span>(i, <span class="str">" -&gt; "</span>, level)
@@ -137,14 +137,14 @@ count=2</samp></div>
           <div><dt><code>0..&lt;4</code></dt><dd>依次取 0、1、2、3。右端点 4 不在区间内。</dd></div>
           <div><dt><code>0..4</code></dt><dd>依次取 0、1、2、3、4。两个端点都在区间内。</dd></div>
         </dl>
-        <p>用 <code>0..&lt;levels.length</code> 遍历下标，数组长度改变时无需修改循环。每轮循环都有一个新的只读变量 <code>i</code>。</p>
+        <p>从下标 0 开始，读取元素前先检查 <code>i</code> 非负且小于数组长度。即使执行了 <code>continue</code>，循环也会先执行 <code>i += 1</code>，再检查下一轮的条件。</p>
         <h2>跳过元素或结束循环</h2>
         <p>遇到 101 和 −1 时，<code>continue</code> 跳过本轮剩下的语句，所以只有下标 0 和 3 对应的读数计入总数。把 <code>continue</code> 换成 <code>break</code>，循环会在遇到 101 时结束，<code>count</code> 就是 1。</p>
         <h2>自己控制步长</h2>
         <p>每隔一个元素取一次值，可以用三段式 <code>for</code>。保留原来的循环体，把循环头换成下面这一行。</p>
         <div class="sample">
           <div class="code-toolbar"><span>代码片段</span><button class="copy-button" type="button" hidden data-copy="src-loops-1" aria-label="复制代码"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">复制</span></button></div>
-          <pre tabindex="0" aria-label="代码片段"><code id="src-loops-1"><span class="kw">for</span> (<span class="kw">var</span> i = <span class="num">0</span>; i &lt; levels.length; i += <span class="num">2</span>) {</code></pre>
+          <pre tabindex="0" aria-label="代码片段"><code id="src-loops-1"><span class="kw">for</span> (<span class="kw">var</span> i = <span class="num">0</span>; i &gt;= <span class="num">0</span> &amp;&amp; i &lt; levels.length; i += <span class="num">2</span>) {</code></pre>
         </div>
         <p>两个分号依次隔开初始化、条件和更新。即使执行了 <code>continue</code>，程序仍会执行更新。用 <code>while</code> 循环时，要在循环体里自己处理这一步。</p>
       <nav class="lesson-pager" aria-label="章节导航">

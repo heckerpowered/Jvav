@@ -1,0 +1,12 @@
+pure fun escape_time(cx: double, cy: double, limit: int): int {
+    var x = 0.0
+    var y = 0.0
+    var step = 0
+    while (step < limit && x * x + y * y <= 4.0) {
+        val next = x * x - y * y + cx
+        y = 2.0 * x * y + cy
+        x = next
+        step += 1
+    }
+    return step
+}

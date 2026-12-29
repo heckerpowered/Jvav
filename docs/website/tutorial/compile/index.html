@@ -115,6 +115,7 @@
           <div class="code-toolbar"><span>src/main.jvav</span><button class="copy-button" type="button" hidden data-copy="src-compile" aria-label="Copy code"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">Copy</span></button></div>
           <pre tabindex="0" aria-label="src/main.jvav"><code id="src-compile"><span class="kw">import</span> std.io
 <span class="kw">import</span> std.meta
+<span class="kw">import</span> std.type_traits
 
 <span class="kw">fun</span> missing&lt;T&gt;(value: T): <span class="type">bool</span> {
     <span class="kw">if</span> <span class="kw">constexpr</span> (is_one_of&lt;T, <span class="type">string</span>, <span class="type">string_view</span>&gt;()) {
@@ -140,7 +141,6 @@
         </dl>
         <h2>Requiring a compile-time value</h2>
         <p>The arguments in <code>value_product&lt;2, 3, 4&gt;()</code> are three integers. A <code>constexpr val</code> requires a compile-time initializer, so <code>count</code> is already 24 during compilation. An ordinary <code>val</code> only prevents reassignment.</p>
-        <p>Some library versions place type predicates in <code>std.type_traits</code>. With those versions, add <code>import std.type_traits</code> after <code>import std.meta</code>.</p>
         <a class="source" href="https://github.com/heckerpowered/Jvav/blob/5e115811b6fc38b792de8014d5ffb325eeceaa74/src/stdlib/README.md#template-utilities">Library reference →</a>
         <p class="edition">Browse declarations &nbsp; <a href="../../reference/index.html?module=std.meta"><code>std.meta</code></a> · <a href="../../reference/index.html?module=std.type_traits"><code>std.type_traits</code></a></p>
       <nav class="lesson-pager" aria-label="Lesson navigation">

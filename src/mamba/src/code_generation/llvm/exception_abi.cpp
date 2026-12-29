@@ -190,7 +190,7 @@ namespace mamba::codegen {
     }
 
     void lower_exception_abi(llvm::Module& module) {
-        const auto arch = module.getTargetTriple().getArch();
+        const auto arch = llvm::Triple(module.getTargetTriple()).getArch();
         for (auto& fn : llvm::make_early_inc_range(module)) {
             if (!fn.hasFnAttribute("jvav.exception_out")) continue;
             fn.removeFnAttr("jvav.exception_out");

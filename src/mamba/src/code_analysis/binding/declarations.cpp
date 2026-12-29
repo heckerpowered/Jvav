@@ -24,6 +24,7 @@
 #include <iterator>
 #include <map>
 #include <set>
+#include <stdexcept>
 #include <utility>
 #include <unordered_map>
 #include <unordered_set>

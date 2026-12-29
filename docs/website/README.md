@@ -12,6 +12,14 @@ python3 -m http.server 4173 --bind 127.0.0.1 --directory docs/website
 
 Open [the English homepage](http://127.0.0.1:4173/) or [the Simplified Chinese homepage](http://127.0.0.1:4173/zh/). Serving the directory as the site root lets the browser resolve JavaScript modules and root-relative links.
 
+## Playground
+
+Open [the playground](playground/) directly or use **Try Jvav** on the homepage. The tutorial loads the same editor on demand. A lesson's **Run** button passes the visible source to a same-origin frame. Closing the frame releases its workers. Edited examples stay in memory until you leave the page.
+
+The static distribution lives in `playground/`. To refresh it, build the `mamba_web` target in the compiler checkout as described in `docs/wasm.md`. Copy the **contents** of its `build/web/playground/` directory here, including licenses. Publish the JavaScript and Wasm files together. The site uses no compiler service or npm build step.
+
+When changing tutorial examples or updating the compiler, run the complete examples through that distribution and compare stdout with the adjacent expected output in both languages. Keep the matching code IDs in `playground.js`. Exclude partial listings, intentional diagnostics and examples requiring a separate project or host services.
+
 ## Editing a page
 
 | Page | English | Simplified Chinese |
@@ -44,7 +52,9 @@ Use the guide for tasks, worked examples and failure cases. Keep the searchable 
 
 The [generator](../../tools/website/generate_api.py) reads Mamba's bundled module list, the declarations in `src/stdlib` and the language server's Chinese documentation catalog. For comments missing from the language server catalog, the generator also reads [supplementary Chinese translations](../../tools/website/zh-CN.json). Use the exact English comment as the key, with a space between wrapped lines and a blank line between paragraphs. The language server translation takes precedence. Regenerate the index after editing any of these inputs. To preview the library from a different checkout, pass `--root /path/to/Jvav`. The default output is always `docs/website/api/library.js` in the checkout containing the script. Commit this snapshot with the corresponding reference updates. A deployment uses the reviewed snapshot even when the compiler checkout has a different standard library.
 
-The index is a source inventory, independent of a particular compiler target. It groups overloads by qualified name, lists members under their declaring type and skips private, protected, internal, deleted and detail declarations. It does not instantiate templates, resolve conditional availability or enumerate operations supplied only by instruction tables. Source locations are relative to `src/stdlib`. Link to a namespace with `?module=std.io` or to a group with `?symbol=std.io.println`.
+The index documents APIs for application authors across compiler targets. It groups overloads by qualified name and lists members under their declaring type. Public platform bindings and intrinsics belong here. Device adapters, runtime hooks and internal protocol state stay out of the catalog. When adding an API to a namespace listed in `PUBLIC_ROOTS`, add its top-level name there. Members and overloads follow automatically. Keep public aliases such as `std.io.filesystem.file_info` accessible under the name an application imports.
+
+The generator skips private, protected, internal and deleted declarations. It does not instantiate templates, resolve conditional availability or enumerate operations supplied only by instruction tables. Source locations are relative to `src/stdlib`. Link to a namespace with `?module=std.io` or to a group with `?symbol=std.io.println`.
 
 ## Deployment
 

@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#ffffff">
+  <title>Jvav Playground</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M21 4v16a7 7 0 0 1-14 0' stroke='%232d55d9' stroke-width='5' fill='none'/%3E%3C/svg%3E">
+  <link href="./monaco.css" rel="stylesheet">
+  <link href="./style.css" rel="stylesheet">
+  <link href="./monaco.mjs" rel="modulepreload">
+  <script type="module" src="./editor.mjs"></script>
+</head>
+<body>
+  <header>
+    <nav class="wrap">
+      <a class="wordmark" id="home" href="https://jvav.heckerpowered.net/">Jvav</a>
+      <a data-i18n="tutorial" id="tutorial" href="https://jvav.heckerpowered.net/tutorial/">Tutorial</a>
+      <a data-i18n="reference" id="reference" href="https://jvav.heckerpowered.net/reference/">Reference</a>
+      <button class="locale" id="language" type="button" lang="zh-Hans">简体中文</button>
+    </nav>
+  </header>
+  <main class="wrap">
+    <div class="hero">
+      <div>
+        <h1 data-i18n="title">Jvav Playground</h1>
+        <p data-i18n="intro">Write Jvav. Compile and run WebAssembly in your browser.</p>
+      </div>
+      <div class="actions">
+        <label class="examples">
+          <span class="visually-hidden" data-i18n="examples">Examples</span>
+          <select id="examples"></select>
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>
+        </label>
+        <button class="primary" id="run" type="button" aria-keyshortcuts="Control+Enter Meta+Enter">
+          <svg class="play" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 2.5q0-1.5 1.5-.7l9 5.4q1.2.8 0 1.6l-9 5.4q-1.5.8-1.5-.7Z"/></svg>
+          <svg class="stop" viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2" width="12" height="12" rx="2"/></svg>
+          <span id="run-label">Run</span>
+        </button>
+      </div>
+    </div>
+    <section class="workspace" aria-label="Jvav">
+      <section class="editor">
+        <div class="bar">
+          <span>main.jvav</span>
+          <button class="quiet" id="reset" data-i18n="reset" type="button">Reset example</button>
+        </div>
+        <div class="code-area">
+          <div class="gutter" aria-hidden="true"><pre id="lines">1</pre></div>
+          <div class="viewport">
+            <pre id="highlight" aria-hidden="true"></pre>
+            <textarea id="source" aria-label="main.jvav" wrap="off" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" translate="no"></textarea>
+          </div>
+        </div>
+        <div id="monaco" translate="no" hidden></div>
+        <div class="editor-footer">
+          <span id="position"></span>
+          <button id="hints" type="button" hidden></button>
+          <span class="shortcut" id="shortcut"></span>
+        </div>
+      </section>
+      <section class="result">
+        <div class="bar">
+          <div class="tabs" role="tablist" aria-label="WebAssembly">
+            <button type="button" role="tab" id="console-tab" aria-selected="true" aria-controls="console" data-i18n="output">Output</button>
+            <button type="button" role="tab" id="input-tab" aria-selected="false" aria-controls="input-panel" tabindex="-1" data-i18n="input">Input</button>
+            <button type="button" role="tab" id="module-tab" aria-selected="false" aria-controls="module" tabindex="-1">main.wasm</button>
+          </div>
+          <button id="download" type="button" disabled data-i18n="download">Download</button>
+        </div>
+        <div id="console" role="tabpanel" aria-labelledby="console-tab" tabindex="0">
+          <canvas id="picture" width="640" height="480" aria-label="Mandelbrot" hidden></canvas>
+          <pre id="output"></pre>
+          <pre id="diagnostics"></pre>
+        </div>
+        <div id="input-panel" role="tabpanel" aria-labelledby="input-tab" hidden>
+          <textarea id="stdin" spellcheck="false" maxlength="65536" aria-labelledby="input-tab"></textarea>
+        </div>
+        <div id="module" role="tabpanel" aria-labelledby="module-tab" tabindex="0" hidden>
+          <p id="module-hint"></p>
+          <div id="symbols"></div>
+        </div>
+        <div class="result-footer" role="status" aria-live="polite">
+          <span id="status"></span>
+          <span id="size"></span>
+        </div>
+      </section>
+    </section>
+    <footer>
+      <div class="mode">
+        <label id="remote-option" hidden><input type="checkbox" id="remote"> <span data-i18n="remote">Use local server</span></label>
+        <span id="privacy">Mamba runs locally. Your source stays in this tab.</span>
+      </div>
+      <button class="quiet" type="button" id="save" data-i18n="save">Save source</button>
+    </footer>
+  </main>
+  <noscript>Enable JavaScript to run Mamba in this browser.</noscript>
+</body>
+</html>
