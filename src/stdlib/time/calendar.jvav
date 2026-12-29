@@ -1,6 +1,7 @@
 namespace std.time
 
 import std.collections
+import std.math
 
 enum calendar_error { invalid_date, invalid_time, invalid_offset, invalid_transition, skipped_time, repeated_time }
 
@@ -48,9 +49,15 @@ constexpr val int64.calendar_weeks: calendar_period = calendar_weeks(this)
 constexpr val int64.months: calendar_period = months(this)
 constexpr val int64.years: calendar_period = years(this)
 
+// A multiple of 25 is a leap year only when divisible by 16 as well
+// (400 = 25 * 16). All other years only need the ordinary four-year test.
 private constexpr fun month_length(y: int, m: int): int {
-    if (m == 2) return y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) ? 29 : 28
-    return m == 4 || m == 6 || m == 9 || m == 11 ? 30 : 31
+    if (m == 2) {
+        val mask = y % 25 == 0 ? 15 : 3
+        return (y & mask) == 0 ? 29 : 28
+    }
+    // The odd months have 31 days through July, then the pattern reverses.
+    return 30 + ((m + (m >> 3)) & 1)
 }
 
 /** Proleptic Gregorian calendar, years 1 through 9999. Months and days start at one. */
@@ -60,7 +67,11 @@ struct calendar_date {
     val day: int
 
     calendar_date(year: int, month: int, day: int) {
-        if (year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 || day > month_length(year, month)) throw calendar_error.invalid_date
+        if (year < 1 || year > 9999 ||
+            month < 1 || month > 12 ||
+            day < 1 || day > month_length(year, month)) {
+            throw calendar_error.invalid_date
+        }
         this.year = year
         this.month = month
         this.day = day
@@ -79,7 +90,12 @@ struct calendar_date {
 
     static forceinline fun from_unix_days(days: int64): calendar_date {
         if (days < -719162 || days > 2932896) throw time_error.overflow
-        return calendar_date(days as int)
+        val result = calendar_date(days as int)
+        // The constructor and unix_days are exact inverses over this range.
+        // Expose that identity when a date is immediately used in day arithmetic.
+        val index = result.unix_days
+        unsafe { __assume(index == days as int) }
+        return result
     }
 
     private calendar_date(days: int) {
@@ -108,8 +124,7 @@ forceinline operator +(date: calendar_date, delta: calendar_period): calendar_da
         if (index < 0 || index >= 9999 * 12) throw time_error.overflow
         val y = index as int / 12 + 1
         val m = index as int % 12 + 1
-        val last = month_length(y, m)
-        shifted = calendar_date(y, m, date.day > last ? last : date.day)
+        shifted = calendar_date(y, m, date.day.coerce_at_most(month_length(y, m)))
         if (delta.days == 0) return shifted
     }
     if (delta.days < -3652058 || delta.days > 3652058) throw time_error.overflow
@@ -121,8 +136,14 @@ struct clock_time {
     val minute: int
     val second: int
     val nanosecond: int
+
     clock_time(hour: int, minute: int, second: int = 0, nanosecond: int = 0) {
-        if (hour < 0 || hour >= 24 || minute < 0 || minute >= 60 || second < 0 || second >= 60 || nanosecond < 0 || nanosecond >= 1000000000) throw calendar_error.invalid_time
+        if (hour < 0 || hour >= 24 ||
+            minute < 0 || minute >= 60 ||
+            second < 0 || second >= 60 ||
+            nanosecond < 0 || nanosecond >= 1000000000) {
+            throw calendar_error.invalid_time
+        }
         this.hour = hour
         this.minute = minute
         this.second = second
@@ -163,21 +184,35 @@ struct zone_transition(val at: timestamp, val offset: utc_offset)
 /** Transitions are supplied in UTC order. Each offset takes effect at its transition. */
 class time_zone(val name: string, private val initial: utc_offset) {
     private val rules: vector<zone_transition> = vector<zone_transition>()
+    // Whole-second transitions can be searched without loading fractions.
+    private var has_fractional_transitions: bool = false
+
     fun transition(at: timestamp, offset: utc_offset) {
         if (!rules.empty() && rules[rules.size() - 1].at >= at) throw calendar_error.invalid_transition
         rules.push_back(zone_transition(at, offset))
+        if (at.nanosecond != 0) has_fractional_transitions = true
     }
     private forceinline view fun first_after(point: timestamp): usize {
         var count = rules.size()
         if (count == 0 || point < rules[0].at) return 0
+        if (count == 1) return 1
         var first: usize = 0
         // Keep the larger half even for odd counts. The loop length no
         // longer depends on the timestamp or the result of the comparison.
-        while (count > 1) {
-            val half = count / 2
-            val mid = first + half
-            first = point < rules[mid].at ? first : mid
-            count -= half
+        if (has_fractional_transitions) {
+            while (count > 1) {
+                val half = count / 2
+                val mid = first + half
+                first = point < rules[mid].at ? first : mid
+                count -= half
+            }
+        } else {
+            while (count > 1) {
+                val half = count / 2
+                val mid = first + half
+                first = point.unix_seconds < rules[mid].at.unix_seconds ? first : mid
+                count -= half
+            }
         }
         return first + 1
     }

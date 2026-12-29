@@ -79,6 +79,29 @@ fun monotonic_deadlines_and_stopwatch_state() {
 }
 
 [test]
+fun time_values_keep_significant_fractional_digits_in_strings() {
+    assert_equals("0ns", format(nanoseconds(0)))
+    assert_equals("999ns", format(nanoseconds(999)))
+    assert_equals("-1.001µs", format(nanoseconds(-1001)))
+    assert_equals("1.00001ms", format(nanoseconds(1000010)))
+    assert_equals("-9223372036.854775808s", format(nanoseconds(int64.min_value)))
+    assert_equals("9223372036.854775807s", format(nanoseconds(int64.max_value)))
+    val output = string_buffer()
+    assert_true(output.print(microseconds(2), " / ", nanoseconds(1000000001)))
+    assert_equals("2µs / 1.000000001s", output.take())
+}
+
+[test]
+fun timestamp_text_keeps_utc_and_out_of_range_forms() {
+    assert_equals("0001-01-01T00:00:00Z", format(timestamp.from_unix_seconds(-62135596800)))
+    assert_equals("9999-12-31T23:59:59.00000001Z", format(timestamp.from_unix_seconds(253402300799, 10)))
+    assert_equals("unix(-62135596801, 1)", format(timestamp.from_unix_seconds(-62135596801, 1)))
+    val output = string_buffer()
+    assert_true(output.print(timestamp.from_unix_seconds(int64.max_value, 120)))
+    assert_equals("unix(9223372036854775807, 120)", output.take())
+}
+
+[test]
 fun time_values_print_into_a_fixed_buffer() {
     val buffer = memory_buffer(64)
     val expected: string_view = "1.5s 42µs 1969-12-31T23:59:59.999Z"

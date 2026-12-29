@@ -96,3 +96,114 @@ fun main(): int {
     return 0
 }
 """)
+
+    run(r"""
+import std.time
+
+fun leap(y: int): bool = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
+
+fun main(): int {
+    val base = calendar_date(2000, 2, 29)
+    var first = -719162
+    for (var year = 1; year <= 9999; year += 1) {
+        val shifted = base + (year - 2000).years
+        if (shifted.year != year || shifted.month != 2 || shifted.day != (leap(year) ? 29 : 28)) return 1
+        for (var m = 1; m <= 12; m += 1) {
+            val n = m == 2 ? (leap(year) ? 29 : 28) : (m == 4 || m == 6 || m == 9 || m == 11 ? 30 : 31)
+            val last = calendar_date(year, m, n)
+            if (last.unix_days != first + n - 1) return 2
+            val same = calendar_date.from_unix_days(last.unix_days)
+            if (same.year != year || same.month != m || same.day != n) return 3
+            if ((last + 0.calendar_days).unix_days != last.unix_days) return 4
+            if (year == 1 || year == 1900 || year == 2000 || year == 2100 || year == 9999) {
+                try { discard calendar_date(year, m, n + 1); return 5 } catch (calendar_error.invalid_date) {}
+            }
+            first += n
+        }
+    }
+    if (first != 2932897) return 6
+    try { discard calendar_date(1, 1, 1) + (-1).calendar_days; return 7 } catch (time_error.overflow) {}
+    try { discard calendar_date(9999, 12, 31) + 1.months; return 8 } catch (time_error.overflow) {}
+    return 0
+}
+""")
+
+    run(r"""
+import std.time
+
+fun main(): int {
+    val epoch = calendar_date(1970, 1, 1)
+    val ys: int[9] = {1, 4, 100, 400, 1600, 1900, 1970, 2000, 9999}
+    for (y in ys) {
+        val date = calendar_date(y, 3, 1)
+        val leap = y % 400 == 0 || (y % 4 == 0 && y % 100 != 0)
+        val before = date + (-1).calendar_days
+        if (before.year != y || before.month != 2 || before.day != (leap ? 29 : 28)) return 1
+        val delta = date.unix_days
+        val shifted = epoch + (delta / 7).calendar_weeks + (delta % 7).calendar_days
+        if (shifted.year != y || shifted.month != 3 || shifted.day != 1 || shifted.unix_days != delta) return 2
+    }
+    if ((epoch + (-719162).calendar_days).unix_days != -719162) return 3
+    if ((epoch + 2932896.calendar_days).unix_days != 2932896) return 4
+    try { discard calendar_date.from_unix_days(int64.min_value); return 5 } catch (time_error.overflow) {}
+    try { discard calendar_date.from_unix_days(int64.max_value); return 6 } catch (time_error.overflow) {}
+    return 0
+}
+""")
+
+    run(r"""
+import std.time
+
+fun round_trip(day: int, step: int): int {
+    val date = calendar_date.from_unix_days(day)
+    return (date + step.calendar_days + (-step).calendar_days).unix_days
+}
+
+fun main(): int {
+    // An intermediate result can overflow even if the final sum would fit.
+    try { discard round_trip(2932896, 1); return 1 } catch (time_error.overflow) {}
+    try { discard round_trip(-719162, -1); return 2 } catch (time_error.overflow) {}
+    if (round_trip(2932896, -3652058) != 2932896) return 3
+    if (round_trip(-719162, 3652058) != -719162) return 4
+    var result = calendar_date(1999, 12, 31)
+    val original = result.unix_days
+    for (var i = 1; i <= 1200; i += 1) {
+        result = result + 1.calendar_days
+        if (result.unix_days != original + i) return 5
+        if (i == 60 && (result.month != 2 || result.day != 29)) return 6
+    }
+    val changed = result + (-1200).calendar_days + 2.months + 1.calendar_days
+    if (changed.year != 2000 || changed.month != 3 || changed.day != 1) return 7
+    return 0
+}
+""")
+
+    run(r"""
+import std.time
+
+fun main(): int {
+    val zone = time_zone("fractional", utc_offset(-60))
+    val epoch = timestamp.from_unix_seconds(0)
+    if (zone.offset_at(epoch).seconds != -60) return 1
+    zone.transition(timestamp.from_unix_seconds(-2, 1), utc_offset(1))
+    zone.transition(timestamp.from_unix_seconds(-1, 999999999), utc_offset(2))
+    for (var i = 1; i <= 31; i += 1) {
+        zone.transition(timestamp.from_unix_seconds(0, 3 * i), utc_offset(i + 2))
+        for (var ns = 0; ns <= 100; ns += 1) {
+            val n = ns / 3
+            val expected = 2 + (n < i ? n : i)
+            if (zone.offset_at(timestamp.from_unix_seconds(0, ns)).seconds != expected) return 2
+        }
+        if (zone.offset_at(timestamp.from_unix_seconds(-2)).seconds != -60) return 3
+        if (zone.offset_at(timestamp.from_unix_seconds(-2, 1)).seconds != 1) return 4
+        if (zone.offset_at(timestamp.from_unix_seconds(-1, 999999998)).seconds != 1) return 5
+        if (zone.offset_at(timestamp.from_unix_seconds(-1, 999999999)).seconds != 2) return 6
+    }
+    zone.transition(timestamp.from_unix_seconds(1, 5), utc_offset(-120))
+    if (zone.offset_at(timestamp.from_unix_seconds(1, 4)).seconds != 33) return 7
+    if (zone.offset_at(timestamp.from_unix_seconds(1, 5)).seconds != -120) return 8
+    if (zone.offset_at(timestamp.from_unix_seconds(2)).seconds != -120) return 9
+    try { zone.transition(timestamp.from_unix_seconds(1, 5), utc_offset(10)); return 10 } catch (calendar_error.invalid_transition) {}
+    return 0
+}
+""")

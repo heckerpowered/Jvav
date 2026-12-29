@@ -1,35 +1,72 @@
 namespace std.io
 
 import std.time
+import std.runtime
+import std.memory
+import std.format.integer
+import std.detail.string_storage
 
 // Emit fractional digits from the most significant place, stopping at the last nonzero digit.
-private unsafe fun print_fraction<Output>(channel: value Output, remainder: uint64, scale: uint64): bool
+private unsafe inline fun print_fraction<Output>(channel: value Output, remainder: uint64, scale: uint64): bool
     unsafe requires __exclusive(channel) {
     if (remainder == 0) return true
     if (!print_value_nolock(channel, '.' as char8)) return false
     var value = remainder
-    var place = scale
     while (value != 0) {
-        place /= 10
-        if (!print_value_nolock(channel, ('0' + (value / place) as int) as char8)) return false
-        value %= place
+        value *= 10
+        if (!print_value_nolock(channel, ('0' + (value / scale) as int) as char8)) return false
+        value %= scale
     }
     return true
 }
 
+// Count the decimal point and significant fractional places. The leading
+// zeros after the point stay visible, unlike trailing zeros.
+private inline fun fraction_bytes(remainder: uint64, places: usize): usize {
+    if (remainder == 0) return 0
+    var value = remainder
+    var count = places + 1
+    while (value % 10 == 0) {
+        value /= 10
+        count -= 1
+    }
+    return count
+}
+
+private inline fun duration_magnitude(ns: int64): uint64 = ns < 0 ? (-(ns + 1)) as uint64 + 1 : ns as uint64
+
+inline fun __print_value_size<duration>(item: view duration): usize {
+    val ns = item.nanoseconds
+    val n = duration_magnitude(ns)
+    val sign: usize = ns < 0 ? 1 : 0
+    if (n >= 1000000000) return sign + __print_value_size(n / 1000000000) + fraction_bytes(n % 1000000000, 9) + 1
+    if (n >= 1000000) return sign + __print_value_size(n / 1000000) + fraction_bytes(n % 1000000, 6) + 2
+    if (n >= 1000) return sign + __print_value_size(n / 1000) + fraction_bytes(n % 1000, 3) + 3
+    return sign + __print_value_size(n) + 2
+}
+
+inline fun __print_value_size<timestamp>(item: view timestamp): usize {
+    val unix = item.unix_seconds
+    if (unix < -62135596800 || unix >= 253402300800) return 8 + __print_value_size(unix) + __print_value_size(item.nanosecond)
+    return 20 + fraction_bytes(item.nanosecond as uint64, 9)
+}
+
 /** Print a signed interval exactly in seconds, milliseconds, microseconds or nanoseconds. */
-unsafe fun print_value_nolock<Output, duration>(channel: value Output, item: duration): bool
+unsafe inline fun print_value_nolock<Output, duration>(channel: value Output, item: duration): bool
     unsafe requires __exclusive(channel) {
     val ns = item.nanoseconds
     if (ns < 0 && !print_value_nolock(channel, '-' as char8)) return false
-    val size = ns < 0 ? (-(ns + 1)) as uint64 + 1 : ns as uint64
+    val size = duration_magnitude(ns)
+    if (size >= 1000000000) {
+        return print_value_nolock(channel, size / 1000000000) &&
+            print_fraction(channel, size % 1000000000, 1000000000) &&
+            print_value_nolock(channel, 's' as char8)
+    }
     var scale: uint64 = 1
-    if (size >= 1000000000) scale = 1000000000
-    else if (size >= 1000000) scale = 1000000
+    if (size >= 1000000) scale = 1000000
     else if (size >= 1000) scale = 1000
     if (!print_value_nolock(channel, size / scale)) return false
     if (!print_fraction(channel, size % scale, scale)) return false
-    if (scale == 1000000000) return print_value_nolock(channel, 's' as char8)
     if (scale == 1000000) return print_value_nolock(channel, string_view("ms"))
     if (scale == 1000) return print_value_nolock(channel, string_view("µs"))
     return print_value_nolock(channel, string_view("ns"))
@@ -77,4 +114,50 @@ unsafe fun print_value_nolock<Output, timestamp>(channel: value Output, item: ti
         print_value_nolock(channel, ':' as char8) && print_pair(channel, clock / 60 % 60) &&
         print_value_nolock(channel, ':' as char8) && print_pair(channel, clock % 60) &&
         print_fraction(channel, item.nanosecond as uint64, 1000000000) && print_value_nolock(channel, 'Z' as char8)
+}
+
+// The chosen scale never exceeds the magnitude of a nonzero value.
+// The integer part therefore always carries the sign, even for int64.min_value.
+private forceinline fun interval_text(whole: int64, part: uint32, places: usize, unit: string_view): string {
+    var remainder = part
+    var decimals = places
+    if (remainder == 0) decimals = 0
+    else {
+        while (remainder % 10 == 0) {
+            remainder /= 10
+            decimals -= 1
+        }
+    }
+    val value = dec(whole)
+    val digits = formatted_size(value)
+    val prefix = decimals == 0 ? digits : digits + 1 + decimals
+    val count = prefix + unit.size()
+    var text = ""
+    unsafe {
+        val data = allocate_string_storage(count, &text)
+        val output = span<byte>(data, count)
+        if (!format_into(output.subspan(0, digits), value, 0, true)) fastfail()
+        if (decimals != 0) {
+            output[digits] = '.' as byte
+            var end = prefix
+            while (end > digits + 1) {
+                end -= 1
+                output[end] = ('0' + (remainder % 10) as int) as byte
+                remainder /= 10
+            }
+        }
+        copy_string_fragment(&output[prefix], unit.as_bytes().data, unit.size())
+    }
+    return text
+}
+
+/** Formats an interval exactly, choosing the largest unit that leaves a nonzero integer part. Zero prints as `0ns`. */
+inline fun format<duration>(item: duration): string {
+    val ns = item.nanoseconds
+    // Keep the very common whole-second case free of fractional formatting.
+    if (ns != 0 && ns % 1000000000 == 0) return interval_text(ns / 1000000000, 0, 0, "s")
+    if (ns >= 1000000000 || ns <= -1000000000) return interval_text(ns / 1000000000, duration_magnitude(ns % 1000000000) as uint32, 9, "s")
+    if (ns >= 1000000 || ns <= -1000000) return interval_text(ns / 1000000, duration_magnitude(ns % 1000000) as uint32, 6, "ms")
+    if (ns >= 1000 || ns <= -1000) return interval_text(ns / 1000, duration_magnitude(ns % 1000) as uint32, 3, "µs")
+    return interval_text(ns, 0, 0, "ns")
 }

@@ -8,7 +8,7 @@ class stopwatch {
 
     static fun start_new(): stopwatch {
         val watch = stopwatch()
-        watch.start()
+        watch.started = instant.now()
         return watch
     }
 
