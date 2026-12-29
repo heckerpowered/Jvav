@@ -69,6 +69,11 @@ fun udp_readable(handle: uintptr, timeout_ms: int): bool {
     unsafe { return WSAPoll(&fd, 1, timeout_ms) > 0 && (fd.revents as int & POLLRDNORM) != 0 }
 }
 
+fun udp_wait_pair(first: uintptr, second: uintptr, timeout_ms: int) {
+    var sockets: WSAPOLLFD[2] = {WSAPOLLFD(first, POLLRDNORM, 0), WSAPOLLFD(second, POLLRDNORM, 0)}
+    unsafe { discard WSAPoll(&sockets[0], 2, timeout_ms) }
+}
+
 unsafe fun udp_prevent_fragmentation(fd: uintptr, ipv6: bool): bool {
     var enabled = 1
     unsafe {
@@ -118,6 +123,30 @@ class udp_ecn_receiver(private val read: LPFN_WSARECVMSG) {
     }
 }
 
-// Winsock needs an event handle. A blocking UDP endpoint cannot be
-// registered as a TCP-style overlapped read. Use the timer fallback.
-fun udp_subscribe(handle: uintptr): socket_watch? = null
+// The scheduler watches the event handle. Undo WSAEventSelect before
+// restoring blocking mode, even when cancellation wins the race.
+private fun release_event(handle: uintptr, event: uintptr) {
+    var disabled: uint32 = 0
+    unsafe {
+        discard WSAEventSelect(handle, 0, 0)
+        discard ioctlsocket(handle, FIONBIO, &disabled)
+        discard WSACloseEvent(event)
+    }
+}
+
+fun udp_subscribe(handle: uintptr): udp_interest? {
+    val event = unsafe WSACreateEvent()
+    if (event == 0) return null
+    if ((unsafe WSAEventSelect(handle, event, 1 << FD_READ_BIT)) != 0) {
+        unsafe { discard WSACloseEvent(event) }
+        return null
+    }
+    val watch = subscribe_socket(event, writing: false)
+    if (watch == null) {
+        release_event(handle, event)
+        return null
+    }
+    return udp_interest(watch!!, event)
+}
+
+fun udp_unsubscribe(handle: uintptr, interest: udp_interest) { release_event(handle, interest.native_event) }

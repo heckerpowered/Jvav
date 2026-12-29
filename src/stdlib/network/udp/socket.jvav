@@ -3,18 +3,34 @@ namespace std.network.udp
 
 import std.concurrency.async
 import std.concurrency.completion
+import std.collections
+import std.time
+import std.network.udp.detail
 import std.network.interfaces.detail
 import std.network.sockets.detail
 import std.memory
 import std.memory.buffer
 import std.network
+import std.network.ip6.detail
 import std.network.tcp.device
 import std.cryptography
 
 /** A zero-byte datagram is valid. Ignore the sender when error is nonzero.
  * With enable_ecn(), ecn is 0 for Not-ECT, 1 for ECT(1), 2 for ECT(0)
- * and 3 for CE. A value of -1 means no marking information was received. */
-class udp_datagram(val address: string, val port: int, val bytes: usize, val truncated: bool, val error: int, val ecn: int = -1)
+ * and 3 for CE. A value of -1 means no marking information was received.
+ * timestamp is kernel wall time on POSIX. Winsock supplies native clock ticks
+ * in timestamp_ticks. dropped_packets is a socket-wide cumulative uint32
+ * counter, subject to wrap. Missing ancillary data yields null. */
+class udp_datagram(val address: string, val port: int, val bytes: usize, val truncated: bool, val error: int, val ecn: int = -1, val timestamp: timestamp? = null, val timestamp_ticks: uint64? = null, val dropped_packets: uint32? = null)
+
+/** One outgoing payload. A configured segment_size may split it into several datagrams. */
+class udp_packet(val endpoint: ip_endpoint, val data: byte[])
+
+/** count is the number of completed input entries, even if error is nonzero. */
+struct udp_send_result(val count: usize, val error: int)
+
+/** Entry i describes the packet copied into buffer i. The prefix remains usable after an error. */
+class udp_receive_result(val datagrams: vector<udp_datagram>, val error: int)
 
 /** Blocking UDP endpoint. Copies share one socket. The last reference closes it. */
 class udp_socket {
@@ -22,6 +38,7 @@ class udp_socket {
     private val ipv6: bool
     private val bound_index: int
     private mut var feedback: udp_ecn_receiver? = null
+    private mut var metadata = false
     val port: int
     val error: int
 
@@ -35,6 +52,27 @@ class udp_socket {
 
     ~udp_socket() { discard this.close() }
 
+    /** Persistent IPv6 options affect all aliases of this socket. */
+    fun set_ipv6(item: ipv6_control) { set_sticky(this.handle, item) }
+    fun get_ipv6(field: ipv6_field): ipv6_control = get_sticky(this.handle, field)
+    /** Current path MTU in bytes for a connected socket. */
+    val path_mtu: uint32 get() = current_path_mtu(this.handle)
+
+    /** Request metadata on subsequent receives. Packets already queued may lack the field. */
+    fun receive_ipv6(field: ipv6_field, enabled: bool = true) { receive_field(this.handle, field, enabled) }
+    fun receiving_ipv6(field: ipv6_field): bool = receiving_field(this.handle, field)
+    /** Returns the payload and ordered control records from one receive, with independent truncation flags. */
+    fun receive_message_from(capacity: usize = 65535, control_capacity: usize = 16384): ipv6_message = receive_message(this.handle, capacity, control_capacity)
+
+    /** Associate a peer for the host's path MTU query and connected datagram semantics. */
+    fun connect(peer: ip_endpoint) { connect_peer(this.handle, peer) }
+
+    /** Send to the connected peer without supplying a second destination. */
+    nodiscard fun send(data: span<view byte>, controls: ipv6_controls = ipv6_controls()): int = send_message(this.handle, null, data, controls)
+
+    /** Control values override sticky settings only for this datagram. Returns zero or a native error. */
+    nodiscard fun send_to(endpoint: ip_endpoint, data: span<view byte>, controls: ipv6_controls): int = send_message(this.handle, endpoint, data, controls)
+
     /** Wait at most timeout_ms milliseconds for a datagram. A readable
      * indication belongs to the single consumer of this socket. */
     fun readable(timeout_ms: int): bool {
@@ -42,20 +80,73 @@ class udp_socket {
         return udp_readable(this.handle, timeout_ms)
     }
 
+    friend(std.network.quic_receive) private fun wait_pair(other: udp_socket, timeout_ms: int) {
+        udp_wait_pair(this.handle, other.handle, timeout_ms)
+    }
+
     // kqueue has one read filter per descriptor. Multiplexed streams must
     // share a single registration, including when one of them times out.
-    friend(wait_incoming) private mut var incoming: socket_watch? = null
+    private mut var incoming: udp_interest? = null
 
-    friend(std.network.serve_h3, std.network.h3_ready, std.network.dial_h3, std.network.h3_request_stream) private fun wait_datagram(stop: cancellation_token? = null): awaitable<void> = wait_incoming(this, this.handle, stop)
+    friend(std.network.serve_h3, std.network.quic_connection, std.network.quic_dispatch) private fun wait_datagram(stop: cancellation_token? = null, deadline: instant? = null, other: udp_socket? = null): awaitable<void> = wait_incoming(this, stop, deadline, other)
 
-    friend(wait_incoming) private fun release_watch() {
-        val watch = this.incoming ?: return
+    friend(wait_incoming) private fun subscribe(): udp_interest? {
+        if (this.incoming == null) this.incoming = udp_subscribe(this.handle)
+        return this.incoming
+    }
+
+    friend(std.network.answer_h3, std.network.h3_cached, std.network.quic_dispatch) private fun wake_reader() { this.release_watch() }
+
+    friend(wait_incoming) private fun release_watch(expected: udp_interest? = null) {
+        val interest = this.incoming ?: return
+        if (expected != null && expected != interest) return
         this.incoming = null
-        withdraw_socket(watch)
-        watch.event.set()
+        withdraw_socket(interest.watch)
+        udp_unsubscribe(this.handle, interest)
+        interest.watch.event.set()
     }
 
     fun is_open(): bool = this.handle != ~(0 as uintptr)
+
+    /** Payload bytes per outgoing datagram. Zero disables segmentation.
+     * Unsupported options throw. The setting applies to every alias of this socket. */
+    mut var segment_size: int
+        get() = udp_segment_size(this.handle)
+        set(bytes) {
+            if (bytes < 0 || bytes > 65535) throw network_error.invalid_socket_option
+            set_udp_segment_size(this.handle, bytes)
+        }
+
+    /** Request kernel timestamps before packets arrive. False means unavailable or refused. */
+    fun enable_timestamps(): bool {
+        if (!this.is_open() || !udp_timestamps(this.handle)) return false
+        this.metadata = true
+        return true
+    }
+
+    /** Request receive queue overflow counts on systems that report them. */
+    fun enable_drop_count(): bool {
+        if (!this.is_open() || !udp_drop_count(this.handle)) return false
+        this.metadata = true
+        return true
+    }
+
+    /** Send entries in order until the first error. Retry only the unsent suffix. */
+    nodiscard fun send_batch(packets: vector<udp_packet>): udp_send_result {
+        if (packets.empty()) return udp_send_result(0, 0)
+        if (!this.is_open()) return udp_send_result(0, -1)
+        return udp_send_batch(this, this.handle, packets)
+    }
+
+    /** Wait for one datagram, then drain available datagrams into distinct buffers.
+     * Supply one buffer per packet and serialize receives on this socket. */
+    nodiscard fun receive_batch(buffers: vector<byte[]>): udp_receive_result {
+        val packets = vector<udp_datagram>()
+        if (buffers.empty()) return udp_receive_result(packets, 0)
+        if (!this.is_open()) return udp_receive_result(packets, -1)
+        packets.reserve(buffers.size())
+        return udp_receive_batch(this, this.handle, buffers, packets)
+    }
 
     /** Local address and assigned port, or null when unavailable. */
     val local_endpoint: ip_endpoint? get() = socket_endpoint(this.handle, false)
@@ -81,7 +172,7 @@ class udp_socket {
         get() = get_integer(this.handle, socket_options, receive_buffer_option)
         set(bytes) { set_buffer_size(this.handle, receive_buffer_option, bytes) }
 
-    /** Unicast IPv4 TTL or IPv6 hop limit. Assign values from 1 through 255. */
+    /** IPv4 TTL 1..255 or IPv6 unicast hop limit 0..255. IPv6 also accepts -1 to restore the system default. */
     mut var ttl: int
         get() = get_hops(this.handle, this.ipv6)
         set(limit) { set_hops(this.handle, this.ipv6, limit) }
@@ -107,14 +198,42 @@ class udp_socket {
             else set_integer(this.handle, ipv4_options, ipv4_multicast_if, adapter)
         }
 
-    /** Join a group on the requested interface, the bound one, or the system default. */
-    nodiscard fun join_group(group: ip_address, via: network_interface? = null): bool = this.change_membership(group, via, true)
-    /** Use the same group and interface as the corresponding join. Closing releases all memberships. */
-    nodiscard fun leave_group(group: ip_address, via: network_interface? = null): bool = this.change_membership(group, via, false)
+    /** Exact outgoing IPv4 multicast address. Null restores the bound or default interface. */
+    mut var multicast_address: ip_address?
+        get {
+            if (this.ipv6) throw network_error.invalid_socket_option
+            return outgoing_ipv4(this.handle)
+        }
+        set(local) {
+            if (this.ipv6) throw network_error.invalid_socket_option
+            if (local == null) {
+                this.multicast_interface = null
+                return
+            }
+            val adapter = multicast_ipv4(this.bound_index, local!!) ?: throw network_error.invalid_socket_option
+            set_integer(this.handle, ipv4_options, ipv4_multicast_if, adapter)
+        }
 
-    private fun change_membership(group: ip_address, via: network_interface?, join: bool): bool {
+    /** Join a group on the requested interface, the bound one, or the system default. */
+    nodiscard fun join_group(group: ip_address, via: network_interface? = null): bool = this.change_membership(group, via, null, true)
+    /** Select one local IPv4 address on a multi-address interface. */
+    nodiscard fun join_group(group: ip_address, local: ip_address): bool = this.change_membership(group, null, local, true)
+    /** Use the same group and interface as the corresponding join. Closing releases all memberships. */
+    nodiscard fun leave_group(group: ip_address, via: network_interface? = null): bool = this.change_membership(group, via, null, false)
+    nodiscard fun leave_group(group: ip_address, local: ip_address): bool = this.change_membership(group, null, local, false)
+
+    private fun change_membership(group: ip_address, via: network_interface?, local: ip_address?, join: bool): bool {
         if (!this.is_open() || !group.is_multicast() || group.is_ipv6() != this.ipv6) return false
-        val adapter = multicast_adapter(this.ipv6, this.bound_index, via) ?: return false
+        if (local != null) {
+            if (this.ipv6) return false
+            val address = multicast_ipv4(this.bound_index, local!!) ?: return false
+            return change_group(this.handle, group, address, join)
+        }
+        var adapter = multicast_adapter(this.ipv6, this.bound_index, via) ?: return false
+        if (group.scope_id != 0) {
+            if (!this.ipv6 || (adapter != 0 && adapter as uint32 != group.scope_id)) return false
+            adapter = group.scope_id as int
+        }
         return change_group(this.handle, group, adapter, join)
     }
 
@@ -142,13 +261,16 @@ class udp_socket {
     /** Port zero requests an available port. A failed interface selection returns a closed socket with nonzero error. */
     static fun bind(address: ip_address, port: int, via: network_interface? = null): udp_socket {
         var peer: byte[28] = {}
-        val length = __ip_endpoint(address.packed.bytes, port, span<byte>(peer))
+        val length = __ip_endpoint(address.packed.bytes, port, span<byte>(peer), address.scope_id)
         return udp_socket.open(span<byte>(peer), length, selected_index(via, length == 28, address))
     }
 
     /** Binds a numeric IPv4 or IPv6 address. Pass port zero to let the system select it. */
     static fun bind(address: string_view, port: int, via: network_interface? = null): udp_socket {
-        if (via != null) return udp_socket.bind(ip_address(numeric_address(address)), port, via)
+        if (via != null) {
+            val local = (try? ip_address.parse(address)) ?: return udp_socket(uintptr.max_value, 0, -1)
+            return udp_socket.bind(local, port, via)
+        }
         var peer: byte[28] = {}
         val length = __ip_endpoint(address, port, span<byte>(peer))
         return udp_socket.open(span<byte>(peer), length, 0)
@@ -167,7 +289,7 @@ class udp_socket {
     nodiscard fun send_to(endpoint: ip_endpoint, data: span<view byte>): int {
         if (!this.is_open() || endpoint.port == 0 || data.length > 65535) return -1
         var peer: byte[28] = {}
-        val length = __ip_endpoint(endpoint.address.packed.bytes, endpoint.port, span<byte>(peer))
+        val length = __ip_endpoint(endpoint.address.packed.bytes, endpoint.port, span<byte>(peer), endpoint.address.scope_id)
         return this.send(span<byte>(peer), length, data)
     }
 
@@ -185,7 +307,7 @@ class udp_socket {
     nodiscard fun send_ect0_to(endpoint: ip_endpoint, data: span<view byte>): int {
         if (!this.is_open() || endpoint.port == 0 || data.length > 65535) return -1
         var peer: byte[28] = {}
-        val length = __ip_endpoint(endpoint.address.packed.bytes, endpoint.port, span<byte>(peer))
+        val length = __ip_endpoint(endpoint.address.packed.bytes, endpoint.port, span<byte>(peer), endpoint.address.scope_id)
         return this.send(span<byte>(peer), length, data, true)
     }
 
@@ -212,6 +334,7 @@ class udp_socket {
     /** Consumes one datagram, copying only the prefix that fits. */
     nodiscard fun receive_from(dst: span<byte>): udp_datagram {
         if (!this.is_open()) return udp_datagram("", 0, 0, false, -1)
+        if (this.metadata) return udp_with_metadata(this.handle, dst)
         // One extra byte distinguishes exact fits from truncated messages, even on Darwin.
         val capacity: usize = dst.length >= 65535 ? 65535 : dst.length + 1
         val packet = byte[](capacity)
@@ -228,7 +351,8 @@ class udp_socket {
         val remote = span<view byte>(peer)
         var address = remote.subspan(4, 4)
         if (size == 28) address = remote.subspan(8, 16)
-        val host = ip_address(copy_of(address)).to_string()
+        val scope = size == 28 ? __ipv6_scope(remote) : 0 as uint32
+        val host = ip_address(copy_of(address), scope).to_string()
         val port = peer[2] as int * 256 + peer[3] as int
         val truncated = n as usize > dst.length
         val copied = truncated ? dst.length : n as usize
@@ -248,24 +372,25 @@ class udp_socket {
     }
 }
 
-private async fun wait_incoming(socket: udp_socket, handle: uintptr, stop: cancellation_token?) {
-    var pending = socket.incoming
-    val first = pending == null
-    if (first) {
-        pending = udp_subscribe(handle)
-        if (pending == null) {
-            await sleep(2)
-            return
+class udp_interest(val watch: socket_watch, val native_event: uintptr = 0)
+
+private async fun wait_incoming(socket: udp_socket, stop: cancellation_token?, deadline: instant?, other: udp_socket?) {
+    val interest = socket.subscribe() ?: throw network_error.read_failed
+    val signal = interest.watch.event.wait()
+    if (other != null) {
+        val peer = other!!.subscribe()
+        if (peer == null) {
+            socket.release_watch(interest)
+            throw network_error.read_failed
         }
-        socket.incoming = pending
-    }
-    val watch = pending!!
-    // Active connections still need the recovery timer. An empty server
-    // has no protocol deadline and wakes only on input or shutdown.
-    if (!first) await watch.event.wait()
-    else if (stop != null) discard await when_any(watch.event.wait(), stop.wait())
-    else try? await wait_for(watch.event.wait(), 2)
-    // Any waiter may be the first to resume. Retire this registration
-    // before polling again. A later arrival can already have its own.
-    if (socket.incoming != null && socket.incoming!!.key == watch.key) socket.release_watch()
+        val packet = when_any(signal, peer!!.watch.event.wait())
+        if (deadline != null) discard try? await wait_until(packet, deadline!!, stop)
+        else if (stop != null) discard await when_any(packet, stop.wait())
+        else discard await packet
+        other!!.release_watch(peer)
+    } else if (deadline != null) try? await wait_until(signal, deadline!!, stop)
+    else if (stop != null) discard await when_any(signal, stop.wait())
+    else await signal
+    // Wake all multiplexed readers. A later arrival may own a new registration.
+    socket.release_watch(interest)
 }

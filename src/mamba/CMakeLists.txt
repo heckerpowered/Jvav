@@ -153,6 +153,7 @@ foreach(module IN ITEMS
     network/stream network/client network/server network/http network/http_pool network/hpack network/http_fields network/http2 network/qpack network/quic_packet network/quic_session network/quic_tls network/quic_stream network/quic_mtu network/quic_ecn network/quic_recovery network/quic_negotiation network/quic_path network/quic network/http3 network/alt_svc network/http_transport network/http_stream network/response network/http_server network/router
     network/tls/record network/tls/handshake network/tls/hello network/tls/retry network/tls/authentication
     network/tls/state network/tls/exchange network/tls/traffic
+    network/udp/batch network/udp/batch_posix network/udp/batch_linux network/udp/batch_darwin network/udp/batch_windows
     network/udp/socket network/udp/control network/udp/posix network/udp/darwin network/udp/linux network/udp/windows network/websocket/handshake network/websocket/client
     network/grpc network/protocol_stream network/ftp network/smtp network/mqtt
     concurrency/named_mutex concurrency/named_mutex_posix concurrency/named_mutex_darwin concurrency/named_mutex_linux concurrency/named_mutex_linux_x86_64 concurrency/named_mutex_linux_arm64 concurrency/named_mutex_windows

@@ -71,6 +71,11 @@ fun udp_readable(handle: uintptr, timeout_ms: int): bool {
     unsafe { return poll(&fd, 1, timeout_ms) > 0 && (fd.revents as int & POLLIN) != 0 }
 }
 
+fun udp_wait_pair(first: uintptr, second: uintptr, timeout_ms: int) {
+    var sockets: pollfd[2] = {pollfd(first as int, 1, 0), pollfd(second as int, 1, 0)}
+    unsafe { discard poll(&sockets[0], 2, timeout_ms) }
+}
+
 unsafe fun udp_prevent_fragmentation(fd: uintptr, ipv6: bool): bool {
     var value = no_fragment_value
     unsafe {
@@ -114,4 +119,9 @@ class udp_ecn_receiver {
     }
 }
 
-fun udp_subscribe(handle: uintptr): socket_watch? = subscribe_socket(handle, false)
+fun udp_subscribe(handle: uintptr): udp_interest? {
+    val watch = subscribe_socket(handle, writing: false) ?: return null
+    return udp_interest(watch)
+}
+
+fun udp_unsubscribe(handle: uintptr, interest: udp_interest) {}
