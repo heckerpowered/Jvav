@@ -109,7 +109,7 @@ namespace jvav {
     // Capture stdout without invoking a shell. Replace inherited variables with
     // the given prefix in the child only.
     std::string command_output(const fs::path& executable, const strings& args, const fs::path& cwd, std::string_view prefix, const strings& variables);
-    json::object compiler_report(const strings& args, const fs::path& cwd, bool debug = false, bool link = false);
+    json::object compiler_report(const strings& args, const fs::path& cwd, bool report_optimizations = false, bool external_link = false);
     std::string output_flag(std::string_view format);
     constexpr bool managed_output(std::string_view format) {
         return format == "jvm" || format == "msil" || format == "wasm";

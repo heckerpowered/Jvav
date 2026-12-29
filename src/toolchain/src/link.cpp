@@ -1,5 +1,7 @@
 #include "toolchain.h"
+#include <build_display.h>
 
+#include <algorithm>
 #include <regex>
 
 namespace jvav {
@@ -22,15 +24,16 @@ namespace jvav {
         constexpr auto driver = "cc";
 #endif
 #endif
-#if defined(__linux__) || defined(__APPLE__)
-        constexpr bool request_libraries = true;
-#else
-        constexpr bool request_libraries = false;
-#endif
+        build_display display;
+        const auto mode = std::ranges::find_if(command, [](const auto& arg) { return arg.starts_with("--progress="); });
+        display.plain = mode != command.end() && *mode == "--progress=plain";
+        const bool show = display.plain || mode == command.end() || *mode == "--progress=compact";
         auto object = output.parent_path() / object_name;
         if (object == output) object = output.parent_path() / "input.o";
         command.insert(command.end(), {"-c", "-o", utf8(object)});
-        auto result = compiler_report(command, root, editor && debug, request_libraries);
+        const bool report_optimizations = editor && debug;
+        constexpr bool external_link = true;
+        auto result = compiler_report(command, root, report_optimizations, external_link);
         strings link{utf8(object), "-o", utf8(output)};
 #ifdef _WIN32
         if (debug) link.push_back("-Wl,/DEBUG");
@@ -59,10 +62,22 @@ namespace jvav {
             }
         }
 #endif
-        invoke(path_from(linker.empty() ? driver : linker), link, root);
+        int point = 96;
+        try {
+            if (show) display.report(point, "LINKING");
+            invoke(path_from(linker.empty() ? driver : linker), link, root);
 #ifdef __APPLE__
-        if (debug) invoke("/usr/bin/dsymutil", {utf8(output), "-o", utf8(output) + ".dSYM"}, root);
+            if (debug) {
+                point = 99;
+                if (show) display.report(point, "DEBUG INFO");
+                invoke("/usr/bin/dsymutil", {utf8(output), "-o", utf8(output) + ".dSYM"}, root);
+            }
 #endif
+        } catch (...) {
+            if (show) display.report(point, "FAILED");
+            throw;
+        }
+        if (show) display.report(100, "BUILT");
         return result;
     }
 }

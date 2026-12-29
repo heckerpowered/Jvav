@@ -69,7 +69,7 @@ namespace jvav {
             const auto key = arg.substr(0, equal);
             std::string value;
             const bool language_option = key == "--locale" || key == "--language-pack";
-            if (mode == invocation::script && !language_option && arg != "--wasm") {
+            if (mode == invocation::script && !language_option && key != "--progress" && arg != "--wasm") {
                 if (arg != "--version") throw usage_error(message(msg::unknown_option, key));
                 result.command = "version";
                 return result;
@@ -78,6 +78,9 @@ namespace jvav {
                 if (equal != arg.npos) value = arg.substr(equal + 1);
                 else if (++i < argc && !std::string_view(argv[i]).starts_with("--")) value = argv[i];
                 if (value.empty()) throw usage_error(message(msg::missing_language, key));
+                if (key == "--progress" && value != "compact" && value != "plain" && value != "full" &&
+                    value != "replay" && value != "off")
+                    throw usage_error(message(msg::unknown_option, "--progress=" + value));
                 if (language_option) {
                     selected.select(key, std::move(value));
                     continue;

@@ -1,6 +1,7 @@
 #include "projects.h"
 
 #include <project_target.h>
+#include <build_display.h>
 #include <algorithm>
 #include <future>
 #include <boost/nowide/iostream.hpp>
@@ -119,6 +120,29 @@ fun main(): int {
             return {};
         }
 
+        void publish_debug_symbols(const fs::path& output, const fs::path& staging, const fs::path& directory) {
+            auto pdb = output;
+            pdb.replace_extension(".pdb");
+            for (const auto& symbols : {path_from(utf8(output) + ".dSYM"), pdb}) {
+                if (symbols == output || !fs::exists(symbols)) continue;
+                const auto destination = directory / symbols.filename();
+                if (!fs::is_directory(destination) || fs::is_symlink(destination)) {
+                    fs::rename(symbols, destination);
+                    continue;
+                }
+                // A nonempty macOS dSYM bundle cannot be replaced in one rename.
+                temporary_directory previous(staging);
+                const auto backup = previous.path() / symbols.filename();
+                fs::rename(destination, backup);
+                try {
+                    fs::rename(symbols, destination);
+                } catch (...) {
+                    fs::rename(backup, destination);
+                    throw;
+                }
+            }
+        }
+
         fs::path emit(const helicopter::resolution& graph, strings command, const arguments& args) {
             const auto& project = graph.root;
             const auto& options = graph.build;
@@ -127,17 +151,21 @@ fun main(): int {
             const bool library = product == "library";
             const bool mixed = project.description.at("mixed").as_bool();
             const bool editor = args.has("--launch");
-            if ((editor || args.command == "run") && (managed_output(options.emit) || (!options.target.empty() && options.target != mamba::host_project_target.name())))
-                throw error(message(msg::lakers_target_launch));
-            if (library && (editor || args.command == "run"))
-                throw error(message(msg::lakers_library));
+            const bool launch = editor || args.command == "run";
+            if (launch) {
+                if (managed_output(options.emit) || (!options.target.empty() && options.target != mamba::host_project_target.name()))
+                    throw error(message(msg::lakers_target_launch));
+                if (library) throw error(message(msg::lakers_library));
+            }
+
             const auto default_kind = library ? "object" : product == "driver" ? "driver" : "executable";
             const auto kind = options.emit.empty() ? default_kind : options.emit;
             const auto* signing = project.description.if_contains("testSign");
-            const bool configured = signing && signing->as_bool();
-            if (configured && product != "driver" && kind != "driver") throw error(message(msg::lakers_sign_driver));
-            const bool sign = kind == "driver" && (args.has("--test-sign") || configured);
+            const bool project_test_sign = signing && signing->as_bool();
+            if (project_test_sign && product != "driver" && kind != "driver") throw error(message(msg::lakers_sign_driver));
+            const bool sign = kind == "driver" && (args.has("--test-sign") || project_test_sign);
             if (mixed && kind != "executable") throw error(message(msg::lakers_mixed));
+
             const auto os = mamba::native_project_target(options.target).os;
             const auto subsystem = kind == "executable" ? application_subsystem(project, args) : std::string{};
             if (!subsystem.empty() && (os != "windows" || mixed || !mamba::valid_windows_subsystem(subsystem)))
@@ -147,7 +175,8 @@ fun main(): int {
             const auto name = path_from(project.name + suffix(kind, os));
             if (name.empty() || name.has_parent_path() || name == "." || name == "..") throw error(message(msg::lakers_output_name));
             const bool direct = !options.target.empty() && kind == "executable" && !mixed;
-            const bool debug = kind != "driver" && !options.release && !args.has("--no-debug") && !(direct && (os == "windows" || os == "uefi"));
+            const bool debug = kind != "driver" && !options.release && !args.has("--no-debug") &&
+                !(direct && (os == "windows" || os == "uefi"));
             if (!managed_output(kind)) {
                 command.push_back(options.release ? "-O2" : "-O0");
                 if (debug) command.push_back("-g");
@@ -170,28 +199,11 @@ fun main(): int {
 
             if (sign) test_sign_driver(root, output);
             graph.stage_runtimes(stage.path());
-            auto pdb = output;
-            pdb.replace_extension(".pdb");
-            for (const auto& symbols : {path_from(utf8(output) + ".dSYM"), pdb}) {
-                if (symbols == output || !fs::exists(symbols)) continue;
-                const auto destination = directory / symbols.filename();
-                if (!fs::is_directory(destination) || fs::is_symlink(destination)) {
-                    fs::rename(symbols, destination);
-                    continue;
-                }
-                // A nonempty macOS dSYM bundle cannot be replaced in one rename.
-                temporary_directory previous(stage.path());
-                const auto backup = previous.path() / symbols.filename();
-                fs::rename(destination, backup);
-                try {
-                    fs::rename(symbols, destination);
-                } catch (...) {
-                    fs::rename(backup, destination);
-                    throw;
-                }
-            }
+            publish_debug_symbols(output, stage.path(), directory);
+
             for (const auto& [library, file] : graph.runtimes)
                 fs::rename(stage.path() / library, directory / library);
+
             if (kind == "driver") publish_driver(output, program, sign);
             else fs::rename(output, program);
             if (editor) {
@@ -323,16 +335,44 @@ fun main(): int {
         }
 
         void compile_inputs(std::vector<executable_input>& inputs, const arguments& args,
-                            const fs::path& stage, const json::object& previous) {
+                            const fs::path& stage, const json::object& previous, build_display* display) {
             const bool check = args.command == "check";
             std::vector<std::future<void>> jobs;
+            std::vector<std::string> names;
+            std::size_t finished = 0;
+            auto join = [&] {
+                if (jobs.empty()) return;
+                // One batch owns the terminal. Child diagnostics can arrive
+                // at any time, so never move the cursor over their output.
+                if (display) {
+                    const auto deadline = display->plain ? build_display::clock::now() :
+                        display->start + build_display::delay;
+                    std::string active;
+                    for (std::size_t i = 0; i < jobs.size(); ++i) {
+                        if (jobs[i].wait_until(deadline) != std::future_status::ready)
+                            active += "> " + names[i] + '\n';
+                    }
+                    if (!active.empty())
+                        boost::nowide::cerr << display->header(static_cast<int>(90 * finished / inputs.size()), "COMPILING") + "\n" + active;
+                }
+                for (auto& job : jobs) job.get();
+                finished += jobs.size();
+                jobs.clear();
+                names.clear();
+            };
             for (auto& input : inputs) {
                 input.cached = !check && reusable(previous, stage.parent_path() / input.name, input.key);
-                if (input.cached) continue;
+                if (input.cached) {
+                    ++finished;
+                    continue;
+                }
+                names.push_back(input.name);
                 jobs.push_back(std::async(std::launch::async, [&, item = &input] {
                     std::optional<temporary_directory> temporary;
                     auto command = source_command(item->graph.root.root, item->graph.plan(), temporary);
                     item->graph.build.append_to(command);
+                    // Up to four independent compilers share stderr in this recipe.
+                    if (display || args.has("--progress")) command.push_back("--progress=off");
                     if (!check) {
                         append_cpu_features(command, args);
                         const auto subsystem = application_subsystem(item->graph.root, args);
@@ -341,12 +381,9 @@ fun main(): int {
                     }
                     invoke(compiler(), command, item->graph.root.root);
                 }));
-                if (jobs.size() == 4) {
-                    for (auto& job : jobs) job.get();
-                    jobs.clear();
-                }
+                if (jobs.size() == 4) join();
             }
-            for (auto& job : jobs) job.get();
+            join();
         }
 
         fs::path build_artifacts(const helicopter::resolution& graph, const arguments& args) {
@@ -369,8 +406,15 @@ fun main(): int {
                 if (!ec && data.is_object()) previous = std::move(data.as_object());
             }
 
-            compile_inputs(inputs, args, stage.path(), previous);
-            if (check) return {};
+            build_display display;
+            display.plain = args.get("--progress") == "plain";
+            const bool show = display.plain || (args.get("--progress") != "off" && display.resize());
+            compile_inputs(inputs, args, stage.path(), previous, show ? &display : nullptr);
+            if (check) {
+                if (show) display.report(100, "CHECKED");
+                return {};
+            }
+            if (show) display.report(90, "PACKAGING");
 
             std::string key = json::serialize(artifacts);
             for (const auto& input : inputs) {
@@ -403,6 +447,7 @@ fun main(): int {
             }
             if (fs::exists(generated)) fs::rename(generated, installed);
             if (previous != next && !args.has("--output-dir")) replace_file(state_file, json::serialize(next));
+            if (show) display.report(100, "BUILT");
             boost::nowide::cout << utf8(installed) << '\n';
             return installed;
         }
@@ -430,6 +475,7 @@ fun main(): int {
         std::optional<temporary_directory> temporary;
         auto command = source_command(root, graph.plan(), temporary);
         graph.build.append_to(command);
+        if (args.has("--progress")) command.push_back("--progress=" + args.get("--progress"));
         command.insert(command.end(), {"--test-manifest", utf8(manifest)});
         if (args.has("--list")) {
             invoke(compiler(), command, root);
@@ -473,6 +519,7 @@ fun main(): int {
         std::optional<temporary_directory> temporary;
         auto command = source_command(root, plan, temporary);
         graph.build.append_to(command);
+        if (args.has("--progress")) command.push_back("--progress=" + args.get("--progress"));
         if (args.command == "check") {
             invoke(compiler(), command, root);
             return {};

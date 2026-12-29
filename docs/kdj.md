@@ -125,6 +125,8 @@ fun main(): int {
 
 ## Build and run
 
+Lakers accepts `--progress=compact`, `--progress=plain`, `--progress=off`, `--progress=full` and `--progress=replay` on `build`, `check`, `run` and `test`. For a single script, place the option before the filename, as in `jvav --progress=off file.jvav`. The default [compact display](lexer.md#watching-the-pipeline) uses standard error. When Lakers links a host executable, the compiler hands progress over to the host linker and, on macOS debug builds, to debug symbol generation. Parallel artifact recipes share one list of active targets. Each product has its own compilation progress.
+
 The application template calls `context.executable` in `build.jvav`. Declare a library with `context.library` to produce a relocatable object by default.
 
 ```jvav

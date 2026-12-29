@@ -139,12 +139,13 @@ namespace jvav {
         return bytes;
     }
 
-    json::object compiler_report(const strings& args, const fs::path& cwd, bool debug, bool link) {
-        report_flag optimizations("MAMBA_DEBUG_OPTIMIZATIONS", debug);
+    json::object compiler_report(const strings& args, const fs::path& cwd, bool report_optimizations, bool external_link) {
+        report_flag optimizations("MAMBA_DEBUG_OPTIMIZATIONS", report_optimizations);
+        report_flag link_mode("MAMBA_EXTERNAL_LINK", external_link);
 #ifdef __APPLE__
-        report_flag frameworks("MAMBA_MACHO_FRAMEWORKS", link);
-#else
-        report_flag libraries("MAMBA_ELF_LIBRARIES", link);
+        report_flag frameworks("MAMBA_MACHO_FRAMEWORKS", external_link);
+#elif defined(__linux__)
+        report_flag libraries("MAMBA_ELF_LIBRARIES", external_link);
 #endif
         auto [status, bytes] = capture(compiler(), args, cwd);
         if (status) throw error(message(msg::kdj_report_failed));
