@@ -27,6 +27,23 @@ namespace mamba::codegen {
             return target && !target->isDeclaration() && !target->isInterposable() && !call.hasOperandBundles() && target->hasFnAttribute(name);
         }
 
+        // The right-hand side is retained before computing the destination
+        // address. Leave the index calculation in place. Only arithmetic and
+        // reads of private integer locals may separate the retain and use.
+        bool adjacent_effects(llvm::Instruction* retain, llvm::Instruction* use) {
+            if (retain->getParent() != use->getParent()) return false;
+            for (auto* op = retain->getNextNode(); op != use; op = op->getNextNode()) {
+                if (!op) return false;
+                if (llvm::isa<llvm::GetElementPtrInst>(op)) continue;
+                if (!op->getType()->isIntegerTy()) return false;
+                if (llvm::isa<llvm::BinaryOperator, llvm::CastInst>(op) && llvm::isSafeToSpeculativelyExecute(op)) continue;
+                auto* load = llvm::dyn_cast<llvm::LoadInst>(op);
+                auto* slot = load ? llvm::dyn_cast<llvm::AllocaInst>(load->getPointerOperand()) : nullptr;
+                if (!slot || !load->isSimple() || !llvm::isAllocaPromotable(slot)) return false;
+            }
+            return true;
+        }
+
         // A replacement is an exchange plus ownership effects. Recover the slot
         // from the body rather than the spelling of a subscript or method.
         // Only the receiver, a single buffer field and a scalar index may
@@ -117,7 +134,7 @@ namespace mamba::codegen {
                     !named(*acquire, "std.detail.native.retain") || acquire->getArgOperand(0) != incoming ||
                     !named(*drop, "std.detail.native.release") || drop->getArgOperand(0) != displaced ||
                     !named(*end, "std.detail.native.release") || end->getArgOperand(0) != incoming) return false;
-                if (borrowed && (counters.front() != displaced->getPrevNode() || !named(*counters.front(), "std.detail.native.retain") ||
+                if (borrowed && (!adjacent_effects(counters.front(), displaced) || !named(*counters.front(), "std.detail.native.retain") ||
                     counters.front()->getArgOperand(0) != incoming)) return false;
                 llvm::DominatorTree dom(fn);
                 if (!dom.dominates(write, result) || !address(fn, dom)) return false;
@@ -349,7 +366,7 @@ namespace mamba::codegen {
             if (!incoming || !incoming->getMetadata(class_handle_load) || incoming->getParent() != update->getParent()) return;
             const bool borrowed = update->getCalledFunction()->getAttributes().hasParamAttr(arg, borrowed_class);
             auto* acquire = llvm::dyn_cast_or_null<llvm::CallInst>(incoming->getNextNode());
-            if (!acquire || acquire->getNextNode() != update || !named(*acquire, "std.detail.native.retain") ||
+            if (!acquire || !adjacent_effects(acquire, update) || !named(*acquire, "std.detail.native.retain") ||
                 acquire->getArgOperand(0) != incoming) return;
             auto* drop = borrowed ? llvm::dyn_cast_or_null<llvm::CallInst>(update->getNextNode()) : nullptr;
             if (borrowed && (!drop || !named(*drop, "std.detail.native.release") || drop->getArgOperand(0) != incoming)) return;

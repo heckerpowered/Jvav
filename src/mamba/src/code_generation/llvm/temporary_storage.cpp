@@ -20,6 +20,98 @@ namespace mamba::codegen {
     namespace {
         using namespace llvm::PatternMatch;
 
+        // A replaceable allocator may observe each operation, even when
+        // the value never leaves its caller. Require the bound native pair.
+        bool calls_native_pool(const llvm::Function& operation, llvm::StringRef attribute) {
+            for (auto& inst : llvm::instructions(operation)) {
+                auto* call = llvm::dyn_cast<llvm::CallInst>(&inst);
+                auto* target = call ? call->getCalledFunction() : nullptr;
+                if (target && !target->isDeclaration() && !target->isInterposable() && target->hasFnAttribute(attribute)) return true;
+            }
+            return false;
+        }
+
+        bool scalar_accesses_only(llvm::CallInst& address, unsigned width) {
+            for (auto* use : address.users()) {
+                if (auto* read = llvm::dyn_cast<llvm::LoadInst>(use)) {
+                    if (!read->isSimple() || !read->getType()->isIntegerTy(width)) return false;
+                } else if (auto* write = llvm::dyn_cast<llvm::StoreInst>(use)) {
+                    if (!write->isSimple() || write->getPointerOperand() != &address || !write->getValueOperand()->getType()->isIntegerTy(width)) return false;
+                } else return false;
+            }
+            return true;
+        }
+
+        // A local indirect<integer> can keep a private slot on the stack
+        // if its address is only used for ordinary scalar reads and writes.
+        // Copies still receive independent storage, including copies that escape.
+        struct local_indirect {
+            llvm::CallInst* initialize = nullptr;
+            llvm::SmallVector<llvm::CallInst*, 2> drops;
+            unsigned width = 0;
+
+            bool inspect(llvm::AllocaInst& owner) {
+                if (!owner.isStaticAlloca() || owner.isArrayAllocation() || owner.getAddressSpace() != 0) return false;
+                for (auto* user : owner.users()) {
+                    auto* call = llvm::dyn_cast<llvm::CallInst>(user);
+                    auto* op = call ? call->getCalledFunction() : nullptr;
+                    if (!op || op->isDeclaration() || op->isInterposable() || call->hasOperandBundles() ||
+                        call->isMustTailCall() || !op->hasFnAttribute("jvav.indirect")) return false;
+                    unsigned bits;
+                    if (op->getFnAttribute("jvav.indirect").getValueAsString().getAsInteger(10, bits) || (width && width != bits)) return false;
+                    width = bits;
+                    auto name = op->getName();
+                    if (name.starts_with("std.memory.indirect$$deinit$")) {
+                        if (!calls_native_pool(*op, "jvav.pool.release")) return false;
+                        drops.push_back(call);
+                    } else if (name.starts_with("std.memory.$operator_deref$")) {
+                        if (!scalar_accesses_only(*call, width)) return false;
+                    } else {
+                        const bool copy = name.starts_with("std.memory.indirect$$copy$");
+                        if (!copy && !name.starts_with("std.memory.indirect$$constructor$")) return false;
+                        if (call->arg_size() != 2 || !call->getType()->isVoidTy()) return false;
+                        if (copy && call->getArgOperand(0) == &owner && call->getArgOperand(1) != &owner) continue;
+                        if (initialize || call->getArgOperand(1) != &owner) return false;
+                        auto* input = call->getArgOperand(0)->getType();
+                        if (copy ? !input->isPointerTy() : !input->isIntegerTy(width)) return false;
+                        if (!calls_native_pool(*op, "jvav.pool.allocate")) return false;
+                        initialize = call;
+                    }
+                }
+                return initialize && !drops.empty();
+            }
+
+            void lower() const {
+                llvm::IRBuilder<> b(initialize);
+                auto* type = b.getIntNTy(width);
+                auto* source = initialize->getArgOperand(0);
+                if (source->getType()->isPointerTy()) {
+                    auto* data = b.CreateAlignedLoad(b.getPtrTy(), source, llvm::Align(1));
+                    source = b.CreateAlignedLoad(type, data, llvm::Align(1));
+                }
+                llvm::IRBuilder<> entry(&*initialize->getFunction()->getEntryBlock().getFirstInsertionPt());
+                auto* slot = entry.CreateAlloca(type, nullptr, "indirect.value");
+                b.CreateStore(source, slot);
+                b.CreateAlignedStore(slot, initialize->getArgOperand(1), llvm::Align(1));
+                initialize->eraseFromParent();
+                for (auto* drop : drops) drop->eraseFromParent();
+            }
+        };
+
+        bool promote_indirect_values(llvm::Function& fn) {
+            llvm::SmallVector<local_indirect, 4> values;
+            for (auto& inst : fn.getEntryBlock()) {
+                auto* local = llvm::dyn_cast<llvm::AllocaInst>(&inst);
+                if (!local || !local->getAllocatedType()->isStructTy()) continue;
+                local_indirect plan;
+                if (plan.inspect(*local)) values.push_back(std::move(plan));
+                // Cap the extra stack space before scalar replacement at 256 bytes.
+                if (values.size() == 32) break;
+            }
+            for (auto& value : values) value.lower();
+            return !values.empty();
+        }
+
         struct pool_operations {
             llvm::Function* allocate = nullptr;
             llvm::Function* release = nullptr;
@@ -358,9 +450,11 @@ namespace mamba::codegen {
     }
 
     void optimize_temporary_storage(llvm::Module& module, llvm::FunctionAnalysisManager& analyses, bool deposit) {
+        bool has_indirect = false;
         llvm::StringMap<pool_operations> pools;
         for (auto& fn : module) {
             if (fn.isDeclaration() || fn.isInterposable()) continue;
+            has_indirect |= fn.hasFnAttribute("jvav.indirect");
             if (fn.hasFnAttribute("jvav.pool.allocate"))
                 pools[fn.getFnAttribute("jvav.pool.allocate").getValueAsString()].allocate = &fn;
             if (fn.hasFnAttribute("jvav.pool.release"))
@@ -371,6 +465,8 @@ namespace mamba::codegen {
         for (auto& fn : module) {
             if (fn.isDeclaration() || fn.getSubprogram() || fn.hasFnAttribute(llvm::Attribute::OptimizeNone) ||
                 fn.hasFnAttribute("jvav.crypto_primitive")) continue;
+            if (has_indirect && !fn.hasFnAttribute("jvav.constant_time") && promote_indirect_values(fn))
+                analyses.invalidate(fn, llvm::PreservedAnalyses::none());
             llvm::SmallVector<llvm::CallInst*> targets;
             for (auto& op : llvm::instructions(fn)) {
                 auto* call = llvm::dyn_cast<llvm::CallInst>(&op);

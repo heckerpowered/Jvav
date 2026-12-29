@@ -69,3 +69,52 @@ fun main(): int {
     return 0
 }
 """)
+
+    run("""
+import std.memory
+import std.memory.buffer
+
+private fun build(n: usize, value: byte): byte[] {
+    val array = byte[](n)
+    val out = array.writable
+    if (out.length != 0) out[0] = value
+    return array
+}
+
+private fun read_after_writes(first: byte[], second: byte[]): int {
+    if (first.bytes[0] != 71 || second.bytes[0] != 93) return 1
+    return 0
+}
+
+private fun check_width(width: byte, skip: bool): int {
+    val data = byte[](width as usize)
+    val dst = data.writable
+    if (dst.length != width as usize) return 1
+    if (skip || dst.length == 0) return 0
+    for (var i: usize = 0; i < dst.length; i += 1) {
+        if (dst[i] != 0) return 2
+        dst[i] = 7
+    }
+    if (data.bytes[dst.length - 1] != 7) return 3
+    return 0
+}
+
+fun main(): int {
+    val first = build(8, 71)
+    val second = build(8, 93)
+    for (var i = 0; i < 1024; i += 1) {
+        if (check_width(i as byte, i % 3 == 1) != 0) return 1
+        val a = byte[](16)
+        val b = byte[](16)
+        val p = a.writable
+        val q = b.writable
+        if (p[0] != 0 || q[15] != 0) return 2
+        p[0] = 1
+        q[15] = 2
+        if (q[0] != 0 || p[15] != 0) return 3
+        if (a.bytes[0] != 1 || b.bytes[15] != 2) return 4
+    }
+    if (read_after_writes(first, second) != 0) return 5
+    return 0
+}
+""")

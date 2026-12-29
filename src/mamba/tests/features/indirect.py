@@ -184,3 +184,92 @@ import std.memory
 struct Data(var n: int)
 fun f(value: view indirect<Data>) { value.n = 2 }
 """)
+
+    run(r"""
+import std.memory
+
+fun copy(value: indirect<int>): indirect<int> {
+    val local = value
+    return local
+}
+
+fun tally(seed: int): int {
+    var a = indirect<int>(seed)
+    val b = a
+    *a = seed + 1
+    val c = copy(a)
+    if (*b != seed || *c != seed + 1) return 0
+    return *a + *b
+}
+
+fun main(): int {
+    for (var i = 0; i < 32; i += 1) {
+        if (tally(i) != i * 2 + 1) return 1
+        var a = indirect<uint8>(i as uint8)
+        val b = a
+        *a = 255
+        if (*b != i as uint8 || *a != 255) return 2
+        var c = indirect<int16>((-i) as int16)
+        val d = c
+        *c = 300
+        if (*d != (-i) as int16 || *c != 300) return 3
+        var m = indirect<uint64>(uint64.max_value - i as uint64)
+        val n = m
+        *m = 17
+        if (*n != uint64.max_value - i as uint64 || *m != 17) return 4
+        var x = indirect<int>(i)
+        var y = x
+        unsafe {
+            val p = &*x
+            val q = &*y
+            if (p == q) return 5
+            *p = 24
+            if (*q != i) return 6
+        }
+    }
+    return 0
+}
+""")
+
+    run([r"""
+namespace std.memory.resource
+
+import std.runtime
+
+private var pool: uint64[4] = {}
+private var allocated = 0
+private var released = 0
+fun allocations(): int = allocated
+fun releases(): int = released
+
+struct heap {
+    static unsafe noexcept fun allocate(bytes: usize, alignment: usize): void* {
+        if (bytes != 4 || alignment != 4) fastfail()
+        val next = allocated as usize
+        if (next >= pool.length) fastfail()
+        allocated += 1
+        unsafe { return &pool[next] as void* }
+    }
+    static unsafe noexcept fun deallocate(address: void*, bytes: usize, alignment: usize) {
+        if (address == null || bytes != 4 || alignment != 4) fastfail()
+        released += 1
+    }
+}
+""", r"""
+import std.memory
+import std.memory.resource
+
+fun pair(i: int): int {
+    var a = indirect<int>(i)
+    val b = a
+    *a = 9
+    if (allocations() != 2 || releases() != 0) return 0
+    return *a + *b
+}
+
+fun main(): int {
+    if (pair(2) != 11) return 1
+    if (allocations() != 2 || releases() != 2) return 2
+    return 0
+}
+"""])
