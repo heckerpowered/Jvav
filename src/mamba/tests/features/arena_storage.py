@@ -82,3 +82,114 @@ fun main(): int {
     return 0
 }
 """])
+
+    # 4 KiB pages with a 2 KiB size class have one usable slot. Fill,
+    # empty, reuse and trim pages while a different allocation stays live.
+    cached = tracked.replace("bucket_count: usize = 9", "bucket_count: usize = 10") + """
+constexpr fun idle_mapping_limit(): usize = page_bytes
+"""
+    run([cached, """
+import std.memory.pages
+import std.memory.resource
+
+fun main(): int {
+    val sizes: usize[4] = { 2032, 1000, 409, 17 }
+    unsafe {
+        var items: void*[40] = {}
+        for (var k: usize = 0; k < sizes.length; k += 1) {
+            val n = sizes[k]
+            val keep = heap.allocate(n, 8) as byte*
+            keep[n - 1] = 71
+            for (var round = 0; round < 3; round += 1) {
+                for (var i: usize = 0; i < items.length; i += 1) {
+                    val p = try_allocate_bytes(n, 8)
+                    if (p == null) return 1
+                    items[i] = p
+                    (p as byte*)[n - 1] = i as byte
+                }
+                for (var step: usize = 0; step < 2; step += 1) {
+                    for (var i = step; i < items.length; i += 2) {
+                        val p = items[i]
+                        if ((p as byte*)[n - 1] != i as byte) return 2
+                        heap.deallocate(p, n, 8)
+                    }
+                    if (step == 0) heap.trim()
+                    if (keep[n - 1] != 71) return 3
+                }
+            }
+            heap.deallocate(keep as void*, n, 8)
+            if (all_pages_released()) return 4
+            heap.trim()
+            if (!all_pages_released()) return 5
+        }
+    }
+    return 0
+}
+"""])
+
+    # The dedicated cache may lend its entire mapping to the caller.
+    # Overwrite even the bytes which hold links when the page is idle.
+    ceiling = tracked + """
+constexpr fun idle_mapping_limit(): usize = 2 * page_bytes
+
+fun mapped_pages(): usize {
+    var total: usize = 0
+    for (var i: usize = 0; i < occupied.length; i += 1) {
+        if (occupied[i] != 0) total += 1
+    }
+    return total
+}
+"""
+    run([ceiling, """
+import std.memory
+import std.memory.buffer
+import std.memory.pages
+import std.memory.resource
+
+fun check_reused_array(length: usize): bool {
+    val data = byte[](length)
+    val a = data.writable
+    for (var i: usize = 0; i < a.length; i += 1) {
+        if (a[i] != 0) return false
+        a[i] = 41
+    }
+    return true
+}
+
+fun main(): int {
+    val n = idle_mapping_limit()
+    unsafe {
+        for (var delta: usize = 0; delta < 2; delta += 1) {
+            val p = try_allocate_bytes(n - delta, 8)
+            if (p == null || mapped_pages() != 2) return 1
+            fill_bytes(p as byte*, 0x81, n - delta)
+            heap.deallocate(p, n - delta, 8)
+            if (mapped_pages() != 2) return 2
+            val smaller = heap.allocate(n - 192, 8) as byte*
+            if (mapped_pages() != 2) return 3
+            smaller[n - 193] = 29
+            val q = heap.allocate(n, 8)
+            if (mapped_pages() != 4) return 4
+            fill_bytes(q as byte*, 0x72, n)
+            heap.trim()
+            if (mapped_pages() != 4 || smaller[n - 193] != 29) return 5
+            heap.deallocate(smaller as void*, n - 192, 8)
+            heap.deallocate(q, n, 8)
+            if (mapped_pages() != 2) return 6
+            if (!check_reused_array(n - 32) || !check_reused_array(n + 1)) return 7
+            heap.trim()
+            if (!all_pages_released()) return 8
+        }
+        val aligned = heap.allocate(n, 32)
+        if (aligned as uintptr % 32 != 0) return 9
+        fill_bytes(aligned as byte*, 0x6b, n)
+        heap.deallocate(aligned, n, 32)
+        val larger = try_allocate_bytes(n + 1, 8)
+        if (larger == null) return 10
+        fill_bytes(larger as byte*, 0x6d, n + 1)
+        heap.deallocate(larger, n + 1, 8)
+        if (!all_pages_released()) return 11
+    }
+    return 0
+}
+"""])

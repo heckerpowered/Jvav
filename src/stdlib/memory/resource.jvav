@@ -145,7 +145,6 @@ private unsafe noexcept fun small_page(bucket: usize, stride: usize, fallible: b
         p.bucket = bucket
         p.bytes = page_bytes
         p.capacity = (page_bytes - sizeof(page)) / stride
-        p.live = 0
         p.recycled = null
         return p
     }
@@ -235,7 +234,12 @@ private unsafe noexcept fun reserve_slot(bytes: usize, fallible: bool): slot* {
             // This is the first available page in its size class.
             p.previous = null
             p.next = null
-            available[bucket] = p
+            // A detached page has no live objects. Bypass its free list.
+            p.live = 1
+            if (p.capacity > 1) available[bucket] = p
+            val first = (p as uintptr + sizeof(page)) as slot*
+            first.owner = p
+            return first
         }
         var item = p.recycled
         if (item == null) item = (p as uintptr + sizeof(page) + p.live * stride) as slot*
@@ -247,13 +251,53 @@ private unsafe noexcept fun reserve_slot(bytes: usize, fallible: bool): slot* {
     }
 }
 
-private unsafe noexcept fun reserve_bytes(bytes: usize, alignment: usize, fallible: bool): void* {
+// At the upper edge of the dedicated cache a header would push the
+// mapping over budget. Use the entire mapping as payload while it is
+// live. No larger cached page can fit, so the original extent is known
+// again at deallocation even after the caller overwrites every byte.
+private inline noexcept fun whole_mapping(bytes: usize, alignment: usize): bool {
+    if constexpr (requires { idle_mapping_limit() }) {
+        constexpr val limit = idle_mapping_limit()
+        return bytes > page_bytes && bytes <= limit && limit - bytes < sizeof(page) + sizeof(slot) && alignment <= alignof(slot)
+    } else return false
+}
+
+private unsafe noexcept fun release_slot(item: slot*) {
+    unsafe {
+        val p = item.owner
+        if (bucket_count == 0 || p.bucket == bucket_count) {
+            recycle_dedicated(p)
+            return
+        }
+        if (p.live == 1) {
+            p.live = 0
+            if (p.capacity != 1) remove_page(p)
+            if constexpr (requires { idle_mapping_limit() }) {
+                val bucket = p.bucket
+                if (bucket >= idle_small.length) fastfail()
+                if (p.bytes <= cache_limit() && idle_small[bucket] == null) {
+                    idle_small[bucket] = p
+                    return
+                }
+            }
+            unmap_pages(p as void*, p.bytes)
+            return
+        }
+        if (p.live == p.capacity) insert_page(p)
+        p.live -= 1
+        item.next = p.recycled
+        p.recycled = item
+    }
+}
+
+private inline unsafe noexcept fun reserve_bytes(bytes: usize, alignment: usize, fallible: bool): void* {
     if (alignment == 0 || (alignment & (alignment - 1)) != 0) fastfail()
     if (bytes == 0) return null
     var extra = sizeof(slot)
     if (alignment > alignof(slot)) extra += sizeof(slot*) + alignment - 1
     if (bytes > ~(0 as usize) - extra) return null
     unsafe {
+        if (whole_mapping(bytes, alignment)) return dedicated_page(cache_limit(), fallible) as void*
         val item = reserve_slot(bytes + extra, fallible)
         if (item == null) return null
         val start = item as uintptr + sizeof(slot)
@@ -309,30 +353,15 @@ struct heap {
     static unsafe noexcept fun deallocate(address: void*, bytes: usize, alignment: usize) {
         if (address == null) return
         unsafe {
-            var item = (address as uintptr - sizeof(slot)) as slot*
-            if (alignment > alignof(slot)) item = *((address as uintptr - sizeof(slot*)) as slot**)
-            val p = item.owner
-            if (bucket_count == 0 || p.bucket == bucket_count) {
+            if (whole_mapping(bytes, alignment)) {
+                val p = address as page*
+                p.bytes = cache_limit()
                 recycle_dedicated(p)
                 return
             }
-            if (p.live == p.capacity) insert_page(p)
-            p.live -= 1
-            if (p.live == 0) {
-                remove_page(p)
-                if constexpr (requires { idle_mapping_limit() }) {
-                    val bucket = p.bucket
-                    if (bucket >= idle_small.length) fastfail()
-                    if (p.bytes <= cache_limit() && idle_small[bucket] == null) {
-                        idle_small[bucket] = p
-                        return
-                    }
-                }
-                unmap_pages(p as void*, p.bytes)
-                return
-            }
-            item.next = p.recycled
-            p.recycled = item
+            var item = (address as uintptr - sizeof(slot)) as slot*
+            if (alignment > alignof(slot)) item = *((address as uintptr - sizeof(slot*)) as slot**)
+            release_slot(item)
         }
     }
 }

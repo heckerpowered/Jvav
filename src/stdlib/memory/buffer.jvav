@@ -25,7 +25,7 @@ inline fun byte[].put(offset: usize, source: span<view byte>) {
 }
 
 /** Copies the given range into an independent array. */
-nodiscard fun copy_of(data: span<view byte>): byte[] {
+nodiscard inline fun copy_of(data: span<view byte>): byte[] {
     val result = byte[](data.length)
     if (data.length != 0) unsafe { copy_bytes(result.writable.data, data.data, data.length) }
     return result

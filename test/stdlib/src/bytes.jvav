@@ -67,6 +67,27 @@ fun read_only_arrays_pass_directly_to_encoders() {
 }
 
 [test]
+fun word_comparisons_respect_the_subrange_and_byte_order() {
+    var a: byte[132] = {}
+    var b: byte[133] = {}
+    val x = span<byte>(a).subspan(1, 130)
+    val y = span<byte>(b).subspan(2, 130)
+    for (var n: usize = 0; n <= 129; n += 1) {
+        x[n] = 255
+        unsafe { assert_equals(0, compare_bytes(x.data, y.data, n)) }
+        for (var i: usize = 0; i < n; i += 1) {
+            y[i] = 255
+            unsafe {
+                assert_equals(-1, compare_bytes(x.data, y.data, n))
+                assert_equals(1, compare_bytes(y.data, x.data, n))
+            }
+            y[i] = 0
+        }
+        x[n] = 0
+    }
+}
+
+[test]
 fun byte_comparison_finds_the_first_difference_on_unaligned_ranges() {
     var a: byte[134] = {}
     var b: byte[135] = {}
@@ -140,6 +161,45 @@ fun new_scalar_arrays_are_zero_even_after_dirty_storage_is_released() {
             for (var i: usize = 0; i < bytes.length; i += 1) seen |= bytes[i]
             assert_equals(0 as byte, seen)
             if (n != 0) unsafe { fill_bytes(bytes.data, 0x5a, n) }
+        }
+    }
+}
+
+[test]
+fun full_copies_and_partial_writes_preserve_their_distinct_ranges() {
+    val sizes: usize[7] = {0, 1, 31, 128, 4097, 65536, 262144}
+    for (n in sizes) {
+        val input = byte[](n + 2)
+        val storage = input.writable
+        val output = byte[](n + 2)
+        val target = output.writable
+        unsafe {
+            fill_bytes(storage.data, 0x6d, n + 2)
+            fill_bytes(target.data, 0x31, n + 2)
+            copy_bytes(target.data, storage.data, n)
+        }
+        val copy = copy_of(input.bytes.subspan(1, n))
+        input.clear()
+        assert_true(copy.size() == n)
+        var changed: byte = 0
+        for (var i: usize = 0; i < n; i += 1) changed |= (copy.bytes[i] ^ 0x6d) | (target[i] ^ 0x6d)
+        assert_true(changed == 0 && target[n] == 0x31 && target[n + 1] == 0x31)
+    }
+}
+
+[test]
+fun large_fills_preserve_both_sides_of_unaligned_ranges() {
+    val data = byte[](16448)
+    val dst = data.writable
+    for (var offset: usize = 0; offset < 32; offset += 1) {
+        val shade = (offset * 7 + 3) as byte
+        unsafe {
+            fill_bytes(dst.data, 0xa5, dst.length)
+            fill_bytes(dst.data + offset, shade, 16384)
+        }
+        for (var i: usize = 0; i < dst.length; i += 1) {
+            val expected = (i >= offset && i < offset + 16384) ? shade : 0xa5 as byte
+            assert_true(dst[i] == expected)
         }
     }
 }
