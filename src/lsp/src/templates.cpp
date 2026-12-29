@@ -144,6 +144,14 @@ namespace jvav {
         return label;
     }
 
+    std::string_view analysis::record_prefix(const native_type_declaration& record) {
+        if (record.is_interface) return "interface ";
+        if (!record.variants.empty()) return "enum ";
+        if (record.is_class) return "class ";
+        if (record.is_union) return "union ";
+        return "struct ";
+    }
+
     std::string analysis::template_header(template_source source) const {
         const auto& node = definition(source);
         const std::string_view text = *files[source.file_index].text;
@@ -177,7 +185,7 @@ namespace jvav {
             return std::string(trim(text.substr(node.span.offset, end - node.span.offset)));
         }
         const auto& record = std::get<native_type_declaration>(node.value);
-        std::string result = record.is_interface ? "interface " : !record.variants.empty() ? "enum " : record.is_class ? "class " : record.is_union ? "union " : "struct ";
+        std::string result{record_prefix(record)};
         result += record.local_name(text);
         for (std::size_t i = 0; i < record.patterns.size(); ++i) {
             result += i ? ", " : "<";
@@ -207,7 +215,12 @@ namespace jvav {
     bool analysis::same_field(const name_target& first, const name_target& second) const {
         const auto* field = std::get_if<field_name>(&first);
         const auto* other = std::get_if<field_name>(&second);
-        if (field && other) return field->owner == other->owner && field->mapped == other->mapped && field->property == other->property && field->ordinal == other->ordinal;
+        if (field && other) {
+            return field->owner == other->owner &&
+                field->mapped == other->mapped &&
+                field->property == other->property &&
+                field->ordinal == other->ordinal;
+        }
         const auto* parameter = std::get_if<symbol_id>(field ? &second : &first);
         if (!field) field = other;
         if (!field || !parameter || parameter->file_index != field->owner.file_index) return false;
@@ -736,7 +749,7 @@ namespace jvav {
             }
             if (const auto* call = std::get_if<call_expression>(&syntax.value)) {
                 if (call->invoke_value || call->assemble_fields) continue;
-                if (!call->protocol_member.empty() && call->name.text(text) == "for") continue;
+                if (call->is_range_argument() || (call->iteration_call && call->name.text(text) == "for")) continue;
                 if (const auto id = unit.symbol_for({j}); id && std::holds_alternative<function_symbol>(context[*id].value)) {
                     const auto op = context.function_syntax(*id).overloaded_operator;
                     if (op != token_kind::bad_token) {

@@ -620,6 +620,8 @@ namespace jvav {
             mutable std::vector<mamba::source_span> numbers;
             mutable std::vector<hint_site> hint_sites{};
             mutable std::map<std::size_t, template_binding> locals{};
+            // Function symbol index to the expression of a surviving closure.
+            mutable std::unordered_map<std::size_t, std::size_t> lambda_nodes{};
             mutable std::unordered_map<std::size_t, mamba::symbol_id> capture_sources{};
             // End of a failed call's name to a candidate for signature help only.
             mutable std::unordered_map<std::size_t, mamba::template_source> unresolved_overloads{};
@@ -754,6 +756,7 @@ namespace jvav {
         std::optional<mamba::template_source> template_origin(const name_target& target) const;
         const mamba::syntax_node& definition(mamba::template_source source) const;
         bool abbreviated_template(mamba::template_source source) const;
+        static std::string_view record_prefix(const mamba::native_type_declaration& record);
         std::string template_header(mamba::template_source source) const;
         mamba::compilation_unit_result::member_template bind_method_template(mamba::symbol_id id, mamba::type_symbol receiver) const;
         std::string method_template_header(const mamba::compilation_unit_result::member_template& method, std::optional<mamba::source_span> part = {}) const;

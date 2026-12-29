@@ -94,13 +94,15 @@ namespace jvav {
         const auto* param = std::get_if<parameter_symbol>(&item.value);
         const auto* variable = std::get_if<variable_symbol>(&item.value);
         if (!param && !variable) return {};
-        for (const auto& [node, closure] : unit.closures) {
-            if (param && param->function == closure.function) return tree.nodes[node].span;
-        }
         if (param) {
+            const auto& lambdas = files[id.file_index].lambda_nodes;
+            if (const auto it = lambdas.find(param->function.index); it != lambdas.end()) return tree.nodes[it->second].span;
             const auto& fn = std::get<function_symbol>(context[param->function].value);
             return tree[fn.declaration].span;
         }
+        // A lowered iteration still spans the original trailing block.
+        const auto& declaration = tree[variable->declaration];
+        if (const auto* local = std::get_if<variable_declaration>(&declaration.value); local && local->iteration_parameter) return declaration.span;
         // The first enclosing block in postorder is the local's lexical scope.
         for (auto i = variable->declaration.index + 1; i < tree.root.index; ++i) {
             const auto& node = tree.nodes[i];

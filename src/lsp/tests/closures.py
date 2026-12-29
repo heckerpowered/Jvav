@@ -140,6 +140,19 @@ query("bound-guard", "definition", "if top")
 query("bound-tokens", "semanticTokens/full")
 query("bound-local-rename", "rename", "apply(lo", newName="origin")
 query("bound-field-rename", "rename", "Box(val lo", newName="minimum")
+iteration = """import std.collections
+fun total(values: vector<int>, limit: int): usize {
+    return values.filter { it > limit }.count { value -> value != 0 }
+}
+"""
+change(iteration)
+query("iteration-uses", "references", "count { val")
+unused = change(iteration.replace("value != 0", "true"))
+query("unused-iteration", "hover", "count { val")
+change(iteration.replace("it > limit", "n -> n > limit"))
+query("iteration-rename", "rename", "value -> val", newName="n")
+change(iteration.replace("it > limit", "outer -> values.any { inner -> inner + outer > limit }"))
+query("nested-iteration", "references", "filter { outer")
 restored = change(program)
 query("again", "references", "last -> seed")
 send("shutdown", {}, "end")
@@ -193,9 +206,14 @@ def tokens(key="tokens", text=program):
 
 
 for valid in range(1, restored + 1):
-    if valid != broken:
+    if valid not in (broken, unused):
         assert diagnostics[valid] == [], diagnostics[valid]
 assert diagnostics[broken]
+warning, = diagnostics[unused]
+assert warning["code"] == "unused-parameter" and warning["range"]["start"] == {"line": 2, "character": iteration.splitlines()[2].index("value ->")}, warning
+assert len(replies["iteration-uses"]) == 2
+assert len(replies["nested-iteration"]) == 2
+assert len(edits("iteration-rename")) == 2
 assert [symbol["name"] for symbol in replies["symbols"]] == ["make", "apply", "demo"]
 for key, expected in (("inferred", "delta: int"), ("context", "n: int"), ("arrow", "(delta: int) -> int"),
                       ("inner", "seed: int"), ("inner", "first: int"), ("typed", "(value: int, extra: int) -> int"),

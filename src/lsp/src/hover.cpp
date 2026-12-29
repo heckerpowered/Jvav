@@ -701,7 +701,7 @@ namespace jvav {
                     use_reference(std::move(docs));
                     const auto& instances = context.files[entry.file_index].record_arguments;
                     if (const auto it = instances.find(*type); it != instances.end()) {
-                        code = record.implicit_copy ? "copy struct " : record.is_interface ? "interface " : !record.variants.empty() ? "enum " : record.is_class ? "class " : record.is_union ? "union " : "struct ";
+                        code = record.implicit_copy ? "copy struct " : record_prefix(record);
                         code += instance_name(record.local_name(text), it->second);
                     } else if (record.enum_owner.length) {
                         code = std::string(record.enum_owner.text(text)) + "." + machine_signature(node.span.text(text));

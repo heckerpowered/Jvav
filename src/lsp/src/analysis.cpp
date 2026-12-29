@@ -33,6 +33,14 @@ namespace jvav {
             return span.offset + span.length;
         }
 
+        // Keep runtime entry points and shared implementation functions out
+        // of suggestions. An application's own jvav_* API is ordinary code.
+        bool library_implementation(std::string_view uri, std::string_view path) {
+            if (!path.starts_with("std.")) return false;
+            const auto name = short_name(path);
+            return (name.starts_with("__") || name.starts_with("jvav_")) && uri.contains("/stdlib/");
+        }
+
         // Leave fuzzy matching to the editor. Keep abbreviations such as "satadd"
         // for "saturating_add", but discard impossible matches before we
         // render signatures or build import edits.
@@ -833,12 +841,15 @@ namespace jvav {
         // Default expressions are bound in generated bodies. Use the bound
         // copy for lookup, and point captures back to the source parameter.
         default_arguments default_nodes;
+        auto& lambdas = files[i].lambda_nodes;
+        lambdas.clear();
         auto& captures = files[i].capture_sources;
         captures.clear();
         // Large generated headers contribute mostly declarations. Reserve
         // their symbol slots together to avoid repeatedly moving occurrences.
         if (collect_names && unit.symbols.size() > unit.syntax.tree.nodes.size()) names.reserve(unit.symbols.size());
         for (const auto& [node, closure] : unit.closures) {
+            lambdas.emplace(closure.function.index, node);
             for (const auto& capture : closure.captures) captures.emplace(capture.parameter.index, capture.source);
         }
         for (std::size_t j = 0; j < unit.symbols.size(); ++j) {
@@ -856,7 +867,7 @@ namespace jvav {
                 const auto& owner = std::get<function_symbol>(context[param->function].value);
                 const auto& method = context.function_syntax(param->function);
                 if (!method.accessor_name.empty() && unit.symbols[j].name_span.offset == method.name.offset) continue;
-                if (unit.symbols[j].is_implicit_local() || captures.contains(j) || owner.default_inputs || context.function_syntax(param->function).template_origin) continue;
+                if (hidden_local({i, j}) || captures.contains(j) || owner.default_inputs || method.template_origin) continue;
                 if (const auto helper = param->default_function) {
                     const auto& fn = std::get<function_symbol>(context[*helper].value);
                     for (std::size_t n = 0; n < fn.parameters.size(); ++n)
@@ -884,6 +895,10 @@ namespace jvav {
     bool analysis::hidden_local(symbol_id id) const {
         const auto& symbol = context[id];
         if (symbol.is_implicit_local()) return true;
+        // Inlining a trailing block rebinds its argument to an iteration local
+        // and its captures to their sources. The old parameter slots remain.
+        if (const auto* param = std::get_if<parameter_symbol>(&symbol.value))
+            return context.function_syntax(param->function).is_lambda && !files[id.file_index].lambda_nodes.contains(param->function.index);
         const auto* var = std::get_if<variable_symbol>(&symbol.value);
         if (!var) return false;
         // In scan(val input: string) the writable argument slot spans
@@ -1179,7 +1194,7 @@ namespace jvav {
             } else {
                 const auto* call = std::get_if<call_expression>(&value);
                 if (!call && !std::holds_alternative<name_expression>(value)) continue;
-                if (call && !call->protocol_member.empty() && call->name.text(text) == "for") continue;
+                if (call && (call->is_range_argument() || (call->iteration_call && call->name.text(text) == "for"))) continue;
                 if (call && (call->protocol_member == "$get" || call->protocol_member == "$set") && !call->arguments.empty()) {
                     const auto input = call->arguments.front();
                     if (const auto id = source_symbol(j); id && std::holds_alternative<function_symbol>(context[*id].value) && context.function_syntax(*id).extension)
@@ -1976,6 +1991,10 @@ namespace jvav {
                 if (!condition.postcondition) {
                     result += condition.safety ? "\n    unsafe requires " : " requires ";
                     result += text;
+                    if (condition.failure.length) {
+                        result += " else throw ";
+                        result += condition.failure.text(*files[id.file_index].text);
+                    }
                     return;
                 }
                 const auto compares_number = [](const contract_operand& left, const contract_operand& right) {
@@ -1990,8 +2009,16 @@ namespace jvav {
                     other_postconditions += text;
                 }
             };
-            for (const auto& condition : declaration.contracts.conditions)
-                append_condition(condition, condition.span.text(*files[id.file_index].text));
+            const auto& written = declaration.contracts.conditions;
+            for (std::size_t i = 0; i < written.size(); ++i) {
+                const auto& condition = written[i];
+                auto span = condition.span;
+                while (condition.failure.length && i + 1 < written.size() && written[i + 1].failure.offset == condition.failure.offset) {
+                    const auto next = written[++i].span;
+                    span.length = next.offset + next.length - span.offset;
+                }
+                append_condition(condition, span.text(*files[id.file_index].text));
+            }
             if (analyzed) {
                 for (const auto& condition : facts ? facts->conditions : fun->inferred.conditions) {
                     if (omit_implicit_result_bound(context, *fun, declaration.contracts, condition)) continue;
@@ -2778,6 +2805,7 @@ namespace jvav {
             if (fn.contracts.file_private && id.file_index != index) continue;
             const auto name = fn.name.text(*files[id.file_index].text);
             if (name.empty() || names.contains(name) || name.starts_with("_cpp_") || name.starts_with("jvav_cpp_")) continue;
+            if (library_implementation(files[id.file_index].uri, context[id].name)) continue;
             auto selected = id;
             auto rank_of = [&](symbol_id target) {
                 const auto rank = match_dot_receiver(target, argument);
@@ -3268,7 +3296,7 @@ namespace jvav {
     void analysis::suggest_namespace_functions(json::array& result, const namespace_scope& caller, std::string_view qualifier, std::string_view space, bool absolute, const import_insertion& insertion, bool safe_call, member_names& unavailable) const {
         for (const auto& [path, id] : context.functions) {
             const auto& fn = context.function_syntax(id);
-            if (hidden_header_name(files[id.file_index].uri, path)) continue;
+            if (hidden_header_name(files[id.file_index].uri, path) || library_implementation(files[id.file_index].uri, path)) continue;
             if (fn.is_lambda || fn.owner.length || fn.template_origin || std::get<function_symbol>(context[id].value).default_inputs || (fn.contracts.file_private && id.file_index != caller.file_index)) continue;
             const auto name = std::string_view(path).substr(0, path.find('$'));
             const auto owner_end = name.rfind('.');
@@ -3436,6 +3464,7 @@ namespace jvav {
         for (const auto& [key, id] : context.functions) {
             const auto& fn = context.function_syntax(id);
             if (fn.is_lambda || fn.owner.length || fn.template_origin || std::get<function_symbol>(context[id].value).default_inputs) continue;
+            if (library_implementation(files[id.file_index].uri, context[id].name)) continue;
             add(entry::function, key, context[id].name, workspace(id), 0, primitive_function(id));
         }
         // Append the preordered suffix to each length bucket. Only live
@@ -3584,6 +3613,7 @@ namespace jvav {
         for (const auto& [path, id] : context.constants)
             offer(id.file_index, *completion_item(id), false, false, false);
         for (const auto& [key, id] : context.functions) {
+            if (library_implementation(files[id.file_index].uri, context[id].name)) continue;
             if (auto item = completion_item(id)) offer(id.file_index, *item, requires_unsafe_call(id), false, primitive_function(id));
         }
         for (const auto& [path, forms] : context.instructions) {
@@ -3830,6 +3860,7 @@ namespace jvav {
             if (member ? short_name(module) != owner : !matches_completion(short_name(path), result.prefix)) return;
             if (hidden_header_name(file.uri, path)) return;
             if (member) {
+                if (library_implementation(file.uri, path)) return;
                 if (!std::ranges::contains(unit.scope.imports, module) || context.declarations.namespaces.contains(owner) || !selects_function(context, unit.scope, owner, path, id)) return;
                 if (auto item = completion_item(id)) result.qualified[std::string(owner)].push_back({{}, std::move(item), requires_unsafe_call(id)});
                 return;
@@ -4395,14 +4426,12 @@ namespace jvav {
             if (trigger && !(prefix.empty() && *trigger == ".") && !(prefix.ends_with('_') && *trigger == "_")) return {};
         }
         if (pending_headers && pending_headers->supersedes_preview()) return {};
+        // The cached ordinary and dot-triggered lists omit reserved functions.
+        if (prefix.starts_with("__") && mode != lookup::native_namespace) return {};
         if (mode == lookup::member) {
             if (pending_headers) return json::object{{"isIncomplete", true}, {"items", names}};
             if (names.empty()) return json::object{{"isIncomplete", true}, {"items", json::array{}}};
             return names;
-        }
-        if (mode == lookup::name && prefix.starts_with("__")) {
-            const json::object begin{ { "line", line }, { "character", column } };
-            return instructions.references(prefix, scope ? &*scope : nullptr, insertion, { { "start", begin }, { "end", position } });
         }
         const auto* shared = params.as_object().if_contains("jvavSharedImports");
         using encoding = import_insertion::encoding;
@@ -4657,6 +4686,24 @@ namespace jvav {
         const bool calling = next_token != text.npos && text[next_token] == '(';
         const bool safe_context = (after_dot || calling) && in_safe_context(tree, after_dot ? separator : before_word.size());
         const bool safe_call = safe_context && calling;
+        // Reserved names are absent from the public index. A direct prefix
+        // lookup keeps instruction completion independent of the catalog.
+        auto append_internal = [&](json::array& items, std::string_view space) {
+            if (!word.starts_with("__") || !space.starts_with("std.")) return;
+            const auto prefix = qualify(space, word);
+            for (auto it = context.functions.lower_bound(prefix); it != context.functions.end() && it->first.starts_with(prefix); ++it) {
+                const auto id = it->second;
+                if (context.files[id.file_index].scope.name != space || !library_implementation(files[id.file_index].uri, context[id].name)) continue;
+                if (safe_call && requires_unsafe_call(id)) continue;
+                if (auto item = completion_item(id)) items.push_back(*item);
+            }
+        };
+        auto append_visible_internal = [&](json::array& items) {
+            if (!word.starts_with("__")) return;
+            append_internal(items, unit.scope.name);
+            for (const auto& space : unit.scope.imports)
+                if (space != unit.scope.name) append_internal(items, space);
+        };
         // Resolve :: before receiver completion, even when a local shadows
         // the first component. Rooted references never need an import edit.
         if (line.contains("::")) {
@@ -4678,7 +4725,10 @@ namespace jvav {
             }, tokens);
             if (root) {
                 if (capture) return nullptr;
-                return global_completions(index, *root, word, safe_call);
+                auto items = global_completions(index, *root, word, safe_call);
+                if (root->empty()) append_visible_internal(items);
+                else append_internal(items, *root);
+                return items;
             }
         }
         const auto* peers = capture ? capture->peers : nullptr;
@@ -4924,7 +4974,12 @@ namespace jvav {
             }
             return result;
         }
-        if (!after_dot && !types_only && word.starts_with("__") && statement != word) return instruction_completions(index, byte, word, false);
+        auto reserved_names = [&](bool at_statement) {
+            json::array names;
+            append_visible_internal(names);
+            return instruction_completions(index, byte, word, at_statement, std::move(names));
+        };
+        if (!after_dot && !types_only && word.starts_with("__") && statement != word) return reserved_names(false);
         if (machine_body && call != call_context::feature_query) suggest_records(result, machine_body->machine_target);
 
         auto insertion = import_point(index);
@@ -5154,7 +5209,10 @@ namespace jvav {
             bool ambiguous = false;
             const auto space = absolute ? qualifier : unit.scope.imported_namespace(qualifier, ambiguous);
             if (space.empty() && (ambiguous || qualifier.empty() || qualifier.contains('.'))) return;
-            if (!types_only) suggest_namespace_functions(result, unit.scope, qualifier, space, absolute, insertion, safe_call, unavailable);
+            if (!types_only) {
+                suggest_namespace_functions(result, unit.scope, qualifier, space, absolute, insertion, safe_call, unavailable);
+                append_internal(result, space);
+            }
             if (!absolute) return;
             const auto owner = std::string(space) + ".";
             auto belongs = [&](std::string_view path) {
@@ -5482,7 +5540,7 @@ namespace jvav {
         }
 
         if (after_dot) return json::array{};
-        if (!in_register && word.starts_with("__")) return instruction_completions(index, byte, word, instruction_scope);
+        if (!in_register && word.starts_with("__")) return reserved_names(instruction_scope);
         if ((slot || in_register) && instruction_scope) {
             json::array operands;
             for (const auto& [name, id] : visible) {

@@ -536,6 +536,12 @@ namespace jvav {
                     print(assign->target); out += " "; out += assign->operator_span.text(text); out += " "; print(assign->value);
                 }
             } else if (const auto* call = std::get_if<call_expression>(&v)) {
+                if (call->is_range_argument()) {
+                    print(call->arguments.front());
+                    out += call->name.text(text);
+                    print(call->arguments[1]);
+                    return;
+                }
                 if (symbol && std::holds_alternative<function_symbol>(context[*symbol].value) &&
                     context.function_syntax(*symbol).overloaded_operator != token_kind::bad_token) {
                     // The name of an implicit conversion is the whole operand.

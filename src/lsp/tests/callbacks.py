@@ -26,9 +26,9 @@ using binary_op = (first: int, second: int) -> int
 using operation = binary_op
 """
 source = """import native
-fun unload(driver: driver_object*) { }
+fun unload(_driver: driver_object*) { }
 fun plus(a: int, b: int): int { return a + b }
-fun factory(note: string): binary_op { return plus }
+fun factory(_note: string): binary_op { return plus }
 fun run(driver: driver_object*, op: binary_op, finish: () -> void): int {
     unsafe {
         driver.unload = unload

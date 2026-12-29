@@ -338,7 +338,11 @@ namespace jvav {
                     std::ranges::contains(contracts.result_sources.parameters, position) ||
                     contracts.result_sources.condition == position) return;
             }
-            report(item.name_span, level::warning, "unused-parameter",
+            report_unused_parameter(item.name_span);
+        }
+
+        void report_unused_parameter(source_span name) {
+            report(name, level::warning, "unused-parameter",
                    chinese ? "未使用此参数，可在名称前加下划线表示有意保留" :
                              "Unused parameter. Prefix its name with '_' if intentional", tag::unnecessary);
         }
@@ -367,6 +371,8 @@ namespace jvav {
                 if (use.written)
                     report(item.name_span, level::warning, "write-only-variable",
                            chinese ? "此变量仅被赋值，从未读取" : "This variable is assigned but never read", tag::unnecessary);
+                else if (decl->iteration_parameter)
+                    report_unused_parameter(item.name_span);
                 else
                     report(item.name_span, level::warning, "unused-variable",
                            chinese ? "未使用此变量" : "Unused variable", tag::unnecessary, var.declaration);

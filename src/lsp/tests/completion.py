@@ -126,12 +126,12 @@ def check_typing():
             items = result if isinstance(result, list) else result["items"]
             assert [item["detail"] for item in items if item["label"] == "code"] == ["int"], items
         editor.query("hover", "fun tes")
-        editor.edit(main, imported.replace("return charge_0429(cost)", "val item = cost\n    return item.cl"))
-        assert not editor.complete("item.cl", "code")
-        first = editor.complete("item.cl", "clamp")
+        editor.edit(main, imported.replace("return charge_0429(cost)", "val item = cost\n    return item.co"))
+        assert not editor.complete("item.co", "code")
+        first = editor.complete("item.co", "coerce_in")
         assert first and "import std.math" in str(first[0].get("additionalTextEdits")), first
         editor.query("hover", "fun tes")
-        assert first == editor.complete("item.cl", "clamp")
+        assert first == editor.complete("item.co", "coerce_in")
         editor.edit(main, imported.replace("println(", "io.println("))
         overloads = visible(editor, "io.pr", "println")
         editor.query("hover", "fun tes")
@@ -286,6 +286,28 @@ def check_namespaces():
         editor.edit(main, "struct Parcel { val name: int }\nfun demo(std: Parcel) { std. }\n")
         labels = member_labels(editor, "std.")
         assert "name" in labels and "math" not in labels
+    finally:
+        editor.close()
+
+
+def check_library_visibility():
+    editor = Editor()
+    try:
+        editor.edit(main, "fun demo() { stream_re }\n")
+        assert not editor.complete("stream_re", "stream_readable")
+        editor.edit(main, "import std.io.device\nfun demo() { stream_re }\n")
+        visible(editor, "stream_re", "stream_readable")
+        editor.edit(main, "fun demo() { ::std.io.device. }\n")
+        visible(editor, "device.", "stream_writable")
+        assert not editor.complete("device.", "__stream_buffer")
+        editor.edit(main, "import std.network.tcp.device\nfun demo() { ip_end }\n")
+        assert not editor.complete("ip_end", "__ip_endpoint")
+        editor.edit(main, "import std.network.tcp.device\nfun demo() { __ip_end }\n")
+        visible(editor, "__ip_end", "__ip_endpoint")
+        editor.edit(library, "namespace custom\nfun jvav_custom(): int = 1\n")
+        editor.edit(main, "import custom\nimport std.concurrency.async\nfun demo() { unsafe { jvav_ } }\n")
+        visible(editor, "jvav_", "jvav_custom")
+        assert not editor.complete("jvav_", "jvav_async_step")
     finally:
         editor.close()
 
@@ -689,6 +711,7 @@ if __name__ == "__main__":
     check_import_prefix()
     check_invalidation()
     check_namespaces()
+    check_library_visibility()
     check_reflected_alias()
     check_completion_context()
     check_async_iteration()

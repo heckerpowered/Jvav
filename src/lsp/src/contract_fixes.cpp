@@ -60,6 +60,10 @@ namespace jvav {
         const auto& condition = requirement.condition;
         if (!body.length || body.offset < end_of(fn.name) || end_of(body) > text.size() || site.span.offset < body.offset ||
             end_of(site.span) > end_of(body) || condition.empty() || condition.contains('$')) return;
+        const auto& operation = tree[requirement.operation];
+        if (requirement.runtime_checkable && !fn.declared_noexcept && !operation.checked_prefix && operation.span.length) {
+            offer(site, {{operation.span.offset, 0}, "try ", chinese ? "用 try 在运行时检查条件" : "Check the condition at run time with try"}, false);
+        }
         const auto marker = fn.expression_body ? '=' : '{';
         if (text[body.offset] != marker) return;
         // Inherited and synthesized predicates can name values that are not
