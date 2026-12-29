@@ -30,10 +30,11 @@ private fun transport_parameters(c: quic_connection): byte[] {
     parameter(out, 1, 30000)
     parameter(out, 3, 1472)
     parameter(out, 4, 16777216)
-    parameter(out, 5, 8519680)
-    parameter(out, 6, 8519680)
+    val window: usize = c.channels == null ? 8519680 : quic_stream_window
+    parameter(out, 5, window)
+    parameter(out, 6, window)
     parameter(out, 7, 65536)
-    if (c.server != null) parameter(out, 8, c.receive_bidi)
+    if (c.server != null || c.channels != null) parameter(out, 8, c.receive_bidi)
     parameter(out, 9, c.receive_uni)
     parameter(out, 14, 4)
     if (c.datagrams) parameter(out, 0x20, 65535)
@@ -180,7 +181,12 @@ private fun install_keys(space: quic_space, state: view tls_state) {
 
 fun quic_connect(c: quic_connection, host: string, policy: tls_options) {
     if (!quic_suite(policy.suite)) throw network_error.handshake_failed
-    val flight = begin_client(c.state, host, policy, hex_encoding.decode("026833"), transport_parameters(c))
+    val alpn = c.alpn
+    val protocol = alpn.as_bytes()
+    val offer = byte[](protocol.length + 1)
+    offer.writable[0] = protocol.length as byte
+    offer.put(1, protocol)
+    val flight = begin_client(c.state, host, policy, offer, transport_parameters(c))
     if (flight.size == 0) throw network_error.handshake_failed
     c.flight = flight
     c.hello = copy_of(flight.client.bytes.subspan(0, flight.size))
@@ -212,7 +218,7 @@ private fun reply_handshake(c: quic_connection, client: byte[], server: tls_serv
     }
     val offer = tls_read_client_hello(client.bytes, server.suite, server.group)
     if (!offer.valid) c.fail(0x128)
-    if (!tls_protocol_offered(client.bytes.subspan(offer.protocols.start, offer.protocols.length), "h3".as_bytes())) c.fail(0x178)
+    if (!tls_protocol_offered(client.bytes.subspan(offer.protocols.start, offer.protocols.length), c.alpn.as_bytes())) c.fail(0x178)
     accept_parameters(c, client)
     // TLS compatibility mode is specific to record-based transports.
     if (offer.session_id.length != 0) c.fail(10)
@@ -227,7 +233,7 @@ private fun reply_handshake(c: quic_connection, client: byte[], server: tls_serv
     install_keys(c.handshake, c.state)
     c.crypto(c.initial, copy_of(out.bytes.subspan(0, n)))
     val messages = network_buffer.create(278528)
-    val ext = tls_write_extensions(out.writable, false, "h3".as_bytes(), transport_parameters(c), c.session.accepted)
+    val ext = tls_write_extensions(out.writable, false, c.alpn.as_bytes(), transport_parameters(c), c.session.accepted)
     if (!tls_commit_extensions(c.state, client.bytes, out.bytes.subspan(0, ext), true).valid) throw network_error.handshake_failed
     discard messages.append(out.bytes.subspan(0, ext))
     if (!c.state.resumed) {
@@ -275,7 +281,7 @@ private fun quic_handshake_message(c: quic_connection, space: quic_space, messag
     if (c.state.phase == tls_phase.encrypted_extensions) {
         val selected = tls_commit_extensions(c.state, c.hello.bytes, message.bytes, true)
         if (!selected.valid) throw network_error.handshake_failed
-        if (!wire_equal(message.bytes.subspan(selected.protocol.start, selected.protocol.length), "h3".as_bytes())) c.fail(0x178)
+        if (!wire_equal(message.bytes.subspan(selected.protocol.start, selected.protocol.length), c.alpn.as_bytes())) c.fail(0x178)
         accept_parameters(c, message)
         c.session.decide(c, selected.early)
     } else if (c.state.phase == tls_phase.certificate) {
@@ -308,7 +314,7 @@ private fun quic_handshake_message(c: quic_connection, space: quic_space, messag
         c.ready = true
         if (c.server != null) c.queue(c.application, hex_encoding.decode("1e"))
         c.ids.initialize(c)
-        c.control()
+        if (c.channels == null) c.control()
     }
 }
 

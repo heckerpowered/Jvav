@@ -181,6 +181,9 @@ async fun answer_h3(c: quic_connection, stream: h3_stream) {
         c.close_with_error()
     }
     c.active -= 1
+    // An asynchronous handler can queue a new flight or finish shutdown
+    // while the listener is asleep on the previous transport deadline.
+    c.socket.wake_reader()
 }
 
 private fun qpack_feedback(c: quic_connection, flags: int, mask: int, n: usize) {
@@ -512,8 +515,8 @@ class quic_linger(val ids: quic_ids, val initial: byte[], val address: string, v
     }
 }
 
-class h3_listener(val socket: udp_socket, val identity: tls_server, val capacity: usize) {
-    private mut var peers = vector<quic_connection>()
+class h3_listener(val socket: udp_socket, val identity: tls_server, val capacity: usize, private val custom_alpn: string? = null) {
+    friend(accept_quic_peer, drive_quic) private mut var peers = vector<quic_connection>()
     private val linger = vector<quic_linger>()
     private mut var stopping = false
     private val tokens = quic_retry_tokens()
@@ -521,7 +524,12 @@ class h3_listener(val socket: udp_socket, val identity: tls_server, val capacity
     val tickets = quic_server_tickets()
     mut var require_retry = false
 
-    friend(serve_h3) private fun idle(): bool = this.peers.empty() && this.linger.empty()
+    private mut var wake: instant? = null
+    fun next_deadline(): instant? = this.wake
+
+    private fun wake_by(deadline: instant) {
+        if (this.wake == null || deadline < this.wake!!) this.wake = deadline
+    }
 
     private fun find_connection(address: string, port: int, h: quic_header): quic_connection? {
         for (c in this.peers) {
@@ -568,12 +576,13 @@ class h3_listener(val socket: udp_socket, val identity: tls_server, val capacity
         val c = quic_connection(this.socket, address, port, original, h.src, this.identity, null, retry, this.resets)
         c.address_verified = validated
         c.session.addresses = this.tokens
-        c.session.server = this.tickets
+        if (this.custom_alpn == null) c.session.server = this.tickets
+        else c.use_streams(this.custom_alpn!!)
         this.peers.push_back(c)
         return c
     }
 
-    fun receive(data: byte[], address: string, port: int, router: http_router, ecn: int = -1) {
+    fun receive(data: byte[], address: string, port: int, router: http_router?, ecn: int = -1) {
         // The token is at the very end of the UDP datagram, not a
         // constituent packet. Check before parsing a potential header.
         for (c in this.peers) {
@@ -627,11 +636,13 @@ class h3_listener(val socket: udp_socket, val identity: tls_server, val capacity
 
     fun update(stopping: bool): bool {
         this.stopping = stopping
+        this.wake = null
         val now = instant.now()
         var i = this.linger.size()
         while (i != 0) {
             i -= 1
             if (now >= this.linger[i].expires) discard this.linger.swap_remove(i)
+            else this.wake_by(this.linger[i].expires)
         }
         i = this.peers.size()
         while (i != 0) {
@@ -644,12 +655,14 @@ class h3_listener(val socket: udp_socket, val identity: tls_server, val capacity
                     else c.flush()
                 }
                 catch { c.closed = true }
+                if (!c.closed) this.wake_by(c.next_deadline())
             }
             if (c.active == 0 && c.closed) {
                 if (!stopping) {
                     if (this.linger.size() >= 256) discard this.linger.remove_at(0)
                     val expires = now + milliseconds((3 * c.recovery.pto_us(true) + 999) / 1000)
                     this.linger.push_back(quic_linger(c.ids, c.retry_id ?: c.original, c.address, c.port, c.final_packet, expires))
+                    this.wake_by(expires)
                 }
                 discard this.peers.swap_remove(i)
             }
@@ -672,8 +685,7 @@ async fun serve_h3(listener: h3_listener, state: http_server_state, router: http
         }
         if (!stopping) discard listener.update(false)
         if (received != 0) await yield_now()
-        else if (listener.idle()) await listener.socket.wait_datagram(state.stopping.token)
-        else await listener.socket.wait_datagram()
+        else await listener.socket.wait_datagram(stopping ? null : state.stopping.token, listener.next_deadline())
     }
     discard listener.socket.close()
 }

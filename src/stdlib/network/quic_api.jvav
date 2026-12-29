@@ -1,0 +1,433 @@
+// jvav:target desktop
+namespace std.network
+
+import std.collections
+import std.concurrency.async
+import std.memory
+import std.memory.buffer
+import std.network.udp
+import std.network.tls
+import std.time
+
+constexpr val quic_stream_window: usize = 262144
+
+// The transport owns offsets, retransmission and flow control. A handle may
+// outlive its table entry so the application can still observe EOF or reset.
+class quic_channel(val id: usize, val output: quic_sender) {
+    val input = quic_buffer(quic_stream_window)
+    mut var claimed = false
+    mut var aborted = false
+    mut var discarded = false
+    mut var cursor: usize = 0
+    mut var limit = quic_stream_window
+    private mut var released: usize = 0
+
+    fun release(c: quic_connection, end: usize) {
+        if (end <= this.released) return
+        c.release_bytes(end - this.released)
+        this.released = end
+        if (!this.input.final_known && !this.discarded && this.limit - end <= quic_stream_window / 2) {
+            this.limit = end + quic_stream_window
+            if (this.limit > 4611686018427387903) this.limit = 4611686018427387903
+            val frame = quic_output()
+            frame.integer(17)
+            frame.integer(this.id)
+            frame.integer(this.limit)
+            c.queue(c.application, frame.bytes())
+        }
+    }
+
+    fun reset(c: quic_connection, size: usize) {
+        if (size > this.limit) c.fail(3)
+        val previous = this.input.largest
+        try { this.input.reset(size) }
+        catch (network_error.protocol_error) { c.fail(6) }
+        c.account(size - previous)
+        this.aborted = true
+        this.release(c, size)
+    }
+
+    fun stop(c: quic_connection, code: usize) {
+        if (this.output.reset || this.output.acknowledged) return
+        this.output.stop()
+        val frame = quic_output()
+        frame.integer(4)
+        frame.integer(this.id)
+        frame.integer(code)
+        frame.integer(this.output.offset)
+        c.queue(c.application, frame.bytes(), this.output)
+    }
+
+    fun discard_input(c: quic_connection) {
+        this.discarded = true
+        if (!this.input.complete) {
+            val frame = quic_output()
+            frame.integer(5)
+            frame.integer(this.id)
+            frame.integer(0)
+            c.queue(c.application, frame.bytes())
+        }
+        this.release(c, this.input.largest)
+    }
+}
+
+class quic_channels(val alpn: string) {
+    mut var accepted = false
+    private val live = vector<quic_channel>()
+    private mut var opened: usize = 0
+    private mut var local_count: usize = 0
+
+    private fun local(c: quic_connection, id: usize): bool = (id % 4 == 0) == (c.server == null)
+
+    fun open(c: quic_connection): quic_channel {
+        if (c.closed) throw network_error.closed
+        if (this.local_count >= 100 || c.next_stream / 4 >= c.max_streams) throw network_error.limit_exceeded
+        val id = c.next_stream
+        val channel = quic_channel(id, c.sender(id))
+        channel.claimed = true
+        this.live.push_back(channel)
+        c.next_stream += 4
+        this.local_count += 1
+        return channel
+    }
+
+    // A higher peer ID implicitly opens every lower peer stream. A missing
+    // entry below the high-water mark is retired and must never be reopened.
+    fun find(c: quic_connection, id: usize): quic_channel? {
+        if (id % 4 >= 2) {
+            if (id % 4 == c.control_id) c.fail(5)
+            c.fail(4)
+        }
+        for (channel in this.live) if (channel.id == id) return channel
+        if (this.local(c, id)) {
+            if (id >= c.next_stream) c.fail(5)
+            return null
+        }
+        if (id / 4 < this.opened) return null
+        if (id / 4 >= c.receive_bidi) c.fail(4)
+        while (this.opened <= id / 4) {
+            val next = this.opened * 4 + id % 4
+            this.live.push_back(quic_channel(next, c.sender(next)))
+            this.opened += 1
+        }
+        return this.live[this.live.size() - 1]
+    }
+
+    fun claim(): quic_channel? {
+        for (channel in this.live) {
+            if (channel.claimed) continue
+            channel.claimed = true
+            return channel
+        }
+        return null
+    }
+
+    fun receive(c: quic_connection, id: usize, offset: usize, bytes: byte[], fin: bool) {
+        val channel = this.find(c, id) ?: return
+        if (offset > 4611686018427387903 - bytes.size()) c.fail(7)
+        if (offset + bytes.size() > channel.limit) c.fail(3)
+        val previous = channel.input.largest
+        try { channel.input.add(offset, bytes, fin) }
+        catch (network_error.protocol_error) { c.fail(6) }
+        c.account(channel.input.largest - previous)
+        if (channel.discarded) channel.release(c, channel.input.largest)
+    }
+
+    fun retire(c: quic_connection) {
+        val previous = c.receive_bidi
+        var i = this.live.size()
+        while (i != 0) {
+            i -= 1
+            val channel = this.live[i]
+            if (!channel.claimed || !channel.input.complete || !channel.output.acknowledged) continue
+            if (!channel.discarded && !channel.aborted && channel.input.content.size != channel.cursor) continue
+            c.retire_sender(channel.output)
+            discard this.live.swap_remove(i)
+            if (this.local(c, channel.id)) this.local_count -= 1
+            else if (c.receive_bidi < 1152921504606846976) c.receive_bidi += 1
+        }
+        if (previous != c.receive_bidi) c.grant_streams(18, c.receive_bidi)
+    }
+}
+
+// Exactly one reader per UDP socket. Wake it when application writes change
+// the next recovery deadline. No idle timer or task is allocated per stream.
+class quic_dispatch(val socket: udp_socket, val listener: h3_listener?, val client: quic_connection?) {
+    friend(drive_quic) private val stop = cancellation_source()
+    private mut var changed: async_event? = null
+    friend(drive_quic, connect_quic_peer) private mut var error = network_error.none
+    val stopped: bool get() = this.stop.token.cancelled()
+
+    fun wait(): awaitable<void> {
+        if (this.error != network_error.none) throw this.error
+        if (this.stopped) throw network_error.closed
+        if (this.changed == null) this.changed = async_event()
+        return this.changed!!.wait()
+    }
+
+    friend(drive_quic) private fun notify() {
+        val event = this.changed ?: return
+        this.changed = null
+        event.set()
+    }
+
+    fun interrupt() {
+        this.socket.wake_reader()
+    }
+
+    fun close() {
+        if (this.stopped) return
+        this.stop.cancel()
+        this.notify()
+    }
+
+    friend(drive_quic) private fun wait_server(): awaitable<void> = this.socket.wait_datagram(this.stop.token, this.listener!!.next_deadline())
+}
+
+private async fun drive_quic(io: quic_dispatch) {
+    val buffer = byte[](1472)
+    try {
+        while (!io.stopped) {
+            if (io.client != null) {
+                val c = io.client!!
+                for (var i = 0; i < 32 && !c.closed; i += 1) {
+                    if (!quic_receive(c, buffer, false)) break
+                }
+                if (c.closed || c.expired(instant.now())) break
+                c.flush()
+                io.notify()
+                await c.wait_packet(io.stop.token)
+            } else {
+                val server = io.listener!!
+                for (var i = 0; i < 32 && io.socket.readable(0); i += 1) {
+                    val peer = io.socket.receive_from(buffer.writable)
+                    if (peer.error != 0) throw network_error.read_failed
+                    if (!peer.truncated) try? server.receive(copy_of(buffer.bytes.subspan(0, peer.bytes)), peer.address, peer.port, null, peer.ecn)
+                }
+                discard server.update(false)
+                io.notify()
+                await io.wait_server()
+            }
+        }
+    } catch (reason: network_error) {
+        io.error = reason
+    } catch {
+        io.error = network_error.read_failed
+    }
+    if (io.client != null) io.client!!.closed = true
+    if (io.listener != null) {
+        for (peer in io.listener!!.peers) peer.closed = true
+    }
+    io.close()
+    discard io.socket.close()
+}
+
+// The I/O task owns the dispatch, never its lifetime guard.
+class quic_owner(val io: quic_dispatch) {
+    ~quic_owner() { this.io.close() }
+}
+
+class quic_peer(val owner: quic_owner, val connection: quic_connection) {
+    fun close() {
+        val c = this.connection
+        if (!c.closed) {
+            c.close_code = 0
+            c.application_error = true
+            c.close_with_error()
+        }
+        if (c.server == null) this.owner.io.close()
+        else this.owner.io.interrupt()
+    }
+
+    ~quic_peer() { this.close() }
+}
+
+/** Independent bidirectional byte stream. Each direction has its own FIN.
+ * Use one reader and one writer on the connection's event loop. */
+class quic_stream {
+    friend(finish_quic_stream, read_quic_stream) private val peer: quic_peer
+    friend(finish_quic_stream, read_quic_stream) private val channel: quic_channel
+    quic_stream(peer: quic_peer, channel: quic_channel) {
+        this.peer = peer
+        this.channel = channel
+    }
+    val id: usize get() = this.channel.id
+    private mut var ended = false
+
+    /** Copies the bytes into the reliable send queue. A successful return
+     * does not imply acknowledgment by the remote endpoint. */
+    fun write_all(data: span<view byte>) {
+        val c = this.peer.connection
+        if (this.ended || c.closed || this.channel.output.reset) throw network_error.closed
+        if (data.length == 0) return
+        this.channel.output.append(copy_of(data), false)
+        c.flush()
+        this.peer.owner.io.interrupt()
+    }
+
+    fun write_all(data: byte[]) { this.write_all(data.bytes) }
+
+    fun shutdown_write() {
+        if (this.ended) return
+        val c = this.peer.connection
+        if (c.closed) throw network_error.closed
+        this.channel.output.append(byte[](0), true)
+        this.ended = true
+        c.flush()
+        this.peer.owner.io.interrupt()
+    }
+
+    /** Waits until the peer has acknowledged the FIN and all stream data. */
+    fun finish_async(): awaitable<void> = finish_quic_stream(this)
+
+    /** Zero on a nonempty destination means peer FIN. */
+    fun read_some_async(data: byte[]): awaitable<usize> = read_quic_stream(this, data)
+
+    fun read_some(data: byte[]): usize = this.read_some_async(data).join()
+
+    ~quic_stream() {
+        val c = this.peer.connection
+        if (!c.closed) {
+            if (!this.ended) try? this.channel.stop(c, 0)
+            if (!this.channel.discarded) try? this.channel.discard_input(c)
+            this.peer.owner.io.interrupt()
+        }
+    }
+}
+
+/** A negotiated QUIC connection. All operations share one event loop.
+ * Closing the connection also ends all its streams. */
+class quic_transport(private val peer: quic_peer) {
+    val alpn: string get() = this.peer.connection.alpn
+    val address: string get() = this.peer.connection.address
+    val port: int get() = this.peer.connection.port
+
+    /** Opens a local bidirectional stream. The peer first sees it on data or FIN.
+     * Throws limit_exceeded if stream credit is unavailable. */
+    fun open_stream(): quic_stream = quic_stream(this.peer, this.peer.connection.channels!!.open(this.peer.connection))
+
+    fun accept_stream_async(): awaitable<quic_stream> = accept_quic_stream(this.peer)
+
+    fun accept_stream(): quic_stream = this.accept_stream_async().join()
+    fun close() { this.peer.close() }
+}
+
+/** Accepted connections retain the underlying UDP endpoint. Explicit close
+ * stops the listener and all accepted connections sharing that endpoint. */
+class quic_listener(private val owner: quic_owner) {
+    val port: int get() = this.owner.io.socket.port
+
+    fun accept_async(): awaitable<quic_transport> = accept_quic_peer(this.owner)
+
+    fun accept(): quic_transport = this.accept_async().join()
+    fun close() { this.owner.io.close() }
+}
+
+private fun validate_quic_alpn(alpn: string) {
+    if (alpn.empty() || alpn.as_bytes().length > 255) throw network_error.protocol_error
+}
+
+/** Native QUIC with a single application protocol and authenticated TLS.
+ * The HTTP/3 interface remains available through https and http_client. */
+struct quic {
+    static fun connect_async(host: string, port: int, alpn: string, options: tls_options? = null): awaitable<quic_transport> = connect_quic_peer(host, port, alpn, options)
+
+    static fun connect(host: string, port: int, alpn: string, options: tls_options? = null): quic_transport = quic.connect_async(host, port, alpn, options).join()
+
+    static fun listen(address: ip_address, port: int, identity: tls_server, alpn: string, capacity: usize = 128): quic_listener {
+        if (port < 0 || port > 65535) throw network_error.invalid_port
+        if (capacity == 0) throw network_error.limit_exceeded
+        validate_quic_alpn(alpn)
+        val socket = udp_socket.bind(ip_endpoint(address, port))
+        if (!quic_path.prepare(socket)) throw network_error.listen_failed
+        val io = quic_dispatch(socket, h3_listener(socket, identity, capacity, alpn), null)
+        val owner = quic_owner(io)
+        discard drive_quic(io)
+        return quic_listener(owner)
+    }
+}
+
+private async fun finish_quic_stream(stream: quic_stream) {
+    stream.shutdown_write()
+    while (true) {
+        if (stream.channel.output.reset) throw network_error.write_failed
+        if (stream.channel.output.acknowledged) return
+        if (stream.peer.connection.closed) throw network_error.closed
+        await stream.peer.owner.io.wait()
+    }
+}
+
+private async fun read_quic_stream(stream: quic_stream, data: byte[]): awaitable<usize> {
+    if (data.size() == 0) return 0
+    val c = stream.peer.connection
+    val channel = stream.channel
+    while (true) {
+        if (channel.aborted || channel.discarded) throw network_error.read_failed
+        val input = channel.input
+        if (input.content.size > channel.cursor) {
+            var count = input.content.size - channel.cursor
+            if (count > data.size()) count = data.size()
+            data.put(0, input.content.data.bytes.subspan(channel.cursor, count))
+            channel.cursor += count
+            if (channel.cursor == input.content.size || channel.cursor >= quic_stream_window / 2) {
+                input.consume(channel.cursor)
+                channel.cursor = 0
+                channel.release(c, input.end_offset - input.content.size)
+                c.flush()
+                stream.peer.owner.io.interrupt()
+            }
+            return count
+        }
+        if (input.complete) return 0
+        if (c.closed) throw network_error.unexpected_eof
+        await stream.peer.owner.io.wait()
+    }
+}
+
+private async fun accept_quic_stream(peer: quic_peer): awaitable<quic_stream> {
+    val c = peer.connection
+    while (!c.closed) {
+        val channel = c.channels!!.claim()
+        if (channel != null) return quic_stream(peer, channel!!)
+        await peer.owner.io.wait()
+    }
+    throw network_error.closed
+}
+
+private async fun accept_quic_peer(owner: quic_owner): awaitable<quic_transport> {
+    val io = owner.io
+    while (!io.stopped) {
+        for (c in io.listener!!.peers) {
+            if (!c.ready || c.closed || c.channels!!.accepted) continue
+            c.channels!!.accepted = true
+            return quic_transport(quic_peer(owner, c))
+        }
+        await io.wait()
+    }
+    throw network_error.closed
+}
+
+private async fun connect_quic_peer(host: string, port: int, alpn: string, options: tls_options?): awaitable<quic_transport> {
+    if (port < 1 || port > 65535) throw network_error.invalid_port
+    validate_quic_alpn(alpn)
+    val policy = options ?: tls_options.create()
+    val literal = numeric_address(host)
+    val remote = literal.size() == 0 ? (await resolve_shared(host)).at(0) : ip_address(literal)
+    val address = remote.to_string()
+    val socket = udp_socket.bind(remote.is_ipv6() ? "::" : "0.0.0.0", 0)
+    if (!quic_path.prepare(socket)) throw network_error.connect_failed
+    val original = quic_cid()
+    val c = quic_connection(socket, address, port, original, original, null, policy)
+    c.use_streams(alpn)
+    quic_connect(c, host, policy)
+    c.start_flight()
+    val io = quic_dispatch(socket, null, c)
+    val owner = quic_owner(io)
+    discard drive_quic(io)
+    while (!c.ready) {
+        if (io.error != network_error.none) throw io.error
+        if (c.closed) throw network_error.handshake_failed
+        await io.wait()
+    }
+    return quic_transport(quic_peer(owner, c))
+}

@@ -126,6 +126,9 @@ class quic_recovery {
     private mut var last_delivery: int64 = -1
     private mut var pacing_time: int64 = 0
     private mut var budget: usize = 12000
+    private mut var loss_us = int64.max_value
+    private mut var probe_us = int64.max_value
+    private mut var paced_us = int64.max_value
     mut var delay_exponent: int = 3
     mut var max_delay_us: int64 = 25000
 
@@ -133,9 +136,17 @@ class quic_recovery {
     val awaiting_ack: bool get() = this.eliciting != 0
     val congestion_window: usize get() = this.window
     val smoothed_us: int64 get() = this.smoothed
+    val measured_us: int64 get() = this.first_sample < 0 ? 0 : this.smoothed
     val variation_us: int64 get() = this.variance
     val probe_count: int get() = this.backoff
     val pending: bool get() = !this.retransmissions.empty()
+
+    // Reuse the packet walks in detect() and probe(). A new transmission
+    // can advance the next wake, but only probe() decides to retransmit.
+    val deadline_us: int64 get() {
+        val recovery = this.loss_us == int64.max_value ? this.probe_us : this.loss_us
+        return this.paced_us < recovery ? this.paced_us : recovery
+    }
 
     fun pto_us(application: bool): int64 {
         val uncertainty: int64 = this.variance < 250 ? 1000 : 4 * this.variance
@@ -180,13 +191,21 @@ class quic_recovery {
                 this.pacing_time = now
             }
         }
-        return this.inflight + bytes <= this.window && bytes <= this.budget
+        if (this.inflight + bytes > this.window) return false
+        if (bytes <= this.budget) return true
+        // Wake when the shortfall has refilled, rounded up to one microsecond.
+        val rate = 5 * this.window as int64
+        val due = this.pacing_time + ((bytes - this.budget) as int64 * 4 * this.smoothed + rate - 1) / rate
+        if (due < this.paced_us) this.paced_us = due
+        return false
     }
 
     fun sent(frame: quic_flight, number: usize, bytes: usize, now: int64, marked: bool = false) {
         if (marked) frame.space.ecn.sent()
         if (frame.eliciting) {
             frame.space.last_sent_us = now
+            val due = now + (this.pto_us(frame.space.level == 2) << this.backoff)
+            if (due < this.probe_us) this.probe_us = due
             if (frame.space.level != 2) this.validation_started_us = -1
             this.eliciting += 1
         }
@@ -285,11 +304,19 @@ class quic_recovery {
     // packet in the same number space has been acknowledged.
     fun detect(now: int64) {
         val delay = this.loss_delay()
+        this.loss_us = int64.max_value
+        this.paced_us = int64.max_value
         var i: usize = 0
         while (i < this.outstanding.size()) {
             val packet = this.outstanding[i]
             val largest = packet.frame.space.largest_acked
-            if (largest == usize.max_value || packet.number >= largest || (largest - packet.number < 3 && now - packet.sent_us < delay)) {
+            if (largest == usize.max_value || packet.number >= largest) {
+                i += 1
+                continue
+            }
+            if (largest - packet.number < 3 && now - packet.sent_us < delay) {
+                val due = packet.sent_us + delay
+                if (due < this.loss_us) this.loss_us = due
                 i += 1
                 continue
             }
@@ -386,6 +413,8 @@ class quic_recovery {
     // One timer per path. Do not declare the whole flight lost when only
     // the acknowledgment might have gone missing.
     fun probe(now: int64, confirmed: bool, validation: quic_space? = null): quic_flight? {
+        this.probe_us = int64.max_value
+        if (this.loss_us != int64.max_value) return null
         var deadline = int64.max_value
         var candidate: quic_flight? = null
         for (packet in this.outstanding) {
@@ -404,10 +433,17 @@ class quic_recovery {
             // confirmation. Start the client's validation timer instead.
             if (validation == null || confirmed) return null
             if (this.validation_started_us < 0) this.validation_started_us = now
-            if (now - this.validation_started_us < (this.pto_us(false) << this.backoff)) return null
+            val due = this.validation_started_us + (this.pto_us(false) << this.backoff)
+            if (now < due) {
+                this.probe_us = due
+                return null
+            }
             return ping(validation!!)
         }
-        if (deadline > now) return null
+        if (deadline > now) {
+            this.probe_us = deadline
+            return null
+        }
         if (!candidate!!.repeatable || candidate!!.delivered || candidate!!.data.size() > 1159) return ping(candidate!!.space)
         return candidate
     }

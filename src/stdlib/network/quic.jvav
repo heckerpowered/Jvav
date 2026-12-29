@@ -2,6 +2,7 @@
 namespace std.network
 
 import std.collections
+import std.concurrency.async
 import std.cryptography
 import std.memory
 import std.memory.buffer
@@ -304,6 +305,15 @@ class quic_connection {
     private mut var handshake_ack = false
     val confirmed: bool get() = this.ready && (this.server != null || this.handshake.inbound == null)
     private mut var streams = vector<h3_stream>()
+    mut var channels: quic_channels? = null
+    val alpn: string get() = this.channels?.alpn ?: "h3"
+
+    friend(h3_listener, connect_quic_peer) private fun use_streams(protocol: string) {
+        this.channels = quic_channels(protocol)
+        this.receive_uni = 0
+        if (this.server != null) this.next_stream = 1
+    }
+
     mut var router: http_router? = null
     mut var active: usize = 0
 
@@ -376,8 +386,12 @@ class quic_connection {
 
     fun release(stream: h3_stream, offset: usize) {
         if (offset <= stream.released) return
-        this.released += offset - stream.released
+        this.release_bytes(offset - stream.released)
         stream.released = offset
+    }
+
+    friend(quic_channel) private fun release_bytes(count: usize) {
+        this.released += count
         if (this.receive_max - this.released <= 8388608) {
             this.receive_max = this.released + 16777216
             if (this.receive_max > 4611686018427387903) this.receive_max = 4611686018427387903
@@ -385,6 +399,15 @@ class quic_connection {
             update.integer(16)
             update.integer(this.receive_max)
             this.queue(this.application, update.bytes())
+        }
+    }
+
+    friend(quic_channels) private fun retire_sender(sender: quic_sender) {
+        for (var j: usize = 0; j < this.senders.size(); j += 1) {
+            if (this.senders[j] != sender) continue
+            discard this.senders.swap_remove(j)
+            if (this.turn >= this.senders.size()) this.turn = 0
+            break
         }
     }
 
@@ -401,12 +424,7 @@ class quic_connection {
                 if (this.server == null && !stream.claimed) continue
                 val sender = this.sender(stream.id)
                 if (!sender.acknowledged) continue
-                for (var j: usize = 0; j < this.senders.size(); j += 1) {
-                    if (this.senders[j] != sender) continue
-                    discard this.senders.swap_remove(j)
-                    if (this.turn >= this.senders.size()) this.turn = 0
-                    break
-                }
+                this.retire_sender(sender)
                 if (this.server != null && this.receive_bidi < 1152921504606846976) { this.receive_bidi += 1; bidi = true }
             } else if (this.receive_uni < 1152921504606846976) { this.receive_uni += 1; uni = true }
             this.release(stream, stream.input.largest)
@@ -416,7 +434,7 @@ class quic_connection {
         if (uni) this.grant_streams(19, this.receive_uni)
     }
 
-    private fun grant_streams(kind: usize, maximum: usize) {
+    friend(quic_channels) private fun grant_streams(kind: usize, maximum: usize) {
         val frame = quic_output()
         frame.integer(kind)
         frame.integer(maximum)
@@ -512,8 +530,11 @@ class quic_connection {
 
     fun sender(id: usize): quic_sender {
         for (sender in this.senders) if (sender.id == id) return sender
-        if (this.senders.size() >= h3_request_slots + h3_critical_streams) throw network_error.limit_exceeded
-        val result = quic_sender(id, id % 4 == 0 ? this.max_stream_data : this.max_uni_data)
+        var maximum = id % 4 == 0 ? this.max_stream_data : this.max_uni_data
+        if (this.channels != null) {
+            maximum = id % 4 == 0 ? this.max_stream_data : (this.server == null ? this.session.limits.local : this.session.limits.remote)
+        } else if (this.senders.size() >= h3_request_slots + h3_critical_streams) throw network_error.limit_exceeded
+        val result = quic_sender(id, maximum)
         this.senders.push_back(result)
         return result
     }
@@ -578,7 +599,7 @@ class quic_connection {
             val sender = this.senders[this.turn]
             this.turn = (this.turn + 1) % this.senders.size()
             if (!sender.waiting) continue
-            if (sender.id % 4 != 0 && sender.id / 4 >= this.max_uni_streams) {
+            if (sender.id % 4 >= 2 && sender.id / 4 >= this.max_uni_streams) {
                 if (this.uni_blocked_at == this.max_uni_streams) continue
                 this.notify_streams_blocked(true)
                 return true
@@ -620,6 +641,44 @@ class quic_connection {
     }
 
     fun expired(now: instant): bool = (now - this.last).milliseconds >= this.idle_interval_ms
+
+    private val path_interval_us: int64 get() {
+        val interval = this.recovery.pto_us(true)
+        return interval < 1024000 ? 1024000 : interval
+    }
+
+    private val shutdown_interval_us: int64 get() {
+        val interval = 3 * this.recovery.pto_us(true)
+        return interval < 1000000 ? 1000000 : interval
+    }
+
+    /** Earliest transport wake after flush(), on the monotonic clock.
+     * Socket readiness and new application writes can wake the owner earlier. */
+    fun next_deadline(): instant {
+        var interval = this.idle_interval_ms
+        if (this.server == null && this.ready && !this.sent_since_receive && !this.recovery.awaiting_ack && this.pending.empty() && this.has_pending_request()) interval = (interval + 1) / 2
+        val idle = this.last + milliseconds(interval)
+        var due = this.recovery.deadline_us
+        val path = this.candidate
+        if (path != null) {
+            val end = path!!.started_us + 3 * this.path_interval_us
+            if (end < due) due = end
+            if (path!!.next_probe_us < due && path!!.next_probe_us > this.now_us) due = path!!.next_probe_us
+        }
+        if (this.cutoff != usize.max_value && this.active == 0) {
+            val end = this.closing_us + this.shutdown_interval_us
+            if (end < due) due = end
+        }
+        if (due == int64.max_value || due >= (idle - this.epoch).nanoseconds / 1000) return idle
+        return this.epoch + microseconds(due)
+    }
+
+    /** Wait on the primary and any validating socket. The owner drives
+     * packet processing again on return, including cancellation or expiry. */
+    fun wait_packet(stop: cancellation_token? = null, limit: instant? = null): awaitable<void> {
+        val due = this.next_deadline()
+        return this.socket.wait_datagram(stop, limit != null && limit!! < due ? limit!! : due, this.candidate?.local)
+    }
 
     private fun has_pending_request(): bool {
         for (stream in this.streams) {
@@ -715,9 +774,7 @@ class quic_connection {
         this.goaway_frame()
         this.flush()
         if (this.active != 0) { this.closing_us = this.now_us; return }
-        var wait = 3 * this.recovery.pto_us(true)
-        if (wait < 1000000) wait = 1000000
-        if (this.now_us - this.closing_us < wait) {
+        if (this.now_us - this.closing_us < this.shutdown_interval_us) {
             for (sender in this.senders) if (sender.waiting || sender.outstanding != 0) return
             if (this.has_pending_request()) return
         }
@@ -815,8 +872,7 @@ class quic_connection {
         val path = this.candidate ?: return
         val client = this.server == null
         val now = this.now_us
-        var interval = this.recovery.pto_us(true)
-        if (interval < 1024000) interval = 1024000
+        val interval = this.path_interval_us
         if (now - path.started_us >= 3 * interval) {
             this.abandon_path(path)
             return
@@ -1032,7 +1088,10 @@ class quic_connection {
         this.keep_response_open()
         val now = this.now_us
         this.validate_path()
-        if (this.ready) this.retire_streams()
+        if (this.ready) {
+            if (this.channels != null) this.channels!!.retire(this)
+            else this.retire_streams()
+        }
         if (this.ready && now > this.session.early_until_us) this.session.early_keys = null
         this.application.expire_keys((this.recovery.pto_us(true) + 999) / 1000)
         this.recovery.detect(now)
@@ -1121,11 +1180,18 @@ private fun read_frames(c: quic_connection, space: quic_space, payload: byte[], 
             if ((kind & 4) != 0) offset = r.integer()
             var n = r.remaining
             if ((kind & 2) != 0) n = r.integer()
-            receive_h3(c, id, offset, r.take(n), (kind & 1) != 0)
+            if (c.channels == null) receive_h3(c, id, offset, r.take(n), (kind & 1) != 0)
+            else c.channels!!.receive(c, id, offset, r.take(n), (kind & 1) != 0)
         } else if (kind == 4 || kind == 5) {
             val id = r.integer()
             val code = r.integer()
-            if (kind == 4) reset_h3(c, id, code, r.integer())
+            if (c.channels != null) {
+                val channel = c.channels!!.find(c, id)
+                if (kind == 4) {
+                    val final_size = r.integer()
+                    if (channel != null) channel!!.reset(c, final_size)
+                } else if (channel != null) channel!!.stop(c, code)
+            } else if (kind == 4) reset_h3(c, id, code, r.integer())
             else stop_h3(c, id, code)
         } else if (kind == 7) {
             if (c.server != null) c.fail(10)
@@ -1138,6 +1204,11 @@ private fun read_frames(c: quic_connection, space: quic_space, payload: byte[], 
         } else if (kind == 17) {
             val stream_id = r.integer()
             val n = r.integer()
+            if (c.channels != null) {
+                val channel = c.channels!!.find(c, stream_id) ?: continue
+                if (n > channel.output.maximum) channel.output.maximum = n
+                continue
+            }
             c.check_send_stream(stream_id)
             if (stream_id % 4 == 0) {
                 if (c.retired(stream_id)) continue
@@ -1148,6 +1219,10 @@ private fun read_frames(c: quic_connection, space: quic_space, payload: byte[], 
         } else if (kind == 21) {
             val id = r.integer()
             discard r.integer()
+            if (c.channels != null) {
+                discard c.channels!!.find(c, id)
+                continue
+            }
             if (id % 4 == c.control_id || (id % 4 == 0 && c.server == null && id >= c.next_stream)) c.fail(5)
             if (id % 4 == 1) c.reject_server_stream()
             if (!c.retired(id)) discard c.stream(id)
