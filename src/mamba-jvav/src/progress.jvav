@@ -1,0 +1,124 @@
+import std.io
+import std.io.terminal
+import std.io.terminal.device
+import std.system
+import std.system.host
+import std.text
+import std.time.clock
+
+// The self-hosted driver visits one file or function at a time. Sample at
+// those boundaries so a short compilation needs no background thread.
+class compile_progress(mut var mode: string = "off") {
+    private mut var start_ns: int64 = 0
+    private mut var next_update_ms: int64 = 200
+    private mut var visible = false
+    private mut var color = false
+    private mut var check_only = false
+    private mut var percent = 0
+
+    fun begin(check: bool) {
+        if (mode == "off") return
+        try {
+            if (mode == "compact") {
+                if (!supports_ansi(stderr())) {
+                    mode = "off"
+                    return
+                }
+                val size = dimensions(stderr())
+                if (size.columns < 44 || size.rows < 3) {
+                    mode = "off"
+                    return
+                }
+                color = (read_variable("NO_COLOR") ?: "").empty()
+            }
+            start_ns = monotonic_nanoseconds()
+            check_only = check
+        } catch { mode = "off" }
+    }
+
+    fun clear() {
+        if (!visible) return
+        discard print(stderr(), "\x1b[1F\x1b[2K\x1b[1F\x1b[2K")
+        visible = false
+    }
+
+    fun fail(message: string): bool {
+        this.clear()
+        return error(message)
+    }
+
+    private fun label(text: string, width: usize): string {
+        var first: usize = 0
+        if (text.size() > width) first = text.size() - width + 3
+        while (first < text.size() && (text[first] as int & 192) == 128) first += 1
+        for (var i = first; i < text.size(); i += 1) {
+            if (text[i] as int < 32 || text[i] as int == 127) return "..."
+        }
+        if (first == 0) return text
+        return "..." + string(text.slice(first, text.size()))
+    }
+
+    private fun draw(status: string, task: string, elapsed_ms: int64, permanent: bool) {
+        var width = 20
+        var columns = 120
+        if (mode == "compact") {
+            val size = dimensions(stderr())
+            if (size.columns < 44 || size.rows < 3) {
+                visible = false
+                return
+            }
+            columns = size.columns
+            if (columns < 56) width = 10
+        }
+        var bar = ""
+        for (var i = 0; i < width; i += 1) {
+            if (i < percent * width / 100) bar += color ? "█" : "#"
+            else bar += color ? "·" : "."
+        }
+        if (color) bar = "\x1b[32m" + bar + "\x1b[0m"
+        this.clear()
+        val heading = format("|", bar, "| ", percent, "% ", status, " [", (elapsed_ms / 1000) as uint64, ".", (elapsed_ms / 100 % 10) as int, "s]")
+        if (permanent || mode == "plain") {
+            println(stderr(), heading, task.empty() ? "" : "  " + this.label(task, (columns - 40) as usize))
+        } else {
+            println(stderr(), heading, "\n> ", this.label(task, (columns - 4) as usize))
+            visible = true
+        }
+        discard stderr().flush()
+    }
+
+    // Stage percentages are estimates. New template instances can increase
+    // the amount of remaining work while binding is already in progress.
+    fun phase(point: int, status: string, task: string, permanent: bool = false) {
+        if (mode == "off") return
+        val estimate = check_only && point <= 60 ? point * 95 / 60 : point
+        if (estimate > percent) percent = estimate
+        try {
+            val elapsed_ms = (monotonic_nanoseconds() - start_ns) / 1000000
+            if (mode == "compact" && elapsed_ms < 200) return
+            next_update_ms = elapsed_ms + 80
+            this.draw(status, task, elapsed_ms, permanent)
+        } catch {
+            this.clear()
+            mode = "off"
+        }
+    }
+
+    fun due(): bool {
+        if (mode != "compact") return false
+        try { return (monotonic_nanoseconds() - start_ns) / 1000000 >= next_update_ms }
+        catch { return false }
+    }
+
+    fun function_task(symbol: function_symbol, index: usize, count: usize, binding: bool) {
+        if (!this.due() || count == 0) return
+        val point = binding ? 27 + (index * 18 / count) as int : 62 + (index * 20 / count) as int
+        this.phase(point, binding ? "BINDING" : "CODEGEN", symbol.declaration.qualified_name())
+    }
+
+    fun finish(success: bool) {
+        this.clear()
+        if (success) this.phase(100, check_only ? "CHECKED" : "BUILT", "", true)
+        else this.phase(0, "FAILED", "", true)
+    }
+}

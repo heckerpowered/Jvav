@@ -111,7 +111,12 @@ class machine_module(val program: compilation, val wrap_main: bool) {
             machine_function(this, program, functions, record.initializer).constructor_body(record)
             if (record.managed) machine_function(this, program, functions, record.initializer).emit_lifetime(record)
         }
-        for (symbol in program.functions) machine_function(this, program, functions, symbol).emit()
+        var emitted: usize = 0
+        for (symbol in program.functions) {
+            program.progress.function_task(symbol, emitted, program.functions.size(), false)
+            emitted += 1
+            machine_function(this, program, functions, symbol).emit()
+        }
         if (wrap_main) this.entry()
         return globals.take() + functions.take() + integer_helpers.take()
     }

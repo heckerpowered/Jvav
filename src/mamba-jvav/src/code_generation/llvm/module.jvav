@@ -113,7 +113,10 @@ class llvm_module(val program: compilation, val wrap_main: bool) {
             constructor.emit_constructor(record)
             if (record.managed) llvm_function(this, program, functions, init, init.declaration).emit_lifetime(record)
         }
+        var emitted: usize = 0
         for (symbol in program.functions) {
+            program.progress.function_task(symbol, emitted, program.functions.size(), false)
+            emitted += 1
             val emitter = llvm_function(this, program, functions, symbol, symbol.declaration)
             emitter.emit()
         }

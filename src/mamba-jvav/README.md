@@ -4,6 +4,8 @@
 parser, binder and both the machine and LLVM emitters. The [C++ implementation](../mamba/) remains the seed
 compiler and the default for CMake and KDJ. Neither installation replaces the other.
 
+The self-hosted driver defaults to `--progress=compact` on an interactive terminal with at least 44 columns and three rows. It samples elapsed time at stage, file and function boundaries after about 200 ms. Progress percentages are estimates. External assemblers, Clang and the system linker run as separate commands, so the driver reports their invocation and completion without tracking their internal passes. Use `--progress=plain` for stage logs or `--progress=off` to suppress progress. Only standard error receives progress.
+
 ## Bootstrap with LLVM
 
 Start in the repository root with a [local toolchain](../../CONTRIBUTING.md#build-from-source)

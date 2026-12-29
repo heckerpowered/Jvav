@@ -8,6 +8,7 @@ import std.text
 enum output_kind { check, llvm_ir, machine_code, assembly_input, object_file, executable }
 
 class options {
+    val progress = compile_progress("compact")
     val sources = vector<string>()
     val libraries = vector<string>()
     val module_paths = vector<string>()
@@ -30,6 +31,9 @@ class options {
             val arg = args[i]
             if (positional || !arg.starts_with("-")) sources.push_back(arg)
             else if (arg == "--") positional = true
+            else if (arg == "--progress=off") progress.mode = "off"
+            else if (arg == "--progress=plain") progress.mode = "plain"
+            else if (arg == "--progress=compact" || arg == "--progress") progress.mode = "compact"
             else if (arg == "--release") conditions.release = true
             else if (arg == "--cpu-feature") {
                 i += 1
@@ -131,19 +135,27 @@ private fun print_issue(source: source_file, issue: diagnostic, severity: string
 }
 
 private fun compile(config: mut options): bool {
+    config.progress.phase(1, "LOADING", "Reading compiler inputs")
     if (config.kind == output_kind.assembly_input) return assemble_input(config)
     val sources = vector<source_file>()
     val functions = declarations()
     var success = true
-    for (name in config.sources) if (!parse_source(name, sources, functions, config.conditions)) success = false
+    config.progress.phase(4, "COMPILING", "Lexing and parsing sources")
+    for (name in config.sources) {
+        if (config.progress.due()) config.progress.phase(4 + (sources.size() * 10 / config.sources.size()) as int, "COMPILING", name)
+        if (!parse_source(name, sources, functions, config.conditions, progress: config.progress)) success = false
+    }
+    config.progress.phase(15, "IMPORTING", "Resolving modules and runtime dependencies")
     if (success && !resolve_modules(config, sources, functions)) success = false
     val program = compilation()
+    program.progress = config.progress
     for (target in functions.architectures) {
         target.checking = config.kind == output_kind.check
         for (feature in config.cpu_features) target.features.push_back(feature)
     }
     program.test_mode = !config.test_manifest.empty()
     if (success) program.bind(functions)
+    config.progress.clear()
     for (source in sources) {
         // Runtime sources are linked into the compiler's output implicitly.
         // A failure still needs the full diagnostic context for that file.
@@ -154,6 +166,7 @@ private fun compile(config: mut options): bool {
         if (!source.diagnostics.empty()) success = false
     }
     if (!success) return false
+    if (program.test_mode) config.progress.phase(60, "DISCOVERING", "Writing test manifest", true)
     if (program.test_mode && !write_manifest(config.test_manifest, program, sources)) return false
     if (config.kind == output_kind.check) return true
     if (!config.machine_target.empty()) {
@@ -182,10 +195,12 @@ private fun compile(config: mut options): bool {
 }
 
 fun main(): int {
+    val config = options()
     try {
         val args = arguments()
         if (args.size() == 1 && args[0] == "--help") {
             println("Usage: mamba-jvav [--emit-llvm | --emit-machine | -c] [--test-manifest JSON] [-o FILE] [--] SOURCE...")
+            println("Use --progress=compact (default), --progress=plain or --progress=off.")
             println("Use --stdlib DIR to locate the standard library and --module-path DIR to resolve imports.")
             println("Check sources by default. Use -o FILE to link a host executable.")
             println("Use --architecture for built-in Darwin arm64 output and --sysroot SDK to link.")
@@ -195,10 +210,13 @@ fun main(): int {
             println("Use --test-manifest JSON to list tests or build a test runner with -o FILE.")
             return 0
         }
-        val config = options()
         if (!config.parse(args)) return 1
-        return compile(config) ? 0 : 1
+        config.progress.begin(config.kind == output_kind.check)
+        val success = compile(config)
+        config.progress.finish(success)
+        return success ? 0 : 1
     } catch {
+        config.progress.clear()
         println(stderr(), "mamba-jvav: error: cannot read command-line arguments")
         return 1
     }

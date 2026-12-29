@@ -178,6 +178,7 @@ class function_symbol(val declaration: function_declaration) {
 }
 
 class compilation {
+    var progress = compile_progress()
     val dynamic_libraries = vector<string>()
     val dynamic_symbols = vector<dynamic_import>()
     val architectures = vector<target_architecture>()
@@ -239,6 +240,7 @@ class compilation {
     }
 
     fun bind(input: declarations) {
+        progress.phase(20, "BINDING", "Collecting declarations and resolving types")
         for (target in input.architectures) {
             target.check_declarations(input.instructions)
             this.architectures.push_back(target)
@@ -261,6 +263,7 @@ class compilation {
         for (alias in input.aliases) {
             if (!alias.patterns.has_value && alias.target.query.has_value) discard this.resolve_type(alias.source, alias.target)
         }
+        progress.phase(27, "BINDING", "Resolving function bodies and templates")
         // Binding a body can discover more concrete types and functions.
         var next_record: usize = 0
         var next_function: usize = 0
@@ -279,6 +282,7 @@ class compilation {
                 continue
             }
             val symbol = functions[next_function]
+            progress.function_task(symbol, next_function, functions.size(), true)
             next_function += 1
             this.bind_annotations(symbol.declaration.attributes)
             for (param in symbol.declaration.parameters) this.bind_annotations(param.attributes)
@@ -300,6 +304,7 @@ class compilation {
             if (expected != item.actual && expected != "<error>") item.source.report(item.syntax.name.span, "inconsistent inferred type")
             check += 1
         }
+        progress.phase(46, "ANALYZING", "Checking type layouts and dispatch")
         this.check_template_signatures(this.function_templates)
         for (decl in input.types) {
             if (decl.structural) this.check_template_signatures(decl.concept_methods)
@@ -314,10 +319,12 @@ class compilation {
             for (record in records) if (record.polymorphic && !record.declaration.contract) this.register_erasure(record.name)
         }
         this.check_dynamic_imports()
+        progress.phase(50, "ANALYZING", "Propagating effects and exceptions")
         this.resolve_effects()
         this.propagate_errors()
         for (record in records) this.check_initializers(record)
         for (item in functions) if (item.declaration.constructor && item.state == binding_state.complete) this.check_constructor(item)
+        progress.phase(54, "ANALYZING", "Checking borrows and allocations")
         this.check_borrowed_calls()
         for (item in functions) this.check_allocations(item)
         if (polymorphism) {
@@ -332,6 +339,7 @@ class compilation {
             if (item.errors.indirect_call) item.errors.unknown_error = true
         }
         this.propagate_errors()
+        progress.phase(58, "ANALYZING", "Resolving managed lifetimes")
         this.mark_managed()
     }
 

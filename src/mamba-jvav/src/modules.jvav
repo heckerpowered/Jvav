@@ -2,7 +2,7 @@ import std.collections
 import std.io.filesystem
 import std.text
 
-fun parse_source(name: string, sources: mut vector<source_file>, output: mut declarations, conditions: compilation_conditions? = null, runtime: bool = false): bool {
+fun parse_source(name: string, sources: mut vector<source_file>, output: mut declarations, conditions: compilation_conditions? = null, runtime: bool = false, progress: compile_progress? = null): bool {
     try {
         val source = source_file(name, file.read_text(name))
         source.runtime_dependency = runtime
@@ -11,8 +11,10 @@ fun parse_source(name: string, sources: mut vector<source_file>, output: mut dec
         if (source.diagnostics.empty()) parser(stream).parse_into(output)
         return source.diagnostics.empty()
     } catch (file_error.invalid_encoding) {
+        if (progress.has_value) progress!!.clear()
         return error("expected UTF-8 source in " + name)
     } catch {
+        if (progress.has_value) progress!!.clear()
         return error("cannot read input file " + name)
     }
 }
@@ -210,11 +212,15 @@ private fun module_parts(name: string): vector<string> {
         parts.push_back("io.filesystem.path")
         parts.push_back("io.filesystem.file")
         parts.push_back("io.filesystem.directory")
+        parts.push_back("io.filesystem.random")
     } else if (name == "std.io.filesystem.syntax") {
         parts.push_back("io.filesystem.path_posix")
     } else if (name == "std.io.filesystem.device") {
         parts.push_back("io.filesystem.device")
         parts.push_back("io.filesystem.posix")
+        parts.push_back("io.filesystem.random_posix")
+        parts.push_back(host_darwin() ? "io.filesystem.random_darwin" : "io.filesystem.random_linux")
+        parts.push_back(host_darwin() ? "system.darwin.headers.random_support" : "system.linux.headers.random_support")
         if (host_darwin()) parts.push_back("io.filesystem.darwin")
         else {
             parts.push_back("io.filesystem.linux")
@@ -322,11 +328,11 @@ private fun library_extension(root: string, loaded: mut hash_map<string, usize>,
 
 // The source-level declarations expose opaque handles. Their implementations
 // use object_header pointers and share only the external symbol names.
-private fun load_runtime(root: string, part: string, sources: mut vector<source_file>, output: mut declarations): bool {
-    val file_name = module_file(root, part)
-    if (file_name.empty()) return error("missing runtime " + part)
+private fun load_runtime(config: options, part: string, sources: mut vector<source_file>, output: mut declarations): bool {
+    val file_name = module_file(config.library_path, part)
+    if (file_name.empty()) return config.progress.fail("missing runtime " + part)
     val start = output.functions.size()
-    if (!parse_source(file_name, sources, output, runtime: true)) return false
+    if (!parse_source(file_name, sources, output, runtime: true, progress: config.progress)) return false
     sources[sources.size() - 1].scope = "std." + part + ".runtime"
     for (var i = start; i < output.functions.size(); i += 1) {
         val fn = output.functions[i]
@@ -364,14 +370,14 @@ fun resolve_modules(config: options, sources: mut vector<source_file>, output: m
             loaded[name] = 1
             if (name == "std.concurrency.thread") {
                 val settlement = module_file(config.library_path, "detail.settlement")
-                if (settlement.empty()) return error("missing shared object runtime")
-                if (!parse_source(settlement, sources, output, runtime: true)) success = false
+                if (settlement.empty()) return config.progress.fail("missing shared object runtime")
+                if (!parse_source(settlement, sources, output, runtime: true, progress: config.progress)) success = false
                 val shared = module_file(config.library_path, "detail.object_concurrent")
-                if (shared.empty()) return error("missing shared object runtime")
-                if (!parse_source(shared, sources, output, runtime: true)) success = false
+                if (shared.empty()) return config.progress.fail("missing shared object runtime")
+                if (!parse_source(shared, sources, output, runtime: true, progress: config.progress)) success = false
             }
-            if (name == "std.io.file.device" && !load_runtime(config.library_path, "detail.file", sources, output)) success = false
-            if (name == "std.cryptography.storage" && !load_runtime(config.library_path, "detail.crypto", sources, output)) success = false
+            if (name == "std.io.file.device" && !load_runtime(config, "detail.file", sources, output)) success = false
+            if (name == "std.cryptography.storage" && !load_runtime(config, "detail.crypto", sources, output)) success = false
             // Generated code also calls the native retain/release and frame
             // entry points without an explicit source-level call.
             val frames = name == "std.concurrency.async" || name == "std.concurrency.coroutine"
@@ -380,8 +386,8 @@ fun resolve_modules(config: options, sources: mut vector<source_file>, output: m
                 loaded["std.detail.native"] = 1
                 for (part in module_parts("std.detail.native")) {
                     val runtime = module_file(config.library_path, part)
-                    if (runtime.empty()) return error("missing native runtime " + part)
-                    if (!parse_source(runtime, sources, output, runtime: true)) success = false
+                    if (runtime.empty()) return config.progress.fail("missing native runtime " + part)
+                    if (!parse_source(runtime, sources, output, runtime: true, progress: config.progress)) success = false
                 }
             }
             library_extension(config.library_path, loaded, files, "std.cryptography.primitives.field25519", "cryptography.primitives.field25519.extension", "std.cryptography.primitives")
@@ -401,9 +407,18 @@ fun resolve_modules(config: options, sources: mut vector<source_file>, output: m
             library_extension(config.library_path, loaded, files, "std.io.logging", "io.logging.extension")
             library_extension(config.library_path, loaded, files, "std.io.terminal", "io.terminal.extension")
             for (file_name in files) {
-                if (!parse_source(file_name, sources, output, config.conditions)) success = false
-                else if (sources[sources.size() - 1].scope == name || (file_name.ends_with(".extension.jvav") && loaded.contains(sources[sources.size() - 1].scope) && name.starts_with("std."))) sources[sources.size() - 1].library_module = name.starts_with("std.")
-                else {
+                if (config.progress.due()) config.progress.phase(16, "IMPORTING", file_name)
+                if (!parse_source(file_name, sources, output, config.conditions, progress: config.progress)) {
+                    success = false
+                    continue
+                }
+
+                val parsed = sources[sources.size() - 1]
+                val matches_module = parsed.scope == name ||
+                    (file_name.ends_with(".extension.jvav") && loaded.contains(parsed.scope) && name.starts_with("std."))
+                if (matches_module) {
+                    parsed.library_module = name.starts_with("std.")
+                } else {
                     source.report(implicit ? source.default_hash_site!! : source.import_sites[k], "module '" + name + "' does not match " + file_name)
                     success = false
                 }
