@@ -1,0 +1,179 @@
+// jvav:target windows
+namespace std.network.interfaces.detail
+
+import std.network
+import std.network.tcp.device
+import std.collections
+import std.memory
+import std.memory.buffer
+import std.system.windows
+import std.system.windows.netioapi
+import std.system.windows.synchapi
+import std.system.windows.handleapi
+import std.system.windows.iphlpapi
+import std.system.windows.iptypes
+import std.system.windows.winsock2
+
+// IP Helper allocates both tables. The first row follows a DWORD count
+// and four bytes of padding for the eight-byte-aligned NET_LUID.
+class ip_table(val address: void*) {
+    ~ip_table() { unsafe { if (this.address != null) FreeMibTable(this.address) } }
+    unsafe fun count(): usize { unsafe { return *(this.address as uint32*) as usize } }
+    unsafe fun row(i: usize, width: usize): span<view byte> {
+        unsafe { return span<view byte>((this.address as byte*) + 8 + i * width, width) }
+    }
+}
+
+// MIB_IPFORWARD_ROW2 holds an IP_ADDRESS_PREFIX and a SOCKADDR_INET next hop.
+private fun route_entry(row: span<view byte>, source: ip_address?): network_route {
+    val index = native32(row, 8)
+    val destination = host_address(row.subspan(12, 28), index) ?: throw network_error.interface_query_failed
+    var gateway = host_address(row.subspan(44, 28), index)
+    if (gateway != null && unspecified(gateway!!.packed.bytes)) gateway = null
+    return network_route(destination, row[40] as int, index, gateway, source, native32(row, 84))
+}
+
+fun read_routes(address: ip_address?): vector<network_route> {
+    val result = vector<network_route>()
+    unsafe {
+        if (address != null) {
+            val target = address!!
+            var dest: uint32[7] = {}
+            var selected: uint32[7] = {}
+            var row: uint64[13] = {}
+            if (__ip_endpoint(target.packed.bytes, 0, span<byte>(&dest[0] as void* as byte*, 28), target.scope_id) < 0) throw network_error.invalid_host
+            val status = GetBestRoute2(null, 0, null, &dest[0] as view void*, 0, &row[0] as void*, &selected[0] as void*)
+            if (status == 1168 || status == 1231 || status == 1232) return result
+            if (status != 0) throw network_error.interface_query_failed
+            val source = host_address(span<view byte>(&selected[0] as view void* as view byte*, 28))
+            result.push_back(route_entry(span<view byte>(&row[0] as view void* as view byte*, 104), source))
+            return result
+        }
+        var ptr: void* = null
+        val status = GetIpForwardTable2(0, &ptr)
+        if (status == 232) return result
+        if (status != 0 || ptr == null) throw network_error.interface_query_failed
+        val table = ip_table(ptr)
+        val size = table.count()
+        for (var i: usize = 0; i < size; i += 1) result.push_back(route_entry(table.row(i, 104), null))
+    }
+    return result
+}
+
+private fun neighbor_status(value: uint32): neighbor_state {
+    if (value == 0) return neighbor_state.failed
+    if (value == 1) return neighbor_state.incomplete
+    if (value == 2) return neighbor_state.probe
+    if (value == 3) return neighbor_state.delay
+    if (value == 4) return neighbor_state.stale
+    if (value == 5) return neighbor_state.reachable
+    if (value == 6) return neighbor_state.permanent
+    return neighbor_state.unknown
+}
+
+fun read_neighbors(): vector<network_neighbor> {
+    val result = vector<network_neighbor>()
+    unsafe {
+        var ptr: void* = null
+        val status = GetIpNetTable2(0, &ptr)
+        if (status == 232) return result
+        if (status != 0 || ptr == null) throw network_error.interface_query_failed
+        val table = ip_table(ptr)
+        val size = table.count()
+        for (var i: usize = 0; i < size; i += 1) {
+            val row = table.row(i, 88)
+            val index = native32(row, 28)
+            val address = host_address(row.subspan(0, 28), index) ?: throw network_error.interface_query_failed
+            val width = native32(row, 72) as usize
+            if (width > 32) throw network_error.interface_query_failed
+            result.push_back(network_neighbor(address, index, copy_of(row.subspan(40, width)), neighbor_status(native32(row, 76))))
+        }
+    }
+    return result
+}
+
+fun read_statistics(index: uint32, name: string_view): network_statistics {
+    // MIB_IF_ROW2. The inbound and outbound counters separate unicast and non-unicast packets.
+    var words: uint64[169] = {}
+    unsafe {
+        words[1] = index as uint64
+        if (GetIfEntry2(&words[0] as void*) != 0) throw network_error.interface_query_failed
+        val row = span<view byte>(&words[0] as view void* as view byte*, 1352)
+        return network_statistics(native64(row, 1208), native64(row, 1280), native64(row, 1216) + native64(row, 1224), native64(row, 1288) + native64(row, 1296), native64(row, 1240), native64(row, 1312), native64(row, 1232), native64(row, 1304), known_speed(native64(row, 1200)), known_speed(native64(row, 1192)))
+    }
+}
+
+fun read_dns(): dns_configuration {
+    val config = dns_configuration()
+    var size: uint32 = 15360
+    for (var retry = 0; retry < 3; retry += 1) {
+        val bytes = byte[](size as usize)
+        unsafe {
+            val status = GetAdaptersAddresses(0, 7, null, bytes.writable.data as void*, &size)
+            if (status == 111) continue
+            if (status == 232) return config
+            if (status != 0) throw network_error.interface_query_failed
+            var row = bytes.writable.data as void* as IP_ADAPTER_ADDRESSES_PREFIX*
+            while (row != null) {
+                if (row.Length < sizeof(IP_ADAPTER_ADDRESSES_PREFIX) as uint32) throw network_error.interface_query_failed
+                if (row.OperStatus == 1) {
+                    val suffix = adapter_text(row.DnsSuffix)
+                    if (suffix.size() != 0) config.search_domains.push_back(suffix)
+                    // DNS server nodes share the Length/Reserved/Next/Address prefix.
+                    var node = row.FirstDnsServerAddress as IP_ADAPTER_UNICAST_ADDRESS_PREFIX*
+                    while (node != null) {
+                        if (node.Length < sizeof(IP_ADAPTER_UNICAST_ADDRESS_PREFIX) as uint32) throw network_error.interface_query_failed
+                        val addr = node.Address
+                        node = node.Next
+                        if (addr.lpSockaddr == null || addr.iSockaddrLength < 16) continue
+                        val ip = host_address(span<view byte>(addr.lpSockaddr as byte*, addr.iSockaddrLength as usize), row.Ipv6IfIndex)
+                        if (ip != null) config.servers.push_back(ip!!)
+                    }
+                }
+                row = row.Next
+            }
+            return config
+        }
+    }
+    throw network_error.interface_query_failed
+}
+
+// Only a kernel event handle crosses onto the IP Helper callback thread.
+private noexcept fun signal_change(context_ptr: void*, row: void*, kind: uint32) {
+    unsafe { discard SetEvent(context_ptr as uintptr) }
+}
+
+class change_source {
+    private mut var event: uintptr = 0
+    private mut var adapter: uintptr = 0
+    private mut var address: uintptr = 0
+
+    ~change_source() {
+        unsafe {
+            var released = true
+            if (this.adapter != 0 && CancelMibChangeNotify2(this.adapter) != 0) released = false
+            if (this.address != 0 && CancelMibChangeNotify2(this.address) != 0) released = false
+            if (released && this.event != 0) discard CloseHandle(this.event)
+        }
+    }
+
+    static fun open(): change_source {
+        val source = change_source()
+        unsafe {
+            source.event = CreateEventW(null, 0, 0, null)
+            if (source.event == 0) throw network_error.interface_query_failed
+            if (NotifyIpInterfaceChange(0, signal_change, source.event as void*, 0, &source.adapter) != 0) throw network_error.interface_query_failed
+            if (NotifyUnicastIpAddressChange(0, signal_change, source.event as void*, 0, &source.address) != 0) throw network_error.interface_query_failed
+        }
+        return source
+    }
+
+    fun wait(timeout_ms: int): bool {
+        unsafe {
+            val status = WaitForSingleObject(this.event, timeout_ms < 0 ? uint32.max_value : timeout_ms as uint32)
+            if (status == 258) return false
+            if (status != 0) throw network_error.interface_query_failed
+            return true
+        }
+    }
+}

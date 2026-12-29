@@ -40,15 +40,15 @@ fun connection_index(address: ip_address, local: ip_endpoint?, via: network_inte
 fun source_address(local: ip_endpoint?): byte[]? {
     val endpoint = local ?: return null
     val bytes = byte[](28)
-    if (__ip_endpoint(endpoint.address.packed.bytes, endpoint.port, bytes.writable) < 0) throw network_error.invalid_host
+    if (__ip_endpoint(endpoint.address.packed.bytes, endpoint.port, bytes.writable, endpoint.address.scope_id) < 0) throw network_error.invalid_host
     return bytes
 }
 
 fun connect_candidate(address: ip_address, port: int, local: ip_endpoint?, via: network_interface?): tcp_socket {
-    if (local == null && via == null) return tcp_connect(address.packed.bytes, port)
+    if (local == null && via == null && address.scope_id == 0) return tcp_connect(address.packed.bytes, port)
     val index = connection_index(address, local, via)
     var peer: byte[28] = {}
-    val length = __ip_endpoint(address.packed.bytes, port, span<byte>(peer))
+    val length = __ip_endpoint(address.packed.bytes, port, span<byte>(peer), address.scope_id)
     if (index < 0 || length < 0 || port == 0) return tcp_socket(uintptr.max_value, -1)
     var handle = uintptr.max_value
     val source = source_address(local)

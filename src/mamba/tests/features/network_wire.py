@@ -75,3 +75,39 @@ fun main(): int {
     return 0
 }
 """)
+
+    run(r"""
+import std.network.wire
+import std.memory
+
+fun octet(index: usize): usize = (index * 193 + 0xf1) & 255
+
+fun main(): int {
+    var raw: byte[37] = {}
+    for (var i: usize = 0; i < 37; i += 1) raw[i] = octet(i) as byte
+    val bytes = span<view byte>(raw)
+    for (var start: usize = 0; start <= 37; start += 1) {
+        for (var width: usize = 0; width <= 5; width += 1) {
+            for (var size: usize = 0; size <= 5; size += 1) {
+                val limit = start + size
+                var reader = wire_reader(bytes, start, limit, true)
+                val result = reader.read_uint(width)
+                if (width == 0 || width > 4 || width > size || limit > 37) {
+                    if (result != 0 || reader.ok || reader.pos != start) return 1
+                    if (reader.u8() != 0 || reader.pos != start || reader.done()) return 2
+                    continue
+                }
+                var expected: usize = 0
+                for (var j: usize = 0; j < width; j += 1) expected = expected * 256 + octet(start + j)
+                if (!reader.ok || result != expected || reader.pos != start + width) return 3
+                if (reader.remaining() != size - width || reader.done() != (width == size)) return 4
+            }
+        }
+    }
+    var invalid = wire_reader(bytes, 3, 2, true)
+    if (invalid.u16() != 0 || invalid.ok || invalid.pos != 3) return 5
+    var last = wire_reader(bytes, 34, 37, true)
+    if (last.u24() != octet(34) * 65536 + octet(35) * 256 + octet(36) || !last.done()) return 6
+    return 0
+}
+""")

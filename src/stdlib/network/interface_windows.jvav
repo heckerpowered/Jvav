@@ -2,6 +2,7 @@
 namespace std.network.interfaces.detail
 
 import std.network
+import std.network.tcp.device
 import std.collections
 import std.memory
 import std.memory.buffer
@@ -12,7 +13,7 @@ import std.system.windows.winbase
 import std.system.windows.winsock2
 import std.system.windows.ws2ipdef
 
-private unsafe fun adapter_text(text: char16*): string {
+unsafe fun adapter_text(text: char16*): string {
     if (text == null) return ""
     unsafe {
         val units = lstrlenW(text)
@@ -38,7 +39,7 @@ private unsafe fun read_adapter(row: IP_ADAPTER_ADDRESSES_PREFIX*): adapter_snap
             if (address.lpSockaddr == null || address.iSockaddrLength < 16) continue
             val bytes = span<view byte>(address.lpSockaddr as byte*, address.iSockaddrLength as usize)
             if (bytes[0] as int == AF_INET) entry.addresses.push_back(ip_address(copy_of(bytes.subspan(4, 4))))
-            else if (bytes[0] as int == AF_INET6 && bytes.length >= 28) entry.addresses.push_back(ip_address(copy_of(bytes.subspan(8, 16))))
+            else if (bytes[0] as int == AF_INET6 && bytes.length >= 28) entry.addresses.push_back(ip_address(copy_of(bytes.subspan(8, 16)), __ipv6_scope(bytes)))
         }
         return entry
     }

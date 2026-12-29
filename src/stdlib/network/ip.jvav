@@ -43,16 +43,38 @@ enum network_error {
     permission_denied,
     protocol_not_supported,
     driver_unavailable,
-    socket_open_failed
+    socket_open_failed,
+    dns_temporary_failure
 }
 
-/** An IPv4 or IPv6 address in network byte order. */
-class ip_address(val packed: byte[]) {
-    /** Parse numeric text without consulting DNS. */
+/** Network-order octets and a host-local IPv6 zone index. Zero means unspecified. */
+class ip_address(val packed: byte[], val scope_id: uint32 = 0) {
+    /** Parse numeric text without DNS. IPv6 accepts %index or a desktop interface name. */
     static fun parse(text: string_view): ip_address {
-        val bytes = numeric_address(text)
-        if (bytes.size() == 0) throw network_error.invalid_host
-        return ip_address(bytes)
+        // A plain literal needs no zone scan or substring.
+        val literal = numeric_address(text)
+        if (literal.size() != 0) return ip_address(literal)
+        val end = __zone_separator(text)
+        if (end == text.size() || end + 1 == text.size()) throw network_error.invalid_host
+        val bytes = numeric_address(text.slice(0, end))
+        if (bytes.size() != 16) throw network_error.invalid_host
+        val zone = text.slice(end + 1, text.size())
+        var numeric = true
+        for (var i: usize = 0; i < zone.size(); i += 1) {
+            val c = zone[i] as int
+            if (c == 37 || c == 0) throw network_error.invalid_host
+            if (c < 48 || c > 57) numeric = false
+        }
+        var index: uint32 = 0
+        if (numeric) {
+            for (var i: usize = 0; i < zone.size(); i += 1) {
+                val digit = zone[i] as uint32 - 48
+                if (index > (uint32.max_value - digit) / 10) throw network_error.invalid_host
+                index = index * 10 + digit
+            }
+        } else index = __named_zone(zone)
+        if (index == 0) throw network_error.invalid_host
+        return ip_address(bytes, index)
     }
 
     fun is_ipv6(): bool = this.packed.size() == 16
@@ -64,7 +86,7 @@ class ip_address(val packed: byte[]) {
         return bytes.length == 16 && bytes[0] == 255
     }
 
-    /** Returns a numeric address without a port. IPv6 uses eight hexadecimal groups. */
+    /** Returns a numeric address without a port. IPv6 uses eight hexadecimal groups and a numeric zone when specified. */
     nodiscard fun to_string(): string {
         val owner = this.packed
         val bytes = owner.bytes
@@ -82,8 +104,16 @@ class ip_address(val packed: byte[]) {
                 out[pos + 1] = digits[(bytes[i] & 15) as usize] as byte
             }
         }
+        if (this.scope_id != 0) return format(result, "%", this.scope_id)
         return result
     }
+}
+
+fun __zone_separator(text: string_view): usize {
+    for (var i: usize = 0; i < text.size() && i <= 45; i += 1) {
+        if (text[i] as int == 37) return i
+    }
+    return text.size()
 }
 
 fun numeric_address(name: string_view): byte[] {

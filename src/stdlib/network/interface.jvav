@@ -23,6 +23,21 @@ class network_interface {
     val supports_multicast: bool get() = this.info.multicast
     /** Link MTU in bytes, or zero when unavailable. */
     val mtu: uint32 get() = this.info.mtu
+    /** Live outbound link rate in bits per second. Null when the host has no rate. */
+    val speed: uint64? get() = this.statistics().send_speed
+    /** Reads fresh counters for this interface index. */
+    fun statistics(): network_statistics = read_statistics(this.index, this.name)
+    /** Next hops of default routes currently assigned to this interface. */
+    val gateways: vector<ip_address> get() {
+        val result = vector<ip_address>()
+        val routes = network_route.routes()
+        for (item in routes) {
+            if (!item.is_default || item.gateway == null || item.interface_index != this.index_for(item.destination.is_ipv6())) continue
+            result.push_back(item.gateway!!)
+        }
+        return result
+    }
+
     /** Link-layer address bytes in wire order. Empty when unavailable. */
     val mac_address: byte[] get() = copy_of(this.info.mac.bytes)
     /** Null when the device has no six-octet address. */
@@ -32,12 +47,13 @@ class network_interface {
         val result = vector<ip_address>()
         for (var i: usize = 0; i < this.info.addresses.size(); i += 1) {
             val address = this.info.addresses[i]
-            result.push_back(ip_address(copy_of(address.packed.bytes)))
+            result.push_back(ip_address(copy_of(address.packed.bytes), address.scope_id))
         }
         return result
     }
 
     fun has_address(address: ip_address): bool {
+        if (address.scope_id != 0 && address.scope_id != this.info.v6) return false
         for (item in this.info.addresses) {
             if (wire_equal(item.packed.bytes, address.packed.bytes)) return true
         }
@@ -48,7 +64,7 @@ class network_interface {
     fun index_for(ipv6: bool): uint32 = ipv6 ? this.info.v6 : this.info.v4
 
     /** Includes down and loopback interfaces, in unspecified order. */
-    static fun get_interfaces(): vector<network_interface> {
+    static fun interfaces(): vector<network_interface> {
         val result = vector<network_interface>()
         val entries = list_adapters()
         for (entry in entries) result.push_back(network_interface(entry))

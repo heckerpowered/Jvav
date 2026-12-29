@@ -1,0 +1,260 @@
+// jvav:target linux
+namespace std.network.interfaces.detail
+
+import std.network
+import std.network.tcp.device
+import std.collections
+import std.io
+import std.memory
+import std.memory.buffer
+import std.system.posix
+import std.system.posix.fcntl
+import std.system.posix.sys.socket
+import std.system.posix.unistd
+
+// NETLINK_ROUTE uses native byte order and four-byte alignment. A fresh
+// channel owns each request, so sequence 1 cannot match a different query.
+fun open_route_channel(notifications: bool): route_descriptor {
+    unsafe {
+        val fd = __syscall3(socket_number, 16, datagram_flags, 0)
+        if (fd < 0) throw network_error.interface_query_failed
+        val channel = route_descriptor(fd as int)
+        var local: uint32[3] = { 16, 0, 0 }
+        if (notifications) local[2] = 0x111 // LINK, IPV4_IFADDR and IPV6_IFADDR
+        if (__syscall3(bind_number, fd as usize, &local[0] as uintptr, 12) != 0) throw network_error.interface_query_failed
+        return channel
+    }
+}
+
+private fun append_attribute(data: byte[], offset: usize, kind: uint16, value: span<view byte>): usize {
+    val field = data.writable.subspan(offset, 4 + value.length)
+    unsafe {
+        write_unaligned<uint16>(field.data, (4 + value.length) as uint16)
+        write_unaligned<uint16>(field.data + 2, kind as uint16)
+    }
+    data.put(offset + 4, value)
+    return offset + 4 + value.length
+}
+
+private fun netlink_rows(kind: uint16, target: ip_address?, index: uint32): vector<byte[]> {
+    val rows = vector<byte[]>()
+    val channel = open_route_channel(false)
+    val request = byte[](64)
+    request.clear()
+    val dump = target == null && index == 0
+    var size: usize = kind == 18 ? 32 : 28
+    unsafe {
+        val p = request.writable.data
+        write_unaligned<uint16>(p + 4, kind as uint16)
+        write_unaligned<uint16>(p + 6, dump ? 0x301 as uint16 : 1 as uint16)
+        write_unaligned<uint32>(p + 8, 1)
+        if (target != null) {
+            val ip = target!!
+            request.writable[16] = ip.is_ipv6() ? 10 as byte : 2 as byte
+            request.writable[17] = (ip.packed.size() * 8) as byte
+            size = append_attribute(request, size, 1, ip.packed.bytes)
+            if (ip.scope_id != 0) {
+                var zone = ip.scope_id
+                size = append_attribute(request, size, 4, span<view byte>(&zone as view void* as view byte*, 4))
+            }
+        } else if (index != 0) write_unaligned<uint32>(p + 20, index as uint32)
+        write_unaligned<uint32>(p, size as uint32)
+        var kernel: uint32[3] = { 16, 0, 0 }
+        val fd = channel.fd as usize
+        if (__syscall6(sendto_number, fd, p as uintptr, size, 0, &kernel[0] as uintptr, 12) != size as isize) throw network_error.interface_query_failed
+        val buffer = byte[](65536)
+        while (channel.ready(3000)) {
+            var length: uint32 = 12
+            val received = __syscall6(recvfrom_number, fd, buffer.writable.data as uintptr, buffer.size(), 32, &kernel[0] as uintptr, &length as uintptr)
+            if (received == -4) continue
+            if (received <= 0 || received as usize > buffer.size() || length < 12 || kernel[1] != 0) throw network_error.interface_query_failed
+            var pos: usize = 0
+            while (pos < received as usize) {
+                if (received as usize - pos < 16) throw network_error.interface_query_failed
+                val n = native32(buffer.bytes, pos) as usize
+                if (n < 16 || n > received as usize - pos) throw network_error.interface_query_failed
+                val row = buffer.bytes.subspan(pos, n)
+                pos += (n + 3) / 4 * 4
+                if (native32(row, 8) != 1) continue
+                val event = native16(row, 4)
+                if ((native16(row, 6) & 16) != 0) throw network_error.interface_query_failed // NLM_F_DUMP_INTR
+                if (event == 3) {
+                    if (n >= 20 && native32(row, 16) != 0) throw network_error.interface_query_failed
+                    return rows
+                }
+                if (event == 2) {
+                    if (n < 20) throw network_error.interface_query_failed
+                    val code = native32(row, 16) as int
+                    if (target != null && (code == -101 || code == -113 || code == -3)) return rows
+                    throw network_error.interface_query_failed
+                }
+                if (event + 2 != kind) continue
+                rows.push_back(copy_of(row.subspan(16, n - 16)))
+                if (!dump) return rows
+            }
+        }
+    }
+    throw network_error.interface_query_failed
+}
+
+private fun attribute(row: span<view byte>, start: usize, kind: uint16): span<view byte> {
+    var pos = start
+    while (pos < row.length) {
+        if (row.length - pos < 4) throw network_error.interface_query_failed
+        val size = native16(row, pos) as usize
+        if (size < 4 || size > row.length - pos) throw network_error.interface_query_failed
+        if ((native16(row, pos + 2) & 0x3fff) == kind) return row.subspan(pos + 4, size - 4)
+        pos += (size + 3) / 4 * 4
+    }
+    return row.subspan(0, 0)
+}
+
+private fun route_address(data: span<view byte>, width: usize, index: uint32): ip_address? {
+    if (data.length == 0) return null
+    if (data.length != width) throw network_error.interface_query_failed
+    if (width == 16 && data[0] == 254 && (data[1] as int & 192) == 128) return ip_address(copy_of(data), index)
+    return ip_address(copy_of(data))
+}
+
+fun read_routes(address: ip_address?): vector<network_route> {
+    val result = vector<network_route>()
+    val rows = netlink_rows(26, address, 0)
+    for (data in rows) {
+        val row = data.bytes
+        if (row.length < 12 || (row[0] != 2 && row[0] != 10) || (row[7] != 1 && row[7] != 2)) continue
+        val width: usize = row[0] == 2 ? 4 : 16
+        val zero = byte[](width)
+        zero.clear()
+        val dst = route_address(attribute(row, 12, 1), width, 0) ?: ip_address(zero)
+        val cost = attribute(row, 12, 6)
+        var metric: uint32? = null
+        if (cost.length == 4) metric = native32(cost, 0)
+        val oif = attribute(row, 12, 4)
+        val src = attribute(row, 12, 7)
+        if (oif.length == 4) {
+            val index = native32(oif, 0)
+            result.push_back(network_route(dst, row[1] as int, index, route_address(attribute(row, 12, 5), width, index), route_address(src, width, index), metric))
+        }
+        // RTA_MULTIPATH contains rtnexthop records, each with its own gateway.
+        val hops = attribute(row, 12, 9)
+        var pos: usize = 0
+        while (pos < hops.length) {
+            if (hops.length - pos < 8) throw network_error.interface_query_failed
+            val n = native16(hops, pos) as usize
+            if (n < 8 || n > hops.length - pos) throw network_error.interface_query_failed
+            val index = native32(hops, pos + 4)
+            val gateway = attribute(hops.subspan(pos, n), 8, 5)
+            result.push_back(network_route(dst, row[1] as int, index, route_address(gateway, width, index), route_address(src, width, index), metric))
+            pos += (n + 3) / 4 * 4
+        }
+    }
+    return result
+}
+
+private fun neighbor_status(flags: uint16): neighbor_state {
+    if ((flags & 128) != 0) return neighbor_state.permanent
+    if ((flags & 32) != 0) return neighbor_state.failed
+    if ((flags & 16) != 0) return neighbor_state.probe
+    if ((flags & 8) != 0) return neighbor_state.delay
+    if ((flags & 4) != 0) return neighbor_state.stale
+    if ((flags & 2) != 0) return neighbor_state.reachable
+    if ((flags & 1) != 0) return neighbor_state.incomplete
+    return neighbor_state.unknown
+}
+
+fun read_neighbors(): vector<network_neighbor> {
+    val result = vector<network_neighbor>()
+    val rows = netlink_rows(30, null, 0)
+    for (data in rows) {
+        val row = data.bytes
+        if (row.length < 12 || (row[0] != 2 && row[0] != 10)) continue
+        val index = native32(row, 4)
+        val width: usize = row[0] == 2 ? 4 : 16
+        val ip = route_address(attribute(row, 12, 1), width, index)
+        if (ip != null) result.push_back(network_neighbor(ip!!, index, copy_of(attribute(row, 12, 2)), neighbor_status(native16(row, 8))))
+    }
+    return result
+}
+
+private fun link_speed(name: string_view): uint64? {
+    for (var i: usize = 0; i < name.size(); i += 1) if (name[i] == 47 || name[i] == 0) return null
+    val path = format("/sys/class/net/", name, "/speed\0")
+    unsafe {
+        val fd = open(path.as_bytes().data as view void* as view char*, O_RDONLY | O_CLOEXEC)
+        if (fd < 0) return null
+        var data: byte[32] = {}
+        val count = std.system.posix.unistd.read(fd, &data[0] as void*, 32)
+        discard close(fd)
+        if (count <= 0 || count >= 32) return null
+        var rate: uint64 = 0
+        for (var i: usize = 0; i < count as usize; i += 1) {
+            val octet = span<view byte>(data)[i] as int
+            if (octet == 10) break
+            val digit = octet - 48
+            if (digit < 0 || digit > 9 || rate > 429496729) return null
+            rate = rate * 10 + digit as uint64
+        }
+        if (rate >= 4294967295) return null
+        return known_speed(rate * 1000000)
+    }
+}
+
+fun read_statistics(index: uint32, name: string_view): network_statistics {
+    val rows = netlink_rows(18, null, index)
+    if (rows.empty() || rows[0].size() < 16) throw network_error.interface_not_found
+    val stats = attribute(rows[0].bytes, 16, 23) // IFLA_STATS64
+    if (stats.length < 64) throw network_error.interface_query_failed
+    val speed = link_speed(name)
+    return network_statistics(native64(stats, 16), native64(stats, 24), native64(stats, 0), native64(stats, 8), native64(stats, 32), native64(stats, 40), native64(stats, 48), native64(stats, 56), speed, speed)
+}
+
+private fun resolver_line(config: mut dns_configuration, line: string_view) {
+    var pos: usize = 0
+    var directive: string_view = ""
+    while (pos < line.size()) {
+        while (pos < line.size() && line[pos] <= 32) pos += 1
+        if (pos >= line.size()) return
+        if (line[pos] == 35 || line[pos] == 59) return
+        val start = pos
+        while (pos < line.size() && line[pos] > 32 && line[pos] != 35 && line[pos] != 59) pos += 1
+        val token = line.slice(start, pos)
+        if (directive.empty()) {
+            directive = token
+            if (token == "search" || token == "domain") config.search_domains.clear()
+        } else if (directive == "nameserver") {
+            val ip = try? ip_address.parse(token)
+            if (ip != null) config.servers.push_back(ip!!)
+            return
+        } else if (directive == "search" || directive == "domain") {
+            config.search_domains.push_back(string(token))
+            if (directive == "domain") return
+        } else return
+    }
+}
+
+fun read_dns(): dns_configuration {
+    val config = dns_configuration()
+    unsafe {
+        val fd = open(c"/etc/resolv.conf", O_RDONLY | O_CLOEXEC)
+        if (fd < 0) throw network_error.interface_query_failed
+        val file = route_descriptor(fd)
+        val chunk = byte[](4096)
+        var line = ""
+        while (true) {
+            val count = std.system.posix.unistd.read(file.fd, chunk.writable.data as void*, chunk.size())
+            if (count < 0) throw network_error.interface_query_failed
+            if (count == 0) break
+            var start: usize = 0
+            for (var i: usize = 0; i < count as usize; i += 1) {
+                if (chunk.bytes[i] != 10) continue
+                val field = string_view(chunk.bytes.data as view void* as view char8*, count as usize).slice(start, i)
+                resolver_line(config, format(line, field))
+                line = ""
+                start = i + 1
+            }
+            if (start < count as usize) line = format(line, string_view(chunk.bytes.data as view void* as view char8*, count as usize).slice(start, count as usize))
+        }
+        if (line.size() != 0) resolver_line(config, line)
+    }
+    return config
+}

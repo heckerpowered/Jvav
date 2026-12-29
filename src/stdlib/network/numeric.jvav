@@ -3,20 +3,29 @@ namespace std.network.tcp.device
 
 import std.memory
 
-private fun ipv4(text: string_view, start: usize, out: span<byte>): bool {
+private inline fun ipv4(text: string_view, start: usize, out: span<byte>): bool {
     var i = start
     for (var part: usize = 0; part < 4; part += 1) {
-        val first = i
-        var n = 0
-        while (i < text.size()) {
-            val c = text[i]
-            if (c < 48 || c > 57) break
-            if (i != first && n == 0) return false
-            n = n * 10 + c as int - 48
-            if (n > 255) return false
-            i += 1
+        if (i >= text.size()) return false
+        var n = text[i] as int - 48
+        if (n as uint32 > 9) return false
+        i += 1
+        // A zero stands alone. The separator check also rejects a fourth digit.
+        if (n != 0 && i < text.size()) {
+            val second = text[i] as int - 48
+            if (second as uint32 < 10) {
+                n = n * 10 + second
+                i += 1
+                if (i < text.size()) {
+                    val third = text[i] as int - 48
+                    if (third as uint32 < 10) {
+                        n = n * 10 + third
+                        if (n > 255) return false
+                        i += 1
+                    }
+                }
+            }
         }
-        if (i == first) return false
         out[part] = n as byte
         if (part == 3) return i == text.size()
         if (i >= text.size() || text[i] != 46) return false
@@ -25,10 +34,10 @@ private fun ipv4(text: string_view, start: usize, out: span<byte>): bool {
     return false
 }
 
-private fun hex_digit(c: int): int {
+private inline fun hex_digit(c: int): int {
     if (c >= 48 && c <= 57) return c - 48
-    if (c >= 65 && c <= 70) return c - 55
-    if (c >= 97 && c <= 102) return c - 87
+    val folded = c | 32
+    if (folded >= 97 && folded <= 102) return folded - 87
     return -1
 }
 
@@ -88,8 +97,12 @@ private fun ipv6(text: string_view, out: span<byte>): bool {
 /** Writes the network-order octets into a zeroed buffer. Returns 4, 16, or 0 for invalid input. */
 fun parse_numeric_address(text: string_view, out: span<byte>): usize {
     if (text.empty() || text.size() > 45 || out.length < 16) return 0
-    if (ipv4(text, 0, out.subspan(0, 4))) return 4
-    for (var i: usize = 0; i < 4; i += 1) out[i] = 0
+    // The first dot follows 1..3 decimal digits. In IPv6 an embedded
+    // IPv4 tail can start at byte two only after a leading ::.
+    if (text.size() >= 7 && text.size() <= 15 && text[0] != 58 && (text[1] == 46 || text[2] == 46 || text[3] == 46)) {
+        if (ipv4(text, 0, out.subspan(0, 4))) return 4
+        return 0
+    }
     if (ipv6(text, out.subspan(0, 16))) return 16
     return 0
 }

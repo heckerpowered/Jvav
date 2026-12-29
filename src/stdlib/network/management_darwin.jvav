@@ -1,0 +1,222 @@
+// jvav:target darwin
+namespace std.network.interfaces.detail
+
+import std.network
+import std.network.tcp.device
+import std.collections
+import std.memory
+import std.memory.buffer
+import std.system.posix
+import std.system.posix.types
+import std.system.posix.ifaddrs
+import std.system.posix.sys.socket
+import std.system.posix.unistd
+import std.system.posix.string
+import std.system.dynamic_library
+
+// CTL_NET, PF_ROUTE, protocol, family, operation, argument.
+private fun routing_snapshot(operation: int, argument: int): byte[] {
+    var mib: int[6] = { 4, 17, 0, 0, operation, argument }
+    unsafe {
+        for (var attempt = 0; attempt < 3; attempt += 1) {
+            var size: usize = 0
+            if (__syscall6(sysctl_number, &mib[0] as uintptr, 6, 0, &size as uintptr, 0, 0) != 0) break
+            if (size == 0) return byte[](0)
+            val data = byte[](size)
+            if (__syscall6(sysctl_number, &mib[0] as uintptr, 6, data.writable.data as uintptr, &size as uintptr, 0, 0) == 0 && size <= data.size()) return copy_of(data.bytes.subspan(0, size))
+        }
+    }
+    throw network_error.interface_query_failed
+}
+
+fun open_route_channel(notifications: bool): route_descriptor {
+    unsafe {
+        val fd = socket(17, 3, 0)
+        if (fd < 0) throw network_error.interface_query_failed
+        val channel = route_descriptor(fd)
+        if (prepare_socket(fd as uintptr) != 0) throw network_error.interface_query_failed
+        return channel
+    }
+}
+
+private fun route_query(address: ip_address): byte[] {
+    val channel = open_route_channel(false)
+    // RTM_GET. RTA_IFP asks the kernel to include the interface and source address.
+    var request: uint32[32] = {}
+    unsafe {
+        val bytes = span<byte>(&request[0] as void* as byte*, 128)
+        val size = __ip_endpoint(address.packed.bytes, 0, bytes.subspan(92, 28), address.scope_id)
+        if (size < 0) throw network_error.invalid_host
+        val total = 92 + size + 8
+        bytes[0] = total as byte
+        bytes[2] = 5
+        bytes[3] = 4
+        request[3] = 17
+        // Replies can also reach other route sockets in this process.
+        request[5] = channel.fd as uint32
+        bytes[(92 + size) as usize] = 8
+        bytes[(93 + size) as usize] = AF_LINK as byte
+        if (address.scope_id != 0) {
+            if (address.scope_id > 65535) throw network_error.invalid_host
+            request[1] = address.scope_id
+            request[2] = 0x1000000
+        }
+        val written = __syscall3(write_number, channel.fd as usize, &request[0] as uintptr, total as usize)
+        if (written == -3 || written == -51 || written == -65) return byte[](0)
+        if (written != total as isize) throw network_error.interface_query_failed
+        val response = byte[](65536)
+        while (channel.ready(2000)) {
+            val n = read(channel.fd, response.writable.data as void*, response.size())
+            if (n < 4) throw network_error.interface_query_failed
+            if (response.bytes[3] != 4 || n < 92) continue
+            if (native32(response.bytes, 16) != getpid() as uint32 || native32(response.bytes, 20) != request[5]) continue
+            val status = native32(response.bytes, 24)
+            if (status == 3 || status == 51 || status == 65) return byte[](0)
+            if (status != 0) throw network_error.interface_query_failed
+            return copy_of(response.bytes.subspan(0, n as usize))
+        }
+    }
+    throw network_error.interface_query_failed
+}
+
+private fun prefix_bits(mask: span<view byte>, ipv6: bool): int {
+    var pos: usize = ipv6 ? 8 : 4
+    val end: usize = ipv6 ? 24 : 8
+    var count = 0
+    while (pos < mask.length && pos < end) {
+        for (var bit = 128; bit != 0; bit >>= 1) {
+            if ((mask[pos] as int & bit) == 0) return count
+            count += 1
+        }
+        pos += 1
+    }
+    return count
+}
+
+// rt_msghdr is 92 bytes on both desktop Darwin targets. Sockaddrs use
+// four-byte alignment even when the netmask omits its trailing zero octets.
+private fun read_rows(data: byte[], routes: mut vector<network_route>, neighbors: mut vector<network_neighbor>, lookup: bool) {
+    var pos: usize = 0
+    while (pos < data.size()) {
+        if (data.size() - pos < 92) throw network_error.interface_query_failed
+        val n = native16(data.bytes, pos) as usize
+        if (n < 92 || n > data.size() - pos) throw network_error.interface_query_failed
+        val row = data.bytes.subspan(pos, n)
+        pos += n
+        val index = native16(row, 4) as uint32
+        val flags = native32(row, 8)
+        val fields = native32(row, 12)
+        if (index == 0 || (flags & 1) == 0 || (flags & 0x1008) != 0) continue
+        var dst: ip_address? = null
+        var gateway: ip_address? = null
+        var source: ip_address? = null
+        var link = byte[](0)
+        var prefix = 0
+        var offset: usize = 92
+        for (var i = 0; i <= 5; i += 1) {
+            if ((fields & (1 as uint32 << i)) == 0) continue
+            if (offset >= n) throw network_error.interface_query_failed
+            val length = row[offset] as usize
+            if (length > n - offset) throw network_error.interface_query_failed
+            val part = row.subspan(offset, length)
+            if (i == 0) dst = host_address(part, index)
+            if (i == 1 && length >= 8 && part[1] as int == AF_LINK) {
+                val start = 8 + part[5] as usize
+                val width = part[6] as usize
+                if (start + width <= length) link = copy_of(part.subspan(start, width))
+            } else if (i == 1 && (flags & 2) != 0) gateway = host_address(part, index)
+            if (i == 2 && dst != null) prefix = prefix_bits(part, dst!!.is_ipv6())
+            if (i == 5) source = host_address(part, index)
+            offset += length == 0 ? 4 as usize : (length + 3) / 4 * 4
+        }
+        if (dst == null) continue
+        if ((flags & 4) != 0) prefix = dst!!.is_ipv6() ? 128 : 32
+        if ((flags & 0x400) != 0 && !lookup) {
+            neighbors.push_back(network_neighbor(dst!!, index, link, link.size() == 0 ? neighbor_state.incomplete : neighbor_state.unknown))
+        } else routes.push_back(network_route(dst!!, prefix, index, gateway, source))
+    }
+}
+
+fun read_routes(address: ip_address?): vector<network_route> {
+    val entries = vector<network_route>()
+    val neighbors = vector<network_neighbor>()
+    val data = address == null ? routing_snapshot(1, 0) : route_query(address!!)
+    read_rows(data, entries, neighbors, address != null)
+    return entries
+}
+
+fun read_neighbors(): vector<network_neighbor> {
+    val entries = vector<network_neighbor>()
+    val routes = vector<network_route>()
+    read_rows(routing_snapshot(2, 0x400), routes, entries, false)
+    return entries
+}
+
+fun read_statistics(index: uint32, name: string_view): network_statistics {
+    val data = routing_snapshot(6, index as int)
+    var pos: usize = 0
+    while (data.size() - pos >= 4) {
+        val n = native16(data.bytes, pos) as usize
+        if (n < 4 || n > data.size() - pos) throw network_error.interface_query_failed
+        val row = data.bytes.subspan(pos, n)
+        pos += n
+        // RTM_IFINFO2 contains if_data64 starting at offset 32.
+        if (row[3] != 18 || n < 160 || native16(row, 12) as uint32 != index) continue
+        val rate = known_speed(native64(row, 48))
+        return network_statistics(native64(row, 96), native64(row, 104), native64(row, 56), native64(row, 72), native64(row, 64), native64(row, 80), native64(row, 128), native32(row, 24) as uint64, rate, rate)
+    }
+    throw network_error.interface_not_found
+}
+
+// Keep libresolv local to DNS queries. res_9_state has a 552-byte LP64 layout.
+// Search strings are borrowed until res_9_ndestroy so copy them before returning.
+using resolver_init = extern "C" (void*) -> int
+using resolver_servers = extern "C" (void*, void*, int) -> int
+using resolver_destroy = extern "C" (void*) -> void
+
+class resolver_state(val library: dynamic_library) {
+    private mut var state: uint64[69] = {}
+    private mut var destroy: resolver_destroy = null
+    ~resolver_state() {
+        val release = this.destroy
+        unsafe { if (release != null) release(&this.state[0] as void*) }
+    }
+
+    fun snapshot(): dns_configuration {
+        val config = dns_configuration()
+        val setup = this.library.symbol("res_9_ninit")
+        val list = this.library.symbol("res_9_getservers")
+        val cleanup = this.library.symbol("res_9_ndestroy")
+        unsafe {
+            var a = setup.address()
+            var b = list.address()
+            var c = cleanup.address()
+            val start = *(&a as void* as resolver_init*)
+            val get = *(&b as void* as resolver_servers*)
+            val state = &this.state[0] as void*
+            if (start(state) != 0) throw network_error.interface_query_failed
+            this.destroy = *(&c as void* as resolver_destroy*)
+            var servers: uint64[48] = {}
+            val count = get(state, &servers[0] as void*, 3)
+            if (count < 0 || count > 3) throw network_error.interface_query_failed
+            for (var i = 0; i < count; i += 1) {
+                val ip = host_address(span<view byte>(&servers[0] as view void* as view byte*, 384).subspan(i as usize * 128, 128))
+                if (ip != null) config.servers.push_back(ip!!)
+            }
+            for (var i: usize = 9; i < 15; i += 1) {
+                val domain = this.state[i] as view char8*
+                if (domain == null) break
+                config.search_domains.push_back(string(string_view(domain, strlen(domain))))
+            }
+        }
+        return config
+    }
+}
+
+fun read_dns(): dns_configuration {
+    try {
+        return resolver_state(dynamic_library.open("/usr/lib/libresolv.9.dylib")).snapshot()
+    } catch (error: library_error) {
+        throw network_error.interface_query_failed
+    }
+}

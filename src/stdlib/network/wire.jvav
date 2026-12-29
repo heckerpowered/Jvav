@@ -1,6 +1,14 @@
 namespace std.network.wire
 
 import std.memory
+import std.math.bit
+
+// The probe is constant for the target. A subrange returned by take()
+// need not be aligned to a word boundary.
+private inline fun little_endian(): bool {
+    val probe: uint16[1] = { 1 }
+    unsafe { return *(&probe[0] as view void* as view byte*) != 0 }
+}
 
 /** A byte range within the original message. It stores no pointer and does not extend its lifetime. */
 struct wire_range {
@@ -40,9 +48,19 @@ struct wire_reader {
     mut fun read_uint(width: usize): usize {
         if (width == 0 || width > 4) this.ok = false
         val r = this.take(width)
-        var value: usize = 0
-        for (var i: usize = 0; i < r.length; i += 1) value = (value << 8) | this.data[r.start + i] as usize
-        return value
+        if (r.length == 0) return 0
+        val data = this.data.subspan(r.start, r.length)
+        if (r.length == 1) return data[0] as usize
+        unsafe {
+            if (r.length == 4) {
+                val word = read_unaligned<uint32>(data.data)
+                return little_endian() ? byteswap(word) as usize : word as usize
+            }
+            val half = read_unaligned<uint16>(data.data)
+            val top: usize = little_endian() ? byteswap<16>(half) as usize : half as usize
+            if (r.length == 2) return top
+            return (top << 8) | data[2] as usize
+        }
     }
     mut fun u8(): usize = this.read_uint(1)
     mut fun u16(): usize = this.read_uint(2)

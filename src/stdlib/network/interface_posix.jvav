@@ -61,8 +61,10 @@ fun list_adapters(): vector<adapter_snapshot> {
             if (addr == null) continue
             val family = span<view byte>(addr, 2)[family_offset] as int
             if (family == AF_INET) item.addresses.push_back(ip_address(copy_of(span<view byte>(addr, 16).subspan(4, 4))))
-            else if (family == AF_INET6) item.addresses.push_back(ip_address(copy_of(span<view byte>(addr, 28).subspan(8, 16))))
-            else if (family == link_family) item.mac = link_address(addr)
+            else if (family == AF_INET6) {
+                val bytes = span<view byte>(addr, 28)
+                item.addresses.push_back(ip_address(copy_of(bytes.subspan(8, 16)), __ipv6_scope(bytes)))
+            } else if (family == link_family) item.mac = link_address(addr)
         }
     }
     return entries

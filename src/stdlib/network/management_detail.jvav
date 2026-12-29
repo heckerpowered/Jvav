@@ -1,0 +1,43 @@
+// jvav:target desktop
+namespace std.network.interfaces.detail
+
+import std.network
+import std.network.tcp.device
+import std.memory
+import std.memory.buffer
+
+// These fields are native-endian, unlike packet headers. Slice before loading
+// because a table row can begin at an unaligned offset.
+fun native16(row: span<view byte>, offset: usize): uint16 {
+    unsafe { return read_unaligned<uint16>(row.subspan(offset, 2).data) }
+}
+fun native32(row: span<view byte>, offset: usize): uint32 {
+    unsafe { return read_unaligned<uint32>(row.subspan(offset, 4).data) }
+}
+fun native64(row: span<view byte>, offset: usize): uint64 {
+    unsafe { return read_unaligned<uint64>(row.subspan(offset, 8).data) }
+}
+
+fun host_address(row: span<view byte>, index: uint32 = 0): ip_address? {
+    if (row.length < 2) return null
+    if (row[family_offset] == 2 && row.length >= 8) return ip_address(copy_of(row.subspan(4, 4)))
+    if (row[family_offset] as int != inet6_family || row.length < 24) return null
+    val bytes = copy_of(row.subspan(8, 16))
+    var zone: uint32 = 0
+    if (row.length >= 28) zone = __ipv6_scope(row)
+    // Darwin may embed a link-local scope in the second word of a route address.
+    if (bytes.bytes[0] == 254 && (bytes.bytes[1] as int & 192) == 128) {
+        if constexpr (family_offset == 1) {
+            if (zone == 0) zone = bytes.bytes[2] as uint32 * 256 + bytes.bytes[3] as uint32
+            bytes.writable[2] = 0
+            bytes.writable[3] = 0
+        }
+        if (zone == 0) zone = index
+    }
+    return ip_address(bytes, zone)
+}
+
+fun known_speed(value: uint64): uint64? {
+    if (value == 0 || value == uint64.max_value) return null
+    return value
+}

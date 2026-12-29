@@ -2,6 +2,7 @@
 namespace std.network.tcp.device
 
 import std.network.interfaces.detail
+import std.network.sockets.detail
 import std.system.windows.winsock2
 import std.system.windows.ws2ipdef
 import std.system.windows.handleapi
@@ -58,7 +59,7 @@ unsafe noexcept fun __tcp_close(handle: uintptr*): int {
  * Opens a TCP connection when `bound` is null. Otherwise, starts a listener and writes its port
  * to `bound`. Zero indicates success.
  */
-unsafe noexcept fun open_socket(peer: uint8*, length: int, handle: uintptr*, bound: int*, index: int = 0, source: byte[]? = null): int {
+unsafe noexcept fun open_socket(peer: uint8*, length: int, handle: uintptr*, bound: int*, index: int = 0, source: byte[]? = null, fast_open: bool = false, initial: fast_open_payload* = null): int {
     val status = start_network()
     if (status != 0) return status
     var family = AF_INET
@@ -69,10 +70,15 @@ unsafe noexcept fun open_socket(peer: uint8*, length: int, handle: uintptr*, bou
         if (SetHandleInformation(fd, 1, 0) == 0) return fail_socket(fd, GetLastError() as int)
         val binding = bind_source(fd, length, index, source)
         if (binding != 0) return fail_socket(fd, binding)
-        if (bound == null) {
+        if (initial != null) {
+            val status = send_fast_open(fd, peer, length, initial)
+            if (status != 0) return fail_socket(fd, status)
+        } else if (bound == null) {
             if (connect(fd, peer, length) != 0) return fail_socket(fd, WSAGetLastError())
         } else {
             var enabled = 1
+            if (fast_open && setsockopt(fd, IPPROTO_TCP, TCP_FASTOPEN, &enabled, 4) != 0)
+                return fail_socket(fd, WSAGetLastError())
             if (family == inet6_family && setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &enabled, 4) != 0)
                 return fail_socket(fd, WSAGetLastError())
             var size = length

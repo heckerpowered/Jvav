@@ -1,0 +1,137 @@
+// jvav:target desktop
+namespace std.network
+
+import std.network.interfaces.detail
+import std.collections
+import std.memory.buffer
+import std.network.wire
+import std.time.clock
+
+/** A route reported by the host. A null gateway denotes a directly attached path.
+ * Source and metric are optional. The metric is native to the provider. */
+class network_route(val destination: ip_address, val prefix_length: int, val interface_index: uint32, val gateway: ip_address?, val source: ip_address? = null, val metric: uint32? = null) {
+    val nic: network_interface get() = network_interface.by_index(this.interface_index)
+    val is_default: bool get() = this.prefix_length == 0
+
+    /** Local IPv4 and IPv6 forwarding entries, in host order. */
+    static fun routes(): vector<network_route> = read_routes(null)
+
+    /** Ask the host for its selected route to one numeric address. Null means no route. */
+    static fun resolve(destination: ip_address): network_route? {
+        if (destination.packed.size() != 4 && destination.packed.size() != 16) throw network_error.invalid_host
+        val entries = read_routes(destination)
+        if (entries.empty()) return null
+        return entries[0]
+    }
+}
+
+enum neighbor_state { unknown, incomplete, reachable, stale, delay, probe, failed, permanent }
+
+/** A cached neighbor. Link addresses have host-defined widths and may be empty. */
+class network_neighbor(val address: ip_address, val interface_index: uint32, val link_address: byte[], val state: neighbor_state) {
+    /** Reads only existing entries. No address resolution is requested. */
+    static fun neighbors(): vector<network_neighbor> = read_neighbors()
+}
+
+/** Cumulative interface counters, not rates. A reset or interface replacement can lower a counter.
+ * Speeds are bits per second or null when unavailable. */
+class network_statistics(val bytes_received: uint64, val bytes_sent: uint64, val packets_received: uint64, val packets_sent: uint64, val receive_errors: uint64, val send_errors: uint64, val receive_drops: uint64, val send_drops: uint64, val receive_speed: uint64?, val send_speed: uint64?)
+
+/** Snapshot of resolver servers and search suffixes visible through the host resolver. */
+class dns_configuration {
+    val servers = vector<ip_address>()
+    val search_domains = vector<string>()
+    static fun current(): dns_configuration = read_dns()
+}
+
+/** Local routing evidence only. A default route does not prove Internet access. */
+enum connectivity { offline, local_only, routed, unknown }
+
+struct network_connectivity {
+    static fun current(): connectivity {
+        try {
+            val adapters = network_interface.interfaces()
+            val routes = network_route.routes()
+            var local = false
+            for (nic in adapters) {
+                if (!nic.is_up || nic.is_loopback || nic.addresses.empty()) continue
+                local = true
+                for (item in routes) {
+                    if (item.is_default && item.interface_index != 0 && item.interface_index == nic.index_for(item.destination.is_ipv6())) return connectivity.routed
+                }
+            }
+            return local ? connectivity.local_only : connectivity.offline
+        } catch (error: network_error) {
+            return connectivity.unknown
+        }
+    }
+}
+
+enum network_change_kind { added, removed, up, down, addresses_changed }
+
+/** A before/after pair. One side is null only on addition or removal. */
+class network_change(val kind: network_change_kind, val before: network_interface?, val after: network_interface?) {
+    static fun watch(): network_watcher = network_watcher()
+}
+
+private fun find_snapshot(items: vector<network_interface>, item: network_interface): network_interface? {
+    for (other in items) {
+        if (other.index == item.index && other.name == item.name) return other
+    }
+    return null
+}
+
+private fun same_addresses(a: network_interface, b: network_interface): bool {
+    val left = a.addresses
+    val right = b.addresses
+    if (left.size() != right.size()) return false
+    for (address in left) if (!b.has_address(address)) return false
+    return true
+}
+
+/** Subscribes before taking the initial snapshot. Serialize all waits on a watcher.
+ * Host notifications can coalesce. The last reference releases the subscription. */
+class network_watcher {
+    private val events: change_source = change_source.open()
+    private mut var previous: vector<network_interface> = network_interface.interfaces()
+
+    private fun changes(): vector<network_change> {
+        val changes = vector<network_change>()
+        val current = network_interface.interfaces()
+        for (old in this.previous) {
+            val item = find_snapshot(current, old)
+            if (item == null) {
+                changes.push_back(network_change(network_change_kind.removed, old, null))
+                continue
+            }
+            val nic = item!!
+            if (old.is_up != nic.is_up) changes.push_back(network_change(nic.is_up ? network_change_kind.up : network_change_kind.down, old, nic))
+            if (!same_addresses(old, nic)) changes.push_back(network_change(network_change_kind.addresses_changed, old, nic))
+        }
+        for (nic in current) {
+            if (find_snapshot(this.previous, nic) == null) changes.push_back(network_change(network_change_kind.added, null, nic))
+        }
+        this.previous = current
+        return changes
+    }
+
+    // On the HTTPS reuse path an empty poll needs no clock or result vector.
+    friend(std.network.host.detail.https_history) private fun poll_changed(): bool =
+        this.events.wait(0) && !this.changes().empty()
+
+    /** Returns a batch or an empty vector on timeout. A negative timeout waits indefinitely. */
+    fun wait(timeout_ms: int = -1): vector<network_change> {
+        val start = monotonic_nanoseconds()
+        var timeout = timeout_ms
+        while (this.events.wait(timeout)) {
+            val changes = this.changes()
+            if (!changes.empty() || timeout_ms == 0) return changes
+            if (timeout_ms >= 0) {
+                val elapsed = (monotonic_nanoseconds() - start) / 1000000
+                if (elapsed >= timeout_ms as int64) break
+                timeout = timeout_ms - elapsed as int
+            }
+        }
+        return vector<network_change>()
+    }
+}
