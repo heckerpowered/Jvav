@@ -2,6 +2,8 @@
 namespace std.system.posix
 
 // Kernel ABI for darwin x86_64. No libc symbols are involved.
+/** Identifies the Darwin kernel entry for sysctl. */
+constexpr val sysctl_number: syscall_number = 0x020000ca
 /** Identifies the kernel entry for `read` operations on this target. */
 constexpr val read_number: syscall_number = 0x02000003
 /** Identifies the kernel entry for `write` operations on this target. */

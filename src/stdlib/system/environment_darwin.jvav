@@ -3,16 +3,21 @@ namespace std.system.host
 
 import std.system
 import std.memory.buffer
+import std.system.posix.time
 
 constexpr val cpu_query = 58
+constexpr val boot_clock = CLOCK_MONOTONIC
 fun host_os(): operating_system = operating_system.macos
 fun application_data_path(): string = home_path() + "/Library/Application Support"
 
 extern "C" import "libSystem.dylib!_NSGetExecutablePath" fun _NSGetExecutablePath(buffer: char*, length: uint32*): int
 fun program_path(): string {
-    var length: uint32 = 0
+    var local: byte[1024] = {}
+    var length = local.length as uint32
     unsafe {
-        discard _NSGetExecutablePath(null, &length)
+        val buffer = &local[0] as void* as char*
+        if (_NSGetExecutablePath(buffer, &length) == 0) return copy_native(buffer)
+        if (length <= local.length) throw environment_error.unavailable
         val data = byte[](length as usize)
         val p = data.writable.data as void* as char*
         if (_NSGetExecutablePath(p, &length) != 0) throw environment_error.unavailable

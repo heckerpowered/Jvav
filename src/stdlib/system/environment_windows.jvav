@@ -11,6 +11,13 @@ import std.system.windows.ntdll
 import std.memory.buffer
 import std.memory
 import std.format
+import std.time
+
+fun boot_elapsed(): duration {
+    unsafe { return checked_duration(kernel32.GetTickCount64() as bitint(128) * 1000000) }
+}
+
+fun effective_user(): user = user(current_user(), null, null)
 
 private fun wide(text: string_view): byte[] {
     if (text.empty()) return byte[](2)

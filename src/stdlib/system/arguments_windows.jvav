@@ -40,6 +40,7 @@ nodiscard fun arguments(): vector<string> {
         if (raw == null) throw argument_error.unavailable
         val owner = argument_list(raw)
         val args = span<uint16*>(owner.raw, count as usize)
+        if (args.length > 1) result.reserve(args.length - 1)
         var ok = true
         for (var i: usize = 1; i < args.length; i += 1) {
             // CP_UTF8 with WC_ERR_INVALID_CHARS. A length of -1 includes the terminator.

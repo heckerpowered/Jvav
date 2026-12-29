@@ -1,0 +1,4 @@
+// jvav:target darwin
+namespace std.system.host
+
+extern "C" import "libSystem.dylib!getpwuid_r" fun account_by_id(uid: uint32, record: void*, data: byte*, capacity: usize, result: void**): int

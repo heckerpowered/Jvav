@@ -9,40 +9,93 @@ import std.system.posix.unistd
 import std.system.posix.types
 import std.system.posix.sys.utsname
 import std.system.posix.string
-import std.text.utf8
+import std.detail.string_storage
+import std.time
+import std.system.posix.time
 
-private fun terminated(text: string_view): byte[] {
-    val bytes = byte[](text.size() + 1)
+fun boot_elapsed(): duration {
+    var sample = timespec(0, 0)
+    unsafe {
+        if (clock_gettime(boot_clock, &sample) != 0) throw time_error.clock_unavailable
+    }
+    return checked_duration(sample.tv_sec as bitint(128) * 1000000000 + sample.tv_nsec)
+}
+
+fun effective_user(): user {
+    // Both supported passwd layouts start with pw_name. Keep the reentrant
+    // lookup buffer alive until the name has been copied.
+    var record: uintptr[16] = {}
+    var result: void* = null
+    var capacity: usize = 1024
+    unsafe {
+        val uid = geteuid()
+        val gid = getegid()
+        while (true) {
+            val storage = byte[](capacity)
+            val status = account_by_id(uid, &record[0] as void*, storage.writable.data, capacity, &result)
+            if (status == 0 && result != null && record[0] != 0) return user(copy_native(record[0] as view char*), uid, gid)
+            if (status != 34 || capacity > isize.max_value as usize / 2) throw environment_error.unavailable
+            capacity *= 2
+        }
+    }
+}
+
+// POSIX borrows these NUL-terminated bytes for one call. Keep the
+// overflow allocation alive in the caller until that call returns.
+private inline fun terminated(text: string_view, local: span<byte>): byte[]? {
+    val n = text.size()
+    if (n < local.length) {
+        if (n != 0) unsafe { copy_string_fragment(local.data, text.as_bytes().data, n) }
+        local[n] = 0
+        return null
+    }
+    val bytes = byte[](n + 1)
     bytes.put(0, text.as_bytes())
     return bytes
 }
-unsafe fun copy_native(p: view char*): string {
+inline unsafe fun copy_native(p: view char*): string {
     unsafe {
         val data = p as view void* as view char8*
         val count = strlen(data)
-        if (!is_valid_utf8(span<view byte>(data as view void* as view uint8*, count))) throw environment_error.invalid_encoding
-        return string(string_view(data, count))
+        val bytes = span<view byte>(data as view void* as view uint8*, count)
+        if (!valid_string_fragment(bytes)) throw environment_error.invalid_encoding
+        return copy_valid_utf8(bytes)
     }
 }
-fun read_variable(name: string_view): string? {
-    val key = terminated(name)
+inline fun read_variable(name: string_view): string? {
+    var key_buffer: byte[128] = {}
+    val long_key = terminated(name, span<byte>(key_buffer))
     unsafe {
-        val value = getenv(key.bytes.data as view void* as view char*) ?: return null
+        val key = long_key == null ? &key_buffer[0] as view byte* : long_key.bytes.data
+        val value = getenv(key as view void* as view char*) ?: return null
         return copy_native(value)
     }
 }
-fun write_variable(name: string_view, value: string_view) {
-    val key = terminated(name)
-    val data = terminated(value)
+inline fun write_variable(name: string_view, value: string_view) {
+    var key_buffer: byte[128] = {}
+    val long_key = terminated(name, span<byte>(key_buffer))
+    var value_buffer: byte[256] = {}
+    val long_value = terminated(value, span<byte>(value_buffer))
     unsafe {
-        if (setenv(key.bytes.data as view void* as view char*, data.bytes.data as view void* as view char*, 1) != 0) throw environment_error.unavailable
+        val key = long_key == null ? &key_buffer[0] as view byte* : long_key.bytes.data
+        val data = long_value == null ? &value_buffer[0] as view byte* : long_value.bytes.data
+        if (setenv(key as view void* as view char*, data as view void* as view char*, 1) != 0) throw environment_error.unavailable
     }
 }
-fun erase_variable(name: string_view) {
-    val key = terminated(name)
-    unsafe { if (unsetenv(key.bytes.data as view void* as view char*) != 0) throw environment_error.unavailable }
+inline fun erase_variable(name: string_view) {
+    var key_buffer: byte[128] = {}
+    val long_key = terminated(name, span<byte>(key_buffer))
+    unsafe {
+        val key = long_key == null ? &key_buffer[0] as view byte* : long_key.bytes.data
+        if (unsetenv(key as view void* as view char*) != 0) throw environment_error.unavailable
+    }
 }
 fun working_directory_text(): string {
+    var local: byte[1024] = {}
+    unsafe {
+        val p = getcwd(&local[0] as void* as char*, local.length)
+        if (p != null) return copy_native(p)
+    }
     val data = byte[](65536)
     unsafe {
         val p = getcwd(data.writable.data as void* as char*, data.size()) ?: throw environment_error.unavailable
@@ -50,7 +103,7 @@ fun working_directory_text(): string {
     }
 }
 fun home_path(): string = read_variable("HOME")!!
-fun temporary_path(): string = read_variable("TMPDIR") ?: "/tmp"
+inline fun temporary_path(): string = read_variable("TMPDIR") ?: "/tmp"
 fun current_user(): string = read_variable("USER") ?: read_variable("LOGNAME")!!
 fun current_process_id(): uint32 { unsafe { return getpid() as uint32 } }
 fun processors(): uint32 {

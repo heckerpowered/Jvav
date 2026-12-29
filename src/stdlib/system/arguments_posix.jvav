@@ -3,7 +3,7 @@ namespace std.system.command_line
 
 import std.collections
 import std.memory
-import std.text.utf8
+import std.text.encoding
 
 enum argument_error {
     invalid_utf8,
@@ -31,11 +31,12 @@ nodiscard fun arguments(): vector<string> {
     val result = vector<string>()
     unsafe {
         val args = span<view char8*>(process_values, process_count as usize)
+        if (args.length > 1) result.reserve(args.length - 1)
         for (var i: usize = 1; i < args.length; i += 1) {
             val text = args[i]
             val n = strlen(text)
-            if (!is_valid_utf8(span<view byte>(text as view void* as view uint8*, n))) throw argument_error.invalid_utf8
-            result.push_back(string(string_view(text, n)))
+            try { result.push_back(decode_utf8(span<view byte>(text as view void* as view uint8*, n))) }
+            catch (encoding_error.invalid_unicode) { throw argument_error.invalid_utf8 }
         }
     }
     return result
