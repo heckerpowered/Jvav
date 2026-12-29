@@ -1,0 +1,65 @@
+// jvav:target desktop
+namespace std.memory.virtual
+
+import std.memory
+import std.memory.virtual.detail
+
+enum page_access { none, read_only, read_write }
+enum memory_advice { normal, sequential, random, will_need }
+enum page_error { invalid_range, unavailable, reserve_failed, commit_failed, decommit_failed, protect_failed, lock_failed, unlock_failed, advice_failed, query_failed }
+
+/** One reservation. Copies share ownership. Serialize changes and end all affected
+ * borrows before decommit, protection changes or the last release. */
+class virtual_memory {
+    private val base: uintptr
+    val size: usize
+    val granularity: usize
+    val large: bool
+
+    private virtual_memory(size: usize, unit: usize, large: bool) {
+        if (unit == 0) throw page_error.unavailable
+        if (size == 0 || size > isize.max_value as usize - (unit - 1)) throw page_error.invalid_range
+        this.size = (size + unit - 1) / unit * unit
+        this.granularity = unit
+        this.large = large
+        this.base = reserve_pages(this.size, large)
+    }
+
+    ~virtual_memory() { if (this.base != 0) release_pages(this.base, this.size) }
+
+    static fun page_size(): usize = native_page_size()
+    /** Round up to whole pages. Access requires a subsequent commit. */
+    static fun reserve(size: usize): virtual_memory = virtual_memory(size, native_page_size(), false)
+    /** Request committed, writable large pages. No fallback to smaller pages. */
+    static fun large_pages(size: usize): virtual_memory = virtual_memory(size, large_page_size(), true)
+
+    private fun range(offset: usize, length: usize): uintptr {
+        if (length == 0 || offset > this.size || length > this.size - offset) throw page_error.invalid_range
+        if (offset % this.granularity != 0 || length % this.granularity != 0) throw page_error.invalid_range
+        return this.base + offset
+    }
+
+    /** All offsets and lengths are bytes in whole pages. */
+    fun commit(offset: usize, length: usize) {
+        if (this.large) throw page_error.unavailable
+        commit_pages(this.range(offset, length), length)
+    }
+    /** Discard the contents. Commit again before use. */
+    fun decommit(offset: usize, length: usize) {
+        if (this.large) throw page_error.unavailable
+        decommit_pages(this.range(offset, length), length)
+    }
+    fun protect(offset: usize, length: usize, access: page_access) { protect_pages(this.range(offset, length), length, access) }
+    /** A persistent inaccessible range. Restore access with protect. */
+    fun guard(offset: usize, length: usize) { this.protect(offset, length, page_access.none) }
+    fun lock(offset: usize, length: usize) { lock_pages(this.range(offset, length), length, true) }
+    fun unlock(offset: usize, length: usize) { lock_pages(this.range(offset, length), length, false) }
+    fun advise(offset: usize, length: usize, advice: memory_advice) { advise_pages(this.range(offset, length), length, advice) }
+    /** Snapshot in ordinary system pages, including for large reservations. */
+    fun resident_pages(): usize = count_resident(this.base, this.size, native_page_size())
+    /** The caller ensures that the selected pages remain committed and writable. */
+    unsafe fun bytes(offset: usize, length: usize): span<byte> {
+        unsafe { return span<byte>(this.range(offset, length) as byte*, length) }
+    }
+    unsafe fun address(): uintptr = this.base
+}

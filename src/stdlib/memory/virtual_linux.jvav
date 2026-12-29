@@ -1,0 +1,6 @@
+// jvav:target linux
+namespace std.memory.virtual.detail
+
+using residency_byte = uint8
+constexpr val large_flags = 0x40000 | (21 << 26) // MAP_HUGETLB | MAP_HUGE_2MB
+constexpr val large_fd = -1

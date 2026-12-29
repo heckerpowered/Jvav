@@ -138,6 +138,7 @@ foreach(module IN ITEMS
     intrinsic/x86_64/cpu_feature intrinsic/jvm/instructions intrinsic/msil/instructions
     memory/pages_posix memory/pages_mobile memory/pages_windows memory/pages_cache memory/pages_provider
     math/integer math/floating math/hosted math/conversion math/bit math/random math/distribution math/complex
+    memory/mapping memory/mapping_posix memory/mapping_darwin memory/mapping_linux memory/mapping_windows
     memory/bytes memory/representation memory/span memory/resource memory/allocator memory/default_terminate memory/default_propagate memory/linear memory/indirect memory/buffer detail/type_traits type_traits/type_traits meta/meta
     network/interface network/interface_detail network/interface_posix network/interface_darwin network/interface_linux network/interface_windows
     network/mac network/raw network/raw_socket network/raw_posix network/raw_linux network/raw_darwin network/raw_windows
@@ -179,6 +180,8 @@ foreach(module IN ITEMS
     system/x86_64/interrupt system/aarch64/interrupt
     system/environment system/environment_posix system/environment_darwin system/environment_linux system/environment_windows
     system/arguments_posix system/arguments_windows system/android/errno system/ios/errno
+    memory/virtual memory/virtual_darwin memory/virtual_linux memory/virtual_posix
+    memory/virtual_windows
     ${windows_modules} ${system_modules} system/uefi/status
     system/windows/virtualization/real_mode system/windows/virtualization/cpu
     system/windows/virtualization/svm system/windows/virtualization/vmx

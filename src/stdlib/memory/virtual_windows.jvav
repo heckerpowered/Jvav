@@ -1,0 +1,74 @@
+// jvav:target windows
+namespace std.memory.virtual.detail
+
+import std.memory.virtual
+import std.system.windows.memoryapi
+import std.system.windows.sysinfoapi
+import std.system.windows.processthreadsapi
+
+extern "system" import "kernel32.dll!K32QueryWorkingSetEx" fun query_pages(process: uintptr, entries: void*, size: uint32): int
+
+fun native_page_size(): usize {
+    var info: uint32[16] = {}
+    unsafe { GetSystemInfo(&info[0] as void*) }
+    return info[1] as usize
+}
+
+fun large_page_size(): usize = unsafe GetLargePageMinimum()
+
+fun reserve_pages(size: usize, large: bool): uintptr {
+    val flags: uint32 = large ? 0x20003000 : 0x2000
+    unsafe {
+        val p = VirtualAlloc(null, size, flags, large ? 4 : 1) ?: throw page_error.reserve_failed
+        return p as uintptr
+    }
+}
+
+fun release_pages(base: uintptr, size: usize) { unsafe { discard VirtualFree(base as void*, 0, 0x8000) } }
+
+fun commit_pages(base: uintptr, size: usize) {
+    unsafe { if (VirtualAlloc(base as void*, size, 0x1000, 4) == null) throw page_error.commit_failed }
+}
+
+fun decommit_pages(base: uintptr, size: usize) {
+    unsafe { if (VirtualFree(base as void*, size, 0x4000) == 0) throw page_error.decommit_failed }
+}
+
+fun protect_pages(base: uintptr, size: usize, access: page_access) {
+    var old: uint32 = 0
+    val mode: uint32 = access == page_access.none ? 1 : (access == page_access.read_only ? 2 : 4)
+    unsafe { if (VirtualProtect(base as void*, size, mode, &old) == 0) throw page_error.protect_failed }
+}
+
+fun lock_pages(base: uintptr, size: usize, acquire: bool) {
+    unsafe {
+        if (acquire) {
+            if (VirtualLock(base as void*, size) == 0) throw page_error.lock_failed
+        } else if (VirtualUnlock(base as void*, size) == 0) throw page_error.unlock_failed
+    }
+}
+
+fun advise_pages(base: uintptr, size: usize, advice: memory_advice) {
+    if (advice != memory_advice.will_need) throw page_error.unavailable
+    unsafe {
+        var region = WIN32_MEMORY_RANGE_ENTRY(base as void*, size)
+        if (PrefetchVirtualMemory(GetCurrentProcess(), 1, &region, 0) == 0) throw page_error.advice_failed
+    }
+}
+
+fun count_resident(base: uintptr, size: usize, unit: usize): usize {
+    var pairs: uintptr[512] = {}
+    var count: usize = 0
+    var offset: usize = 0
+    while (offset < size) {
+        var n = (size - offset) / unit
+        if (n > 256) n = 256
+        for (var i: usize = 0; i < n; i += 1) pairs[i * 2] = base + offset + i * unit
+        unsafe {
+            if (query_pages(GetCurrentProcess(), &pairs[0] as void*, (n * 16) as uint32) == 0) throw page_error.query_failed
+        }
+        for (var i: usize = 0; i < n; i += 1) unsafe { if (((&pairs[0])[i * 2 + 1] & 1) != 0) count += 1 }
+        offset += n * unit
+    }
+    return count
+}
