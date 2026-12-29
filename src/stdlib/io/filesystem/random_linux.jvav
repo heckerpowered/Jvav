@@ -1,0 +1,42 @@
+// jvav:target linux
+namespace std.io.filesystem.device
+
+import std.io.file
+import std.memory.buffer
+import std.system.posix
+import std.system.posix.unistd
+import std.system.posix.fcntl
+
+using mode_bits = uint32
+extern "C" import "libc.so.6!__errno_location" fun random_errno(): int*
+
+unsafe fun enable_direct(fd: int): bool = true
+unsafe fun put_attribute(fd: int, name: view char*, data: view byte*, size: usize): int = unsafe fsetxattr(fd, name, data, size, 0)
+
+fun clone_file(source: byte[], destination: byte[]) {
+    unsafe {
+        val input = open_random(source, false, false, false, false)
+        val path = destination.bytes.data as view void* as view char*
+        val output = std.system.posix.fcntl.open(path, O_CLOEXEC | O_RDWR | O_CREAT | O_EXCL, 384)
+        if (output < 0) {
+            discard native_close(input)
+            throw file_error.open_failed
+        }
+        val status = __syscall3(ioctl_number, output as uintptr, 0x40049409, input)
+        discard native_close(input)
+        val closed = native_close(output as uintptr)
+        if (status < 0) throw file_error.write_failed
+        if (!closed) throw file_error.close_failed
+    }
+}
+fun reserve_file(fd: uintptr, old: uint64, size: uint64) {
+    unsafe { if (posix_fallocate(fd as int, old as int64, (size - old) as int64) != 0) throw file_error.write_failed }
+}
+fun discard_file_range(fd: uintptr, offset: uint64, length: uint64) {
+    unsafe { if (fallocate(fd as int, 3, offset as int64, length as int64) != 0) throw file_error.write_failed }
+}
+fun change_file_lock(fd: uintptr, offset: uint64, length: uint64, acquire: bool) {
+    var data: uint64[4] = { 0, offset, length, 0 }
+    data[0] = acquire ? 1 : 2
+    unsafe { if (fcntl(fd as int, 37, &data[0]) != 0) throw file_error.lock_failed }
+}

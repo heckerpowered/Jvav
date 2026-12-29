@@ -32,6 +32,40 @@ fun lexical_paths_preserve_spelling_and_component_boundaries() {
 }
 
 [test]
+fun lexical_normalization_preserves_roots_and_unmatched_parents() {
+    assert_true(path("").normalize().text == ".")
+    assert_true(path("a/b/../..").normalize().text == ".")
+    val parents = path("..") / ".." / "猫" / "a..b"
+    assert_true(path("a/../.././../猫//x/../a..b/").normalize().text == parents.text)
+    assert_true(path("/a/../../b/..").normalize().text == "/")
+    assert_true(path("a//文/./b/../c").relative_to(path("a/文/x/..")).text == "c")
+    try {
+        discard path("a/../../x").relative_to(path("."))
+        fail()
+    } catch (path_error.invalid_component) {}
+#if target.windows
+    assert_true(path("C:dir/../../file").normalize().text == "C:..\\file")
+    assert_true(path("C:/dir/../../file").normalize().text == "C:/file")
+    assert_true(path("\\\\share\\data\\..\\file").normalize().text == "\\\\share\\data\\file")
+    assert_true(path("//server//old").with_name("new").name == "")
+#else
+    assert_true(path("/dir/a/../../../../file").normalize().text == "/file")
+    assert_true(path("a/b:c/d").normalize().text == "a/b:c/d")
+#endif
+}
+
+[test]
+fun long_path_normalization_keeps_utf8_component_boundaries() {
+    var text = ""
+    for (var i = 0; i < 96; i += 1) text = text + "图/./"
+    val parent = path(text).normalize()
+    val child = path(text + "temp/../猫.tar.gz/").normalize()
+    assert_true(child.parent_text == parent.text)
+    assert_true(child.stem == "猫.tar" && child.extension == ".gz")
+    assert_true(child.relative_to(parent).text == "猫.tar.gz")
+}
+
+[test]
 fun writes_append_and_exclusive_creation_preserve_existing_bytes() {
     val name = scratch_name()
     val created = file.create(name)
@@ -165,4 +199,34 @@ fun enumeration_restarts_and_recursive_removal_visits_nested_children() {
     assert_equals(2, directories)
     root.remove_directory(recursive: true)
     assert_false(directory.exists(root.text))
+}
+
+private fun check_mapped_reads(name: string_view) {
+    val input = reader(file.open(name))
+    val next = input
+    val mapped = input.file
+    val bytes = mapped.bytes
+    val full = input.read_some(bytes.subspan(1, 4))
+    assert_true(full.bytes == 4 && full.error == 0)
+    assert_true(next.position == 4 && next.remaining() == 2)
+    assert_true(bytes[0] == 97 && bytes[1] == 97 && bytes[2] == 98 && bytes[3] == 99 && bytes[4] == 100)
+    var dst: byte[3] = {0, 0, 77}
+    val data = span<byte>(dst)
+    assert_true(next.read_some(data.subspan(0, 0)).bytes == 0 && input.position == 4)
+    val tail = next.read_some(data)
+    assert_true(tail.bytes == 2 && tail.error == 0)
+    assert_true(dst[0] == 100 && dst[1] == 102 && dst[2] == 77)
+    assert_true(input.remaining() == 0 && input.read_some(data).bytes == 0)
+    input.position = 7
+    val invalid = input.read_some(data)
+    assert_true(invalid.error != 0 && invalid.bytes == 0 && input.position == 7)
+}
+
+[test]
+fun mapped_reader_tracks_short_reads_and_overlapping_destinations() {
+    val name = scratch_name()
+    file.write_text(name, "abcdef")
+    check_mapped_reads(name)
+    assert_true(file.read_text(name) == "abcdef")
+    file.remove(name)
 }

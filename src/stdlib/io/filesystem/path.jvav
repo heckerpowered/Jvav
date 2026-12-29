@@ -1,9 +1,15 @@
 namespace std.io.filesystem
 
-import std.collections
+import std.memory
+import std.detail.string_storage
 import std.io.filesystem.syntax
 
-private fun path_byte(s: string_view, i: usize): byte {
+// Each endpoint is a path boundary or next to an ASCII separator or dot.
+private inline fun path_part(s: string_view, begin: usize, end: usize): string {
+    unsafe { return copy_valid_utf8(s.as_bytes().subspan(begin, end - begin)) }
+}
+
+private inline fun path_byte(s: string_view, i: usize): byte {
     if (i >= s.size()) return 0
     return s[i]
 }
@@ -15,18 +21,139 @@ private fun root_size(s: string_view): usize {
     return unc_root(s)
 }
 
-private fun join_text(base: string_view, child: string_view): string {
+private inline fun join_text(base: string_view, child: string_view): string {
     if (child.empty()) return string(base)
     if (base.empty() || root_size(child) != 0) return string(child)
-    if (separator(path_byte(base, base.size() - 1)) || (drive(base) && base.size() == 2)) return string(base) + string(child)
-    return string(base) + slash() + string(child)
+    if (separator(path_byte(base, base.size() - 1)) || (drive(base) && base.size() == 2)) return base + child
+    val a = base.size()
+    val b = child.size()
+    if (b >= usize.max_value - a) string_size_overflow()
+    var joined = ""
+    unsafe {
+        val data = allocate_string_storage(a + 1 + b, &joined)
+        copy_string_fragment(data, base.as_bytes().data, a)
+        data[a] = slash()[0]
+        copy_string_fragment(&data[a + 1], child.as_bytes().data, b)
+    }
+    return joined
 }
 
-private fun check_component(s: string_view) {
+private inline fun has_zero_byte(bits: uint64): bool =
+    (((bits - 0x0101010101010101) & ~bits) & (0x8080808080808080 as uint64)) != 0
+
+private inline fun has_separator(word: uint64): bool =
+    has_zero_byte(word ^ (0x2f2f2f2f2f2f2f2f as uint64)) || (separator(92) && has_zero_byte(word ^ (0x5c5c5c5c5c5c5c5c as uint64)))
+
+private inline fun component_dot(s: string_view): usize {
     if (s.empty() || s == "." || s == ".." || drive(s)) throw path_error.invalid_component
-    for (var i: usize = 0; i < s.size(); i += 1) {
-        if (separator(s[i]) || s[i] == 0) throw path_error.invalid_component
+    var dot = s.size()
+    var i: usize = 0
+    if (s.size() >= 24) {
+        val bytes = s.as_bytes()
+        while (s.size() - i >= 8) {
+            val word = unsafe read_unaligned<uint64>(bytes.data + i)
+            if (has_zero_byte(word) || has_separator(word)) throw path_error.invalid_component
+            if (has_zero_byte(word ^ (0x2e2e2e2e2e2e2e2e as uint64))) break
+            i += 8
+        }
     }
+    while (i < s.size()) {
+        if (separator(s[i]) || s[i] == 0) throw path_error.invalid_component
+        if (s[i] == 46) dot = i
+        i += 1
+    }
+    return dot == 0 || dot == s.size() - 1 ? s.size() : dot
+}
+
+// Canonical paths need no component storage. Preserve the root spelling
+// (including a drive prefix or a UNC share) exactly as supplied.
+private fun is_normalized(s: string_view, root: usize): bool {
+    val delimiter = slash()
+    var start = root
+    while (start < s.size()) {
+        var end = start
+        while (end < s.size() && !separator(s[end])) end += 1
+        if (end == start) return false
+        if (s[start] == 46 && (end == start + 1 || (end == start + 2 && path_byte(s, start + 1) == 46))) return false
+        if (end > start + 1 && path_byte(s, start + 1) == 58 && drive(s.slice(start, end))) return false
+        if (end >= s.size()) return true
+        if (s[end] != delimiter[0] || end + 1 == s.size()) return false
+        start = end + 1
+    }
+    return true
+}
+
+// Build the suffix backwards. Each ".." consumes one ordinary component
+// to its left. A rooted path discards the unmatched parents.
+private fun normalize_into(s: string_view, root: usize, out: span<byte>): string {
+    val delimiter = slash()
+    var pos = out.length
+    var parents: usize = 0
+    var start = s.size()
+    var rooted = false
+    while (start > root) {
+        while (start > root && separator(path_byte(s, start - 1))) start -= 1
+        val end = start
+        while (start > root && !separator(path_byte(s, start - 1))) start -= 1
+        if (end == start) break
+        val part = s.slice(start, end)
+        if (part.size() == 1 && part[0] == 46) continue
+        if (part.size() == 2 && part[0] == 46 && part[1] == 46) {
+            parents += 1
+            continue
+        }
+        if (parents != 0) {
+            parents -= 1
+            continue
+        }
+        val replaces_base = drive(part)
+        if (pos != out.length && !(replaces_base && part.size() == 2)) {
+            pos -= 1
+            out[pos] = delimiter[0]
+        }
+        pos -= part.size()
+        unsafe { copy_bytes(out.subspan(pos, part.size()).data, part.as_bytes().data, part.size()) }
+        if (replaces_base) {
+            rooted = true
+            break
+        }
+    }
+    if (!rooted) {
+        val drive_relative = root == 2 && drive(s)
+        if (root == 0 || drive_relative) {
+            while (parents != 0) {
+                if (pos != out.length) {
+                    pos -= 1
+                    out[pos] = delimiter[0]
+                }
+                pos -= 2
+                out[pos] = 46
+                out[pos + 1] = 46
+                parents -= 1
+            }
+        }
+        if (root != 0) {
+            if (pos != out.length && !drive_relative && !separator(path_byte(s, root - 1))) {
+                pos -= 1
+                out[pos] = delimiter[0]
+            }
+            pos -= root
+            unsafe { copy_bytes(out.subspan(pos, root).data, s.as_bytes().data, root) }
+        }
+    }
+    if (pos == out.length) return "."
+    val result = out.subspan(pos, out.length - pos)
+    unsafe { return string(string_view(result.data as view char8*, result.length)) }
+}
+
+private fun normalized_text(s: string): string {
+    if (s.empty()) return "."
+    val root = root_size(s)
+    if (is_normalized(s, root)) return s
+    var local: byte[256] = {}
+    if (s.size() <= local.length) return normalize_into(s, root, span<byte>(local))
+    val data = byte[](s.size())
+    return normalize_into(s, root, span<byte>(data))
 }
 
 enum path_error { invalid_component }
@@ -39,37 +166,54 @@ class path {
     /** Last suffix including the dot. A single leading dot does not form an extension. */
     val extension: string
     /** A bare name has parent "." and a root is its own parent. */
-    val parent: path get() = path(this.parent_text)
+    val parent: path get() = path.owned(this.parent_text)
     /** Parent spelling without constructing another path. */
     val parent_text: string
 
-    path(value: string_view) {
-        this.text = string(value)
-        val root = root_size(value)
-        var end = value.size()
-        while (end > root && separator(path_byte(value, end - 1))) end -= 1
+    path(value: string_view) : this(string(value), root_size(value))
+
+    friend(std.system.environment_path) private static fun owned(value: string): path = path(value, root_size(value))
+
+    private path(value: string, root: usize) {
+        this.text = value
+        val source: string_view = value
+        var end = source.size()
+        while (end > root && separator(path_byte(source, end - 1))) end -= 1
+        // Locate the final separator and the last dot in one reverse scan.
+        // Neither a leading dot nor a trailing dot starts an extension.
         var start = end
-        while (start > root && !separator(path_byte(value, start - 1))) start -= 1
-        this.name = string(value.slice(start, end))
         var dot = end
-        if (end > start && path_byte(value, end - 1) != 46) {
-            var i = end
-            while (i > start + 1) {
-                i -= 1
-                if (path_byte(value, i) == 46) {
-                    dot = i
-                    break
+        if (end - root >= 24) {
+            val bytes = source.as_bytes()
+            while (start - root >= 8) {
+                val word = unsafe read_unaligned<uint64>(bytes.data + (start - 8))
+                if (has_separator(word)) break
+                if (dot == end && has_zero_byte(word ^ (0x2e2e2e2e2e2e2e2e as uint64))) {
+                    var p = start
+                    while (p > start - 8) {
+                        p -= 1
+                        if (path_byte(source, p) == 46) { dot = p; break }
+                    }
                 }
+                start -= 8
             }
         }
-        this.stem = string(value.slice(start, dot))
-        this.extension = string(value.slice(dot, end))
-        while (start > root && separator(path_byte(value, start - 1))) start -= 1
-        this.parent_text = start == 0 ? "." : string(value.slice(0, start))
+        while (start > root) {
+            val ch = path_byte(source, start - 1)
+            if (separator(ch)) break
+            start -= 1
+            if (ch == 46 && dot == end) dot = start
+        }
+        if (dot == start || (dot != end && dot + 1 == end)) dot = end
+        this.name = start == 0 && end == source.size() ? this.text : path_part(source, start, end)
+        this.stem = dot == end ? this.name : path_part(source, start, dot)
+        this.extension = dot == end ? "" : path_part(source, dot, end)
+        while (start > root && separator(path_byte(source, start - 1))) start -= 1
+        this.parent_text = start == 0 ? "." : path_part(source, 0, start)
     }
 
     /** A rooted child replaces the base. No normalization is implicit. */
-    static fun join(base: string_view, child: string_view): path = path(join_text(base, child))
+    static fun join(base: string_view, child: string_view): path = path.owned(join_text(base, child))
     operator /(base: path, child: string_view): path = path.join(base.text, child)
     operator /(base: path, child: path): path = path.join(base.text, child.text)
 
@@ -78,57 +222,49 @@ class path {
         return absolute_root(root)
     }
 
+    private path(base: string, component: string, split: usize, previous_stem: string) {
+        val value = base == "." ? component : join_text(base, component)
+        // A single component can complete an incomplete UNC share. In
+        // that case the entire value is the root, without a file name.
+        val root = root_size(value) == value.size()
+        val leaf = root ? "" : component
+        val dot: usize = root ? 0 : split
+        this.text = value
+        this.name = leaf
+        // A replacement suffix may include multiple dots, or reveal an earlier
+        // dot on removal. Reuse the original stem only when the split is unchanged.
+        this.stem = dot == leaf.size() ? leaf : (dot == previous_stem.size() ? previous_stem : path_part(leaf, 0, dot))
+        this.extension = dot == leaf.size() ? "" : path_part(leaf, dot, leaf.size())
+        this.parent_text = root ? value : base
+    }
+
     fun with_name(value: string_view): path {
-        check_component(value)
+        val dot = component_dot(value)
         if (this.name.empty()) throw path_error.invalid_component
-        if (this.parent_text == ".") return path(value)
-        return path.join(this.parent_text, value)
+        return path(this.parent_text, string(value), dot, "")
     }
 
     /** Replace the last suffix with ".ext", or remove it with an empty string. */
     fun with_extension(value: string_view): path {
         if (!value.empty() && value[0] != 46) throw path_error.invalid_component
-        return this.with_name(this.stem + string(value))
+        val component = this.stem + value
+        val dot = component_dot(component)
+        if (this.name.empty()) throw path_error.invalid_component
+        return path(this.parent_text, component, dot, this.stem)
     }
 
     /** Collapse separators, "." and lexical "..". Symlinks are never resolved. */
-    fun normalize(): path {
-        val s = this.text
-        val root = root_size(s)
-        val parts = vector<string>()
-        var i = root
-        while (i < s.size()) {
-            if (separator(s[i])) {
-                i += 1
-                continue
-            }
-            val start = i
-            while (i < s.size() && !separator(s[i])) i += 1
-            val part = string(s.slice(start, i))
-            if (part == ".") continue
-            if (part == "..") {
-                if (!parts.empty() && parts[parts.size() - 1] != "..") {
-                    discard parts.pop_back()
-                    continue
-                }
-                if (root != 0 && !(drive(s) && root == 2)) continue
-            }
-            parts.push_back(part)
-        }
-        var result = string(s.slice(0, root))
-        for (part in parts) result = join_text(result, part)
-        return path(result.empty() ? "." : result)
-    }
+    fun normalize(): path = path.owned(normalized_text(this.text))
 
     /** Strip a matching lexical ancestor at a component boundary. */
     fun relative_to(base: path): path {
-        val full = this.normalize().text
-        val prefix = base.normalize().text
+        val full = normalized_text(this.text)
+        val prefix = normalized_text(base.text)
         if (full == prefix) return path(".")
         if (prefix == "." && root_size(full) == 0) {
             val escapes = full == ".." || (full.size() >= 3 && full[0] == 46 && full[1] == 46 && separator(full[2]))
             if (escapes) throw path_error.invalid_component
-            return path(full)
+            return path.owned(full)
         }
         val end = prefix.size()
         if (end >= full.size() || !full.is_boundary(end) || full.slice(0, end) != prefix) throw path_error.invalid_component

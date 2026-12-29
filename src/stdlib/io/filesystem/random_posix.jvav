@@ -1,0 +1,77 @@
+// jvav:target desktop_posix
+namespace std.io.filesystem.device
+
+import std.io.file
+import std.memory
+import std.memory.buffer
+import std.system.posix.unistd
+import std.system.posix.fcntl
+import std.system.posix.sys.stat
+
+fun open_random(name: byte[], writable: bool, create: bool, direct: bool, temporary: bool): uintptr {
+    var flags = O_CLOEXEC | (writable ? O_RDWR : 0)
+    if (create) flags |= O_CREAT | O_EXCL
+    if (direct) flags |= direct_flag
+    unsafe {
+        val path = name.bytes.data as view void* as view char*
+        val fd = std.system.posix.fcntl.open(path, flags, 384)
+        if (fd < 0) {
+            val code = *random_errno()
+            if (code == 17) throw file_error.already_exists
+            if (code == 2) throw file_error.not_found
+            if (code == 13) throw file_error.access_denied
+            throw file_error.open_failed
+        }
+        if (temporary && unlink(path) != 0) {
+            discard close(fd)
+            throw file_error.open_failed
+        }
+        if (direct && !enable_direct(fd)) {
+            discard close(fd)
+            throw file_error.unsupported
+        }
+        return fd as uintptr
+    }
+}
+fun positioned_read(fd: uintptr, offset: uint64, data: span<byte>): usize {
+    unsafe {
+        var n = pread(fd as int, data.data as void*, data.length, offset as int64)
+        while (n < 0 && *random_errno() == 4) n = pread(fd as int, data.data as void*, data.length, offset as int64)
+        if (n < 0) throw file_error.read_failed
+        return n as usize
+    }
+}
+fun positioned_write(fd: uintptr, offset: uint64, data: span<view byte>): usize {
+    unsafe {
+        var n = pwrite(fd as int, data.data as view void*, data.length, offset as int64)
+        while (n < 0 && *random_errno() == 4) n = pwrite(fd as int, data.data as view void*, data.length, offset as int64)
+        if (n <= 0) throw file_error.write_failed
+        return n as usize
+    }
+}
+fun sync_data(fd: uintptr) { unsafe { if (fsync(fd as int) != 0) throw file_error.write_failed } }
+fun resize_file(fd: uintptr, size: uint64) { unsafe { if (ftruncate(fd as int, size as int64) != 0) throw file_error.write_failed } }
+fun set_file_mode(fd: uintptr, mode: uint32) {
+    if (mode > 4095) throw file_error.invalid_path
+    unsafe { if (fchmod(fd as int, mode as mode_bits) != 0) throw file_error.access_denied }
+}
+fun create_link(source: byte[], destination: byte[], symbolic: bool, directory: bool) {
+    unsafe {
+        val from = source.bytes.data as view void* as view char*
+        val to = destination.bytes.data as view void* as view char*
+        if ((symbolic ? symlink(from, to) : link(from, to)) != 0) throw file_error.write_failed
+    }
+}
+fun read_attribute(fd: uintptr, name: byte[]): byte[] {
+    unsafe {
+        val p = name.bytes.data as view void* as view char*
+        val n = get_attribute(fd as int, p, null, 0)
+        if (n < 0) throw file_error.read_failed
+        val data = byte[](n as usize)
+        if (get_attribute(fd as int, p, data.writable.data, n as usize) != n) throw file_error.read_failed
+        return data
+    }
+}
+fun write_attribute(fd: uintptr, name: byte[], data: view byte[]) {
+    unsafe { if (put_attribute(fd as int, name.bytes.data as view void* as view char*, data.bytes.data, data.size()) != 0) throw file_error.write_failed }
+}

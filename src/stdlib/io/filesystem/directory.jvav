@@ -46,7 +46,7 @@ private fun walk(cursor: fs_descriptor, prefix: string, recursive: bool): genera
             yield directory_entry(name, location, info)
             if (recursive && info.is_directory()) {
                 val child = fs_descriptor(cursor.borrow(), name, fs_access.child_directory)
-                for (item in walk(child, location.text, true)) yield item
+                for (item in walk(child, location.text, recursive: true)) yield item
             }
         }
     }
@@ -69,12 +69,12 @@ private fun remove_tree(base: uintptr, value: string_view, recursive: bool) {
     val name = string(value.slice(0, end))
     if (recursive) {
         val cursor = fs_descriptor(base, name, fs_access.child_directory)
-        for (entry in walk(cursor, "", false)) {
-            if (entry.is_directory()) remove_tree(cursor.borrow(), entry.name, true)
-            else discard remove_at(cursor.borrow(), entry.name, false, false)
+        for (entry in walk(cursor, "", recursive: false)) {
+            if (entry.is_directory()) remove_tree(cursor.borrow(), entry.name, recursive: true)
+            else discard remove_at(cursor.borrow(), entry.name, folder: false, missing_ok: false)
         }
     }
-    discard remove_at(base, name, true, false)
+    discard remove_at(base, name, folder: true, missing_ok: false)
 }
 
 /** An open directory shared by all references, even across renames.
@@ -109,12 +109,12 @@ class directory_handle {
     fun append_bytes(name: string_view, data: span<view byte>) { write_at(this.descriptor.borrow(), name, data, fs_access.append) }
     fun append_bytes(name: string_view, data: view byte[]) { this.append_bytes(name, data.bytes) }
     fun append_text(name: string_view, text: string_view) { write_at(this.descriptor.borrow(), name, text.as_bytes(), fs_access.append) }
-    fun remove_file(name: string_view) { discard remove_at(this.descriptor.borrow(), name, false, false) }
-    fun remove_if_exists(name: string_view): bool = remove_at(this.descriptor.borrow(), name, false, true)
+    fun remove_file(name: string_view) { discard remove_at(this.descriptor.borrow(), name, folder: false, missing_ok: false) }
+    fun remove_if_exists(name: string_view): bool = remove_at(this.descriptor.borrow(), name, folder: false, missing_ok: true)
     fun remove_directory(name: string_view, recursive: bool = false) { remove_tree(this.descriptor.borrow(), name, recursive) }
     fun copy(source: string_view, destination: string_view, overwrite: bool = false) { copy_at(this.descriptor.borrow(), source, destination, overwrite) }
     fun move(source: string_view, destination: string_view, overwrite: bool = false) { move_at(this.descriptor.borrow(), source, destination, overwrite) }
-    fun replace(source: string_view, destination: string_view) { move_at(this.descriptor.borrow(), source, destination, true) }
+    fun replace(source: string_view, destination: string_view) { move_at(this.descriptor.borrow(), source, destination, overwrite: true) }
 
     /** Start a fresh traversal when iteration begins. Do not close the handle before iteration. */
     fun enumerate(recursive: bool = false): generator<directory_entry> = enumerate_handle(this.descriptor, recursive)
@@ -131,7 +131,7 @@ class directory {
     }
     /** Remove an empty directory, or recursively delete its contents. Failure can leave a partial tree. */
     static fun remove(name: string_view, recursive: bool = false) { remove_tree(working_directory, name, recursive) }
-    static fun move(source: string_view, destination: string_view) { move_at(working_directory, source, destination, false) }
+    static fun move(source: string_view, destination: string_view) { move_at(working_directory, source, destination, overwrite: false) }
 
     /** Lazy depth-first traversal in native directory order. Never descend through child symlinks. */
     static fun enumerate(name: string_view, recursive: bool = false): generator<directory_entry> = enumerate_path(string(name), recursive)

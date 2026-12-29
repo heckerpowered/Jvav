@@ -16,7 +16,7 @@ fun rooted_name(name: string_view): bool {
     return name[0] == 47 || name[0] == 92 || (name.size() >= 2 && name[1] == 58)
 }
 
-private fun windows_error(code: uint32): file_error {
+fun windows_error(code: uint32): file_error {
     if (code == 2 || code == 3) return file_error.not_found
     if (code == 5 || code == 32) return file_error.access_denied
     if (code == 80 || code == 183) return file_error.already_exists
@@ -31,7 +31,7 @@ fun check_nt(status: int) {
     if (status < 0) unsafe { throw windows_error(RtlNtStatusToDosError(status)) }
 }
 
-private fun wide_name(bytes: byte[]): byte[] {
+fun wide_name(bytes: byte[]): byte[] {
     unsafe {
         val n = MultiByteToWideChar(65001, 8, bytes.bytes.data, -1, null, 0)
         if (n <= 1) throw file_error.invalid_path

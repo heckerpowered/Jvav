@@ -189,6 +189,7 @@ foreach(module IN ITEMS
     concurrency/thread_info concurrency/thread_info_darwin concurrency/thread_info_linux concurrency/thread_info_posix concurrency/thread_info_windows concurrency/thread_local
     concurrency/wait
     concurrency/waiters
+    io/filesystem/random io/filesystem/random_darwin io/filesystem/random_linux io/filesystem/random_posix io/filesystem/random_windows
     ${windows_modules} ${system_modules} system/uefi/status
     system/windows/virtualization/real_mode system/windows/virtualization/cpu
     system/windows/virtualization/svm system/windows/virtualization/vmx

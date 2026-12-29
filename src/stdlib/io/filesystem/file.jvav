@@ -16,6 +16,11 @@ using file_kind = std.io.filesystem.device.file_kind
 
 /** Whole-file operations use UTF-8 and report failures as file_error. */
 class file {
+    static fun open_random(name: string_view, writable: bool = false, direct: bool = false): random_file = random_file.open(name, writable, direct)
+    static fun hard_link(source: string_view, destination: string_view) { create_link(checked_path(working_directory, source), checked_path(working_directory, destination), false, false) }
+    static fun symbolic_link(target: string_view, destination: string_view, directory: bool = false) { create_link(checked_path(working_directory, target), checked_path(working_directory, destination), true, directory) }
+    /** Clone into a new name. Never silently copy all bytes on an unsupported filesystem. */
+    static fun clone(source: string_view, destination: string_view) { clone_file(checked_path(working_directory, source), checked_path(working_directory, destination)) }
     /** Map an existing regular file privately. Keep its size stable while mapped. */
     static fun open(name: string_view): mapped_file = map_existing(name, file_loading.automatic)
     static fun map(name: string_view, loading: file_loading): mapped_file = map_existing(name, loading)
@@ -42,15 +47,15 @@ class file {
         try { return file.info(name).is_file() }
         catch (file_error.not_found) { return false }
     }
-    static fun remove(name: string_view) { discard remove_at(working_directory, name, false, false) }
+    static fun remove(name: string_view) { discard remove_at(working_directory, name, folder: false, missing_ok: false) }
     /** Return false only when the name was missing. Other failures throw file_error. */
-    static fun remove_if_exists(name: string_view): bool = remove_at(working_directory, name, false, true)
+    static fun remove_if_exists(name: string_view): bool = remove_at(working_directory, name, folder: false, missing_ok: true)
     /** Copy the contents in memory. Existing destinations require explicit overwrite. */
     static fun copy(source: string_view, destination: string_view, overwrite: bool = false) { copy_at(working_directory, source, destination, overwrite) }
     /** Rename without replacing an existing destination unless overwrite is set. */
     static fun move(source: string_view, destination: string_view, overwrite: bool = false) { move_at(working_directory, source, destination, overwrite) }
     /** Publish the source by a single rename, replacing the destination if present. No copy fallback. */
-    static fun replace(source: string_view, destination: string_view) { move_at(working_directory, source, destination, true) }
+    static fun replace(source: string_view, destination: string_view) { move_at(working_directory, source, destination, overwrite: true) }
 }
 
 fun path.open(): mapped_file = file.open(this.text)

@@ -1,0 +1,8 @@
+// jvav:target linux
+namespace std.io.filesystem.device
+
+extern "C" import "libc.so.6!fgetxattr" fun get_attribute(fd: int, name: view char*, data: byte*, size: usize): isize
+extern "C" import "libc.so.6" {
+    fun fallocate(fd: int, mode: int, offset: int64, size: int64): int
+    fun fsetxattr(fd: int, name: view char*, buffer: view byte*, size: usize, flags: int): int
+}

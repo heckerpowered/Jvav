@@ -1,0 +1,82 @@
+// jvav:target desktop
+namespace std.io.filesystem
+
+import std.io.filesystem.device
+import std.memory
+import std.memory.buffer
+import std.runtime
+
+/** Random access to a regular file. Offsets, sizes and transfer counts are bytes.
+ * Direct I/O requires system-specific buffer, offset and size alignment. */
+class random_file {
+    private val handle: uintptr
+
+    private random_file(handle: uintptr) { this.handle = handle }
+    ~random_file() { discard native_close(this.handle) }
+
+    static fun open(name: string_view, writable: bool = false, direct: bool = false): random_file = random_file(open_random(checked_path(working_directory, name), writable, false, direct, false))
+    /** Create exclusively. With temporary set, remove the name automatically. */
+    static fun create(name: string_view, direct: bool = false, temporary: bool = false): random_file = random_file(open_random(checked_path(working_directory, name), true, true, direct, temporary))
+
+    val size: uint64 get() = descriptor_info(this.handle).size
+    private fun check(offset: uint64, count: uint64) {
+        if (offset > int64.max_value as uint64 || count > int64.max_value as uint64 - offset) throw file_error.too_large
+    }
+
+    /** One positioned transfer. A short read, including zero at EOF, is successful. */
+    fun read_at(offset: uint64, data: span<byte>): usize {
+        this.check(offset, data.length as uint64)
+        if (data.length == 0) return 0
+        return positioned_read(this.handle, offset, data)
+    }
+    fun read_at(offset: uint64, data: byte[]): usize = this.read_at(offset, data.writable)
+    /** Returns bytes actually accepted. Continue at offset plus the returned count. */
+    fun write_at(offset: uint64, data: span<view byte>): usize {
+        this.check(offset, data.length as uint64)
+        if (data.length == 0) return 0
+        return positioned_write(this.handle, offset, data)
+    }
+    fun write_at(offset: uint64, data: view byte[]): usize = this.write_at(offset, data.bytes)
+    fun sync() { sync_data(this.handle) }
+    fun truncate(size: uint64) {
+        this.check(size, 0)
+        resize_file(this.handle, size)
+    }
+    /** Preallocate through size, extending the file if necessary. Never shrinks it. */
+    fun allocate(size: uint64) {
+        this.check(size, 0)
+        val old = this.size
+        if (size > old) reserve_file(this.handle, old, size)
+    }
+    fun punch_hole(offset: uint64, length: uint64) {
+        this.check(offset, length)
+        if (length != 0) discard_file_range(this.handle, offset, length)
+    }
+    /** Nonblocking exclusive lock. Keep ranges disjoint on a given handle. */
+    nodiscard fun lock(offset: uint64, length: uint64): file_lock {
+        this.check(offset, length)
+        if (length == 0) throw file_error.lock_failed
+        change_file_lock(this.handle, offset, length, true)
+        return file_lock(this, offset, length)
+    }
+    friend(file_lock) private fun unlock(offset: uint64, length: uint64) { change_file_lock(this.handle, offset, length, false) }
+
+    fun set_permissions(mode: uint32) { set_file_mode(this.handle, mode) }
+    fun attribute(name: string_view): byte[] = read_attribute(this.handle, checked_path(working_directory, name))
+    fun set_attribute(name: string_view, data: view byte[]) { write_attribute(this.handle, checked_path(working_directory, name), data) }
+    /** Borrow only. Do not close or transfer ownership of the descriptor. */
+    unsafe fun native_handle(): uintptr = this.handle
+}
+
+struct file_lock {
+    private val owner: random_file
+    private val offset: uint64
+    private val length: uint64
+    friend(random_file) private file_lock(owner: random_file, offset: uint64, length: uint64) {
+        this.owner = owner
+        this.offset = offset
+        this.length = length
+    }
+    file_lock(view other: file_lock) = delete
+    ~file_lock() { try { this.owner.unlock(this.offset, this.length) } catch { fastfail() } }
+}

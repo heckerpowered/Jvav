@@ -1,0 +1,8 @@
+// jvav:target darwin
+namespace std.io.filesystem.device
+
+extern "C" import "libSystem.dylib" {
+    fun clonefile(source: view char*, destination: view char*, flags: uint32): int
+    fun fgetxattr(fd: int, name: view char*, buffer: byte*, size: usize, position: uint32, options: int): isize
+    fun fsetxattr(fd: int, name: view char*, buffer: view byte*, size: usize, position: uint32, options: int): int
+}
