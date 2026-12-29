@@ -30,7 +30,7 @@ class task_scope {
         return child
     }
 
-    friend(observe_child) private fun fail(index: usize) {
+    friend(observe_child) private fun record_child_failure(index: usize) {
         if (this.failed) return
         this.failed = true
         this.first_failure = index
@@ -62,7 +62,7 @@ private async fun observe_child<Task>(owner: task_scope, child: Task, index: usi
         if constexpr (typeof(Task) == typeof(awaitable<void>)) { await child }
         else { discard await child }
     } catch {
-        owner.fail(index)
+        owner.record_child_failure(index)
         if constexpr (typeof(Task) == typeof(awaitable<void>)) { child.result() }
         else { discard child.result() }
     }

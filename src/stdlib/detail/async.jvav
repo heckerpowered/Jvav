@@ -366,9 +366,19 @@ private noexcept fun resume_any(frame: async_frame*) {
     }
 }
 
+// A combined result starts private with just its caller's reference. Only
+// the suspended path needs a producer to retain it and publish completion.
+private unsafe noexcept fun start_combination(task: object_header*, resume: async_resume, size: usize, alignment: usize): async_frame* {
+    unsafe {
+        state(task).done = false
+        retain(task)
+        return async_start(task, resume, size, alignment)
+    }
+}
+
 unsafe noexcept fun async_any(tasks: object_header**, count: usize): object_header* {
     unsafe {
-        val result = async_create(0)
+        val result = async_create_ready(0)
         if (result == null) {
             for (j in 0..<count) release(tasks[j])
             return null
@@ -378,13 +388,12 @@ unsafe noexcept fun async_any(tasks: object_header**, count: usize): object_head
             if (state(tasks[i]).done) {
                 output.value = i as uint64
                 for (j in 0..<count) release(tasks[j])
-                complete(result)
                 return result
             }
         }
         output.value = uint64.max_value
         val size = sizeof(usize) + count * sizeof(any_observer)
-        val frame = async_start(result, resume_any, size, alignof(any_observer))
+        val frame = start_combination(result, resume_any, size, alignof(any_observer))
         if (frame == null) {
             for (j in 0..<count) release(tasks[j])
             return null
@@ -453,7 +462,7 @@ private noexcept fun resume_join(frame: async_frame*) {
 // caller's pointer array is temporary. Only a pending suffix needs a frame.
 unsafe noexcept fun async_join(tasks: object_header**, count: usize): object_header* {
     unsafe {
-        val joined = async_create(0)
+        val joined = async_create_ready(0)
         if (joined == null) {
             for (j in 0..<count) release(tasks[j])
             return null
@@ -464,13 +473,10 @@ unsafe noexcept fun async_join(tasks: object_header**, count: usize): object_hea
             consume_completion(output, tasks[i])
             i += 1
         }
-        if (i == count) {
-            complete(joined)
-            return joined
-        }
+        if (i == count) return joined
         val pending = count - i
         val size = sizeof(join_cursor) + pending * sizeof(object_header*)
-        val frame = async_start(joined, resume_join, size, alignof(join_cursor))
+        val frame = start_combination(joined, resume_join, size, alignof(join_cursor))
         if (frame == null) {
             for (j in i..<count) release(tasks[j])
             return null
@@ -487,12 +493,9 @@ unsafe noexcept fun async_join(tasks: object_header**, count: usize): object_hea
 
 unsafe noexcept fun async_sleep(nanoseconds: int64): object_header* {
     unsafe {
+        if (nanoseconds <= 0) return async_create_ready(0)
         val task = async_create(0)
         if (task == null) return null
-        if (nanoseconds <= 0) {
-            complete(task)
-            return task
-        }
         val data = state(task)
         val loop = current_loop()
         val start = now(loop)
@@ -531,10 +534,10 @@ unsafe noexcept fun close_loop(id: uintptr) {
             val task = loop.timers
             val data = state(task)
             loop.timers = data.next
-            val from = now(loop)
-            val to = now(&root_loop)
-            val delay = data.deadline > from ? data.deadline - from : 0
-            data.deadline = delay > uint64.max_value - to ? uint64.max_value : to + delay
+            val loop_now = now(loop)
+            val root_now = now(&root_loop)
+            val remaining = data.deadline > loop_now ? data.deadline - loop_now : 0
+            data.deadline = remaining > uint64.max_value - root_now ? uint64.max_value : root_now + remaining
             data.owner = 0
             schedule_timer(&root_loop, task)
         }
@@ -549,8 +552,10 @@ unsafe noexcept fun mark_portable(task: object_header*) {
 
 unsafe noexcept fun join_one(task: object_header*): int {
     unsafe {
-        if (state(task).done) return 1
+        // A null task only queries whether a blocking caller may drive the loop.
+        if (task != null && state(task).done) return 1
         if (driving || current_loop().id != 0) return 0
+        if (task == null) return 1
         val saved = select_loop(state(task).owner)
         async_run(task)
         discard select_loop(saved)
@@ -593,10 +598,10 @@ unsafe noexcept fun async_delay(loop: scheduler_state*): uint64 {
 unsafe noexcept fun async_step(block: bool): bool {
     unsafe {
         val loop = current_loop()
-        val delay = block ? async_delay(loop) : 0
+        val delay_ns = block ? async_delay(loop) : 0
         val wait = loop.wait
-        if (wait == null) async_events(delay)
-        else wait(delay)
+        if (wait == null) async_events(delay_ns)
+        else wait(delay_ns)
         while (loop.timers != null && state(loop.timers).deadline <= now(loop)) {
             val task = loop.timers
             loop.timers = state(task).next

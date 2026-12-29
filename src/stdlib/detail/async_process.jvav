@@ -12,3 +12,11 @@ unsafe noexcept fun jvav_async_unwatch(registration: uintptr, kind: int, deliver
 unsafe noexcept fun jvav_async_post(registration: uintptr) {
     unsafe { post_worker(registration) }
 }
+
+unsafe noexcept fun jvav_async_retain_reactor() {
+    unsafe { retain_reactor() }
+}
+
+unsafe noexcept fun jvav_async_release_reactor() {
+    unsafe { release_reactor() }
+}

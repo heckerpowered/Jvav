@@ -306,5 +306,98 @@ async fun main(): awaitable<int> {
     return 0
 }
 """)
+    run("""
+import std.concurrency.async
+
+async fun main(): awaitable<int> {
+    val (sender, receiver) = async_queue<int>(1)
+    val cursor = receiver.async_iterator()
+    for (var i = 0; i < 32; i += 1) {
+        val prior = receiver.pop_async()
+        if (prior.done()) return 1
+        await sender.push_async(4 * i)
+        val later = cursor.has_next_async()
+        await sender.push_async(4 * i + 1)
+        if (await prior != 4 * i || !await later || cursor.next() != 4 * i + 1) return 2
+        await sender.push_async(4 * i + 2)
+        val waiting = sender.push_async(4 * i + 3)
+        if (waiting.done()) return 3
+        if (await receiver.pop_async() != 4 * i + 2) return 4
+        await waiting
+        if (!await cursor.has_next_async() || cursor.next() != 4 * i + 3) return 5
+    }
+    sender.close()
+    if (await cursor.has_next_async()) return 6
+    return 0
+}
+""")
+    run("""
+import std.concurrency.async
+import std.runtime
+
+var drops = 0
+class Ticket(val code: int) {
+    ~Ticket() { drops += 1 }
+}
+
+async fun check() {
+    val (sender, receiver) = async_queue<Ticket>(1)
+    await sender.push_async(Ticket(1))
+    val blocked = sender.push_async(Ticket(2))
+    val shared = receiver.pop_async()
+    await blocked
+    val one = await shared
+    val two = await receiver.pop_async()
+    if (one.code != 1 || two.code != 2 || (await shared).code != 1) fastfail()
+    if (drops != 0) fastfail()
+}
+
+async fun main(): awaitable<int> {
+    await check()
+    if (drops != 2) return 1
+    val (sender, receiver) = async_queue<string>(1)
+    var name = "hello"
+    await sender.push_async(name + "1")
+    val blocked = sender.push_async(name + "2")
+    name = ""
+    if (await receiver.pop_async() != "hello1") return 2
+    await blocked
+    if (await receiver.pop_async() != "hello2") return 3
+    return 0
+}
+""")
+    run("""
+import std.concurrency.async
+
+var drops = 0
+class Box(val n: int) {
+    ~Box() { drops += 1 }
+}
+struct Record(val value: Box)
+
+async fun pass_records(): awaitable<int> {
+    val (sender, receiver) = async_queue<Record>(1)
+    await sender.push_async(Record(Box(17)))
+    val pending = sender.push_async(Record(Box(18)))
+    if (pending.done()) return 1
+    val got = receiver.pop_async()
+    await pending
+    val one = await got
+    val two = await receiver.pop_async()
+    if (one.value.n != 17 || two.value.n != 18 || (await got).value.n != 17) return 2
+    return 0
+}
+
+async fun main(): awaitable<int> {
+    if (await pass_records() != 0 || drops != 2) return 3
+    val (sender, receiver) = async_queue<byte[]>(1)
+    await sender.push_async(byte[](1))
+    val pending = sender.push_async(byte[](2))
+    if ((await receiver.pop_async()).length != 1) return 4
+    await pending
+    if ((await receiver.pop_async()).length != 2) return 5
+    return 0
+}
+""")
     reject("import std.concurrency.async\nfun bad(s: async_sender<int>) { discard s.pop_async() }", "pop_async")
     reject("import std.concurrency.async\nfun bad(r: async_receiver<int>) { discard r.push_async(1) }", "push_async")

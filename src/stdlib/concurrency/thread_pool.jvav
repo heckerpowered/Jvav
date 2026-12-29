@@ -9,7 +9,11 @@ import std.concurrency.thread.device
 import std.concurrency.completion
 import std.runtime
 
-extern "C" fun jvav_async_portable(task: view void*)
+extern "C" {
+    fun jvav_async_portable(task: view void*)
+    fun jvav_async_retain_reactor()
+    fun jvav_async_release_reactor()
+}
 
 struct pool_item(val frame: uintptr, val notification: uintptr)
 struct pool_state(val jobs: queue<pool_item>)
@@ -18,6 +22,11 @@ private fun next_item(shared: mutex<pool_state>): pool_item? {
     var guard = shared.lock()
     if (guard.value.jobs.empty()) return null
     return guard.value.jobs.pop()
+}
+
+private fun push_item(shared: mutex<pool_state>, item: pool_item) {
+    var guard = try! shared.lock()
+    guard.value.jobs.push(item)
 }
 
 private fun work(shared: mutex<pool_state>, permits: uintptr) {
@@ -48,6 +57,7 @@ class thread_pool {
     private val shared: mutex<pool_state> = mutex(pool_state(queue<pool_item>()))
     private val workers: vector<thread_handle<void>> = vector<thread_handle<void>>()
     private val permits: uintptr
+    private mut var reactor_held = false
     val worker_count: int
 
     thread_pool(workers: int = available_parallelism(), name: string = "", stack_size: usize = 0) {
@@ -71,24 +81,34 @@ class thread_pool {
         for (worker in workers) try! worker.join()
         close_permits(permits)
     }
-    ~thread_pool() { this.shutdown() }
+    ~thread_pool() {
+        this.shutdown()
+        unsafe { if (reactor_held) jvav_async_release_reactor() }
+    }
 
     /** Execute synchronous work once. Errors become the shared completion's result. */
     fun submit<T, F: () -> T>(action: F): awaitable<T> {
-        val job = prepare_worker<T, F>(thread_action<F>(action))
+        return this.enqueue<T>(prepare_worker<T, F>(thread_action<F>(action)))
+    }
+
+    // Only publish frames whose first resume stops at the handoff yield.
+    friend(map_blocks) private fun enqueue<T>(job: value coroutine<T>): awaitable<T> {
         job.resume()
         unsafe {
             val frame = __addressof(job) as uintptr
             val source = open_source(frame)
-            val watch = subscribe_exit(source, true)
+            val watch = exit_watch.for_job(source)
             if (watch.failed) {
                 release_source(source)
                 throw thread_error.wait_failed
             }
+            if (!reactor_held) {
+                jvav_async_retain_reactor()
+                reactor_held = true
+            }
             val task = collect<T>(job, watch, source)
             jvav_async_portable(__addressof(task))
-            var guard = try! shared.lock()
-            guard.value.jobs.push(pool_item(frame, notification(source, watch.registration)))
+            push_item(shared, pool_item(frame, notification(source, watch.registration)))
             post_permit(permits)
             return task
         }

@@ -2,17 +2,53 @@
 namespace std.detail.native
 
 import std.runtime
+import std.concurrency.atomic
 
 enum watch_status { registered, exiting, failed }
 using deliver_event = (uintptr) -> void
 private var deliver: deliver_event = null
 private var registrations: usize = 0
 
+// The event thread holds one reference across a nonempty set of watches.
+// Active thread pools keep the reactor available between short submissions.
+// Only their final release may occur off the event thread. No lock covers
+// the wait, a worker notification or any callback.
+private var reactor_users: usize = 0
+private var reactor_gate: uint32 = 0
+
+private unsafe noexcept fun enter_reactor_gate() {
+    unsafe {
+        while (__atomic_exchange(&reactor_gate, 1 as uint32, memory_order.acquire) != 0) {
+            while (__atomic_load(&reactor_gate, memory_order.relaxed) != 0) {}
+        }
+    }
+}
+
+unsafe noexcept fun retain_reactor() {
+    unsafe {
+        enter_reactor_gate()
+        if (reactor_users == usize.max_value) fastfail()
+        reactor_users += 1
+        __atomic_store(&reactor_gate, 0 as uint32, memory_order.release)
+    }
+}
+
+unsafe noexcept fun release_reactor(reset: bool = false) {
+    unsafe {
+        enter_reactor_gate()
+        if (reactor_users == 0) fastfail()
+        reactor_users -= 1
+        if (reset || reactor_users == 0) close_reactor()
+        __atomic_store(&reactor_gate, 0 as uint32, memory_order.release)
+    }
+}
+
 unsafe noexcept fun add_watch(source: uintptr, key: uintptr, registration: uintptr*, kind: int, callback: deliver_event): int {
     unsafe {
+        if (registrations == 0) retain_reactor()
         val status = register_watch(source, key, registration, kind)
         if (status != watch_status.registered) {
-            if (registrations == 0) close_reactor()
+            if (registrations == 0) release_reactor(reset: true)
             // Only a positive result owns a registration to remove.
             return status == watch_status.exiting ? -1 : 0
         }
@@ -24,9 +60,10 @@ unsafe noexcept fun add_watch(source: uintptr, key: uintptr, registration: uintp
 
 unsafe noexcept fun remove_watch(registration: uintptr, kind: int, delivered: bool) {
     unsafe {
+        if (registrations == 0) fastfail()
         unregister_watch(registration, kind, delivered)
         registrations -= 1
-        if (registrations == 0) close_reactor()
+        if (registrations == 0) release_reactor()
     }
 }
 

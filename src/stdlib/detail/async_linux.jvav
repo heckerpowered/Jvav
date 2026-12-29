@@ -52,8 +52,8 @@ unsafe noexcept fun register_watch(source: uintptr, key: uintptr, registration: 
         if (queue < 0) return watch_status.failed
         // Separate epoll keys allow a read and write to wait independently on one socket.
         var fd: int64 = -1
-        if (kind >= 2) fd = fcntl(source as int, 1030, 0) as int64 // F_DUPFD_CLOEXEC
-        else if (kind == 1) fd = eventfd(0, 0x80000) as int64
+        if (kind == 2 || kind == 3) fd = fcntl(source as int, 1030, 0) as int64 // F_DUPFD_CLOEXEC
+        else if (kind == 1 || kind == 4) fd = eventfd(0, 0x80000) as int64
         else fd = __syscall3(434, source, 0, 0) // pidfd_open on x86-64 and AArch64
         if (fd < 0) return watch_status.failed
         var event: uint32[4] = {}
@@ -72,21 +72,22 @@ unsafe noexcept fun register_watch(source: uintptr, key: uintptr, registration: 
 unsafe noexcept fun unregister_watch(registration: uintptr, kind: int, delivered: bool) {
     unsafe {
         // A duplicate shares its open file description with the original socket.
-        if (kind >= 2) discard epoll_ctl(queue, 2, registration as int, null)
+        if (kind == 2 || kind == 3) discard epoll_ctl(queue, 2, registration as int, null)
         discard close(registration as int)
     }
 }
 
 unsafe noexcept fun wait_event(delay: uint64): uintptr {
-    var timeout = -1
+    // A delay in nanoseconds rounds up to the next epoll millisecond.
+    var timeout_ms = -1
     if (delay != uint64.max_value) {
-        var ms = delay / 1000000
-        if (delay % 1000000 != 0) ms += 1
-        timeout = ms > int.max_value as uint64 ? int.max_value : ms as int
+        var rounded_ms = delay / 1000000
+        if (delay % 1000000 != 0) rounded_ms += 1
+        timeout_ms = rounded_ms > int.max_value as uint64 ? int.max_value : rounded_ms as int
     }
     var event: uint32[4] = {}
     unsafe {
-        val count = epoll_wait(queue, &event[0], 1, timeout)
+        val count = epoll_wait(queue, &event[0], 1, timeout_ms)
         if (count < 0 && *__errno_location() != 4) fastfail()
         if (count <= 0) return 0
         return (event[epoll_key_word + 1] as uintptr << 32) | (event[epoll_key_word] as uintptr)

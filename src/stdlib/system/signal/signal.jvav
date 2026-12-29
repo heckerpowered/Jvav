@@ -64,7 +64,7 @@ private async fun wait_signal(state: signal_state, token: cancellation_token?): 
         if (token != null) token.throw_if_cancelled()
         val value = state.device.receive()
         if (value != null) return value!!
-        val watch = subscribe_socket(state.device.source, false)
+        val watch = subscribe_socket(state.device.source, writing: false)
         if (watch == null) throw signal_error.unavailable
         state.watch = watch
         if (token == null) await watch!!.event.wait()

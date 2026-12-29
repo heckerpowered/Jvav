@@ -130,8 +130,29 @@ class timed_cursor<T, I>(private val input: I, private val timeout: duration?, p
     fun has_next_with(token: cancellation_token): awaitable<bool> = this.probe(token)
     private fun probe(parent: cancellation_token?): awaitable<bool> {
         if (this.stopped) return exhausted()
-        if (this.pending == null) this.pending = timed_next(this, this.input, this.token, parent)
+        if (this.pending == null) this.pending = this.start(this.input, parent)
         return this.pending!!
+    }
+
+    private fun start(input: I, parent: cancellation_token?): awaitable<bool> {
+        val token = this.token
+        if ((token != null && token.cancelled()) || (parent != null && parent.cancelled())) {
+            this.stopped = true
+            return cancelled_probe()
+        }
+        // An immediate nonthrowing probe needs neither a wrapper nor a timer.
+        // Only reuse it when the source has no cancellation hook to notify.
+        if constexpr (!requires { input.has_next_with(cancellation_token()) } && typeof(I).kind == "class") {
+            if (noexcept(input.has_next_async())) {
+                val task = input.has_next_async()
+                if (task.done()) {
+                    if ((try? task.result()) == null) this.stopped = true
+                    return task
+                }
+                return timed_next(this, input, task, parent)
+            }
+        }
+        return timed_next(this, input, null, parent)
     }
 
     fun next(): T {
@@ -156,23 +177,30 @@ class timed_cursor<T, I>(private val input: I, private val timeout: duration?, p
     }
 }
 
-private async fun timed_next<T, I>(owner: timed_cursor<T, I>, input: I, token: cancellation_token?, parent: cancellation_token?): awaitable<bool> {
-    if ((token != null && token.cancelled()) || (parent != null && parent.cancelled())) {
-        owner.stop()
-        throw async_error.cancelled
-    }
-    val stop = cancellation_source()
-    val task = begin_probe(input, stop.token)
-    val local = owner.wait(task)
-    val selected = parent == null ? local : wait_for(local, parent)
+private async fun cancelled_probe(): awaitable<bool> { throw async_error.cancelled }
+
+private async fun timed_next<T, I>(owner: timed_cursor<T, I>, input: I, started: awaitable<bool>?, parent: cancellation_token?): awaitable<bool> {
+    var stop: cancellation_source? = null
+    val task = started ?: start_timed_probe(input, stop)
+    val local = task.done() ? task : owner.wait(task)
+    val selected = parent == null || local.done() ? local : wait_for(local, parent)
     try {
         return await selected
     } catch {
         owner.stop()
-        stop.cancel()
+        if (stop != null) stop.cancel()
         discard try? await task
         return selected.result()
     }
+}
+
+// Only a cooperative cursor can observe a cancellation request.
+private fun start_timed_probe<I>(input: I, stop: mut cancellation_source?): awaitable<bool> {
+    if constexpr (requires { input.has_next_with(cancellation_token()) }) {
+        val source = cancellation_source()
+        stop = source
+        return input.has_next_with(source.token)
+    } else return input.has_next_async()
 }
 
 private fun begin_probe<I>(input: I, token: cancellation_token): awaitable<bool> {

@@ -108,3 +108,77 @@ async fun main(): awaitable<int> {
     return result[0] - 8
 }
 """)
+
+    run("""
+import std.concurrency.async
+import std.time
+
+enum problem { expected }
+var probes = 0
+async fun numbers(): async_generator<int> {
+    probes += 1
+    yield 42
+    probes += 1
+    throw problem.expected
+}
+async fun main(): awaitable<int> {
+    val cursor = numbers().with_deadline(instant.now() - seconds(1)).async_iterator()
+    val a = cursor.has_next_async()
+    val b = cursor.has_next_async()
+    if (!a.done() || !b.done() || !a.result() || !b.result()) return 1
+    if (probes != 1 || cursor.next() != 42) return 2
+    val failed = cursor.has_next_async()
+    if (!failed.done()) return 3
+    try { discard await failed; return 4 } catch (problem.expected) {}
+    if (await cursor.has_next_async() || probes != 2) return 5
+    val stop = cancellation_source()
+    stop.cancel()
+    val cancelled = numbers().with_cancellation(stop.token).async_iterator()
+    try { discard await cancelled.has_next_async(); return 6 } catch (async_error.cancelled) {}
+    if (await cancelled.has_next_async() || probes != 2) return 7
+    return 0
+}
+""")
+
+    run("""
+import std.concurrency.async
+import std.time
+enum failure { start }
+var hooks = 0
+var plain = 0
+
+async fun blocked(token: cancellation_token): awaitable<bool> {
+    hooks += 1
+    await token.wait()
+    hooks += 1
+    return false
+}
+async fun immediate(): awaitable<bool> {
+    plain += 1
+    return true
+}
+class source {
+    fun has_next_with(token: cancellation_token): awaitable<bool> = blocked(token)
+    fun has_next_async(): awaitable<bool> = immediate()
+    fun next(): int = 0
+}
+class broken {
+    fun has_next_async(): awaitable<bool> {
+        plain += 1
+        throw failure.start
+    }
+    fun next(): int = 0
+}
+async fun main(): awaitable<int> {
+    val cursor = timed_cursor<int, source>(source(), milliseconds(0), null, null)
+    val task = cursor.has_next_async()
+    try { discard await task; return 1 } catch (async_error.timeout) {}
+    if (plain != 0 || hooks != 2 || await cursor.has_next_async()) return 2
+    val other = timed_cursor<int, broken>(broken(), seconds(1), null, null)
+    val bad = other.has_next_async()
+    if (!bad.done()) return 3
+    try { discard await bad; return 4 } catch (failure.start) {}
+    if (plain != 1) return 5
+    return 0
+}
+""")

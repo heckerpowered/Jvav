@@ -4,10 +4,30 @@ namespace std.concurrency.completion
 import std.collections
 import std.concurrency.async
 import std.runtime
+import std.time
 
 extern "C" {
     fun jvav_async_watch(source: uintptr, key: uintptr, registration: uintptr*, kind: int, callback: (uintptr) -> void): int
     fun jvav_async_unwatch(registration: uintptr, kind: int, delivered: int)
+}
+
+// Watch kinds shared with the native reactor.
+private constexpr fun process_exit_kind(): int = 0
+private constexpr fun worker_exit_kind(): int = 1
+private constexpr fun socket_read_kind(): int = 2
+private constexpr fun socket_write_kind(): int = 3
+private constexpr fun pool_job_kind(): int = 4
+
+// Pool jobs always post once and never withdraw. Only these
+// notifications can be reused, and only after the reactor delivers them.
+private val jobs = hash_map<uintptr, exit_watch>()
+private val watches = vector<exit_watch>()
+private var generation: uintptr = 0
+
+private fun next_key(): uintptr {
+    generation += 1
+    if (generation == 0) fastfail()
+    return generation
 }
 
 class exit_watch {
@@ -18,14 +38,23 @@ class exit_watch {
     val event = async_event()
     var registration: uintptr = 0
     var subscribers: usize = 1
-}
 
-private val watches = vector<exit_watch>()
-private var generation: uintptr = 0
+    // A submitted job owns a unique live source. No other handle can
+    // subscribe to it, so the reactor key is the only lookup we need.
+    friend(std.concurrency.thread.thread_pool) private static fun for_job(source: uintptr): exit_watch {
+        val watch = exit_watch(source, next_key(), worker: true)
+        if (register_exit(watch, pool_job_kind())) jobs[watch.key] = watch
+        return watch
+    }
+}
 
 private noexcept fun detach(index: usize, delivered: bool) {
     val watch = watches.swap_remove(index)
-    unsafe { jvav_async_unwatch(watch.registration, watch.worker ? 1 : 0, delivered ? 1 : 0) }
+    finish_exit(watch, watch.worker ? worker_exit_kind() : process_exit_kind(), delivered)
+}
+
+private noexcept fun finish_exit(watch: exit_watch, kind: int, delivered: bool) {
+    unsafe { jvav_async_unwatch(watch.registration, kind, delivered ? 1 : 0) }
     watch.event.set()
 }
 
@@ -40,36 +69,47 @@ private noexcept fun detach_key(key: uintptr, delivered: bool) {
     }
 }
 
-// Kinds 0 and 1 are process and worker notifications. Socket waits use
-// independent keys even if the same socket is waiting in both directions.
+// Read and write waits use independent keys even on the same socket.
 class socket_watch(val kind: int, val key: uintptr) {
     val event = async_event()
     var registration: uintptr = 0
+
+    // The subscriber owns withdrawal. Some native events wake both directions.
+    fun ready(deadline: instant?, stop: cancellation_token?): awaitable<void> {
+        if (deadline != null) return wait_until(this.event.wait(), deadline, stop)
+        if (stop != null) return wait_for(this.event.wait(), stop)
+        return this.event.wait()
+    }
 }
 
 private val sockets = hash_map<uintptr, socket_watch>()
 
 private noexcept fun deliver(key: uintptr) {
-    if (!sockets.contains(key)) {
-        detach_key(key, true)
+    val socket = sockets.get(key)
+    if (socket != null) {
+        discard sockets.remove(key)
+        unsafe { jvav_async_unwatch(socket.registration, socket.kind, 1) }
+        socket.event.set()
         return
     }
-    val watch = sockets[key]
-    discard sockets.remove(key)
-    unsafe { jvav_async_unwatch(watch.registration, watch.kind, 1) }
-    watch.event.set()
+    val job = jobs.get(key)
+    if (job != null) {
+        discard jobs.remove(key)
+        finish_exit(job, pool_job_kind(), delivered: true)
+        return
+    }
+    detach_key(key, delivered: true)
 }
 
 fun subscribe_socket(source: uintptr, writing: bool): socket_watch? {
-    generation += 1
-    if (generation == 0) fastfail()
-    val watch = socket_watch(writing ? 3 : 2, generation)
+    val key = next_key()
+    val watch = socket_watch(writing ? socket_write_kind() : socket_read_kind(), key)
     var registration: uintptr = 0
     unsafe {
-        if (jvav_async_watch(source, generation, &registration, watch.kind, deliver) == 0) return null
+        if (jvav_async_watch(source, key, &registration, watch.kind, deliver) == 0) return null
     }
     watch.registration = registration
-    sockets[generation] = watch
+    sockets[key] = watch
     return watch
 }
 
@@ -88,7 +128,7 @@ async fun wait_socket(source: uintptr, writing: bool): awaitable<bool> {
 fun notify_exit(source: uintptr, worker: bool = false) {
     for (var i: usize = 0; i < watches.size(); i += 1) {
         if (watches[i].source == source && watches[i].worker == worker) {
-            detach(i, false)
+            detach(i, delivered: false)
             return
         }
     }
@@ -113,25 +153,27 @@ fun subscribe_exit(source: uintptr, worker: bool = false): exit_watch {
             return watch
         }
     }
-    generation += 1
-    if (generation == 0) fastfail()
-    val watch = exit_watch(source, generation, worker)
+    val watch = exit_watch(source, next_key(), worker)
+    if (register_exit(watch, worker ? worker_exit_kind() : process_exit_kind())) watches.push_back(watch)
+    return watch
+}
+
+private fun register_exit(watch: mut exit_watch, kind: int): bool {
     var registration: uintptr = 0
     unsafe {
-        val status = jvav_async_watch(source, generation, &registration, worker ? 1 : 0, deliver)
+        val status = jvav_async_watch(watch.source, watch.key, &registration, kind, deliver)
         if (status <= 0) {
             // A child already exiting (-1) also needs an immediate recheck.
             watch.failed = status == 0
             watch.event.set()
-            return watch
+            return false
         }
     }
     watch.registration = registration
-    watches.push_back(watch)
-    return watch
+    return true
 }
 
 fun withdraw_exit(watch: mut exit_watch) {
     watch.subscribers -= 1
-    if (watch.subscribers == 0) detach_key(watch.key, false)
+    if (watch.subscribers == 0) detach_key(watch.key, delivered: false)
 }

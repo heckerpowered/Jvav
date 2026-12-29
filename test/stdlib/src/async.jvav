@@ -81,6 +81,42 @@ fun dropping_the_receiver_releases_buffered_values() {
 }
 
 [test]
+fun a_ready_queue_delivers_cancellation_at_observation() {
+    val (sender, receiver) = async_queue<int>(1)
+    val stop = cancellation_source()
+    stop.cancel()
+    val rejected = sender.push_async(10, stop.token)
+    assert_true(rejected.done())
+    assert_true(receiver.empty())
+    try { rejected.result(); fail() } catch (async_error.cancelled) {}
+
+    sender.push_async(42).result()
+    val skipped = receiver.pop_async(stop.token)
+    assert_true(skipped.done())
+    try { discard skipped.result(); fail() } catch (async_error.cancelled) {}
+    assert_equals(1 as usize, receiver.size())
+    val value = receiver.pop_async()
+    assert_true(value.done())
+    assert_equals(42, value.result())
+    assert_equals(42, value.result())
+    assert_true(receiver.empty())
+}
+
+[test]
+fun a_ready_cursor_reserves_one_item_across_repeated_checks() {
+    val (sender, receiver) = async_queue<int>(2)
+    val cursor = receiver.async_iterator()
+    sender.push_async(1).result()
+    sender.push_async(2).result()
+    assert_true(cursor.has_next_async().result())
+    assert_true(cursor.has_next_async().result())
+    assert_equals(2, receiver.pop_async().result())
+    sender.close()
+    assert_equals(1, cursor.next())
+    assert_false(cursor.has_next_async().result())
+}
+
+[test]
 fun event_completion_is_shared_and_idempotent() {
     val event = async_event()
     val first = event.wait()
