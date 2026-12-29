@@ -1,0 +1,136 @@
+// jvav:target desktop
+namespace std.network
+
+import std.collections
+import std.memory
+import std.memory.buffer
+import std.network.ip6.detail
+import std.network.tcp.device
+
+enum ipv6_field {
+    packet_info, hop_limit, next_hop, traffic_class, hop_options, route_destination_options,
+    routing_header, destination_options, minimum_mtu, dont_fragment, path_mtu, unknown
+}
+
+/** The interface is a native interface index, with zero requesting host selection. */
+class ipv6_packet_info(val address: ip_address, val interface_index: uint32)
+
+/** One IPv6 control value. Extension headers include the two leading header bytes.
+ * Empty data suppresses a sticky extension header for one message, or clears it when set persistently. */
+class ipv6_control(val field: ipv6_field, val data: byte[], val level: int = 41, val native_type: int = -1) {
+    static fun integer(field: ipv6_field, number: int): ipv6_control {
+        val data = byte[](4)
+        unsafe { write_unaligned<int>(data.writable.data, number as int) }
+        return ipv6_control(field, data)
+    }
+
+    /** With no explicit index, use the address zone. An explicit zero requests host selection. */
+    static fun packet_info(address: ip_address): ipv6_control = ipv6_control.packet_info(address, address.scope_id)
+    static fun packet_info(address: ip_address, interface_index: uint32): ipv6_control {
+        if (!address.is_ipv6()) throw network_error.invalid_host
+        val data = byte[](20)
+        data.put(0, address.packed.bytes)
+        unsafe { write_unaligned<uint32>(data.writable.subspan(16, 4).data, interface_index as uint32) }
+        return ipv6_control(ipv6_field.packet_info, data)
+    }
+
+    static fun next_hop(address: ip_address): ipv6_control {
+        val data = byte[](28)
+        if (__ip_endpoint(address.packed.bytes, 0, data.writable, address.scope_id) != 28) throw network_error.invalid_host
+        return ipv6_control(ipv6_field.next_hop, data)
+    }
+
+    fun as_integer(): int {
+        if (this.data.size() != 4) throw network_error.invalid_socket_option
+        unsafe { return read_unaligned<int>(this.data.bytes.data) }
+    }
+
+    fun as_packet_info(): ipv6_packet_info {
+        if (this.field != ipv6_field.packet_info || this.data.size() != 20) throw network_error.invalid_socket_option
+        val address = ip_address(copy_of(this.data.bytes.subspan(0, 16)))
+        unsafe { return ipv6_packet_info(address, read_unaligned<uint32>(this.data.bytes.subspan(16, 4).data)) }
+    }
+
+    /** The endpoint of a path MTU notification or a next hop, including its zone. */
+    fun as_endpoint(): ip_endpoint {
+        if (this.data.size() < 28) throw network_error.invalid_socket_option
+        return message_endpoint(this.data.bytes.subspan(0, 28))
+    }
+
+    /** The host reports the MTU in bytes, including the IPv6 header. */
+    fun as_mtu(): uint32 {
+        if (this.field != ipv6_field.path_mtu || this.data.size() != 32) throw network_error.invalid_socket_option
+        unsafe { return read_unaligned<uint32>(this.data.bytes.subspan(28, 4).data) }
+    }
+}
+
+/** Preserves receive order and repeated fields, including both Destination Options headers. */
+class ipv6_controls {
+    private val items = vector<ipv6_control>()
+
+    /** Encode for the current target ABI. This format is not an IPv6 wire header. */
+    fun encode(): byte[] = encode_controls(this)
+
+    fun add(item: ipv6_control) { this.items.push_back(item) }
+    fun size(): usize = this.items.size()
+    fun at(index: usize): ipv6_control = this.items[index]
+
+    fun find(field: ipv6_field, start: usize = 0): ipv6_control? {
+        for (var i = start; i < this.size(); i += 1) {
+            if (this.items[i].field == field) return this.items[i]
+        }
+        return null
+    }
+}
+
+/** A notification may have no peer and no payload. Inspect path_mtu before treating it as a datagram. */
+class ipv6_message(val peer: ip_endpoint?, val payload: byte[], val controls: ipv6_controls, val truncated: bool, val control_truncated: bool)
+
+/** One decoded native record. The offset is relative to the original message buffer. */
+class control_record(val offset: usize, val item: ipv6_control)
+
+/** With no previous record, reads the first. Returns null at the end or on an incomplete record. */
+fun cmsg_nxthdr(data: span<view byte>, previous: control_record? = null): control_record? {
+    var offset: usize = 0
+    if (previous != null) {
+        val prior = previous!!
+        val step = cmsg_space(prior.item.data.size())
+        if (prior.offset > data.length || step > data.length - prior.offset) return null
+        offset = prior.offset + step
+    }
+    return read_record(data, offset)
+}
+
+/** Native control record length excluding the trailing alignment padding. */
+fun cmsg_len(length: usize): usize {
+    if (length > usize.max_value - control_header_size) throw network_error.limit_exceeded
+    return control_header_size + length
+}
+
+/** Native storage occupied by one control record, including trailing padding. */
+fun cmsg_space(length: usize): usize {
+    val size = cmsg_len(length)
+    val padding = (control_alignment - size % control_alignment) % control_alignment
+    if (padding > usize.max_value - size) throw network_error.limit_exceeded
+    return size + padding
+}
+
+/** The default filter passes every type. Bit order and polarity are translated at the socket boundary. */
+class icmp6_filter {
+    private val blocked = byte[](32)
+
+    fun pass_all() { this.blocked.clear() }
+    fun block_all() {
+        for (var i: usize = 0; i < 32; i += 1) this.blocked.writable[i] = 255
+    }
+    fun block(kind: byte) {
+        val i = kind as usize / 8
+        this.blocked.writable[i] = (this.blocked.bytes[i] as int | (1 << (kind as int % 8))) as byte
+    }
+    fun allow(kind: byte) {
+        val i = kind as usize / 8
+        this.blocked.writable[i] = (this.blocked.bytes[i] as int & ~(1 << (kind as int % 8))) as byte
+    }
+    fun will_block(kind: byte): bool = (this.blocked.bytes[kind as usize / 8] as int & (1 << (kind as int % 8))) != 0
+    fun will_pass(kind: byte): bool = !this.will_block(kind)
+}

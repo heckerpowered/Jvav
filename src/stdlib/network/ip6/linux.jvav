@@ -1,0 +1,34 @@
+// jvav:target linux
+namespace std.network.ip6.detail
+
+import std.system.posix.sys.socket
+
+// Linux does not expose IPV6_USE_MIN_MTU.
+using cmsg_length = usize
+constexpr val control_alignment: usize = sizeof(cmsg_length)
+constexpr val control_header_size: usize = sizeof(cmsghdr)
+constexpr val truncated_payload: int = 32
+constexpr val truncated_controls: int = 8
+constexpr val checksum_option: int = 7
+constexpr val filter_option: int = 1
+constexpr val filter_bit_passes: bool = false
+
+constexpr val opt_packet_info: int = 50
+constexpr val opt_hop_limit: int = 52
+constexpr val opt_next_hop: int = 9
+constexpr val opt_traffic_class: int = 67
+constexpr val opt_hop_options: int = 54
+constexpr val opt_route_destination_options: int = 55
+constexpr val opt_routing_header: int = 57
+constexpr val opt_destination_options: int = 59
+constexpr val opt_minimum_mtu: int = -1
+constexpr val opt_dont_fragment: int = 62
+constexpr val opt_path_mtu: int = 61
+
+constexpr val recv_packet_info: int = 49
+constexpr val recv_hop_limit: int = 51
+constexpr val recv_traffic_class: int = 66
+constexpr val recv_hop_options: int = 53
+constexpr val recv_routing_header: int = 56
+constexpr val recv_destination_options: int = 58
+constexpr val recv_path_mtu: int = 60

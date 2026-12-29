@@ -27,7 +27,7 @@ fun socket_endpoint(fd: uintptr, remote: bool): ip_endpoint? {
     val port = address[2] as int * 256 + address[3] as int
     val bytes = span<view byte>(address)
     if (size == 16) return ip_endpoint(ip_address(copy_of(bytes.subspan(4, 4))), port)
-    return ip_endpoint(ip_address(copy_of(bytes.subspan(8, 16))), port)
+    return ip_endpoint(ip_address(copy_of(bytes.subspan(8, 16)), __ipv6_scope(bytes)), port)
 }
 
 fun socket_is_ipv6(fd: uintptr): bool {
@@ -63,7 +63,7 @@ fun set_buffer_size(fd: uintptr, option: int, bytes: int) {
 }
 
 fun set_hops(fd: uintptr, ipv6: bool, limit: int) {
-    if (limit < 1 || limit > 255) throw network_error.invalid_socket_option
+    if (limit < (ipv6 ? -1 : 1) || limit > 255) throw network_error.invalid_socket_option
     if (ipv6) set_integer(fd, ipv6_options, ipv6_hops_option, limit)
     else set_integer(fd, ipv4_options, ipv4_ttl_option, limit)
 }
@@ -91,6 +91,25 @@ fun multicast_adapter(ipv6: bool, bound_index: int, via: network_interface?): in
     return null
 }
 
+// IP_MULTICAST_IF and ip_mreq use the same network-order address.
+fun multicast_ipv4(bound_index: int, local: ip_address): int? {
+    val bytes = local.packed.bytes
+    if (bytes.length != 4 || local.scope_id != 0 || unspecified(bytes) || local.is_multicast()) return null
+    if (bound_index != 0) {
+        val nic = (try? network_interface.by_index(bound_index as uint32)) ?: return null
+        if (!nic.has_address(local)) return null
+    }
+    unsafe { return read_unaligned<int>(bytes.data) }
+}
+
+fun outgoing_ipv4(fd: uintptr): ip_address? {
+    val selected = get_integer(fd, ipv4_options, ipv4_multicast_if)
+    if (selected == 0) return null
+    val data = byte[](4)
+    unsafe { write_unaligned<int>(data.writable.data, selected as int) }
+    return ip_address(data)
+}
+
 fun outgoing_interface(fd: uintptr, ipv6: bool): network_interface? {
     if (ipv6) {
         val index = get_integer(fd, ipv6_options, ipv6_multicast_if)
@@ -99,7 +118,7 @@ fun outgoing_interface(fd: uintptr, ipv6: bool): network_interface? {
     }
     val selected = get_integer(fd, ipv4_options, ipv4_multicast_if)
     if (selected == 0) return null
-    val all = network_interface.get_interfaces()
+    val all = network_interface.interfaces()
     for (nic in all) {
         val addresses = nic.addresses
         for (address in addresses) {

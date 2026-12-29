@@ -1,0 +1,63 @@
+// jvav:target desktop_posix
+namespace std.network.ip6.detail
+
+import std.network
+import std.network.tcp.device
+import std.memory
+import std.memory.buffer
+import std.system.posix
+import std.system.posix.types
+import std.system.posix.sys.socket
+
+fun sticky_number(field: ipv6_field): int = option_number(field)
+
+fun write_bytes_option(fd: uintptr, level: int, option: int, data: byte[]) {
+    if (data.size() > uint32.max_value as usize) throw network_error.limit_exceeded
+    unsafe {
+        if (setsockopt(fd as int, level, option, data.bytes.data as view void*, data.size() as uint32) != 0) throw network_error.socket_option_failed
+    }
+}
+
+fun read_bytes_option(fd: uintptr, level: int, option: int, capacity: int): byte[] {
+    val data = byte[](capacity as usize)
+    var size = capacity as uint32
+    unsafe {
+        if (getsockopt(fd as int, level, option, data.writable.data as void*, &size) != 0 || size > capacity as uint32) throw network_error.socket_option_failed
+    }
+    return copy_of(data.bytes.subspan(0, size as usize))
+}
+
+fun current_path_mtu(fd: uintptr): uint32 {
+    check_fd(fd)
+    val data = read_bytes_option(fd, 41, opt_path_mtu, 32)
+    return ipv6_control(ipv6_field.path_mtu, data).as_mtu()
+}
+
+unsafe fun native_connect(fd: uintptr, address: byte*, length: int): bool {
+    unsafe { return __syscall3(connect_number, fd, address as uintptr, length as usize) == 0 }
+}
+
+unsafe fun native_send(fd: uintptr, peer: byte*, length: int, data: view byte*, count_bytes: usize, control: byte[]): int {
+    unsafe {
+        var buffer = const_iovec(data as view void*, count_bytes)
+        var msg = msghdr(peer as void*, length as uint32, &buffer as void* as iovec*, 1, control.size() == 0 ? null : control.writable.data as void*, control.size() as control_length, 0)
+        var count: isize = -4
+        while (count == -4) count = __syscall3(sendmsg_number, fd, &msg as uintptr, send_flags)
+        if (count < 0) return -count as int
+        return count as usize == count_bytes ? 0 : -1
+    }
+}
+
+unsafe fun native_receive(fd: uintptr, peer: byte*, length: int*, data: byte[], control: byte[], used: usize*, flags: int*): usize {
+    unsafe {
+        var buffer = iovec(data.writable.data as void*, data.size())
+        var msg = msghdr(peer as void*, *length as uint32, &buffer, 1, control.size() == 0 ? null : control.writable.data as void*, control.size() as control_length, 0)
+        var count: isize = -4
+        while (count == -4) count = __syscall3(recvmsg_number, fd, &msg as uintptr, 0)
+        if (count < 0) throw network_error.read_failed
+        *length = msg.msg_namelen as int
+        *used = msg.msg_controllen as usize
+        *flags = msg.msg_flags
+        return count as usize
+    }
+}

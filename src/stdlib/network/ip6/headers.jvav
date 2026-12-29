@@ -1,0 +1,134 @@
+// jvav:target network_values
+namespace std.network.ip6
+
+// RFC 3542 section 2. Fixed wire prefixes only. Multi-byte fields are
+// network order. Apply the masks below after converting to host order.
+using in6_addr = byte[16]
+
+struct ip6_hdr(var flow: uint32, var payload_length: uint16, var next_header: byte, var hop_limit: byte, var source: in6_addr, var destination: in6_addr)
+struct ip6_hbh(var next_header: byte, var length: byte)
+struct ip6_dest(var next_header: byte, var length: byte)
+struct ip6_rthdr(var next_header: byte, var length: byte, var kind: byte, var segments_left: byte)
+struct ip6_rthdr0(var header: ip6_rthdr, var reserved: uint32)
+struct ip6_frag(var next_header: byte, var reserved: byte, var offset_flags: uint16, var identification: uint32)
+
+constexpr val IPPROTO_HOPOPTS: int = 0
+constexpr val IPPROTO_IPV6: int = 41
+constexpr val IPPROTO_ROUTING: int = 43
+constexpr val IPPROTO_FRAGMENT: int = 44
+constexpr val IPPROTO_ESP: int = 50
+constexpr val IPPROTO_AH: int = 51
+constexpr val IPPROTO_ICMPV6: int = 58
+constexpr val IPPROTO_NONE: int = 59
+constexpr val IPPROTO_DSTOPTS: int = 60
+constexpr val IPV6_RTHDR_TYPE_0: int = 0
+constexpr val IP6F_OFF_MASK: uint16 = 0xfff8
+constexpr val IP6F_RESERVED_MASK: uint16 = 6
+constexpr val IP6F_MORE_FRAG: uint16 = 1
+
+/** The protocol names in RFC 3542 section 2.4. Unknown names return -1. */
+fun ipv6_protocol_number(name: string_view): int {
+    if (name == "hopopt") return IPPROTO_HOPOPTS
+    if (name == "ipv6") return IPPROTO_IPV6
+    if (name == "ipv6-route") return IPPROTO_ROUTING
+    if (name == "ipv6-frag") return IPPROTO_FRAGMENT
+    if (name == "esp") return IPPROTO_ESP
+    if (name == "ah") return IPPROTO_AH
+    if (name == "ipv6-icmp") return IPPROTO_ICMPV6
+    if (name == "ipv6-nonxt") return IPPROTO_NONE
+    if (name == "ipv6-opts") return IPPROTO_DSTOPTS
+    return -1
+}
+
+struct ip6_opt(var kind: byte, var length: byte)
+struct ip6_opt_jumbo(var header: ip6_opt, var payload_length: byte[4])
+struct ip6_opt_nsap(var header: ip6_opt, var source_length: byte, var destination_length: byte)
+struct ip6_opt_tunnel(var header: ip6_opt, var limit: byte)
+struct ip6_opt_router(var header: ip6_opt, var alert: byte[2])
+
+fun ip6opt_type(kind: byte): byte = (kind & 0xc0) as byte
+constexpr val IP6OPT_TYPE_SKIP: byte = 0
+constexpr val IP6OPT_TYPE_DISCARD: byte = 0x40
+constexpr val IP6OPT_TYPE_FORCEICMP: byte = 0x80
+constexpr val IP6OPT_TYPE_ICMP: byte = 0xc0
+constexpr val IP6OPT_MUTABLE: byte = 0x20
+constexpr val IP6OPT_PAD1: byte = 0
+constexpr val IP6OPT_PADN: byte = 1
+constexpr val IP6OPT_JUMBO: byte = 0xc2
+constexpr val IP6OPT_JUMBO_LEN: int = 6
+constexpr val IP6OPT_NSAP_ADDR: byte = 0xc3
+constexpr val IP6OPT_TUNNEL_LIMIT: byte = 4
+constexpr val IP6OPT_ROUTER_ALERT: byte = 5
+constexpr val IP6_ALERT_MLD: uint16 = 0
+constexpr val IP6_ALERT_RSVP: uint16 = 1
+constexpr val IP6_ALERT_AN: uint16 = 2
+
+/** The final four bytes hold type-specific data, including the echo identifier and sequence. */
+struct icmp6_hdr(var message_type: byte, var code: byte, var checksum: uint16, var data: uint32)
+constexpr val ICMP6_DST_UNREACH: byte = 1
+constexpr val ICMP6_PACKET_TOO_BIG: byte = 2
+constexpr val ICMP6_TIME_EXCEEDED: byte = 3
+constexpr val ICMP6_PARAM_PROB: byte = 4
+constexpr val ICMP6_INFOMSG_MASK: byte = 128
+constexpr val ICMP6_ECHO_REQUEST: byte = 128
+constexpr val ICMP6_ECHO_REPLY: byte = 129
+constexpr val ICMP6_DST_UNREACH_NOROUTE: byte = 0
+constexpr val ICMP6_DST_UNREACH_ADMIN: byte = 1
+constexpr val ICMP6_DST_UNREACH_BEYONDSCOPE: byte = 2
+constexpr val ICMP6_DST_UNREACH_ADDR: byte = 3
+constexpr val ICMP6_DST_UNREACH_NOPORT: byte = 4
+constexpr val ICMP6_TIME_EXCEED_TRANSIT: byte = 0
+constexpr val ICMP6_TIME_EXCEED_REASSEMBLY: byte = 1
+constexpr val ICMP6_PARAMPROB_HEADER: byte = 0
+constexpr val ICMP6_PARAMPROB_NEXTHEADER: byte = 1
+constexpr val ICMP6_PARAMPROB_OPTION: byte = 2
+
+struct nd_router_solicit(var header: icmp6_hdr)
+struct nd_router_advert(var header: icmp6_hdr, var reachable: uint32, var retransmit: uint32)
+struct nd_neighbor_solicit(var header: icmp6_hdr, var target: in6_addr)
+struct nd_neighbor_advert(var header: icmp6_hdr, var target: in6_addr)
+struct nd_redirect(var header: icmp6_hdr, var target: in6_addr, var destination: in6_addr)
+struct nd_opt_hdr(var kind: byte, var length: byte)
+struct nd_opt_prefix_info(var header: nd_opt_hdr, var prefix_length: byte, var flags: byte, var valid_time: uint32, var preferred_time: uint32, var reserved: uint32, var prefix: in6_addr)
+struct nd_opt_rd_hdr(var header: nd_opt_hdr, var reserved1: uint16, var reserved2: uint32)
+struct nd_opt_mtu(var header: nd_opt_hdr, var reserved: uint16, var mtu: uint32)
+
+constexpr val ND_ROUTER_SOLICIT: byte = 133
+constexpr val ND_ROUTER_ADVERT: byte = 134
+constexpr val ND_NEIGHBOR_SOLICIT: byte = 135
+constexpr val ND_NEIGHBOR_ADVERT: byte = 136
+constexpr val ND_REDIRECT: byte = 137
+constexpr val ND_RA_FLAG_MANAGED: byte = 0x80
+constexpr val ND_RA_FLAG_OTHER: byte = 0x40
+constexpr val ND_NA_FLAG_ROUTER: uint32 = 0x80000000
+constexpr val ND_NA_FLAG_SOLICITED: uint32 = 0x40000000
+constexpr val ND_NA_FLAG_OVERRIDE: uint32 = 0x20000000
+constexpr val ND_OPT_SOURCE_LINKADDR: byte = 1
+constexpr val ND_OPT_TARGET_LINKADDR: byte = 2
+constexpr val ND_OPT_PREFIX_INFORMATION: byte = 3
+constexpr val ND_OPT_REDIRECTED_HEADER: byte = 4
+constexpr val ND_OPT_MTU: byte = 5
+constexpr val ND_OPT_PI_FLAG_ONLINK: byte = 0x80
+constexpr val ND_OPT_PI_FLAG_AUTO: byte = 0x40
+
+struct mld_hdr(var header: icmp6_hdr, var address: in6_addr)
+constexpr val MLD_LISTENER_QUERY: byte = 130
+constexpr val MLD_LISTENER_REPORT: byte = 131
+constexpr val MLD_LISTENER_REDUCTION: byte = 132
+
+struct icmp6_router_renum(var header: icmp6_hdr, var segment_number: byte, var flags: byte, var max_delay: uint16, var reserved: uint32)
+struct rr_pco_match(var code: byte, var length: byte, var ordinal: byte, var match_length: byte, var min_length: byte, var max_length: byte, var reserved: uint16, var prefix: in6_addr)
+struct rr_pco_use(var use_length: byte, var keep_length: byte, var ra_mask: byte, var ra_flags: byte, var valid_time: uint32, var preferred_time: uint32, var flags: uint32, var prefix: in6_addr)
+struct rr_result(var flags: uint16, var ordinal: byte, var matched_length: byte, var interface_id: uint32, var prefix: in6_addr)
+constexpr val ICMP6_ROUTER_RENUMBERING: byte = 138
+constexpr val ICMP6_RR_FLAGS_TEST: byte = 0x80
+constexpr val ICMP6_RR_FLAGS_REQRESULT: byte = 0x40
+constexpr val ICMP6_RR_FLAGS_FORCEAPPLY: byte = 0x20
+constexpr val ICMP6_RR_FLAGS_SPECSITE: byte = 0x10
+constexpr val ICMP6_RR_FLAGS_PREVDONE: byte = 8
+constexpr val ICMP6_RR_PCOUSE_RAFLAGS_ONLINK: byte = 0x20
+constexpr val ICMP6_RR_PCOUSE_RAFLAGS_AUTO: byte = 0x10
+constexpr val ICMP6_RR_PCOUSE_FLAGS_DECRVLTIME: uint32 = 0x80000000
+constexpr val ICMP6_RR_PCOUSE_FLAGS_DECRPLTIME: uint32 = 0x40000000
+constexpr val ICMP6_RR_RESULT_FLAGS_OOB: uint16 = 2
+constexpr val ICMP6_RR_RESULT_FLAGS_FORBIDDEN: uint16 = 1

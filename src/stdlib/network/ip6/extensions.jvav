@@ -1,0 +1,158 @@
+// jvav:target network_values
+namespace std.network.raw
+
+import std.network
+import std.memory
+import std.memory.buffer
+
+/** Compare only the 128 address bits, independently of local zone indices. */
+fun in6_are_addr_equal(left: ip_address, right: ip_address): bool {
+    if (!left.is_ipv6() || !right.is_ipv6()) return false
+    for (var i: usize = 0; i < 16; i += 1) {
+        if (left.packed.bytes[i] != right.packed.bytes[i]) return false
+    }
+    return true
+}
+
+/** Type 0 layout from RFC 3542 section 7. RFC 5095 deprecated its use on the wire. */
+fun inet6_rth_space(kind: int, segments: int): usize {
+    if (kind != 0 || segments < 0 || segments > 127) return 0
+    return 8 + 16 * segments as usize
+}
+
+fun inet6_rth_init(header: span<byte>, kind: int, segments: int): bool {
+    val size = inet6_rth_space(kind, segments)
+    if (size == 0 || size > header.length) return false
+    unsafe { fill_bytes(header.data, 0, size) }
+    header[1] = (segments * 2) as byte
+    return true
+}
+
+fun inet6_rth_segments(header: span<view byte>): int {
+    if (header.length < 8 || header[2] != 0 || (header[1] & 1) != 0) return -1
+    val count = header[1] as int / 2
+    if (header[3] as int > count || inet6_rth_space(0, count) > header.length) return -1
+    return count
+}
+
+fun inet6_rth_add(header: span<byte>, address: ip_address): bool {
+    val count = inet6_rth_segments(header)
+    if (count < 1 || header[3] as int >= count || !address.is_ipv6()) return false
+    val index = header[3] as usize
+    unsafe { move_bytes(header.subspan(8 + 16 * index, 16).data, address.packed.bytes.data, 16) }
+    header[3] = (index + 1) as byte
+    return true
+}
+
+fun inet6_rth_getaddr(header: span<view byte>, index: int): ip_address? {
+    if (index < 0 || index >= inet6_rth_segments(header)) return null
+    return ip_address(copy_of(header.subspan(8 + 16 * index as usize, 16)))
+}
+
+/** Input and output may overlap, including in-place reversal. */
+fun inet6_rth_reverse(header: span<view byte>, output: span<byte>): bool {
+    val count = inet6_rth_segments(header)
+    val size = inet6_rth_space(0, count)
+    if (size == 0 || size > output.length) return false
+    unsafe { move_bytes(output.data, header.data, size) }
+    output[3] = count as byte
+    for (var i: usize = 0; i < count as usize / 2; i += 1) {
+        val a = 8 + 16 * i
+        val b = size - 16 * (i + 1)
+        for (var j: usize = 0; j < 16; j += 1) {
+            val tmp = output[a + j]
+            output[a + j] = output[b + j]
+            output[b + j] = tmp
+        }
+    }
+    return true
+}
+
+/** A zero-length buffer selects the sizing pass. Offsets are measured from the start of the header. */
+fun inet6_opt_init(header: span<byte>): int {
+    if (header.length == 0) return 2
+    if (header.length % 8 != 0 || header.length > 2048) return -1
+    header[1] = (header.length / 8 - 1) as byte
+    return 2
+}
+
+private fun pad_options(header: span<byte>, offset: int, count: int) {
+    if (count == 0) return
+    val pad = header.subspan(offset as usize, count as usize)
+    pad[0] = (count == 1 ? 0 : 1) as byte
+    if (count > 1) pad[1] = (count - 2) as byte
+    for (var i: usize = 2; i < pad.length; i += 1) pad[i] = 0
+}
+
+/** Returns the next offset or -1. The last length bytes are the option data. */
+fun inet6_opt_append(header: span<byte>, offset: int, kind: byte, length: int, alignment: int = 1): int {
+    if (offset < 2 || offset > 2048 || kind < 2 || length < 0 || length > 255) return -1
+    if (alignment != 1 && alignment != 2 && alignment != 4 && alignment != 8) return -1
+    if (alignment > 1 && alignment > length) return -1
+    // RFC 3542 section 10 places the widest field last. Its end and
+    // start have the same alignment even for a composite option.
+    val padding = (alignment - (offset + 2 + length) % alignment) % alignment
+    val end = offset + padding + 2 + length
+    if (end > 2048) return -1
+    if (header.length == 0) return end
+    if (end as usize > header.length) return -1
+    pad_options(header, offset, padding)
+    val start = (offset + padding) as usize
+    header[start] = kind
+    header[start + 1] = length as byte
+    return end
+}
+
+fun inet6_opt_finish(header: span<byte>, offset: int): int {
+    if (offset < 2 || offset > 2048) return -1
+    val end = (offset + 7) / 8 * 8
+    if (header.length == 0) return end
+    if (end as usize > header.length) return -1
+    pad_options(header, offset, end - offset)
+    header[1] = (end / 8 - 1) as byte
+    return end
+}
+
+/** Read and write the exact bytes supplied, with no implicit endian conversion. */
+fun inet6_opt_set_val(data: span<byte>, offset: int, value: span<view byte>): int {
+    if (offset < 0 || offset as usize > data.length || value.length > data.length - offset as usize || value.length > (int.max_value - offset) as usize) return -1
+    if (value.length != 0) unsafe { move_bytes(data.subspan(offset as usize, value.length).data, value.data, value.length) }
+    return offset + value.length as int
+}
+
+fun inet6_opt_get_val(data: span<view byte>, offset: int, value: span<byte>): int {
+    if (offset < 0 || offset as usize > data.length || value.length > data.length - offset as usize || value.length > (int.max_value - offset) as usize) return -1
+    if (value.length != 0) unsafe { move_bytes(value.data, data.subspan(offset as usize, value.length).data, value.length) }
+    return offset + value.length as int
+}
+
+/** The value owns its bytes. Pass next_offset to resume traversal after this option. */
+class ipv6_option(val kind: byte, val data: byte[], val next_offset: int)
+
+fun inet6_opt_next(header: span<view byte>, offset: int = 0): ipv6_option? {
+    if (header.length < 8 || offset < 0 || offset == 1) return null
+    val end = (header[1] as usize + 1) * 8
+    if (end > header.length) return null
+    var pos: usize = offset == 0 ? 2 : offset as usize
+    while (pos < end) {
+        val kind = header[pos]
+        pos += 1
+        if (kind == 0) continue
+        if (pos == end) return null
+        val length = header[pos] as usize
+        pos += 1
+        if (length > end - pos) return null
+        if (kind != 1) return ipv6_option(kind, copy_of(header.subspan(pos, length)), (pos + length) as int)
+        pos += length
+    }
+    return null
+}
+
+fun inet6_opt_find(header: span<view byte>, kind: byte, offset: int = 0): ipv6_option? {
+    var pos = offset
+    while (true) {
+        val item = inet6_opt_next(header, pos) ?: return null
+        if (item.kind == kind) return item
+        pos = item.next_offset
+    }
+}
