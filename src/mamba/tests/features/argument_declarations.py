@@ -115,3 +115,62 @@ fun main(): int {
     reject(head + "if (!read(val x)) return x; return 0 }", "undeclared identifier 'x'")
     reject("import std.io\nfun main(): int { if (try_scan(var n)) return n; return 0 }", "cannot infer the output type")
     reject("import std.io\nfun main(): int { if (try_scan(var n: int, val n: int)) return n; return 0 }", "binding name")
+
+    run(r"""
+import std.io
+import std.io.buffer
+
+enum failure { expected }
+
+fun produce(text: string, result: mut string, ok: bool): bool {
+    result = text
+    return ok
+}
+
+fun produce_pair(text: string, a: mut string, b: mut string) {
+    a = text
+    b = text
+}
+
+fun fail(result: mut string) {
+    result = format("partial", 29)
+    throw failure.expected
+}
+
+fun copy_text<T>(text: T, dst: mut T): bool {
+    dst = text
+    return true
+}
+
+fun take(text: string): string {
+    if (produce(text, val value: string, true)) return value
+    return ""
+}
+
+fun main(): int {
+    val input = memory_buffer(128)
+    var saved = ""
+    for (var i = 0; i < 96; i += 1) {
+        val expected = format("word", i)
+        input.clear()
+        input.write(expected)
+        input.write(" more")
+        input.scan(val first: string, var second: string)
+        if (first != expected || second != "more") return 1
+        second = "changed"
+        if (first != expected || second != "changed") return 2
+        produce_pair(first, val left, val right)
+        if (left != first || right != expected) return 3
+        if (produce(expected, val ignored: string, false)) return 4
+        try { fail(val ignored: string); return 5 } catch (failure.expected) {}
+        if (take(expected) != expected) return 6
+        if (i != 0 && saved != format("word", i - 1)) return 7
+        saved = right
+    }
+    if (saved != "word95") return 8
+    if (!copy_text(saved, val copy)) return 9
+    saved = ""
+    if (copy != "word95") return 10
+    return 0
+}
+""")

@@ -140,6 +140,27 @@ fun unbounded(n: int): int {
     storage = HERE / "temporary_storage.jvav"
     run([storage])
     if "-O2" in flags and "-g" not in flags:
+        # Lower callers only after the other file's body is available.
+        # The forwarding function has a direct, trivially copied result.
+        consumer = source("consume", """import std.concurrency.async
+async fun immediate_sum(x: int): awaitable<int> {
+    val part = await forward_pair(x)
+    return part.x + part.y + await later_value(x)
+}
+async fun real_pause(x: int): awaitable<int> {
+    val part = await forward_pair(x)
+    await yield_now()
+    return part.x + part.y
+}""")
+        producer = source("produce", """import std.concurrency.async
+struct Part(val x: int, val y: int)
+fun forward_pair(x: int): awaitable<Part> = ready_pair(x)
+async fun ready_pair(x: int): awaitable<Part> = Part(x, x + 1)
+async fun later_value(x: int): awaitable<int> = x + 3""")
+        ir = emit([consumer, producer], "--emit-llvm", output="completions.ll").read_text()
+        assert body(ir, "immediate_sum") and "immediate_sum.resume" not in ir
+        assert "real_pause.resume" in ir and "jvav.pending" not in ir
+
         # A counter that advances twice per append cannot prove the mask safe.
         for step in (1, 2):
             case = source("slots", storage.read_text().replace("count += 1", f"count += {step}"))
@@ -229,13 +250,55 @@ fun main(): int {
     run([transition])
     shared_transition = source("shared_transition", "import std.concurrency.shared\n" + transition.read_text())
     run([shared_transition])
-    for threaded in (workers, HERE / "shared_callback.jvav", deferred, merge):
+    placement = HERE / "shared_placement.jvav"
+    batch = HERE / "closed_batch.jvav"
+    joined = HERE / "joined_sequence.jvav"
+    for threaded in (workers, HERE / "shared_callback.jvav", placement, batch, joined, deferred, merge):
         obj = emit([threaded], "-c", output="workers.o")
         exe = directory / "workers"
         subprocess.run(["cc", obj, HERE / "shared_workers.c", "-pthread", "-o", exe], check=True)
         subprocess.run([exe], timeout=30, check=True)
     if "-O3" in flags and "-g" not in flags:
         # Inspect ownership effects before LLVM expands the runtime calls.
+        path = directory / "placement.ll"
+        subprocess.run([compiler, "--emit-llvm", placement, "-o", path], check=True)
+        ir = path.read_text()
+        # Two classes with identical storage have distinct access patterns.
+        # A projection through a custom row varies by lane. A broadcast does not.
+        assert "@std.detail.native.new_placed_class(" in body(ir, re.escape('"neighbors$$constructor"'))
+        assert "@std.detail.native.new_pooled_class(" in body(ir, re.escape('"broadcast$$constructor"'))
+        assert "@std.detail.native.new_placed_class(" in body(ir, re.escape('"element$$constructor"'))
+        serial = source("placement_serial", placement.read_text().replace("unsafe launch(worker)", "worker(0)"))
+        subprocess.run([compiler, "--emit-llvm", serial, "-o", path], check=True)
+        assert "@std.detail.native.new_pooled_class(" in body(path.read_text(), re.escape('"neighbors$$constructor"'))
+        path = directory / "closed.ll"
+        subprocess.run([compiler, "--emit-llvm", batch, "-o", path], check=True)
+        ir = path.read_text()
+        for name in ("rotate", "reuse", "observe"):
+            code = body(ir, name)
+            assert "class.batch = alloca" in code and "class.index = load i8" in code, name
+            assert "@std.detail.native.retain(" not in code and "@std.detail.native.release(" not in code
+        early = body(ir, "early")
+        assert early.count("@std.detail.native.new_unique_class(") == 1
+        assert "class.index = load i16" in early
+        assert early.count("@std.detail.native.delete_unique_class(") == early.count("ret i32") == 2
+        assert "class.batch" not in body(ir, "escape") and "@fresh(" in body(ir, "escape")
+        path = directory / "joined.ll"
+        subprocess.run([compiler, "--emit-llvm", joined, "-o", path], check=True)
+        ir = path.read_text()
+        for name in ("together", "sequential"):
+            code = body(ir, name)
+            assert "class.sequence = alloca" in code and "sequence.drain:" in code, name
+            assert "@std.detail.native.delete_unique_class(" in code
+            assert re.search(r"@class\.sequence\.append[^ (]*\(ptr [^,]+, i64 %n\)", code), name
+        assert re.search(r"@class\.sequence\.append[^ (]*\(ptr [^,]+, i64 1\)", body(ir, "filtered"))
+        assert body(ir, "together").count("@reader.joined") == 2
+        assert "@reader," in body(ir, "unchecked")
+        reader = body(ir, re.escape("reader.joined"))
+        assert "@std.detail.native.retain(" not in reader and "@scan(" not in reader
+        assert "@scan(" in body(ir, "reader")
+        for name in ("unchecked", "published", "after_read", "escaped", "retained"):
+            assert "class.sequence" not in body(ir, name), name
         path = directory / "deferred.ll"
         subprocess.run([compiler, "--emit-llvm", deferred, "-o", path], check=True)
         ir = path.read_text()
@@ -265,9 +328,16 @@ fun main(): int {
                 assert re.search(r"cmpxchg ptr [^,]+, " + word + r" .*acq_rel acquire", worker_ir)
             assert "pool_locks" in worker_ir and "heap_lock" in worker_ir
         explicit = source("shared_import", "import std.concurrency.shared\n" + shared_storage.read_text())
-        assert "cmpxchg" in emit([explicit], "--emit-llvm", output="explicit.ll").read_text()
+        explicit_ir = emit([explicit], "--emit-llvm", output="explicit.ll").read_text()
+        for word in ("i8", "i32"):
+            assert re.search(r"cmpxchg ptr [^,]+, " + word + r" .*acq_rel acquire", explicit_ir)
         serial_ir = emit([shared_storage], "--emit-llvm", output="serial.ll").read_text()
-        assert "cmpxchg" not in serial_ir and "pool_locks" not in serial_ir
+        # The linear allocator's idle page slots synchronize independently.
+        # They must neither satisfy the shared test nor mask a class counter.
+        assert "pool_locks" not in serial_ir and "heap_lock" not in serial_ir
+        for line in serial_ir.splitlines():
+            if "cmpxchg" in line:
+                assert "@.global.idle_blocks" in line and "release monotonic" in line, line
     print("Concurrent class storage, saturation, sparse and parallel publication passed")
 
     # A caller can use a local slot across a factory, handle alias and view
@@ -330,7 +400,7 @@ fun main(argc: int, argv: view char8**): int {
     subprocess.run(["cc", obj, "-o", linked], check=True)
     direct = emit([argv_source], output="args-direct")
     for program in (linked, direct):
-        for args, code in [([], 0), (["你好", "", "two words", "-v"], 0), ([b"\xff"], 5)]:
+        for args, code in [([], 0), (["你好", "", "two words", "-v"], 0), ([b"\xff"], 5), (["ok", "", b"\xe2\x82"], 5)]:
             result = subprocess.run([program, *args], capture_output=True)
             assert result.returncode == code, (program, args, result)
 
@@ -341,7 +411,22 @@ fun main(): int {
 }''')
     program = emit([throwing_args], output="throwing-args")
     assert subprocess.run([program, "first", "second"]).returncode == 2
+    assert subprocess.run([program, *["item"] * 65]).returncode == 65
     print("Native process arguments, empty values, UTF-8 and throwing main passed")
+
+    native_env = source("environment_bytes", """import std.system
+fun main(): int {
+    try {
+        val value = environment.get("JVAV_ARGUMENT_TEST_VALUE") ?: return 1
+        if (value != "猫😺") return 2
+        return 0
+    } catch (environment_error.invalid_encoding) { return 3 }
+}""")
+    program = emit([native_env], output="environment-bytes")
+    for raw, code in [("猫😺".encode(), 0), (b"prefix\x80", 3), (b"\xe0\x80\x80", 3)]:
+        result = subprocess.run([program], env={b"JVAV_ARGUMENT_TEST_VALUE": raw}, capture_output=True)
+        assert result.returncode == code, (raw, result)
+    print("Native environment decoding and invalid UTF-8 reporting passed")
 
     # Only the OS entry receives the wrapper. Calls from Jvav still propagate to their caller.
     recursive = source("recursive", """enum app_error { stopped }

@@ -196,10 +196,8 @@ namespace mamba::codegen {
             fn.removeFnAttr("jvav.exception_out");
             const bool rewrite = (arch == llvm::Triple::x86_64 || arch == llvm::Triple::aarch64) && eligible(fn);
             const auto niche = rewrite ? niche_for(fn) : exception_niche{};
-            if (fn.getMetadata("jvav.single_exception")) {
-                fn.setMetadata("jvav.single_exception", nullptr);
-                if (!rewrite) for (auto& block : fn) block.getTerminator()->setMetadata("jvav.exception_exit", nullptr);
-            }
+            if (fn.getMetadata("jvav.single_exception")) fn.setMetadata("jvav.single_exception", nullptr);
+            if (!rewrite) for (auto& block : fn) block.getTerminator()->setMetadata("jvav.exception_exit", nullptr);
             if (rewrite) lower(fn, niche);
         }
     }

@@ -2,7 +2,7 @@
 
 #include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SmallVector.h>
-#include <llvm/IR/Instructions.h>
+#include <llvm/IR/IntrinsicInst.h>
 
 namespace mamba::codegen {
     // A connected set of private arrays and the objects their slots can hold.
@@ -16,6 +16,7 @@ namespace mamba::codegen {
             llvm::SmallVector<llvm::CallInst*> lengths;
             llvm::SmallVector<llvm::CallInst*> guards;
             llvm::SmallVector<llvm::CallInst*> drops;
+            llvm::SmallVector<llvm::MemSetInst*> zeroes;
             llvm::CallInst* payload = nullptr;
         };
 
@@ -29,6 +30,7 @@ namespace mamba::codegen {
         bool add_fixed(llvm::AllocaInst& storage);
         bool add_dynamic(llvm::CallInst& storage);
         unsigned count_bytes() const;
+        unsigned live_bound() const;
         bool follow_slot(llvm::Value* slot);
 
     public:
@@ -38,6 +40,9 @@ namespace mamba::codegen {
         bool collect(llvm::CallInst& first);
         bool plan_destruction();
         unsigned table_bytes(bool finalizable) const;
+        // Loop allocations reuse identities after the last private drop.
+        llvm::StructType* batch_type(llvm::Type* cell) const;
+        void lower_batch(llvm::Instruction& pool, llvm::StructType& shape, llvm::Function* destructor, llvm::function_ref<void(llvm::Instruction&, llvm::Value*)> replace);
         void lower(llvm::AllocaInst& pool, llvm::Function* destructor, llvm::function_ref<void(llvm::LoadInst&, llvm::Value*)> replace);
     };
 }

@@ -1,3 +1,4 @@
+#include "class_storage.h"
 #include <code_analysis/binding/exceptions.h>
 #include <code_generation/llvm/emitter.h>
 #include <code_generation/llvm/escape.h>
@@ -62,8 +63,10 @@ namespace mamba::codegen {
         // Even an empty object has an addressable byte after its prefix.
         const auto bytes = module.getDataLayout().getTypeAllocSize(layout.storage).getFixedValue();
         auto* word = builder.getIntNTy(integer_width(usize_type));
-        return emit_allocation(finalizable(type) ? "new_finalizable_class" : "new_shared_class", { llvm::ConstantInt::get(word, llvm::alignTo(std::max(bytes, layout.header_bytes + 1), layout.alignment)),
+        auto* allocation = emit_allocation(finalizable(type) ? "new_finalizable_class" : "new_shared_class", { llvm::ConstantInt::get(word, llvm::alignTo(std::max(bytes, layout.header_bytes + 1), layout.alignment)),
             llvm::ConstantInt::get(word, layout.references), llvm::ConstantInt::get(word, layout.header_bytes), llvm::ConstantInt::get(word, layout.alignment) });
+        if (auto* call = llvm::dyn_cast<llvm::CallInst>(allocation)) mark_class_family(*call, type);
+        return allocation;
     }
 
     void function_emitter::mark_complete_class(llvm::CallInst& object, type_symbol type) {

@@ -1,0 +1,142 @@
+import std.collections
+import std.runtime
+
+extern "C" {
+    fun pthread_create(out: uintptr*, attr: void*, fn: extern "C" (arg: void*) -> void*, context: void*): int
+    fun pthread_join(handle: uintptr, result: void**): int
+}
+
+var remaining: usize = 0
+
+class record(val id: usize) {
+    ~record() {
+        if (remaining == 0) fastfail()
+        remaining -= 1
+        if (remaining != id) fastfail()
+    }
+}
+
+fun make_record(id: usize): record = record(id)
+
+fun scan(rows: vector<record>): usize {
+    var scratch: record[4] = {}
+    var sum: usize = 0
+    for (var i: usize = 0; i < rows.size(); i += 1) {
+        scratch[i & 3] = rows[i]
+        sum += scratch[i & 3].id
+    }
+    return sum
+}
+
+fun reader(context: void*): void* {
+    val rows = unsafe *(context as vector<record>*)
+    return unsafe (scan(rows) as void*)
+}
+
+fun together(n: usize): usize {
+    var rows = vector<record>()
+    for (var i: usize = 0; i < n; i += 1) rows.push_back(make_record(i))
+    unsafe {
+        var first: uintptr = 0
+        var second: uintptr = 0
+        var a: void* = null
+        var b: void* = null
+        if (pthread_create(&first, null, reader, &rows as void*) != 0) fastfail()
+        if (pthread_create(&second, null, reader, &rows as void*) != 0) fastfail()
+        if (pthread_join(second, &b) != 0) fastfail()
+        if (pthread_join(first, &a) != 0) fastfail()
+        if (remaining != n) fastfail()
+        return (a as usize) + (b as usize)
+    }
+}
+
+fun sequential(n: usize): usize {
+    var rows = vector<record>()
+    for (var i: usize = 0; i < n; i += 1) rows.push_back(record(i))
+    var sum: usize = 0
+    for (var i: usize = 0; i < rows.size(); i += 1) sum += rows[i].id
+    return sum
+}
+
+// A conditional fill cannot reserve one slot per trip.
+fun filtered(n: usize): usize {
+    var rows = vector<record>()
+    for (var i: usize = 0; i < n; i += 1)
+        if ((i & 1) == 0) rows.push_back(record(i / 2))
+    var sum: usize = 0
+    for (var i: usize = 0; i < rows.size(); i += 1) sum += rows[i].id
+    return sum
+}
+
+// These functions must keep the ordinary representation.
+fun unchecked() {
+    var rows = vector<record>()
+    rows.push_back(record(0))
+    unsafe {
+        var h: uintptr = 0
+        if (pthread_create(&h, null, reader, &rows as void*) != 0) fastfail()
+        discard pthread_join(h, null)
+    }
+}
+
+var published_record: record[1] = {}
+
+fun leak(context: void*): void* {
+    val rows = unsafe *(context as vector<record>*)
+    published_record[0] = rows[0]
+    return null
+}
+
+fun published(): void* {
+    var rows = vector<record>()
+    rows.push_back(record(0))
+    unsafe {
+        var h: uintptr = 0
+        var result: void* = null
+        if (pthread_create(&h, null, leak, &rows as void*) != 0) fastfail()
+        if (pthread_join(h, &result) != 0) fastfail()
+        return result
+    }
+}
+
+fun escaped(): record {
+    var rows = vector<record>()
+    rows.push_back(record(0))
+    return rows[0]
+}
+
+fun after_read(): usize {
+    var rows = vector<record>()
+    rows.push_back(record(0))
+    val saved = rows[0]
+    rows.push_back(record(1))
+    return saved.id + rows[1].id
+}
+
+fun retained(): usize {
+    var scratch: record[1] = {}
+    {
+        var rows = vector<record>()
+        rows.push_back(record(0))
+        scratch[0] = rows[0]
+    }
+    if (remaining != 1) fastfail()
+    return scratch[0].id
+}
+
+fun main(): int {
+    for (var n: usize = 0; n <= 1024; n = n * 2 + 1) {
+        remaining = n
+        val sum = if (n == 0) n else n * (n - 1) / 2
+        if (sequential(n) != sum || remaining != 0) return 1
+        remaining = n
+        if (together(n) != sum * 2 || remaining != 0) return 2
+        remaining = n
+        if (filtered(n * 2) != sum || remaining != 0) return 5
+    }
+    remaining = 2
+    if (after_read() != 1 || remaining != 0) return 3
+    remaining = 1
+    if (retained() != 0 || remaining != 0) return 4
+    return 0
+}

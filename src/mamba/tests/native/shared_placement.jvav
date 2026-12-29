@@ -1,0 +1,77 @@
+import std.collections
+import std.concurrency.atomic
+import std.memory
+import std.memory.resource
+
+extern "C" { fun launch(worker: extern "C" (index: int) -> int): int }
+var drops = atomic<int>(0)
+class element(val id: usize, val extra: usize) {
+    ~element() { discard drops.fetch_add(1) }
+}
+class neighbors(val first: element, val second: element)
+class broadcast(val first: element, val second: element)
+val data = vector<element>()
+val links = vector<neighbors>()
+val common = vector<broadcast>()
+val indices = vector<usize>()
+
+// A separate call and a user-defined projection hide the address arithmetic.
+class row(val storage: neighbors*) {
+    fun at(i: usize): neighbors = unsafe span<neighbors>(this.storage, 21000)[i]
+}
+fun fetch(i: usize): element = data[indices[i]]
+fun worker(index: int): int {
+    val lane = index as usize
+    val list = unsafe row(&links[0])
+    val pins = vector<neighbors>()
+    for (var j: usize = 0; j < 4096; j += 1) {
+        val a = list.at(lane)
+        val b = fetch(lane * 4096 + j)
+        val c = common[0]
+        if (a.first.id != lane || a.second.id != lane + 1) return 1
+        if (b.extra != b.id + 1 || c.first.id != 0 || c.second.id != 1) return 2
+        if (j < 512) pins.push_back(a)
+    }
+    if (pins[511].first.id != lane) return 3
+    return 0
+}
+
+fun check(): int {
+    // Fill multiple pages and pass the wide-page budget. Keep one owner
+    // during trim, then release it after replacing the container contents.
+    for (var i: usize = 0; i < 21001; i += 1) {
+        data.push_back(element(i, i + 1))
+        indices.push_back((i * 137) % 21001)
+    }
+    for (var i: usize = 0; i < 21000; i += 1) links.push_back(neighbors(data[i], data[i + 1]))
+    common.push_back(broadcast(data[0], data[1]))
+    val pinned = links[123]
+    val identity = unsafe __addressof(pinned)
+    // Retire several adjacent objects on a nonempty page. The next four
+    // allocations must advance both the recent-slot cache and the free list.
+    for (var j: usize = 0; j < 4; j += 1) links[j] = pinned
+    for (var j: usize = 0; j < 4; j += 1) links[j] = neighbors(data[j], data[j + 1])
+    for (var j: usize = 0; j < 4; j += 1) if (links[j].first.id != j) return 8
+    if (unsafe launch(worker) != 0) return 4
+    for (var i: usize = 0; i < 21000; i += 1) {
+        if (links[i].first.id != i || links[i].second.id != i + 1) return 5
+        if (i % 3 == 2) links[i] = neighbors(data[1], data[2])
+    }
+    common.clear()
+    indices.clear()
+    data.clear()
+    links.clear()
+    heap.trim()
+    if (pinned.first.id != 123 || unsafe __addressof(pinned) != identity) return 6
+    return 0
+}
+
+fun main(): int {
+    for (var round = 1; round <= 2; round += 1) {
+        val result = check()
+        if (result != 0) return result
+        if (drops.load() != round * 21001) return 7
+        heap.trim()
+    }
+    return 0
+}

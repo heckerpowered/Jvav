@@ -188,8 +188,17 @@ private constexpr fun has_class_pool(): bool {
 }
 
 // 18 stride indices (in words), nine child counts and two count layouts.
-private var class_pages: class_page*[324] = {}
-private var recent_slots: uintptr[324] = {}
+// Each order has its own cursor and free list. Keys with the same
+// shape share a lock. No lookup is needed when copying a reference.
+constexpr val pool_shapes: usize = 324
+constexpr val wide_keys: usize = pool_shapes * 5
+// Cap speculative spacing for indirect access. A large footprint can
+// cost more in cache misses than the false sharing it avoids.
+constexpr val wide_page_limit: usize = 524288 / class_page_size
+// Seven orders of 324 keys. Only the two wide orders spend page credits.
+private var class_pages: class_page*[2268] = {}
+private var recent_slots: uintptr[2268] = {}
+private var wide_pages: usize[648] = {}
 
 private unsafe noexcept fun link_class_page(p: class_page*, key: usize) {
     if (key >= class_pages.length) fastfail()
@@ -276,8 +285,9 @@ private unsafe noexcept fun open_class_page(key: usize, stride: usize, children:
         p.key = key
         p.children = children
         // One counter per 16 bytes is sufficient for every side layout.
-        p.cursor = sizeof(class_page) + (side ? class_page_size / 16 : 0)
-        p.limit = (class_page_size - p.cursor) / stride
+        p.cursor = 0
+        val start = sizeof(class_page) + (side ? class_page_size / 16 : 0)
+        p.limit = (class_page_size - start) / stride
         link_class_page(p, key)
         return p
     }
@@ -289,31 +299,75 @@ unsafe noexcept fun side_counter(owner: object_header*): uint8* {
     unsafe { return (base + sizeof(class_page) + ((slot & class_page_mask) >> 4)) as uint8* }
 }
 
-// The compiler supplies constants after local and unique promotion. Stride,
-// key, field displacement and the amount to clear fold at the allocation site.
-unsafe noexcept fun new_pooled_class(bytes: usize, children: usize, prefix: usize, alignment: usize, clear: usize, extra: usize): object_header* {
-    if constexpr (!has_class_pool()) fastfail()
-    val side = prefix == 1
-    if (bytes < 8 || bytes > 136 || children > 8 || alignment > 8 || clear > children || extra > 1) fastfail()
-    val stride = side ? bytes - 8 : (bytes + 7) & ~(7 as usize)
-    if (side && (stride < 16 || stride % 8 != 0)) fastfail()
-    val key = (stride / 8 * 9 + children) * 2 + (side ? 1 as usize : 0)
+// Permute only complete tiles. A short tail remains in allocation order.
+// The page key fixes the permutation until every slot has been returned.
+private noexcept fun class_position(index: usize, limit: usize, order: usize, side: bool): usize {
+    if (order == 0 || order >= 5) return index
+    val mask: usize = order == 4 ? 4095 : 1023
+    if ((index | mask) >= limit) return index
+    if (order == 1) return index ^ ((index & 31) << 5)
+    if (order == 2) {
+        if (side) return (index & ~mask) | ((index & 7) << 7) | ((index >> 3) & 127)
+        return (index & ~mask) | ((index & 31) << 5) | ((index >> 5) & 31)
+    }
+    if (order == 3) return (index & ~mask) | ((index + (index << 5)) & 992) | (index & 31)
+    return index ^ ((index & 127) << 5)
+}
+
+// Both the wide order and its compact fallback use the natural shape
+// lock. A full budget never requires acquiring a second lock or retrying.
+private unsafe noexcept fun take_class_slot(stride: usize, children: usize, side: bool, order: usize): uintptr {
+    val shape = (stride / 8 * 9 + children) * 2 + (side ? 1 as usize : 0)
+    val requested = order * pool_shapes + shape
+    if (requested >= class_pages.length) fastfail()
     unsafe {
-        if constexpr (requires { lock_pool(key) }) lock_pool(key)
+        if constexpr (requires { lock_pool(shape) }) lock_pool(shape)
+        var key = requested
+        var physical = stride
+        if (requested >= wide_keys) {
+            val bucket = requested - wide_keys
+            if (bucket >= wide_pages.length) fastfail()
+            if (wide_pages[bucket] >= wide_page_limit && class_pages[requested] == null && recent_slots[requested] == 0)
+                key = shape
+            else physical = order == 5 ? 128 : 64
+        }
+        if (key >= class_pages.length) fastfail()
         var slot = recent_slots[key]
         if (slot != 0) recent_slots[key] = 0
         else {
             var p = class_pages[key]
-            if (p == null) p = open_class_page(key, stride, children, side)
+            if (p == null) {
+                if (key >= wide_keys) wide_pages[key - wide_keys] += 1
+                p = open_class_page(key, physical, children, side)
+            }
             slot = p.free
             if (slot == 0) {
-                slot = p as uintptr + p.cursor
-                p.cursor += stride
+                val start = sizeof(class_page) + (side ? class_page_size / 16 : 0)
+                val index = class_position(p.cursor, p.limit, order, side)
+                slot = p as uintptr + start + index * physical
+                p.cursor += 1
             } else p.free = *(slot as uintptr*)
             p.live += 1
             if (p.live == p.limit) unlink_class_page(p, key)
         }
-        if constexpr (requires { unlock_pool(key) }) unlock_pool(key)
+        if constexpr (requires { unlock_pool(shape) }) unlock_pool(shape)
+        return slot
+    }
+}
+
+unsafe noexcept fun new_pooled_class(bytes: usize, children: usize, prefix: usize, alignment: usize, clear: usize, extra: usize): object_header* {
+    unsafe { return new_placed_class(bytes, children, prefix, alignment, clear, extra, 0) }
+}
+
+unsafe noexcept fun new_placed_class(bytes: usize, children: usize, prefix: usize, alignment: usize, clear: usize, extra: usize, order: usize): object_header* {
+    if constexpr (!has_class_pool()) fastfail()
+    val side = prefix == 1
+    if (bytes < 8 || bytes > 136 || children > 8 || alignment > 8 || clear > children || extra > 1 || order > 6) fastfail()
+    val stride = side ? bytes - 8 : (bytes + 7) & ~(7 as usize)
+    if (side && (stride < 16 || stride % 8 != 0 || order >= 5)) fastfail()
+    if ((order == 5 && stride > 128) || (order == 6 && stride > 64)) fastfail()
+    unsafe {
+        val slot = take_class_slot(stride, children, side, order)
         val owner = (side ? slot - 1 : slot) as object_header*
         if (side) {
             // Anonymous mappings start at zero. Only a zero count can
@@ -352,11 +406,12 @@ private unsafe noexcept fun destroy_pooled_class(owner: object_header*) {
         // after all children are gone. A cached slot still counts as live.
         val key = p.key
         if (key >= class_pages.length) fastfail()
-        if constexpr (requires { lock_pool(key) }) lock_pool(key)
+        val shape = key % pool_shapes
+        if constexpr (requires { lock_pool(shape) }) lock_pool(shape)
         val recent = recent_slots[key]
         if (recent == 0 && p.live > 1) {
             recent_slots[key] = slot
-            if constexpr (requires { unlock_pool(key) }) unlock_pool(key)
+            if constexpr (requires { unlock_pool(shape) }) unlock_pool(shape)
             return
         }
         if (p.live == p.limit) link_class_page(p, key)
@@ -367,14 +422,15 @@ private unsafe noexcept fun destroy_pooled_class(owner: object_header*) {
         }
         if (p.live == 0) {
             unlink_class_page(p, key)
-            if constexpr (requires { unlock_pool(key) }) unlock_pool(key)
+            if (key >= wide_keys) wide_pages[key - wide_keys] -= 1
+            if constexpr (requires { unlock_pool(shape) }) unlock_pool(shape)
             recycle_class_page(p, side)
             return
         }
         val recycled = slot as uintptr*
         *recycled = p.free
         p.free = slot
-        if constexpr (requires { unlock_pool(key) }) unlock_pool(key)
+        if constexpr (requires { unlock_pool(shape) }) unlock_pool(shape)
     }
 }
 

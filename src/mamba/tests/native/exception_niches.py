@@ -10,6 +10,19 @@ import tempfile
 SOURCE = """
 enum fault { bad, missing }
 class Box(val n: int)
+class Bounded {
+    val n: int
+    Bounded(n: int) {
+        if (n < 0) throw fault.bad
+        this.n = n
+    }
+}
+[export] fun local_value(n: int): int {
+    try {
+        val x = Bounded(n)
+        return x.n
+    } catch (fault.bad) { return -1 }
+}
 var cell = 42
 fun one(x: int): Box {
     if (x < 0) throw fault.missing
@@ -69,6 +82,12 @@ def verify(compiler, directory, arch):
         body = text.split("define ptr @" + name + "(", 1)[1].split("\n}", 1)[0]
         assert f"ret ptr @.jvav.none.{depth}" in body, (arch, name, body)
     assert "jvav.single_exception" not in text and "jvav.exception_exit" not in text
+
+    # The failure edge owns no result. No escaping owner is needed
+    # for a value whose only use is a private field on success.
+    subprocess.run([*args, "-O3", "--emit-llvm", "-o", ir], check=True)
+    body = re.search(r"^define [^\n]* @local_value\([^}]*?\n}", ir.read_text(), re.M)
+    assert body and not re.search(r"\bcall\b(?![^\n]*@llvm\.)", body[0]), (arch, body[0] if body else "missing local_value")
 
     obj = directory / "niches.o"
     subprocess.run([*args, "-O2", "-c", "-o", obj], check=True)

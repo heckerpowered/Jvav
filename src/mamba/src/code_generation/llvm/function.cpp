@@ -534,7 +534,9 @@ namespace mamba::codegen {
         if (function.getReturnType()->isVoidTy()) builder.CreateRetVoid();
         else {
             auto* exit = builder.CreateRet(llvm::Constant::getNullValue(function.getReturnType()));
-            if (function.getMetadata("jvav.single_exception"))
+            // Class promotion must distinguish a failed factory from a nullable
+            // return even when more than one exception code is possible.
+            if (function.getMetadata("jvav.single_exception") || (function.hasFnAttribute("jvav.returns_owned_class") && function.hasFnAttribute("jvav.exception_out")))
                 exit->setMetadata("jvav.exception_exit", llvm::MDNode::get(builder.getContext(), {}));
         }
     }
@@ -662,6 +664,22 @@ namespace mamba::codegen {
                 if (active_locals.contains(id.index)) builder.CreateStore(builder.getTrue(), active_locals.at(id.index));
                 return;
             }
+            // Success gives the unnamed output its only source-level name.
+            // An immutable string can take its handle directly. On failure
+            // this statement is skipped and the temporary keeps ownership.
+            if (!debug && !global && variable.read_only && !variable.reassigned && type == type_symbol::string &&
+                std::holds_alternative<name_expression>(file.syntax.tree[declaration->initializer].value)) {
+                const auto from = file.symbol_for(declaration->initializer);
+                const auto* local = from && locals.contains(from->index) ? std::get_if<variable_symbol>(&compilation[*from].value) : nullptr;
+                const auto* origin = local && local->type == type ? std::get_if<variable_declaration>(&file.syntax.tree[local->declaration].value) : nullptr;
+                if (origin && origin->argument_storage) {
+                    auto* slot = address(*from);
+                    auto* value = builder.CreateAlignedLoad(builder.getPtrTy(), slot, llvm::Align(1));
+                    builder.CreateAlignedStore(llvm::ConstantPointerNull::get(builder.getPtrTy()), slot, llvm::Align(1));
+                    store(id, value);
+                    return;
+                }
+            }
             auto* destination = compilation.declarations.indirect_result(type) ? address(id) : nullptr;
             auto* initial = emit_expression(declaration->initializer, destination);
             if (global && !destination && !compilation.declarations.needs_drop(type) && llvm::isa<llvm::Constant>(initial) &&
@@ -683,6 +701,20 @@ namespace mamba::codegen {
         }
         const auto& bound = *file.expression_for(node);
         const auto type = bound.converted_type();
+        // A plain binding consumes the owned RHS. Only a caller that
+        // uses the assignment result needs a second reference to it.
+        if (const auto* assign = std::get_if<assignment_expression>(&syntax);
+            assign && assign->operation == token_kind::equals && !assign->conditional_write &&
+            !assign->overloaded_compound() && bound.transfer == value_transfer::none &&
+            !bound.operation && bound.conversion == implicit_conversion::identity && is_text(type) && owns_handle(type) &&
+            std::holds_alternative<name_expression>(file.syntax.tree[assign->target].value)) {
+            const auto& target = *file.expression_for(assign->target);
+            const auto id = file.symbol_for(assign->target);
+            if (id && !target.operation && !target.reference_result && !target.initializes_field()) {
+                store(*id, emit_expression(assign->value));
+                return;
+            }
+        }
         const bool materialize = !owns_handle(type) && compilation.declarations.needs_drop(type) &&
             !std::holds_alternative<assignment_expression>(syntax) && (bound.category != value_category::lvalue || bound.transfer != value_transfer::none);
         auto* slot = materialize ? storage(type) : nullptr;
@@ -743,13 +775,22 @@ namespace mamba::codegen {
             if (statement.expression) {
                 const auto node = *statement.expression;
                 const auto id = file.symbol_for(node);
-                // Move a local owner out before unwinding. A borrowed parameter or
-                // global needs a separate owning reference across the return.
-                if (file.expression_for(node)->type == type_symbol::void_type) emit_operation(node);
+                const auto& expression = *file.expression_for(node);
+                const auto can_transfer = [&] {
+                    if (!id || expression.conversion != implicit_conversion::identity ||
+                        !std::holds_alternative<name_expression>(file.syntax.tree[node].value)) return false;
+                    const auto* local = std::get_if<variable_symbol>(&compilation[*id].value);
+                    if (local && local->alias()) return false;
+                    if (is_class_type(expression.type)) return std::ranges::find(local_references, *id) != local_references.end();
+                    // Fold the return retain into the first local release. No
+                    // operand or destructor may observe a cleared slot in between.
+                    return local && local->type == expression.type && is_text(expression.type) && owns_handle(expression.type) &&
+                        pending_references.empty() && temporary_owners.empty() &&
+                        !local_references.empty() && local_references.front() == *id;
+                };
+                if (expression.type == type_symbol::void_type) emit_operation(node);
                 else if (function.hasFnAttribute("jvav.reference_result")) result = emit_reference(node);
-                else if (id && is_class_type(file.expression_for(node)->type) && file.expression_for(node)->conversion == implicit_conversion::identity &&
-                    std::holds_alternative<name_expression>(file.syntax.tree[node].value) &&
-                    std::ranges::find(local_references, *id) != local_references.end()) {
+                else if (can_transfer()) {
                     result = builder.CreateLoad(builder.getPtrTy(), address(*id));
                     disarm(*id);
                 } else result = emit_expression(node, result_slot);

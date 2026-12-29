@@ -349,6 +349,8 @@ if(MAMBA_ENABLE_LLVM)
             src/code_generation/llvm/temporary_storage.cpp
             src/code_generation/llvm/selection.cpp
             src/code_generation/llvm/class_arrays.cpp
+            src/code_generation/llvm/closed_sequence.cpp
+            src/code_generation/llvm/class_placement.cpp
             src/code_generation/llvm/escape.cpp
             src/code_generation/llvm/spirv.cpp
             src/code_generation/llvm/posix_executable.cpp

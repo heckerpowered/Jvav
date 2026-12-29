@@ -1034,10 +1034,14 @@ namespace mamba::codegen {
             // A constructor may populate every field with subsequent writes.
             // Its fresh handle is eligible for the same caller-local storage
             // as an aggregate initialized directly from these arguments.
-            if (!compilation.allocation_error && !finalizable(type))
-                mark_class_allocation(*llvm::cast<llvm::CallInst>(object), layout.storage);
-            else if (!compilation.allocation_error && !layout.references && compilation.class_destructors.contains(type))
-                mark_class_allocation(*llvm::cast<llvm::CallInst>(object), layout.storage, finalizer(type));
+            if (!compilation.allocation_error) {
+                if (!finalizable(type)) mark_class_allocation(*llvm::cast<llvm::CallInst>(object), layout.storage);
+                else if (compilation.class_destructors.contains(type)) {
+                    // The scoped cursor owns the vector until its destructor releases the pin.
+                    const bool cursor = type == constructing_type && layout.references == 1 && function.hasFnAttribute("jvav.vector.cursor");
+                    if (!layout.references || cursor) mark_class_allocation(*llvm::cast<llvm::CallInst>(object), layout.storage, finalizer(type));
+                }
+            }
         }
         std::vector<std::size_t> guards;
         const bool rollback = !arguments.empty() && (exception_output || !handlers.empty());
@@ -1138,8 +1142,10 @@ namespace mamba::codegen {
         auto* value = builder.CreateAlignedLoad(llvm_type(module.getContext(), type, compilation), slot, llvm::Align(1), device);
         if (is_class_type(type) && !device) {
             value->setMetadata(class_handle_load, llvm::MDNode::get(builder.getContext(), {}));
-            if (!compilation.declarations.native_definition(type).opaque_class)
+            if (!compilation.declarations.native_definition(type).opaque_class) {
+                mark_class_family(*value, type);
                 mark_count_layout(*value, layout_for(type).header_bytes == 1);
+            }
         } else if (!device && is_optional(type) && is_class_type(optional_base(type))) {
             value->setMetadata(optional_class_load, llvm::MDNode::get(builder.getContext(), {}));
         }

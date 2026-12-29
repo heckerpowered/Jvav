@@ -15,6 +15,16 @@ namespace mamba::codegen {
             !module.getModuleFlag("jvav.driver") && module.getDataLayout().getPointerSize() == 8 && detail::uses_native_heap(compilation);
     }
 
+    // Distinct source types can have identical LLVM storage. Use the
+    // module-local symbol only to associate accesses with allocation sites.
+    inline void mark_class_family(llvm::Instruction& instruction, type_symbol type) {
+        auto& context = instruction.getContext();
+        auto* tag = llvm::ConstantInt::get(llvm::Type::getInt64Ty(context), static_cast<std::size_t>(type));
+        instruction.setMetadata("jvav.class_family", llvm::MDNode::get(context, llvm::ConstantAsMetadata::get(tag)));
+    }
+
+    void infer_class_placement(llvm::Module& module);
+
     inline void mark_count_layout(llvm::LoadInst& load, bool side) {
         auto& context = load.getContext();
         auto* tag = llvm::ConstantInt::get(llvm::Type::getInt1Ty(context), side);
