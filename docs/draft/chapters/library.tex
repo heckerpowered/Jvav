@@ -82,7 +82,9 @@ struct point(val x: int, val y: int) {
 
 \pnum For an iterable object, \code{for (x in source)} evaluates \code{source} once and calls \code{iterator()} once. The iteration operations use ordinary member-call lookup, including eligible free functions. Test \code{has\_next()} before each iteration and exit on false. Otherwise call \code{next()} once, bind its result to the read-only local x for that iteration and execute the body. A \code{continue} resumes at the test. A \code{break} ends the loop.
 
-\pnum An interface default may declare one \code{inline} unary callback. A trailing block contains one expression. Its argument is named \code{it} or the explicit name before the arrow. The callback borrows caller variables synchronously. It may only be invoked directly and cannot be stored or returned. A void callback discards the expression result.
+\pnum An interface default may declare one \code{inline} unary callback. The argument can be a trailing block or a closure expression in the argument list. The element is named \code{it} or the explicit name before the arrow. The callback borrows caller variables synchronously. It may only be invoked directly and cannot be stored or returned.
+
+\pnum The callback body has its own statement scope and may contain local declarations, branches, loops and nested closures. A \code{return} ends only the current callback invocation. A void callback permits an empty body and discards the result of a final expression. When a value is required, each normally completing path must supply it by explicit return or a final expression.
 
 \pnum The \code{iterable<T>} defaults for \code{map} and \code{filter} eagerly produce a fresh vector with the default allocator in traversal order. The former collects every transformed value. The latter retains values for which the predicate returns true. For a \code{sized} source, \code{map} first reserves \code{size()} elements. \code{for\_each} executes one action per element. Empty inputs invoke no callback. An exception stops traversal and propagates to the caller.
 
@@ -242,7 +244,15 @@ fun main(): int {
 
 \pnum In \code{std.math}, \code{integer\_number} includes supported signed and unsigned integers and excludes character types. \code{number} also includes \code{float} and \code{double}. Free functions and their corresponding extensions follow the same rules.
 
-\pnum \code{min} and \code{max} select the lesser and greater number. \code{clamp} confines its value to the closed interval between the endpoints in either order. The result has the common type of the arguments under the return type deduction rules.
+\pnum \code{min} and \code{max} select the lesser and greater number, respectively. Both return the second argument on equality or an unordered comparison. These functions and the three \code{coerce\_} functions below return the common numeric type of their inputs, including any endpoints (\clause{expr.call}).
+
+\pnum \code{x.coerce\_at\_least(a)} returns \code{a} if $x<a$. \code{x.coerce\_at\_most(b)} returns \code{b} if $x>b$. Each returns \code{x} otherwise.
+
+\pnum \code{a..b} in an argument list (\clause{expr.args}) uses \code{range\_to} to form a \code{closed\_interval<T>} in the common numeric type of the endpoints. Both \code{x.coerce\_in(a..b)} and \code{x.coerce\_in(a, b)} apply \code{min(a, b)} as a lower bound and then \code{max(a, b)} as an upper bound. Both endpoints are included, in either order.
+
+\pnum For integer endpoints, \code{a..<b} uses \code{range\_until} to form a \code{half\_open\_interval<T>} in their common integer type. For this interval \code{coerce\_in} requires an integer value. It throws \code{interval\_error.empty} if $a \geq b$. Otherwise the lower bound is $a$ and the upper bound is $b-1$.
+
+\example{For \code{x = 12}, both \code{x.coerce\_in(10..0)} and \code{coerce\_in(x, 0, 10)} return 10. The call \code{x.coerce\_in(0..<10)} returns 9.}
 
 \pnum For an $N$-bit integer, \code{abs} widens to $2N$ bits before negation, preserving signedness. \code{gcd} and \code{lcm} return nonnegative results and apply the same widening rule to the common integer type of their two arguments. The target shall support the result width. Two zeros have gcd zero. Either zero makes the lcm zero. For a floating-point argument, \code{abs} preserves its type.
 
@@ -253,6 +263,7 @@ fun main(): int {
 \pnum \code{floor\_div} rounds an integer quotient toward negative infinity and \code{ceil\_div} toward positive infinity. For a nonzero divisor $b$, \code{floor\_mod} returns $a-b\lfloor a/b\rfloor$. A nonzero result has the sign of $b$. The three functions use the common integer type and follow \clause{expr.integer} for overflow and division by zero.
 
 \example{For arguments $-7$ and $3$, the floor quotient is $-3$, the ceiling quotient is $-2$ and the floor remainder is $2$.}
+\clausebreak
 
 \pnum \code{is\_even}, \code{is\_odd} and \code{is\_square} test evenness, oddness and whether the argument is the square of an integer. Zero is even and a square.
 
@@ -374,6 +385,14 @@ enum list {
 \end{lstlisting}
 
 \example{With \code{std.memory} imported the payload has finite size. A field \code{tail: list?} in its place would still form a by-value cycle.}
+\end{draftclause}
+
+\begin{draftclause}{File mappings and interprocess sharing}{lib.memory.mapping}
+\pnum In \code{std.memory.mapping}, \code{file\_view.open} maps an existing regular file without resizing it. Access defaults to read-only. Shared writable mappings support explicit \code{flush()}. A failed flush leaves the view open. Copy-on-write changes remain private. Keep the file size stable and retain an owner while using borrowed spans.
+
+\pnum \code{shared\_memory.create} exclusively creates a zero-filled region. Keep the creator alive until peers have opened their views. The POSIX creator removes the name on release. Windows uses a session-local name. Read-only mappings reject writable access. Processes shall synchronize conflicting accesses.
+
+\pnum \code{std.concurrency.sync.named\_mutex} names a lock within the Windows session or among POSIX processes sharing an effective user and temporary directory. POSIX retains the lock file. A guard releases ownership on scope exit. Keep it on the acquiring thread and avoid recursive acquisition and suspension. \code{try\_lock} returns null on contention or timeout. Windows reports abandonment through the guard. POSIX leaves that field null.
 \end{draftclause}
 
 \input{chapters/generated/memory}

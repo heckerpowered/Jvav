@@ -1,6 +1,6 @@
 \begin{draftclause}{Hosted TCP connections}{lib.tcp}
 
-\pnum \code{tcp\_connect} and \code{tcp\_listen} take a numeric IPv4 or IPv6 address and a host-order port. The address must contain 1 through 45 bytes without embedded zeros. Connection ports range from 1 through 65535. A listener also accepts zero to request an available port and reports the bound port on success. \code{tcp\_accept} waits for a connection with a lifetime independent of the listener. These calls can block. Check the returned object's \code{error} before use.
+\pnum \code{tcp\_connect} and \code{tcp\_listen} take a numeric IPv4 or IPv6 address and a host-order port. The address contains 1 through 45 bytes before any IPv6 zone suffix. The entire address must be free of embedded zeros. Connection ports range from 1 through 65535. A listener also accepts zero to request an available port and reports the bound port on success. \code{tcp\_accept} waits for a connection with a lifetime independent of the listener. These calls can block. Check the returned object's \code{error} before use.
 
 \pnum \code{read\_some} and \code{write\_some} transfer a possibly short prefix. A successful zero-byte read into a nonempty destination indicates peer EOF. \code{write\_all} repeats writes until completion or failure. \code{write\_text} sends UTF-8 including embedded zeros without appending a terminator or LF. On failure \code{bytes} counts progress already made. Resume after that prefix.
 
@@ -8,9 +8,18 @@
 
 \end{draftclause}
 
+\begin{draftclause}{Name resolution}{lib.network.dns}
+
+\pnum On macOS, Linux and Windows, \code{dns.get\_host\_addresses} returns all IPv4 and IPv6 addresses in system resolver order, including duplicates. \code{dns.resolve} returns the numeric text of the first address. Numeric addresses require no DNS query.
+
+\pnum \code{host\_name}, system resolution and direct DNS queries accept an ASCII host name with one optional terminal dot. The dot denotes the root label. The preceding name occupies at most 253 bytes. System resolution preserves the dot to suppress search suffixes. \code{dns\_query} and \code{dns\_random\_query} encode the root label once. \code{dns\_addresses} ignores the optional terminal dot when matching the question.
+
+\pnum An unknown name or an empty address result from the system resolver throws \code{network\_error.name\_not\_found}. A retryable failure throws \code{dns\_temporary\_failure}. An explicit system timeout throws \code{dns\_timeout}. Other resolver failures throw \code{dns\_failed}.
+\end{draftclause}
+
 \begin{draftclause}{Network interfaces and local endpoints}{lib.network.interface}
 
-\pnum On macOS, Linux and Windows, \code{network\_interface.get\_interfaces()} in \code{std.network} returns a snapshot in unspecified order, including loopback and inactive interfaces reported by the system. Each entry supplies a name, description, index, link status, loopback flag and unicast addresses. The MTU is in bytes, or zero if unavailable. An unavailable link-layer address is an empty byte array. The snapshot owns its data. Refresh it after a configuration change, since names and indices can be reused.
+\pnum On macOS, Linux and Windows, \code{network\_interface.interfaces()} in \code{std.network} returns a snapshot in unspecified order, including loopback and inactive interfaces reported by the system. Each entry supplies a name, description, index, link status, loopback flag and unicast addresses. The MTU is in bytes, or zero if unavailable. An unavailable link-layer address is an empty byte array. The snapshot owns its data. Refresh it after a configuration change, since names and indices can be reused.
 
 \pnum \code{by\_name} matches the system name exactly, using the friendly name on Windows. \code{by\_index} accepts either family's nonzero index. The primary index is the IPv4 index if present, otherwise the IPv6 index. Lookup failure throws \code{network\_error.interface\_not\_found}. A failed system query throws \code{network\_error.interface\_query\_failed}.
 
@@ -28,25 +37,53 @@ val packets = udp_socket.bind(source, 0, via: nic)
 \pnum \code{tcp.listen} and the \code{std.network.udp} operation \code{udp\_socket.bind} accept \code{via} with the local address and port. A concrete local address must belong to the selected interface and have the socket's address family. \code{ipv4.any()} and \code{ipv6.any()} select a wildcard of that family. On Windows a TCP listener with a wildcard and \code{via} binds the sole matching unicast address. If the choice is absent or ambiguous the operation fails. Select an explicit address to disambiguate.
 
 \pnum A requested binding is applied before connection or listening. A failed binding never causes a retry without that restriction. If no candidate succeeds, the typed TCP operation throws \code{network\_error.connect\_failed} or \code{network\_error.listen\_failed}. UDP returns a closed socket with a nonzero \code{error}. Support for the required socket options depends on the host kernel and permissions.
+
+\clausebreak
+
+\pnum \code{ip\_address.scope\_id} holds a host-local IPv6 zone index. Zero means unspecified. On desktop targets, \code{ip\_address.parse} and numeric TCP and UDP address arguments accept a percent sign followed by a nonzero unsigned 32-bit decimal index or an interface name, as in \code{fe80::1\%4}. A name selects the IPv6 index of the interface returned by \code{by\_name}. Formatting uses a numeric index. The index travels with the endpoint separately from the 16 address bytes and does not change the socket's \code{via} binding.
+
+\pnum The TCP and UDP \code{ttl} property accepts 1 through 255 for IPv4 unicast and 0 through 255 for IPv6 unicast. Assigning $-1$ for IPv6 requests the system default. A system rejection throws \code{network\_error.socket\_option\_failed}.
+
+\pnum For IPv4 UDP, \code{join\_group} and \code{leave\_group} accept a specific local IPv4 address as \code{local}. Leave with the same group and local address used to join. Selecting \code{via} uses the first nonzero IPv4 address in the interface snapshot. IPv6 uses an interface index. An explicit group zone must agree with the selected interface. A failed join or leave returns false.
+
+\pnum \code{multicast\_address} independently selects the local address for outgoing IPv4 multicast. A read reports a zero address as \code{null}. Assigning \code{null} restores the bound interface or the system default. Access on an IPv6 socket throws \code{network\_error.invalid\_socket\_option}.
 \end{draftclause}
 
 \begin{draftclause}{Ethernet frames and IP payloads}{lib.network.raw}
 
-\pnum The codecs in \code{std.network.raw} operate on bytes in memory. An \code{ethernet\_frame} includes an Ethernet II header and payload, excluding the preamble and frame check sequence. An \code{icmpv4\_message} excludes the IPv4 header. Encoding computes its checksum and decoding verifies it.
+\pnum The codecs in \code{std.network.raw} operate on bytes in memory. An \code{ethernet\_frame} includes an Ethernet II or IEEE 802.3 header and its data, excluding the preamble and frame check sequence. An \code{icmpv4\_message} excludes the IPv4 header. Encoding computes its checksum and decoding verifies it.
 
-\pnum On desktop targets, \code{raw\_ethernet\_socket.open(nic)} requires an active non-loopback Ethernet interface. The source of a frame passed to \code{send\_frame} shall match the sender's \code{source}. The Windows implementation loads an installed Npcap library on demand.
+\pnum On desktop targets, \code{raw\_ethernet\_socket.open(nic)} requires an active non-loopback Ethernet interface. The source of a frame passed to \code{send(frame)} shall match the sender's \code{source}. The Windows implementation loads an installed Npcap library on demand.
 
-\pnum \code{raw\_ip\_socket.open} accepts \code{ip\_protocol.icmp} for IPv4 or \code{ip\_protocol.icmpv6} for IPv6. The numeric overload accepts protocol numbers from 1 through 254 with the corresponding address family. An explicit \code{via} constrains the outgoing interface. \code{send\_to} takes the destination address and the bytes following the IP header. The host supplies the header.
+\pnum \code{raw\_ip\_socket.open} accepts \code{ip\_protocol.icmp} for IPv4 or \code{ip\_protocol.icmpv6} for IPv6. The numeric overload passes protocol numbers 0 through 255 inclusive unchanged to the host. Other values throw \code{network\_error.protocol\_not\_supported}. The host determines the meaning and availability of each number for the selected address family.
+
+\pnum An explicit \code{via} constrains the outgoing interface. \code{send\_to} passes the destination address and the supplied bytes to the host. Unless the selected protocol requires otherwise, the host supplies the IP header.
 
 \pnum A numeric protocol selector does not require an upper-layer message type. For example, \code{raw\_ip\_socket.open(1)} accepts ICMPv4 bytes through \code{send\_to}. The \code{internet\_checksum} function returns the one's complement of the folded sum of network-order 16-bit words, padding an odd final byte on the right with zero.
+
+\clausebreak
+
+\pnum On macOS, Linux and Windows, \code{send\_to} passes the destination's \code{scope\_id} in the IPv6 endpoint for that datagram. The socket's \code{via} binding remains unchanged. Where complete IPv6 sends are supported, \code{send\_packet} also preserves the destination zone of an \code{ipv6\_packet}. Zone indices do not appear in the IP header. Addresses decoded from bytes have zone index zero.
 
 \pnum The static \code{raw\_ip\_socket.send\_packet} operation accepts an \code{ipv4\_packet}, an \code{ipv6\_packet}, or the network-order bytes of exactly one IP packet. Byte input requires a valid IPv4 header checksum when applicable. The operation derives the protocol and destination from the supplied header and sends through a dedicated socket. If present, \code{via} selects the outgoing interface. The standard library does not check whether the header's source address belongs to the host or the selected interface and does not bind the socket to that address. The operation leaves the caller's buffer unchanged. The host decides whether to accept the source address and may recompute fields or refuse the operation. On macOS complete IPv6 sends throw \code{network\_error.protocol\_not\_supported}.
 
 \pnum Host permissions and protocol restrictions apply. A successful send indicates local acceptance only. The last reference automatically releases the resource. Optional early \code{close()} affects every reference and returns zero on success.
 
-\pnum In \code{std.network.raw}, \code{vlan\_tag} represents the tag control information, inner EtherType and payload after an outer VLAN EtherType. \code{arp\_packet} represents Ethernet/IPv4 requests or replies. \code{ipv4\_packet} preserves padded options and verifies the header checksum on decode. \code{ipv6\_packet} preserves extension headers in the payload. The packet codecs exclude trailing link padding and do not reassemble fragments.
+\pnum In \code{std.network.raw}, \code{vlan\_tag} represents the tag control information, inner Type/Length field and payload after an outer VLAN EtherType. \code{arp\_packet} represents Ethernet/IPv4 requests or replies. \code{ipv4\_packet} preserves padded options and verifies the header checksum on decode. \code{ipv6\_packet} preserves extension headers in the payload. The packet codecs exclude trailing link padding and do not reassemble fragments.
 
-\pnum The default \code{receive\_type} of zero selects send-only Ethernet operation. For a nonzero EtherType, \code{receive\_frame()} waits for a complete unicast frame of that outer type addressed to the local interface. The IP operation \code{readable(timeout\_ms)} waits up to the given number of milliseconds. \code{receive\_from()} blocks and returns the source address and upper-layer payload. The returned bytes have independent storage. Serialize reads and closure on each socket.
+\pnum In a frame or VLAN tag, \code{type\_or\_length} and \code{ether\_type} denote the same 16-bit field. Values from 1536 indicate an EtherType. Values from 0 through 1500 give the payload length in bytes, including any LLC header and excluding padding. The function \code{ethernet\_frame.ieee8023} derives this length from the payload. Encoding a mismatched length or a value from 1501 through 1535 throws \code{network\_error.protocol\_error}. Decoding an undefined field or truncated data returns null.
+
+\pnum Decoding a length field separates any trailing bytes into \code{padding}. An EtherType leaves all remaining bytes in \code{payload}. Encoding writes the supplied padding verbatim. Each call to \code{tagged} adds an outer tag. The function \code{untagged()} removes one outer tag of type \code{0x8100} or \code{0x88a8}, returning null for a missing or invalid tag. Repeated calls process stacked tags from the outside in.
+
+\pnum The \code{llc\_pdu} control field has one byte when its low two bits are both set. Otherwise a second byte, \code{control\_extension}, is required. The \code{snap\_packet} codec includes the three LLC bytes \code{AA AA 03}, followed by a 24-bit organization identifier, a 16-bit protocol identifier and the payload. Multi-byte identifiers are in network byte order.
+
+\clausebreak
+
+\pnum Ethernet sockets open for sending only by default. A nonzero \code{receive\_type} selects one outer EtherType. The flag \code{receive\_ieee8023} selects frames with an outer length field. The two selections may be combined. For tagged frames the outer tag type determines selection. The operations \code{send\_frame} and \code{receive\_frame} retain the behavior of \code{send} and \code{receive} respectively.
+
+\pnum The operation \code{receive()} waits for a complete selected frame addressed to the local interface. The flags \code{broadcast} and \code{multicast} independently include broadcast and other group destinations delivered by the host. Neither joins a group or changes the interface to promiscuous mode. Frames with the local source address are skipped. Specifying either flag without a receive selection or reading a send-only socket throws \code{network\_error.invalid\_socket\_option}.
+
+\pnum The IP operation \code{readable(timeout\_ms)} waits up to the given number of milliseconds. \code{receive\_from()} blocks and returns the source address and upper-layer payload. The IPv6 source retains the zone index reported by the host in \code{scope\_id}, or zero if unspecified. The returned bytes have independent storage. Serialize reads and closure on each socket.
 
 \end{draftclause}
 
@@ -58,6 +95,147 @@ val packets = udp_socket.bind(source, 0, via: nic)
 
 \pnum \code{grpc.grpc\_client.unary} uses HTTP/2 and one uncompressed serialized message per direction. The application supplies the protobuf encoding. A completed remote error carries a nonzero status. Collected HTTP/2 responses expose the trailing field block separately from the initial headers.
 
+\pnum The response \code{Content-Type} matches \code{application/grpc} or \code{application/grpc+proto} without regard to ASCII case. The decoder validates parameter syntax and ignores parameter values. Another valid gRPC encoding suffix throws \code{network\_error.protocol\_not\_supported}. A missing or unrelated media type or malformed parameters throw \code{network\_error.invalid\_response}.
+
+\end{draftclause}
+
+\begin{draftclause}{Advanced IPv6 sockets}{lib.network.ip6}
+
+\pnum The desktop IPv6 API follows RFC 3542. The host supplies the IPv6 base header and processes the extension headers. The complete-packet operation in \clause{lib.network.raw} is separate. The host determines support, privileges, address selection and the behavior of IPv4-mapped addresses. The library adds no source-address or interface allowlist.
+
+\pnum A TCP connection, TCP listener, UDP socket or raw IP socket shares persistent \code{set\_ipv6} options among its aliases. \code{get\_ipv6} queries the host. A missing native mapping throws \code{network\_error.protocol\_not\_supported}. A failed host option request throws \code{network\_error.socket\_option\_failed}. Access after closure throws \code{network\_error.closed}.
+
+\pnum On UDP and raw sockets, \code{send\_to} accepts an ordered \code{ipv6\_controls} argument. After \code{connect}, \code{send} uses the connected peer. Each control overrides only the corresponding persistent value for that message. An empty extension value suppresses the header for one message or clears its persistent setting. Hop limit is a per-message control. Traffic class and hop limit accept $-1$ for the default or 0 through 255.
+
+\pnum \code{ipv6\_control.packet\_info} carries a source address and an outgoing interface index. Omitting the index uses the address zone. An unspecified address and index zero request host selection. On input, \code{as\_packet\_info()} returns the destination address and incoming interface index. A next hop carries its own zone.
+
+\clausebreak
+
+\pnum \code{receive\_ipv6} enables or disables a field for subsequent receives. Already queued packets may reflect earlier settings. \code{receive\_message\_from} returns owned payload bytes and ordered control records, preserving repetitions and unknown types. Its default payload and control capacities are 65535 and 16384 bytes. \code{truncated} and \code{control\_truncated} report the two losses independently. An incomplete control record ends traversal.
+
+\pnum \code{cmsg\_len} excludes trailing alignment padding and \code{cmsg\_space} includes it. \code{cmsg\_nxthdr} starts at the first native control record when the previous record is null. It returns null if no complete record remains. The wire layouts in \code{std.network.ip6} use network byte order. The address comparison \code{in6\_are\_addr\_equal} ignores zones.
+
+\pnum The \code{inet6\_opt\_*} operations in \code{std.network.raw} size, write and traverse Hop-by-Hop and Destination Options headers. An empty output span selects sizing. Traversal skips padding. The \code{inet6\_rth\_*} operations handle the historical type 0 routing header with 0 through 127 segments, including in-place reversal. RFC 5095 deprecated this type. The host determines which routing headers it accepts.
+
+\pnum The host computes the ICMPv6 checksum. For other raw IPv6 protocols, \code{checksum\_offset} specifies an even byte offset or $-1$ to disable host checksum processing. An \code{icmp6\_filter} initially passes all 256 types. The \code{icmp\_filter} property copies the filter on assignment and returns a snapshot on read.
+
+\pnum \code{minimum\_mtu} selects the default policy ($-1$), path discovery (0) or minimum MTU (1). \code{dont\_fragment} controls fragmentation. A connected socket reports \code{path\_mtu} in bytes. A path MTU notification carries its destination and MTU in the control record and may have no payload. An empty UDP datagram alone does not indicate a notification.
+
+\pnum The legacy interfaces in RFC 3542 section 14 follow the host library. Linux exposes \code{rresvport\_af}, \code{rcmd\_af} and \code{rexec\_af} in \code{std.system.posix.netdb}. macOS exposes the first two in \code{std.system.posix.unistd}. Missing native entry points have no emulation.
+
+\end{draftclause}
+
+\begin{draftclause}{Transport and control messages}{lib.network.transport}
+
+\pnum On desktop targets, the following \code{std.network.raw} operations work on bytes in memory. Encoders return new arrays. Decoders copy variable-length fields and return null for invalid framing or a failed checksum. When a checksum uses a pseudo-header, the caller supplies the source and final destination in the same address family. Incompatible addresses raise \code{network\_error.invalid\_host}.
+
+\pnum \code{tcp\_segment} preserves the twelve bits following the data offset. Encoding pads the option area with zeros to a multiple of four bytes, up to 40 bytes. \code{tcp\_option.decode} consumes exactly one option. \code{tcp\_option.parse} reads the area in order through the End option, preserves unknown kinds and raises \code{network\_error.protocol\_error} for invalid lengths.
+
+\pnum \code{udp\_header.decode} reads only the first eight bytes. The declared length includes the header. \code{datagram} constructs a complete datagram with up to 65527 payload bytes. \code{valid} checks its exact length and checksum, accepting an omitted checksum only for IPv4.
+
+\pnum \code{icmpv6\_message} preserves every byte after the checksum. \code{ndp\_message} separates the fixed fields of types 133 through 137 from the options. It checks code zero and the option lengths in units of eight bytes. \code{igmp\_message} checks the message checksum and the lengths of version 3 source lists and report records. \code{gre\_packet} supports version zero with optional checksum, key and sequence number. A zero key or sequence number is distinct from an absent field.
+
+\clausebreak
+
+\pnum Each \code{ip\_reassembler} tracks one ordinary IPv4 or IPv6 datagram. \code{push} accepts fragments in any order and returns null while bytes are missing. The first arrival starts a 60-second deadline, checked when another fragment needs the slot. \code{reset} discards pending data. Overlaps and inconsistent final lengths discard the assembly and raise \code{network\_error.protocol\_error}. A different datagram identity raises the same error and leaves the pending data intact.
+
+\pnum On completion, the header comes from the fragment at offset zero. Reassembly removes the IPv6 Fragment header and repairs the preceding Next Header field. An IPv6 atomic fragment is processed independently. Unfragmented packets pass through. These operations exclude jumbograms.
+
+\end{draftclause}
+
+\begin{draftclause}{Host network state}{lib.network.management}
+
+\pnum On desktop targets, \code{network\_route.routes()} returns IPv4 and IPv6 forwarding entries in host order. \code{network\_route.resolve} asks the host to select a route to a numeric destination, including its IPv6 zone. It returns null if no route exists. Source and metric may be absent. A metric has meaning within its provider. A direct path has no gateway.
+
+\pnum \code{network\_interface.gateways} reads the next hops of current default routes on the interface. \code{network\_neighbor.neighbors()} reads cached ARP and IPv6 neighbor entries without requesting address resolution. The link address may be empty and the state may be unknown.
+
+\pnum \code{statistics()} reads cumulative byte, packet, error and drop counters in both directions. Values can decrease after a reset or replacement. Link rates are in bits per second and may be null. \code{speed} reads the outbound rate. These operations query the current host using the interface snapshot's index. The host can reuse an index.
+
+\clausebreak
+
+\pnum \code{network\_change.watch()} subscribes before taking its initial snapshot. Serialize calls to \code{wait} on a watcher. The timeout is in milliseconds, zero polls and a negative value waits indefinitely. An empty batch indicates timeout. Each change carries the snapshots before and after addition, removal, a change of link state or a change of address set. The absent side is null. Host events can coalesce. Releasing the last reference ends the subscription.
+
+\pnum \code{dns\_configuration.current()} returns the visible resolver servers and suffixes. The sources are the default resolver on macOS, \code{/etc/resolv.conf} on Linux and active adapter settings on Windows. The snapshot can contain a local resolver and omit domain-specific routing policies.
+
+\pnum \code{network\_connectivity.current()} reports \code{offline} when no active non-loopback interface has an address, \code{local\_only} when such interfaces lack a default route and \code{routed} when one has a default route. A network query failure gives \code{unknown}. No probe establishes Internet reachability.
+
+\end{draftclause}
+
+\begin{draftclause}{HTTP and HTTPS request URLs}{lib.network.http}
+
+\pnum The static request methods of \code{http} and \code{https} supply their own scheme when the caller omits it. A shorthand URL begins with a host or with \code{//} followed by a host. It can include a port, path, query and fragment. IPv6 literals require brackets. The default ports are 80 for HTTP and 443 for HTTPS.
+
+\begin{lstlisting}[language=Jvav]
+val page = https.get("example.com")
+val data = http.get_string("localhost:8080/items?page=1")
+\end{lstlisting}
+
+\pnum This rule applies to synchronous and asynchronous requests, including uploads, downloads and the URL stored in a request passed to \code{send} or \code{send\_async}. The original request retains its URL. The resulting absolute URL follows the usual parsing rules, including the 8192-byte limit. A missing path becomes \code{/}. The fragment is omitted from the request target.
+
+\pnum An explicit scheme must match the method's scheme ignoring ASCII case. A mismatch raises \code{network\_error.invalid\_url} before any network operation. The general \code{url.parse} and \code{http\_url.parse} operations still require an absolute URL. String overloads on \code{http\_client} require an absolute HTTPS URL.
+
+\end{draftclause}
+
+\begin{draftclause}{HTTPS protocol selection}{lib.network.https.protocol}
+
+\pnum On macOS, Linux and Windows, \code{http\_protocol.automatic} permits the first HTTPS request to use HTTP/3. This includes \code{https.get} without a persistent client. Explicit \code{http1}, \code{http2} and \code{http3} selections require that version and skip discovery.
+
+\pnum When opening a connection without a cached HTTP/3 alternative, the client queries the system resolver for HTTPS records (DNS type 65, RFC 9460) alongside the origin address lookup. An eligible service must explicitly advertise \code{h3}. The service target and port affect the connection destination only. The TLS server name, certificate identity and HTTP authority remain those of the original URL. A DNS record alone does not cause an \code{Alt-Used} field.
+
+\pnum Automatic selection first reuses a suitable connection. A DNS HTTPS record and a cached \code{Alt-Svc} advertisement use the same connection procedure. The resolver determines the initial address family. QUIC can prefer the family that last succeeded on this network. Each transport alternates families while preserving the order within each family. It can start another attempt after a short delay or immediately upon failure.
+
+\pnum Initially QUIC has a head start over TCP with TLS. When measured, the smoothed QUIC round-trip time determines the lead. If all QUIC attempts fail and TCP succeeds, the next race starts both transports together. Repeated such failures give TCP a short lead. A QUIC success restores its priority. Cancellation and failure of both transports do not reduce QUIC priority. Neither transport is suspended by exponential backoff.
+
+\pnum Timing history is bounded and expires. When the client observes an interface or address change, it discards prior timing history and excludes old automatic connections and alternative services from reuse. Active exchanges can finish. Late completions cannot update the new network's history.
+
+\pnum Only the selected connection sends the request. TCP can negotiate HTTP/2 or HTTP/1.1 through ALPN. The client never retries a request over TCP merely because its QUIC response failed.
+
+\end{draftclause}
+
+\begin{draftclause}{Connection attempts and transfer limits}{lib.network.dial}
+\pnum For a host name, TCP begins with the first address in resolver order, alternates address families when possible and retains order within each family. It starts at most two concurrent attempts, normally 50 ms apart. A failed attempt permits immediate progress. An explicit nonzero source port serializes attempts. An untimed blocking call inside an active scheduler tries the addresses sequentially.
+
+\pnum A TCP connect timeout covers name resolution and all connection attempts. Asynchronous callers can supply a cancellation token. Expiry or cancellation ends the caller's wait and withdraws its pending connections. Concurrent lookups of the same host on the same event loop can share an outstanding system resolver job. One caller leaving does not cancel that job.
+
+\pnum The asynchronous TCP operations \code{read\_some\_async} and \code{write\_some\_async} accept a monotonic deadline or a relative timeout, and an optional cancellation token. Empty ranges complete immediately. A successful transfer reports its byte count. Before any transfer, expiry or cancellation releases the buffer and direction and throws \code{async\_error.timeout} or \code{async\_error.cancelled}. An external \code{wait\_for} only limits the wait. On Windows avoid simultaneous synchronous transfers on that socket during a limited operation.
+\end{draftclause}
+
+\begin{draftclause}{TCP controls and transfers}{lib.network.tcp.transfer}
+\pnum \code{statistics()} reads a kernel snapshot. The maximum segment size and congestion window use bytes. Delivery rate uses bytes per second. Unavailable optional counters are null. Keepalive idle and interval values are positive whole seconds and the count is positive. Only \code{keep\_alive} enables probing.
+
+\pnum A listener can request Fast Open. \code{tcp\_connect\_fast\_open} submits a nonempty, replay-safe prefix once. The host determines whether it travels during the handshake. The result records bytes accepted by the socket. Check the socket error before sending any remaining suffix. There is no automatic retry.
+
+\pnum \code{read\_vectored} and \code{write\_vectored} transfer a prefix in argument order using at most 16 nonempty spans and 2147483647 bytes per call. Writable ranges shall be disjoint. \code{send\_file} accepts a path or an existing mapping, an offset and an optional byte count. Keep the file size stable. A supplied mapping includes private changes. All three operations report progress even on a transfer error.
+\end{draftclause}
+
+\begin{draftclause}{Datagram batches and metadata}{lib.network.udp.batch}
+\pnum \code{send\_batch} reports the completed prefix of the packet list. A nonempty \code{receive\_batch} waits for the first packet and then drains available packets into consecutive distinct buffers. A zero-length datagram occupies one slot. Results preserve progress and report truncation per datagram. Serialize receives on each socket.
+
+\pnum Where supported on Linux and Windows, \code{segment\_size} specifies UDP payload bytes per segment. Zero disables segmentation. Timestamp and drop count enablement return false when unavailable or refused. Optional receive metadata reports wall time on macOS and Linux, native clock ticks on Windows and a wrapping 32-bit socket drop counter on Linux.
+\end{draftclause}
+
+\begin{draftclause}{DNS records and transports}{lib.network.dns.records}
+\pnum \code{dns.query} asks the configured servers in order or uses an explicit numeric server. A truncated UDP reply causes a TCP retry outside the UDP timeout. \code{dns\_packet} preserves all four sections. It decodes A, AAAA, CNAME, MX, TXT, SRV, PTR, NS, SOA, HTTPS, SVCB and CAA. Encoding rebuilds typed IN fields without name compression. Opaque data shall contain no compression pointers.
+
+\pnum \code{dns\_client} selects UDP, authenticated TLS or an HTTPS POST. Use one client per event loop. Concurrent identical questions share an exchange with independently decoded results. The default cache capacity is zero. A positive capacity bounds the number of retained questions in insertion order. Remaining TTL and HTTP freshness limit reuse. Failures, empty answers and expired records are not retained.
+\end{draftclause}
+
+\begin{draftclause}{Independent QUIC streams}{lib.network.quic.streams}
+\pnum \code{quic.connect} and \code{connect\_async} use the first resolved address, authenticate the original host and require the same application protocol identifier as \code{quic.listen}. The identifier occupies 1 to 255 bytes. The listener and its accepted connections share one UDP socket and event loop. These streams carry application data directly without HTTP framing or early data.
+
+\pnum Either peer may open a bidirectional stream within its credit. A write copies bytes into the send queue. \code{shutdown\_write} queues FIN. \code{finish\_async} waits for acknowledgment. A nonempty read returns zero at FIN. A stream retains its peer. Explicit closure of the listener ends every connection sharing its socket.
+
+\pnum QUIC waits for incoming data, application progress, cancellation or the earliest deadline for loss recovery, pacing, path validation, idle expiry or shutdown. A listener with no pending deadline need not wake periodically.
+\end{draftclause}
+
+\begin{draftclause}{HTTP request diagnostics}{lib.network.trace}
+\pnum Collected GET and send operations can request a trace. By default \code{response.trace} is null. A trace reports the protocol, reuse, connection events and elapsed times to final headers and completion. Individual DNS, connect and handshake intervals are null when skipped or not separately observed. QUIC includes transport setup in the handshake. Plain HTTP and explicit TCP modes include resolution in connect.
+\end{draftclause}
+
+\begin{draftclause}{Local byte streams}{lib.network.local}
+\pnum \code{pipe()} creates a reader and writer. \code{socket\_pair()} creates two bidirectional endpoints that support independent write shutdown. The last reference closes the endpoint. A nonempty read returning zero bytes without error indicates end of input.
+
+\pnum \code{local.listen} and \code{local.connect} use a Unix-domain path in a trusted directory on macOS and Linux and a local named pipe on Windows. A listener accepts one connection at a time. A timeout on the wait for \code{accept\_async} leaves the accept pending. Accepted sockets can outlive the listener. \code{peer\_credentials()} returns null for unavailable identifiers.
 \end{draftclause}
 
 \input{chapters/generated/network}

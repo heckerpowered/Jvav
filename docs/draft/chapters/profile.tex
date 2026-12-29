@@ -576,7 +576,7 @@ val answer = Scale().f(n: 2, x: 21)
 
 \pnum A closure expression creates a function value at run time. The \code{->} separates the parameters from a sequence of statements in a new scope (\clause{grammar.closure}).
 
-\pnum A \code{return} exits only the current closure invocation. A final expression statement supplies an implicit result even with a trailing semicolon. If the expected result is \code{void}, the closure evaluates the final expression and discards its result, subject to \code{nodiscard} (\clause{effect.return}). An explicit \code{return} follows \clause{stmt.jump}. Every path that completes normally in a non-void closure must return a value.
+\pnum A \code{return} exits only the current closure invocation. A final expression statement supplies an implicit result even with a trailing semicolon. If the expected result is \code{void}, the closure evaluates the final expression and discards its result, with the usual unused-result warning for \code{nodiscard} (\clause{effect.return}). An explicit \code{return} follows \clause{stmt.jump}. Every path that completes normally in a non-void closure must return a value.
 
 \pnum A closure for the last function-typed parameter may follow the argument list. Its opening brace must be on the same line as the closing parenthesis. If there are no other explicit arguments, the parentheses may be omitted. \code{apply(2) \{ x -> x + 1 \}} is equivalent to \code{apply(2, \{ x -> x + 1 \})}. A trailing closure may follow named arguments and still binds to the final parameter. A variable initializer or return operand whose declaration spells out the function type may also omit the arrow, as in \code{val inc: (int) -> int = \{ it + 1 \}}. Without an arrow, the expected signature determines whether the closure has zero parameters or one implicit parameter \code{it}, even if unused, as in \code{val f: (int) -> int = \{ 42 \}}. More parameters require an explicit list. Without an expected signature, a use of implicit \code{it} indicates one parameter, otherwise none. Native callback restrictions still apply (\clause{platform.abi}).
 
@@ -647,11 +647,13 @@ fun snapshot(): () -> int {
 \end{draftclause}
 
 \clearpage
-\begin{draftclause}{Named arguments and defaults}{expr.args}
+\begin{draftclause}{Arguments and defaults}{expr.args}
 
 \pnum Positional arguments match successive explicit parameters of a declared function. They must precede all \emph{named arguments} \code{x: e}, which supply \code{e} for parameter \code{x} in any order. The expression \code{x = e} remains an assignment.
 
 \pnum Each argument must match a distinct parameter. Receivers, packs and pack expansions cannot have labels. Constructors follow \clause{storage.construct}. Built-ins and instructions accept only positional arguments.
+
+\pnum In an argument list, \code{a..b} supplies the result of \code{(a).range\_to(b)} and \code{a..<b} supplies the result of \code{(a).range\_until(b)}. Look up the member or extension on the first operand (\clause{expr.extension}). Evaluate each operand once, from left to right. The result supplies one argument, which may have a label. For iteration and bit selection see \clause{stmt.iteration} and \clause{expr.bits}.
 
 \pnum A by-value parameter other than a pack may specify a default \code{= e} after its type. Only parameters with defaults may be omitted. Later parameters may be required.
 
@@ -673,6 +675,7 @@ val rectangle = area(height: 4, width: 3)
 
 \example{In \code{area(height: first(), width: second())}, the caller invokes \code{first()} first. In \code{area(first())}, one invocation supplies both dimensions.}
 
+\clausebreak
 \example{Suppose only \code{screen\_width()} can throw in the following calls.}
 \begin{lstlisting}[language=Jvav]
 fun resize(width: int = screen_width(), height: int = width * 9 / 16)

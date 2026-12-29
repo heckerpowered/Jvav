@@ -79,7 +79,11 @@ constexpr fun any<T...>(items: T...): bool
 namespace std.algorithm
 import std.collections
 import std.math.random
+import std.memory
+import std.memory.allocator
+import std.type_traits
 import std.runtime
+import std.utility
 
 fun move<T, A, B>(source: mut vector<T, A>, destination: mut vector<T, B>)
 fun reverse<C>(items: mut C)
@@ -95,18 +99,25 @@ fun next_permutation<C>(items: mut C): bool
 fun prev_permutation<C>(items: mut C): bool
 fun stable_sort<T, A>(items: mut vector<T, A>)
 fun sort_by<T, A, K, F: (T) -> K>(items: mut vector<T, A>, key: F)
+fun is_sorted_until<C>(items: view C): usize
+fun is_sorted<C>(items: view C): bool
+fun equal_range<C, T>(items: view C, value: T): pair<usize, usize>
+fun sample<T, A>(items: vector<T, A>, count: usize, seed: uint64): vector<T>
+inline fun next_combination(indices: mut vector<usize>, size: usize): bool
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
 namespace std.algorithm
 import std.collections
+import std.memory
 import std.runtime
+import std.type_traits
 
-fun find_if<T, A, P: (T) -> bool>(items: vector<T, A>, predicate: P): usize
-fun count_if<T, A, P: (T) -> bool>(items: vector<T, A>, predicate: P): usize
+inline fun find_if<T, A, P: (T) -> bool>(items: vector<T, A>, predicate: P): usize
+inline fun count_if<T, A, P: (T) -> bool>(items: vector<T, A>, predicate: P): usize
 fun fill<C, T>(items: mut C, value: T)
 fun copy<C, D>(source: C, destination: mut D)
-fun transform<T, A, U, F: (T) -> U>(items: vector<T, A>, operation: F): vector<U>
+inline fun transform<T, A, U, F: (T) -> U>(items: vector<T, A>, operation: F): vector<U>
 fun partition<T, A, P: (T) -> bool>(items: mut vector<T, A>, predicate: P): usize
 fun remove_if<T, A, P: (T) -> bool>(items: mut vector<T, A>, predicate: P): usize
 fun unique<T, A>(items: mut vector<T, A>): usize
@@ -132,7 +143,7 @@ struct pair<T, U> {
 fun make_pair<T, U>(first: T, second: U): pair<T, U>
 
 class cell<T> {
-    var value: T
+    mut var value: T
 }
 fun make_cell<T>(value: T): cell<T>
 fun exchange<T>(slot: cell<T>, replacement: T): T
@@ -154,9 +165,9 @@ inline fun char16.hash_code(): usize
 inline fun char32.hash_code(): usize
 inline fun double.hash_code(): usize
 inline fun float.hash_code(): usize
-fun string.hash_code(): usize
-fun string16.hash_code(): usize
-fun string32.hash_code(): usize
+inline fun string.hash_code(): usize
+inline fun string16.hash_code(): usize
+inline fun string32.hash_code(): usize
 fun string_view.hash_code(): usize
 fun string16_view.hash_code(): usize
 fun string32_view.hash_code(): usize

@@ -97,7 +97,7 @@ pure fun sum_squares(limit: int): int {
 
 \pnum \code{noreturn} 定义的结果类型必须是 \code{void}。任何可达路径均不得执行正常返回或到达函数末尾。抛出异常、终止执行和无限循环均符合要求。调用后没有正常后继，异常处理仍然生效。
 
-\pnum \code{nodiscard} 要求函数返回值。表达式语句或循环更新式必须显式使用 \code{discard} 放弃此类调用的结果。括号不影响此规则。丢弃操作仅求值一次，保留副作用和异常。丢弃有返回值的显式 \code{pure} 调用时建议给出警告。
+\pnum \code{nodiscard} 要求函数返回值。在表达式语句或循环更新式中忽略 \code{nodiscard} 函数或显式声明为 \code{pure} 的函数的返回值是良构的，默认给出警告。括号不影响此规则。显式使用 \code{discard} 可消除此警告，操作数仅求值一次，保留副作用和异常。
 
 \end{draftclause}
 
@@ -121,21 +121,17 @@ fun average(a: int, b: int): int
 \note{先拓宽再相加可以避免和发生回绕。契约中的 \code{min} 和 \code{max} 调用没有运行时开销。}
 
 \begin{lstlisting}[language=Jvav]
-pure noalloc fun clamp(x: int, lo: int, hi: int): int
-    requires lo <= hi
-    ensures result >= lo && result <= hi
-{
-    if (x < lo) return lo
-    if (x > hi) return hi
-    return x
-}
+pure noalloc fun limit_volume(value: int, maximum: int): int
+    requires maximum >= 0
+    ensures result >= 0 && result <= maximum
+    = value.coerce_in(0, maximum)
 \end{lstlisting}
 \end{draftclause}
 
 \clearpage
 \begin{draftclause}{契约推导}{effect.inference}
 
-\pnum 即使没有显式说明符，函数定义也可以证明函数是纯函数、满足隔离要求、不分配内存、没有异常逸出或没有正常出口。要求调用方使用结果的 \code{nodiscard} 必须显式声明。
+\pnum 即使没有显式说明符，函数定义也可以证明函数是纯函数、满足隔离要求、不分配内存、没有异常逸出或没有正常出口。\code{nodiscard} 说明符不参与推导。
 
 \pnum 整数除法与取余要求除数非零，定长数组的下标必须落在数组内。调用时须将实参代入被调用函数的前置条件并证明条件成立，或按 \clause{except.checked} 执行检查。函数体内的检查可在到达操作的路径上证明这些事实。
 

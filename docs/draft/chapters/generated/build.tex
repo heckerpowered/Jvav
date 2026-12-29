@@ -4,6 +4,8 @@
 \begin{lstlisting}[style=synopsis]
 namespace std.build
 import std.format
+import std.io
+import std.runtime
 import std.collections
 
 struct build_context(private val flags: uint16) {
@@ -11,6 +13,8 @@ struct build_context(private val flags: uint16) {
     fun library(name: string, configure: library.() -> void): library
     fun application(name: string, version: string = "0.1.0"): project
     fun application(name: string, configure: project.() -> void): project
+    fun driver(name: string, version: string = "0.1.0"): project
+    fun driver(name: string, configure: project.() -> void): project
     fun declarations(): string
     val jvm at flags[0]
     val msil at flags[1]
@@ -24,6 +28,7 @@ struct build_context(private val flags: uint16) {
     val ios at flags[9]
     val uefi at flags[10]
     val freestanding at flags[11]
+    val wasm at flags[12]
 }
 fun executable(context: build_context, name: string, version: string = "0.1.0"): project
 fun executable(context: build_context, name: string,
@@ -41,7 +46,9 @@ class project {
     var code_model: string
     var allocation_failure: string
     var linker_script: string
+    var subsystem: string
     fun build_data(): string
+    fun test_sign()
     fun dependency(target: library)
     fun dependency(path: string)
     fun dependency(git: string, rev: string = "HEAD")
@@ -79,8 +86,10 @@ class library {
     fun rerun_always()
 }
 
+struct application_target(val tag: string, val item: project)
+
 class build_targets {
-    fun add_application(name: string, version: string): project
+    fun add_application(name: string, version: string, tag: string = "P"): project
     fun add_library(name: string, version: string): library
     fun encode(): string
 }
@@ -92,6 +101,9 @@ class build_targets {
 namespace std.build.link
 import std.build
 import std.collections
+import std.memory
+import std.io
+import std.runtime
 import std.format
 import std.text.ascii
 

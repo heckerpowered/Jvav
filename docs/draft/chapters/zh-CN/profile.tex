@@ -576,7 +576,7 @@ val answer = Scale().f(n: 2, x: 21)
 
 \pnum 闭包表达式在运行时创建一个函数值。花括号内的 \code{->} 将形参列表与闭包体分开。闭包体是独立的语句作用域（\clause{grammar.closure}）。
 
-\pnum \code{return} 只结束当前闭包的调用。末尾的表达式语句可提供隐式返回值，末尾分号不影响结果。若预期返回类型为 \code{void}，闭包求值并丢弃末尾表达式的结果，仍须遵守 \code{nodiscard} 的要求（\clause{effect.return}）。显式的 \code{return} 遵循 \clause{stmt.jump}。对于返回值类型非 \code{void} 的闭包，所有正常结束的路径都必须返回值。
+\pnum \code{return} 只结束当前闭包的调用。末尾的表达式语句可提供隐式返回值，末尾分号不影响结果。若预期返回类型为 \code{void}，闭包求值并丢弃末尾表达式的结果，仍适用 \code{nodiscard} 的未使用结果警告（\clause{effect.return}）。显式的 \code{return} 遵循 \clause{stmt.jump}。对于返回值类型非 \code{void} 的闭包，所有正常结束的路径都必须返回值。
 
 \pnum 调用的最后一个形参为函数类型时，相应闭包可以紧跟在实参列表的右括号之后，左花括号与右括号须在同一行。若无其他显式实参，可以省略圆括号。\code{apply(2) \{ x -> x + 1 \}} 等价于 \code{apply(2, \{ x -> x + 1 \})}。尾随闭包可以跟在具名实参之后，仍绑定到最后一个形参。直接初始化变量或直接返回闭包时，若声明显式写出函数类型，也可省略箭头，如 \code{val inc: (int) -> int = \{ it + 1 \}}。省略箭头时，由预期签名决定闭包无形参还是有一个隐式形参 \code{it}，即使正文未使用它，如 \code{val f: (int) -> int = \{ 42 \}}。更多形参须显式列出。没有预期签名时，使用隐式 \code{it} 表示有一个形参，否则无形参。原生回调的捕获限制仍然适用（\clause{platform.abi}）。
 
@@ -647,11 +647,13 @@ fun snapshot(): () -> int {
 \end{draftclause}
 
 \clearpage
-\begin{draftclause}{命名实参与默认值}{expr.args}
+\begin{draftclause}{实参与默认值}{expr.args}
 
 \pnum 调用已声明的函数时，位置实参从第一个显式形参起依次对应。形如 \code{x: e} 的\emph{命名实参}将表达式 \code{e} 传给名为 \code{x} 的形参。所有位置实参必须先于命名实参。命名实参之间的顺序不限。\code{x = e} 仍为赋值表达式。
 
 \pnum 每个实参必须对应一个形参，同一形参不得接收两个实参。接收者、形参包和包展开不得指定实参名。构造函数遵循 \clause{storage.construct}。内建操作和指令只接受位置实参。
+
+\pnum 在实参列表中，\code{a..b} 传入 \code{(a).range\_to(b)} 的结果，\code{a..<b} 传入 \code{(a).range\_until(b)} 的结果。按第一个操作数的类型查找成员或扩展函数（\clause{expr.extension}）。从左到右对两个操作数各求值一次。结果占一个实参位置，可指定实参名。迭代和位选取分别见 \clause{stmt.iteration} 和 \clause{expr.bits}。
 
 \pnum 按值传递的非包形参可在类型后写 \code{= e} 以指定默认值。后续形参仍可要求显式实参。省略实参的每个固定形参都必须有默认值。显式实参取代该形参的默认值。
 
@@ -673,6 +675,7 @@ val rectangle = area(height: 4, width: 3)
 
 \example{在 \code{area(height: first(), width: second())} 中，先调用 \code{first()}。在 \code{area(first())} 中，两个维度共用一次调用的结果。}
 
+\clausebreak
 \example{设 \code{screen\_width()} 返回当前屏幕宽度。以下函数头允许按宽度计算高度。}
 \begin{lstlisting}[language=Jvav]
 fun resize(width: int = screen_width(), height: int = width * 9 / 16)

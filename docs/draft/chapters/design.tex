@@ -97,7 +97,7 @@ pure fun sum_squares(limit: int): int {
 
 \pnum A \code{noreturn} definition must have result type \code{void}. No reachable path may return normally or reach the end of the body. Throwing, termination and infinite loops are permitted. A call has no normal successor. Exception handlers remain active.
 
-\pnum A \code{nodiscard} function must return a value. An expression statement or loop update that drops its result requires explicit \code{discard}. Parentheses do not change this rule. Discard evaluates the operand once and preserves effects and exceptions. A warning is recommended for an ignored value from an explicitly \code{pure} function.
+\pnum A \code{nodiscard} function must return a value. An expression statement or loop update that ignores the result of a \code{nodiscard} or explicitly \code{pure} function is well-formed and receives a warning by default. Parentheses do not affect this rule. Explicit \code{discard} suppresses the warning, evaluates the operand once and preserves side effects and exceptions.
 
 \end{draftclause}
 
@@ -121,21 +121,17 @@ fun average(a: int, b: int): int
 \note{Widening before addition prevents the sum from wrapping. The calls to \code{min} and \code{max} impose no run-time cost.}
 
 \begin{lstlisting}[language=Jvav]
-pure noalloc fun clamp(x: int, lo: int, hi: int): int
-    requires lo <= hi
-    ensures result >= lo && result <= hi
-{
-    if (x < lo) return lo
-    if (x > hi) return hi
-    return x
-}
+pure noalloc fun limit_volume(value: int, maximum: int): int
+    requires maximum >= 0
+    ensures result >= 0 && result <= maximum
+    = value.coerce_in(0, maximum)
 \end{lstlisting}
 \end{draftclause}
 
 \clearpage
 \begin{draftclause}{Contract inference}{effect.inference}
 
-\pnum A definition may establish properties without a written specifier. These include purity, isolation, absence of allocation, absence of escaping exceptions and absence of a normal exit. A requirement to use the result (\code{nodiscard}) needs an explicit declaration.
+\pnum A definition may establish properties without a written specifier. These include purity, isolation, absence of allocation, absence of escaping exceptions and absence of a normal exit. The \code{nodiscard} specifier is never inferred.
 
 \pnum An integer divisor must be nonzero for division or remainder to succeed. A fixed array index must lie in the array. A call must satisfy the callee's preconditions after substitution of the arguments, by proof or by the checks in \clause{except.checked}. A check in the body can establish any of these facts on the paths that reach the operation.
 

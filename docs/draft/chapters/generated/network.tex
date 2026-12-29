@@ -38,12 +38,21 @@ enum network_error {
     invalid_response,
     http_status,
     interface_not_found,
-    interface_query_failed
+    interface_query_failed,
+    invalid_mac_address,
+    invalid_socket_option,
+    socket_option_failed,
+    permission_denied,
+    protocol_not_supported,
+    driver_unavailable,
+    socket_open_failed,
+    dns_temporary_failure
 }
 
-class ip_address(val packed: byte[]) {
+class ip_address(val packed: byte[], val scope_id: uint32 = 0) {
     static fun parse(text: string_view): ip_address
     fun is_ipv6(): bool
+    fun is_multicast(): bool
     nodiscard fun to_string(): string
 }
 fun numeric_address(name: string_view): byte[]
@@ -63,14 +72,539 @@ class network_interface {
     val index: uint32 get()
     val is_up: bool get()
     val is_loopback: bool get()
+    val supports_multicast: bool get()
     val mtu: uint32 get()
+    val speed: uint64? get()
+    fun statistics(): network_statistics
+    val gateways: vector<ip_address> get()
     val mac_address: byte[] get()
+    val ethernet_address: mac_address? get()
     val addresses: vector<ip_address> get()
     fun has_address(address: ip_address): bool
     fun index_for(ipv6: bool): uint32
-    static fun get_interfaces(): vector<network_interface>
+    static fun interfaces(): vector<network_interface>
     static fun by_name(name: string_view): network_interface
     static fun by_index(index: uint32): network_interface
+}
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+// jvav:target desktop
+namespace std.network
+import std.network.interfaces.detail
+import std.collections
+import std.memory.buffer
+import std.network.wire
+import std.time.clock
+
+class network_route(val destination: ip_address, val prefix_length: int,
+    val interface_index: uint32, val gateway: ip_address?,
+    val source: ip_address? = null, val metric: uint32? = null) {
+    val nic: network_interface get()
+    val is_default: bool get()
+    static fun routes(): vector<network_route>
+    static fun resolve(destination: ip_address): network_route?
+}
+
+enum neighbor_state { unknown, incomplete, reachable, stale, delay, probe, failed,
+    permanent }
+
+class network_neighbor(val address: ip_address, val interface_index: uint32,
+    val link_address: byte[], val state: neighbor_state) {
+    static fun neighbors(): vector<network_neighbor>
+}
+
+class network_statistics(val bytes_received: uint64, val bytes_sent: uint64,
+    val packets_received: uint64, val packets_sent: uint64, val receive_errors: uint64,
+    val send_errors: uint64, val receive_drops: uint64, val send_drops: uint64,
+    val receive_speed: uint64?, val send_speed: uint64?)
+
+class dns_configuration {
+    val servers = vector<ip_address>()
+    val search_domains = vector<string>()
+    static fun current(): dns_configuration
+}
+
+enum connectivity { offline, local_only, routed, unknown }
+
+struct network_connectivity {
+    static fun current(): connectivity
+}
+
+enum network_change_kind { added, removed, up, down, addresses_changed }
+
+class network_change(val kind: network_change_kind, val before: network_interface?,
+    val after: network_interface?) {
+    static fun watch(): network_watcher
+}
+
+class network_watcher {
+    fun wait(timeout_ms: int = -1): vector<network_change>
+}
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\phantomsection\label{libns:std.network.raw}
+\begin{lstlisting}[style=synopsis]
+// jvav:target desktop
+namespace std.network.raw
+import std.network
+import std.network.wire
+import std.collections
+import std.memory
+import std.memory.buffer
+
+class tcp_option(val kind: byte, val value: byte[] = byte[](0)) {
+    fun encode(): byte[]
+    static fun parse(data: span<view byte>): vector<tcp_option>
+    static fun decode(data: span<view byte>): tcp_option?
+}
+
+class tcp_segment(val source_port: uint16, val destination_port: uint16,
+    val sequence: uint32, val acknowledgement: uint32, val flags: uint16,
+    val window: uint16, val payload: byte[], val options: byte[] = byte[](0),
+    val urgent_pointer: uint16 = 0) {
+    static fun decode(data: span<view byte>, source: ip_address,
+        destination: ip_address): tcp_segment?
+    fun encode(source: ip_address, destination: ip_address): byte[]
+}
+
+class udp_header(val source_port: uint16, val destination_port: uint16,
+    val length: uint16, val checksum: uint16) {
+    static fun decode(data: span<view byte>): udp_header?
+    fun encode(): byte[]
+    static fun datagram(source: ip_endpoint, destination: ip_endpoint,
+        payload: span<view byte>): byte[]
+    static fun valid(data: span<view byte>, source: ip_address,
+        destination: ip_address): bool
+}
+
+class icmpv6_message(val message_type: byte, val code: byte, val body: byte[]) {
+    static fun decode(data: span<view byte>, source: ip_address,
+        destination: ip_address): icmpv6_message?
+    fun encode(source: ip_address, destination: ip_address): byte[]
+}
+
+class ndp_message(val message_type: byte, val fields: byte[],
+    val options: byte[] = byte[](0)) {
+    static fun decode(data: span<view byte>, source: ip_address,
+        destination: ip_address): ndp_message?
+    fun encode(source: ip_address, destination: ip_address): byte[]
+}
+
+class igmp_message(val message_type: byte, val response_code: byte, val body: byte[]) {
+    static fun decode(data: span<view byte>): igmp_message?
+    fun encode(): byte[]
+}
+
+class gre_packet(val protocol_type: uint16, val payload: byte[],
+    val checksum: bool = false, val key: uint32? = null, val sequence: uint32? = null) {
+    static fun decode(data: span<view byte>): gre_packet?
+    fun encode(): byte[]
+}
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+// jvav:target desktop
+namespace std.network.raw
+import std.network
+import std.network.wire
+import std.network.raw.fragments.detail
+import std.memory
+import std.memory.buffer
+import std.time.clock
+
+class ip_reassembler {
+    fun reset()
+    fun push(packet: ipv4_packet): ipv4_packet?
+    fun push(packet: ipv6_packet): ipv6_packet?
+}
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+// jvav:target network_values
+namespace std.network
+import std.memory
+import std.text.ascii
+import std.detail.string_storage
+
+struct mac_address(val a: byte, val b: byte, val c: byte, val d: byte, val e: byte,
+    val f: byte) {
+    static fun broadcast(): mac_address
+    static fun from_bytes(data: span<view byte>): mac_address?
+    static fun parse(text: string_view): mac_address
+    fun is_broadcast(): bool
+    fun is_multicast(): bool
+    fun is_locally_administered(): bool
+    nodiscard fun write_to(dst: span<byte>): bool
+    fun to_string(): string
+}
+operator ==(left: mac_address, right: mac_address): bool
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+// jvav:target network_values
+namespace std.network.raw
+import std.network
+import std.network.wire
+import std.memory
+import std.memory.buffer
+
+class ethernet_frame(val destination: mac_address, val source: mac_address,
+    val ether_type: uint16, val payload: byte[], val padding: byte[] = byte[](0)) {
+    val type_or_length: uint16 get()
+    val is_ieee8023: bool get()
+    val is_ethernet_ii: bool get()
+    static fun ieee8023(destination: mac_address, source: mac_address, payload: byte[],
+        padding: byte[] = byte[](0)): ethernet_frame
+    static fun decode(data: span<view byte>): ethernet_frame?
+    fun encode(): byte[]
+    fun tagged(vlan_id: uint16, priority: byte = 0, drop_eligible: bool = false,
+        tpid: uint16 = 0x8100): ethernet_frame
+    fun untagged(): ethernet_frame?
+}
+
+class llc_pdu(val dsap: byte, val ssap: byte, val control: byte, val payload: byte[],
+    val control_extension: byte? = null) {
+    static fun decode(data: span<view byte>): llc_pdu?
+    fun encode(): byte[]
+}
+
+class snap_packet(val oui: uint32, val protocol_id: uint16, val payload: byte[]) {
+    static fun decode(data: span<view byte>): snap_packet?
+    fun encode(): byte[]
+}
+fun internet_checksum(data: span<view byte>): uint16
+
+class icmpv4_message(val message_type: byte, val code: byte, val body: byte[]) {
+    static fun decode(data: span<view byte>): icmpv4_message?
+    fun encode(): byte[]
+}
+
+class vlan_tag(val vlan_id: uint16, val ether_type: uint16, val payload: byte[],
+    val priority: byte = 0, val drop_eligible: bool = false,
+    val padding: byte[] = byte[](0)) {
+    val type_or_length: uint16 get()
+    val is_ieee8023: bool get()
+    static fun decode(data: span<view byte>): vlan_tag?
+    fun encode(): byte[]
+}
+
+class arp_packet(val operation: uint16, val sender_mac: mac_address,
+    val sender_ip: ip_address, val target_mac: mac_address, val target_ip: ip_address) {
+    static fun decode(data: span<view byte>): arp_packet?
+    fun encode(): byte[]
+}
+
+class ipv4_packet(val source: ip_address, val destination: ip_address,
+    val protocol: byte, val payload: byte[], val ttl: byte = 64,
+    val traffic_class: byte = 0, val identification: uint16 = 0,
+    val flags_offset: uint16 = 0, val options: byte[] = byte[](0)) {
+    static fun decode(data: span<view byte>): ipv4_packet?
+    fun encode(): byte[]
+}
+
+class ipv6_packet(val source: ip_address, val destination: ip_address,
+    val next_header: byte, val payload: byte[], val hop_limit: byte = 64,
+    val traffic_class: byte = 0, val flow_label: uint32 = 0) {
+    static fun decode(data: span<view byte>): ipv6_packet?
+    fun encode(): byte[]
+}
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+// jvav:target desktop
+namespace std.network.raw
+import std.memory
+import std.memory.buffer
+import std.network
+import std.network.ip6.detail
+import std.network.interfaces.detail
+import std.network.sockets.detail
+import std.network.raw.detail
+import std.network.tcp.device
+import std.network.udp
+
+enum ip_protocol { icmp, icmpv6 }
+
+class ip_datagram(val source: ip_address, val payload: byte[])
+
+class raw_ip_socket {
+    ~raw_ip_socket()
+    static fun open(protocol: ip_protocol, via: network_interface? = null): raw_ip_socket
+    static fun open(protocol: int, ipv6: bool = false,
+        via: network_interface? = null): raw_ip_socket
+    static fun send_packet(packet: ipv4_packet, via: network_interface? = null)
+    static fun send_packet(packet: ipv6_packet, via: network_interface? = null)
+    static fun send_packet(data: span<view byte>, via: network_interface? = null)
+    fun set_ipv6(item: ipv6_control)
+    fun get_ipv6(field: ipv6_field): ipv6_control
+    val path_mtu: uint32 get()
+    fun receive_ipv6(field: ipv6_field, enabled: bool = true)
+    fun receiving_ipv6(field: ipv6_field): bool
+    fun receive_message_from(capacity: usize = 65535,
+        control_capacity: usize = 16384): ipv6_message
+    fun connect(peer: ip_address)
+    mut var checksum_offset: int
+    get()
+    set(offset)
+    mut var icmp_filter: icmp6_filter
+    get()
+    set(filter)
+    fun send(payload: span<view byte>, controls: ipv6_controls = ipv6_controls())
+    fun send_to(destination: ip_address, payload: span<view byte>,
+        controls: ipv6_controls)
+    fun send_to(destination: ip_address, payload: span<view byte>)
+    fun readable(timeout_ms: int): bool
+    fun receive_from(): ip_datagram
+    fun is_open(): bool
+    nodiscard fun close(): int
+}
+
+class raw_ethernet_socket {
+    val source: mac_address
+    static fun open(nic: network_interface, receive_type: uint16 = 0,
+        receive_ieee8023: bool = false, broadcast: bool = false,
+        multicast: bool = false): raw_ethernet_socket
+    fun send(frame: ethernet_frame)
+    fun receive(): ethernet_frame
+    fun send_frame(frame: ethernet_frame)
+    fun receive_frame(): ethernet_frame
+    fun is_open(): bool
+    nodiscard fun close(): int
+}
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\phantomsection\label{libns:std.network.ip6}
+\begin{lstlisting}[style=synopsis]
+// jvav:target network_values
+namespace std.network.ip6
+
+using in6_addr = byte[16]
+
+struct ip6_hdr(var flow: uint32, var payload_length: uint16, var next_header: byte,
+    var hop_limit: byte, var source: in6_addr, var destination: in6_addr)
+
+struct ip6_hbh(var next_header: byte, var length: byte)
+
+struct ip6_dest(var next_header: byte, var length: byte)
+
+struct ip6_rthdr(var next_header: byte, var length: byte, var kind: byte,
+    var segments_left: byte)
+
+struct ip6_rthdr0(var header: ip6_rthdr, var reserved: uint32)
+
+struct ip6_frag(var next_header: byte, var reserved: byte, var offset_flags: uint16,
+    var identification: uint32)
+constexpr val IPPROTO_HOPOPTS: int = 0
+constexpr val IPPROTO_IPV6: int = 41
+constexpr val IPPROTO_ROUTING: int = 43
+constexpr val IPPROTO_FRAGMENT: int = 44
+constexpr val IPPROTO_ESP: int = 50
+constexpr val IPPROTO_AH: int = 51
+constexpr val IPPROTO_ICMPV6: int = 58
+constexpr val IPPROTO_NONE: int = 59
+constexpr val IPPROTO_DSTOPTS: int = 60
+constexpr val IPV6_RTHDR_TYPE_0: int = 0
+constexpr val IP6F_OFF_MASK: uint16 = 0xfff8
+constexpr val IP6F_RESERVED_MASK: uint16 = 6
+constexpr val IP6F_MORE_FRAG: uint16 = 1
+fun ipv6_protocol_number(name: string_view): int
+
+struct ip6_opt(var kind: byte, var length: byte)
+
+struct ip6_opt_jumbo(var header: ip6_opt, var payload_length: byte[4])
+
+struct ip6_opt_nsap(var header: ip6_opt, var source_length: byte,
+    var destination_length: byte)
+
+struct ip6_opt_tunnel(var header: ip6_opt, var limit: byte)
+
+struct ip6_opt_router(var header: ip6_opt, var alert: byte[2])
+fun ip6opt_type(kind: byte): byte
+constexpr val IP6OPT_TYPE_SKIP: byte = 0
+constexpr val IP6OPT_TYPE_DISCARD: byte = 0x40
+constexpr val IP6OPT_TYPE_FORCEICMP: byte = 0x80
+constexpr val IP6OPT_TYPE_ICMP: byte = 0xc0
+constexpr val IP6OPT_MUTABLE: byte = 0x20
+constexpr val IP6OPT_PAD1: byte = 0
+constexpr val IP6OPT_PADN: byte = 1
+constexpr val IP6OPT_JUMBO: byte = 0xc2
+constexpr val IP6OPT_JUMBO_LEN: int = 6
+constexpr val IP6OPT_NSAP_ADDR: byte = 0xc3
+constexpr val IP6OPT_TUNNEL_LIMIT: byte = 4
+constexpr val IP6OPT_ROUTER_ALERT: byte = 5
+constexpr val IP6_ALERT_MLD: uint16 = 0
+constexpr val IP6_ALERT_RSVP: uint16 = 1
+constexpr val IP6_ALERT_AN: uint16 = 2
+
+struct icmp6_hdr(var message_type: byte, var code: byte, var checksum: uint16,
+    var data: uint32)
+constexpr val ICMP6_DST_UNREACH: byte = 1
+constexpr val ICMP6_PACKET_TOO_BIG: byte = 2
+constexpr val ICMP6_TIME_EXCEEDED: byte = 3
+constexpr val ICMP6_PARAM_PROB: byte = 4
+constexpr val ICMP6_INFOMSG_MASK: byte = 128
+constexpr val ICMP6_ECHO_REQUEST: byte = 128
+constexpr val ICMP6_ECHO_REPLY: byte = 129
+constexpr val ICMP6_DST_UNREACH_NOROUTE: byte = 0
+constexpr val ICMP6_DST_UNREACH_ADMIN: byte = 1
+constexpr val ICMP6_DST_UNREACH_BEYONDSCOPE: byte = 2
+constexpr val ICMP6_DST_UNREACH_ADDR: byte = 3
+constexpr val ICMP6_DST_UNREACH_NOPORT: byte = 4
+constexpr val ICMP6_TIME_EXCEED_TRANSIT: byte = 0
+constexpr val ICMP6_TIME_EXCEED_REASSEMBLY: byte = 1
+constexpr val ICMP6_PARAMPROB_HEADER: byte = 0
+constexpr val ICMP6_PARAMPROB_NEXTHEADER: byte = 1
+constexpr val ICMP6_PARAMPROB_OPTION: byte = 2
+
+struct nd_router_solicit(var header: icmp6_hdr)
+
+struct nd_router_advert(var header: icmp6_hdr, var reachable: uint32,
+    var retransmit: uint32)
+
+struct nd_neighbor_solicit(var header: icmp6_hdr, var target: in6_addr)
+
+struct nd_neighbor_advert(var header: icmp6_hdr, var target: in6_addr)
+
+struct nd_redirect(var header: icmp6_hdr, var target: in6_addr, var destination: in6_addr)
+
+struct nd_opt_hdr(var kind: byte, var length: byte)
+
+struct nd_opt_prefix_info(var header: nd_opt_hdr, var prefix_length: byte,
+    var flags: byte, var valid_time: uint32, var preferred_time: uint32,
+    var reserved: uint32, var prefix: in6_addr)
+
+struct nd_opt_rd_hdr(var header: nd_opt_hdr, var reserved1: uint16, var reserved2: uint32)
+
+struct nd_opt_mtu(var header: nd_opt_hdr, var reserved: uint16, var mtu: uint32)
+constexpr val ND_ROUTER_SOLICIT: byte = 133
+constexpr val ND_ROUTER_ADVERT: byte = 134
+constexpr val ND_NEIGHBOR_SOLICIT: byte = 135
+constexpr val ND_NEIGHBOR_ADVERT: byte = 136
+constexpr val ND_REDIRECT: byte = 137
+constexpr val ND_RA_FLAG_MANAGED: byte = 0x80
+constexpr val ND_RA_FLAG_OTHER: byte = 0x40
+constexpr val ND_NA_FLAG_ROUTER: uint32 = 0x80000000
+constexpr val ND_NA_FLAG_SOLICITED: uint32 = 0x40000000
+constexpr val ND_NA_FLAG_OVERRIDE: uint32 = 0x20000000
+constexpr val ND_OPT_SOURCE_LINKADDR: byte = 1
+constexpr val ND_OPT_TARGET_LINKADDR: byte = 2
+constexpr val ND_OPT_PREFIX_INFORMATION: byte = 3
+constexpr val ND_OPT_REDIRECTED_HEADER: byte = 4
+constexpr val ND_OPT_MTU: byte = 5
+constexpr val ND_OPT_PI_FLAG_ONLINK: byte = 0x80
+constexpr val ND_OPT_PI_FLAG_AUTO: byte = 0x40
+
+struct mld_hdr(var header: icmp6_hdr, var address: in6_addr)
+constexpr val MLD_LISTENER_QUERY: byte = 130
+constexpr val MLD_LISTENER_REPORT: byte = 131
+constexpr val MLD_LISTENER_REDUCTION: byte = 132
+
+struct icmp6_router_renum(var header: icmp6_hdr, var segment_number: byte,
+    var flags: byte, var max_delay: uint16, var reserved: uint32)
+
+struct rr_pco_match(var code: byte, var length: byte, var ordinal: byte,
+    var match_length: byte, var min_length: byte, var max_length: byte,
+    var reserved: uint16, var prefix: in6_addr)
+
+struct rr_pco_use(var use_length: byte, var keep_length: byte, var ra_mask: byte,
+    var ra_flags: byte, var valid_time: uint32, var preferred_time: uint32,
+    var flags: uint32, var prefix: in6_addr)
+
+struct rr_result(var flags: uint16, var ordinal: byte, var matched_length: byte,
+    var interface_id: uint32, var prefix: in6_addr)
+constexpr val ICMP6_ROUTER_RENUMBERING: byte = 138
+constexpr val ICMP6_RR_FLAGS_TEST: byte = 0x80
+constexpr val ICMP6_RR_FLAGS_REQRESULT: byte = 0x40
+constexpr val ICMP6_RR_FLAGS_FORCEAPPLY: byte = 0x20
+constexpr val ICMP6_RR_FLAGS_SPECSITE: byte = 0x10
+constexpr val ICMP6_RR_FLAGS_PREVDONE: byte = 8
+constexpr val ICMP6_RR_PCOUSE_RAFLAGS_ONLINK: byte = 0x20
+constexpr val ICMP6_RR_PCOUSE_RAFLAGS_AUTO: byte = 0x10
+constexpr val ICMP6_RR_PCOUSE_FLAGS_DECRVLTIME: uint32 = 0x80000000
+constexpr val ICMP6_RR_PCOUSE_FLAGS_DECRPLTIME: uint32 = 0x40000000
+constexpr val ICMP6_RR_RESULT_FLAGS_OOB: uint16 = 2
+constexpr val ICMP6_RR_RESULT_FLAGS_FORBIDDEN: uint16 = 1
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+// jvav:target network_values
+namespace std.network.raw
+import std.network
+import std.memory
+import std.memory.buffer
+
+fun in6_are_addr_equal(left: ip_address, right: ip_address): bool
+fun inet6_rth_space(kind: int, segments: int): usize
+fun inet6_rth_init(header: span<byte>, kind: int, segments: int): bool
+fun inet6_rth_segments(header: span<view byte>): int
+fun inet6_rth_add(header: span<byte>, address: ip_address): bool
+fun inet6_rth_getaddr(header: span<view byte>, index: int): ip_address?
+fun inet6_rth_reverse(header: span<view byte>, output: span<byte>): bool
+fun inet6_opt_init(header: span<byte>): int
+fun inet6_opt_append(header: span<byte>, offset: int, kind: byte, length: int,
+    alignment: int = 1): int
+fun inet6_opt_finish(header: span<byte>, offset: int): int
+fun inet6_opt_set_val(data: span<byte>, offset: int, value: span<view byte>): int
+fun inet6_opt_get_val(data: span<view byte>, offset: int, value: span<byte>): int
+
+class ipv6_option(val kind: byte, val data: byte[], val next_offset: int)
+fun inet6_opt_next(header: span<view byte>, offset: int = 0): ipv6_option?
+fun inet6_opt_find(header: span<view byte>, kind: byte, offset: int = 0): ipv6_option?
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+// jvav:target desktop
+namespace std.network
+import std.collections
+import std.memory
+import std.memory.buffer
+import std.network.ip6.detail
+import std.network.tcp.device
+
+enum ipv6_field {
+    packet_info, hop_limit, next_hop, traffic_class, hop_options,
+        route_destination_options,
+    routing_header, destination_options, minimum_mtu, dont_fragment, path_mtu, unknown
+}
+
+class ipv6_packet_info(val address: ip_address, val interface_index: uint32)
+
+class ipv6_control(val field: ipv6_field, val data: byte[], val level: int = 41,
+    val native_type: int = -1) {
+    static fun integer(field: ipv6_field, number: int): ipv6_control
+    static fun packet_info(address: ip_address): ipv6_control
+    static fun packet_info(address: ip_address, interface_index: uint32): ipv6_control
+    static fun next_hop(address: ip_address): ipv6_control
+    fun as_integer(): int
+    fun as_packet_info(): ipv6_packet_info
+    fun as_endpoint(): ip_endpoint
+    fun as_mtu(): uint32
+}
+
+class ipv6_controls {
+    fun encode(): byte[]
+    fun add(item: ipv6_control)
+    fun size(): usize
+    fun at(index: usize): ipv6_control
+    fun find(field: ipv6_field, start: usize = 0): ipv6_control?
+}
+
+class ipv6_message(val peer: ip_endpoint?, val payload: byte[],
+    val controls: ipv6_controls, val truncated: bool, val control_truncated: bool)
+
+class control_record(val offset: usize, val item: ipv6_control)
+fun cmsg_nxthdr(data: span<view byte>, previous: control_record? = null): control_record?
+fun cmsg_len(length: usize): usize
+fun cmsg_space(length: usize): usize
+
+class icmp6_filter {
+    fun pass_all()
+    fun block_all()
+    fun block(kind: byte)
+    fun allow(kind: byte)
+    fun will_block(kind: byte): bool
+    fun will_pass(kind: byte): bool
 }
 \end{lstlisting}
 \Needspace{6\baselineskip}
@@ -82,7 +616,7 @@ import std.network.tcp.device
 import std.memory
 import std.memory.buffer
 import std.concurrency.async
-import std.network.worker
+import std.time
 import std.network.tcp.events
 import std.cryptography
 import std.network.hostname
@@ -90,6 +624,7 @@ import std.network.tcp
 
 class ipv4: ip_address {
     static fun any(): ipv4
+    static fun broadcast(): ipv4
     ipv4(a: int, b: int, c: int, d: int): super(address_bytes(1, a, b, c, d))
 }
 
@@ -114,49 +649,50 @@ class host_name {
 
 struct tcp {
     static fun connect(endpoint: ip_endpoint, local: ip_endpoint? = null,
-        via: network_interface? = null): tcp_socket
+        via: network_interface? = null, timeout: duration? = null): tcp_socket
     static fun connect(endpoint: ip_endpoint, local: ip_address,
-        via: network_interface? = null): tcp_socket
+        via: network_interface? = null, timeout: duration? = null): tcp_socket
     static fun connect(host: host_name, port: int, local: ip_endpoint? = null,
-        via: network_interface? = null): tcp_socket
+        via: network_interface? = null, timeout: duration? = null): tcp_socket
         requires port >= 1 && port <= 65535 else throw network_error.invalid_port
     static fun connect(host: host_name, port: int, local: ip_address,
-        via: network_interface? = null): tcp_socket
+        via: network_interface? = null, timeout: duration? = null): tcp_socket
         requires port >= 1 && port <= 65535 else throw network_error.invalid_port
     static fun connect(address: ip_address, port: int, local: ip_endpoint? = null,
-        via: network_interface? = null): tcp_socket
+        via: network_interface? = null, timeout: duration? = null): tcp_socket
         requires port >= 1 && port <= 65535 else throw network_error.invalid_port
     static fun connect(address: ip_address, port: int, local: ip_address,
-        via: network_interface? = null): tcp_socket
+        via: network_interface? = null, timeout: duration? = null): tcp_socket
         requires port >= 1 && port <= 65535 else throw network_error.invalid_port
     static fun connect_async(endpoint: ip_endpoint, local: ip_endpoint? = null,
-        via: network_interface? = null): awaitable<tcp_socket>
+        via: network_interface? = null, timeout: duration? = null,
+        stop: cancellation_token? = null): awaitable<tcp_socket>
     static fun connect_async(endpoint: ip_endpoint, local: ip_address,
-        via: network_interface? = null): awaitable<tcp_socket>
+        via: network_interface? = null, timeout: duration? = null,
+        stop: cancellation_token? = null): awaitable<tcp_socket>
     static fun connect_async(host: host_name, port: int, local: ip_endpoint? = null,
-        via: network_interface? = null): awaitable<tcp_socket>
+        via: network_interface? = null, timeout: duration? = null,
+        stop: cancellation_token? = null): awaitable<tcp_socket>
         requires port >= 1 && port <= 65535 else throw network_error.invalid_port
     static fun connect_async(host: host_name, port: int, local: ip_address,
-        via: network_interface? = null): awaitable<tcp_socket>
+        via: network_interface? = null, timeout: duration? = null,
+        stop: cancellation_token? = null): awaitable<tcp_socket>
         requires port >= 1 && port <= 65535 else throw network_error.invalid_port
     static fun connect_async(address: ip_address, port: int, local: ip_endpoint? = null,
-        via: network_interface? = null): awaitable<tcp_socket>
+        via: network_interface? = null, timeout: duration? = null,
+        stop: cancellation_token? = null): awaitable<tcp_socket>
         requires port >= 1 && port <= 65535 else throw network_error.invalid_port
     static fun connect_async(address: ip_address, port: int, local: ip_address,
-        via: network_interface? = null): awaitable<tcp_socket>
+        via: network_interface? = null, timeout: duration? = null,
+        stop: cancellation_token? = null): awaitable<tcp_socket>
         requires port >= 1 && port <= 65535 else throw network_error.invalid_port
-    static fun listen(endpoint: ip_endpoint, via: network_interface? = null): tcp_listener
-    static fun listen(address: ip_address, port: int,
-        via: network_interface? = null): tcp_listener
+    static fun listen(endpoint: ip_endpoint, via: network_interface? = null,
+        fast_open: bool = false): tcp_listener
+    static fun listen(address: ip_address, port: int, via: network_interface? = null,
+        fast_open: bool = false): tcp_listener
         requires port >= 0 && port <= 65535 else throw network_error.invalid_port
 }
 fun tcp_listener.accept(): tcp_socket
-
-class resolve_job(val name: string) {
-    fun run(): ip_addresses
-}
-async fun connect_tcp_async(host: string, port: int, local: ip_endpoint? = null,
-    via: network_interface? = null): awaitable<tcp_socket>
 fun tcp_listener.accept_async(): awaitable<tcp_socket>
 fun tcp_listener.async_iterator(): async_generator_iterator<tcp_socket>
 \end{lstlisting}
@@ -165,6 +701,8 @@ fun tcp_listener.async_iterator(): async_generator_iterator<tcp_socket>
 // jvav:target desktop
 namespace std.network
 import std.network.interfaces.detail
+import std.concurrency.async
+import std.time
 import std.memory.buffer
 import std.io
 import std.text.encoding
@@ -172,19 +710,18 @@ import std.network.host
 import std.network.dns
 import std.network.hostname
 import std.network.tcp
+import std.network.tcp.device
 import std.cryptography
 import std.memory
 import std.network.wire
 
-class ip_addresses {
-    val storage: byte[]
-    val count: usize
+class ip_addresses(val storage: byte[], val count: usize,
+    private val scopes: byte[]? = null) {
     nodiscard fun at(index: usize): ip_address
 }
 
 enum dns_record {
-    a,
-    aaaa
+    a, aaaa, cname, mx, txt, srv, ptr, ns, soa, https, svcb, caa
 }
 
 class dns_answer {
@@ -194,35 +731,203 @@ class dns_answer {
 
 class dns {
     nodiscard static fun get_host_addresses(host: string_view): ip_addresses
+    nodiscard static fun query(host: string_view, record: dns_record): dns_packet
+    nodiscard static fun query(host: string_view, record: dns_record,
+        server: string_view, port: int = 53, udp_timeout_ms: int = 3000): dns_packet
     nodiscard static fun lookup(host: string_view, server: string_view,
         record: dns_record = dns_record.a, port: int = 53,
         udp_timeout_ms: int = 3000): dns_answer
     nodiscard static fun resolve(host: string_view): string
 }
 nodiscard fun connect_tcp(host: string_view, port: int, local: ip_endpoint? = null,
-    via: network_interface? = null): tcp_socket
+    via: network_interface? = null, timeout: duration? = null): tcp_socket
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+// jvav:target desktop
+namespace std.network
+import std.collections
+import std.cryptography.primitives.random
+import std.memory
+import std.memory.buffer
+import std.network.dns
+import std.network.hostname
+import std.network.wire
+import std.text.encoding
+
+class dns_packet_question(val name: string, val type_code: uint16,
+    val class_code: uint16) {
+    val kind: dns_record? get()
+}
+
+class dns_mx(val preference: uint16, val exchange: string)
+
+class dns_srv(val priority: uint16, val weight: uint16, val port: uint16,
+    val target: string)
+
+class dns_soa(val primary: string, val mailbox: string, val serial: uint32,
+    val refresh_seconds: uint32, val retry_seconds: uint32, val expire_seconds: uint32,
+    val minimum_seconds: uint32)
+
+class dns_caa(val flags: byte, val tag: string, val value: byte[])
+
+class dns_service_parameter(val key: uint16, val value: byte[])
+
+class dns_service_binding(val priority: uint16, val target: string,
+    val parameters: vector<dns_service_parameter>)
+
+class dns_resource_record(val name: string, val type_code: uint16,
+    val class_code: uint16, val ttl_seconds: uint32, val data: byte[] = byte[](0),
+    val address: ip_address? = null, val target: string? = null, val mx: dns_mx? = null,
+    val txt: vector<byte[]>? = null, val srv: dns_srv? = null, val soa: dns_soa? = null,
+    val binding: dns_service_binding? = null, val caa: dns_caa? = null) {
+    val kind: dns_record? get()
+}
+
+class dns_packet(val id: uint16, val flags: uint16,
+    val questions: vector<dns_packet_question>, val answers: vector<dns_resource_record>,
+    val authority: vector<dns_resource_record>,
+    val additional: vector<dns_resource_record>) {
+    val ttl_seconds: uint32 get()
+    val rcode: int get()
+    static fun query(host: string_view, record: dns_record, id: uint16 = 0): byte[]
+    fun encode(): byte[]
+    static fun parse(data: span<view byte>, age_seconds: uint32 = 0): dns_packet
+    static fun answer(data: span<view byte>, host: string_view, record: dns_record,
+        id: uint16 = 0, age_seconds: uint32 = 0): dns_packet
+}
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+// jvav:target desktop
+namespace std.network
+import std.collections
+import std.concurrency.async
+import std.memory
+import std.memory.buffer
+import std.network.wire
+import std.network.worker
+import std.text
+import std.time
+
+class dns_wire_reply(val data: byte[], val age: uint32, val max_age: uint32) {
+    val received = instant.now()
+    fun decode(host: string, record: dns_record): dns_packet
+}
+
+class dns_cache_entry(val question: byte[], val reply: dns_wire_reply,
+    val expires: instant)
+
+class dns_exchange(val question: byte[], val result: awaitable<dns_wire_reply>)
+
+struct dns_exchange_guard {
+    val owner: dns_client
+    val active: dns_exchange
+    dns_exchange_guard(view other: dns_exchange_guard)
+    ~dns_exchange_guard()
+}
+
+class dns_udp_job(val server: string, val port: int, val timeout_ms: int,
+    val question: byte[]) {
+    fun run(): dns_wire_reply
+}
+
+class dns_client {
+    nodiscard static fun over_udp(server: string_view, port: int = 53,
+        udp_timeout_ms: int = 3000, cache_capacity: usize = 0): dns_client
+    nodiscard static fun over_tls(server: string_view, port: int = 853,
+        options: tls_options = tls_options.create(),
+        cache_capacity: usize = 0): dns_client
+    nodiscard static fun over_https(url: string_view,
+        options: tls_options = tls_options.create(),
+        cache_capacity: usize = 0): dns_client
+    fun clear_cache()
+    nodiscard fun query(host: string_view, record: dns_record): dns_packet
+    nodiscard fun query_async(host: string_view,
+        record: dns_record): awaitable<dns_packet>
+}
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.network.udp}
 \begin{lstlisting}[style=synopsis]
 // jvav:target desktop
 namespace std.network.udp
+import std.concurrency.async
+import std.concurrency.completion
+import std.collections
+import std.time
+import std.network.udp.detail
 import std.network.interfaces.detail
+import std.network.sockets.detail
 import std.memory
 import std.memory.buffer
 import std.network
+import std.network.ip6.detail
 import std.network.tcp.device
 import std.cryptography
 
 class udp_datagram(val address: string, val port: int, val bytes: usize,
-    val truncated: bool, val error: int, val ecn: int = -1)
+    val truncated: bool, val error: int, val ecn: int = -1,
+    val timestamp: timestamp? = null, val timestamp_ticks: uint64? = null,
+    val dropped_packets: uint32? = null)
+
+class udp_packet(val endpoint: ip_endpoint, val data: byte[])
+
+struct udp_send_result(val count: usize, val error: int)
+
+class udp_receive_result(val datagrams: vector<udp_datagram>, val error: int)
 
 class udp_socket {
     val port: int
     val error: int
     ~udp_socket()
+    fun set_ipv6(item: ipv6_control)
+    fun get_ipv6(field: ipv6_field): ipv6_control
+    val path_mtu: uint32 get()
+    fun receive_ipv6(field: ipv6_field, enabled: bool = true)
+    fun receiving_ipv6(field: ipv6_field): bool
+    fun receive_message_from(capacity: usize = 65535,
+        control_capacity: usize = 16384): ipv6_message
+    fun connect(peer: ip_endpoint)
+    nodiscard fun send(data: span<view byte>,
+        controls: ipv6_controls = ipv6_controls()): int
+    nodiscard fun send_to(endpoint: ip_endpoint, data: span<view byte>,
+        controls: ipv6_controls): int
     fun readable(timeout_ms: int): bool
     fun is_open(): bool
+    mut var segment_size: int
+    get()
+    set(bytes)
+    fun enable_timestamps(): bool
+    fun enable_drop_count(): bool
+    nodiscard fun send_batch(packets: vector<udp_packet>): udp_send_result
+    nodiscard fun receive_batch(buffers: vector<byte[]>): udp_receive_result
+    val local_endpoint: ip_endpoint? get()
+    mut var broadcast: bool
+    get()
+    set(enabled)
+    mut var send_buffer_size: int
+    get()
+    set(bytes)
+    mut var receive_buffer_size: int
+    get()
+    set(bytes)
+    mut var ttl: int
+    get()
+    set(limit)
+    mut var multicast_ttl: int
+    get()
+    set(limit)
+    mut var multicast_interface: network_interface?
+    get()
+    set(via)
+    mut var multicast_address: ip_address?
+    get()
+    set(local)
+    nodiscard fun join_group(group: ip_address, via: network_interface? = null): bool
+    nodiscard fun join_group(group: ip_address, local: ip_address): bool
+    nodiscard fun leave_group(group: ip_address, via: network_interface? = null): bool
+    nodiscard fun leave_group(group: ip_address, local: ip_address): bool
     static fun too_large(error: int): bool
     fun prevent_fragmentation(): bool
     fun enable_ecn(): bool
@@ -239,6 +944,8 @@ class udp_socket {
     nodiscard fun receive_from(dst: span<byte>): udp_datagram
     nodiscard fun close(): int
 }
+
+class udp_interest(val watch: socket_watch, val native_event: uintptr = 0)
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.network.tcp}
@@ -247,6 +954,10 @@ class udp_socket {
 namespace std.network.tcp
 import std.memory
 import std.network.tcp.device
+import std.network
+import std.network.ip6.detail
+import std.network.sockets.detail
+import std.time
 
 class tcp_socket {
     ~tcp_socket()
@@ -254,6 +965,36 @@ class tcp_socket {
     val error: int
     mut var read_pending = false
     mut var write_pending = false
+    val local_endpoint: ip_endpoint? get()
+    val remote_endpoint: ip_endpoint? get()
+    fun set_ipv6(item: ipv6_control)
+    fun get_ipv6(field: ipv6_field): ipv6_control
+    val path_mtu: uint32 get()
+    mut var no_delay: bool
+    get()
+    set(enabled)
+    mut var keep_alive: bool
+    get()
+    set(enabled)
+    mut var keep_alive_idle: duration
+    get()
+    set(delay)
+    mut var keep_alive_interval: duration
+    get()
+    set(interval)
+    mut var keep_alive_count: int
+    get()
+    set(count)
+    nodiscard fun statistics(): tcp_statistics
+    mut var send_buffer_size: int
+    get()
+    set(bytes)
+    mut var receive_buffer_size: int
+    get()
+    set(bytes)
+    mut var ttl: int
+    get()
+    set(limit)
 }
 
 class tcp_listener {
@@ -262,6 +1003,9 @@ class tcp_listener {
     val port: int
     val error: int
     mut var accept_pending = false
+    fun set_ipv6(item: ipv6_control)
+    fun get_ipv6(field: ipv6_field): ipv6_control
+    val local_endpoint: ip_endpoint? get()
 }
 
 struct tcp_transfer {
@@ -284,9 +1028,387 @@ nodiscard fun tcp_socket.close(): int
 nodiscard fun tcp_listener.close(): int
 \end{lstlisting}
 \Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+// jvav:target desktop
+namespace std.network.tcp
+import std.time
+import std.network
+import std.network.tcp.device
+import std.network.sockets.detail
+import std.memory
+import std.memory.buffer
+
+enum tcp_state { unknown, closed, listen, syn_sent, syn_received, established,
+    fin_wait_1, fin_wait_2, close_wait, closing, last_ack, time_wait }
+
+class tcp_statistics(val state: tcp_state, val rtt: duration, val mss: uint32,
+    val congestion_window: uint64, val bytes_received: uint64?, val bytes_sent: uint64?,
+    val bytes_retransmitted: uint64?, val retransmissions: uint64? = null,
+    val rtt_variation: duration? = null, val delivery_rate: uint64? = null,
+    val pending_bytes: uint32? = null, val send_buffer_bytes: uint32? = null,
+    val bytes_in_flight: uint32? = null)
+
+class tcp_open_result(val socket: tcp_socket, val bytes: usize)
+nodiscard fun tcp_connect_fast_open(endpoint: ip_endpoint,
+    initial: span<view byte>): tcp_open_result
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+// jvav:target desktop
+namespace std.network.tcp
+import std.io.file
+import std.memory
+import std.network.tcp.io_detail
+
+nodiscard fun tcp_socket.read_vectored<T...>(parts: value T...): tcp_transfer
+nodiscard fun tcp_socket.write_vectored<T...>(parts: value T...): tcp_transfer
+nodiscard fun tcp_socket.send_file(source: mapped_file, offset: usize = 0,
+    count: usize = usize.max_value): tcp_transfer
+nodiscard fun tcp_socket.send_file(path: string_view, offset: usize = 0,
+    count: usize = usize.max_value): tcp_transfer
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+// jvav:target desktop
+namespace std.io
+import std.network.tcp
+import std.network.tcp.events
+import std.concurrency.async
+import std.memory.buffer
+import std.time
+
+async fun socket_transfer<Buffer>(socket: tcp_socket, data: Buffer, offset: usize,
+    count: usize, reading: bool, deadline: instant? = null,
+    stop: cancellation_token? = null): awaitable<async_io_result>
+fun tcp_socket.read_some_async(data: byte[], offset: usize,
+    count: usize): awaitable<async_io_result>
+fun tcp_socket.read_some_async(data: byte[], deadline: instant? = null,
+    stop: cancellation_token? = null): awaitable<async_io_result>
+fun tcp_socket.read_some_async(data: byte[], timeout: duration,
+    stop: cancellation_token? = null): awaitable<async_io_result>
+fun tcp_socket.read_some_async(data: byte[], offset: usize, count: usize,
+    deadline: instant, stop: cancellation_token? = null): awaitable<async_io_result>
+fun tcp_socket.read_some_async(data: byte[], offset: usize, count: usize,
+    timeout: duration, stop: cancellation_token? = null): awaitable<async_io_result>
+fun tcp_socket.read_some_async(data: byte[], offset: usize, count: usize,
+    stop: cancellation_token): awaitable<async_io_result>
+fun tcp_socket.write_some_async(data: byte[], offset: usize,
+    count: usize): awaitable<async_io_result>
+fun tcp_socket.write_some_async(data: byte[], deadline: instant? = null,
+    stop: cancellation_token? = null): awaitable<async_io_result>
+fun tcp_socket.write_some_async(data: byte[], timeout: duration,
+    stop: cancellation_token? = null): awaitable<async_io_result>
+fun tcp_socket.write_some_async(data: byte[], offset: usize, count: usize,
+    deadline: instant, stop: cancellation_token? = null): awaitable<async_io_result>
+fun tcp_socket.write_some_async(data: byte[], offset: usize, count: usize,
+    timeout: duration, stop: cancellation_token? = null): awaitable<async_io_result>
+fun tcp_socket.write_some_async(data: byte[], offset: usize, count: usize,
+    stop: cancellation_token): awaitable<async_io_result>
+\end{lstlisting}
+\Needspace{6\baselineskip}
 \phantomsection\label{libns:std.network.tcp.device}
 \begin{lstlisting}[style=synopsis]
 // jvav:target desktop
 namespace std.network.tcp.device
 import std.memory
+import std.memory.buffer
+import std.network
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+// jvav:target desktop
+namespace std.network
+import std.concurrency.async
+import std.memory
+import std.network.ipc.detail
+import std.network.tcp
+import std.network.worker
+
+class local_credentials(val process_id: uint32?, val user_id: uint32?,
+    val group_id: uint32?)
+
+class local_socket {
+    fun is_open(): bool
+    nodiscard fun close(): int
+    nodiscard fun peer_credentials(): local_credentials
+    nodiscard fun read_some(dst: span<byte>): tcp_transfer
+    nodiscard fun write_some(src: span<view byte>): tcp_transfer
+    nodiscard fun write_all(src: span<view byte>): tcp_transfer
+}
+
+class local_listener {
+    fun is_open(): bool
+    nodiscard fun close(): int
+    nodiscard fun accept(): local_socket
+    nodiscard fun accept_async(): awaitable<local_socket>
+}
+
+struct local {
+    nodiscard static fun listen(name: string_view): local_listener
+    nodiscard static fun connect(name: string_view): local_socket
+}
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+// jvav:target windows
+namespace std.network
+
+struct named_pipe {
+    nodiscard static fun listen(name: string_view): local_listener
+    nodiscard static fun connect(name: string_view): local_socket
+}
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+// jvav:target desktop
+namespace std.network
+import std.memory
+import std.network.tcp
+import std.network.pipes.detail
+
+class pipe {
+    val reader: pipe_reader
+    val writer: pipe_writer
+    pipe()
+}
+
+class pipe_reader {
+    nodiscard fun read_some(dst: span<byte>): tcp_transfer
+    fun is_open(): bool
+    nodiscard fun close(): int
+}
+
+class pipe_writer {
+    nodiscard fun write_some(src: span<view byte>): tcp_transfer
+    nodiscard fun write_all(src: span<view byte>): tcp_transfer
+    fun is_open(): bool
+    nodiscard fun close(): int
+}
+
+class socket_pair {
+    val first: paired_socket
+    val second: paired_socket
+    socket_pair()
+}
+
+class paired_socket {
+    nodiscard fun read_some(dst: span<byte>): tcp_transfer
+    nodiscard fun write_some(src: span<view byte>): tcp_transfer
+    nodiscard fun write_all(src: span<view byte>): tcp_transfer
+    nodiscard fun shutdown_write(): int
+    fun is_open(): bool
+    nodiscard fun close(): int
+}
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+// jvav:target desktop
+namespace std.network
+import std.collections
+import std.time
+
+enum http_transport { tcp, quic }
+
+enum http_event_kind { started, connected, selected, failed, cancelled }
+
+class http_event(val elapsed: duration, val transport: http_transport, val host: string,
+    val port: int, val kind: http_event_kind)
+
+class http_trace(val protocol: http_protocol, val reused: bool, val dns: duration?,
+    val connect: duration?, val handshake: duration?, val headers: duration,
+    val total: duration, val events: vector<http_event>)
+
+class http_trace_record {
+    val start: instant = instant.now()
+    val events: vector<http_event> = vector<http_event>()
+    mut var reused = false
+    mut var dns: duration? = null
+    mut var connect: duration? = null
+    mut var handshake: duration? = null
+    mut var headers: duration? = null
+    fun begin(transport: http_transport, host: string, port: int): http_trace_attempt
+    fun finish(response: http_response, protocol: http_protocol): http_response
+}
+
+class http_trace_attempt(private val record: http_trace_record,
+    private val first: http_event) {
+    fun mark(kind: http_event_kind)
+}
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+// jvav:target desktop
+namespace std.network
+import std.collections
+import std.concurrency.async
+import std.memory
+import std.memory.buffer
+import std.network.udp
+import std.network.tls
+import std.time
+
+class quic_channel(val id: usize, val output: quic_sender) {
+    val input = quic_buffer(quic_stream_window)
+    mut var claimed = false
+    mut var aborted = false
+    mut var discarded = false
+    mut var cursor: usize = 0
+    mut var limit = quic_stream_window
+    fun release(c: quic_connection, end: usize)
+    fun reset(c: quic_connection, size: usize)
+    fun stop(c: quic_connection, code: usize)
+    fun discard_input(c: quic_connection)
+}
+
+class quic_channels(val alpn: string) {
+    mut var accepted = false
+    fun open(c: quic_connection): quic_channel
+    fun find(c: quic_connection, id: usize): quic_channel?
+    fun claim(): quic_channel?
+    fun receive(c: quic_connection, id: usize, offset: usize, bytes: byte[], fin: bool)
+    fun retire(c: quic_connection)
+}
+
+class quic_dispatch(val socket: udp_socket, val listener: h3_listener?,
+    val client: quic_connection?) {
+    val stopped: bool get()
+    fun wait(): awaitable<void>
+    fun interrupt()
+    fun close()
+}
+
+class quic_owner(val io: quic_dispatch) {
+    ~quic_owner()
+}
+
+class quic_peer(val owner: quic_owner, val connection: quic_connection) {
+    fun close()
+    ~quic_peer()
+}
+
+class quic_stream {
+    quic_stream(peer: quic_peer, channel: quic_channel)
+    val id: usize get()
+    fun write_all(data: span<view byte>)
+    fun write_all(data: byte[])
+    fun shutdown_write()
+    fun finish_async(): awaitable<void>
+    fun read_some_async(data: byte[]): awaitable<usize>
+    fun read_some(data: byte[]): usize
+    ~quic_stream()
+}
+
+class quic_transport(private val peer: quic_peer) {
+    val alpn: string get()
+    val address: string get()
+    val port: int get()
+    fun open_stream(): quic_stream
+    fun accept_stream_async(): awaitable<quic_stream>
+    fun accept_stream(): quic_stream
+    fun close()
+}
+
+class quic_listener(private val owner: quic_owner) {
+    val port: int get()
+    fun accept_async(): awaitable<quic_transport>
+    fun accept(): quic_transport
+    fun close()
+}
+
+struct quic {
+    static fun connect_async(host: string, port: int, alpn: string,
+        options: tls_options? = null): awaitable<quic_transport>
+    static fun connect(host: string, port: int, alpn: string,
+        options: tls_options? = null): quic_transport
+    static fun listen(address: ip_address, port: int, identity: tls_server, alpn: string,
+        capacity: usize = 128): quic_listener
+}
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\phantomsection\label{libns:std.network.mqtt}
+\begin{lstlisting}[style=synopsis]
+// jvav:target desktop
+namespace std.network.mqtt
+import std.network
+import std.network.protocols.detail
+import std.network.wire
+import std.memory
+import std.memory.buffer
+import std.text.encoding
+import std.text.utf8
+import std.collections
+
+class mqtt_message(val topic: string, val payload: byte[], val retained: bool)
+
+class mqtt_client {
+    static fun connect(host: string_view, client_id: string_view, port: int = 8883,
+        secure: bool = true): mqtt_client
+    fun publish(topic: string_view, payload: byte[], retain: bool = false)
+    fun subscribe(filter: string_view)
+    nodiscard fun receive(): mqtt_message
+    fun disconnect()
+}
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\phantomsection\label{libns:std.network.ftp}
+\begin{lstlisting}[style=synopsis]
+// jvav:target desktop
+namespace std.network.ftp
+import std.network
+import std.network.tcp
+import std.network.protocols.detail
+import std.memory
+import std.memory.buffer
+import std.text
+import std.text.ascii
+
+class ftp_client {
+    static fun connect(host: string_view, port: int = 21): ftp_client
+    nodiscard fun download(path: string_view, limit: usize = 8388608): byte[]
+    fun quit()
+}
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\phantomsection\label{libns:std.network.smtp}
+\begin{lstlisting}[style=synopsis]
+// jvav:target desktop
+namespace std.network.smtp
+import std.network
+import std.network.protocols.detail
+import std.memory
+import std.memory.buffer
+import std.text.ascii
+import std.text
+
+class smtp_client {
+    static fun connect(host: string_view, client_name: string_view, port: int = 465,
+        secure: bool = true): smtp_client
+    static fun encode_data(message: string_view): byte[]
+    fun send(sender: string_view, recipient: string_view, message: string_view)
+    fun quit()
+}
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\phantomsection\label{libns:std.network.grpc}
+\begin{lstlisting}[style=synopsis]
+// jvav:target desktop
+namespace std.network.grpc
+import std.network
+import std.network.wire
+import std.memory
+import std.memory.buffer
+import std.text.ascii
+import std.text.encoding
+
+class grpc_response(val status: int, val message: string, val payload: byte[],
+    val response: http_response) {
+    fun is_success(): bool
+}
+
+class grpc_client {
+    grpc_client() : this(tls_options.create())
+    grpc_client(options: tls_options)
+    nodiscard fun unary(target: http_url, payload: byte[]): grpc_response
+    nodiscard static fun decode(response: http_response): grpc_response
+}
 \end{lstlisting}

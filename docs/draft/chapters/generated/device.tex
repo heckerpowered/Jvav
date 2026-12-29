@@ -6,19 +6,6 @@
 namespace std.io.device
 import std.system
 import std.memory
-
-inline fun jvav_stream_lock_word(channel: stream): uint32*
-fun jvav_stream_buffer(channel: stream): byte*
-unsafe fun jvav_stream_output_buffer(channel: stream): span<byte>
-fun jvav_stream_capacity(channel: stream): usize
-unsafe fun jvav_stream_size(channel: stream): usize
-    unsafe requires __exclusive(channel)
-unsafe fun jvav_stream_cursor(channel: stream): usize
-    unsafe requires __exclusive(channel)
-unsafe fun jvav_stream_set_size(channel: stream, size: usize)
-    unsafe requires __exclusive(channel)
-unsafe fun jvav_stream_set_cursor(channel: stream, cursor: usize)
-    unsafe requires __exclusive(channel)
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
@@ -40,24 +27,18 @@ struct stream_layout {
     val read: read_callback
     val write: write_callback
 }
-fun jvav_stream_lock_word(channel: stream): uint32*
-fun jvav_stream_buffer(channel: stream): byte*
-fun jvav_stream_capacity(channel: stream): usize
-fun jvav_stream_line_buffered(channel: stream): bool
-fun jvav_stream_readable(channel: stream): bool
-fun jvav_stream_writable(channel: stream): bool
-unsafe fun jvav_stream_size(channel: stream): usize
-    unsafe requires __exclusive(channel)
-unsafe fun jvav_stream_cursor(channel: stream): usize
-    unsafe requires __exclusive(channel)
-unsafe fun jvav_stream_set_size(channel: stream, size: usize)
-    unsafe requires __exclusive(channel)
-unsafe fun jvav_stream_set_cursor(channel: stream, cursor: usize)
-    unsafe requires __exclusive(channel)
-unsafe fun jvav_stream_read(channel: stream, data: byte*, count: usize): isize
-unsafe fun jvav_stream_write(channel: stream, data: view byte*, count: usize): usize
-unsafe fun jvav_stream_output_buffer(channel: stream): span<byte>
-unsafe fun jvav_stream_writev(channel: stream, batch: span<view io_vector>): usize
+[primitive]
+fun stream_line_buffered(channel: stream): bool
+[primitive]
+fun stream_readable(channel: stream): bool
+[primitive]
+fun stream_writable(channel: stream): bool
+[primitive]
+unsafe fun stream_read(channel: stream, data: byte*, count: usize): isize
+[primitive]
+unsafe fun stream_write(channel: stream, data: view byte*, count: usize): usize
+[primitive]
+unsafe fun stream_writev(channel: stream, batch: span<view io_vector>): usize
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
@@ -67,12 +48,18 @@ import std.memory
 import std.system
 import std.system.posix
 
-fun jvav_stream_line_buffered(channel: stream): bool
-fun jvav_stream_readable(channel: stream): bool
-fun jvav_stream_writable(channel: stream): bool
-unsafe fun jvav_stream_read(channel: stream, data: byte*, count: usize): isize
-unsafe fun jvav_stream_write(channel: stream, data: view byte*, count: usize): usize
-unsafe fun jvav_stream_writev(channel: stream, batch: span<view io_vector>): usize
+[primitive]
+fun stream_line_buffered(channel: stream): bool
+[primitive]
+fun stream_readable(channel: stream): bool
+[primitive]
+fun stream_writable(channel: stream): bool
+[primitive]
+unsafe fun stream_read(channel: stream, data: byte*, count: usize): isize
+[primitive]
+unsafe fun stream_write(channel: stream, data: view byte*, count: usize): usize
+[primitive]
+unsafe fun stream_writev(channel: stream, batch: span<view io_vector>): usize
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
@@ -90,10 +77,16 @@ extern "system" {
         overlapped: void*): int
     fun GetLastError(): uint32
 }
-fun jvav_stream_line_buffered(channel: stream): bool
-fun jvav_stream_readable(channel: stream): bool
-fun jvav_stream_writable(channel: stream): bool
-unsafe fun jvav_stream_read(channel: stream, data: byte*, count: usize): isize
-unsafe fun jvav_stream_write(channel: stream, data: view byte*, count: usize): usize
-unsafe fun jvav_stream_writev(channel: stream, batch: span<view io_vector>): usize
+[primitive]
+fun stream_line_buffered(channel: stream): bool
+[primitive]
+fun stream_readable(channel: stream): bool
+[primitive]
+fun stream_writable(channel: stream): bool
+[primitive]
+unsafe fun stream_read(channel: stream, data: byte*, count: usize): isize
+[primitive]
+unsafe fun stream_write(channel: stream, data: view byte*, count: usize): usize
+[primitive]
+unsafe fun stream_writev(channel: stream, batch: span<view io_vector>): usize
 \end{lstlisting}

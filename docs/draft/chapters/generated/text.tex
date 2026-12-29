@@ -84,38 +84,42 @@ constexpr fun int.hex_value(): int
 constexpr fun char8.hex_value(): int
 constexpr fun char16.hex_value(): int
 constexpr fun char32.hex_value(): int
+constexpr fun is_ascii(text: string_view): bool
+inline constexpr fun equals_ignore_case(left: string_view, right: string_view): bool
+constexpr fun is_binary_digit(code: int): bool
+constexpr fun is_octal_digit(code: int): bool
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.text}
 \begin{lstlisting}[style=synopsis]
 namespace std.text
 
-noalloc constexpr fun starts_with<Text, Prefix>(text: Text, prefix: Prefix): bool
-noalloc constexpr fun ends_with<Text, Suffix>(text: Text, suffix: Suffix): bool
-noalloc constexpr fun find<Text, Pattern>(text: Text, pattern: Pattern): usize
-noalloc constexpr fun contains<Text, Pattern>(text: Text, pattern: Pattern): bool
-noalloc constexpr fun string.starts_with<Prefix>(prefix: Prefix): bool
-noalloc constexpr fun string_view.starts_with<Prefix>(prefix: Prefix): bool
-noalloc constexpr fun string16.starts_with<Prefix>(prefix: Prefix): bool
-noalloc constexpr fun string16_view.starts_with<Prefix>(prefix: Prefix): bool
-noalloc constexpr fun string32.starts_with<Prefix>(prefix: Prefix): bool
-noalloc constexpr fun string32_view.starts_with<Prefix>(prefix: Prefix): bool
-noalloc constexpr fun string.ends_with<Suffix>(suffix: Suffix): bool
-noalloc constexpr fun string_view.ends_with<Suffix>(suffix: Suffix): bool
-noalloc constexpr fun string16.ends_with<Suffix>(suffix: Suffix): bool
-noalloc constexpr fun string16_view.ends_with<Suffix>(suffix: Suffix): bool
-noalloc constexpr fun string32.ends_with<Suffix>(suffix: Suffix): bool
-noalloc constexpr fun string32_view.ends_with<Suffix>(suffix: Suffix): bool
-noalloc constexpr fun string.find<Pattern>(pattern: Pattern): usize
-noalloc constexpr fun string_view.find<Pattern>(pattern: Pattern): usize
-noalloc constexpr fun string16.find<Pattern>(pattern: Pattern): usize
-noalloc constexpr fun string16_view.find<Pattern>(pattern: Pattern): usize
-noalloc constexpr fun string32.find<Pattern>(pattern: Pattern): usize
-noalloc constexpr fun string32_view.find<Pattern>(pattern: Pattern): usize
-noalloc constexpr fun string.contains<Pattern>(pattern: Pattern): bool
-noalloc constexpr fun string_view.contains<Pattern>(pattern: Pattern): bool
-noalloc constexpr fun string16.contains<Pattern>(pattern: Pattern): bool
-noalloc constexpr fun string16_view.contains<Pattern>(pattern: Pattern): bool
-noalloc constexpr fun string32.contains<Pattern>(pattern: Pattern): bool
-noalloc constexpr fun string32_view.contains<Pattern>(pattern: Pattern): bool
+inline noalloc constexpr fun starts_with<Text, Prefix>(text: Text, prefix: Prefix): bool
+inline noalloc constexpr fun ends_with<Text, Suffix>(text: Text, suffix: Suffix): bool
+inline noalloc constexpr fun find<Text, Pattern>(text: Text, pattern: Pattern): usize
+inline noalloc constexpr fun contains<Text, Pattern>(text: Text, pattern: Pattern): bool
+inline noalloc constexpr fun string.starts_with<Prefix>(prefix: Prefix): bool
+inline noalloc constexpr fun string_view.starts_with<Prefix>(prefix: Prefix): bool
+inline noalloc constexpr fun string16.starts_with<Prefix>(prefix: Prefix): bool
+inline noalloc constexpr fun string16_view.starts_with<Prefix>(prefix: Prefix): bool
+inline noalloc constexpr fun string32.starts_with<Prefix>(prefix: Prefix): bool
+inline noalloc constexpr fun string32_view.starts_with<Prefix>(prefix: Prefix): bool
+inline noalloc constexpr fun string.ends_with<Suffix>(suffix: Suffix): bool
+inline noalloc constexpr fun string_view.ends_with<Suffix>(suffix: Suffix): bool
+inline noalloc constexpr fun string16.ends_with<Suffix>(suffix: Suffix): bool
+inline noalloc constexpr fun string16_view.ends_with<Suffix>(suffix: Suffix): bool
+inline noalloc constexpr fun string32.ends_with<Suffix>(suffix: Suffix): bool
+inline noalloc constexpr fun string32_view.ends_with<Suffix>(suffix: Suffix): bool
+inline noalloc constexpr fun string.find<Pattern>(pattern: Pattern): usize
+inline noalloc constexpr fun string_view.find<Pattern>(pattern: Pattern): usize
+inline noalloc constexpr fun string16.find<Pattern>(pattern: Pattern): usize
+inline noalloc constexpr fun string16_view.find<Pattern>(pattern: Pattern): usize
+inline noalloc constexpr fun string32.find<Pattern>(pattern: Pattern): usize
+inline noalloc constexpr fun string32_view.find<Pattern>(pattern: Pattern): usize
+inline noalloc constexpr fun string.contains<Pattern>(pattern: Pattern): bool
+inline noalloc constexpr fun string_view.contains<Pattern>(pattern: Pattern): bool
+inline noalloc constexpr fun string16.contains<Pattern>(pattern: Pattern): bool
+inline noalloc constexpr fun string16_view.contains<Pattern>(pattern: Pattern): bool
+inline noalloc constexpr fun string32.contains<Pattern>(pattern: Pattern): bool
+inline noalloc constexpr fun string32_view.contains<Pattern>(pattern: Pattern): bool
 \end{lstlisting}

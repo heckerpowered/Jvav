@@ -53,7 +53,7 @@ class process {
     val stderr: process_reader
     static fun get_current_process(): process
     static fun get_process_by_id(id: uint32): process
-    static fun get_processes(): vector<process>
+    static fun processes(): vector<process>
     static fun get_processes_by_name(name: string_view): vector<process>
     view fun refresh()
     val name: string get()
@@ -128,6 +128,7 @@ class process_buffer {
 }
 \end{lstlisting}
 \Needspace{6\baselineskip}
+\phantomsection\label{libns:std.io}
 \begin{lstlisting}[style=synopsis]
 // jvav:target desktop
 namespace std.io

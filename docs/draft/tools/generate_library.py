@@ -24,12 +24,16 @@ GROUPS = {
     "format": "format/integer format/print",
     "primitives": "cryptography/primitives/primitives cryptography/primitives/field25519 "
                   "cryptography/primitives/field25519.extension cryptography/primitives/x25519",
-    "memory": "memory/span memory/bytes memory/representation memory/indirect runtime/fastfail",
+    "memory": "memory/mapping concurrency/named_mutex memory/span memory/bytes memory/representation memory/indirect runtime/fastfail",
     "fences": "concurrency/atomic concurrency/atomic_word concurrency/cell intrinsic/intrinsic",
     "streams": "system/streams system/provider",
     "process": "system/process/process system/process/streams system/process/print.extension",
     "io": "io/io",
-    "network": "network/ip network/interface network/mac network/raw network/raw_socket network/address network/resolver network/udp/socket network/tcp network/device "
+    "network": "network/ip network/interface network/management network/management_detail network/management_posix network/management_darwin network/management_linux network/management_windows "
+               "network/transport network/reassembly network/fragments network/mac network/raw network/raw_socket network/ip6/headers network/ip6/extensions network/ip6/control network/ip6/messages network/ip6/posix network/ip6/darwin network/ip6/linux network/ip6/windows "
+               "network/address network/resolver network/dns_records network/dns_secure network/udp/socket "
+               "network/tcp network/tcp_info network/tcp_io io/async_tcp.extension network/device "
+               "network/local network/local_named_pipe network/pipe network/http_trace network/quic_api "
                "network/mqtt network/ftp network/smtp network/grpc",
     "device": "io/device io/provider io/posix io/windows",
     "syscalls": "system/posix/syscall system/posix/linux_arm64 system/posix/linux_x86_64 "
@@ -122,6 +126,11 @@ def synopsis(source, *, show_constants=False):
             continue
         function = re.search(r"\bfun\s|^instruction\(|^(?:\w+ )*operator[ (]", code)
         special_member = scope and re.match(r"^(?:(?:public|protected|internal|explicit) +)*~?\w+\(", code)
+        if scope and re.match(r"get\s*\{", code):
+            lines.append("    " * scope + "get()")
+            if depth > scope:
+                body = scope
+            continue
         member_getter = scope and re.match(r"val \w+: .+ get\(\)", code)
         if function or special_member or extension_property or member_getter:
             # A default argument may contain '=' or a nested call. Only a
@@ -282,7 +291,7 @@ def main():
     for name, group in groups.items():
         blocks = []
         for module in group.split():
-            code = synopsis(sources[module], show_constants=name == "syscalls" or module == "math/floating")
+            code = synopsis(sources[module], show_constants=name == "syscalls" or module in {"math/floating", "network/ip6/headers"})
             if name == "managed":
                 code += "\n\n" + managed_index(module)
             namespace = re.search(r"^namespace ([\w.]+)$", code, re.M)

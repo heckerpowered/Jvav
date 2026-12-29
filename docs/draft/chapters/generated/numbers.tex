@@ -4,18 +4,28 @@
 \begin{lstlisting}[style=synopsis]
 namespace std.math
 import std.type_traits
+import std.math.bit
 
 concept integer_number<T>(x: T) = requires { signed_width(x) } || requires {
     unsigned_width(x) }
 concept number<T> = integer_number<T> || is_same<T, float>() || is_same<T, double>()
 constexpr fun min<T: number<T>, U: number<U>>(left: T, right: U)
 constexpr fun max<T: number<T>, U: number<U>>(left: T, right: U)
-constexpr fun clamp<T: number<T>, U: number<U>, V: number<V>>(value: T, first: U,
-    second: V)
+
+struct closed_interval<T>(val first: T, val second: T)
+
+struct half_open_interval<T>(val first: T, val end: T)
+
+enum interval_error { empty }
+constexpr fun T.range_to<T, U>(second: U) where number<T> && number<U>
+constexpr fun T.range_until<T, U>(end: U) where integer_number<T> && integer_number<U>
+constexpr fun coerce_at_least<T: number<T>, U: number<U>>(value: T, minimum: U)
+constexpr fun coerce_at_most<T: number<T>, U: number<U>>(value: T, maximum: U)
+constexpr fun coerce_in<T: number<T>, U, V...>(value: T, first: U, second: V...)
 constexpr fun abs<T: number<T>>(value: T)
 constexpr fun gcd<T: integer_number<T>, U: integer_number<U>>(left: T, right: U)
 constexpr fun lcm<T: integer_number<T>, U: integer_number<U>>(left: T, right: U)
-constexpr fun pow<T: number<T>, E: integer_number<E>>(base: T, exponent: E): T
+inline constexpr fun pow<T: number<T>, E: integer_number<E>>(base: T, exponent: E): T
     requires exponent >= 0
 constexpr fun isqrt<T: integer_number<T>>(value: T): T
 constexpr fun floor_div<T: integer_number<T>, U: integer_number<U>>(value: T, divisor: U)
@@ -27,8 +37,9 @@ constexpr fun is_square<T: integer_number<T>>(value: T): bool
 constexpr fun midpoint<T: number<T>, U: number<U>>(first: T, second: U)
 constexpr fun T.min<T, U>(other: U) where number<T> && number<U>
 constexpr fun T.max<T, U>(other: U) where number<T> && number<U>
-constexpr fun T.clamp<T, U, V>(first: U, second: V) where number<T> && number<U>
-    && number<V>
+constexpr fun T.coerce_at_least<T, U>(minimum: U) where number<T> && number<U>
+constexpr fun T.coerce_at_most<T, U>(maximum: U) where number<T> && number<U>
+constexpr fun T.coerce_in<T, U, V...>(first: U, second: V...) where number<T>
 constexpr fun T.abs<T>() where number<T>
 constexpr fun T.gcd<T, U>(other: U) where integer_number<T> && integer_number<U>
 constexpr fun T.lcm<T, U>(other: U) where integer_number<T> && integer_number<U>
@@ -62,6 +73,14 @@ constexpr fun double.lerp(second: double, t: double): double
 constexpr fun double.is_nan(): bool
 constexpr fun double.is_finite(): bool
 constexpr fun double.is_infinite(): bool
+constexpr val sqrt2: double = 1.4142135623730951
+constexpr val ln2: double = 0.6931471805599453
+constexpr val ln10: double = 2.302585092994046
+constexpr val epsilon: double = 2.220446049250313e-16
+constexpr fun is_subnormal(value: double): bool
+constexpr fun is_normal(value: double): bool
+constexpr fun double.is_normal(): bool
+constexpr fun double.is_subnormal(): bool
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
@@ -172,12 +191,37 @@ constexpr fun uint32.is_power_of_two(): bool
 constexpr fun uint32.rotate_left(distance: int): uint32
 constexpr fun uint32.rotate_right(distance: int): uint32
 constexpr fun uint32.byteswap(): uint32
+concept unsigned_word<T>(x: T) = requires { word_width(x) }
+constexpr fun popcount<T: unsigned_word<T>>(value: T): int
+constexpr fun count_leading_zeros<T: unsigned_word<T>>(value: T): int
+constexpr fun count_trailing_zeros<T: unsigned_word<T>>(value: T): int
+constexpr fun is_power_of_two<T: unsigned_word<T>>(value: T): bool
+constexpr fun rotate_left<T: unsigned_word<T>>(value: T, distance: int): T
+constexpr fun rotate_right<T: unsigned_word<T>>(value: T, distance: int): T
+constexpr fun reverse_bits<T: unsigned_word<T>>(value: T): T
+constexpr fun byteswap<N: int>(value: ubitint(N)): ubitint(N) where N % 8 == 0
+constexpr fun T.popcount<T>(): int where unsigned_word<T>
+constexpr fun T.count_leading_zeros<T>(): int where unsigned_word<T>
+constexpr fun T.count_trailing_zeros<T>(): int where unsigned_word<T>
+constexpr fun T.is_power_of_two<T>(): bool where unsigned_word<T>
+constexpr fun T.rotate_left<T>(distance: int): T where unsigned_word<T>
+constexpr fun T.rotate_right<T>(distance: int): T where unsigned_word<T>
+constexpr fun T.reverse_bits<T>(): T where unsigned_word<T>
+constexpr fun T.byteswap<T>(): T where unsigned_word<T>
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.math.random}
 \begin{lstlisting}[style=synopsis]
 namespace std.math.random
+import std.runtime
 
 constexpr fun xorshift32(state: uint32): uint32
 constexpr fun uint32.xorshift32(): uint32
+
+struct random_engine(private var state: uint64) {
+    mut fun next_uint64(): uint64
+    mut fun below(bound: uint64): uint64
+    mut fun next_int(first: int, end: int): int
+    mut fun next_double(): double
+}
 \end{lstlisting}

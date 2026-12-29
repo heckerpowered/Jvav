@@ -1,6 +1,6 @@
 \begin{draftclause}{宿主环境的 TCP 连接}{lib.tcp}
 
-\pnum \code{tcp\_connect} 和 \code{tcp\_listen} 接收数字形式的 IPv4 或 IPv6 地址及主机字节序的端口。地址须含 1 至 45 个字节且无内嵌零。连接端口为 1 至 65535。监听还可指定零以请求可用端口，成功后报告实际绑定的端口。\code{tcp\_accept} 等待一条生存期独立于监听器的连接。这些调用可能阻塞。使用前须检查所返回对象的 \code{error}。
+\pnum \code{tcp\_connect} 和 \code{tcp\_listen} 接收数字形式的 IPv4 或 IPv6 地址及主机字节序的端口。除可选的 IPv6 区域后缀外，地址须含 1 至 45 个字节。整个地址不得含内嵌零。连接端口为 1 至 65535。监听还可指定零以请求可用端口，成功后报告实际绑定的端口。\code{tcp\_accept} 等待一条生存期独立于监听器的连接。这些调用可能阻塞。使用前须检查所返回对象的 \code{error}。
 
 \pnum \code{read\_some} 和 \code{write\_some} 传输的前缀可能短于请求。对非空目标成功读取零字节表示对端已结束发送。\code{write\_all} 重复写入直到完成或失败。\code{write\_text} 发送包含内嵌零的 UTF-8 字节，不附加终止符或 LF。失败时 \code{bytes} 记录已完成的字节数。重试从该前缀之后开始。
 
@@ -8,9 +8,18 @@
 
 \end{draftclause}
 
+\begin{draftclause}{域名解析}{lib.network.dns}
+
+\pnum 在 macOS、Linux 和 Windows 上，\code{dns.get\_host\_addresses} 按系统解析器给出的顺序返回全部 IPv4 和 IPv6 地址。重复项保留。\code{dns.resolve} 返回首个地址的数字文本。数字地址无需查询 DNS。
+
+\pnum \code{host\_name}、系统解析和直接 DNS 查询接受带有一个末尾点的 ASCII 主机名。末尾点表示根标签，前面的名称最长为 253 个字节。系统解析保留末尾点以禁止追加搜索后缀。\code{dns\_query} 和 \code{dns\_random\_query} 只编码一次根标签。\code{dns\_addresses} 比较问题时忽略这个可选的末尾点。
+
+\pnum 系统解析器报告名称不存在或没有可用地址时抛出 \code{network\_error.name\_not\_found}。可重试的临时故障抛出 \code{dns\_temporary\_failure}，系统明确报告的超时抛出 \code{dns\_timeout}，其他解析故障抛出 \code{dns\_failed}。
+\end{draftclause}
+
 \begin{draftclause}{网络接口与本地端点}{lib.network.interface}
 
-\pnum 在 macOS、Linux 和 Windows 上，\code{std.network} 中的 \code{network\_interface.get\_interfaces()} 按未指定的顺序返回快照，包含系统报告的回环接口和未启用的接口。每一项提供名称、描述、索引、启用状态、回环标志和单播地址。最大传输单元（MTU）以字节为单位，无法取得时为零。无法取得链路层地址时返回空字节数组。快照持有自己的数据。名称和索引可能被复用，配置变化后应重新获取快照。
+\pnum 在 macOS、Linux 和 Windows 上，\code{std.network} 中的 \code{network\_interface.interfaces()} 按未指定的顺序返回快照，包含系统报告的回环接口和未启用的接口。每一项提供名称、描述、索引、启用状态、回环标志和单播地址。最大传输单元（MTU）以字节为单位，无法取得时为零。无法取得链路层地址时返回空字节数组。快照持有自己的数据。名称和索引可能被复用，配置变化后应重新获取快照。
 
 \pnum \code{by\_name} 精确匹配系统名称，在 Windows 上使用友好名称。\code{by\_index} 接受任一地址族的非零索引。主索引优先使用 IPv4 索引，缺少时使用 IPv6 索引。找不到接口时抛出 \code{network\_error.interface\_not\_found}，系统查询失败时抛出 \code{network\_error.interface\_query\_failed}。
 
@@ -28,25 +37,53 @@ val packets = udp_socket.bind(source, 0, via: nic)
 \pnum \code{tcp.listen} 和 \code{std.network.udp} 中的 \code{udp\_socket.bind} 在本地地址和端口之外还接受 \code{via}。指定具体本地地址时，它须属于所选接口，且地址族须与套接字一致。\code{ipv4.any()} 和 \code{ipv6.any()} 分别表示相应地址族的通配地址。在 Windows 上，若 TCP 监听同时指定通配地址和 \code{via}，则绑定该接口上唯一匹配的单播地址。没有匹配项或存在多个候选地址时操作失败。可显式指定地址以消除歧义。
 
 \pnum 在连接或监听前应用绑定要求。绑定失败时不得去掉该要求重试。若没有候选项成功，类型化 TCP 操作抛出 \code{network\_error.connect\_failed} 或 \code{network\_error.listen\_failed}。UDP 返回已关闭的套接字，其 \code{error} 非零。所需套接字选项是否可用取决于宿主内核和权限。
+
+\clausebreak
+
+\pnum \code{ip\_address.scope\_id} 保存本机的 IPv6 区域索引，零表示未指定。桌面目标的 \code{ip\_address.parse} 和 TCP、UDP 数字地址参数接受百分号后接非零 32 位无符号十进制索引或接口名称的形式，例如 \code{fe80::1\%4}。接口名称按 \code{by\_name} 解析并取 IPv6 索引。输出使用数字索引。索引独立于地址的 16 个字节，随端点传递，不改变套接字的 \code{via} 绑定。
+
+\pnum TCP 和 UDP 的 \code{ttl} 属性对 IPv4 单播接受 1 至 255，对 IPv6 单播接受 0 至 255。IPv6 还可赋值 $-1$，请求恢复系统默认值。若系统拒绝设置，抛出 \code{network\_error.socket\_option\_failed}。
+
+\pnum IPv4 UDP 的 \code{join\_group} 和 \code{leave\_group} 可用 \code{local} 选择一个具体的本地 IPv4 地址。退出时须使用加入时的组和本地地址。指定 \code{via} 时使用该接口快照中首个非零 IPv4 地址。IPv6 使用接口索引，组地址指定的区域须与已选接口一致。加入或退出失败返回假。
+
+\pnum \code{multicast\_address} 独立选择发送 IPv4 组播所用的本地地址。读取时，零地址表示为 \code{null}。赋值 \code{null} 恢复已绑定接口或系统默认选择。在 IPv6 套接字上访问此属性抛出 \code{network\_error.invalid\_socket\_option}。
 \end{draftclause}
 
 \begin{draftclause}{以太网帧与 IP 载荷}{lib.network.raw}
 
-\pnum \code{std.network.raw} 中的编解码操作处理内存中的字节。\code{ethernet\_frame} 包含以太网 II 帧头和载荷，不含前导码和帧校验序列。\code{icmpv4\_message} 不含 IPv4 头。编码时计算校验和，解码时验证校验和。
+\pnum \code{std.network.raw} 中的编解码操作处理内存中的字节。\code{ethernet\_frame} 包含以太网 II 或 IEEE 802.3 帧头及其数据，不含前导码和帧校验序列。\code{icmpv4\_message} 不含 IPv4 头。编码时计算校验和，解码时验证校验和。
 
-\pnum 在桌面目标上，\code{raw\_ethernet\_socket.open(nic)} 要求指定已启用的非回环以太网接口。传给 \code{send\_frame} 的帧的源地址须与发送器的 \code{source} 相同。Windows 实现按需加载已安装的 Npcap 库。
+\pnum 在桌面目标上，\code{raw\_ethernet\_socket.open(nic)} 要求指定已启用的非回环以太网接口。传给 \code{send(frame)} 的帧的源地址须与发送器的 \code{source} 相同。Windows 实现按需加载已安装的 Npcap 库。
 
-\pnum \code{raw\_ip\_socket.open} 接受用于 IPv4 的 \code{ip\_protocol.icmp} 或用于 IPv6 的 \code{ip\_protocol.icmpv6}。数值重载接受 1 至 254 的协议号和相应的地址族。显式指定 \code{via} 会限定出接口。\code{send\_to} 接受目的地址和 IP 头之后的字节。由宿主提供 IP 头。
+\pnum \code{raw\_ip\_socket.open} 接受用于 IPv4 的 \code{ip\_protocol.icmp} 或用于 IPv6 的 \code{ip\_protocol.icmpv6}。数值重载将 0 至 255（含两端）的协议号原样传给宿主。超出范围时抛出 \code{network\_error.protocol\_not\_supported}。宿主决定每个协议号在所选地址族下的含义及是否可用。
+
+\pnum 显式指定 \code{via} 会限定出接口。\code{send\_to} 将目的地址和给定的字节传给宿主。除非所选协议另有要求，IP 头由宿主提供。
 
 \pnum 使用数值协议号时，无须构造预定义的上层消息对象。例如，\code{raw\_ip\_socket.open(1)} 可通过 \code{send\_to} 直接发送 ICMPv4 字节。\code{internet\_checksum} 按网络字节序将输入分成 16 位字，采用回卷进位求和并对结果取反。若字节数为奇数，在末字节右侧补零。
+
+\clausebreak
+
+\pnum 在 macOS、Linux 和 Windows 上，\code{send\_to} 将目的地址的 \code{scope\_id} 随本次发送的 IPv6 端点交给宿主。它不改变套接字的 \code{via} 绑定。支持发送完整 IPv6 包时，\code{send\_packet} 也保留 \code{ipv6\_packet} 目的地址的区域索引。区域索引不写入包头。从字节解码得到的地址的区域索引为零。
 
 \pnum 静态操作 \code{raw\_ip\_socket.send\_packet} 接受 \code{ipv4\_packet}、\code{ipv6\_packet} 或按网络字节序表示的单个完整 IP 包。字节输入为 IPv4 时，头部校验和须有效。该操作从包头取得协议号及目的地址，并通过独立套接字发送。若指定 \code{via}，则使用该接口发送。标准库不检查包头中的源地址是否属于本机或所选接口，也不将套接字绑定到该地址。此操作保持调用方的缓冲区不变。宿主决定是否接受源地址，并可以重新计算部分字段或拒绝发送。在 macOS 上发送带自定义头的完整 IPv6 包会抛出 \code{network\_error.protocol\_not\_supported}。
 
 \pnum 操作受宿主权限和协议限制。发送成功仅表示本机已接受数据。最后一个引用释放时自动释放资源。可选的 \code{close()} 提前关闭所有引用共享的资源，成功时返回零。
 
-\pnum 在 \code{std.network.raw} 中，\code{vlan\_tag} 表示外层 VLAN 类型字段之后的标签控制信息、内层以太网类型及载荷。\code{arp\_packet} 表示以太网与 IPv4 之间的 ARP 请求或应答。\code{ipv4\_packet} 保留已填充的选项，解码时验证头部校验和。\code{ipv6\_packet} 将扩展头保留在载荷中。两种 IP 包编解码器都排除尾部链路填充，不执行分片重组。
+\pnum 在 \code{std.network.raw} 中，\code{vlan\_tag} 表示外层 VLAN 类型字段之后的标签控制信息、内层类型或长度字段及载荷。\code{arp\_packet} 表示以太网与 IPv4 之间的 ARP 请求或应答。\code{ipv4\_packet} 保留已填充的选项，解码时验证头部校验和。\code{ipv6\_packet} 将扩展头保留在载荷中。两种 IP 包编解码器都排除尾部链路填充，不执行分片重组。
 
-\pnum \code{receive\_type} 默认为零，表示仅发送以太网帧。指定非零以太网类型后，\code{receive\_frame()} 等待外层类型匹配且目的地址为本机接口的完整单播帧。IP 套接字的 \code{readable(timeout\_ms)} 最多等待指定的毫秒数。\code{receive\_from()} 阻塞接收并返回源地址与上层载荷。返回的字节有独立存储。同一套接字的读取与关闭操作须串行执行。
+\pnum 在帧和 VLAN 标签中，\code{type\_or\_length} 与 \code{ether\_type} 表示同一个 16 位字段。值大于等于 1536 时表示以太网类型。值为 0 至 1500 时表示载荷字节数，包含 LLC 头，不含填充。\code{ethernet\_frame.ieee8023} 根据载荷计算该长度。编码时，若长度与载荷不符或字段值为 1501 至 1535，则抛出 \code{network\_error.protocol\_error}。解码遇到未定义的字段值或截断的数据时返回空值。
+
+\pnum 解码长度字段时，将载荷之后的字节单独存入 \code{padding}。解码以太网类型字段时，将其后的所有字节保留在 \code{payload} 中。编码时原样写入给定的填充。每次调用 \code{tagged} 添加一层外标签。\code{untagged()} 移除一层类型为 \code{0x8100} 或 \code{0x88a8} 的外标签，缺少标签或标签无效时返回空值。重复调用可从外到内依次处理多层标签。
+
+\pnum \code{llc\_pdu} 控制字段的首字节最低两位均为 1 时，该字段占一个字节。其他情况须提供第二个字节 \code{control\_extension}。\code{snap\_packet} 编解码的内容依次为三个 LLC 字节 \code{AA AA 03}、24 位组织标识符、16 位协议标识符和载荷。多字节标识符采用网络字节序。
+
+\clausebreak
+
+\pnum 以太网套接字默认仅发送。非零的 \code{receive\_type} 选择一种外层以太网类型。\code{receive\_ieee8023} 选择最外层为长度字段的帧。两种选择可同时启用。带标签的帧按最外层标签类型匹配。\code{send\_frame} 和 \code{receive\_frame} 分别保留与 \code{send} 和 \code{receive} 相同的行为。
+
+\pnum \code{receive()} 等待符合上述选择且目的地址为本机接口的完整帧。\code{broadcast} 和 \code{multicast} 分别允许接收宿主交付的广播帧和其他组播帧。两者均不加入组播组，也不启用混杂模式。跳过源地址为本机接口地址的帧。未选择接收类型时启用任一标志，或从仅发送的套接字读取，都会抛出 \code{network\_error.invalid\_socket\_option}。
+
+\pnum IP 套接字的 \code{readable(timeout\_ms)} 最多等待指定的毫秒数。\code{receive\_from()} 阻塞接收并返回源地址与上层载荷。IPv6 源地址的 \code{scope\_id} 保留宿主报告的区域索引，宿主未指定时为零。返回的字节有独立存储。同一套接字的读取与关闭操作须串行执行。
 
 \end{draftclause}
 
@@ -58,6 +95,147 @@ val packets = udp_socket.bind(source, 0, via: nic)
 
 \pnum \code{grpc.grpc\_client.unary} 使用 HTTP/2，双向各传递一条未压缩的序列化消息。应用负责 protobuf 编码。远端返回的调用错误带有非零状态码。完整读取的 HTTP/2 响应将尾部字段与初始头字段分开提供。
 
+\pnum 响应的 \code{Content-Type} 按 ASCII 大小写无关的方式匹配 \code{application/grpc} 或 \code{application/grpc+proto}。解码器检查参数语法后忽略参数。其他有效的 gRPC 编码后缀抛出 \code{network\_error.protocol\_not\_supported}。缺少媒体类型、类型不属于 gRPC 或参数格式错误时抛出 \code{network\_error.invalid\_response}。
+
+\end{draftclause}
+
+\begin{draftclause}{IPv6 高级套接字}{lib.network.ip6}
+
+\pnum 桌面目标的 IPv6 接口遵循 RFC 3542 的调用模型。宿主提供 IPv6 基本头并处理扩展头。\clause{lib.network.raw} 中发送完整数据包的操作独立于此接口。宿主决定支持的功能、权限、地址选择及 IPv4 映射地址的行为。标准库不另设源地址或接口白名单。
+
+\pnum TCP 连接、TCP 监听器、UDP 套接字和原始 IP 套接字的所有别名共享 \code{set\_ipv6} 设置的持久选项。\code{get\_ipv6} 向宿主查询选项。缺少原生映射时抛出 \code{network\_error.protocol\_not\_supported}，宿主选项调用失败时抛出 \code{network\_error.socket\_option\_failed}，关闭后访问时抛出 \code{network\_error.closed}。
+
+\pnum UDP 和原始套接字的 \code{send\_to} 接受有序的 \code{ipv6\_controls} 参数。\code{connect} 后可用 \code{send} 向已连接的对端发送。每项控制信息仅在本次发送中覆盖同名持久选项。空扩展头值可在本次发送中抑制该头，也可用于清除持久设置。跳数限制作为逐包控制信息传递。流量类别和跳数限制均可取 $-1$ 表示默认值，或取 0 至 255。
+
+\pnum \code{ipv6\_control.packet\_info} 携带源地址和出接口索引。省略索引时使用地址的区域索引。未指定地址且索引为零时由宿主选择。接收时，\code{as\_packet\_info()} 返回目的地址和入接口索引。下一跳地址单独携带区域索引。
+
+\clausebreak
+
+\pnum \code{receive\_ipv6} 启用或停用后续接收的指定字段。已排队的数据包可能仍反映先前的设置。\code{receive\_message\_from} 返回具有独立存储的载荷和有序控制记录，保留重复字段和未知类型。载荷与控制缓冲区的默认容量分别为 65535 和 16384 字节。\code{truncated} 和 \code{control\_truncated} 分别报告两者的截断。遍历在遇到不完整的控制记录时结束。
+
+\pnum \code{cmsg\_len} 不计尾部对齐填充，\code{cmsg\_space} 计入该填充。前一条记录为空时，\code{cmsg\_nxthdr} 从第一条原生控制记录开始。没有完整记录时返回空值。\code{std.network.ip6} 中的报文布局使用网络字节序。\code{in6\_are\_addr\_equal} 比较地址时忽略区域索引。
+
+\pnum \code{std.network.raw} 中的 \code{inet6\_opt\_*} 操作用于计算逐跳选项头和目的选项头的长度、写入选项和遍历选项。空输出跨度表示只计算长度。遍历时跳过填充。\code{inet6\_rth\_*} 操作支持含 0 至 127 个地址的历史类型 0 路由头及其原地反转。RFC 5095 已弃用该类型。宿主决定接受哪些路由头。
+
+\pnum 宿主计算 ICMPv6 校验和。对其他原始 IPv6 协议，\code{checksum\_offset} 指定偶数字节偏移，取 $-1$ 时关闭宿主校验和处理。\code{icmp6\_filter} 初始放行全部 256 种类型。\code{icmp\_filter} 属性在赋值时复制过滤器，读取时返回快照。
+
+\pnum \code{minimum\_mtu} 选择默认策略（$-1$）、路径发现（0）或最小 MTU（1）。\code{dont\_fragment} 控制分片。已连接套接字的 \code{path\_mtu} 以字节为单位。路径 MTU 通知在控制记录中携带目的地址和 MTU，载荷可以为空。仅凭 UDP 数据报为空无法判定它是通知。
+
+\pnum RFC 3542 第 14 节的旧式接口随宿主库提供。Linux 的 \code{std.system.posix.netdb} 提供 \code{rresvport\_af}、\code{rcmd\_af} 和 \code{rexec\_af}。macOS 的 \code{std.system.posix.unistd} 提供前两项。没有原生入口的目标不模拟这些调用。
+
+\end{draftclause}
+
+\begin{draftclause}{传输层与控制报文}{lib.network.transport}
+
+\pnum 在桌面目标上，以下 \code{std.network.raw} 操作只处理内存中的字节。编码返回新数组。解码复制变长字段，遇到帧格式错误或校验和不匹配时返回空值。校验和需要伪首部时，调用者提供同一地址族的源地址和最终目的地址。地址不兼容时抛出 \code{network\_error.invalid\_host}。
+
+\pnum \code{tcp\_segment} 保留数据偏移之后的十二位。编码时将选项区补零至四字节的整数倍，最多 40 字节。\code{tcp\_option.decode} 恰好读取一个选项。\code{tcp\_option.parse} 按顺序读取选项区，读到结束选项为止，保留未知种类，长度无效时抛出 \code{network\_error.protocol\_error}。
+
+\pnum \code{udp\_header.decode} 仅读取前八字节。声明的长度包含首部。\code{datagram} 构造完整数据报，载荷最多 65527 字节。\code{valid} 检查实际长度是否与声明一致并验证校验和，仅对 IPv4 接受省略校验和的数据报。
+
+\pnum \code{icmpv6\_message} 保留校验和之后的全部字节。\code{ndp\_message} 将类型 133 至 137 的固定字段与选项分离，检查代码为零，并以八字节为单位检查选项长度。\code{igmp\_message} 检查报文校验和以及第三版源地址列表和报告记录的长度。\code{gre\_packet} 支持版本零及可选的校验和、键和序列号。键或序列号的零值与字段缺失有别。
+
+\clausebreak
+
+\pnum 每个 \code{ip\_reassembler} 同时跟踪一个普通 IPv4 或 IPv6 数据报。\code{push} 接受任意顺序的分片，尚缺字节时返回空值。从第一个到达的分片起计时 60 秒，下次分片需要占用重组空间时检查是否超时。\code{reset} 丢弃待重组数据。分片重叠或结束位置矛盾时丢弃本次重组并抛出 \code{network\_error.protocol\_error}。属于另一数据报的分片触发同一错误，保留当前数据。
+
+\pnum 重组完成后采用偏移为零的分片首部。IPv6 重组移除分片首部，修复前一首部的下一首部字段。IPv6 原子分片独立处理。未分片的报文原样返回。这些操作不涵盖超大数据报。
+
+\end{draftclause}
+
+\begin{draftclause}{宿主网络状态}{lib.network.management}
+
+\pnum 在桌面目标上，\code{network\_route.routes()} 按宿主顺序返回 IPv4 和 IPv6 转发表项。\code{network\_route.resolve} 按给定的数字地址及其 IPv6 作用域请求宿主选路，无路由时返回空值。源地址和度量值可以缺失。度量值的含义由提供方决定。直连路径没有网关。
+
+\pnum \code{network\_interface.gateways} 读取该接口当前默认路由的下一跳。\code{network\_neighbor.neighbors()} 读取 ARP 和 IPv6 邻居缓存，不请求地址解析。链路地址可以为空，状态可以未知。
+
+\pnum \code{statistics()} 读取收发两个方向累计的字节数、包数、错误数和丢包数。重置或更换接口后计数可能减小。链路速率以比特每秒计，可能为空值。\code{speed} 读取发送方向的速率。这些操作按接口快照的索引实时查询宿主。宿主可以复用索引。
+
+\clausebreak
+
+\pnum \code{network\_change.watch()} 先订阅通知，再获取初始快照。同一个观察者的 \code{wait} 调用应串行执行。超时以毫秒计，零表示轮询，负值表示无限等待。超时返回空批次。接口新增、移除、启停或地址集合变化时，事件携带变化前后的快照，缺失的一侧为空值。宿主事件可能合并。释放最后一个引用时结束订阅。
+
+\pnum \code{dns\_configuration.current()} 返回可见的解析服务器和搜索后缀。macOS 读取默认解析器，Linux 读取 \code{/etc/resolv.conf}，Windows 读取活动适配器配置。快照可能包含本机解析器，也可能缺少按域名划分的解析策略。
+
+\pnum \code{network\_connectivity.current()} 在没有已启用且有地址的非回环接口时返回 \code{offline}。存在这类接口但都没有默认路由时返回 \code{local\_only}，其中任一接口有默认路由时返回 \code{routed}。网络查询失败时返回 \code{unknown}。该操作不发起探测，无法据此确认互联网可达。
+
+\end{draftclause}
+
+\begin{draftclause}{HTTP 与 HTTPS 请求地址}{lib.network.http}
+
+\pnum 调用 \code{http} 和 \code{https} 的静态请求方法时，可以省略协议前缀。方法按所属类型补全协议。简写可以从主机名或地址开始，也可以在主机前保留 \code{//}。其后可以包含端口、路径、查询串和片段。IPv6 字面量须用方括号包围。HTTP 默认使用端口 80，HTTPS 默认使用端口 443。
+
+\begin{lstlisting}[language=Jvav]
+val page = https.get("example.com")
+val data = http.get_string("localhost:8080/items?page=1")
+\end{lstlisting}
+
+\pnum 此规则适用于同步和异步请求，包括上传、下载，以及传给 \code{send} 或 \code{send\_async} 的请求对象中的 URL。原请求对象保留传入的 URL。补全后的绝对 URL 遵守原有解析规则，包括 8192 字节的长度上限。缺少路径时使用 \code{/}。请求目标中不包含片段。
+
+\pnum 显式协议须与方法所属类型一致，比较时忽略 ASCII 大小写。协议不匹配时，在任何网络操作前抛出 \code{network\_error.invalid\_url}。\code{url.parse} 和 \code{http\_url.parse} 仍要求绝对 URL。\code{http\_client} 的字符串重载仍要求绝对 HTTPS URL。
+
+\end{draftclause}
+
+\begin{draftclause}{HTTPS 协议选择}{lib.network.https.protocol}
+
+\pnum 在 macOS、Linux 和 Windows 上，\code{http\_protocol.automatic} 允许首次 HTTPS 请求使用 HTTP/3。直接调用 \code{https.get} 即可，无需持久客户端。显式选择 \code{http1}、\code{http2} 或 \code{http3} 时，只使用指定版本，跳过协议发现。
+
+\pnum 新建连接时，若缓存中没有可用的 HTTP/3 替代服务，客户端在解析源站地址的同时，通过系统解析器查询 HTTPS 记录（DNS 类型 65，RFC 9460）。候选服务须明确声明 \code{h3}。记录中的目标主机和端口只决定连接目的地。TLS 服务器名称、证书身份校验和 HTTP 请求中的 \code{authority} 仍以原 URL 为准。仅凭 DNS 记录不会添加 \code{Alt-Used} 字段。
+
+\pnum 自动模式优先复用合适的已有连接。通过 DNS HTTPS 记录发现的服务与缓存中的 \code{Alt-Svc} 替代服务使用相同的建连流程。初始地址族由解析器决定。QUIC 可优先尝试当前网络上次成功的地址族。每种传输交替尝试 IPv6 和 IPv4，保留各地址族内部的顺序。短暂等待后可启动下一次尝试，连接失败时可提前启动。
+
+\pnum 初次竞争时，QUIC 先于 TCP 和 TLS 启动。获得实测数据后，客户端根据平滑后的 QUIC 往返时间调整提前量。若 QUIC 的所有候选连接都失败且 TCP 成功，下次同时启动两种传输。连续出现这种结果时，TCP 略微提前启动。QUIC 一旦成功即恢复优先级。主动取消和两种传输均失败不降低 QUIC 优先级。客户端不会用指数退避暂停尝试任何一种传输。
+
+\pnum 历史记录有容量和时效限制。客户端检测到网卡或地址变化后，会清除旧网络的历史记录，停止复用旧网络的自动连接和替代服务。进行中的请求可以完成，迟到的结果不会更新新网络的历史记录。
+
+\pnum 只有选中的连接会发送请求。TCP 可通过 TLS ALPN 协商 HTTP/2 或 HTTP/1.1。经 QUIC 发出的请求不会仅因响应失败就在 TCP 上重发。
+
+\end{draftclause}
+
+\begin{draftclause}{连接尝试与传输时限}{lib.network.dial}
+\pnum TCP 连接主机名时，从解析器返回的首个地址开始，尽可能交替使用 IPv6 和 IPv4，并保留各地址族内部的顺序。最多同时尝试两个地址，通常间隔 50 毫秒。一次失败后可立即尝试下一地址。指定非零源端口时按顺序连接。在运行中的调度器内，不限时的同步调用也按顺序连接。
+
+\pnum TCP 建连的超时包括名称解析和全部连接尝试。异步调用还可传入取消令牌。超时或取消会结束当前调用的等待，并撤销其尚未完成的连接。同一事件循环中对同一主机的并发查询可以共享尚未完成的系统解析任务。单个调用退出不会取消该任务。
+
+\pnum TCP 的 \code{read\_some\_async} 与 \code{write\_some\_async} 接受单调时钟截止时间或相对超时，以及可选的取消令牌。空范围立即完成。传输取得进展时报告字节数。尚未传输时，超时或取消会释放缓冲区与对应方向的占用，并抛出 \code{async\_error.timeout} 或 \code{async\_error.cancelled}。外层 \code{wait\_for} 只限制等待时间。Windows 上限时或可取消操作期间，应避免在同一套接字上同步传输。
+\end{draftclause}
+
+\begin{draftclause}{TCP 控制与传输}{lib.network.tcp.transfer}
+\pnum \code{statistics()} 读取内核快照。最大报文段大小和拥塞窗口以字节计，交付速率以字节每秒计。不可用的可选计数器为空。保活空闲时间和间隔取正整数秒，探测次数为正。启用探测须设置 \code{keep\_alive}。
+
+\pnum 监听器可以请求启用 Fast Open。\code{tcp\_connect\_fast\_open} 只提交一次允许重放的非空数据前缀。主机决定是否在握手期间发送。结果记录套接字已接受的字节数。发送余下部分前须检查套接字错误。标准库不自动重试。
+
+\pnum \code{read\_vectored} 和 \code{write\_vectored} 按实参顺序传输数据前缀，每次至多提交 16 个非空跨度及 2147483647 字节。可写范围不得重叠。\code{send\_file} 接受路径或现有映射、偏移量和可选的字节数。传输期间须保持文件大小稳定。传入映射时包含私有修改。三种操作在传输出错时也报告进度。
+\end{draftclause}
+
+\begin{draftclause}{数据报批量传输与元数据}{lib.network.udp.batch}
+\pnum \code{send\_batch} 报告报文列表中已完成的前缀。非空的 \code{receive\_batch} 等待首个报文，随后将当前可用的报文依次写入互不重叠的缓冲区。零长度数据报也占一项。结果保留进度并逐报文报告截断情况。同一套接字上的接收操作须串行执行。
+
+\pnum 在支持分段的 Linux 和 Windows 套接字上，\code{segment\_size} 指定每段 UDP 载荷的字节数。零关闭分段。时间戳和丢包计数功能不可用或被拒绝时，启用操作返回假。可选接收元数据包括 macOS 和 Linux 的系统时间、Windows 的原生时钟计数，以及 Linux 上套接字累计的 32 位回绕丢包计数。
+\end{draftclause}
+
+\begin{draftclause}{DNS 记录与传输}{lib.network.dns.records}
+\pnum \code{dns.query} 按顺序查询配置的服务器，或使用指定的数值服务器地址。UDP 回复截断时改用 TCP 重试，重试不计入 UDP 超时。\code{dns\_packet} 保留全部四个区段，可解码 A、AAAA、CNAME、MX、TXT、SRV、PTR、NS、SOA、HTTPS、SVCB 和 CAA。编码时按类型重建 IN 字段，不使用名称压缩。不透明数据不得包含压缩指针。
+
+\pnum \code{dns\_client} 可选择 UDP、经身份验证的 TLS 或 HTTPS POST。每个事件循环单独使用客户端。相同的并发问题共享一次交换，各自独立解码结果。缓存容量默认为零。正容量按问题数限制缓存，按插入顺序淘汰。剩余生存期和 HTTP 新鲜度共同限制复用。失败、空答案和过期记录不入缓存。
+\end{draftclause}
+
+\begin{draftclause}{独立 QUIC 流}{lib.network.quic.streams}
+\pnum \code{quic.connect} 和 \code{connect\_async} 使用解析得到的首个地址，验证原始主机身份，并要求应用协议标识与 \code{quic.listen} 一致。标识长度为 1 至 255 字节。监听器和接受的连接共用一个 UDP 套接字和事件循环。流直接传输应用数据，不使用 HTTP 帧或早期数据。
+
+\pnum 双方均可在额度内开启双向流。写入将字节复制至发送队列。\code{shutdown\_write} 将 FIN 加入队列。\code{finish\_async} 等待确认。非空读取在收到流结束标志并读尽数据后返回零。流持有对连接的引用。显式关闭监听器会结束所有共享其套接字的连接。
+
+\pnum QUIC 等待接收数据、应用进展、取消，或丢包恢复、发送节奏、路径验证、空闲到期及关闭过程中最早的截止时间。没有待处理截止时间的监听器无需周期性唤醒。
+\end{draftclause}
+
+\begin{draftclause}{HTTP 请求诊断}{lib.network.trace}
+\pnum 返回完整响应的 GET 和发送操作可请求诊断记录。\code{response.trace} 默认为空。记录包括协议、复用情况、连接事件，以及至最终响应头和完成时的耗时。跳过或未单独观测的 DNS、建连和握手阶段耗时为空。QUIC 将建连计入握手。明文 HTTP 和明确指定 TCP 协议版本的请求将解析计入建连。
+\end{draftclause}
+
+\begin{draftclause}{本地字节流}{lib.network.local}
+\pnum \code{pipe()} 创建读端和写端。\code{socket\_pair()} 创建两个可分别关闭写入方向的双向端点。最后一个引用释放时关闭端点。非空读取在无错误且返回零字节时表示输入结束。
+
+\pnum \code{local.listen} 和 \code{local.connect} 在 macOS 和 Linux 上使用可信目录中的 Unix 域套接字路径，在 Windows 上使用本地命名管道。监听器一次接受一个连接。等待 \code{accept\_async} 超时后，接受操作仍在进行。已接受的套接字可比监听器存活更久。\code{peer\_credentials()} 对不可用的身份标识返回空值。
 \end{draftclause}
 
 \input{chapters/generated/network}

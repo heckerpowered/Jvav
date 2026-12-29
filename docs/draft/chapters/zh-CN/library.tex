@@ -82,7 +82,9 @@ struct point(val x: int, val y: int) {
 
 \pnum 对可迭代对象，\code{for (x in source)} 只求值一次 \code{source} 并调用一次 \code{iterator()}。迭代操作采用普通成员调用的查找规则，包括符合条件的自由函数。每次先调用 \code{has\_next()}，若为假则结束。否则调用一次 \code{next()}，将结果绑定为本轮只读变量 x，再执行循环体。\code{continue} 返回条件检查，\code{break} 结束循环。
 
-\pnum 接口默认方法可声明一个 \code{inline} 单参数回调。尾随块由一个表达式组成。用 \code{it} 或箭头前的显式名字引用实参。回调同步借用调用方变量，只能直接调用，不能保存或返回。返回类型为 \code{void} 时丢弃表达式结果。
+\pnum 接口默认方法可声明一个 \code{inline} 单参数回调。实参可以是尾随块或括号内的闭包表达式。用 \code{it} 或箭头前的显式名字引用元素。回调同步借用调用方变量，只能直接调用，不能保存或返回。
+
+\pnum 回调体是独立的语句作用域，可包含局部声明、分支、循环和嵌套闭包。\code{return} 只结束本次回调。返回类型为 \code{void} 的回调允许空块并丢弃末尾表达式的结果。需要值时，每条正常结束的路径都须通过显式返回或末尾表达式提供结果。
 
 \pnum \code{iterable<T>} 的默认方法 \code{map} 和 \code{filter} 立即按遍历顺序产生使用默认分配器的新向量。前者收集每次变换的结果，后者保留谓词为真的原值。若源满足 \code{sized}，\code{map} 先按 \code{size()} 预留空间。\code{for\_each} 对每个元素执行一次操作。空序列不执行回调。异常终止遍历并向调用方传播。
 
@@ -242,7 +244,15 @@ fun main(): int {
 
 \pnum \code{std.math} 中的 \code{integer\_number} 包括受支持的有符号和无符号整数，不含字符类型。\code{number} 还包括 \code{float} 和 \code{double}。自由函数和对应扩展函数遵循相同的规则。
 
-\pnum \code{min} 和 \code{max} 分别取较小和较大的数。\code{clamp} 将值限制在两端点形成的闭区间内，端点可按任意顺序给出。结果类型按返回类型推导规则取实参的公共类型。
+\pnum \code{min} 和 \code{max} 分别取较小和较大的数。两数相等或比较无序时，两者都返回第二个实参。这两个函数和下文三个以 \code{coerce\_} 开头的函数均返回各输入值（含区间端点）的公共数值类型（\clause{expr.call}）。
+
+\pnum 若 $x<a$，\code{x.coerce\_at\_least(a)} 返回 \code{a}。若 $x>b$，\code{x.coerce\_at\_most(b)} 返回 \code{b}。各自的条件不成立时，均返回 \code{x}。
+
+\pnum 在实参列表（\clause{expr.args}）中，\code{a..b} 通过 \code{range\_to} 构造 \code{closed\_interval<T>}，其中 \code{T} 是两个端点的公共数值类型。\code{x.coerce\_in(a..b)} 和 \code{x.coerce\_in(a, b)} 都先以 \code{min(a, b)} 为下限，再以 \code{max(a, b)} 为上限。闭区间包含两个端点，端点顺序不限。
+
+\pnum 对于整数端点，\code{a..<b} 通过 \code{range\_until} 构造 \code{half\_open\_interval<T>}，其中 \code{T} 是两个端点的公共整数类型。对这种区间，\code{coerce\_in} 只接受整数值。若 $a \geq b$，则抛出 \code{interval\_error.empty}。否则下限为 $a$，上限为 $b-1$。
+
+\example{设 \code{x = 12}，则 \code{x.coerce\_in(10..0)} 和 \code{coerce\_in(x, 0, 10)} 都返回 10，\code{x.coerce\_in(0..<10)} 返回 9。}
 
 \pnum 对于 $N$ 位整数，\code{abs} 在取负前拓宽到 $2N$ 位，保留符号性。\code{gcd} 和 \code{lcm} 对两个整数取非负结果，以实参的公共整数类型为基础，按同一规则拓宽。目标须支持结果位宽。两个零的最大公约数为零，任一实参为零时最小公倍数为零。对浮点实参，\code{abs} 保留其类型。
 
@@ -253,6 +263,7 @@ fun main(): int {
 \pnum \code{floor\_div} 将整数商向负无穷取整，\code{ceil\_div} 向正无穷取整。除数 $b$ 非零时，\code{floor\_mod} 返回 $a-b\lfloor a/b\rfloor$，非零结果与 $b$ 同号。三个函数均采用公共整数类型，溢出和除零遵循 \clause{expr.integer}。
 
 \example{实参为 $-7$ 和 $3$ 时，向下取整的商为 $-3$，向上取整的商为 $-2$，向下取整除法的余数为 $2$。}
+\clausebreak
 
 \pnum \code{is\_even}、\code{is\_odd} 和 \code{is\_square} 分别判断整数是否为偶数、奇数和完全平方数。零是偶数，也是完全平方数。
 
@@ -374,6 +385,14 @@ enum list {
 \end{lstlisting}
 
 \example{导入 \code{std.memory} 后该载荷具有有限大小。将尾部字段改为 \code{tail: list?} 仍会形成按值包含环。}
+\end{draftclause}
+
+\begin{draftclause}{文件映射与进程间共享}{lib.memory.mapping}
+\pnum 在 \code{std.memory.mapping} 中，\code{file\_view.open} 映射现有普通文件，不调整文件大小。默认只读。共享可写映射支持显式 \code{flush()}，失败时视图保持打开。写时复制的修改仅对当前映射可见。使用借用跨度期间须保持文件大小稳定并保留所有者。
+
+\pnum \code{shared\_memory.create} 以独占方式创建初始内容为零的区域。其他进程打开视图前须保留创建者。POSIX 上创建者释放时移除名称。Windows 使用会话本地名称。只读映射拒绝可写访问。各进程须同步存在冲突的访问。
+
+\pnum \code{std.concurrency.sync.named\_mutex} 在同一 Windows 会话内或有效用户和临时目录相同的 POSIX 进程间标识一把锁。POSIX 保留锁文件。守卫在离开作用域时释放锁。须在获取锁的线程上持有守卫，避免递归加锁和挂起。\code{try\_lock} 在锁被占用或超时时返回空值。Windows 通过守卫报告持锁者异常退出。POSIX 上该字段为空。
 \end{draftclause}
 
 \input{chapters/generated/memory}

@@ -25,6 +25,7 @@ constexpr fun int64.hexadecimal(): string
 \begin{lstlisting}[style=synopsis]
 namespace std.format.integer
 import std.memory
+import std.math.bit
 
 struct integer_format {
     val value: int64
@@ -34,10 +35,20 @@ fun bin(value: int64): integer_format
 fun oct(value: int64): integer_format
 fun dec(value: int64): integer_format
 fun hex(value: int64): integer_format
+
+struct integer_input<T> {
+    mut ref target: T
+    val base: int
+    integer_input(mut ref value: T, base: int)
+}
+fun bin<T>(mut ref value: T): integer_input<T>
+fun oct<T>(mut ref value: T): integer_input<T>
+fun dec<T>(mut ref value: T): integer_input<T>
+fun hex<T>(mut ref value: T): integer_input<T>
 inline fun formatted_size(item: integer_format): usize
 inline fun format_decimal(dst: span<byte>, value: uint32): usize
-unsafe fun format_part(dst: byte*, count: usize, item: integer_format, trailing: usize,
-    first: bool): bool
+unsafe inline fun format_part(dst: byte*, count: usize, item: integer_format,
+    trailing: usize, first: bool): bool
 inline fun format_into(dst: span<byte>, item: integer_format, trailing: usize,
     first: bool): bool
 fun int.bin(): integer_format
