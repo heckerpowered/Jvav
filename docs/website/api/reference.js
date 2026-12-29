@@ -110,7 +110,7 @@
       ['serialization.json', 'JSON', 'json json_reader json_value']
     ]],
     ['values', text('Numbers and time', '数值与时间'), [
-      ['math', text('Arithmetic', '算术运算'), 'abs clamp ceil_div gcd'],
+      ['math', text('Arithmetic', '算术运算'), 'abs coerce_at_least coerce_at_most coerce_in ceil_div gcd'],
       ['math.random', text('Random numbers', '随机数'), 'random_engine'],
       ['math.complex', text('Complex numbers', '复数'), 'complex norm'],
       ['time', text('Clocks and calendars', '时钟与日历'), 'duration instant calendar_date']

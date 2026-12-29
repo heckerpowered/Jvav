@@ -24,6 +24,7 @@ def expand(root, name):
 def inline(source):
     # Parse balanced macro arguments before escaping text. Listings bypass this parser.
     pos = 0
+
     def group():
         nonlocal pos
         parts = []
@@ -45,37 +46,41 @@ def inline(source):
                 pos += len(cmd)
                 if not cmd.isalpha():
                     parts.append(html.escape(cmd, quote=False))
-                elif cmd in ESCAPES:
+                    continue
+                if cmd in ESCAPES:
                     parts.append(ESCAPES[cmd])
+                    continue
+
+                if cmd == 'hyperref':
+                    end = source.index(']', pos)
+                    target = source[pos+1:end]
+                    pos = end + 1
+                if source[pos:pos+1] != '{':
+                    raise ValueError(source)
+                pos += 1
+                arg = group()
+
+                if cmd == 'clause':
+                    parts.append(f'<a href="?clause={arg}">[{arg}]</a>')
+                elif cmd == 'issue':
+                    parts.append(f'<a href="?issue={arg}">{arg}</a>')
+                elif cmd == 'ref':
+                    number = arg.split(':')[-1]
+                    parts.append(f'<a href="?chapter={number}">{number}</a>')
+                elif cmd == 'hyperref':
+                    ref = re.fullmatch(r'par:([a-z.]+):(\d+)', target)
+                    if not ref:
+                        raise ValueError(target)
+                    parts.append(f'<a href="?clause={ref[1]}#p{ref[2]}">{arg}</a>')
+                elif cmd == 'pmod':
+                    parts.append(' (mod ' + arg + ')')
                 else:
-                    if cmd == 'hyperref':
-                        end = source.index(']', pos)
-                        target = source[pos+1:end]
-                        pos = end + 1
-                    if source[pos:pos+1] != '{':
-                        raise ValueError(source)
-                    pos += 1
-                    arg = group()
-                    if cmd == 'clause':
-                        parts.append(f'<a href="?clause={arg}">[{arg}]</a>')
-                    elif cmd == 'issue':
-                        parts.append(f'<a href="?issue={arg}">{arg}</a>')
-                    elif cmd == 'ref':
-                        number = arg.split(':')[-1]
-                        parts.append(f'<a href="?chapter={number}">{number}</a>')
-                    elif cmd == 'hyperref':
-                        ref = re.fullmatch(r'par:([a-z.]+):(\d+)', target)
-                        if not ref:
-                            raise ValueError(target)
-                        parts.append(f'<a href="?clause={ref[1]}#p{ref[2]}">{arg}</a>')
-                    elif cmd == 'pmod':
-                        parts.append(' (mod ' + arg + ')')
-                    else:
-                        tag = cmd if cmd in ('sup', 'sub') else TAGS[cmd]
-                        parts.append(f'<{tag}>{arg}</{tag}>')
+                    tag = cmd if cmd in ('sup', 'sub') else TAGS[cmd]
+                    parts.append(f'<{tag}>{arg}</{tag}>')
             else:
                 parts.append(html.escape(c, quote=False))
         return ''.join(parts)
+
     return group()
 
 
@@ -114,8 +119,10 @@ def body(source, zh):
             issues.append(key)
             result.append(f'<p id="{key}"><a href="?issue={key}">{key}</a> <strong>{inline(title)}</strong>　{inline(question)}</p>')
         elif line.startswith((r'\example{', r'\note{')):
-            example = line.startswith(r'\example')
-            label = ('示例' if zh else 'Example') if example else ('注' if zh else 'Note')
+            if line.startswith(r'\example'):
+                label = '示例' if zh else 'Example'
+            else:
+                label = '注' if zh else 'Note'
             result.append('<p class="aside"><b>' + label + '</b> ' + inline(line[line.index('{')+1:-1]) + '</p>')
         elif line == r'\[':
             # The sparse update rule uses a two-case display.

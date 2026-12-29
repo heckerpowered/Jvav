@@ -21,6 +21,9 @@ def bundled_files(root):
             platforms = re.search(r'foreach\(platform IN ITEMS ([^)]+)\)', cmake)[1]
             for platform in platforms.split():
                 yield from sorted((library / 'system' / platform / 'headers').rglob('*.jvav'))
+        elif name == '${wasm_runtime}':
+            # Runtime support files have no public API.
+            continue
         elif '$' in name:
             raise ValueError(f'Unrecognized module group {name}')
         else:
@@ -36,7 +39,8 @@ BRACKETS = {'(': ')', '[': ']', '{': '}'}
 
 def join_comment(comment):
     lines = [re.sub(r'^\s*\* ?', '', line).strip() for line in comment[3:-2].splitlines()]
-    return '\n\n'.join(' '.join(p.splitlines()) for p in re.split(r'\n{2,}', '\n'.join(lines).strip()))
+    paragraphs = re.split(r'\n{2,}', '\n'.join(lines).strip())
+    return '\n\n'.join(' '.join(paragraph.splitlines()) for paragraph in paragraphs)
 
 
 class Source:
@@ -95,111 +99,123 @@ class Source:
         return [name, kind, signature, doc, self.file, self.lines[start], self.target]
 
     def members(self, owner, start, stop, enum=False):
-        for a, b in self.split_items(start, stop):
+        for member_start, member_end in self.split_items(start, stop):
             doc = ''
-            if self.tokens[a].startswith('/**'):
-                doc = join_comment(self.tokens[a])
-                a += 1
-                while a < b and self.tokens[a] == '\n':
-                    a += 1
-            if a >= b:
+            if self.tokens[member_start].startswith('/**'):
+                doc = join_comment(self.tokens[member_start])
+                member_start += 1
+                while member_start < member_end and self.tokens[member_start] == '\n':
+                    member_start += 1
+            if member_start >= member_end:
                 continue
-            signature = self.span(a, b)
+            signature = self.span(member_start, member_end)
             if enum:
-                yield self.record(owner + '.' + self.tokens[a], 'case', signature, doc, a)
+                yield self.record(owner + '.' + self.tokens[member_start], 'case', signature, doc, member_start)
             else:
                 field = re.match(r'(?:mut )?(?:val|var) (\w+)', signature)
                 if field:
-                    yield self.record(owner + '.' + field[1], 'field', signature, doc, a)
+                    yield self.record(owner + '.' + field[1], 'field', signature, doc, member_start)
 
     def declarations(self, start, stop, owner='', linkage=''):
-        t = self.tokens
+        tokens = self.tokens
         i = start
         doc = ''
         while i < stop:
-            if t[i] == '\n':
+            if tokens[i] == '\n':
                 i += 1
                 continue
-            if t[i].startswith('/**'):
-                doc = join_comment(t[i])
+            if tokens[i].startswith('/**'):
+                doc = join_comment(tokens[i])
                 i += 1
                 continue
+
+            # Locate the header and skip nested delimiters before classifying the declaration.
             first = i
             body = args = keyword = assignment = None
-            generic = 0
+            generic_depth = 0
             while i < stop:
-                token = t[i]
+                token = tokens[i]
                 if token == '\n':
-                    if t[i-1] not in (',', '=', ':', '->', '&&', '||', '+', '|') and t[i+1] not in ('where', 'requires', 'ensures', '{'):
+                    if i == first + 3 and tokens[first:i] == ['[', 'primitive', ']'] and tokens[i+1] != 'namespace':
+                        i += 1
+                        continue
+                    if (tokens[i - 1] not in (',', '=', ':', '->', '&&', '||', '+', '|')
+                            and tokens[i + 1] not in ('where', 'requires', 'ensures', '{')):
                         break
                 elif token == '{':
                     if assignment is None:
                         body = i
                         break
                 elif token == '(' and args is None and assignment is None:
-                    if t[i-1] not in ('friend', 'instruction', 'alignas'):
+                    if tokens[i-1] not in ('friend', 'instruction', 'alignas'):
                         args = i
-                elif token in ('<', '>') and args is None and keyword is not None and t[keyword] != 'operator':
-                    generic = max(0, generic + (1 if token == '<' else -1))
-                elif token == '=' and assignment is None and not generic:
-                    if keyword is None or t[keyword] != 'operator' or args is not None:
+                elif token in ('<', '>') and args is None and keyword is not None and tokens[keyword] != 'operator':
+                    generic_depth = max(0, generic_depth + (1 if token == '<' else -1))
+                elif token == '=' and assignment is None and not generic_depth:
+                    if keyword is None or tokens[keyword] != 'operator' or args is not None:
                         assignment = i
                 elif token in KINDS and keyword is None and assignment is None:
                     keyword = i
-                    if token == 'concept' and t[i+1] == 'interface':
+                    if token == 'concept' and tokens[i+1] == 'interface':
                         keyword += 1
                 i = self.end.get(i, i) + 1
-            stop_header = i
+            header_end = i
             i = self.end[body] + 1 if body is not None else i + 1
             description, doc = doc, ''
-            if t[first] in ('namespace', 'import'):
+
+            if tokens[first] in ('namespace', 'import'):
                 continue
-            modifiers = t[first:keyword if keyword is not None else (args or stop_header)]
+            modifiers_end = keyword if keyword is not None else (args or header_end)
+            modifiers = tokens[first:modifiers_end]
             if any(word in modifiers for word in ('private', 'protected', 'internal')):
                 continue
-            if assignment is not None and t[assignment + 1] == 'delete':
+            if assignment is not None and tokens[assignment + 1] == 'delete':
                 continue
-            if keyword is None and body is not None and t[first] == 'extern':
+
+            if keyword is None and body is not None and tokens[first] == 'extern':
                 yield from self.declarations(body + 1, self.end[body], owner, self.span(first, body) + ' ')
                 continue
             if keyword is None:
-                if not owner or args is None or t[args-1] != owner.split('.')[-1]:
+                if not owner or args is None or tokens[args-1] != owner.split('.')[-1]:
                     continue
-                kind, name = 'constructor', t[args-1]
+                kind, name = 'constructor', tokens[args-1]
                 if '~' in modifiers:
                     kind, name = 'destructor', '~' + name
-                stop_header = self.end[args] + 1
+                header_end = self.end[args] + 1
             else:
-                kind = t[keyword]
+                kind = tokens[keyword]
                 index = keyword + 1
-                if kind == 'instruction' and t[index] == '(':
+                if kind == 'instruction' and tokens[index] == '(':
                     index = self.end[index] + 1
                 if kind == 'operator':
-                    if t[index] == '(' and t[index+1] == ')':
+                    if tokens[index] == '(' and tokens[index+1] == ')':
                         args = index + 2
-                    name = ('operator ' + self.span(index, args or stop_header)).rstrip()
+                    name = ('operator ' + self.span(index, args or header_end)).rstrip()
                 elif kind in ('fun', 'val', 'var', 'ref'):
-                    name = t[index]
-                    for j in range(index + 1, args or stop_header):
-                        if t[j] in (':', '=', 'where', 'get', 'set'):
+                    name = tokens[index]
+                    for j in range(index + 1, args or header_end):
+                        if tokens[j] in (':', '=', 'where', 'get', 'set'):
                             break
-                        if t[j] == '.' and re.fullmatch(r'\w+', t[j+1]):
-                            name += '.' + t[j+1]
+                        if tokens[j] == '.' and re.fullmatch(r'\w+', tokens[j+1]):
+                            name += '.' + tokens[j+1]
                 else:
-                    name = t[index]
+                    name = tokens[index]
+
             if name.startswith('__'):
                 continue
-            if assignment is not None and kind not in ('using', 'concept') and not (kind == 'val' and 'constexpr' in modifiers):
-                stop_header = assignment
+            keep_initializer = kind in ('using', 'concept') or (kind == 'val' and 'constexpr' in modifiers)
+            if assignment is not None and not keep_initializer:
+                header_end = assignment
             name = owner + '.' + name if owner else name
-            yield self.record(name, kind, linkage + self.span(first, stop_header), description, first)
+            yield self.record(name, kind, linkage + self.span(first, header_end), description, first)
+
             if kind in TYPES:
                 if args is not None:
                     yield from self.members(name, args + 1, self.end[args])
                 if body is not None:
                     end = self.end[body]
                     if kind == 'enum':
-                        yield from self.members(name, body + 1, end, True)
+                        yield from self.members(name, body + 1, end, enum=True)
                     else:
                         yield from self.declarations(body + 1, end, name)
 
@@ -218,8 +234,9 @@ def generate(root, output):
             continue
         records = modules.setdefault(match[1], [])
         for row in source.declarations(0, len(source.tokens)-2):
-            if row[3] in translations:
-                row.append(translations[row[3]])
+            documentation = row[3]
+            if documentation in translations:
+                row.append(translations[documentation])
             records.append(row)
     modules = {key: sorted(values, key=lambda r: r[0].casefold()) for key, values in sorted(modules.items()) if values}
     if not modules:
