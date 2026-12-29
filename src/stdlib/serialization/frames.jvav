@@ -166,12 +166,18 @@ class message_reader<T, Input>(private val input: frame_input<T, Input>, private
                 val n = bytes[cursor] as usize
                 if (n < 128 && n <= state.limits.max_bytes && n < size - cursor) {
                     state.check_time()
-                    // A record constructor may itself touch the input buffer.
-                    var snapshot: byte[128] = {}
                     val payload = bytes.subspan(cursor + 1, n)
-                    unsafe { copy_bytes(&snapshot[0], payload.data, n) }
                     source.cursor = cursor + 1 + n
-                    val value = binary.decode<T>(span<view byte>(snapshot).subspan(0, n), this.order, state.limits)
+                    constexpr val width = binary.primitive_input_width<T>()
+                    val value = if (width != 0 && n == width) {
+                        binary.decode<T>(payload, this.order, state.limits)
+                    } else {
+                        // Nested constructors may overwrite the input before
+                        // their enclosing record reads its remaining fields.
+                        var snapshot: byte[128] = {}
+                        unsafe { copy_bytes(&snapshot[0], payload.data, n) }
+                        binary.decode<T>(span<view byte>(snapshot).subspan(0, n), this.order, state.limits)
+                    }
                     state.check_time()
                     state.deadline = null
                     attempt.failed = false

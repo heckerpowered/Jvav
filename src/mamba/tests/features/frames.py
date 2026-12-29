@@ -200,3 +200,70 @@ async fun main(): awaitable<int> {
     return 0
 }
 """)
+
+    run(r"""
+import std.io
+import std.io.buffer
+import std.memory
+import std.serialization
+import std.serialization.binary
+import std.serialization.frames
+import std.concurrency.async
+
+val source = memory_buffer(32)
+var invocations = 0
+var position: usize = 0
+
+private fun overwrite() {
+    position = source.cursor
+    invocations += 1
+    val bytes = source.bytes
+    for (var i: usize = 0; i < bytes.length; i += 1) bytes[i] = 255
+}
+
+struct header {
+    val code: int
+    header(code: int) {
+        overwrite()
+        this.code = code
+    }
+}
+
+struct composite(val first: header, val last: int)
+struct flat {
+    val first: int
+    val last: int
+    flat(first: int, last: int) {
+        overwrite()
+        this.first = first
+        this.last = last
+    }
+}
+
+fun refill() {
+    source.clear()
+    val data: byte[9] = {8, 0, 0, 0, 3, 0, 0, 1, 2}
+    source.write(span<view byte>(data))
+}
+
+async fun main(): awaitable<int> {
+    refill()
+    val nested = frame_reader<composite>(source, endian.big).read()
+    if (nested.first.code != 3 || nested.last != 258 || position != 9 || invocations != 1) return 1
+    refill()
+    val pending = frame_reader<flat>(source, endian.big).read_async()
+    val a = await pending
+    val b = await pending
+    if (a.value.first != 3 || b.value.last != 258 || position != 9 || invocations != 2) return 2
+    refill()
+    val shallow = frame_reader<flat>(source, limits: decode_limits(max_depth: 0))
+    try { discard shallow.read(); return 3 } catch (binary_error.depth_limit) {}
+    if (source.cursor != 9 || invocations != 2) return 4
+    try { discard shallow.read(); return 5 } catch (frame_error.failed) {}
+    refill()
+    val limited = frame_reader<flat>(source, limits: decode_limits(max_elements: 1))
+    try { discard await limited.read_async(); return 6 } catch (binary_error.element_limit) {}
+    if (source.cursor != 9 || invocations != 2) return 7
+    return 0
+}
+""")
