@@ -105,14 +105,14 @@ class http_body_stream : input_stream {
         if (this.quic != null) {
             try {
                 val body = this.quic!!
-                if (!body.available()) h3_ready(body, false, false).join()
+                if (!body.available()) h3_ready(body, headers: false, collect: false).join()
                 return io_result(body.take(dst), 0)
             } catch (reason: network_error) { discard this.input.fail(reason) }
             catch { discard this.input.fail(network_error.read_failed) }
             return io_result(0, -1)
         }
         val peer = this.connection ?: return io_result(0, 0)
-        if (!receive_http(peer, this.input, false)) return io_result(0, -1)
+        if (!receive_http(peer, this.input, head: false)) return io_result(0, -1)
         val n = this.input.take_payload(dst)
         this.release_if_complete()
         return io_result(n, 0)
@@ -142,14 +142,14 @@ private async fun read_http_body(owner: http_body_stream, binary: h2_body?, quic
             catch { discard input.fail(network_error.read_failed) }
         } else if (quic != null) {
             try {
-                await h3_ready(quic!!, false, false)
+                await h3_ready(quic!!, headers: false, collect: false)
                 result = async_io_result(quic!!.take(data.writable.subspan(offset, count)), 0)
             } catch (reason: network_error) { discard input.fail(reason) }
             catch { discard input.fail(network_error.read_failed) }
         } else if (peer == null) result = async_io_result(0, 0)
         else {
             try {
-                if (await receive_http_async(peer!!, input, false)) {
+                if (await receive_http_async(peer!!, input, head: false)) {
                     result = async_io_result(input.take_payload(data.writable.subspan(offset, count)), 0)
                 }
             } catch { discard input.fail(network_error.read_failed) }
@@ -209,27 +209,25 @@ private fun stream_response(input: http_input, peer: http_connection, pool: http
 
 fun open_http_stream(target: http_url, request: http_request, options: tls_options?, limit: usize, pool: http_pool? = null): http_stream_response {
     if (request.method != "GET" || request.body.size() != 0) throw network_error.invalid_header
-    if (pool != null) {
-        val reply = exchange_h3(target, request, options, limit, pool, true, true).join()
-        if (reply.response != null) return h3_response_stream(reply.response!!, reply.body!!)
-    }
-    val peer = send_http_request(target, request, options, pool)
+    val reply = exchange_h3(target, request, options, limit, pool, blocking: true, streaming: true).join()
+    if (reply.response != null) return h3_response_stream(reply.response!!, reply.body!!)
+    val peer = send_http_request(target, request, options, pool, reply.tcp)
     if (peer.multiplex != null) return stream_h2(peer, target, request, limit).join()
     val input = http_input.for_connection(limit)
     input.start_stream()
-    if (!receive_http(peer, input, false, true)) throw input.error
+    if (!receive_http(peer, input, head: false, headers: true)) throw input.error
     return stream_response(input, peer, pool)
 }
 
 async fun open_http_stream_async(target: http_url, request: http_request, options: tls_options?, limit: usize, pool: http_pool? = null): awaitable<http_stream_response> {
     if (request.method != "GET" || request.body.size() != 0) throw network_error.invalid_header
-    val reply = await exchange_h3(target, request, options, limit, pool, false, true)
+    val reply = await exchange_h3(target, request, options, limit, pool, blocking: false, streaming: true)
     if (reply.response != null) return h3_response_stream(reply.response!!, reply.body!!)
-    val peer = await send_http_request_async(target, request, options, pool)
+    val peer = await send_http_request_async(target, request, options, pool, reply.tcp)
     if (peer.multiplex != null) return await stream_h2(peer, target, request, limit)
     val input = http_input.for_connection(limit)
     input.start_stream()
-    if (!await receive_http_async(peer, input, false, true)) throw input.error
+    if (!await receive_http_async(peer, input, head: false, headers: true)) throw input.error
     return stream_response(input, peer, pool)
 }
 

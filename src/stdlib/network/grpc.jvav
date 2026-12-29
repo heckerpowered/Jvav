@@ -19,8 +19,8 @@ private fun grpc_message(text: string_view): string {
     for (var i: usize = 0; i < text.size(); i += 1) {
         var ch = text.as_bytes()[i]
         if (ch == 37 && text.size() - i >= 3) {
-            val hi = hex_value(text[i + 1] as int)
-            val lo = hex_value(text[i + 2] as int)
+            val hi = hex_value(text.as_bytes()[i + 1] as int)
+            val lo = hex_value(text.as_bytes()[i + 2] as int)
             if (hi >= 0 && lo >= 0) {
                 ch = (hi * 16 + lo) as byte
                 i += 2
@@ -30,6 +30,57 @@ private fun grpc_message(text: string_view): string {
         end += 1
     }
     return (try? decode_utf8(bytes.bytes.subspan(0, end))) ?: string(text)
+}
+
+private fun skip_blanks(text: string_view, start: usize): usize {
+    var pos = start
+    while (pos < text.size() && is_blank(text[pos] as int)) pos += 1
+    return pos
+}
+
+private fun token_end(text: string_view, start: usize): usize {
+    var pos = start
+    while (pos < text.size() && http_token(text[pos] as int)) pos += 1
+    if (pos == start) throw network_error.invalid_response
+    return pos
+}
+
+// A quoted parameter may contain semicolons and escaped quotes.
+private fun parameter_end(text: string_view, start: usize): usize {
+    if (start >= text.size() || text[start] as int != 34) return token_end(text, start)
+    var pos = start + 1
+    while (pos < text.size()) {
+        if (text[pos] as int == 34) return pos + 1
+        if (text[pos] as int == 92) pos += 1
+        if (pos >= text.size()) throw network_error.invalid_response
+        val c = text[pos] as int
+        if ((c < 32 && c != 9) || c == 127) throw network_error.invalid_response
+        pos += 1
+    }
+    throw network_error.invalid_response
+}
+
+private fun check_content_type(text: string_view) {
+    val start = skip_blanks(text, 0)
+    val base: string_view = "application/grpc"
+    val end = start + base.size()
+    if (end > text.size() || !http_equal(text.slice(start, end), base)) throw network_error.invalid_response
+    var pos = end
+    var supported = true
+    if (pos < text.size() && text[pos] as int == 43) {
+        pos = token_end(text, end + 1)
+        supported = http_equal(text.slice(end + 1, pos), "proto")
+    }
+    pos = skip_blanks(text, pos)
+    while (pos < text.size()) {
+        if (text[pos] as int != 59) throw network_error.invalid_response
+        pos = skip_blanks(text, pos + 1)
+        if (pos >= text.size() || text[pos] as int == 59) continue
+        pos = token_end(text, pos)
+        if (pos >= text.size() || text[pos] as int != 61) throw network_error.invalid_response
+        pos = skip_blanks(text, parameter_end(text, pos + 1))
+    }
+    if (!supported) throw network_error.protocol_not_supported
 }
 
 /** Unary gRPC over HTTP/2. The application supplies serialized protobuf bytes. */
@@ -56,8 +107,7 @@ class grpc_client {
     /** Accepts a normal unary response or a trailers-only error response. */
     nodiscard static fun decode(response: http_response): grpc_response {
         if (response.status_code != 200) throw network_error.http_status
-        val content = response.header("content-type")
-        if (content != "application/grpc" && content != "application/grpc+proto") throw network_error.invalid_response
+        check_content_type(response.header("content-type"))
         val fields = response.trailers ?: response.headers
         val status = http_list_field(fields, "grpc-status")
         if (status.size() == 0 || status.size() > 2) throw network_error.invalid_response

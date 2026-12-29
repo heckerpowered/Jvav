@@ -1,0 +1,59 @@
+// jvav:target desktop
+namespace std.network
+
+import std.collections
+import std.time
+
+enum http_transport { tcp, quic }
+enum http_event_kind { started, connected, selected, failed, cancelled }
+
+/** A connection event in observation order. Elapsed time starts at request
+ * submission. The host is a numeric address when racing individual candidates. */
+class http_event(val elapsed: duration, val transport: http_transport, val host: string, val port: int, val kind: http_event_kind)
+
+/** Optional measurements for a collected response. Headers and total are
+ * elapsed times from submission. DNS, connect and handshake are individual
+ * intervals. A null interval was skipped or not measured separately.
+ * QUIC integrates transport setup into the handshake. Plain HTTP and
+ * forced TCP modes include host resolution in connect. */
+class http_trace(val protocol: http_protocol, val reused: bool, val dns: duration?, val connect: duration?, val handshake: duration?, val headers: duration, val total: duration, val events: vector<http_event>)
+
+// One recorder per traced exchange, never retained by the connection pool.
+class http_trace_record {
+    val start: instant = instant.now()
+    val events: vector<http_event> = vector<http_event>()
+    mut var reused = false
+    mut var dns: duration? = null
+    mut var connect: duration? = null
+    mut var handshake: duration? = null
+    mut var headers: duration? = null
+
+    fun begin(transport: http_transport, host: string, port: int): http_trace_attempt {
+        val event = http_event(this.start.elapsed(), transport, host, port, http_event_kind.started)
+        this.events.push_back(event)
+        return http_trace_attempt(this, event)
+    }
+
+    fun finish(response: http_response, protocol: http_protocol): http_response {
+        response.trace = http_trace(protocol, this.reused, this.dns, this.connect, this.handshake, this.headers!!, this.start.elapsed(), this.events)
+        return response
+    }
+}
+
+// A TCP candidate can complete its connect before losing the TLS race.
+// Publish phase times only for the selected candidate.
+class http_trace_attempt(private val record: http_trace_record, private val first: http_event) {
+    private mut var connected: duration? = null
+
+    fun mark(kind: http_event_kind) {
+        val now = this.record.start.elapsed()
+        this.record.events.push_back(http_event(now, this.first.transport, this.first.host, this.first.port, kind))
+        if (kind == http_event_kind.connected) this.connected = now
+        if (kind != http_event_kind.selected) return
+        if (this.first.transport == http_transport.quic) this.record.handshake = now - this.first.elapsed
+        else {
+            this.record.connect = (this.connected ?: now) - this.first.elapsed
+            if (this.connected != null) this.record.handshake = now - this.connected!!
+        }
+    }
+}

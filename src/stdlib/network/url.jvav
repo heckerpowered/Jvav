@@ -2,7 +2,10 @@
 namespace std.network
 
 import std.io
+import std.format.integer
+import std.runtime
 import std.memory
+import std.memory.buffer
 import std.detail.string_storage
 import std.text.ascii
 import std.network.hostname
@@ -14,7 +17,7 @@ fun format_url(base: http_url): string = (base.secure ? "https://" : "http://") 
 private inline fun unreserved(b: char8): bool = is_alnum(b as int) || b == '-' || b == '.' || b == '_' || b == '~'
 
 // Each escaped UTF-8 byte expands to exactly three ASCII characters.
-private fun encode_component<T>(text: view T): string {
+private inline fun escaped_size(text: string_view): usize {
     var length = text.size()
     for (var i: usize = 0; i < text.size(); i += 1) {
         if (!unreserved(text[i])) {
@@ -22,78 +25,133 @@ private fun encode_component<T>(text: view T): string {
             length += 2
         }
     }
-    if (length == text.size()) {
-        if constexpr (typeof(T) == typeof(string)) return text
-        else return string(text)
-    }
-    val digits: string_view = "0123456789ABCDEF"
-    var result = ""
-    unsafe {
-        val out = span<byte>(allocate_string_storage(length, &result), length)
-        var pos: usize = 0
-        for (var i: usize = 0; i < text.size(); i += 1) {
-            val b = text[i]
-            if (unreserved(b)) {
-                out[pos] = b
-                pos += 1
-            } else {
-                out[pos] = '%'
-                out[pos + 1] = digits[(b >> 4) as usize]
-                out[pos + 2] = digits[(b & 15) as usize]
-                pos += 3
-            }
-        }
-    }
-    return result
+    return length
 }
 
-private fun segment<T>(text: view T): string {
-    if (text == ".") return "%2E"
-    if (text == "..") return "%2E%2E"
-    return encode_component(text)
+private inline fun write_escaped(out: span<byte>, text: string_view) {
+    val digits: string_view = "0123456789ABCDEF"
+    var pos: usize = 0
+    for (var i: usize = 0; i < text.size(); i += 1) {
+        val b = text[i]
+        if (unreserved(b)) {
+            out[pos] = b
+            pos += 1
+        } else {
+            out[pos] = '%'
+            out[pos + 1] = digits[(b >> 4) as usize]
+            out[pos + 2] = digits[(b & 15) as usize]
+            pos += 3
+        }
+    }
+}
+
+private inline fun copy_fragment(dst: span<byte>, text: string_view) {
+    if (text.size() != 0) unsafe {
+        copy_string_fragment(dst.subspan(0, text.size()).data, text.as_bytes().data, text.size())
+    }
 }
 
 /** Each path argument contributes one segment. Query entries preserve insertion order. */
 class url_builder {
-    private val segments = string_buffer()
-    private val parameters = string_buffer()
-    private mut var has_query = false
-    private mut var has_path = false
+    // Path and query entries may arrive in any order. Keep their initialized
+    // prefixes separate until the final target size is known.
+    private mut var short_path: byte[32] = {}
+    private mut var short_query: byte[32] = {}
+    private mut var segments: byte[]? = null
+    private mut var parameters: byte[]? = null
+    private mut var path_size: usize = 0
+    private mut var query_size: usize = 0
 
-    private inline fun append_segment<T>(item: view T) {
-        if constexpr (typeof(T).kind == "integer") discard this.segments.print("/", item)
-        else if constexpr (typeof(T) == typeof(string)) discard this.segments.print("/", segment(item))
-        else discard this.segments.print("/", segment(format(item)))
+    private fun reserve_target(path: bool, used: usize, size: usize): byte[] {
+        val current = path ? this.segments : this.parameters
+        val capacity = current?.size() ?: this.short_path.length
+        if (size <= capacity) return current!!
+        var n = capacity
+        if (n <= usize.max_value / 2) n *= 2
+        if (n < size) n = size
+        val next = byte[](n)
+        if (used != 0) {
+            if (current != null) next.put(0, current!!.bytes.subspan(0, used))
+            else if (path) next.put(0, span<view byte>(this.short_path).subspan(0, used))
+            else next.put(0, span<view byte>(this.short_query).subspan(0, used))
+        }
+        if (path) this.segments = next
+        else this.parameters = next
+        return next
+    }
+
+    private inline fun write_target<T>(prefix: char8, key: string_view, value: view T) {
+        val path = prefix == '/'
+        val used = path ? this.path_size : this.query_size
+        val name_size = path ? 0 as usize : escaped_size(key)
+        var length: usize = 0
+        var escape_dot = false
+        if constexpr (typeof(T) == typeof(int)) length = formatted_size(dec(value))
+        else {
+            escape_dot = path && (value == "." || value == "..")
+            length = escape_dot ? value.size() * 3 : escaped_size(value)
+        }
+        val overhead: usize = path ? 1 : 2
+        if (used > usize.max_value - overhead || name_size > usize.max_value - overhead - used) string_size_overflow()
+        val start = used + overhead + name_size
+        if (length > usize.max_value - start) string_size_overflow()
+        val owner: byte[]? = start + length <= this.short_path.length ? null : this.reserve_target(path, used, start + length)
+        val out = owner != null ? owner!!.writable : (path ? span<byte>(this.short_path) : span<byte>(this.short_query))
+        out[used] = prefix
+        if (!path) {
+            write_escaped(out.subspan(used + 1, name_size), key)
+            out[start - 1] = '='
+        }
+        val dest = out.subspan(start, length)
+        if constexpr (typeof(T) == typeof(int)) {
+            if (!format_into(dest, dec(value), 0, true)) fastfail()
+        } else if (escape_dot) copy_fragment(dest, length == 3 ? "%2E" : "%2E%2E")
+        else if (length == value.size()) copy_fragment(dest, value)
+        else write_escaped(dest, value)
+        if (path) this.path_size = start + length
+        else this.query_size = start + length
+    }
+
+    private inline fun add_segment<T>(value: view T) {
+        if constexpr (typeof(T) == typeof(int) || typeof(T) == typeof(string)) this.write_target('/', "", value)
+        else this.write_target('/', "", format(value))
     }
 
     fun path<Parts...>(parts: Parts...) {
-        for (part in parts) {
-            this.append_segment(part)
-            this.has_path = true
-        }
+        for (part in parts) this.add_segment(part)
     }
 
     fun query<T>(name: string_view, value: T) {
-        val prefix = this.has_query ? "&" : "?"
-        val key = encode_component(name)
-        if constexpr (typeof(T).kind == "integer") discard this.parameters.print(prefix, key, "=", value)
-        else if constexpr (typeof(T) == typeof(string)) discard this.parameters.print(prefix, key, "=", encode_component(value))
-        else discard this.parameters.print(prefix, key, "=", encode_component(format(value)))
-        this.has_query = true
+        val prefix: char8 = query_size == 0 ? '?' : '&'
+        if constexpr (typeof(T) == typeof(int) || typeof(T) == typeof(string)) this.write_target(prefix, name, value)
+        else {
+            // A custom formatter may reenter the builder or modify the source of the key.
+            val stable = string(name)
+            this.write_target(prefix, stable, format(value))
+        }
     }
 
     friend(make_target) private fun finish(): string {
-        if (!this.has_path) discard this.segments.print("/")
-        return this.segments.take() + this.parameters.take()
+        if (path_size == 0) this.add_segment("")
+        if (path_size > 8192 || query_size > 8192 - path_size) throw network_error.invalid_url
+        var result = ""
+        unsafe {
+            val out = allocate_string_storage(path_size + query_size, &result)
+            if (path_size <= short_path.length) copy_string_fragment(out, &short_path[0], path_size)
+            else copy_string_fragment(out, segments!!.bytes.data, path_size)
+            if (query_size != 0) {
+                if (query_size <= short_query.length) copy_string_fragment(out + path_size, &short_query[0], query_size)
+                else copy_string_fragment(out + path_size, parameters!!.bytes.data, query_size)
+            }
+        }
+        return result
     }
 }
 
 fun make_target(build: url_builder.() -> void): string {
     val builder = url_builder()
     builder.build()
-    val target = builder.finish()
-    if (target.size() > 8192) throw network_error.invalid_url
-    return target
+    return builder.finish()
 }
 
 fun url_host(host: string_view): string {
@@ -116,8 +174,24 @@ fun append_segment(base: http_url, part: string_view): http_url {
     val target = base.target
     var i: usize = 0
     while (i < target.size() && target[i] != '?') i += 1
-    val path = target.slice(0, i == 1 ? 0 : i)
-    val next = path + "/" + segment(part) + target.slice(i, target.size())
-    if (next.size() > 8192) throw network_error.invalid_url
+    // Keep the query verbatim. Encode only the new segment and fill all
+    // three parts in one allocation, including a possible empty segment.
+    val before = i == 1 ? 0 as usize : i
+    val after = target.size() - i
+    val dot = part == "." || part == ".."
+    val length = dot ? part.size() * 3 : escaped_size(part)
+    if (length >= 8192 || before + after > 8191 - length) throw network_error.invalid_url
+    val size = before + 1 + length + after
+    var next = ""
+    unsafe {
+        val out = span<byte>(allocate_string_storage(size, &next), size)
+        copy_fragment(out, target.slice(0, before))
+        out[before] = '/'
+        val dest = out.subspan(before + 1, length)
+        if (dot) copy_fragment(dest, length == 3 ? "%2E" : "%2E%2E")
+        else if (length == part.size()) copy_fragment(dest, part)
+        else write_escaped(dest, part)
+        copy_fragment(out.subspan(size - after, after), target.slice(i, target.size()))
+    }
     return http_url(base.secure, base.host, base.port, base.authority, next)
 }

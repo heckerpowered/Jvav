@@ -6,6 +6,7 @@ import std.text.ascii
 import std.text.encoding
 import std.cryptography
 import std.memory
+import std.math.bit
 import std.memory.buffer
 import std.network.wire
 import std.network.tcp
@@ -20,6 +21,8 @@ class http_response {
     val status_line: string
     /** Final HTTP/2 field block on a collected response, separate from the initial headers. */
     mut var trailers: byte[]? = null
+    /** Present only for an exchange submitted with trace enabled. */
+    mut var trace: http_trace? = null
 
     nodiscard fun trailer(name: string_view): string {
         val fields = this.trailers ?: return ""
@@ -51,8 +54,7 @@ private inline fun find_http_field(data: span<view uint8>, name: string_view, li
         // stops the scan before the next line, even in a truncated block.
         val split = field_split(data.subspan(start, data.length - start))
         if (split == 0) break
-        var end = start + split + 1
-        while (end < data.length && data[end] != 13) end += 1
+        val end = field_end(data, start + split + 1)
         if (http_field_matches(data.subspan(start, split), name)) {
             val line = data.subspan(start, end - start)
             val value = field_value(line, split)
@@ -86,6 +88,26 @@ fun http_field_text(data: span<view byte>): string {
         n += 1
     }
     return decode_utf8(encoded.bytes.subspan(0, n))
+}
+
+// The subtraction may flag additional bytes after the first CR. On
+// little-endian targets the lowest set bit still identifies that CR.
+private inline fun field_end(data: span<view byte>, begin: usize): usize {
+    var i = begin
+    val order: uint16[1] = { 1 }
+    if (begin <= data.length) unsafe {
+        while (data.length - i >= 8) {
+            val delta = read_unaligned<uint64>(data.data + i) ^ 0x0d0d0d0d0d0d0d0d
+            val hits = (delta - 0x0101010101010101) & ~delta & 0x8080808080808080
+            if (hits != 0) {
+                if (*(&order[0] as view void* as view byte*) != 0) return i + (count_trailing_zeros(hits) >> 3) as usize
+                break
+            }
+            i += 8
+        }
+    }
+    while (i < data.length && data[i] != 13) i += 1
+    return i
 }
 
 private fun field_split(line: span<view uint8>): usize {
@@ -178,6 +200,7 @@ class http_input {
         return n
     }
 
+    private mut var trace: http_trace_record? = null
     private mut var phase = http_phase.status_line
     private mut var incoming: request_head? = null
 
@@ -207,10 +230,11 @@ class http_input {
     private mut var extended_line: byte[]? = null
     private mut var extended_fields: byte[]? = null
 
-    friend(http_job, exchange_async, http_body_stream, receive_request, open_http_stream, open_http_stream_async) private static fun for_connection(limit: usize): http_input {
+    friend(http_job, exchange_async, http_body_stream, receive_request, open_http_stream, open_http_stream_async) private static fun for_connection(limit: usize, trace: http_trace_record? = null): http_input {
         val empty = byte[](0)
         val input = http_input(network_error.none, empty, empty, 0, 0, byte[](256), 65536, byte[](512), 0, 0, ~(0 as usize), false, network_buffer.create(limit))
         input.compact = true
+        input.trace = trace
         return input
     }
 
@@ -354,6 +378,7 @@ class http_input {
         }
         if (this.chunked && this.legacy) return false
         if ((this.status < 200 || this.status == 204) && (this.chunked || this.length != ~(0 as usize))) return false
+        if (this.status >= 200 && this.trace != null) this.trace!!.headers = this.trace!!.start.elapsed()
         if (this.status < 200) this.phase = http_phase.status_line
         else if (head || this.status == 204 || this.status == 304) this.phase = http_phase.complete
         else if (this.chunked) this.phase = http_phase.chunk_size

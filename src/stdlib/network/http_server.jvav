@@ -5,6 +5,7 @@ import std.collections
 import std.concurrency.async
 import std.cryptography
 import std.io
+import std.detail.string_storage
 import std.memory
 import std.memory.buffer
 import std.network.tcp
@@ -14,6 +15,7 @@ import std.network.tcp.events
 import std.text
 import std.text.ascii
 import std.text.encoding
+import std.text.utf8
 
 enum http_server_error { invalid_route, invalid_limit, already_started }
 
@@ -29,33 +31,60 @@ class request_head {
     fun start(line: span<view uint8>): bool {
         // A malformed cleartext connection preface has no HTTP version to
         // respond in. Never send HTTP/1 bytes until the version is known.
-        this.version_known = line.length >= 9 && http_field_matches(line.subspan(line.length - 9, 6), " HTTP/")
+        val supported = line.length >= 9 && wire_equal(line.subspan(line.length - 9, 9), " HTTP/1.1".as_bytes())
+        this.version_known = supported || (line.length >= 9 && http_field_matches(line.subspan(line.length - 9, 6), " HTTP/"))
+        // Include the space in every comparison. An extension such as GETX
+        // must pass through the token scanner and retain its original spelling.
         var i: usize = 0
-        while (i < line.length && line[i] != 32) {
-            if (!http_token(line[i] as int)) return false
+        if (line.length >= 4 && wire_equal(line.subspan(0, 4), "GET ".as_bytes())) {
+            this.method = "GET"
+            i = 4
+        } else if (line.length >= 5 && wire_equal(line.subspan(0, 5), "POST ".as_bytes())) {
+            this.method = "POST"
+            i = 5
+        } else if (line.length >= 4 && wire_equal(line.subspan(0, 4), "PUT ".as_bytes())) {
+            this.method = "PUT"
+            i = 4
+        } else if (line.length >= 5 && wire_equal(line.subspan(0, 5), "HEAD ".as_bytes())) {
+            this.method = "HEAD"
+            i = 5
+        } else if (line.length >= 6 && wire_equal(line.subspan(0, 6), "PATCH ".as_bytes())) {
+            this.method = "PATCH"
+            i = 6
+        } else if (line.length >= 7 && wire_equal(line.subspan(0, 7), "DELETE ".as_bytes())) {
+            this.method = "DELETE"
+            i = 7
+        } else if (line.length >= 8 && wire_equal(line.subspan(0, 8), "OPTIONS ".as_bytes())) {
+            this.method = "OPTIONS"
+            i = 8
+        } else {
+            while (i < line.length && line[i] != 32) {
+                if (!http_token(line[i] as int)) return false
+                i += 1
+            }
+            if (i == 0 || i == line.length) return false
+            this.method = unsafe copy_valid_utf8(line.subspan(0, i))
             i += 1
         }
-        if (i == 0 || i == line.length) return false
-        this.method = decode_utf8(line.subspan(0, i))
-        i += 1
         val begin = i
-        if (i >= line.length || line[i] != 47) return false
-        while (i < line.length && line[i] != 32) i += 1
-        if (line.length - i != 9) return false
-        val version = line.subspan(i, 9)
-        if (!wire_equal(version, " HTTP/1.1".as_bytes())) {
-            // Direct callers can supply non-ASCII input. Keep the UTF-8
-            // diagnostic that decoding the complete version produced.
-            discard decode_utf8(version)
+        if (begin >= line.length || line[begin] != 47) return false
+        if (line.length - begin <= 9) return false
+        val end = line.length - 9
+        if (line[end] != 32) return false
+        val remaining = line.subspan(begin, end - begin)
+        val split = supported ? http_url.target_query_start(remaining) : usize.max_value
+        if (split == usize.max_value) {
+            // Reject misplaced separators before trying to
+            // decode the version or diagnosing malformed UTF-8.
+            for (b in remaining) if (b == 32) return false
+            if (!supported) discard decode_utf8(line.subspan(end, 9))
+            else if (!is_valid_utf8(remaining)) throw encoding_error.invalid_unicode
             return false
         }
-        val target = decode_utf8(line.subspan(begin, i - begin))
-        if (!valid_request_target(target)) return false
-        val split = target.index_of("?")
-        if (split == target.size()) this.path = target
-        else {
-            this.path = string(target.slice(0, split))
-            this.query = string(target.slice(split + 1, target.size()))
+        // The target is ASCII and both offsets are byte boundaries.
+        unsafe {
+            this.path = copy_valid_utf8(remaining.subspan(0, split))
+            if (split != remaining.length) this.query = copy_valid_utf8(remaining.subspan(split + 1, remaining.length - split - 1))
         }
         return true
     }
@@ -155,36 +184,37 @@ class http_server {
     }
 
     private val state = http_server_state()
-    private mut var started = false
+    // Stopping before the first run also consumes the single start.
+    private mut var start_consumed = false
     val port: int get() = this.listener.port
 
     /** Allow single-use HTTP/3 tickets to carry early GET and HEAD requests.
      * Only enable this for replay-safe routes. The router runs after the
      * handshake completes. Call before run_async. Disabled by default. */
     fun enable_http3_early_data() {
-        if (this.started) throw http_server_error.already_started
+        if (this.start_consumed) throw http_server_error.already_started
         if (this.quic != null) this.quic!!.tickets.allow_early = true
     }
 
     /** Require QUIC clients to prove address reachability before allocating
      * connection state. Call before run_async. TCP listeners are unaffected. */
     fun require_quic_retry() {
-        if (this.started) throw http_server_error.already_started
+        if (this.start_consumed) throw http_server_error.already_started
         if (this.quic != null) this.quic!!.require_retry = true
     }
 
     fun run_async(configure: http_router.() -> void): awaitable<void> {
-        if (this.started) throw http_server_error.already_started
+        if (this.start_consumed) throw http_server_error.already_started
         val router = http_router()
         router.configure()
         return this.run_async(router)
     }
 
     fun run_async(router: http_router): awaitable<void> {
-        if (this.started) throw http_server_error.already_started
+        if (this.start_consumed) throw http_server_error.already_started
         if (this.capacity == 0) throw http_server_error.invalid_limit
         router.seal()
-        this.started = true
+        this.start_consumed = true
         return serve_http(this.state, this.listener, this.identity, this.capacity, router, this.quic)
     }
 
@@ -192,8 +222,8 @@ class http_server {
      * because completion includes the last response and all socket cleanup. */
     fun stop_async(): awaitable<void> {
         this.state.stop()
-        if (!this.started) {
-            this.started = true
+        if (!this.start_consumed) {
+            this.start_consumed = true
             if (this.quic != null) discard this.quic!!.socket.close()
             discard this.listener.close()
             this.state.drained.set()

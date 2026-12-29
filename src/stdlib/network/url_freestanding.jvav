@@ -3,6 +3,9 @@ namespace std.network
 
 import std.io
 
+// No host interface list is available on these targets.
+fun __named_zone(name: string_view): uint32 = 0
+
 /** URL values are available without a socket provider. */
 class http_url(val secure: bool, val host: string, val port: int, val authority: string, val target: string) {
     fun to_string(): string = format_url(this)

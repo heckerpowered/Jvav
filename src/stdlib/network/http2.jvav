@@ -903,8 +903,9 @@ private async fun h2_request(connection: http_connection, target: http_url, requ
     return stream
 }
 
-async fun collect_h2(connection: http_connection, target: http_url, request: http_request, limit: usize): awaitable<http_response> {
+async fun collect_h2(connection: http_connection, target: http_url, request: http_request, limit: usize, trace: http_trace_record? = null): awaitable<http_response> {
     val stream = await h2_request(connection, target, request, limit)
+    if (trace != null) trace.headers = trace.start.elapsed()
     val session = connection.multiplex!!
     if (session.blocking) {
         while (!stream.received_end && stream.error == network_error.none) await h2_receive(session)
@@ -914,6 +915,7 @@ async fun collect_h2(connection: http_connection, target: http_url, request: htt
     val line = "HTTP/2.0 " + fields.status + " " + http_reason(fields.code())
     val response = http_response(fields.code(), fields.regular.bytes(), stream.body.bytes(), line)
     response.trailers = stream.trailers
+    if (trace != null) return trace.finish(response, http_protocol.http2)
     return response
 }
 

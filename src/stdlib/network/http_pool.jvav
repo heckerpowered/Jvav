@@ -9,13 +9,15 @@ import std.concurrency.sync
 import std.cryptography
 import std.network.tcp
 import std.network.tcp.device
+import std.network.host.detail
 import std.network.wire
 import std.time
 import std.concurrency.thread
 
 // Never retain a request, its headers or its path in the idle cache.
-class http_origin(val host: string, val port: int, val authority: string, val policy: tls_options?) {
-    fun matches(target: http_url): bool = (this.policy != null) == target.secure &&
+class http_origin(val host: string, val port: int, val authority: string, val policy: tls_options?, val network: https_generation? = null) {
+    val current: bool get() = this.network == null || this.network!!.valid()
+    fun matches(target: http_url): bool = this.current && (this.policy != null) == target.secure &&
         this.port == target.port && http_equal(this.host, target.host) && http_equal(this.authority, target.authority)
 
     fun accepts(options: tls_options?): bool {
@@ -111,7 +113,7 @@ class http_pool(private val capacity: usize, private val timeout: duration, val 
         return null
     }
 
-    friend(send_http_request, send_http_request_async) private fun take(target: http_url, options: tls_options?, blocking: bool): http_connection? {
+    friend(send_http_request, send_http_request_async, exchange_h3) private fun take(target: http_url, options: tls_options?, blocking: bool): http_connection? {
         val shared = this.shared(target, options, blocking)
         if (shared != null) return shared
         while (true) {
@@ -180,7 +182,7 @@ fun connection_policy(options: tls_options?, pooled: bool): tls_options {
     return tls_options(roots, policy.group, policy.suite, policy.require_ml_dsa)
 }
 
-private fun http_protocols(pool: http_pool?): byte[] {
+fun http_protocols(pool: http_pool?): byte[] {
     if (pool != null && pool!!.protocol == http_protocol.http1) return hex_encoding.decode("08687474702f312e31")
     if (pool != null && pool!!.protocol == http_protocol.http2) return hex_encoding.decode("026832")
     return hex_encoding.decode("02683208687474702f312e31")
@@ -201,29 +203,42 @@ private fun negotiated_connection(socket: tcp_socket, stream: tls_stream?, origi
     return connection
 }
 
-private fun new_connection(target: http_url, options: tls_options?, pool: http_pool?): http_connection {
+private fun new_connection(target: http_url, options: tls_options?, pool: http_pool?, trace: http_trace_record?): http_connection {
     var policy: tls_options? = null
     if (target.secure) policy = connection_policy(options, pool != null)
+    val attempt = trace?.begin(http_transport.tcp, target.host, target.port)
     val socket = connect_tcp(target.host, target.port)
+    if (attempt != null && policy != null) attempt.mark(http_event_kind.connected)
     var stream: tls_stream? = null
     if (policy != null) stream = tls_client.start(socket, target.host, policy!!, http_protocols(pool))
+    if (attempt != null) attempt.mark(http_event_kind.selected)
     return negotiated_connection(socket, stream, http_origin(target.host, target.port, target.authority, policy), pool, true)
 }
 
-private async fun new_connection_async(target: http_url, options: tls_options?, pool: http_pool?): awaitable<http_connection> {
+private async fun new_connection_async(target: http_url, options: tls_options?, pool: http_pool?, trace: http_trace_record?): awaitable<http_connection> {
     var policy: tls_options? = null
     if (target.secure) policy = connection_policy(options, pool != null)
+    val attempt = trace?.begin(http_transport.tcp, target.host, target.port)
     val socket = await connect_tcp_async(target.host, target.port)
+    if (attempt != null && policy != null) attempt.mark(http_event_kind.connected)
     var stream: tls_stream? = null
     if (policy != null) stream = await tls_client.start_async(socket, target.host, policy!!, http_protocols(pool))
+    if (attempt != null) attempt.mark(http_event_kind.selected)
     return negotiated_connection(socket, stream, http_origin(target.host, target.port, target.authority, policy), pool, false)
 }
 
-fun send_http_request(target: http_url, request: http_request, options: tls_options?, pool: http_pool?): http_connection {
+// Publish HTTP/2 sessions only after an authenticated TLS handshake wins.
+fun selected_https(stream: tls_stream, origin: http_origin, pool: http_pool?, blocking: bool): http_connection =
+    negotiated_connection(stream.transport.socket, stream, origin, pool, blocking)
+
+fun send_http_request(target: http_url, request: http_request, options: tls_options?, pool: http_pool?, ready: http_connection? = null, trace: http_trace_record? = null): http_connection {
     val head = request.encode_target(target.authority, target.target, pool != null && pool!!.reusable)
-    var cached: http_connection? = null
-    if (pool != null) cached = pool.take(target, options, true)
-    val peer = cached ?: new_connection(target, options, pool)
+    var cached = ready
+    if (cached == null && pool != null) {
+        cached = pool.take(target, options, true)
+        if (cached != null && trace != null) trace.reused = true
+    }
+    val peer = cached ?: new_connection(target, options, pool, trace)
     if (peer.multiplex != null) return peer
     if (peer.tls != null) {
         peer.tls!!.write(head)
@@ -234,11 +249,14 @@ fun send_http_request(target: http_url, request: http_request, options: tls_opti
     return peer
 }
 
-async fun send_http_request_async(target: http_url, request: http_request, options: tls_options?, pool: http_pool?): awaitable<http_connection> {
+async fun send_http_request_async(target: http_url, request: http_request, options: tls_options?, pool: http_pool?, ready: http_connection? = null, trace: http_trace_record? = null): awaitable<http_connection> {
     val head = request.encode_target(target.authority, target.target, pool != null && pool!!.reusable)
-    var cached: http_connection? = null
-    if (pool != null) cached = pool.take(target, options, false)
-    if (cached == null) cached = await new_connection_async(target, options, pool)
+    var cached = ready
+    if (cached == null && pool != null) {
+        cached = pool.take(target, options, false)
+        if (cached != null && trace != null) trace.reused = true
+    }
+    if (cached == null) cached = await new_connection_async(target, options, pool, trace)
     val peer = cached!!
     if (peer.multiplex != null) return peer
     if (peer.tls != null) {

@@ -10,15 +10,20 @@ import std.memory
 import std.memory.buffer
 import std.network.udp
 import std.network.tcp
+import std.network.tcp.device
+import std.network.tcp.events
 import std.network.tls
 import std.network.wire
+import std.network.hostname
+import std.network.host.detail
+import std.network.worker
 import std.io
 import std.text
 import std.text.encoding
 import std.time
 
-/** HTTPS offers HTTP/2 and HTTP/1.1, then learns HTTP/3 from authenticated
- * Alt-Svc fields. Explicit modes never fall back to another version. */
+/** Automatic HTTPS discovers HTTP/3 from DNS HTTPS records or cached
+ * Alt-Svc advertisements. Explicit modes never fall back to another version. */
 enum http_protocol { automatic, http1, http2, http3 }
 
 fun listen_http(address: ip_address, port: int, capacity: usize): http_server =
@@ -54,9 +59,14 @@ class h3_watch {
     fun stop() { this.attached.store(0) }
 }
 
-class h3_cached(val origin: http_origin, val executor: uintptr, val connection: quic_connection) {
+class h3_cached(val origin: http_origin, val executor: uintptr, val connection: quic_connection, val discovered: bool = false) {
     val watch = h3_watch()
-    ~h3_cached() { this.watch.stop() }
+    ~h3_cached() {
+        this.watch.stop()
+        // The owner may retire an idle entry before its next QUIC timer.
+        // Foreign evictions can only mark the watch as detached.
+        if (this.executor == this_thread.id()) this.connection.socket.wake_reader()
+    }
 }
 
 // Only one request owns the ClientHello, any ticket, and any 0-RTT
@@ -65,6 +75,7 @@ class h3_opening(val origin: http_origin, val port: int) {
     val executor = this_thread.id()
     val done = async_event()
     mut var connection: quic_connection? = null
+    mut var tcp: http_connection? = null
     mut var error = network_error.none
 }
 
@@ -105,7 +116,7 @@ class h3_pool(private val capacity: usize, private val timeout: duration) {
     }
 
     fun learn(origin: http_origin, code: int, fields: byte[], used: int = 0) {
-        if (this.capacity == 0 || origin.policy == null) return
+        if (this.capacity == 0 || !origin.current || origin.policy == null) return
         if (code == 421) {
             if (used != 0) this.remove(origin, used)
             return
@@ -132,7 +143,7 @@ class h3_pool(private val capacity: usize, private val timeout: duration) {
     }
 
     fun update(origin: http_origin, value: string, seconds_old: int64) {
-        if (this.capacity == 0 || origin.policy == null || value.empty()) return
+        if (this.capacity == 0 || !origin.current || origin.policy == null || value.empty()) return
         val choice = h3_advertisement(origin.host, encode_utf8(value))
         try { choice.parse(seconds_old) }
         catch { return }
@@ -158,7 +169,7 @@ class h3_pool(private val capacity: usize, private val timeout: duration) {
             if (entry.executor != this_thread.id() || !entry.origin.matches(target) || !entry.origin.accepts(options)) continue
             val c = entry.connection
             val now = instant.now()
-            if (c.handshake_port == port && c.reusable(now) && (now - c.last < this.timeout || !c.pool_idle())) return c
+            if ((c.handshake_port == port || (port == 0 && entry.discovered)) && c.reusable(now) && (now - c.last < this.timeout || !c.pool_idle())) return c
         }
         return null
     }
@@ -172,9 +183,9 @@ class h3_pool(private val capacity: usize, private val timeout: duration) {
         return c
     }
 
-    fun add(origin: http_origin, c: quic_connection) {
+    fun add(origin: http_origin, c: quic_connection, discovered: bool = false) {
         if (this.capacity == 0) return
-        val entry = h3_cached(origin, this_thread.id(), c)
+        val entry = h3_cached(origin, this_thread.id(), c, discovered)
         // Timers resume on the event thread. Worker-owned connections
         // make progress in find() and during synchronous reads instead.
         if (entry.executor == h3_event_thread) discard watch_h3(c, entry.watch, this.timeout.nanoseconds)
@@ -198,16 +209,26 @@ class h3_pool(private val capacity: usize, private val timeout: duration) {
     }
 }
 
-private fun quic_receive(c: quic_connection, data: byte[], blocking: bool): bool {
+fun quic_receive(c: quic_connection, data: byte[], blocking: bool, limit: instant? = null): bool {
     val path = c.candidate
-    if (path != null && path!!.local != null && receive_on(c, data, false, path)) return true
-    return receive_on(c, data, blocking, null)
+    var timeout_ms = 0
+    if (blocking) {
+        var due = c.next_deadline()
+        if (limit != null && limit!! < due) due = limit!!
+        timeout_ms = ((due.remaining().nanoseconds + 999999) / 1000000) as int
+    }
+    if (path != null && path!!.local != null) {
+        if (timeout_ms > 0) c.socket.wait_pair(path!!.local!!, timeout_ms)
+        if (receive_on(c, data, 0, path)) return true
+        timeout_ms = 0
+    }
+    return receive_on(c, data, timeout_ms, null)
 }
 
-private fun receive_on(c: quic_connection, data: byte[], blocking: bool, via: quic_path?): bool {
+private fun receive_on(c: quic_connection, data: byte[], timeout_ms: int, via: quic_path?): bool {
     var socket = c.socket
     if (via != null) socket = via!!.local!!
-    if (!socket.readable(blocking ? 5 : 0)) return false
+    if (!socket.readable(timeout_ms)) return false
     val packet = socket.receive_from(data.writable)
     if (packet.error != 0) {
         if (via == null) throw network_error.read_failed
@@ -234,10 +255,10 @@ private fun receive_on(c: quic_connection, data: byte[], blocking: bool, via: qu
 
 // Only the first read may wait. Share the same bounded batch during a
 // transfer and between requests, then service timers and queued writes.
-private fun poll_h3(c: quic_connection, buffer: byte[], blocking: bool): bool {
+private fun poll_h3(c: quic_connection, buffer: byte[], blocking: bool, limit: instant? = null): bool {
     var received = false
     for (var i = 0; i < 32 && !c.closed; i += 1) {
-        if (!quic_receive(c, buffer, blocking && i == 0)) break
+        if (!quic_receive(c, buffer, blocking && i == 0, limit)) break
         received = true
     }
     c.flush()
@@ -258,9 +279,10 @@ private fun service_h3(c: quic_connection, buffer: byte[]) {
 private async fun watch_h3(c: quic_connection, watch: h3_watch, timeout_ns: int64) {
     val buffer = byte[](1472)
     while (!c.closed) {
-        // RFC 9000 section 13.2.1. Stay below our 25 ms max_ack_delay
-        // while there is no application read to advance loss recovery.
-        await sleep(10)
+        // An active stream shares this socket registration. Do not arm
+        // an expired pool timer while a request still owns the connection.
+        val idle = c.pool_idle() && timeout_ns < c.idle_interval_ms * 1000000
+        await c.wait_packet(null, idle ? c.last + nanoseconds(timeout_ns) : null)
         if (!watch.watching() || c.closed) return
         val now = instant.now()
         if (c.expired(now)) {
@@ -291,7 +313,7 @@ async fun migrate_h3(pool: http_pool?, options: tls_options, target: http_url, a
     try {
         c.flush()
         while (c.candidate != null && c.candidate!! == path && !c.closed) {
-            if (!poll_h3(c, buffer, false)) await sleep(2)
+            if (!poll_h3(c, buffer, false) && c.candidate != null && c.candidate!! == path) await c.wait_packet()
         }
     } catch {
         c.abandon_path(path)
@@ -300,31 +322,32 @@ async fun migrate_h3(pool: http_pool?, options: tls_options, target: http_url, a
     return !c.closed && c.primary == path
 }
 
-private async fun dial_h3(target: http_url, port: int, policy: tls_options, blocking: bool, tickets: quic_client_tickets, early: h3_early_request?): awaitable<quic_connection> {
-    val address = dns.resolve(target.host)
+private async fun dial_h3(target: http_url, port: int, policy: tls_options, blocking: bool, tickets: quic_client_tickets?, early: h3_early_request?, address: string, stop: cancellation_token? = null, origin: http_origin? = null): awaitable<quic_connection> {
     val socket = udp_socket.bind(address.contains(":") ? "::" : "0.0.0.0", 0)
     if (!quic_path.prepare(socket)) throw network_error.connect_failed
     val original = quic_cid()
     val c = quic_connection(socket, address, port, original, original, null, policy)
-    c.token = tickets.take_token(target, policy, port)
-    c.session.client = tickets
-    c.session.origin = http_origin(target.host, target.port, target.authority, policy)
-    c.session.ticket = tickets.take(target, policy, port)
-    if (c.session.ticket != null) c.session.request = early
+    c.session.origin = origin ?: http_origin(target.host, target.port, target.authority, policy)
+    if (tickets != null) {
+        c.token = tickets.take_token(target, policy, port)
+        c.session.client = tickets
+        c.session.ticket = tickets.take(target, policy, port)
+        if (c.session.ticket != null) c.session.request = early
+    }
     quic_connect(c, target.host, policy)
     c.start_flight()
     val data = byte[](1472)
-    val start = instant.now()
+    val deadline = instant.now() + seconds(4)
     while (!c.ready) {
-        if (c.closed || (instant.now() - start).milliseconds > 4000) throw network_error.connect_failed
-        if (!poll_h3(c, data, blocking) && !blocking) await c.socket.wait_datagram()
+        if ((stop != null && stop.cancelled()) || c.closed || deadline.expired()) throw network_error.connect_failed
+        if (!poll_h3(c, data, blocking, deadline) && !blocking) await c.wait_packet(stop, deadline)
     }
     return c
 }
 
 // An ambiguous failure after sending early data must never trigger an
 // automatic replay on a TCP connection.
-class h3_result(val response: http_response?, val body: h3_body?)
+class h3_result(val response: http_response?, val body: h3_body?, val tcp: http_connection? = null)
 
 class h3_body(val connection: quic_connection, val stream: h3_stream, val blocking: bool) {
     // An unpooled handshake belongs to just this request. The server
@@ -360,7 +383,7 @@ class h3_body(val connection: quic_connection, val stream: h3_stream, val blocki
     }
 }
 
-async fun h3_ready(body: h3_body, headers: bool, collect: bool) {
+async fun h3_ready(body: h3_body, headers: bool, collect: bool, trace: http_trace_record? = null) {
     val c = body.connection
     val stream = body.stream
     val data = byte[](1472)
@@ -368,9 +391,11 @@ async fun h3_ready(body: h3_body, headers: bool, collect: bool) {
         if (stream.error != network_error.none) throw stream.error
         if (c.read_error != network_error.none) throw c.read_error
         if (stream.id >= c.goaway || stream.reset || c.closed || c.expired(instant.now())) throw network_error.read_failed
-        if (!poll_h3(c, data, body.blocking) && !body.blocking) await c.socket.wait_datagram()
+        if (trace != null && trace.headers == null && stream.headers != null) trace.headers = trace.start.elapsed()
+        if (!poll_h3(c, data, body.blocking) && !body.blocking) await c.wait_packet()
     }
     if (stream.error != network_error.none) throw stream.error
+    if (trace != null && trace.headers == null && stream.headers != null) trace.headers = trace.start.elapsed()
     body.release_completed()
 }
 
@@ -396,7 +421,7 @@ private async fun h3_request_stream(c: quic_connection, blocking: bool, fields: 
             if (c.read_error != network_error.none) throw c.read_error
             if (c.closed || c.expired(instant.now()) || c.goaway != usize.max_value) throw network_error.read_failed
             if (c.next_stream / 4 >= c.max_streams) c.notify_streams_blocked()
-            if (!poll_h3(c, data, blocking) && !blocking) await c.socket.wait_datagram()
+            if (!poll_h3(c, data, blocking) && !blocking) await c.wait_packet()
         }
     }
     if (c.goaway != usize.max_value || c.closed) throw network_error.read_failed
@@ -412,36 +437,211 @@ private async fun h3_request_stream(c: quic_connection, blocking: bool, fields: 
     return stream
 }
 
-async fun exchange_h3(target: http_url, request: http_request, options: tls_options?, limit: usize, pool: http_pool?, blocking: bool, streaming: bool = false): awaitable<h3_result> {
-    if (pool == null || pool!!.protocol == http_protocol.http1 || pool!!.protocol == http_protocol.http2) return h3_result(null, null)
-    val required = pool!!.protocol == http_protocol.http3
+private val https_state = https_history()
+
+class https_race(val target: http_url, val dial: h3_opening, val tickets: quic_client_tickets?, val tcp: connection_candidates, val quic: connection_candidates, val trace: http_trace_record?) {
+    val stop = cancellation_source()
+    private val sockets = vector<tcp_socket>()
+    fun track(socket: tcp_socket) { this.sockets.push_back(socket) }
+    mut var changed = async_event()
+    mut var stream: tls_stream? = null
+    val won: bool get() = this.stream != null || this.dial.connection != null
+
+    fun cancel_others() {
+        this.stop.cancel()
+        for (socket in this.sockets) {
+            if (this.stream != null && this.stream!!.transport.socket == socket) continue
+            if (socket.is_open()) __tcp_interrupt(socket.handle)
+        }
+    }
+}
+
+// No contender owns the HTTP request. Only the event loop that launched
+// the race can publish a winner, before waking the driver.
+private async fun try_https(race: https_race, queue: connection_candidates, address: ip_address) {
+    val origin = race.dial.origin
+    val policy = origin.policy!!
+    val quic = queue == race.quic
+    val host = quic || race.trace != null ? address.to_string() : ""
+    val attempt = race.trace?.begin(quic ? http_transport.quic : http_transport.tcp, host, quic ? race.dial.port : origin.port)
+    var selected = false
+    try {
+        if (quic) {
+            val c = await dial_h3(race.target, race.dial.port, policy, false, race.tickets, null, host, race.stop.token, origin)
+            if (!race.won) {
+                race.dial.connection = c
+                selected = true
+            } else try? c.close_idle()
+        } else {
+            val socket = await connect_address(address, origin.port, 0, null, race.stop.token)
+            if (socket.error != 0) throw network_error.connect_failed
+            if (!race.won) {
+                if (attempt != null) attempt.mark(http_event_kind.connected)
+                race.track(socket)
+                val tls = await tls_client.start_async(socket, origin.host, policy, http_protocols(null))
+                if (!race.won) {
+                    race.stream = tls
+                    selected = true
+                } else discard socket.close()
+            }
+        }
+    } catch (error: network_error) {
+        if (!race.won) {
+            queue.error = error
+            queue.failures += 1
+        }
+    } catch {
+        if (!race.won) queue.error = network_error.protocol_error
+    }
+    if (attempt != null) attempt.mark(selected ? http_event_kind.selected : (race.won ? http_event_kind.cancelled : http_event_kind.failed))
+    queue.pending -= 1
+    queue.due = instant.now()
+    race.changed.set()
+}
+
+private async fun race_https(race: https_race, pool: http_pool?, blocking: bool, preference: https_preference?) {
+    val tcp = race.tcp
+    val quic = race.quic
+    while (!race.won && !(tcp.exhausted && quic.exhausted)) {
+        if (race.changed.wait().done()) race.changed = async_event()
+        val now = instant.now()
+        if (quic.ready(now, tcp)) discard try_https(race, quic, quic.start(now))
+        if (!race.won && tcp.ready(now, quic)) discard try_https(race, tcp, tcp.start(now))
+        if (race.won || race.changed.wait().done()) continue
+        if (quic.available && (!tcp.available || quic.due < tcp.due)) try? await wait_until(race.changed.wait(), quic.due)
+        else if (tcp.available) try? await wait_until(race.changed.wait(), tcp.due)
+        else await race.changed.wait()
+    }
+    // Snapshot exhaustion before cancellation. Draining losing connects
+    // must not turn a TCP win into evidence of a QUIC failure.
+    val failed = quic.failures != 0 && quic.failures == quic.count
+    if (quic.pending != 0 || tcp.pending != 0) race.cancel_others()
+    while (quic.pending != 0 || tcp.pending != 0) {
+        race.changed = async_event()
+        await race.changed.wait()
+    }
+    if (!race.won) throw tcp.error
+    val connection = race.dial.connection
+    if (preference != null) {
+        if (connection != null) preference!!.quic_succeeded(connection!!.recovery.measured_us, connection!!.address.contains(":"))
+        else if (failed && race.stream != null) preference!!.quic_failed_with_tcp_success()
+    }
+    if (race.stream != null) race.dial.tcp = selected_https(race.stream!!, race.dial.origin, pool, blocking)
+}
+
+private fun discover_https(host: string): bool {
+    if (!dns_name_valid(host.as_bytes())) return false
+    return !http_equal(host, "localhost") && !http_equal(host, "localhost.")
+}
+
+class https_routes(val tcp: ip_addresses, val quic: ip_addresses?, val port: int)
+
+private async fun prepare_https(origin: http_origin, advertised: int): awaitable<https_routes> {
+    var lookup: awaitable<https_service>? = null
+    if (numeric_address(origin.host).size() != 0) {
+        val numeric = dns.get_host_addresses(origin.host)
+        return https_routes(numeric, advertised == 0 ? null : numeric, advertised)
+    }
+    if (advertised == 0 && discover_https(origin.host)) lookup = run_network_job(https_lookup(origin.host, origin.port))
+    val addresses = await resolve_shared(origin.host)
+    if (advertised != 0) return https_routes(addresses, addresses, advertised)
+    if (lookup != null) {
+        val service = try? await wait_for(lookup!!, 300)
+        if (service != null) {
+            if (http_equal(service!!.host, origin.host)) return https_routes(addresses, addresses, service!!.port)
+            val other = try? await wait_for(resolve_shared(service!!.host), 300)
+            if (other != null) return https_routes(addresses, other!!, service!!.port)
+        }
+    }
+    return https_routes(addresses, null, 0)
+}
+
+private async fun open_automatic(target: http_url, dial: h3_opening, routes: https_routes, pool: http_pool?, blocking: bool, trace: http_trace_record?) {
+    var preference: https_preference? = null
+    var plan = https_schedule(0, 0, null)
+    if (routes.port != 0) {
+        preference = https_state.preference(dial.origin.network!!, target.host, target.port, routes.port)
+        plan = preference!!.schedule()
+    }
+    val now = instant.now()
+    val tcp = connection_candidates(routes.tcp, now + milliseconds(plan.tcp_delay_ms as int64))
+    val quic = connection_candidates(routes.quic, now + milliseconds(plan.quic_delay_ms as int64), plan.prefer_ipv6)
+    val tickets = pool == null ? null : pool!!.transport.tickets
+    await race_https(https_race(target, dial, tickets, tcp, quic, trace), pool, blocking, preference)
+}
+
+async fun exchange_h3(target: http_url, request: http_request, options: tls_options?, limit: usize, pool: http_pool?, blocking: bool, streaming: bool = false, trace: http_trace_record? = null): awaitable<h3_result> {
+    if (pool != null && (pool!!.protocol == http_protocol.http1 || pool!!.protocol == http_protocol.http2)) return h3_result(null, null)
+    val required = pool != null && pool!!.protocol == http_protocol.http3
     if (!target.secure) {
         if (required) throw network_error.invalid_url
         return h3_result(null, null)
     }
     val policy = options ?: tls_options.create()
-    val cache = pool!!.transport
-    val port = required ? target.port : cache.port(target, policy)
-    if (port == 0) return h3_result(null, null)
+    val cache = pool?.transport
+    val network = required ? null : https_state.current()
+    val advertised = required || cache == null ? 0 : cache!!.port(target, policy)
+    var port = required ? target.port : advertised
+    var connection = cache?.find(target, policy, port)
+    var routes: https_routes? = null
+    if (!required && connection == null) {
+        if (pool != null) {
+            val existing = pool!!.take(target, options, blocking)
+            if (existing != null) {
+                if (trace != null) trace.reused = true
+                return h3_result(null, null, existing)
+            }
+        }
+        // A nested blocking caller cannot drive another scheduler.
+        if (blocking && (unsafe jvav_async_join_one(null)) == 0) return h3_result(null, null)
+    }
     val head = request.encode_target(target.authority, target.target)
+    val origin = http_origin(target.host, target.port, target.authority, connection == null ? connection_policy(policy, pool != null) : policy, network)
+    if (!required && connection == null) {
+        val lookup = trace == null || numeric_address(origin.host).size() != 0 ? null : instant.now()
+        routes = await prepare_https(origin, advertised)
+        if (lookup != null) trace!!.dns = lookup!!.elapsed()
+        port = routes!!.port
+        if (port == 0 && routes!!.tcp.count == 1) {
+            val address = routes!!.tcp.at(0)
+            val attempt = trace == null ? null : trace!!.begin(http_transport.tcp, address.to_string(), origin.port)
+            val socket = await tcp.connect_async(ip_endpoint(address, origin.port))
+            if (attempt != null) attempt.mark(http_event_kind.connected)
+            val stream = await tls_client.start_async(socket, origin.host, origin.policy!!, http_protocols(pool))
+            if (attempt != null) attempt.mark(http_event_kind.selected)
+            return h3_result(null, null, selected_https(stream, origin, pool, blocking))
+        }
+        if (port == 0) {
+            val dial = h3_opening(origin, 0)
+            await open_automatic(target, dial, routes!!, pool, blocking, trace)
+            return h3_result(null, null, dial.tcp)
+        }
+        connection = cache?.find(target, policy, port)
+    }
     val fields = binary_fields(head, target, request.method)
-    if (!required) {
+    if (advertised != 0) {
         var declared = false
         for (field in fields) if (field.name == "alt-used") declared = true
         if (!declared) fields.push_back(http_field_pair("alt-used", format(alternative_host(target.host), ":", port)))
     }
-    var connection = cache.find(target, policy, port)
     var early: h3_early_request? = null
     if (connection == null) {
-        val snapshot = connection_policy(policy, true)
-        val origin = http_origin(target.host, target.port, target.authority, snapshot)
         val dial = h3_opening(origin, port)
-        val active = blocking ? dial : cache.join_dial(dial, target)
+        val active = blocking || cache == null ? dial : cache!!.join_dial(dial, target)
         if (active == dial) {
             try {
-                if (pool!!.allow_http3_early_data) early = h3_early_request.create(request, limit, fields)
-                dial.connection = await dial_h3(target, port, snapshot, blocking, cache.tickets, early)
-                cache.add(origin, dial.connection!!)
+                if (routes != null) {
+                    await open_automatic(target, dial, routes!!, pool, blocking, trace)
+                } else {
+                    if (pool != null && pool!!.allow_http3_early_data) early = h3_early_request.create(request, limit, fields)
+                    val lookup = trace == null || numeric_address(target.host).size() != 0 ? null : instant.now()
+                    val endpoint = dns.resolve(target.host)
+                    if (lookup != null) trace!!.dns = lookup!!.elapsed()
+                    val attempt = trace?.begin(http_transport.quic, endpoint, port)
+                    dial.connection = await dial_h3(target, port, origin.policy!!, blocking, cache!!.tickets, early, endpoint)
+                    if (attempt != null) attempt.mark(http_event_kind.selected)
+                }
+                if (dial.connection != null && cache != null) cache.add(origin, dial.connection!!, !required && advertised == 0)
             } catch (error: network_error) {
                 dial.error = error
             } catch {
@@ -449,36 +649,38 @@ async fun exchange_h3(target: http_url, request: http_request, options: tls_opti
                 // Do not replay this attempt via a fallback connection.
                 dial.error = network_error.protocol_error
             }
-            if (!blocking) cache.finish_dial(dial)
+            if (!blocking && cache != null) cache.finish_dial(dial)
         } else await active.done.wait()
-        if (active.error != network_error.none) {
-            val error = active.error
-            if (!required && (early == null || !early!!.sent) && (error == network_error.connect_failed || error == network_error.write_failed)) return h3_result(null, null)
-            throw error
-        }
+        if (active.error != network_error.none) throw active.error
+        // Only the initiating request owns the TCP socket. Waiters must
+        // check out a separate request slot through their usual pool path.
+        if (active.tcp != null) return h3_result(null, null, active == dial ? active.tcp : null)
+        if (active != dial && trace != null) trace.reused = true
         connection = active.connection
-    }
+    } else if (trace != null) trace.reused = true
     val c = connection!!
     var sent_early = early != null && early!!.accepted
     var stream = sent_early ? c.stream(0) : await h3_request_stream(c, blocking, fields, request, limit)
     var reader = h3_body(c, stream, blocking)
     while (true) {
         stream.claimed = true
-        await h3_ready(reader, true, !streaming)
+        await h3_ready(reader, headers: true, collect: !streaming, trace: trace)
         // A 425 permits one retry only after completing the handshake.
         if (!sent_early || stream.headers!!.code() != 425) break
         reader.close()
+        if (trace != null) trace.headers = null
         sent_early = false
         stream = await h3_request_stream(c, blocking, fields, request, limit)
         reader = h3_body(c, stream, blocking)
     }
-    reader.exclusive = !pool!!.reusable
+    reader.exclusive = pool == null || !pool!!.reusable
     reader.release_completed()
     val headers = stream.headers!!
     val code = headers.code()
     val line = "HTTP/3.0 " + headers.status + " " + http_reason(code)
     val data = streaming ? byte[](0) : stream.payload.bytes()
     val response = http_response(code, headers.regular.bytes(), data, line)
-    if (!required) cache.advertise(http_origin(target.host, target.port, target.authority, c.policy), response, port)
+    if (!required && cache != null) cache.advertise(c.session.origin!!, response, advertised)
+    if (trace != null) discard trace.finish(response, http_protocol.http3)
     return h3_result(response, reader)
 }
