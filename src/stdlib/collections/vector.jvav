@@ -64,6 +64,13 @@ class vector<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, si
         return this.revision
     }
 
+    // A map may borrow its storage between structural changes.
+    // Never keep the span across a resize, erase or user callback.
+    friend(map, hash_map) private inline fun map_storage(): span<T> {
+        this.check_access()
+        unsafe { return span<T>(this.data, this.length) }
+    }
+
     friend(hash_map) private fun capacity_overflow() {
         if constexpr (typeof(A) == typeof(throwing_allocator<T>)) throw allocation_error.size_overflow
         else fastfail()
@@ -101,7 +108,7 @@ class vector<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, si
     }
 
     /** Reserves at least count slots without changing the size or iterator positions. */
-    fun reserve(count: usize) {
+    inline fun reserve(count: usize) {
         this.check_access()
         if (count <= this.reserved) return
         if (count > usize.max_value / sizeof(T)) this.capacity_overflow()
@@ -128,7 +135,7 @@ class vector<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, si
 
     // Match repeated push_back, including capacity and the revision visible
     // to iterators. A single reservation suffices for an independent source.
-    friend(std.algorithm.copy_vector, std.algorithm.move) private fun append_copies<B>(source: vector<T, B>) where is_same<A, B>() && is_trivially_copyable<T>() && is_trivially_relocatable<T>() {
+    friend(std.algorithm.copy_vector, std.algorithm.move, std.concurrency.thread.map_blocks) private fun append_copies<B>(source: vector<T, B>) where is_same<A, B>() && is_trivially_copyable<T>() && is_trivially_relocatable<T>() {
         val count = source.size()
         if (count == 0) return
         if (this == source) fastfail()
@@ -159,7 +166,7 @@ class vector<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, si
 
     // The destination is not visible to the callback. Only integer
     // elements can be abandoned without cleanup if the operation fails.
-    friend(std.algorithm.transform) private inline fun map_integers<U, F: (T) -> U>(operation: F): vector<U> where is_integer<T>() && is_integer<U>() {
+    friend(std.algorithm.transform, std.concurrency.thread.transform_block) private inline fun map_integers<U, F: (T) -> U>(operation: F): vector<U> where is_integer<T>() && is_integer<U>() {
         val result = vector<U>()
         val count = this.size()
         if (count == 0) return result
@@ -174,6 +181,15 @@ class vector<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, si
     // only when growing, and a throwing callback leaves no objects to destroy.
     friend(iterable) private inline fun integer_slots(): span<T> {
         unsafe { return span<T>(this.data, this.reserved) }
+    }
+
+    // Only committed items count toward the length. A later match may
+    // reuse an uncommitted slot because integers need no destruction.
+    friend(iterable) private fun initialize_integer(index: usize, value: T) {
+        unsafe {
+            val slots = span<T>(this.data, this.reserved)
+            allocator<T>().construct_at(&slots[index], value)
+        }
     }
 
     friend(iterable) private inline fun append_integer(slots: span<T>, count: usize, value: T): span<T> {
@@ -195,7 +211,7 @@ class vector<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, si
 
     // Used only on a fresh, private result with a known element count.
     // A partial write needs no cleanup for integers if next throws.
-    friend(std.collections.sequence.sequence) private inline fun collect_integers<I>(source: mut I, count: usize) where is_integer<T>() {
+    friend(std.collections.sequence.sequence, std.collections.sequence.window_cursor, std.concurrency.thread.map_blocks) private inline fun collect_integers<I>(source: mut I, count: usize) where is_integer<T>() {
         if (this.length != 0 || count > this.reserved) fastfail()
         unsafe {
             val output = span<T>(this.data, count)
@@ -206,6 +222,22 @@ class vector<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, si
         this.length = count
         this.revision = count
     }
+
+    // Only a fresh bit set can request this initialization. The size and
+    // revision after zeroing match one push_back per word.
+    friend(basic_bit_set) private fun initialize_words(count: usize) {
+        if constexpr (is_same<T, uint32>()) {
+            if (this.length != 0) fastfail()
+            this.reserve(count)
+            unsafe { fill_bytes(this.data as void* as byte*, 0, count * sizeof(T)) }
+            this.length = count
+            this.revision = count
+        } else fastfail()
+    }
+
+
+    // The bit set fixes its private vector length before publishing it.
+    friend(basic_bit_set) private unsafe inline fun bit_words(): T* = this.data
 
     private fun grow() {
         val limit = usize.max_value / sizeof(T)
@@ -283,7 +315,19 @@ class vector<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, si
     fun swap_remove(index: usize): T {
         val count = this.size()
         if (index >= count || count > this.reserved) fastfail()
-        if constexpr (is_trivially_relocatable<T>()) {
+        if constexpr (is_integer<T>()) {
+            // An integer may be assigned to itself when removing the final slot.
+            unsafe {
+                val data = span<T>(this.data, count)
+                val last = count - 1
+                val removed = data[index]
+                data[index] = data[last]
+                this.length = last
+                this.revision += 1
+                __assume(last < this.reserved)
+                return removed
+            }
+        } else if constexpr (is_trivially_relocatable<T>()) {
             unsafe {
                 val data = span<T>(this.data, count)
                 val slot = &data[index]

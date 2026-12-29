@@ -230,6 +230,125 @@ fun string_keys_survive_rehash_replacement_and_tombstones() {
 }
 
 [test]
+fun string_map_growth_keeps_values_after_deletions_and_reserve() {
+    val items = hash_map<string, int>()
+    val prefix = "a".repeat(128)
+    for (var i: usize = 0; i < 192; i += 1) assert_true(items.put(prefix + "x".repeat(i), i as int))
+    for (var i: usize = 0; i < 192; i += 3) assert_true(items.remove(prefix + "x".repeat(i)))
+    items.reserve(1024)
+    for (var i: usize = 0; i < 192; i += 1) {
+        val key = prefix + "x".repeat(i)
+        var value = -1
+        assert_true(items.try_get(key, value) == (i % 3 != 0))
+        assert_equals(i % 3 == 0 ? -1 : i as int, value)
+        assert_true(items.put(key, 1) == (i % 3 == 0))
+    }
+    assert_true(items.size() == 192)
+    items.clear()
+    assert_true(items.put("", 7))
+    assert_equals(7, items[""])
+}
+
+[test]
+fun short_text_keys_survive_bucket_reuse_and_compaction() {
+    val table = hash_map<string, int>()
+    val keys = {"", "one", "two", "three", "four", "five", "six", "seven"}
+    for (var pass = 0; pass < 16; pass += 1) {
+        for (var i = 0; i < 6; i += 1) {
+            val k = (pass + i) & 7
+            assert_true(table.put(keys[k], k))
+        }
+        assert_true(table.remove(keys[pass & 7]))
+        table.reserve(6)
+        for (var i = 1; i < 6; i += 1) {
+            val k = (pass + i) & 7
+            assert_equals(k, table[keys[k]])
+            assert_true(table.remove(keys[k]))
+        }
+        assert_true(table.empty())
+    }
+}
+
+[test]
+fun lookup_distinguishes_a_vacancy_from_a_stored_value() {
+    val items = hash_map<string, int>()
+    for (var n: usize = 0; n <= 80; n += 1) {
+        val key = "q".repeat(n) + "猫" + "a".repeat(80 - n)
+        assert_true(items.put(key, n as int))
+        if (n % 3 == 0) assert_true(items.remove(key))
+    }
+    items.reserve(256)
+    var result = -1
+    for (var n: usize = 0; n <= 80; n += 1) {
+        val key = "q".repeat(n) + "猫" + "a".repeat(80 - n)
+        result = -1
+        assert_true(items.try_get(key, result) == (n % 3 != 0))
+        assert_equals(n % 3 == 0 ? -1 : n as int, result)
+        assert_true(items.put(key, 0) == (n % 3 == 0))
+        assert_true(items.try_get(key, result))
+        assert_equals(0, result)
+    }
+}
+
+[test]
+fun lookup_preserves_an_owned_output_on_a_miss() {
+    val items = hash_map<string, string>()
+    var result = "before".repeat(7)
+    assert_false(items.try_get("", result))
+    assert_equals("before".repeat(7), result)
+    assert_true(items.put("", "after".repeat(7)))
+    assert_true(items.try_get("", result))
+    items.clear()
+    assert_false(items.try_get("", result))
+    assert_equals("after".repeat(7), result)
+}
+
+[test]
+fun ordered_map_ranks_survive_successor_removal_and_rotations() {
+    val tree = map<int, int>()
+    for (var i = 0; i < 63; i += 1) {
+        val key = i * 37 % 63
+        assert_true(tree.put(key, 100 + key))
+        assert_false(tree.put(key, key))
+    }
+    for (var i = 0; i < 63; i += 1) {
+        val key = (i * 17 + 31) % 63
+        assert_true(tree.remove(key))
+        assert_false(tree.remove(key))
+        var rank: usize = 0
+        for (var k = 0; k < 63; k += 1) {
+            assert_true(tree.lower_bound(k) == rank)
+            if (!tree.contains(k)) continue
+            val entry = tree.entry_at(rank)
+            assert_equals(k, entry.first)
+            assert_equals(k, entry.second)
+            rank += 1
+        }
+        assert_true(rank == tree.size() && rank == (62 - i) as usize)
+    }
+}
+
+[test]
+fun ordered_map_keeps_owned_values_when_removal_moves_the_last_node() {
+    val tree = map<int, string>()
+    for (var i = 0; i < 96; i += 1) assert_true(tree.put(i, "x".repeat((i + 1) as usize)))
+    val before = tree[95]
+    for (var i = 0; i < 96; i += 2) {
+        assert_true(tree.remove(i))
+        assert_false(tree.remove(i))
+    }
+    for (var i = 95; i > 0; i -= 2) {
+        val rank = (i / 2) as usize
+        assert_true(tree.lower_bound(i) == rank)
+        assert_equals(i, tree.entry_at(rank).first)
+        assert_equals("x".repeat((i + 1) as usize), tree[i])
+        assert_true(tree.remove(i))
+    }
+    assert_true(tree.empty())
+    assert_equals("x".repeat(96), before)
+}
+
+[test]
 fun ordered_text_keys_distinguish_prefixes_and_multibyte_suffixes() {
     val keys = { "", "a", "aaa", "aaaa", "aaaaaaa", "aaaaaaaa", "aaaaaaaaZ", "aaaaaaaaa", "aaaaaaaa猫", "aaaaaaaa😺", "猫", "😺" }
     val tree = map<string, int>()
@@ -378,4 +497,121 @@ fun integer_searches_preserve_short_circuit_order_across_block_boundaries() {
     assert_equals(4, visits)
     var shared = items
     assert_equals(41, items.find { remap_after_reserve(shared, it) == 42 } ?: -1)
+}
+
+[test]
+fun ordered_ranges_keep_multiplicity_across_a_shared_prefix_and_either_tail() {
+    val left = vector<int>()
+    val right = vector<int>()
+    assert_true(merge(left, right).empty())
+    for (var i = 0; i < 129; i += 1) {
+        left.push_back(i / 3)
+        right.push_back(i / 3)
+    }
+    assert_true(set_difference(left, right).empty())
+    assert_true(set_symmetric_difference(left, left).empty())
+    assert_true(set_intersection(left, right).size() == 129)
+
+    left.push_back(42)
+    left.push_back(44)
+    right.push_back(43)
+    right.push_back(44)
+    right.push_back(45)
+    val only_left = set_difference(left, right)
+    val only_right = set_difference(right, left)
+    val either = set_symmetric_difference(left, right)
+    assert_true(only_left.size() == 1 && only_left[0] == 42)
+    assert_true(only_right.size() == 2 && only_right[0] == 43 && only_right[1] == 45)
+    assert_true(either.size() == 3 && either[0] == 42 && either[1] == 43 && either[2] == 45)
+    val combined = set_union(left, right)
+    val merged = merge(right, left)
+    assert_true(combined.size() == 133 && combined[132] == 45)
+    assert_true(merged.size() == 263 && merged[262] == 45)
+    right.clear()
+    assert_true(set_difference(left, right).size() == left.size())
+    assert_true(set_difference(right, left).empty())
+    assert_true(set_intersection(left, right).empty())
+}
+
+[test]
+fun integer_priority_queue_restores_the_heap_through_growth_and_ties() {
+    val heap = priority_queue<int>()
+    for (var i = 0; i < 513; i += 1) heap.push((i * 73) % 513 - 256)
+    for (var i = 256; i >= -256; i -= 1) {
+        assert_equals(i, heap.top())
+        assert_equals(i, heap.pop())
+    }
+    assert_true(heap.empty())
+    val wide = priority_queue<uint64>()
+    for (var i = 0; i < 35; i += 1) wide.push(uint64.max_value)
+    wide.push(0)
+    for (var i = 0; i < 35; i += 1) {
+        assert_true(wide.pop() == uint64.max_value)
+        wide.push(1)
+    }
+    for (var i = 0; i < 35; i += 1) assert_true(wide.pop() == 1)
+    assert_true(wide.pop() == 0 && wide.empty())
+}
+
+[test]
+fun combinations_match_bit_sets_including_long_carries() {
+    for (var n: usize = 0; n <= 11; n += 1) {
+        for (var k: usize = 0; k <= n; k += 1) {
+            val indices = vector<usize>()
+            for (var i: usize = 0; i < k; i += 1) indices.push_back(i)
+            val version = indices.version()
+            var more = true
+            // Descending masks with low indices in the most significant
+            // positions visit sets of a given cardinality lexicographically.
+            var mask: usize = (1 as usize) << n
+            while (mask != 0) {
+                mask -= 1
+                var bits = mask
+                var count: usize = 0
+                while (bits != 0) {
+                    bits &= bits - 1
+                    count += 1
+                }
+                if (count != k) continue
+                assert_true(more)
+                var at: usize = 0
+                for (var j: usize = 0; j < n; j += 1) {
+                    if (((mask >> (n - 1 - j)) & 1) == 0) continue
+                    assert_true(indices[at] == j)
+                    at += 1
+                }
+                more = next_combination(indices, n)
+            }
+            assert_true(!more && indices.size() == k && indices.version() == version)
+            for (var j: usize = 0; j < k; j += 1) assert_true(indices[j] == j)
+        }
+    }
+    val high = vector<usize>()
+    high.push_back(usize.max_value - 3)
+    high.push_back(usize.max_value - 1)
+    assert_true(next_combination(high, usize.max_value))
+    assert_true(high[0] == usize.max_value - 2 && high[1] == usize.max_value - 1)
+    assert_false(next_combination(high, usize.max_value))
+    assert_true(high[0] == 0 && high[1] == 1)
+}
+
+[test]
+fun combinations_visit_each_omitted_index_in_reverse_order() {
+    val sizes: usize[6] = {15, 16, 17, 31, 64, 257}
+    for (k in sizes) {
+        val indices = vector<usize>()
+        for (var i: usize = 0; i < k; i += 1) indices.push_back(i)
+        val version = indices.version()
+        assert_false(next_combination(indices, k))
+        // Choosing all but one index visits each missing position once.
+        for (var step: usize = 0; step <= k; step += 1) {
+            for (var i: usize = 0; i < k; i += 1) {
+                val expected = i < k - step ? i : i + 1
+                assert_true(indices[i] == expected)
+            }
+            assert_true(next_combination(indices, k + 1) == (step != k))
+        }
+        for (var i: usize = 0; i < k; i += 1) assert_true(indices[i] == i)
+        assert_true(indices.version() == version)
+    }
 }

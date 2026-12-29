@@ -3,6 +3,7 @@ namespace std.collections
 import std.memory
 import std.memory.allocator
 import std.runtime
+import std.type_traits
 
 /**
  * Circular buffer with constant-time indexing and amortized constant-time changes at
@@ -40,14 +41,32 @@ class deque<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, siz
     }
 
     private fun slot(index: usize): T* {
+        if (this.head == 0) unsafe { return &span<T>(this.data, this.length)[index] }
         if (index >= this.length) fastfail()
-        unsafe { return &span<T>(this.data, this.reserved)[this.physical(index)] }
+        // index < length <= reserved, so subtracting the tail on
+        // wrap or adding head otherwise always gives a valid slot.
+        val offset = this.physical(index)
+        unsafe {
+            __assume(offset < this.reserved)
+            return &span<T>(this.data, this.reserved)[offset]
+        }
     }
 
     operator [](index: usize): T {
         this.check_access()
         val element = this.slot(index)
         unsafe { return *element }
+    }
+
+    // Reserve can linearize the buffer without invalidating iterators.
+    // Check the current layout before translating a logical position.
+    friend(deque_iterator) private inline fun read_next(index: usize): T {
+        if (index >= this.size()) fastfail()
+        val slots = unsafe span<T>(this.data, this.reserved)
+        if (this.length <= this.reserved - this.head) return slots[this.head + index]
+        val mask = this.reserved - 1
+        if ((this.reserved & mask) == 0) return slots[(this.head + index) & mask]
+        return slots[this.physical(index)]
     }
 
     operator []=(index: usize, move value: T) {
@@ -72,11 +91,25 @@ class deque<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, siz
         val next = this.pool.allocate(count)
         unsafe {
             if (next == null || next as uintptr % alignof(T) != 0) fastfail()
-            val slots = allocator<T>()
-            val destination = span<T>(next, count)
-            for (var i: usize = 0; i < this.length; i += 1) {
-                val old = &span<T>(this.data, this.reserved)[this.physical(i)]
-                slots.construct_at(&destination[i], move old[0])
+            if constexpr (is_trivially_relocatable<T>()) {
+                // The live elements occupy at most two contiguous runs.
+                if (this.length != 0) {
+                    val tail = this.reserved - this.head
+                    val first = this.length < tail ? this.length : tail
+                    val source = span<T>(this.data, this.reserved)
+                    copy_bytes(next as void* as byte*, &source[this.head] as void* as byte*, first * sizeof(T))
+                    if (first < this.length) {
+                        val destination = span<T>(next, count)
+                        copy_bytes(&destination[first] as void* as byte*, this.data as void* as byte*, (this.length - first) * sizeof(T))
+                    }
+                }
+            } else {
+                val slots = allocator<T>()
+                val destination = span<T>(next, count)
+                for (var i: usize = 0; i < this.length; i += 1) {
+                    val old = &span<T>(this.data, this.reserved)[this.physical(i)]
+                    slots.construct_at(&destination[i], move old[0])
+                }
             }
             if (this.data != null) this.pool.deallocate(this.data, this.reserved)
         }
@@ -88,6 +121,10 @@ class deque<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, siz
     private fun make_room() {
         this.check_access()
         if (this.length < this.reserved) return
+        this.grow()
+    }
+
+    private fun grow() {
         val limit = usize.max_value / sizeof(T)
         if (this.length == limit) this.capacity_overflow()
         if (this.reserved == 0) this.reserve(1)
@@ -96,12 +133,19 @@ class deque<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, siz
     }
 
     private fun insert_at(offset: usize, move value: T) {
+        val count = this.length
+        // make_room reserved a free slot. A front insertion uses the
+        // preceding slot and a back insertion wraps within the same buffer.
+        unsafe {
+            __assume(count < this.reserved)
+            __assume(offset < this.reserved)
+        }
         this.editing = true
         unsafe {
             val data = span<T>(this.data, this.reserved)
             allocator<T>().construct_at(&data[offset], move value)
         }
-        this.length += 1
+        this.length = count + 1
         this.revision += 1
         this.editing = false
     }
@@ -122,17 +166,42 @@ class deque<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, siz
         val count = this.size()
         if (count == 0) fastfail()
         val offset = front ? this.head : this.physical(count - 1)
+        // Both ends name live slots when count is nonzero.
+        unsafe { __assume(offset < this.reserved) }
         val slot = unsafe &span<T>(this.data, this.reserved)[offset]
         this.editing = true
         val result = unsafe move slot[0]
-        if (front || count == 1) {
+        // Only a removal at the front advances the start of the ring.
+        // After the last back removal the old head is a valid free slot.
+        if (front) {
             val next = this.head + 1
             this.head = next == this.reserved ? 0 : next
         }
         this.length = count - 1
         this.revision += 1
         this.editing = false
+        unsafe { __assume(this.length < this.reserved) }
         return result
+    }
+
+    // A window can advance over several integers in one step. Other
+    // element types keep the usual per-element destruction order.
+    friend(std.collections.sequence.window_cursor) private inline fun discard_front(count: usize): usize {
+        if constexpr (is_integer<T>()) {
+            val available = this.size()
+            val removed = count < available ? count : available
+            this.head = this.physical(removed)
+            this.length = available - removed
+            this.revision += removed
+            return removed
+        } else {
+            var removed: usize = 0
+            while (removed < count && !this.empty()) {
+                discard this.pop_front()
+                removed += 1
+            }
+            return removed
+        }
     }
 
     fun pop_front(): T = this.take(true)
@@ -172,7 +241,7 @@ class deque_iterator<T, A = default_allocator<T>>(private val source: deque<T, A
 
     fun next(): T {
         if (!this.has_next()) fastfail()
-        val value = this.source[this.position]
+        val value = this.source.read_next(this.position)
         this.position += 1
         return value
     }
@@ -244,49 +313,90 @@ class priority_queue<T, A = default_allocator<T>> : iterable<T>, sized {
     fun move_iterator(): pop_cursor<T, priority_queue<T, A>> = pop_cursor<T, priority_queue<T, A>>(this)
     fun iterator(): entry_iterator<T, A> = entry_iterator<T, A>(this.heap.iterator())
 
-    fun push(move value: T) {
+    // Integer comparisons cannot throw. Once append succeeds, move each
+    // parent down once, then fill the remaining slot with the new value.
+    private inline fun push_integer(inserted: value T) {
         var child = this.size()
-        // Finish every comparison before changing the heap. Comparators
-        // may throw, and the append itself may still need to allocate.
-        var destination = child
-        while (destination > 0) {
-            val parent = (destination - 1) / 2
-            if (!collection_less<T>(this.heap[parent], value)) break
-            destination = parent
-        }
-        this.heap.push_back(move value)
-        while (child != destination) {
+        val sift = child != 0 && this.heap[(child - 1) / 2] < inserted
+        this.heap.push_back(inserted)
+        if (!sift) return
+        val data = unsafe span<T>(&this.heap[0], this.heap.size())
+        do {
             val parent = (child - 1) / 2
-            this.heap.swap_at(parent, child)
+            data[child] = data[parent]
             child = parent
+        } while (child != 0 && data[(child - 1) / 2] < inserted)
+        data[child] = inserted
+    }
+
+    fun push(move value: T) {
+        if constexpr (is_integer<T>()) this.push_integer(value)
+        else {
+            var child = this.size()
+            // Finish every comparison before changing the heap. Comparators
+            // may throw, and the append itself may still need to allocate.
+            var destination = child
+            while (destination > 0) {
+                val parent = (destination - 1) / 2
+                if (!collection_less<T>(this.heap[parent], value)) break
+                destination = parent
+            }
+            this.heap.push_back(move value)
+            while (child != destination) {
+                val parent = (child - 1) / 2
+                this.heap.swap_at(parent, child)
+                child = parent
+            }
         }
+    }
+
+    private inline fun pop_integer(): T {
+        val result = this.heap[0]
+        val tail = this.heap.pop_back()
+        // A last element equal to the maximum already has its final value at the root.
+        if (tail == result) return result
+        val count = this.heap.size()
+        val data = unsafe span<T>(&this.heap[0], count)
+        var root: usize = 0
+        while (root < count / 2) {
+            var child = root * 2 + 1
+            if (child + 1 < count && data[child] < data[child + 1]) child += 1
+            if (!(tail < data[child])) break
+            data[root] = data[child]
+            root = child
+        }
+        data[root] = tail
+        return result
     }
 
     /** Removes and transfers the largest element. An empty heap stops execution. */
     fun pop(): T {
         if (this.size() <= 1) return this.heap.pop_back()
-        val count = this.size() - 1
-        var destination: usize = 0
-        var level: usize = 1
-        while (destination < count / 2) {
-            var child = destination * 2 + 1
-            if (child + 1 < count && collection_less<T>(this.heap[child], this.heap[child + 1])) child += 1
-            if (!collection_less<T>(this.heap[count], this.heap[child])) break
-            destination = child
-            level *= 2
+        if constexpr (is_integer<T>()) return this.pop_integer()
+        else {
+            val count = this.size() - 1
+            var destination: usize = 0
+            var level: usize = 1
+            while (destination < count / 2) {
+                var child = destination * 2 + 1
+                if (child + 1 < count && collection_less<T>(this.heap[child], this.heap[child + 1])) child += 1
+                if (!collection_less<T>(this.heap[count], this.heap[child])) break
+                destination = child
+                level *= 2
+            }
+            this.heap.swap_at(0, count)
+            val result = this.heap.pop_back()
+            // The bits below the leading one in a one-based heap index encode
+            // the left/right decisions. Replay them without another comparison.
+            var parent: usize = 0
+            while (level > 1) {
+                level /= 2
+                val child = parent * 2 + (((destination + 1) & level) == 0 ? 1 : 2)
+                this.heap.swap_at(parent, child)
+                parent = child
+            }
+            return result
         }
-        this.heap.swap_at(0, count)
-        val result = this.heap.pop_back()
-        // The bits below the leading one in a one-based heap index encode
-        // the left/right decisions. Replay them without another comparison.
-        var parent: usize = 0
-        while (level > 1) {
-            level /= 2
-            val child = parent * 2 + (((destination + 1) & level) == 0 ? 1 : 2)
-            this.heap.swap_at(parent, child)
-            parent = child
-        }
-        return result
     }
 }
 

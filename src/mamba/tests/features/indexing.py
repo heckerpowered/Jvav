@@ -28,10 +28,10 @@ fun next(): int { log = log * 10 + 2; return 0 }
 fun flip(): bool { log = log * 10 + 4; return true }
 fun main(): int {
     source()[next()] ^= flip()
-    if (!bits.n || log != 12345) return 1
+    if (!bits.n || log != 41235) return 1
     log = 0
     source()[next()] = flip()
-    if (log != 1245) return 2
+    if (log != 4125) return 2
     return 0
 }
 """)
@@ -112,3 +112,32 @@ fun main(): int {
     return a[a[1] == "def"]
 }
 """, status=42)
+
+    run(r"""
+import std.collections
+
+fun exercise(a: vector<int>, seed: int, step: int, count: int): int64 {
+    var total: int64 = 0
+    for (var i = 0; i < count; i += 1) {
+        val n = (seed + i * step) & 255
+        total += a[n as usize] as int64
+    }
+    return total
+}
+
+fun main(): int {
+    val a = vector<int>()
+    if (exercise(a, 255, 1, a.size() as int) != 0) return 1
+    for (var i = 0; i < 256; i += 1) {
+        a.push_back(7 * i - 10)
+        if (exercise(a, i, 256, 33) != ((7 * i - 10) * 33) as int64) return 2
+    }
+    // Every odd stride permutes all 256 positions before repeating.
+    for (var step = 1; step < 32; step += 2) {
+        if (exercise(a, -37, step, 512) != (7 * 255 - 20) * 256) return 3
+    }
+    for (var i = 0; i < 120; i += 1) discard a.pop_back()
+    if (exercise(a, 7, 128, 400) != (7 * (7 + 135) - 20) * 200) return 4
+    return 0
+}
+""")

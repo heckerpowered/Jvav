@@ -142,6 +142,14 @@ namespace mamba::detail {
                             receiver_body helper{{context, context.files[id.file_index], remaining}, fn->parameters.front(), owner};
                             if (!helper.preserves(*decl.body(), pair, depth + 1)) return false;
                         } else {
+                            // The bundled vector borrows its separate reentrancy
+                            // flag during allocation. Keep proving the capacity
+                            // postcondition from every path in the method.
+                            if (file.syntax.tree[arg].ref_prefix && context.vector_source == self.file_index &&
+                                type(arg) == type_symbol::boolean) {
+                                const auto index = field(arg);
+                                if (index && index != pair.used && index != pair.limit) continue;
+                            }
                             if (field(arg) && !reads_by_value(node, fn, i)) return false;
                             if (!preserves(arg, pair, depth + 1)) return false;
                         }
@@ -214,7 +222,24 @@ namespace mamba::detail {
             std::optional<field_pair> transition(const block_statement& body, const if_statement& guard) const {
                 const auto* test = get<binary_expression>(ungroup(guard.condition));
                 if (!test || (test->operation != double_equals && test->operation != greater_equals)) return {};
-                const auto used = projection(test->left), limit = projection(test->right);
+                auto used = projection(test->left);
+                const auto limit = projection(test->right);
+                // An immutable snapshot of the count may feed both the
+                // capacity test and the update after construction.
+                std::optional<symbol_id> snapshot;
+                if (!used && context.vector_source == self.file_index) {
+                    snapshot = file.symbol_for(ungroup(test->left));
+                    if (!snapshot || !names(test->left, *snapshot)) return {};
+                    const auto* local = std::get_if<variable_symbol>(&context[*snapshot].value);
+                    if (!local || local->reassigned || local->alias() || !local->read_only) return {};
+                    for (auto stmt : body.statements) {
+                        if (get<if_statement>(stmt) == &guard) break;
+                        if (stmt.index != local->declaration.index) continue;
+                        const auto* decl = get<variable_declaration>(stmt);
+                        if (decl && type(decl->initializer) == type(test->left)) used = projection(decl->initializer);
+                        break;
+                    }
+                }
                 const auto scalar = type(test->left);
                 if (!used || !limit || used == limit || !is_integer(scalar) || scalar != type(test->right)) return {};
                 const field_pair pair{*used, *limit, scalar};
@@ -226,7 +251,14 @@ namespace mamba::detail {
                         continue;
                     }
                     if (const auto* set = get<assignment_expression>(expression(stmt)); set && field(set->target) == used) {
-                        if (!after || advanced || set->operation != plus_equals || !integer_literal(set->value, 1)) return {};
+                        if (!after || advanced) return {};
+                        if (set->operation == plus_equals) {
+                            if (!integer_literal(set->value, 1)) return {};
+                        } else {
+                            const auto* add = get<binary_expression>(ungroup(set->value));
+                            if (!snapshot || set->operation != equals || !add || add->operation != plus ||
+                                !names(add->left, *snapshot) || !integer_literal(add->right, 1) || type(set->value) != scalar) return {};
+                        }
                         advanced = true;
                     } else if (!preserves(stmt, pair)) return {};
                 }

@@ -1,0 +1,63 @@
+namespace std.collections
+
+enum buffer_error { invalid_capacity }
+
+/** Preallocate a fixed number of slots. A full buffer never overwrites unread items. */
+class ring_buffer<T> {
+    private val items = deque<T>()
+    val capacity: usize
+    ring_buffer(capacity: usize) {
+        if (capacity == 0) throw buffer_error.invalid_capacity
+        this.capacity = capacity
+        this.items.reserve(capacity)
+    }
+    fun size(): usize = this.items.size()
+    fun empty(): bool = this.items.empty()
+    fun full(): bool = this.size() == this.capacity
+    fun try_push(move value: T): bool {
+        if (this.full()) return false
+        this.items.push_back(move value)
+        return true
+    }
+    /** Requires a nonempty buffer, as for deque.pop_front(). */
+    fun pop(): T = this.items.pop_front()
+    fun clear() { this.items.clear() }
+}
+
+/** Embed a link in stable storage. One link belongs to at most one list at a time. */
+struct intrusive_link<T> {
+    var value: T
+    friend(intrusive_list) private var next: intrusive_link<T>* = null
+    friend(intrusive_list) private var linked = false
+
+    intrusive_link(value: T) { this.value = value }
+    intrusive_link(view other: intrusive_link<T>) = delete
+    intrusive_link(move other: intrusive_link<T>) = delete
+
+}
+
+enum link_error { already_linked }
+
+/** Non-owning, allocation-free forward links. Keep nodes alive and stationary until removed. */
+class intrusive_list<T> {
+    private var head: intrusive_link<T>* = null
+    fun empty(): bool = this.head == null
+    unsafe fun push_front(node: intrusive_link<T>*) {
+        unsafe {
+            if (node.linked) throw link_error.already_linked
+            node.next = this.head
+            node.linked = true
+            this.head = node
+        }
+    }
+    unsafe fun pop_front(): intrusive_link<T>* {
+        val node = this.head
+        if (node != null) unsafe {
+            this.head = node.next
+            node.next = null
+            node.linked = false
+        }
+        return node
+    }
+    ~intrusive_list() { unsafe { while (this.head != null) discard this.pop_front() } }
+}

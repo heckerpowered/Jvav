@@ -154,3 +154,54 @@ fun main(): int {
     return 0
 }
 """)
+
+    run(r"""
+import std.collections
+import std.memory.allocator
+
+var allocations = 0
+var releases = 0
+struct Counting {
+    noexcept fun allocate(count: usize): int* {
+        allocations += 1
+        return allocator<int>().allocate(count)
+    }
+    unsafe noexcept fun deallocate(p: int*, count: usize) {
+        releases += 1
+        unsafe { allocator<int>().deallocate(p, count) }
+    }
+}
+
+fun check_custom(): int {
+    val items = vector<int, Counting>()
+    for (var i = 0; i < 17; i += 1) items.push_back(i)
+    if (items.size() != 17 || items.capacity() != 32 || items.version() != 17) return 1
+    if (allocations != 6 || releases != 5) return 2
+    return 0
+}
+
+fun main(): int {
+    val fresh = vector<int>()
+    for (var i = 0; i < 257; i += 1) fresh.push_back(i * 17)
+    if (fresh.capacity() != 512 || fresh.version() != 257) return 1
+    for (var i: usize = 0; i < 257; i += 1) if (fresh[i] != (i as int) * 17) return 2
+
+    val observed = vector<usize>()
+    for (var i = 0; i < 9; i += 1) observed.push_back(observed.capacity())
+    if (observed[0] != 0 || observed[1] != 1 || observed[3] != 4 || observed[8] != 8) return 3
+
+    val partial = vector<int>()
+    for (var i = 0; i < 257; i += 1) {
+        if (i == 5) break
+        partial.push_back(i)
+    }
+    if (partial.capacity() != 8 || partial.size() != 5) return 4
+
+    val filled = vector<int>()
+    filled.reserve(19)
+    for (var i = 0; i < 17; i += 1) filled.push_back(i)
+    if (filled.capacity() != 19) return 5
+    if (check_custom() != 0 || releases != 6) return 6
+    return 0
+}
+""")

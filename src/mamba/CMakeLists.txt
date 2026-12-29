@@ -182,6 +182,7 @@ foreach(module IN ITEMS
     system/arguments_posix system/arguments_windows system/android/errno system/ios/errno
     memory/virtual memory/virtual_darwin memory/virtual_linux memory/virtual_posix
     memory/virtual_windows
+    collections/ring
     ${windows_modules} ${system_modules} system/uefi/status
     system/windows/virtualization/real_mode system/windows/virtualization/cpu
     system/windows/virtualization/svm system/windows/virtualization/vmx

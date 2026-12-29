@@ -23,8 +23,7 @@ class basic_bit_set<A = default_allocator<uint32>> : iterable<bool>, sized {
         this.length = length
         if (length != 0) {
             val count = (length - 1) / 32 + 1
-            this.words.reserve(count)
-            for (var i: usize = 0; i < count; i += 1) this.words.push_back(0)
+            this.words.initialize_words(count)
         }
     }
 
@@ -38,7 +37,15 @@ class basic_bit_set<A = default_allocator<uint32>> : iterable<bool>, sized {
         return (1 as uint32) << ((index % 32) as int)
     }
 
-    fun test(index: usize): bool = (this.words[index / 32] & this.mask(index)) != 0
+    // The mask check proves the word index is below ceil(length / 32).
+    // The private vector never changes size after construction.
+    inline fun test(index: usize): bool {
+        val bit = this.mask(index)
+        unsafe {
+            val words = this.words.bit_words()
+            return (words[index / 32] & bit) != 0
+        }
+    }
     operator [](index: usize): bool = this.test(index)
     operator []=(index: usize, value: bool) {
         if (value) this.set(index)
@@ -47,20 +54,26 @@ class basic_bit_set<A = default_allocator<uint32>> : iterable<bool>, sized {
 
     fun set(index: usize) {
         val bit = this.mask(index)
-        val word = index / 32
-        this.words[word] = this.words[word] | bit
+        unsafe {
+            val words = this.words.bit_words()
+            words[index / 32] |= bit
+        }
     }
 
     fun reset(index: usize) {
         val bit = this.mask(index)
-        val word = index / 32
-        this.words[word] = this.words[word] & ~bit
+        unsafe {
+            val words = this.words.bit_words()
+            words[index / 32] &= ~bit
+        }
     }
 
     fun flip(index: usize) {
         val bit = this.mask(index)
-        val word = index / 32
-        this.words[word] = this.words[word] ^ bit
+        unsafe {
+            val words = this.words.bit_words()
+            words[index / 32] ^= bit
+        }
     }
 
     /** Resets every bit without changing the length. */
