@@ -59,21 +59,25 @@ private unsafe fun record_compute(scope: device_resources, family: uint32,
         if (pool.status != VK_SUCCESS) return pool.status
         val allocation = allocate_command_buffer(device, pool.handle)
         if (allocation.status != VK_SUCCESS) return allocation.status
+
         val command = allocation.handle
         val begin = VkCommandBufferBeginInfo()
         var status = device.vkBeginCommandBuffer(command, begin)
         if (status != VK_SUCCESS) return status
+
         device.vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline)
         device.vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0,
                                        span<view VkDescriptorSet>(&descriptors, 1), span<view uint32>(null, 0))
         device.vkCmdDispatch(command, groups, 1, 1)
+
         // A prepared task can feed its output directly into the next dispatch.
-        val access = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT
-        val stages = VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
-        val barrier = VkMemoryBarrier(srcAccessMask: VK_ACCESS_SHADER_WRITE_BIT, dstAccessMask: access)
-        device.vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, stages, 0,
+        val dst_access = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT
+        val dst_stages = VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+        val barrier = VkMemoryBarrier(srcAccessMask: VK_ACCESS_SHADER_WRITE_BIT, dstAccessMask: dst_access)
+        device.vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, dst_stages, 0,
                                     span<view VkMemoryBarrier>(&barrier, 1), span<view VkBufferMemoryBarrier>(null, 0),
                                     span<view VkImageMemoryBarrier>(null, 0))
+
         status = device.vkEndCommandBuffer(command)
         if (status == VK_SUCCESS) { *output = command }
         return status
@@ -113,11 +117,11 @@ private unsafe fun prepare_compute(scope: device_resources, physical: VkPhysical
 private unsafe fun execute_compute(device: device_dispatch, queue: VkQueue, command: VkCommandBuffer,
                                    memory: VkDeviceMemory, data: span<uint32>): VkResult {
     unsafe {
-        var status = transfer_words(device, memory, data, true)
+        var status = transfer_words(device, memory, data, upload: true)
         if (status != VK_SUCCESS) return status
         status = submit_and_wait(device, queue, command)
         if (status != VK_SUCCESS) return status
-        return transfer_words(device, memory, data, false)
+        return transfer_words(device, memory, data, upload: false)
     }
 }
 
@@ -281,7 +285,7 @@ class compute_task {
     private val resources: device_resources
     private val memory: VkDeviceMemory
     private val command: VkCommandBuffer
-    private var initialized = false
+    private var data_valid = false
 
     friend(compute_device) private compute_task(owner: compute_device, resources: device_resources,
                                               memory: VkDeviceMemory, command: VkCommandBuffer, length: usize) {
@@ -313,8 +317,8 @@ class compute_task {
     fun download(data: span<uint32>): VkResult {
         if (data.length != this.length) return VK_ERROR_INITIALIZATION_FAILED
         val guard = this.owner.gate.lock()
-        if (!this.initialized) return VK_ERROR_INITIALIZATION_FAILED
-        unsafe { return transfer_words(this.owner.device, this.memory, data, false) }
+        if (!this.data_valid) return VK_ERROR_INITIALIZATION_FAILED
+        unsafe { return transfer_words(this.owner.device, this.memory, data, upload: false) }
     }
 
     fun download(data: compute_data): VkResult = this.download(data.values)
@@ -327,28 +331,28 @@ class compute_task {
         if (status != VK_SUCCESS) return status
         status = this.transform()
         if (status != VK_SUCCESS) return status
-        unsafe { return transfer_words(this.owner.device, this.memory, data, false) }
+        unsafe { return transfer_words(this.owner.device, this.memory, data, upload: false) }
     }
 
     fun run(data: compute_data): VkResult = this.run(data.values)
 
     private fun replace_input(data: span<uint32>): VkResult {
-        this.initialized = false
+        this.data_valid = false
         unsafe {
-            val status = transfer_words(this.owner.device, this.memory, data, true)
-            this.initialized = status == VK_SUCCESS
+            val status = transfer_words(this.owner.device, this.memory, data, upload: true)
+            this.data_valid = status == VK_SUCCESS
             return status
         }
     }
 
     private fun transform(): VkResult {
-        if (!this.initialized) return VK_ERROR_INITIALIZATION_FAILED
+        if (!this.data_valid) return VK_ERROR_INITIALIZATION_FAILED
         // A failed wait may follow a completed submission. Do not repeat the
         // transformation on an indeterminate result if the caller retries.
-        this.initialized = false
+        this.data_valid = false
         unsafe {
             val status = submit_and_wait(this.owner.device, this.owner.queue, this.command)
-            this.initialized = status == VK_SUCCESS
+            this.data_valid = status == VK_SUCCESS
             return status
         }
     }

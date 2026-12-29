@@ -46,25 +46,29 @@ unsafe fun submit_and_wait(device: device_dispatch, queue: VkQueue, command: VkC
         val submit = table.vkQueueSubmit
         if (wait == null || poll == null || destroy == null || submit == null) throw vulkan_error.missing_entry_point
 
-        val result = device.vkCreateFence(VkFenceCreateInfo())
-        if (result.status != VK_SUCCESS) return result.status
-        val fence = result.handle
+        val created = device.vkCreateFence(VkFenceCreateInfo())
+        if (created.status != VK_SUCCESS) return created.status
+        val fence = created.handle
         var info = VkSubmitInfo(commandBufferCount: 1)
         info.pCommandBuffers = &command
-        var status = submit(queue, 1, &info, fence)
-        if (status == VK_SUCCESS) {
-            status = wait(device.handle, 1, &fence, VK_TRUE, uint64.max_value)
+
+        var result = submit(queue, 1, &info, fence)
+        if (result == VK_SUCCESS) {
+            result = wait(device.handle, 1, &fence, VK_TRUE, uint64.max_value)
             // An unsuccessful wait alone does not retire a pending submission.
-            if (status != VK_SUCCESS && status != VK_ERROR_DEVICE_LOST) {
-                var state = poll(device.handle, fence)
-                while (state != VK_SUCCESS && state != VK_ERROR_DEVICE_LOST) {
-                    state = wait(device.handle, 1, &fence, VK_TRUE, uint64.max_value)
-                    if (state != VK_SUCCESS && state != VK_ERROR_DEVICE_LOST) state = poll(device.handle, fence)
+            if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
+                var fence_status = poll(device.handle, fence)
+                while (fence_status != VK_SUCCESS && fence_status != VK_ERROR_DEVICE_LOST) {
+                    fence_status = wait(device.handle, 1, &fence, VK_TRUE, uint64.max_value)
+                    if (fence_status != VK_SUCCESS && fence_status != VK_ERROR_DEVICE_LOST) {
+                        fence_status = poll(device.handle, fence)
+                    }
                 }
-                if (state == VK_ERROR_DEVICE_LOST) status = state
+                if (fence_status == VK_ERROR_DEVICE_LOST) result = fence_status
             }
         }
+
         destroy(device.handle, fence, null)
-        return status
+        return result
     }
 }
