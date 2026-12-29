@@ -113,3 +113,142 @@ fun main(): int {
     return 0
 }
 """)
+
+    run(r"""
+import std.serialization.json
+import std.io
+
+fun main(): int {
+    val source = "[{\"key\":1,\"kid\":2},{\"key\":3,\"kid\":4},{\"key\":5,\"字\":6},{\"key\":7,\"\":8}]"
+    val data = json.parse(source)
+    if (data.to_string() != source || data.size != 4) return 1
+    if (data.object(0).get<int>("key") != 1 || data.object(1).get<int>("kid") != 4) return 2
+    if (data.object(2).get<int>("字") != 6 || data.object(3).get<int>("") != 8) return 3
+    val nested = json_reader("{\"key\":{\"key\":0,\"kid\":1,\"k\\u0065y\":?}}")
+    try { discard nested.parse(); return 4 } catch (json_error.duplicate_key) {}
+    if (nested.path != "$.key.key") return 5
+    val incorrect = json_reader("{\"key\":[{\"key\":0},{\"key\":null?}]}")
+    try { discard incorrect.parse(); return 6 } catch (json_error.invalid_syntax) {}
+    if (incorrect.path != "$.key[1].key") return 7
+    return 0
+}
+""")
+
+    run(r"""
+import std.serialization.json
+import std.text
+
+fun main(): int {
+    val doc = json.parse("{\"📦\\\"/\\\\\":[{},[],null,false,true,-0,6.020e+23,{\"\":\"这\\t是\\n测试\"}]}")
+    if (doc.to_string() != "{\"📦\\\"/\\\\\":[{},[],null,false,true,-0,6.020e+23,{\"\":\"这\\u0009是\\u000a测试\"}]}") return 1
+    val controls = "\"\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\u0008\\u0009\\u000a\\u000b\\u000c\\u000d\\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f\""
+    if (json.parse(controls).to_string() != controls) return 2
+    val content = "x🦊".repeat(1024)
+    val records = json.array {
+        add(content)
+        add("")
+        add(-4)
+        add(false)
+    }
+    val before = records.to_string()
+    if (before != "[\"" + content + "\",\"\",-4,false]") return 3
+    if (records.to_string() != before || json.parse(before).get<string>(0) != content) return 4
+    if (json.array {}.to_string() != "[]" || json.object {}.to_string() != "{}") return 5
+    for (var i: usize = 0; i < 33; i += 1) {
+        val lead = "a".repeat(i)
+        val value = lead + "🖋\n\"\\尾" + lead
+        val encoded = json.encode(value)
+        if (encoded != "\"" + lead + "🖋\\u000a\\\"\\\\尾" + lead + "\"") return 6
+        if (json.parse(encoded).to_string() != encoded) return 7
+    }
+    return 0
+}
+""")
+
+    run(r"""
+import std.serialization.json
+import std.memory
+
+fun main(): int {
+    val raw = "[-0,0,-123456789012345678,999999999999999999,1000000000000000000,1.00,2E+3,-0.0]"
+    val numbers = json.parse(raw)
+    if (numbers.to_string() != raw || numbers.at(2).offset != 6) return 1
+    if (bit_cast<uint64>(numbers.get<double>(0)) != (0x8000000000000000 as uint64)) return 2
+    if (numbers.get<int64>(2) != -123456789012345678 || numbers.get<int64>(3) != 999999999999999999) return 3
+    if (numbers.get<int64>(4) != 1000000000000000000 || numbers.get<double>(6) != 2000.0) return 4
+    val made = json.array {
+        add(int.min_value)
+        add(int.max_value)
+        add(int64.min_value)
+        add(int64.max_value)
+        add(uint64.max_value)
+        add(0)
+    }
+    if (made.to_string() != "[-2147483648,2147483647,-9223372036854775808,9223372036854775807,18446744073709551615,0]") return 5
+    if (made.get<int>(0) != int.min_value || made.get<int64>(2) != int64.min_value) return 6
+    if (made.get<uint64>(3) != int64.max_value as uint64 || made.get<uint64>(4) != uint64.max_value) return 7
+    if (made.get<double>(1) != 2147483647.0 || made.get<float>(5) != 0.0F) return 8
+    if (made.at(1).offset != 0 || made.at(5).to_string() != "0") return 9
+    try { discard made.get<uint64>(0); return 10 } catch (json_error.overflow) {}
+    try { discard numbers.get<int>(3); return 11 } catch (json_error.overflow) {}
+    try { discard numbers.get<int64>(5); return 12 } catch (json_error.wrong_type) {}
+    try { discard json.parse("01"); return 13 } catch (json_error.invalid_syntax) {}
+    try { discard json.parse("-"); return 14 } catch (json_error.invalid_syntax) {}
+    try { discard json.parse("10e-"); return 15 } catch (json_error.invalid_syntax) {}
+    val doc = json.parse(" \n { \"rows\" : [ 0, \t -8 , -0.2e2 ] } \r ")
+    if (doc.array("rows").get<int>(1) != -8 || doc.array("rows").get<double>(2) != -20.0) return 16
+    val bad = json_reader("[0,1, {\"key\" : 1.  }]")
+    try { discard bad.parse(); return 17 } catch (json_error.invalid_syntax) {}
+    if (bad.path != "$[2].key" || bad.position != 17) return 18
+    return 0
+}
+""")
+
+    run(r"""
+import std.serialization.json
+import std.io
+import std.text
+
+private fun select_row(): json_value {
+    val record = "{\"user\":1,\"size\":12,\"ok\":false,\"label\":\"猫\",\"aa\":4,\"ab\":5,\"ac\":6,\"ad\":7}"
+    val text = format("[", record, (",\n" + record).repeat(37), "]")
+    val reader = json_reader(text)
+    val root = reader.parse()
+    if (reader.position != text.size()) throw json_error.invalid_syntax
+    return root.object(25)
+}
+
+fun main(): int {
+    // A selected subtree owns both its keys and its values after the
+    // reader and the last caller reference to the input have gone away.
+    val row = select_row()
+    if (row.get<string>("label") != "猫" || row.get<bool>("ok")) return 1
+    if (row.get<int>("size") != 12 || row.get<int>("user") != 1) return 2
+    if (row.get<int>("aa") != 4 || row.get<int>("ad") != 7 || row.contains("ae")) return 3
+    for (var n: usize = 63; n <= 65; n += 1) {
+        val k = "q".repeat(n)
+        val data = format("{\"", k, "\":-0,\"\":1,\"x\":2,\"é\":false}")
+        if (json.parse(data).to_string() != data) return 4
+        val duplicate = json_reader(format("[", data, ",{\"", k, "\":1,\"", k, "\" ?}]"))
+        try { discard duplicate.parse(); return 5 } catch (json_error.duplicate_key) {}
+        if (duplicate.path != "$[1]." + k) return 6
+    }
+    val bad = json_reader(format(" \t", "[{\"n\": ", "12.5e+}]\r\n"))
+    try { discard bad.parse(); return 7 } catch (json_error.invalid_syntax) {}
+    if (bad.path != "$[0].n" || bad.position != 15) return 8
+    val parsed = json.parse(format(" \t", "[1,\n-2,", "3.5E2, true, null] \r"))
+    if (parsed.to_string() != "[1,-2,3.5E2,true,null]") return 9
+    val wide = string_buffer()
+    discard wide.print("{\"k0\":0")
+    for (var i = 1; i <= 128; i += 1) discard wide.print(",\"k", i, "\":", i)
+    val root = json.parse(wide.to_string() + "}")
+    if (root.size != 129 || root.contains("k129")) return 10
+    for (var i = 128; i >= 0; i -= 1) {
+        if (root.get<int>(format("k", i)) != i) return 11
+    }
+    val again = json_reader(wide.take() + ",\"k32\":?}")
+    try { discard again.parse(); return 12 } catch (json_error.duplicate_key) {}
+    if (again.path != "$.k32") return 13
+    return 0
+}
+""")
