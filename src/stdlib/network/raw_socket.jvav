@@ -4,7 +4,9 @@ namespace std.network.raw
 import std.memory
 import std.memory.buffer
 import std.network
+import std.network.ip6.detail
 import std.network.interfaces.detail
+import std.network.sockets.detail
 import std.network.raw.detail
 import std.network.tcp.device
 import std.network.udp
@@ -14,7 +16,7 @@ enum ip_protocol { icmp, icmpv6 }
 /** One received IP payload. The source address and payload own their bytes. */
 class ip_datagram(val source: ip_address, val payload: byte[])
 
-/** Exchange IP payloads without a transport wrapper. The host supplies the header for send_to.
+/** Exchange IP payloads without a transport wrapper. The host normally supplies the header for send_to.
  * References share a socket. The last reference releases it automatically. */
 class raw_ip_socket {
     private mut var handle: uintptr = ~(0 as uintptr)
@@ -29,12 +31,13 @@ class raw_ip_socket {
         return raw_ip_socket.open(58, true, via)
     }
 
-    /** Accepts protocol numbers 1 through 254 subject to host permissions and protocol support.
+    /** Passes protocol numbers 0 through 255 unchanged to the host for the selected family.
+     * Other values throw network_error.protocol_not_supported. The host determines protocol support.
      * An explicit interface must support the requested family. */
     static fun open(protocol: int, ipv6: bool = false, via: network_interface? = null): raw_ip_socket = raw_ip_socket.create(protocol, ipv6, via, false)
 
     private static fun create(protocol: int, ipv6: bool, via: network_interface?, header: bool): raw_ip_socket {
-        if (protocol < 1 || protocol > 254 || (protocol == 1 && ipv6) || (protocol == 58 && !ipv6)) throw network_error.protocol_not_supported
+        if (protocol < 0 || protocol > 255) throw network_error.protocol_not_supported
         val index = selected_index(via, ipv6, null)
         if (index < 0) throw network_error.interface_not_found
         val socket = raw_ip_socket(ipv6)
@@ -46,13 +49,14 @@ class raw_ip_socket {
      * to accept the header's source address. */
     static fun send_packet(packet: ipv4_packet, via: network_interface? = null) {
         val data = packet.encode()
-        raw_ip_socket.send_encoded(data, false, via)
+        raw_ip_socket.send_encoded(data, false, 0, via)
     }
 
-    /** Send an IPv6 packet on hosts supporting a user-supplied base header. */
+    /** On hosts supporting a user-supplied IPv6 header, the destination zone travels
+     * in the native endpoint. The encoded header contains only the address octets. */
     static fun send_packet(packet: ipv6_packet, via: network_interface? = null) {
         val data = packet.encode()
-        raw_ip_socket.send_encoded(data, true, via)
+        raw_ip_socket.send_encoded(data, true, packet.destination.scope_id, via)
     }
 
     /** Accepts exactly one complete wire packet, without link padding. The IPv4 header
@@ -70,28 +74,68 @@ class raw_ip_socket {
         }
     }
 
-    private static fun send_encoded(data: byte[], ipv6: bool, via: network_interface?) {
+    private static fun send_encoded(data: byte[], ipv6: bool, scope_id: uint32, via: network_interface?) {
         // Read routing fields from the same snapshot passed to the host.
         val protocol = (ipv6 ? data.bytes[6] : data.bytes[9]) as int
         val width: usize = ipv6 ? 16 : 4
         val destination: usize = ipv6 ? 24 : 16
         val socket = raw_ip_socket.create(protocol, ipv6, via, true)
         include_ip_header(socket.handle, ipv6, data)
-        socket.transmit(data.bytes.subspan(destination, width), data.bytes, true)
+        socket.transmit(data.bytes.subspan(destination, width), scope_id, data.bytes, true)
     }
 
-    /** Sends one complete payload, including any protocol-specific header and checksum. */
+    /** Persistent IPv6 options affect all aliases of this socket. */
+    fun set_ipv6(item: ipv6_control) { set_sticky(this.handle, item) }
+    fun get_ipv6(field: ipv6_field): ipv6_control = get_sticky(this.handle, field)
+    /** Current path MTU in bytes for a connected socket. */
+    val path_mtu: uint32 get() = current_path_mtu(this.handle)
+
+    /** Request metadata on subsequent receives. Packets already queued may lack the field. */
+    fun receive_ipv6(field: ipv6_field, enabled: bool = true) { receive_field(this.handle, field, enabled) }
+    fun receiving_ipv6(field: ipv6_field): bool = receiving_field(this.handle, field)
+    /** Returns the payload and ordered control records from one receive, with independent truncation flags. */
+    fun receive_message_from(capacity: usize = 65535, control_capacity: usize = 16384): ipv6_message = receive_message(this.handle, capacity, control_capacity)
+
+    fun connect(peer: ip_address) { connect_peer(this.handle, ip_endpoint(peer, 0)) }
+
+    /** Byte offset of the checksum field. -1 disables insertion and verification for non-ICMPv6 sockets. */
+    mut var checksum_offset: int
+        get() = get_integer(this.handle, ipv6_options, checksum_option)
+        set(offset) { set_integer(this.handle, ipv6_options, checksum_option, offset) }
+
+    /** Setting a filter copies its current state into the socket. */
+    mut var icmp_filter: icmp6_filter
+        get() = get_filter(this.handle)
+        set(filter) { set_filter(this.handle, filter) }
+
+    /** Send to the connected peer with per-message overrides. */
+    fun send(payload: span<view byte>, controls: ipv6_controls = ipv6_controls()) {
+        if (send_message(this.handle, null, payload, controls) != 0) throw network_error.write_failed
+    }
+
+    fun send_to(destination: ip_address, payload: span<view byte>, controls: ipv6_controls) {
+        if (send_message(this.handle, ip_endpoint(destination, 0), payload, controls) != 0) throw network_error.write_failed
+    }
+
+    /** Sends one complete payload. The host computes the ICMPv6 checksum.
+     * The IPv6 destination zone applies to this datagram only. */
     fun send_to(destination: ip_address, payload: span<view byte>) {
         if (!this.is_open()) throw network_error.closed
-        this.transmit(destination.packed.bytes, payload, false)
+        // The IPv6 host decides whether a jumbo payload can be sent. WSASendMsg
+        // also avoids narrowing the byte count to the signed sendto length.
+        if (this.ipv6 && payload.length > 65535) {
+            this.send_to(destination, payload, ipv6_controls())
+            return
+        }
+        this.transmit(destination.packed.bytes, destination.scope_id, payload, false)
     }
 
-    private fun transmit(destination: span<view byte>, payload: span<view byte>, includes_header: bool) {
+    private fun transmit(destination: span<view byte>, scope_id: uint32, payload: span<view byte>, includes_header: bool) {
         var peer: byte[28] = {}
-        val length = __ip_endpoint(destination, 0, span<byte>(peer))
+        val length = __ip_endpoint(destination, 0, span<byte>(peer), scope_id)
         if (length != (this.ipv6 ? 28 : 16)) throw network_error.invalid_host
         // Packet encoders already account for the full header, including IPv4 options.
-        if (!includes_header && payload.length > (this.ipv6 ? 65535 : 65515) as usize) throw network_error.limit_exceeded
+        if (!includes_header && !this.ipv6 && payload.length > 65515) throw network_error.limit_exceeded
         var empty: byte = 0
         unsafe {
             // This adapter calls sendto directly. The socket selects the protocol.
@@ -107,7 +151,8 @@ class raw_ip_socket {
     }
 
     /** Blocks for one packet. Removes the native IPv4 header, including options.
-     * IPv6 raw sockets already deliver just the upper-layer payload. */
+     * IPv6 raw sockets deliver the upper-layer payload. The source retains the
+     * zone index reported by the host, or zero if unspecified. */
     fun receive_from(): ip_datagram {
         if (!this.is_open()) throw network_error.closed
         val data = byte[](65536)
@@ -127,7 +172,8 @@ class raw_ip_socket {
             if (start < 20 || start > length) throw network_error.protocol_error
         }
         val source = this.ipv6 ? address.subspan(8, 16) : address.subspan(4, 4)
-        return ip_datagram(ip_address(copy_of(source)), copy_of(data.bytes.subspan(start, length - start)))
+        val scope = this.ipv6 ? __ipv6_scope(address) : 0 as uint32
+        return ip_datagram(ip_address(copy_of(source), scope), copy_of(data.bytes.subspan(start, length - start)))
     }
 
     fun is_open(): bool = this.handle != ~(0 as uintptr)
@@ -143,47 +189,71 @@ class raw_ip_socket {
     }
 }
 
-/** Ethernet II endpoint. References share the device until the last reference is released. */
+/** Ethernet endpoint. References share the device until the last reference is released. */
 class raw_ethernet_socket {
     private val device: ethernet_device
     private val receive_type: uint16
+    private val receive_ieee8023: bool
+    private val broadcast: bool
+    private val multicast: bool
     val source: mac_address
 
-    private raw_ethernet_socket(device: ethernet_device, source: mac_address, receive_type: uint16) {
-        this.receive_type = receive_type
+    private raw_ethernet_socket(device: ethernet_device, source: mac_address, receive_type: uint16, receive_ieee8023: bool, broadcast: bool, multicast: bool) {
         this.device = device
         this.source = source
+        this.receive_type = receive_type
+        this.receive_ieee8023 = receive_ieee8023
+        this.broadcast = broadcast
+        this.multicast = multicast
     }
 
-    /** Zero selects send-only operation. A nonzero EtherType enables reception of local
-     * unicast frames of that type. Windows requires an existing Npcap installation. */
-    static fun open(nic: network_interface, receive_type: uint16 = 0): raw_ethernet_socket {
+    /** Send-only by default. Select an outer EtherType, untagged length frames, or both.
+     * Broadcast and multicast independently extend local unicast reception to frames
+     * delivered by the host. Windows requires an existing Npcap installation. */
+    static fun open(nic: network_interface, receive_type: uint16 = 0, receive_ieee8023: bool = false, broadcast: bool = false, multicast: bool = false): raw_ethernet_socket {
         if (receive_type != 0 && receive_type < 1536) throw network_error.protocol_error
+        val receiving = receive_type != 0 || receive_ieee8023
+        if (!receiving && (broadcast || multicast)) throw network_error.invalid_socket_option
         if (nic.is_loopback || !nic.is_up || nic.index == 0) throw network_error.protocol_not_supported
         val source = nic.ethernet_address ?: throw network_error.invalid_mac_address
-        return raw_ethernet_socket(ethernet_device.open(nic, receive_type), source, receive_type)
+        return raw_ethernet_socket(ethernet_device.open(nic, receiving), source, receive_type, receive_ieee8023, broadcast, multicast)
     }
 
-    /** Sends a complete Ethernet II frame with this interface's source address, without FCS. */
-    fun send_frame(frame: ethernet_frame) {
+    /** Sends one frame with this interface's source address, without FCS. */
+    fun send(frame: ethernet_frame) {
         if (!this.is_open()) throw network_error.closed
         if (!(frame.source == this.source)) throw network_error.invalid_mac_address
         val data = frame.encode()
         this.device.send(data.bytes)
     }
 
-    /** Blocks for one matching frame. Calls must be serialized with close and other reads. */
-    fun receive_frame(): ethernet_frame {
+    private fun accepts(data: span<view byte>): bool {
+        if (data.length < 14) return false
+        val field = (data[12] as int * 256 + data[13] as int) as uint16
+        if (field <= 1500) {
+            if (!this.receive_ieee8023 || field as usize > data.length - 14) return false
+        } else if (field != this.receive_type) return false
+        val sender = mac_address.from_bytes(data.subspan(6, 6)) ?: return false
+        if (sender == this.source) return false
+        val destination = mac_address.from_bytes(data.subspan(0, 6)) ?: return false
+        if (destination.is_broadcast()) return this.broadcast
+        if (destination.is_multicast()) return this.multicast
+        return destination == this.source
+    }
+
+    /** Blocks for one complete matching frame. Serialize reads and close operations. */
+    fun receive(): ethernet_frame {
         if (!this.is_open()) throw network_error.closed
-        if (this.receive_type == 0) throw network_error.invalid_socket_option
+        if (this.receive_type == 0 && !this.receive_ieee8023) throw network_error.invalid_socket_option
         while (true) {
-            val data = this.device.receive(this.source)
-            if (data.size() < 14) continue
-            if (data.bytes[12] != (this.receive_type >> 8) as byte || data.bytes[13] != this.receive_type as byte) continue
-            val frame = ethernet_frame.decode(data.bytes) ?: throw network_error.protocol_error
-            if (frame.destination == this.source && !(frame.source == this.source)) return frame
+            val data = this.device.receive()
+            if (!this.accepts(data.bytes)) continue
+            return ethernet_frame.decode(data.bytes) ?: throw network_error.protocol_error
         }
     }
+
+    fun send_frame(frame: ethernet_frame) { this.send(frame) }
+    fun receive_frame(): ethernet_frame = this.receive()
 
     fun is_open(): bool = this.device.is_open()
     /** Optional early release for all references. Zero means success. */

@@ -88,7 +88,7 @@ class ethernet_device {
     private ethernet_device() {}
     ~ethernet_device() { discard this.close() }
 
-    static fun open(nic: network_interface, receive_type: uint16): ethernet_device {
+    static fun open(nic: network_interface, receiving: bool): ethernet_device {
         var name: byte[64] = {}
         adapter_name(nic.index, span<byte>(name))
         val device = ethernet_device()
@@ -100,12 +100,12 @@ class ethernet_device {
             device.transmit = pcap_symbol<pcap_send>(device.module, c"pcap_sendpacket")
             device.release = pcap_symbol<pcap_close>(device.module, c"pcap_close")
             if (start == null || link == null || device.transmit == null || device.release == null) throw network_error.driver_unavailable
-            if (receive_type != 0) {
+            if (receiving) {
                 device.next = pcap_symbol<pcap_next>(device.module, c"pcap_next_ex")
                 if (device.next == null) throw network_error.driver_unavailable
             }
             var error: byte[256] = {}
-            device.handle = start(&name[0] as view void* as view char*, receive_type == 0 ? 64 : 65550, 0, 10, &error[0] as void* as char*)
+            device.handle = start(&name[0] as view void* as view char*, receiving ? 65550 : 64, 0, 10, &error[0] as void* as char*)
             if (device.handle == null) throw network_error.socket_open_failed
             if (link(device.handle) != 1) throw network_error.protocol_not_supported
         }
@@ -121,7 +121,7 @@ class ethernet_device {
         unsafe { if (transmit(this.handle, data.data, data.length as int) != 0) throw network_error.write_failed }
     }
 
-    fun receive(local: mac_address): byte[] {
+    fun receive(): byte[] {
         val next = this.next
         if (!this.is_open() || next == null) throw network_error.closed
         unsafe {

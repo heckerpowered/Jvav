@@ -142,6 +142,7 @@ foreach(module IN ITEMS
     memory/bytes memory/representation memory/span memory/resource memory/allocator memory/default_terminate memory/default_propagate memory/linear memory/indirect memory/buffer detail/type_traits type_traits/type_traits meta/meta
     network/interface network/interface_detail network/interface_posix network/interface_darwin network/interface_linux network/interface_windows
     network/management network/management_detail network/management_posix network/management_darwin network/management_linux network/management_windows
+    network/transport network/reassembly network/fragments
     network/mac network/raw network/raw_socket network/raw_posix network/raw_linux network/raw_darwin network/raw_windows
     network/ip6/headers network/ip6/extensions network/ip6/control network/ip6/messages network/ip6/posix network/ip6/darwin network/ip6/linux network/ip6/windows
     network/options network/options_posix network/options_linux network/options_darwin network/options_windows

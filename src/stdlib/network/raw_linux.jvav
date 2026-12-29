@@ -8,6 +8,8 @@ import std.network.sockets.detail
 import std.network.tcp.device
 import std.system.posix
 import std.system.posix.ifaddrs
+import std.system.posix.types
+import std.system.posix.sys.socket
 import std.system.posix.fcntl
 
 unsafe fun create_ip_socket(family: int, protocol: int, header: bool = false): isize {
@@ -20,18 +22,17 @@ fun include_ip_header(fd: uintptr, ipv6: bool, data: byte[]) {
     else set_integer(fd, ipv4_options, 3, 1) // IP_HDRINCL
 }
 
-fun open_ethernet(nic: network_interface, receive_type: uint16): uintptr {
-    // SOCK_DGRAM lets the kernel supply the interface MAC. Protocol zero disables reception.
+fun open_ethernet(nic: network_interface, receiving: bool): uintptr {
+    // Keep the destination MAC and the original length word for the shared frame filter.
     unsafe {
-        val socket = __syscall3(socket_number, AF_PACKET as usize, datagram_flags, 0)
+        val socket = __syscall3(socket_number, AF_PACKET as usize, (3 | O_CLOEXEC) as usize, 0)
         if (socket < 0) throw open_error(-socket as int)
         val fd = socket as uintptr
         var target: uint32[5] = {}
         target[0] = AF_PACKET as uint32
         target[1] = nic.index
         val address = span<byte>(&target[0] as void* as byte*, 20)
-        address[2] = (receive_type >> 8) as byte
-        address[3] = receive_type as byte
+        if (receiving) address[3] = 3 // ETH_P_ALL in network byte order
         var length: uint32 = 20
         var status = __syscall3(bind_number, fd, &target[0] as uintptr, 20)
         if (status == 0) status = __syscall3(getsockname_number, fd, &target[0] as uintptr, &length as uintptr)
@@ -44,44 +45,68 @@ fun open_ethernet(nic: network_interface, receive_type: uint16): uintptr {
 }
 
 fun send_ethernet(fd: uintptr, index: uint32, data: span<view byte>) {
-    // sockaddr_ll uses native family and index, but network byte order for EtherType.
     var target: uint32[5] = {}
     target[0] = AF_PACKET as uint32
     target[1] = index
     unsafe {
         val address = span<byte>(&target[0] as void* as byte*, 20)
-        address[2] = data[12]
-        address[3] = data[13]
+        // sll_protocol is metadata. SOCK_RAW preserves the actual Type/Length word.
+        if (data[12] < 6) address[3] = 1 // ETH_P_802_3
+        else {
+            address[2] = data[12]
+            address[3] = data[13]
+        }
         address[11] = 6
         for (var i: usize = 0; i < 6; i += 1) address[12 + i] = data[i]
-        val payload = data.subspan(14, data.length - 14)
         var n: isize = -4
-        while (n == -4) n = __syscall6(sendto_number, fd, payload.data as uintptr, payload.length, send_flags, &target[0] as uintptr, 20)
-        if (n < 0 || n as usize != payload.length) throw network_error.write_failed
+        while (n == -4) n = __syscall6(sendto_number, fd, data.data as uintptr, data.length, send_flags, &target[0] as uintptr, 20)
+        if (n < 0 || n as usize != data.length) throw network_error.write_failed
     }
 }
 
-class ethernet_input {
-    fun prepare(fd: uintptr) {}
+// Linux delivers a tag stripped by VLAN offload in a SOL_PACKET/PACKET_AUXDATA message.
+constexpr val packet_level: int = 263
+constexpr val packet_auxdata: int = 8
+constexpr val vlan_valid: uint32 = 16
+constexpr val vlan_tpid_valid: uint32 = 64
 
-    fun read(fd: uintptr, local: mac_address): byte[] {
-        val data = byte[](65536 + 14)
+struct packet_control(var header: cmsghdr, var status: uint32, var length: uint32, var captured: uint32, var mac: uint16, var net: uint16, var tci: uint16, var tpid: uint16)
+
+class ethernet_input {
+    private mut var storage = byte[](0)
+
+    fun prepare(fd: uintptr) {
+        set_integer(fd, packet_level, packet_auxdata, 1)
+        this.storage = byte[](65550)
+    }
+
+    fun read(fd: uintptr): byte[] {
+        val data = this.storage
         var peer: uint32[5] = {}
         unsafe {
-            val payload = data.writable.subspan(14, 65536)
+            var buffer = iovec(data.writable.data as void*, data.size())
             val address = span<view byte>(&peer[0] as view void* as view byte*, 20)
             while (true) {
-                var length: uint32 = 20
-                val count = __syscall6(recvfrom_number, fd, payload.data as uintptr, 65536, 0, &peer[0] as uintptr, &length as uintptr)
+                var aux = packet_control(cmsghdr(0, 0, 0), 0, 0, 0, 0, 0, 0, 0)
+                var msg = msghdr(&peer[0] as void*, 20, &buffer, 1, &aux as void*, sizeof(packet_control), 0)
+                val count = __syscall3(recvmsg_number, fd, &msg as uintptr, 0)
                 if (count == -4) continue
-                if (count < 0 || length < 18) throw network_error.read_failed
-                // Only PACKET_HOST has this interface as its unicast destination.
-                if (address[10] != 0 || address[11] != 6) continue
-                if (count >= 65536) throw network_error.limit_exceeded
-                discard local.write_to(data.writable)
-                data.put(6, address.subspan(12, 6))
-                data.put(12, address.subspan(2, 2))
-                return copy_of(data.bytes.subspan(0, 14 + count as usize))
+                if (count < 0 || msg.msg_namelen < 18) throw network_error.read_failed
+                // PACKET_HOST, PACKET_BROADCAST and PACKET_MULTICAST only.
+                if (address[10] > 2 || address[11] != 6 || count < 14 || (msg.msg_flags & (32 | 8)) != 0) continue
+                val size = count as usize
+                if (aux.header.cmsg_level == packet_level && aux.header.cmsg_type == packet_auxdata && aux.header.cmsg_len >= sizeof(cmsghdr) + 20 && aux.header.cmsg_len <= msg.msg_controllen && (aux.status & vlan_valid) != 0) {
+                    val tpid: uint16 = (aux.status & vlan_tpid_valid) != 0 ? aux.tpid : 0x8100
+                    val result = byte[](size + 4)
+                    result.put(0, data.bytes.subspan(0, 12))
+                    result.writable[12] = (tpid >> 8) as byte
+                    result.writable[13] = tpid as byte
+                    result.writable[14] = (aux.tci >> 8) as byte
+                    result.writable[15] = aux.tci as byte
+                    result.put(16, data.bytes.subspan(12, size - 12))
+                    return result
+                }
+                return copy_of(data.bytes.subspan(0, size))
             }
         }
     }

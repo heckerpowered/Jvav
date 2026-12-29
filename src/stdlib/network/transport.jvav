@@ -1,0 +1,309 @@
+// jvav:target desktop
+namespace std.network.raw
+
+import std.network
+import std.network.wire
+import std.collections
+import std.memory
+import std.memory.buffer
+
+// The pseudo-header ends on a word boundary. Fold the two partial sums
+// separately so checking a borrowed packet never requires a payload copy.
+private fun upper_checksum(source: ip_address, destination: ip_address, protocol: byte, data: span<view byte>): uint16 {
+    val width = source.packed.size()
+    if ((width != 4 && width != 16) || width != destination.packed.size() || (protocol == 58 && width != 16)) throw network_error.invalid_host
+    if (data.length > 65535) throw network_error.limit_exceeded
+    var header: byte[40] = {}
+    var w = wire_writer(span<byte>(header), 0, true)
+    w.bytes(source.packed.bytes)
+    w.bytes(destination.packed.bytes)
+    if (width == 4) {
+        w.u16(protocol as usize)
+        w.u16(data.length)
+    } else {
+        w.u32(data.length)
+        w.u32(protocol as usize)
+    }
+    val sum = 131070 - internet_checksum(span<view byte>(header)) as int - internet_checksum(data) as int
+    return (65535 - ((sum & 65535) + (sum >> 16))) as uint16
+}
+
+private fun write_checksum(data: byte[], pos: usize, value: uint16) {
+    data.writable[pos] = (value >> 8) as byte
+    data.writable[pos + 1] = value as byte
+}
+
+/** One TCP option. The value excludes the kind and length. End and NOP have no length byte. */
+class tcp_option(val kind: byte, val value: byte[] = byte[](0)) {
+    fun encode(): byte[] {
+        if ((this.kind < 2 && this.value.size() != 0) || this.value.size() > 38) throw network_error.protocol_error
+        val data = byte[](this.kind < 2 ? 1 as usize : 2 + this.value.size())
+        data.writable[0] = this.kind
+        if (this.kind >= 2) {
+            data.writable[1] = data.size() as byte
+            data.put(2, this.value.bytes)
+        }
+        return data
+    }
+
+    /** Parses a TCP options area in order, stopping at End. Unknown kinds retain their bytes. */
+    static fun parse(data: span<view byte>): vector<tcp_option> {
+        if (data.length > 40) throw network_error.protocol_error
+        val items = vector<tcp_option>()
+        var pos: usize = 0
+        while (pos < data.length) {
+            val kind = data[pos]
+            if (kind < 2) {
+                items.push_back(tcp_option(kind))
+                if (kind == 0) break
+                pos += 1
+                continue
+            }
+            if (data.length - pos < 2) throw network_error.protocol_error
+            val n = data[pos + 1] as usize
+            if (n < 2 || n > data.length - pos) throw network_error.protocol_error
+            items.push_back(tcp_option(kind, copy_of(data.subspan(pos + 2, n - 2))))
+            pos += n
+        }
+        return items
+    }
+
+    /** Returns one option, or null for an incomplete option or trailing bytes. */
+    static fun decode(data: span<view byte>): tcp_option? {
+        if (data.length == 0 || data.length > 40) return null
+        if (data[0] < 2) {
+            if (data.length != 1) return null
+            return tcp_option(data[0])
+        }
+        if (data.length < 2 || data[1] as usize != data.length) return null
+        return tcp_option(data[0], copy_of(data.subspan(2, data.length - 2)))
+    }
+}
+
+/** TCP segment without an IP header. Flags include the low 12 bits after the data offset.
+ * Options are raw bytes. Encoding zero-pads them to a word boundary. */
+class tcp_segment(val source_port: uint16, val destination_port: uint16, val sequence: uint32, val acknowledgement: uint32, val flags: uint16, val window: uint16, val payload: byte[], val options: byte[] = byte[](0), val urgent_pointer: uint16 = 0) {
+    static fun decode(data: span<view byte>, source: ip_address, destination: ip_address): tcp_segment? {
+        if (data.length < 20 || data.length > 65535) return null
+        val header = (data[12] as usize >> 4) * 4
+        if (header < 20 || header > data.length || upper_checksum(source, destination, 6, data) != 0) return null
+        var r = wire_reader(data, 0, header, true)
+        val src = r.u16()
+        val dst = r.u16()
+        val seq = r.u32()
+        val ack = r.u32()
+        val bits = r.u16() & 4095
+        val win = r.u16()
+        discard r.u16()
+        val urgent = r.u16()
+        return tcp_segment(src as uint16, dst as uint16, seq as uint32, ack as uint32, bits as uint16, win as uint16, copy_of(data.subspan(header, data.length - header)), copy_of(data.subspan(20, header - 20)), urgent as uint16)
+    }
+
+    fun encode(source: ip_address, destination: ip_address): byte[] {
+        if (this.options.size() > 40 || this.flags > 4095) throw network_error.protocol_error
+        val header = 20 + (this.options.size() + 3) / 4 * 4
+        if (this.payload.size() > 65535 - header) throw network_error.limit_exceeded
+        val data = byte[](header + this.payload.size())
+        var w = wire_writer(data.writable, 0, true)
+        w.u16(this.source_port as usize)
+        w.u16(this.destination_port as usize)
+        w.u32(this.sequence as usize)
+        w.u32(this.acknowledgement as usize)
+        w.u16((header / 4 << 12) | this.flags as usize)
+        w.u16(this.window as usize)
+        w.u16(0)
+        w.u16(this.urgent_pointer as usize)
+        w.bytes(this.options.bytes)
+        while (w.pos < header) w.u8(0)
+        w.bytes(this.payload.bytes)
+        write_checksum(data, 16, upper_checksum(source, destination, 6, data.bytes))
+        return data
+    }
+}
+
+/** The eight bytes at the start of a UDP datagram. Length includes this header. */
+class udp_header(val source_port: uint16, val destination_port: uint16, val length: uint16, val checksum: uint16) {
+    static fun decode(data: span<view byte>): udp_header? {
+        if (data.length < 8) return null
+        var r = wire_reader(data, 0, 8, true)
+        val src = r.u16()
+        val dst = r.u16()
+        val size = r.u16()
+        if (size < 8) return null
+        return udp_header(src as uint16, dst as uint16, size as uint16, r.u16() as uint16)
+    }
+
+    fun encode(): byte[] {
+        if (this.length < 8) throw network_error.protocol_error
+        val data = byte[](8)
+        var w = wire_writer(data.writable, 0, true)
+        w.u16(this.source_port as usize)
+        w.u16(this.destination_port as usize)
+        w.u16(this.length as usize)
+        w.u16(this.checksum as usize)
+        return data
+    }
+
+    /** Returns a complete UDP datagram with the pseudo-header checksum. */
+    static fun datagram(source: ip_endpoint, destination: ip_endpoint, payload: span<view byte>): byte[] {
+        if (payload.length > 65527) throw network_error.limit_exceeded
+        val data = byte[](8 + payload.length)
+        val header = udp_header(source.port as uint16, destination.port as uint16, data.size() as uint16, 0).encode()
+        data.put(0, header.bytes)
+        data.put(8, payload)
+        val sum = upper_checksum(source.address, destination.address, 17, data.bytes)
+        write_checksum(data, 6, sum == 0 ? 65535 as uint16 : sum)
+        return data
+    }
+
+    static fun valid(data: span<view byte>, source: ip_address, destination: ip_address): bool {
+        val header = udp_header.decode(data) ?: return false
+        if (header.length as usize != data.length) return false
+        if (header.checksum == 0) return source.packed.size() == 4 && destination.packed.size() == 4
+        return upper_checksum(source, destination, 17, data) == 0
+    }
+}
+
+/** ICMPv6 message. Body includes all bytes following the checksum, including type-specific fields. */
+class icmpv6_message(val message_type: byte, val code: byte, val body: byte[]) {
+    static fun decode(data: span<view byte>, source: ip_address, destination: ip_address): icmpv6_message? {
+        if (data.length < 4 || data.length > 65535 || upper_checksum(source, destination, 58, data) != 0) return null
+        return icmpv6_message(data[0], data[1], copy_of(data.subspan(4, data.length - 4)))
+    }
+
+    fun encode(source: ip_address, destination: ip_address): byte[] {
+        if (this.body.size() > 65531) throw network_error.limit_exceeded
+        val data = byte[](4 + this.body.size())
+        data.writable[0] = this.message_type
+        data.writable[1] = this.code
+        write_checksum(data, 2, 0)
+        data.put(4, this.body.bytes)
+        write_checksum(data, 2, upper_checksum(source, destination, 58, data.bytes))
+        return data
+    }
+}
+
+private fun nd_fixed_size(kind: byte): usize {
+    if (kind == 133) return 4
+    if (kind == 134) return 12
+    if (kind == 135 || kind == 136) return 20
+    if (kind == 137) return 36
+    return 0
+}
+
+private fun valid_nd_options(data: span<view byte>): bool {
+    var pos: usize = 0
+    while (pos < data.length) {
+        if (data.length - pos < 2) return false
+        val n = data[pos + 1] as usize * 8
+        if (n == 0 || n > data.length - pos) return false
+        pos += n
+    }
+    return true
+}
+
+/** Router and neighbor solicitations, advertisements and redirect (133–137).
+ * Fields start after the checksum. Options retain their type, length and padding. */
+class ndp_message(val message_type: byte, val fields: byte[], val options: byte[] = byte[](0)) {
+    static fun decode(data: span<view byte>, source: ip_address, destination: ip_address): ndp_message? {
+        val msg = icmpv6_message.decode(data, source, destination) ?: return null
+        val n = nd_fixed_size(msg.message_type)
+        if (msg.code != 0 || n == 0 || msg.body.size() < n) return null
+        val tail = msg.body.bytes.subspan(n, msg.body.size() - n)
+        if (!valid_nd_options(tail)) return null
+        return ndp_message(msg.message_type, copy_of(msg.body.bytes.subspan(0, n)), copy_of(tail))
+    }
+
+    fun encode(source: ip_address, destination: ip_address): byte[] {
+        val n = nd_fixed_size(this.message_type)
+        if (n == 0 || n != this.fields.size() || !valid_nd_options(this.options.bytes)) throw network_error.protocol_error
+        if (this.options.size() > 65531 - n) throw network_error.limit_exceeded
+        val body = byte[](n + this.options.size())
+        body.put(0, this.fields.bytes)
+        body.put(n, this.options.bytes)
+        return icmpv6_message(this.message_type, 0, body).encode(source, destination)
+    }
+}
+
+// IGMPv3 reports have a record count in the last two bytes of the fixed header.
+// Each record includes a source list and auxiliary data counted in 32-bit words.
+private fun igmp_layout(kind: byte, body: span<view byte>): bool {
+    if (body.length < 4) return false
+    if (kind == 0x11 && body.length != 4) {
+        if (body.length < 8) return false
+        return body.length == 8 + (body[6] as usize * 256 + body[7] as usize) * 4
+    }
+    if (kind != 0x22) return true
+    var r = wire_reader(body, 2, body.length, true)
+    val count = r.u16()
+    for (var i: usize = 0; i < count; i += 1) {
+        if (r.remaining() < 8) return false
+        discard r.u8()
+        val aux = r.u8()
+        val sources = r.u16()
+        discard r.take(4 + (aux + sources) * 4)
+    }
+    return r.done()
+}
+
+/** IGMP message including the response code and body after the checksum.
+ * The body begins with the IPv4 group address for queries and v1/v2 reports. */
+class igmp_message(val message_type: byte, val response_code: byte, val body: byte[]) {
+    static fun decode(data: span<view byte>): igmp_message? {
+        if (data.length < 8 || data.length > 65515 || internet_checksum(data) != 0) return null
+        val tail = data.subspan(4, data.length - 4)
+        if (!igmp_layout(data[0], tail)) return null
+        return igmp_message(data[0], data[1], copy_of(tail))
+    }
+
+    fun encode(): byte[] {
+        if (this.body.size() > 65511 || !igmp_layout(this.message_type, this.body.bytes)) throw network_error.protocol_error
+        val data = byte[](4 + this.body.size())
+        data.writable[0] = this.message_type
+        data.writable[1] = this.response_code
+        write_checksum(data, 2, 0)
+        data.put(4, this.body.bytes)
+        write_checksum(data, 2, internet_checksum(data.bytes))
+        return data
+    }
+}
+
+/** GRE version zero with optional checksum, key and sequence fields. Zero is a valid key or sequence number. */
+class gre_packet(val protocol_type: uint16, val payload: byte[], val checksum: bool = false, val key: uint32? = null, val sequence: uint32? = null) {
+    static fun decode(data: span<view byte>): gre_packet? {
+        var r = wire_reader(data, 0, data.length, true)
+        val flags = r.u16()
+        val protocol = r.u16()
+        if (!r.ok || (flags & 0x47ff) != 0) return null
+        val checked = (flags & 0x8000) != 0
+        if (checked) {
+            if (internet_checksum(data) != 0) return null
+            discard r.u32()
+        }
+        var key: uint32? = null
+        var sequence: uint32? = null
+        if ((flags & 0x2000) != 0) key = r.u32() as uint32
+        if ((flags & 0x1000) != 0) sequence = r.u32() as uint32
+        if (!r.ok) return null
+        return gre_packet(protocol as uint16, copy_of(data.subspan(r.pos, r.remaining())), checked, key, sequence)
+    }
+
+    fun encode(): byte[] {
+        var flags: usize = 0
+        var size: usize = 4
+        if (this.checksum) { flags |= 0x8000; size += 4 }
+        if (this.key != null) { flags |= 0x2000; size += 4 }
+        if (this.sequence != null) { flags |= 0x1000; size += 4 }
+        if (this.payload.size() > usize.max_value - size) throw network_error.limit_exceeded
+        val data = byte[](size + this.payload.size())
+        var w = wire_writer(data.writable, 0, true)
+        w.u16(flags)
+        w.u16(this.protocol_type as usize)
+        if (this.checksum) w.u32(0)
+        if (this.key != null) w.u32(this.key!! as usize)
+        if (this.sequence != null) w.u32(this.sequence!! as usize)
+        w.bytes(this.payload.bytes)
+        if (this.checksum) write_checksum(data, 4, internet_checksum(data.bytes))
+        return data
+    }
+}

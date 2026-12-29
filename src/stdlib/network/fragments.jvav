@@ -1,0 +1,37 @@
+// jvav:target desktop
+namespace std.network.raw.fragments.detail
+
+import std.network
+import std.network.raw
+import std.memory
+import std.memory.buffer
+
+// A slot holds at most one ordinary IP datagram. A byte of coverage per
+// eight-byte block suffices because all non-final fragments are aligned.
+class fragment_slot(val source: ip_address, val destination: ip_address, val protocol: byte, val id: uint32, val started: int64) {
+    val bytes = byte[](65535)
+    val blocks = byte[](8192)
+    mut var end: usize = 0
+    mut var highest: usize = 0
+    mut var received: usize = 0
+    mut var first4: ipv4_packet? = null
+    mut var first6: ipv6_packet? = null
+
+    fun insert(offset: usize, more: bool, data: span<view byte>): bool {
+        if (data.length == 0 || data.length > 65535 - offset || (more && data.length % 8 != 0)) throw network_error.protocol_error
+        val limit = offset + data.length
+        if (this.end != 0 && (!more || limit >= this.end)) throw network_error.protocol_error
+        if (!more) {
+            if (limit <= this.highest) throw network_error.protocol_error
+            this.end = limit
+        }
+        for (var i = offset / 8; i < (limit + 7) / 8; i += 1) {
+            if (this.blocks.bytes[i] != 0) throw network_error.protocol_error
+            this.blocks.writable[i] = 1
+        }
+        this.bytes.put(offset, data)
+        if (limit > this.highest) this.highest = limit
+        this.received += data.length
+        return this.received == this.end
+    }
+}

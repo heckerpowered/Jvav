@@ -35,10 +35,10 @@ class ethernet_device {
     private ethernet_device(index: uint32) { this.index = index }
     ~ethernet_device() { discard this.close() }
 
-    static fun open(nic: network_interface, receive_type: uint16): ethernet_device {
+    static fun open(nic: network_interface, receiving: bool): ethernet_device {
         val device = ethernet_device(nic.index)
-        device.handle = open_ethernet(nic, receive_type)
-        if (receive_type != 0) device.input.prepare(device.handle)
+        device.handle = open_ethernet(nic, receiving)
+        if (receiving) device.input.prepare(device.handle)
         return device
     }
 
@@ -48,9 +48,9 @@ class ethernet_device {
         send_ethernet(this.handle, this.index, data)
     }
 
-    fun receive(local: mac_address): byte[] {
+    fun receive(): byte[] {
         if (!this.is_open()) throw network_error.closed
-        return this.input.read(this.handle, local)
+        return this.input.read(this.handle)
     }
 
     fun close(): int {

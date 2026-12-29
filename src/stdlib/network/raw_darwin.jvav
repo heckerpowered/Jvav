@@ -9,11 +9,12 @@ import std.network.sockets.detail
 import std.network.tcp.device
 import std.system.posix
 import std.system.posix.fcntl
+import std.system.posix.sys.socket
 
 // Keep the restricted ICMPv4 datagram socket for payload-only requests.
 unsafe fun create_ip_socket(family: int, protocol: int, header: bool = false): isize {
     if (header && family == inet6_family) throw network_error.protocol_not_supported
-    val kind: usize = protocol == 1 && !header ? 2 : 3
+    val kind: usize = family == AF_INET && protocol == 1 && !header ? 2 : 3
     unsafe {
         val fd = __syscall3(socket_number, family as usize, kind, protocol as usize)
         if (fd < 0) return fd
@@ -43,7 +44,7 @@ constexpr val BIOCGDLT: usize = 0x4004426a
 constexpr val BIOCGBLEN: usize = 0x40044266
 constexpr val BIOCIMMEDIATE: usize = 0x80044270
 
-fun open_ethernet(nic: network_interface, receive_type: uint16): uintptr {
+fun open_ethernet(nic: network_interface, receiving: bool): uintptr {
     val name = nic.name
     if (name.size() == 0 || name.size() >= 16) throw network_error.interface_not_found
     var request: uint32[8] = {}
@@ -92,7 +93,7 @@ class ethernet_input {
         this.buffer = byte[](length as usize)
     }
 
-    fun read(fd: uintptr, local: mac_address): byte[] {
+    fun read(fd: uintptr): byte[] {
         while (true) {
             if (this.offset >= this.end) {
                 unsafe {

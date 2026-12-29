@@ -6,31 +6,118 @@ import std.network.wire
 import std.memory
 import std.memory.buffer
 
-/** Ethernet II header and payload, without preamble or FCS. The payload includes any
- * supplied padding. For tagged frames ether_type is the outer tag protocol identifier. */
-class ethernet_frame(val destination: mac_address, val source: mac_address, val ether_type: uint16, val payload: byte[]) {
-    /** Copies the payload. Returns null for truncated headers and IEEE 802.3 length fields. */
-    static fun decode(data: span<view byte>): ethernet_frame? {
-        if (data.length < 14) return null
-        val kind = data[12] as int * 256 + data[13] as int
-        if (kind < 1536) return null
-        val dst = mac_address.from_bytes(data.subspan(0, 6)) ?: return null
-        val src = mac_address.from_bytes(data.subspan(6, 6)) ?: return null
-        return ethernet_frame(dst, src, kind as uint16, copy_of(data.subspan(14, data.length - 14)))
+private fun valid_type_or_length(field: uint16, available: usize): bool = field >= 1536 || (field <= 1500 && field as usize <= available)
+
+private fun client_length(field: uint16, available: usize): usize = field <= 1500 ? field as usize : available
+
+private fun frame_size(header: usize, field: uint16, payload: usize, padding: usize): usize {
+    if (field < 1536 && (field > 1500 || field as usize != payload)) throw network_error.protocol_error
+    if (payload > usize.max_value - header || padding > usize.max_value - header - payload) throw network_error.limit_exceeded
+    return header + payload + padding
+}
+
+/** Ethernet without preamble or FCS. The legacy ether_type field holds the outer
+ * Type/Length word. Only length frames can distinguish trailing padding on decode. */
+class ethernet_frame(val destination: mac_address, val source: mac_address, val ether_type: uint16, val payload: byte[], val padding: byte[] = byte[](0)) {
+    val type_or_length: uint16 get() = this.ether_type
+    val is_ieee8023: bool get() = this.ether_type <= 1500
+    val is_ethernet_ii: bool get() = this.ether_type >= 1536
+
+    /** Derives the length from the complete MAC client data, including any LLC header. */
+    static fun ieee8023(destination: mac_address, source: mac_address, payload: byte[], padding: byte[] = byte[](0)): ethernet_frame {
+        if (payload.size() > 1500) throw network_error.protocol_error
+        return ethernet_frame(destination, source, payload.size() as uint16, payload, padding)
     }
 
-    /** Preserves payload bytes exactly. Does not add link padding or a checksum. */
+    /** Returns null for truncated data or an undefined Type/Length word (1501 through 1535). */
+    static fun decode(data: span<view byte>): ethernet_frame? {
+        if (data.length < 14) return null
+        val field = (data[12] as int * 256 + data[13] as int) as uint16
+        if (!valid_type_or_length(field, data.length - 14)) return null
+        val dst = mac_address.from_bytes(data.subspan(0, 6)) ?: return null
+        val src = mac_address.from_bytes(data.subspan(6, 6)) ?: return null
+        val size = client_length(field, data.length - 14)
+        return ethernet_frame(dst, src, field, copy_of(data.subspan(14, size)), copy_of(data.subspan(14 + size, data.length - 14 - size)))
+    }
+
+    /** Writes exactly the supplied payload and padding. A length must match payload.size(). */
     fun encode(): byte[] {
-        if (this.ether_type < 1536) throw network_error.protocol_error
-        if (this.payload.size() > usize.max_value - 14) throw network_error.limit_exceeded
-        val result = byte[](14 + this.payload.size())
+        val result = byte[](frame_size(14, this.ether_type, this.payload.size(), this.padding.size()))
         val out = result.writable
         discard this.destination.write_to(out)
         discard this.source.write_to(out.subspan(6, 6))
         out[12] = (this.ether_type >> 8) as byte
         out[13] = this.ether_type as byte
         result.put(14, this.payload.bytes)
+        result.put(14 + this.payload.size(), this.padding.bytes)
         return result
+    }
+
+    /** Adds one outer tag. Use 0x88a8 for a service tag around a customer tag. */
+    fun tagged(vlan_id: uint16, priority: byte = 0, drop_eligible: bool = false, tpid: uint16 = 0x8100): ethernet_frame {
+        if (tpid < 1536) throw network_error.protocol_error
+        val tag = vlan_tag(vlan_id, this.ether_type, this.payload, priority, drop_eligible, this.padding)
+        return ethernet_frame(this.destination, this.source, tpid, tag.encode())
+    }
+
+    /** Removes one 802.1Q or 802.1ad tag. Returns null for an untagged or invalid frame. */
+    fun untagged(): ethernet_frame? {
+        if (this.ether_type != 0x8100 && this.ether_type != 0x88a8) return null
+        val tag = vlan_tag.decode(this.payload.bytes) ?: return null
+        if (this.padding.size() == 0) return ethernet_frame(this.destination, this.source, tag.ether_type, tag.payload, tag.padding)
+        if (this.padding.size() > usize.max_value - tag.padding.size()) throw network_error.limit_exceeded
+        val padding = byte[](tag.padding.size() + this.padding.size())
+        padding.put(0, tag.padding.bytes)
+        padding.put(tag.padding.size(), this.padding.bytes)
+        return ethernet_frame(this.destination, this.source, tag.ether_type, tag.payload, padding)
+    }
+}
+
+/** IEEE 802.2 LLC. The control extension is absent for U frames and required for I and S frames. */
+class llc_pdu(val dsap: byte, val ssap: byte, val control: byte, val payload: byte[], val control_extension: byte? = null) {
+    static fun decode(data: span<view byte>): llc_pdu? {
+        if (data.length < 3) return null
+        if ((data[2] as int & 3) == 3) return llc_pdu(data[0], data[1], data[2], copy_of(data.subspan(3, data.length - 3)))
+        if (data.length < 4) return null
+        return llc_pdu(data[0], data[1], data[2], copy_of(data.subspan(4, data.length - 4)), data[3])
+    }
+
+    fun encode(): byte[] {
+        val short_control = (this.control as int & 3) == 3
+        if (short_control != (this.control_extension == null)) throw network_error.protocol_error
+        val header: usize = short_control ? 3 : 4
+        if (this.payload.size() > usize.max_value - header) throw network_error.limit_exceeded
+        val data = byte[](header + this.payload.size())
+        var w = wire_writer(data.writable, 0, true)
+        w.u8(this.dsap as usize)
+        w.u8(this.ssap as usize)
+        w.u8(this.control as usize)
+        if (!short_control) w.u8(this.control_extension!! as usize)
+        w.bytes(this.payload.bytes)
+        return data
+    }
+}
+
+/** SNAP including the AA AA 03 LLC prefix. The OUI occupies 24 bits and the protocol ID occupies 16. */
+class snap_packet(val oui: uint32, val protocol_id: uint16, val payload: byte[]) {
+    static fun decode(data: span<view byte>): snap_packet? {
+        if (data.length < 8 || data[0] != 0xaa || data[1] != 0xaa || data[2] != 3) return null
+        var r = wire_reader(data, 3, data.length, true)
+        val oui = r.u24() as uint32
+        val protocol = r.u16() as uint16
+        return snap_packet(oui, protocol, copy_of(data.subspan(8, data.length - 8)))
+    }
+
+    fun encode(): byte[] {
+        if (this.oui > 0xffffff) throw network_error.protocol_error
+        if (this.payload.size() > usize.max_value - 8) throw network_error.limit_exceeded
+        val data = byte[](8 + this.payload.size())
+        var w = wire_writer(data.writable, 0, true)
+        w.u24(0xaaaa03)
+        w.u24(this.oui as usize)
+        w.u16(this.protocol_id as usize)
+        w.bytes(this.payload.bytes)
+        return data
     }
 }
 
@@ -75,23 +162,27 @@ class icmpv4_message(val message_type: byte, val code: byte, val body: byte[]) {
 
 /** One 802.1Q tag. The enclosing Ethernet frame carries the tag protocol identifier.
  * VLAN 0 is a priority tag. VLAN 4095 is reserved. */
-class vlan_tag(val vlan_id: uint16, val ether_type: uint16, val payload: byte[], val priority: byte = 0, val drop_eligible: bool = false) {
+class vlan_tag(val vlan_id: uint16, val ether_type: uint16, val payload: byte[], val priority: byte = 0, val drop_eligible: bool = false, val padding: byte[] = byte[](0)) {
+    val type_or_length: uint16 get() = this.ether_type
+    val is_ieee8023: bool get() = this.ether_type <= 1500
+
     static fun decode(data: span<view byte>): vlan_tag? {
         var r = wire_reader(data, 0, data.length, true)
         val flags = r.u16()
         val kind = r.u16()
-        if (!r.ok || kind < 1536 || (flags & 4095) == 4095) return null
-        return vlan_tag((flags & 4095) as uint16, kind as uint16, copy_of(data.subspan(4, r.remaining())), (flags >> 13) as byte, (flags & 4096) != 0)
+        if (!r.ok || !valid_type_or_length(kind as uint16, r.remaining()) || (flags & 4095) == 4095) return null
+        val size = client_length(kind as uint16, r.remaining())
+        return vlan_tag((flags & 4095) as uint16, kind as uint16, copy_of(data.subspan(4, size)), (flags >> 13) as byte, (flags & 4096) != 0, copy_of(data.subspan(4 + size, r.remaining() - size)))
     }
 
     fun encode(): byte[] {
-        if (this.vlan_id >= 4095 || this.priority > 7 || this.ether_type < 1536) throw network_error.protocol_error
-        if (this.payload.size() > usize.max_value - 4) throw network_error.limit_exceeded
-        val bytes = byte[](4 + this.payload.size())
+        if (this.vlan_id >= 4095 || this.priority > 7) throw network_error.protocol_error
+        val bytes = byte[](frame_size(4, this.ether_type, this.payload.size(), this.padding.size()))
         var w = wire_writer(bytes.writable, 0, true)
         w.u16((this.priority as usize << 13) | (this.drop_eligible ? 4096 : 0) as usize | this.vlan_id as usize)
         w.u16(this.ether_type as usize)
         w.bytes(this.payload.bytes)
+        w.bytes(this.padding.bytes)
         return bytes
     }
 }

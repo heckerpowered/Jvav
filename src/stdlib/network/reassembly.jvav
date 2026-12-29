@@ -1,0 +1,106 @@
+// jvav:target desktop
+namespace std.network.raw
+
+import std.network
+import std.network.wire
+import std.network.raw.fragments.detail
+import std.memory
+import std.memory.buffer
+import std.time.clock
+
+private fun same_endpoint(a: ip_address, b: ip_address): bool = a.scope_id == b.scope_id && wire_equal(a.packed.bytes, b.packed.bytes)
+
+private fun saved_address(a: ip_address): ip_address = ip_address(copy_of(a.packed.bytes), a.scope_id)
+
+/** One in-flight datagram per instance. Supply fragments in any order.
+ * Null means incomplete. An overlap or inconsistent final length discards the datagram.
+ * An unrelated datagram raises protocol_error without displacing the active one.
+ * The deadline runs from the first arrival and is checked on the next push. */
+class ip_reassembler {
+    private mut var active: fragment_slot? = null
+
+    fun reset() { this.active = null }
+
+    private fun slot(source: ip_address, destination: ip_address, protocol: byte, id: uint32): fragment_slot {
+        val now = monotonic_nanoseconds()
+        if (this.active != null && now - this.active!!.started >= 60000000000) this.reset()
+        if (this.active == null) {
+            val pending = fragment_slot(saved_address(source), saved_address(destination), protocol, id, now)
+            pending.blocks.clear()
+            this.active = pending
+        }
+        val current = this.active!!
+        if (current.id != id || !same_endpoint(current.source, source) || !same_endpoint(current.destination, destination) || (!source.is_ipv6() && current.protocol != protocol)) throw network_error.protocol_error
+        return current
+    }
+
+    fun push(packet: ipv4_packet): ipv4_packet? {
+        val flags = packet.flags_offset as usize
+        if ((flags & 0x3fff) == 0) return packet
+        val offset = (flags & 8191) * 8
+        val pending = this.slot(packet.source, packet.destination, packet.protocol, packet.identification as uint32)
+        try {
+            val complete = pending.insert(offset, (flags & 8192) != 0, packet.payload.bytes)
+            if (offset == 0) pending.first4 = ipv4_packet(pending.source, pending.destination, packet.protocol, byte[](0), packet.ttl, packet.traffic_class, packet.identification, (flags & 0x4000) as uint16, copy_of(packet.options.bytes))
+            if (pending.first4 != null && pending.highest + 20 + pending.first4!!.options.size() > 65535) throw network_error.protocol_error
+            if (!complete) return null
+            val first = pending.first4!!
+            this.reset()
+            return ipv4_packet(first.source, first.destination, first.protocol, copy_of(pending.bytes.bytes.subspan(0, pending.end)), first.ttl, first.traffic_class, first.identification, first.flags_offset, first.options)
+        } catch (error: network_error) {
+            this.reset()
+            throw error
+        }
+    }
+
+    /** Removes the Fragment header and repairs the preceding Next Header link.
+     * Atomic fragments do not enter or disturb an existing reassembly. */
+    fun push(packet: ipv6_packet): ipv6_packet? {
+        val data = packet.payload.bytes
+        var next = packet.next_header
+        var pos: usize = 0
+        var previous: usize = 0
+        while (next != 44) {
+            if (next != 0 && next != 43 && next != 60 && next != 51) return packet
+            if (data.length - pos < 2) throw network_error.protocol_error
+            val size = next == 51 ? (data[pos + 1] as usize + 2) * 4 : (data[pos + 1] as usize + 1) * 8
+            if (size > data.length - pos) throw network_error.protocol_error
+            previous = pos
+            next = data[pos]
+            pos += size
+        }
+        if (data.length - pos < 8 || data.length > 65535) throw network_error.protocol_error
+        var r = wire_reader(data, pos + 2, data.length, true)
+        val flags = r.u16()
+        val id = r.u32() as uint32
+        val offset = flags & 0xfff8
+        val more = (flags & 1) != 0
+        val part = data.subspan(pos + 8, data.length - pos - 8)
+        var prefix: ipv6_packet? = null
+        if (offset == 0) {
+            val before = copy_of(data.subspan(0, pos))
+            if (pos != 0) before.writable[previous] = data[pos]
+            prefix = ipv6_packet(saved_address(packet.source), saved_address(packet.destination), pos == 0 ? data[pos] : packet.next_header, before, packet.hop_limit, packet.traffic_class, packet.flow_label)
+            if (!more) return join_fragment(prefix!!, part)
+        }
+        val pending = this.slot(packet.source, packet.destination, data[pos], id)
+        try {
+            if (prefix != null) pending.first6 = prefix
+            val complete = pending.insert(offset, more, part)
+            if (pending.first6 != null && pending.first6!!.payload.size() + pending.highest > 65535) throw network_error.protocol_error
+            if (!complete) return null
+            this.reset()
+            return join_fragment(pending.first6!!, pending.bytes.bytes.subspan(0, pending.end))
+        } catch (error: network_error) {
+            this.reset()
+            throw error
+        }
+    }
+}
+
+private fun join_fragment(first: ipv6_packet, tail: span<view byte>): ipv6_packet {
+    val data = byte[](first.payload.size() + tail.length)
+    data.put(0, first.payload.bytes)
+    data.put(first.payload.size(), tail)
+    return ipv6_packet(first.source, first.destination, first.next_header, data, first.hop_limit, first.traffic_class, first.flow_label)
+}
