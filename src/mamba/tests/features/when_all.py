@@ -172,3 +172,70 @@ import std.concurrency.async
 async fun value(): awaitable<int> = 1
 fun bad() { discard when_all(sleep(0), value()) }
 """, "same awaitable<T>")
+
+    run(r"""
+import std.concurrency.async
+import std.collections
+
+enum failure { first, second }
+var constructed = 0
+var dropped = 0
+var produced = 0
+
+class box {
+    val id: int
+    ~box() { dropped += 1 }
+}
+
+async fun ready(x: int): awaitable<int> {
+    produced += 1
+    if (x == -1) throw failure.first
+    if (x == -2) throw failure.second
+    return x
+}
+async fun object_value(x: int): awaitable<box> {
+    if (x < 0) throw failure.first
+    constructed += 1
+    return box(x)
+}
+async fun late(x: int): awaitable<int> {
+    await yield_now()
+    produced += 1
+    return x
+}
+async fun failed() { throw failure.second }
+async fun done() {}
+
+async fun objects(): awaitable<int> {
+    val task = object_value(7)
+    val a = await task
+    val b = await task
+    if (a != b || b.id != 7 || dropped != 0) return 1
+    val group = await when_all(object_value(2), object_value(3), object_value(4))
+    if (group.size() != 3 || group[0].id != 2 || group[2].id != 4) return 2
+    val copy = when_all(task, task)
+    val first = await copy
+    val again = await copy
+    if (first[0] != a || again[1] != a || copy.result()[0] != a || dropped != 0) return 3
+    return 0
+}
+
+async fun main(): awaitable<int> {
+    val status = await objects()
+    if (status != 0) return status
+    if (constructed != 4 || dropped != 4) return 4
+    try { discard await when_all(object_value(5), object_value(-1), object_value(6)); return 5 } catch (failure.first) {}
+    if (constructed != 6 || dropped != 6) return 6
+    val values = await when_all(ready(10), ready(11), ready(12), ready(13))
+    if (values[1] != 11 || values[2] != 12 || produced != 4) return 7
+    try { discard await when_all(ready(0), ready(-2), ready(-1), ready(7)); return 8 } catch (failure.second) {}
+    if (produced != 8) return 9
+    val mixed = when_all(ready(-1), late(3), ready(-2))
+    if (mixed.done() || produced != 10) return 10
+    try { discard await mixed; return 11 } catch (failure.first) {}
+    if (produced != 11) return 12
+    await when_all(done(), done())
+    try { await when_all(done(), failed()); return 13 } catch (failure.second) {}
+    return 0
+}
+""")

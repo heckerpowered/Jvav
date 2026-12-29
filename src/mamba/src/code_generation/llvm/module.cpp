@@ -836,7 +836,7 @@ namespace mamba::codegen {
             emit_files_in_parallel(module, compilation, assembly, options);
         }
         if (options.optimized && options.debug_sources.empty()) {
-            fold_ready_results(module);
+            fold_ready_results(module, compilation);
             fold_local_coroutines(module);
         }
         // Compiler-generated calls, including private template instances,

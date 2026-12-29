@@ -433,3 +433,54 @@ fun main(): int {
 }
 """])
 
+    run(["""
+import std.concurrency.async
+
+async fun combine(n: int): awaitable<int> {
+    val pair = await forwarded(n)
+    return pair.x + pair.y + await increment(n)
+}
+
+async fun split(n: int): awaitable<int> {
+    val task = ready(n)
+    val first = await task
+    await yield_now()
+    val again = await task
+    return first.x + again.y
+}
+
+async fun recurse(n: int): awaitable<int> {
+    if (n == 0) return 0
+    return 1 + await recurse(n - 1)
+}
+
+async fun main(): awaitable<int> {
+    val good = combine(5)
+    if (!good.done() || await good != 17 || await good != 17 || call_count() != 1) return 1
+    val bad = combine(-1)
+    if (!bad.done() || call_count() != 2) return 2
+    try { discard await bad; return 3 } catch (failure.bad) {}
+    try { discard await bad; return 4 } catch (failure.bad) {}
+    val waiting = split(10)
+    if (waiting.done() || call_count() != 3) return 5
+    if (await waiting != 21 || call_count() != 3) return 6
+    if (await recurse(7) != 7) return 7
+    return 0
+}
+""", """
+import std.concurrency.async
+
+enum failure { bad }
+alignas(32) struct Pair { val x: int val y: int }
+var calls = 0
+fun call_count(): int = calls
+
+async fun ready(n: int): awaitable<Pair> {
+    calls += 1
+    if (n < 0) throw failure.bad
+    return Pair(n, n + 1)
+}
+
+fun forwarded(n: int): awaitable<Pair> = ready(n)
+async fun increment(n: int): awaitable<int> = n + 1
+"""])

@@ -1,9 +1,16 @@
 #include "async.h"
 
 #include <llvm/ADT/SetVector.h>
+#include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/Config/llvm-config.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/InstIterator.h>
+#include <llvm/IR/ValueHandle.h>
+#include <llvm/Passes/PassBuilder.h>
+#include <llvm/Transforms/Scalar/DCE.h>
+#include <llvm/Transforms/Scalar/EarlyCSE.h>
+#include <llvm/Transforms/Scalar/SROA.h>
+#include <llvm/Transforms/Scalar/SimplifyCFG.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Utils/PromoteMemToReg.h>
@@ -77,7 +84,7 @@ namespace mamba::codegen {
             for (auto& op : llvm::instructions(step))
                 if (auto* call = llvm::dyn_cast<llvm::CallInst>(&op)) helpers.push_back(call);
             for (auto* call : helpers) {
-                const auto name = call->getCalledFunction()->getName();
+                const auto name = call->getCalledFunction() ? call->getCalledFunction()->getName() : llvm::StringRef{};
                 llvm::IRBuilder<> ir(call);
                 if (name == "std.detail.native.async_storage" || name == "std.detail.native.async_output") call->replaceAllUsesWith(frame);
                 else if (name == "std.detail.native.coroutine_closing") call->replaceAllUsesWith(ir.getInt32(0));
@@ -102,20 +109,173 @@ namespace mamba::codegen {
             return attr.isValid() ? attr.getValueAsString() : llvm::StringRef{};
         }
 
-        // Even one indirect use (including a merge with another owner) makes
-        // the cursor's identity observable. Decide before replacing any use.
-        bool local_uses(llvm::CallInst& handle, bool factory, bool generator) {
-            for (auto* user : handle.users()) {
-                auto* use = llvm::dyn_cast<llvm::CallInst>(user);
-                if (!use || use->arg_size() != 1 || use->getArgOperand(0) != &handle || use->hasOperandBundles()) return false;
-                const auto op = method(*use);
-                if (op == "count" && use->getType()->isVoidTy()) continue;
-                if (!factory && (op == "close" || op == "running" || op == "suspended")) continue;
-                if (factory) {
-                    if (op != "iterator" || !local_uses(*use, false, true)) return false;
-                } else if (generator) {
-                    if (op != "has_next" && op != "next") return false;
-                } else if (op != "resume" && op != "result" && op != "done") return false;
+        // A generator passed to a sequence adapter lives in an ordinary
+        // aggregate. Expose the cursor to the same escape check as a raw
+        // generator. Never infer ownership or effects from an adapter name.
+        void expose_sequence(llvm::Function& fn) {
+            if (fn.hasOptSize() || fn.getInstructionCount() > 4096) return;
+            auto adapter = [&](llvm::CallInst* call) -> llvm::Function* {
+                auto* callee = call ? call->getCalledFunction() : nullptr;
+                if (!callee || callee == &fn || callee->isDeclaration() || call->isNoInline() || call->hasOperandBundles() ||
+                    callee->hasFnAttribute(llvm::Attribute::NoInline) || callee->hasFnAttribute(llvm::Attribute::OptimizeNone) ||
+                    callee->hasFnAttribute("jvav.constant_time") ||
+                    callee->hasFnAttribute("jvav.crypto_primitive") ||
+                    !callee->getName().starts_with("std.collections.sequence.")) return nullptr;
+                return callee;
+            };
+            bool needed = false;
+            for (auto& op : llvm::instructions(fn)) {
+                auto* call = llvm::dyn_cast<llvm::CallInst>(&op);
+                if (!call || !call->getCalledFunction() || !call->getCalledFunction()->getMetadata("jvav.scalar_frame")) continue;
+                for (auto* user : call->users())
+                    if (adapter(llvm::dyn_cast<llvm::CallInst>(user))) needed = true;
+            }
+            if (!needed) return;
+            // Bound expansion even for deeply nested, generic pipelines.
+            unsigned remaining = 1600;
+            for (unsigned depth = 0; depth != 6; ++depth) {
+                llvm::SmallVector<llvm::WeakTrackingVH, 16> expand;
+                for (auto& op : llvm::instructions(fn)) {
+                    auto* call = llvm::dyn_cast<llvm::CallInst>(&op);
+                    auto* callee = adapter(call);
+                    if (!callee || callee->getInstructionCount() > remaining) continue;
+                    remaining -= callee->getInstructionCount();
+                    expand.push_back(call);
+                }
+                if (expand.empty()) break;
+                for (auto& site : expand) {
+                    auto* call = llvm::dyn_cast_or_null<llvm::CallInst>(site);
+                    if (!call || !adapter(call)) continue;
+                    llvm::InlineFunctionInfo info;
+                    (void)llvm::InlineFunction(*call, info);
+                }
+            }
+            // Run before record ABI lowering hides the cursor's aggregate
+            // fields. As in the native backend, a name such as memcpy does
+            // not establish a library contract in a Jvav module.
+            llvm::PassBuilder builder;
+            llvm::LoopAnalysisManager loops;
+            llvm::FunctionAnalysisManager analyses;
+            llvm::CGSCCAnalysisManager graph;
+            llvm::ModuleAnalysisManager modules;
+            builder.registerModuleAnalyses(modules);
+            builder.registerCGSCCAnalyses(graph);
+            analyses.registerPass([&] {
+                llvm::TargetLibraryInfoImpl library(fn.getParent()->getTargetTriple());
+                library.disableAllFunctions();
+                return llvm::TargetLibraryAnalysis(std::move(library));
+            });
+            builder.registerFunctionAnalyses(analyses);
+            builder.registerLoopAnalyses(loops);
+            builder.crossRegisterProxies(loops, analyses, graph, modules);
+            llvm::FunctionPassManager cleanup;
+            cleanup.addPass(llvm::SROAPass(llvm::SROAOptions::PreserveCFG));
+            cleanup.addPass(llvm::EarlyCSEPass());
+            cleanup.addPass(llvm::SimplifyCFGPass());
+            cleanup.addPass(llvm::EarlyCSEPass());
+            cleanup.addPass(llvm::SimplifyCFGPass());
+            // SROA can leave unused insertvalue chains retaining the handle.
+            cleanup.addPass(llvm::DCEPass());
+            cleanup.run(fn, analyses);
+        }
+
+        struct cursor_plan {
+            llvm::SmallVector<llvm::CallInst*, 4> starts;
+            llvm::SmallVector<llvm::CallInst*, 8> operations;
+        };
+
+        llvm::StringRef cursor_operation(llvm::User& user, llvm::Value& receiver) {
+            auto* call = llvm::dyn_cast<llvm::CallInst>(&user);
+            if (!call || call->arg_size() != 1 || call->getArgOperand(0) != &receiver || call->hasOperandBundles() || call->isMustTailCall()) return {};
+            auto op = method(*call);
+            if (op == "count" && !call->getType()->isVoidTy()) return {};
+            return op;
+        }
+
+        // The nullable cursor may be carried through several loop phis.
+        // It can share a frame only when the previous position is dead
+        // at every new iterator call. Follow each use back to its definition
+        // along a straight line, treating a phi operand as a use on its edge.
+        bool same_position(llvm::Instruction& source, llvm::Use& use, llvm::ArrayRef<llvm::CallInst*> starts) {
+            auto* at = llvm::cast<llvm::Instruction>(use.getUser());
+            if (auto* phi = llvm::dyn_cast<llvm::PHINode>(at)) at = phi->getIncomingBlock(use)->getTerminator();
+            for (unsigned limit = 0; limit != 16; ++limit) {
+                auto* block = at->getParent();
+                for (auto* start : starts) {
+                    if (start == &source || start->getParent() != block || !start->comesBefore(at)) continue;
+                    if (source.getParent() != block || source.comesBefore(start)) return false;
+                }
+                if (block == source.getParent()) return true;
+                auto* pred = block->getSinglePredecessor();
+                if (!pred) return false;
+                at = pred->getTerminator();
+            }
+            return false;
+        }
+
+        // Merges may carry only the same factory's cursors or null. Preserve
+        // the null checks themselves. Any escape or overlapping live range
+        // still needs the shared representation.
+        bool can_reuse_frame(cursor_plan& plan) {
+            if (plan.starts.size() > 12) return false;
+            llvm::SmallSetVector<llvm::Instruction*, 16> handles;
+            for (auto* start : plan.starts) handles.insert(start);
+            for (unsigned i = 0; i < handles.size(); ++i) {
+                auto* source = handles[i];
+                if (handles.size() > 64) return false;
+                for (auto& use : source->uses()) {
+                    auto* user = use.getUser();
+                    if (auto* cmp = llvm::dyn_cast<llvm::ICmpInst>(user); cmp && cmp->isEquality() && llvm::isa<llvm::ConstantPointerNull>(cmp->getOperand(1))) continue;
+                    if (auto* phi = llvm::dyn_cast<llvm::PHINode>(user)) handles.insert(phi);
+                    else {
+                        const auto op = cursor_operation(*user, *source);
+                        if (op != "count" && op != "has_next" && op != "next") return false;
+                        plan.operations.push_back(llvm::cast<llvm::CallInst>(user));
+                        if (op == "count") continue;
+                    }
+                    if (!same_position(*source, use, plan.starts)) return false;
+                }
+            }
+            for (auto* source : handles) {
+                auto* phi = llvm::dyn_cast<llvm::PHINode>(source);
+                if (!phi) continue;
+                for (auto& item : phi->incoming_values()) {
+                    if (llvm::isa<llvm::ConstantPointerNull>(item.get())) continue;
+                    auto* op = llvm::dyn_cast<llvm::Instruction>(item.get());
+                    if (!op || !handles.contains(op)) return false;
+                }
+            }
+            return true;
+        }
+
+        bool plan_cursors(llvm::CallInst& init, bool generator, llvm::SmallVectorImpl<cursor_plan>& plans) {
+            cursor_plan all;
+            if (generator) {
+                for (auto* user : init.users()) {
+                    const auto op = cursor_operation(*user, init);
+                    if (op == "count") continue;
+                    if (op != "iterator") return false;
+                    all.starts.push_back(llvm::cast<llvm::CallInst>(user));
+                }
+            } else all.starts.push_back(&init);
+
+            // Ordinary direct cursors each have their own frame, even if
+            // several traversals of the same generator are interleaved.
+            for (auto* cursor : all.starts) {
+                auto& plan = plans.emplace_back();
+                plan.starts.push_back(cursor);
+                for (auto* user : cursor->users()) {
+                    const auto op = cursor_operation(*user, *cursor);
+                    if (op == "count" || op == "close" || op == "running" || op == "suspended" ||
+                        (generator ? op == "has_next" || op == "next" : op == "resume" || op == "result" || op == "done")) {
+                        plan.operations.push_back(llvm::cast<llvm::CallInst>(user));
+                        continue;
+                    }
+                    if (!generator || !can_reuse_frame(all)) return false;
+                    plans.clear();
+                    plans.push_back(std::move(all));
+                    return true;
+                }
             }
             return true;
         }
@@ -125,19 +285,19 @@ namespace mamba::codegen {
             llvm::IRBuilder<>(fail).CreateIntrinsic(llvm::Intrinsic::trap, llvm::ArrayRef<llvm::Type*>{}, {});
         }
 
-        void lower_cursor(llvm::CallInst& init, llvm::CallInst& cursor, const frame_info& info, llvm::Function& step) {
+        void lower_cursor(llvm::CallInst& init, const cursor_plan& plan, const frame_info& info, llvm::Function& step) {
             llvm::IRBuilder<> setup(&*init.getFunction()->getEntryBlock().getFirstInsertionPt());
             auto* frame = setup.CreateAlloca(setup.getInt8Ty(), setup.getInt64(info.bytes + 8), "local.frame");
             frame->setAlignment(info.alignment);
             auto* buffered = info.generator ? setup.CreateAlloca(setup.getInt1Ty(), nullptr, "buffered") : nullptr;
-            llvm::IRBuilder<> start(&cursor);
-            start.CreateStore(start.getInt32(0), frame);
-            if (buffered) start.CreateStore(start.getFalse(), buffered);
-            for (unsigned i = 0; i < info.offsets.size(); ++i)
-                start.CreateStore(init.getArgOperand(i), start.CreateConstGEP1_64(start.getInt8Ty(), frame, info.offsets[i]));
-
-            for (auto* user : llvm::make_early_inc_range(cursor.users())) {
-                auto* call = llvm::cast<llvm::CallInst>(user);
+            for (auto* cursor : plan.starts) {
+                llvm::IRBuilder<> start(cursor);
+                start.CreateStore(start.getInt32(0), frame);
+                if (buffered) start.CreateStore(start.getFalse(), buffered);
+                for (unsigned i = 0; i < info.offsets.size(); ++i)
+                    start.CreateStore(init.getArgOperand(i), start.CreateConstGEP1_64(start.getInt8Ty(), frame, info.offsets[i]));
+            }
+            for (auto* call : plan.operations) {
                 const auto op = method(*call);
                 llvm::IRBuilder<> ir(call);
                 const auto state = [&] { return ir.CreateLoad(ir.getInt32Ty(), frame); };
@@ -173,7 +333,11 @@ namespace mamba::codegen {
                 }
                 call->eraseFromParent();
             }
-            cursor.eraseFromParent();
+            for (auto* cursor : plan.starts) {
+                // Remaining uses are null checks or the phis feeding them.
+                if (!cursor->use_empty()) cursor->replaceAllUsesWith(frame);
+                cursor->eraseFromParent();
+            }
         }
 
         void lower_factories(llvm::Function& fn, llvm::DenseMap<llvm::Function*, llvm::Function*>& copies) {
@@ -187,6 +351,7 @@ namespace mamba::codegen {
                 llvm::PromoteMemToReg(slots, tree);
             }
 
+            expose_sequence(fn);
             llvm::SmallVector<llvm::CallInst*> factories;
             for (auto& op : llvm::instructions(fn))
                 if (auto* call = llvm::dyn_cast<llvm::CallInst>(&op); call && call->getCalledFunction() && call->getCalledFunction()->getMetadata("jvav.scalar_frame"))
@@ -196,21 +361,15 @@ namespace mamba::codegen {
             for (auto* init : factories) {
                 auto* target = init->getCalledFunction();
                 const frame_info info(*target->getMetadata("jvav.scalar_frame"));
-                if (init->hasOperandBundles() || !local_uses(*init, info.generator, info.generator)) continue;
-                llvm::SmallVector<llvm::CallInst*> cursors;
-                if (info.generator) {
-                    for (auto* user : init->users()) {
-                        auto* call = llvm::cast<llvm::CallInst>(user);
-                        if (method(*call) == "iterator") cursors.push_back(call);
-                    }
-                } else cursors.push_back(init);
-                const auto bytes = cursors.size() * (info.bytes + 16);
+                llvm::SmallVector<cursor_plan, 2> plans;
+                if (init->hasOperandBundles() || !plan_cursors(*init, info.generator, plans)) continue;
+                const auto bytes = plans.size() * (info.bytes + 16);
                 if (bytes > remaining) continue;
                 auto& step = copies[info.resume];
                 if (!step) step = local_resume(info);
                 if (!step) continue;
                 remaining -= bytes;
-                for (auto* cursor : cursors) lower_cursor(*init, *cursor, info, *step);
+                for (const auto& plan : plans) lower_cursor(*init, plan, info, *step);
                 if (info.generator) {
                     for (auto* count : llvm::make_early_inc_range(init->users())) llvm::cast<llvm::CallInst>(count)->eraseFromParent();
                     init->eraseFromParent();
@@ -235,4 +394,3 @@ namespace mamba::codegen {
         }
     }
 }
-

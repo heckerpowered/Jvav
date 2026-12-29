@@ -174,3 +174,119 @@ async fun main(): awaitable<int> {
 import std.concurrency.async
 fun bad() { discard when_any(sleep(0), 1) }
 """, "when_any requires")
+
+    run("""
+import std.concurrency.async
+import std.time
+
+enum failure { broken }
+struct item(val text: string, val id: int)
+async fun success(): awaitable<item> = item("done", 42)
+async fun failed(): awaitable<int> { throw failure.broken }
+async fun main(): awaitable<int> {
+    val stop = cancellation_source()
+    stop.cancel()
+    val task = success()
+    val result = wait_for(task, milliseconds(0), stop.token)
+    if (!result.done() || result.result().id != 42 || (await result).text != "done") return 1
+    if ((await wait_for(task, stop.token)).id != 42 || (await task).id != 42) return 2
+    val failure_task = failed()
+    val earlier = instant.now() - seconds(1)
+    val limited = wait_until(failure_task, earlier, stop.token)
+    if (!limited.done()) return 3
+    try { discard await limited; return 4 } catch (failure.broken) {}
+    try { discard await wait_for(failure_task, stop.token); return 5 } catch (failure.broken) {}
+    await wait_for(stop.token.wait(), earlier.remaining(), stop.token)
+    return 0
+}
+""")
+
+    run("""
+import std.concurrency.async
+
+enum failure { broken }
+var trace = 0
+var alive = 0
+class lease {
+    ~lease() { alive -= 1 }
+}
+async fun mark(n: int): awaitable<int> {
+    trace = trace * 10 + n
+    return n
+}
+async fun failed(): awaitable<int> {
+    trace = trace * 10 + 1
+    throw failure.broken
+}
+async fun hold(): awaitable<lease> {
+    alive += 1
+    return lease()
+}
+async fun later(): awaitable<int> {
+    await yield_now()
+    trace = trace * 10 + 4
+    return 4
+}
+async fun main(): awaitable<int> {
+    val choice = when_any(failed(), mark(2), mark(3))
+    if (!choice.done() || choice.result() != 0 || await choice != 0 || trace != 123) return 1
+    val background = later()
+    if (await when_any(mark(1), background, hold()) != 0) return 2
+    if (alive != 0 || trace != 1231 || background.done()) return 3
+    val other = when_any(background, mark(2))
+    if (await other != 1 || background.done()) return 4
+    if (await background != 4 || trace != 123124) return 5
+    val alias = mark(2)
+    if (await when_any(alias, alias) != 0 || await alias != 2) return 6
+    val all = when_all(alias, alias, background)
+    if (!all.done()) return 7
+    val values = await all
+    if (values.size() != 3 || values[0] != 2 || values[1] != 2 || values[2] != 4) return 8
+    return 0
+}
+""")
+
+    run(r"""
+import std.concurrency.async
+import std.time
+
+enum failed { expected }
+var calls = 0
+var pending_calls = 0
+
+async fun ready(value: int): awaitable<int> {
+    calls += 1
+    if (value < 0) throw failed.expected
+    return value
+}
+async fun resume_later(): awaitable<int> {
+    pending_calls += 1
+    await yield_now()
+    return 17
+}
+async fun observed(input: awaitable<int>): awaitable<int> = input.result() + 1
+fun choose(input: awaitable<int>, token: cancellation_token): awaitable<int> {
+    if (input.done()) return observed(input)
+    if (token.cancelled()) return ready(0)
+    return resume_later()
+}
+async fun main(): awaitable<int> {
+    val stop = cancellation_source()
+    stop.cancel()
+    if (await wait_for(ready(19), 0.seconds, stop.token) != 19) return 1
+    if (await choose(ready(20), stop.token) != 21) return 2
+    if (await wait_for(ready(22), stop.token) != 22) return 3
+    try { discard await wait_for(ready(-1), 0.seconds); return 4 } catch (failed.expected) {}
+    try { discard await choose(ready(-1), stop.token); return 5 } catch (failed.expected) {}
+    if (calls != 5 || pending_calls != 0) return 6
+    val shared = ready(40)
+    val first = wait_for(shared, 1.seconds)
+    if (await first != 40 || await shared != 40 || first.result() != 40 || calls != 6) return 7
+    val future = resume_later()
+    if (future.done() || pending_calls != 1) return 8
+    if (await choose(future, stop.token) != 0 || calls != 7) return 9
+    if (await wait_for(future, 10.seconds) != 17) return 10
+    if (await choose(future, stop.token) != 18 || pending_calls != 1) return 11
+    return 0
+}
+""")
