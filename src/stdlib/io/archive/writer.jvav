@@ -6,6 +6,7 @@ import std.io
 import std.io.compression
 import std.io.compression.detail
 import std.concurrency.atomic
+import std.math
 import std.memory
 import std.memory.buffer
 import std.time
@@ -33,7 +34,7 @@ class zip_buffer : output_stream {
         val next = this.used + src.length
         if (next > this.data.size()) {
             val capacity = this.data.size() * 2
-            val larger = byte[](capacity < next ? next : capacity)
+            val larger = byte[](capacity.coerce_at_least(next))
             larger.put(0, this.data.bytes.subspan(0, this.used))
             this.data = larger
         }
@@ -72,8 +73,8 @@ private fun put64(data: byte[], pos: usize, value: usize) {
 }
 
 private fun dos_time(seconds: int64): usize {
-    if (seconds < 315532800) return 33 << 16
-    val t = seconds > 4354819199 ? 4354819199 : seconds
+    // DOS timestamps cover 1980-01-01 through 2107-12-31.
+    val t = seconds.coerce_in(315532800..4354819199)
     val date = calendar_date.from_unix_days(t / 86400)
     val day = ((date.year - 1980) << 9) | (date.month << 5) | date.day
     val rest = (t % 86400) as usize
@@ -313,7 +314,7 @@ class basic_zip_output_stream<Output> {
         val scratch = byte[](cipher == null ? 0 : 65536)
         for (var pos: usize = 0; pos < bytes.length; pos += 65536) {
             val left = bytes.length - pos
-            this.payload(bytes.subspan(pos, left < 65536 ? left : 65536 as usize), cipher, scratch)
+            this.payload(bytes.subspan(pos, left.coerce_at_most(65536 as usize)), cipher, scratch)
         }
         if (cipher != null) this.send(cipher.tag().bytes)
         this.progress.advance(item.size)
@@ -428,7 +429,7 @@ class zip_entry_output_stream<Output> : output_stream {
 
     fun write_some(src: span<view byte>): io_result {
         if (this.state != zip_entry_state.open) return io_result(0, -1)
-        val n = src.length < 65536 ? src.length : 65536 as usize
+        val n = src.length.coerce_at_most(65536 as usize)
         try {
             this.push(src.subspan(0, n))
             return io_result(n, 0)

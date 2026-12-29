@@ -12,6 +12,7 @@ import std.memory
 import std.memory.buffer
 import std.text
 import std.text.utf8
+import std.detail.string_storage
 
 class zip_protection(val version: usize, val strength: usize, val password: secret_bytes?) {
     val key_size: usize get() = (this.strength + 1) * 8
@@ -47,13 +48,13 @@ class zip_plaintext(private val data: byte[]) {
 
 private fun checksum(data: span<view byte>): uint32 = ~update_crc(0xffffffff, data)
 
-private fun word(data: zip_storage, index: usize): usize {
+private inline fun word(data: zip_storage, index: usize): usize {
     val bytes = data.bytes
     if (index > bytes.length || bytes.length - index < 2) throw zip_error.invalid_archive
     return bytes[index] as usize | (bytes[index + 1] as usize << 8)
 }
 
-private fun dword(data: zip_storage, index: usize): usize = word(data, index) | (word(data, index + 2) << 16)
+private inline fun dword(data: zip_storage, index: usize): usize = word(data, index) | (word(data, index + 2) << 16)
 
 /** Metadata and a retained slice. Compressed size includes encryption overhead.
  * AE-2 entries have a zero CRC and authenticate the compressed data instead.
@@ -67,9 +68,29 @@ class zip_entry(val name: string, val method: zip_method, val size: usize, val c
     /** An explicit password overrides the default supplied at open. The entry
      * is authenticated before decompression. Failed attempts leave it reusable. */
     fun read(password: string? = null): byte[] {
+        if (this.protection == null && this.size <= 65536) return this.read_plain()
         val result = zip_buffer()
         this.write_to(result, password)
         return result.take()
+    }
+
+    // A short unencrypted entry fits in the normal transfer block. Decode
+    // to its final array, which also serves as the DEFLATE history window.
+    // Keep larger declared sizes incremental until the data proves them.
+    private fun read_plain(): byte[] {
+        val data = this.packed()
+        if (this.pending || this.method == zip_method.stored) {
+            if (data.length != this.size) throw zip_error.invalid_archive
+            val result = copy_of(data)
+            if (!this.pending && checksum(result.bytes) != this.crc32) throw zip_error.checksum_mismatch
+            return result
+        }
+        val result = byte[](this.size)
+        var decoder = decompressor(compression_format.raw_deflate, this.size)
+        val step = decoder.decode_all(result.writable, data)
+        if (step.status != compression_status.finished || step.written != this.size) throw zip_error.invalid_archive
+        if (checksum(result.bytes) != this.crc32) throw zip_error.checksum_mismatch
+        return result
     }
 
     /** Open an independent cursor. Authenticate encrypted input before returning.
@@ -219,7 +240,7 @@ private fun read_name(data: zip_storage, at: usize, size: usize, flags: usize): 
     if ((flags & 0x800) == 0) {
         for (var i: usize = 0; i < bytes.length; i += 1) if (bytes[i] >= 128) throw zip_error.unsupported
     }
-    val name = copy_of(bytes).as_string()
+    val name = unsafe copy_valid_utf8(bytes)
     zip_check_name(name)
     return name
 }
@@ -234,7 +255,7 @@ private fun comment_text(data: zip_storage, start: usize, length: usize): string
     if (length == 0) return ""
     val bytes = data.bytes.subspan(start, length)
     if (!is_valid_utf8(bytes)) throw zip_error.invalid_archive
-    return copy_of(bytes).as_string()
+    unsafe { return copy_valid_utf8(bytes) }
 }
 
 // ZIP64 central extra values occur only for saturated fields, in header order.
@@ -348,7 +369,15 @@ private fun read_entry(data: zip_storage, central: usize, boundary: usize, limit
     if (method != 0 && method != 8) throw zip_error.unsupported
     if (method == 0 && payload != size) throw zip_error.invalid_archive
     val name = read_name(data, central + 46, length, flags)
-    if (name != read_name(data, local + 30, length, flags)) throw zip_error.invalid_archive
+    // Both headers have the same length and flags. Reuse the validated
+    // central name unless the local header requires a separate diagnostic.
+    val local_name = data.bytes.subspan(local + 30, length)
+    unsafe {
+        if (compare_bytes(name.as_bytes().data, local_name.data, length) != 0) {
+            discard read_name(data, local + 30, length, flags)
+            throw zip_error.invalid_archive
+        }
+    }
     if (name.ends_with("/") && size != 0) throw zip_error.invalid_archive
     if ((flags & 8) == 0) {
         if (header.size != size || header.packed != packed || dword(data, local + 14) != crc as usize) throw zip_error.invalid_archive
@@ -380,6 +409,13 @@ class zip_archive {
     val count: usize get() = this.items.size()
     fun entry(index: usize): zip_entry = this.items[index]
     fun find(name: string): zip_entry? = this.names.get(name)
+
+    // Cap the initial reservation even for a corrupt directory.
+    friend(parse_zip) private fun reserve_entries(count: usize) {
+        val capacity = count < 1024 ? count : 1024 as usize
+        this.items.reserve(capacity)
+        this.names.reserve(capacity)
+    }
 
     friend(parse_zip, stage_file) private fun insert(item: zip_entry) {
         if (this.names.contains(item.name)) throw zip_error.duplicate_name
@@ -437,10 +473,10 @@ class zip_archive {
     }
 
     static fun compress_async(source: string, destination: string, level: int = -1, password: string? = null, workers: int = 1, progress: zip_progress = zip_progress(), zip64: bool = false, token: cancellation_token? = null): awaitable<void> =
-        zip_run(zip_operation(null, source, destination, level, password, workers, progress, zip64, false, 0), token)
+        zip_run(zip_operation(null, source, destination, level, password, workers, progress, zip64, extracting: false, limit: 0), token)
 
     static fun extract_async(source: string, destination: string, password: string? = null, limit: usize = 67108864, progress: zip_progress = zip_progress(), token: cancellation_token? = null): awaitable<void> =
-        zip_run(zip_operation(null, source, destination, -1, password, 1, progress, false, true, limit), token)
+        zip_run(zip_operation(null, source, destination, -1, password, 1, progress, zip64: false, extracting: true, limit: limit), token)
 
 }
 
@@ -474,6 +510,7 @@ fun parse_zip(data: zip_storage, limit: usize, password: string?): zip_archive {
     if (start > boundary || length != boundary - start || count > length / 46) throw zip_error.invalid_archive
     val result = zip_archive()
     result.comment = comment_text(data, end + 22, word(data, end + 20))
+    if (count > 1) result.reserve_entries(count)
     var pos = start
     var remaining = limit
     for (var i: usize = 0; i < count; i += 1) {

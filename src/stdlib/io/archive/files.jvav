@@ -137,7 +137,7 @@ class zip_destination {
 }
 
 private fun discard_temporary(parent: fs_descriptor, name: string) {
-    discard remove_at(parent.borrow(), name, false, true)
+    discard remove_at(parent.borrow(), name, folder: false, missing_ok: true)
 }
 
 // Observe all worker results even when a sibling or a destination fails.
@@ -304,7 +304,7 @@ async fun zip_run(op: zip_operation, token: cancellation_token?) {
 
 /** Keep the archive and its mapped files unchanged until the task completes. */
 fun zip_archive.save_async(destination: string, level: int = -1, password: string? = null, workers: int = 1, progress: zip_progress = zip_progress(), zip64: bool = false, token: cancellation_token? = null): awaitable<void> =
-    zip_run(zip_operation(this, "", destination, level, password, workers, progress, zip64, false, 0), token)
+    zip_run(zip_operation(this, "", destination, level, password, workers, progress, zip64, extracting: false, limit: 0), token)
 
 fun zip_archive.extract_to_async(destination: string, password: string? = null, progress: zip_progress = zip_progress(), token: cancellation_token? = null): awaitable<void> =
-    zip_run(zip_operation(this, "", destination, -1, password, 1, progress, false, true, 0), token)
+    zip_run(zip_operation(this, "", destination, -1, password, 1, progress, zip64: false, extracting: true, limit: 0), token)

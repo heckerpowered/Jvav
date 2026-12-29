@@ -239,3 +239,61 @@ fun entry_streams_split_large_writes_and_report_cancellation() {
     val decoded = entry.open_stream().read_to_end()
     assert_true(decoded.length == data.length && decoded.bytes[65536] == 42)
 }
+
+private fun unpack_exact(data: byte[], at: usize, packed: usize, size: usize, crc: uint32): byte[] {
+    return zip_entry("a", zip_method.deflate, size, packed, crc, zip_bytes(data), at).read()
+}
+
+[test]
+fun zip_read_validates_the_complete_payload_before_returning() {
+    val encoded = compress("abc".as_bytes(), compression_format.raw_deflate)
+    val n = encoded.size()
+    val block = byte[](n + 2)
+    block.put(1, encoded.bytes)
+    val crc: uint32 = 0x352441c2
+    assert_true(unpack_exact(block, 1, n, 3, crc).as_string() == "abc")
+    try { discard unpack_exact(block, 1, n, 3, 0); fail() } catch (zip_error.checksum_mismatch) {}
+    try { discard unpack_exact(block, 1, n, 2, crc); fail() } catch (zip_error.invalid_archive) {}
+    try { discard unpack_exact(block, 1, n, 4, crc); fail() } catch (zip_error.invalid_archive) {}
+    try { discard unpack_exact(block, 1, n + 1, 3, crc); fail() } catch (zip_error.invalid_archive) {}
+    try { discard unpack_exact(block, 1, n - 1, 3, crc); fail() } catch (zip_error.invalid_archive) {}
+    val empty = compress("".as_bytes(), compression_format.raw_deflate)
+    assert_true(unpack_exact(empty, 0, empty.size(), 0, 0).size() == 0)
+    try { discard unpack_exact(empty, 0, empty.size(), 0, crc); fail() } catch (zip_error.checksum_mismatch) {}
+}
+
+[test]
+fun zip_read_returns_independent_arrays_across_the_transfer_boundary() {
+    for (var n: usize = 65535; n <= 65537; n += 1) {
+        val bytes = byte[](n)
+        bytes.writable[0] = 10
+        bytes.writable[n - 1] = 88
+        val archive = zip_archive()
+        archive.add("z", bytes)
+        archive.add("s", bytes, zip_method.stored)
+        val z = zip_archive.open(archive.encode())
+        for (var i: usize = 0; i < 2; i += 1) {
+            val entry = z.entry(i)
+            val first = entry.read()
+            assert_true(first.size() == n && first.bytes[n - 1] == 88)
+            first.writable[0] = 99
+            val other = entry.read()
+            assert_true(other.bytes[0] == 10 && other.bytes[n - 1] == 88)
+            assert_true(first.bytes[0] == 99)
+        }
+    }
+}
+
+[test]
+fun zip_reports_invalid_or_mismatched_local_names() {
+    val archive = zip_archive()
+    archive.add("a", "one".as_bytes(), comment: "内容")
+    val data = archive.encode()
+    assert_true(zip_archive.open(data).entry(0).comment == "内容")
+    data.writable[30] = 98
+    try { discard zip_archive.open(data); fail() } catch (zip_error.invalid_archive) {}
+    data.writable[30] = 46
+    try { discard zip_archive.open(data); fail() } catch (zip_error.invalid_name) {}
+    data.writable[30] = 255
+    try { discard zip_archive.open(data); fail() } catch (zip_error.invalid_name) {}
+}
