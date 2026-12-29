@@ -587,7 +587,7 @@ namespace mamba {
     };
 
     struct break_statement { std::optional<node_id> expression{}; };
-    enum class control_kind { block, loop, transfer };
+    enum class control_kind { block, loop, transfer, callback };
     struct control_expression {
         node_id statement;
         control_kind kind;
@@ -752,7 +752,7 @@ namespace mamba {
         // visits explicit arguments in source order, then omitted defaults.
         std::vector<std::size_t> evaluation_order{};
         std::size_t defaults_used = 0;
-        // Implicit calls in a range loop share the source position of 'for'.
+        // Protocol calls use the source position of 'for', '..' or '..<'.
         std::string_view protocol_member{};
         bool iteration_call = false;
         bool contract = false;
@@ -772,6 +772,8 @@ namespace mamba {
 
         std::size_t positional_count() const { return arguments.size() - labels.size() - trailing_lambda; }
         bool is_trailing_lambda(std::size_t i) const { return trailing_lambda && i + 1 == arguments.size(); }
+        bool is_range_argument() const { return protocol_member == "range_to" || protocol_member == "range_until"; }
+        bool uses_ordinary_lookup() const { return protocol_member.empty() || iteration_call || is_range_argument(); }
 
         [[nodiscard]] std::size_t supplied_count() const { return arguments.size() - defaults_used; }
 

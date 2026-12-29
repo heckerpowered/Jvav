@@ -108,7 +108,7 @@ namespace mamba::detail {
         void collect_concepts(file_binding& binding);
         void index_defaults(file_semantics& caller);
         void index_defaults(std::span<file_binding*> files);
-        type_symbol block_input(file_semantics& caller, type_symbol receiver, source_span method);
+        type_symbol block_input(file_semantics& caller, type_symbol receiver, source_span method, bool& returns_void);
         struct specialized_method {
             symbol_id id;
             std::vector<type_argument> parameters;

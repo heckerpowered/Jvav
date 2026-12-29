@@ -1308,7 +1308,7 @@ namespace mamba::detail {
             if (!id || declarations.scalars[*id].kind != scalar_kind::alias) return result;
             const auto slot = alias_variable(*id);
             result = constraints.read(slot);
-            if (result.type == error && constraints.infer_from_body(slot)) return std::nullopt;
+            if (result.type == error && constraints.allow_body_or_defer(slot)) return std::nullopt;
             return result;
         }
 

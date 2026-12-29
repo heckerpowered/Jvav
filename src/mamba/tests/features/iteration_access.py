@@ -151,3 +151,128 @@ fun main(): int {
     reject("import std.collections\nfun bad() { val v = vector<int>(); for (move x in move v) {}; v.clear() }", "moved")
     reject("import std.memory\nfun bad(s: span<view int>) { for (mut ref x in s) x = 3 }")
     reject("import std.memory\nfun bad(): span<int> { var x: int[2] = {}; return span<int>(x).split_at(1).left }", "outlive")
+
+    run(r"""
+import std.collections
+
+fun consume(items: mut vector<int>): uint64 {
+    var sum: uint64 = 0
+    var count = 0
+    for (move item in items) {
+        sum += (item * 23 + 7) as uint64
+        count += 1
+        if (count == 129) break
+    }
+    return sum
+}
+
+fun main(): int {
+    for (var n = 0; n <= 270; n += 1) {
+        var data = vector<int>()
+        for (var k = 0; k < n; k += 1) data.push_back(k)
+        val alias = data
+        var begin = 0
+        for (var pass = 0; pass < 3; pass += 1) {
+            val end = begin + 129 < n ? begin + 129 : n
+            var expected: uint64 = 0
+            for (var i = begin; i < end; i += 1) expected += (i * 23 + 7) as uint64
+            if (consume(data) != expected) return 1
+            if (alias.size() != (n - end) as usize) return 2
+            for (var j: usize = 0; j < alias.size(); j += 1) {
+                if (alias[j] != end + j as int) return 3
+            }
+            begin = end
+        }
+    }
+    return 0
+}
+""")
+
+    run(r"""
+import std.collections
+import std.memory.allocator
+
+enum failure { stop }
+
+fun early(a: mut vector<int>, mode: int): int {
+    var result = 0
+    for (ref x in a) {
+        if (mode == 0) break
+        if (mode == 1) return x
+        if (mode == 2) throw failure.stop
+        result += x
+    }
+    return result
+}
+
+fun cursor_out(a: mut vector<int>): vector_ref_cursor<int, allocator<int>> = a.ref_iterator()
+
+fun update(a: mut vector<int>) {
+    val left = cursor_out(a)
+    val right = left
+    if (left.has_next()) left.next_mut() += 7
+    if (right.has_next()) right.next_mut() += 23
+    while (left.has_next()) left.next_mut() -= 1
+}
+
+fun sum32(a: mut vector<int>): int {
+    var total = 0
+    for (ref item in a) total += item
+    return total
+}
+
+fun run_case(n: int): int {
+    val a = vector<int>()
+    for (var i = 0; i < n; i += 1) a.push_back(i + 1)
+    val initial = n * (n + 1) / 2
+    val before = a.version()
+    discard early(a, 0)
+    if (early(a, 1) != (n > 0 ? 1 : 0)) return 1
+    try {
+        discard early(a, 2)
+        if (n != 0) return 2
+    } catch (failure.stop) {
+        if (n == 0) return 3
+    }
+    if (early(a, 3) != initial || a.size() != n as usize || a.version() != before) return 4
+    for (var k = 0; k < 9; k += 1) {
+        for (mut ref x in a) x += 1
+    }
+    if (sum32(a) != initial + 9 * n || a.version() != before) return 5
+    update(a)
+    if (a.version() != before) return 6
+    a.push_back(7)
+    for (var i: usize = 0; i < n as usize; i += 1) {
+        val changed = i == 0 ? 7 : (i == 1 ? 23 : -1)
+        if (a[i] != i as int + 10 + changed) return 7
+    }
+    if (a[n as usize] != 7) return 8
+    return 0
+}
+
+fun sole_cursor(n: int): vector_ref_cursor<int, allocator<int>> {
+    val v = vector<int>()
+    v.push_back(n)
+    v.push_back(n + 1)
+    return v.ref_iterator()
+}
+
+fun last_owner(n: int): int {
+    val cursor = sole_cursor(n)
+    val peer = cursor
+    if (peer.next_ref() != n || cursor.next_ref() != n + 1) return 9
+    val next = sole_cursor(n + 2)
+    if (next.next_ref() != n + 2 || cursor.has_next()) return 10
+    return 0
+}
+
+fun main(): int {
+    for (var i = 0; i <= 132; i += 1) {
+        val owner = last_owner(i)
+        if (owner != 0) return owner
+        val rc = run_case(i)
+        if (rc != 0) return rc
+    }
+    return run_case(8193)
+}
+""")

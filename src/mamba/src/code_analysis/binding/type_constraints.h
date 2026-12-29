@@ -45,7 +45,7 @@ namespace mamba::detail {
         // An unresolved annotation is authoritative unless it depends on
         // this very result. Wait for ordinary propagation before opening
         // a cycle to evidence from the declaration's body.
-        bool infer_from_body(variable annotation) {
+        bool allow_body_or_defer(variable annotation) {
             const auto edge = std::pair{ *current, annotation };
             if (recursive.contains(edge)) return true;
             deferred.insert(edge);

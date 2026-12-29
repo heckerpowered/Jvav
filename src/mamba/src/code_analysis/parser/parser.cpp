@@ -3026,10 +3026,24 @@ namespace mamba::detail {
             }
             if (interface_member && current.kind != open_brace && current.kind != equals) {
                 active_patterns = {};
-                function_declaration fn{ span_of(name), std::move(parameters), return_type,
-                    std::make_shared<const external_declaration>(source_span{}, external_abi::invalid), pure, inlining, evaluation, {}, false,
-                    unsafe_call, nonthrowing, std::move(patterns), {}, std::move(contracts), {}, access, false, is_static };
-                fn.result_reference = result_reference;
+                function_declaration fn{
+                    .name = span_of(name),
+                    .parameters = std::move(parameters),
+                    .return_type = return_type,
+                    .implementation = std::make_shared<const external_declaration>(source_span{}, external_abi::invalid),
+
+                    .declared_pure = pure,
+                    .inlining = inlining,
+                    .evaluation = evaluation,
+                    .unsafe_call = unsafe_call,
+                    .declared_noexcept = nonthrowing,
+                    .patterns = std::move(patterns),
+                    .contracts = std::move(contracts),
+
+                    .receiver_access = access,
+                    .is_static = is_static,
+                    .result_reference = result_reference
+                };
                 co_return add(start, std::move(fn));
             }
             if (external && current.kind == else_keyword) {
@@ -3062,8 +3076,19 @@ namespace mamba::detail {
             }
             if (external && current.kind != open_brace && current.kind != equals) {
                 active_patterns = {};
-                function_declaration fn{ span_of(name), std::move(parameters), return_type, std::make_shared<const external_declaration>(std::move(*external)), false, inlining, evaluation, {}, false, unsafe_call, nonthrowing, {}, {}, std::move(contracts) };
-                fn.result_reference = result_reference;
+                function_declaration fn{
+                    .name = span_of(name),
+                    .parameters = std::move(parameters),
+                    .return_type = return_type,
+                    .implementation = std::make_shared<const external_declaration>(std::move(*external)),
+
+                    .inlining = inlining,
+                    .evaluation = evaluation,
+                    .unsafe_call = unsafe_call,
+                    .declared_noexcept = nonthrowing,
+                    .contracts = std::move(contracts),
+                    .result_reference = result_reference
+                };
                 co_return add(start, std::move(fn));
             }
             if (external) report(msg::external_body);
@@ -3145,7 +3170,30 @@ namespace mamba::detail {
             // return node in this range but bind their results separately.
             const bool yielding = yield_count != prior_yields;
             const bool deduce_result = !yielding && !asynchronous && !return_type && !interface_member && value_returns != prior_returns;
-            function_declaration fn{ span_of(name), std::move(parameters), return_type, body, pure, inlining, evaluation, {}, false, unsafe_call, nonthrowing, std::move(patterns), {}, std::move(contracts), receiver, access, receiver.length != 0, is_static, std::move(constraint), false, false, naked, deduce_result, expression_body };
+            function_declaration fn{
+                .name = span_of(name),
+                .parameters = std::move(parameters),
+                .return_type = return_type,
+                .implementation = body,
+
+                .declared_pure = pure,
+                .inlining = inlining,
+                .evaluation = evaluation,
+                .unsafe_call = unsafe_call,
+                .declared_noexcept = nonthrowing,
+                .patterns = std::move(patterns),
+                .contracts = std::move(contracts),
+
+                .owner = receiver,
+                .receiver_access = access,
+                .extension = receiver.length != 0,
+                .is_static = is_static,
+                .constraint = std::move(constraint),
+
+                .naked = naked,
+                .deduce_result = deduce_result,
+                .expression_body = expression_body
+            };
             if (extension_getter) fn.accessor_name = "$get$" + std::string(name.text(source));
             fn.asynchronous = asynchronous;
             fn.yielding = yielding;
@@ -5039,7 +5087,19 @@ namespace mamba::detail {
                     }
                     node_id argument;
                     if (current.kind == val_keyword || current.kind == var_keyword) argument = co_await parse_output_argument();
-                    else argument = co_await parse_expression(assignment, line_mode::parenthesized);
+                    else {
+                        const auto begin = current.offset;
+                        argument = co_await parse_expression(assignment, line_mode::parenthesized);
+                        if ((current.kind == range_closed || current.kind == range_until) && !output.tree[argument].ref_prefix) {
+                            // A range supplies one argument. Keep both operands in source order
+                            // and let normal member lookup choose the interval type.
+                            const auto separator = co_await take();
+                            const auto end = co_await parse_expression(assignment, line_mode::parenthesized);
+                            call_expression interval{ span_of(separator), { argument, end }, instruction_kind::none, 0, {}, true };
+                            interval.protocol_member = separator.kind == range_closed ? "range_to" : "range_until";
+                            argument = add(begin, std::move(interval));
+                        }
+                    }
                     call.arguments.push_back(argument);
                     const auto* name = std::get_if<name_expression>(&output.tree[argument].value);
                     if (!call.labels.empty() && name && name->expand)
@@ -5086,7 +5146,15 @@ namespace mamba::detail {
                 co_return add(start, std::move(call));
             }
             call_expression call{ member, { receiver }, text_method(member.text(source)), 0, std::move(templates), true };
-            co_return co_await parse_arguments(start, std::move(call));
+            const auto id = co_await parse_arguments(start, std::move(call));
+            auto& parsed = std::get<call_expression>(output.tree.nodes[id.index].value);
+            if (parsed.trailing_lambda && parsed.instruction == instruction_kind::none && parsed.template_arguments.empty() && parsed.arguments.size() == 2) {
+                const auto& lambda = std::get<lambda_expression>(output.tree[parsed.arguments.back()].value);
+                auto& fn = std::get<function_declaration>(output.tree.nodes[lambda.declaration.index].value);
+                if (lambda.implicit_parameters && fn.parameters.empty()) fn.parameters.push_back({{fn.name.offset, 0}, {}});
+                parsed.instruction = instruction_kind::trailing_block;
+            }
+            co_return id;
         }
 
         node_id parser::member_receiver(std::size_t start, const qualified_name_expression& qualified, std::vector<qualified_name_expression>& prefixes) {

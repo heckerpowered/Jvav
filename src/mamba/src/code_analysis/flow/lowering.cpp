@@ -75,12 +75,18 @@ namespace mamba::detail {
         class lowerer {
         public:
             lowerer(compilation_unit_result& file, std::span<const syntax_node> nodes, node_id owner) :
-                file(file), nodes(nodes), in_function(std::holds_alternative<function_declaration>(nodes[owner.index].value)) {
-                const auto& syntax = nodes[owner.index].value;
+                file(file), nodes(nodes) {
+                // Template binding can supply a detached span. Only synthesized
+                // callback nodes are outside it until defaults are published.
+                const auto& syntax = (owner.index < nodes.size() ? nodes[owner.index] : file.syntax.tree[owner]).value;
+                in_function = std::holds_alternative<function_declaration>(syntax);
                 if (const auto* control = std::get_if<control_expression>(&syntax)) {
                     in_function = true;
                     const auto* block = std::get_if<block_statement>(&nodes[control->statement.index].value);
-                    if (control->kind == control_kind::loop)
+                    if (control->kind == control_kind::callback) {
+                        callback = true;
+                        result_loop = owner;
+                    } else if (control->kind == control_kind::loop)
                         result_loop = block && !block->expanded_loop && !block->statements.empty() ? block->statements.back() : control->statement;
                     else if (control->kind == control_kind::block) results = block_results(nodes, control->statement);
                 }
@@ -91,9 +97,15 @@ namespace mamba::detail {
             control_flow_graph lower(std::span<const node_id> statements, bool for_interpreter = false) {
                 if (for_interpreter) compile_time = true;
                 graph.entry = new_block();
+                // A callback has a local result destination like a loop
+                // expression, but falling through never repeats its body.
+                if (callback) {
+                    graph.fallthrough = new_block();
+                    loops.emplace(result_loop->index, loop_destinations{graph.fallthrough, graph.fallthrough, 0});
+                }
                 auto previous = graph.entry;
                 const auto tail = lower_sequence(statements, graph.entry, previous);
-                graph.fallthrough = new_block();
+                if (!callback) graph.fallthrough = new_block();
                 connect(tail, graph.fallthrough);
 
                 analyze_reachability(graph);
@@ -118,6 +130,7 @@ namespace mamba::detail {
             compilation_unit_result& file;
             std::span<const syntax_node> nodes;
             bool in_function;
+            bool callback = false;
             bool compile_time;
             control_flow_graph graph{};
             std::unordered_map<std::size_t, loop_destinations> loops;
@@ -572,7 +585,8 @@ namespace mamba::detail {
     } // namespace
 
     control_flow_graph lower_value(compilation_unit_result& file, std::span<const syntax_node> nodes, node_id id) {
-        const auto body = std::get<control_expression>(nodes[id.index].value).statement;
+        const auto& syntax = id.index < nodes.size() ? nodes[id.index] : file.syntax.tree[id];
+        const auto body = std::get<control_expression>(syntax.value).statement;
         return lowerer(file, nodes, id).lower({ &body, 1 });
     }
 
@@ -712,8 +726,7 @@ namespace mamba::detail {
                 if (!function || function->return_type == type_symbol::void_type) continue;
                 const auto& declaration = context.function_syntax(*id);
                 if (!declaration.contracts.nodiscard && !declaration.declared_pure && !declaration.resumable()) continue;
-                const auto severity = declaration.contracts.nodiscard ? diagnostic_severity::error : diagnostic_severity::warning;
-                file.binding_diagnostics.push_back({ tree[node].span, file.syntax.language(msg::ignored_result, context[*id].name), severity });
+                file.binding_diagnostics.push_back({ tree[node].span, file.syntax.language(msg::ignored_result, context[*id].name), diagnostic_severity::warning });
                 file.binding_diagnostics.back().detail = binding_diagnostic::ignored_result{loop ? loop->update : statement->expression};
             }
         }

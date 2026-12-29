@@ -298,14 +298,23 @@ namespace mamba::detail {
                 const auto& parent = std::get<native_type_declaration>(tree[{ info.node_index }].value);
                 // Resolving a dependent type can instantiate a new record and relocate syntax nodes.
                 const auto fn = std::get<function_declaration>(tree[candidate.method].value);
-                if (fn.visibility != member_visibility::public_ || !fn.has_receiver() || fn.parameters.size() != required.parameters.size() + 1 ||
-                    fn.patterns.size() != parent.patterns.size() + required.patterns.size() || fn.unsafe_call != required.unsafe_call ||
-                    fn.result_reference != required.result_reference || (required.declared_noexcept && !fn.declared_noexcept) ||
-                    (required.declared_pure && !fn.declared_pure) || (required.receiver_access == borrow_kind::view && fn.receiver_access == borrow_kind::mut)) return false;
+                if (fn.visibility != member_visibility::public_ || !fn.has_receiver()) return false;
+                if (fn.parameters.size() != required.parameters.size() + 1) return false;
+                if (fn.patterns.size() != parent.patterns.size() + required.patterns.size()) return false;
+
+                if (fn.unsafe_call != required.unsafe_call || fn.result_reference != required.result_reference) return false;
+                if (required.declared_noexcept && !fn.declared_noexcept) return false;
+                if (required.declared_pure && !fn.declared_pure) return false;
+                if (required.receiver_access == borrow_kind::view && fn.receiver_access == borrow_kind::mut) return false;
+
                 const method_patterns provided{ provider.source, std::span(fn.patterns).subspan(parent.patterns.size()) };
                 if (provided.signature() != expected.signature()) return false;
-                if (fn.constraint && (!required.constraint ||
-                    provided.normalize(path_name(fn.constraint->span.text(provider.source))) != expected.normalize(path_name(required.constraint->span.text(spec.source))))) return false;
+                if (fn.constraint) {
+                    if (!required.constraint) return false;
+                    if (provided.normalize(path_name(fn.constraint->span.text(provider.source))) !=
+                        expected.normalize(path_name(required.constraint->span.text(spec.source)))) return false;
+                }
+
                 const auto args = candidate.receiver == type ? actual : record_types(provider, parent, candidate.receiver);
                 auto compare = [&](std::string_view lhs, std::string_view rhs) {
                     const auto a = expected.normalize(lhs);
@@ -321,11 +330,14 @@ namespace mamba::detail {
                     };
                     return substitute(a, types) == substitute(b, args);
                 };
+
+                // The provider's first parameter is the implicit receiver.
                 for (std::size_t i = 0; i < required.parameters.size(); ++i) {
-                    const auto& p = required.parameters[i];
-                    const auto& q = fn.parameters[i + 1];
-                    if (p.borrow != q.borrow || p.reference != q.reference || p.requires_constant != q.requires_constant || p.pack != q.pack ||
-                        !compare(parameter_type_name(p, spec.source), parameter_type_name(q, provider.source))) return false;
+                    const auto& parameter = required.parameters[i];
+                    const auto& implementation = fn.parameters[i + 1];
+                    if (parameter.borrow != implementation.borrow || parameter.reference != implementation.reference) return false;
+                    if (parameter.requires_constant != implementation.requires_constant || parameter.pack != implementation.pack) return false;
+                    if (!compare(parameter_type_name(parameter, spec.source), parameter_type_name(implementation, provider.source))) return false;
                 }
                 return compare(result, fn.return_type ? path_name(fn.return_type->text(provider.source)) : "void");
             };
@@ -481,7 +493,7 @@ namespace mamba::detail {
         }
     }
 
-    type_symbol template_registry::block_input(file_semantics& caller, type_symbol receiver, source_span method) {
+    type_symbol template_registry::block_input(file_semantics& caller, type_symbol receiver, source_span method, bool& returns_void) {
         const auto found = find_defaults(caller, receiver, method.text(caller.source));
         std::optional<type_symbol> input;
         for (const auto& match : found) {
@@ -494,6 +506,7 @@ namespace mamba::detail {
                 return error;
             }
             input = resolve(owner, match.types, path_name(block->parameters.front().text(owner.source)));
+            returns_void = path_name(block->result.text(owner.source)) == "void";
         }
         if (found.empty()) {
             caller.file.binding_diagnostics.push_back({ method,
@@ -546,6 +559,7 @@ namespace mamba::detail {
                 const auto* body = caller.file.expression_for(call.arguments.back());
                 if (!body) continue;
                 const auto result = path_name(block->result.text(owner.source));
+                if (body->type == void_type && result != "void") continue;
                 for (std::size_t i = 0; i < method.patterns.size(); ++i) {
                     pattern value;
                     if (i < call.template_arguments.size()) {

@@ -191,3 +191,32 @@ async fun main(): awaitable<int> {
     reject('fun bad() { discard "abc".slice(first: 0, first: 1) }', "first")
     reject('fun bad() { discard "abc".slice(start: 1, end: 2) }', "start")
     reject('noexcept fun bad(p: int*): int* = p!!', "noexcept")
+
+    run(r"""
+var released = 0
+class Sink {
+    mut var total: usize = 0
+    fun run(body: Sink.() -> void) { this.body() }
+}
+class Token(val count: usize) { ~Token() { released += 1 } }
+fun exercise(sink: Sink): int {
+    val title = "cargo"
+    val wide = u"🚀"
+    val rune = U"🚀"
+    val token = Token(7)
+    sink.run {}
+    sink.run { total += title.size() + wide.size() + rune.size() }
+    sink.run { total += token.count }
+    sink.run { total += 1 }
+    if (released != 0 || sink.total != 16) return 1
+    return 0
+}
+fun main(): int {
+    val sink = Sink()
+    val code = exercise(sink)
+    if (code != 0 || released != 1) return 2
+    sink.run {}
+    if (sink.total != 16) return 3
+    return 0
+}
+""")

@@ -664,7 +664,10 @@ namespace mamba::detail {
                         if (range.destination && target.templates) {
                             const auto parent = *range.destination;
                             const auto* call = std::get_if<call_expression>(&nodes[parent.index].value);
-                            if (call && call->is_trailing_lambda(range.argument) && iteration_instruction(call->instruction)) {
+                            const bool lambda_argument = call && call->method && range.argument == 1 && call->arguments.size() == 2 &&
+                                call->arguments.back().index == range.expression.index && std::holds_alternative<lambda_expression>(nodes[range.expression.index].value) &&
+                                call->instruction == instruction_kind::none && call->labels.empty() && target.templates->has_interface_default(call->name.text(source));
+                            if (lambda_argument || (call && call->is_trailing_lambda(range.argument) && iteration_instruction(call->instruction))) {
                                 if (bind_short_block(parent, *call, range)) continue;
                                 call = std::get_if<call_expression>(&nodes[parent.index].value);
                             }
@@ -1320,13 +1323,16 @@ namespace mamba::detail {
                 const auto lambda = std::get<lambda_expression>(nodes[item.index].value);
                 const auto& fn = std::get<function_declaration>(nodes[lambda.declaration.index].value);
                 const auto& statements = std::get<block_statement>(nodes[lambda.body.index].value).statements;
-                if (fn.parameters.size() != 1 || !fn.expression_body || statements.size() != 1) {
+                if (fn.parameters.size() != 1) {
                     report(item, language(msg::vector_iteration));
                     call.instruction = instruction_kind::none;
                     replace_operator(parent, std::move(call));
                     return false;
                 }
-                const auto body = *std::get<return_statement>(nodes[statements.front().index].value).expression;
+                const bool simple = fn.expression_body && statements.size() == 1;
+                const auto implicit = fn.expression_body ? std::optional{statements.back()} : std::nullopt;
+                const auto body = simple ? *std::get<return_statement>(nodes[statements.front().index].value).expression :
+                    append_bound(nodes[item.index].span, control_expression{lambda.body, control_kind::callback}, {});
                 const auto parameter = fn.parameters.front().name;
                 const auto annotation = fn.parameters.front().type;
                 const auto& closure = file.closures.at(item.index);
@@ -1338,9 +1344,11 @@ namespace mamba::detail {
                 variable_declaration declaration{ token_kind::val_keyword, parameter, {}, input, false, true, call.name };
                 replace_operator(item, declaration);
                 call.arguments = { item, body };
+                call.instruction = instruction_kind::trailing_block;
                 call.trailing_lambda = false;
                 replace_operator(parent, std::move(call));
-                check_variable(item, declaration);
+                bool returns_void = false;
+                check_variable(item, declaration, &returns_void);
                 const auto element = expression(item).type;
                 if (written != error && element != error && written != element) {
                     file.binding_diagnostics.push_back({ annotation, language(msg::lambda_parameter,
@@ -1350,7 +1358,31 @@ namespace mamba::detail {
                 semantic_binder nested(target, file.syntax.tree.nodes, bindings);
                 nested.caller = caller;
                 nested.access_owner = access_owner;
-                nested.bind_range(range.first, body);
+                if (simple) {
+                    nested.bind_range(range.first, body);
+                } else {
+                    // Returns leave this invocation, including those inside a
+                    // nested value expression. A nested lambda owns its returns.
+                    for (auto i = lambda.body.index; i > range.first;) {
+                        const node_id statement{--i};
+                        const auto& syntax = nodes[i].value;
+                        if (const auto* inner = std::get_if<lambda_expression>(&syntax)) {
+                            i = inner->body.index + 1 - inner->body_nodes;
+                            continue;
+                        }
+                        const auto* exit = std::get_if<return_statement>(&syntax);
+                        if (!exit) continue;
+                        if (returns_void && implicit && implicit->index == i) {
+                            replace_operator(statement, expression_statement{*exit->expression});
+                            continue;
+                        }
+                        if (returns_void && exit->expression) report(statement, language(msg::void_return));
+                        replace_operator(statement, break_statement{exit->expression});
+                        file.loop_targets.insert_or_assign(i, body);
+                    }
+                    nested.bind_range(range.first, lambda.body);
+                    file.expressions[body.index] = nested.bind_control(body, std::get<control_expression>(file.syntax.tree[body].value));
+                }
                 nodes = nested.nodes;
                 return true;
             }
@@ -1756,7 +1788,7 @@ namespace mamba::detail {
                 file.expressions[initial.index] = bind_literal(initial, std::get<literal_expression>(value));
             }
 
-            void check_variable(node_id node, const variable_declaration& declaration) {
+            void check_variable(node_id node, const variable_declaration& declaration, bool* block_returns_void = nullptr) {
                 const auto id = file.symbol_for(node);
                 if (!id) return;
                 if (declaration.argument_storage) initialize_output(node, *id, declaration.initializer);
@@ -1770,8 +1802,10 @@ namespace mamba::detail {
                 if (declaration.iteration_parameter) {
                     const auto input = expression(declaration.initializer).type;
                     // Resolving a default can publish symbols in this same file.
+                    bool returns_void = false;
                     const auto element = input != error && target.templates ?
-                        target.templates->block_input(target, input, declaration.block_method) : error;
+                        target.templates->block_input(target, input, declaration.block_method, returns_void) : error;
+                    if (block_returns_void) *block_returns_void = returns_void;
                     std::get<variable_symbol>(file.symbols[id->index].value).type = element;
 
                     file.expressions[node.index] = bound_expression{ element, lvalue };
@@ -2446,7 +2480,11 @@ namespace mamba::detail {
                 }
                 if (!sites.empty()) {
                     if (std::ranges::contains(sites, error, &return_site::type)) return {};
-                    auto expected = expected_value(node);
+                    auto expected = control.kind == control_kind::callback ? error : expected_value(node);
+                    if (control.kind == control_kind::callback && graph.has_empty_exit) {
+                        report(node, language(msg::missing_return, "lambda"));
+                        return {};
+                    }
                     if (graph.has_empty_exit) expected = is_optional(expected) ? element_type(expected) : error;
                     result = common_result(sites, expected);
                     for (const auto& site : sites) require_type(site.node, result.type, msg::match_value, result.scalar);
@@ -4816,7 +4854,7 @@ namespace mamba::detail {
                 }
                 bool resolved_group = false;
                 if (call.method) {
-                    if ((call.protocol_member.empty() || call.iteration_call) && !call.super_call && !call.implicit_receiver) {
+                    if (call.uses_ordinary_lookup() && !call.super_call && !call.implicit_receiver) {
                         const auto input = call.arguments.front();
                         const auto original = expression(input).type;
                         if (!dereference_for_member(input, call.name, call.protocol_member)) return {};
@@ -4971,10 +5009,10 @@ namespace mamba::detail {
                     // Constraint evaluation during lookup can relocate the syntax vector.
                     const auto& current = std::get<call_expression>(syntax_at(node).value);
                     if (!selected && !ambiguous) selected = context.lookup_extension(file.scope, receiver, expression(current.arguments.front()).scalar, member, ambiguous);
-                    // Iterator protocol calls follow the same lookup as their
+                    // Iterator and range calls follow the same lookup as their
                     // explicit expansion. Synthetic accessors are not free calls.
                     if (!selected && !ambiguous && !machine_body && receiver != error && receiver != void_type &&
-                        !current.implicit_receiver && (current.protocol_member.empty() || current.iteration_call)) {
+                        !current.implicit_receiver && current.uses_ordinary_lookup()) {
                         const auto free = context.lookup_call(file.scope, member, ambiguous);
                         if (free != context.functions.end()) selected = free->second;
                     }

@@ -142,6 +142,12 @@ namespace mamba::detail {
                 if ((is_struct_type(type) || type == result_class) && !file.symbol_for(node)) {
                     if (context.declarations.span_pointer(type) != type_symbol::error) throw failure::dynamic;
                     auto result = std::make_shared<array_value>();
+                    // A constructor starts with an argument-free receiver. Its field
+                    // assignments need storage before any initializer runs.
+                    if (call.uninitialized) {
+                        result->elements.resize(context.declarations.native_definition(type).fields.size());
+                        return result;
+                    }
                     result->elements.resize(call.arguments.size());
                     for (std::size_t step = 0; step < call.arguments.size(); ++step) {
                         const auto i = call.parameter_at(step);
@@ -185,6 +191,13 @@ namespace mamba::detail {
                     }
                     operand.register_request = request;
                     return operand;
+                }
+                if (call.instruction == instruction_kind::assume) {
+                    // A constant evaluation must establish the promised fact.
+                    const auto value = expression(file, call.arguments.front(), locals, depth);
+                    const auto* condition = std::get_if<bool>(&value);
+                    if (!condition || !*condition) throw failure::operation;
+                    return {};
                 }
                 if (call.instruction == instruction_kind::constant_assertion) {
                     const auto answer = expression(file, call.arguments.front(), locals, depth);
