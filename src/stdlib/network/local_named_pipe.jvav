@@ -1,0 +1,8 @@
+// jvav:target windows
+namespace std.network
+
+/** Windows local duplex byte pipes. Names omit the system prefix. */
+struct named_pipe {
+    nodiscard static fun listen(name: string_view): local_listener = local.listen(name)
+    nodiscard static fun connect(name: string_view): local_socket = local.connect(name)
+}

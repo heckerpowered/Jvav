@@ -1,0 +1,81 @@
+// jvav:target desktop
+namespace std.network
+
+import std.memory
+import std.network.tcp
+import std.network.pipes.detail
+
+/** An anonymous, blocking byte stream. Each end closes with its last reference.
+ * Creation throws network_error.socket_open_failed if either end cannot be set up. */
+class pipe {
+    val reader: pipe_reader
+    val writer: pipe_writer
+
+    pipe() {
+        val ends = open_pipe_channels(false)
+        this.reader = pipe_reader(ends.first)
+        this.writer = pipe_writer(ends.second)
+    }
+}
+
+class pipe_reader {
+    private val port: pipe_port
+    friend(pipe) private pipe_reader(port: pipe_port) { this.port = port }
+
+    /** A nonempty read returns zero bytes without error at EOF, after queued bytes drain. */
+    nodiscard fun read_some(dst: span<byte>): tcp_transfer = this.port.read_some(dst)
+    fun is_open(): bool = this.port.is_open()
+    nodiscard fun close(): int = this.port.close()
+}
+
+private fun write_pipe_all(port: pipe_port, src: span<view byte>): tcp_transfer {
+    if (!port.is_open()) return tcp_transfer(0, -1)
+    var sent: usize = 0
+    while (sent < src.length) {
+        val part = port.write_some(src.subspan(sent, src.length - sent))
+        sent += part.bytes
+        if (part.error != 0) return tcp_transfer(sent, part.error)
+    }
+    return tcp_transfer(sent, 0)
+}
+
+class pipe_writer {
+    private val port: pipe_port
+    friend(pipe) private pipe_writer(port: pipe_port) { this.port = port }
+
+    nodiscard fun write_some(src: span<view byte>): tcp_transfer = this.port.write_some(src)
+    /** On error, bytes is the length of the accepted prefix. */
+    nodiscard fun write_all(src: span<view byte>): tcp_transfer = write_pipe_all(this.port, src)
+    fun is_open(): bool = this.port.is_open()
+    /** End output for every alias. The reader can drain already written bytes. */
+    nodiscard fun close(): int = this.port.close()
+}
+
+/** Two connected, full-duplex local byte streams with independent lifetimes.
+ * Creation throws network_error.socket_open_failed on native setup failure. */
+class socket_pair {
+    val first: paired_socket
+    val second: paired_socket
+
+    socket_pair() {
+        val ends = open_pipe_channels(true)
+        this.first = paired_socket(ends.first)
+        this.second = paired_socket(ends.second)
+    }
+}
+
+/** Blocking endpoint. Serialize operations in each direction and close only when idle. */
+class paired_socket {
+    private val port: pipe_port
+    friend(socket_pair) private paired_socket(port: pipe_port) { this.port = port }
+
+    /** For a nonempty destination, zero bytes without error means the peer has finished writing. */
+    nodiscard fun read_some(dst: span<byte>): tcp_transfer = this.port.read_some(dst)
+    nodiscard fun write_some(src: span<view byte>): tcp_transfer = this.port.write_some(src)
+    /** On error, resume at the returned byte count. */
+    nodiscard fun write_all(src: span<view byte>): tcp_transfer = write_pipe_all(this.port, src)
+    /** Signal EOF after pending output, keeping the read side open. Returns zero on success. */
+    nodiscard fun shutdown_write(): int = this.port.shutdown_write()
+    fun is_open(): bool = this.port.is_open()
+    nodiscard fun close(): int = this.port.close()
+}

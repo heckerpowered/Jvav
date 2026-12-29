@@ -1,0 +1,81 @@
+// jvav:target desktop
+namespace std.network
+
+import std.concurrency.async
+import std.memory
+import std.network.ipc.detail
+import std.network.tcp
+import std.network.worker
+
+/** A snapshot of the peer as reported by the operating system. Missing fields
+ * are null. Process identifiers can be reused after the peer exits. */
+class local_credentials(val process_id: uint32?, val user_id: uint32?, val group_id: uint32?)
+
+/** Duplex byte stream. References share ownership. Serialize operations on
+ * each endpoint. The last reference closes it, or call close to observe errors. */
+class local_socket {
+    private val channel: local_channel
+    friend(local, local_listener, accept_local) private local_socket(channel: local_channel) { this.channel = channel }
+
+    fun is_open(): bool = this.channel.is_open()
+    nodiscard fun close(): int = this.channel.close()
+
+    nodiscard fun peer_credentials(): local_credentials {
+        if (!this.is_open()) throw network_error.closed
+        return this.channel.credentials()
+    }
+
+    /** A nonempty read returning zero bytes without an error indicates EOF. */
+    nodiscard fun read_some(dst: span<byte>): tcp_transfer = this.channel.read_some(dst)
+    nodiscard fun write_some(src: span<view byte>): tcp_transfer = this.channel.write_some(src)
+
+    /** On failure, bytes counts the prefix already written. */
+    nodiscard fun write_all(src: span<view byte>): tcp_transfer {
+        if (!this.is_open()) return tcp_transfer(0, -1)
+        var sent: usize = 0
+        while (sent < src.length) {
+            val part = this.write_some(src.subspan(sent, src.length - sent))
+            sent += part.bytes
+            if (part.error != 0) return tcp_transfer(sent, part.error)
+            if (part.bytes == 0) return tcp_transfer(sent, -1)
+        }
+        return tcp_transfer(sent, 0)
+    }
+}
+
+/** Accept one connection at a time. Each accepted stream outlives the
+ * listener independently. Closing during a pending accept returns -1. */
+class local_listener {
+    private val server: local_server
+    friend(local) private local_listener(server: local_server) { this.server = server }
+    friend(accept_local) private mut var accepting = false
+
+    fun is_open(): bool = this.server.is_open()
+    nodiscard fun close(): int = this.accepting ? -1 : this.server.close()
+
+    nodiscard fun accept(): local_socket {
+        if (this.accepting) throw network_error.listen_failed
+        return local_socket(this.server.accept())
+    }
+
+    /** A worker waits for a client. Timing out the wait leaves the accept pending. */
+    nodiscard fun accept_async(): awaitable<local_socket> = accept_local(this, this.server)
+}
+
+private async fun accept_local(listener: local_listener, server: local_server): awaitable<local_socket> {
+    if (listener.accepting) throw network_error.listen_failed
+    if (!listener.is_open()) throw network_error.closed
+    listener.accepting = true
+    val channel = try? await run_network_job(local_accept(server))
+    listener.accepting = false
+    if (channel == null) throw network_error.listen_failed
+    return local_socket(channel!!)
+}
+
+/** On Linux and macOS use a filesystem socket path in a trusted directory.
+ * On Windows use a local pipe name without the system prefix. */
+struct local {
+    /** Fails if the name already exists. Never deletes a preexisting socket. */
+    nodiscard static fun listen(name: string_view): local_listener = local_listener(local_server(name))
+    nodiscard static fun connect(name: string_view): local_socket = local_socket(open_local(name))
+}

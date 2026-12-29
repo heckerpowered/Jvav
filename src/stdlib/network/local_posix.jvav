@@ -1,0 +1,141 @@
+// jvav:target desktop_posix
+namespace std.network.ipc.detail
+
+import std.io.filesystem.device
+import std.memory
+import std.memory.buffer
+import std.network
+import std.network.tcp
+import std.network.tcp.device
+import std.system.posix
+import std.system.posix.sys.socket
+
+private fun local_address(name: string_view): byte[] {
+    val source = name.as_bytes()
+    if (source.length == 0 || source.length >= local_path_capacity) throw network_error.invalid_host
+    val address = byte[](source.length + 3)
+    val bytes = address.writable
+    if constexpr (family_offset == 1) bytes[0] = address.size() as byte
+    bytes[family_offset] = AF_UNIX as byte
+    for (var i: usize = 0; i < source.length; i += 1) {
+        if (source[i] == 0) throw network_error.invalid_host
+        bytes[i + 2] = source[i]
+    }
+    return address
+}
+
+private fun create_stream(): tcp_socket {
+    unsafe {
+        val fd = __syscall3(socket_number, AF_UNIX as usize, stream_flags, 0)
+        if (fd < 0) throw network_error.socket_open_failed
+        val socket = tcp_socket(fd as uintptr, 0)
+        if constexpr (stream_flags == SOCK_STREAM as usize) {
+            if (prepare_socket(socket.handle) != 0) throw network_error.socket_open_failed
+        }
+        return socket
+    }
+}
+
+class local_channel(private val socket: tcp_socket) {
+    fun is_open(): bool = this.socket.is_open()
+    fun close(): int = this.socket.close()
+    fun credentials(): local_credentials = read_credentials(this.socket.handle)
+    fun read_some(dst: span<byte>): tcp_transfer = this.socket.read_some(dst)
+    fun write_some(src: span<view byte>): tcp_transfer = this.socket.write_some(src)
+}
+
+fun open_local(name: string_view): local_channel {
+    val address = local_address(name)
+    val socket = create_stream()
+    unsafe {
+        if (__syscall3(connect_number, socket.handle, address.bytes.data as uintptr, address.size()) < 0) throw network_error.connect_failed
+    }
+    return local_channel(socket)
+}
+
+// Check the filesystem entry, not the socket descriptor's own inode. Retain
+// the device/inode pair so cleanup leaves a subsequently replaced path alone.
+class socket_name(private val address: byte[]) {
+    private mut var device: uint64 = 0
+    private mut var inode: uint64 = 0
+    private mut var bound = false
+
+    private fun identity(device: mut uint64, inode: mut uint64): int {
+        var record: uint64[32] = {}
+        unsafe {
+            val path = this.address.bytes.data as uintptr + 2
+            val data = &record[0] as uintptr
+            val status = __syscall6(fs_stat, working_directory, path, data, fs_no_follow, 0, 0)
+            if (status < 0) return -status as int
+            if ((*((data + stat_mode_offset) as uint16*) & 0xf000) != 0xc000) return -1
+            device = socket_device(record[0])
+            inode = record[1]
+            return 0
+        }
+    }
+
+    fun bind_to(fd: uintptr) {
+        unsafe {
+            if (__syscall3(bind_number, fd, this.address.bytes.data as uintptr, this.address.size()) < 0) throw network_error.listen_failed
+        }
+        var device: uint64 = 0
+        var inode: uint64 = 0
+        if (this.identity(device, inode) != 0) throw network_error.listen_failed
+        this.device = device
+        this.inode = inode
+        this.bound = true
+    }
+
+    fun remove(): int {
+        if (!this.bound) return 0
+        var device: uint64 = 0
+        var inode: uint64 = 0
+        var status = this.identity(device, inode)
+        if (status == 0) {
+            if (this.device != device || this.inode != inode) status = -1
+            else unsafe { status = -__syscall3(fs_unlink, working_directory, this.address.bytes.data as uintptr + 2, 0) as int }
+        }
+        // A missing or replaced entry is no longer ours to unlink.
+        if (status == -1 || status == 0 || status == 2) this.bound = false
+        return status == 2 ? 0 : status
+    }
+
+    ~socket_name() { discard this.remove() }
+}
+
+class local_server {
+    private val socket: tcp_socket
+    private val path: socket_name
+
+    local_server(name: string_view) {
+        val path = socket_name(local_address(name))
+        val socket = create_stream()
+        path.bind_to(socket.handle)
+        unsafe {
+            if (__syscall3(listen_number, socket.handle, backlog, 0) < 0) throw network_error.listen_failed
+        }
+        this.path = path
+        this.socket = socket
+    }
+
+    fun is_open(): bool = this.socket.is_open()
+
+    fun close(): int {
+        val status = this.path.remove()
+        val closed = this.socket.close()
+        return status != 0 ? status : closed
+    }
+
+    fun accept(): local_channel {
+        if (!this.is_open()) throw network_error.closed
+        var handle = uintptr.max_value
+        unsafe {
+            if (__tcp_accept(this.socket.handle, &handle) != 0) throw network_error.listen_failed
+        }
+        return local_channel(tcp_socket(handle, 0))
+    }
+}
+
+class local_accept(private val server: local_server) {
+    fun run(): local_channel = this.server.accept()
+}

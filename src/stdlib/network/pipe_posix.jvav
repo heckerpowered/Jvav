@@ -1,0 +1,37 @@
+// jvav:target desktop_posix
+namespace std.network.pipes.detail
+
+import std.memory
+import std.network
+import std.network.tcp
+import std.network.tcp.device
+import std.system.posix.sys.socket
+
+class pipe_port(private val stream: tcp_socket) {
+    fun is_open(): bool = this.stream.is_open()
+    fun read_some(dst: span<byte>): tcp_transfer = this.stream.read_some(dst)
+    fun write_some(src: span<view byte>): tcp_transfer = this.stream.write_some(src)
+    fun shutdown_write(): int = this.stream.shutdown_write()
+    fun close(): int = this.stream.close()
+}
+
+class pipe_channels(val first: pipe_port, val second: pipe_port)
+
+// As for redirected process input, an unnamed socket lets a broken writer
+// report an error without installing a process-wide SIGPIPE handler.
+fun open_pipe_channels(duplex: bool): pipe_channels {
+    var fds: int[2] = {}
+    unsafe {
+        if (socketpair(AF_UNIX, stream_flags as int, 0, &fds[0]) != 0) throw network_error.socket_open_failed
+        val first = tcp_socket(fds[0] as uintptr, 0)
+        val second = tcp_socket(fds[1] as uintptr, 0)
+        // Linux sets CLOEXEC at creation and suppresses SIGPIPE per send.
+        if constexpr (stream_flags == SOCK_STREAM as usize) {
+            if (prepare_socket(first.handle) != 0 || prepare_socket(second.handle) != 0) throw network_error.socket_open_failed
+        }
+        // Closing this direction also ends input at the writer. A second
+        // shutdown of that input can already report ENOTCONN on Darwin.
+        if (!duplex && shutdown(fds[0], SHUT_WR) != 0) throw network_error.socket_open_failed
+        return pipe_channels(pipe_port(first), pipe_port(second))
+    }
+}

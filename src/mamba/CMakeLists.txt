@@ -141,6 +141,7 @@ foreach(module IN ITEMS
     memory/mapping memory/mapping_posix memory/mapping_darwin memory/mapping_linux memory/mapping_windows
     memory/bytes memory/representation memory/span memory/resource memory/allocator memory/default_terminate memory/default_propagate memory/linear memory/indirect memory/buffer detail/type_traits type_traits/type_traits meta/meta
     network/interface network/interface_detail network/interface_posix network/interface_darwin network/interface_linux network/interface_windows
+    network/pipe network/pipe_posix network/pipe_windows network/local network/local_posix network/local_darwin network/local_linux network/local_windows network/local_named_pipe
     network/management network/management_detail network/management_posix network/management_darwin network/management_linux network/management_windows
     network/transport network/reassembly network/fragments
     network/mac network/raw network/raw_socket network/raw_posix network/raw_linux network/raw_darwin network/raw_windows

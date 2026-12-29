@@ -1,0 +1,149 @@
+// jvav:target windows
+namespace std.network.ipc.detail
+
+import std.io
+import std.memory
+import std.memory.buffer
+import std.network
+import std.network.tcp
+import std.system.windows.kernel32
+import std.system.windows.namedpipeapi
+
+extern "system" import "kernel32.dll" {
+    fun GetNamedPipeClientProcessId(pipe: uintptr, id: uint32*): int
+    fun GetNamedPipeServerProcessId(pipe: uintptr, id: uint32*): int
+}
+
+private fun pipe_name(name: string_view): byte[] {
+    if (name.empty() || name.size() > 1024) throw network_error.invalid_host
+    for (var i: usize = 0; i < name.size(); i += 1) {
+        if (name[i] == 0 || name[i] == 92) throw network_error.invalid_host
+    }
+    val text = format("\\\\.\\pipe\\", name)
+    val bytes = text.as_bytes()
+    val result = byte[](514)
+    unsafe {
+        if (MultiByteToWideChar(65001, 8, bytes.data, bytes.length as int, result.writable.data as void* as char16*, 256) <= 0) throw network_error.invalid_host
+    }
+    return result
+}
+
+private fun close_pipe(handle: uintptr): int {
+    if (handle == INVALID_HANDLE_VALUE) return 0
+    unsafe {
+        if (CloseHandle(handle) == 0) return GetLastError() as int
+    }
+    return 0
+}
+
+class local_channel {
+    private mut var handle: uintptr
+    private val server: bool
+
+    friend(local_server, open_local) private local_channel(handle: uintptr, server: bool) {
+        this.handle = handle
+        this.server = server
+    }
+
+    ~local_channel() { discard this.close() }
+    fun is_open(): bool = this.handle != INVALID_HANDLE_VALUE
+
+    fun close(): int {
+        val status = close_pipe(this.handle)
+        if (status == 0) this.handle = INVALID_HANDLE_VALUE
+        return status
+    }
+
+    fun credentials(): local_credentials {
+        var pid: uint32 = 0
+        unsafe {
+            val ok = this.server ? GetNamedPipeClientProcessId(this.handle, &pid) : GetNamedPipeServerProcessId(this.handle, &pid)
+            if (ok == 0) throw network_error.socket_option_failed
+        }
+        return local_credentials(pid, null, null)
+    }
+
+    fun read_some(dst: span<byte>): tcp_transfer {
+        if (!this.is_open()) return tcp_transfer(0, -1)
+        if (dst.length == 0) return tcp_transfer(0, 0)
+        val count = dst.length > 0x7fffffff ? 0x7fffffff as uint32 : dst.length as uint32
+        var received: uint32 = 0
+        unsafe {
+            if (ReadFile(this.handle, dst.data, count, &received, null) == 0) {
+                val error = GetLastError()
+                // A pipe reaches EOF with ERROR_BROKEN_PIPE.
+                return tcp_transfer(received as usize, error == 109 ? 0 : error as int)
+            }
+        }
+        return tcp_transfer(received as usize, 0)
+    }
+
+    fun write_some(src: span<view byte>): tcp_transfer {
+        if (!this.is_open()) return tcp_transfer(0, -1)
+        if (src.length == 0) return tcp_transfer(0, 0)
+        val count = src.length > 0x7fffffff ? 0x7fffffff as uint32 : src.length as uint32
+        var sent: uint32 = 0
+        unsafe {
+            if (WriteFile(this.handle, src.data, count, &sent, null) == 0) return tcp_transfer(sent as usize, GetLastError() as int)
+        }
+        return tcp_transfer(sent as usize, 0)
+    }
+}
+
+fun open_local(name: string_view): local_channel {
+    val path = pipe_name(name)
+    unsafe {
+        // SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION on the client.
+        val handle = CreateFileW(path.bytes.data as view void* as view char16*, GENERIC_READ | GENERIC_WRITE, 0, null, OPEN_EXISTING, 0x110000, 0)
+        if (handle == INVALID_HANDLE_VALUE) throw network_error.connect_failed
+        return local_channel(handle, false)
+    }
+}
+
+private fun new_pipe(path: byte[], first: bool): uintptr {
+    // Duplex byte pipe, local clients only. Reserve the name on first use.
+    val access: uint32 = first ? 0x80003 : 3
+    unsafe {
+        val handle = CreateNamedPipeW(path.bytes.data as view void* as view char16*, access, 8, 255, 65536, 65536, 0, null)
+        if (handle == INVALID_HANDLE_VALUE) throw network_error.listen_failed
+        return handle
+    }
+}
+
+class local_server {
+    private val path: byte[]
+    private mut var handle: uintptr = INVALID_HANDLE_VALUE
+
+    local_server(name: string_view) {
+        this.path = pipe_name(name)
+        this.handle = new_pipe(this.path, true)
+    }
+
+    ~local_server() { discard this.close() }
+    fun is_open(): bool = this.handle != INVALID_HANDLE_VALUE
+
+    fun close(): int {
+        val status = close_pipe(this.handle)
+        if (status == 0) this.handle = INVALID_HANDLE_VALUE
+        return status
+    }
+
+    fun accept(): local_channel {
+        if (!this.is_open()) throw network_error.closed
+        unsafe {
+            // A client can connect or even disconnect before our first wait.
+            while (ConnectNamedPipe(this.handle, null) == 0) {
+                val error = GetLastError()
+                if (error == 535) break
+                if (error != 232 || DisconnectNamedPipe(this.handle) == 0) throw network_error.listen_failed
+            }
+            val connected = this.handle
+            this.handle = new_pipe(this.path, false)
+            return local_channel(connected, true)
+        }
+    }
+}
+
+class local_accept(private val server: local_server) {
+    fun run(): local_channel = this.server.accept()
+}
