@@ -1134,3 +1134,95 @@ fun main(): int {
     return drops == 6 ? 0 : 4
 }
 """)
+
+    run(r"""
+var disposed = 0
+var closed = 0
+enum Exit { failure }
+class Owner(val id: int) {
+    fun open(fail: bool): Handle {
+        if (fail) throw Exit.failure
+        return Handle(this)
+    }
+    ~Owner() { disposed += id }
+}
+
+struct Handle(val owner: Owner) {
+    Handle(view other: Handle) = delete
+    ~Handle() { closed += owner.id }
+}
+
+fun escape(stop: int): Handle {
+    val owner = Owner(5)
+    for (var i = 0; i < 2; i += 1) {
+        val handle = owner.open(false)
+        if (i == stop) return move handle
+    }
+    throw Exit.failure
+}
+
+fun local(): int {
+    val owner = Owner(3)
+    for (var i = 0; i < 6; i += 1) {
+        try {
+            val handle = owner.open(i == 2)
+            if (i == 3) throw Exit.failure
+            if (i == 1) continue
+            if (handle.owner.id != 3) return 1
+        } catch (Exit.failure) {}
+        if (disposed != 0) return 2
+    }
+    return 0
+}
+
+fun transfer(): int {
+    val handle = escape(1)
+    if (disposed != 3 || closed != 20 || handle.owner.id != 5) return 4
+    return 0
+}
+
+fun main(): int {
+    if (local() != 0 || closed != 15 || disposed != 3) return 3
+    if (transfer() != 0 || closed != 25 || disposed != 8) return 5
+    return 0
+}
+""")
+
+    run(r"""
+enum failure { early }
+
+var drops = 0
+class part(val value: int) {
+    ~part() { drops += 1 }
+}
+
+class parts(val first: part, val last: part, val mark: uint64) {
+    fun total(early: bool): int {
+        if (early) throw failure.early
+        if (this.mark != 0x123456789abcdef0) return -1
+        return this.first.value + this.last.value
+    }
+}
+
+fun make(i: int): parts = parts(part(i), part(i + 1), 0x123456789abcdef0)
+fun borrow(items: parts, early: bool): int = items.total(early)
+
+fun exercise(i: int): int {
+    val items = make(i)
+    val result = borrow(items, i % 4 == 1)
+    if (drops != i * 2) return -2
+    return result
+}
+
+fun main(): int {
+    for (var i = 0; i < 100; i += 1) {
+        try {
+            if (exercise(i) != 2 * i + 1 || i % 4 == 1) return 1
+        } catch {
+            if (i % 4 != 1) return 2
+        }
+        if (drops != i * 2 + 2) return 3
+    }
+    return 0
+}
+""")

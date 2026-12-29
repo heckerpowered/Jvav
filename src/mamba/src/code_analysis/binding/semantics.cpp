@@ -4210,6 +4210,19 @@ namespace mamba::detail {
                 }
             }
 
+            // A later argument can replace an earlier argument's owner through
+            // a writable reference or pointer, even without a local assignment.
+            void mark_handle_replacement(node_id slot, type_symbol type) {
+                if (!owns_handle(type)) return;
+                while (const auto* group = std::get_if<parenthesized_expression>(&nodes[slot.index].value))
+                    slot = group->expression;
+                if (!std::holds_alternative<name_expression>(nodes[slot.index].value)) return;
+                const auto id = file.symbol_for(slot);
+                if (!id || &context.files[id->file_index] != &file) return;
+                if (auto* variable = std::get_if<variable_symbol>(&file.symbols[id->index].value))
+                    variable->reassigned = true;
+            }
+
             void require_write_access(node_id node) {
                 if (auto owner = inferred_access_owner(node)) file.access_writes.push_back(*owner);
             }
@@ -5401,6 +5414,7 @@ namespace mamba::detail {
                                 const auto cv = place(arg);
                                 if (bit_selection(arg) || !syntax_at(arg).ref_prefix || expression(arg).type != field_type ||
                                     (record.access[i] == field_access::mut_ref && (!cv || *cv))) report(arg, language(msg::invalid_borrow));
+                                else if (record.access[i] == field_access::mut_ref) mark_handle_replacement(arg, field_type);
                                 continue;
                             }
                             if (is_fixed_array(field_type)) {
@@ -5669,6 +5683,8 @@ namespace mamba::detail {
                             if (source || output) file.forwarded_calls.push_back({ function.parameters[index], source, output });
                         } else if (parameter.borrow == borrow_kind::mut && !(paired && i == 0)) require_write_access(call.arguments[i]);
                         const auto from = expression(call.arguments[i]).type;
+                        if (parameter.reference && parameter.borrow == borrow_kind::mut)
+                            mark_handle_replacement(call.arguments[i], from);
                         if (optional_view(expression(call.arguments[i]), parameter)) {
                             require_type(call.arguments[i], parameter.type, argument_position{ i + 1 - context.function_syntax(selected).has_receiver() }, context[function.parameters[index]].scalar);
                             continue;
@@ -5883,15 +5899,7 @@ namespace mamba::detail {
                     const auto cv = place(unary.operand);
                     if (cv && !(*cv & 1)) {
                         require_write_access(unary.operand);
-                        // A write through the pointer can replace a handle
-                        // without a direct assignment to its binding.
-                        auto slot = unary.operand;
-                        while (const auto* group = std::get_if<parenthesized_expression>(&nodes[slot.index].value))
-                            slot = group->expression;
-                        if (owns_handle(operand.type) && std::holds_alternative<name_expression>(nodes[slot.index].value)) {
-                            if (const auto id = file.symbol_for(slot); id && &context.files[id->file_index] == &file)
-                                if (auto* var = std::get_if<variable_symbol>(&file.symbols[id->index].value)) var->reassigned = true;
-                        }
+                        mark_handle_replacement(unary.operand, operand.type);
                     }
                     const auto ptr = cv ? pointer_to(operand.type, *cv) : error;
                     if (ptr == error) report(unary.operand, language(msg::storage_required));
@@ -6288,12 +6296,7 @@ namespace mamba::detail {
                 }
 
                 const auto destination = expression(assignment.target).type;
-                if (owns_handle(destination) && std::holds_alternative<name_expression>(nodes[target_node.index].value)) {
-                    if (const auto slot = file.symbol_for(target_node); slot && &context.files[slot->file_index] == &file) {
-                        if (auto* variable = std::get_if<variable_symbol>(&file.symbols[slot->index].value))
-                            variable->reassigned = true;
-                    }
-                }
+                mark_handle_replacement(target_node, destination);
                 const auto source_type = expression(assignment.value).type;
                 if (destination == error || source_type == error) return {};
 

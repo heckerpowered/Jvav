@@ -803,3 +803,85 @@ struct S(mut var n:int) { pure fun change() { mut ref x=this.n; x=2 } }
 struct B(var n: int) { pure fun test(): int { if(false) n+=1; return 42 } }
 fun main(): int = B(0).test()
 """, status=42)
+
+    run("""
+import std.collections
+import std.text
+import std.io
+
+private fun clear(slots: mut vector<string>, key: string): int {
+    slots.clear()
+    slots.push_back("b".repeat(96))
+    return key.size() as int
+}
+
+private fun changed(slots: mut vector<string>, index: int): int {
+    val key = slots[0]
+    val nonempty = key.size() != 0
+    for (var i = 0; i < 6; i += 1) {
+        if (i == index) {
+            slots[0] = "y".repeat(96)
+            slots.push_back("x".repeat(96))
+        }
+        if (nonempty && key != "a".repeat(96)) return 1
+    }
+    if (clear(slots, key) != 96 || key != "a".repeat(96)) return 2
+    return 0
+}
+
+fun main(): int {
+    val slots = vector<string>()
+    for (var i = 0; i < 7; i += 1) {
+        slots.clear()
+        slots.push_back("a".repeat(96))
+        val status = changed(slots, i)
+        if (status != 0) return status
+    }
+    val items = hash_map<string, int>()
+    slots.clear()
+    for (var i = 0; i < 48; i += 1) {
+        slots.push_back(format("item-", i))
+        if ((i & 1) == 0) discard items.put(format("item-", i), i + 1)
+    }
+    var total = 0
+    for (var i: usize = 0; i < slots.size(); i += 1) {
+        val key = slots[i]
+        var value = 0
+        if (items.try_get(key, value)) total += value
+    }
+    return total == 576 ? 0 : 3
+}
+""")
+
+    run(r"""
+var drops = 0
+class child(val value: int) { ~child() { drops += 1 } }
+class holder(val item: child, val name: string)
+fun item_of(owner: holder): child {
+    ref alias = owner.item
+    return alias
+}
+fun name_of(owner: holder): string {
+    ref alias = owner.name
+    return alias
+}
+fun local_name(name: string): string {
+    if (name == "") return ""
+    val result = name + name
+    return result
+}
+
+fun main(): int {
+    {
+        val owner = holder(child(42), local_name("name"))
+        {
+            val item = item_of(owner)
+            if (item.value != 42 || name_of(owner) != "namename") return 1
+        }
+        // Returning by value must leave both fields owned by the holder.
+        if (drops != 0 || owner.name != "namename") return 2
+        if (owner.item.value != 42 || local_name("") != "") return 3
+    }
+    return drops == 1 ? 0 : 4
+}
+""")

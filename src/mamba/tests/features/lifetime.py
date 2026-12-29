@@ -149,3 +149,159 @@ fun main(): int {
     return 0
 }
 """)
+
+    run("""
+var sequence = 0
+enum failure { stop }
+class owned(val n: int) {
+    ~owned() { sequence = sequence * 10 + this.n }
+}
+class packet {
+    val first: owned
+    val second: owned
+    packet(step: int) {
+        if (step == 0) throw failure.stop
+        this.first = owned(1)
+        if (step == 1) throw failure.stop
+        this.second = owned(2)
+        if (step == 2) throw failure.stop
+    }
+}
+fun consume(step: int): int {
+    val p = packet(step)
+    val alias = p
+    if (sequence != 0 || alias != p) return 0
+    return p.first.n + alias.second.n
+}
+fun forwarded(step: int): packet = packet(step)
+fun main(): int {
+    for (var k = 0; k < 40; k += 1) {
+        val step = k % 4
+        sequence = 0
+        try {
+            if (consume(step) != 3 || step != 3) return 1
+        } catch (failure.stop) {
+            if (step == 3) return 2
+        }
+        if (sequence != (step < 2 ? step : 21)) return 3
+    }
+    sequence = 0
+    if ((try? packet(1)) != null || sequence != 1) return 4
+    sequence = 0
+    val result = forwarded(3)
+    if ((try? forwarded(2)) != null || sequence != 21) return 5
+    return result.first.n - 1
+}
+""")
+
+    run("""
+var destroyed = 0
+class item(val id: int) {
+    ~item() { destroyed += this.id }
+}
+struct pair_of_items(val first: item, val second: item, val label: string)
+enum fault { stop }
+struct partial {
+    val first: item
+    val second: item
+    partial(a: item, b: item, fail: bool) {
+        this.first = a
+        if (fail) throw fault.stop
+        this.second = b
+    }
+}
+fun accept(value: pair_of_items): int {
+    if (destroyed != 0 || value.first.id != 1 || value.second.id != 2) return 1
+    return value.label == "saved" ? 0 : 2
+}
+fun share(): int {
+    val x = item(4)
+    val two = pair_of_items(x, x, "shared")
+    val copy = two
+    if (destroyed != 3 || copy.first != x || copy.second != x) return 3
+    return 0
+}
+fun main(): int {
+    val status = accept(pair_of_items(item(1), item(2), "saved"))
+    if (status != 0 || destroyed != 3) return 4
+    if (share() != 0 || destroyed != 7) return 5
+    try { discard partial(item(8), item(16), true); return 6 } catch (fault.stop) {}
+    if (destroyed != 31) return 7
+    return 0
+}
+""")
+
+    run("""
+import std.io.buffer
+import std.memory
+
+var drops = 0
+class Window {
+    val storage: byte_storage
+    val bytes: span<byte>
+    ~Window() { drops += 1 }
+}
+class Holder(mut var current: Window)
+struct Slot(mut ref current: Window)
+enum Fault { interrupted }
+
+fun window(value: byte): Window {
+    var data: byte* = null
+    unsafe {
+        val storage = jvav_io_storage(1, &data)
+        *data = value
+        return Window(storage, span<byte>(data, 1))
+    }
+}
+fun replace(mut ref item: Window, fail: bool = false): int {
+    val prior = drops
+    item = window(43)
+    if (drops != prior) return -1
+    if (fail) throw Fault.interrupted
+    return prior
+}
+fun check(data: span<byte>, prior: int): bool {
+    if (drops != prior || data.length != 1) return false
+    return data[0] == 42
+}
+fun check_owner(owner: Window, prior: int): bool {
+    if (drops != prior) return false
+    return owner.bytes[0] == 42
+}
+fun check_views(): bool {
+    var item = window(42)
+    if (!check(item.bytes, replace(ref item))) return false
+    if (drops != 1 || item.bytes[0] != 43) return false
+    val holder = Holder(window(42))
+    if (!check(holder.current.bytes, replace(ref holder.current))) return false
+    if (drops != 2 || holder.current.bytes[0] != 43) return false
+    if (!check(window(42).bytes, drops)) return false
+    return drops == 3
+}
+fun direct(): bool {
+    var item = window(42)
+    return check_owner(item, replace(ref item))
+}
+fun via_field(): bool {
+    var item = window(42)
+    var slot = Slot(ref item)
+    return check(item.bytes, replace(ref slot.current))
+}
+fun interrupted(): bool {
+    var item = window(42)
+    val prior = drops
+    try {
+        discard check(item.bytes, replace(ref item, true))
+        return false
+    } catch (Fault.interrupted) {
+        return drops == prior + 1 && item.bytes[0] == 43
+    }
+}
+fun main(): int {
+    if (!check_views() || drops != 5) return 1
+    if (!direct() || drops != 7) return 2
+    if (!via_field() || drops != 9) return 3
+    if (!interrupted() || drops != 11) return 4
+    return 0
+}
+""")

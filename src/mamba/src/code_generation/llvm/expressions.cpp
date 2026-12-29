@@ -544,6 +544,14 @@ namespace mamba::codegen {
             const auto id = file.symbol_for(node).value();
             if (is_class_type(bound.operation->operand_type)) {
                 auto* object = builder.CreateLoad(builder.getPtrTy(), address(id));
+                // A qualified name reads its receiver directly. If a later
+                // argument can replace it, pin the storage behind the span.
+                // Other field reads go through borrow_handle, which already
+                // keeps the selected receiver alive for the full expression.
+                if (!stable_handle(id) && compilation.declarations.borrows_region(bound.operation->operand_type, bound.operation->result_type)) {
+                    retain(object);
+                    keep_until_expression_end(object);
+                }
                 return read_class_field(object, *bound.operation);
             }
             auto* receiver = load(id, bound.operation->operand_type);
@@ -1265,12 +1273,7 @@ namespace mamba::codegen {
     }
 
     llvm::Value* function_emitter::read_class_field(llvm::Value* object, const bound_operator& field) {
-        auto* value = load_owned_slot(class_field_slot(object, field), field.result_type);
-        if (compilation.declarations.borrows_region(field.operand_type, field.result_type)) {
-            retain(object);
-            keep_until_expression_end(object);
-        }
-        return value;
+        return load_owned_slot(class_field_slot(object, field), field.result_type);
     }
 
     llvm::Value* function_emitter::emit_length(llvm::Value* array) {
@@ -2012,9 +2015,6 @@ namespace mamba::codegen {
             } else if (supplied) builder.CreateAlignedStore(arguments[i], slot, llvm::Align(1));
             if (supplied) arguments[i] = slot;
         }
-        for (auto index : std::views::reverse(transfers)) temporary_owners.erase(temporary_owners.begin() + index);
-        arguments.erase(std::remove(arguments.begin(), arguments.end(), nullptr), arguments.end());
-        pending_references.resize(live);
         // The caller still owns all temporaries until every check passes.
         for (const auto& test : file.source.checks_for(node)) {
             if (test.range()) continue;
@@ -2033,6 +2033,9 @@ namespace mamba::codegen {
             }
             require_value(valid, test.failure, node);
         }
+        for (auto index : std::views::reverse(transfers)) temporary_owners.erase(temporary_owners.begin() + index);
+        arguments.erase(std::remove(arguments.begin(), arguments.end(), nullptr), arguments.end());
+        pending_references.resize(live);
         if (indirect) arguments.push_back(destination);
         if (field_storage) {
             if (call.base_init) retain(destination);

@@ -395,14 +395,16 @@ namespace mamba::managed {
                 emit(opcode::new_array, element_type(type));
             }
 
-            void unwrap_value(type_symbol type, bool checked, bool safe) {
-                if (checked || safe) {
+            enum class unwrap_mode { known_present, throw_if_empty, skip_chain_if_empty };
+
+            void unwrap_value(type_symbol type, unwrap_mode mode) {
+                if (mode != unwrap_mode::known_present) {
                     const auto present = body.labels++;
                     emit(opcode::duplicate, type);
                     emit(opcode::array_length);
                     emit(opcode::if_true, integer, present);
                     emit(opcode::discard, type);
-                    if (safe) {
+                    if (mode == unwrap_mode::skip_chain_if_empty) {
                         const auto& chain = chains.back();
                         discard_until(chain.keep);
                         emit(opcode::jump, void_type, chain.label);
@@ -965,7 +967,7 @@ namespace mamba::managed {
                     original.constant = {};
                     original.conversion = implicit_conversion::identity;
                     value(node, original, depth);
-                    unwrap_value(original.type, false, false);
+                    unwrap_value(original.type, unwrap_mode::known_present);
                 } else value(node, input, depth);
                 for (;;) {
                     const auto& current = *file.expression_for(node);
@@ -2109,7 +2111,9 @@ namespace mamba::managed {
                         return runtime_cast(*unary, bound, depth);
                     switch (unary->operation) {
                         case safe_unwrap:
-                        case unwrap: return unwrap_value(bound.operation->operand_type, bound.throws_empty, unary->operation == safe_unwrap);
+                            return unwrap_value(bound.operation->operand_type, unwrap_mode::skip_chain_if_empty);
+                        case unwrap:
+                            return unwrap_value(bound.operation->operand_type, bound.throws_empty ? unwrap_mode::throw_if_empty : unwrap_mode::known_present);
                         case dot:
                             if (is_struct_type(bound.operation->operand_type)) return captured_field(*bound.operation);
                             return emit(opcode::array_length);
