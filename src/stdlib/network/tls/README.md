@@ -81,7 +81,7 @@ Signature verification supports Ed25519, ECDSA on P-256, P-384 and P-521, SHA-2 
 
 ## DNS
 
-[`std.network.dns`](../dns.jvav) supports IN A and AAAA questions. `dns_query` encodes an explicit transaction ID. On hosted targets prefer [`dns_random_query`](../dns_hosted.jvav), which obtains an unpredictable ID from the system. Supply an ASCII hostname without a trailing dot. The query needs `18 + name.length` bytes.
+[`std.network.dns`](../dns.jvav) supports IN A and AAAA questions. `dns_query` encodes an explicit transaction ID. On hosted targets prefer [`dns_random_query`](../dns_hosted.jvav), which obtains an unpredictable ID from the system. Supply an ASCII hostname with an optional terminal dot. The query needs 18 bytes plus the name length excluding the terminal dot.
 
 1. Send the query to a numeric resolver endpoint with `dns_exchange_udp`. It opens a fresh connected socket and uses a positive per-operation timeout in milliseconds. This classic DNS transport has a 512-byte limit.
 2. On `truncated`, send the same query with `dns_exchange_tcp` on an exclusively held, connected [TCP socket](https://www.rfc-editor.org/rfc/rfc7766.html). The operation handles the two-byte length prefix. Close that socket after framing or I/O errors.

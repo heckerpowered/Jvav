@@ -92,6 +92,10 @@ Use `import std.cryptography` for high-level operations such as `aes_ccm.create(
 
 Library authors can put `[primitive]` before a top-level function or a namespace directive. A namespace annotation covers its top-level functions across files. Child namespaces opt in independently. A name with any ordinary overload remains eligible for auto-import. Use `private` for file-local functions.
 
+For low-level channel operations, import `std.io.device`. The primitives `stream_readable`, `stream_writable`, `stream_line_buffered`, `stream_read`, `stream_write` and `stream_writev` replace the corresponding `jvav_stream_*` names. Direct transfers bypass the standard stream buffers. Use `std.io` for buffered reads and writes.
+
+The bundled library reserves `__` for implementation functions shared across files, such as `__ip_endpoint`. These names can change with the implementation. The editor keeps them out of ordinary completion lists. The remaining `jvav_` function names are ABI symbols shared with the runtime or host.
+
 ```jvav
 namespace sample
 
@@ -126,6 +130,7 @@ Import each namespace you use. For example, `std.collections` makes containers a
 | Measure intervals, set deadlines, read the system clock or use calendar dates | [`std.time`](#time) |
 | Await a task, resume a coroutine or generator, order memory accesses | [`std.concurrency.async`](concurrency/async.jvav), [`std.concurrency.coroutine`](concurrency/coroutine.jvav), [`std.concurrency.atomic`](concurrency/atomic.jvav) |
 | Send HTTP requests, resolve names or use TCP directly | [`std.network`](network/README.md), [`std.network.dns`](network/dns.jvav), [`std.network.tcp`](network/tcp.jvav) |
+| Use IPv6 control messages and extension headers | [Advanced IPv6 sockets](network/README.md#advanced-ipv6-sockets), [`std.network.ip6`](network/ip6/headers.jvav), [`std.network.raw`](network/ip6/extensions.jvav) |
 | Exchange datagrams or WebSocket messages | [`std.network.udp`](network/udp/socket.jvav), [`std.network.websocket`](network/websocket/client.jvav) |
 | Compose paths, read and write files, traverse directories | [`std.io.filesystem`](#filesystem) |
 | Start a program, capture output or wait for exit | [`std.system.process`](#child-processes) |
@@ -138,7 +143,7 @@ See [native sysroots](../../docs/native-sysroots.md) for the generated POSIX hea
 
 The [WDK bindings](system/windows/wdk/) use `std.system.windows.wdk.<header>`. Import `wdm` for `DRIVER_OBJECT`, `ntddk` for contiguous memory routines and `ntstatus` for status constants. See the [driver project](../../examples/virtualization-driver/).
 
-For a bounded 16-bit guest in a Windows x64 driver, import [`std.system.windows.virtualization`](system/windows/virtualization/real_mode.jvav) and compile with `--cpu-features vmx,svm` in Lakers. Call `run_real_mode(value)` to verify a single AX round trip on Intel VMX or AMD SVM. On AMD with nested paging and NX, the [sequence overload](../../examples/virtualization-driver/vm_roundtrip/src/jvx.jvav) also accepts 1–16 `ax_instruction(opcode, result)` entries and an equally sized writable span of 16-bit words. The library emits a fixed guest program, checks its exits and copies back its stores only on success. Reusing an opcode with different results in one run is invalid.
+For a bounded 16-bit guest in a Windows x64 driver, import [`std.system.windows.virtualization`](system/windows/virtualization/real_mode.jvav) and compile with `--cpu-features vmx,svm` in Lakers. Call `run_real_mode(value)` to verify a single AX round trip on Intel VMX or AMD SVM. The [sequence overload](../../examples/virtualization-driver/vm_roundtrip/src/jvx.jvav) accepts 1–16 `ax_instruction(opcode, result)` entries and an equally sized writable span of 16-bit words. It uses EPT on Intel or nested paging with NX on AMD. The library emits a fixed guest program, checks its exits and copies back its stores only on success. Reusing an opcode with different results in one run is invalid.
 
 Both calls are unsafe, synchronous and return `NTSTATUS`. Serialize them on a dedicated test system at `PASSIVE_LEVEL`. The library pins the calling thread and temporarily masks interrupts during execution. The [hardware restrictions](../../examples/virtualization-driver/README.md#limits) apply even when the processor reports virtualization support.
 
@@ -150,7 +155,8 @@ The following functions are declared `constexpr`. They can run during translatio
 
 | Import | Functions | Contract |
 | --- | --- | --- |
-| [`std.math`](math/integer.jvav) | `min`, `max`, `clamp` | Integers and `double` with a common numeric type. `clamp(value, first, second)` accepts either endpoint order and includes both endpoints. |
+| [`std.math`](math/integer.jvav) | `min`, `max` | Select the smaller or larger of two numbers. Both return the second argument on a tie or an unordered comparison. |
+| `std.math` | `coerce_at_least`, `coerce_at_most`, `coerce_in` | Apply a lower bound, an upper bound or both. The result uses the common numeric type of the value and the bounds. |
 | `std.math` | `abs`, `gcd`, `lcm` | Integer results preserve the signedness of the common integer type and have twice its width. The target must support the result width. For example, `abs(int)` returns `int64` and `gcd(ubitint(65), ubitint(65))` returns `ubitint(130)`. `abs(double)` returns `double`. `gcd(0, 0)` is zero. Either zero argument makes the LCM zero. |
 | `std.math` | `pow`, `isqrt` | `pow` accepts an integer or `double` base and a nonnegative integer exponent. It returns the base type, with wrapping integer arithmetic. An exponent of zero yields one in that type. `isqrt` accepts an integer, rounds down and returns −1 for negative inputs. |
 | `std.math` | `floor_div`, `ceil_div`, `floor_mod` | Use the common integer type. Round the quotient down or up. A nonzero floor remainder has the divisor's sign. Division by zero and overflow follow integer arithmetic. |
@@ -166,6 +172,16 @@ The following functions are declared `constexpr`. They can run during translatio
 | [`std.math.random`](math/random.jvav) | `xorshift32` | Pass a `uint32` state and keep the returned word for the next call. Zero starts the same sequence as one. Use only for noncryptographic purposes. |
 
 ### Mathematics
+
+Use `value.coerce_at_least(1)` to set a floor and `value.coerce_at_most(100)` to set a ceiling. A value inside the bounds passes through unchanged.
+
+| Call | Result range |
+| --- | --- |
+| `value.coerce_in(0.0..1.0)` | Both endpoints included, also written `value.coerce_in(0.0, 1.0)` |
+| `value.coerce_in(255..0)` | From 0 through 255, since closed endpoints can appear in either order |
+| `value.coerce_in(0..<256)` | Integers from 0 through 255. An empty interval throws `interval_error.empty`. |
+
+In an argument list, `a..b` calls `a.range_to(b)` and `a..<b` calls `a.range_until(b)`. Each produces one argument. To reuse an interval, store the result of the explicit call, for example `val bounds = low.range_to(high)`.
 
 `std.math` provides `sqrt2`, `ln2`, `ln10` and `epsilon` for `double`. Both `is_normal` and `is_subnormal` exclude zero, infinities and NaNs. On hosted targets, use `complex<double>(3.0, 4.0)` from `std.math.complex`. Its `abs()` is 5 and its squared magnitude `norm()` is 25. Both `arg()` and `polar(radius, angle)` use radians.
 
@@ -199,7 +215,7 @@ The [hosted native functions](math/hosted.jvav) use the platform math library at
 
 ## Extension functions
 
-Importing a module makes both call forms available. For example, `value.clamp(0, 255)` and `clamp(value, 0, 255)` use the same implementation. The receiver is evaluated once. Its static type determines which extensions are available, without implicit widening.
+Importing a module makes both call forms available. For example, `value.coerce_in(0..255)` and `coerce_in(value, 0..255)` use the same implementation. The receiver is evaluated once. Its static type determines which extensions are available, without implicit widening.
 
 ```jvav
 import std.math
@@ -207,15 +223,16 @@ import std.format
 import std.text.ascii
 import std.text
 
-constexpr fun byte_hex(value: int): string = value.clamp(0, 255).hexadecimal()
+constexpr fun byte_hex(value: int): string = value.coerce_in(0..255).hexadecimal()
 constexpr fun is_hex_letter(code: char8): bool = code.is_alpha() && code.is_hex_digit()
 noalloc fun is_source(path: string_view): bool = path.ends_with(".jvav")
 ```
 
 | Import | Receiver | Extensions |
 | --- | --- | --- |
-| `std.math` | Signed and unsigned integers of any supported width | `min`, `max`, `clamp`, `abs`, `gcd`, `lcm`, `pow`, `isqrt`, `floor_div`, `ceil_div`, `floor_mod`, `midpoint`, `is_even`, `is_odd`, `is_square` |
-| `std.math` | `double` | `min`, `max`, `clamp`, `abs`, `pow`, `midpoint`, `degrees`, `radians`, `lerp`, `is_nan`, `is_finite`, `is_infinite`, `is_normal`, `is_subnormal` and all hosted functions listed above |
+| `std.math` | Integers, `float` and `double` | `min`, `max`, `coerce_at_least`, `coerce_at_most`, `coerce_in`, `range_to`, `abs`, `pow`, `midpoint` |
+| `std.math` | Signed and unsigned integers of any supported width | `range_until`, `gcd`, `lcm`, `isqrt`, `floor_div`, `ceil_div`, `floor_mod`, `is_even`, `is_odd`, `is_square` |
+| `std.math` | `double` | `degrees`, `radians`, `lerp`, `is_nan`, `is_finite`, `is_infinite`, `is_normal`, `is_subnormal` and all hosted functions listed above |
 | `std.math` | `int` | `sign`, `saturating_add`, `saturating_sub`, `saturating_mul` |
 | `std.math` | `int64` | `fits_int`, `saturating_int` |
 | `std.math.bit` | Unsigned integers | All bit operations listed above, with `byteswap` restricted to whole bytes |
@@ -468,13 +485,13 @@ fun example(): int {
 }
 ```
 
-The expression visits the even numbers in order, scales them to 6 and 12, and returns 18. A block takes one expression. Use `it` for the current value or name it before `->`. The expression can read and update enclosing variables. Iteration runs immediately, including on arrays and [spans](#borrowing-contiguous-storage).
+The expression visits the even numbers in order, scales them to 6 and 12, and returns 18. A block can declare locals, branch, loop and update enclosing variables. Use `it` for the current value or name it before `->`. A `return` exits just that invocation. In `map` and `filter`, supply the result with a final expression or an explicit return. Iteration runs immediately, including on arrays and [spans](#borrowing-contiguous-storage).
 
 | Operation | Behavior |
 | --- | --- |
 | `map { expression }` | Builds a new vector of the expression's inferred element type using its default allocator. |
 | `filter { predicate }` | Builds a new vector of matching values in input order using the default allocator. |
-| `for_each { expression }` | Evaluates once per element for side effects and returns void. |
+| `for_each { statements }` | Executes once per element and returns void. An empty block is valid. |
 
 Each default collection `map` or `filter` materializes its result. Empty inputs skip the body. A structural change to the input vector during traversal stops execution, including insertion or removal through an alias. Updating an existing element is allowed. The current element is a copy. Use [`as_sequence()`](#lazy-sequences) for lazy traversal.
 
@@ -1072,6 +1089,8 @@ For streaming, keep one [`compressor`](io/compression/deflate.jvav) or `decompre
 
 Import `std.io` and `std.io.compression`. Add `std.concurrency.async` for asynchronous devices. The [stream adapters](io/compression/streams.extension.jvav) keep bounded working storage and leave both devices open. Call `finish()` or `await finish_async()` to emit the last block and checksum. Dropping a writer discards any buffered output. Flushing or closing the destination is a separate operation.
 
+When both ends use independent memory buffers, [transmit_to_end](io/compression/transfer.extension.jvav) can decompress whole blocks directly into the available space after the destination’s existing bytes. For overlapping buffers or a short write it uses the buffered path, preserving the input cursor and the unwritten byte count.
+
 Use `gzip_output_stream`, `zlib_output_stream` or `raw_deflate_output_stream` to compress writes. The matching `*_input_stream` functions decompress reads. When the format is chosen at runtime, `compress_to(destination, format)` returns a `compression_output_stream<Output>` and `decompress_from(source, format)` returns a `decompression_input_stream<Input>`. Both default to zlib.
 
 For a single operation, pass a receiver lambda. The adapter finishes the stream after the body succeeds and propagates errors from either step. A failed body can leave an incomplete stream in the destination. The caller retains the destination.
@@ -1329,6 +1348,8 @@ Suspension uses the [configured heap](../../docs/llvm.md#native-allocation) for 
 
 `available_parallelism()` estimates a positive worker count. For a CPU-bound vector transform, pass an existing pool to `values.as_parallel(pool).map { it * 2 }.take(4).to_vector()`. The argument in `as_parallel(4)` caps the number of outstanding jobs on the same lazily created process pool used by `as_parallel()`. Off the event thread, nested algorithms execute inline on the calling worker. This also allows a one-worker pool to make progress. Explicit joins on jobs submitted to the same pool can still deadlock. Ordered reduction combines adjacent pairs in a tree. Use `fold(initial)` for a strict left fold.
 
+When collecting a known number of integers, `to_vector()` can group nonthrowing integer transforms into bounded blocks. Each worker gets private inputs. `take(n)` limits the inputs before dispatch. The iterator and throwing transforms still submit individual elements. Built-in integer `sum()` uses a contiguous pass on the caller. Addition wraps at the element width, so this produces the same result as the tree. Floating-point sums retain the tree order.
+
 For overlapping async calls use `await values.as_concurrent(4, prefetch: 2).map_async { fetch(it) }.to_vector()`. The active limit is four and the combined window is six. With no explicit limit, an explicitly supplied scheduler contributes its `default_concurrency`, otherwise the limit is 16. Drive that scheduler with `run`. Call `unordered()` before mapping to relax result order. Early termination drains outstanding work.
 
 `task_group()` creates a scope. `scope.fork { load(token) }` passes the scope's cancellation token to the child. Await `scope.join()` to seal the group and wait for child cleanup. The first failed child requests sibling cancellation. The receiver form `await task_group { fork { load(token) } }` awaits the task returned by the block and drains the whole group before returning its result.
@@ -1479,7 +1500,7 @@ import std.io
 fun main(): int {
     val current = process.get_current_process()
     println(current.id, " ", current.executable_path)
-    for (p in process.get_processes()) {
+    for (p in process.processes()) {
         println(p.id, " ", p.parent_id, " ", p.name)
     }
     return 0
@@ -2089,6 +2110,26 @@ Use `await https(host).get_string_async()` for an asynchronous download or `awai
 [`std.network.dns`](network/dns.jvav) encodes an IN A or AAAA query and extracts packed addresses from a matching response. Hosted programs can generate a transaction ID with system entropy and exchange a message over [UDP or TCP](network/dns_hosted.jvav). [`std.network.hostname`](network/hostname.jvav) checks ASCII host names. [`std.network.wire`](network/wire.jvav) provides bounded, network-byte-order cursors and offsets into caller-owned input.
 
 Use [`std.network.tls`](network/tls/README.md) to process TLS records separately from socket I/O. Pass the original service identity to certificate verification even when DNS follows an alias. The [protocol guide](network/tls/README.md#dns) describes buffer lifetimes, state transitions, transport errors and unsupported features.
+
+## Selecting a network interface
+
+Use [network_interface](network/interface.jvav) in `std.network` on macOS, Linux and Windows. `interfaces()` returns snapshots including loopback and inactive interfaces. Look up an exact interface name with `by_name` (the friendly name on Windows), or use `by_index` with a nonzero interface index. Refresh the snapshot after network changes.
+
+```jvav
+import std.network
+import std.network.udp
+
+val nic = network_interface.by_name(name)
+val listener = tcp.listen(ipv4.any(), 0, via: nic)
+val client = tcp.connect(remote, 443, local: source, via: nic)
+val packets = udp_socket.bind(source, 0, via: nic)
+```
+
+TCP destinations accept ports `1..65535`. A listener also accepts zero for system allocation. When the range is unknown, use `try tcp.connect(remote, raw)` or `await (try tcp.connect_async(remote, raw))` to get `network_error.invalid_port` on failure. Validate once with `val port: remote_port = try raw` to reuse the value. A failed range conversion raises `check_failure`.
+
+Pass an `ip_address` as `local` to let the system choose a source port, or an `ip_endpoint` to choose the port too. `tcp.connect_async` accepts the same arguments. `via` applies to every connection attempt following name resolution. DNS still uses the system resolver. A failed binding never retries over the default route. Check `packets.error` before use.
+
+For a Windows TCP listener with `via`, a wildcard requires exactly one address of that family on the selected interface. Specify the local address explicitly if several match.
 
 ## Blocking TCP
 
