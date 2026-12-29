@@ -9,9 +9,22 @@
 namespace mamba {
     enum class pipeline_stage { lexing, parsing, binding, idle };
 
+    enum class analysis_step {
+        declarations, types, symbols, templates, closures, lifetimes, inlining, exceptions,
+        allocations, loops, purity, constants, diagnostics
+    };
+
     // Called from the working thread, outside the lexer scheduling lock.
     // A transition suspends one stage before entering another on that thread.
     struct pipeline_observer {
+        // Entry from idle, with an index into the current source batch.
+        virtual void begin_file(pipeline_stage stage, std::size_t) { transition(pipeline_stage::idle, stage); }
+        // The input range has been delivered, even if one lookahead token
+        // carries over to the next chunk. Preserve token counts for replay.
+        virtual void parsed_chunk(std::size_t file, std::size_t tokens, std::size_t bytes, bool last) {
+            transition(pipeline_stage::parsing, pipeline_stage::idle, tokens);
+        }
+        virtual void analyzing(analysis_step) {}
         virtual void transition(pipeline_stage from, pipeline_stage to, std::size_t completed = 0) = 0;
     protected:
         ~pipeline_observer() = default;

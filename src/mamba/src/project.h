@@ -11,6 +11,8 @@
 #include <string>
 #include <vector>
 
+class build_progress;
+
 namespace mamba {
     inline bool cpp_module_source(const std::filesystem::path& path) {
         const auto ext = path.extension();
@@ -86,7 +88,7 @@ namespace mamba {
 
     // Analyze build.jvav separately from the program. An empty result means
     // diagnostics have already been printed against the build description.
-    std::optional<project_description> describe_project(const char* path, std::string_view source, const std::filesystem::path& root, const std::filesystem::path& workspace, build_context target, const language_pack& language);
+    std::optional<project_description> describe_project(const char* path, std::string_view source, const std::filesystem::path& root, const std::filesystem::path& workspace, build_context target, const language_pack& language, build_progress& progress);
 
     struct package_sources {
         std::string name;

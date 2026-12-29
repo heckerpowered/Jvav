@@ -2832,6 +2832,7 @@ namespace mamba {
         pending_types pending;
         pending.worker_count = options.worker_count;
 
+        if (options.progress) options.progress->analyzing(analysis_step::declarations);
         std::vector<std::optional<file_declarations>> files(sources.size());
         for (std::size_t i = 0; i < sources.size(); ++i) context.files[i].syntax = std::move(syntax[i]);
         detail::for_each_file(context, options.worker_count, [&](std::size_t i) {
@@ -2839,6 +2840,7 @@ namespace mamba {
         });
         for (std::size_t i = 0; i < sources.size(); ++i)
             context.declarations.publish(std::move(*files[i]), sources[i], context.files[i].syntax.tree, pending);
+        if (options.progress) options.progress->analyzing(analysis_step::types);
         context.declarations.resolve_types(pending);
         for (auto& binding : bindings) templates.collect_concepts(binding);
         for (std::size_t i = 0; i < bindings.size(); ++i) templates.collect_records(i, bindings[i]);
@@ -2846,6 +2848,7 @@ namespace mamba {
         std::vector<detail::file_binding*> active;
         active.reserve(bindings.size());
         for (auto& binding : bindings) active.push_back(&binding);
+        if (options.progress) options.progress->analyzing(analysis_step::symbols);
         detail::bind_files(active, options.worker_count, [&](std::span<detail::file_binding*> batch) {
             if (progress) {
                 for (const auto* binding : batch) {
@@ -2858,6 +2861,7 @@ namespace mamba {
         for (std::size_t i = 0; i < bindings.size(); ++i) templates.collect(i, bindings[i]);
         templates.publish();
         machine::index_functions(context);
+        if (options.progress) options.progress->analyzing(analysis_step::templates);
         detail::finish_bindings(active, templates, options.worker_count);
         templates.bind_bodies();
         // Machine bodies may depend on a register initializer in another file.
@@ -2891,6 +2895,7 @@ namespace mamba {
         detail::template_registry templates(context);
         bind_sources(context, effects, bindings, templates, sources, options, language, false);
 
+        if (options.progress) options.progress->analyzing(analysis_step::closures);
         detail::bind_native_imports(context);
         detail::publish_closures(context, effects);
         detail::infer_receivers(context);
@@ -2904,18 +2909,26 @@ namespace mamba {
             context.allocation_error = it->second;
         }
         detail::check_construction(context);
+        if (options.progress) options.progress->analyzing(analysis_step::lifetimes);
         detail::bind_lifetimes(context, [&](std::size_t i) { return sources[i]; }, options.worker_count);
         const detail::analysis_functions functions(context);
+        if (options.progress) options.progress->analyzing(analysis_step::inlining);
         detail::plan_inlining(context, functions.definitions);
         detail::analyze_closures(context);
+        if (options.progress) options.progress->analyzing(analysis_step::exceptions);
         detail::infer_exceptions(context, options.worker_count);
         detail::check_lifetime_paths(context);
         detail::bind_heap_provider(context);
+        if (options.progress) options.progress->analyzing(analysis_step::allocations);
         detail::bind_allocation_roots(context, [&](std::size_t i) { return sources[i]; });
+        if (options.progress) options.progress->analyzing(analysis_step::loops);
         detail::bind_loop_specializations(context, [&](std::size_t i) { return sources[i]; }, functions.batches);
+        if (options.progress) options.progress->analyzing(analysis_step::purity);
         detail::check_purity(context, effects, functions.flows, options.worker_count);
         detail::check_constant_time(context, effects);
+        if (options.progress) options.progress->analyzing(analysis_step::constants);
         detail::evaluate_constants(context, functions, options.worker_count);
+        if (options.progress) options.progress->analyzing(analysis_step::diagnostics);
         machine::bind_declarations(context);
         for (auto& file : context.files) {
             std::ranges::stable_sort(file.binding_diagnostics, {}, [](const auto& diagnostic) {

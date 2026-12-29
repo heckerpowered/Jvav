@@ -246,6 +246,7 @@ namespace mamba::cpp {
             emit_host_object(compilation, object, triple, optimization, debug_paths, runtime);
             link.push_back(object);
         }
+        if (!units.empty() && runtime.progress) runtime.progress->generating(llvm_stage::foreign);
         for (std::size_t i = 0; i < units.size(); ++i) {
             const auto& unit = units[i];
             const auto stem = (directory / std::to_string(i)).string();
@@ -269,6 +270,7 @@ namespace mamba::cpp {
 #endif
         const auto executable = directory / "program.exe";
         link.insert(link.end(), { "-o", executable.string() });
+        if (runtime.progress) runtime.progress->generating(llvm_stage::foreign_link);
         run(link, output.string(), language);
         fs::rename(executable, output);
     }

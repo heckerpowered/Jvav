@@ -306,6 +306,7 @@ target_include_directories(mamba_machine PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(mamba_machine PUBLIC mamba PRIVATE mamba_messages)
 
 add_executable(project src/main.cpp src/test_discovery.cpp src/project.cpp src/diagnostic_printer.cpp src/progress.cpp)
+target_include_directories(project PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../toolchain/include")
 add_library(mamba_headers STATIC
     src/c_headers.cpp
     src/clang_tools.cpp

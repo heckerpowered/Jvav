@@ -151,7 +151,7 @@ namespace mamba::detail {
         void work() noexcept {
             try {
                 while (auto* slot = acquire_chunk()) {
-                    if (options.progress) options.progress->transition(pipeline_stage::idle, pipeline_stage::lexing);
+                    if (options.progress) options.progress->begin_file(pipeline_stage::lexing, slot->request.file_index);
                     auto tokens = lex(slot->request.source);
                     if (options.progress) options.progress->transition(pipeline_stage::lexing, pipeline_stage::idle, slot->request.source.bytes.size());
                     publish(*slot, std::move(tokens));
@@ -232,7 +232,7 @@ namespace mamba::detail {
                 }
 
                 lock.unlock();
-                deliver(index, *head.result, eof_offset);
+                deliver(index, *head.result, head.request.source.bytes.size(), eof_offset);
                 head.result.reset();
                 lock.lock();
 
@@ -255,7 +255,7 @@ namespace mamba::detail {
             changed.notify_all();
         }
 
-        void deliver(std::size_t index, const lexed_chunk& chunk, std::optional<std::size_t> eof_offset) {
+        void deliver(std::size_t index, const lexed_chunk& chunk, std::size_t bytes, std::optional<std::size_t> eof_offset) {
             std::visit([&](const auto& columns) { append_file_metadata(results[index], columns); }, chunk);
             if (!consume) {
                 return;
@@ -263,14 +263,14 @@ namespace mamba::detail {
 
             auto& pending = files[index].pending_token;
             token_cursor cursor(chunk, pending, eof_offset);
-            if (options.progress) options.progress->transition(pipeline_stage::idle, pipeline_stage::parsing);
+            if (options.progress) options.progress->begin_file(pipeline_stage::parsing, index);
             consume(index, cursor);
             const bool carried = pending.has_value();
             pending = cursor.take_pending_token();
             if (options.progress) {
                 // One lookahead token can cross several chunk boundaries.
                 const auto consumed = cursor.kinds.size() + carried - pending.has_value();
-                options.progress->transition(pipeline_stage::parsing, pipeline_stage::idle, consumed);
+                options.progress->parsed_chunk(index, consumed, bytes, eof_offset.has_value());
             }
         }
     };

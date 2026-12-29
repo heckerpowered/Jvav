@@ -1,21 +1,24 @@
 #include "progress.h"
+#include <build_display.h>
 
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cctype>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <boost/nowide/iostream.hpp>
 #include <cstdlib>
 #include <format>
+#include <map>
 #include <mutex>
 #include <optional>
+#include <system_error>
 #include <thread>
 #include <vector>
 
 #ifdef _WIN32
-#define NOMINMAX
 #include <conio.h>
 #include <windows.h>
 #else
@@ -375,10 +378,454 @@ namespace {
 }
 
 mamba::compilation_context analyze_with_progress(std::span<const std::string_view> sources, const mamba::language_pack& language,
-                                                 progress_mode mode, const mamba::c_header_calls& c_calls, std::span<const std::string> modules, bool propagate_allocation_failure) {
-    if (mode == progress_mode::off) return mamba::analyze_sources(sources, {}, language, c_calls, modules, propagate_allocation_failure);
+                                                 progress_mode mode, build_progress& build, const mamba::c_header_calls& c_calls, std::span<const std::string> modules, bool propagate_allocation_failure) {
+    if (mode != progress_mode::live && mode != progress_mode::replay)
+        return mamba::analyze_sources(sources, { .progress = build.frontend() }, language, c_calls, modules, propagate_allocation_failure);
     display progress(sources, mode);
     auto result = mamba::analyze_sources(sources, { .progress = &progress }, language, c_calls, modules, propagate_allocation_failure);
     progress.finish();
     return result;
+}
+
+namespace {
+    // Keep the tail of long paths. Count non-ASCII bytes conservatively and
+    // never let a file name introduce terminal commands or a second line.
+    std::string task_label(std::string_view label, std::size_t limit) {
+        std::string result;
+        if (label.size() > limit) {
+            result = "...";
+            label.remove_prefix(label.size() - limit + 3);
+            while (!label.empty() && (label.front() & 0xc0) == 0x80) label.remove_prefix(1);
+        }
+        for (unsigned char c : label) result += c < 32 || c == 127 ? '?' : static_cast<char>(c);
+        return result;
+    }
+}
+
+struct build_progress::state final : mamba::pipeline_observer, mamba::llvm_observer {
+    struct job {
+        std::size_t file;
+        stage current;
+        std::string function;
+    };
+    struct partition_job {
+        std::string action, function;
+    };
+    jvav::build_display terminal;
+    bool check_only;
+    bool external_link;
+    int lines = 0;
+    int percent = 0;
+    std::string status, task, stage_path, current_function;
+    timer::time_point stage_start{};
+    bool generating_ir = false;
+    std::vector<std::string> paths;
+    bool pipeline = false;
+    std::size_t bytes = 0, scanned = 0, parsed = 0, bound = 0, generated = 0;
+    std::vector<bool> deferred;
+    std::map<unsigned, partition_job> partition_tasks;
+    unsigned partition_count = 0, partitions_done = 0;
+    std::map<std::thread::id, job> jobs;
+    std::mutex mutex;
+    std::condition_variable_any wake;
+    std::jthread printer;
+
+    explicit state(bool check) : check_only(check) {
+        const auto* link = std::getenv("MAMBA_EXTERNAL_LINK");
+        external_link = link && std::string_view(link) == "1";
+    }
+
+    void clear(bool size_known = false) {
+        if (!lines) return;
+        const auto width = terminal.columns;
+        if (!size_known && (!terminal.resize() || terminal.columns != width || lines >= terminal.rows)) {
+            lines = 0;
+            return;
+        }
+        std::string erase;
+        for (int i = 0; i < lines; ++i) erase += "\033[1F\033[2K";
+        boost::nowide::cerr << erase << std::flush;
+        lines = 0;
+    }
+
+    static int completion(std::size_t done, std::size_t total) {
+        return total ? static_cast<int>(100.0 * std::min(done, total) / total) : 100;
+    }
+
+    // Use the same task paths for a stage and its children throughout a redraw.
+    std::string stage_row(std::string_view path, std::optional<int> value, std::string_view detail = {}) const {
+        const int width = terminal.columns >= 64 ? 20 : 10;
+        const int indent = terminal.columns >= 48 ? 22 : 19;
+        std::string row = std::format("> {:<{}} ", path, indent);
+        const auto remaining = terminal.columns - indent - 3 - width - 2;
+        if (value) {
+            row += terminal.bar(*value, width);
+            row += std::format(" {:3}%", *value);
+        } else {
+            row += terminal.activity(width);
+        }
+        if (!detail.empty() && static_cast<int>(detail.size()) + (value ? 7 : 2) < remaining)
+            row += std::format("  {}", detail);
+        return row + '\n';
+    }
+
+    // A worker can move between parsing and binding. Group its current file
+    // below just one stage and share limited rows across the active stages.
+    void draw_pipeline(std::string& frame, int rows) const {
+        constexpr std::array paths_by_stage{":frontend:lexing", ":frontend:parsing", ":frontend:binding"};
+        const std::array values{completion(scanned, bytes), completion(parsed, bytes), completion(bound, paths.size())};
+        if (rows < 3) {
+            for (unsigned i = 0; i < names.size(); ++i)
+                frame += std::format("{}{}{:3}% ", names[i][0], terminal.bar(values[i], 4), values[i]);
+            frame += '\n';
+            if (rows > 1) frame += "    > " + task_label(task, terminal.columns - 8) + '\n';
+            return;
+        }
+
+        std::array<std::vector<std::size_t>, 3> files;
+        for (const auto& [id, work] : jobs) {
+            if (work.current != stage::idle) files[static_cast<unsigned>(work.current)].push_back(work.file);
+        }
+        const auto capacity = static_cast<std::size_t>(std::min(6, rows - 3));
+        const auto visible = jobs.size() > capacity && capacity > 1 ? capacity - 1 : capacity;
+        std::array<std::size_t, 3> show{};
+        for (std::size_t depth = 0, n = 0; depth < visible && n < visible; ++depth) {
+            for (unsigned i = 0; i < files.size() && n < visible; ++i) {
+                if (depth >= files[i].size()) continue;
+                ++show[i];
+                ++n;
+            }
+        }
+        for (unsigned i = 0; i < files.size(); ++i) {
+            std::string detail;
+            if (!files[i].empty()) detail = std::format("{} active", files[i].size());
+            if (i == static_cast<unsigned>(stage::binding) && (detail.empty() || terminal.columns >= 84)) {
+                if (!detail.empty()) detail += "  ";
+                detail += std::format("{}/{} files", bound, paths.size());
+            }
+            frame += stage_row(paths_by_stage[i], values[i], detail);
+            for (std::size_t j = 0; j < show[i]; ++j)
+                frame += "    > " + task_label(paths[files[i][j]], terminal.columns - 8) + '\n';
+        }
+        if (jobs.size() > visible && capacity > 1) frame += std::format("  ({} more active tasks)\n", jobs.size() - visible);
+        if (jobs.empty() && capacity) {
+            if (capacity > 1) frame += stage_row(stage_path, std::nullopt);
+            frame += "    > " + task_label(task, terminal.columns - 8) + '\n';
+        }
+    }
+
+    // Keep the pass name visible even with long instantiated function names.
+    static std::string operation(std::string_view action, std::string_view function, std::size_t available) {
+        auto label = task_label(action, available);
+        if (!function.empty() && action.size() + 5 <= available)
+            label += "  " + task_label(function, available - action.size() - 2);
+        return label;
+    }
+
+    void draw_stage(std::string& frame, int rows) const {
+        if (partition_count && partitions_done < partition_count) {
+            frame += stage_row(stage_path, completion(partitions_done, partition_count), std::format("{}/{} partitions", partitions_done, partition_count));
+        } else if (generating_ir) {
+            frame += stage_row(stage_path, completion(generated, paths.size()), std::format("{}/{} files", generated, paths.size()));
+        } else {
+            const auto elapsed = duration_cast<milliseconds>(timer::now() - stage_start).count();
+            frame += stage_row(stage_path, std::nullopt, std::format("[{}.{}s]", elapsed / 1000, elapsed / 100 % 10));
+        }
+        if (rows <= 1) return;
+        const auto limit = static_cast<std::size_t>(terminal.columns - 8);
+        const auto capacity = static_cast<std::size_t>(std::min(6, rows - 1));
+        const auto total = jobs.size() + partition_tasks.size();
+        const auto visible = total > capacity && capacity > 1 ? capacity - 1 : capacity;
+        std::size_t shown = 0;
+        for (const auto& [number, work] : partition_tasks) {
+            if (shown == visible) break;
+            const auto label = std::format(":part{}  ", number);
+            const auto width = terminal.columns >= 64 ? 10 : 6;
+            const auto available = limit - label.size() - width - 4;
+            frame += "    > " + label + terminal.activity(width) + "  " + operation(work.action, work.function, available) + '\n';
+            ++shown;
+        }
+        for (const auto& [id, work] : jobs) {
+            if (shown == visible) break;
+            auto name = work.file < paths.size() ? paths[work.file] : "<generated>";
+            if (!work.function.empty()) name += ":" + work.function;
+            frame += "    > " + task_label(name, limit) + '\n';
+            ++shown;
+        }
+        if (shown < total && capacity > 1) frame += std::format("    ({} more active tasks)\n", total - shown);
+        if (!total) frame += "    > " + operation(task, current_function, limit) + '\n';
+    }
+
+    void draw() {
+        if (status.empty() || !terminal.ready()) return;
+        const auto old_width = terminal.columns;
+        if (!terminal.resize() || old_width != terminal.columns || lines >= terminal.rows) {
+            // A resize can reflow previously drawn lines. Never move into scrollback.
+            lines = 0;
+            return;
+        }
+        auto frame = terminal.header(percent, status) + '\n';
+        const int rows = terminal.rows - 2;
+        if (pipeline) draw_pipeline(frame, rows);
+        else draw_stage(frame, rows);
+        clear(true);
+        lines = static_cast<int>(std::ranges::count(frame, '\n'));
+        boost::nowide::cerr << frame << std::flush;
+    }
+
+    void refresh(std::stop_token stop) {
+        std::unique_lock lock(mutex);
+        while (!stop.stop_requested()) {
+            wake.wait_for(lock, stop, 80ms, [] { return false; });
+            if (!stop.stop_requested()) draw();
+        }
+    }
+
+    // Milestones estimate the remaining stages. Rebinding or retrying a
+    // lowering must not send the bar backwards. Only finish can publish 100%.
+    void phase(int point, std::string_view label, std::string_view detail, std::string_view path = {}, unsigned partitions = 0) {
+        std::lock_guard lock(mutex);
+        // A rejected lowering may restart serially after some workers finished.
+        partition_tasks.clear();
+        partition_count = partitions;
+        partitions_done = 0;
+        percent = std::max(percent, check_only && point <= 50 ? point * 95 / 50 : point);
+        status = label;
+        task = detail;
+        current_function.clear();
+        stage_start = timer::now();
+        stage_path = path;
+        if (stage_path.empty()) {
+            stage_path = ":build:";
+            for (unsigned char ch : label) stage_path += static_cast<char>(std::tolower(ch));
+        }
+        generating_ir = path == ":llvm:ir";
+        if (generating_ir) generated = 0;
+        if (terminal.plain) boost::nowide::cerr << terminal.header(percent, status) << " " << task_label(task, 160) << '\n';
+    }
+
+    void external(int point, std::string_view label, std::string_view detail) {
+        phase(point, label, detail);
+        std::lock_guard lock(mutex);
+        clear();
+        status.clear();
+    }
+
+    void begin_file(stage next, std::size_t file) override {
+        if (terminal.plain) return;
+        std::lock_guard lock(mutex);
+        jobs[std::this_thread::get_id()] = {file, next, {}};
+    }
+
+    void advance_pipeline() {
+        // The lexer and parser work on overlapping chunks. Neither alone
+        // should exhaust the entire interval before declaration indexing.
+        const int fraction = (completion(scanned, bytes) + completion(parsed, bytes)) / 2;
+        percent = std::max(percent, (check_only ? 19 : 10) + (check_only ? 28 : 15) * fraction / 100);
+    }
+
+    void parsed_chunk(std::size_t file, std::size_t, std::size_t size, bool last) override {
+        if (terminal.plain) return;
+        std::lock_guard lock(mutex);
+        parsed += size;
+        if (last && !deferred[file]) ++bound;
+        jobs.erase(std::this_thread::get_id());
+        advance_pipeline();
+    }
+
+    void transition(stage from, stage to, std::size_t completed) override {
+        if (terminal.plain) return;
+        std::lock_guard lock(mutex);
+        const auto id = std::this_thread::get_id();
+        if (from == stage::lexing) {
+            scanned += completed;
+            advance_pipeline();
+        }
+        if (from == stage::binding && to == stage::idle) pipeline = false;
+        if (from == stage::binding && to == stage::binding) {
+            // bind_sources reports one batch of deferred members per file.
+            ++bound;
+            return;
+        }
+        if (to == stage::idle) jobs.erase(id);
+        else if (auto it = jobs.find(id); it != jobs.end()) {
+            if (from == stage::binding && to == stage::parsing && !completed) deferred[it->second.file] = true;
+            it->second.current = to;
+        }
+    }
+
+    void analyzing(mamba::analysis_step step) override {
+        using enum mamba::analysis_step;
+        switch (step) {
+            case declarations: return phase(26, "BINDING", "Indexing declarations", ":analysis:declarations");
+            case types: return phase(28, "BINDING", "Resolving types and concepts", ":analysis:types");
+            case symbols: return phase(30, "BINDING", "Publishing symbols", ":analysis:symbols");
+            case templates: return phase(33, "BINDING", "Resolving calls and template instances", ":analysis:templates");
+            case closures: return phase(36, "ANALYZING", "Checking imports, closures and construction", ":analysis:closures");
+            case lifetimes: return phase(38, "ANALYZING", "Binding lifetimes", ":analysis:lifetimes");
+            case inlining: return phase(40, "ANALYZING", "Planning inlining and analyzing captures", ":analysis:inlining");
+            case exceptions: return phase(42, "ANALYZING", "Inferring exceptions and checking lifetime paths", ":analysis:exceptions");
+            case allocations: return phase(44, "ANALYZING", "Analyzing allocations", ":analysis:allocations");
+            case loops: return phase(45, "ANALYZING", "Specializing loops", ":analysis:loops");
+            case purity: return phase(46, "ANALYZING", "Checking purity and constant-time contracts", ":analysis:purity");
+            case constants: return phase(48, "ANALYZING", "Evaluating constants", ":analysis:constants");
+            case diagnostics: return phase(49, "CHECKING", "Finalizing declarations and diagnostics", ":analysis:diagnostics");
+        }
+    }
+
+    void generating(mamba::llvm_stage step) override {
+        using enum mamba::llvm_stage;
+        switch (step) {
+            case lowering: return phase(51, "LOWERING", "Lowering closures and preparing target", ":llvm:lowering");
+            case emitting: return phase(54, "CODEGEN", "Generating and merging LLVM IR", ":llvm:ir");
+            case runtime: return phase(68, "CODEGEN", "Integrating native runtime and lowering ABI", ":llvm:runtime");
+            case optimizing: return phase(71, "OPTIMIZING", "Preparing LLVM module", ":llvm:prepare");
+            case module_passes: return phase(74, "OPTIMIZING", "LLVM module optimization passes", ":llvm:optimize");
+            case executable_passes: return phase(81, "OPTIMIZING", "Optimizing executable entry and reachable code", ":llvm:wholeProgram");
+            case object: return phase(86, "ASSEMBLING", "Emitting native object code", ":llvm:emit");
+            case foreign: return external(93, "COMPILING", "Compiling foreign sources");
+            case foreign_link: return external(96, "LINKING", "Linking mixed executable");
+            case linking: return phase(96, "LINKING", "Linking native executable", ":llvm:linking");
+            case streaming: return external(98, "WRITING", "Writing to standard output");
+            case writing: return phase(external_link ? 93 : 98, "WRITING", "Writing compiler output", ":llvm:writing");
+        }
+    }
+
+    void optimizing_partitions(unsigned count) override {
+        phase(74, "OPTIMIZING", std::format("Optimizing LLVM IR in {} parallel partitions", count), ":llvm:optimize", count);
+    }
+
+    void partitions(unsigned count) override {
+        phase(86, "ASSEMBLING", std::format("Optimizing and emitting native code in {} parallel partitions", count), ":llvm:emit", count);
+    }
+
+    void native_partitions(unsigned count) override {
+        phase(74, "OPTIMIZING", std::format("Optimizing {} persistent parallel partitions", count), ":llvm:prelink", count);
+    }
+
+    void thin_partitions(unsigned count) override {
+        phase(86, "ASSEMBLING", std::format("Building the ThinLTO index for {} parallel partitions", count), ":llvm:thinLTO", count);
+    }
+
+    void partition_work(unsigned number, std::string_view action, std::string_view function) override {
+        if (terminal.plain) return;
+        std::lock_guard lock(mutex);
+        auto& work = partition_tasks[number];
+        work.action = action;
+        work.function = function;
+    }
+
+    void finish_partition(unsigned number, int start, int span, std::string_view action) {
+        std::lock_guard lock(mutex);
+        partition_tasks.erase(number);
+        ++partitions_done;
+        percent = std::max(percent, start + static_cast<int>(span * partitions_done / partition_count));
+        task = std::format("{} {}/{} LLVM partitions", action, partitions_done, partition_count);
+        if (terminal.plain) boost::nowide::cerr << terminal.header(percent, status) << " " << task << '\n';
+        if (partitions_done == partition_count) {
+            stage_start = timer::now();
+            if (stage_path == ":llvm:prelink") {
+                stage_path = ":llvm:index";
+                task = "Collecting module summaries";
+            } else if (stage_path == ":llvm:optimize") {
+                stage_path = ":llvm:merge";
+                task = "Merging optimized IR";
+            } else {
+                stage_path = ":llvm:collect";
+                task = "Collecting native objects";
+            }
+        }
+    }
+
+    void partition_optimized(unsigned number) override { finish_partition(number, 74, 6, "Optimized"); }
+    void partition_emitted(unsigned number) override { finish_partition(number, 86, 9, "Emitted"); }
+
+    bool track_passes() const override { return !terminal.plain; }
+
+    void optimization_pass(std::string_view pass, std::string_view function) override {
+        std::lock_guard lock(mutex);
+        task = pass;
+        current_function = function;
+    }
+
+    void emitting(std::size_t file, std::string_view function) override {
+        if (terminal.plain) return;
+        std::lock_guard lock(mutex);
+        auto& work = jobs[std::this_thread::get_id()];
+        work.file = file;
+        work.current = stage::idle;
+        work.function = function;
+    }
+
+    void emitted(std::size_t) override {
+        if (terminal.plain) return;
+        std::lock_guard lock(mutex);
+        jobs.erase(std::this_thread::get_id());
+        ++generated;
+        if (!paths.empty()) percent = std::max(percent, 54 + static_cast<int>(13 * std::min(generated, paths.size()) / paths.size()));
+    }
+};
+
+build_progress::build_progress(progress_mode mode, bool check_only) {
+    if (mode != progress_mode::compact && mode != progress_mode::plain) return;
+    auto data = std::make_unique<state>(check_only);
+    data->terminal.plain = mode == progress_mode::plain;
+    if (!data->terminal.plain) {
+        if (!data->terminal.resize()) return;
+        try {
+            data->printer = std::jthread([ptr = data.get()](std::stop_token stop) { ptr->refresh(stop); });
+        } catch (const std::system_error&) {
+            // A display worker is optional even when thread resources are exhausted.
+            return;
+        }
+    }
+    active = std::move(data);
+}
+
+build_progress::~build_progress() {
+    if (active) finish(false);
+}
+
+void build_progress::phase(int percent, std::string_view status, std::string_view task) {
+    if (active) active->phase(percent, status, task);
+}
+
+void build_progress::external(int percent, std::string_view status, std::string_view task) {
+    if (active) active->external(percent, status, task);
+}
+
+void build_progress::pause() {
+    if (!active) return;
+    std::lock_guard lock(active->mutex);
+    active->status.clear();
+    active->clear();
+}
+
+void build_progress::sources(std::span<const std::string_view> sources, std::vector<std::string> paths) {
+    if (!active) return;
+    {
+        std::lock_guard lock(active->mutex);
+        active->paths = std::move(paths);
+        active->pipeline = true;
+        active->deferred.assign(sources.size(), false);
+        active->bytes = active->scanned = active->parsed = active->bound = active->generated = 0;
+        for (auto source : sources) active->bytes += source.size();
+    }
+    phase(10, "COMPILING", "Lexing, parsing and binding sources");
+}
+
+mamba::pipeline_observer* build_progress::frontend() { return active.get(); }
+mamba::llvm_observer* build_progress::backend() { return active.get(); }
+
+void build_progress::finish(bool success) {
+    auto data = std::move(active);
+    if (!data) return;
+    if (data->printer.joinable()) {
+        data->printer.request_stop();
+        data->printer.join();
+    }
+    data->clear();
+    if (success && data->external_link) return;
+    const auto label = !success ? "FAILED" : data->check_only ? "CHECKED" : "BUILT";
+    data->terminal.report(success ? 100 : data->percent, label);
 }

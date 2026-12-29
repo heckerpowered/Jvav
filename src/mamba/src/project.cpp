@@ -1,4 +1,5 @@
 #include "project.h"
+#include "progress.h"
 #ifdef MAMBA_HAS_LLVM
 #include "build_script.h"
 #endif
@@ -193,11 +194,13 @@ namespace mamba {
         return {{"return", range(result)}, {"receiver", receiver}, {"statements", std::move(statements)}};
     }
 
-    std::optional<project_description> describe_project(const char* path, std::string_view source, const std::filesystem::path& root, const std::filesystem::path& workspace, build_context target, const language_pack& language) {
+    std::optional<project_description> describe_project(const char* path, std::string_view source, const std::filesystem::path& root, const std::filesystem::path& workspace, build_context target, const language_pack& language, build_progress& progress) {
         // The build script runs on the host even when its build_context describes a foreign target.
         const auto original = source;
         const auto selected = select_branches(source, target_conditions({}, false), language);
+        progress.pause();
         if (!print_conditions(path, source, selected, language)) return {};
+        progress.phase(2, "CONFIGURING", "Analyzing build.jvav");
         if (selected.masked) source = *selected.masked;
         std::vector<std::string_view> sources{ source };
 #ifdef MAMBA_HAS_LLVM
@@ -208,6 +211,7 @@ namespace mamba {
             auto& script = program.emplace(workspace, root, original, target);
             if (auto info = script.load_program()) {
                 try {
+                    progress.external(2, "CONFIGURING", "Running cached build script");
                     return script.evaluate(*info, language);
                 } catch (const std::invalid_argument& error) {
                     compilation_unit_result file;
@@ -229,6 +233,7 @@ namespace mamba {
             if (i == 0) return path;
             return i < first_library ? "<build driver>" : library[i - first_library].path;
         };
+        progress.pause();
         bool success = print_diagnostics(compilation, 0, sources, source_path);
         for (std::size_t i = first_library; i < sources.size(); ++i) {
             // Only errors in the bundled implementation are actionable for a script author.
@@ -252,7 +257,9 @@ namespace mamba {
 #ifdef MAMBA_HAS_LLVM
                 if (!print_diagnostics(compilation, 1, sources, source_path)) return {};
                 build_script::signature info{is_library, std::move(edit)};
+                progress.phase(2, "CONFIGURING", "Compiling build.jvav");
                 program.value().compile(compilation, info);
+                progress.external(2, "CONFIGURING", "Running build script");
                 return program->evaluate(info, language);
 #else
                 throw std::invalid_argument(language(msg::project_script_backend));
@@ -284,6 +291,7 @@ namespace mamba {
             if (project.valid_name()) return project;
             print_diagnostic(path, source, script, { span, language(msg::project_name) });
         } catch (const std::invalid_argument& error) {
+            progress.pause();
             print_diagnostic(path, source, script, { span, error.what() });
         }
         return {};

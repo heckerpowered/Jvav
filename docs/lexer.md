@@ -206,6 +206,22 @@ Suppose chunks finish in the order `2 → 0 → 1`. Chunk 2 stays in its slot. T
 
 ### Watching the pipeline
 
+By default, Mamba draws a compact progress panel on interactive standard error after about 200 ms. The top bar shows overall progress and elapsed time. Stage paths such as `:frontend:parsing` and `:llvm:optimize` have their own bars, with up to six active tasks indented under the corresponding stages. A moving segment indicates activity when the amount of work is unknown. A filled bar and percentage indicate measured progress. The panel collapses when compilation ends.
+
+Lexing, parsing and binding have separate bars so their progress can overlap. Lexing counts bytes scanned. Parsing counts source bytes delivered to the parser after each chunk returns. Binding counts files whose members have been bound, including deferred members once their types are available. Active worker counts follow stage transitions. A parser that enters the binder counts toward binding until it resumes parsing. Short terminals show the three percentages on one line.
+
+LLVM IR generation counts completed files and shows the current functions. During [parallel native compilation](llvm.md#optimization-levels), persistent partitions keep the same numbers from `:llvm:prelink` through `:llvm:thinLTO`. The first stage runs local optimization and produces summaries. The second builds the index, imports selected definitions, optimizes and emits objects. With the whole-program inliner, Mamba instead merges the results of `:llvm:optimize` for `:llvm:wholeProgram` and starts new partitions for `:llvm:emit`. Each active partition shows its current pass, function when available, or object emission. Completed partitions leave the list.
+
+The overall percentage estimates progress through one compiler invocation using stage milestones and completed work. A check-only invocation gives the front end most of the bar. A retry can repeat a stage without moving the overall percentage backwards. Only a successful finish takes the top bar to 100%. The percentage does not predict remaining time.
+
+| Option | Output |
+| --- | --- |
+| `--progress=compact` (default) | Redraw in a terminal with cursor support, at least 40 columns and three rows. Stay quiet if standard error is redirected or `TERM=dumb`. Set `NO_COLOR` to a nonempty value for an uncolored bar. |
+| `--progress=plain` | Write a line per stage to standard error, including in CI and on short runs. |
+| `--progress=off` | Disable progress without suppressing diagnostics. |
+| `--progress` or `--progress=full` | Show the detailed front-end timeline below. |
+| `--progress=replay` | Replay the measured front-end timeline. |
+
 Run `build/project --progress a.jvav b.jvav` from a source checkout. The panel covers the front end, including imported library sources. A terminal with cursor control and at least 79 columns and 14 rows refreshes approximately every 80 ms. Short compilations and redirected standard error produce a single summary per analysis. Diagnostics follow the panel. Generated code and analysis reports on standard output remain separate.
 
 The three lanes share one time axis from the start of analysis through binding. Each marked cell indicates some activity during that interval. The durations at the right measure wall time with at least one worker in that stage. Each throughput divides completed work by that stage's active time. The `busy` percentage measures the fraction of pipeline time with activity. The three percentages can add up to more than 100%.
@@ -481,7 +497,7 @@ The checker follows reachable calls through unannotated helpers and recursive gr
 
 The allocation check is conservative across targets. It accounts for dynamic arrays, copying a dynamic string view to an owning string, runtime string concatenation, optional results from `try?` and calls that may require a managed exception status array. Fixed inline arrays, static string literals and string slices are allowed. The guarantee excludes work the host performs independently, such as JIT compilation.
 
-A `noreturn` function has a `void` result and no reachable normal exit. Exception handlers still receive thrown values. A standalone `nodiscard` call is an error unless written with `discard`. Ignoring a value from an explicitly `pure` function produces a warning. Both rules apply to loop updates too.
+A `noreturn` function has a `void` result and no reachable normal exit. Exception handlers still receive thrown values. Ignoring the result of a `nodiscard` or explicitly `pure` function in an expression statement or loop update produces a warning by default. Write `discard` to acknowledge an unused result. Applying `nodiscard` to a `void` function remains an error.
 
 ```jvav
 using octet = byte

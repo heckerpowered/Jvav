@@ -91,7 +91,7 @@ mamba --target x86_64_darwin main.jvav -o app-macos
 mamba --target aarch64_windows main.jvav -o app.exe
 ```
 
-Add `--progress` to see [how lexing, parsing and binding overlap](docs/lexer.md#watching-the-pipeline). For fast compilations, `bin/mamba --progress=replay MathLib.jvav` plays the measured pipeline back over three seconds. Press any key to skip to the summary. Both modes write to standard error. The compiler stays quiet by default on successful checks without diagnostics.
+Mamba shows [compact build progress](docs/lexer.md#watching-the-pipeline) on interactive terminals for compilations lasting about 200 ms or longer. Use `--progress=off` to hide it or `--progress=plain` for a log of stage changes. The detailed front-end panel remains available with `--progress` and the three-second replay with `--progress=replay`. Progress goes to standard error.
 
 ### Analyze a function or check a refactor
 

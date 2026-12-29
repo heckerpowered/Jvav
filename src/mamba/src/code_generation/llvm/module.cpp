@@ -1,5 +1,6 @@
 #include <code_analysis/binding/allocation.h>
 #include <code_generation/llvm/emitter.h>
+#include <code_generation/llvm.h>
 #include "async.h"
 #include "vector_storage.h"
 #include <code_analysis/binding/exceptions.h>
@@ -341,6 +342,7 @@ namespace mamba::codegen {
         }
 
         void emit_file(llvm::Module& module, const compilation_context& compilation, const native_assembly& assembly, std::size_t index, module_options options) {
+            if (options.progress) options.progress->emitting(index, {});
             const auto& file = compilation.files[index];
             const auto& tree = file.syntax.tree;
             const auto& unit = std::get<compilation_unit>(tree[tree.root].value);
@@ -367,6 +369,7 @@ namespace mamba::codegen {
                 for (const auto instance : compilation.runtime_instances(id)) {
                     auto& function = declare_function(module, compilation, id, instance);
                     if (!declaration->body()) continue;
+                    if (options.progress) options.progress->emitting(index, std::string_view(function.getName()));
                     apply_native_attributes(function, file, declaration->name);
                     const auto& allocation = detail::allocation_for(compilation, id);
                     if (function.getReturnType()->isPointerTy() && !function.isInterposable()) {
@@ -439,6 +442,7 @@ namespace mamba::codegen {
                         placed.push_back(&object);
                 if (!placed.empty()) llvm::appendToCompilerUsed(module, placed);
             }
+            if (options.progress) options.progress->emitted(index);
         }
 
         // File emission can be parallel. Match proof sites only after linking,
