@@ -50,10 +50,10 @@ class ascii_frame {
         val area = edge(a, b, c.x, c.y)
         if (abs(area) < 1.0e-10) return
 
-        val left = max(0, ceil(min(a.x, min(b.x, c.x)) - 0.5) as int)
-        val right = min(this.width - 1, floor(max(a.x, max(b.x, c.x)) - 0.5) as int)
-        val top = max(0, ceil(min(a.y, min(b.y, c.y)) - 0.5) as int)
-        val bottom = min(this.height - 1, floor(max(a.y, max(b.y, c.y)) - 0.5) as int)
+        val left = (ceil(min(a.x, min(b.x, c.x)) - 0.5) as int).coerce_at_least(0)
+        val right = (floor(max(a.x, max(b.x, c.x)) - 0.5) as int).coerce_at_most(this.width - 1)
+        val top = (ceil(min(a.y, min(b.y, c.y)) - 0.5) as int).coerce_at_least(0)
+        val bottom = (floor(max(a.y, max(b.y, c.y)) - 0.5) as int).coerce_at_most(this.height - 1)
 
         for (var y = top; y <= bottom; y += 1) {
             for (var x = left; x <= right; x += 1) {
@@ -71,7 +71,7 @@ class ascii_frame {
                 this.depth[index] = inv_z
 
                 val light = (wa * a.light_over_z + wb * b.light_over_z + wc * c.light_over_z) / inv_z
-                val shade = clamp(light, 0.0, 1.0) * (this.ramp.length - 1) as double
+                val shade = light.coerce_in(0.0..1.0) * (this.ramp.length - 1) as double
                 val level = (shade + 0.5) as usize
                 this.text.writable[(y * (this.width + 1) + x) as usize] = this.ramp.bytes[level]
             }

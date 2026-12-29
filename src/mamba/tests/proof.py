@@ -391,7 +391,7 @@ fun direction(x: int): int {
     if (x > 0) return 1
     return 0
 }
-fun volume(v: int): int = v.clamp(0, 100)
+fun volume(v: int): int = v.coerce_in(0, 100)
 fun standard_gcd(x: int, y: int) = gcd(x, y)
 fun unsigned_gcd(x: uint32, y: uint32) = gcd(x, y)
 fun tax(income: int): int = income / 10

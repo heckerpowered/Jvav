@@ -35,14 +35,52 @@ constexpr fun max<T: number<T>, U: number<U>>(left: T, right: U) {
     } else return max(select_number(true, left, right), select_number(false, left, right))
 }
 
-/**
- * Returns the value limited to the closed interval between `first` and `second`. Either endpoint
- * may come first.
- *
- * **Example** `clamp(12, 10, 0)` returns `10`. A value already in the interval is unchanged.
- */
-constexpr fun clamp<T: number<T>, U: number<U>, V: number<V>>(value: T, first: U, second: V) {
-    return min(max(first, second), max(min(first, second), value))
+/** Both endpoints are included and may appear in either order. */
+struct closed_interval<T>(val first: T, val second: T)
+
+/** Includes `first` and excludes `end`. Empty when `first >= end`. */
+struct half_open_interval<T>(val first: T, val end: T)
+
+/** An empty interval has no value to return. */
+enum interval_error { empty }
+
+/** Constructs the closed interval written `first..second` in an argument list. */
+constexpr fun T.range_to<T, U>(second: U) where number<T> && number<U> {
+    val first = select_number(true, this, second)
+    return closed_interval<typeof(first)>(first, second)
+}
+
+/** Constructs the integer interval written `first..<end` in an argument list. */
+constexpr fun T.range_until<T, U>(end: U) where integer_number<T> && integer_number<U> {
+    val first = select_number(true, this, end)
+    return half_open_interval<typeof(first)>(first, end)
+}
+
+/** Returns `minimum` if the value is smaller, otherwise the value itself. */
+constexpr fun coerce_at_least<T: number<T>, U: number<U>>(value: T, minimum: U) = max(minimum, value)
+/** Returns `maximum` if the value is larger, otherwise the value itself. */
+constexpr fun coerce_at_most<T: number<T>, U: number<U>>(value: T, maximum: U) = min(maximum, value)
+
+private constexpr fun coerce_between<T: number<T>, U: number<U>, V: number<V>>(value: T, first: U, second: V) {
+    val lower = min(first, second)
+    val upper = max(first, second)
+    return value.coerce_at_least(lower).coerce_at_most(upper)
+}
+
+private constexpr fun coerce_closed<T: number<T>, U: number<U>>(value: T, bounds: closed_interval<U>) = coerce_between(value, bounds.first, bounds.second)
+
+private constexpr fun coerce_half_open<T: integer_number<T>, U: integer_number<U>>(value: T, bounds: half_open_interval<U>) {
+    if (bounds.first >= bounds.end) throw interval_error.empty
+    return value.coerce_at_least(bounds.first).coerce_at_most(bounds.end - 1 as U)
+}
+
+/** Limits a value to two endpoints in either order or to one interval.
+ * `coerce_in(12, 0..10)` returns 10 and `coerce_in(12, 0..<10)` returns 9.
+ * An empty half-open integer interval throws `interval_error.empty`. */
+constexpr fun coerce_in<T: number<T>, U, V...>(value: T, first: U, second: V...) {
+    if constexpr (second.length != 0) return coerce_between(value, first, second...)
+    else if constexpr (requires { coerce_closed(value, first) }) return coerce_closed(value, first)
+    else return coerce_half_open(value, first)
 }
 
 // Widen before negation so the most negative signed value has a positive counterpart.
@@ -241,8 +279,15 @@ constexpr fun midpoint<T: number<T>, U: number<U>>(first: T, second: U) {
 constexpr fun T.min<T, U>(other: U) where number<T> && number<U> = min(this, other)
 /** Returns the larger of two numbers. */
 constexpr fun T.max<T, U>(other: U) where number<T> && number<U> = max(this, other)
-/** Limits this value to the closed interval between the two endpoints in either order. */
-constexpr fun T.clamp<T, U, V>(first: U, second: V) where number<T> && number<U> && number<V> = clamp(this, first, second)
+
+/** Returns `minimum` if the value is smaller, otherwise the value itself. */
+constexpr fun T.coerce_at_least<T, U>(minimum: U) where number<T> && number<U> = coerce_at_least(this, minimum)
+/** Returns `maximum` if the value is larger, otherwise the value itself. */
+constexpr fun T.coerce_at_most<T, U>(maximum: U) where number<T> && number<U> = coerce_at_most(this, maximum)
+
+/** Accepts two endpoints, a closed interval or a half-open integer interval.
+ * An empty half-open interval throws `interval_error.empty`. */
+constexpr fun T.coerce_in<T, U, V...>(first: U, second: V...) where number<T> = coerce_in(this, first, second...)
 
 /** Returns the absolute value. Integer results preserve signedness and have twice the input width. */
 constexpr fun T.abs<T>() where number<T> = abs(this)

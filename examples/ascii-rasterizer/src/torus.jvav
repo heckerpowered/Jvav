@@ -6,9 +6,11 @@ struct mesh_vertex(val position: vec3, val normal: vec3)
 
 struct rotation(val cx: double, val sx: double, val cz: double, val sz: double) {
     fun apply(p: vec3): vec3 {
-        val y = this.cx * p.y - this.sx * p.z
-        return vec3(this.cz * p.x - this.sz * y, this.sz * p.x + this.cz * y,
-                    this.sx * p.y + this.cx * p.z)
+        val tilted_y = this.cx * p.y - this.sx * p.z
+        val x = this.cz * p.x - this.sz * tilted_y
+        val y = this.sz * p.x + this.cz * tilted_y
+        val z = this.sx * p.y + this.cx * p.z
+        return vec3(x, y, z)
     }
 }
 
@@ -18,7 +20,7 @@ private fun project(frame: ascii_frame, scale: double, p: vec3, normal: vec3): s
     val x = 0.5 * frame.width as double + 2.0 * scale * p.x * inv_z
     val y = 0.5 * frame.height as double - scale * p.y * inv_z
     val diffuse = -0.48 * normal.x + 0.64 * normal.y - 0.60 * normal.z
-    val light = 0.12 + 0.88 * max(0.0, diffuse)
+    val light = 0.12 + 0.88 * diffuse.coerce_at_least(0.0)
     return screen_vertex(x, y, inv_z, light * inv_z)
 }
 
@@ -64,12 +66,12 @@ class torus {
         for (var i: usize = 0; i < rings; i += 1) {
             val row = i * sides
             val next_row = ((i + 1) % rings) * sides
-            for (var j: usize = 0; j < sides; j += 1) {
-                val next = (j + 1) % sides
-                val a = this.vertices[row + j]
-                val b = this.vertices[next_row + j]
-                val c = this.vertices[next_row + next]
-                val d = this.vertices[row + next]
+            for (var col: usize = 0; col < sides; col += 1) {
+                val next_col = (col + 1) % sides
+                val a = this.vertices[row + col]
+                val b = this.vertices[next_row + col]
+                val c = this.vertices[next_row + next_col]
+                val d = this.vertices[row + next_col]
                 frame.triangle(a, b, c)
                 frame.triangle(a, c, d)
             }

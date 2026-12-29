@@ -12,6 +12,26 @@ fun zero_has_full_width_zero_runs() {
 }
 
 [test]
+fun powers_of_two_include_the_highest_bit_and_exclude_zero() {
+    constexpr val empty = is_power_of_two(0 as uint32)
+    constexpr val high = is_power_of_two(0x80000000 as uint32)
+    assert_false(empty)
+    assert_true(high)
+    assert_false(is_power_of_two<ubitint(1)>(0))
+    assert_true(is_power_of_two<ubitint(1)>(1))
+    for (var i = 0; i < 128; i += 1) {
+        val bit = i as ubitint(7)
+        assert_equals(popcount<ubitint(7)>(bit) == 1, is_power_of_two<ubitint(7)>(bit))
+    }
+    for (var i = 0; i < 64; i += 1) {
+        val bit = (1 as uint64) << i
+        assert_true(is_power_of_two<uint64>(bit))
+        if (i != 0) assert_false(is_power_of_two<uint64>(bit | 1))
+        if (i < 32) assert_true(is_power_of_two(bit as uint32))
+    }
+}
+
+[test]
 fun rotations_wrap_across_the_high_bit_and_normalize_distances() {
     val ends: uint32 = 0x80000001
     assert_equals(3 as uint32, rotate_left(ends, 1))

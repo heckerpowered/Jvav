@@ -19,11 +19,7 @@ constexpr fun fits_int(value: int64): bool = value >= -2147483648 && value <= 21
  *
  * Values below `-2147483648` return that minimum. Values above `2147483647` return that maximum.
  */
-constexpr fun saturating_int(value: int64): int {
-    if (value < -2147483648) return -2147483648
-    if (value > 2147483647) return 2147483647
-    return value as int
-}
+constexpr fun saturating_int(value: int64): int = value.coerce_in(int.min_value..int.max_value) as int
 
 /**
  * Returns the sum of two integers, limited to the signed 32-bit range.

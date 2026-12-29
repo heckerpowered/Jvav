@@ -1,6 +1,7 @@
 namespace stdlib_tests.math
 
 import std.math
+import std.memory
 import std.testing
 
 [test]
@@ -66,4 +67,23 @@ fun integer_magnitudes_preserve_the_common_width() {
     assert_true(lcm(uint32.max_value, uint32.max_value - 1) == 0xfffffffd00000002 as uint64)
     assert_true(pow(3 as uint8, 8) == 161)
     assert_true(pow(0, 0) == 1)
+}
+
+[test]
+fun finite_and_infinite_exclude_nan_on_both_sides_of_zero() {
+    constexpr val finite = is_finite(-1.7976931348623157e308) && !is_infinite(1.7976931348623157e308)
+    assert_true(finite)
+    val signs: uint64[2] = {0, 0x8000000000000000}
+    for (sign in signs) {
+        val zero = bit_cast<double>(sign)
+        val smallest = bit_cast<double>(sign | 1)
+        val largest = bit_cast<double>(sign | 0x7fefffffffffffff)
+        val infinity = bit_cast<double>(sign | 0x7ff0000000000000)
+        val nan = bit_cast<double>(sign | 0x7ff8000000000001)
+        assert_true(zero.is_finite() && !zero.is_infinite())
+        assert_true(smallest.is_finite() && !smallest.is_infinite())
+        assert_true(largest.is_finite() && !largest.is_infinite())
+        assert_true(!infinity.is_finite() && infinity.is_infinite())
+        assert_true(!nan.is_finite() && !nan.is_infinite() && nan.is_nan())
+    }
 }

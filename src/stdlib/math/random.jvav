@@ -14,6 +14,9 @@ constexpr fun xorshift32(state: uint32): uint32 {
     state ^= state << 13
     state ^= state >> 17
     state ^= state << 5
+    // Each xor with a shifted copy preserves a nonzero word. The zero
+    // seed is normalized once even when this call is in a loop.
+    unsafe { __assume(state != 0) }
     return state
 }
 

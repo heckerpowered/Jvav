@@ -14,7 +14,7 @@ fun main(): int {
     if (choose(midpoint(f, 2.5f)) != 1 || midpoint(large, large) != large) return 3
     if (midpoint(-large, large) != 0.0f || midpoint(4, 7) != 5) return 4
     if (f.pow(2) != 6.25f || pow(0.5, 3) != 0.125 || pow(2, 3) != 8) return 5
-    if (clamp(f, -1.0f, 1.0f) != -1.0f) return 6
+    if (coerce_in(f, -1.0f..1.0f) != -1.0f) return 6
     return 0
 }
 """)
@@ -118,3 +118,37 @@ fun bad(flag: bool): float { val n = flag ? 16777216 : 16777217; return n }
     reject("""
 fun bad(n: int): float { var x = 0; while (x < n) { x++; if (x == 16777217) return x }; return 1.0f }
 """, "exactly representable")
+
+    run(r"""
+import std.math
+import std.memory
+
+fun adjacent(value: double, toward: double): uint64 = bit_cast<uint64>(nextafter(value, toward))
+fun modulus(value: double): uint64 = bit_cast<uint64>(fmod(value, -0.25))
+fun nearest(value: double): uint64 = bit_cast<uint64>(remainder(value, 0.25))
+
+fun main(): int {
+    val above: uint64 = 0x3ff0000000000001
+    val below: uint64 = 0x3fefffffffffffff
+    val sign: uint64 = 0x8000000000000000
+    if (adjacent(1.0, 2.0) != above || adjacent(1.0, -2.0) != below) return 1
+    if (adjacent(-1.0, -2.0) != (above | sign) || adjacent(-1.0, 0.0) != (below | sign)) return 2
+    if (adjacent(-1.0, -1.0) != bit_cast<uint64>(-1.0)) return 3
+    if (adjacent(0.0, -0.0) != sign || adjacent(-0.0, 0.0) != 0) return 4
+    if (adjacent(0.0, 1.0) != 1 || adjacent(-0.0, -1.0) != (sign | 1)) return 5
+    val normal = bit_cast<double>(0x0010000000000000 as uint64)
+    if (adjacent(normal, 0.0) != 0x000fffffffffffff) return 6
+    val inf = bit_cast<double>(0x7ff0000000000000 as uint64)
+    if (adjacent(1.0, inf) != above || adjacent(-inf, 1.0) != 0xffefffffffffffff) return 7
+    val nan = bit_cast<double>(0x7ff8000000000001 as uint64)
+    if (!is_nan(nextafter(nan, 1.0)) || !is_nan(nextafter(1.0, nan))) return 8
+    if (modulus(-0.5) != sign || nearest(-0.5) != sign) return 9
+    if (modulus(-0.0) != sign || nearest(-0.0) != sign) return 10
+    if (modulus(0.375) != bit_cast<uint64>(0.125) || nearest(0.375) != bit_cast<uint64>(-0.125)) return 11
+    if (modulus(-0.375) != bit_cast<uint64>(-0.125) || nearest(-0.375) != bit_cast<uint64>(0.125)) return 12
+    if (nearest(0.625) != bit_cast<uint64>(0.125) || nearest(-0.625) != bit_cast<uint64>(-0.125)) return 13
+    if (nearest(-0.125) != bit_cast<uint64>(-0.125) || modulus(-0.0625) != bit_cast<uint64>(-0.0625)) return 14
+    if (fmod(5.75, 1.5) != 1.25 || remainder(5.75, 1.5) != -0.25) return 15
+    return 0
+}
+""")

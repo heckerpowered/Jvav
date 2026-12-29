@@ -14,7 +14,9 @@ private fun viewport(): terminal_size {
     try {
         val size = terminal.size()
         // Leave room for the last newline and avoid wrapping at the right margin.
-        return terminal_size(min(160, size.columns - 1), min(48, size.rows - 1))
+        val columns = (size.columns - 1).coerce_at_most(160)
+        val rows = (size.rows - 1).coerce_at_most(48)
+        return terminal_size(columns, rows)
     } catch {
         return terminal_size(0, 0)
     }
