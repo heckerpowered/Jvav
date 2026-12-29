@@ -160,3 +160,41 @@ fun closing_a_local_frame_discards_even_a_buffered_element() {
     assert_false(work.suspended())
     assert_true(work.done())
 }
+
+[test]
+fun sequence_cursors_survive_interleaved_and_repeated_traversals() {
+    val seq = count_from(7, 12).as_sequence().take(5)
+    var first = seq.iterator()
+    var second = seq.iterator()
+    assert_true(first.has_next())
+    assert_true(first.has_next())
+    assert_equals(7, first.next())
+    var shared = first
+    assert_equals(7, second.next())
+    assert_equals(8, shared.next())
+    assert_equals(9, first.next())
+    assert_equals(8, second.next())
+    var sum = 0
+    for (item in seq) sum += item
+    assert_equals(45, sum)
+    assert_equals(10, shared.next())
+    assert_equals(9, second.next())
+}
+
+[test]
+fun lazy_scalar_adapters_reset_at_each_entry_and_stop_at_the_limit() {
+    for (var n = 0; n < 20; n += 1) {
+        var sum = 0
+        for (item in count_from(2, n).as_sequence().drop(1).take(5)) sum += item
+        var expected = 0
+        for (var i = 1; i < n && i <= 5; i += 1) expected += i + 2
+        assert_equals(expected, sum)
+        var seen = 0
+        for (item in count_from(n, 11).as_sequence().take(n as usize)) {
+            assert_equals(n + seen, item)
+            seen += 1
+            if (seen == 3) break
+        }
+        assert_equals(n < 3 ? n : 3, seen)
+    }
+}

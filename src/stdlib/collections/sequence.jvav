@@ -193,9 +193,18 @@ struct sequence<T, I>(private val initial: I) : iterable<T> {
     }
 
     /** Adds numeric items in traversal order with zero as the initial value. */
-    fun sum(): T {
+    inline fun sum(): T {
         if constexpr (requires { flattened_ranges(this) } || requires { concatenated_ranges(this) }) return this.fold(0) { total, item -> total + item }
-        else {
+        else if constexpr (requires { filtered_map(this) }) return fold_filtered_map(this.initial, 0 as T) { total, item -> total + item }
+        else if constexpr (typeof(T).kind == "integer") {
+            // The first probe can scan a discarded prefix. Keep it out of
+            // the steady loop without reading past the last requested item.
+            var it = this.iterator()
+            if (!it.has_next()) return 0
+            var total = it.next()
+            while (it.has_next()) total += it.next()
+            return total
+        } else {
             var total: T = 0
             for (item in this) total += item
             return total
@@ -205,6 +214,7 @@ struct sequence<T, I>(private val initial: I) : iterable<T> {
     /** Folds left, returning initial unchanged if there are no items. */
     fun fold<U, F: (U, T) -> U>(initial: U, combine: F): U {
         if constexpr (requires { flattened_ranges(this) }) return fold_ranges(this.initial, initial, combine)
+        else if constexpr (requires { filtered_map(this) }) return fold_filtered_map(this.initial, initial, combine)
         else if constexpr (requires { concatenated_ranges(this) }) return fold_concat(this.initial, initial, combine)
         else {
             var result = initial
@@ -281,9 +291,24 @@ struct sequence<T, I>(private val initial: I) : iterable<T> {
     fun to_vector(): vector<T> = this.to<vector>()
 }
 
+// A reduction immediately consumes each match. Avoid searching twice
+// and never buffer an item across iterations. A cursor supplied to the
+// sequence constructor can already hold one accepted item.
+private fun filtered_map<T, U, I, P, F>(start: sequence<U, map_cursor<T, U, filter_cursor<T, I, P>, F>>): bool where is_integer<T>() && is_integer<U>() = true
+
+private inline fun fold_filtered_map<T, U, I, P, F, R, C: (R, U) -> R>(start: view map_cursor<T, U, filter_cursor<T, I, P>, F>, initial: R, combine: C): R {
+    var it = start
+    var result = initial
+    if (it.source.pending.has_value) result = combine(result, it.next())
+    while (it.source.source.has_next()) {
+        val item = it.source.source.next()
+        if ((it.source.predicate)(item)) result = combine(result, (it.transform)(item))
+    }
+    return result
+}
+
 /** Buffers one matching item so repeated has_next calls do not consume more input. */
-struct filter_cursor<T, I, P>(private var source: I, private val predicate: P,
-                            private var pending: T?) {
+struct filter_cursor<T, I, P>(friend(fold_filtered_map) private var source: I, friend(fold_filtered_map) private val predicate: P, friend(fold_filtered_map) private var pending: T?) {
     mut fun has_next(): bool {
         if (this.pending.has_value) return true
         while (this.source.has_next()) {
@@ -305,7 +330,7 @@ struct filter_cursor<T, I, P>(private var source: I, private val predicate: P,
 }
 
 /** A value cursor that transforms items as next requests them. */
-struct map_cursor<T, U, I, F>(friend(counted_length) private var source: I, private val transform: F) {
+struct map_cursor<T, U, I, F>(friend(counted_length, fold_filtered_map) private var source: I, friend(fold_filtered_map) private val transform: F) {
     mut fun has_next(): bool = this.source.has_next()
     mut fun next(): U = (this.transform)(this.source.next())
 }
@@ -591,9 +616,8 @@ struct distinct_cursor<T, K, I, F>(private var source: I, private val key: F,
         if (this.pending.has_value) return true
         while (this.source.has_next()) {
             val item = this.source.next()
-            val keys = this.seen ?: hash_set<K>()
-            this.seen = keys
-            if (keys.insert((this.key)(item))) {
+            if (!this.seen.has_value) this.seen = hash_set<K>()
+            if (this.seen!!.insert((this.key)(item))) {
                 this.pending = item
                 return true
             }
@@ -611,33 +635,32 @@ struct distinct_cursor<T, K, I, F>(private var source: I, private val key: F,
 
 struct window_cursor<T, I>(private var source: I, private val width: usize, private val step: usize,
                            private val partial: bool, private var buffer: deque<T>?, private var ready: bool) {
-    mut fun has_next(): bool {
+    inline mut fun has_next(): bool {
         if (this.ready) return true
-        val items = this.buffer ?: deque<T>()
         // Delay the slide until the next probe so take(1) reads just one window.
         if (this.buffer.has_value) {
-            var skip = this.step
-            while (skip != 0 && !items.empty()) {
-                discard items.pop_front()
-                skip -= 1
-            }
+            val items = this.buffer ?: fastfail()
+            var skip = this.step - items.discard_front(this.step)
             while (skip != 0 && this.source.has_next()) {
                 discard this.source.next()
                 skip -= 1
             }
-        }
-        this.buffer = items
+        } else this.buffer = deque<T>()
+        val items = this.buffer ?: fastfail()
         while (items.size() < this.width && this.source.has_next()) items.push_back(this.source.next())
         this.ready = items.size() == this.width || (this.partial && !items.empty())
         return this.ready
     }
 
-    mut fun next(): vector<T> {
+    inline mut fun next(): vector<T> {
         if (!this.has_next()) fastfail()
         val items = this.buffer ?: fastfail()
         val result = vector<T>()
         result.reserve(items.size())
-        for (var i: usize = 0; i < items.size(); i += 1) result.push_back(items[i])
+        if constexpr (is_integer<T>()) {
+            var it = items.iterator()
+            result.collect_integers(it, items.size())
+        } else for (var i: usize = 0; i < items.size(); i += 1) result.push_back(items[i])
         this.ready = false
         return result
     }

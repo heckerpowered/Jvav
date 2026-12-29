@@ -767,3 +767,205 @@ fun main(): int {
     return 0
 }
 """)
+
+    run("""
+import std.concurrency.coroutine
+import std.collections.sequence
+
+private fun values(k: int): generator<int> {
+    for (var i = 0; i < 5; i += 1) yield k + i
+}
+
+private fun positions(k: int, choose_second: bool): int {
+    val source = values(k)
+    val first = source.iterator()
+    discard first.next()
+    val second = source.iterator()
+    val selected = choose_second ? second : first
+    val n = selected.next()
+    return n * 100 + first.next() * 10 + second.next()
+}
+
+enum Stop { requested }
+
+private fun checked(n: int): int {
+    if (n == 5) throw Stop.requested
+    return n
+}
+
+fun main(): int {
+    if (positions(2, false) != 342 || positions(2, true) != 233) return 1
+    var sum = 0
+    try {
+        for (item in values(2).as_sequence().map { checked(it) }.take(5)) sum += item
+        return 2
+    } catch (Stop.requested) {
+        if (sum != 9) return 3
+    }
+    for (item in values(8).as_sequence().take(0)) return 4
+    return 0
+}
+""")
+
+    run(r"""
+import std.collections
+import std.collections.sequence
+
+var calls = 0
+fun count(value: int): int {
+    calls += 1
+    return value
+}
+fun verify(n: int, width: usize, step: usize, partial: bool): int {
+    val source = range(0, n).map { count(it) }.windowed(width, step, partial)
+    var cursor = source.iterator()
+    calls = 0
+    val length = n as usize
+    var pos: usize = 0
+    while (pos < length && (partial || width <= length - pos)) {
+        if (!cursor.has_next() || !cursor.has_next()) return 1
+        val row = cursor.next()
+        val count = width < length - pos ? width : length - pos
+        if (row.size() != count || calls as usize != pos + count) return 2
+        for (var j: usize = 0; j < count; j += 1) {
+            if (row[j] != (pos + j) as int) return 3
+            row[j] = -1
+        }
+        pos += step
+    }
+    if (cursor.has_next() || calls != n) return 4
+    return 0
+}
+
+fun main(): int {
+    for (var width: usize = 1; width <= 9; width += 1) {
+        for (var step: usize = 1; step <= 12; step += 1) {
+            if (verify(31, width, step, false) != 0) return 1
+            if (verify(27, width, step, true) != 0) return 2
+        }
+    }
+    if (verify(0, 3, 1, true) != 0 || verify(2, 4, 3, false) != 0) return 3
+    val seq = range(0, 130).distinct_by { it % 7 }.reversed()
+    if (seq.join_to_string("") != "6543210" || seq.sum() != 21) return 4
+    return 0
+}
+""")
+
+    run(r"""
+import std.collections
+import std.collections.sequence
+
+var visits = 0
+var mapped = 0
+var seen = 0
+
+struct Odd(val parity: int) {
+    operator ()(n: int): bool {
+        visits += 1
+        seen = seen * 10 + n
+        return (n & 1) == this.parity
+    }
+}
+
+struct Widen(val scale: int64) {
+    operator ()(n: int): int64 {
+        mapped += 1
+        return (n as int64) * this.scale
+    }
+}
+
+fun main(): int {
+    val stream = range(1, 6).filter_by(Odd(1)).map_by<int64, Widen>(Widen(7))
+    if (stream.sum() != 63 || visits != 5 || mapped != 3 || seen != 12345) return 1
+    seen = 0
+    if (stream.fold(1) { acc, item -> acc * 10 + item as int } != 1945) return 2
+    if (visits != 10 || mapped != 6 || seen != 12345) return 3
+    seen = 0
+    var cursor = stream.iterator()
+    if (!cursor.has_next() || !cursor.has_next()) return 4
+    val pending = sequence<int64, map_cursor<int, int64, filter_cursor<int, int_cursor, Odd>, Widen>>(cursor)
+    if (pending.sum() != 63 || mapped != 9 || visits != 15 || seen != 12345) return 5
+    if (cursor.next() != 7 || mapped != 10) return 6
+    if (range(0, 4).filter { it > 9 }.map { it * 2 }.sum() != 0) return 7
+    val v = vector<int>()
+    for (var i = 0; i < 17; i += 1) v.push_back(i - 8)
+    if (v.as_sequence().filter { it < 0 }.map { it * 3 }.sum() != -108) return 8
+    return 0
+}
+""")
+
+    run(r"""
+import std.collections
+
+enum part_error { stop }
+
+private fun check(input: vector<int>, mask: int): bool {
+    var visited: usize = 0
+    val p = input.partition {
+        visited += 1
+        (it & mask) == 0
+    }
+    val yes = p.first
+    val no = p.second
+    if (visited != input.size() || yes.size() + no.size() != visited) return false
+    if (yes.version() != yes.size() || no.version() != no.size()) return false
+    var i: usize = 0
+    var j: usize = 0
+    for (item in input) {
+        if ((item & mask) == 0) {
+            if (yes[i] != item) return false
+            i += 1
+        } else {
+            if (no[j] != item) return false
+            j += 1
+        }
+    }
+    return i == yes.size() && j == no.size() && i == input.count { (it & mask) == 0 }
+}
+
+fun main(): int {
+    val v = vector<int>()
+    for (var i = 0; i <= 133; i += 1) {
+        if (!check(v, 0) || !check(v, 1) || !check(v, 63) || !check(v, -1)) return 1
+        v.push_back(i + 1)
+    }
+    var calls = 0
+    val shared = v
+    val r = v.partition {
+        calls += 1
+        if (calls == 1) {
+            shared.reserve(1024)
+            shared[2] = -9
+        }
+        it < 0
+    }
+    if (calls != 134 || r.first.size() != 1 || r.first[0] != -9) return 2
+    calls = 0
+    val n = v.count {
+        calls += 1
+        if (calls == 2) {
+            shared.reserve(2048)
+            shared[3] = -7
+        }
+        it < 0
+    }
+    if (n != 2 || calls != 134) return 3
+    calls = 0
+    try {
+        discard v.partition {
+            calls += 1
+            if (it == 33) throw part_error.stop
+            (it & 1) != 0
+        }
+        return 4
+    } catch (e: part_error) {
+        if (calls != 33 || v.size() != 134) return 5
+    }
+    val names = vector<string>()
+    names.push_back("雪")
+    names.push_back("sun")
+    val groups = names.partition { it == "sun" }
+    if (groups.first[0] != "sun" || groups.second[0] != "雪") return 6
+    return 0
+}
+""")

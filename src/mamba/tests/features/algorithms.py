@@ -388,3 +388,215 @@ fun main(): int {
     return 0
 }
 """)
+
+    run("""
+import std.algorithm
+import std.collections
+var reads = 0
+fun observed(value: int): bool {
+    reads += 1
+    return value == 5
+}
+fun main(): int {
+    val values = vector<int>()
+    for (var n = 0; n <= 137; n += 1) {
+        if (values.any { it < 0 } || !values.none { it == 93 }) return 1
+        if (!values.all { it < 41 } || (values.any { it == 40 }) != (n > 40)) return 2
+        if (find_if(values) { it == 5 } != (n <= 5 ? n : 5) as usize) return 3
+        if (find_if(values) { it == 89 } != n as usize) return 4
+        if (n > 0 && !values.any { it == ((n - 1) % 41) }) return 5
+        values.push_back(n % 41)
+    }
+    if (!values.any { observed(it) } || reads != 6) return 6
+    return 0
+}
+""")
+
+    run("""
+// Increment wraps in the cursor's width. The top limit is tested
+// before consuming, while the bottom limit is tested afterwards.
+fun count(start: uint8, top: uint8, bottom: uint8): int {
+    var i = start
+    var n = 0
+    while (i != top) {
+        n += 1
+        i = (i + 1) as uint8
+        if (i == bottom) break
+    }
+    return n
+}
+fun stop_reason(start: uint8, top: uint8, bottom: uint8): int {
+    var i = start
+    var n = 0
+    while (i != top) {
+        n += 1
+        i = (i + 1) as uint8
+        if (i == bottom) return -n
+    }
+    return n
+}
+fun main(): int {
+    for (var s = 0; s <= 255; s += 85) {
+        for (var a = 0; a < 256; a += 1) {
+            for (var b = 0; b < 256; b += 1) {
+                val top = (a + 256 - s) & 255
+                val bottom = ((b + 255 - s) & 255) + 1
+                val expected = top < bottom ? top : bottom
+                if (count(s as uint8, a as uint8, b as uint8) != expected) return 1
+                if (stop_reason(s as uint8, a as uint8, b as uint8) != (top < bottom ? top : -bottom)) return 2
+            }
+        }
+    }
+    return 0
+}
+""")
+
+    run(r"""
+import std.algorithm
+import std.collections
+
+fun main(): int {
+    var items: int[5] = {1, 1, 2, 2, 3}
+    var count = 0
+    do {
+        var saved: int[5] = {}
+        for (var i = 0; i < 5; i += 1) saved[i] = items[i]
+        val inc = next_permutation(items)
+        if (prev_permutation(items) != inc) return 1
+        if (saved[0] != items[0] || saved[1] != items[1] || saved[2] != items[2] || saved[3] != items[3] || saved[4] != items[4]) return 2
+        count += 1
+        if (count > 30) return 3
+    } while (next_permutation(items))
+    if (count != 30 || items[0] != 1 || items[4] != 3) return 4
+    val combination = vector<usize>()
+    if (next_combination(combination, 3)) return 5
+    for (var i: usize = 0; i < 3; i += 1) combination.push_back(i)
+    count = 1
+    while (next_combination(combination, 9)) {
+        if (combination[0] >= combination[1] || combination[1] >= combination[2] || combination[2] >= 9) return 6
+        count += 1
+        if (count > 84) return 7
+    }
+    if (count != 84 || combination[0] != 0 || combination[1] != 1 || combination[2] != 2) return 8
+    return 0
+}
+""")
+
+    run(r"""
+import std.math.random
+import std.memory
+
+constexpr val zero_seed = xorshift32(0)
+constexpr val unit_seed = xorshift32(1)
+
+fun main(): int {
+    constexpr { assert(zero_seed == 270369 && unit_seed == zero_seed) }
+    val seeds: uint32[6] = {0, 1, 2, 3, 0x80000000, 0xffffffff}
+    val values = span<view uint32>(seeds)
+    for (var j = 0; j < seeds.length; j += 1) {
+        val seed = values[j as usize]
+        var expected: uint32 = seed == 0 ? 1 : seed
+        var state = seed
+        for (var i = 0; i < 1024; i += 1) {
+            expected ^= expected << 13
+            expected ^= expected >> 17
+            expected ^= expected << 5
+            state = state.xorshift32()
+            if (state == 0 || state != expected) return 3
+        }
+    }
+    return 0
+}
+""")
+
+    run(r"""
+import std.math
+
+constexpr val positive = floor_div(-17, 16)
+constexpr val negative = ceil_div(17, -16)
+
+fun main(): int {
+    constexpr { assert(positive == -2 && negative == -1) }
+    for (var x = -128; x <= 127; x += 1) {
+        // Compare the specialized constant-divisor path with a direct
+        // construction that has no remainder or sign test in common.
+        val below = x >= 0 ? x / 7 : -((6 - x) / 7)
+        val above = x <= 0 ? x / 7 : (x + 6) / 7
+        if (floor_div(x, 7) != below || ceil_div(x, 7) != above) return 11
+        if (floor_div(x, -7) != -above || ceil_div(x, -7) != -below) return 12
+        if (floor_div(x, 8) != x >> 3 || ceil_div(x, 8) != ((x + 7) >> 3)) return 13
+        for (var y = -128; y <= 127; y += 1) {
+            if (y == 0 || (x == -128 && y == -1)) continue
+            val f = floor_div(x as int8, y as int8) as int
+            val c = ceil_div(x as int8, y as int8) as int
+            val r = x % y
+            if (f != x / y - (r != 0 && (x < 0) != (y < 0) ? 1 : 0)) return 1
+            if (c != x / y + (r != 0 && (x < 0) == (y < 0) ? 1 : 0)) return 2
+            if (floor_div(x, y) != f || ceil_div(x, y) != c) return 3
+            // A sign check on a different value must stay independent.
+            if ((x % 7 != 0 && y < 0) != (below != above && y < 0)) return 14
+        }
+    }
+    if (floor_div(int64.min_value, 3) != -3074457345618258603) return 4
+    if (ceil_div(int64.min_value, 3) != -3074457345618258602) return 5
+    if (floor_div(0 as uint64, 12 as uint64) != 0 || ceil_div(uint64.max_value, 2 as uint64) != (uint64.max_value / 2 + 1)) return 6
+    if (ceil_div(7 as int8, 2 as uint16) != 4 || floor_div(9 as uint16, -2 as int8) != -5) return 7
+    if (floor_div(15 as ubitint(4), 4 as ubitint(4)) != 3) return 8
+    if (ceil_div(-1 as bitint(81), 2 as bitint(81)) != 0) return 9
+    if (floor_div(1 as int64, int64.min_value) != -1 || ceil_div(-1 as int64, int64.min_value) != 1) return 10
+    return 0
+}
+""")
+
+    run(r"""
+import std.collections
+
+fun sum_pairs(items: flat_map<int, int>, seed: int): int64 {
+    var total: int64 = 0
+    for (var i = 0; i < 67; i += 1) {
+        val entry = items.entry_at(((seed + 19 * i) & 127) as usize)
+        total += (entry.second + entry.first) as int64
+    }
+    return total
+}
+
+fun differences(items: flat_map<int, int>, seed: int): int64 {
+    var total: int64 = 0
+    for (var i = 0; i < 67; i += 1) {
+        val entry = items.entry_at(((seed + 19 * i) & 127) as usize)
+        total += (entry.second - entry.first) as int64
+    }
+    return total
+}
+
+fun mixed(items: flat_map<int, int>, seed: int): int64 {
+    var total: int64 = 0
+    for (var i = 0; i < 67; i += 1) {
+        val a = items.entry_at(((seed + 19 * i) & 127) as usize)
+        val b = items.entry_at(((3 * seed + 23 * i) & 127) as usize)
+        total += (a.second + b.first) as int64
+    }
+    return total
+}
+
+fun main(): int {
+    val items = flat_map<int, int>()
+    for (var i = 0; i < 128; i += 1) discard items.put(i * 3 - 10, 5 - i * i)
+    for (var seed = 0; seed < 128; seed += 1) {
+        var sum: int64 = 0
+        var diff: int64 = 0
+        var cross: int64 = 0
+        for (var i = 0; i < 67; i += 1) {
+            val p = (seed + 19 * i) % 128
+            val q = (3 * seed + 23 * i) % 128
+            sum += (3 * p - 5 - p * p) as int64
+            diff += (15 - p * p - 3 * p) as int64
+            cross += (3 * q - 5 - p * p) as int64
+        }
+        if (sum_pairs(items, seed) != sum) return 1
+        if (differences(items, seed) != diff) return 2
+        if (mixed(items, seed) != cross) return 3
+    }
+    return 0
+}
+""")

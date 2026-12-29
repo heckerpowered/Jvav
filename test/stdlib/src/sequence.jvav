@@ -36,3 +36,27 @@ fun chunked_keeps_the_partial_tail_and_windowed_drops_it() {
     assert_equals(3, windows[1][0])
     assert_equals(4, windows[1][1])
 }
+
+private var seen = 0
+
+private fun observe(value: int): int {
+    seen = seen * 10 + value
+    return value
+}
+
+[test]
+fun sum_probes_an_empty_or_shortened_sequence_once_per_item() {
+    seen = 0
+    val values = range(1, 8).map { observe(it) }.drop_while { it < 3 }.take_while { it < 5 }
+    assert_equals(7, values.sum())
+    assert_equals(12345, seen)
+    seen = 0
+    assert_equals(7, values.sum())
+    assert_equals(12345, seen)
+    seen = 0
+    assert_equals(0, range(1, 4).map { observe(it) }.drop_while { it < 4 }.sum())
+    assert_equals(123, seen)
+    assert_equals(0, range(3, 3).sum())
+    assert_equals(-7, range(-7, -6).sum())
+    assert_equals(-2, range(-4, 3).drop_while { it < -2 }.take_while { it < 2 }.sum())
+}

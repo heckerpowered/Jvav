@@ -119,15 +119,23 @@ fun unique<T, A>(items: mut vector<T, A>): usize {
 
 enum merge_policy { both, either, left_only, common, unmatched }
 
-private fun merge_ordered<T, A, B>(left: vector<T, A>, right: vector<T, B>, policy: merge_policy): vector<T> {
+private inline fun merge_ordered<T, A, B>(left: vector<T, A>, right: vector<T, B>, policy: merge_policy): vector<T> {
     val output = vector<T>()
     var a: usize = 0
     var b: usize = 0
-    while (a < left.size() || b < right.size()) {
-        if (b == right.size() || (a < left.size() && collection_less(left[a], right[b]))) {
+    // Equal prefixes cancel in either difference. Only built-in integers
+    // allow an equality test in place of both ordering comparisons.
+    if constexpr (is_integer<T>()) {
+        if (policy == merge_policy.left_only || policy == merge_policy.unmatched) {
+            while (a < left.size() && a < right.size() && left[a] == right[a]) a += 1
+            b = a
+        }
+    }
+    while (a < left.size() && b < right.size()) {
+        if (collection_less(left[a], right[b])) {
             if (policy != merge_policy.common) output.push_back(left[a])
             a += 1
-        } else if (a == left.size() || collection_less(right[b], left[a])) {
+        } else if (collection_less(right[b], left[a])) {
             if (policy != merge_policy.left_only && policy != merge_policy.common) output.push_back(right[b])
             b += 1
         } else {
@@ -135,6 +143,18 @@ private fun merge_ordered<T, A, B>(left: vector<T, A>, right: vector<T, B>, poli
             if (policy != merge_policy.left_only && policy != merge_policy.unmatched) output.push_back(left[a])
             a += 1
             if (policy != merge_policy.both) b += 1
+        }
+    }
+    if (policy != merge_policy.common) {
+        while (a < left.size()) {
+            output.push_back(left[a])
+            a += 1
+        }
+        if (policy != merge_policy.left_only) {
+            while (b < right.size()) {
+                output.push_back(right[b])
+                b += 1
+            }
         }
     }
     return output

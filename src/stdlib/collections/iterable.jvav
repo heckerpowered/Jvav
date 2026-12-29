@@ -59,17 +59,30 @@ concept interface iterable<T> {
      */
     inline fun map<U>(inline transform: (T) -> U): vector<U> {
         val result = vector<U>()
-        if constexpr (Self is sized) result.reserve(this.size())
-        if constexpr (is_integer<U>()) {
-            var output = result.integer_slots()
-            var count: usize = 0
-            for (item in this) {
-                output = result.append_integer(output, count, transform(item))
-                count += 1
+        if constexpr (is_integer<T>() && is_integer<U>() && is_same<Self, vector<T>>()) {
+            result.reserve(this.size())
+            val revision = this.version()
+            val length = this.size()
+            if (length > result.capacity()) fastfail()
+            for (var i: usize = 0; i < length; i += 1) {
+                val value = transform(this[i])
+                result.initialize_integer(i, value)
+                if (this.version() != revision) fastfail()
             }
-            result.finish_integers(count)
+            result.finish_integers(length)
         } else {
-            for (item in this) result.push_back(transform(item))
+            if constexpr (Self is sized) result.reserve(this.size())
+            if constexpr (is_integer<U>()) {
+                var output = result.integer_slots()
+                var count: usize = 0
+                for (item in this) {
+                    output = result.append_integer(output, count, transform(item))
+                    count += 1
+                }
+                result.finish_integers(count)
+            } else {
+                for (item in this) result.push_back(transform(item))
+            }
         }
         return result
     }
@@ -82,7 +95,42 @@ concept interface iterable<T> {
      */
     inline fun filter(inline predicate: (T) -> bool): vector<T> {
         val result = vector<T>()
-        if constexpr (is_integer<T>()) {
+        if constexpr (is_integer<T>() && is_same<Self, vector<T>>()) {
+            val revision = this.version()
+            var count: usize = 0
+            var i: usize = 0
+            while (search_has_next(this, revision, i)) {
+                val capacity = result.capacity()
+                // Grow on a match only. When fewer than one in eight items
+                // passed, searching for the next match also avoids short batches.
+                if (count == capacity || count < (i >> 3)) {
+                    while (search_has_next(this, revision, i)) {
+                        val item = this[i]
+                        i += 1
+                        if (predicate(item)) {
+                            discard result.append_integer(result.integer_slots(), count, item)
+                            count += 1
+                            break
+                        }
+                    }
+                    continue
+                }
+                // Every candidate in this batch fits. Only advance the write
+                // position on a match, preserving order and callback count.
+                val remaining = this.size() - i
+                val room = capacity - count
+                val end = i + (room < remaining ? room : remaining)
+                while (i < end) {
+                    val item = this[i]
+                    val keep = predicate(item)
+                    result.initialize_integer(count, item)
+                    if (keep) count += 1
+                    if (this.version() != revision) fastfail()
+                    i += 1
+                }
+            }
+            result.finish_integers(count)
+        } else if constexpr (is_integer<T>()) {
             var output = result.integer_slots()
             var count: usize = 0
             for (item in this) {
@@ -109,25 +157,43 @@ concept interface iterable<T> {
 
     /** Returns null for an empty traversal. Stops after the first item. */
     fun first(): T? {
-        for (item in this) return item
-        return null
+        if constexpr (is_trivially_copyable<T>() && is_same<Self, vector<T>>()) {
+            val count = this.size()
+            if (count != 0) return this[0]
+            return null
+        } else {
+            for (item in this) return item
+            return null
+        }
     }
 
     /** Returns null for an empty traversal. */
     fun last(): T? {
-        var result: T? = null
-        for (item in this) result = item
-        return result
+        if constexpr (is_trivially_copyable<T>() && is_same<Self, vector<T>>()) {
+            val count = this.size()
+            if (count != 0) return this[count - 1]
+            return null
+        } else {
+            var result: T? = null
+            for (item in this) result = item
+            return result
+        }
     }
 
     /** Returns the sole item or null. Never reads more than two items. */
     fun single(): T? {
-        var result: T? = null
-        for (item in this) {
-            if (result.has_value) return null
-            result = item
+        if constexpr (is_trivially_copyable<T>() && is_same<Self, vector<T>>()) {
+            val count = this.size()
+            if (count == 1) return this[0]
+            return null
+        } else {
+            var result: T? = null
+            for (item in this) {
+                if (result.has_value) return null
+                result = item
+            }
+            return result
         }
-        return result
     }
 
     /** Stops at the first match, or returns null when there is none. */
@@ -205,7 +271,17 @@ concept interface iterable<T> {
 
     inline fun count(inline predicate: (T) -> bool): usize {
         var total: usize = 0
-        for (item in this) if (predicate(item)) total += 1
+        if constexpr (is_integer<T>() && is_same<Self, vector<T>>()) {
+            val revision = this.version()
+            val length = this.size()
+            for (var i: usize = 0; i < length; i += 1) {
+                val item = this[i]
+                if (predicate(item)) total += 1
+                if (this.version() != revision) fastfail()
+            }
+        } else {
+            for (item in this) if (predicate(item)) total += 1
+        }
         return total
     }
 
@@ -250,9 +326,29 @@ concept interface iterable<T> {
     inline fun partition(inline predicate: (T) -> bool): pair<vector<T>, vector<T>> {
         val yes = vector<T>()
         val no = vector<T>()
-        for (item in this) {
-            if (predicate(item)) yes.push_back(item)
-            else no.push_back(item)
+        if constexpr (is_integer<T>() && is_same<Self, vector<T>>()) {
+            var passed: usize = 0
+            var failed: usize = 0
+            var matches = yes.integer_slots()
+            var others = no.integer_slots()
+            val revision = this.version()
+            for (var i: usize = 0; search_has_next(this, revision, i); i += 1) {
+                val item = this[i]
+                if (predicate(item)) {
+                    matches = yes.append_integer(matches, passed, item)
+                    passed += 1
+                } else {
+                    others = no.append_integer(others, failed, item)
+                    failed += 1
+                }
+            }
+            yes.finish_integers(passed)
+            no.finish_integers(failed)
+        } else {
+            for (item in this) {
+                if (predicate(item)) yes.push_back(item)
+                else no.push_back(item)
+            }
         }
         return make_pair(yes, no)
     }
