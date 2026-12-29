@@ -1,4 +1,5 @@
 #include "crypto.h"
+#include <cstdint>
 #include <code_analysis/binding/namespaces.h>
 #include <code_analysis/compilation.h>
 
@@ -26,6 +27,7 @@ namespace mamba::codegen {
 
         constexpr capability dot_product{"DotProd", 20, 0, 0, "+neon,+dotprod", nullptr};
         constexpr capability crc32{"CRC32", 7, 0, 0, "+crc", nullptr};
+        constexpr capability crc_lanes{nullptr, 0, 0, 0, "+neon,+aes,+crc,+sha3", nullptr};
         constexpr capability aes{"AES", 3, 1, 25, "+neon,+aes", "+aes"};
         constexpr capability polynomial{"PMULL", 4, 1, 1, "+neon,+aes", "+pclmul"};
         constexpr capability gcm{nullptr, 0, 0, 0, "+neon,+aes,+sha3", nullptr};
@@ -35,6 +37,11 @@ namespace mamba::codegen {
         constexpr capability dit{"DIT", 24, 0, 0, "+dit", nullptr};
 
         Value* available(Builder& b, Module& m, const Triple& target, const capability& feature) {
+            if (&feature == &crc_lanes) {
+                auto* multiply = available(b, m, target, polynomial);
+                auto* fold = b.CreateAnd(multiply, available(b, m, target, sha3));
+                return target.isMacOSX() ? fold : b.CreateAnd(fold, available(b, m, target, crc32));
+            }
             if (&feature == &gcm) {
                 auto* cipher = available(b, m, target, aes);
                 auto* hash = available(b, m, target, polynomial);
@@ -259,23 +266,103 @@ namespace mamba::codegen {
             b.CreateRet(updated);
         }
 
+        // Advance the reflected IEEE CRC-32 of a unit by a fixed byte
+        // count. The factors bring earlier bytes to the same position
+        // before the final two CRC32X reductions.
+        constexpr std::uint64_t crc_factor(unsigned bytes) {
+            std::uint32_t value = 1;
+            for (unsigned i = 0; i < bytes; ++i)
+                for (unsigned bit = 0; bit < 8; ++bit)
+                    value = (value >> 1) ^ ((value & 1) ? 0xedb88320u : 0u);
+            return value;
+        }
+
+        // crc_blocks supplies a nonempty multiple of 128 bytes. Fold
+        // eight 16-byte lanes independently, then join in input order.
+        void crc_blocks(Builder& b, Function& fn, bool) {
+            constexpr unsigned lanes = 8;
+            auto* pair = FixedVectorType::get(b.getInt64Ty(), 2);
+            auto* base = b.CreateExtractValue(fn.getArg(1), 0);
+            auto* length = b.CreateExtractValue(fn.getArg(1), 1);
+            auto* entry = b.GetInsertBlock();
+            auto* check = BasicBlock::Create(fn.getContext(), "crc.check", &fn);
+            auto* loop = BasicBlock::Create(fn.getContext(), "crc.lanes", &fn);
+            auto* finish = BasicBlock::Create(fn.getContext(), "crc.finish", &fn);
+            auto half = [&](Value* value, unsigned index) { return b.CreateExtractElement(value, b.getInt32(index)); };
+            auto advance = [&](Value* lane, unsigned bytes, Value* word) {
+                // The high half follows the low half by eight bytes.
+                // Both products fit in 128 bits before reduction.
+                auto* lo = op(b, aarch64_neon_pmull64, {half(lane, 0), b.getInt64(crc_factor(bytes))});
+                auto* hi = op(b, aarch64_neon_pmull64, {half(lane, 1), b.getInt64(crc_factor(bytes - 8))});
+                auto* value = b.CreateIntrinsic(aarch64_crypto_eor3s, {lo->getType()}, {lo, hi, b.CreateBitCast(word, lo->getType())});
+                return b.CreateBitCast(value, pair);
+            };
+            auto* zero = Constant::getNullValue(pair);
+            auto* initial = b.CreateInsertElement(zero, b.CreateZExt(fn.getArg(0), b.getInt64Ty()), b.getInt32(0));
+            auto read = [&](Value* pos, unsigned i) {
+                auto* at = b.CreateConstGEP1_64(b.getInt8Ty(), pos, i * 16);
+                return b.CreateAlignedLoad(pair, at, Align(1));
+            };
+            Value* data[lanes];
+            for (unsigned i = 0; i < lanes; ++i) data[i] = read(base, i);
+            data[0] = b.CreateXor(data[0], initial);
+            b.CreateBr(check);
+            b.SetInsertPoint(check);
+            auto* offset = b.CreatePHI(b.getInt64Ty(), 2);
+            offset->addIncoming(b.getInt64(lanes * 16), entry);
+            PHINode* previous[lanes];
+            for (unsigned i = 0; i < lanes; ++i) {
+                previous[i] = b.CreatePHI(pair, 2);
+                previous[i]->addIncoming(data[i], entry);
+            }
+            b.CreateCondBr(b.CreateICmpULT(offset, length), loop, finish);
+            b.SetInsertPoint(loop);
+            auto* pos = b.CreateGEP(b.getInt8Ty(), base, offset);
+            for (unsigned i = 0; i < lanes; ++i) {
+                previous[i]->addIncoming(advance(previous[i], lanes * 16, read(pos, i)), loop);
+            }
+            auto* next = b.CreateAdd(offset, b.getInt64(lanes * 16));
+            offset->addIncoming(next, loop);
+            b.CreateBr(check);
+
+            b.SetInsertPoint(finish);
+            Value* combined = previous[lanes - 1];
+            for (unsigned i = 0; i + 1 < lanes; ++i) combined = advance(previous[i], (lanes - 1 - i) * 16, combined);
+            auto* low = op(b, aarch64_crc32x, {b.getInt32(0), half(combined, 0)});
+            b.CreateRet(op(b, aarch64_crc32x, {low, half(combined, 1)}));
+        }
+
         // Every store remains volatile, including when the caller's
         // buffer is dead. The caller supplies a nonempty multiple of 16.
         void clear_blocks(Builder& b, Function& fn, bool) {
             auto* base = b.CreateExtractValue(fn.getArg(0), 0);
             auto* end = b.CreateExtractValue(fn.getArg(0), 1);
-            auto* init = b.GetInsertBlock();
-            auto* loop = BasicBlock::Create(fn.getContext(), "clear", &fn);
+            // Process any last unpaired block after the pairs. The paired loop
+            // keeps the same volatile stores in increasing address order.
+            auto* entry = b.GetInsertBlock();
+            auto* single = BasicBlock::Create(fn.getContext(), "clear.single", &fn);
+            auto* pairs = BasicBlock::Create(fn.getContext(), "clear.pairs", &fn);
             auto* finish = BasicBlock::Create(fn.getContext(), "finish", &fn);
-            b.CreateBr(loop);
-            b.SetInsertPoint(loop);
-            auto* offset = b.CreatePHI(b.getInt64Ty(), 2);
-            offset->addIncoming(b.getInt64(0), init);
             auto* zero = Constant::getNullValue(FixedVectorType::get(b.getInt8Ty(), 16));
-            b.CreateAlignedStore(zero, b.CreateGEP(b.getInt8Ty(), base, offset), Align(1), true);
-            auto* next = b.CreateAdd(offset, b.getInt64(16));
-            offset->addIncoming(next, loop);
-            b.CreateCondBr(b.CreateICmpULT(next, end), loop, finish);
+            auto* limit = b.CreateAnd(end, b.getInt64(~std::uint64_t(31)));
+            b.CreateCondBr(b.CreateICmpEQ(limit, b.getInt64(0)), single, pairs);
+
+            b.SetInsertPoint(pairs);
+            auto* offset = b.CreatePHI(b.getInt64Ty(), 2);
+            offset->addIncoming(b.getInt64(0), entry);
+            auto* first = b.CreateGEP(b.getInt8Ty(), base, offset);
+            b.CreateAlignedStore(zero, first, Align(1), true);
+            b.CreateAlignedStore(zero, b.CreateGEP(b.getInt8Ty(), first, b.getInt64(16)), Align(1), true);
+            auto* next = b.CreateAdd(offset, b.getInt64(32));
+            offset->addIncoming(next, pairs);
+            auto* check = BasicBlock::Create(fn.getContext(), "clear.check", &fn, single);
+            b.CreateCondBr(b.CreateICmpULT(next, limit), pairs, check);
+            b.SetInsertPoint(check);
+            b.CreateCondBr(b.CreateICmpEQ(limit, end), finish, single);
+
+            b.SetInsertPoint(single);
+            b.CreateAlignedStore(zero, b.CreateGEP(b.getInt8Ty(), base, limit), Align(1), true);
+            b.CreateBr(finish);
             b.SetInsertPoint(finish);
             b.CreateRetVoid();
         }
@@ -1197,6 +1284,7 @@ namespace mamba::codegen {
                 // and HWCAP_ASIMDDP. x86 CRC32 uses a different polynomial.
                 if (target.isMacOSX() || target.isOSLinux()) {
                     install("crc_words", target.isMacOSX() ? nullptr : &crc32, crc_words);
+                    install("crc_blocks", &crc_lanes, crc_blocks);
                     install("adler_blocks", target.isMacOSX() ? nullptr : &dot_product, adler_blocks);
                 }
             } else if (ns == "std.cryptography.primitives") {
