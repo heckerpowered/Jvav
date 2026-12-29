@@ -46,27 +46,28 @@ fun help() {
 }
 
 class options {
-    var url: string
-    var method: string
-    val headers: vector<string>
-    var agent: string
-    var data: string
-    var body_option: string
-    var output: string
-    var write_out: string
-    var ca_file: string
-    var query: bool
-    var remote_name: bool
-    var pq: bool
-    var head: bool
-    var include_headers: bool
-    var follow: bool
-    var fail: bool
-    var silent: bool
-    var show_error: bool
-    var verbose: bool
+    var url: string = ""
+    var method: string = ""
+    val headers: vector<string> = vector<string>()
+    var agent: string = "curl/0.1.0 (Jvav)"
+    var data: string = ""
+    var body_option: string = ""
+    var output: string = "-"
+    var write_out: string = ""
+    var ca_file: string = ""
 
-    static fun create(): options = options("", "", vector<string>(), "curl/0.1.0 (Jvav)", "", "", "-", "", "", false, false, false, false, false, false, false, false, false, false)
+    var query = false
+    var remote_name = false
+    var pq = false
+    var head = false
+    var include_headers = false
+    var follow = false
+    var fail = false
+    var silent = false
+    var show_error = false
+    var verbose = false
+
+    static fun create(): options = options()
 
     fun flag(option: string_view): bool {
         if (option == "-i" || option == "--include") this.include_headers = true
@@ -136,8 +137,10 @@ class options {
                 println("curl 0.1.0 (Jvav) HTTP/1.1 TLS/1.3 X25519MLKEM768")
                 return false
             }
+
             var option = arg
             if (!arg.starts_with("--")) {
+                // A short option consumes the rest of the group if it needs a value.
                 option = ""
                 var i: usize = 1
                 while (i < arg.size()) {
@@ -161,8 +164,10 @@ class options {
             try this.parameter(option, args[index])
             index += 1
         }
+
         if (this.url.empty()) throw usage_error.missing_url
-        try format_result(this.write_out, "", 0, 0, false)
+        try format_result(this.write_out, "", 0, 0, emit: false)
+
         if (this.query && !this.body_option.empty()) {
             if (this.body_option != "--data") throw usage_error.conflicting_body
             val url = this.url
@@ -172,6 +177,7 @@ class options {
             this.body_option = ""
             this.data = ""
         }
+
         if (this.head && !this.body_option.empty()) throw usage_error.conflicting_body
         if (this.method.empty()) {
             this.method = "GET"

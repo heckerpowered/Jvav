@@ -35,17 +35,23 @@ fun transfer(config: options): int {
     var send_body = !config.body_option.empty()
     var output = config.output
     if (config.remote_name) output = try filename(original.target)
+
     for (var hops = 0; hops <= 50; hops += 1) {
         val target = try http_url.parse(url)
         if (target.secure) require_tls = true
         else if (require_tls) throw usage_error.downgrade
-        val same_origin = target.secure == original.secure && http_equal(target.host, original.host) && target.port == original.port
+
+        val same_origin = target.secure == original.secure &&
+            http_equal(target.host, original.host) &&
+            target.port == original.port
         if (!same_origin && send_body) throw usage_error.redirect
+
         val request = try make_request(config, url, method, body, send_body, same_origin)
         if (config.verbose) println(stderr(), "> ", method, " ", target.target, " HTTP/1.1")
         val response = try send_request(config, request, target.secure)
         val status = response.status_code
         if (config.verbose) println(stderr(), "< ", response.status_line, " (", response.body.size(), " bytes)")
+
         if (config.follow && redirect(status)) {
             val location = try response.header("Location")
             if (!location.empty()) {
@@ -54,20 +60,23 @@ fun transfer(config: options): int {
                     history.push_back(try response.headers.to_utf8())
                 }
                 url = resolve_location(url, location)
-                if ((status == 303 && method != "HEAD") || ((status == 301 || status == 302) && method == "POST")) {
+                val switch_to_get = (status == 303 && method != "HEAD") ||
+                    ((status == 301 || status == 302) && method == "POST")
+                if (switch_to_get) {
                     method = "GET"
                     send_body = false
                 }
                 continue
             }
         }
+
         var result = 0
         if (config.fail && status >= 400) {
             if (!config.silent || config.show_error) println(stderr(), "curl: (22) The requested URL returned error: ", status)
             result = 22
         } else result = try save(config, output, response, history)
         if (!config.write_out.empty()) {
-            try format_result(config.write_out, url, status, response.body.size(), true)
+            try format_result(config.write_out, url, status, response.body.size(), emit: true)
             if (!stdout().flush()) return 23
         }
         return result

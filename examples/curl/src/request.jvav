@@ -19,7 +19,7 @@ fun form_file(path: string_view): string {
     val src = data.bytes
     var used: usize = 0
     for (var i: usize = 0; i < src.length; i += 1) {
-        if (src[i] == 0 || src[i] == 10 || src[i] == 13) continue
+        if (src[i] == 0 || src[i] == '\n' || src[i] == '\r') continue
         data.writable[used] = src[i]
         used += 1
     }
@@ -29,8 +29,8 @@ fun form_file(path: string_view): string {
 fun filename(target: string_view): string {
     var start: usize = 0
     var end: usize = 0
-    while (end < target.size() && target[end] != 63) {
-        if (target[end] == 47) start = end + 1
+    while (end < target.size() && target[end] != '?') {
+        if (target[end] == '/') start = end + 1
         end += 1
     }
     val name = target.slice(start, end)
@@ -47,31 +47,35 @@ fun payload(config: options): byte[] {
 
 fun make_request(config: options, url: string_view, method: string_view, body: byte[], send_body: bool, original_host: bool): http_request {
     val request = http_request.create(method, url)
-    var accept = false
-    var agent = false
-    var content_type = false
+    var accept_supplied = false
+    var agent_supplied = false
+    var content_type_supplied = false
     for (field in config.headers) {
         val split = field.find(":")
         if (split == 0 || split == field.size()) throw usage_error.invalid_header
         val name = field.slice(0, split)
         var start = split + 1
-        while (start < field.size() && (field[start] == 32 || field[start] == 9)) start += 1
+        while (start < field.size() && (field[start] == ' ' || field[start] == '\t')) start += 1
         val value = field.slice(start, field.size())
-        // Do not forward user-supplied headers to a different origin.
+
+        // Validate the field even when a redirect prevents forwarding it.
         if (!original_host) continue
-        if (http_equal(name, "Accept")) accept = true
-        if (http_equal(name, "User-Agent")) agent = true
-        if (http_equal(name, "Content-Type")) content_type = true
+        // An empty field still suppresses its default on the original host.
+        if (http_equal(name, "Accept")) accept_supplied = true
+        if (http_equal(name, "User-Agent")) agent_supplied = true
+        if (http_equal(name, "Content-Type")) content_type_supplied = true
         if (!value.empty()) try request.add_header(name, value)
     }
+
     val user_agent = config.agent
-    if (!agent && !user_agent.empty()) try request.add_header("User-Agent", user_agent)
-    if (!accept) {
+    if (!agent_supplied && !user_agent.empty()) try request.add_header("User-Agent", user_agent)
+    if (!accept_supplied) {
         if (config.body_option == "--json") try request.add_header("Accept", "application/json")
         else try request.add_header("Accept", "*/*")
     }
+
     if (send_body) {
-        if (content_type || config.body_option == "--upload-file") request.body = body
+        if (content_type_supplied || config.body_option == "--upload-file") request.body = body
         else if (config.body_option == "--json") try request.set_body(body, "application/json")
         else try request.set_body(body, "application/x-www-form-urlencoded")
     }
@@ -85,18 +89,20 @@ fun redirect(status: int): bool {
 // Resolve Location against the URL that returned it. Only permit HTTP(S) destinations.
 fun resolve_location(base: string_view, location: string_view): string {
     if (location.contains("://")) return string(location)
-    val scheme = base.find("://") + 1
-    if (location.starts_with("//")) return base.slice(0, scheme) + location
-    var pos = scheme + 2
-    while (pos < base.size() && base[pos] != 47 && base[pos] != 63 && base[pos] != 35) pos += 1
+    val scheme_end = base.find("://") + 1
+    if (location.starts_with("//")) return base.slice(0, scheme_end) + location
+
+    var pos = scheme_end + 2
+    while (pos < base.size() && base[pos] != '/' && base[pos] != '?' && base[pos] != '#') pos += 1
     val origin = base.slice(0, pos)
     if (location.starts_with("/")) return origin + location
     if (pos == base.size() || !base.slice(pos, base.size()).starts_with("/")) return origin + "/" + location
-    var dir = pos + 1
-    while (pos < base.size() && base[pos] != 63 && base[pos] != 35) {
-        if (base[pos] == 47) dir = pos + 1
+
+    var directory_end = pos + 1
+    while (pos < base.size() && base[pos] != '?' && base[pos] != '#') {
+        if (base[pos] == '/') directory_end = pos + 1
         pos += 1
     }
     if (location.starts_with("?")) return base.slice(0, pos) + location
-    return base.slice(0, dir) + location
+    return base.slice(0, directory_end) + location
 }
