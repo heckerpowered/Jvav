@@ -139,7 +139,7 @@ namespace mamba::codegen {
 
         // Authenticate the actual specialization, not a user method named
         // push_back. A custom allocator may reenter the source collection.
-        void register_vector_operation(llvm::Function& function, const compilation_context& compilation, symbol_id id) {
+        void register_collection_operation(llvm::Function& function, const compilation_context& compilation, symbol_id id, bool plan_storage) {
             const auto& fn = std::get<function_symbol>(compilation[id].value);
             const auto& syntax = compilation.function_syntax(id);
             // Only the bundled private writer is given a fresh, unpublished
@@ -159,20 +159,81 @@ namespace mamba::codegen {
                     else function.addFnAttr("jvav.vector.cursor");
                 }
             }
-            const bool create = syntax.constructor != constructor_kind::none && fn.parameters.empty();
+            const bool bits = function.getName().starts_with("std.collections.basic_bit_set$");
+            const bool create = syntax.constructor != constructor_kind::none && (fn.parameters.empty() || bits);
             if (!create && (!syntax.has_receiver() || fn.parameters.empty() || !function.arg_size() || !function.getArg(0)->getType()->isPointerTy())) return;
             auto type = create ? fn.return_type : std::get<parameter_symbol>(compilation[fn.parameters.front()].value).type;
             if (!is_class_type(type)) return;
             const auto& record = compilation.declarations.native_definition(type);
-            if (!record.name.starts_with("std.collections.vector<") || record.type_arguments.size() != 2 || record.hierarchy()) return;
+            if (record.hierarchy() || record.file_index != id.file_index) return;
+            if (bits) {
+                if (!plan_storage || !record.name.starts_with("std.collections.basic_bit_set<") || record.type_arguments.size() != 1 ||
+                    !detail::uses_native_heap(compilation) || !detail::uses_default_storage(compilation, record.type_arguments[0].type, integer_type(32, true))) return;
+                const auto name = function.getName();
+                if (create && function.arg_size() == 1 && function.getArg(0)->getType()->isIntegerTy(64)) function.addFnAttr("jvav.bits.create");
+                else if (name.starts_with("std.collections.basic_bit_set$mask$")) function.addFnAttr("jvav.bits.mask");
+                else if (name.starts_with("std.collections.basic_bit_set$set$") || name.starts_with("std.collections.basic_bit_set$reset$") ||
+                         name.starts_with("std.collections.basic_bit_set$flip$")) function.addFnAttr("jvav.bits.update");
+                return;
+            }
+            if (record.type_arguments.size() != 2) return;
+            const bool vector = record.name.starts_with("std.collections.vector<");
+            const bool adapter = record.name.starts_with("std.collections.stack<") || record.name.starts_with("std.collections.queue<");
+            const bool consume = record.name.starts_with("std.collections.vector_move_cursor<") && function.getName().starts_with("std.collections.vector_move_cursor$next$");
+            if (!vector && !adapter && !consume && !record.name.starts_with("std.collections.deque<")) return;
             const auto element = record.type_arguments[0].type;
             const auto pool = record.type_arguments[1].type;
             // Only the native allocator guarantees that a live primitive
             // buffer occupies independent storage from its owning object.
-            if (!create && is_integer(element) && detail::uses_native_heap(compilation) && detail::uses_default_storage(compilation, pool, element)) {
+            if (is_integer(element) && detail::uses_native_heap(compilation) && detail::uses_default_storage(compilation, pool, element)) {
+                const auto width = integer_width(element);
+                const bool scalar = width == 8 || width == 16 || width == 32 || width == 64;
+                if (plan_storage && (scalar || (vector && width <= 64))) {
+                    const auto key = std::to_string(static_cast<std::size_t>(type));
+                    const auto name = function.getName();
+                    if (record.name.starts_with("std.collections.deque<")) {
+                        if (name.starts_with("std.collections.deque$push_front$") || name.starts_with("std.collections.deque$push_back$"))
+                            function.addFnAttr("jvav.deque.push", key);
+                        else if (name.starts_with("std.collections.deque$pop_front$") || name.starts_with("std.collections.deque$pop_back$"))
+                            function.addFnAttr("jvav.deque.pop", key);
+                        else if (name.starts_with("std.collections.deque$make_room$")) function.addFnAttr("jvav.deque.prepare", key);
+                    }
+                    if (create) function.addFnAttr("jvav.fill.empty", key);
+                    else if (name.starts_with("std.collections.vector$size$") || name.starts_with("std.collections.deque$size$") ||
+                             name.starts_with("std.collections.stack$size$") || name.starts_with("std.collections.queue$size$")) function.addFnAttr("jvav.fill.size", key);
+                    else if (fn.return_type == element && (name.starts_with("std.collections.stack$top$") || name.starts_with("std.collections.queue$back$") ||
+                                                           name.starts_with("std.collections.deque$back$"))) function.addFnAttr("jvav.fill.last", key);
+                    else if (name.starts_with("std.collections.vector$grow$")) function.addFnAttr("jvav.fill.grow", key);
+                    else if (adapter && (name.starts_with("std.collections.stack$push$") || name.starts_with("std.collections.queue$push$"))) {
+                        function.addFnAttr("jvav.fill.append", key);
+                        function.addFnAttr("jvav.fill.adapter");
+                    } else if (name.starts_with("std.collections.vector$push_back$") || name.starts_with("std.collections.deque$push_back$"))
+                        function.addFnAttr("jvav.fill.append", key);
+                    else if (name.starts_with("std.collections.vector$reserve$") || name.starts_with("std.collections.deque$reserve$")) {
+                        // In a non-hierarchical class with no owned handles,
+                        // declaration order is also the emitted field order.
+                        for (std::size_t i = 0; i < record.fields.size(); ++i)
+                            if (owns_handle(record.storage_type(i))) return;
+                        function.addFnAttr("jvav.fill.reserve", key);
+                        if (scalar) function.addFnAttr("jvav.fill.width", std::to_string(width));
+                        for (std::size_t i = 0; i < record.fields.size(); ++i) {
+                            const auto& [field, value] = record.fields[i];
+                            if ((field == "data" && is_pointer(value) && pointee(value) == element) || ((field == "length" || field == "revision") && value == usize_type))
+                                function.addFnAttr(std::string("jvav.fill.") + std::string(field), std::to_string(i + class_header_fields));
+                        }
+                    }
+                }
+                if (consume && scalar && plan_storage) {
+                    // The integer slot consumed by next() belongs to a separate
+                    // allocation. Advancing the cursor cannot change that slot.
+                    function.addParamAttr(0, llvm::Attribute::NoAlias);
+                    return;
+                }
+                if (create || adapter || (!vector && !(scalar && plan_storage))) return;
                 for (std::size_t i = 0; i + 1 < record.fields.size(); ++i) {
                     const auto& [name, field] = record.fields[i + 1];
-                    if (record.fields[i].first != "data" || name != "length" || field != usize_type) continue;
+                    if (record.fields[i].first != "data" || name != (vector ? "length" : "reserved") || field != usize_type) continue;
+                    if (!vector) function.addFnAttr("jvav.deque.storage");
                     function.addFnAttr(integer_vector_storage, std::to_string(i + class_header_fields));
                     function.addFnAttr(integer_vector_width, std::to_string(integer_width(element)));
                     break;
@@ -181,7 +242,7 @@ namespace mamba::codegen {
                     function.addParamAttr(0, llvm::Attribute::NoAlias);
                 return;
             }
-            if ((!create && fn.parameters.size() != 2) || !is_class_type(element) || !is_struct_type(pool)) return;
+            if (!vector || (!create && fn.parameters.size() != 2) || !is_class_type(element) || !is_struct_type(pool)) return;
             if (!detail::uses_default_storage(compilation, pool, element)) return;
             function.addFnAttr("jvav.vector.pool", std::to_string(static_cast<std::size_t>(pool)));
             if (create) function.addFnAttr("jvav.vector.empty");
@@ -197,6 +258,31 @@ namespace mamba::codegen {
                         function.addFnAttr("jvav.vector.append", std::to_string(i + class_header_fields));
                 }
             }
+        }
+
+        // Only the native, non-throwing implementation of indirect<T> may
+        // eliminate the storage of a local value. The use proof runs after linking.
+        void mark_indirect_operation(llvm::Function& function, const compilation_context& compilation, symbol_id id) {
+            auto name = function.getName();
+            if ((!name.starts_with("std.memory.indirect$$") && !name.starts_with("std.memory.$operator_deref$member$indirect$")) ||
+                compilation.module(id.file_index) != "$std" || !detail::uses_native_heap(compilation)) return;
+            const auto& fn = std::get<function_symbol>(compilation[id].value);
+            if (fn.parameters.size() != 1 || !fn.is_noexcept()) return;
+            auto type = fn.return_type;
+            if (!is_struct_type(type)) type = std::get<parameter_symbol>(compilation[fn.parameters.front()].value).type;
+            if (!is_struct_type(type)) return;
+            const auto& owner = compilation.declarations.native_definition(type);
+            if (owner.file_index != id.file_index || !owner.name.starts_with("std.memory.indirect<") || owner.type_arguments.size() != 1) return;
+            if (owner.fields.size() != 1 || !is_pointer(owner.fields.front().second)) return;
+            const auto element = owner.type_arguments[0].type;
+            if (!is_integer(element)) return;
+            const auto slot_type = pointee(owner.fields.front().second);
+            if (!is_struct_type(slot_type)) return;
+            const auto& slot = compilation.declarations.native_definition(slot_type);
+            if (slot.file_index != id.file_index || slot.fields.size() != 1 || slot.fields.front().second != element) return;
+            const auto width = integer_width(element);
+            if (width == 8 || width == 16 || width == 32 || width == 64)
+                function.addFnAttr("jvav.indirect", std::to_string(width));
         }
 
         // For the bundled integer square root, leave constant evaluation,
@@ -241,9 +327,15 @@ namespace mamba::codegen {
             auto* dst = function.getArg(0);
             auto* value = function.getArg(1);
             auto* count = function.getArg(2);
-            if (name == "std.memory.fill_bytes") ir.CreateMemSet(dst, value, count, llvm::Align(1));
-            else if (name == "std.memory.move_bytes") ir.CreateMemMove(dst, llvm::Align(1), value, llvm::Align(1), count);
-            else ir.CreateMemCpy(dst, llvm::Align(1), value, llvm::Align(1), count);
+            if (name == "std.memory.fill_bytes") {
+                auto* fill = ir.CreateMemSet(dst, value, count, llvm::Align(1));
+                fill->setMetadata("jvav.byte_fill", llvm::MDNode::get(function.getContext(), {}));
+            } else if (name == "std.memory.move_bytes") ir.CreateMemMove(dst, llvm::Align(1), value, llvm::Align(1), count);
+            else {
+                // copy_bytes, unlike move_bytes, requires disjoint ranges.
+                auto* copy = ir.CreateMemCpy(dst, llvm::Align(1), value, llvm::Align(1), count);
+                copy->setMetadata("jvav.disjoint_copy", llvm::MDNode::get(function.getContext(), {}));
+            }
             ir.CreateRetVoid();
             return true;
         }
@@ -287,8 +379,9 @@ namespace mamba::codegen {
                                 function.addFnAttr(llvm::Attribute::getWithAllocSizeArgs(module.getContext(), *allocation.bytes, std::nullopt));
                         }
                     }
-                    if (!debug && compilation.vector_source) {
-                        if (*compilation.vector_source == index) register_vector_operation(function, compilation, id);
+                    const bool plan_storage = options.hosted && options.specialize_loops && !compilation.allocation_error;
+                    if (!debug && (compilation.vector_source || (plan_storage && file.scope.name == "std.memory.allocator"))) {
+                        if (file.scope.name == "std.collections") register_collection_operation(function, compilation, id, plan_storage);
                         const auto& fn = std::get<function_symbol>(compilation[id].value);
                         if (fn.allocation == allocation_effect::allocate || fn.allocation == allocation_effect::deallocate) {
                             const auto pool = std::get<parameter_symbol>(compilation[fn.parameters.front()].value).type;
@@ -297,6 +390,7 @@ namespace mamba::codegen {
                         }
                     }
                     if (options.hosted && options.optimized && !debug) {
+                        if (plan_storage && file.scope.name == "std.memory") mark_indirect_operation(function, compilation, id);
                         if (detail::is_builtin_byte_source(compilation, index) && emit_byte_operation(function)) continue;
                         if (file.scope.name == "std.math" && emit_integer_sqrt(function, compilation, id)) continue;
                     }
@@ -759,8 +853,9 @@ namespace mamba::codegen {
         emit_main_cleanup(module, compilation);
         if (compilation.has_dynamic_imports) emit_dynamic_imports(module, compilation, options.runtime_libraries);
         // Match the resolved scalar operations before inlining erases their identity.
-        if (!relations.empty()) specialize_field_guards(module);
         if (options.specialize_loops) specialize_counted_loops(module, compilation, options.report);
+        // A counted vector fill can prove the growth guard without an explicit reserve.
+        if (!relations.empty() || (options.specialize_loops && compilation.vector_source)) specialize_field_guards(module);
         if (options.optimized) defer_text_materialization(module);
         expand_calls(module, compilation, options.report);
         if (options.optimized) forward_result_storage(module);

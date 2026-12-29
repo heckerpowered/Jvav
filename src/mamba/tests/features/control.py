@@ -318,3 +318,102 @@ fun main(): int {
     return f(0) ?: f(42)!!
 }
 """, status=42)
+
+    run(r"""
+class Limit(mut var value: int)
+
+var observed = 0
+fun consume(limit: Limit, i: int) {
+    observed += 1
+    if (i == 3) limit.value = 0
+}
+
+fun gated(limit: Limit) {
+    for (var i = 0; i < 64; i += 1) {
+        if (limit.value > 0) consume(limit, i)
+    }
+}
+
+fun varying(limit: Limit) {
+    for (var i = 0; i < 64; i += 1) {
+        if (i > limit.value) observed += i
+    }
+}
+
+fun main(): int {
+    val limit = Limit(0)
+    gated(limit)
+    if (observed != 0) return 1
+    limit.value = 2
+    gated(limit)
+    if (observed != 4 || limit.value != 0) return 2
+    limit.value = 60
+    varying(limit)
+    if (observed != 190) return 3
+    var count = 0
+    for (var i = 0; i < 64; i += 1) {
+        if (limit.value == 0) observed = 0
+        count += 1
+    }
+    if (count != 64 || observed != 190) return 4
+    return 0
+}
+""")
+
+    # Constant evaluation must check a promised fact before using it.
+    reject("""
+constexpr fun trusted(x: int): int {
+    unsafe { __assume(x > 0) }
+    return x
+}
+
+constexpr val invalid = trusted(0)
+fun main(): int = invalid
+""", "invalid operation during constant evaluation")
+
+    run(r"""
+import std.math.bit
+
+fun bits32(seed: uint32): uint64 {
+    var total: uint64 = 0
+    for (var i = 0; i < 2051; i += 1) total += popcount(seed ^ (i as uint32)) as uint64
+    return total
+}
+
+fun flags(seed: int): uint64 {
+    var total: uint64 = 0
+    for (var i = 0; i < 512; i += 1) total += (((seed + i) & 1) == 0 ? 19 : 13) as uint64
+    return total
+}
+
+// The first sum can reach UINT32_MAX exactly. The second exceeds it.
+fun full(mask: uint32): uint64 {
+    var total: uint64 = 0
+    for (var i = 0; i < 65537; i += 1) total += (((i as uint32) | mask) & 0xffff) as uint64
+    return total
+}
+
+fun wide(mask: uint32): uint64 {
+    var total: uint64 = 0
+    for (var i = 0; i < 65538; i += 1) total += (((i as uint32) | mask) & 0xffff) as uint64
+    return total
+}
+
+fun partial(seed: int, stop: int): uint64 {
+    var total: uint64 = uint32.max_value as uint64
+    for (var i = 0; i < 256; i += 1) {
+        total += ((i + seed) & 3) as uint64
+        if (i == stop) return total
+    }
+    return total
+}
+
+fun main(): int {
+    val limit = uint32.max_value as uint64
+    if (full(65535) != limit || wide(65535) != limit + 65535) return 1
+    if (flags(9) != 8192 || flags(-8) != 8192) return 2
+    if (partial(0, 1) != limit + 1 || partial(2, 511) != limit + 384) return 3
+    if (bits32(0) != 11269 || bits32(uint32.max_value) != 54363) return 4
+    return 0
+}
+""")

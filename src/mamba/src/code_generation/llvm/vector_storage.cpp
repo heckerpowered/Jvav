@@ -12,6 +12,8 @@
 #include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/PatternMatch.h>
+#include <llvm/Transforms/Scalar/EarlyCSE.h>
+#include <llvm/Transforms/Scalar/GVN.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Utils/Mem2Reg.h>
 
@@ -81,7 +83,9 @@ namespace mamba::codegen {
                 auto* address = load ? load->getPointerOperand() : store->getPointerOperand();
                 if (auto* slot = receiver_field(address)) {
                     instruction.setMetadata(llvm::LLVMContext::MD_tbaa, tags.header);
-                    if (!load || !load->isSimple()) continue;
+                    // A deque may wrap, and the next field describes capacity.
+                    // Do not use it to justify reads of a contiguous range.
+                    if (!load || !load->isSimple() || function.hasFnAttribute("jvav.deque.storage")) continue;
                     auto* index = llvm::dyn_cast<llvm::ConstantInt>(slot->getOperand(2));
                     if (index && index->equalsInt(field_index + 1) && load->getType()->isIntegerTy(64))
                         load->setMetadata(llvm::LLVMContext::MD_tbaa, tags.length);
@@ -141,7 +145,29 @@ namespace mamba::codegen {
             llvm::LoadInst* data;
             llvm::Value* key;
             llvm::CmpInst::Predicate match;
+            llvm::BasicBlock* success = nullptr;
+            llvm::ICmpInst* result = nullptr;
+            bool on_hit = false;
         };
+
+        // A search that only reports success does not need to locate the
+        // matching element. An index, a value, or cleanup that depends on
+        // the iteration must still flow through the original scalar loop.
+        bool boolean_search_exit(llvm::Loop& loop, llvm::BasicBlock* exit, llvm::ICmpInst* result = nullptr) {
+            for (auto& phi : exit->phis()) {
+                if (!llvm::isa<llvm::ConstantInt>(phi.getIncomingValueForBlock(loop.getHeader()))) return false;
+            }
+            for (auto* block : loop.blocks()) {
+                for (auto& op : *block) {
+                    for (auto* user : op.users()) {
+                        auto* use = llvm::dyn_cast<llvm::Instruction>(user);
+                        if (&op == result && use && use->getParent() == exit && !llvm::isa<llvm::PHINode>(use)) continue;
+                        if (!use || !loop.contains(use)) return false;
+                    }
+                }
+            }
+            return true;
+        }
 
         // Match the entire scalar loop. The body must perform a single
         // ordinary load and a comparison, with no callbacks or extra exits.
@@ -197,39 +223,89 @@ namespace mamba::codegen {
             auto predicate = side ? cmp->getSwappedPredicate() : cmp->getPredicate();
             if (!miss) predicate = llvm::CmpInst::getInversePredicate(predicate);
             plan = {entry, index, count, data, key, predicate};
+            auto* exit = found->getSuccessor(1 - miss);
+            if (head != latch && boolean_search_exit(loop, exit)) plan.success = exit;
+            // When the latch was folded into the header the comparison can
+            // also be the result of the loop. Only the match edge fixes it.
+            if (head == latch && exit->getSinglePredecessor() == head && boolean_search_exit(loop, exit, cmp)) {
+                plan.success = exit;
+                plan.result = cmp;
+                plan.on_hit = miss != 0;
+            }
             return true;
         }
 
-        // A negative block test can advance by two 128-bit vectors. On
-        // a hit or a short tail the original loop still selects the first
-        // matching element and performs its normal return or cleanup.
+        // Skip long runs of misses in wide blocks, then retry the
+        // first possible hit and the short tail at a smaller width.
+        // The original scalar loop selects the first matching element.
         void skip_misses(const search& plan) {
             auto* head = plan.index->getParent();
             auto* fn = head->getParent();
             auto& context = fn->getContext();
-            auto* check = llvm::BasicBlock::Create(context, "search.check", fn, head);
-            auto* block = llvm::BasicBlock::Create(context, "search.block", fn, head);
-            auto* resume = llvm::BasicBlock::Create(context, "search.scalar", fn, head);
             llvm::IRBuilder<> b(plan.entry->getTerminator());
+            llvm::PHINode* result = nullptr;
+            if (plan.result) {
+                result = llvm::IRBuilder<>(plan.success, plan.success->begin()).CreatePHI(b.getInt1Ty(), 3, "search.result");
+                plan.result->replaceUsesWithIf(result, [&](llvm::Use& use) {
+                    return llvm::cast<llvm::Instruction>(use.getUser())->getParent() == plan.success;
+                });
+                result->addIncoming(plan.result, head);
+            }
             auto* scalar = plan.key->getType();
-            const auto lanes = 256 / scalar->getIntegerBitWidth();
-            auto* keys = b.CreateVectorSplat(lanes, plan.key);
-            plan.entry->getTerminator()->setSuccessor(0, check);
-            b.SetInsertPoint(check);
-            auto* pos = b.CreatePHI(plan.index->getType(), 2);
-            pos->addIncoming(b.getInt64(0), plan.entry);
-            b.CreateCondBr(b.CreateICmpUGT(b.CreateSub(plan.count, pos), b.getInt64(lanes)), block, resume);
-            b.SetInsertPoint(block);
-            auto* address = b.CreateGEP(scalar, plan.data, pos);
-            auto* values = b.CreateAlignedLoad(keys->getType(), address, llvm::Align(1));
-            auto* hit = b.CreateOrReduce(b.CreateICmp(plan.match, b.CreateFreeze(values), keys));
-            pos->addIncoming(b.CreateAdd(pos, b.getInt64(lanes)), block);
-            b.CreateCondBr(hit, resume, check);
-            b.SetInsertPoint(resume);
-            b.CreateBr(head);
+            auto* incoming = plan.entry;
+            llvm::Value* start = b.getInt64(0);
+            for (unsigned bits : {1024u, 256u}) {
+                auto* check = llvm::BasicBlock::Create(context, "search.check", fn, head);
+                auto* block = llvm::BasicBlock::Create(context, "search.block", fn, head);
+                auto* resume = llvm::BasicBlock::Create(context, "search.scalar", fn, head);
+                const unsigned lanes = bits / scalar->getIntegerBitWidth();
+                auto* keys = b.CreateVectorSplat(lanes, plan.key);
+                incoming->getTerminator()->setSuccessor(0, check);
+                b.SetInsertPoint(check);
+                auto* pos = b.CreatePHI(plan.index->getType(), 2);
+                pos->addIncoming(start, incoming);
+                b.CreateCondBr(b.CreateICmpUGE(b.CreateSub(plan.count, pos), b.getInt64(lanes)), block, resume);
+                b.SetInsertPoint(block);
+                auto* address = b.CreateGEP(scalar, plan.data, pos);
+                auto* values = b.CreateAlignedLoad(keys->getType(), address, llvm::Align(1));
+                auto* hit = b.CreateOrReduce(b.CreateICmp(plan.match, b.CreateFreeze(values), keys));
+                pos->addIncoming(b.CreateAdd(pos, b.getInt64(lanes)), block);
+                if (plan.success) {
+                    for (auto& phi : plan.success->phis()) {
+                        auto* value = &phi == result ? b.getInt1(plan.on_hit) : phi.getIncomingValueForBlock(head);
+                        phi.addIncoming(value, block);
+                    }
+                    b.CreateCondBr(hit, plan.success, check);
+                } else {
+                    b.CreateCondBr(hit, resume, check);
+                }
+                b.SetInsertPoint(resume);
+                auto* restart = b.CreateBr(head);
+                b.SetInsertPoint(restart);
+                start = pos;
+                incoming = resume;
+            }
+            // The fallback always loads a slot before its exit test. A block ending
+            // exactly at the limit must still give it a valid final slot.
+            auto* at_end = b.CreateAnd(b.CreateICmpNE(start, b.getInt64(0)), b.CreateICmpEQ(start, plan.count));
+            start = b.CreateSub(start, b.CreateZExt(at_end, start->getType()));
             const auto initial = plan.index->getBasicBlockIndex(plan.entry);
-            plan.index->setIncomingBlock(initial, resume);
-            plan.index->setIncomingValue(initial, pos);
+            plan.index->setIncomingBlock(initial, incoming);
+            plan.index->setIncomingValue(initial, start);
+        }
+
+        // Inlining a remove followed by an append can leave a store of
+        // the old length. Ask MemorySSA to prove that no intervening
+        // write can change it, even when the operations span branches.
+        bool has_length_writeback(llvm::Function& fn, const llvm::MDNode* length_tag) {
+            for (auto& inst : llvm::instructions(fn)) {
+                auto* store = llvm::dyn_cast<llvm::StoreInst>(&inst);
+                if (!store || !store->isSimple()) continue;
+                auto* load = llvm::dyn_cast<llvm::LoadInst>(store->getValueOperand());
+                if (load && load->isSimple() && load->getMetadata(llvm::LLVMContext::MD_tbaa) == length_tag &&
+                    load->getPointerOperand() == store->getPointerOperand()) return true;
+            }
+            return false;
         }
     }
 
@@ -249,9 +325,18 @@ namespace mamba::codegen {
     }
 
     void vectorize_integer_searches(llvm::Module& module, llvm::FunctionAnalysisManager& analyses) {
+        // Only buffer metadata depends on the element width. The length
+        // tag is shared by every integer vector in this LLVM context.
+        const auto* length_tag = storage_tags(module.getContext(), 8).length;
         for (auto& fn : module) {
             if (fn.isDeclaration() || fn.getSubprogram() || fn.hasFnAttribute(llvm::Attribute::OptimizeNone) ||
                 fn.hasFnAttribute("jvav.crypto_primitive")) continue;
+            if (!fn.hasFnAttribute("jvav.constant_time") && has_length_writeback(fn, length_tag)) {
+                llvm::FunctionPassManager simplify;
+                simplify.addPass(llvm::EarlyCSEPass(/*UseMemorySSA=*/true));
+                simplify.addPass(llvm::GVNPass());
+                analyses.invalidate(fn, simplify.run(fn, analyses));
+            }
             llvm::SmallVector<search, 2> searches;
             for (auto* loop : analyses.getResult<llvm::LoopAnalysis>(fn).getLoopsInPreorder()) {
                 search plan;

@@ -14,6 +14,7 @@
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
+#include <llvm/Transforms/Utils/Local.h>
 #include <llvm/Transforms/Utils/LoopUtils.h>
 #include <llvm/Transforms/Utils/PromoteMemToReg.h>
 #include <llvm/Transforms/Vectorize/SLPVectorizer.h>
@@ -273,6 +274,51 @@ namespace mamba::codegen {
                 slot.eraseFromParent();
             }
         };
+
+        // Trace only selected lanes. SLP may leave poison in the unused
+        // lanes of intermediate shuffles when it gathers two-field records.
+        llvm::LoadInst* record_lane(llvm::Value* value, unsigned& lane) {
+            for (unsigned depth = 0; depth < 4; ++depth) {
+                auto* shuffle = llvm::dyn_cast<llvm::ShuffleVectorInst>(value);
+                if (!shuffle) break;
+                const auto* source = llvm::dyn_cast<llvm::FixedVectorType>(shuffle->getOperand(0)->getType());
+                const int index = shuffle->getMaskValue(lane);
+                if (!source || index < 0) return nullptr;
+                const auto width = source->getNumElements();
+                value = shuffle->getOperand(static_cast<unsigned>(index) / width);
+                lane = static_cast<unsigned>(index) % width;
+            }
+            auto* load = llvm::dyn_cast<llvm::LoadInst>(value);
+            if (!load || !load->isSimple() || load->getType() != llvm::FixedVectorType::get(llvm::Type::getInt32Ty(load->getContext()), 2)) return nullptr;
+            return load;
+        }
+
+        // AArch64 ADDP sums the two fields of two records directly. Keep
+        // the original loads and lane order, including signed wrap flags.
+        bool fold_record_sum(llvm::Instruction& op) {
+            if (op.getOpcode() != llvm::Instruction::Add || op.getType() != llvm::FixedVectorType::get(llvm::Type::getInt32Ty(op.getContext()), 4)) return false;
+            if (!op.getOperand(0)->hasOneUse() || !op.getOperand(1)->hasOneUse()) return false;
+            llvm::Value* pairs[4];
+            for (unsigned lane = 0; lane < 4; ++lane) {
+                auto left = lane;
+                auto right = lane;
+                pairs[lane] = record_lane(op.getOperand(0), left);
+                if (!pairs[lane] || pairs[lane] != record_lane(op.getOperand(1), right) || left == right) return false;
+            }
+            llvm::IRBuilder<> ir(&op);
+            auto sum = [&](unsigned first) {
+                auto* a = ir.CreateShuffleVector(pairs[first], pairs[first + 1], {0, 2});
+                auto* b = ir.CreateShuffleVector(pairs[first], pairs[first + 1], {1, 3});
+                auto* value = ir.CreateAdd(a, b);
+                llvm::cast<llvm::Instruction>(value)->copyIRFlags(&op);
+                return value;
+            };
+            auto* lo = sum(0);
+            auto* hi = sum(2);
+            op.replaceAllUsesWith(ir.CreateShuffleVector(lo, hi, {0, 1, 2, 3}));
+            llvm::RecursivelyDeleteTriviallyDeadInstructions(&op);
+            return true;
+        }
     }
 
     void split_local_record_arrays(llvm::Module& module, llvm::FunctionAnalysisManager& analyses) {
@@ -322,7 +368,23 @@ namespace mamba::codegen {
                 instruction.setMetadata(block_layout, nullptr);
                 blocked = true;
             }
-            if (blocked) passes.run(function, analyses);
+            // Loop versioning exposes adjacent fields behind a single
+            // dominating check. The normal SLP pass predates unrolling.
+            if (!blocked) {
+                for (auto& block : function) {
+                    if (!block.getTerminator()->getMetadata("jvav.mask.checked")) continue;
+                    blocked = true;
+                    break;
+                }
+            }
+            if (!blocked) continue;
+            passes.run(function, analyses);
+            if (module.getTargetTriple().isAArch64()) {
+                bool changed = false;
+                for (auto& block : function)
+                    for (auto& op : llvm::make_early_inc_range(block)) changed |= fold_record_sum(op);
+                if (changed) analyses.invalidate(function, llvm::PreservedAnalyses::none());
+            }
         }
     }
 }

@@ -11,6 +11,25 @@ SOURCE = """import std.memory
 unsafe fun duplicate(dst: byte*, src: view byte*, count: usize) { unsafe { copy_bytes(dst, src, count) } }
 unsafe fun slide(dst: byte*, src: view byte*, count: usize) { unsafe { move_bytes(dst, src, count) } }
 unsafe fun paint(dst: byte*, value: byte, count: usize) { unsafe { fill_bytes(dst, value, count) } }
+unsafe fun paint_block(dst: byte*, value: byte) { unsafe { fill_bytes(dst, value, 16384) } }
+unsafe fun replace_all(dst: byte*, src: view byte*, count: usize) {
+    unsafe {
+        fill_bytes(dst, 0, count)
+        copy_bytes(dst, src, count)
+    }
+}
+unsafe fun replace_part(dst: byte*, src: view byte*, count: usize, used: usize) {
+    unsafe {
+        fill_bytes(dst, 0, count)
+        copy_bytes(dst, src, used)
+    }
+}
+unsafe fun replace_overlapping(dst: byte*, src: view byte*, count: usize) {
+    unsafe {
+        fill_bytes(dst, 0, count)
+        move_bytes(dst, src, count)
+    }
+}
 """
 
 REPLACEMENT = """namespace std.memory
@@ -42,6 +61,13 @@ def verify(compiler):
                 ir = compile_bytes(target, "--emit-llvm").read_text()
                 for name, routine in routines.items():
                     assert "@llvm." + routine + "." in body(ir, name), (target, body(ir, name))
+                block = body(ir, "paint_block")
+                assert "@llvm.memset." in block, (target, block)
+                assert ("store <16 x i8>" in block) == (target == "aarch64_darwin"), (target, block)
+                full_copy = body(ir, "replace_all")
+                assert "@llvm.memcpy." in full_copy and "@llvm.memset." not in full_copy, (target, full_copy)
+                for name in ("replace_part", "replace_overlapping"):
+                    assert "@llvm.memset." in body(ir, name), (target, body(ir, name))
             for platform in ("freestanding", "uefi"):
                 target = arch + "_" + platform
                 obj = compile_bytes(target, "-c")
