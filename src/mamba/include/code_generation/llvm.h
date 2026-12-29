@@ -11,6 +11,31 @@ namespace mamba {
     enum class llvm_output { ir, object, windows_executable, posix_executable, windows_driver };
     enum class llvm_optimization { unspecified, O0, O1, O2, O3, Os, Oz };
 
+    enum class llvm_stage {
+        lowering, emitting, runtime, optimizing, module_passes, executable_passes, object, linking, writing, streaming, foreign, foreign_link
+    };
+
+    struct llvm_observer {
+        virtual void generating(llvm_stage stage) = 0;
+        // Concurrent on different files. Function names are borrowed for this call only.
+        virtual void emitting(std::size_t file, std::string_view function) = 0;
+        virtual void emitted(std::size_t file) = 0;
+        // Called once before launching the workers. Updates use stable, one-based
+        // partition numbers and may arrive concurrently. Text is borrowed.
+        virtual void optimizing_partitions(unsigned count) {}
+        virtual void partition_optimized(unsigned number) {}
+        virtual void partitions(unsigned count) {}
+        virtual void native_partitions(unsigned count) { optimizing_partitions(count); }
+        virtual void thin_partitions(unsigned count) { partitions(count); }
+        virtual void partition_work(unsigned number, std::string_view action, std::string_view function = {}) {}
+        virtual void partition_emitted() {}
+        virtual void partition_emitted(unsigned number) { partition_emitted(); }
+        virtual bool track_passes() const = 0;
+        virtual void optimization_pass(std::string_view pass, std::string_view function) = 0;
+    protected:
+        ~llvm_observer() = default;
+    };
+
     struct llvm_runtime_options {
         // Process-wide crash collection. Enable once, on the executable's main module.
         bool crash_dump = false;
@@ -24,6 +49,7 @@ namespace mamba {
         // Host scheduling does not raise the required instruction set.
         bool tune_native = false;
         bool contract_fp = false;
+        llvm_observer* progress = nullptr;
     };
 
     // Use the same ABI for external header parsing and object emission.

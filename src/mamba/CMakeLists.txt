@@ -353,6 +353,7 @@ if(MAMBA_ENABLE_LLVM)
             src/code_generation/llvm/class_placement.cpp
             src/code_generation/llvm/escape.cpp
             src/code_generation/llvm/spirv.cpp
+            src/code_generation/llvm/parallel.cpp
             src/code_generation/llvm/posix_executable.cpp
             src/code_generation/llvm/loop_specialization.cpp
             src/code_generation/llvm/checked_fills.cpp
@@ -428,6 +429,9 @@ if(MAMBA_ENABLE_LLVM)
         if(TARGET LLVM AND NOT MAMBA_LINK_LLVM_STATIC)
             target_link_libraries(mamba_llvm PRIVATE LLVM)
         else()
+            if(LLVM_VERSION_MAJOR GREATER_EQUAL 23)
+                list(APPEND native_components lto)
+            endif()
             llvm_map_components_to_libnames(LLVM_LIBRARIES core support ${native_components} codegen passes transformutils linker bitreader bitwriter MC MCParser Object InterfaceStub)
             target_link_libraries(mamba_llvm PRIVATE ${LLVM_LIBRARIES})
             if(APPLE AND MAMBA_LINK_LLVM_STATIC)

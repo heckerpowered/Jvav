@@ -182,23 +182,35 @@ namespace mamba::codegen {
         llvm::internalizeModule(module, [entry](const llvm::GlobalValue& value) {
             return &value == entry || value.hasDLLExportStorageClass();
         });
+        // The x86 COFF backend can reference _fltused after IR optimization.
+        // Our process entry links without the CRT. A common definition
+        // leaves an explicit definition from a linked library in control.
+        if (windows && triple.isX86() && !module.getNamedValue("_fltused"))
+            new llvm::GlobalVariable(module, ir.getInt32Ty(), false, llvm::GlobalValue::CommonLinkage, ir.getInt32(0), "_fltused");
     }
 
-    void link_executable(llvm::TargetMachine& target, llvm::ArrayRef<char> object, std::string_view output, std::span<const std::string> libraries, const language_pack& language, bool driver, const native_options& options) {
+    void link_executable(llvm::TargetMachine& target, std::span<const module_bytes> objects, std::string_view output, std::span<const std::string> libraries, const language_pack& language, bool driver, const native_options& options) {
         const auto& triple = target.getTargetTriple();
         const bool windows = triple.isOSWindows() || triple.isUEFI();
         const link_directory work(output);
-        const auto input = work.path / (windows ? "program.obj" : "program.o");
         const auto image = work.path / (windows ? "program.exe" : "program");
-        std::ofstream file;
-        file.exceptions(std::ios::failbit | std::ios::badbit);
-        file.open(input, std::ios::binary);
-        file.write(object.data(), object.size());
-        file.close();
-
         std::vector<std::string> command;
+        if (windows) command = {"lld-link", "/out:" + image.string()};
+        else if (triple.isOSUnknown()) command = {"ld.lld", "-static", "--gc-sections", "-o", image.string()};
+        else command = {triple.isOSLinux() ? "ld.lld" : "ld64.lld", "-o", image.string()};
+
+        for (std::size_t i = 0; i < objects.size(); ++i) {
+            const auto name = i ? "part" + std::to_string(i) : "program";
+            const auto input = work.path / (name + (windows ? ".obj" : ".o"));
+            std::ofstream file;
+            file.exceptions(std::ios::failbit | std::ios::badbit);
+            file.open(input, std::ios::binary);
+            file.write(objects[i].data(), objects[i].size());
+            file.close();
+            command.push_back(input.string());
+        }
+
         if (windows) {
-            command = {"lld-link", "/out:" + image.string(), input.string()};
             if (triple.isUEFI()) {
                 if (!libraries.empty()) throw std::invalid_argument(language(msg::uefi_entry));
                 command.insert(command.end(), {triple.isAArch64() ? "/machine:arm64" : "/machine:x64", "/subsystem:efi_application",
@@ -206,7 +218,6 @@ namespace mamba::codegen {
             } else append_windows_inputs(command, work.path, triple, libraries, driver, options.subsystem);
         } else if (triple.isOSUnknown() && triple.isOSBinFormatELF()) {
             if (!libraries.empty()) throw std::invalid_argument(language(msg::freestanding_entry));
-            command = {"ld.lld", "-static", "--gc-sections", "-o", image.string(), input.string()};
             if (options.custom_layout()) {
                 auto script = fs::path(options.linker_script);
                 if (!options.layout.empty()) {
@@ -222,8 +233,7 @@ namespace mamba::codegen {
                 command.insert(command.end(), {"--fatal-warnings", "-L", fs::absolute(script).parent_path().string(), "-T", script.string()});
             } else command.insert(command.end(), {"-e", "_start"});
         } else {
-            command = {triple.isOSLinux() ? "ld.lld" : "ld64.lld", "-o", image.string(), input.string()};
-            append_posix_inputs(command, work.path, fs::path(output).filename().string(), target, object, libraries, language);
+            append_posix_inputs(command, work.path, fs::path(output).filename().string(), target, objects, libraries, language);
         }
         if (run_linker(command, windows, language) != 0) {
             if (triple.isOSWindows()) throw std::runtime_error(language(msg::windows_link_failed, std::string(output)));

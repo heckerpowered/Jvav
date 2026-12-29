@@ -143,20 +143,26 @@ namespace mamba::codegen {
                 throw std::runtime_error(llvm::toString(std::move(error)));
         }
 
-        bool needs_linux_runtime(llvm::ArrayRef<char> bytes) {
-            // Inspect after code generation, which can introduce library calls.
-            llvm::MemoryBufferRef buffer(llvm::StringRef(bytes.data(), bytes.size()), "program.o");
-            auto object = llvm::object::ObjectFile::createObjectFile(buffer);
-            if (!object) throw std::runtime_error(llvm::toString(object.takeError()));
-            for (const auto& symbol : (*object)->symbols()) {
-                auto flags = symbol.getFlags();
-                if (!flags) throw std::runtime_error(llvm::toString(flags.takeError()));
-                if (!(*flags & llvm::object::SymbolRef::SF_Undefined)) continue;
-                auto name = symbol.getName();
-                if (!name) throw std::runtime_error(llvm::toString(name.takeError()));
-                if (!name->empty() && *name != "_GLOBAL_OFFSET_TABLE_") return true;
+        bool needs_linux_runtime(std::span<const module_bytes> objects) {
+            // Code generation can introduce library calls. References resolved
+            // by another program partition do not require a hosted runtime.
+            std::set<llvm::StringRef> defined, undefined;
+            for (const auto& bytes : objects) {
+                llvm::MemoryBufferRef buffer(llvm::StringRef(bytes.data(), bytes.size()), "program.o");
+                auto object = llvm::object::ObjectFile::createObjectFile(buffer);
+                if (!object) throw std::runtime_error(llvm::toString(object.takeError()));
+                for (const auto& symbol : (*object)->symbols()) {
+                    auto flags = symbol.getFlags();
+                    if (!flags) throw std::runtime_error(llvm::toString(flags.takeError()));
+                    if (!(*flags & (llvm::object::SymbolRef::SF_Undefined | llvm::object::SymbolRef::SF_Global))) continue;
+                    auto name = symbol.getName();
+                    if (!name) throw std::runtime_error(llvm::toString(name.takeError()));
+                    if (name->empty() || *name == "_GLOBAL_OFFSET_TABLE_") continue;
+                    if (*flags & llvm::object::SymbolRef::SF_Undefined) undefined.insert(*name);
+                    else defined.insert(*name);
+                }
             }
-            return false;
+            return std::any_of(undefined.begin(), undefined.end(), [&](auto name) { return !defined.contains(name); });
         }
 
         // The kernel enters with a stack, not a C call frame. Static programs
@@ -240,7 +246,7 @@ namespace mamba::codegen {
         }
     }
 
-    void append_posix_inputs(std::vector<std::string>& command, const fs::path& directory, const std::string& output_name, llvm::TargetMachine& target, llvm::ArrayRef<char> object, std::span<const std::string> libraries, const language_pack& language) {
+    void append_posix_inputs(std::vector<std::string>& command, const fs::path& directory, const std::string& output_name, llvm::TargetMachine& target, std::span<const module_bytes> objects, std::span<const std::string> libraries, const language_pack& language) {
         const auto& triple = target.getTargetTriple();
         const bool arm = triple.isAArch64();
         if (triple.isOSDarwin()) {
@@ -290,7 +296,7 @@ namespace mamba::codegen {
             return;
         }
 
-        const bool hosted = !libraries.empty() || needs_linux_runtime(object);
+        const bool hosted = !libraries.empty() || needs_linux_runtime(objects);
         const auto start = directory / "start.o";
         write_linux_start(start, target, hosted, language);
         command.insert(command.end(), {"-m", arm ? "aarch64linux" : "elf_x86_64", "-e", "_start", start.string(),

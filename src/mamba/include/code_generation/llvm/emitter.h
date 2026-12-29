@@ -6,7 +6,7 @@
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Module.h>
 
-namespace mamba { struct llvm_debug_report; }
+namespace mamba { struct llvm_debug_report; struct llvm_observer; }
 
 namespace mamba::codegen {
     class native_assembly;
@@ -25,6 +25,7 @@ namespace mamba::codegen {
         std::span<const std::string> runtime_libraries{};
         bool preserve_sections = false;
         bool hosted = false;
+        llvm_observer* progress = nullptr;
         std::span<const detail::field_relations> relations{};
         exception_breakpoints exceptions = exception_breakpoints::none;
     };
