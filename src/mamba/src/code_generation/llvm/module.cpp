@@ -856,6 +856,23 @@ namespace mamba::codegen {
         const bool async_entry = !options.tests && async_main(module, compilation);
         emit_main_cleanup(module, compilation);
         if (compilation.has_dynamic_imports) emit_dynamic_imports(module, compilation, options.runtime_libraries);
+        // The current thread can change when execution is handed off. A
+        // read-only query may be reused within an uninterrupted region,
+        // but not across unknown calls or a runtime suspension.
+        if (options.optimized && options.hosted) {
+            if (auto* query = module.getFunction("std.concurrency.thread.device.current_id"); query && query->arg_empty()) {
+                for (auto& block : *query) for (auto& op : block) {
+                    auto* call = llvm::dyn_cast<llvm::CallInst>(&op);
+                    auto* target = call ? call->getCalledFunction() : nullptr;
+                    if (!target || !target->isDeclaration() || !call->arg_empty() || call->hasOperandBundles()) continue;
+                    const auto name = target->getName();
+                    if (name != "pthread_self" && name != "GetCurrentThreadId") continue;
+                    call->setOnlyReadsMemory();
+                    call->setDoesNotThrow();
+                    call->addFnAttr(llvm::Attribute::WillReturn);
+                }
+            }
+        }
         // Match the resolved scalar operations before inlining erases their identity.
         if (options.specialize_loops) specialize_counted_loops(module, compilation, options.report);
         // A counted vector fill can prove the growth guard without an explicit reserve.

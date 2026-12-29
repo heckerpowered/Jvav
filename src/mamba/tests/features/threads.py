@@ -73,7 +73,10 @@ async fun main(): awaitable<int> {
         if (await once(i) != 0) return 1
         val worker = thread { 42 }
         val pending = when_any(worker)
-        if (worker.join() != 42 || await pending != 0) return 2
+        if (worker.join() != 42) return 2
+        // A runnable continuation must not starve the already posted notification.
+        for (var turn = 0; turn < 16 && !pending.done(); turn += 1) await yield_now()
+        if (!pending.done() || await pending != 0) return 3
     }
     if (destroyed != 100) return 3
     return 0
@@ -109,3 +112,58 @@ enum failure { bad }
 fun invoke(action: () -> void) { action() }
 noexcept fun checked() { invoke { throw failure.bad } }
 """, "noexcept")
+
+    run(r"""
+import std.collections
+import std.text
+import std.concurrency.thread
+
+var shared = ""
+
+fun lookup(): int {
+    val map = hash_map<string, int>()
+    map["abé\0".repeat(32)] = 42
+    for (var i = 0; i < 128; i += 1) {
+        if (!map.contains(shared) || map[shared] != 42) return 1
+    }
+    return 0
+}
+
+fun main(): int {
+    for (var i = 0; i < 16; i += 1) {
+        shared = "abé\0".repeat(32)
+        val first = thread { lookup() }
+        val second = thread { lookup() }
+        val here = lookup()
+        val a = first.join()
+        val b = second.join()
+        if (here != 0 || a != 0 || b != 0) return 1
+    }
+    return 0
+}
+""")
+
+    run(r"""
+import std.concurrency.thread
+import std.concurrency.async
+
+fun observe(): uintptr {
+    val start = this_thread.id()
+    for (var i = 0; i < 32; i += 1) {
+        if (this_thread.id() != start) return 0
+    }
+    this_thread.yield()
+    if (this_thread.id() != start) return 0
+    return start
+}
+
+async fun main(): awaitable<int> {
+    val parent = observe()
+    if (parent == 0) return 1
+    val worker = thread { observe() }
+    if (worker.id == parent || worker.id != await worker) return 2
+    if (worker.join() == 0 || this_thread.id() != parent) return 3
+    if (this_thread.id() != observe()) return 4
+    return 0
+}
+""")

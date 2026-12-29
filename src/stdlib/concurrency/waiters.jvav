@@ -1,0 +1,57 @@
+// jvav:target desktop
+namespace std.concurrency.sync.waiters.detail
+
+import std.concurrency.sync
+import std.concurrency.atomic
+import std.concurrency.atomic.representation
+import std.memory
+import std.collections
+
+fun different<T: atomic_value<T>>(left: view atomic<T>, right: T): bool {
+    unsafe { return bit_cast_unchecked<atomic_bits<T>>(left.load()) != bit_cast_unchecked<atomic_bits<T>>(right) }
+}
+
+// One condition per contended address. Recheck after registration while
+// holding the condition lock, so a concurrent notification cannot be lost.
+class wait_slot(val key: uintptr) {
+    val event = condition_variable()
+    var users: usize = 1
+}
+
+private val registry = basic_mutex()
+private val sleepers = vector<wait_slot>()
+
+fun register_sleep(key: uintptr): wait_slot {
+    val guard = registry.lock()
+    for (slot in sleepers) {
+        if (slot.key == key) {
+            slot.users += 1
+            return slot
+        }
+    }
+    val slot = wait_slot(key)
+    sleepers.push_back(slot)
+    return slot
+}
+
+fun unregister_sleep(key: uintptr) {
+    val guard = registry.lock()
+    for (var i: usize = 0; i < sleepers.size(); i += 1) {
+        val slot = sleepers[i]
+        if (slot.key != key) continue
+        slot.users -= 1
+        if (slot.users == 0) discard sleepers.remove_at(i)
+        return
+    }
+}
+
+fun signal_sleep(key: uintptr, all: bool) {
+    val guard = registry.lock()
+    for (slot in sleepers) {
+        if (slot.key != key) continue
+        val lock = slot.event.lock()
+        if (all) slot.event.notify_all()
+        else slot.event.notify_one()
+        return
+    }
+}

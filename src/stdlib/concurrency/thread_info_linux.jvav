@@ -1,0 +1,41 @@
+// jvav:target linux
+namespace std.concurrency.thread.device
+
+import std.system.posix.pthread
+import std.system.posix.sched
+import std.concurrency.thread
+import std.collections
+
+using storage_key = uint32
+constexpr val cpu_clock = 3
+unsafe fun rename_worker(name: view char*): int = unsafe pthread_setname_np(pthread_self(), name)
+fun current_stack_size(): usize {
+    var attrs: uint64[16] = {}
+    var size: usize = 0
+    unsafe {
+        val p = &attrs[0] as void*
+        if (pthread_getattr_np(pthread_self(), p) != 0) throw thread_error.query_failed
+        val status = pthread_attr_getstacksize(p, &size)
+        discard pthread_attr_destroy(p)
+        if (status != 0) throw thread_error.query_failed
+    }
+    return size
+}
+fun read_affinity(): thread_affinity {
+    var mask: uint64[16] = {}
+    unsafe { if (sched_getaffinity(0, 128, &mask[0] as void*) != 0) throw thread_error.query_failed }
+    val words = vector<uint64>()
+    for (var i: usize = 0; i < mask.length; i += 1) words.push_back(mask[i])
+    return thread_affinity(0, words)
+}
+fun write_affinity(value: thread_affinity) {
+    var mask: uint64[16] = {}
+    if (value.group != 0 || value.masks.size() > mask.length) throw thread_error.invalid_argument
+    for (var i: usize = 0; i < mask.length; i += 1) {
+        if (i == value.masks.size()) break
+        mask[i] = value.masks[i]
+    }
+    unsafe { if (sched_setaffinity(0, 128, &mask[0] as void*) != 0) throw thread_error.update_failed }
+}
+fun read_qos(): uint32 { throw thread_error.unavailable }
+fun write_qos(value: uint32) { throw thread_error.unavailable }

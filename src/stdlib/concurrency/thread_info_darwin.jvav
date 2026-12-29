@@ -1,0 +1,17 @@
+// jvav:target darwin
+namespace std.concurrency.thread.device
+
+import std.system.posix.pthread
+import std.concurrency.thread
+
+using storage_key = uint64
+constexpr val cpu_clock: uint32 = 16
+unsafe fun rename_worker(name: view char*): int = unsafe pthread_setname_np(name)
+fun current_stack_size(): usize = unsafe pthread_get_stacksize_np(pthread_self())
+fun read_affinity(): thread_affinity { throw thread_error.unavailable }
+fun write_affinity(value: thread_affinity) { throw thread_error.unavailable }
+
+fun read_qos(): uint32 = unsafe qos_class_self()
+fun write_qos(value: uint32) {
+    unsafe { if (pthread_set_qos_class_self_np(value, 0) != 0) throw thread_error.update_failed }
+}

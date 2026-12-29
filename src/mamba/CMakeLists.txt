@@ -152,6 +152,7 @@ foreach(module IN ITEMS
     network/tls/state network/tls/exchange network/tls/traffic
     network/udp/socket network/udp/control network/udp/posix network/udp/darwin network/udp/linux network/udp/windows network/websocket/handshake network/websocket/client
     network/grpc network/protocol_stream network/ftp network/smtp network/mqtt
+    concurrency/named_mutex concurrency/named_mutex_posix concurrency/named_mutex_darwin concurrency/named_mutex_linux concurrency/named_mutex_linux_x86_64 concurrency/named_mutex_linux_arm64 concurrency/named_mutex_windows
     concurrency/sync concurrency/sync_scope concurrency/sync_darwin concurrency/sync_linux concurrency/sync_windows concurrency/spin_mutex
     concurrency/thread_pool concurrency/parallel concurrency/pool_posix concurrency/pool_darwin concurrency/pool_linux concurrency/pool_windows
     concurrency/completion concurrency/thread concurrency/thread_device concurrency/thread_posix concurrency/thread_linux concurrency/thread_darwin concurrency/thread_windows
@@ -181,8 +182,13 @@ foreach(module IN ITEMS
     system/environment system/environment_posix system/environment_darwin system/environment_linux system/environment_windows
     system/arguments_posix system/arguments_windows system/android/errno system/ios/errno
     memory/virtual memory/virtual_darwin memory/virtual_linux memory/virtual_posix
+    concurrency/condition concurrency/condition_posix concurrency/condition_windows
     memory/virtual_windows
     collections/ring
+    concurrency/queue
+    concurrency/thread_info concurrency/thread_info_darwin concurrency/thread_info_linux concurrency/thread_info_posix concurrency/thread_info_windows concurrency/thread_local
+    concurrency/wait
+    concurrency/waiters
     ${windows_modules} ${system_modules} system/uefi/status
     system/windows/virtualization/real_mode system/windows/virtualization/cpu
     system/windows/virtualization/svm system/windows/virtualization/vmx

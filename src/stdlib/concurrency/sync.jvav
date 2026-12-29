@@ -4,7 +4,7 @@ namespace std.concurrency.sync
 import std.concurrency.sync.device
 import std.time
 
-enum sync_error { creation_failed, wait_failed }
+enum sync_error { creation_failed, wait_failed, invalid_count }
 
 /** Copies of the handle share one nonrecursive mutex and its stored value. */
 using mutex<T> = protected_value<T>

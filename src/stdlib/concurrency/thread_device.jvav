@@ -64,7 +64,7 @@ class native_thread {
         if (this.joined) return sleep(0)
         if (this.signal != null) return this.signal!!
         unsafe {
-            val watch = subscribe_exit(this.state.handle, true)
+            val watch = subscribe_exit(this.state.handle, worker: true)
             if (watch.failed) throw thread_error.wait_failed
             this.signal = watch.event.wait()
             arm(this.state, watch.registration)
@@ -76,7 +76,7 @@ class native_thread {
         unsafe {
             if (!join_worker(this.state.handle)) return false
             this.joined = true
-            if (this.signal != null) notify_exit(this.state.handle, true)
+            if (this.signal != null) notify_exit(this.state.handle, worker: true)
             release_worker(this.state.handle)
             return true
         }

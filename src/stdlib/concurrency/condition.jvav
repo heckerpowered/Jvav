@@ -1,0 +1,207 @@
+// jvav:target desktop
+namespace std.concurrency.sync
+
+import std.concurrency.sync.device
+import std.runtime
+
+/** The condition owns its mutex. Test and update the predicate under lock.
+ * Wait in a loop, since a wake need not imply that the predicate is true. */
+class condition_variable {
+    private val state = native_condition()
+
+    nodiscard fun lock(): condition_guard {
+        this.state.acquire()
+        return condition_guard(this.state)
+    }
+    fun notify_one() { this.state.wake(false) }
+    fun notify_all() { this.state.wake(true) }
+}
+
+struct condition_guard {
+    private val state: native_condition
+    friend(condition_variable) private condition_guard(state: native_condition) { this.state = state }
+    condition_guard(view other: condition_guard) = delete
+    ~condition_guard() { this.state.release() }
+
+    /** Atomically drop the lock and wait, then reacquire before returning. */
+    view fun wait() { this.state.wait() }
+}
+
+/** Counting permits. A release may be made by another thread. */
+class semaphore {
+    private val changed = condition_variable()
+    private mut var permits: usize
+    private val maximum: usize
+
+    semaphore(initial: usize = 0, maximum: usize = usize.max_value) {
+        if (initial > maximum || maximum == 0) throw sync_error.invalid_count
+        this.permits = initial
+        this.maximum = maximum
+    }
+    fun acquire() {
+        val guard = this.changed.lock()
+        while (this.permits == 0) guard.wait()
+        this.permits -= 1
+    }
+    fun try_acquire(): bool {
+        val guard = this.changed.lock()
+        if (this.permits == 0) return false
+        this.permits -= 1
+        return true
+    }
+    fun release(count: usize = 1) {
+        val guard = this.changed.lock()
+        if (count > this.maximum - this.permits) throw sync_error.invalid_count
+        this.permits += count
+        if (count == 1) this.changed.notify_one()
+        else if (count > 1) this.changed.notify_all()
+    }
+    /** Do not release this permit manually. */
+    nodiscard fun lock(): permit_guard {
+        this.acquire()
+        return permit_guard(this)
+    }
+}
+
+fun binary_semaphore(available: bool = false): semaphore = semaphore(available ? 1 : 0, 1)
+
+struct permit_guard {
+    private val owner: semaphore
+    friend(semaphore) private permit_guard(owner: semaphore) { this.owner = owner }
+    permit_guard(view other: permit_guard) = delete
+    ~permit_guard() { try { this.owner.release() } catch { fastfail() } }
+}
+
+/** A single countdown. Waiting after zero returns immediately. */
+class latch {
+    private val changed = condition_variable()
+    private mut var remaining: usize
+    latch(count: usize) { this.remaining = count }
+    fun count_down(count: usize = 1) {
+        val guard = this.changed.lock()
+        if (count > this.remaining) throw sync_error.invalid_count
+        this.remaining -= count
+        if (this.remaining == 0) this.changed.notify_all()
+    }
+    fun wait() {
+        val guard = this.changed.lock()
+        while (this.remaining != 0) guard.wait()
+    }
+    fun arrive_and_wait() {
+        this.count_down()
+        this.wait()
+    }
+}
+
+/** Reusable rendezvous. Exactly one participant returns true in each round. */
+class barrier {
+    private val changed = condition_variable()
+    private val participants: usize
+    private mut var remaining: usize
+    private mut var generation: uint64 = 0
+
+    barrier(count: usize) {
+        if (count == 0) throw sync_error.invalid_count
+        this.participants = count
+        this.remaining = count
+    }
+    fun arrive_and_wait(): bool {
+        val guard = this.changed.lock()
+        val round = this.generation
+        this.remaining -= 1
+        if (this.remaining != 0) {
+            while (this.generation == round) guard.wait()
+            return false
+        }
+        this.remaining = this.participants
+        this.generation += 1
+        this.changed.notify_all()
+        return true
+    }
+}
+
+/** Only a successful call completes initialization. Do not reenter this flag. */
+class once_flag {
+    private val gate = basic_mutex()
+    private mut var done = false
+    fun call_once<F: () -> void>(action: F) {
+        val guard = this.gate.lock()
+        if (this.done) return
+        action()
+        this.done = true
+    }
+}
+
+class recursive_mutex {
+    private val changed = condition_variable()
+    private mut var depth: usize = 0
+    private mut var owner: uintptr = 0
+
+    nodiscard fun lock(): recursive_guard {
+        val id = lock_thread_id()
+        val guard = this.changed.lock()
+        while (this.depth != 0 && this.owner != id) guard.wait()
+        if (this.depth == usize.max_value) throw sync_error.invalid_count
+        this.owner = id
+        this.depth += 1
+        return recursive_guard(this)
+    }
+    friend(recursive_guard) private fun unlock() {
+        val guard = this.changed.lock()
+        this.depth -= 1
+        if (this.depth == 0) this.changed.notify_one()
+    }
+}
+
+struct recursive_guard {
+    private val owner: recursive_mutex
+    friend(recursive_mutex) private recursive_guard(owner: recursive_mutex) { this.owner = owner }
+    recursive_guard(view other: recursive_guard) = delete
+    ~recursive_guard() { try { this.owner.unlock() } catch { fastfail() } }
+}
+
+/** Multiple readers or one writer. New readers wait behind pending writers. */
+class shared_mutex {
+    private val changed = condition_variable()
+    private mut var readers: usize = 0
+    private mut var queued: usize = 0
+    private mut var writing = false
+
+    nodiscard fun lock_shared(): shared_guard {
+        val guard = this.changed.lock()
+        while (this.writing || this.queued != 0) guard.wait()
+        this.readers += 1
+        return shared_guard(this, true)
+    }
+    nodiscard fun lock(): shared_guard {
+        val guard = this.changed.lock()
+        this.queued += 1
+        try {
+            while (this.writing || this.readers != 0) guard.wait()
+        } catch (sync_error.wait_failed) {
+            this.queued -= 1
+            this.changed.notify_all()
+            throw sync_error.wait_failed
+        }
+        this.queued -= 1
+        this.writing = true
+        return shared_guard(this, false)
+    }
+    friend(shared_guard) private fun unlock(reader: bool) {
+        val guard = this.changed.lock()
+        if (reader) this.readers -= 1
+        else this.writing = false
+        if (this.readers == 0) this.changed.notify_all()
+    }
+}
+
+struct shared_guard {
+    private val owner: shared_mutex
+    private val reader: bool
+    friend(shared_mutex) private shared_guard(owner: shared_mutex, reader: bool) {
+        this.owner = owner
+        this.reader = reader
+    }
+    shared_guard(view other: shared_guard) = delete
+    ~shared_guard() { try { this.owner.unlock(this.reader) } catch { fastfail() } }
+}

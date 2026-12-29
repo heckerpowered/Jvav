@@ -23,7 +23,7 @@ private inline fun encode<T>(value: T): atomic_bits<T> {
     unsafe { return bit_cast_unchecked<atomic_bits<T>>(value) }
 }
 
-private forceinline fun decode<T>(bits: atomic_bits<T>): T {
+private inline fun decode<T>(bits: atomic_bits<T>): T {
     unsafe return bit_cast_unchecked<T>(bits)
 }
 

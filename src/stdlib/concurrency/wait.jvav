@@ -1,0 +1,24 @@
+// jvav:target desktop
+namespace std.concurrency.sync
+
+import std.concurrency.atomic
+import std.concurrency.sync.waiters.detail
+
+/** A writer changes the value before notifying. The cell must stay alive
+ * and stationary while any worker can wait on it. */
+fun atomic<T>.wait<T: atomic_value<T>>(expected: T) {
+    if (different(this, expected)) return
+    val key = unsafe &this as uintptr
+    val slot = register_sleep(key)
+    try {
+        val guard = slot.event.lock()
+        while (!different(this, expected)) guard.wait()
+    } catch {
+        unregister_sleep(key)
+        throw sync_error.wait_failed
+    }
+    unregister_sleep(key)
+}
+
+fun atomic<T>.notify_one<T: atomic_value<T>>() { signal_sleep(unsafe &this as uintptr, false) }
+fun atomic<T>.notify_all<T: atomic_value<T>>() { signal_sleep(unsafe &this as uintptr, true) }

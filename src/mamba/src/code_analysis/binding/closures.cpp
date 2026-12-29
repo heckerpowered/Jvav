@@ -18,9 +18,14 @@ namespace mamba::detail {
             if (retain_handles && ((is_text(type) && !is_string_view(type)) || is_array_type(type))) return true;
             if (is_class_type(type)) {
                 const auto& record = declarations.native_definition(type);
-                // A mutex capture retains the same lock and protected storage.
+                // Synchronization handles retain the same shared state across workers.
                 return !record.opaque_class && (retain_handles || record.name == "std.concurrency.sync.basic_mutex" ||
-                    record.name.starts_with("std.concurrency.sync.protected_value<"));
+                    record.name.starts_with("std.concurrency.sync.protected_value<") ||
+                    record.name == "std.concurrency.sync.condition_variable" || record.name == "std.concurrency.sync.semaphore" ||
+                    record.name == "std.concurrency.sync.barrier" || record.name == "std.concurrency.sync.latch" ||
+                    record.name == "std.concurrency.sync.once_flag" || record.name == "std.concurrency.sync.shared_mutex" ||
+                    record.name == "std.concurrency.sync.recursive_mutex" || record.name.starts_with("std.concurrency.thread.thread_local<") ||
+                    record.name.starts_with("std.concurrency.queue.bounded_queue<"));
             }
             if (is_struct_type(type)) {
                 const auto& definition = declarations.native_definition(type);

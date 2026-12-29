@@ -4,9 +4,11 @@ namespace std.concurrency.thread
 import std.concurrency.async
 import std.concurrency.coroutine
 import std.concurrency.thread.device
+import std.math
+import std.collections
 import std.time
 
-enum thread_error { invalid_argument, start_failed, wait_failed }
+enum thread_error { invalid_argument, start_failed, wait_failed, unavailable, query_failed, update_failed, unbound }
 
 using thread<T> = thread_handle<T>
 
@@ -59,11 +61,32 @@ fun hardware_concurrency(): uint32 = processor_count()
 fun available_parallelism(): int {
     val available = permitted_processors()
     val count = available == 0 ? hardware_concurrency() : available
-    if (count == 0) return 1
-    return count > 2147483647 ? 2147483647 : count as int
+    return count.coerce_in(1..int.max_value) as int
 }
 
+/** Native policy and priority. Values are platform specific. */
+struct thread_schedule(val policy: int, val priority: int)
+/** CPU numbers within one Windows group, or a Linux CPU bitmap in 64-bit words. */
+struct thread_affinity(val group: uint16, val masks: vector<uint64>)
+
 struct this_thread {
+    static fun name(): string = current_name()
+    static fun set_name(name: string_view) {
+        for (var i: usize = 0; i < name.size(); i += 1) if (name[i] == 0) throw thread_error.invalid_argument
+        rename_current(name)
+    }
+    static fun stack_size(): usize = current_stack_size()
+    static fun cpu_time(): duration = thread_time()
+    static fun scheduling_policy(): thread_schedule = current_schedule()
+    static fun priority(): int = current_schedule().priority
+    static fun set_priority(priority: int) { update_schedule(thread_schedule(current_schedule().policy, priority)) }
+    static fun set_scheduling_policy(schedule: thread_schedule) { update_schedule(schedule) }
+    static fun affinity(): thread_affinity = read_affinity()
+    static fun set_affinity(value: thread_affinity) { write_affinity(value) }
+    /** Darwin QoS class. Other systems report unavailable. */
+    static fun qos(): uint32 = read_qos()
+    static fun set_qos(value: uint32) { write_qos(value) }
+
     static fun id(): uintptr = current_id()
     static fun sleep(delay: duration) {
         if (delay.nanoseconds > 0) sleep_current(delay.nanoseconds as uint64)

@@ -1,0 +1,8 @@
+// jvav:target desktop
+namespace std.concurrency.thread.device
+
+import std.runtime
+
+struct binding_restore(val key: storage_key, val previous: void*) {
+    ~binding_restore() { unsafe { if (!write_key(this.key, this.previous)) fastfail() } }
+}

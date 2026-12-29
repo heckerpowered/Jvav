@@ -272,3 +272,47 @@ fun main(): int {
 }
 """)
 
+    run(r"""
+import std.concurrency.sync
+
+enum Failure { expected }
+var drops = 0
+class Payload(val id: int) {
+    ~Payload() { drops += 1 }
+}
+
+fun replace_owner(): int {
+    var owner = mutex(Payload(0))
+    for (var i = 0; i < 8; i += 1) {
+        val guard = owner.lock()
+        owner = mutex(Payload(i + 1))
+        if (guard.value.id != i || drops != i) return 1
+    }
+    return 0
+}
+
+fun from_local(): lock_guard {
+    val owner = mutex()
+    return owner.lock()
+}
+
+fun main(): int {
+    if (replace_owner() != 0 || drops != 9) return 1
+    val escaped = from_local()
+    val gate = mutex()
+    val counter = mutex(0)
+    for (var i = 0; i < 20; i += 1) {
+        try {
+            val hold = gate.lock()
+            var guard = counter.lock()
+            guard.value += 1
+            if (i == 3) throw Failure.expected
+            if (i == 5) continue
+        } catch (Failure.expected) {}
+        val again = gate.try_lock() ?: return 3
+        val value = counter.try_lock() ?: return 4
+        if (value.value != i + 1) return 5
+    }
+    return 0
+}
+""")

@@ -1,0 +1,27 @@
+// jvav:target desktop
+namespace std.concurrency.thread
+
+import std.concurrency.thread.device
+import std.runtime
+
+/** Each binding lasts for a synchronous call on the current native thread.
+ * Nested bindings restore the previous value even when the callback throws. */
+class thread_local<T> {
+    private val key = create_key()
+    ~thread_local() { destroy_key(this.key) }
+
+    fun bound(): bool = read_key(this.key) != null
+
+    fun get(): T {
+        val p = read_key(this.key) ?: throw thread_error.unbound
+        unsafe { return *(p as T*) }
+    }
+
+    fun with_value<R, F: () -> R>(value: T, action: F): R {
+        var local = move value
+        val previous = read_key(this.key)
+        unsafe { if (!write_key(this.key, &local as void*)) throw thread_error.update_failed }
+        val restore = binding_restore(this.key, previous)
+        return action()
+    }
+}

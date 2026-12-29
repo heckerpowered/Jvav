@@ -1,0 +1,53 @@
+// jvav:target desktop
+namespace std.concurrency.queue
+
+import std.collections
+import std.concurrency.sync
+
+/** A bounded FIFO. All three sharing patterns use the same blocking implementation.
+ * Closing rejects new pushes and lets consumers drain the remaining items. */
+class bounded_queue<T> {
+    private val changed = condition_variable()
+    private val items: ring_buffer<T>
+    private mut var closed = false
+
+    bounded_queue(capacity: usize) { this.items = ring_buffer<T>(capacity) }
+    fun close() {
+        val guard = this.changed.lock()
+        this.closed = true
+        this.changed.notify_all()
+    }
+    fun push(value: T): bool {
+        val guard = this.changed.lock()
+        while (!this.closed && this.items.full()) guard.wait()
+        if (this.closed) return false
+        discard this.items.try_push(move value)
+        this.changed.notify_all()
+        return true
+    }
+    fun try_push(value: T): bool {
+        val guard = this.changed.lock()
+        if (this.closed || !this.items.try_push(move value)) return false
+        this.changed.notify_all()
+        return true
+    }
+    fun pop(): T? {
+        val guard = this.changed.lock()
+        while (!this.closed && this.items.empty()) guard.wait()
+        return this.take()
+    }
+    fun try_pop(): T? {
+        val guard = this.changed.lock()
+        return this.take()
+    }
+    private fun take(): T? {
+        if (this.items.empty()) return null
+        val item = this.items.pop()
+        this.changed.notify_all()
+        return item
+    }
+}
+
+using spsc_queue<T> = bounded_queue<T>
+using mpsc_queue<T> = bounded_queue<T>
+using mpmc_queue<T> = bounded_queue<T>

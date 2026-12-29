@@ -1,0 +1,7 @@
+// jvav:target darwin
+namespace std.concurrency.thread.device
+
+extern "C" import "libSystem.dylib" {
+    fun qos_class_self(): uint32
+    fun pthread_set_qos_class_self_np(qos: uint32, relative: int): int
+}
