@@ -360,10 +360,19 @@ def write_modules(platform, entries, directory):
                 aliases.append(f'extern "C" import "{entry.library}!{name}" {entry.text}')
             else:
                 libraries[entry.library].append("    " + entry.text)
-        if platform != "uefi" and header != "types" and any(entries.get(word) and entries[word].layout for _, entry in group for word in re.findall(r"\w+", entry.text)):
-            sections.append("import std.system.posix.types")
+
+        if platform != "uefi" and header != "types":
+            uses_records = any(
+                entries.get(word) and entries[word].layout
+                for _, entry in group
+                for word in re.findall(r"\w+", entry.text)
+            )
+            if uses_records:
+                sections.append("import std.system.posix.types")
+
         if declarations:
-            sections.append(("\n\n" if group[0][1].layout else "\n").join(declarations))
+            separator = "\n\n" if group[0][1].layout else "\n"
+            sections.append(separator.join(declarations))
         for library, functions in sorted(libraries.items()):
             sections.append(f'extern "C" import "{library}" {{\n' + "\n".join(functions) + "\n}")
         sections.extend(aliases)

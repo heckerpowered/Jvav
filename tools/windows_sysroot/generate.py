@@ -82,7 +82,12 @@ def existing():
     # Keep identical native signatures when the original DLL modules, providers
     # and a generated header all declare the same export in one program.
     result = {}
-    for path in [STDLIB / p for p in ("network/windows.jvav", "system/arguments_windows.jvav", "cryptography/primitives/random_windows.jvav")] + sorted(WINDOWS.glob("*.jvav")):
+    providers = [
+        STDLIB / "network/windows.jvav",
+        STDLIB / "system/arguments_windows.jvav",
+        STDLIB / "cryptography/primitives/random_windows.jvav",
+    ]
+    for path in providers + sorted(WINDOWS.glob("*.jvav")):
         for match in re.finditer(r"^    (?:/\*\* ([^\n]+) \*/\n    )?(fun (\w+)\(.*)$", path.read_text(), re.M):
             comment, signature, name = match.groups()
             result[name] = (f"/** {comment} */\n    " if comment else "") + signature

@@ -4,6 +4,8 @@ from pathlib import Path
 
 from clang.cindex import CursorKind, TypeKind
 
+PARAMETER_NAME = re.compile(r"[a-zA-Z_]\w*", re.ASCII)
+
 
 def read_labels(path: Path):
     labels = {}
@@ -12,7 +14,7 @@ def read_labels(path: Path):
             continue
         function, *names = line.split()
         key = (function, len(names))
-        if not names or any(not re.fullmatch(r"[a-zA-Z_]\w*", name, re.ASCII) for name in names):
+        if not names or any(not PARAMETER_NAME.fullmatch(name) for name in names):
             raise ValueError(f"{path}:{number}: invalid parameter label")
         if key in labels or len(set(names)) != len(names):
             raise ValueError(f"{path}:{number}: duplicate signature or parameter")
@@ -29,7 +31,7 @@ def parameter_names(parameters, reserved, labels=()):
             name = arg.spelling
         if name in reserved:
             name += "_"
-        if not re.fullmatch(r"[a-zA-Z_]\w*", name, re.ASCII):
+        if not PARAMETER_NAME.fullmatch(name):
             name = f"arg{i}"
         base = name
         suffix = 2
@@ -48,10 +50,15 @@ def callback_parameters(original, cursor, types, reserved, labels, site):
     while original.kind == TypeKind.TYPEDEF:
         cursor = original.get_declaration()
         original = cursor.underlying_typedef_type
-    parameters = [child for child in cursor.get_children() if child.kind == CursorKind.PARM_DECL] if cursor else []
-    names = labels.get((site, len(types))) or labels.get(("callback." + alias, len(types)))
+    parameters = []
+    if cursor:
+        parameters = [child for child in cursor.get_children() if child.kind == CursorKind.PARM_DECL]
+
+    # A label at the use site overrides the callback typedef's labels.
+    arity = len(types)
+    names = labels.get((site, arity)) or labels.get(("callback." + alias, arity))
     if not names:
-        if len(parameters) != len(types) or not any(p.spelling for p in parameters):
+        if len(parameters) != arity or not any(p.spelling for p in parameters):
             return ", ".join(types)
         names = parameter_names(parameters, reserved)
     return ", ".join(f"{name}: {typ}" for name, typ in zip(names, types))
