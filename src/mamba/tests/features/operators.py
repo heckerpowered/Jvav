@@ -28,7 +28,7 @@ operator +(a: Cell, b: int): Cell = Cell(a.n + b)
 fun main(): int {
     var cells: Cell[1] = {Cell(7)}
     cells[index()] += amount()
-    if (order != 12) return 1
+    if (order != 21) return 1
     return cells[0].n
 }
 """, status=10)

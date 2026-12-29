@@ -77,16 +77,19 @@ fun main(): int {
 struct Number(var n: int)
 operator +<T>(a: Number, b: T): int where requires { b + 1: int } = a.n + b
 operator +=(mut ref a: Number, b: int) { a.n += b * 2 }
-operator ++(mut ref a: Number): int { a.n += 5; return a.n }
+operator ++(mut ref a: Number) { a.n += 5 }
 fun main(): int {
     var x = Number(3)
     x += 2
     if (x.n != 7) return 1
-    ++x
-    if (x.n != 12) return 2
-    return x + 3
+    val updated = ++x
+    if (updated.n != 12 || x.n != 12) return 2
+    val previous = x++
+    if (previous.n != 12 || x.n != 17) return 3
+    return previous + 3
 }
 """, status=15)
+    reject("struct Number(var n: int)\noperator ++(mut ref a: Number): int { a.n += 5; return a.n }", "must return void")
     reject("struct P { val x: int } operator fun +(a: P, b: P): int = 1")
     reject("struct A {} struct B(val item: A) { operator ==(a: B, b: B): bool = default }", "item")
     reject("struct A {} operator <=>(a: A, b: A): int = 1", "ordering")
