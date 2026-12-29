@@ -1,0 +1,82 @@
+// jvav:target linux
+namespace std.network.sockets.detail
+
+import std.network
+import std.network.tcp
+import std.network.tcp.device
+import std.system.posix.sys.socket
+import std.time
+import std.system.posix
+
+constexpr val fast_open_option: usize = 23 // TCP_FASTOPEN
+constexpr val fast_open_value: int = backlog as int
+constexpr val keep_idle_option: int = 4 // TCP_KEEPIDLE
+constexpr val keep_interval_option: int = 5 // TCP_KEEPINTVL
+constexpr val keep_count_option: int = 6 // TCP_KEEPCNT
+
+// Linux tcp_info is extended by appending fields. Request a known prefix
+// through tcpi_bytes_retrans and only interpret the returned bytes.
+struct linux_tcp_info {
+    var state: byte
+    var flags: byte[7]
+    var rto: uint32
+    var ato: uint32
+    var snd_mss: uint32
+    var rcv_mss: uint32
+    var loss_and_timing: uint32[11]
+    var rtt_us: uint32
+    var rttvar_us: uint32
+    var threshold: uint32
+    var cwnd_segments: uint32
+    var receive_metrics: uint32[4]
+    var total_retransmissions: uint32
+    var pacing_rates: uint64[2]
+    var bytes_acked: uint64
+    var bytes_received: uint64
+    var segment_counts: uint32[2]
+    var not_sent: uint32
+    var min_rtt: uint32
+    var data_segment_counts: uint32[2]
+    var delivery_rate: uint64
+    var busy_times: uint64[3]
+    var delivered: uint32[2]
+    var bytes_sent: uint64
+    var bytes_retransmitted: uint64
+}
+
+private fun connection_state(code: byte): tcp_state {
+    if (code == 1) return tcp_state.established
+    if (code == 2) return tcp_state.syn_sent
+    if (code == 3 || code == 12) return tcp_state.syn_received
+    if (code == 4) return tcp_state.fin_wait_1
+    if (code == 5) return tcp_state.fin_wait_2
+    if (code == 6) return tcp_state.time_wait
+    if (code == 7) return tcp_state.closed
+    if (code == 8) return tcp_state.close_wait
+    if (code == 9) return tcp_state.last_ack
+    if (code == 10) return tcp_state.listen
+    if (code == 11) return tcp_state.closing
+    return tcp_state.unknown
+}
+
+fun query_tcp_statistics(fd: uintptr): tcp_statistics {
+    constexpr { assert(sizeof(linux_tcp_info) == 216) }
+    var length = sizeof(linux_tcp_info) as uint32
+    var info: linux_tcp_info[1] = {}
+    unsafe {
+        if (getsockopt(fd as int, tcp_options, 11, &info[0] as void*, &length) != 0 || length < 84) throw network_error.socket_option_failed
+    }
+    val item = info[0]
+    val window = item.cwnd_segments as uint64 * item.snd_mss as uint64
+    return tcp_statistics(connection_state(item.state), microseconds(item.rtt_us as int64), item.snd_mss, window, length >= 136 ? item.bytes_received : null, length >= 208 ? item.bytes_sent : null, length >= 216 ? item.bytes_retransmitted : null, length >= 104 ? item.total_retransmissions as uint64 : null, microseconds(item.rttvar_us as int64), length >= 168 ? item.delivery_rate : null, length >= 148 ? item.not_sent : null)
+}
+
+unsafe noexcept fun send_fast_open(fd: uintptr, peer: byte*, length: int, initial: fast_open_payload*): int {
+    unsafe {
+        // MSG_FASTOPEN performs connect and the first write in one operation.
+        val n = __syscall6(sendto_number, fd, (*initial).data as uintptr, (*initial).length, send_flags | 0x20000000, peer as uintptr, length as usize)
+        if (n < 0) return -n as int
+        (*initial).sent = n as usize
+        return 0
+    }
+}

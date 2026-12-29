@@ -1,0 +1,12 @@
+// jvav:target linux
+namespace std.network.tcp.io_detail
+
+import std.network.tcp
+import std.io.file
+
+using vector_count = usize
+
+// sendfile has no MSG_NOSIGNAL flag. Send the mapped pages directly through
+// the regular socket path to preserve the calling thread's signal policy.
+fun send_path(socket: tcp_socket, path: string_view, offset: usize, count: usize): tcp_transfer =
+    socket.send_file(file.map(path, file_loading.on_demand), offset, count)

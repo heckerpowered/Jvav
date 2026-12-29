@@ -1,0 +1,6 @@
+// jvav:target desktop
+namespace std.network.sockets.detail
+
+// The opening call borrows one contiguous buffer until completion. Keep the
+// byte count separate from status in case a later setup step fails.
+struct fast_open_payload(val data: view byte*, val length: usize, var sent: usize)

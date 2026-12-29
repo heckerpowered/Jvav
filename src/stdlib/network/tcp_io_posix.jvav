@@ -1,0 +1,42 @@
+// jvav:target desktop_posix
+namespace std.network.tcp.io_detail
+
+import std.memory
+import std.network.tcp
+import std.network.tcp.device
+import std.system.posix
+import std.system.posix.types
+import std.system.posix.sys.socket
+
+using input_vector = iovec
+using output_vector = const_iovec
+
+unsafe fun input_range(dst: byte*, size: usize): input_vector {
+    unsafe { return iovec(dst as void*, size) }
+}
+
+unsafe fun output_range(src: view byte*, size: usize): output_vector {
+    unsafe { return const_iovec(src as view void*, size) }
+}
+
+unsafe fun receive_vectors(fd: uintptr, batch: input_vector*, count: usize): tcp_transfer {
+    unsafe {
+        var msg = msghdr(null, 0, batch, count as vector_count, null, 0, 0)
+        var n: isize = -4
+        while (n == -4) n = __syscall3(recvmsg_number, fd, &msg as uintptr, 0)
+        if (n < 0) return tcp_transfer(0, -n as int)
+        return tcp_transfer(n as usize, 0)
+    }
+}
+
+unsafe fun send_vectors(fd: uintptr, batch: output_vector*, count: usize): tcp_transfer {
+    unsafe {
+        constexpr { assert(sizeof(const_iovec) == sizeof(iovec)) }
+        var msg = msghdr(null, 0, batch as void* as iovec*, count as vector_count, null, 0, 0)
+        var n: isize = -4
+        while (n == -4) n = __syscall3(sendmsg_number, fd, &msg as uintptr, send_flags)
+        if (n < 0) return tcp_transfer(0, -n as int)
+        if (n == 0) return tcp_transfer(0, 32)
+        return tcp_transfer(n as usize, 0)
+    }
+}

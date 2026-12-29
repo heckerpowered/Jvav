@@ -1,0 +1,65 @@
+// jvav:target desktop
+namespace std.network.tcp
+
+import std.io.file
+import std.memory
+import std.network.tcp.io_detail
+
+/** Reads a prefix into nonoverlapping writable byte spans in order. One call
+ * submits up to 16 nonempty ranges and 2147483647 bytes. A successful zero
+ * result means EOF when at least one range is nonempty. */
+nodiscard fun tcp_socket.read_vectored<T...>(parts: value T...): tcp_transfer {
+    if (!this.is_open() || this.read_pending) return tcp_transfer(0, -1)
+    var batch: input_vector[16] = {}
+    var count: usize = 0
+    var remaining: usize = 0x7fffffff
+    for (part in parts) {
+        val dst: span<byte> = part
+        if (count < batch.length && remaining != 0 && dst.length != 0) {
+            val size = dst.length < remaining ? dst.length : remaining
+            unsafe { batch[count] = input_range(dst.data, size) }
+            count += 1
+            remaining -= size
+        }
+    }
+    if (count == 0) return tcp_transfer(0, 0)
+    unsafe { return receive_vectors(this.handle, &batch[0], count) }
+}
+
+/** Sends a prefix of the byte spans in order without concatenating them.
+ * One call submits up to 16 nonempty ranges and 2147483647 bytes. Resume at
+ * the returned byte offset across the entire sequence after a short write. */
+nodiscard fun tcp_socket.write_vectored<T...>(parts: value T...): tcp_transfer {
+    if (!this.is_open() || this.write_pending) return tcp_transfer(0, -1)
+    var batch: output_vector[16] = {}
+    var count: usize = 0
+    var remaining: usize = 0x7fffffff
+    for (part in parts) {
+        val src: span<view byte> = part
+        if (count < batch.length && remaining != 0 && src.length != 0) {
+            val size = src.length < remaining ? src.length : remaining
+            unsafe { batch[count] = output_range(src.data, size) }
+            count += 1
+            remaining -= size
+        }
+    }
+    if (count == 0) return tcp_transfer(0, 0)
+    unsafe { return send_vectors(this.handle, &batch[0], count) }
+}
+
+/** Sends the mapped bytes, including private changes, starting at offset.
+ * Stops at the end of the mapping or after count bytes. The caller keeps
+ * the file stable. On error resume at offset + result.bytes. */
+nodiscard fun tcp_socket.send_file(source: mapped_file, offset: usize = 0, count: usize = usize.max_value): tcp_transfer {
+    if (!this.is_open() || this.write_pending || offset > source.bytes.length) return tcp_transfer(0, -1)
+    val remaining = source.bytes.length - offset
+    return this.write_all(source.bytes.subspan(offset, count < remaining ? count : remaining))
+}
+
+/** Sends up to count bytes of a stable regular file from offset to EOF.
+ * File setup errors throw file_error. A transfer failure returns the number
+ * of bytes already sent. An offset past EOF returns error -1. */
+nodiscard fun tcp_socket.send_file(path: string_view, offset: usize = 0, count: usize = usize.max_value): tcp_transfer {
+    if (!this.is_open() || this.write_pending) return tcp_transfer(0, -1)
+    return send_path(this, path, offset, count)
+}

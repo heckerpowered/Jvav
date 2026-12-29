@@ -4,7 +4,9 @@ namespace std.network.tcp
 import std.memory
 import std.network.tcp.device
 import std.network
+import std.network.ip6.detail
 import std.network.sockets.detail
+import std.time
 
 /**
  * Represents a TCP connection shared by all references. Check `error` after connecting or
@@ -28,15 +30,45 @@ class tcp_socket {
     /** Connected peer address and port, or null when unavailable. */
     val remote_endpoint: ip_endpoint? get() = socket_endpoint(this.handle, true)
 
+    /** Persistent IPv6 options affect all aliases of this socket. */
+    fun set_ipv6(item: ipv6_control) { set_sticky(this.handle, item) }
+    fun get_ipv6(field: ipv6_field): ipv6_control = get_sticky(this.handle, field)
+    /** Current path MTU in bytes for a connected socket. */
+    val path_mtu: uint32 get() = current_path_mtu(this.handle)
+
     /** Allow small writes without waiting for previous data to be acknowledged. */
     mut var no_delay: bool
         get() = get_integer(this.handle, tcp_options, no_delay_option) != 0
         set(enabled) { set_integer(this.handle, tcp_options, no_delay_option, enabled ? 1 : 0) }
 
-    /** Probe idle connections using the system intervals. */
+    /** Enable idle probes. Changing the timing properties alone does not enable probes. */
     mut var keep_alive: bool
         get() = get_integer(this.handle, socket_options, keep_alive_option) != 0
         set(enabled) { set_integer(this.handle, socket_options, keep_alive_option, enabled ? 1 : 0) }
+
+    /** Idle time before the first probe, in positive whole seconds. */
+    mut var keep_alive_idle: duration
+        get() = seconds(get_integer(this.handle, tcp_options, keep_idle_option) as int64)
+        set(delay) { set_integer(this.handle, tcp_options, keep_idle_option, keep_seconds(delay)) }
+
+    /** Time between unanswered probes, in positive whole seconds. */
+    mut var keep_alive_interval: duration
+        get() = seconds(get_integer(this.handle, tcp_options, keep_interval_option) as int64)
+        set(interval) { set_integer(this.handle, tcp_options, keep_interval_option, keep_seconds(interval)) }
+
+    /** Number of unanswered probes before the host closes the connection. */
+    mut var keep_alive_count: int
+        get() = get_integer(this.handle, tcp_options, keep_count_option)
+        set(count) {
+            if (count <= 0) throw network_error.invalid_socket_option
+            set_integer(this.handle, tcp_options, keep_count_option, count)
+        }
+
+    /** Query the current connection without sending data. Unsupported fields are null. */
+    nodiscard fun statistics(): tcp_statistics {
+        if (!this.is_open()) throw network_error.closed
+        return query_tcp_statistics(this.handle)
+    }
 
     /** Request a positive send buffer size in bytes. Reads report the size chosen by the host. */
     mut var send_buffer_size: int
@@ -48,10 +80,15 @@ class tcp_socket {
         get() = get_integer(this.handle, socket_options, receive_buffer_option)
         set(bytes) { set_buffer_size(this.handle, receive_buffer_option, bytes) }
 
-    /** Unicast IPv4 TTL or IPv6 hop limit. Assign values from 1 through 255. */
+    /** IPv4 TTL 1..255 or IPv6 unicast hop limit 0..255. IPv6 also accepts -1 to restore the system default. */
     mut var ttl: int
         get() = get_hops(this.handle, socket_is_ipv6(this.handle))
         set(limit) { set_hops(this.handle, socket_is_ipv6(this.handle), limit) }
+}
+
+private fun keep_seconds(value: duration): int {
+    if (value.seconds <= 0 || value.seconds > int.max_value || value.nanoseconds % 1000000000 != 0) throw network_error.invalid_socket_option
+    return value.seconds as int
 }
 
 /**
@@ -71,6 +108,10 @@ class tcp_listener {
     /** Gets the status of the operation that produced this result. Zero indicates success. */
     val error: int
     mut var accept_pending = false
+
+    /** Persistent IPv6 options affect all aliases of this socket. */
+    fun set_ipv6(item: ipv6_control) { set_sticky(this.handle, item) }
+    fun get_ipv6(field: ipv6_field): ipv6_control = get_sticky(this.handle, field)
 
     /** Local address and assigned port, or null when unavailable. */
     val local_endpoint: ip_endpoint? get() = socket_endpoint(this.handle, false)

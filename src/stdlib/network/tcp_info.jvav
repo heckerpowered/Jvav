@@ -1,0 +1,49 @@
+// jvav:target desktop
+namespace std.network.tcp
+
+import std.time
+import std.network
+import std.network.tcp.device
+import std.network.sockets.detail
+import std.memory
+import std.memory.buffer
+
+/** Normalized TCP state. Future or unrecognized host values map to unknown. */
+enum tcp_state { unknown, closed, listen, syn_sent, syn_received, established, fin_wait_1, fin_wait_2, close_wait, closing, last_ack, time_wait }
+
+/** One snapshot of the kernel's TCP counters. Missing fields are null, distinct from zero.
+ * RTT is smoothed where available. The maximum segment size and congestion window
+ * are in bytes. Retransmissions count segments, and delivery_rate is in bytes per
+ * second. Pending bytes have not yet been sent. The send buffer can also contain
+ * unacknowledged data. Byte counters follow the host's accounting of retransmits.
+ */
+class tcp_statistics(val state: tcp_state, val rtt: duration, val mss: uint32, val congestion_window: uint64, val bytes_received: uint64?, val bytes_sent: uint64?, val bytes_retransmitted: uint64?, val retransmissions: uint64? = null, val rtt_variation: duration? = null, val delivery_rate: uint64? = null, val pending_bytes: uint32? = null, val send_buffer_bytes: uint32? = null, val bytes_in_flight: uint32? = null)
+
+/** Check socket.error before using the socket. bytes reports the accepted prefix
+ * of initial, even if the operation subsequently failed. It does not imply delivery.
+ */
+class tcp_open_result(val socket: tcp_socket, val bytes: usize)
+
+/** Start one blocking connection and submit a nonempty, replay-safe prefix.
+ * The OS decides whether to use Fast Open. Only pass idempotent data. No
+ * automatic retry is performed, even on failure. After success write any
+ * remaining suffix beginning at result.bytes on result.socket.
+ */
+nodiscard fun tcp_connect_fast_open(endpoint: ip_endpoint, initial: span<view byte>): tcp_open_result {
+    if (endpoint.port == 0) throw network_error.invalid_port
+    if (initial.length == 0) throw network_error.invalid_socket_option
+    var peer: byte[28] = {}
+    val length = __ip_endpoint(endpoint.address.packed.bytes, endpoint.port, span<byte>(peer), endpoint.address.scope_id)
+    if (length < 0) throw network_error.invalid_host
+    val size = initial.length > 0x7fffffff ? 0x7fffffff as usize : initial.length
+    unsafe { return connect_prefix(&peer[0], length, initial.data, size) }
+}
+
+private unsafe fun connect_prefix(peer: byte*, length: int, data: view byte*, size: usize): tcp_open_result {
+    var handle = uintptr.max_value
+    unsafe {
+        var payload = fast_open_payload(data, size, 0)
+        val status = open_socket(peer, length, &handle, null, 0, null, false, &payload)
+        return tcp_open_result(tcp_socket(handle, status), payload.sent)
+    }
+}

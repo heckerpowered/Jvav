@@ -145,6 +145,7 @@ foreach(module IN ITEMS
     network/transport network/reassembly network/fragments
     network/mac network/raw network/raw_socket network/raw_posix network/raw_linux network/raw_darwin network/raw_windows
     network/ip6/headers network/ip6/extensions network/ip6/control network/ip6/messages network/ip6/posix network/ip6/darwin network/ip6/linux network/ip6/windows
+    network/tcp_fast_open network/tcp_info network/tcp_info_darwin network/tcp_info_linux network/tcp_info_windows network/tcp_io network/tcp_io_posix network/tcp_io_darwin network/tcp_io_linux network/tcp_io_windows
     network/options network/options_posix network/options_linux network/options_darwin network/options_windows
     network/tcp network/async_posix network/async_windows network/device network/posix network/darwin network/linux network/windows
     network/wire network/hostname network/dns network/dns_hosted network/dns_posix network/dns_windows
