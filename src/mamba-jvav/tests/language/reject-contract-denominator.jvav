@@ -1,0 +1,2 @@
+fun f(x:int):int requires true {if(x==0)return 5; var n=x; n+=1; return 1/n}
+fun main(): int = 42

@@ -1,0 +1,85 @@
+// jvav:target windows
+namespace std.system.desktop.detail
+
+import std.collections
+import std.system.desktop
+import std.system.windows.wingdi
+import std.system.windows.winuser
+import std.system.windows.winbase
+import std.system.windows.sysinfoapi
+import std.system.windows.handleapi
+import std.system.windows.timezoneapi
+import std.system.windows.realtimeapiset
+import std.memory
+import std.memory.buffer
+import std.text.encoding
+import std.time
+
+fun screens(): vector<display> {
+    val result = vector<display>()
+    unsafe {
+        var record: uint32[210] = {}
+        val device = &record[0] as void* as DISPLAY_DEVICEW*
+        device.cb = 840
+        for (var i: uint32 = 0; EnumDisplayDevicesW(null, i, device, 0) != 0; i += 1) {
+            if ((device.StateFlags & 1) == 0) continue
+            val name = &device.DeviceName[0]
+            var n: usize = 0
+            while (n < 32 && name[n] != 0) n += 1
+            val id = decode_utf16(span<view byte>(name as void* as byte*, n * 2))
+            // DEVMODEW, dmSize at byte 68, dmPelsWidth at 172.
+            var mode: uint32[55] = {}
+            mode[17] = 220
+            var current: resolution? = null
+            var rate: double? = null
+            if (EnumDisplaySettingsW(name, 0xffffffff, &mode[0] as void*) != 0) {
+                current = resolution(mode[43], mode[44])
+                if (mode[46] > 1) rate = mode[46] as double
+            }
+            result.push_back(display(id, (device.StateFlags & 4) != 0, current, null, rate))
+        }
+    }
+    return result
+}
+
+fun supply(): power_status {
+    var status = SYSTEM_POWER_STATUS(0, 0, 0, 0, 0, 0)
+    unsafe { if (GetSystemPowerStatus(&status) == 0) throw desktop_error.query_failed }
+    var connected: bool? = null
+    var percent: int? = null
+    if (status.ACLineStatus <= 1) connected = status.ACLineStatus == 1
+    if (status.BatteryLifePercent <= 100 && (status.BatteryFlag & 128) == 0) percent = status.BatteryLifePercent as int
+    return power_status(connected, percent)
+}
+fun inhibit(reason: string_view): uintptr {
+    val text = encode_utf16(string(reason) + "\0")
+    var context: uintptr[4] = {}
+    unsafe {
+        context[0] = 0x100000000
+        context[1] = text.bytes.data as uintptr
+        val handle = PowerCreateRequest(&context[0] as void*)
+        if (handle == uintptr.max_value) throw desktop_error.unavailable
+        if (PowerSetRequest(handle, 1) == 0) {
+            discard CloseHandle(handle)
+            throw desktop_error.unavailable
+        }
+        return handle
+    }
+}
+fun release_request(request: uintptr) {
+    unsafe {
+        discard PowerClearRequest(request, 1)
+        discard CloseHandle(request)
+    }
+}
+fun sample_clocks(): clock_sample {
+    var awake: uint64 = 0
+    var zone: int[43] = {}
+    unsafe {
+        val info = &zone[0] as void* as TIME_ZONE_INFORMATION*
+        val state = GetTimeZoneInformation(info)
+        if (state == 0xffffffff || QueryUnbiasedInterruptTime(&awake) == 0) throw desktop_error.query_failed
+        val extra = state == 2 ? info.DaylightBias : state == 1 ? info.StandardBias : 0
+        return clock_sample(timestamp.now(), milliseconds(GetTickCount64() as int64), nanoseconds(awake as int64 * 100), -60 * (info.Bias + extra))
+    }
+}

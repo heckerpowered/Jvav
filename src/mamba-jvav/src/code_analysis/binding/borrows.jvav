@@ -24,11 +24,27 @@ fun binder.check_borrow_source(node: expression, source: expression) {
         if (source.stale_element()) this.report(node.anchor, "the source of this reference may have been replaced")
         return
     }
+    if (source.yields_address && source.binding == reference_kind.function_call) {
+        val target = this.program.functions[source.symbol]
+        val fn = target.declaration
+        if (fn.origin.has_value) {
+            this.check_returned_borrow(node, source, target, fn.origin!!)
+            return
+        }
+        if (fn.external) {
+            for (var i: usize = 0; i < fn.parameters.size(); i += 1) {
+                if (!fn.parameters[i].by_reference && !pointer_type(target.locals[i].value_type)) continue
+                val actual = target.actual(source, target.locals[i].name)
+                if (actual.has_value) this.check_borrow_source(node, actual!!)
+            }
+            return
+        }
+    }
     val slot = this.root_slot(source)
     if (!slot.has_value) return
     val local = this.symbol.locals[slot!!]
-    if (local.moved) {
-        this.report(node.anchor, "cannot use a reference after its source was moved")
+    if (local.moved.has_value) {
+        this.check_move(local, node.anchor, "cannot use a reference after its source was moved")
         return
     }
     // An alias of a whole variable follows assignments. A projection
@@ -62,6 +78,41 @@ fun function_symbol.actual(node: expression, name: string): expression? {
     val index = slot!! < node.arguments_in_order.size() ? node.arguments_in_order[slot!!] : slot!!
     if (index >= form.arguments.size()) return null
     return form.arguments[index]
+}
+
+fun function_symbol.valid_source(program: compilation, source: expression): bool {
+    val fn = this.declaration
+    val form = source.form
+    if (form is expression_form.conditional) {
+        val flag = this.formal_index(fn.spelling(form.condition.anchor))
+        if (!flag.has_value || this.locals[flag!!].value_type != "bool") return false
+        return this.valid_source(program, form.yes) && this.valid_source(program, form.no)
+    }
+    val index = this.formal_index(fn.spelling(source.anchor))
+    if (!index.has_value) return false
+    if (!fn.external) return true
+    // A foreign result cannot point into a by-value copy of the argument.
+    val param = fn.parameters[index!!]
+    val t = this.locals[index!!].value_type
+    if (!param.by_reference) return pointer_type(t) && (!fn.writable_result || !readonly_pointer(t))
+    if (!fn.writable_result || param.writable) return true
+    val type = program.record(t)
+    if (type.has_value) for (field in type!!.fields) if (field.declaration.mutable) return true
+    return false
+}
+
+private fun binder.check_returned_borrow(node: expression, call: expression, target: function_symbol, origin: expression) {
+    val form = origin.form
+    val fn = target.declaration
+    if (form is expression_form.conditional) {
+        val flag = target.actual(call, fn.spelling(form.condition.anchor))
+        val known = flag.has_value ? flag!!.known_boolean() : -1
+        if (known != 0) this.check_returned_borrow(node, call, target, form.yes)
+        if (known != 1) this.check_returned_borrow(node, call, target, form.no)
+        return
+    }
+    val actual = target.actual(call, fn.spelling(origin.anchor))
+    if (actual.has_value) this.check_borrow_source(node, actual!!)
 }
 
 fun binder.declared_source(origin: expression, value: expression): bool {
@@ -150,7 +201,7 @@ fun binder.check_borrowed_return(value: expression, t: string) {
             }
         }
     }
-    if (pointer_type(optional_payload(t))) this.check_view_lifetime(value.anchor, this.address_sources(value), true)
+    if (pointer_type(optional_payload(t))) this.check_view_lifetime(value.anchor, this.address_sources(value), true, true)
     if (pointer_type(t) && form is expression_form.unary && value.anchor.kind == token_kind.ampersand) {
         val slot = this.root_slot(form.operand)
         if (slot.has_value && this.fn.lambda && slot!! < this.fn.parameters.size() && this.fn.parameters[slot!!].by_reference) {
@@ -162,7 +213,14 @@ fun binder.check_borrowed_return(value: expression, t: string) {
 // A forwarding argument may keep a writable reference inside an adapter
 // until the call completes. Compare the original places, not the temporaries.
 private fun binder.forwarded_place(arg: expression, param: parameter): expression? {
-    if (param.by_reference || arg.reference_arg || (param.writable && arg.is_location())) return arg
+    if (param.by_reference || arg.reference_arg) return arg
+    if (param.writable && arg.is_location()) {
+        // A by-value class handle can alias another handle. A mutable
+        // reference to the slot holding the handle still needs exclusivity.
+        val type = this.program.record(arg.result_type)
+        if (type.has_value && type!!.declaration.kind == record_kind.reference) return null
+        return arg
+    }
     if (param.origin != argument_origin.adapter) return null
     val form = arg.form
     if (form is expression_form.call) {

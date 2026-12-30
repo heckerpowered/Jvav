@@ -1,0 +1,8 @@
+struct count(var n: int)
+operator ++(mut ref item: count) { item.n += 5 }
+
+fun main(): int {
+    var item = count(42)
+    val before = item++
+    return item.n == 47 ? before.n : 0
+}

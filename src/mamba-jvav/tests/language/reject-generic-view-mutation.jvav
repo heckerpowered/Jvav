@@ -1,0 +1,4 @@
+class Counter(var n: int)
+fun update<T>(counter: T) { counter.n += 1 }
+fun run(counter: view Counter) { update(counter) }
+fun main(): int = 42

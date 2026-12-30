@@ -1,0 +1,58 @@
+// jvav:target windows
+namespace std.system.clipboard.detail
+
+import std.system.desktop
+import std.system.windows.winbase
+import std.system.windows.winuser
+import std.memory
+import std.memory.buffer
+import std.text.encoding
+
+class clipboard_guard {
+    clipboard_guard(owner: uintptr) { unsafe { if (OpenClipboard(owner) == 0) throw desktop_error.unavailable } }
+    ~clipboard_guard() { unsafe { discard CloseClipboard() } }
+}
+class locked_text {
+    val handle: void*
+    val data: void*
+    locked_text(handle: void*) {
+        this.handle = handle
+        unsafe { this.data = GlobalLock(handle) ?: throw desktop_error.query_failed }
+    }
+    ~locked_text() { unsafe { discard GlobalUnlock(this.handle) } }
+}
+
+fun read_clipboard(): string? {
+    val guard = clipboard_guard(0)
+    unsafe {
+        if (IsClipboardFormatAvailable(13) == 0) return null
+        val handle = GetClipboardData(13) as void*
+        if (handle == null) throw desktop_error.query_failed
+        val lock = locked_text(handle)
+        val size = GlobalSize(handle) / 2
+        val data = lock.data as char16*
+        var count: usize = 0
+        while (count < size && data[count] != 0) count += 1
+        if (count == size) throw desktop_error.query_failed
+        return decode_utf16(span<view byte>(lock.data as byte*, count * 2))
+    }
+}
+fun write_clipboard(text: string_view) {
+    val data = encode_utf16(string(text) + "\0")
+    unsafe {
+        val owner = GetActiveWindow()
+        if (owner == 0) throw desktop_error.unavailable
+        val guard = clipboard_guard(owner)
+        val handle = GlobalAlloc(2, data.size()) ?: throw desktop_error.unavailable
+        try {
+            {
+                val lock = locked_text(handle)
+                copy_bytes(lock.data as byte*, data.bytes.data, data.size())
+            }
+            if (EmptyClipboard() == 0 || SetClipboardData(13, handle as uintptr) == 0) throw desktop_error.query_failed
+        } catch {
+            discard GlobalFree(handle)
+            throw desktop_error.query_failed
+        }
+    }
+}

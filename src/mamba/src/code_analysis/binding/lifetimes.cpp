@@ -495,16 +495,25 @@ namespace mamba::detail {
                         return;
                     }
                     for (std::size_t i = 0; i < caught.size(); ++i) {
-                        if (exception_pattern(context, file, attempt.handlers[i].pattern).contains(exception_code(context, e))) {
-                            caught[i].merge(path);
-                            return;
-                        }
+                        const auto& arm = attempt.handlers[i];
+                        bool hit = false;
+                        arm.for_each_pattern([&](auto pattern) { hit |= exception_pattern(context, file, pattern).contains(exception_code(context, e)); });
+                        if (!hit) continue;
+                        caught[i].merge(path);
+                        if (!arm.guard) return;
                     }
                     if (unwind) unwind(e, path);
                 }, absent);
                 moved.merge(failed);
                 for (std::size_t i = 0; i < caught.size(); ++i) {
-                    visit(attempt.handlers[i].body, use::value, caught[i], unwind, absent);
+                    const auto& arm = attempt.handlers[i];
+                    if (arm.guard) {
+                        visit(*arm.guard, use::value, caught[i], unwind, absent);
+                        for (std::size_t next = i + 1; next < caught.size(); ++next) {
+                            if (caught[next].reachable) caught[next].merge(caught[i]);
+                        }
+                    }
+                    visit(arm.body, use::value, caught[i], unwind, absent);
                     moved.merge(caught[i]);
                 }
             }

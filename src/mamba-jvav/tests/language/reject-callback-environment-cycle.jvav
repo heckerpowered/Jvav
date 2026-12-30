@@ -1,0 +1,7 @@
+fun repeat(x: int): int {
+    var f = { -> x }
+    val prior = f
+    f = { -> prior() }
+    return f()
+}
+fun main(): int = repeat(42)

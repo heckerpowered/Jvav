@@ -1,0 +1,112 @@
+import std.collections
+import std.text
+
+// Resolve instruction operands in the defining method before any frame is
+// copied. Numeric operands then keep the meaning they had in the source.
+private fun vm_method.decode_sequence(module: vm_module, source: bytecode_operation, output: mut vector<vm_step>) {
+    val sequence = vm_sequence(module, this, source)
+    sequence.check()
+    if (sequence.max_stack > this.raw_stack) this.raw_stack = sequence.max_stack
+    if (sequence.jvm && sequence.local_count > this.raw_slots) this.raw_slots = sequence.local_count
+    val label_base = this.labels
+    this.labels += sequence.operations.size()
+    val temporary = vector<usize>()
+    for (var i: usize = 0; i < sequence.operations.size(); i += 1) {
+        val step = sequence.operations[i]
+        val item = step.decoded!!
+        val name = item.name
+        if (name == "label") {
+            output.push_back(vm_step(vm_op.label, "", label_base + i))
+            continue
+        }
+        if (item.scratch) {
+            val offset = item.low
+            while (temporary.size() <= offset) temporary.push_back(usize.max_value)
+            if (temporary[offset] == usize.max_value) temporary[offset] = this.local(item.t == "ref" ? "@object" : item.t)
+            item.logical = temporary[offset]
+        }
+        if (name == "invokestatic" || name == "call" || name == "calli" || name == "jmp") {
+            val target = module.methods[item.index]
+            if (!target.symbol!!.declaration.preconditions.empty()) throw vm_error.precondition
+            if (name == "invokestatic" || (name == "call" && item.extra == 0)) {
+                output.push_back(vm_step(vm_op.call, target.result, item.index))
+                continue
+            }
+        }
+        if (name == "jmp" || name == "tail." || name.starts_with("leave")) {
+            if (this.symbol!!.declaration.forced_inline) throw vm_error.unsupported
+            this.transfers_frame = true
+        }
+        if (item.source.returns_to_caller() && name != "jmp") output.push_back(vm_step(vm_op.ret, this.result))
+        else {
+            step.index = label_base
+            output.push_back(step)
+        }
+    }
+}
+
+fun vm_method.bind_instructions(module: vm_module) {
+    val result = vector<vm_step>()
+    for (step in this.steps) {
+        if (step.raw.has_value) this.decode_sequence(module, step.raw!!, result)
+        else result.push_back(step)
+    }
+    this.steps = result
+}
+
+// Pop parameters in reverse order. Every return transfers to one common
+// continuation, leaving any result and the caller's pending operands intact.
+private fun vm_method.expand(callee: vm_method, output: mut vector<vm_step>) {
+    val base = this.types.size()
+    val labels = this.labels
+    this.labels += callee.labels
+    val done = this.label()
+    for (t in callee.types) this.types.push_back(t)
+    var param = callee.arity
+    while (param != 0) {
+        param -= 1
+        output.push_back(vm_step(vm_op.store, callee.types[param], base + param))
+    }
+    for (step in callee.steps) {
+        val kind = step.kind
+        if (kind == vm_op.ret) output.push_back(vm_step(vm_op.jump, "", done))
+        else if (kind == vm_op.load || kind == vm_op.store) output.push_back(vm_step(kind, step.t, base + step.index))
+        else if (kind == vm_op.label || kind == vm_op.jump || kind == vm_op.on_true || kind == vm_op.on_false) {
+            output.push_back(vm_step(kind, "", labels + step.index))
+        } else if (kind == vm_op.instruction) {
+            val copy = vm_step(kind, "", labels + step.index)
+            copy.decoded = step.decoded
+            copy.frame = step.frame == usize.max_value ? base : base + step.frame
+            output.push_back(copy)
+        } else output.push_back(step)
+    }
+    output.push_back(vm_step(vm_op.label, "", done))
+}
+
+fun vm_method.expand_calls(module: vm_module) {
+    if (this.expanded) return
+    this.expanding = true
+    val result = vector<vm_step>()
+    for (step in this.steps) {
+        if (step.kind == vm_op.call) {
+            val callee = module.methods[step.index]
+            if (callee.symbol.has_value && callee.symbol!!.declaration.inline_requested && !callee.transfers_frame) {
+                val required = callee.symbol!!.declaration.forced_inline
+                if (callee.expanding && required) throw vm_error.recursive_inline
+                if (!callee.expanding) {
+                    callee.expand_calls(module)
+                    if (required || (result.size() + callee.steps.size() < 8000 && this.types.size() + callee.types.size() < 16384)) {
+                        if (result.size() + callee.steps.size() > 262144 || this.types.size() + callee.types.size() >= 65535) throw vm_error.limit
+                        if (callee.raw_stack > this.raw_stack) this.raw_stack = callee.raw_stack
+                        this.expand(callee, result)
+                        continue
+                    }
+                }
+            }
+        }
+        result.push_back(step)
+    }
+    this.steps = result
+    this.expanding = false
+    this.expanded = true
+}

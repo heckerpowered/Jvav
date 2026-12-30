@@ -1,0 +1,40 @@
+import std.collections
+import std.text
+
+// Portable VM targets have no native address space. Check the
+// element under every dynamic array or optional before erasing the type.
+fun vm_module.check_storage(t: string) {
+    if (t.empty() || t == "void" || t == "never" || t == "null" || t.starts_with("@")) return
+    if (optional_type(t)) {
+        this.check_storage(optional_element(t))
+        return
+    }
+    if (array_type(t)) {
+        if (this.target != "wasm" && !t.ends_with("[]")) throw vm_error.native_storage
+        this.check_storage(array_element(t))
+        return
+    }
+    if (t == "object") throw vm_error.native_storage
+    if (this.target == "wasm") return
+    if (pointer_type(t) || (text_type(t) && t != "string")) throw vm_error.native_storage
+    if (callable(t) && this.program.signature(t).native) throw vm_error.native_storage
+    val record = this.program.record(t)
+    if (record.has_value && record!!.declaration.kind != record_kind.enumeration) throw vm_error.native_storage
+}
+
+fun vm_builder.check_function_value(node: expression) {
+    if (this.wasm || node.binding != reference_kind.function_value) return
+    if (!this.program.functions[node.symbol].declaration.lambda) throw vm_error.native_storage
+}
+
+fun vm_module.check_signature(symbol: function_symbol) {
+    val fn = symbol.declaration
+    val specialized = fn.linkage.starts_with(".specialization.")
+    if (fn.constant_time_function && !specialized) throw vm_error.native_storage
+    this.check_storage(symbol.result_type)
+    for (var i: usize = 0; i < fn.parameters.size(); i += 1) {
+        val param = fn.parameters[i]
+        if (this.target != "wasm" && !param.forwards && (param.borrowed || param.by_reference || param.writable)) throw vm_error.native_storage
+        this.check_storage(symbol.locals[i].value_type)
+    }
+}

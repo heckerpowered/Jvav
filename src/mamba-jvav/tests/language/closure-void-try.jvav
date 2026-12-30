@@ -1,0 +1,10 @@
+enum Failure { bad }
+var n = 21
+fun apply(f: () -> void) { f() }
+fun fail() { throw Failure.bad }
+fun add() { n += 21 }
+
+fun main(): int {
+    apply { try { fail() } catch { add() } }
+    return n
+}

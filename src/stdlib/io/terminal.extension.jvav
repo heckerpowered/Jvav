@@ -14,3 +14,10 @@ unsafe inline fun print_value_nolock<Output, styled_text>(channel: value Output,
     else if constexpr (is_same<Output, string_output*>() || is_same<Output, string_stream*>()) return print_value_nolock(channel, string_view(item.text))
     else return print_value_nolock(channel, item.text)
 }
+
+unsafe forceinline fun __format_text<styled_text>(output: string_output*, item: view styled_text): bool
+    unsafe requires __exclusive(output) {
+    return __format_text(output, string_view(item.text))
+}
+
+inline fun format<styled_text>(item: styled_text): string = item.text

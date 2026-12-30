@@ -5,6 +5,7 @@ import std.io.filesystem
 import std.memory
 import std.memory.buffer
 import std.testing
+import std.text
 import std.utility.uuid
 
 private fun scratch_name(): string = "fs-" + uuid_v4().to_string()
@@ -54,6 +55,30 @@ fun lexical_normalization_preserves_roots_and_unmatched_parents() {
 #endif
 }
 
+private fun sliced_path(value: string_view): path = path(value.slice(1, value.size() - 1))
+
+[test]
+fun paths_keep_their_text_after_the_source_changes() {
+    var source = "assets/" + "图".repeat(22) + ".tar.gz"
+    val owned = path(source)
+    val borrowed = sliced_path("!" + source + "?")
+    source = "elsewhere"
+    assert_true(owned.text == borrowed.text)
+    assert_true(owned.stem == "图".repeat(22) + ".tar")
+    assert_true(borrowed.parent_text == "assets")
+
+    var name = "新" + owned.name
+    val changed = owned.with_name(name)
+    name = "other"
+    assert_true(changed.name == "新" + borrowed.name)
+    assert_true(changed.extension == ".gz")
+    val invalid = path("bad\0name.txt")
+    try {
+        discard owned.with_name(invalid.name)
+        fail()
+    } catch (path_error.invalid_component) {}
+}
+
 [test]
 fun long_path_normalization_keeps_utf8_component_boundaries() {
     var text = ""
@@ -63,6 +88,24 @@ fun long_path_normalization_keeps_utf8_component_boundaries() {
     assert_true(child.parent_text == parent.text)
     assert_true(child.stem == "猫.tar" && child.extension == ".gz")
     assert_true(child.relative_to(parent).text == "猫.tar.gz")
+}
+
+[test]
+fun file_text_checks_the_entire_input_and_preserves_zeros() {
+    val name = scratch_name()
+    val expected = "a\0猫☃".repeat(4096)
+    file.write_text(name, expected)
+    val first = path(name).read_text()
+    val invalid: byte[2] = { 0xf0, 0x90 }
+    file.append_bytes(name, span<view byte>(invalid))
+    try {
+        discard file.read_text(name)
+        fail()
+    } catch (file_error.invalid_encoding) {}
+    file.write_text(name, "")
+    assert_true(file.read_text(name) == "")
+    assert_true(file.remove_if_exists(name))
+    assert_true(first == expected)
 }
 
 [test]

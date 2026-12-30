@@ -1,0 +1,25 @@
+struct Pair(val left: int, val right: int)
+struct Row(val pair: Pair, val offset: int)
+
+constexpr fun score(row: Row): int = match (row) {
+    val [pair: (a, b)] if a > b -> a - b
+    val ((x, y), extra) -> x + y + extra
+}
+
+constexpr fun total(row: Row): int {
+    val [offset, pair: (a, _)] = row
+    var (_, last) = row
+    last += a
+    return last + row.pair.right + offset
+}
+
+constexpr val sample = Row(Pair(20, 20), 1)
+constexpr val first = score(sample)
+constexpr val second = total(sample)
+constexpr {
+    assert(first == 41)
+    assert(second == 42)
+    assert(score(Row(Pair(43, 1), 9)) == 42)
+}
+
+fun main(): int = score(sample) + second - first

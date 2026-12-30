@@ -1,0 +1,99 @@
+// jvav:target desktop
+namespace std.system.desktop
+
+import std.collections
+import std.system.desktop.detail
+import std.system.hardware
+import std.time
+
+enum desktop_error { unavailable, query_failed, invalid_argument }
+struct resolution(val width: uint32, val height: uint32)
+
+/** Pixel dimensions and refresh rate in Hz. A null value means unknown.
+ * A connector without a current mode may still report a preferred mode. */
+struct display(val id: string, val primary: bool?, val pixels: resolution?, val preferred: resolution?, val refresh_rate: double?) {
+    static fun displays(): vector<display> = screens()
+    static fun watch(): display_watch = display_watch()
+}
+
+private fun same_mode(a: resolution?, b: resolution?): bool {
+    if (a == null) return b == null
+    if (b == null) return false
+    return a.width == b.width && a.height == b.height
+}
+private fun unchanged(a: display, b: display): bool {
+    if (a.id != b.id || !same_mode(a.pixels, b.pixels) || !same_mode(a.preferred, b.preferred)) return false
+    if (a.primary == null ? b.primary != null : b.primary == null || a.primary!! != b.primary!!) return false
+    return a.refresh_rate == null ? b.refresh_rate == null : b.refresh_rate != null && a.refresh_rate!! == b.refresh_rate!!
+}
+
+class display_watch {
+    private var previous: vector<display> = display.displays()
+    /** Re-enumerate on demand. The order of OS results is immaterial. */
+    fun poll(): bool {
+        val next = display.displays()
+        var changed = this.previous.size() != next.size()
+        for (item in next) {
+            var found = false
+            for (prior in this.previous) if (unchanged(item, prior)) found = true
+            if (!found) changed = true
+        }
+        this.previous = next
+        return changed
+    }
+}
+
+/** External power and charge percentage in 0..100. Desktop computers
+ * and hosts without a readable battery return a null percentage. */
+struct power_status(val connected: bool?, val battery_percent: int?)
+enum power_source { host }
+constexpr val power = power_source.host
+fun power_source.status(): power_status = supply()
+val power_source.connected: bool? = supply().connected
+fun power_source.inhibit_sleep(reason: string_view): sleep_inhibitor = sleep_inhibitor(reason)
+
+/** Prevent idle system sleep while retained. Manual sleep remains possible. */
+class sleep_inhibitor {
+    private val request: uintptr
+    sleep_inhibitor(reason: string_view) {
+        if (reason.empty()) throw desktop_error.invalid_argument
+        for (var i: usize = 0; i < reason.size(); i += 1) if (reason[i] == 0) throw desktop_error.invalid_argument
+        this.request = inhibit(reason)
+    }
+    ~sleep_inhibitor() { release_request(this.request) }
+}
+
+struct clock_change(val adjustment: duration, val suspended: duration, val offset_changed: bool)
+struct clock_sample(val wall: timestamp, val elapsed: duration, val awake: duration, val offset: int)
+
+/** Compare real time with uptime and awake time. Sampling jitter is included.
+ * Changes in local UTC offset include daylight saving transitions. */
+class clock_watch {
+    private var previous: clock_sample = sample_clocks()
+    fun poll(): clock_change {
+        val next = sample_clocks()
+        val old = this.previous
+        val elapsed = next.elapsed - old.elapsed
+        val gap = elapsed - (next.awake - old.awake)
+        val adjustment = (next.wall - old.wall) - elapsed
+        this.previous = next
+        return clock_change(adjustment, gap.nanoseconds < 0 ? nanoseconds(0) : gap, next.offset != old.offset)
+    }
+}
+
+/** A caller-defined available-memory threshold in bytes. */
+class memory_watch {
+    val threshold: uint64
+    private var low: bool
+    memory_watch(threshold: uint64) {
+        this.threshold = threshold
+        this.low = system_memory.statistics().available < threshold
+    }
+    /** True on entering low memory, false on recovery, null if unchanged. */
+    fun poll(): bool? {
+        val next = system_memory.statistics().available < this.threshold
+        if (this.low == next) return null
+        this.low = next
+        return next
+    }
+}

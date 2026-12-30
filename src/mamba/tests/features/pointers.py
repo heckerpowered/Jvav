@@ -263,3 +263,39 @@ fun bad() {
 """, "initialized")
     reject("fun take(p: int*): int = move p[0]", "owning local")
     reject("fun take(p: view int*): int = unsafe move p[0]", "owning local")
+
+    run(r"""
+var drops = 0
+var order_ok = true
+class borrowed_item(var value: int) {
+    ~borrowed_item() {
+        if (this.value >= 0) {
+            if (this.value != 256 - drops) order_ok = false
+            drops += 1
+        }
+    }
+}
+enum borrow_failure { stop }
+
+fun keep_fields(fail: bool): int {
+    var current = borrowed_item(0)
+    val first = &current.value
+    for (var i = 0; i <= 256; i += 1) {
+        val p = &current.value
+        val again = &current.value
+        if (p != again || *p != i) return 1
+        current = borrowed_item(i == 256 ? -1 : i + 1)
+        if (*first != 0 || *p != i || drops != 0) return 2
+    }
+    if (fail) throw borrow_failure.stop
+    return 0
+}
+
+fun main(): int {
+    if (keep_fields(false) != 0 || !order_ok || drops != 257) return 3
+    drops = 0
+    try { discard keep_fields(true); return 4 } catch (borrow_failure.stop) {}
+    if (!order_ok || drops != 257) return 5
+    return 0
+}
+""")

@@ -23,7 +23,7 @@ fun machine_function.emit_frame_start(name: string) {
     val clone = this.symbol.producer ? "@.clone." + name : "0"
     val managed = this.program.managed(this.symbol.element_type)
     val cleanup = managed ? "@.cleanup.result." + name : "0"
-    this.out.println("call handle std.detail.native.frame_start ", frame_id(this.symbol.frame), " @.resume.", name, " ", args, " ", clone, " @.drop.args.", name, " ", cleanup)
+    this.out.println("call handle std.detail.native.frame_start ", frame_id(this.symbol.frame), " @.resume.", name + " " + args + " " + clone + " @.drop.args." + name + " " + cleanup)
     this.out.println("return handle")
     this.out.println("end")
     if (managed) {

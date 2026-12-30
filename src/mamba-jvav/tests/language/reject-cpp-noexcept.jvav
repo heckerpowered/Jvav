@@ -1,0 +1,2 @@
+import cpp <vector>
+noexcept fun demo() { val v = vector<int>() }

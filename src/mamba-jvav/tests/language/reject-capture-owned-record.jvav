@@ -1,0 +1,3 @@
+struct Handle(val n: int) { ~Handle() {} }
+fun make(h: Handle): () -> int = { h.n }
+fun main() = make(Handle(42))()

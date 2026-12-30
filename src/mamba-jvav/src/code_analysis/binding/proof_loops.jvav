@@ -1,0 +1,94 @@
+// Counted loops admit a closed form when each iteration updates just
+// one accumulator by a nonnegative term. Both the induction variable
+// and every intermediate sum must stay within their machine ranges.
+class proof_series(val first: proof_number, val step: proof_number) {
+    fun count(limit: proof_number): proof_number {
+        if (first.compare(limit) >= 0) return proof_signed(0)
+        return limit.minus(first).plus(step.previous()).divide(step)
+    }
+
+    fun sum(count: proof_number, square: bool): proof_number {
+        val pairs = count.times(count.previous()).divide(proof_signed(2))
+        if (!square) return first.times(count).plus(step.times(pairs))
+        val squares = pairs.times(count.plus(count).previous()).divide(proof_signed(3))
+        val cross = first.times(step).times(pairs)
+        return first.times(first).times(count).plus(cross).plus(cross).plus(step.times(step).times(squares))
+    }
+}
+
+private fun expression.loop_index(slot: usize): bool = this.binding == reference_kind.local && this.symbol == slot
+
+private fun statement.loop_update(): expression? {
+    val form = this.form
+    if (form is statement_form.block && form.statements.size() == 1) return form.statements[0].loop_update()
+    if (form is statement_form.evaluate) return form.value
+    return null
+}
+
+private fun proof_state.sum_loop(slot: usize, start: expression, bound: expression, closed: bool, stride: proof_number, body: statement, range: bool): bool {
+    val update = body.loop_update()
+    if (!update.has_value || stride.sign <= 0) return false
+    val assignment = update!!.form
+    if (assignment !is expression_form.assignment || assignment.target.binding != reference_kind.local || assignment.target.symbol == slot) return false
+    val total = assignment.target
+    if (bound.loop_index(slot) || bound.loop_index(total.symbol) || !(bound.form is expression_form.literal || bound.binding == reference_kind.local)) return false
+    val initial = this.evaluate(start)
+    if (!initial.exact || initial.low.sign < 0) return false
+    val stop = this.evaluate(bound)
+    val series = proof_series(initial.low, stride)
+    val fewest = series.count(closed ? stop.low.next() : stop.low)
+    val most = series.count(closed ? stop.high.next() : stop.high)
+    if (most.sign == 0) return true
+    val after = initial.low.plus(stride.times(most))
+    val index = proof_domain(this.run.symbol.locals[slot].value_type)
+    if (!range && index.high.compare(after) < 0) return false
+    var op = update!!.anchor.kind
+    var term = assignment.value
+    val rhs = term.form
+    if (op == token_kind.equals && rhs is expression_form.binary && rhs.left.loop_index(total.symbol)) {
+        op = term.anchor.kind
+        term = rhs.right
+    }
+    op = compound_operator(op)
+    if (op != token_kind.plus && op != token_kind.minus) return false
+    var low = proof_signed(0)
+    var high = proof_signed(0)
+    val product = term.form
+    if (term.loop_index(slot)) {
+        low = series.sum(fewest, false)
+        high = series.sum(most, false)
+    } else if (product is expression_form.binary && term.anchor.kind == token_kind.star && product.left.loop_index(slot) && product.right.loop_index(slot)) {
+        val last = after.minus(stride)
+        if (last.times(last).compare(proof_domain(term.constant_type()).high) > 0) return false
+        low = series.sum(fewest, true)
+        high = series.sum(most, true)
+    } else if (term.form is expression_form.literal && integer_type(term.result_type)) {
+        val k = this.evaluate(term)
+        if (!k.exact || k.low.sign < 0) return false
+        low = k.low.times(fewest)
+        high = k.high.times(most)
+    } else return false
+    val before = this.read(total.symbol, total.result_type)
+    val sum = op == token_kind.plus ? proof_value(before.low.plus(low), before.high.plus(high)) : proof_value(before.low.minus(high), before.high.minus(low))
+    if (!proof_domain(total.result_type).contains(sum)) return false
+    this.write(total.symbol, sum)
+    return true
+}
+
+fun proof_state.counted_loop(node: statement): bool {
+    val loop = node.form
+    if (loop is statement_form.range_loop) return this.sum_loop(node.local_slot, loop.first, loop.limit, loop.closed, proof_signed(1), loop.body, true)
+    if (loop !is statement_form.for_loop) return false
+    val initializer = loop.initializer.form
+    val test = loop.condition.form
+    val update = loop.update.form
+    if (initializer !is statement_form.variable || test !is expression_form.binary || update !is expression_form.assignment) return false
+    val slot = loop.initializer.local_slot
+    if (!test.left.loop_index(slot) || !update.target.loop_index(slot) || loop.update.anchor.kind != token_kind.plus_equals) return false
+    val op = loop.condition.anchor.kind
+    if (op != token_kind.less && op != token_kind.less_equals) return false
+    if (update.value.form !is expression_form.literal || !integer_type(update.value.result_type)) return false
+    val step = this.evaluate(update.value)
+    if (!step.exact) return false
+    return this.sum_loop(slot, initializer.initializer, test.right, op == token_kind.less_equals, step.low, loop.body, false)
+}

@@ -1,0 +1,262 @@
+import std.collections
+import std.text
+
+class wasm_function(val result: usize) {
+    val inputs = vector<usize>()
+    val locals = vector<usize>()
+    val out = vm_bytes()
+
+    fun write_type(types: vm_bytes) {
+        types.u8(0x60)
+        types.uleb(inputs.size())
+        for (t in inputs) types.u8(t)
+        types.u8(result == 0x40 ? 0 : 1)
+        if (result != 0x40) types.u8(result)
+    }
+
+    fun write_body(bodies: vm_bytes) {
+        val groups = vm_bytes()
+        var count: usize = 0
+        var first: usize = 0
+        while (first < locals.size()) {
+            var last = first + 1
+            while (last < locals.size() && locals[last] == locals[first]) last += 1
+            groups.uleb(last - first)
+            groups.u8(locals[first])
+            count += 1
+            first = last
+        }
+        val body = vm_bytes()
+        body.uleb(count)
+        body.append(groups)
+        body.append(out)
+        body.u8(0x0b)
+        bodies.blob(body)
+    }
+}
+
+fun wasm_signature(method: vm_method): wasm_function {
+    val fn = wasm_function(wasm_type(method.result))
+    for (var i: usize = 0; i < method.arity; i += 1) fn.inputs.push_back(wasm_type(method.types[i]))
+    return fn
+}
+
+private fun wasm_import(method: vm_method): bool = method.symbol.has_value && method.symbol!!.declaration.external
+
+// A user declaration named sqrt is still an ordinary host import.
+fun wasm_math(method: vm_method): usize {
+    if (!wasm_import(method)) return 0
+    val source = method.symbol!!.declaration.source
+    if (!source.library_module || source.scope != "std.math") return 0
+    if (method.name == "ceil") return 0x9b
+    if (method.name == "floor") return 0x9c
+    if (method.name == "trunc") return 0x9d
+    if (method.name == "sqrt") return 0x9f
+    if (method.name == "copysign") return 0xa6
+    return 0
+}
+
+// Library overloads and unused externs must not introduce host dependencies.
+// Compute the reachable graph before assigning Wasm function indices, which
+// are dense and put all imported functions before definitions.
+class wasm_program(val module: vm_module) {
+    val ids = vector<usize>()
+    val reachable = vector<usize>()
+    val imports = vector<usize>()
+    val definitions = vector<usize>()
+    val types = vm_bytes()
+    val bodies = vm_bytes()
+    val helpers = vm_bytes()
+    val helper_ids = hash_map<string, usize>()
+    val data = vm_bytes()
+    val strings = hash_map<string, usize>()
+    val static_storage = vector<usize>()
+    mut var data_start: usize = 8
+    mut var memory = false
+    mut var heap = false
+
+    private fun include(id: usize) {
+        while (ids.size() <= id) ids.push_back(usize.max_value)
+        if (ids[id] != usize.max_value) return
+        ids[id] = 0
+        reachable.push_back(id)
+    }
+
+    // A parameterless throwing entry point supplies its own exception slot.
+    // All other throwing functions keep the managed status-array ABI.
+    private fun main_wrapper(id: usize, result: string) {
+        val code = vm_method("main", result, true)
+        val status = code.local("int[]")
+        code.emit(vm_op.number, "int", 1)
+        code.emit(vm_op.new_array, "int")
+        code.store(status)
+        code.load(status)
+        code.emit(vm_op.call, result, id)
+        val value = code.save(result)
+        code.load(status)
+        code.emit(vm_op.number, "int")
+        code.emit(vm_op.element, "int")
+        val done = code.label()
+        code.branch(code.save("int"), done, false)
+        code.emit(vm_op.trap)
+        code.mark(done)
+        code.finish(value)
+        module.methods.push_back(code)
+    }
+
+    private fun prepare() {
+        val count = module.methods.size()
+        for (var i: usize = 0; i < count; i += 1) {
+            val method = module.methods[i]
+            if (method.name == "main" && method.output_error == 0 && !wasm_import(method)) this.main_wrapper(i, method.result)
+        }
+        for (method in module.methods) ids.push_back(usize.max_value)
+        for (var i: usize = 0; i < module.methods.size(); i += 1) {
+            if (module.methods[i].exposed || i == module.initializer) this.include(i)
+        }
+        for (var i: usize = 0; i < reachable.size(); i += 1) {
+            val method = module.methods[reachable[i]]
+            if (wasm_import(method)) continue
+            if (method.symbol.has_value) {
+                val symbol = method.symbol!!
+                if (symbol.declaration.native_body || symbol.frame != frame_kind.ordinary) throw vm_error.unsupported
+                vm_builder(module, method, symbol).lower()
+            }
+            method.fold_transfers()
+            for (item in method.steps) {
+                if (item.kind == vm_op.call) this.include(item.index)
+                if (item.kind == vm_op.instruction) throw vm_error.unsupported
+            }
+        }
+        for (var i: usize = 0; i < ids.size(); i += 1) {
+            if (ids[i] == usize.max_value || wasm_math(module.methods[i]) != 0) continue
+            if (wasm_import(module.methods[i])) imports.push_back(i)
+            else definitions.push_back(i)
+        }
+        var next: usize = 0
+        for (i in imports) {
+            ids[i] = next
+            next += 1
+            wasm_signature(module.methods[i]).write_type(types)
+        }
+        for (i in definitions) {
+            ids[i] = next
+            next += 1
+            wasm_signature(module.methods[i]).write_type(types)
+        }
+        for (t in module.globals) static_storage.push_back(0)
+        // Reserve zero-initialized storage below the data segment. Even a
+        // large freestanding page pool needs no literal zero bytes in the file.
+        for (id in definitions) {
+            for (item in module.methods[id].steps) {
+                if (item.kind != vm_op.get_static && item.kind != vm_op.put_static && item.kind != vm_op.global_address) continue
+                if (static_storage[item.index] != 0) continue
+                val bytes = wasm_bytes_of(module.program, module.globals[item.index])
+                if (bytes > 0x7fff0000 - data_start) throw vm_error.limit
+                static_storage[item.index] = data_start
+                data_start += aligned_size(bytes == 0 ? 1 : bytes, 8)
+                memory = true
+            }
+        }
+        for (id in definitions) wasm_body(this, module.methods[id]).finish().write_body(bodies)
+    }
+
+    private fun functions(file: vm_bytes) {
+        val signatures = vm_bytes()
+        val count = definitions.size() + helper_ids.size()
+        signatures.uleb(imports.size() + count)
+        signatures.append(types)
+        file.section(1, signatures)
+        if (!imports.empty()) {
+            val entries = vm_bytes()
+            entries.uleb(imports.size())
+            for (i in imports) {
+                entries.name("env")
+                entries.name(module.methods[i].name)
+                entries.op(0, ids[i])
+            }
+            file.section(2, entries)
+        }
+        val functions = vm_bytes()
+        functions.uleb(count)
+        for (var i: usize = 0; i < count; i += 1) functions.uleb(imports.size() + i)
+        file.section(3, functions)
+    }
+
+    private fun storage(file: vm_bytes) {
+        val top = data_start + data.size
+        if (top > 0x7fff0000) throw vm_error.limit
+        if (memory) {
+            val pages = vm_bytes()
+            pages.u8(1)
+            pages.u8(1)
+            pages.uleb((top + 65535) >> 16)
+            pages.uleb(32767)
+            file.section(5, pages)
+        }
+        if (!heap) return
+        val globals = vm_bytes()
+        globals.u8(1)
+        globals.u8(0x7f)
+        globals.u8(1)
+        globals.literal(top)
+        globals.u8(0x0b)
+        file.section(6, globals)
+    }
+
+    private fun exports(file: vm_bytes) {
+        val entries = vm_bytes()
+        var count: usize = 0
+        var memory_name = "memory"
+        val seen = hash_map<string, usize>()
+        for (i in definitions) {
+            val method = module.methods[i]
+            if (!method.exposed) continue
+            if (seen.contains(method.name)) throw vm_error.invalid_name
+            seen[method.name] = i
+            if (method.name == "memory") memory_name = "$memory"
+            entries.name(method.name)
+            entries.op(0, ids[i])
+            count += 1
+        }
+        if (memory) {
+            entries.name(memory_name)
+            entries.op(2, 0)
+            count += 1
+        }
+        val names = vm_bytes()
+        names.uleb(count)
+        names.append(entries)
+        file.section(7, names)
+        if (module.initializer != usize.max_value) {
+            val start = vm_bytes()
+            start.uleb(ids[module.initializer])
+            file.section(8, start)
+        }
+    }
+
+    fun finish(): byte[] {
+        this.prepare()
+        val file = vm_bytes()
+        file.u32(0x6d736100)
+        file.u32(1)
+        this.functions(file)
+        this.storage(file)
+        this.exports(file)
+        val code = vm_bytes()
+        code.uleb(definitions.size() + helper_ids.size())
+        code.append(bodies)
+        code.append(helpers)
+        file.section(10, code)
+        if (data.size != 0) {
+            val segment = vm_bytes()
+            segment.u8(1)
+            segment.u8(0)
+            segment.literal(data_start)
+            segment.u8(0x0b)
+            segment.blob(data)
+            file.section(11, segment)
+        }
+        return file.finish()
+    }
+}

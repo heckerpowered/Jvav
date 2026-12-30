@@ -41,8 +41,20 @@ class function_effects {
     mut var impure = false
     mut var calls_abstract = false
     val reads = vector<field_read>()
+    val written_arguments = vector<usize>()
     mut var invokes_argument = false
     mut var copies_object = false
+
+    fun write_input(input: usize): bool {
+        if (input == usize.max_value) {
+            if (writes_receiver) return false
+            writes_receiver = true
+            return true
+        }
+        for (slot in written_arguments) if (input == slot) return false
+        written_arguments.push_back(input)
+        return true
+    }
 
     fun read_field(input: usize, owner: string, index: usize): bool {
         for (item in reads) if (item.input == input && item.index == index && item.owner == owner) return false
@@ -58,9 +70,17 @@ class function_effects {
         if (other.copies_object && !copies_object) { copies_object = true; changed = true }
         if (edge.forwards_receiver && other.calls_abstract && !calls_abstract) { calls_abstract = true; changed = true }
         if (!edge.forwards_receiver) return changed
-        if (other.writes_receiver && !writes_receiver) {
+        // A generic can forward this to a parameter, which then calls a
+        // mutating method. Map the write back through each call just as for reads.
+        if (other.writes_receiver) {
             val slot = edge.call.has_value ? edge.call!!.forwarded_slot(usize.max_value, edge.parameters) : usize.max_value
-            if (slot.has_value && slot!! == usize.max_value) { writes_receiver = true; changed = true }
+            if (slot.has_value && this.write_input(slot!!)) changed = true
+        }
+        val writes = other.written_arguments.size()
+        for (var i: usize = 0; i < writes; i += 1) {
+            val input = other.written_arguments[i]
+            val slot = edge.call.has_value ? edge.call!!.forwarded_slot(input, edge.parameters) : input
+            if (slot.has_value && this.write_input(slot!!)) changed = true
         }
         val count = other.reads.size()
         for (var i: usize = 0; i < count; i += 1) {
@@ -82,7 +102,9 @@ class callback_link(val caller: error_effect, val target: function_effects, val 
 class view_call(val source: source_file, val site: token, val target: function_effects, val getter: bool)
 
 fun binder.mark_receiver_write(input: expression) {
-    if (!this.inactive && !this.probing && input.binding == reference_kind.receiver) this.symbol.behavior.writes_receiver = true
+    if (this.inactive || this.probing) return
+    val slot = input.input_slot(this.fn.parameters.size())
+    if (slot.has_value) discard this.symbol.behavior.write_input(slot!!)
 }
 
 fun binder.forwards_receiver(input: expression): bool {
@@ -113,7 +135,7 @@ fun binder.record_call(node: expression, target: function_symbol, args: vector<e
         val method = form is expression_form.call ? form.callee.form : form
         if (method is expression_form.member) {
             val receiver = method.receiver
-            val read_only = array_type(fn.owner) ? this.from_view(receiver) : receiver.is_location() && !this.writable(receiver)
+            val read_only = this.read_only_receiver(receiver, fn.owner)
             if (read_only) this.program.view_calls.push_back(view_call(this.fn.source, node.anchor, behavior, fn.getter))
         }
     }

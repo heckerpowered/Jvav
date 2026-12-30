@@ -1,0 +1,7 @@
+fun store(p: int*) {}
+
+fun main(): int {
+    var value = 42
+    store(&value)
+    return value
+}

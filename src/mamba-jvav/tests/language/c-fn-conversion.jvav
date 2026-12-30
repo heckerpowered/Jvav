@@ -1,0 +1,8 @@
+using code = extern "C" (int) -> int
+using op = (int) -> int
+fun inc(x: int): int = x + 1
+fun apply(f: op): int = f(41)
+fun main(): int {
+    val fn: code = inc
+    return apply(fn)
+}

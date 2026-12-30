@@ -1,0 +1,6 @@
+enum Failure { bad }
+fun fail(): int { throw Failure.bad }
+val present: int? = 21
+val other = try fail() catch (Failure.bad) { 21 }
+val sum = present!! + other
+fun main(): int = sum

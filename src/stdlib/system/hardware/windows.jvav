@@ -1,0 +1,95 @@
+// jvav:target windows
+namespace std.system.hardware.detail
+
+import std.collections
+import std.system.hardware
+import std.system.windows
+import std.system.windows.sysinfoapi
+import std.system.windows.processthreadsapi
+import std.system.windows.winbase
+import std.system.windows.winreg
+import std.memory
+import std.memory.buffer
+import std.math.bit
+import std.text.encoding
+
+fun cpu_name(): string {
+    val path = encode_utf16("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0\0")
+    val key = encode_utf16("ProcessorNameString\0")
+    val data = byte[](1024)
+    var size: uint32 = 1024
+    unsafe {
+        if (RegGetValueW(0xffffffff80000002, path.bytes.data as view void* as view char16*, key.bytes.data as view void* as view char16*, 2, null, data.writable.data as void*, &size) != 0 || size < 2) throw hardware_error.query_failed
+    }
+    return decode_utf16(data.bytes.subspan(0, size as usize - 2))
+}
+
+fun logical_count(): uint32 = unsafe GetActiveProcessorCount(0xffff)
+fun feature_available(feature: cpu_feature): bool {
+    var flag: uint32 = 10
+    if (feature == cpu_feature.avx) flag = 39
+    if (feature == cpu_feature.avx2) flag = 40
+    if (feature == cpu_feature.neon) flag = 19
+    if (feature == cpu_feature.aes) flag = 30
+    if (feature == cpu_feature.crc32) flag = 31
+    return unsafe IsProcessorFeaturePresent(flag) != 0
+}
+
+class topology {
+    val cores = vector<cpu_core>()
+    val caches = vector<cpu_cache>()
+    val nodes = vector<numa_node>()
+    topology(kind: uint32) {
+        var n: uint32 = 0
+        unsafe { discard GetLogicalProcessorInformationEx(kind, null, &n) }
+        if (n == 0) throw hardware_error.query_failed
+        val data = byte[](n as usize)
+        unsafe {
+            if (GetLogicalProcessorInformationEx(kind, data.writable.data as void*, &n) == 0) throw hardware_error.query_failed
+            var i: usize = 0
+            while (i < n as usize) {
+                val p = data.bytes.data + i
+                if (n as usize - i < 12) throw hardware_error.query_failed
+                val length = read_unaligned<uint32>(p + 4) as usize
+                if (length < 12 || length > n as usize - i) throw hardware_error.query_failed
+                if (kind == 0 && length >= 48) {
+                    val count = read_unaligned<uint16>(p + 30) as usize
+                    if (count > (length - 32) / 16) throw hardware_error.query_failed
+                    var threads: uint32 = 0
+                    for (var j: usize = 0; j < count; j += 1) threads += popcount(read_unaligned<uint64>(p + 32 + j * 16)) as uint32
+                    this.cores.push_back(cpu_core(p[9] > 0 ? core_kind.performance : core_kind.general, threads))
+                }
+                if (kind == 1) this.nodes.push_back(numa_node(read_unaligned<uint32>(p + 8)))
+                if (kind == 2 && length >= 20) {
+                    val t = read_unaligned<uint32>(p + 16)
+                    val k = t == 0 ? cache_kind.unified : (t == 1 ? cache_kind.instruction : (t == 2 ? cache_kind.data : cache_kind.other))
+                    this.caches.push_back(cpu_cache(p[8] as int, k, read_unaligned<uint32>(p + 12) as uint64, read_unaligned<uint16>(p + 10) as uint32))
+                }
+                i += length
+            }
+        }
+    }
+}
+
+fun native_nodes(): vector<numa_node> = topology(1).nodes
+fun native_cores(): vector<cpu_core> = topology(0).cores
+fun native_caches(): vector<cpu_cache> = topology(2).caches
+fun line_size(): uint32 {
+    val caches = native_caches()
+    if (caches.empty()) throw hardware_error.unavailable
+    return caches[0].line_size
+}
+
+private fun ticks(t: FILETIME): uint64 = (t.dwHighDateTime as uint64 << 32) | t.dwLowDateTime as uint64
+fun cpu_sample(): cpu_statistics {
+    var idle = FILETIME(0, 0)
+    var kernel = FILETIME(0, 0)
+    var user = FILETIME(0, 0)
+    unsafe { if (GetSystemTimes(&idle, &kernel, &user) == 0) throw hardware_error.query_failed }
+    return cpu_statistics(ticks(kernel) - ticks(idle) + ticks(user), ticks(idle))
+}
+fun memory_sample(): memory_statistics {
+    var data = MEMORYSTATUSEX(64, 0, 0, 0, 0, 0, 0, 0, 0)
+    unsafe { if (GlobalMemoryStatusEx(&data) == 0) throw hardware_error.query_failed }
+    return memory_statistics(data.ullTotalPhys, data.ullAvailPhys)
+}

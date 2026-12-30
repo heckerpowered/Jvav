@@ -1,0 +1,2 @@
+fun apply(f: (value: int) -> int): int = f(value: 42)
+fun main(): int = apply { it }

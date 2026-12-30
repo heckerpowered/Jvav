@@ -8,8 +8,11 @@ enum reference_kind {
 class consumed_sequence(val collection: string, val owned: bool)
 
 class local_symbol(val name: string, val value_type: string, val writable: bool) {
+    mut var iteration_it = false
     mut var constant_value: expression? = null
     mut var immutable_initializer: expression? = null
+    mut var constant_contents = false
+    mut var callback_source: expression? = null
     mut var caught_errors: error_effect? = null
     mut var indirect = false
     var alias_of: usize? = null
@@ -18,6 +21,7 @@ class local_symbol(val name: string, val value_type: string, val writable: bool)
     mut var copies_base = false
     var borrowed_from: expression? = null
     var read_only_view = false
+    var read_only_path = false
     var truth = -1
     var in_scope = true
     var block_depth = 0
@@ -28,10 +32,13 @@ class local_symbol(val name: string, val value_type: string, val writable: bool)
     var writes_view = false
     var returned_view: view_source? = null
     var present = false
+    var native_symbol: symbol_attributes? = null
     var pointer_origin = ""
+    var storage: pointer_region? = null
+    var extent: pointer_extent? = null
     var uninitialized_storage = false
     var readonly_span = false
-    var moved = false
+    var moved: local_move? = null
     var revision: usize = 0
     mut var exposed_to_writes = false
     var known_bounds: integer_bounds? = null
@@ -42,7 +49,8 @@ class local_symbol(val name: string, val value_type: string, val writable: bool)
     var counting_up = false
     var element_count: usize? = null
     var allocated_length: expression? = null
-    mut var length_source: usize? = null
+    var array_source: expression? = null
+    mut var length_source: length_observation? = null
     mut var mixed_lengths = false
     var drain: consumed_sequence? = null
     var narrowed_to = ""
@@ -83,18 +91,20 @@ class error_effect {
         for (var code = base; code <= last; code += 1) discard this.add(code)
     }
 
-    fun include(other: error_effect, caught: error_effect?): bool {
+    fun include(other: error_effect, caught: error_effect?, matched: error_effect? = null): bool {
         var changed = false
-        if (other.unknown_error && !unknown_error) { unknown_error = true; changed = true }
-        for (code in other.raised) {
+        if (other.unknown_error && !matched.has_value && !unknown_error) { unknown_error = true; changed = true }
+        val possible = other.unknown_error && matched.has_value ? matched!!.raised : other.raised
+        for (code in possible) {
             if (caught.has_value && caught!!.contains(code)) continue
+            if (matched.has_value && !matched!!.contains(code)) continue
             if (this.add(code)) changed = true
         }
         return changed
     }
 }
 
-class call_edge(val caller: error_effect, val callee: error_effect, val caught: error_effect? = null)
+class call_edge(val caller: error_effect, val callee: error_effect, val caught: error_effect? = null, val matched: error_effect? = null, val gate: error_effect? = null)
 
 class function_symbol(val declaration: function_declaration) {
     val required_terms = constraint_set()
@@ -119,8 +129,14 @@ class function_symbol(val declaration: function_declaration) {
     mut var state = binding_state.declared
     mut var delegation_state = binding_state.declared
     mut var addressed = false
+    mut var uses_layout_query = false
+    mut var native_addressed = false
     var lazy_body = false
+    var delayed_callbacks = false
     var tracks_storage = false
+    mut var inferred_memory: memory_requirement? = null
+    mut var implicit_access: token? = null
+    mut var opaque_memory = false
     var template_origin: function_declaration? = null
     var instantiation: template_invocation? = null
     var template_arguments = vector<string>()
@@ -131,8 +147,12 @@ class function_symbol(val declaration: function_declaration) {
     val defaults = vector<expression?>()
     mut var minimum_arguments: usize = 0
 
-    fun declare_signature(program: compilation) {
+    fun declare_signature(program: mut compilation) {
         val fn = declaration
+        // An extern declaration can name a definition in another Jvav
+        // namespace, including the runtime linked into this compilation.
+        val linked = fn.owner.empty() && !fn.file_private && program.native_links.contains(fn.linkage.empty() ? fn.qualified_name() : fn.linkage)
+        val native = fn.external || fn.native_callback || linked
         var has_default = false
         for (param in fn.parameters) {
             val name = param.implicit ? "it" : (param.expanded_name.empty() ? fn.spelling(param.name) : param.expanded_name)
@@ -142,12 +162,14 @@ class function_symbol(val declaration: function_declaration) {
                     break
                 }
             }
-            val t = program.resolve_type(fn.source, param.type_name)
+            val declared = program.resolve_type(fn.source, param.type_name, !lazy_body && !param.inline_argument)
+            if (lazy_body && !param.inline_argument && param.type_name.function_result.has_value) delayed_callbacks = true
+            val t = native && callable(declared) ? program.callback_type(declared) : declared
             if (t == "void") fn.source.report(param.type_name.name.span, "a parameter cannot have type void")
             if (array_type(t) && !t.ends_with("[]") && param.owns_argument() && !param.forwards) {
                 fn.source.report(param.name.span, "fixed arrays can only be passed by view or mut")
             }
-            if (fn.external && callable(t) && !program.native_callback_type(t)) fn.source.report(param.name.span, "invalid native callback type")
+            if (native && callable(t) && !program.native_callback_type(t)) fn.source.report(param.name.span, "invalid native callback type")
             defaults.push_back(param.default_value)
             if (param.default_value.has_value) has_default = true
             else {
@@ -157,6 +179,7 @@ class function_symbol(val declaration: function_declaration) {
             val local = local_symbol(name, t, param.writable && !param.type_name.fixed_pointer)
             local.read_only_view = param.borrowed && param.origin == argument_origin.ordinary && !param.writable && !param.by_reference && !fn.moving &&
                 !(param.type_name.read_only && pointer_type(t))
+            local.read_only_path = !param.writable && param.origin != argument_origin.writable && !fn.moving
             if (span_type(t)) local.readonly_span = param.type_name.readonly_elements()
             val record = program.record(t)
             val structure = record.has_value && record!!.declaration.kind == record_kind.structure
@@ -164,6 +187,7 @@ class function_symbol(val declaration: function_declaration) {
                 (param.writable && (primitive(t) || nominal(t) || pointer_type(t) || optional_type(t) || (structure && param.origin == argument_origin.ordinary)))
             locals.push_back(local)
         }
+        if (fn.origin.has_value && !this.valid_source(program, fn.origin!!)) fn.source.report(fn.name.span, "invalid reference source contract")
         if (fn.constructor) result_type = fn.owner
         else if (fn.result.has_value) {
             // A generic method can return another instance of its enclosing
@@ -173,11 +197,13 @@ class function_symbol(val declaration: function_declaration) {
         }
         else if (fn.asynchronous) result_type = program.task_type(fn, "void")
         else if (!fn.body.returns_value()) result_type = "void"
+        if (native && callable(result_type)) result_type = program.callback_type(result_type)
         if ((fn.external && !fn.dynamic_link.has_value) || fn.deleted || fn.defaulted || fn.abstract_method) state = binding_state.complete
     }
 }
 
 class compilation {
+    var cpp: cpp_environment? = null
     var progress = compile_progress()
     val dynamic_libraries = vector<string>()
     val dynamic_symbols = vector<dynamic_import>()
@@ -187,7 +213,9 @@ class compilation {
     val scoped_vectors = hash_map<string, usize>()
     mut var has_frames = false
     mut var uses_native_callbacks = false
-    val threaded: bool get() = names.contains("std.concurrency.thread.device.current_id")
+    mut var concurrent_entry = false
+    val threaded: bool get() = concurrent_entry || names.contains("std.concurrency.thread.device.current_id")
+    val needs_heap_lock: bool get() = threaded && type_names.contains("std.memory.resource.heap") && !names.contains("std.detail.native.lock_heap")
     val signatures = vector<callable_signature>()
     val signature_keys = hash_map<string, usize>()
     val globals = vector<local_symbol>()
@@ -199,9 +227,13 @@ class compilation {
     val names = hash_map<string, usize>()
     val record_templates = vector<type_declaration>()
     val function_templates = vector<function_declaration>()
+    val template_names = hash_map<string, usize>()
+    val native_links = hash_map<string, usize>()
+    val link_symbols = vector<string>()
     val operators = vector<usize>()
     val conversions = vector<usize>()
     mut var operator_templates = false
+    var has_setters = false
     val aliases = vector<type_alias>()
     val type_templates = hash_map<string, usize>()
     val alias_names = hash_map<string, usize>()
@@ -217,6 +249,7 @@ class compilation {
     val type_names = hash_map<string, usize>()
     private var inference_depth = 0
     val calls = vector<call_edge>()
+    val deferred_moves = vector<move_use>()
     val dependencies = vector<effect_link>()
     val view_calls = vector<view_call>()
     val callbacks = vector<callback_link>()
@@ -226,7 +259,11 @@ class compilation {
     val erased_types = vector<string>()
     var fallible_copies = false
     var uses_arguments = false
+    var argument_capture: function_symbol? = null
+    var output_finish: function_symbol? = null
+    val needs_arguments: bool get() = uses_arguments || argument_capture.has_value
     var test_mode = false
+    var instruction_target = ""
     val tests = vector<function_symbol>()
 
     fun propagate_errors() {
@@ -234,7 +271,8 @@ class compilation {
         while (changed) {
             changed = false
             for (call in calls) {
-                if (call.caller.include(call.callee, call.caught)) changed = true
+                if (call.gate.has_value && !call.gate!!.may_throw) continue
+                if (call.caller.include(call.callee, call.caught, call.matched)) changed = true
             }
         }
     }
@@ -248,20 +286,28 @@ class compilation {
         }
         for (definition in input.instructions) this.instructions.push_back(definition)
         this.check_imports(input.sources)
-        for (predicate in input.predicates) predicates.push_back(predicate)
+        for (source in input.sources) if (source.imports_module("std.concurrency.shared")) concurrent_entry = true
+        this.declare_predicates(input.predicates)
         this.declare_aliases(input.aliases)
         this.declare_types(input.types)
+        this.resolve_architectures(input)
         for (decl in input.types) if (decl.contract && decl.patterns.has_value) this.check_variance(decl)
         for (alias in input.aliases) {
-            if (!alias.patterns.has_value && alias.target.native && alias.target.function_result.has_value) discard this.resolve_signature(alias.source, alias.target)
+            if (!alias.patterns.has_value && alias.target.function_result.has_value) discard this.resolve_signature(alias.source, alias.target)
+        }
+        for (fn in input.functions) {
+            if (fn.external && !fn.dynamic_link.has_value && fn.native_library_name.empty()) native_links[fn.linkage] = 1
         }
         // Publish overloads before resolving parameter types that query a call.
         for (fn in input.functions) if (!this.delayed_parameters(fn)) discard this.declare_function(fn)
         for (fn in input.functions) if (this.delayed_parameters(fn)) discard this.declare_function(fn)
+        this.register_function_patterns()
+        this.check_native_imports()
         val initialized = hash_map<string, usize>()
         for (source in input.sources) this.bind_module(source, input, initialized)
+        this.check_exports(input)
         for (alias in input.aliases) {
-            if (!alias.patterns.has_value && alias.target.query.has_value) discard this.resolve_type(alias.source, alias.target)
+            if (!alias.patterns.has_value && !alias.target.function_result.has_value) discard this.resolve_type(alias.source, alias.target)
         }
         progress.phase(27, "BINDING", "Resolving function bodies and templates")
         // Binding a body can discover more concrete types and functions.
@@ -334,11 +380,16 @@ class compilation {
         for (item in functions) {
             val fn = item.declaration
             if ((fn.no_throw || fn.destructor || fn.moving) && item.errors.may_throw) this.report_escaping_error(item)
+            if ((item.addressed || fn.native_callback) && item.errors.may_throw) {
+                fn.source.report(fn.name.span, fn.lambda ? "an exception may escape from this closure" : "cannot use a throwing function as a function value")
+            }
             // An indirect call needs a runtime check even when its type
             // identifies no specific escaping error for diagnostics.
-            if (item.errors.indirect_call) item.errors.unknown_error = true
+            if (item.errors.indirect_call && (instruction_target.empty() || instruction_target == "native" || instruction_target == "wasm")) item.errors.unknown_error = true
         }
         this.propagate_errors()
+        for (init in initializers) if (init.errors.may_throw) this.report_initializer_error(init)
+        for (use in deferred_moves) if (use.guard.may_throw) use.source.report(use.site.span, use.message)
         progress.phase(58, "ANALYZING", "Resolving managed lifetimes")
         this.mark_managed()
     }
@@ -376,6 +427,7 @@ class compilation {
             else context.require_type(value, t, field.value_type, "the field initializer")
             if (t == "void" || field.value_type == "null") context.report(value.anchor, "expected a field value")
         }
+        for (mapping in decl.mappings) context.resolve_mapping(record, mapping)
         inference_depth -= 1
         if (decl.kind == record_kind.reference) {
             for (field in record.fields) {
@@ -399,6 +451,15 @@ class compilation {
             return
         }
         symbol.state = binding_state.binding
+        // Generic records publish all their methods. Only a selected method
+        // needs a callable representation for the substituted types.
+        if (symbol.delayed_callbacks) {
+            for (var i: usize = 0; i < fn.parameters.size(); i += 1) {
+                val syntax = fn.parameters[i].type_name
+                val t = optional_payload(symbol.locals[i].value_type)
+                if (!fn.parameters[i].inline_argument && syntax.function_result.has_value && callable(t)) this.check_signature(fn.source, syntax, this.signature(t))
+            }
+        }
         symbol.frame_operation = this.frame_operation(fn)
         if (!symbol.frame_operation.empty()) {
             symbol.errors.unknown_error = checked_frame_operation(symbol.frame_operation)

@@ -26,6 +26,15 @@ from pathlib import Path
 import sys
 import time
 
+if sys.argv[1] in ("close-out", "close-err"):
+    early, late = (1, 2) if sys.argv[1] == "close-out" else (2, 1)
+    os.write(early, b"end")
+    os.close(early)
+    time.sleep(0.003)
+    for _ in range(9):
+        os.write(late, b"q" * 8192)
+    os.write(late, b"!")
+    os._exit(23)
 if sys.argv[1] == "bulk":
     for i in range(64):
         sys.stderr.buffer.write(b"b" * 65536)

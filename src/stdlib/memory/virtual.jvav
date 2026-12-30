@@ -55,6 +55,8 @@ class virtual_memory {
     fun lock(offset: usize, length: usize) { lock_pages(this.range(offset, length), length, true) }
     fun unlock(offset: usize, length: usize) { lock_pages(this.range(offset, length), length, false) }
     fun advise(offset: usize, length: usize, advice: memory_advice) { advise_pages(this.range(offset, length), length, advice) }
+    /** Ask the OS to bring a range into memory. This is a hint, not a residency guarantee. */
+    fun prefetch(offset: usize, length: usize) { this.advise(offset, length, memory_advice.will_need) }
     /** Snapshot in ordinary system pages, including for large reservations. */
     fun resident_pages(): usize = count_resident(this.base, this.size, native_page_size())
     /** The caller ensures that the selected pages remain committed and writable. */

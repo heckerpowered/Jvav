@@ -6,14 +6,18 @@ import std.io
 fun machine_function.function_value(node: expression, t: string): string {
     val target = this.program.functions[node.symbol]
     val fn = target.declaration
-    if (this.program.signature(t).native) return "@" + this.module.function_name(fn)
+    if (this.program.signature(t).native) {
+        if (!fn.external && !fn.native_callback && !this.program.foreign_signature(target).empty()) return format("@.callback.", node.symbol)
+        return "@" + this.module.function_name(fn)
+    }
     val code = fn.lambda ? this.module.function_name(fn) : format(".adapter.", node.symbol)
     val value = this.op("call", format(".rt.alloc ", (target.captures.size() + 4) * 8))
     this.out.println("store ", value, " 1")
     this.out.println("store ", value, " @", code, " 8")
     this.out.println("store ", value, " ", node.symbol, " 16")
     if (this.program.uses_native_callbacks && target.captures.empty() && fn.owner.empty() && !fn.native_callback) {
-        val entry = fn.lambda ? format(".callback.", node.symbol) : this.module.function_name(fn)
+        val adapt = fn.lambda || (!fn.external && !this.program.foreign_signature(target).empty())
+        val entry = adapt ? format(".callback.", node.symbol) : this.module.function_name(fn)
         this.out.println("store ", value, " @", entry, " 24")
     }
     for (var i: usize = 0; i < target.captures.size(); i += 1) {
@@ -29,17 +33,19 @@ fun machine_function.function_value(node: expression, t: string): string {
 fun machine_function.invoke_function(callee: expression, args: vector<expression>): string {
     val target = this.emit_expression(callee)
     val signature = this.program.signature(callee.result_type)
-    val operands = string_buffer()
+    val operands = code_writer(string_buffer())
     if (signature.native) operands.print(target)
     else operands.print(this.op("load", target + " 8"), " ", target)
     val pending = vector<usize>()
     for (arg in args) {
         val borrowed = !signature.receiver.empty() && arg == args[0]
-        operands.print(" ", this.argument(arg, !borrowed, pending))
+        val value = this.argument(arg, !borrowed, pending)
+        operands.print(" ", signature.native ? this.foreign_input(arg.result_type, value) : value)
     }
     this.lifetime.hand_off(pending)
+    if (signature.native) return this.invoke_callback(signature, operands.take())
     val result = this.op("callptr", operands.take())
-    if (!signature.native) this.check_error()
+    this.check_error()
     return result
 }
 
@@ -50,11 +56,52 @@ fun machine_function.callback_address(value: string, native: bool = false): stri
     this.out.println("zero ", value, " ", done)
     this.out.println("load ", result, " ", value, native ? " 24" : " 8")
     if (native) this.guard(this.op("eq", result + " 0"))
+    else if (this.program.uses_native_callbacks) {
+        val entry = this.op("load", value + " 24")
+        val skip = this.label()
+        this.out.println("zero ", entry, " ", skip)
+        this.out.println("move ", result, " ", entry)
+        this.begin(skip)
+    }
     this.begin(done)
     return result
 }
 
+// Keep the raw entry for equality and round trips across the C ABI.
+// The shared adapter has the usual hidden environment parameter.
+fun machine_function.box_callback(value: string, source: string): string {
+    val result = this.op("move", "0")
+    val done = this.label()
+    this.out.println("zero ", value, " ", done)
+    this.out.println("call ", result, " .rt.alloc 32")
+    this.out.println("store ", result, " 1")
+    this.out.println("store ", result, " @.native.invoke.", this.program.signature_keys[source], " 8")
+    this.out.println("store ", result, " -1 16")
+    this.out.println("store ", result, " ", value, " 24")
+    this.begin(done)
+    return result
+}
+
+private fun machine_function.callback_invoker(signature: callable_signature, index: usize) {
+    this.out.print("local .native.invoke.", index, " env")
+    val args = code_writer(string_buffer())
+    args.print("entry")
+    for (var i: usize = 0; i < signature.inputs.size(); i += 1) {
+        this.out.print(" a", i)
+        args.print(" a", i)
+    }
+    this.out.println()
+    this.out.println("load entry env 24")
+    val result = this.invoke_callback(signature, args.take())
+    this.out.println("return ", result)
+    this.out.println("end")
+}
+
 fun machine_function.emit_closure_runtime() {
+    for (var i: usize = 0; i < this.program.signatures.size(); i += 1) {
+        val signature = this.program.signatures[i]
+        if (signature.boxed_callback) this.callback_invoker(signature, i)
+    }
     this.out.println("local .closure.retain env")
     this.out.println("zero env done")
     this.retain_count("env")
@@ -86,16 +133,24 @@ fun machine_function.emit_closure_runtime() {
     for (var i: usize = 0; i < this.program.functions.size(); i += 1) {
         val target = this.program.functions[i]
         val fn = target.declaration
-        val native = this.program.uses_native_callbacks && fn.lambda && !fn.native_callback && fn.owner.empty() && target.captures.empty()
-        if (!target.addressed && !native) continue
-        if (native) this.out.print("local .callback.", i)
-        else this.out.print("local .adapter.", i, " env")
-        for (var k: usize = 0; k < fn.parameters.size(); k += 1) this.out.print(" a", k)
-        this.out.println()
-        this.out.print("call result ", this.module.function_name(fn), native ? " 0" : "")
-        for (var k: usize = 0; k < fn.parameters.size(); k += 1) this.out.print(" a", k)
-        this.out.println()
-        this.out.println("return result")
-        this.out.println("end")
+        if (target.addressed) this.callback_adapter(target, i, false, "")
+        if (fn.external || fn.native_callback || !fn.owner.empty() || !target.captures.empty()) continue
+        if (!target.native_addressed && !(this.program.uses_native_callbacks && (fn.lambda || target.addressed))) continue
+        val abi = this.program.foreign_signature(target)
+        if (fn.lambda || !abi.empty()) this.callback_adapter(target, i, true, abi)
     }
+}
+
+private fun machine_function.callback_adapter(target: function_symbol, i: usize, native: bool, abi: string) {
+    val fn = target.declaration
+    if (native) this.out.print("local .callback.", i)
+    else this.out.print("local .adapter.", i, " env")
+    for (var k: usize = 0; k < fn.parameters.size(); k += 1) this.out.print(" a", k)
+    this.out.println()
+    if (!abi.empty()) this.out.println("cabi ", abi)
+    this.out.print("call result ", this.module.function_name(fn), native && fn.lambda ? " 0" : "")
+    for (var k: usize = 0; k < fn.parameters.size(); k += 1) this.out.print(" a", k)
+    this.out.println()
+    this.out.println("return result")
+    this.out.println("end")
 }

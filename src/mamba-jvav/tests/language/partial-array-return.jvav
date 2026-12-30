@@ -1,0 +1,13 @@
+var dropped = 0
+struct Item(val id: int) {
+    ~Item() { dropped = dropped * 10 + id }
+}
+
+fun build(stop: bool) {
+    val items: Item[3] = {Item(2), Item(4), stop ? return : Item(0)}
+}
+
+fun main(): int {
+    build(true)
+    return dropped
+}

@@ -2,7 +2,7 @@ import std.io
 
 // Build argv as a vector of owned nul-terminated buffers. Run the command
 // directly, preserving empty arguments and whitespace without a command shell.
-fun llvm_module.emit_process(out: string_buffer) {
+fun llvm_module.emit_process(out: code_writer) {
     if (host_darwin()) this.declare_function("_NSGetEnviron", "ptr", "")
     else out.println("@environ = external global ptr")
     this.declare_function("posix_spawnp", "i32", "ptr, ptr, ptr, ptr, ptr, ptr")

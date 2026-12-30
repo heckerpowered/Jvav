@@ -1,0 +1,28 @@
+// jvav:target darwin
+namespace std.device.detail
+
+import std.device
+import std.text
+import std.system.posix
+import std.system.posix.fcntl
+
+constexpr val serial_flags = 0x20004 // O_NOCTTY | O_NONBLOCK
+extern "C" import "libSystem.dylib!__error" fun device_errno(): int*
+fun serial_name(name: string_view): bool = name.starts_with("cu.")
+
+fun configure_serial(handle: uintptr, rate: uint32, rs485: bool) {
+    if (rs485) throw device_error.unsupported
+    var state: uint64[9] = {}
+    unsafe {
+        val p = &state[0] as uintptr
+        if (__syscall3(ioctl_number, handle, 0x40487413, p) < 0) throw device_error.configure_failed
+        state[0] = 0
+        state[1] = 0
+        state[2] = 0x8b00 // CS8 | CREAD | CLOCAL
+        state[3] = 0
+        state[6] = (state[6] & ~65535 as uint64) | 1
+        state[7] = rate as uint64
+        state[8] = rate as uint64
+        if (__syscall3(ioctl_number, handle, 0x80487414, p) < 0 || fcntl(handle as int, 4, 0) < 0) throw device_error.configure_failed
+    }
+}

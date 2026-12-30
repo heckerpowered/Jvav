@@ -1,0 +1,3 @@
+concept interface Parent {}
+concept interface Child: Parent {}
+fun main(): int = 42

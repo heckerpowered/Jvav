@@ -17,7 +17,7 @@ import std.network.wire
 import std.text.encoding
 
 private val h2_shutdown_ping: string_view = "shutdown"
-private val h2_event_thread = this_thread.id()
+private val h2_event_thread = thread.current.id
 
 private fun h2_word(data: byte[], offset: usize): int {
     val p = data.bytes
@@ -100,7 +100,7 @@ async fun select_h2(peer: http_peer): awaitable<bool> {
 // but release the writer while waiting for flow control on any one stream.
 class h2_session(val peer: http_peer, val router: http_router?, val origin: http_origin? = null, val alternatives: h3_pool? = null) {
     mut var blocking = false
-    val executor = this_thread.id()
+    val executor: uintptr = thread.current.id
     mut var used = instant.now()
     mut var concurrent: usize = 100
     val decoder = hpack_decoder()
@@ -232,7 +232,7 @@ class h2_session(val peer: http_peer, val router: http_router?, val origin: http
     }
 
     fun close_idle() {
-        if (this.executor != this_thread.id() || !this.streams.empty() || this.closed || this.shutdown_sent) return
+        if (this.executor != thread.current.id || !this.streams.empty() || this.closed || this.shutdown_sent) return
         h2_goaway(this, 0).join()
         h2_finish(this).join()
     }

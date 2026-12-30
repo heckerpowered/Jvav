@@ -1,0 +1,2 @@
+struct Box<T>(val value: int)
+fun main(): int = Box<42>(2).value

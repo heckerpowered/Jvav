@@ -1,11 +1,21 @@
+import std.collections
 import std.io
 import std.text
 
-// The ordinary word ABI passes scalar bits in integer slots. Only an
-// external boundary needs the separate Darwin floating-point register bank.
-private fun foreign_type(t: string): string {
+// Each character describes one fixed source argument. A..D and E..H
+// denote one to four float and double lanes. r and q denote one or two
+// register words at an address. An indirect return uses x8 (s).
+private fun compilation.foreign_type(t: string, result: bool): string {
     if (t == "double") return "d"
     if (t == "float") return "f"
+    val value = this.foreign_layout(t)
+    if (value.has_value) {
+        val shape = value!!
+        if (shape.indirect) return result ? "s" : "w"
+        if (shape.element.empty()) return shape.members == 1 ? "r" : "q"
+        val letters = shape.element == "float" ? "ABCD" : "EFGH"
+        return string(letters.slice(shape.members - 1, shape.members))
+    }
     val width = storage_bytes(t)
     if (width == 1) return "b"
     if (width == 2) return "h"
@@ -13,20 +23,63 @@ private fun foreign_type(t: string): string {
     return "w"
 }
 
-fun function_symbol.foreign_signature(): string {
-    val fn = this.declaration
-    var signature = fn.returns_reference ? "w" : foreign_type(this.result_type)
+fun compilation.foreign_signature(target: function_symbol): string {
+    val fn = target.declaration
+    var signature = fn.returns_reference ? "w" : this.foreign_type(target.result_type, true)
+    var special = fn.parameters.size() > 8 || !scalar_register(signature)
     for (var i: usize = 0; i < fn.parameters.size(); i += 1) {
-        val local = this.locals[i]
-        signature += local.indirect ? "w" : foreign_type(local.value_type)
+        val local = target.locals[i]
+        val part = local.indirect ? "w" : this.foreign_type(local.value_type, false)
+        if (!scalar_register(part)) special = true
+        signature += part
     }
-    if (signature.contains("d") || signature.contains("f") || fn.parameters.size() > 8) return signature
-    return ""
+    return special ? signature : ""
+}
+
+private fun scalar_register(t: string): bool = t == "b" || t == "h" || t == "i" || t == "w"
+
+fun machine_function.foreign_argument(target: function_symbol, index: usize, value: string): string {
+    if (index >= target.declaration.parameters.size() || target.locals[index].indirect) return value
+    return this.foreign_input(target.locals[index].value_type, value)
+}
+
+fun machine_function.foreign_input(t: string, value: string): string {
+    val layout = this.program.foreign_layout(t)
+    if (!layout.has_value) return value
+    val shape = layout!!
+    // A by-value indirect parameter needs a private copy. Pad a partial
+    // word before the assembler reads it, including from packed arrays.
+    if (this.program.native_record(t) && !shape.indirect && (!shape.element.empty() || shape.bytes % 8 == 0)) return value
+    val copy = shape.bytes <= 128 ? this.op("stack", format(align_eight(shape.bytes))) : this.op("call", format(".rt.alloc ", shape.bytes))
+    this.write_bytes(copy, 0, t, value)
+    return copy
 }
 
 fun machine_function.foreign_call(target: function_symbol, indirect: bool, operands: string): string {
-    val signature = target.foreign_signature()
-    if (!signature.empty()) return this.op(indirect ? "ccallptr" : "ccall", signature + " " + operands)
+    val signature = this.program.foreign_signature(target)
+    if (!signature.empty()) {
+        val t = target.declaration.returns_reference ? "void*" : target.result_type
+        return this.foreign_result(indirect ? "ccallptr" : "ccall", t, signature + " " + operands)
+    }
     if (target.declaration.variadic) return this.op("varcall", format(target.declaration.parameters.size(), " ", operands))
     return this.op(indirect ? "callptr" : "call", operands)
+}
+
+fun machine_function.invoke_callback(signature: callable_signature, operands: string): string {
+    var types = this.program.foreign_type(signature.result, true)
+    for (t in signature.inputs) types += this.program.foreign_type(t, false)
+    return this.foreign_result("ccallptr", signature.result, types + " " + operands)
+}
+
+private fun machine_function.foreign_result(op: string, t: string, args: string): string {
+    val layout = this.program.foreign_layout(t)
+    if (!layout.has_value) return this.op(op, args)
+    val record = this.program.record(t)!!
+    val native = this.program.native_record(t)
+    val words = native ? record.allocation_words() : (layout!!.bytes + 7) / 8
+    val storage = this.op("call", format(".rt.alloc ", words * 8))
+    if (native && record.managed) this.out.println("store ", storage, " 1")
+    val data = native && record.managed ? this.op("add", storage + " 8") : storage
+    this.out.println(op, " ", data, " ", args)
+    return native ? data : this.read_bytes(data, 0, t)
 }

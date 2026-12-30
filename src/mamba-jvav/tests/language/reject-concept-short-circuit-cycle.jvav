@@ -1,0 +1,2 @@
+concept C<T> = false && C<T>
+fun main(): int = 42

@@ -1,0 +1,91 @@
+// Each query has a separate work limit. Comparisons can branch both at
+// user conditionals and at the two bounds of a selector.
+class proof_order(val facts: proof_fact?) {
+    var remaining = 256
+
+    fun proves(test: proof_test): bool {
+        val op = test.op
+        val a = test.left
+        val b = test.right
+        if (op == token_kind.less || op == token_kind.less_equals) return this.before(a, b, op == token_kind.less)
+        if (op == token_kind.greater || op == token_kind.greater_equals) return this.before(b, a, op == token_kind.greater)
+        if (op == token_kind.double_equals) {
+            if (a.same(b)) return true
+            if (this.before(a, b, false) && this.before(b, a, false)) return true
+            return false
+        }
+        return this.different(a, b)
+    }
+
+    private fun different(a: proof_value, b: proof_value): bool {
+        if (this.before(a, b, true) || this.before(b, a, true)) return true
+        var cursor = facts
+        while (cursor.has_value) {
+            val fact = cursor!!.test
+            if (fact.op == token_kind.bang_equals && ((a.same(fact.left) && b.same(fact.right)) || (b.same(fact.left) && a.same(fact.right)))) return true
+            cursor = cursor!!.previous
+        }
+        return this.nonzero_difference(a, b) || this.nonzero_difference(b, a)
+    }
+
+    private fun nonzero_difference(a: proof_value, b: proof_value): bool {
+        val form = a.shape
+        if (form !is proof_shape.operation) return false
+        if (form.op != token_kind.minus && form.op != token_kind.plus) return false
+        // The difference of distinct values of the same width cannot
+        // become zero, even when the signed subtraction itself wraps.
+        if (form.op == token_kind.minus && b.exact && b.low.sign == 0) {
+            if (form.wrap != 0 && (!proof_width_domain(form.wrap).contains(form.left) || !proof_width_domain(form.wrap).contains(form.right))) return false
+            return this.before(form.left, form.right, true) || this.before(form.right, form.left, true)
+        }
+        if (form.left.same(b) && (form.right.low.sign > 0 || form.right.high.sign < 0)) {
+            if (form.wrap == 0 || proof_width_domain(form.wrap).contains(form.right)) return true
+        }
+        return false
+    }
+
+    fun before(a: proof_value, b: proof_value, strict: bool): bool {
+        if (strict ? a.high.compare(b.low) < 0 : a.high.compare(b.low) <= 0) return true
+        if (strict ? a.low.compare(b.high) >= 0 : a.low.compare(b.high) > 0) return false
+        if (remaining <= 0) return false
+        remaining -= 1
+        if (a.same(b)) return !strict
+        var cursor = facts
+        while (cursor.has_value) {
+            val fact = cursor!!.test
+            if (fact.left.same(a) && fact.right.same(b) && accepts_order(fact.op, strict)) return true
+            if (fact.right.same(a) && fact.left.same(b) && accepts_order(proof_reverse(fact.op), strict)) return true
+            cursor = cursor!!.previous
+        }
+        val left = a.shape
+        val right = b.shape
+        if (left is proof_shape.extreme && left.minimum && (this.before(left.left, b, strict) || this.before(left.right, b, strict))) return true
+        if (right is proof_shape.extreme && !right.minimum && (this.before(a, right.left, strict) || this.before(a, right.right, strict))) return true
+        if (left is proof_shape.between) return this.before(left.left, b, strict) && this.before(left.right, b, strict)
+        if (left is proof_shape.extreme && !left.minimum) return this.before(left.left, b, strict) && this.before(left.right, b, strict)
+        if (right is proof_shape.between) return this.before(a, right.left, strict) && this.before(a, right.right, strict)
+        if (right is proof_shape.extreme && right.minimum) return this.before(a, right.left, strict) && this.before(a, right.right, strict)
+        if (left is proof_shape.choice && this.before(left.yes, b, strict) && this.before(left.no, b, strict)) return true
+        if (right is proof_shape.choice && this.before(a, right.yes, strict) && this.before(a, right.no, strict)) return true
+        if (left is proof_shape.operation && left.wrap == 0) {
+            if (left.op == token_kind.minus && left.left.same(b) && left.right.low.sign >= (strict ? 1 : 0)) return true
+            if (left.op == token_kind.plus && left.left.same(b) && left.right.high.sign <= (strict ? -1 : 0)) return true
+        }
+        if (right is proof_shape.operation && right.wrap == 0) {
+            if (right.op == token_kind.plus && right.left.same(a) && right.right.low.sign >= (strict ? 1 : 0)) return true
+            if (right.op == token_kind.minus && right.left.same(a) && right.right.high.sign <= (strict ? -1 : 0)) return true
+        }
+        return false
+    }
+}
+
+private fun accepts_order(op: token_kind, strict: bool): bool {
+    return op == token_kind.less || (!strict && (op == token_kind.less_equals || op == token_kind.double_equals))
+}
+
+fun proof_width_domain(width: int): proof_value {
+    val bits = width < 0 ? -width : width - 1
+    val limit = proof_unsigned(integer_mask(bits))
+    if (width < 0) return proof_value(proof_signed(0), limit)
+    return proof_value(limit.next().negated(), limit)
+}

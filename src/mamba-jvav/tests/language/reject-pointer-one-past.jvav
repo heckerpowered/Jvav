@@ -1,0 +1,7 @@
+fun read(): int {
+    var x = 1
+    val end = &x + 1
+    unsafe { return *end }
+}
+
+fun main(): int = 42

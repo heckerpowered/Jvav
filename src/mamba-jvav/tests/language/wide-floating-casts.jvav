@@ -1,0 +1,20 @@
+using Wide = bitint(155)
+using Unsigned = ubitint(168)
+
+fun real(n: Wide): double = n as double
+fun single(n: Wide): float = n as float
+fun exact(n: Wide): double? = n as? double
+fun integer(n: double): Wide = n as Wide
+fun unsigned(n: double): Unsigned? = n as? Unsigned
+
+fun main(): int {
+    val n = (1 as Wide) << 80
+    val halfway = (1 as Wide) << 27
+    if (real(n) != 1208925819614629174706176.0 || real(-n) != -1208925819614629174706176.0) return 1
+    if (real(n + halfway) != real(n) || real(n + halfway + 1) == real(n)) return 2
+    if (single(n) != 1208925819614629174706176.0f) return 3
+    if (integer(real(n)) != n || integer(-7.9) != -7 || integer(-0.25) != 0) return 4
+    if (exact(n)!! != real(n) || exact(n + 1) != null) return 5
+    if (unsigned(-1.0) != null || unsigned(12.5) != null || unsigned(42.0)!! != 42) return 6
+    return 42
+}

@@ -1,0 +1,27 @@
+enum Fault { early, late }
+
+struct Ticket(val id: int) {
+    ~Ticket() {}
+}
+
+fun check(early: bool) {
+    if (early) throw Fault.early
+}
+
+fun fail() { throw Fault.late }
+
+fun use(early: bool): int {
+    val ticket = Ticket(40)
+    try {
+        check(early)
+        val accepted = move ticket
+        fail()
+    } catch (Fault.early) {
+        return ticket.id
+    } catch (Fault.late) {
+        return 2
+    }
+    return 0
+}
+
+fun main(): int = use(true) + use(false)

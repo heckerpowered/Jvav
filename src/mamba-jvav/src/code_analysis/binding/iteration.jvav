@@ -60,7 +60,17 @@ fun binder.bind_iteration(node: statement, name: token, source: expression, body
     val normal = exits(true, false, false)
     val method = node.asynchronous ? (node.moving ? "async_move_iterator" : "async_iterator") :
         (node.moving ? "move_iterator" : (node.alias ? "ref_iterator" : "iterator"))
-    val cursor_call = this.protocol_call(source, method)
+    val block = vector<statement>()
+    var sequence = source
+    if (source.move_value) {
+        val slot = this.symbol.locals.size()
+        this.symbol.locals.push_back(local_symbol("", source.result_type, true))
+        val owner = statement(node.anchor, statement_form.variable(node.anchor, null, source))
+        owner.local_slot = slot
+        block.push_back(owner)
+        sequence = local_value(source.anchor, slot, source.result_type)
+    }
+    val cursor_call = this.protocol_call(sequence, method)
     if (!cursor_call.has_value) {
         this.report(source.anchor, "expected an iterable value")
         return normal
@@ -75,9 +85,10 @@ fun binder.bind_iteration(node: statement, name: token, source: expression, body
     cursor.local_slot = cursor_slot
 
     val has_next_call = this.protocol_call(local_value(node.anchor, cursor_slot, cursor_type), node.asynchronous ? "has_next_async" : "has_next")
-    val next_call = this.protocol_call(local_value(node.anchor, cursor_slot, cursor_type), "next")
+    val advance = node.writable_alias ? "next_mut" : (node.alias ? "next_ref" : "next")
+    val next_call = this.protocol_call(local_value(node.anchor, cursor_slot, cursor_type), advance)
     if (!has_next_call.has_value || !next_call.has_value) {
-        this.report(source.anchor, "expected an iterator with has_next() and next()")
+        this.report(source.anchor, "expected an iterator with has_next() and " + advance + "()")
         return normal
     }
 
@@ -94,7 +105,6 @@ fun binder.bind_iteration(node: statement, name: token, source: expression, body
     val flow = this.bind_statement(loop)
     this.restore_scope(scope_start)
 
-    val block = vector<statement>()
     block.push_back(cursor)
     block.push_back(loop)
     node.expansion = statement(node.anchor, statement_form.block(block))

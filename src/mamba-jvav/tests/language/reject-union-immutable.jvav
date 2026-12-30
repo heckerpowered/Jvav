@@ -1,0 +1,2 @@
+union Data { val value: int }
+fun main(): int = 42

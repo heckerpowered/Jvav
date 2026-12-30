@@ -1,0 +1,19 @@
+using Wide = bitint(155)
+using U = ubitint(192)
+
+constexpr val n: U = 0x100000000000000000000002A
+constexpr val q = n / 7
+constexpr val r = n % 7
+constexpr val x = ((-5 as Wide) << 73) - 7
+constexpr val y = -7 as Wide
+constexpr val valid = x / y * y + x % y == x && x < 0
+constexpr val absent = ((1 as Wide) << 70) as? int64
+constexpr val small = (-2 as Wide) as? int
+constexpr val scaled = ((1 as Wide) << 67) as double
+constexpr val sign = (-7 as Wide) >> 1
+
+fun main(): int {
+    if (q * 7 + r != n || !valid || sign != -4) return 1
+    if (absent.has_value || small!! != -2 || scaled < 1.0) return 2
+    return (q * 7 + r) as int
+}

@@ -1,0 +1,2 @@
+interface Value { val x: int }
+fun main(): int = 42

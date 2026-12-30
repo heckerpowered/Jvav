@@ -14,7 +14,7 @@ fun llvm_function.native_syscall(args: vector<expression>): string {
         opcode = host_darwin() ? "svc #0x80\\0A\\09cneg x0, x0, cs" : "svc #0"
         constraints = "={x0},={x1}," + (host_darwin() ? "{x16}" : "{x8}") + ",0,1,{x2}" + (six ? ",{x3},{x4},{x5}" : "") + ",~{memory},~{cc}"
     }
-    val call = string_buffer()
+    val call = code_writer(string_buffer())
     call.print("call { i64, i64 } asm sideeffect \"", opcode, "\", \"", constraints, "\"(")
     for (var i: usize = 0; i < args.size(); i += 1) {
         val operand = this.emit_expression(args[i])

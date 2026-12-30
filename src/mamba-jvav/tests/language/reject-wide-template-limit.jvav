@@ -1,0 +1,3 @@
+fun lower<T>(): T = T.min_value
+
+fun main(): int = lower<ubitint(128)>() as int

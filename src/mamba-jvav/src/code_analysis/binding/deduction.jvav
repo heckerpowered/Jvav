@@ -79,7 +79,7 @@ class deduction(val header: template_header) {
         for (var i: usize = fixed; i < header.names.size(); i += 1) {
             if (name != header.names[i]) continue
             val named = program.type_name(header.stream.source, name)
-            if (primitive(canonical_type(name)) || program.type_names.contains(named)) {
+            if (primitive(canonical_type(name)) || program.type_names.contains(named) || program.concrete_alias(named)) {
                 values[i] = canonical_type(named)
                 return true
             }
@@ -144,13 +144,15 @@ class deduction(val header: template_header) {
         return true
     }
 
-    fun complete(program: compilation): bool {
+    fun complete(program: mut compilation): bool {
         for (var i: usize = 0; i < values.size(); i += 1) {
             for (var k: usize = 0; k < i; k += 1) {
                 if (header.names[i] != header.names[k]) continue
                 if (!values[i].empty() && values[i] != values[k]) return false
                 values[i] = values[k]
             }
+            if (program.concrete_alias(values[i])) values[i] = program.expand_alias(header.stream.source, program.aliases[program.alias_names[values[i]]].target.name, values[i], vector<type_syntax>())
+            if (i < header.template_arities.size() && header.template_arities[i] != 0 && !values[i].empty() && !program.matches_template(values[i], header.template_arities[i])) return false
             if (!values[i].empty()) continue
             if (i >= header.defaults.size() || !header.defaults[i].has_value) return false
             values[i] = program.default_argument(header, i, values)
@@ -160,10 +162,16 @@ class deduction(val header: template_header) {
     }
 }
 
+private fun compilation.concrete_alias(name: string): bool {
+    val index = this.alias_names.get(name)
+    return index.has_value && !this.aliases[index!!].patterns.has_value
+}
+
 fun compilation.specific_parameters(header: template_header): bool {
     if (header.names.empty()) return false
     for (name in header.names) {
-        if (!primitive(canonical_type(name)) && !this.type_names.contains(this.type_name(header.stream.source, name))) return false
+        val named = this.type_name(header.stream.source, name)
+        if (!primitive(canonical_type(name)) && !this.type_names.contains(named) && !this.concrete_alias(named)) return false
     }
     return true
 }
@@ -171,10 +179,10 @@ fun compilation.specific_parameters(header: template_header): bool {
 fun compilation.specialize(index: usize, fn: function_declaration, args: vector<expression>,
     explicit_args: vector<string>, expected: string, receiver: string = ""): usize? {
     val header = fn.patterns!!
-    if (header.has_pack) return this.specialize_pack(index, fn, args, explicit_args, expected)
+    if (header.has_pack) return this.specialize_pack(index, fn, args, explicit_args, expected, receiver)
     if (explicit_args.size() > header.names.size() || args.size() > fn.parameters.size()) return null
     val match_args = deduction(header)
-    if (this.specific_parameters(header)) {
+    if (!header.specialized && this.specific_parameters(header)) {
         val concrete = vector<string>()
         for (var i: usize = 0; i < header.names.size(); i += 1) {
             val named = canonical_type(this.type_name(fn.source, header.names[i]))
@@ -202,6 +210,9 @@ fun compilation.specialize(index: usize, fn: function_declaration, args: vector<
     }
     if (!expected.empty() && fn.result.has_value) discard match_args.match_type(this, fn.result!!, expected)
     if (!match_args.complete(this)) return null
+    if (!header.specialized) {
+        for (var i: usize = 0; i < match_args.values.size(); i += 1) if (!this.accepts_argument(header, i, match_args.values[i])) return null
+    }
     if (fn.extension_type.has_value && !fn.extension_type!!.arguments.empty() && (this.record(receiver).has_value || nominal(receiver))) {
         // Fixed components of a receiver are constraints too. For instance,
         // Pair<string, T> must not match Pair<int, T>.
@@ -226,15 +237,16 @@ fun compilation.specialize(index: usize, fn: function_declaration, args: vector<
     val key = specialized_name(format(index), match_args.values) + forwarding.collect(fn, args, order)
     if (this.instances.contains(key)) return this.instances[key]
     val p = header.replay(match_args.values)
-    val concrete = fn.getter && fn.extension ? p.extension_property(fn.hidden) : p.function(fn.extension ? "" : fn.owner, fn.hidden)
+    val concrete = fn.getter && fn.extension ? p.extension_property(fn.hidden) : p.function(fn.extension ? "" : fn.owner, fn.hidden, interface_default: !fn.concept_owner.empty())
     concrete.attributes = fn.attributes
     concrete.friends = fn.friends
+    concrete.concept_owner = fn.concept_owner
     concrete.restricted = fn.restricted
     if (fn.extension) concrete.owner = receiver
     forwarding.apply_to(concrete)
     val result = function_symbol(concrete)
     result.required_terms.include(required)
-    if (!fn.owner.empty() && !fn.extension) {
+    if ((!fn.owner.empty() && !fn.extension) || !header.alternatives.empty()) {
         result.template_origin = fn
         result.template_arguments = match_args.values
     }
@@ -242,7 +254,8 @@ fun compilation.specialize(index: usize, fn: function_declaration, args: vector<
     // A viable signature may lose overload resolution. Only instantiate
     // its body when a call actually selects the candidate.
     result.lazy_body = !result.delayed_result
-    if (result.rank(this, args) < 0 || !this.satisfies(result)) return null
+    if (result.rank(this, args) < 0) return null
+    if (!this.satisfies(result) && !this.has_matching_specialization(header, match_args.values)) return null
     val id = this.functions.size()
     concrete.linkage = format(".specialization.", id)
     this.instances[key] = id
@@ -267,7 +280,7 @@ fun binder.template_call(node: expression, name: string, types: vector<type_synt
     val count = this.program.function_templates.size()
     for (var i: usize = 0; i < count; i += 1) {
         val fn = this.program.function_templates[i]
-        if (fn.concept_default) continue
+        if (fn.concept_default || fn.patterns!!.specialized) continue
         if (receiver.empty()) {
             if (!visible_template(this.fn.source, name, fn)) continue
         } else {
@@ -294,7 +307,8 @@ fun binder.template_call(node: expression, name: string, types: vector<type_synt
         val generic_receiver = fn.extension_type.has_value && fn.extension_type!!.arguments.empty()
         var specific = 0
         for (pattern in fn.patterns!!.names) {
-            if (primitive(canonical_type(pattern)) || this.program.type_names.contains(this.program.type_name(fn.source, pattern))) specific += 1
+            val named = this.program.type_name(fn.source, pattern)
+            if (primitive(canonical_type(pattern)) || this.program.type_names.contains(named) || this.program.concrete_alias(named)) specific += 1
         }
         val score = preference * 4096 + 128 - specific + (generic_receiver ? 16384 : 0) + (inherited ? 2048 : 0) + (defaults as int)
         if (score < 0 || score > rank) continue
@@ -321,8 +335,7 @@ fun binder.template_call(node: expression, name: string, types: vector<type_synt
     return this.bind_selected(node, selected, args)
 }
 
-private fun compilation.specialize_pack(index: usize, fn: function_declaration, args: vector<expression>,
-    explicit_args: vector<string>, expected: string): usize? {
+private fun compilation.specialize_pack(index: usize, fn: function_declaration, args: vector<expression>, explicit_args: vector<string>, expected: string, receiver: string): usize? {
     val header = fn.patterns!!
     val fixed = header.names.size() - 1
     val regular = fn.pack_name.empty() ? fn.parameters.size() : fn.pack_start
@@ -335,6 +348,7 @@ private fun compilation.specialize_pack(index: usize, fn: function_declaration, 
     }
     val deduction_args = deduction(header)
     deduction_args.initialize(supplied)
+    if (fn.extension_type.has_value && !deduction_args.match_type(this, fn.extension_type!!, receiver)) return null
     for (var i: usize = 0; i < regular; i += 1) {
         if (!deduction_args.match_type(this, fn.parameters[i].type_name, args[i].result_type)) return null
     }
@@ -349,11 +363,12 @@ private fun compilation.specialize_pack(index: usize, fn: function_declaration, 
     val key = specialized_name(format(index), deduction_args.values) + forwarding.collect(fn, args, null)
     if (this.instances.contains(key)) return this.instances[key]
     val p = header.replay(deduction_args.values)
-    val concrete = p.function(fn.extension ? "" : fn.owner, fn.hidden)
+    val concrete = p.function(fn.extension ? "" : fn.owner, fn.hidden, interface_default: !fn.concept_owner.empty())
     concrete.attributes = fn.attributes
     concrete.friends = fn.friends
+    concrete.concept_owner = fn.concept_owner
     concrete.restricted = fn.restricted
-    if (fn.extension) concrete.owner = fn.owner
+    if (fn.extension) concrete.owner = receiver
     forwarding.apply_to(concrete)
     val result = function_symbol(concrete)
     result.declare_signature(this)

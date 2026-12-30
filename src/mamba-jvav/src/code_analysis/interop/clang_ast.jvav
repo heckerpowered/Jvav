@@ -1,0 +1,224 @@
+import std.collections
+import std.text
+
+enum clang_error { bad_output, query_failed }
+
+class clang_node {
+    var id = ""
+    var kind = ""
+    var name = ""
+    var symbol = ""
+    var spelling = ""
+    var canonical = ""
+    var value = ""
+    var tag = ""
+    var owned_tag = ""
+    var file_name = ""
+    var complete = false
+    var variadic = false
+    var bit_field = false
+    var internal = false
+    var implicit = false
+    var aggregate = false
+    var standard_layout = false
+    var trivially_copyable = false
+    var has_bases = false
+    var constant = false
+    var immediate = false
+    var is_static = false
+    val children = vector<clang_node>()
+}
+
+// The bootstrap compiler uses only the host I/O and collection primitives.
+// Read Clang's JSON directly, skipping source ranges and statement bodies.
+class clang_reader(val input: string, val mixed: bool = false) {
+    var position: usize = 0
+    var location = ""
+
+    private fun current(): char8 {
+        val text = input
+        val offset = position
+        if (offset >= text.size()) throw clang_error.bad_output
+        return text[offset]
+    }
+
+    private fun space() {
+        while (position < input.size() && this.current() <= ' ') position += 1
+    }
+
+    private fun take(c: char8): bool {
+        this.space()
+        if (this.current() != c) return false
+        position += 1
+        return true
+    }
+
+    private fun expect(c: char8) {
+        if (!this.take(c)) throw clang_error.bad_output
+    }
+
+    private fun quoted(keep: bool): string {
+        this.expect('"')
+        val begin = position
+        var escaped = false
+        while (this.current() != '"') {
+            if (this.current() == '\\') {
+                escaped = true
+                position += 1
+            }
+            position += 1
+        }
+        position += 1
+        if (!keep) return ""
+        if (!escaped) return string(input.slice(begin, position - 1))
+        val text = input.slice(begin - 1, position)
+        return decode_string(text, 1) ?: ""
+    }
+
+    private fun atom(): string {
+        this.space()
+        if (this.current() == '"') return this.quoted(true)
+        val start = position
+        while (position < input.size()) {
+            val c = this.current()
+            if (c <= ' ' || c == ',' || c == ']' || c == '}') break
+            position += 1
+        }
+        if (position == start) throw clang_error.bad_output
+        return string(input.slice(start, position))
+    }
+
+    private fun skip() {
+        this.space()
+        val next = this.current()
+        if (next == '"') { discard this.quoted(false); return }
+        if (next != '[' && next != '{') { discard this.atom(); return }
+        // Skip whole statement trees and library namespaces without
+        // dispatching to the string parser once per byte.
+        val text = input
+        var i = position
+        var level = 0
+        var quoted_value = false
+        do {
+            if (i >= text.size()) throw clang_error.bad_output
+            val c = text[i]
+            i += 1
+            if (quoted_value) {
+                if (c == '\\') i += 1
+                else if (c == '"') quoted_value = false
+            } else if (c == '"') quoted_value = true
+            else if (c == '{' || c == '[') level += 1
+            else if (c == '}' || c == ']') level -= 1
+        } while (level > 0)
+        position = i
+    }
+
+    private fun node_type(item: mut clang_node) {
+        this.expect('{')
+        if (this.take('}')) return
+        do {
+            val key = this.quoted(true)
+            this.expect(':')
+            if (key == "qualType") item.spelling = this.atom()
+            else if (key == "desugaredQualType") item.canonical = this.atom()
+            else this.skip()
+        } while (this.take(','))
+        this.expect('}')
+    }
+
+    private fun property(name: string): string {
+        this.expect('{')
+        var result = ""
+        if (this.take('}')) return result
+        do {
+            val key = this.quoted(true)
+            this.expect(':')
+            if (key == name) result = this.atom()
+            else if (name == "file" && key == "expansionLoc") result = this.property(name)
+            else this.skip()
+        } while (this.take(','))
+        this.expect('}')
+        return result
+    }
+
+    private fun children(parent: mut clang_node, depth: usize) {
+        this.expect('[')
+        if (this.take(']')) return
+        do {
+            val child = this.node(depth + 1)
+            if (!child.implicit) parent.children.push_back(child)
+        } while (this.take(','))
+        this.expect(']')
+    }
+
+    private fun definition(item: mut clang_node) {
+        this.expect('{')
+        if (this.take('}')) return
+        do {
+            val key = this.quoted(true)
+            this.expect(':')
+            if (key == "isAggregate") item.aggregate = this.atom() == "true"
+            else if (key == "isStandardLayout") item.standard_layout = this.atom() == "true"
+            else if (key == "isTriviallyCopyable") item.trivially_copyable = this.atom() == "true"
+            else this.skip()
+        } while (this.take(','))
+        this.expect('}')
+    }
+
+    private fun descend(item: clang_node): bool {
+        val kind = item.kind
+        if (item.implicit || kind == "TypeAliasDecl" || kind == "CompoundStmt" || kind == "FullComment") return false
+        if (!mixed) return true
+        if (kind == "NamespaceDecl") return item.name != "std" && !item.name.starts_with("__")
+        return kind == "TranslationUnitDecl" || kind == "LinkageSpecDecl" || kind == "ExportDecl" ||
+            kind == "CXXRecordDecl" || kind == "FunctionDecl"
+    }
+
+    private fun node(depth: usize): clang_node {
+        if (depth > 128) throw clang_error.bad_output
+        val item = clang_node()
+        this.expect('{')
+        if (this.take('}')) return item
+        do {
+            val key = this.quoted(true)
+            this.expect(':')
+            if (key == "kind") item.kind = this.atom()
+            else if (key == "id") item.id = this.atom()
+            else if (key == "name") item.name = this.atom()
+            else if (key == "mangledName") item.symbol = this.atom()
+            else if (key == "value") item.value = this.atom()
+            else if (key == "type") this.node_type(item)
+            else if (key == "ownedTagDecl") item.owned_tag = this.property("id")
+            else if (key == "tagUsed") item.tag = this.atom()
+            else if (key == "completeDefinition") item.complete = this.atom() == "true"
+            else if (key == "variadic") item.variadic = this.atom() == "true"
+            else if (key == "isImplicit") item.implicit = this.atom() == "true"
+            else if (key == "isBitfield") item.bit_field = this.atom() == "true"
+            else if (key == "storageClass") {
+                item.is_static = this.atom() == "static"
+                if (item.is_static) item.internal = true
+            }
+            else if (mixed && key == "definitionData") this.definition(item)
+            else if (mixed && key == "bases") { item.has_bases = true; this.skip() }
+            else if (mixed && key == "constexpr") item.constant = this.atom() == "true"
+            else if (mixed && key == "immediate") item.immediate = this.atom() == "true"
+            else if (key == "inline") item.internal = (this.atom() == "true") || item.internal
+            else if (key == "loc") {
+                val file = this.property("file")
+                if (!file.empty()) location = file
+                item.file_name = location
+            } else if (key == "inner" && this.descend(item)) {
+                this.children(item, depth)
+            } else this.skip()
+        } while (this.take(','))
+        this.expect('}')
+        return item
+    }
+
+    fun parse(kind: string = "TranslationUnitDecl"): clang_node {
+        val result = this.node(0)
+        this.space()
+        if (position != input.size() || result.kind != kind) throw clang_error.bad_output
+        return result
+    }
+}

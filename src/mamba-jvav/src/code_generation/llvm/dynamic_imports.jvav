@@ -67,18 +67,23 @@ fun llvm_function.dispatch_import(link: dynamic_import) {
     this.branch(this.instruction("icmp ne ptr " + address + ", null"), present, fallback)
     this.begin(present)
     val t = this.program.return_type(this.symbol)
-    val call = string_buffer()
-    call.print("call ", t, " ", address, "(")
+    val call = code_writer(string_buffer())
+    val shape = this.program.foreign_result(this.symbol)
+    var storage = ""
+    val sret = shape.has_value && shape!!.indirect
+    if (shape.has_value) storage = this.foreign_storage(this.symbol.result_type, shape!!)
+    call.print("call ", this.program.external_return(this.symbol), " ", address, "(")
+    if (sret) call.print(shape!!.llvm_sret(), " ", storage)
     for (var i: usize = 0; i < this.fn.parameters.size(); i += 1) {
-        if (i != 0) call.print(", ")
-        call.print(this.local_type(i), " %arg.", i)
+        if (i != 0 || sret) call.print(", ")
+        call.print(this.external_argument(this.symbol.locals[i], format("%arg.", i)))
     }
     call.print(")")
     if (t == "void") {
         this.out.println("  ", call.take())
         this.out.println("  ret void")
     } else {
-        val value = this.instruction(call.take())
+        val value = shape.has_value ? this.foreign_value(this.symbol.result_type, shape!!, storage, call.take()) : this.instruction(call.take())
         this.out.println("  ret ", t, " ", value)
     }
     this.begin(fallback)

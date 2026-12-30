@@ -1,0 +1,21 @@
+enum failure { missing, busy }
+
+fun read(n: int): int try {
+    if (n < 0) throw failure.missing
+    if (n == 0) throw failure.busy
+    return n
+}
+
+noexcept fun recover(n: int) try {
+    return read(n)
+} catch (failure.missing) {
+    return 20
+} catch (e: failure) {
+    return e == failure.busy ? 21 : 0
+}
+
+fun main(): int try {
+    return recover(-1) + recover(0) + recover(1)
+} catch {
+    return 1
+}

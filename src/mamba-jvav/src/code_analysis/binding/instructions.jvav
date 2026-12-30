@@ -42,7 +42,7 @@ fun binder.bind_registers(node: statement, value: expression): bool {
     var marked = false
     for (arg in args) if (this.register_marker(arg)) marked = true
     if (!marked) return false
-    if (arm == intel || arm == host_x86_64()) {
+    if (arm == intel || (!this.program.instruction_target.empty() && arm == host_x86_64())) {
         this.report(value.anchor, "expected one instruction set matching the host target")
         return true
     }
@@ -154,7 +154,7 @@ fun binder.bind_native_sequence(items: vector<statement>, start: usize) {
             var scalar = !this.fn.has_receiver && !this.fn.asynchronous && !this.fn.yielding && !this.fn.returns_reference
             for (var i: usize = 0; i < this.fn.parameters.size(); i += 1) {
                 val slot = this.symbol.locals[i]
-                if (slot.indirect || !native_scalar(slot.value_type)) scalar = false
+                if (slot.indirect || this.fn.parameters[i].requires_constant || !native_scalar(slot.value_type)) scalar = false
             }
             val t = this.symbol.result_type
             if (!scalar || (t != "void" && !t.empty() && !native_scalar(t))) this.report(site, "a native function requires a scalar signature")

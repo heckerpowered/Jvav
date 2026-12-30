@@ -1,7 +1,7 @@
 import std.collections
 import std.text
 
-private fun c_literal(value: expression): bool = value.form is expression_form.literal && value.anchor.kind == token_kind.string_literal && value.result_type == "view char8*"
+private fun c_literal(value: expression): bool = value.form is expression_form.literal && value.anchor.kind == token_kind.string_literal && (value.result_type == "view char8*" || value.converted_from == "view char8*")
 
 // C default argument promotions have already been applied by check_arguments.
 // Restrict the proof to conversions whose complete argument types are known.
@@ -29,7 +29,7 @@ private fun binder.check_printf(args: vector<expression>): bool {
             if (length == 'l' && i < text.size() && text[i] == 'l') i += 1
         }
         if (i >= text.size() || next >= args.size()) {
-            this.report(args[0].anchor, "printf arguments do not match the format")
+            this.report(args[0].anchor, "printf arguments do not match the literal format string")
             return true
         }
         val conversion = text[i]
@@ -50,23 +50,66 @@ private fun binder.check_printf(args: vector<expression>): bool {
         next += 1
     }
     if (i != text.size() || next != args.size()) {
-        this.report(args[0].anchor, "printf arguments do not match the format")
+        this.report(args[0].anchor, "printf arguments do not match the literal format string")
     }
     return true
 }
 
-fun binder.checked_header_call(fn: function_declaration, args: vector<expression>): bool {
-    val module = fn.source.scope
-    for (header in this.fn.source.c_headers) {
-        if (module != header || !fn.source.library_module) continue
-        if (module == "std.system.posix.stdio") {
-            if (fn.linkage == "printf") return this.check_printf(args)
-            if (fn.linkage == "puts") return args.size() == 1 && c_literal(args[0])
-        }
-        if (module == "std.system.posix.string") {
-            if (fn.linkage == "strlen") return args.size() == 1 && c_literal(args[0])
-            if (fn.linkage == "strcmp") return args.size() == 2 && c_literal(args[0]) && c_literal(args[1])
-        }
+private fun binder.c_pointer(value: expression): expression {
+    var node = value
+    while (node.binding == reference_kind.local) {
+        val local = this.symbol.locals[node.symbol]
+        if (local.writable || !local.immutable_initializer.has_value) break
+        node = local.immutable_initializer!!
     }
+    return node
+}
+
+private fun binder.c_output(value: expression): bool {
+    val node = this.c_pointer(value)
+    val form = node.form
+    if (!(form is expression_form.unary) || node.anchor.kind != token_kind.ampersand) return false
+    val operand = form.operand
+    if (operand.binding != reference_kind.local || !pointer_type(value.result_type)) return false
+    val slot = this.access_slot(operand.symbol)
+    if (slot < this.fn.parameters.size()) return false
+    val local = this.symbol.locals[slot]
+    return local.writable && !local.indirect && local.value_type == pointed_type(value.result_type)
+}
+
+private fun binder.c_bytes(value: expression, count: expression, writing: bool): bool {
+    val size = count.bounds()
+    if (!size.has_value || size!!.low < 0) return false
+    val bytes = size!!.high as usize
+    if (!writing && c_literal(value)) return bytes <= value.text.size() + 1
+    val node = this.c_pointer(value)
+    val form = node.form
+    if (!(form is expression_form.unary) || node.anchor.kind != token_kind.ampersand) return false
+    val item = form.operand.form
+    if (!(item is expression_form.subscript) || item.receiver.binding != reference_kind.local) return false
+    val slot = this.access_slot(item.receiver.symbol)
+    if (slot < this.fn.parameters.size()) return false
+    val local = this.symbol.locals[slot]
+    val t = local.value_type
+    if (local.indirect || (writing && !local.writable) || !array_type(t) || integer_bits(array_element(t)) != 8) return false
+    val extent = array_extent(t)
+    val offset = item.index.bounds()
+    return extent != usize.max_value && bytes <= extent && offset.has_value && offset!!.low >= 0 && (offset!!.high as usize) <= extent - bytes
+}
+
+fun binder.checked_header_call(fn: function_declaration, args: vector<expression>): bool {
+    if (fn.source.scope != "C" || this.fn.source.c_headers.empty()) return false
+    val name = fn.linkage
+    var trusted = false
+    for (prototype in fn.source.checked_prototypes) if (prototype == name) trusted = true
+    if (!trusted) return false
+    if (name == "printf") return this.check_printf(args)
+    if (name == "puts" || name == "strlen") return args.size() == 1 && c_literal(args[0])
+    if (name == "strcmp") return args.size() == 2 && c_literal(args[0]) && c_literal(args[1])
+    if (name == "mach_timebase_info") return args.size() == 1 && this.c_output(args[0])
+    if (name == "clock_gettime" || name == "clock_getres") return args.size() == 2 && this.c_output(args[1])
+    if (name == "time") return args.size() == 1 && (this.c_pointer(args[0]).converted_from == "null" || this.c_output(args[0]))
+    if (name == "gettimeofday") return args.size() == 2 && this.c_output(args[0]) && this.c_pointer(args[1]).converted_from == "null"
+    if (name == "read" || name == "write") return args.size() == 3 && this.c_bytes(args[1], args[2], name == "read")
     return false
 }

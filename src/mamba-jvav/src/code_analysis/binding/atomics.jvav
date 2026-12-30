@@ -76,7 +76,7 @@ fun binder.atomic_call(node: expression, name: string, args: vector<expression>,
         val width = integer_bits(t)
         val integer = !t.starts_with("char") && (width == 8 || width == 16 || width == 32 || width == 64)
         if (!integer && t != "bool" && !pointer_type(t)) this.report(args[0].anchor, "atomic access requires a native integer, boolean or pointer")
-        if (!load && ptr.starts_with("view ")) this.report(args[0].anchor, "expected writable storage")
+        if (!load && readonly_pointer(ptr)) this.report(args[0].anchor, "expected writable storage")
         if (fetch && !integer) this.report(args[0].anchor, "atomic fetch requires an integer")
         for (var i: usize = 1; i < order; i += 1) {
             args[i].expected_type = t

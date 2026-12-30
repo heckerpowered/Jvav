@@ -3,7 +3,7 @@ import std.io
 // The compiler's hash_map<string, usize> uses open addressing. A null key
 // marks a free bucket, so both the empty string and zero are ordinary values.
 // The optional returned by get() must survive replacement and rehashing.
-fun emit_map(out: string_buffer) {
+fun emit_map(out: code_writer) {
     out.println("define internal ptr @jv.snapshot(ptr %slot) {")
     out.println("entry:")
     out.println("  %absent = icmp eq ptr %slot, null")

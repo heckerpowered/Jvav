@@ -1,6 +1,47 @@
 import std.text
 
+// A val fixes the binding of a class handle. Mutability of its object
+// follows the path used to acquire that handle, including parameter copies.
+fun binder.read_only_path(node: expression): bool {
+    if (node.binding == reference_kind.local) {
+        val local = this.symbol.locals[node.symbol]
+        return local.read_only_path || local.read_only_view
+    }
+    if (node.binding == reference_kind.receiver) return this.fn.view_receiver
+    if (node.yields_address) return !node.writable_result
+    val form = node.form
+    if (form is expression_form.conversion) return this.read_only_path(form.input)
+    if (form is expression_form.member) return this.read_only_path(form.receiver)
+    if (form is expression_form.subscript) {
+        val t = form.receiver.result_type
+        if (pointer_type(t)) return readonly_pointer(t)
+        return form.receiver.readonly_span || this.read_only_path(form.receiver)
+    }
+    if (form is expression_form.unary && node.anchor.kind == token_kind.star) return readonly_pointer(form.operand.result_type)
+    if (form is expression_form.unwrap) return this.read_only_path(form.operand)
+    if (form is expression_form.safe_access) return this.read_only_path(form.receiver)
+    if (form is expression_form.conditional) return this.read_only_path(form.yes) || this.read_only_path(form.no)
+    if (form is expression_form.fallback) return this.read_only_path(form.input) || this.read_only_path(form.alternative)
+    if (form is expression_form.block_value) {
+        val result = form.result
+        if (result.has_value) return this.read_only_path(result!!)
+    }
+    if (form is expression_form.attempt_value) {
+        if (this.read_only_path(form.body)) return true
+        for (handler in form.handlers) if (this.read_only_path(handler.value)) return true
+    }
+    return node.binding == reference_kind.field && this.fn.view_receiver
+}
+
+fun binder.read_only_receiver(node: expression, owner: string): bool {
+    if (array_type(owner)) return this.from_view(node)
+    val record = this.program.record(owner)
+    if (record.has_value && record!!.declaration.kind == record_kind.reference) return this.read_only_path(node)
+    return node.is_location() && !this.writable(node)
+}
+
 fun binder.writable(node: expression): bool {
+    if (node.readonly_mapping) return false
     if (node.yields_address) return node.writable_result
     if (node.lowered.has_value) return this.writable(node.lowered!!)
     if (node.binding == reference_kind.receiver) return !this.fn.view_receiver
@@ -10,18 +51,23 @@ fun binder.writable(node: expression): bool {
     if (form is expression_form.unwrap) return this.writable(form.operand)
     if (form is expression_form.subscript) {
         val t = form.receiver.result_type
-        if (pointer_type(t)) return !t.starts_with("view ")
+        if (pointer_type(t)) return !readonly_pointer(t)
+        if (span_type(t)) return !form.receiver.readonly_span
         if (array_type(t)) return t.ends_with("[]") || this.writable(form.receiver)
         return !text_type(t) && t != "bytes"
     }
     if (form is expression_form.unary) {
         if (node.anchor.kind == token_kind.unsafe_keyword) return this.writable(form.operand)
-        return node.anchor.kind == token_kind.star && !form.operand.result_type.starts_with("view ")
+        return node.anchor.kind == token_kind.star && !readonly_pointer(form.operand.result_type)
     }
     if (node.binding != reference_kind.field) return false
     val record = this.program.record(node.field_owner)!!
     val slot = record.payload_owner.empty() ? node.symbol : node.symbol - 1
-    return record.fields[slot].declaration.writable
+    val field = record.fields[slot].declaration
+    if (!field.writable || field.mutable) return field.writable
+    if (form !is expression_form.member) return !this.fn.view_receiver
+    if (record.declaration.kind == record_kind.reference) return !this.read_only_path(form.receiver)
+    return this.writable(form.receiver)
 }
 
 // Member lookup lowers pointer projections to a dereference. Moving a
@@ -34,7 +80,7 @@ fun binder.movable_pointer_field(node: expression): bool {
     val access = base!!.form
     if (access !is expression_form.unary) return false
     val t = access.operand.result_type
-    return pointer_type(t) && !t.starts_with("view ")
+    return pointer_type(t) && !readonly_pointer(t)
 }
 
 fun expression.transfers_value(): bool {
@@ -74,16 +120,30 @@ fun binder.prepare_reference(node: expression, writing: bool) {
     this.symbol.locals.push_back(local_symbol("", node.result_type, false))
 }
 
-// A reference binding can keep a temporary argument alive beyond its call.
-fun extend_borrows(node: expression) {
+// A projection borrows the storage of its receiver. Keep a temporary
+// receiver in a local until the scope of the reference ends.
+private fun binder.extend_receiver(receiver: expression) {
+    if (!receiver.is_location() && receiver.produces_owner() && !receiver.temporary_slot.has_value) {
+        receiver.temporary_slot = this.symbol.locals.size()
+        this.symbol.locals.push_back(local_symbol("", receiver.result_type, false))
+    }
+    this.extend_borrows(receiver)
+}
+
+fun binder.extend_borrows(node: expression) {
     if (node.temporary_slot.has_value) node.extend_lifetime = true
-    if (node.lowered.has_value) extend_borrows(node.lowered!!)
+    if (node.lowered.has_value) this.extend_borrows(node.lowered!!)
     val form = node.form
     if (form is expression_form.call && node.yields_address) {
-        for (arg in form.arguments) if (arg.pass_address) extend_borrows(arg)
+        for (arg in form.arguments) if (arg.pass_address) this.extend_borrows(arg)
+        val callee = form.callee.form
+        if (callee is expression_form.member && node.binding == reference_kind.function_call && this.program.functions[node.symbol].declaration.has_receiver) {
+            this.extend_receiver(callee.receiver)
+        }
     }
-    if (form is expression_form.member) extend_borrows(form.receiver)
-    if (form is expression_form.unwrap) extend_borrows(form.operand)
+    if (form is expression_form.member) this.extend_receiver(form.receiver)
+    if (form is expression_form.subscript) this.extend_receiver(form.receiver)
+    if (form is expression_form.unwrap) this.extend_receiver(form.operand)
 }
 
 fun binder.reference_origin(node: expression): bool {
@@ -105,15 +165,17 @@ fun binder.reference_origin(node: expression): bool {
     return true
 }
 
-fun binder.dereference(input: expression, t: string, writing: bool): string {
+fun binder.dereference(input: expression, t: string, writing: bool, index: expression? = null, projection: bool = false): string {
     val site = input.anchor
     if (!pointer_type(t) || pointed_type(t) == "void") {
         this.report(site, "expected a pointer to a non-void type")
         return "<error>"
     }
-    if (writing && t.starts_with("view ")) this.report(site, "cannot modify through a read-only pointer")
+    if (writing && readonly_pointer(t)) this.report(site, "cannot modify through a read-only pointer")
     val element = pointed_type(t)
+    this.check_pointer_access(input, index, writing, projection)
     if (this.unsafe_depth == 0 && !this.inactive) {
+        if (volatile_pointer(t)) this.report(site, "volatile access requires unsafe to confirm the device access is valid")
         val origin = input.pointer_origin
         val form = input.form
         if (!origin.empty() && origin != element && !compatible_bytes(origin, element) && element != "byte" && element != "uint8") {
@@ -130,7 +192,8 @@ fun binder.dereference(input: expression, t: string, writing: bool): string {
 fun pointer_conversion(actual: string, expected: string): bool {
     if (!pointer_type(expected)) return false
     if (actual == "null") return true
-    if (!pointer_type(actual) || (actual.starts_with("view ") && !expected.starts_with("view "))) return false
+    if (!pointer_type(actual) || (readonly_pointer(actual) && !readonly_pointer(expected))) return false
+    if (volatile_pointer(actual) && !volatile_pointer(expected)) return false
     val a = pointed_type(actual)
     val b = pointed_type(expected)
     if (a == b) return true

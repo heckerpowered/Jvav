@@ -1,0 +1,114 @@
+import std.collections
+import std.io
+import std.text
+
+// The bridge receives a pointer to the string descriptor for the duration
+// of one call. Constructing a std::string copies the bytes, including NULs.
+// Every other managed argument is represented by its native owner.
+class foreign_signature {
+    var wrapper = ""
+    var foreign = ""
+    var adapter = ""
+    var inputs = ""
+
+    fun argument(name: string, t: string) {
+        if (!wrapper.empty()) wrapper += ", "
+        wrapper += name + ": " + t
+    }
+
+    fun pass(input: string, parameter: string, native: string) {
+        if (!inputs.empty()) {
+            inputs += ", "
+            foreign += ", "
+            adapter += ", "
+        }
+        inputs += input
+        foreign += parameter
+        adapter += native
+    }
+}
+
+fun cpp_call.bridge(index: usize, output: code_writer): source_file {
+    val symbol = format("jvav_cpp_call_", index)
+    val signature = foreign_signature()
+    if (this.member) {
+        signature.argument("self", this.owner)
+        signature.pass("self._cpp_address", "p: void*", "void* p")
+    } else if (this.stream) {
+        signature.argument("stream", "ostream")
+        signature.pass("stream.channel", "channel: int", "int channel")
+    }
+    for (var i: usize = 0; i < this.parameters.size(); i += 1) {
+        val name = format("a", i)
+        val t = this.parameters[i]
+        signature.argument(name, t)
+        if (t == "cpp.stream_endl") continue
+        if (this.object_parameter(i)) {
+            signature.pass(name + "._cpp_address", name + ": void*", "void* " + name)
+            continue
+        }
+        val type = narrow_text(t) ? "const jvav_cpp_text*" : cpp_scalar(t)
+        signature.pass(name, name + ": " + t, type + " " + name)
+    }
+    val storage = code_writer(string_buffer())
+    val finish = code_writer(string_buffer())
+    var call = this.invocation(false)
+    if (this.stream) finish.println("    return stream")
+    else if (this.constructor || !this.object_type.empty()) {
+        signature.pass("&result", "out: void**", "void** out")
+        storage.println("    var result: void* = null")
+        finish.println("    return ", this.result.slice(4, this.result.size()), "(result)")
+        if (!this.constructor) call = "new jvav_cpp_box<" + this.object_type + ">(jvav_cpp_factory{}, [&]() -> " + this.object_type + " { return " + call + "; })"
+        call = "*out = static_cast<jvav_cpp_owner*>(" + call + ")"
+    } else if (this.result == "string") {
+        signature.pass("&data", "out: void**", "void** out")
+        signature.pass("&length", "size: usize*", "std::size_t* size")
+        storage.println("    var data: void* = null")
+        storage.println("    var length: usize = 0")
+        finish.println("    unsafe {")
+        finish.println("        if (!is_valid_utf8(span<view byte>(data as view byte*, length))) {")
+        finish.println("            jvav_cpp_free_text(data)")
+        finish.println("            throw cpp_error.other")
+        finish.println("        }")
+        finish.println("        val value = string(string_view(data as view char8*, length))")
+        finish.println("        jvav_cpp_free_text(data)")
+        finish.println("        return value")
+        finish.println("    }")
+        call = "jvav_cpp_copy(out, size, " + call + ")"
+    } else if (this.result != "void") {
+        signature.pass("&result", "out: " + this.result + "*", cpp_scalar(this.result) + "* out")
+        var initial = "0"
+        if (this.result == "bool") initial = "false"
+        if (this.result == "float") initial = "0.0f"
+        if (this.result == "double") initial = "0.0"
+        storage.println("    var result: ", this.result, " = ", initial)
+        finish.println("    return result")
+        call = "*out = " + call
+    }
+    output.println("extern \"C\" int ", symbol, "(", signature.adapter, ") noexcept {")
+    output.println("    try {")
+    if (this.member) output.println("        auto& object = static_cast<jvav_cpp_box<", this.native, ">*>(static_cast<jvav_cpp_owner*>(p))->value;")
+    if (this.check_empty) output.println("        if (object.empty()) return 1;")
+    output.println("        ", call, ";")
+    output.println("        return 0;")
+    output.println("    } catch (const std::out_of_range&) { return 1; }")
+    output.println("      catch (const std::bad_alloc&) { return 2; }")
+    output.println("      catch (const std::length_error&) { return 3; }")
+    output.println("      catch (...) { return 4; }")
+    output.println("}")
+    val body = code_writer(string_buffer())
+    body.println("namespace cpp")
+    if (this.result == "string") {
+        body.println("import std.memory")
+        body.println("import std.text.utf8")
+    }
+    body.println("extern \"C\" unsafe fun ", symbol, "(", signature.foreign, "): int")
+    body.println("fun _cpp_invoke_", index, "(", signature.wrapper, "): ", this.result, " {")
+    body.print(storage.take())
+    body.println("    unsafe { _cpp_check(", symbol, "(", signature.inputs, ")) }")
+    body.print(finish.take())
+    body.println("}")
+    val source = source_file(format("<C++ binding ", index, ">"), body.take())
+    source.generated_binding = true
+    return source
+}

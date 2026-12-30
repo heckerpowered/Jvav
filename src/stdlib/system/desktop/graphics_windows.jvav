@@ -1,0 +1,126 @@
+// jvav:target windows
+namespace std.system.graphics.detail
+
+import std.system.graphics
+import std.system.desktop
+import std.system.windows.shellscalingapi
+import std.system.windows.dxgi
+import std.system.windows.guiddef
+import std.collections
+import std.text.encoding
+import std.memory
+
+using com_release = extern "system" (void*) -> uint32
+using enum_adapter = extern "system" (void*, uint32, void**) -> int
+using get_description = extern "system" (void*, void*) -> int
+
+class dxgi_owner(val handle: void*) {
+    ~dxgi_owner() {
+        unsafe {
+            val table = *(this.handle as com_release**)
+            val release = table[2]
+            discard release(this.handle)
+        }
+    }
+}
+private fun create_factory(): dxgi_owner {
+    // IID_IDXGIFactory. Both inherited interfaces have seven entries
+    // before the factory's EnumAdapters and the adapter's EnumOutputs.
+    var iid: uint32[4] = { 0x7b7166ec, 0x44ae21c7, 0xaec91ab2, 0x69e31a32 }
+    unsafe {
+        var handle: void* = null
+        if (CreateDXGIFactory(&iid[0] as void* as GUID*, &handle) < 0) throw desktop_error.unavailable
+        return dxgi_owner(handle)
+    }
+}
+fun adapters_snapshot(): vector<graphics_adapter> {
+    val result = vector<graphics_adapter>()
+    unsafe {
+        val factory = create_factory()
+        val table = *(factory.handle as enum_adapter**)
+        val next = table[7]
+        for (var i: uint32 = 0; true; i += 1) {
+            var ptr: void* = null
+            val status = next(factory.handle, i, &ptr)
+            if (status as uint32 == 0x887a0002) break
+            if (status < 0) throw desktop_error.query_failed
+            val adapter = dxgi_owner(ptr)
+            val methods = *(adapter.handle as get_description**)
+            val describe = methods[8]
+            // DXGI_ADAPTER_DESC has 128 UTF-16 units followed by four
+            // 32-bit identifiers, three SIZE_T fields and an LUID.
+            var data: uint64[38] = {}
+            if (describe(adapter.handle, &data[0] as void*) < 0) throw desktop_error.query_failed
+            val name = &data[0] as void* as char16*
+            var n: usize = 0
+            while (n < 128 && name[n] != 0) n += 1
+            val label = decode_utf16(span<view byte>(&data[0] as void* as byte*, n * 2))
+            result.push_back(graphics_adapter(label, data[34], data[36], null, null))
+        }
+    }
+    return result
+}
+
+using output_query = extern "system" (void*, void*, void**) -> int
+using wait_for_blank = extern "system" (void*) -> int
+
+private fun find_output(id: string_view): dxgi_owner {
+    val factory = create_factory()
+    unsafe {
+        val enumerate = (*(factory.handle as enum_adapter**))[7]
+        for (var i: uint32 = 0; true; i += 1) {
+            var ptr: void* = null
+            val hr = enumerate(factory.handle, i, &ptr)
+            if (hr as uint32 == 0x887a0002) break
+            if (hr < 0) throw desktop_error.query_failed
+            val adapter = dxgi_owner(ptr)
+            val outputs = (*(adapter.handle as enum_adapter**))[7]
+            for (var j: uint32 = 0; true; j += 1) {
+                var raw: void* = null
+                val err = outputs(adapter.handle, j, &raw)
+                if (err as uint32 == 0x887a0002) break
+                if (err < 0) throw desktop_error.query_failed
+                val output = dxgi_owner(raw)
+                val describe = (*(raw as get_description**))[7]
+                var data: uint64[12] = {}
+                if (describe(raw, &data[0] as void*) < 0) continue
+                val name = &data[0] as void* as char16*
+                var n: usize = 0
+                while (n < 32 && name[n] != 0) n += 1
+                if (decode_utf16(span<view byte>(&data[0] as void* as byte*, n * 2)) == id) return output
+            }
+        }
+    }
+    throw desktop_error.unavailable
+}
+
+fun wait_output(id: string_view) {
+    val output = find_output(id)
+    unsafe {
+        val wait = (*(output.handle as wait_for_blank**))[10]
+        if (wait(output.handle) < 0) throw desktop_error.unavailable
+    }
+}
+fun output_info(screen: display): display_info {
+    val output = find_output(screen.id)
+    var dpi: double? = null
+    var hdr: bool? = null
+    unsafe {
+        val describe = (*(output.handle as get_description**))[7]
+        var data: uint64[20] = {}
+        if (describe(output.handle, &data[0] as void*) < 0) throw desktop_error.query_failed
+        var x: uint32 = 0
+        var y: uint32 = 0
+        if (GetDpiForMonitor(data[11] as uintptr, 2, &x, &y) >= 0 && x > 0) dpi = x as double
+        // IDXGIOutput6::GetDesc1 adds the active DXGI color space at byte 100.
+        var iid: uint32[4] = { 0x068346e8, 0x4b84aaec, 0x7f13d7ad, 0xa1773f51 }
+        var raw: void* = null
+        val query = (*(output.handle as output_query**))[0]
+        if (query(output.handle, &iid[0] as void*, &raw) >= 0) {
+            val newer = dxgi_owner(raw)
+            val describe_color = (*(newer.handle as get_description**))[27]
+            if (describe_color(newer.handle, &data[0] as void*) >= 0) hdr = (data[12] >> 32) == 12
+        }
+    }
+    return display_info(dpi, hdr)
+}

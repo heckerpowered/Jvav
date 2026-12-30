@@ -71,7 +71,7 @@ class native_named_mutex {
                 return false
             }
             // flock has no timed wait. Only bounded contenders use polling.
-            this_thread.sleep(nanoseconds(remaining < 1000000 ? remaining : 1000000))
+            thread.current.sleep(nanoseconds(remaining < 1000000 ? remaining : 1000000))
         }
     }
 

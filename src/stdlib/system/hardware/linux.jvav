@@ -1,0 +1,100 @@
+// jvav:target linux
+namespace std.system.hardware.detail
+
+import std.collections
+import std.system.hardware
+import std.system.proc.detail
+import std.system.posix.unistd
+import std.io.filesystem
+import std.text
+import std.format
+
+fun cpu_name(): string {
+    val info = record("/proc/cpuinfo")
+    val name = field(info, "model name")
+    if (!name.empty()) return name
+    val hardware = field(info, "Hardware")
+    if (!hardware.empty()) return hardware
+    throw hardware_error.unavailable
+}
+fun logical_count(): uint32 {
+    val count = unsafe sysconf(84)
+    if (count < 1) throw hardware_error.query_failed
+    return count as uint32
+}
+fun feature_available(feature: cpu_feature): bool {
+    val info = record("/proc/cpuinfo")
+    val flags = " " + field(info, "flags") + " " + field(info, "Features") + " "
+    if (feature == cpu_feature.sse2) return flags.contains(" sse2 ")
+    if (feature == cpu_feature.avx) return flags.contains(" avx ")
+    if (feature == cpu_feature.avx2) return flags.contains(" avx2 ")
+    if (feature == cpu_feature.neon) return flags.contains(" asimd ") || flags.contains(" neon ")
+    if (feature == cpu_feature.aes) return flags.contains(" aes ")
+    return flags.contains(" crc32 ")
+}
+fun native_nodes(): vector<numa_node> {
+    val nodes = vector<numa_node>()
+    val root = "/sys/devices/system/node"
+    if (!directory.exists(root)) return nodes
+    for (entry in directory.enumerate(root)) {
+        val s = entry.name
+        if (s.size() > 4 && s.starts_with("node") && s[4] >= 48 && s[4] <= 57) nodes.push_back(numa_node(digits(s.slice(4, s.size())) as uint32))
+    }
+    return nodes
+}
+fun native_cores(): vector<cpu_core> {
+    val seen = hash_map<string, uint32>()
+    val result = vector<cpu_core>()
+    for (entry in directory.enumerate("/sys/devices/system/cpu")) {
+        val s = entry.name
+        if (s.size() <= 3 || !s.starts_with("cpu") || s[3] < 48 || s[3] > 57) continue
+        val base = entry.location.text
+        if (record(base + "/online") == "0") continue
+        val key = record(base + "/topology/thread_siblings_list")
+        if (!key.empty()) seen[key] = (seen.get(key) ?: 0) + 1
+    }
+    for (entry in seen) result.push_back(cpu_core(core_kind.general, entry.second))
+    if (result.empty()) throw hardware_error.unavailable
+    return result
+}
+fun line_size(): uint32 {
+    val line = digits(record("/sys/devices/system/cpu/cpu0/cache/index0/coherency_line_size"))
+    if (line == 0) throw hardware_error.unavailable
+    return line as uint32
+}
+fun native_caches(): vector<cpu_cache> {
+    val result = vector<cpu_cache>()
+    for (entry in directory.enumerate("/sys/devices/system/cpu/cpu0/cache")) {
+        if (!entry.name.starts_with("index")) continue
+        val base = entry.location.text
+        val text = record(base + "/size")
+        var size = digits(text)
+        if (text.ends_with("K")) size *= 1024
+        else if (text.ends_with("M")) size *= 1048576
+        val kind = record(base + "/type")
+        val type = kind == "Unified" ? cache_kind.unified : (kind == "Data" ? cache_kind.data : cache_kind.instruction)
+        result.push_back(cpu_cache(digits(record(base + "/level")) as int, type, size, digits(record(base + "/coherency_line_size")) as uint32))
+    }
+    return result
+}
+fun cpu_sample(): cpu_statistics {
+    val line = field(record("/proc/stat"), "cpu ")
+    var pos: usize = 0
+    var busy: uint64 = 0
+    var idle: uint64 = 0
+    for (var i = 0; i < 8; i += 1) {
+        while (pos < line.size() && line[pos] == 32) pos += 1
+        if (pos == line.size()) throw hardware_error.query_failed
+        val n = digits(line.slice(pos, line.size()))
+        if (i == 3 || i == 4) idle += n
+        else busy += n
+        while (pos < line.size() && line[pos] != 32) pos += 1
+    }
+    return cpu_statistics(busy, idle)
+}
+fun memory_sample(): memory_statistics {
+    val data = record("/proc/meminfo")
+    val total = digits(field(data, "MemTotal:"))
+    if (total == 0) throw hardware_error.query_failed
+    return memory_statistics(total * 1024, digits(field(data, "MemAvailable:")) * 1024)
+}

@@ -1,0 +1,2 @@
+fun bad() { constexpr val method = typeof(void).destructor }
+fun main(): int = 42

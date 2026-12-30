@@ -1,0 +1,10 @@
+[export("mamba_item")]
+var item: int = 42
+
+[export("mamba_get")]
+fun get(): int = unsafe *(__link_address("mamba_item") as int*)
+
+fun main(): int {
+    if (__link_address("mamba_get") == 0 || __link_address("puts") == 0) return 1
+    return get()
+}

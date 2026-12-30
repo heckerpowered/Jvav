@@ -1,0 +1,11 @@
+// jvav:target desktop
+namespace std.io.storage
+
+import std.collections
+import std.io.storage.detail
+
+/** Snapshot of a mounted file system. Capacities are bytes. */
+struct volume(val root: string, val source: string, val filesystem: string, val capacity: uint64, val available: uint64) {
+    /** Mounted volumes visible to this process. Windows reports mounted drive letters. */
+    static fun volumes(): vector<volume> = mounted_volumes()
+}

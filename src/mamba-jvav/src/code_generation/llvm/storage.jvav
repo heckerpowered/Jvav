@@ -1,6 +1,6 @@
 import std.io
 
-fun llvm_module.emit_support(out: string_buffer) {
+fun llvm_module.emit_support(out: code_writer) {
     if (this.needs_map) {
         this.needs_text = true
         this.needs_vectors = true
@@ -28,7 +28,7 @@ fun llvm_module.emit_support(out: string_buffer) {
 // Bootstrap programs are single-threaded. All generated aggregates and immutable
 // text live in a module arena. Free whole pages at module teardown, including
 // on a normal exit from an executable with a foreign entry point.
-private fun llvm_module.emit_heap(out: string_buffer) {
+private fun llvm_module.emit_heap(out: code_writer) {
     this.declare_function("calloc", "ptr", "i64, i64")
     this.declare_function("free", "void", "ptr")
     out.println("@jv.page = internal global ptr null")
@@ -103,7 +103,7 @@ private fun llvm_module.emit_heap(out: string_buffer) {
 
 // Sequences store length, data and capacity. Length and capacity count elements.
 // Stride is the stored element width in bytes. Reserve preserves the length.
-private fun llvm_module.emit_sequence(out: string_buffer) {
+private fun llvm_module.emit_sequence(out: code_writer) {
     this.declare_function("llvm.memcpy.p0.p0.i64", "void", "ptr, ptr, i64, i1")
     this.declare_function("llvm.memmove.p0.p0.i64", "void", "ptr, ptr, i64, i1")
     out.println("define internal ptr @jv.data(ptr %seq) {")

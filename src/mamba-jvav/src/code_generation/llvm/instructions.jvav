@@ -26,9 +26,9 @@ fun llvm_function.emit_registers(op: register_operation) {
 }
 fun llvm_function.emit_native(words: vector<usize>, naked: bool) {
     if (words.empty()) return
-    val code = string_buffer()
+    val code = code_writer(string_buffer())
     for (word in words) code.print(".long ", word, "\\0A")
-    val effects = string_buffer()
+    val effects = code_writer(string_buffer())
     effects.print("~{memory},~{cc}")
     if (!naked) {
         for (var i = 0; i <= 28; i += 1) if (i != 18) effects.print(",~{x", i, "}")
@@ -39,9 +39,9 @@ fun llvm_function.emit_native(words: vector<usize>, naked: bool) {
 }
 fun llvm_function.emit_instruction(call: instruction_call): string {
     val output = vector<instruction_register>()
-    val constraints = string_buffer()
-    val arguments = string_buffer()
-    val types = string_buffer()
+    val constraints = code_writer(string_buffer())
+    val arguments = code_writer(string_buffer())
+    val types = code_writer(string_buffer())
     for (reg in call.registers) {
         if (reg.direction == "in") continue
         if (!output.empty()) { types.print(", "); constraints.print(",") }
@@ -68,7 +68,7 @@ fun llvm_function.emit_instruction(call: instruction_call): string {
         val bank = param.kind.starts_with("allocatable") ? "x" : (param.kind == "predicate" ? "p" : "v")
         constraints.print(",~{", bank, call.scope.values[param.name], "}")
     }
-    val code = string_buffer()
+    val code = code_writer(string_buffer())
     for (word in call.words) code.print(".long ", word, "\\0A")
     var t = output.empty() ? "void" : types.take()
     if (output.size() > 1) t = "{ " + t + " }"

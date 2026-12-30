@@ -1,28 +1,49 @@
 import std.collections
 
-fun binder.consume_local(slot: usize) {
+class local_move(val slot: usize, val guard: error_effect?, val previous: local_move?)
+class move_use(val source: source_file, val site: token, val message: string, val guard: error_effect)
+
+// Error propagation finishes after binding, including for recursive calls.
+// Keep uses on an exceptional path conditional until its effects are known.
+fun binder.check_move(local: local_symbol, site: token, message: string) {
+    if (!local.moved.has_value) return
+    val guard = local.moved!!.guard
+    if (guard.has_value) this.program.deferred_moves.push_back(move_use(this.fn.source, site, message, guard!!))
+    else this.report(site, message)
+}
+
+fun binder.consume_local(slot: usize, guard: error_effect? = null) {
     val local = this.symbol.locals[slot]
-    if (local.moved || this.inactive) return
+    val previous = local.moved
+    if (this.inactive || (previous.has_value && !previous!!.guard.has_value)) return
+    var condition = guard
+    if (previous.has_value && guard.has_value) {
+        val either = error_effect()
+        this.program.calls.push_back(call_edge(either, previous!!.guard!!))
+        this.program.calls.push_back(call_edge(either, guard!!))
+        condition = either
+    }
     if (text_type(local.value_type) && !text_view(local.value_type)) this.storage_writes.push_back(storage_write(slot, ""))
-    this.moves.push_back(slot)
-    local.moved = true
+    val change = local_move(slot, condition, previous)
+    this.moves.push_back(change)
+    local.moved = change
 }
 
 // Both arms start with the incoming state. A move survives the join if
 // a path that reaches the join consumed that value.
-fun binder.take_moves(depth: usize): vector<usize>? {
+fun binder.take_moves(depth: usize): vector<local_move>? {
     if (this.moves.size() == depth) return null
-    val consumed = vector<usize>()
+    val consumed = vector<local_move>()
     while (this.moves.size() > depth) {
-        val slot = this.moves.pop_back()
-        this.symbol.locals[slot].moved = false
-        consumed.push_back(slot)
+        val change = this.moves.pop_back()
+        this.symbol.locals[change.slot].moved = change.previous
+        consumed.push_back(change)
     }
     return consumed
 }
 
-fun binder.merge_moves(consumed: vector<usize>?) {
-    if (consumed.has_value) for (slot in consumed!!) this.consume_local(slot)
+fun binder.merge_moves(consumed: vector<local_move>?) {
+    if (consumed.has_value) for (change in consumed!!) this.consume_local(change.slot, change.guard)
 }
 
 // Integer revisions are path-sensitive. Writes in a returning branch or
@@ -66,6 +87,7 @@ fun binder.merge_integer_writes(writes: vector<integer_write>?, condition: expre
         if (!local.in_scope) continue
         if (this.conditional_depth > 0) this.integer_writes.push_back(integer_write(local))
         local.revision += 1
+        local.storage = null
         local.assigned_integer = null
         val other = local.known_bounds
         val saved = change.stored
@@ -98,8 +120,10 @@ fun binder.replace_local(node: expression) {
         local.assigned_integer = null
         local.known_bounds = null
         local.unsigned_minimum = 0
+        local.length_source = null
         local.element_count = null
         local.allocated_length = null
+        local.array_source = null
         local.truth = -1
         local.present = false
         local.narrowed_to = ""

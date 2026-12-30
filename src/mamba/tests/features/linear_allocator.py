@@ -123,3 +123,70 @@ fun main(): int {
     return here + a.join() + b.join()
 }
 """)
+
+    run(r"""
+import std.memory
+import std.memory.allocator
+
+enum sample_error { failed }
+struct sample {
+    val value: int
+    sample(value: int) {
+        if (value < 0) throw sample_error.failed
+        this.value = value
+    }
+}
+
+var released = 0
+struct managed(val id: int) { ~managed() { released = released * 10 + id } }
+
+fun main(): int {
+    var storage: byte[192] = {}
+    for (var offset: usize = 0; offset < alignof(uint64); offset += 1) {
+        for (var n: usize = 0; n < 137; n += 1) {
+            var fixed = fixed_linear_allocator(span<byte>(storage).subspan(offset, n))
+            if (fixed.allocate<byte>(0) != null || fixed.used_bytes != 0) return 1
+            val value = fixed.try_allocate<uint64>(1)
+            if (offset >= storage.length) return 16
+            val p = unsafe &storage[offset] as uintptr
+            val padding = (alignof(uint64) - p % alignof(uint64)) % alignof(uint64)
+            if (n < padding + sizeof(uint64)) {
+                if (value != null || fixed.used_bytes != 0) return 2
+            } else {
+                if (value == null || fixed.used_bytes != padding + sizeof(uint64)) return 3
+                unsafe { if (value as uintptr != p + padding) return 4 }
+            }
+            val before = fixed.used_bytes
+            if (fixed.try_allocate<uint64>(usize.max_value) != null || fixed.used_bytes != before) return 5
+            val left = n - before
+            try { discard fixed.allocate<byte>(left + 1); return 6 } catch (allocation_error.out_of_memory) {}
+            if (fixed.used_bytes != before) return 7
+            if (left != 0 && fixed.try_allocate<byte>(left) == null) return 8
+            if (fixed.used_bytes != n || fixed.try_allocate<byte>(1) != null) return 9
+            fixed.reset()
+            if (fixed.used_bytes != 0 || fixed.capacity != n) return 10
+        }
+    }
+    var arena = linear_allocator(capacity: 15)
+    for (var i = 0; i < 4; i += 1) {
+        val first = arena.create<sample>(7)
+        val used = arena.used_bytes
+        try { discard arena.create<sample>(-1); return 11 } catch (sample_error.failed) {}
+        if (arena.used_bytes != used) return 12
+        if (true) {
+            val outer = arena.checkpoint()
+            discard arena.create<managed>(1)
+            var inner = arena.checkpoint()
+            discard arena.create<managed>(2)
+            inner.commit()
+        }
+        if (released != 21 || arena.used_bytes != used) return 13
+        unsafe { if (first.value != 7) return 14 }
+        released = 0
+        arena.reset()
+    }
+    arena.release()
+    if (arena.capacity != 0 || arena.used_bytes != 0) return 15
+    return 0
+}
+""")

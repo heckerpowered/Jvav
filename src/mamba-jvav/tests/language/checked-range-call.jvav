@@ -1,0 +1,17 @@
+using percent = int[0..100]
+var calls = 0
+fun read(n: int): int { calls += 1; return n }
+fun scale(x: percent): int = x
+
+fun checked(n: int): int {
+    try { return try scale(x: read(n)) }
+    catch (check_failure) { return 21 }
+}
+
+fun optional(n: int): int = try? scale(read(n)) ?: checked(42)
+
+fun main(): int {
+    if (checked(-1) != 21 || checked(101) != 21 || checked(100) != 100) return 1
+    if (calls != 3) return 2
+    return optional(-1)
+}

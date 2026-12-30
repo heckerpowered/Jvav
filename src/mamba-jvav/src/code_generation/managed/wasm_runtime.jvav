@@ -1,0 +1,234 @@
+import std.collections
+
+fun vm_bytes.access(t: string, bytes: usize, store: bool) {
+    if (nominal(t)) {
+        this.access(underlying(t), bytes, store)
+        return
+    }
+    val repr = wasm_type(t)
+    if (bytes == 1) this.mem((store ? 0x3a : signed_integer(t) ? 0x2c : 0x2d) as usize, 0)
+    else if (bytes == 2) this.mem((store ? 0x3b : signed_integer(t) ? 0x2e : 0x2f) as usize, 0)
+    else if (bytes == 4 || bytes == 8) {
+        val base: usize = store ? 0x36 : 0x28
+        if (bytes == 8 && repr == 0x7f) {
+            if (store) this.u8(0xad)
+            this.mem(base + 1, 0)
+            if (!store) this.u8(0xa7)
+        } else this.mem(base + 0x7f - repr, 0)
+    } else throw vm_error.unsupported
+    if (!store) this.wasm_narrow(t)
+}
+
+// The first eight bytes are reserved for null. Each length is a count of
+// code units or elements, followed by four bytes of padding and the payload.
+fun wasm_program.intern(value: string, width: usize = 1): usize {
+    this.memory = true
+    val key = (width == 1 ? "8" : width == 2 ? "u" : "U") + value
+    val existing = this.strings.get(key)
+    if (existing.has_value) return existing!!
+    val address = this.data.size + this.data_start
+    this.strings[key] = address
+    if (width == 1) {
+        this.data.u32(value.size())
+        this.data.u32(0)
+        this.data.text(value)
+    } else {
+        val text = literal_units(value, width)
+        text.decode()
+        this.data.u32(text.units.size())
+        this.data.u32(0)
+        for (unit in text.units) {
+            if (width == 2) this.data.u16(unit)
+            else this.data.u32(unit)
+        }
+    }
+    this.data.align(8)
+    return address
+}
+
+fun wasm_program.helper(name: string, fn: wasm_function): usize {
+    val id = this.imports.size() + this.definitions.size() + this.helper_ids.size()
+    this.helper_ids[name] = id
+    this.memory = true
+    fn.write_type(this.types)
+    fn.write_body(this.helpers)
+    return id
+}
+
+fun vm_bytes.memory_copy() {
+    this.op(0xfc, 10)
+    this.u8(0)
+    this.u8(0)
+}
+
+// (length, stride) -> header. Widen both factors before calculating the
+// end address. Publish the bump pointer only after memory.grow succeeds.
+fun wasm_program.allocator(): usize {
+    val existing = this.helper_ids.get("allocate")
+    if (existing.has_value) return existing!!
+    this.heap = true
+    val cursor: usize = 0
+    val fn = wasm_function(0x7f)
+    fn.inputs.push_back(0x7f)
+    fn.inputs.push_back(0x7f)
+    fn.locals.push_back(0x7f)
+    fn.locals.push_back(0x7e)
+    fn.locals.push_back(0x7f)
+    val out = fn.out
+    out.op(0x23, cursor)
+    out.tee(2)
+    out.u8(0xad)
+    out.get(0)
+    out.u8(0xad)
+    out.get(1)
+    out.u8(0xad)
+    out.u8(0x7e)
+    out.u8(0x7c)
+    out.literal(15, 0x7e)
+    out.u8(0x7c)
+    out.literal(usize.max_value - 7, 0x7e)
+    out.u8(0x83)
+    out.tee(3)
+    out.literal(0x7fff0000, 0x7e)
+    out.u8(0x56)
+    out.trap_if()
+    out.get(3)
+    out.u8(0xa7)
+    out.literal(65535)
+    out.u8(0x6a)
+    out.literal(16)
+    out.u8(0x76)
+    out.op(0x3f, 0)
+    out.u8(0x6b)
+    out.tee(4)
+    out.literal(0)
+    out.u8(0x4a)
+    out.op(0x04, 0x40)
+    out.get(4)
+    out.op(0x40, 0)
+    out.literal(usize.max_value)
+    out.u8(0x46)
+    out.trap_if()
+    out.u8(0x0b)
+    out.get(3)
+    out.u8(0xa7)
+    out.op(0x24, cursor)
+    out.get(2)
+    out.get(0)
+    out.mem(0x36, 2)
+    out.get(2)
+    return this.helper("allocate", fn)
+}
+
+// (header, index, stride) -> address. Compare unsigned to reject negatives.
+fun wasm_program.indexer(): usize {
+    val existing = this.helper_ids.get("index")
+    if (existing.has_value) return existing!!
+    val fn = wasm_function(0x7f)
+    for (var i = 0; i < 3; i += 1) fn.inputs.push_back(0x7f)
+    val out = fn.out
+    out.get(1)
+    out.get(0)
+    out.mem(0x28, 2)
+    out.u8(0x4f)
+    out.trap_if()
+    out.get(0)
+    out.literal(8)
+    out.u8(0x6a)
+    out.get(1)
+    out.get(2)
+    out.u8(0x6c)
+    out.u8(0x6a)
+    return this.helper("index", fn)
+}
+
+fun wasm_program.concatenate(t: string): usize {
+    val key = "concat:" + owned_text(t)
+    val width = text_unit_size(t)
+    val existing = this.helper_ids.get(key)
+    if (existing.has_value) return existing!!
+    val fn = wasm_function(0x7f)
+    fn.inputs.push_back(0x7f)
+    fn.inputs.push_back(0x7f)
+    for (var i = 0; i < 3; i += 1) fn.locals.push_back(0x7f)
+    val out = fn.out
+    out.get(0)
+    out.mem(0x28, 2)
+    out.tee(2)
+    out.get(1)
+    out.mem(0x28, 2)
+    out.tee(3)
+    out.u8(0x6a)
+    out.literal(width)
+    out.call(this.allocator())
+    out.set(4)
+    for (var i: usize = 0; i < 2; i += 1) {
+        out.get(4)
+        out.literal(8)
+        out.u8(0x6a)
+        if (i == 1) {
+            out.get(2)
+            out.literal(width)
+            out.u8(0x6c)
+            out.u8(0x6a)
+        }
+        out.get(i)
+        out.literal(8)
+        out.u8(0x6a)
+        out.get(i + 2)
+        out.literal(width)
+        out.u8(0x6c)
+        out.memory_copy()
+    }
+    out.get(4)
+    return this.helper(key, fn)
+}
+
+fun wasm_program.text_equal(t: string): usize {
+    val key = "equal:" + owned_text(t)
+    val width = text_unit_size(t)
+    val existing = this.helper_ids.get(key)
+    if (existing.has_value) return existing!!
+    val fn = wasm_function(0x7f)
+    fn.inputs.push_back(0x7f)
+    fn.inputs.push_back(0x7f)
+    fn.locals.push_back(0x7f)
+    val out = fn.out
+    out.get(0)
+    out.mem(0x28, 2)
+    out.tee(2)
+    out.get(1)
+    out.mem(0x28, 2)
+    out.u8(0x47)
+    out.op(0x04, 0x40)
+    out.literal(0)
+    out.u8(0x0f)
+    out.u8(0x0b)
+    out.get(2)
+    out.literal(width)
+    out.u8(0x6c)
+    out.set(2)
+    out.op(0x02, 0x40)
+    out.op(0x03, 0x40)
+    out.get(2)
+    out.u8(0x45)
+    out.op(0x0d, 1)
+    out.get(2)
+    out.literal(1)
+    out.u8(0x6b)
+    out.set(2)
+    for (var i: usize = 0; i < 2; i += 1) {
+        out.get(i)
+        out.get(2)
+        out.u8(0x6a)
+        out.mem(0x2d, 0, 8)
+    }
+    out.u8(0x46)
+    out.op(0x0d, 0)
+    out.literal(0)
+    out.u8(0x0f)
+    out.u8(0x0b)
+    out.u8(0x0b)
+    out.literal(1)
+    return this.helper(key, fn)
+}

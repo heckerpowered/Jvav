@@ -1,0 +1,2 @@
+import cpp <numeric>
+fun demo(n: int): int = gcd(n, 4)

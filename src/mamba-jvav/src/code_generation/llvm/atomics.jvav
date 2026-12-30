@@ -45,7 +45,7 @@ fun llvm_function.atomic_call(key: string, args: vector<expression>): string {
         else values.push_back(value)
     }
     val done = this.label()
-    val incoming = string_buffer()
+    val incoming = code_writer(string_buffer())
     val has_value = order != 0 && key != "__atomic_store"
     var first = true
     for (var success: usize = 0; success <= 4; success += 1) {

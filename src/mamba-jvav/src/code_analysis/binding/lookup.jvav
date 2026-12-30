@@ -19,7 +19,7 @@ fun compilation.known_type(name: string): bool {
 }
 
 fun compilation.type_name(source: source_file, name: string): string {
-    if (primitive(name) || (name == "vector" && (source.scope == "std.collections" || source.imports_module("std.collections")))) return name
+    if (primitive(name)) return name
     val local = source.qualify(name)
     if (this.known_type(local)) return local
     if (source.scope.empty() && this.known_type(name)) return name
@@ -31,7 +31,7 @@ fun compilation.type_name(source: source_file, name: string): string {
     return name
 }
 
-fun compilation.find_function(source: source_file, name: string): usize? {
+fun compilation.find_function(source: source_file, name: string, site: token? = null): usize? {
     val local = source.qualify(name)
     val hidden = this.names.get(local + "@" + source.path)
     if (hidden.has_value) return hidden
@@ -40,7 +40,7 @@ fun compilation.find_function(source: source_file, name: string): usize? {
         val fn = this.functions[own!!].declaration
         if (!fn.extension || fn.source.scope.empty() || source.imports_module(fn.source.scope)) return own
     }
-    if (!source.scope.empty()) {
+    if (!source.scope.empty() && name.contains(".")) {
         val member = this.names.get(name + "@" + source.path)
         if (member.has_value) return member
         val shared = this.names.get(name)
@@ -49,11 +49,43 @@ fun compilation.find_function(source: source_file, name: string): usize? {
             if (!fn.extension || fn.source.scope.empty() || source.imports_module(fn.source.scope)) return shared
         }
     }
+    var selected: usize? = null
     for (path in source.imports) {
         val item = this.names.get(path + "." + name)
-        if (item.has_value) return item
+        if (!item.has_value) continue
+        if (!site.has_value) return item
+        if (selected.has_value && selected!! != item!!) {
+            source.report(site!!.span, "ambiguous name '" + name + "'")
+            break
+        }
+        selected = item
     }
-    return null
+    return selected
+}
+
+// Native imports share a link name across source namespaces. Reporting
+// the collision here also keeps both object writers from choosing an ABI.
+fun compilation.check_native_imports() {
+    val imports = hash_map<string, usize>()
+    for (var i: usize = 0; i < this.functions.size(); i += 1) {
+        val fn = this.functions[i].declaration
+        if (!fn.source.runtime_dependency && !fn.native_library_name.empty()) imports[fn.linkage] = i
+    }
+    if (imports.empty()) return
+    for (symbol in this.functions) {
+        val fn = symbol.declaration
+        // Backend runtime declarations are linked separately from source imports.
+        if (fn.source.runtime_dependency || fn.dynamic_link.has_value || fn.file_private || !fn.owner.empty()) continue
+        val name = fn.linkage.empty() ? fn.qualified_name() : fn.linkage
+        val first = imports.get(name)
+        if (!first.has_value) continue
+        val original = this.functions[first!!]
+        val other = original.declaration
+        if (fn.external && (fn.native_library_name.empty() || fn.native_library_name == other.native_library_name) &&
+            fn.variadic == other.variadic && fn.system_abi == other.system_abi && fn.returns_reference == other.returns_reference &&
+            symbol.result_type == original.result_type && same_signature(symbol, original)) continue
+        fn.source.report(fn.name.span, "native symbol '" + name + "' conflicts with another library, signature or definition")
+    }
 }
 
 private fun same_signature(left: function_symbol, right: function_symbol): bool {
@@ -64,6 +96,7 @@ private fun same_signature(left: function_symbol, right: function_symbol): bool 
         if (left.locals[i].value_type != right.locals[i].value_type) return false
         val a = left.declaration.parameters[i]
         val b = right.declaration.parameters[i]
+        if (left.declaration.source.generated_binding && left.declaration.source.scope == "objc" && left.declaration.spelling(a.name) != right.declaration.spelling(b.name)) return false
         if (a.by_reference != b.by_reference || (a.by_reference && a.writable != b.writable)) return false
     }
     return true
@@ -76,13 +109,14 @@ fun compilation.declare_function(fn: function_declaration): usize {
         fn.owner = this.expand_alias(fn.source, fn.name, fn.owner, vector<type_syntax>())
     }
     val name = fn.qualified_name()
-    if (!nominal(fn.owner) && !array_type(fn.owner) && !fn.extension_type.has_value && !fn.owner.empty() && !this.type_names.contains(fn.owner) && !primitive(fn.owner)) {
+    if (!nominal(fn.owner) && !array_type(fn.owner) && !pointer_type(fn.owner) && !fn.extension_type.has_value && !fn.owner.empty() && !this.type_names.contains(fn.owner) && !primitive(fn.owner)) {
         fn.source.report(fn.name.span, "unknown receiver type '" + fn.owner + "'")
     }
     if (fn.patterns.has_value) {
         val owner = this.record(fn.owner)
         if (fn.virtual_method && owner.has_value && !owner!!.declaration.contract) fn.source.report(fn.name.span, "virtual methods cannot declare template parameters")
         if (!fn.operation.empty()) this.operator_templates = true
+        this.template_names[name] = 1
         this.function_templates.push_back(fn)
         return usize.max_value
     }
@@ -94,6 +128,7 @@ fun compilation.declare_function(fn: function_declaration): usize {
             this.polymorphism = true
         }
     }
+    if (fn.setter) this.has_setters = true
     val key = fn.lookup_key()
     val symbol = function_symbol(fn)
     // Instantiation makes all signatures available. A method body may only be
@@ -106,6 +141,14 @@ fun compilation.declare_function(fn: function_declaration): usize {
     // emitting every standard library function into each program.
     if (fn.source.library_module && !fn.external && !fn.virtual_method && !fn.destructor && !fn.copying && !fn.moving && !fn.test.has_value) {
         symbol.lazy_body = true
+    }
+    // The process wrapper supplies argc and argv before the first user call.
+    if (fn.source.library_module && fn.qualified_name() == "std.system.command_line.capture_arguments") {
+        this.argument_capture = symbol
+        symbol.addressed = true
+    } else if (fn.source.library_module && fn.qualified_name() == "std.io.finish_standard_output") {
+        this.output_finish = symbol
+        symbol.addressed = true
     }
     val index = this.functions.size()
     var existing = this.names.get(key)

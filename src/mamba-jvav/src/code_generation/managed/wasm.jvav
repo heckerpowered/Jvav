@@ -1,0 +1,135 @@
+import std.collections
+
+// Lower arbitrary joins and back edges to a loop with one block per label.
+// The managed builder spills across branches, so every target has an empty
+// operand stack. Fallthrough goes directly into the next block.
+class wasm_body(val program: wasm_program, val method: vm_method) {
+    val fn = wasm_signature(method)
+    val out = fn.out
+    val labels = vector<usize>()
+    val pc = method.types.size()
+    val cells = vector<usize>()
+    var depth: usize = 0
+
+    private fun dispatch() {
+        for (var i: usize = 0; i < method.labels; i += 1) labels.push_back(usize.max_value)
+        for (item in method.steps) {
+            if (item.kind == vm_op.label) {
+                depth += 1
+                labels[item.index] = depth
+            }
+        }
+        if (depth == 0) return
+        out.op(0x03, 0x40)
+        for (var i: usize = 0; i <= depth; i += 1) out.op(0x02, 0x40)
+        out.get(pc)
+        out.op(0x0e, depth)
+        for (var i: usize = 0; i <= depth; i += 1) out.uleb(i)
+        out.u8(0x0b)
+    }
+
+    private fun control(item: vm_step) {
+        val kind = item.kind
+        if (kind == vm_op.label) {
+            out.u8(0x0b)
+            depth -= 1
+            return
+        }
+        val dest = labels[item.index]
+        if (dest == usize.max_value) throw vm_error.invalid_label
+        if (kind == vm_op.on_false) out.u8(0x45)
+        if (kind != vm_op.jump) out.op(0x04, 0x40)
+        out.literal(dest)
+        out.set(pc)
+        out.op(0x0c, kind == vm_op.jump ? depth : depth + 1)
+        if (kind != vm_op.jump) out.u8(0x0b)
+    }
+
+    private fun element(t: string, store: bool) {
+        val repr = wasm_type(t)
+        val temp = fn.inputs.size() + fn.locals.size()
+        if (store) {
+            fn.locals.push_back(repr)
+            out.set(temp)
+        }
+        val bytes = wasm_bytes_of(program.module.program, t)
+        out.literal(bytes)
+        out.call(program.indexer())
+        if (store) out.get(temp)
+        if (!wasm_inline(program.module.program, t)) out.access(t, bytes, store)
+        else if (store) {
+            out.literal(bytes)
+            out.memory_copy()
+        }
+    }
+
+    private fun emit(item: vm_step) {
+        val op = item.kind
+        val id = item.index
+        val t = item.t
+        if (op == vm_op.label || op == vm_op.jump || op == vm_op.on_true || op == vm_op.on_false) this.control(item)
+        else if (op == vm_op.ret) out.u8(0x0f)
+        else if (op == vm_op.trap) out.u8(0)
+        else if (op == vm_op.load || op == vm_op.store || op == vm_op.address) this.slot(item)
+        else if (op == vm_op.get_static || op == vm_op.put_static || op == vm_op.global_address) this.global(item)
+        else if (op == vm_op.allocate_bytes) this.allocate(id)
+        else if (op == vm_op.checked_address) this.check_address()
+        else if (op == vm_op.read_memory || op == vm_op.write_memory) {
+            program.memory = true
+            out.access(t, id, op == vm_op.write_memory)
+        } else if (op == vm_op.copy_memory) {
+            program.memory = true
+            if (id != usize.max_value) out.literal(id)
+            out.memory_copy()
+        } else if (op == vm_op.element_address) {
+            out.literal(id)
+            out.call(program.indexer())
+        }
+        else if (op == vm_op.null_value) out.literal(0)
+        else if (op == vm_op.number) {
+            out.literal(id, wasm_type(t))
+            out.wasm_narrow(t)
+        }
+        else if (op == vm_op.convert) out.wasm_cast(item.text, t)
+        else if (op == vm_op.negate) out.wasm_negate(t)
+        else if (op == vm_op.binary && !text_type(t)) out.wasm_binary(item.op, t)
+        else if (op == vm_op.text_boundary) out.call(program.boundary(t))
+        else if (op == vm_op.text_slice) out.call(program.slice_text(t))
+        else if (op == vm_op.text) out.literal(program.intern(item.text, text_unit_size(item.t)))
+        else if (op == vm_op.new_array) {
+            out.literal(id == 0 ? wasm_bytes_of(program.module.program, t) : id)
+            out.call(program.allocator())
+        } else if (op == vm_op.length) {
+            program.memory = true
+            out.mem(0x28, 2)
+        } else if (op == vm_op.element || op == vm_op.put_element) this.element(t, op == vm_op.put_element)
+        else if (op == vm_op.binary) {
+            if (item.op == token_kind.plus) out.call(program.concatenate(t))
+            else {
+                out.call(program.text_equal(t))
+                if (item.op == token_kind.bang_equals) out.u8(0x45)
+            }
+        }
+        else if (op == vm_op.call) {
+            val instruction = wasm_math(program.module.methods[id])
+            if (instruction == 0) out.call(program.ids[id])
+            else out.u8(instruction)
+        }
+        else if (op != vm_op.cast_array) throw vm_error.unsupported
+    }
+
+    fun finish(): wasm_function {
+        for (var i = method.arity; i < method.types.size(); i += 1) fn.locals.push_back(wasm_type(method.types[i]))
+        if (method.labels != 0) fn.locals.push_back(0x7f)
+        this.frame()
+        this.dispatch()
+        val looping = depth != 0
+        for (item in method.steps) this.emit(item)
+        if (looping) {
+            out.u8(0x00)
+            out.u8(0x0b)
+            out.u8(0x00)
+        }
+        return fn
+    }
+}

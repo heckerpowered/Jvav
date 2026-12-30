@@ -2,14 +2,19 @@ import std.collections
 import std.memory
 import std.memory.buffer
 
-enum assembly_error { invalid, frame_limit, branch_range, object_limit }
+enum assembly_error { invalid, frame_limit, operand_limit, branch_range, object_limit }
 
-class object_writer(val data: byte[]) {
+class object_writer(val data: byte[], val data_offset: usize = 0) {
     var cursor: usize = 0
 
     fun u8(value: usize) {
         data.writable[cursor] = value as byte
         cursor += 1
+    }
+
+    fun u16(value: usize) {
+        this.u8(value)
+        this.u8(value >> 8)
     }
 
     fun u32(value: usize) {
@@ -33,28 +38,34 @@ class object_writer(val data: byte[]) {
         cursor += 16 - value.size()
     }
 
-    fun section(name: string, segment: string, address: usize, length: usize, align_bits: usize,
-        relocations: usize, count: usize, flags: usize) {
+    fun section(name: string, segment: string, address: usize, length: usize, align_bits: usize, relocations: usize, count: usize, flags: usize) {
         this.fixed(name)
         this.fixed(segment)
         this.u64(address)
         this.u64(length)
-        this.u32(552 + address)
+        this.u32(data_offset + address)
         this.u32(align_bits)
         this.u32(count == 0 ? 0 : relocations)
         this.u32(count)
         this.u32(flags)
         cursor += 12
     }
+
+    fun describe(item: object_section, reloc: usize): usize {
+        val flags: usize = item.executable ? 0x80000400 : 0
+        this.section(item.name, item.segment, item.address, item.length, item.align_bits, reloc, item.relocations.size(), flags | item.flags)
+        return reloc + 8 * item.relocations.size()
+    }
 }
 
-class object_symbol(val name: string, val section: usize, val address: usize)
+class object_symbol(val name: string, val section: usize, val address: usize, val retained: bool, val size: usize)
 class word_relocation(val position: usize, val name: string, val kind: usize)
-class word_function(val name: string, val exported: bool) {
+class word_function(val name: string, mut var exported: bool) {
     val prefix = vector<usize>()
     val words = vector<usize>()
     val references = vector<word_relocation>()
-    mut var address: usize = 0
+    mut var offset: usize = 0
+    mut var section: usize = 1
 }
 
 class word_data(val name: string, val offset: usize)
@@ -64,77 +75,131 @@ fun align_eight(n: usize): usize = (n + 7) & ~(7 as usize)
 // Every word module includes the runtime's constant bytes, writable
 // descriptors and initializer. Keep code in source order. LC_DYSYMTAB
 // requires locals, exports and imports in separate contiguous ranges.
-class macho_object {
-    val functions = vector<word_function>()
-    val constants = vector<usize>()
-    val writable = vector<usize>()
-    val immutable_names = vector<word_data>()
-    val writable_names = vector<word_data>()
+class word_object(val target: word_target) {
+    mut var initializer = ".jv.bootstrap.init"
+    mut var functions = vector<word_function>()
+    val text = object_section(1, "__TEXT", "__text", true, 2)
+    val constants = object_section(2, "__TEXT", "__const", false, 0)
+    val writable = object_section(3, "__DATA", "__data", false, 3)
+    val custom = vector<object_section>()
+    val attributes = vector<native_directive>()
+    val directives = hash_map<string, usize>()
     val symbols = vector<object_symbol>()
     val indices = hash_map<string, usize>()
-    val relocations = vector<word_relocation>()
     var string_size: usize = 1
-    var code_size: usize = 0
-    var data_address: usize = 0
+    var data_size: usize = 0
     var init_address: usize = 0
     var locals: usize = 0
     var definitions: usize = 0
+    var relocation_count: usize = 0
 
-    private fun define(name: string, section: usize, address: usize) {
+    private fun define(name: string, section: usize, address: usize, size: usize = 0) {
         if (name.empty() || indices.contains(name)) throw assembly_error.invalid
+        val info = this.directive(name)
+        val external = info.has_value && !info!!.exported.empty() ? info!!.exported : name
         indices[name] = symbols.size()
-        symbols.push_back(object_symbol(name, section, address))
-        string_size += name.size() + 2
+        symbols.push_back(object_symbol(external, section, address, info.has_value && info!!.retained, size))
+        string_size += external.size() + 2
+    }
+
+    private fun exported(name: string): bool {
+        val info = this.directive(name)
+        return info.has_value && !info!!.exported.empty()
+    }
+
+    private fun define_data(item: object_section, exports: bool) {
+        for (var i: usize = 0; i < item.symbols.size(); i += 1) {
+            val entry = item.symbols[i]
+            val end = i + 1 == item.symbols.size() ? item.length : item.symbols[i + 1].offset
+            if (this.exported(entry.name) == exports) this.define(entry.name, item.index, item.address + entry.offset, end - entry.offset)
+        }
+    }
+
+    private fun code(fn: word_function): object_section = fn.section == 1 ? text : custom[fn.section - 5]
+
+    private fun define_symbols(exports: bool) {
+        for (fn in functions) {
+            if ((fn.exported || this.exported(fn.name)) == exports) this.define(fn.name, fn.section, this.code(fn).address + fn.offset, (fn.prefix.size() + fn.words.size()) * 4)
+        }
+        this.define_data(constants, exports)
+        this.define_data(writable, exports)
+        for (item in custom) this.define_data(item, exports)
+    }
+
+    private fun place(item: object_section) {
+        item.address = aligned_size(data_size, (1 as usize) << item.align_bits)
+        data_size = item.address + item.length
     }
 
     private fun layout() {
         for (fn in functions) {
-            fn.address = code_size
-            if (!fn.exported) this.define(fn.name, 1, code_size)
-            code_size += (fn.prefix.size() + fn.words.size()) * 4
+            val block = this.placement(fn.name, true)
+            fn.offset = block.instructions
+            fn.section = block.index
+            block.instructions += (fn.prefix.size() + fn.words.size()) * 4
         }
-        data_address = align_eight(code_size + constants.size())
-        init_address = align_eight(data_address + writable.size())
-        for (item in immutable_names) this.define(item.name, 2, code_size + item.offset)
-        for (item in writable_names) this.define(item.name, 3, data_address + item.offset)
+        this.place(text)
+        this.place(constants)
+        this.place(writable)
+        init_address = align_eight(data_size)
+        data_size = init_address + 8
+        for (item in custom) this.place(item)
+        data_size = align_eight(data_size)
+
+        this.define_symbols(false)
         locals = symbols.size()
-        for (fn in functions) if (fn.exported) this.define(fn.name, 1, fn.address)
+        this.define_symbols(true)
         definitions = symbols.size()
+        for (info in attributes) if (!indices.contains(info.name)) throw assembly_error.invalid
+        // Symbol values are addresses in the segment. Unlike those values,
+        // a relocation's address is relative to the section being patched.
         for (fn in functions) {
-            val base = fn.address + fn.prefix.size() * 4
+            val block = this.code(fn)
+            val base = fn.offset + fn.prefix.size() * 4
             for (ref in fn.references) {
                 if (!indices.contains(ref.name)) this.define(ref.name, 0, 0)
-                relocations.push_back(word_relocation(base + ref.position * 4, ref.name, ref.kind))
+                // Addressing an import requires its GOT entry. Only after
+                // laying out all definitions can we distinguish forward
+                // references from imported code and data.
+                var kind = ref.kind
+                if (target != word_target.windows && indices[ref.name] >= definitions && (kind == 3 || kind == 4)) {
+                    if (kind == 4) {
+                        val reg = fn.words[ref.position] & 31
+                        fn.words[ref.position] = 0xf9400000 | (reg << 5) | reg
+                    }
+                    kind += 2
+                }
+                block.relocations.push_back(word_relocation(base + ref.position * 4, ref.name, kind))
+                relocation_count += 1
             }
         }
         string_size = align_eight(string_size)
     }
 
     private fun header(out: mut object_writer, reloc: usize, table: usize, names: usize) {
-        // mach_header_64 + LC_SEGMENT_64 with four section_64 entries,
-        // LC_BUILD_VERSION, LC_SYMTAB and LC_DYSYMTAB occupy 552 bytes.
         out.u32(0xfeedfacf)
         out.u32(0x0100000c)
         out.u32(0)
         out.u32(1)
         out.u32(4)
-        out.u32(520)
+        out.u32(out.data_offset - 32)
         out.u32(0x2000)
         out.u32(0)
         out.u32(0x19)
-        out.u32(392)
+        out.u32(392 + 80 * custom.size())
         out.cursor += 24
-        out.u64(init_address + 8)
-        out.u64(552)
-        out.u64(init_address + 8)
+        out.u64(data_size)
+        out.u64(out.data_offset)
+        out.u64(data_size)
         out.u32(7)
         out.u32(7)
-        out.u32(4)
+        out.u32(4 + custom.size())
         out.u32(0)
-        out.section("__text", "__TEXT", 0, code_size, 2, reloc, relocations.size(), 0x80000400)
-        out.section("__const", "__TEXT", code_size, constants.size(), 0, 0, 0, 0)
-        out.section("__data", "__DATA", data_address, writable.size(), 3, 0, 0, 0)
+        var next = out.describe(text, reloc)
+        next = out.describe(constants, next)
+        next = out.describe(writable, next)
         out.section("__mod_init_func", "__DATA", init_address, 8, 3, table - 8, 1, 9)
+        for (item in custom) next = out.describe(item, next)
         out.u32(0x32)
         out.u32(24)
         out.u32(1)
@@ -157,18 +222,23 @@ class macho_object {
         out.cursor += 48
     }
 
-    private fun tables(out: mut object_writer, names: usize) {
-        // Mach-O relocations run backwards through the text section.
+    private fun write_relocations(out: mut object_writer, relocations: vector<word_relocation>) {
+        // Mach-O relocations run backwards within each section.
         var i = relocations.size()
         while (i != 0) {
             i -= 1
             val ref = relocations[i]
             out.u32(ref.position)
-            val flags: usize = ref.kind == 4 ? 0x0c000000 : 0x0d000000
+            val flags: usize = ref.kind == 4 || ref.kind == 6 ? 0x0c000000 : 0x0d000000
             out.u32((ref.kind << 28) | flags | indices[ref.name])
         }
+    }
+
+    private fun tables(out: mut object_writer, names: usize) {
+        this.write_relocations(out, text.relocations)
+        for (item in custom) this.write_relocations(out, item.relocations)
         out.u32(0)
-        out.u32(indices[".jv.bootstrap.init"] | 0x0e000000)
+        out.u32(indices[initializer] | 0x0e000000)
         var offset: usize = 1
         for (var index: usize = 0; index < symbols.size(); index += 1) {
             val item = symbols[index]
@@ -177,7 +247,8 @@ class macho_object {
             val kind: usize = item.section == 0 ? 0 : 14
             out.u8(index < locals ? kind : (kind | 1))
             out.u8(item.section)
-            out.cursor += 2
+            out.u8(item.retained ? 0x20 : 0) // N_NO_DEAD_STRIP
+            out.u8(0)
             out.u64(item.address)
         }
         if (out.cursor != names) throw assembly_error.invalid
@@ -189,23 +260,34 @@ class macho_object {
         }
     }
 
-    fun finish(): byte[] {
-        this.layout()
-        val reloc = 552 + init_address + 8
-        val table = reloc + (relocations.size() + 1) * 8
-        val names = table + symbols.size() * 16
-        if (symbols.size() > 0x1000000 || code_size > 2147483647 || names + string_size > 0xffffffff) {
-            throw assembly_error.object_limit
-        }
-        val out = object_writer(byte[](names + string_size))
-        this.header(out, reloc, table, names)
+    fun payload(out: mut object_writer) {
         for (fn in functions) {
+            out.cursor = out.data_offset + this.code(fn).address + fn.offset
             for (word in fn.prefix) out.u32(word)
             for (word in fn.words) out.u32(word)
         }
-        for (value in constants) out.u8(value)
-        out.cursor = 552 + data_address
-        for (value in writable) out.u8(value)
+        constants.contents(out)
+        writable.contents(out)
+        for (item in custom) if (!item.executable) item.contents(out)
+    }
+
+    fun finish(libraries: vector<string>): byte[] {
+        this.layout()
+        if (target == word_target.linux) return this.elf_object(libraries)
+        if (target == word_target.windows) return this.coff_object(libraries)
+        // Header, four load commands and four standard sections occupy
+        // 552 bytes. Each additional section_64 precedes all section data.
+        val data_offset = 552 + 80 * custom.size()
+        val reloc = data_offset + data_size
+        val table = reloc + (relocation_count + 1) * 8
+        val names = table + symbols.size() * 16
+        if (symbols.size() > 0x1000000 || data_size > 2147483647 || names + string_size > 0xffffffff) {
+            throw assembly_error.object_limit
+        }
+        val out = object_writer(byte[](names + string_size), data_offset)
+        this.header(out, reloc, table, names)
+        if (out.cursor != data_offset) throw assembly_error.invalid
+        this.payload(out)
         out.cursor = reloc
         this.tables(out, names)
         return out.data

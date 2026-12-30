@@ -1,0 +1,151 @@
+import std.collections
+import std.text
+
+// Compile each primary constructor once. The caller evaluates arguments in
+// source order and passes a presence flag for each field with a default.
+private fun vm_module.primary_constructor(record: record_symbol): usize {
+    val existing = this.constructors.get(record.name)
+    if (existing.has_value) return existing!!
+    val symbol = record.initializer
+    val method = vm_method("$new$" + record.name, record.name, false, symbol)
+    method.primary = true
+    for (var i: usize = 0; i < record.declaration.parameter_count; i += 1) {
+        val field = record.fields[i]
+        discard method.local(field.storage_type)
+        if (field.declaration.initializer.has_value) discard method.local("bool")
+    }
+    if (symbol.errors.may_throw) method.output_error = method.local("int[]")
+    method.arity = method.types.size()
+    for (local in symbol.locals) method.slots.push_back(method.local(local.indirect ? "@address" : local.value_type))
+    method.first_temp = method.types.size()
+    val index = this.methods.size()
+    this.constructors[record.name] = index
+    this.methods.push_back(method)
+    return index
+}
+
+fun vm_builder.construct(node: expression, args: vector<expression>, t: string): usize {
+    val record = this.program.record(t)!!
+    val id = this.module.primary_constructor(record)
+    val depth = this.owners.size()
+    val values = vector<usize>()
+    for (arg in args) values.push_back(arg.pass_address ? this.reference(arg) : this.pending_argument(arg))
+    val operands = vector<usize>()
+    for (var i: usize = 0; i < record.declaration.parameter_count; i += 1) {
+        val field = record.fields[i]
+        val pos = node.arguments_in_order[i]
+        val provided = pos < values.size()
+        operands.push_back(provided ? values[pos] : this.number(field.storage_type, 0))
+        if (field.declaration.initializer.has_value) operands.push_back(this.number("bool", provided ? 1 : 0))
+    }
+    this.hand_off(depth)
+    return this.call(id, operands)
+}
+
+fun vm_builder.initialize_record() {
+    val fn = this.symbol.declaration
+    if (fn.delegate.has_value) {
+        this.code.receiver = this.evaluate(fn.delegate!!)
+        return
+    }
+    val record = this.program.record(fn.owner)!!
+    val size = wasm_record_bytes(this.program, record)
+    val base = record.declaration.kind == record_kind.reference ? this.counted_storage(size) : this.storage(size)
+    this.code.receiver = base
+    this.start_initialization(record)
+    if (record.polymorphic) this.write_memory(this.offset(base, 4), this.number("int", this.program.type_names[record.name] + 1), "int")
+    val count = this.code.primary ? record.declaration.parameter_count : 0
+    var next: usize = 0
+    for (var i: usize = 0; i <= record.fields.size(); i += 1) {
+        if (i == count) {
+            val call = fn.super_call.has_value ? fn.super_call : record.parent_initializer
+            if (call.has_value) this.write_memory(base, this.evaluate(call!!), "int")
+        }
+        for (block in record.declaration.blocks) {
+            if (block.field_count == i) this.statement_body(block.body)
+        }
+        if (i == record.fields.size()) break
+        val field = record.fields[i]
+        val expr = field.declaration.initializer
+        var value = next
+        if (i >= count) {
+            if (!expr.has_value) continue
+            value = this.acquire(expr!!)
+        } else {
+            next += 1
+            if (expr.has_value) {
+                val supplied = this.code.label()
+                this.code.branch(next, supplied)
+                this.code.copy(value, this.acquire(expr!!))
+                this.code.mark(supplied)
+                next += 1
+            }
+        }
+        val offset = wasm_field_offset(this.program, record, i)
+        this.write_memory(this.offset(base, offset), value, field.storage_type)
+        this.note_field(i)
+    }
+}
+
+// A branch emits its own cleanup, but must leave the compiler's lexical
+// scope intact for the next path through the same block.
+fun vm_builder.destroy_locals(depth: usize) {
+    var i = this.owners.size()
+    while (i > depth) {
+        i -= 1
+        val slot = this.owners[i]
+        this.release(slot, this.code.types[slot])
+    }
+}
+
+fun vm_builder.own(slot: usize) {
+    if (this.module.needs_drop(this.code.types[slot])) this.owners.push_back(slot)
+}
+
+// Earlier arguments stay live until every later argument and precondition
+// succeeds. On failure the enclosing handler drops them in reverse order.
+fun vm_builder.pending_argument(node: expression): usize {
+    val value = this.copy_value(node, this.evaluate(node))
+    val t = node.result_type
+    if (!this.module.needs_drop(t)) return value
+    val slot = this.code.local(t)
+    this.code.copy(slot, value)
+    this.owners.push_back(slot)
+    return slot
+}
+
+fun vm_builder.hand_off(depth: usize) {
+    while (this.owners.size() > depth) discard this.owners.pop_back()
+}
+
+fun vm_builder.duplicate(value: usize, t: string, moving: bool = false): usize {
+    val record = this.program.record(t)
+    if (record.has_value && record!!.declaration.kind == record_kind.structure) {
+        val ctor = moving ? record!!.move_constructor : record!!.copy_constructor
+        if (ctor.has_value && !this.program.functions[ctor!!].declaration.defaulted) {
+            val args = vector<usize>()
+            args.push_back(value)
+            return this.call(this.module.indices[ctor!!], args)
+        }
+    }
+    if (!moving) this.retain(value, t)
+    if (!wasm_inline(this.program, t)) return value
+    val result = this.storage(wasm_bytes_of(this.program, t))
+    this.write_memory(result, value, t)
+    return result
+}
+
+fun vm_builder.acquire(node: expression): usize = this.copy_value(node, this.evaluate(node))
+
+fun vm_builder.copy_value(node: expression, value: usize): usize {
+    if (!this.wasm || value == usize.max_value) return value
+    val t = node.result_type
+    val actual = node.converted_from.empty() || optional_type(t) ? t : node.converted_from
+    if (node.produces_owner()) return value
+    if (!wasm_inline(this.program, actual) && !this.module.needs_drop(actual)) return value
+    val move = node.move_value || node.elided_return
+    val taken = move && node.binding == reference_kind.local && !this.symbol.locals[node.symbol].indirect
+    val copy = taken && (node.elided_return || !this.program.needs_move(actual)) ? value : this.duplicate(value, actual, node.move_value)
+    if (taken) this.code.copy(this.slot(node.symbol), this.number("@address", 0))
+    return copy
+}

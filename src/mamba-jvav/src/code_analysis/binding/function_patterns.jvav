@@ -1,0 +1,123 @@
+import std.collections
+
+private fun function_declaration.free_pattern(): bool {
+    return this.owner.empty() && !this.extension && this.patterns.has_value && !this.patterns!!.has_pack && this.operation.empty()
+}
+
+private fun function_declaration.same_template(other: function_declaration): bool {
+    if (!other.free_pattern() || this.parameters.size() != other.parameters.size() || this.qualified_name() != other.qualified_name()) return false
+    if (this.file_private || other.file_private) return this.source.path == other.source.path && this.file_private == other.file_private
+    return true
+}
+
+private fun function_declaration.constrained_template(): bool {
+    if (this.constraint.has_value || !this.requirements.empty()) return true
+    for (item in this.patterns!!.value_types) if (item.has_value) return true
+    return false
+}
+
+fun compilation.register_function_patterns() {
+    for (fn in this.function_templates) {
+        if (!fn.free_pattern()) continue
+        val header = fn.patterns!!
+        this.prepare_pattern(header)
+    }
+    for (var i: usize = 0; i < this.function_templates.size(); i += 1) {
+        val fn = this.function_templates[i]
+        if (!fn.free_pattern()) continue
+        val header = fn.patterns!!
+        val name = fn.spelling(fn.name)
+        var associated = false
+        for (var j: usize = 0; j < this.function_templates.size(); j += 1) {
+            if (i == j || (!header.specialized && j > i)) continue
+            val other = this.function_templates[j]
+            if (!fn.same_template(other)) continue
+            val base = other.patterns!!
+            if (j < i && header.specialized == base.specialized && (header.same_positions(base) ||
+                (!header.specialized && header.names.size() != base.names.size())) && this.equivalent_function_pattern(fn, other)) {
+                fn.source.report(fn.name.span, "duplicate declaration of '" + name + "'")
+                associated = true
+                break
+            }
+            if (!header.specialized || base.specialized || !this.compatible_pattern(base, header)) continue
+            base.alternatives.push_back(i)
+            associated = true
+        }
+        if (!header.specialized || associated) continue
+        // A fixed-arity specialization of a pack is ranked against the
+        // expanded parameter sequence by the ordinary overload resolver.
+        for (other in this.function_templates) {
+            if (other.patterns!!.has_pack && fn.qualified_name() == other.qualified_name()) {
+                header.specialized = false
+                break
+            }
+        }
+        if (header.specialized) fn.source.report(fn.name.span, "no general template found for '" + name + "'")
+    }
+}
+
+private fun compilation.equivalent_function_pattern(a: function_declaration, b: function_declaration): bool {
+    if (a.constraint.has_value || b.constraint.has_value || !a.requirements.empty() || !b.requirements.empty()) return false
+    if (a.constrained_template() || b.constrained_template()) {
+        if (a.patterns!!.names.size() != b.patterns!!.names.size()) return false
+        for (var i: usize = 0; i < a.patterns!!.names.size(); i += 1) {
+            if (a.patterns!!.value_types[i].has_value && this.value_parameter(a.patterns!!, i).empty()) return false
+            if (b.patterns!!.value_types[i].has_value && this.value_parameter(b.patterns!!, i).empty()) return false
+        }
+    }
+    val left = a.patterns!!.shape
+    val right = b.patterns!!.shape
+    for (var i: usize = 0; i < a.parameters.size(); i += 1) {
+        val p = a.parameters[i]
+        val q = b.parameters[i]
+        if (p.by_reference != q.by_reference || p.moving != q.moving || p.writable != q.writable) return false
+        if (this.pattern_type(a, p.type_name, left) != this.pattern_type(b, q.type_name, right)) return false
+    }
+    return true
+}
+
+fun compilation.has_matching_specialization(header: template_header, args: vector<string>): bool {
+    for (id in header.alternatives) if (this.function_templates[id].patterns!!.accepts_positions(args)) return true
+    return false
+}
+
+private fun same_specialized_signature(primary: function_symbol, target: function_symbol): bool {
+    val left = primary.declaration
+    val right = target.declaration
+    if (!primary.delayed_result && !target.delayed_result && primary.result_type != target.result_type) return false
+    if (left.returns_reference != right.returns_reference || left.parameters.size() != right.parameters.size()) return false
+    for (var i: usize = 0; i < left.parameters.size(); i += 1) {
+        if (primary.locals[i].value_type != target.locals[i].value_type || left.parameters[i].requires_constant != right.parameters[i].requires_constant) return false
+    }
+    return true
+}
+
+fun binder.select_function_specialization(node: expression, index: usize, args: vector<expression>): usize {
+    val primary = this.program.functions[index]
+    val header = primary.template_origin!!.patterns!!
+    val matches = vector<usize>()
+    for (other in header.alternatives) {
+        val candidate = this.program.function_templates[other].patterns!!
+        if (candidate.accepts_positions(primary.template_arguments)) matches.push_back(other)
+    }
+    if (matches.empty()) return index
+    for (other in matches) {
+        val fn = this.program.function_templates[other]
+        val pattern = fn.patterns!!
+        var best = true
+        for (item in matches) {
+            if (other != item && !pattern.more_specific(this.program.function_templates[item].patterns!!)) { best = false; break }
+        }
+        if (!best) continue
+        val values = vector<string>()
+        if (!pattern.match_positions(primary.template_arguments, values)) continue
+        val selected = this.program.specialize(other, fn, args, values, node.expected_type)
+        if (!selected.has_value || !same_specialized_signature(primary, this.program.functions[selected!!])) {
+            this.report(node.anchor, "the specialization's signature does not match the general template")
+            return index
+        }
+        return selected!!
+    }
+    this.report(node.anchor, "several specializations match this call")
+    return index
+}

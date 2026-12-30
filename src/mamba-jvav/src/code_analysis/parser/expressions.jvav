@@ -1,9 +1,111 @@
 import std.collections
 
+private fun parser.variant_pattern(labels: mut vector<expression>, names: mut vector<token>) {
+    var path = expression(this.expect(token_kind.identifier, "expected a variant name"), expression_form.name)
+    while (this.accept(token_kind.dot)) {
+        val name = this.expect(token_kind.identifier, "expected a variant name")
+        path = expression(name, expression_form.member(path))
+    }
+    labels.push_back(path)
+    discard this.expect(token_kind.open_parenthesis, "expected '(' after a variant name")
+    do {
+        names.push_back(this.expect(token_kind.identifier, "expected a payload binding"))
+    } while (this.accept(token_kind.comma))
+    discard this.expect(token_kind.close_parenthesis, "expected ')' after payload bindings")
+}
+
+fun parser.starts_condition_binding(): bool = this.kind == token_kind.open_parenthesis && this.next_kind() == token_kind.val_keyword
+
+// Reuse match scopes for both optional payloads and enum cases.
+fun parser.condition_binding(item: token, action: bool, parenthesized: bool = false, in_condition: bool = false): expression {
+    discard this.take()
+    discard this.take()
+    val labels = vector<expression>()
+    val names = vector<token>()
+    var optional_name: token? = null
+    if (this.next_kind() == token_kind.dot) this.variant_pattern(labels, names)
+    else optional_name = this.expect(token_kind.identifier, "expected a binding name")
+    discard this.expect(token_kind.equals, "expected '=' in the condition binding")
+    val subject = this.parse_expression(1, true)
+    discard this.expect(token_kind.close_parenthesis, "expected ')' after the condition binding")
+    val yes = action ? expression(item, expression_form.block_value(this.parse_statement(), null)) : this.branch_value(parenthesized, in_condition)
+    val arm = match_arm(labels, yes)
+    arm.optional_name = optional_name
+    for (name in names) arm.bindings.push_back(name)
+    val arms = vector<match_arm>()
+    arms.push_back(arm)
+    var no: expression? = null
+    if (item.kind == token_kind.while_keyword) {
+        val stop = token(token_kind.break_keyword, item.span, 0, false)
+        no = expression(item, expression_form.block_value(statement(stop, statement_form.loop_jump), null))
+    } else if (action) {
+        if (!this.after_separator()) discard this.accept(token_kind.semicolon)
+        if (this.accept(token_kind.else_keyword)) no = expression(item, expression_form.block_value(this.parse_statement(), null))
+    } else {
+        discard this.expect(token_kind.else_keyword, "expected 'else' after conditional value")
+        no = this.branch_value(parenthesized, in_condition)
+    }
+    val result = expression(item, expression_form.selection(subject, arms, no))
+    result.statement_match = action
+    return result
+}
+
+// The left side of a match arm is identical in a selection and a loop.
+class match_head {
+    val labels = vector<expression>()
+    val names = vector<token>()
+    var guard: expression? = null
+    var pattern: binding_pattern? = null
+
+    fun fallback(): bool = labels.empty() && !pattern.has_value
+
+    fun arm(value: expression): match_arm {
+        val branch = match_arm(labels, value)
+        branch.pattern = pattern
+        branch.guard = guard
+        for (name in names) branch.bindings.push_back(name)
+        return branch
+    }
+}
+
+fun parser.parse_match_head(): match_head {
+    val head = match_head()
+    if (this.accept(token_kind.val_keyword)) {
+        head.pattern = this.pattern()
+        if (!head.pattern.has_value) this.variant_pattern(head.labels, head.names)
+    } else if (!this.accept(token_kind.else_keyword)) {
+        do {
+            val label = this.parse_expression()
+            if (this.kind == token_kind.range_closed || this.kind == token_kind.range_until) {
+                label.closed_range = this.take().kind == token_kind.range_closed
+                label.range_end = this.parse_expression()
+            }
+            head.labels.push_back(label)
+        } while (this.accept(token_kind.comma))
+    }
+    if (!head.fallback() && this.accept(token_kind.if_keyword)) head.guard = this.parse_expression()
+    return head
+}
+
+fun parser.iteration_body(item: token, name: token, head: match_head?): statement {
+    val body = this.parse_statement()
+    if (!head.has_value) return body
+    val value = expression(item, expression_form.block_value(body, null))
+    val arms = vector<match_arm>()
+    var otherwise: expression? = null
+    if (head!!.fallback()) otherwise = value
+    else arms.push_back(head!!.arm(value))
+    val subject = expression(name, expression_form.name)
+    val selection = expression(item, expression_form.selection(subject, arms, otherwise))
+    selection.statement_match = true
+    return statement(item, statement_form.evaluate(selection))
+}
+
 fun parser.selection(action: bool): expression {
     val item = this.take()
+    val subjectless = !this.accept(token_kind.open_parenthesis)
     var subject = expression(token(token_kind.true_keyword, item.span, 1, false), expression_form.literal)
-    if (this.accept(token_kind.open_parenthesis)) {
+    if (!subjectless) {
         subject = this.parse_expression(1, true)
         discard this.expect(token_kind.close_parenthesis, "expected ')' after match subject")
     }
@@ -11,49 +113,18 @@ fun parser.selection(action: bool): expression {
     val arms = vector<match_arm>()
     var otherwise: expression? = null
     while (this.kind != token_kind.close_brace) {
-        val labels = vector<expression>()
-        val names = vector<token>()
-        var guard: expression? = null
-        val binding = this.accept(token_kind.val_keyword)
-        var pattern: binding_pattern? = null
-        if (binding) pattern = this.pattern()
-        if (binding && !pattern.has_value) {
-            var path = expression(this.expect(token_kind.identifier, "expected a variant name"), expression_form.name)
-            while (this.accept(token_kind.dot)) {
-                val name = this.expect(token_kind.identifier, "expected a variant name")
-                path = expression(name, expression_form.member(path))
-            }
-            labels.push_back(path)
-            discard this.expect(token_kind.open_parenthesis, "expected '(' after a variant name")
-            do {
-                names.push_back(this.expect(token_kind.identifier, "expected a payload binding"))
-            } while (this.accept(token_kind.comma))
-            discard this.expect(token_kind.close_parenthesis, "expected ')' after payload bindings")
-        } else if (!binding && !this.accept(token_kind.else_keyword)) {
-            do {
-                val label = this.parse_expression()
-                if (this.kind == token_kind.range_closed || this.kind == token_kind.range_until) {
-                    label.closed_range = this.take().kind == token_kind.range_closed
-                    label.range_end = this.parse_expression()
-                }
-                labels.push_back(label)
-            } while (this.accept(token_kind.comma))
-        }
-        if ((pattern.has_value || !labels.empty()) && this.accept(token_kind.if_keyword)) guard = this.parse_expression()
+        val head = this.parse_match_head()
         discard this.expect(token_kind.minus, "expected '->' after the match label")
         discard this.expect(token_kind.greater, "expected '->' after the match label")
         val value = action ? expression(item, expression_form.block_value(this.parse_statement(), null)) : this.branch_value()
         discard this.accept(token_kind.semicolon)
-        if (labels.empty() && !pattern.has_value) { otherwise = value; break }
-        val arm = match_arm(labels, value)
-        arm.pattern = pattern
-        arm.guard = guard
-        for (name in names) arm.bindings.push_back(name)
-        arms.push_back(arm)
+        if (head.fallback()) { otherwise = value; break }
+        arms.push_back(head.arm(value))
     }
     discard this.expect(token_kind.close_brace, "expected '}' after match arms")
     val result = expression(item, expression_form.selection(subject, arms, otherwise))
     result.statement_match = action
+    result.subjectless_match = subjectless
     return result
 }
 
@@ -100,6 +171,27 @@ private fun parser.primary(parenthesized: bool, condition: bool): expression {
         discard this.expect(token_kind.close_parenthesis, "expected ')' after the expression")
         if (!value.inner_span.has_value) value.inner_span = value.span
         return value
+    }
+    if (op == token_kind.colon && this.rooted_path(this.cursor)) {
+        discard this.take()
+        discard this.take()
+        val site = this.expect(token_kind.identifier, "expected a name after '::'")
+        val name = expression(site, expression_form.name)
+        val source = this.input.source
+        var path = string(site.text(source.text))
+        var module = ""
+        while (this.accept(token_kind.dot)) {
+            val part = this.expect(token_kind.identifier, "expected a name after '.'")
+            module = path
+            path += "." + string(part.text(source.text))
+        }
+        if (!module.empty() && this.instance.empty()) {
+            source.rooted_modules.push_back(module)
+            source.rooted_sites.push_back(site.span)
+        }
+        name.rooted_name = path
+        if (this.kind == token_kind.less && this.has_type_arguments()) this.type_arguments(name.type_arguments)
+        return name
     }
     if (this.accept(token_kind.identifier)) {
         val name = expression(item, expression_form.name)
@@ -251,15 +343,17 @@ private fun parser.prefix(parenthesized: bool, condition: bool): expression {
     return left
 }
 
-fun parser.parse_expression(minimum: int = 1, parenthesized: bool = false, condition: bool = false, fallback_operand: bool = false): expression {
+fun parser.parse_expression(minimum: int = 1, parenthesized: bool = false, condition: bool = false, fallback_operand: bool = false, template_argument: bool = false): expression {
     this.enter()
     val start = this.current.span.offset
     var left = this.prefix(parenthesized, condition)
     var chain = 0
     while (true) {
         val op = this.current
+        if (template_argument && (op.kind == token_kind.greater || op.kind == token_kind.shift_right ||
+            op.kind == token_kind.greater_equals || op.kind == token_kind.shift_right_equals)) break
         var level = infix_precedence(op.kind)
-        if (op.kind == token_kind.question && this.next_kind() == token_kind.colon) level = 3
+        if (op.kind == token_kind.question && this.next_kind() == token_kind.colon && !this.rooted_path(this.cursor + 1)) level = 3
         if (op.kind == token_kind.identifier && op.text(this.input.source.text) == "as") level = 14
         if (op.kind == token_kind.minus && this.next_kind() == token_kind.greater) break
         val negated = op.kind == token_kind.bang && this.next_kind() == token_kind.identifier
@@ -304,9 +398,9 @@ fun parser.parse_expression(minimum: int = 1, parenthesized: bool = false, condi
             left = expression(op, expression_form.assignment(left, right))
         } else if (this.accept(token_kind.ellipsis)) {
             discard this.expect(op.kind, "expected a matching fold operator")
-            left = expression(op, expression_form.fold(left, this.parse_expression(level + 1, parenthesized, condition)))
+            left = expression(op, expression_form.fold(left, this.parse_expression(level + 1, parenthesized, condition, template_argument: template_argument)))
         } else {
-            val right = this.parse_expression(level + 1, parenthesized, condition)
+            val right = this.parse_expression(level + 1, parenthesized, condition, template_argument: template_argument)
             left = expression(op, expression_form.binary(left, right))
         }
     }

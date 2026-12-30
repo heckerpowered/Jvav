@@ -1,0 +1,3 @@
+unsafe fun store(p: volatile int*) { *p = 42 }
+
+fun main(): int = 42

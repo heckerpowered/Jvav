@@ -1,0 +1,15 @@
+fun next(): int {
+    while (true) {
+        val n = true ? return 42 : 1
+    }
+}
+
+fun main(): int {
+    var i = 0
+    while (true) {
+        i += 1
+        val value = do { if (i == 3) break; i }
+        if (value > 2) return 1
+    }
+    return next() + i - 3
+}

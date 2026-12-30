@@ -1,0 +1,3 @@
+class Parent { fun answer(): int = 42 }
+class Child(): Parent() { static fun answer(x: int): int = 0 }
+fun main(): int = Child().answer()

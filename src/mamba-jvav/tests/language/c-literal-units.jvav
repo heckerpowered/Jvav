@@ -1,0 +1,9 @@
+fun main(): int {
+    val a = cu"🙃A"
+    val b = cU"\u4F60\U0001F642"
+    unsafe {
+        if (a[0] != 0xd83d || a[1] != 0xde43 || a[2] != 65 || a[3] != 0) return 1
+        if (b[0] != 0x4f60 || b[1] != 0x1f642 || b[2] != 0) return 2
+    }
+    return 42
+}

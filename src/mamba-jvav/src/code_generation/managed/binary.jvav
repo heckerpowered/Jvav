@@ -1,0 +1,92 @@
+import std.collections
+import std.memory
+import std.memory.buffer
+
+enum vm_error { invalid_name, native_storage, unsupported, invalid_stack, incompatible_stacks, return_type, invalid_slot, read_only, precondition, recursive_inline, displacement, invalid_label, limit, invalid_operand }
+
+// The class file is big-endian. CLI metadata, CIL and Wasm use little-endian.
+class vm_bytes(val big: bool = false) {
+    val data = vector<usize>()
+    val size: usize get() = data.size()
+
+    fun u8(n: usize) { data.push_back(n & 255) }
+
+    fun u16(n: usize) {
+        this.u8(big ? n >> 8 : n)
+        this.u8(big ? n : n >> 8)
+    }
+
+    fun u32(n: usize) {
+        this.u16(big ? n >> 16 : n)
+        this.u16(big ? n : n >> 16)
+    }
+
+    fun u64(n: usize) {
+        this.u32(big ? n >> 32 : n)
+        this.u32(big ? n : n >> 32)
+    }
+
+    fun patch(offset: usize, n: usize, width: usize = 4) {
+        for (var i: usize = 0; i < width; i += 1) {
+            val at = big ? width - 1 - i : i
+            data[offset + at] = (n >> (i * 8)) & 255
+        }
+    }
+
+    fun zeros(n: usize) {
+        for (var i: usize = 0; i < n; i += 1) this.u8(0)
+    }
+
+    fun align(width: usize) {
+        while (data.size() % width != 0) this.u8(0)
+    }
+
+    fun append(other: vm_bytes) {
+        for (n in other.data) data.push_back(n)
+    }
+
+    fun text(value: string) {
+        for (var i: usize = 0; i < value.size(); i += 1) this.u8(value[i] as usize)
+    }
+
+    fun finish(): byte[] {
+        val out = object_writer(byte[](data.size()))
+        for (n in data) out.u8(n)
+        return out.data
+    }
+}
+
+class vm_branches(val code: vm_bytes) {
+    val targets = vector<usize>()
+    val places = vector<usize>()
+    val ids = vector<usize>()
+    val origins = vector<usize>()
+    val widths = vector<usize>()
+
+    fun label(): usize {
+        targets.push_back(usize.max_value)
+        return targets.size() - 1
+    }
+
+    fun mark(id: usize) { targets[id] = code.size }
+
+    fun branch(id: usize, origin: usize, width: usize = 4) {
+        ids.push_back(id)
+        places.push_back(code.size)
+        origins.push_back(origin)
+        widths.push_back(width)
+        code.zeros(width)
+    }
+
+    fun resolve() {
+        for (var i: usize = 0; i < ids.size(); i += 1) {
+            val offset = targets[ids[i]]
+            if (offset == usize.max_value) throw vm_error.invalid_operand
+            val delta = offset - origins[i]
+            val width = widths[i]
+            val sign = (1 as usize) << (width * 8 - 1)
+            if (offset >= origins[i] ? delta >= sign : origins[i] - offset > sign) throw vm_error.displacement
+            code.patch(places[i], delta, width)
+        }
+    }
+}

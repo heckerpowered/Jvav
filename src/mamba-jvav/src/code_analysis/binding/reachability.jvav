@@ -1,22 +1,53 @@
 import std.collections
 import std.text
 
+// A source line in a matched loop can be dead in just one expansion.
+// Only keep locations reported by every instance, including nested loops.
+class expansion_reachability {
+    var iteration: usize = 0
+    val sites = vector<source_span>()
+    val seen = vector<usize>()
+
+    fun record(span: source_span) {
+        for (var i: usize = 0; i < sites.size(); i += 1) {
+            if (sites[i].offset != span.offset) continue
+            if (seen[i] == iteration) seen[i] += 1
+            return
+        }
+        if (iteration == 0) {
+            sites.push_back(span)
+            seen.push_back(1)
+        }
+    }
+}
+
+fun binder.report_unreachable(span: source_span) {
+    if (this.match_reachability.has_value) this.match_reachability!!.record(span)
+    else this.fn.source.warn(span, "unreachable code", this.expanding > 0)
+}
+
 // Give the first statement in a disconnected sequence one warning, even
 // when braces surround it. Compile-time statements have no runtime edge.
 fun binder.warn_unreachable(node: statement): bool {
-    if (this.inactive || this.probing || this.constant_depth > 0 || this.expanding > 0 || node.compile_time) return false
+    if (this.inactive || this.probing || this.constant_depth > 0 || node.compile_time) return false
     val form = node.form
     if (form is statement_form.block) {
         for (child in form.statements) if (this.warn_unreachable(child)) return true
         return false
     }
-    this.fn.source.warn(node.anchor.span, "unreachable code")
+    this.report_unreachable(node.anchor.span)
     return true
 }
 
 // A writable local can still have an exact value between its initialization
 // and first write. Do not carry that value around a loop or through an alias.
 private fun binder.condition_bounds(node: expression): integer_bounds? {
+    if (node.text == "size" && !node.folded) return this.observed_length(node)
+    // An induction bound used to prove an index safe is not the fixed
+    // point of a diagnostic analysis across a loop's back edge.
+    if (node.binding == reference_kind.local && this.loop_depth > 0) {
+        for (counter in this.counters) if (counter.slot == node.symbol) return null
+    }
     val known = node.bounds()
     if (known.has_value || node.binding != reference_kind.local || this.loop_depth > 0 || !node.converted_from.empty()) return known
     val local = this.symbol.locals[node.symbol]
@@ -25,12 +56,34 @@ private fun binder.condition_bounds(node: expression): integer_bounds? {
     return local.assigned_integer
 }
 
+// An optional containing a null pointer is present. A fallback therefore
+// keeps that null pointer, even if the alternative is an address.
+private fun binder.known_null_pointer(node: expression, depth: usize = 0): bool {
+    if (depth > 32) return false
+    if (node.result_type == "null" || node.converted_from == "null") return !optional_type(node.result_type)
+    if (node.binding == reference_kind.local) {
+        val local = this.symbol.locals[node.symbol]
+        if (local.indirect || local.exposed_to_writes || !local.immutable_initializer.has_value) return false
+        return this.known_null_pointer(local.immutable_initializer!!, depth + 1)
+    }
+    val form = node.form
+    if (form is expression_form.conversion) return this.known_null_pointer(form.input, depth + 1)
+    if (form is expression_form.unwrap) return this.known_null_pointer(form.operand, depth + 1)
+    if (form is expression_form.fallback) return this.known_null_pointer(form.input, depth + 1)
+    return false
+}
+
 private fun binder.compare_bounds(node: expression): int {
     val form = node.form
     if (form !is expression_form.binary) return -1
     val op = node.anchor.kind
     val a = this.condition_bounds(form.left)
     val b = this.condition_bounds(form.right)
+    if (op == token_kind.double_equals || op == token_kind.bang_equals) {
+        if ((pointer_type(form.left.result_type) || pointer_type(form.right.result_type)) && this.known_null_pointer(form.left) && this.known_null_pointer(form.right)) {
+            return op == token_kind.double_equals ? 1 : 0
+        }
+    }
     // uint64 has no representable signed upper bound, but its minimum
     // still decides comparisons with zero.
     if (form.left.result_type == "uint64" && b.has_value && b!!.high == 0) {
@@ -74,13 +127,18 @@ private fun expression.uses_call_result(): bool {
     return false
 }
 
-private fun expression.reads_integer(): bool {
-    if (this.binding == reference_kind.local && integer_type(this.result_type)) return true
+private fun expression.reads_runtime_value(): bool {
+    if (pointer_type(this.result_type)) return true
+    if (this.binding == reference_kind.local && !this.folded && integer_type(this.result_type)) return true
+    if (this.binding == reference_kind.intrinsic && this.text == "size" && !this.folded) {
+        val input = length_receiver(this)
+        return input.has_value && input!!.form !is expression_form.literal
+    }
     val form = this.form
-    if (form is expression_form.unary) return form.operand.reads_integer()
-    if (form is expression_form.binary) return form.left.reads_integer() || form.right.reads_integer()
-    if (form is expression_form.conversion) return form.input.reads_integer()
-    if (form is expression_form.conditional) return form.condition.reads_integer() || form.yes.reads_integer() || form.no.reads_integer()
+    if (form is expression_form.unary) return form.operand.reads_runtime_value()
+    if (form is expression_form.binary) return form.left.reads_runtime_value() || form.right.reads_runtime_value()
+    if (form is expression_form.conversion) return form.input.reads_runtime_value()
+    if (form is expression_form.conditional) return form.condition.reads_runtime_value() || form.yes.reads_runtime_value() || form.no.reads_runtime_value()
     return false
 }
 
@@ -96,7 +154,7 @@ private fun binder.logical_outcome(node: expression, left: expression, right: ex
     val decisive = conjunction ? 0 : 1
     val first = this.condition_outcome(left).observed
     if (first == decisive) {
-        if (!left.reads_integer() && !left.uses_call_result() && right.reads_integer()) this.warn_condition(node, first)
+        if (!left.reads_runtime_value() && !left.uses_call_result() && right.reads_runtime_value()) this.warn_condition(node, first)
         return first
     }
     val depth = this.guards.size()
@@ -128,6 +186,6 @@ fun binder.condition_outcome(node: expression, warn_condition: bool = true): con
         return condition_result(definite, this.logical_outcome(node, form.left, form.right))
     }
     if (frame.budget.read_field) return condition_result(definite, -1)
-    if (warn && outcome >= 0 && (frame.budget.observed_call || node.reads_integer() || form is expression_form.conditional)) this.warn_condition(node, outcome)
+    if (warn && outcome >= 0 && (frame.budget.observed_call || node.reads_runtime_value() || form is expression_form.conditional)) this.warn_condition(node, outcome)
     return condition_result(definite, outcome)
 }

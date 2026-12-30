@@ -1252,7 +1252,8 @@ async fun main(): awaitable<int> {
 - Copies share a handle. Keep the handle on its creating executor. A pending asynchronous join retains it. Dropping the last handle joins the worker. If an implicit join fails or encounters an unobserved worker exception, the program traps. Join explicitly when you need to recover.
 - Use a synchronous inline lambda. Capture supported values by copy. Protect shared mutable data with synchronization. The worker must not operate on the executor's tasks or events. Results follow the native coroutine [frame restrictions](../../docs/llvm.md#async-functions-and-coroutines).
 - The optional `name` is best effort. An embedded NUL raises `thread_error.invalid_argument`. The optional `stack_size` is in bytes and defaults to zero for the OS default. Creation failure raises `thread_error.start_failed`. A join or notification registration failure raises `thread_error.wait_failed`.
-- Compare `worker.id` with `this_thread.id()` while the worker is alive. The platform may reuse the identifier after join. `hardware_concurrency()` reports online logical processors or zero if unavailable. `this_thread.sleep(delay)` blocks the calling OS thread and `this_thread.yield()` offers its time slice to the OS. Use `await delay` and `await yield_now()` for cooperative suspension.
+- Compare `worker.id` with `thread.current.id` while the worker is alive. The platform may reuse the identifier after join. `hardware_concurrency()` reports online logical processors or zero if unavailable. `thread.current.sleep(delay)` blocks the calling OS thread and `thread.current.yield()` offers its time slice to the OS. Use `await delay` and `await yield_now()` for cooperative suspension.
+- [`thread.current`](concurrency/current_thread.jvav) always acts on the calling thread. Save `thread.current.id` to remember its identity. Set `thread.current.name = "worker"` inside the worker. Assigning `thread.current.priority` keeps the current scheduling policy. The `this_thread` methods remain available.
 
 ## Asynchronous tasks
 
@@ -1498,7 +1499,7 @@ import std.system.process
 import std.io
 
 fun main(): int {
-    val current = process.get_current_process()
+    val current = process.current()
     println(current.id, " ", current.executable_path)
     for (p in process.processes()) {
         println(p.id, " ", p.parent_id, " ", p.name)
@@ -1507,7 +1508,7 @@ fun main(): int {
 }
 ```
 
-`process.get_process_by_id(id)` throws `process_error.not_found` for a missing PID. `process.get_processes_by_name(name)` returns every matching visible process or an empty vector. Use the short `name` reported by the OS. POSIX names may be truncated and match case-sensitively. Windows ignores case and an optional final `.exe`. Lists have no guaranteed order. Processes that disappear or cannot be identified during enumeration may be omitted.
+`process.find(id)` throws `process_error.not_found` for a missing PID. `process.processes(name)` returns every matching visible process or an empty vector. Use the short `name` reported by the OS. POSIX names may be truncated and match case-sensitively. Windows ignores case and an optional final `.exe`. Lists have no guaranteed order. Processes that disappear or cannot be identified during enumeration may be omitted.
 
 Properties share a snapshot across copies. Call `p.refresh()` to update it. The first property query on a launched child reads its snapshot on demand. `start_time` is a wall-clock timestamp. `total_processor_time` measures cumulative user and kernel CPU time as a duration. `working_set` and `virtual_memory_size` count bytes. `thread_count` counts threads. The executable path is read separately on demand. An inaccessible property can throw `process_error.access_denied` even when the PID and name are visible. Other query failures can raise `query_failed` or `invalid_encoding`.
 
@@ -1644,6 +1645,66 @@ fun main() {
 - `file.info` reports the entry itself, including a final link. `file.exists` selects regular files and `directory.exists` selects directories. These queries are snapshots. Attempt exclusive creation directly and handle `file_error.already_exists`. Use `remove_if_exists` to tolerate a missing file.
 - `copy` and `move` reject existing destinations by default. `file.replace(source, destination)` publishes by a single rename, replacing any previous destination. If the system cannot rename across the requested locations the call fails without falling back to copy and delete.
 - File and directory operations throw `file_error`. Supply 1 to 4095 UTF-8 bytes without embedded zeros. Native path limits also apply. Enumeration rejects names that cannot be represented in UTF-8.
+
+## Desktop system facilities
+
+The desktop library selects native macOS, Linux and Windows implementations at compile time. Import only the facilities you use.
+
+| Import | Start with | Lifetime or unit |
+| --- | --- | --- |
+| [std.memory.virtual](memory/virtual.jvav) | `virtual_memory.reserve(size)` | Commit before use. Offsets and lengths are bytes in whole pages. |
+| [std.memory.pool](memory/pool.jvav) | `memory_pool(4096, 32)` | Each block returns to the pool on last release. Serialize access. |
+| [std.concurrency.sync](concurrency/condition.jvav) | `semaphore(4).lock()` | Retain the guard while using the permit. |
+| [std.concurrency.queue](concurrency/queue.jvav) | `bounded_queue<int>(128)` | Close to wake waiters. Accepted items remain readable. |
+| [std.concurrency.thread](concurrency/thread_local.jvav) | `thread_local<int>()` | Bind for a synchronous callback on the current OS thread. |
+| [std.io.filesystem](io/filesystem/random.jvav) | `file.open_random(path)` | Use byte offsets. Account for short transfers and sync explicitly. |
+| [std.io.temporary](io/filesystem/temporary.jvav) | `temporary_file()` | The OS removes the name on POSIX or deletes on close on Windows. |
+| [std.io.storage](io/filesystem/volume.jvav) | `volume.volumes()` | Mounted volumes, with sizes in bytes. |
+| [std.system.process](system/process/process.jvav) | `process_group()` | Wait for directly launched children on scope exit. |
+| [std.system.hardware](system/hardware/hardware.jvav) | `cpu.statistics()` | Compare two samples using `utilization_since`. |
+| [std.device](device/device.jvav) | `serial_port.ports()`, `usb_device.devices()`, `camera.cameras()`, `gamepad.controllers()` | Enumeration returns snapshots. Opening a stream requires a native path and permission. |
+| [std.system.graphics](system/desktop/graphics.jvav) | `gpu.adapters()` | Dedicated memory, shared memory and a recommended working set are separate byte counts. |
+| [std.system.desktop](system/desktop/desktop.jvav) | `display.displays()`, `power.status()` | Unknown properties are null. Poll watches at an interval appropriate for the application. |
+
+[std.io.async](io/queue.jvav) shares a bounded number of blocking workers across files and byte streams. A submitted request retains its buffer. Do not access aliases while it is pending. The cancellation token is checked before submission. Drain a batch before using any of its results.
+
+```jvav
+import std.io.async
+import std.io.temporary
+import std.concurrency.async
+
+async fun main(): awaitable<int> {
+    val file = temporary_file()
+    val queue = io_queue()
+    val batch = io_batch()
+    batch.add(queue.write_at(file, 0, io_buffer(4096)))
+    batch.add(queue.write_at(file, 4096, io_buffer(4096)))
+    val results = await batch.drain()
+    return results[0].bytes == 4096 && results[1].bytes == 4096 ? 0 : 1
+}
+```
+
+Use `system_device.devices(kind)` for a dynamic device kind. The USB, camera and gamepad selectors also provide `watch()`. Directory and device watches compare snapshots. A change reversed between polls may go unseen. Windows and macOS provide idle sleep inhibition and [plain text clipboard access](system/desktop/clipboard.jvav). These operations report `desktop_error.unavailable` on Linux. On the UI thread, read `clipboard.text` (null if no plain text is available) or assign `clipboard.text = "Hello"`. Assigning null or text containing a NUL raises `desktop_error.invalid_argument`. Windows requires an active window for writes. A Linux DRM connector can report a preferred mode while its active mode is unknown.
+
+### Host capabilities and limits
+
+A device snapshot contains a native identifier and label. Identifiers can be reused after disconnect. The optional path identifies an OS device node. Listing an endpoint does not open it, configure a protocol or start a capture session. Drivers that require a separate setup step may reject ordinary reads and writes.
+
+| Operation | macOS | Linux | Windows |
+| --- | --- | --- | --- |
+| USB, HID, Bluetooth, storage and GPU inventory | I/O Registry | sysfs | SetupAPI |
+| Audio, camera and MIDI inventory | Core Audio, CoreMediaIO, Core MIDI | sound and video classes | SetupAPI and WinMM |
+| Controller inventory | HID primary usage | Joystick nodes | WinMM joystick slots |
+| CAN, GPIO, I²C and SPI inventory | Unavailable | sysfs | Unavailable |
+| Serial streams | Callout devices | TTY devices, optional RS-485 | COM ports |
+| CPU affinity | Unavailable | CPU masks | Processor group and mask |
+| Graphics adapter memory | Metal unified memory flag and working set budget | Driver-reported VRAM where exposed | DXGI dedicated and shared bytes |
+| Display details | Core Graphics and AppKit | DRM connectors and preferred modes | Display settings, DXGI and monitor DPI |
+| Wait for vertical blank | Unavailable | Unavailable | DXGI output |
+
+Use `import std.system.graphics` alongside `import std.system.desktop` to read `screen.dpi` or `screen.hdr` on the UI thread. Use `screen.info()` for both in one query. DPI and HDR state can be unknown independently. Check for null before using either value. A working set budget can change as system conditions change.
+
+The SPSC, MPSC and MPMC names select the same blocking queue. In particular, they give no lock-free progress guarantee. Use `process_group.wait()` to collect child results and observe wait errors. Drain redirected output concurrently if a child may fill a pipe.
 
 ## Memory-mapped files
 

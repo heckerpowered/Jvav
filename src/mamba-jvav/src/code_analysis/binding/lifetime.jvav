@@ -3,6 +3,8 @@
 fun compilation.mark_managed() {
     for (record in this.records) {
         record.native_layout = this.scalar_layout(record)
+        val decl = record.declaration
+        if (decl.alignment != 0 && this.layout(record.name).alignment > decl.alignment) decl.source.report(decl.name.span, "alignas weakens the natural alignment")
         if (record.polymorphic || record.destructor.has_value || record.copy_constructor.has_value || record.move_constructor.has_value) record.managed = true
         if (record.copy_constructor.has_value && this.functions[record.copy_constructor!!].errors.may_throw) record.fallible_copy = true
         if (record.move_constructor.has_value && !this.functions[record.move_constructor!!].declaration.defaulted) {
@@ -17,6 +19,10 @@ fun compilation.mark_managed() {
     while (changed) {
         changed = false
         for (record in this.records) {
+            if (!record.native_layout.has_value) {
+                record.native_layout = this.scalar_layout(record)
+                if (record.native_layout.has_value) changed = true
+            }
             var count = 0
             for (field in record.fields) {
                 if (!this.managed(field.storage_type)) continue

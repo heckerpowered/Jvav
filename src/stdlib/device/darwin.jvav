@@ -1,0 +1,59 @@
+// jvav:target darwin
+namespace std.device.detail
+
+import std.collections
+import std.device
+import std.format
+import std.memory
+import std.text.encoding
+
+link "IOKit.framework"
+
+extern "C" {
+    fun IOServiceMatching(name: view char*): void*
+    fun IOServiceGetMatchingServices(port: uint32, dictionary: void*, iterator: uint32*): int
+    fun IOIteratorNext(iterator: uint32): uint32
+    fun IORegistryEntryGetName(entry: uint32, name: byte*): int
+    fun IORegistryEntryGetRegistryEntryID(entry: uint32, identifier: uint64*): int
+    fun IOObjectRelease(entry: uint32): int
+}
+
+class registry_object {
+    val handle: uint32
+    registry_object(handle: uint32) { this.handle = handle }
+    ~registry_object() { unsafe { discard IOObjectRelease(this.handle) } }
+}
+
+private fun service_class(kind: device_kind): view char* {
+    if (kind == device_kind.usb) return c"IOUSBHostDevice"
+    if (kind == device_kind.hid || kind == device_kind.gamepad) return c"IOHIDDevice"
+    if (kind == device_kind.bluetooth) return c"IOBluetoothHCIController"
+    if (kind == device_kind.gpu) return c"IOAccelerator"
+    if (kind == device_kind.disk) return c"IOMedia"
+    throw device_error.unsupported
+}
+
+fun enumerate_devices(kind: device_kind): vector<system_device> {
+    if (kind == device_kind.midi) return midi_devices()
+    if (kind == device_kind.audio_input || kind == device_kind.audio_output || kind == device_kind.camera) return media_devices(kind)
+    val result = vector<system_device>()
+    var handle: uint32 = 0
+    unsafe {
+        val match = IOServiceMatching(service_class(kind))
+        if (match == null || IOServiceGetMatchingServices(0, match, &handle) != 0) throw device_error.query_failed
+        val iterator = registry_object(handle)
+        while (true) {
+            val item = IOIteratorNext(iterator.handle)
+            if (item == 0) break
+            val entry = registry_object(item)
+            if (kind == device_kind.gamepad && !is_controller(item)) continue
+            var name: byte[128] = {}
+            var id: uint64 = 0
+            if (IORegistryEntryGetName(entry.handle, &name[0]) != 0 || IORegistryEntryGetRegistryEntryID(entry.handle, &id) != 0) continue
+            var length: usize = 0
+            while (length < name.length && (&name[0])[length] != 0) length += 1
+            result.push_back(system_device(kind, decimal(id as int64), decode_utf8(span<view byte>(&name[0], length)), null))
+        }
+    }
+    return result
+}

@@ -1,0 +1,80 @@
+// Shift counts wrap modulo the declared precision, including negative
+// counts and non-power-of-two bit widths.
+fun vm_builder.shift_count(value: usize, bits: int): usize {
+    val source = this.code.types[value]
+    if (bits == 32 || bits == 64) return this.convert(value, source, "int")
+    val t = vm_wide(source) ? (signed_integer(source) ? "int64" : "uint64") : (signed_integer(source) ? "int" : "uint32")
+    val count = this.convert(value, source, t)
+    val remainder = this.binary(token_kind.percent, t, count, this.number(t, bits as usize))
+    val narrowed = this.convert(remainder, t, "int")
+    if (!signed_integer(source)) return narrowed
+    val width = this.number("int", bits as usize)
+    return this.binary(token_kind.percent, "int", this.binary(token_kind.plus, "int", narrowed, width), width)
+}
+
+fun vm_builder.cast(value: usize, from: string, to: string): usize {
+    this.code.load(value)
+    this.code.emit(vm_op.convert, to, 0, from)
+    return this.code.save(to)
+}
+
+private fun vm_builder.power(real: string, exponent: int, negative: bool = false): usize {
+    val repr = binary_float(real == "float")
+    val bits = ((repr.bias + exponent) as uint64) << (repr.fraction_bits as uint64)
+    return this.number(real, negative ? bits | repr.sign : bits)
+}
+
+// Host casts disagree at NaNs and outside the representable interval.
+// Only emit a native conversion for the interior of that interval.
+fun vm_builder.clamp(value: usize, from: string, to: string): usize {
+    val result = this.code.local(to)
+    val done = this.code.label()
+    val exponent = integer_bits(to) - (signed_integer(to) ? 1 : 0)
+    this.code.copy(result, this.number(to, 0))
+    this.code.branch(this.binary(token_kind.bang_equals, from, value, value), done)
+    val low = signed_integer(to) ? this.power(from, exponent, true) : this.number(from, 0)
+    if (signed_integer(to)) this.code.copy(result, this.number(to, 0 - integer_limit(to, false)))
+    this.code.branch(this.binary(token_kind.less_equals, from, value, low), done)
+    this.code.copy(result, this.number(to, integer_limit(to, true)))
+    this.code.branch(this.binary(token_kind.greater_equals, from, value, this.power(from, exponent)), done)
+    this.code.copy(result, this.cast(value, from, to))
+    this.code.mark(done)
+    return result
+}
+
+fun vm_builder.checked_number(input: usize, from: string, t: string): usize {
+    val to = optional_element(t)
+    val result = this.code.local(t)
+    val done = this.code.label()
+    this.code.copy(result, this.zero(t))
+    val value = this.convert(input, from, to)
+    val back = this.convert(value, to, from)
+    var exact = this.binary(token_kind.double_equals, from, input, back)
+    if (floating_type(from) && floating_type(to)) {
+        exact = this.binary(token_kind.pipe, "bool", exact, this.binary(token_kind.bang_equals, from, input, input))
+    } else if (floating_type(from) || floating_type(to)) {
+        val real = floating_type(from) ? from : to
+        val whole = floating_type(from) ? to : from
+        val upper = this.power(real, integer_bits(whole) - (signed_integer(whole) ? 1 : 0))
+        val n = floating_type(from) ? input : value
+        this.code.branch(this.binary(token_kind.greater_equals, real, n, upper), done)
+    } else if (signed_integer(from) != signed_integer(to)) {
+        val signed = signed_integer(from) ? from : to
+        val n = signed_integer(from) ? input : value
+        this.code.branch(this.binary(token_kind.less, signed, n, this.number(signed, 0)), done)
+    }
+    this.code.branch(exact, done, false)
+    this.code.copy(result, this.boxed(t, value))
+    this.code.mark(done)
+    return result
+}
+
+fun vm_builder.check_range(value: usize, guard: integer_check) {
+    val domain = integer_domain(guard.target)
+    if (!domain.has_value) throw vm_error.unsupported
+    val bounds = domain!!
+    val error = library_error_code("check_failure")!!
+    val t = guard.source
+    if (guard.lower) this.require_value(this.binary(token_kind.greater_equals, t, value, this.number(t, bounds.low as usize)), error)
+    if (guard.upper) this.require_value(this.binary(token_kind.less_equals, t, value, this.number(t, bounds.high as usize)), error)
+}

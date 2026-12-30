@@ -43,26 +43,51 @@ fun constant_frame.range_loop(slot: usize, first: expression, limit: expression,
 }
 
 private fun constant_frame.label_matches(subject: expression, label: expression): bool? {
+    if (label.binding == reference_kind.variant) {
+        // A payload aggregate stores its tag separately from scalar constants.
+        if (subject.form is expression_form.array_literal) return null
+        return subject.constant == label.symbol
+    }
     val first = this.evaluate(label)
     if (!first.has_value) return null
     if (label.range_end.has_value) {
-        val end = this.evaluate(label.range_end!!)
-        if (!end.has_value || integer_bits(subject.result_type) > 64) return null
+        if (integer_bits(subject.result_type) > 64) return null
         val value = subject.ordered_constant()
+        if (value < first!!.ordered_constant()) return false
+        val end = this.evaluate(label.range_end!!)
+        if (!end.has_value) return null
         val last = end!!.ordered_constant()
-        return value >= first!!.ordered_constant() && (value < last || (label.closed_range && value == last))
+        return value < last || (label.closed_range && value == last)
     }
+    if (floating_type(subject.result_type)) return subject.floating_binary(token_kind.double_equals, first!!) != 0
     if (text_type(subject.result_type)) return subject.text == first!!.text
     if (integer_type(subject.result_type) || subject.result_type == "bool") return subject.constant == first!!.constant
     return null
+}
+
+fun constant_frame.bind_pattern(pattern: binding_pattern, slot: usize, input: expression): bool {
+    this.save(slot, input)
+    for (projection in pattern.projections) if (this.execute(projection) != constant_flow.next) return false
+    return true
 }
 
 fun constant_frame.select_value(input: expression, arms: vector<match_arm>, fallback: expression?, action: bool): expression? {
     val subject = this.evaluate(input)
     if (!subject.has_value) return null
     for (arm in arms) {
-        if (arm.pattern.has_value || arm.payload.has_value) return null
+        if (arm.payload.has_value) return null
         var matched = false
+        if (arm.pattern.has_value) {
+            if (!this.bind_pattern(arm.pattern!!, arm.first_slot, subject!!)) return null
+            matched = true
+        }
+        if (arm.optional_name.has_value) {
+            val option = subject!!.form
+            if (option !is expression_form.constant_optional) return null
+            if (!option.payload.has_value) continue
+            this.save(arm.first_slot, option.payload)
+            matched = true
+        }
         for (label in arm.labels) {
             val equal = this.label_matches(subject!!, label)
             if (!equal.has_value) return null

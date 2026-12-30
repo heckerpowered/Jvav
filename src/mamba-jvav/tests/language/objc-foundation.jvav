@@ -1,0 +1,19 @@
+import objc <Foundation/Foundation.h>
+
+fun main(): int {
+    try {
+        unsafe {
+            val key = NSString.stringWithUTF8String(c"title")
+            val first = NSString.stringWithUTF8String(c"Hello 世界")
+            val text = first.substringFromIndex(6)
+            if (text.length() != 2) return 1
+            val dictionary = NSMutableDictionary.dictionary()
+            try { discard dictionary.objectForKey(key) } catch (objc_error.nil_result) {
+                dictionary.setObject(text, forKey: key)
+                if (dictionary.count() != 1) return 2
+                try { discard text.substringFromIndex(3) } catch (objc_error.exception) { return 42 }
+            }
+        }
+        return 3
+    } catch { return 4 }
+}

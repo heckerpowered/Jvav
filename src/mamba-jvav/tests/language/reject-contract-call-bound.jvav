@@ -1,0 +1,3 @@
+constexpr fun lower(a: int, b: int): int = b
+fun f(a: int, b: int): int ensures result >= lower(a, b) = a
+fun main(): int = 42

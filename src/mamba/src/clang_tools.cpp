@@ -9,6 +9,7 @@
 #include <boost/process/v2/stdio.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -39,9 +40,7 @@ namespace mamba {
 
     // Never let Clang inherit the LSP transport. Supplying the include directives
     // on stdin also keeps include lookup independent of a temporary directory.
-    std::string run_clang(std::vector<std::string> command, clang_query query,
-                          const std::string& header, const language_pack& language,
-                          std::string_view input, std::string* messages) {
+    static std::string invoke_clang(std::vector<std::string> command, clang_query query, const std::string& header, const language_pack& language, std::string_view input, std::string* messages, const std::function<void(std::string_view)>& consume) {
         const bool paths = query == clang_query::include_paths;
         const bool cpp = std::ranges::find(command, "c++") != command.end();
         const auto failure = language(cpp ? msg::cpp_header_error : msg::c_header_failed, header);
@@ -75,7 +74,13 @@ namespace mamba {
             : messages ? bp::process_stdio{std::move(in), output, errors} : bp::process_stdio{std::move(in), output, {}});
         std::string bytes;
         boost::system::error_code error;
-        if (cpp) {
+        if (consume) {
+            std::array<char, 64 * 1024> chunk;
+            do {
+                const auto length = output.read_some(boost::asio::buffer(chunk), error);
+                if (length) consume({chunk.data(), length});
+            } while (!error || error == boost::asio::error::interrupted);
+        } else if (cpp) {
             // An overly broad AST filter can match most of a standard library.
             // Do not block the editor, or wait for a child stuck on a full pipe.
             constexpr std::size_t limit = 48u * 1024 * 1024;
@@ -126,6 +131,14 @@ namespace mamba {
             throw std::runtime_error(failure + " (" + std::to_string(status) + ")");
         }
         return bytes;
+    }
+
+    std::string run_clang(std::vector<std::string> command, clang_query query, const std::string& header, const language_pack& language, std::string_view input, std::string* messages) {
+        return invoke_clang(std::move(command), query, header, language, input, messages, {});
+    }
+
+    void stream_c_declarations(std::vector<std::string> command, const std::string& header, const language_pack& language, const std::function<void(std::string_view)>& consume) {
+        invoke_clang(std::move(command), clang_query::declarations, header, language, {}, nullptr, consume);
     }
 
     std::vector<std::string> clang_include_paths(std::vector<std::string> command, const language_pack& language) {

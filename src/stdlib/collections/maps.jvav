@@ -249,10 +249,11 @@ class hash_map<K, V, A = default_allocator<map_entry<K, V>>, B = bucket_allocato
     // A string lookup never calls user code. Borrow both arrays for
     // the duration of the read, without tracking insertion positions.
     private inline fun lookup_string(view key: K, result: mut V): bool {
+        // Only empty tables can have no buckets. A reserved or emptied
+        // table may still have buckets, so test the entry count.
         val entries = this.entries.map_storage()
         if (entries.length == 0) return false
         val slots = this.buckets.map_storage()
-        if (slots.length == 0) return false
         val mask = slots.length - 1
         val hash = this.bucket_hash(key, mask)
         var slot = hash & mask
@@ -324,7 +325,19 @@ class hash_map<K, V, A = default_allocator<map_entry<K, V>>, B = bucket_allocato
     /** Inserts or replaces a value. Returns true only when a new key was added. */
     fun put(move key: K, move value: V): bool {
         if (this.rebuilding) fastfail()
-        if (this.buckets.empty()) this.rebuild(8, 1)
+        if (this.buckets.empty()) {
+            // Give small string entries room to grow without moving their
+            // owners twice. Custom allocators keep their original requests.
+            if constexpr (typeof(K) == typeof(string) && is_trivially_relocatable<V>() && sizeof(map_entry<K, V>) <= 16 && typeof(A) == typeof(allocator<map_entry<K, V>>) && typeof(B) == typeof(allocator<usize>)) {
+                this.rebuild(8, 4)
+                val mask = this.buckets.size() - 1
+                val hash = this.bucket_hash(key, mask)
+                this.entries.push_back(map_entry<K, V>(move key, move value))
+                this.buckets[hash & mask] = this.bucket_value(1, hash, mask)
+                this.used = 1
+                return true
+            } else this.rebuild(8, 1)
+        }
         var hash = this.bucket_hash(key)
         val found = this.probe(key, hash)
         var slot = found.first

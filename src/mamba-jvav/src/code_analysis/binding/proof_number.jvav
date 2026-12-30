@@ -1,0 +1,69 @@
+// Share the exact integer machinery with constant evaluation. The
+// bootstrap host has a single machine word per operand, even for a
+// wider source type. Proofs must not depend on that word's overflow.
+class proof_number(val digits: magnitude, val negative: bool) {
+    val sign: int get = digits.limbs.empty() ? 0 : (negative ? -1 : 1)
+
+    fun compare(other: proof_number): int {
+        if (this.sign != other.sign) return this.sign < other.sign ? -1 : 1
+        if (!digits.at_least(other.digits)) return negative ? 1 : -1
+        if (!other.digits.at_least(digits)) return negative ? -1 : 1
+        return 0
+    }
+
+    fun negated(): proof_number = proof_number(digits, !negative)
+
+    fun plus(other: proof_number): proof_number {
+        if (this.sign == 0) return other
+        if (other.sign == 0) return this
+        if (negative != other.negative && !digits.at_least(other.digits)) return other.plus(this)
+        val result = digits.with_width(digits.bit_width())
+        if (negative == other.negative) result.add(other.digits)
+        else result.subtract(other.digits)
+        return proof_number(result, negative)
+    }
+
+    fun minus(other: proof_number): proof_number = this.plus(other.negated())
+    fun next(): proof_number = this.plus(proof_signed(1))
+    fun previous(): proof_number = this.minus(proof_signed(1))
+
+    fun times(other: proof_number): proof_number {
+        val product = digits.product(other.digits, digits.bit_width() + other.digits.bit_width())
+        return proof_number(product, negative != other.negative)
+    }
+
+    fun divide(other: proof_number, remainder: bool = false): proof_number {
+        val result = digits.quotient_or_remainder(other.digits, remainder)
+        return proof_number(result, remainder ? negative : negative != other.negative)
+    }
+
+    fun low_word(): uint64 {
+        var value: uint64 = 0
+        var i = digits.limbs.size()
+        while (i > 0) {
+            i -= 1
+            value = (value << 30) | digits.limbs[i]
+        }
+        return negative ? 0 - value : value
+    }
+
+    fun fits_word(value: int64): bool = digits.bit_width() <= 64 && this.low_word() == value as uint64 && (this.sign < 0) == (value < 0)
+
+    fun wrapped(width: int, signed: bool): proof_number {
+        val mask = integer_mask(width)
+        val bits = this.low_word() & mask
+        if (signed && (bits >> ((width - 1) as uint64)) != 0) return proof_signed((bits | ~mask) as int64)
+        return proof_unsigned(bits)
+    }
+}
+
+fun proof_unsigned(n: uint64): proof_number {
+    val digits = magnitude()
+    digits.assign_word(n)
+    return proof_number(digits, false)
+}
+
+fun proof_signed(n: int64): proof_number = n < 0 ? proof_unsigned(0 - (n as uint64)).negated() : proof_unsigned(n as uint64)
+
+fun proof_min(a: proof_number, b: proof_number): proof_number = a.compare(b) < 0 ? a : b
+fun proof_max(a: proof_number, b: proof_number): proof_number = a.compare(b) > 0 ? a : b

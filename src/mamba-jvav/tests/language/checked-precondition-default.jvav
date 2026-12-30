@@ -1,0 +1,9 @@
+fun valid(n: int): int requires n > 0 && n <= 42 = n
+
+fun fallback(n: int): int {
+    val value = try? valid(n)
+    if (value.has_value) return value!!
+    try { return try valid(n) } catch (check_failure) { return 21 }
+}
+
+fun main(): int = fallback(0) + fallback(21)

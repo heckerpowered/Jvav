@@ -407,7 +407,10 @@ fun width(b: box): int {
 
 \pnum A recursive call may use a provisional result deduced from independently typed returns, regardless of their order. If a return depends on another declaration, its result type may in turn be deduced from that declaration. Recheck all returns with the provisional results in scope. Deduction fails if a dependency cycle has no independent source of type information or if the common result changes on rechecking.
 
+\clausebreak
 \pnum If control reaches the closing brace of the public global function \code{main} in the unnamed namespace with result type \code{int}, the effect is the same as executing \code{return 0} there. This rule applies to a non-template function with a run-time entry point. An explicit \code{return} still requires an operand.
+
+\pnum A function definition may place \code{try} after the header and any constraints and contracts. With handlers, the body acts as a block containing the single \code{try} statement (\clause{except.handle}). Returns in the protected block and its handlers participate in result deduction. Without handlers the block behaves as if \code{try} were omitted, including propagation of exceptions. Thus \code{fun main(): int try \{\}} returns zero.
 
 \pnum A function definition may use an expression body, \code{= expression}, in place of a block. The expression ends under \clause{lex.syntax}. Each invocation evaluates the expression once. A \code{void} expression acts as an expression statement and gives the function a \code{void} result. A value expression acts as a return operand, with the same conversions and deduction rules. Templates and specializations may use this form.
 
@@ -1014,6 +1017,18 @@ constexpr val hundreds = digit(2)
 
 \pnum An \code{if} statement executes its first branch if the condition is true. Otherwise it executes the \code{else} branch if present. Each branch has its own scope, even without braces.
 
+\pnum In an \code{if} statement, an \code{if} expression or a \code{while} loop, \code{(val x = e)} evaluates \code{e} once per test. For a present \code{T?} it succeeds and binds \code{x} to the payload of type \code{T}. A case pattern such as \code{(val message.shift(x, y) = e)} tests and unpacks the case as in \code{match}. The read-only names are visible only in the successful branch or the current iteration. Failure selects the alternative, if any, or ends the loop.
+
+\begin{lstlisting}[language=Jvav]
+fun sum(next: () -> int?): int {
+    var total = 0
+    while (val n = next()) total += n
+    return total
+}
+
+fun offset(m: message): int = if (val message.shift(x, y) = m) x + y else 0
+\end{lstlisting}
+
 \pnum An \code{else} binds to the nearest unmatched \code{if} permitted by the enclosing block structure.
 
 \pnum A \code{match} evaluates its parenthesized subject once. Match as for successive \code{if} tests, preserving the same copying, movement, permissions and lifetimes. A case label tests the active case. Value labels compare with \code{==} in source order. \code{a..b} is closed and \code{a..<b} excludes the upper endpoint. Test the lower bound first and evaluate the upper bound only on success. Without a subject, labels must be \code{bool} conditions. Ranges and destructuring require a subject.
@@ -1124,6 +1139,32 @@ Range & Evaluate both endpoints & Next value or end of loop \\
 Iterable & Obtain the iterator & Next call to \code{has\_next()} \\
 Async iterable & Obtain the async iterator & Await \code{has\_next\_async()} again \\
 \end{drafttable}
+
+\clausebreak
+\pnum A \code{for match (labels in source)} loop traverses \code{source} as an ordinary \code{for} loop would. Each element in turn is the subject of a single \code{match} arm. The \code{labels} may be any arm head permitted for that subject, including an optional guard (\clause{grammar.statement}, \clause{stmt.selection}). A lone \code{else} matches every element.
+
+\pnum The arm need not be exhaustive. If no label matches or the guard is false, iteration proceeds as for \code{continue}. Otherwise the body executes once for that element. Bindings and a narrowed receiver introduced by the match are in scope only in the guard and body of that iteration.
+
+\pnum Without a \code{val} pattern, the read-only name \code{it} denotes the current element in the guard and body. If the arm selects a single enumeration case with a field named \code{it}, including an anonymous payload (\clause{dcl.enum}), \code{it} denotes that field and \code{this} denotes the narrowed case. A \code{val} pattern introduces only its explicit component names. Neither the source nor the labels see the new bindings.
+
+\pnum In \code{for await match}, each successful test of the awaited condition is followed by one call to \code{next()}. Its result is the subject of the match. A failed match or a false guard resumes iteration at the next await. Only a false result of the awaited condition indicates exhaustion.
+
+\pnum In \code{for constexpr match}, expand the sequence as specified in \clause{temp.for}. Instantiate a single match arm in a fresh scope for each element. For an integer range, \code{it} is a compile-time constant. The guard may read runtime values.
+
+\note{The word \code{match} makes filtering visible in the loop header. In \code{for (target in values)}, \code{target} names a new local. In \code{for match (target in values)}, it denotes an existing value to compare against. Readers can tell the two uses apart without looking up declarations.}
+
+\begin{lstlisting}[language=Jvav]
+for match (0 in numbers) zeros += 1
+for match (60..<90 if it % 2 == 0 in scores) total += it
+for match (message.write in messages) print(it)
+for match (val message.shift(dx, _) if dx > 0 in messages) {
+    distance += dx
+}
+for await match (message.write in stream) print(it)
+for constexpr match (1..4 if it <= limit in 0..<8) total += it
+\end{lstlisting}
+
+\example{The second loop adds the even scores from 60 through 88. In the third loop, \code{it} is the string carried by \code{message.write}. The fourth loop binds \code{dx} and skips other cases without evaluating the guard.}
 \end{draftclause}
 
 \begin{draftclause}{Results of loops}{expr.loop}

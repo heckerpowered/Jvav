@@ -1,0 +1,164 @@
+import std.collections
+import std.io
+import std.text
+
+fun jvm_descriptor(t: string): string {
+    if (callable(t)) return "[Ljava/lang/Object;"
+    if (vm_array(t)) return "[" + jvm_descriptor(vm_element(t))
+    if (t == "string") return "Ljava/lang/String;"
+    if (t == "@object") return "Ljava/lang/Object;"
+    if (t == "void") return "V"
+    if (t == "bool") return "Z"
+    if (t == "float") return "F"
+    if (t == "double") return "D"
+    val width = integer_bits(t)
+    if (width > 64 || pointer_type(t)) throw vm_error.unsupported
+    if (width > 32) return "J"
+    if (width == 8 && signed_integer(t)) return "B"
+    if (width == 16) return signed_integer(t) ? "S" : "C"
+    return "I"
+}
+
+fun jvm_signature(method: vm_method): string {
+    var result = "("
+    for (var i: usize = 0; i < method.arity; i += 1) result += jvm_descriptor(method.types[i])
+    return result + ")" + jvm_descriptor(method.result)
+}
+
+fun jvm_reference(t: string): string {
+    if (t == "string") return "java/lang/String"
+    if (t == "@object") return "java/lang/Object"
+    return jvm_descriptor(t)
+}
+
+class jvm_pool {
+    val entries = vm_bytes(true)
+    val keys = hash_map<string, usize>()
+    var count: usize = 1
+
+    private fun begin(key: string, tag: usize): usize {
+        val id = count
+        keys[key] = id
+        entries.u8(tag)
+        count += (tag == 5 || tag == 6 ? 2 : 1) as usize
+        if (count > 65535) throw vm_error.limit
+        return id
+    }
+
+    fun utf8(value: string): usize {
+        val key = "u" + value
+        val known = keys.get(key)
+        if (known.has_value) return known!!
+        val id = this.begin(key, 1)
+        val offset = entries.size
+        entries.u16(0)
+        // CONSTANT_Utf8 stores modified UTF-8, encoding NUL as two bytes
+        // and supplementary characters as two UTF-16 surrogate units.
+        val units = decode_units(value, "string16")
+        for (c in units.units) {
+            if (c > 0 && c < 128) entries.u8(c)
+            else {
+                if (c < 2048) entries.u8(192 | (c >> 6))
+                else {
+                    entries.u8(224 | (c >> 12))
+                    entries.u8(128 | ((c >> 6) & 63))
+                }
+                entries.u8(128 | (c & 63))
+            }
+        }
+        val length = entries.size - offset - 2
+        if (length > 65535) throw vm_error.limit
+        entries.patch(offset, length, 2)
+        return id
+    }
+
+    fun constant(tag: usize, value: usize): usize {
+        val key = format("n", tag) + "/" + format(value)
+        val known = keys.get(key)
+        if (known.has_value) return known!!
+        val id = this.begin(key, tag)
+        if (tag == 5 || tag == 6) entries.u64(value)
+        else entries.u32(value)
+        return id
+    }
+
+    fun entry(tag: usize, first: usize, second: usize = 0): usize {
+        val key = format("r", tag) + "/" + format(first) + "/" + format(second)
+        val known = keys.get(key)
+        if (known.has_value) return known!!
+        val id = this.begin(key, tag)
+        entries.u16(first)
+        if (second != 0) entries.u16(second)
+        return id
+    }
+
+    fun type(name: string): usize = this.entry(7, this.utf8(name))
+    fun text(value: string): usize = this.entry(8, this.utf8(value))
+
+    fun member(owner: string, name: string, signature: string, tag: usize = 10): usize {
+        val descriptor = this.entry(12, this.utf8(name), this.utf8(signature))
+        return this.entry(tag, this.type(owner), descriptor)
+    }
+}
+
+class jvm_class(val module: vm_module) {
+    val pool = jvm_pool()
+    val fields = vector<usize>()
+    val methods = vector<usize>()
+    val members = vm_bytes(true)
+
+    private fun emit_field(index: usize) {
+        val name = format("$field", index)
+        val descriptor = jvm_descriptor(module.globals[index])
+        fields.push_back(pool.member(module.name, name, descriptor, 9))
+        members.u16(10)
+        members.u16(pool.utf8(name))
+        members.u16(pool.utf8(descriptor))
+        members.u16(0)
+    }
+
+    private fun emit_method(method: vm_method) {
+        val body = jvm_body(this, method)
+        body.encode()
+        if (body.out.size > 65535 || body.slot_count > 65535 || body.max_stack > 65535) throw vm_error.limit
+        members.u16(method.exposed ? 9 : (method.name == "<clinit>" ? 8 : 10))
+        members.u16(pool.utf8(method.name))
+        members.u16(pool.utf8(jvm_signature(method)))
+        members.u16(1)
+        members.u16(pool.utf8("Code"))
+        members.u32(12 + body.out.size)
+        members.u16(body.max_stack)
+        members.u16(body.slot_count)
+        members.u32(body.out.size)
+        members.append(body.out)
+        members.u16(0)
+        members.u16(0)
+    }
+
+    fun finish(): byte[] {
+        if (module.globals.size() > 65535 || module.methods.size() > 65535) throw vm_error.limit
+        val owner = pool.type(module.name)
+        val base = pool.type("java/lang/Object")
+        members.u16(module.globals.size())
+        for (var i: usize = 0; i < module.globals.size(); i += 1) this.emit_field(i)
+        members.u16(module.methods.size())
+        for (method in module.methods) {
+            // The VM invokes the type initializer. It cannot be a Methodref.
+            methods.push_back(method.name == "<clinit>" ? 0 : pool.member(module.name, method.name, jvm_signature(method)))
+        }
+        for (method in module.methods) this.emit_method(method)
+        val out = vm_bytes(true)
+        out.u32(0xcafebabe)
+        out.u16(0)
+        out.u16(49)
+        out.u16(pool.count)
+        out.append(pool.entries)
+        out.u16(0x31)
+        out.u16(owner)
+        out.u16(base)
+        out.u16(0)
+        out.append(members)
+        out.u16(0)
+        return out.finish()
+    }
+}

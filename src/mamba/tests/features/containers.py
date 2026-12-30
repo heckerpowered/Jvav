@@ -1667,3 +1667,44 @@ fun main(): int {
     return 0
 }
 """)
+
+    run(r"""
+import std.collections
+import std.io
+import std.text
+
+private fun label(n: int): string = format("树\0", n, "-same-ending")
+
+fun main(): int {
+    val keys = vector<string>()
+    val items = hash_map<string, int>()
+    for (var i = 0; i < 129; i += 1) {
+        val k = label(i)
+        if (!items.put(k, i)) return 1
+        keys.push_back(k)
+    }
+    for (var i = 0; i < 129; i += 2) if (!items.remove(label(i))) return 2
+    for (var i = 0; i < 129; i += 4) if (!items.put(label(i), i + 1000)) return 3
+    for (var i = 0; i < 129; i += 1) {
+        val key = keys[i as usize]
+        val exists = i % 4 != 2
+        val wanted = i % 4 == 0 ? i + 1000 : exists ? i : -1
+        var out = -1
+        if (items.try_get(key, out) != exists || out != wanted) return 4
+        out = -1
+        if (items.try_get(label(i), out) != exists || out != wanted) return 5
+        if (items.try_get(key + "\0", out) || out != wanted) return 6
+        if (items.try_get("树", out) || out != wanted) return 7
+    }
+    items.clear()
+    var value = 71
+    if (items.try_get(label(11), value) || value != 71) return 8
+    items.reserve(16)
+    if (items.try_get(label(11), value) || value != 71) return 9
+    val large = "x".repeat(8192)
+    if (!items.put(large, 2) || !items.remove(large)) return 10
+    if (items.try_get(large, value) || value != 71) return 11
+    if (!items.put(large, 8) || !items.try_get(large, value) || value != 8) return 12
+    return 0
+}
+""")

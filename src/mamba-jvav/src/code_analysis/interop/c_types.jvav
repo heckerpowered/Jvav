@@ -1,0 +1,141 @@
+import std.collections
+import std.io
+import std.text
+
+private fun c_declarations.array_type(text: string): string {
+    val bracket = c_find(text, '[')
+    if (bracket >= text.size()) return ""
+    val size = c_integer(string(text.slice(bracket + 1, text.size() - 1))) ?: 0
+    if (size <= 0) return ""
+    val element = this.convert(string(text.slice(0, bracket)))
+    if (element.empty() || element.ends_with("*")) return ""
+    return format(element, "[", size, "]")
+}
+
+fun c_declarations.record_type(entry: mut c_record, allow_incomplete: bool): string {
+    if (!entry.node.complete && !allow_incomplete) return ""
+    if (entry.defined) return entry.name
+    if (entry.active || !c_identifier(entry.name)) return ""
+    if (!entry.node.complete) {
+        this.output.println("struct " + entry.name)
+        entry.defined = true
+        return entry.name
+    }
+    entry.active = true
+    val body = code_writer(string_buffer())
+    var valid = true
+    for (field in entry.node.children) {
+        if (field.kind == "FullComment") continue
+        if (field.kind != "FieldDecl" || field.bit_field || !c_identifier(field.name) || field.spelling.starts_with("const ")) {
+            valid = false
+            break
+        }
+        val t = field.spelling.ends_with("]") ? this.array_type(field.spelling) : this.convert(field.spelling)
+        if (t.empty()) {
+            valid = false
+            break
+        }
+        body.println("    var " + field.name + ": " + t)
+    }
+    entry.active = false
+    val fields = body.take()
+    if (!valid || fields.empty()) return ""
+    this.output.println("struct " + entry.name + " {\n" + fields + "}")
+    entry.defined = true
+    return entry.name
+}
+
+private fun c_declarations.base_type(t: string, allow_incomplete: bool): string {
+    if (t == "void" || t == "float" || t == "double" || t == "int") return t
+    if (t == "_Bool" || t == "bool") return "bool"
+    if (t == "char") return "char8"
+    if (t == "unsigned char") return "uint8"
+    if (t == "signed char") return "int8"
+    if (t == "short") return "int16"
+    if (t == "unsigned short") return "uint16"
+    if (t == "unsigned int") return "uint32"
+    if (t == "long") return this.long_width == 64 ? "int64" : "int"
+    if (t == "unsigned long") return this.long_width == 64 ? "uint64" : "uint32"
+    if (t == "long long") return "int64"
+    if (t == "unsigned long long") return "uint64"
+    if (t.starts_with("struct ")) {
+        val index = this.tags.get(string(t.slice(7, t.size())))
+        if (index.has_value) return this.record_type(this.records[index!!], allow_incomplete)
+    }
+    return ""
+}
+
+// Peel pointers from the outside in. A const reached through a typedef
+// qualifies the same pointee as the equivalent explicit C spelling.
+fun c_declarations.convert(text: string, alias: bool = false): string {
+    var t = text
+    val views = vector<bool>()
+    for (var depth = 0; depth <= 32; depth += 1) {
+        t = c_trim(t)
+        if (t.ends_with("*restrict")) t = c_trim(t.slice(0, t.size() - 8))
+        if (t.ends_with("*const")) {
+            if (!views.empty()) views[views.size() - 1] = true
+            t = string(t.slice(0, t.size() - 5))
+        }
+        if (t.ends_with("*")) {
+            views.push_back(false)
+            t = string(t.slice(0, t.size() - 1))
+            continue
+        }
+        if (t.starts_with("const ")) {
+            if (!views.empty()) views[views.size() - 1] = true
+            t = string(t.slice(6, t.size()))
+            continue
+        }
+        val index = this.alias_index.get(t)
+        if (index.has_value) {
+            t = this.aliases[index!!].spelling
+            continue
+        }
+        var result = this.base_type(t, alias || !views.empty())
+        if (result.empty()) return ""
+        while (!views.empty()) {
+            if (views.pop_back()) result = result.ends_with("*") ? result + " view" : "view " + result
+            result += "*"
+        }
+        return result
+    }
+    return ""
+}
+
+private fun c_declarations.callback_component(text: string): string {
+    val t = this.convert(text)
+    if (t.ends_with("*") || t == "void" || primitive(t)) return t
+    return ""
+}
+
+fun c_declarations.callback_type(text: string): string {
+    var t = text
+    for (var depth = 0; depth < 32; depth += 1) {
+        val index = this.alias_index.get(t)
+        if (!index.has_value) break
+        t = this.aliases[index!!].spelling
+    }
+    val left = c_find(t, '(')
+    val right = c_find(t, ')')
+    if (right < left + 2 || right + 2 >= t.size() || !t.ends_with(")")) return ""
+    if (t.slice(left, left + 2) != "(*" || t.slice(right, right + 2) != ")(") return ""
+    val qualifier = c_trim(t.slice(left + 2, right))
+    if (!qualifier.empty() && qualifier != "_Nonnull" && qualifier != "_Nullable" && qualifier != "_Null_unspecified") return ""
+    val result = this.callback_component(string(t.slice(0, left)))
+    val args = c_trim(t.slice(right + 2, t.size() - 1))
+    if (args.empty() || result.empty()) return ""
+    var parameters = ""
+    if (args != "void") {
+        var start: usize = 0
+        while (start < args.size()) {
+            val comma = c_find(args, ',', start)
+            val param = this.callback_component(string(args.slice(start, comma)))
+            if (param.empty() || param == "void") return ""
+            if (!parameters.empty()) parameters += ", "
+            parameters += param
+            start = comma + 1
+        }
+    }
+    return "extern \"C\" (" + parameters + ") -> " + result
+}

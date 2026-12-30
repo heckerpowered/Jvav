@@ -68,7 +68,11 @@ namespace mamba::detail {
                 move(node.body);
                 for (auto& handler : node.handlers) {
                     optional(handler.pattern);
+                    for (auto& member : handler.alternatives) move(member);
                     optional(handler.binding);
+                    optional(handler.saved);
+                    optional(handler.guard);
+                    optional(handler.resume);
                     move(handler.body);
                 }
             } else if constexpr (std::is_same_v<T, noexcept_expression>) {

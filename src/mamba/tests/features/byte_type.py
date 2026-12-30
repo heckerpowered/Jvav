@@ -392,3 +392,120 @@ fun main(): int {
     return 0
 }
 """)
+
+    run(r"""
+import std.memory
+import std.memory.buffer
+
+private fun check_move(offset: usize, other: usize, rounds: usize): bool {
+    val storage = byte[](65792)
+    val data = storage.writable
+    for (var pass: usize = 0; pass < rounds; pass += 1) {
+        for (var i: usize = 0; i < data.length; i += 1) data[i] = (pass + i * 53 + i / 223) as byte
+        unsafe { move_bytes(data.data + offset, data.data + other, 32768) }
+        for (var i: usize = 0; i < data.length; i += 1) {
+            val src = i >= offset && i - offset < 32768 ? other + (i - offset) : i
+            if (data[i] != ((pass + src * 53 + src / 223) as byte)) return false
+        }
+    }
+    return true
+}
+
+fun main(): int {
+    val source = byte[](32768)
+    val target = byte[](32768)
+    for (var i: usize = 0; i < 41; i += 1) {
+        source.writable[i * 799] = (i + 1) as byte
+        unsafe { copy_bytes(target.writable.data, source.bytes.data, 32768) }
+        if (target.bytes[i * 799] != (i + 1) as byte) return 6
+    }
+    for (var n: usize = 0; n <= 32; n += 1) {
+        if (!check_move(n, 0, 5 + (n & 15))) return 1
+        if (!check_move(0, n, 5 + (n & 15))) return 2
+        if (!check_move(n, n, 5 + (n & 15))) return 3
+        if (!check_move(n, 32832, 5 + (n & 15))) return 4
+        if (!check_move(32832 + n, n, 5 + (n & 15))) return 5
+    }
+    return 0
+}
+""")
+
+    run(r"""
+import std.memory
+import std.text.utf8
+
+fun main(): int {
+    var bytes: byte[641] = {}
+    val data = span<byte>(bytes)
+    val input = span<view byte>(bytes).subspan(1, 640)
+    // Include ordinary leads on both sides of the restricted ranges.
+    val leads: byte[9] = { 0xe0, 0xe1, 0xec, 0xed, 0xee, 0xef, 0xf0, 0xf1, 0xf4 }
+    val offsets: usize[5] = { 3, 35, 259, 515, 637 }
+    for (var i: usize = 0; i < offsets.length; i += 1) {
+        val pos = offsets[i]
+        for (var j: usize = 0; j < leads.length; j += 1) {
+            val lead = leads[j]
+            data[pos] = lead
+            data[pos + 2] = 0x80
+            data[pos + 3] = lead >= 0xf0 ? 0x80 as byte : 0 as byte
+            val low = lead == 0xe0 ? 0xa0 : lead == 0xf0 ? 0x90 : 0x80
+            val high = lead == 0xed ? 0x9f : lead == 0xf4 ? 0x8f : 0xbf
+            for (var second = 0; second < 256; second += 1) {
+                data[pos + 1] = second as byte
+                if (is_valid_utf8(input) != (second >= low && second <= high)) return 1
+            }
+        }
+        data[pos] = 0
+        data[pos + 1] = 0
+        data[pos + 2] = 0
+        data[pos + 3] = 0
+    }
+    return 0
+}
+""")
+
+    run(r"""
+import std.memory
+import std.memory.buffer
+import std.collections
+
+var shared: byte[] = { 21, 34 }
+fun replace_and_read(s: span<view byte>): byte {
+    shared = byte[](2)
+    shared[0] = 99
+    return s[0]
+}
+fun echo(s: span<view byte>): span<view byte> = s
+fun first(s: span<view byte>): int {
+    if (s.length != 2) return -1
+    return s[0] as int
+}
+struct pair(val a: byte, val b: byte)
+fun as_pair(s: span<view byte>): pair? {
+    if (s.length != 2) return null
+    return pair(s[0], s[1])
+}
+fun main(): int {
+    val buffers = vector<byte[]>()
+    for (var i = 0; i < 257; i += 1) {
+        val b = byte[](2)
+        b[0] = (i & 255) as byte
+        b[1] = 99
+        buffers.push_back(b)
+    }
+    for (var i: usize = 0; i < buffers.size(); i += 1) {
+        val n = (i & 255) as int
+        val parts = as_pair(buffers[i].bytes)!!
+        if (parts.a as int != n || parts.b != 99) return 1
+        if (first(buffers[i].bytes) != n || first(span<view byte>(buffers[i])) != n) return 2
+    }
+    if (replace_and_read(shared.bytes) != 21 || first(shared.bytes) != 99) return 3
+    var local = byte[](2)
+    local[0] = 12
+    val borrowed = echo(local.bytes)
+    local = byte[](2)
+    local[0] = 45
+    if (first(borrowed) != 12 || first(local.bytes) != 45) return 4
+    return 0
+}
+""")

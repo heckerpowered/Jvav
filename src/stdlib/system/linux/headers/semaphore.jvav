@@ -1,0 +1,9 @@
+// jvav:target linux
+namespace std.system.posix.semaphore
+
+extern "C" import "libc.so.6" {
+    fun sem_init(storage: void*, shared: int, value: uint32): int
+    fun sem_destroy(storage: void*): int
+    fun sem_wait(storage: void*): int
+    fun sem_post(storage: void*): int
+}

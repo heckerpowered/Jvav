@@ -1,0 +1,18 @@
+enum problem { low, high }
+var calls = 0
+fun once(n: int): int { calls += 1; return n }
+
+fun value(low: int, n: int, high: int = 43): int
+    requires n >= low else throw problem.low
+    requires n < high else throw problem.high = n
+
+noexcept fun checked(n: int): int {
+    try { return try value(n: once(n), low: 1) }
+    catch (problem.low) { return 20 }
+    catch (problem.high) { return 21 }
+}
+
+fun main(): int {
+    val result = checked(0) + checked(43) + checked(1)
+    return calls == 3 ? result : 0
+}

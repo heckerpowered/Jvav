@@ -1,0 +1,51 @@
+import std.collections
+
+fun wasm_payload_offset(program: mut compilation, item: variant_symbol, index: usize): usize {
+    var offset: usize = 8
+    for (var i: usize = 0; i < index; i += 1) offset += aligned_size(wasm_bytes_of(program, item.fields[i].storage_type), 8)
+    return offset
+}
+
+fun vm_builder.variant(node: expression, args: vector<expression>, t: string): usize {
+    val record = this.program.record(t)
+    if (!this.wasm || !record.has_value || !record!!.has_payload) return this.number(t, node.symbol)
+    for (item in record!!.variants) {
+        if (item.tag != node.symbol) continue
+        val result = this.code.local(t)
+        this.code.copy(result, this.counted_storage(wasm_payload_offset(this.program, item, item.fields.size())))
+        this.write_memory(result, this.number("int", item.tag), "int")
+        val depth = this.owners.size()
+        val fields = vector<usize>()
+        for (arg in args) fields.push_back(this.pending_argument(arg))
+        for (var i: usize = 0; i < fields.size(); i += 1) {
+            val address = this.offset(result, wasm_payload_offset(this.program, item, i))
+            this.write_memory(address, fields[node.arguments_in_order[i]], item.fields[i].storage_type)
+        }
+        this.hand_off(depth)
+        return result
+    }
+    throw vm_error.unsupported
+}
+
+fun vm_builder.tag(value: usize, t: string): usize {
+    if (!this.wasm) return value
+    val record = this.program.record(t)
+    if (!record.has_value || !record!!.has_payload) return value
+    return this.read_memory(value, "int")
+}
+
+fun vm_builder.unpack(arm: match_arm, value: usize) {
+    this.code.copy(this.slot(arm.first_slot), value)
+    if (arm.pattern.has_value) {
+        for (projection in arm.pattern!!.projections) {
+            val binding = projection.form
+            if (binding is statement_form.variable) this.code.copy(this.slot(projection.local_slot), this.evaluate(binding.initializer))
+        }
+    }
+    if (!arm.payload.has_value) return
+    val item = arm.payload!!
+    for (var i: usize = 0; i < item.fields.size(); i += 1) {
+        val address = this.offset(value, wasm_payload_offset(this.program, item, i))
+        this.code.copy(this.slot(arm.first_slot + i + 1), this.read_memory(address, item.fields[i].storage_type))
+    }
+}

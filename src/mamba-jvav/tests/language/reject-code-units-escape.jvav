@@ -1,0 +1,2 @@
+fun bad(text: string): string_view = text.code_units()
+fun main(): int = 42

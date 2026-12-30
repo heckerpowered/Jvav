@@ -1,21 +1,37 @@
 import std.collections
 
+fun parser.require_separator(member: bool = false) {
+    if (member && this.cursor > 0 && this.input.tokens[this.cursor - 1].kind == token_kind.close_brace) return
+    if (this.kind != token_kind.semicolon && this.kind != token_kind.close_brace && this.kind != token_kind.end_of_file &&
+        !this.after_separator() && !this.line_break()) this.fail("expected a line break or ';' between statements")
+}
+
 fun parser.block(): statement {
     val opening = this.expect(token_kind.open_brace, "expected '{'")
     return this.block_content(opening)
 }
 
-fun parser.block_content(opening: token): statement {
+fun parser.block_content(opening: token, closure: bool = false): statement {
     val statements = vector<statement>()
     while (this.kind != token_kind.close_brace && this.kind != token_kind.end_of_file) {
         if (this.accept(token_kind.semicolon)) continue
-        statements.push_back(this.parse_statement())
-        if (this.kind != token_kind.semicolon && this.kind != token_kind.close_brace &&
-            this.kind != token_kind.end_of_file && !this.after_separator() && !this.line_break()) {
-            this.fail("expected a line break or ';' between statements")
-        }
+        if (closure && (this.kind == token_kind.try_keyword || this.word("match"))) {
+            val site = this.current
+            statements.push_back(statement(site, statement_form.evaluate(this.parse_expression())))
+        } else statements.push_back(this.parse_statement(true))
+        this.require_separator()
     }
     discard this.expect(token_kind.close_brace, "expected '}' at the end of the block")
+    if (closure && !statements.empty()) {
+        // Only the final if/else supplies the closure's value. Guard clauses
+        // and preceding branches retain their statement semantics.
+        val index = statements.size() - 1
+        val last = statements[index]
+        val branch = last.form
+        if (!last.compile_time && branch is statement_form.branch && branch.no.has_value) {
+            statements[index] = statement(last.anchor, statement_form.evaluate(this.statement_value(last)))
+        }
+    }
     return statement(opening, statement_form.block(statements))
 }
 
@@ -62,7 +78,27 @@ private fun parser.simple_statement(header: bool): statement {
     return action
 }
 
-private fun parser.statement_body(): statement {
+fun parser.try_statement(function_body: bool): statement {
+    val keyword = this.take()
+    val body = this.block()
+    if (function_body && this.kind != token_kind.catch_keyword) return body
+    val handlers = vector<catch_clause>()
+    do {
+        val head = this.handler_head()
+        handlers.push_back(catch_clause(head, this.block()))
+        if (this.kind == token_kind.catch_keyword && this.catch_all(head)) this.fail("a catch-all handler must be last")
+    } while (this.kind == token_kind.catch_keyword)
+    return statement(keyword, statement_form.attempt(body, handlers))
+}
+
+private fun parser.jump_value_follows(): bool {
+    val k = this.kind
+    return k != token_kind.close_brace && k != token_kind.semicolon && k != token_kind.else_keyword &&
+        (k != token_kind.colon || this.rooted_path(this.cursor)) && k != token_kind.comma && k != token_kind.close_parenthesis &&
+        k != token_kind.close_bracket && k != token_kind.end_of_file && !this.line_break()
+}
+
+private fun parser.statement_body(in_block: bool): statement {
     val item = this.current
     if (this.next_kind() == token_kind.open_brace && this.accept(token_kind.unsafe_keyword)) {
         val body = this.block()
@@ -86,6 +122,7 @@ private fun parser.statement_body(): statement {
         return statement(item, statement_form.evaluate(this.selection(true)))
     }
     if (this.accept(token_kind.if_keyword)) {
+        if (this.starts_condition_binding()) return statement(item, statement_form.evaluate(this.condition_binding(item, true)))
         val compile_time = this.accept(token_kind.constexpr_keyword)
         val condition = this.parse_expression(condition: true)
         val yes = this.parse_statement()
@@ -97,6 +134,11 @@ private fun parser.statement_body(): statement {
         return branch
     }
     if (this.accept(token_kind.while_keyword)) {
+        if (this.starts_condition_binding()) {
+            val selection = statement(item, statement_form.evaluate(this.condition_binding(item, true)))
+            val repeat = expression(token(token_kind.true_keyword, item.span, 1, false), expression_form.literal)
+            return statement(item, statement_form.while_loop(repeat, selection))
+        }
         val condition = this.parse_expression(condition: true)
         return statement(item, statement_form.while_loop(condition, this.parse_statement()))
     }
@@ -109,19 +151,26 @@ private fun parser.statement_body(): statement {
         val asynchronous = this.accept_word("await")
         val compile_time = this.accept(token_kind.constexpr_keyword)
         if (asynchronous && compile_time) this.fail("expected a runtime iteration after 'for await'")
-        discard this.expect(token_kind.open_parenthesis, "expected '(' after 'for'")
-        val writable = this.accept(token_kind.mut_keyword)
-        val alias = !this.starts_iteration() && this.accept_word("ref")
+        val matching = this.accept_word("match")
+        val opening = this.expect(token_kind.open_parenthesis, "expected '(' after 'for'")
+        val start = this.cursor
+        var head: match_head? = null
+        if (matching) head = this.parse_match_head()
+        val writable = !matching && this.accept(token_kind.mut_keyword)
+        val alias = !matching && !this.starts_iteration() && this.accept_word("ref")
         if (writable && !alias) this.fail("expected 'ref' after 'mut'")
-        val moving = !alias && !this.starts_iteration() && this.accept_word("move")
-        val pattern = this.pattern()
-        if (pattern.has_value || this.starts_iteration()) {
-            val name = pattern.has_value ? pattern!!.opening : this.take()
+        val moving = !matching && !alias && !this.starts_iteration() && this.accept_word("move")
+        var pattern: binding_pattern? = null
+        if (!matching) pattern = this.pattern()
+        if (matching || pattern.has_value || this.starts_iteration()) {
+            // The opening delimiter cannot shadow a source identifier.
+            val name = matching ? opening : (pattern.has_value ? pattern!!.opening : this.take())
             if (!this.accept_word("in")) this.fail("expected 'in' after the loop binding")
             val first = this.parse_expression(1, true)
             if (this.accept(token_kind.close_parenthesis)) {
                 val header = template_header(this.input, this.cursor, this.bindings)
-                val loop = statement(item, statement_form.iteration(name, first, this.parse_statement()))
+                val loop = statement(item, statement_form.iteration(name, first, this.iteration_body(item, name, head)))
+                if (matching) loop.match_start = start
                 loop.asynchronous = asynchronous
                 loop.pattern = pattern
                 loop.alias = alias
@@ -139,7 +188,8 @@ private fun parser.statement_body(): statement {
             val limit = this.parse_expression(1, true)
             discard this.expect(token_kind.close_parenthesis, "expected ')' at the end of the for header")
             val header = template_header(this.input, this.cursor, this.bindings)
-            val loop = statement(item, statement_form.range_loop(name, first, limit, closed, this.parse_statement()))
+            val loop = statement(item, statement_form.range_loop(name, first, limit, closed, this.iteration_body(item, name, head)))
+            if (matching) loop.match_start = start
             loop.compile_time = compile_time
             loop.replay = header
             return loop
@@ -156,10 +206,7 @@ private fun parser.statement_body(): statement {
     }
     if (this.accept(token_kind.break_keyword) || this.accept(token_kind.continue_keyword)) {
         val jump = statement(item, statement_form.loop_jump)
-        if (item.kind == token_kind.break_keyword && this.kind != token_kind.close_brace &&
-            this.kind != token_kind.semicolon && this.kind != token_kind.else_keyword &&
-            this.kind != token_kind.colon && this.kind != token_kind.comma && this.kind != token_kind.close_parenthesis &&
-            this.kind != token_kind.end_of_file && !this.line_break()) jump.break_value = this.parse_expression()
+        if (item.kind == token_kind.break_keyword && this.jump_value_follows()) jump.break_value = this.parse_expression()
         return jump
     }
     if (this.accept_word("yield")) {
@@ -171,34 +218,28 @@ private fun parser.statement_body(): statement {
     if (this.accept(token_kind.throw_keyword)) {
         return statement(item, statement_form.raise(this.parse_expression()))
     }
-    if (this.next_kind() == token_kind.open_brace && this.accept(token_kind.try_keyword)) {
-        val body = this.block()
-        val handlers = vector<catch_clause>()
-        do {
-            discard this.expect(token_kind.catch_keyword, "expected 'catch' after 'try'")
-            val pattern = this.catch_pattern()
-            handlers.push_back(catch_clause(pattern, this.block()))
-            if (this.catch_all(pattern)) break
-        } while (this.kind == token_kind.catch_keyword)
-        return statement(item, statement_form.attempt(body, handlers))
+    if (this.kind == token_kind.try_keyword && this.next_kind() == token_kind.open_brace) {
+        return this.try_statement(function_body: false)
     }
     if (this.accept(token_kind.return_keyword)) {
         var value: expression? = null
-        if (this.kind != token_kind.close_brace && this.kind != token_kind.semicolon &&
-            this.kind != token_kind.end_of_file && this.kind != token_kind.else_keyword &&
-            !this.line_break()) {
+        if (this.jump_value_follows()) {
             val returning_reference = this.word("ref") && (this.next_kind() == token_kind.identifier || this.next_kind() == token_kind.star) && this.accept_word("ref")
             value = this.returns_closure && this.kind == token_kind.open_brace ? this.closure() : this.parse_expression()
             value!!.reference_arg = returning_reference
         }
         return statement(item, statement_form.return_statement(value))
     }
+    if (this.kind == token_kind.identifier && (this.input.jvm.has_value || this.input.msil.has_value)) {
+        val first = this.bytecode_sequence(in_block)
+        if (first.has_value) return statement(item, statement_form.bytecode(first!!))
+    }
     return this.simple_statement(false)
 }
 
-fun parser.parse_statement(): statement {
+fun parser.parse_statement(in_block: bool = false): statement {
     this.enter()
-    val result = this.statement_body()
+    val result = this.statement_body(in_block)
     this.leave()
     return result
 }

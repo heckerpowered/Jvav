@@ -300,6 +300,116 @@ fun main(): int = total(41, 1.0f) as int
     assert not fixes()
 
 
+def check_function_try_body(editor):
+    editor.open_source("fun main(): int try {}")
+    editor.open_source("""enum failure { missing }
+fun read<T>(n: T): T try {
+    if (n == 0) throw failure.missing
+    return n
+}
+fun recover<T>(n: T, backup: int64) try {
+    return read(n)
+} catch (e) {
+    return backup
+}
+fun use(backup: int64) = recover(0, backup)
+""")
+    signature = editor.hover("fun us")
+    assert "noexcept" in signature and "use(backup: int64): int64" in signature, signature
+    assert "int try {" in editor.expansion("fun rea", "read<int>")
+    expansion = editor.expansion("fun reco", "recover<int>")
+    assert expansion.partition("{")[0].rstrip().endswith("try") and "} catch (e) {" in expansion, expansion
+    editor.open_source("fun nested() { try {} }", "expected 'catch'")
+    for body in ("try {} catch { return 1 }", "try { throw failure.missing } catch {}", "try { throw failure.missing } catch (failure.missing) {} catch { return 1 }"):
+        source = "enum failure { missing }\nfun missing(): int " + body
+        editor.open_source(source, "not all paths")
+        issue, = [item for item in editor.diagnostics[main, editor.versions[main]] if item["severity"] == 1]
+        request = {"textDocument": {"uri": main}, "range": issue["range"], "context": {"diagnostics": [issue], "only": ["quickfix"]}}
+        actions = editor.send("textDocument/codeAction", request, True)
+        fix, = [action for action in actions if action["title"] == "Return 0"]
+        edit, = fix["edit"]["changes"][main]
+        assert edit["range"]["start"] == {"line": 1, "character": source.splitlines()[1].index("{}") + 1}, edit
+        editor.open_source(source.replace("{}", "{" + edit["newText"] + "}"))
+
+
+def check_condition_bindings(editor):
+    editor.open_source("""enum fault { busy, missing }
+fun fetch(value: int?): int {
+    if (val amount = value) return amount
+    throw fault.missing
+}
+fun handle(value: int?): int try {
+    return fetch(value)
+} catch (reason: fault) if (reason == fault.busy) {
+    return 1
+} catch (fault.missing, fault.busy) {
+    return 0
+}
+fun fallback(input: int?) = try fetch(input) catch 0
+""")
+    assert "amount: int" in editor.hover("return amo")
+    assert "amount" in editor.labels("return amo")
+    assert editor.query("definition", "return amo")["range"]["start"]["line"] == 2
+    assert "reason: fault" in editor.hover("if (rea")
+    assert "reason" in editor.labels("if (rea")
+    assert "noexcept" in editor.hover("fun hand")
+    assert "noexcept" in editor.hover("fun fall")
+
+
+def check_for_match(editor):
+    editor.open_source("""import std.collections
+enum event { stop, data(int) }
+fun count(events: vector<event>, limit: int): int {
+    var total = 0
+    for match (1..<8 if it > 1 in 0..limit) total += it
+    for match (event.data if it > 0 in events) total += it
+    for match (val event.data(n) if n > 0 in events) total += n
+    return total
+}
+""")
+    assert "val it: int" in editor.hover("1..<8 if it")
+    assert "it" in editor.labels("1..<8 if i")
+    assert "it" not in editor.labels("it > 1 in ")
+    assert "val it: int" in editor.hover("event.data if it")
+    assert "it" in editor.labels("events) total += i")
+    assert "n: int" in editor.hover("total += n")
+    assert "n" in editor.labels("if n")
+    assert "n" not in editor.labels("n > 0 in ")
+    assert "it" not in editor.labels("events) total += ")
+    assert "it" not in editor.labels("return ")
+    editor.open_source("""fun pick<T>(value: T): T {
+    for match (value in 0..44) return it
+    return value
+}
+fun test(): int = pick(42)
+""")
+    assert "for match (value in 0..44) return it" in editor.expansion("fun pic", "pick<int>")
+
+    editor.open_source("""import std.concurrency.async
+async fun values(): async_generator<int> { yield 42 }
+async fun count(): awaitable<int> {
+    var total = 0
+    for await match (1..42 if it > 2 in values()) total += it
+    for constexpr match (1..4 if it > 1 in 0..<5) total += it
+    return total
+}
+async fun find<T>(n: T): awaitable<int> {
+    var total = 0
+    for await match (n in values()) total += it
+    for constexpr match (1..2 in 1..2) total += it
+    return total
+}
+async fun app(): awaitable<int> = await find(42)
+""")
+    for marker in ("42 if i", "2 in values()) total += i", "4 if i", "5) total += i"):
+        assert "it" in editor.labels(marker)
+        assert "val it: int" in editor.hover(marker)
+    expanded = editor.expansion("fun fin", "find<int>")
+    assert "for await match (n in values()) total += it" in expanded
+    assert "val it = 1" in expanded and "val it = 2" in expanded
+    assert "match ((1..2)" not in expanded
+
+
 def check_templates(editor):
     editor.open_source("""interface Value { fun compute(): int }
 class Child(val a: int = 2) : Value { override fun compute(): int = a }
@@ -728,6 +838,9 @@ if __name__ == "__main__":
         check_values(editor)
         check_constructor_arguments(editor)
         check_precision(editor)
+        check_function_try_body(editor)
+        check_condition_bindings(editor)
+        check_for_match(editor)
         check_templates(editor)
         check_inference(editor)
         check_operators(editor)

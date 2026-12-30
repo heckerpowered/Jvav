@@ -1,0 +1,40 @@
+var trace = 0
+enum Failure { stop }
+class Part(val id: int) {
+    ~Part() { trace = trace * 10 + id }
+}
+class Assembly {
+    val left: Part
+    val right: Part
+    Assembly(reverse: bool, fail: bool) {
+        if (reverse) { right = Part(1); left = Part(2) }
+        else { left = Part(1); right = Part(2) }
+        if (fail) throw Failure.stop
+    }
+    ~Assembly() { trace = trace * 10 + 3 }
+}
+fun make(fail: bool): Part {
+    if (fail) throw Failure.stop
+    return Part(2)
+}
+class Container(val first: Part, val second: Part = make(true)) {
+    ~Container() { trace = 999 }
+}
+fun build(reverse: bool, fail: bool) {
+    try { val a = Assembly(reverse, fail) }
+    catch (Failure.stop) {}
+}
+fun main(): int {
+    build(true, true)
+    if (trace != 21) return 1
+    trace = 0
+    build(false, true)
+    if (trace != 21) return 2
+    trace = 0
+    build(true, false)
+    if (trace != 321) return 3
+    trace = 0
+    try { val b = Container(Part(1)) }
+    catch (Failure.stop) { if (trace == 1) return 42 }
+    return 4
+}

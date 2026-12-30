@@ -1,0 +1,274 @@
+import std.collections
+import std.text
+
+// Linear memory has module lifetime. Only values with observable teardown
+// need retain/release code, including owners nested in records and variants.
+fun vm_module.needs_drop(t: string): bool {
+    if (optional_type(t)) return this.needs_drop(optional_element(t))
+    if (array_type(t)) return this.needs_drop(array_element(t))
+    return this.destructible.contains(t)
+}
+
+private fun vm_module.has_destructor(record: record_symbol): bool {
+    if (record.destructor.has_value || this.destructible.contains(record.parent)) return true
+    for (field in record.fields) if (this.needs_drop(field.storage_type)) return true
+    for (item in record.variants) {
+        for (field in item.fields) if (this.needs_drop(field.storage_type)) return true
+    }
+    return false
+}
+
+fun vm_module.find_destructors() {
+    var changed = true
+    while (changed) {
+        changed = false
+        for (record in this.program.records) {
+            if (!this.destructible.contains(record.name) && this.has_destructor(record)) {
+                this.destructible[record.name] = 1
+                changed = true
+            }
+            if (!record.polymorphic || !this.destructible.contains(record.name)) continue
+            for (base in record.parents) {
+                if (this.destructible.contains(base)) continue
+                this.destructible[base] = 1
+                changed = true
+            }
+        }
+    }
+}
+
+// Reference counts use the spare word in the allocation header. The
+// returned address always points to the first byte of the value.
+fun vm_builder.counted_storage(size: usize): usize {
+    val value = this.storage(size)
+    this.write_memory(this.count_address(value), this.number("int", 1), "int")
+    return value
+}
+
+private fun vm_builder.count_address(value: usize): usize = this.binary(token_kind.minus, "@address", value, this.number("int", 4))
+
+private fun vm_builder.change_count(value: usize, increase: bool): usize {
+    val address = this.count_address(value)
+    val count = this.read_memory(address, "int")
+    val next = this.binary(increase ? token_kind.plus : token_kind.minus, "int", count, this.number("int", 1))
+    this.write_memory(address, next, "int")
+    return next
+}
+
+// Field stores in a constructor can be conditional. Keep a flag in the
+// generated function, so an exception only unwinds stores on its own path.
+fun vm_builder.start_initialization(record: record_symbol) {
+    this.partial = record
+    for (field in record.fields) {
+        this.initialized.push_back(this.module.needs_drop(field.storage_type) ? this.number("bool", 0) : usize.max_value)
+    }
+    if (this.module.needs_drop(record.parent)) this.write_memory(this.code.receiver, this.number("@address", 0), "@address")
+    if (record.ordered_fields) this.write_memory(this.field_order(record, this.code.receiver), this.number("int", 0), "int")
+}
+
+private fun vm_builder.field_order(record: record_symbol, value: usize): usize {
+    return this.offset(value, wasm_field_offset(this.program, record, record.fields.size()))
+}
+
+fun vm_builder.note_field(index: usize) {
+    val flag = this.initialized[index]
+    if (flag == usize.max_value) return
+    val record = this.partial!!
+    if (record.ordered_fields) {
+        // Replacing a field preserves its original position in the order.
+        val done = this.code.label()
+        this.code.branch(flag, done)
+        val order = this.field_order(record, this.code.receiver)
+        val count = this.binary(token_kind.plus, "int", this.read_memory(order, "int"), this.number("int", 1))
+        this.write_memory(this.scaled(order, count, 4), this.number("int", index), "int")
+        this.write_memory(order, count, "int")
+        this.code.mark(done)
+    }
+    this.code.copy(flag, this.number("bool", 1))
+}
+
+fun vm_builder.abandon_record() {
+    val record = this.partial!!
+    // The receiver itself never finished construction. Only its completed
+    // subobjects and any arguments still awaiting transfer are owned here.
+    this.finalize_fields(record, this.code.receiver)
+    if (!this.code.primary) return
+    var slot = this.code.arity
+    if (this.code.output_error != usize.max_value) slot -= 1
+    var i = record.declaration.parameter_count
+    while (i > 0) {
+        i -= 1
+        val field = record.fields[i]
+        if (field.declaration.initializer.has_value) slot -= 1
+        slot -= 1
+        val flag = this.initialized[i]
+        if (flag == usize.max_value) continue
+        val done = this.code.label()
+        this.code.branch(flag, done)
+        if (field.declaration.initializer.has_value) this.code.branch(slot + 1, done, false)
+        this.release(slot, field.storage_type)
+        this.code.mark(done)
+    }
+}
+
+private fun vm_builder.release_field(record: record_symbol, value: usize, index: usize) {
+    val t = record.fields[index].storage_type
+    val address = this.offset(value, wasm_field_offset(this.program, record, index))
+    this.release(this.read_memory(address, t), t)
+}
+
+private fun vm_builder.finalize_fields(record: record_symbol, value: usize) {
+    if (record.ordered_fields) {
+        val order = this.field_order(record, value)
+        val count = this.read_memory(order, "int")
+        val again = this.code.label()
+        val done = this.code.label()
+        this.code.mark(again)
+        this.code.branch(count, done, false)
+        val index = this.read_memory(this.scaled(order, count, 4), "int")
+        this.code.copy(count, this.binary(token_kind.minus, "int", count, this.number("int", 1)))
+        for (var i: usize = 0; i < record.fields.size(); i += 1) {
+            if (!this.module.needs_drop(record.fields[i].storage_type)) continue
+            val next = this.code.label()
+            this.code.branch(this.binary(token_kind.bang_equals, "int", index, this.number("int", i)), next)
+            this.release_field(record, value, i)
+            this.code.jump(again)
+            this.code.mark(next)
+        }
+        this.code.jump(again)
+        this.code.mark(done)
+    } else {
+        var i = record.fields.size()
+        while (i > 0) {
+            i -= 1
+            if (!this.module.needs_drop(record.fields[i].storage_type)) continue
+            if (!this.partial.has_value) this.release_field(record, value, i)
+            else {
+                val skip = this.code.label()
+                this.code.branch(this.initialized[i], skip, false)
+                this.release_field(record, value, i)
+                this.code.mark(skip)
+            }
+        }
+    }
+    if (this.module.needs_drop(record.parent)) this.release(this.read_memory(value, "@address"), record.parent)
+}
+
+private fun vm_builder.finalize_variant(record: record_symbol, value: usize) {
+    val tag = this.read_memory(value, "int")
+    val done = this.code.label()
+    for (item in record.variants) {
+        val next = this.code.label()
+        this.code.branch(this.binary(token_kind.bang_equals, "int", tag, this.number("int", item.tag)), next)
+        var i = item.fields.size()
+        while (i > 0) {
+            i -= 1
+            val t = item.fields[i].storage_type
+            if (!this.module.needs_drop(t)) continue
+            val address = this.offset(value, wasm_payload_offset(this.program, item, i))
+            this.release(this.read_memory(address, t), t)
+        }
+        this.code.jump(done)
+        this.code.mark(next)
+    }
+    this.code.mark(done)
+}
+
+private fun vm_builder.finalize_record(record: record_symbol, value: usize, done: usize) {
+    if (record.declaration.kind != record_kind.structure) this.code.branch(this.change_count(value, false), done)
+    if (record.destructor.has_value) {
+        val id = this.module.indices[record.destructor!!]
+        if (id == usize.max_value || this.module.methods[id].arity != 1) throw vm_error.unsupported
+        this.code.load(value)
+        this.code.emit(vm_op.call, "void", id)
+    }
+    if (record.has_payload) this.finalize_variant(record, value)
+    else this.finalize_fields(record, value)
+}
+
+private fun vm_builder.destroy_sequence(t: string, value: usize) {
+    val element = array_element(t)
+    val index = t.ends_with("[]") ? this.length(value) : this.number("int", array_extent(t))
+    val again = this.code.label()
+    val done = this.code.label()
+    this.code.mark(again)
+    this.code.branch(index, done, false)
+    this.code.copy(index, this.binary(token_kind.minus, "int", index, this.number("int", 1)))
+    val address = this.index_place(value, index, t, element)
+    this.release(this.read_memory(address, element), element)
+    this.code.jump(again)
+    this.code.mark(done)
+}
+
+private fun vm_builder.destroy_value(t: string) {
+    val done = this.code.label()
+    this.code.branch(0, done, false)
+    if (optional_type(t)) {
+        val base = optional_element(t)
+        this.code.branch(this.length(0), done, false)
+        this.release(this.payload(0, base), base)
+    } else if (array_type(t)) this.destroy_sequence(t, 0)
+    else {
+        val record = this.program.record(t)!!
+        if (!record.polymorphic) this.finalize_record(record, 0, done)
+        else {
+            val tag = this.read_memory(this.offset(0, 4), "int")
+            for (var i: usize = 0; i < this.program.records.size(); i += 1) {
+                val actual = this.program.records[i]
+                if (actual.declaration.contract || !this.program.subtype(actual.name, t)) continue
+                val next = this.code.label()
+                this.code.branch(this.binary(token_kind.bang_equals, "int", tag, this.number("int", i + 1)), next)
+                this.finalize_record(actual, 0, done)
+                this.code.jump(done)
+                this.code.mark(next)
+            }
+        }
+    }
+    this.code.mark(done)
+    this.code.finish()
+}
+
+private fun vm_builder.destructor(t: string): usize {
+    val known = this.module.destructors.get(t)
+    if (known.has_value) return known!!
+    val method = vm_method("$drop$" + t, "void", false)
+    discard method.local(t)
+    method.arity = 1
+    method.first_temp = 1
+    val id = this.module.methods.size()
+    this.module.methods.push_back(method)
+    // Publish before visiting children so recursive class graphs terminate.
+    this.module.destructors[t] = id
+    vm_builder(this.module, method, this.symbol).destroy_value(t)
+    return id
+}
+
+fun vm_builder.release(value: usize, t: string) {
+    if (!this.module.needs_drop(t)) return
+    val id = this.destructor(t)
+    this.code.load(value)
+    this.code.emit(vm_op.call, "void", id)
+}
+
+fun vm_builder.retain(value: usize, t: string) {
+    if (!this.module.needs_drop(t)) return
+    val done = this.code.label()
+    this.code.branch(value, done, false)
+    if (optional_type(t)) {
+        val base = optional_element(t)
+        this.code.branch(this.length(value), done, false)
+        this.retain(this.payload(value, base), base)
+    } else if (!array_type(t)) {
+        val record = this.program.record(t)!!
+        if (record.declaration.kind != record_kind.structure) discard this.change_count(value, true)
+        else {
+            for (var i: usize = 0; i < record.fields.size(); i += 1) {
+                val field = record.fields[i]
+                if (!this.module.needs_drop(field.storage_type)) continue
+                val address = this.offset(value, wasm_field_offset(this.program, record, i))
+                this.retain(this.read_memory(address, field.storage_type), field.storage_type)
+            }
+        }
+    }
+    this.code.mark(done)
+}

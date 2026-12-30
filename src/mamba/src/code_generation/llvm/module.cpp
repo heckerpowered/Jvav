@@ -331,8 +331,10 @@ namespace mamba::codegen {
             if (name == "std.memory.fill_bytes") {
                 auto* fill = ir.CreateMemSet(dst, value, count, llvm::Align(1));
                 fill->setMetadata("jvav.byte_fill", llvm::MDNode::get(function.getContext(), {}));
-            } else if (name == "std.memory.move_bytes") ir.CreateMemMove(dst, llvm::Align(1), value, llvm::Align(1), count);
-            else {
+            } else if (name == "std.memory.move_bytes") {
+                auto* move = ir.CreateMemMove(dst, llvm::Align(1), value, llvm::Align(1), count);
+                move->setMetadata("jvav.byte_move", llvm::MDNode::get(function.getContext(), {}));
+            } else {
                 // copy_bytes, unlike move_bytes, requires disjoint ranges.
                 auto* copy = ir.CreateMemCpy(dst, llvm::Align(1), value, llvm::Align(1), count);
                 copy->setMetadata("jvav.disjoint_copy", llvm::MDNode::get(function.getContext(), {}));

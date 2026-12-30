@@ -1,7 +1,7 @@
 import std.io
 
 private fun quoted_reason(text: string): string {
-    val out = string_buffer()
+    val out = code_writer(string_buffer())
     val digits = "0123456789abcdef"
     var start: usize = 0
     for (var i: usize = 0; i < text.size(); i += 1) {
@@ -18,7 +18,7 @@ private fun quoted_reason(text: string): string {
 
 // The manifest order is the same as the executable's numeric dispatch table.
 fun compilation.test_manifest(): string {
-    val out = string_buffer()
+    val out = code_writer(string_buffer())
     out.print("[")
     var comma = false
     for (test in this.tests) {

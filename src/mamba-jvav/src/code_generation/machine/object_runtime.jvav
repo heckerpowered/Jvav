@@ -1,0 +1,192 @@
+import std.io
+
+// Explicit machine objects can be linked without a host C library. The arena
+// belongs to the loaded program and all its pages live until process exit.
+fun object_page(out: code_writer, target: word_target) {
+    if (target == word_target.windows) {
+        out.println("call page VirtualAlloc 0 room 12288 4")
+        return
+    }
+    // mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
+    if (target == word_target.darwin) out.println("syscall page 197 0 room 3 4098 -1 0")
+    else out.println("syscall page 222 0 room 3 34 -1 0")
+    out.println("slt failed page 0")
+    out.println("zero failed mapped")
+    out.println("trap")
+    out.println("label mapped")
+}
+
+fun object_arena_lock(out: code_writer, release: bool) {
+    out.println(release ? "call _ .rt.unlock @.arena.lock" : "call _ .rt.lock @.arena.lock")
+}
+
+fun object_memory(out: code_writer) {
+    out.println("local .rt.lock guard")
+    out.println("label retry")
+    out.println("atomic held __atomic_exchange 32 1 guard 1")
+    out.println("zero held done")
+    out.println("label wait")
+    out.println("atomic busy __atomic_load 32 0 guard")
+    out.println("zero busy retry")
+    out.println("jump wait")
+    out.println("label done")
+    out.println("return 0")
+    out.println("end")
+
+    out.println("local .rt.unlock guard")
+    out.println("atomic _ __atomic_store 32 2 guard 0")
+    out.println("return 0")
+    out.println("end")
+
+    // Compiler-generated aggregate copies can overlap. Walk backwards only
+    // when the destination starts in the unread part of the source.
+    out.println("local .rt.move dest source size")
+    out.println("sub distance dest source")
+    out.println("ult overlap distance size")
+    out.println("zero overlap forward")
+    out.println("label back")
+    out.println("ne more size 0")
+    out.println("zero more done")
+    out.println("sub size size 1")
+    out.println("add p source size")
+    out.println("load byte p 0 8")
+    out.println("add q dest size")
+    out.println("store q byte 0 8")
+    out.println("jump back")
+    out.println("label forward")
+    out.println("move q dest")
+    out.println("label words")
+    out.println("ult tail size 8")
+    out.println("zero tail word")
+    out.println("label bytes")
+    out.println("ne more size 0")
+    out.println("zero more done")
+    out.println("load byte source 0 8")
+    out.println("store q byte 0 8")
+    out.println("add source source 1")
+    out.println("add q q 1")
+    out.println("sub size size 1")
+    out.println("jump bytes")
+    out.println("label word")
+    out.println("load value source")
+    out.println("store q value")
+    out.println("add source source 8")
+    out.println("add q q 8")
+    out.println("sub size size 8")
+    out.println("jump words")
+    out.println("label done")
+    out.println("return dest")
+    out.println("end")
+}
+
+fun object_thread_setup(target: word_target, errors: bool): string {
+    val out = code_writer(string_buffer())
+    out.println("local .thread.setup")
+    if (errors) {
+        if (target == word_target.windows) {
+            out.println("call key FlsAlloc @.thread.free")
+            out.println("and key key 4294967295")
+            out.println("store @.error.key key")
+            out.println("eq status key 4294967295")
+        } else out.println("call status pthread_key_create @.error.key @.thread.free")
+        out.println("zero status ready")
+        out.println("trap")
+        out.println("label ready")
+    }
+    out.println("store @.threaded 1")
+    out.println("return 0")
+    out.println("end")
+    if (errors) {
+        out.println("local .thread.free slot")
+        out.println("call _ free slot")
+        out.println("return 0")
+        out.println("end")
+    }
+    return out.take()
+}
+
+fun object_error_lookup(out: code_writer) {
+    out.println("call slot FlsGetValue key")
+}
+
+fun object_error_store(out: code_writer) {
+    out.println("call ok FlsSetValue key slot")
+    out.println("eq status ok 0")
+}
+
+fun object_integer(out: code_writer) {
+    out.println("local .rt.decimal buf number signed_value")
+    out.println("signed narrow number")
+    out.println("choose value signed_value narrow number")
+    out.println("call ok .rt.integer buf value signed_value")
+    out.println("return ok")
+    out.println("end")
+
+    out.println("local .rt.integer buf value signed_value")
+    out.println("stack digits 24")
+    out.println("add end digits 24")
+    out.println("move p end")
+    out.println("slt minus value 0")
+    out.println("and minus minus signed_value")
+    out.println("zero minus digit")
+    out.println("sub value 0 value")
+    out.println("label digit")
+    out.println("urem digit value 10")
+    out.println("udiv value value 10")
+    out.println("add c digit 48")
+    out.println("sub p p 1")
+    out.println("store p c 0 8")
+    // The bootstrap branch tests a 32-bit condition. A full-width quotient
+    // can have all of its low bits clear while there are digits left.
+    out.println("ne more value 0")
+    out.println("zero more sign")
+    out.println("jump digit")
+    out.println("label sign")
+    out.println("zero minus append")
+    out.println("sub p p 1")
+    out.println("store p 45 0 8")
+    out.println("label append")
+    out.println("sub n end p")
+    out.println("call dest .rt.extend buf n 1")
+    out.println("call _ .rt.move dest p n")
+    out.println("return 1")
+    out.println("end")
+}
+
+fun object_write(out: code_writer, target: word_target) {
+    out.println("local .rt.write fd text")
+    out.println("load n text")
+    out.println("load data text 8")
+    if (target == word_target.windows) {
+        out.println("stack written 8")
+        out.println("sub kind -10 fd")
+        out.println("call handle GetStdHandle kind")
+    }
+    out.println("label loop")
+    out.println("ne more n 0")
+    out.println("zero more done")
+    if (target == word_target.windows) {
+        out.println("ult fits n 4294967296")
+        out.println("choose size fits n 4294967295")
+        out.println("call ok WriteFile handle data size written 0")
+        out.println("zero ok stop")
+        out.println("load count written 0 32")
+        out.println("zero count stop")
+    } else {
+        out.println(target == word_target.darwin ? "syscall count 4 fd data n" : "syscall count 64 fd data n")
+        out.println("eq interrupted count -4")
+        out.println("zero interrupted check")
+        out.println("jump loop")
+        out.println("label check")
+        out.println("sgt ok count 0")
+        out.println("zero ok stop")
+    }
+    out.println("add data data count")
+    out.println("sub n n count")
+    out.println("jump loop")
+    out.println("label stop")
+    out.println("return 0")
+    out.println("label done")
+    out.println("return 1")
+    out.println("end")
+}

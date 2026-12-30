@@ -1,0 +1,40 @@
+import std.collections
+import std.concurrency.atomic
+
+extern "C" {
+    fun pthread_create(out: uintptr*, attr: void*, start: extern "C" (void*) -> void*, arg: void*): int
+    fun pthread_join(id: uintptr, result: void**): int
+}
+
+var released = atomic<int>(0)
+
+class item(val number: int) {
+    ~item() { discard released.fetch_add(1) }
+}
+
+val shared = vector<item>()
+
+fun worker(context: void*): void* {
+    val owners = vector<item>()
+    for (var i = 0; i < 2048; i += 1) owners.push_back(shared[0])
+    if (owners[0].number != 42) return context
+    owners.clear()
+    return null
+}
+
+fun main(): int {
+    shared.push_back(item(42))
+    var workers: uintptr[4] = {}
+    unsafe {
+        for (var i: usize = 0; i < workers.length; i += 1) {
+            if (pthread_create(&workers[i], null, worker, &workers[i]) != 0) return 1
+        }
+        for (var i: usize = 0; i < workers.length; i += 1) {
+            var result: void* = null
+            if (pthread_join(workers[i], &result) != 0 || result != null) return 2
+        }
+    }
+    if (released.load() != 0) return 3
+    shared.clear()
+    return released.load() + 41
+}

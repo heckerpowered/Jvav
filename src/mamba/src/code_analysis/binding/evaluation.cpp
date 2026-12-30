@@ -350,9 +350,12 @@ namespace mamba::detail {
                         return std::make_shared<array_value>();
                     }
                     for (const auto& handler : attempt.handlers) {
-                        if (!exception_pattern(context, file.source, handler.pattern).contains(code(raised))) continue;
+                        bool matches = false;
+                        handler.for_each_pattern([&](auto pattern) { matches |= exception_pattern(context, file.source, pattern).contains(code(raised)); });
+                        if (!matches) continue;
                         if (handler.binding) locals[file.symbol_for(*handler.binding)->index] =
                             file.expression_for(*handler.pattern)->type == type_symbol::exception_type ? code(raised) : raised.ordinal;
+                        if (handler.guard && !std::get<bool>(expression(file, *handler.guard, locals, depth))) continue;
                         return expression(file, handler.body, locals, depth);
                     }
                     throw;
@@ -1053,7 +1056,7 @@ namespace mamba::detail {
                 return true;
             }
 
-            void collect_file(const compilation_unit_result& file, std::vector<required_expression>& requests) const {
+            void collect_file(const compilation_unit_result& file, std::vector<required_expression>& requests, std::span<const symbol_id> inactive_assertions) const {
                 const auto& tree = file.syntax.tree;
                 std::size_t first = 0;
                 for (const auto root : std::get<compilation_unit>(tree[tree.root].value).members) {
@@ -1067,6 +1070,12 @@ namespace mamba::detail {
                     }
                     if (!function || (function->patterns.empty() && function->evaluation != immediate && !function->has_constant_parameters())) {
                         const auto instance = function && function->template_origin ? file.symbol_for(root) : std::nullopt;
+                        // A retained but unreachable specialization must
+                        // not replay a failed assertion in the active call.
+                        if (instance && std::ranges::contains(inactive_assertions, *instance)) {
+                            first = root.index + 1;
+                            continue;
+                        }
                         collect_member(file, first, root, instance, requests);
                         if (const auto it = file.expanded_iterations.find(root.index); it != file.expanded_iterations.end()) {
                             for (const auto& [begin, body] : it->second) collect_member(file, begin, body, instance, requests);
@@ -1081,14 +1090,14 @@ namespace mamba::detail {
                 for (const auto& file : context.files) valid.push_back(valid_source(file));
             }
 
-            void run(std::optional<std::size_t> changed, std::size_t worker_count) {
+            void run(std::optional<std::size_t> changed, std::size_t worker_count, std::span<const symbol_id> inactive_assertions) {
                 std::vector<required_expression> requests;
                 if (changed || worker_count == 1 || context.files.size() == 1) {
                     for (std::size_t i = 0; i < context.files.size(); ++i) {
                         if ((changed && *changed != i) || !valid[i]) continue;
                         auto& file = context.files[i];
                         requests.clear();
-                        collect_file(file, requests);
+                        collect_file(file, requests, inactive_assertions);
                         evaluate_required(file, file.evaluated, requests);
                     }
                 } else {
@@ -1105,7 +1114,7 @@ namespace mamba::detail {
                         if (!valid[i]) return;
                         auto& file = context.files[i];
                         auto& job = work[i];
-                        collect_file(file, job.requests);
+                        collect_file(file, job.requests, inactive_assertions);
                         if (job.requests.empty() || !independent_constants(file, job.requests)) return;
                         evaluator local(*this, job.trace);
                         local.evaluate_required(file, file.evaluated, job.requests);
@@ -1209,9 +1218,9 @@ namespace mamba::detail {
         }
     }
 
-    static void evaluate(compilation_context& context, std::optional<std::size_t> changed, std::size_t worker_count = 0) {
+    static void evaluate(compilation_context& context, std::optional<std::size_t> changed, std::size_t worker_count = 0, std::span<const symbol_id> inactive_assertions = {}) {
         if (std::ranges::any_of(context.files, [](const auto& file) { return file.syntax.has_constant_evaluation || !file.instruction_calls.empty(); }))
-            evaluator(context).run(changed, worker_count);
+            evaluator(context).run(changed, worker_count, inactive_assertions);
     }
 
     static void finish_evaluation(compilation_context& context, const analysis_functions& functions, std::size_t worker_count) {
@@ -1226,7 +1235,7 @@ namespace mamba::detail {
         check_view_lifetimes(context);
     }
 
-    void evaluate_constants(compilation_context& context, const analysis_functions& functions, incremental_analysis& cache, std::optional<std::size_t>& changed, bool reuse_allocations) {
+    void evaluate_constants(compilation_context& context, const analysis_functions& functions, incremental_analysis& cache, std::optional<std::size_t>& changed, bool reuse_allocations, std::span<const symbol_id> inactive_assertions) {
         cache.constants.update(context, changed, [&](auto local) {
             if (local) {
                 for (std::size_t i = 0; i < context.files.size(); ++i) {
@@ -1240,7 +1249,7 @@ namespace mamba::detail {
                     file.instances = std::move(previous.instances);
                 }
             }
-            evaluate(context, local);
+            evaluate(context, local, 0, inactive_assertions);
             // Replay evaluation and return diagnostics in their original order.
             finish_control_flow(context, functions, local ? 1 : 0, local);
         });

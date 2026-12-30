@@ -1,0 +1,228 @@
+import std.collections
+import std.io
+import std.text
+import std.text.ascii
+
+fun c_identifier(name: string): bool {
+    if (name.empty()) return false
+    for (var i: usize = 0; i < name.size(); i += 1) {
+        val c = name[i] as int
+        if (c != '_' && !is_alpha(c) && (i == 0 || !is_digit(c))) return false
+    }
+    return classify_keyword(name) == token_kind.identifier
+}
+
+fun c_find(text: string_view, c: char8, offset: usize = 0): usize {
+    for (var i = offset; i < text.size(); i += 1) if (text[i] == c) return i
+    return text.size()
+}
+
+fun c_trim(text: string_view): string {
+    var start: usize = 0
+    var end = text.size()
+    while (start < text.size() && text[start] <= ' ') start += 1
+    while (end > start && text[end - 1] <= ' ') end -= 1
+    return string(text.slice(start, end))
+}
+
+// Only materialize evaluated enum values and literal object-like macros.
+// Never paste arbitrary preprocessor text into a Jvav declaration.
+fun c_integer(text: string): int? {
+    var literal = c_trim(text)
+    while (literal.starts_with("(") && literal.ends_with(")")) literal = c_trim(literal.slice(1, literal.size() - 1))
+    val negative = literal.starts_with("-")
+    if (negative) literal = string(literal.slice(1, literal.size()))
+    var radix = 10
+    if (literal.starts_with("0x") || literal.starts_with("0X")) {
+        radix = 16
+        literal = string(literal.slice(2, literal.size()))
+    } else if (literal.starts_with("0")) radix = 8
+    if (literal.empty()) return null
+    var number: int64 = 0
+    for (var i: usize = 0; i < literal.size(); i += 1) {
+        val digit = hex_value(literal[i] as int)
+        if (digit < 0 || digit >= radix) return null
+        number = number * radix + digit
+        if (number > 2147483648) return null
+    }
+    if (!negative && number > 2147483647) return null
+    return (negative ? -number : number) as int
+}
+
+class c_record(val tag: string, var node: clang_node) {
+    var name = tag
+    var active = false
+    var defined = false
+}
+
+class c_constant(val name: string, var number: int?, var alias: string)
+class c_function(val name: string, val declaration: string, var checked: bool)
+
+class c_declarations {
+    val used = hash_map<string, usize>()
+    val system_headers = hash_map<string, usize>()
+    var apple_target = false
+    var long_width = 64
+    val aliases = vector<clang_node>()
+    val alias_index = hash_map<string, usize>()
+    val records = vector<c_record>()
+    val tags = hash_map<string, usize>()
+    val prototypes = vector<clang_node>()
+    val functions = vector<c_function>()
+    val function_index = hash_map<string, usize>()
+    val constants = vector<c_constant>()
+    val constant_index = hash_map<string, usize>()
+    val ordinary = hash_map<string, usize>()
+    val output = code_writer(string_buffer())
+
+    fun constant(name: string, number: int?, alias: string = "") {
+        val index = constant_index.get(name)
+        if (index.has_value) {
+            val entry = constants[index!!]
+            entry.number = number
+            entry.alias = alias
+            return
+        }
+        constant_index[name] = constants.size()
+        constants.push_back(c_constant(name, number, alias))
+    }
+
+    private fun line_marker(line: string_view) {
+        val left = c_find(line, '"')
+        if (left >= line.size()) return
+        val right = c_find(line, '"', left + 1)
+        if (right >= line.size()) return
+        val flags = line.slice(right + 1, line.size())
+        if (flags.contains(" 1") && flags.contains(" 3")) system_headers[string(line.slice(left + 1, right))] = 1
+    }
+
+    fun macros(text: string) {
+        var start: usize = 0
+        while (start < text.size()) {
+            val end = c_find(text, '\n', start)
+            val line = text.slice(start, end)
+            start = end + 1
+            if (line.starts_with("# ")) {
+                this.line_marker(line)
+                continue
+            }
+            if (line.starts_with("#undef ")) {
+                this.constant(string(line.slice(7, line.size())), null)
+                continue
+            }
+            if (!line.starts_with("#define ")) continue
+            val space = c_find(line, ' ', 8)
+            if (space >= line.size()) continue
+            val name = string(line.slice(8, space))
+            if (!c_identifier(name)) continue
+            val definition = c_trim(line.slice(space + 1, line.size()))
+            if (name == "__APPLE__") apple_target = true
+            if (name == "__SIZEOF_LONG__") long_width = definition == "4" ? 32 : 64
+            val number = c_integer(definition)
+            if (number.has_value) this.constant(name, number)
+            else if (used.contains(name) && c_identifier(definition)) this.constant(name, null, definition)
+        }
+    }
+
+    private fun enumeration(node: clang_node) {
+        var number: int? = 0
+        for (entry in node.children) {
+            if (entry.kind != "EnumConstantDecl") continue
+            if (!entry.children.empty()) number = c_integer(entry.children[0].value)
+            if (!number.has_value) continue
+            if (!constant_index.contains(entry.name)) this.constant(entry.name, number)
+            if (number!! == 2147483647) number = null
+            else number = number!! + 1
+        }
+    }
+
+    private fun add_record(tag: string, node: clang_node) {
+        val index = tags.get(tag)
+        if (index.has_value) {
+            if (node.complete) records[index!!].node = node
+            return
+        }
+        tags[tag] = records.size()
+        records.push_back(c_record(tag, node))
+    }
+
+    private fun collect(tree: clang_node) {
+        val anonymous = hash_map<string, usize>()
+        for (var i: usize = 0; i < tree.children.size(); i += 1) {
+            val node = tree.children[i]
+            val name = node.name
+            if (node.kind == "RecordDecl" && node.tag == "struct") {
+                if (!name.empty()) this.add_record(name, node)
+                else if (node.complete) anonymous[node.id] = i
+            } else if (node.kind == "TypedefDecl") {
+                if (apple_target && name == "clockid_t" && node.spelling == "enum clockid_t" && system_headers.contains(node.file_name)) node.spelling = "unsigned int"
+                if (!alias_index.contains(name)) {
+                    alias_index[name] = aliases.size()
+                    aliases.push_back(node)
+                }
+                if (node.spelling != "struct " + name) ordinary[name] = 1
+                for (child in node.children) {
+                    val index = anonymous.get(child.owned_tag)
+                    if (index.has_value) this.add_record(name, tree.children[index!!])
+                }
+            } else if (node.kind == "EnumDecl") this.enumeration(node)
+            else if (node.kind == "FunctionDecl" && !node.internal && name != "main" && c_identifier(name)) {
+                if (!node.symbol.empty() && node.symbol != name && node.symbol != "_" + name) continue
+                if (!node.spelling.ends_with(")") || node.spelling.ends_with("()") || !node.spelling.contains("(")) continue
+                prototypes.push_back(node)
+                ordinary[name] = 1
+            }
+        }
+        for (entry in constants) {
+            if (!entry.alias.empty()) {
+                val index = constant_index.get(entry.alias)
+                if (index.has_value && constants[index!!].alias.empty()) entry.number = constants[index!!].number
+            }
+            if (entry.number.has_value) ordinary[entry.name] = 1
+        }
+    }
+
+    // C tags and ordinary names occupy distinct namespaces. Resolve conflicts
+    // before converting any function signature, including forward declarations.
+    private fun name_records() {
+        for (entry in records) {
+            if (!ordinary.contains(entry.tag)) continue
+            val spelling = "struct " + entry.tag
+            for (alias in aliases) {
+                if (alias.spelling != spelling || tags.contains(alias.name) || !c_identifier(alias.name)) continue
+                entry.name = alias.name
+                break
+            }
+            if (entry.name != entry.tag) continue
+            var name = "struct_" + entry.tag
+            while (tags.contains(name) || ordinary.contains(name)) name += "_"
+            ordinary[name] = 1
+            entry.name = name
+        }
+    }
+
+    fun generate(tree: clang_node): source_file {
+        this.collect(tree)
+        this.name_records()
+        output.println("namespace C")
+        for (node in prototypes) if (used.contains(node.name)) this.prototype(node)
+        for (entry in records) if (used.contains(entry.name)) discard this.record_type(entry, true)
+        for (alias in aliases) {
+            if (!used.contains(alias.name) || !c_identifier(alias.name)) continue
+            val t = this.convert(alias.spelling, true)
+            if (!t.empty() && t != alias.name && t != "void") output.println("using " + alias.name + " = " + t)
+        }
+        for (entry in constants) {
+            if (!entry.number.has_value || !used.contains(entry.name) || !c_identifier(entry.name)) continue
+            output.println(format("constexpr val ", entry.name, ": int = ", entry.number!!))
+        }
+        if (!functions.empty()) {
+            output.println("extern \"C\" {")
+            for (fn in functions) output.println(fn.declaration)
+            output.println("}")
+        }
+        val source = source_file("<C headers>", output.take())
+        for (fn in functions) if (fn.checked) source.checked_prototypes.push_back(fn.name)
+        return source
+    }
+}

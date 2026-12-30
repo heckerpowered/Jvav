@@ -1,0 +1,2 @@
+fun remove(p: volatile byte*): uint8* = p
+fun main(): int = 42

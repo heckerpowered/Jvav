@@ -234,7 +234,14 @@ namespace mamba::detail {
                             mask = select(*choice, mask);
                         } else if (const auto* attempt = std::get_if<try_expression>(&syntax)) {
                             auto exits = visit(attempt->body, mask);
-                            for (const auto& handler : attempt->handlers) exits |= visit(handler.body, mask);
+                            for (const auto& handler : attempt->handlers) {
+                                auto branch_mask = mask;
+                                if (handler.guard) {
+                                    branch_mask = visit(*handler.guard, mask);
+                                    mask |= branch_mask;
+                                }
+                                exits |= visit(handler.body, branch_mask);
+                            }
                             mask = attempt->kind == try_kind::optional ? mask : exits;
                         } else if (const auto* op = std::get_if<binary_expression>(&syntax); op &&
                             (op->operation == token_kind::coalesce || op->operation == token_kind::double_ampersand || op->operation == token_kind::double_pipe)) {

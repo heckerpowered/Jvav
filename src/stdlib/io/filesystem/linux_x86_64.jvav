@@ -7,3 +7,4 @@ constexpr val fs_mkdir: usize = 258
 constexpr val fs_rename: usize = 316
 constexpr val fs_entries: usize = 217
 constexpr val direct_flag = 16384
+constexpr val mtime_index = 11

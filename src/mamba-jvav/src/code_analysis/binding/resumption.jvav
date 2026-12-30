@@ -133,7 +133,7 @@ fun binder.await_value(site: token, operand: expression): string {
         if (operand.result_type != "<error>") this.report(operand.anchor, "expected an awaitable value")
         return "<error>"
     }
-    this.effects.unknown_error = true
+    this.unknown_error()
     return this.program.record(operand.result_type)!!.type_arguments[0]
 }
 

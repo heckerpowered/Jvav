@@ -1,0 +1,3 @@
+using percent = int[0..100]
+fun value(): percent = try! 101
+fun main(): int = value()

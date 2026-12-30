@@ -15,6 +15,7 @@ fun parser.query(): expression {
         (next == token_kind.less && this.has_type_arguments(true))))
     if (site.kind != token_kind.noexcept_keyword && (field || type_only)) syntax = this.parse_type("expected a type for this query")
     else operand = this.parse_expression(1, true)
+    if (syntax.has_value && syntax!!.function_result.has_value && !this.bindings.names.empty()) syntax!!.concrete_query = true
     if (field) {
         discard this.expect(token_kind.comma, "expected a field path")
         do { path.push_back(this.expect(token_kind.identifier, "expected a field name")) } while (this.accept(token_kind.dot))
@@ -38,16 +39,18 @@ private fun parser.function_query(): bool {
 }
 
 fun parser.reflection_expression(): expression {
+    val start = this.cursor
     var value = this.query()
     while (this.accept(token_kind.dot)) {
         val part = this.expect(token_kind.identifier, "expected a reflected property")
         value = expression(part, expression_form.member(value))
     }
-    if (this.kind == token_kind.double_equals || this.kind == token_kind.bang_equals) {
-        val op = this.take()
-        // A closing template angle bracket ends an unparenthesized operand.
-        val minimum = infix_precedence(token_kind.greater) + 1
-        value = expression(op, expression_form.binary(value, this.parse_expression(minimum, true)))
+    // Keep pointer, optional and array suffixes on the type. A predicate
+    // inside a template argument uses ordinary expression precedence up to '>'.
+    if (this.kind == token_kind.double_equals || this.kind == token_kind.bang_equals || this.kind == token_kind.less ||
+        this.kind == token_kind.less_equals || this.kind == token_kind.double_ampersand || this.kind == token_kind.double_pipe) {
+        this.cursor = start
+        return this.parse_expression(2, true, template_argument: true)
     }
     return value
 }

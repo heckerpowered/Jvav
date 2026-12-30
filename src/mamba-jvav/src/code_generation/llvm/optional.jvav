@@ -13,11 +13,22 @@ fun llvm_function.unwrap(value: string, t: string, boxed: bool = true): string {
 
 // A null pointer needs no backing storage. Even an incompatible pointee type
 // succeeds for that address and produces a present optional containing null.
-fun llvm_function.checked_null_pointer(value: string, t: string): string {
+fun llvm_function.checked_pointer(value: string, t: string, node: expression): string {
     val present = this.label()
     val done = this.label()
     val absent = this.current_block
-    this.branch(this.instruction("icmp eq ptr " + value + ", null"), present, done)
+    var valid = this.instruction("icmp eq ptr " + value + ", null")
+    if (node.constant > 1 && node.extent.has_value && node.extent!!.remaining.has_value) {
+        val count = this.load(node.extent!!.remaining!!)
+        val enough = this.instruction(format("icmp uge i64 ", count, ", ", node.constant))
+        val mask = this.program.layout(pointed_type(optional_element(t))).alignment - 1
+        val address = this.instruction("ptrtoint ptr " + value + " to i64")
+        val low = this.instruction(format("and i64 ", address, ", ", mask))
+        val aligned = this.instruction("icmp eq i64 " + low + ", 0")
+        val fits = this.instruction("and i1 " + enough + ", " + aligned)
+        valid = this.instruction("or i1 " + valid + ", " + fits)
+    }
+    this.branch(valid, present, done)
     this.begin(present)
     val some = this.convert(value, optional_element(t), t)
     val from = this.current_block

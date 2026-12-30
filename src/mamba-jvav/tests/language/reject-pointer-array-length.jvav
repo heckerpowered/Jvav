@@ -1,0 +1,7 @@
+fun read(n: int): int {
+    var items = {n, 42}
+    val address = &items
+    *address = {n}
+    return items[1]
+}
+fun main(): int = read(1)

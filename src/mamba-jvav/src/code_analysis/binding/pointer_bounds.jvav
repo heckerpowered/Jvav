@@ -28,22 +28,6 @@ fun expression.exact_integer(n: int64): bool {
     return interval.has_value && interval!!.low == n && interval!!.high == n
 }
 
-private fun binder.count_argument(condition: expression, slot: usize): usize? {
-    val form = condition.form
-    if (form is expression_form.binary && condition.anchor.kind == token_kind.double_ampersand) {
-        val left = this.count_argument(form.left, slot)
-        if (left.has_value) return left
-        return this.count_argument(form.right, slot)
-    }
-    if (form is expression_form.call && condition.text == "memory_predicate" && form.arguments.size() == 2) {
-        val pointer = form.arguments[0]
-        val count = form.arguments[1]
-        if (pointer.binding == reference_kind.local && pointer.symbol == slot && count.binding == reference_kind.local &&
-            pointer.local_revision == this.symbol.locals[slot].revision && count.local_revision == this.symbol.locals[count.symbol].revision) return count.symbol
-    }
-    return null
-}
-
 private fun binder.compared_below(value: expression?, count: usize): bool {
     for (guard in this.guards) {
         val check = guard.comparison
@@ -74,7 +58,7 @@ private fun binder.bounded_result(node: expression, args: vector<expression>, co
     return false
 }
 
-private fun binder.proven_below(value: expression, count: usize, depth: int): bool {
+fun binder.proven_below(value: expression, count: usize, depth: int): bool {
     if (depth > 64) return false
     if (this.compared_below(value, count)) return true
     if (value.binding == reference_kind.local) {
@@ -134,21 +118,19 @@ fun binder.check_induction(loop: induction_loop) {
     }
 }
 
-fun binder.check_pointer_index(pointer: expression, index: expression) {
-    if (pointer.binding != reference_kind.local) return
-    for (condition in this.fn.preconditions) {
-        val extent = this.count_argument(condition, pointer.symbol)
-        if (!extent.has_value) continue
-        if (this.proven_below(index, extent!!, 0)) return
-        val loop = this.induction
-        if (loop.has_value && loop!!.count == extent!! && index.binding == reference_kind.local && index.symbol < loop!!.slot && index.local_revision == 0) {
-            val local = this.symbol.locals[index.symbol]
-            if (local.writable && local.initial_integer.has_value && local.initial_integer!!.exact_integer(0)) {
-                loop!!.reads.push_back(index)
-                return
-            }
+fun binder.prove_pointer_index(index: expression?, count: expression): bool {
+    if (count.binding != reference_kind.local || count.local_revision != this.symbol.locals[count.symbol].revision) return false
+    val extent = count.symbol
+    if (!index.has_value) return this.compared_below(null, extent) || this.symbol.locals[extent].unsigned_minimum > 0
+    val value = index!!
+    if (this.proven_below(value, extent, 0)) return true
+    val loop = this.induction
+    if (loop.has_value && loop!!.count == extent && value.binding == reference_kind.local && value.symbol < loop!!.slot && value.local_revision == 0) {
+        val local = this.symbol.locals[value.symbol]
+        if (local.writable && local.initial_integer.has_value && local.initial_integer!!.exact_integer(0)) {
+            loop!!.reads.push_back(value)
+            return true
         }
-        this.report(index.anchor, "cannot prove that the index is below the available length")
-        return
     }
+    return false
 }

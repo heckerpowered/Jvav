@@ -1,0 +1,181 @@
+import std.collections
+import std.io
+import std.text
+import std.text.ascii
+
+class cpp_name(val name: string, val path: string, val native: string) {
+    var local = ""
+    var record = false
+    var arity: usize = 0
+
+    fun write_record(out: code_writer) {
+        out.print("class ", this.local)
+        for (var i: usize = 0; i < this.arity; i += 1) out.print(i == 0 ? "<T" : ", T", i)
+        if (this.arity != 0) out.print(">")
+        out.println(" {")
+        out.println("    private val _cpp_address: void*")
+        out.println("    ", this.local, "(address: void*) { _cpp_address = address }")
+        out.println("    ~", this.local, "() { unsafe { jvav_cpp_delete(_cpp_address) } }")
+        out.println("}")
+    }
+}
+
+// The AST listing contains parameters, template specializations and
+// internal names as well as public declarations. Keep only identifier
+// paths, and never put unvalidated Jvav text into a C++ translation unit.
+class cpp_catalog {
+    val used = hash_map<string, usize>()
+    val entries = vector<cpp_name>()
+    val paths = hash_map<string, usize>()
+    val names = hash_map<string, usize>()
+    val owners = hash_map<string, usize>()
+    val classes = hash_map<string, usize>()
+    val arities = hash_map<string, usize>()
+    var streams = false
+
+    fun collect(source: source_file) {
+        if (source.cpp_headers.empty()) return
+        for (key in source.header_names) {
+            used[key] = 1
+            val arity = source.header_arities.get(key)
+            if (arity.has_value) arities[key] = arity!!
+        }
+    }
+
+    private fun add(text: string_view) {
+        if (text.empty() || text.starts_with("_") || text.contains("::_")) return
+        var start: usize = 0
+        var owner = ""
+        var leaf = ""
+        while (start < text.size()) {
+            val end = c_find(text, ':', start)
+            val part = string(text.slice(start, end))
+            if (part.starts_with("~") && end == text.size()) {
+                if (!owner.empty() && (used.contains(leaf) || !owner.starts_with("std."))) owners[owner] = 1
+                return
+            }
+            if (!c_identifier(part)) return
+            if (end == text.size()) {
+                if (!owner.empty() && (used.contains(leaf) || !owner.starts_with("std."))) owners[owner] = 1
+                if (!used.contains(part) || part == leaf) return
+                val key = owner.empty() ? part : owner + "." + part
+                if (paths.contains(key)) return
+                val id = entries.size()
+                val item = cpp_name(part, key, string(text))
+                item.arity = arities.get(part) ?: 0
+                entries.push_back(item)
+                paths[key] = id
+                if (owner == "std") names[part] = id
+                else if (!names.contains(part)) names[part] = id
+                else if (!paths.contains("std." + part)) names[part] = usize.max_value
+                return
+            }
+            if (end + 1 >= text.size() || text[end + 1] != ':') return
+            owner = owner.empty() ? part : owner + "." + part
+            leaf = part
+            start = end + 2
+        }
+    }
+
+    fun index(text: string) {
+        var start: usize = 0
+        while (start < text.size()) {
+            val end = c_find(text, '\n', start)
+            this.add(text.slice(start, end))
+            start = end + 1
+        }
+        for (var i: usize = 0; i < entries.size(); i += 1) {
+            val item = entries[i]
+            if (!owners.contains(item.path)) continue
+            if (item.path == "std" || item.path == "std.ostream") continue
+            item.record = true
+            item.local = names[item.name] == i ? item.name : format("_cpp_class_", i)
+            classes["cpp." + item.local] = i
+        }
+        streams = paths.contains("std.cout") || paths.contains("std.cerr") || paths.contains("std.clog")
+    }
+
+    fun lookup(name: string): cpp_name? {
+        val index = name.contains(".") ? paths.get(name) : names.get(name)
+        if (!index.has_value || index!! == usize.max_value) return null
+        return entries[index!!]
+    }
+
+    fun ambiguous(name: string): string {
+        if (!names.contains(name) || names[name] != usize.max_value) return ""
+        var list = ""
+        for (item in entries) {
+            if (item.name != name) continue
+            if (!list.empty()) list += ", "
+            list += "cpp." + item.path
+        }
+        return list
+    }
+
+    fun declaration(owner: string): cpp_name? {
+        val key = string(owner.slice(0, c_find(owner, '<')))
+        val index = classes.get(key)
+        if (!index.has_value) return null
+        return entries[index!!]
+    }
+
+    // A factory can introduce a class whose name never occurs in the
+    // Jvav source. Only accept paths witnessed in the imported AST.
+    fun returned_record(native: string): cpp_name? {
+        if (native.starts_with("std::")) return null
+        var path = ""
+        var start: usize = 0
+        while (start < native.size()) {
+            val end = c_find(native, ':', start)
+            val part = string(native.slice(start, end))
+            if (!c_identifier(part)) return null
+            if (!path.empty()) path += "."
+            path += part
+            if (end == native.size()) break
+            if (end + 1 >= native.size() || native[end + 1] != ':') return null
+            start = end + 2
+        }
+        if (!owners.contains(path)) return null
+        val known = paths.get(path)
+        if (known.has_value) {
+            val entry = entries[known!!]
+            if (!entry.record || entry.arity != 0) return null
+            return entry
+        }
+        val index = entries.size()
+        val entry = cpp_name(format("_cpp_result_", index), path, native)
+        entry.record = true
+        entry.local = entry.name
+        entries.push_back(entry)
+        paths[path] = index
+        classes["cpp." + entry.local] = index
+        return entry
+    }
+
+    fun support(): string {
+        val out = code_writer(string_buffer())
+        out.println("namespace cpp")
+        out.println("import std.memory")
+        out.println("import std.text.utf8")
+        out.println("enum cpp_error { out_of_range, allocation_failed, length_error, other }")
+        out.println("fun _cpp_check(status: int) {")
+        out.println("    if (status == 0) return")
+        out.println("    if (status == 1) throw cpp_error.out_of_range")
+        out.println("    if (status == 2) throw cpp_error.allocation_failed")
+        out.println("    if (status == 3) throw cpp_error.length_error")
+        out.println("    throw cpp_error.other")
+        out.println("}")
+        out.println("extern \"C\" unsafe fun jvav_cpp_delete(address: void*)")
+        out.println("extern \"C\" unsafe fun jvav_cpp_free_text(address: void*)")
+        for (item in entries) if (item.record) item.write_record(out)
+        if (streams) {
+            out.println("struct ostream(val channel: int)")
+            out.println("struct stream_endl(val marker: int)")
+            out.println("constexpr val cout = ostream(1)")
+            out.println("constexpr val cerr = ostream(2)")
+            out.println("constexpr val clog = ostream(3)")
+            out.println("constexpr val endl = stream_endl(0)")
+        }
+        return out.take()
+    }
+}

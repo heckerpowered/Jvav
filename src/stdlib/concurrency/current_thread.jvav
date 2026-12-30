@@ -1,0 +1,67 @@
+// jvav:target desktop
+namespace std.concurrency.thread
+
+import std.concurrency.thread.device
+import std.time
+
+enum thread_access { host }
+constexpr val thread = thread_access.host
+val thread_access.current: current_thread = current_thread()
+
+private fun set_current_name(name: string_view) {
+    for (var i: usize = 0; i < name.size(); i += 1) if (name[i] == 0) throw thread_error.invalid_argument
+    rename_current(name)
+}
+
+/** Each operation acts on its caller, even when the value was saved on another thread.
+ * This value never owns or joins a worker. */
+struct current_thread {
+    val id: uintptr get() = current_id()
+    /** Stack size in bytes. */
+    val stack_size: usize get() = current_stack_size()
+    val cpu_time: duration get() = thread_time()
+
+    /** Embedded NULs are invalid. The host may impose a shorter limit. */
+    mut var name: string
+        get() = current_name()
+        set(value) { set_current_name(value) }
+    /** Updating only the priority preserves the native scheduling policy. */
+    mut var priority: int
+        get() = current_schedule().priority
+        set(value) { update_schedule(thread_schedule(current_schedule().policy, value)) }
+    mut var scheduling_policy: thread_schedule
+        get() = current_schedule()
+        set(value) { update_schedule(value) }
+    mut var affinity: thread_affinity
+        get() = read_affinity()
+        set(value) { write_affinity(value) }
+    /** Darwin QoS class. Other systems report unavailable. */
+    mut var qos: uint32
+        get() = read_qos()
+        set(value) { write_qos(value) }
+
+    fun sleep(delay: duration) {
+        if (delay.nanoseconds > 0) sleep_current(delay.nanoseconds as uint64)
+    }
+    fun yield() = yield_current()
+}
+
+/** Compatibility entry points for thread.current. */
+struct this_thread {
+    static fun name(): string = thread.current.name
+    static fun set_name(name: string_view) { set_current_name(name) }
+    static fun stack_size(): usize = thread.current.stack_size
+    static fun cpu_time(): duration = thread.current.cpu_time
+    static fun scheduling_policy(): thread_schedule = thread.current.scheduling_policy
+    static fun set_scheduling_policy(schedule: thread_schedule) { thread.current.scheduling_policy = schedule }
+    static fun priority(): int = thread.current.priority
+    static fun set_priority(priority: int) { thread.current.priority = priority }
+    static fun affinity(): thread_affinity = thread.current.affinity
+    static fun set_affinity(value: thread_affinity) { thread.current.affinity = value }
+    static fun qos(): uint32 = thread.current.qos
+    static fun set_qos(value: uint32) { thread.current.qos = value }
+
+    static fun id(): uintptr = thread.current.id
+    static fun sleep(delay: duration) { thread.current.sleep(delay) }
+    static fun yield() = thread.current.yield()
+}

@@ -1,0 +1,35 @@
+enum Choice { first(int), second(int) }
+
+fun pick(value: bool): int {
+    match (value) {
+        true -> return 42
+        false -> return 0
+    }
+}
+
+fun wider(n: int) = match (n) {
+    1 -> 34
+    2 -> 42 as int64
+    else -> 3
+}
+
+fun optional(n: int) = match (n) {
+    1 -> null
+    2 -> 42
+    else -> 5
+}
+
+fun read(n: Choice) = match (n) {
+    val Choice.first(k) if k < 0 -> 0
+    val Choice.first(k) -> k
+    val Choice.second(k) -> k * 2
+}
+
+fun main(): int {
+    if (pick(true) != 42 || pick(false) != 0) return 1
+    if (wider(1) != 34 || wider(2) != 42 || wider(3) != 3) return 2
+    if (optional(1) != null || optional(2)!! != 42) return 3
+    if (read(Choice.first(-1)) != 0 || read(Choice.second(10)) != 20) return 4
+    val message = Choice.first(42)
+    return match (message) { val Choice.first(k) -> k }
+}

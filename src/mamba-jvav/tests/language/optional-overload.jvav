@@ -1,0 +1,7 @@
+fun choose(value: int): int = value + 2
+fun choose(value: int?): int = -1
+fun call(value: int?): int {
+    if (value == null) return 0
+    return choose(value)
+}
+fun main(): int = call(40)

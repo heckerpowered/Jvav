@@ -1,0 +1,3 @@
+class Data(val items: int[])
+fun read(data: Data, index: int): int = data.items[index]
+fun main(): int = 42

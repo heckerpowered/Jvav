@@ -481,3 +481,49 @@ fun main(): int {
     return 0
 }
 """)
+
+    run(r"""
+import std.text
+import std.text.ascii
+import std.text.encoding
+import std.memory
+
+private fun check(s: string_view): bool {
+    var start: usize = 0
+    var end = s.size()
+    while (start < s.size() && is_space(s[start])) start += 1
+    while (end > start && is_space(s[end - 1])) end -= 1
+    val expected = s.slice(start, end)
+    val actual = trim_view(s)
+    if (actual != expected || actual.size() != end - start) return false
+    if (!actual.empty() && actual.as_bytes().data != expected.as_bytes().data) return false
+    return true
+}
+
+fun main(): int {
+    val pad = " \n\r\t\x0b\x0c"
+    for (var n: usize = 0; n < 69; n += 1) {
+        val prefix = pad.repeat(12)
+        val head = string(prefix.slice(0, n))
+        val tail = " ".repeat(68 - n)
+        if (!check(head) || !check(tail) || !check(head + tail)) return 1
+        if (!check(head + "é橘💫" + tail) || !check(head + " " + tail)) return 2
+        if (!check(head + "A \tZ\0" + tail)) return 3
+        if (trim_view(head + "x y" + tail) != "x y") return 4
+    }
+    var buf: byte[64] = {}
+    for (var i: usize = 0; i < buf.length; i += 1) buf[i] = pad[i % pad.size()]
+    for (var i: usize = 0; i < buf.length; i += 1) {
+        for (var c = 0; c < 128; c += 1) {
+            if (i >= buf.length) return 7
+            buf[i] = c as byte
+            val s = decode_utf8(span<view byte>(buf))
+            if (!check(s)) return 5
+            if (trim_view(s).size() != ((c == 32 || (c >= 9 && c <= 13)) ? 0 : 1) as usize) return 6
+        }
+        if (i >= buf.length) return 8
+        buf[i] = 32
+    }
+    return 0
+}
+""")

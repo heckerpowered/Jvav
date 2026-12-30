@@ -1,0 +1,94 @@
+// jvav:target desktop
+namespace std.device
+
+import std.device.detail
+import std.collections
+import std.memory
+import std.memory.buffer
+
+enum device_kind { usb, hid, bluetooth, can, midi, camera, audio_input, audio_output, gamepad, gpu, disk, gpio, i2c, spi }
+enum device_error { unsupported, query_failed, unavailable, invalid_argument, open_failed, configure_failed, read_failed, write_failed }
+enum device_change_kind { attached, detached }
+struct device_change(val kind: device_change_kind, val device: system_device)
+
+/** A snapshot, not an open handle. Identifiers are native to the host and
+ * can be reused after removal. Only a device node has a stream path. */
+struct system_device(val kind: device_kind, val id: string, val name: string, val path: string?) {
+    static fun devices(kind: device_kind): vector<system_device> = enumerate_devices(kind)
+    static fun watch(kind: device_kind): device_watch = device_watch(kind)
+    fun open(writable: bool = false): device_stream {
+        if (this.path == null) throw device_error.unsupported
+        return device_stream.open(this.path!!, writable)
+    }
+}
+
+struct usb_device {
+    static fun devices(): vector<system_device> = system_device.devices(device_kind.usb)
+    static fun watch(): device_watch = system_device.watch(device_kind.usb)
+}
+
+struct camera {
+    static fun cameras(): vector<system_device> = system_device.devices(device_kind.camera)
+    static fun watch(): device_watch = system_device.watch(device_kind.camera)
+}
+
+struct gamepad {
+    static fun controllers(): vector<system_device> = system_device.devices(device_kind.gamepad)
+    static fun watch(): device_watch = system_device.watch(device_kind.gamepad)
+}
+
+/** Explicit snapshots. Does not subscribe a background thread or open any device. */
+class device_watch {
+    private val kind: device_kind
+    private var previous: vector<system_device>
+    device_watch(kind: device_kind) {
+        this.kind = kind
+        this.previous = system_device.devices(kind)
+    }
+    fun poll(): vector<device_change> {
+        val now = system_device.devices(this.kind)
+        val result = vector<device_change>()
+        val old = hash_set<string>()
+        val current = hash_set<string>()
+        for (item in this.previous) discard old.insert(item.id)
+        for (item in now) {
+            discard current.insert(item.id)
+            if (!old.contains(item.id)) result.push_back(device_change(device_change_kind.attached, item))
+        }
+        for (item in this.previous) if (!current.contains(item.id)) result.push_back(device_change(device_change_kind.detached, item))
+        this.previous = now
+        return result
+    }
+}
+
+struct device_transfer(val bytes: usize, val error: int)
+
+/** A blocking OS byte stream. A nonzero error is a native error code.
+ * Keep the handle and all outstanding buffers alive until completion. */
+class device_stream {
+    private val handle: uintptr
+    private device_stream(handle: uintptr) { this.handle = handle }
+    ~device_stream() { release_device(this.handle) }
+
+    static fun open(path: string_view, writable: bool = false): device_stream = device_stream(open_device(path, writable, false))
+
+    friend(serial_port) private static fun serial(path: string_view, baud_rate: uint32, rs485: bool): device_stream {
+        if (baud_rate == 0) throw device_error.invalid_argument
+        val owner = device_stream(open_device(path, true, true))
+        configure_serial(owner.handle, baud_rate, rs485)
+        return owner
+    }
+
+    nodiscard fun read_some(data: span<byte>): device_transfer = device_read(this.handle, data)
+    nodiscard fun write_some(data: span<view byte>): device_transfer = device_write(this.handle, data)
+    nodiscard fun read_some(data: byte[]): device_transfer = this.read_some(data.writable)
+    nodiscard fun write_some(data: view byte[]): device_transfer = this.write_some(data.bytes)
+    /** Borrow only. The last owner closes the native handle. */
+    unsafe fun native_handle(): uintptr = this.handle
+}
+
+struct serial_port(val name: string, val path: string) {
+    static fun ports(): vector<serial_port> = serial_ports()
+    /** Raw 8 data bits, no parity, one stop bit. RS-485 requires driver support. */
+    fun open(baud_rate: uint32 = 115200, rs485: bool = false): device_stream = device_stream.serial(this.path, baud_rate, rs485)
+}

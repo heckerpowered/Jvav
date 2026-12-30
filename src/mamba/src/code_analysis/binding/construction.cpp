@@ -173,16 +173,25 @@ namespace mamba::detail {
                         return;
                     }
                     for (std::size_t i = 0; i < caught.size(); ++i) {
-                        if (exception_pattern(context, at.source, expression.handlers[i].pattern).contains(exception_code(context, e))) {
-                            caught[i].merge(site);
-                            return;
-                        }
+                        const auto& arm = expression.handlers[i];
+                        bool hit = false;
+                        arm.for_each_pattern([&](auto pattern) { hit |= exception_pattern(context, at.source, pattern).contains(exception_code(context, e)); });
+                        if (!hit) continue;
+                        caught[i].merge(site);
+                        if (!arm.guard) return;
                     }
                     if (unwind) unwind(e, site);
                 }, absent);
                 path.merge(empty_result);
                 for (std::size_t i = 0; i < caught.size(); ++i) {
-                    visit(at, expression.handlers[i].body, caught[i], unwind, absent);
+                    const auto& arm = expression.handlers[i];
+                    if (arm.guard) {
+                        visit(at, *arm.guard, caught[i], unwind, absent);
+                        for (std::size_t next = i + 1; next < caught.size(); ++next) {
+                            if (caught[next].reachable) caught[next].merge(caught[i]);
+                        }
+                    }
+                    visit(at, arm.body, caught[i], unwind, absent);
                     path.merge(caught[i]);
                 }
             }

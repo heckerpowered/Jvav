@@ -1,0 +1,6 @@
+fun count(n: int): int64 requires n >= 0 ensures result >= 0 {
+    var total: int64 = 0
+    for (var i = 0; i < n; i += 2) total += i
+    return total
+}
+fun main(): int = 42

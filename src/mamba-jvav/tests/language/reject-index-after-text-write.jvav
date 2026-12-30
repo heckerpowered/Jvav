@@ -1,0 +1,7 @@
+fun read(text: string_view, other: string_view, i: usize): int {
+    var s = text
+    if (i + 1 >= s.size()) return 0
+    s = other
+    return s[i + 1] as int
+}
+fun main(): int = 42

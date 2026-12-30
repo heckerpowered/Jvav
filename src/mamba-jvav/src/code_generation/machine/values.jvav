@@ -44,12 +44,11 @@ fun machine_function.attempt_value(node: expression, body: expression, handlers:
     }
     for (clause in handlers) {
         val next = this.label()
-        if (clause.pattern.has_value) this.match_error(clause.pattern!!, code, next)
-        this.out.println("store ", this.error_address(), " 0")
+        this.enter_handler(clause.head, code, next)
         val handled = this.arm_value(clause.value)
         if (t != "void") this.store(node.symbol, handled)
         this.jump(end)
-        if (!clause.pattern.has_value || clause.pattern!!.result_type == "exception") break
+        if (clause.head.exhaustive) break
         this.begin(next)
     }
     if (!this.current_block.empty()) this.propagate()
@@ -72,17 +71,10 @@ fun machine_function.checked_number(value: string, from: string, t: string): str
         val nan = this.operation(token_kind.bang_equals, from, value, value)
         valid = this.operation(token_kind.pipe, "bool", valid, nan)
     } else if (floating_type(from) || floating_type(to)) {
-        // A saturating float-to-int conversion can round-trip the integer
-        // maximum through the next power of two. Exclude this upper endpoint.
         val whole = integer_type(from) ? from : to
         val real = floating_type(from) ? from : to
-        val exponent = integer_bits(whole) - (signed_integer(whole) ? 1 : 0)
-        if (exponent >= (real == "float" ? 24 : 53)) {
-            val half = this.convert(format((1 as uint64) << ((exponent - 1) as uint64)), "uint64", real)
-            val limit = this.operation(token_kind.plus, real, half, half)
-            val within = this.operation(token_kind.less, real, floating_type(from) ? value : converted, limit)
-            valid = this.operation(token_kind.ampersand, "bool", valid, within)
-        }
+        val within = emit_exact_float_range(this, floating_type(from) ? value : converted, real, whole)
+        valid = this.operation(token_kind.ampersand, "bool", valid, within)
     }
     val boxed = this.convert(converted, to, t)
     return this.op("choose", format(valid, " ", boxed, " 0"))

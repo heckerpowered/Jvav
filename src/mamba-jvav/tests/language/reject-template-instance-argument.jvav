@@ -1,0 +1,4 @@
+class Box<T>(val value: T)
+fun instance<C<class>>(): int = 42
+fun bad() = instance<Box<int>>()
+fun main(): int = 42

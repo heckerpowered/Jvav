@@ -13,7 +13,11 @@ class register_region(val root: string, val offset: usize, val limit: usize, val
     }
 }
 
-class target_architecture(val name: string, val parent: string) {
+class target_architecture(val name: string, val parent: string, val source: source_file, val site: token, val parent_site: token) {
+    var resolved = false
+    var base: target_architecture? = null
+    var abstract_layout = false
+    var stack_model = false
     val features = vector<string>()
     var checking = false
 
@@ -173,10 +177,13 @@ private fun parser.register_group_declaration(target: mut target_architecture) {
 }
 
 fun parser.architecture_declaration(output: mut declarations) {
+    val site = this.input.tokens[this.cursor]
     val name = this.machine_name()
-    val parent = this.accept(token_kind.colon) ? this.machine_name() : ""
+    val derived = this.accept(token_kind.colon)
+    val parent_site = this.input.tokens[this.cursor]
+    val parent = derived ? this.machine_name() : ""
     for (item in output.architectures) if (item.name == name) this.fail("duplicate architecture '" + name + "'")
-    val target = target_architecture(name, parent)
+    val target = target_architecture(name, parent, this.input.source, site, parent_site)
     discard this.expect(token_kind.open_brace, "expected an architecture body")
     while (this.kind != token_kind.close_brace) {
         if (this.accept(token_kind.semicolon)) continue

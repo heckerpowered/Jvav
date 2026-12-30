@@ -593,6 +593,7 @@ namespace mamba::detail {
                             (!j && fn.has_receiver() && names.contains("this"))) inputs.push_back(j);
                     }
                     const auto helper = add_symbol(param.name, std::move(evaluator));
+                    output.default_evaluators.push_back(helper);
                     output.symbols[helper.index].name = output.symbols[id.index].name + "$default$" + std::to_string(i);
                     output.symbols[helper.index].scalar = output.symbols[destination.index].scalar;
                     std::get<parameter_symbol>(output.symbols[destination.index].value).default_function = helper;
@@ -928,8 +929,21 @@ namespace mamba::detail {
                             std::erase_if(bindings, [&](node_id item) { return item.index == field.index; });
                             continue;
                         }
+                        if (selection.form == match_form::iteration && arm.pattern.length)
+                            std::erase(*fields, "it");
                         bind_variable(field, decl, names);
                         if (const auto id = output.symbol_for(field)) case_fields.emplace(id->index, std::move(*fields));
+                    }
+                    if (selection.form == match_form::iteration && !arm.pattern.length) {
+                        // Labels see the outer scope. Only the guard and body
+                        // see the implicit element or the selected case's field.
+                        const auto receiver = arm.bindings.empty() ? std::nullopt : output.symbol_for(arm.bindings.front());
+                        if (receiver && case_fields.contains(receiver->index) && std::ranges::contains(case_fields.at(receiver->index), "it")) {
+                            names.bind_local("it", *receiver);
+                        } else if (const auto element = output.symbol_for(*selection.subject)) {
+                            output.symbols[element->index].name = "it";
+                            names.bind_local("it", *element);
+                        }
                     }
                     if (arm.guard) bind_expression(*arm.guard, names);
                     bind_arm(arm.body, names);
@@ -1042,7 +1056,17 @@ namespace mamba::detail {
                         tree.nodes.push_back(std::move(copy));
                     }
                     const node_id instance{ tree.nodes.size() };
-                    tree.nodes.push_back({ span, block_statement{ { node_id{ instance.index - 1 } } } });
+                    const node_id body{ instance.index - 1 };
+                    if (metadata) {
+                        // A descriptor has no runtime address for the implicit subject.
+                        const auto* match = std::get_if<match_statement>(&tree[body].value);
+                        if (match && match->form == match_form::iteration) {
+                            auto& saved = std::get<variable_declaration>(tree.nodes[match->subject->index].value);
+                            saved.explicit_alias = false;
+                            saved.requires_constant = true;
+                        }
+                    }
+                    tree.nodes.push_back({ span, block_statement{ { body } } });
                     expanded.statements.push_back(instance);
                     output.expanded_iterations[outer.root.index].emplace_back(begin, instance);
                     output.expressions.resize(tree.nodes.size());
@@ -1160,6 +1184,9 @@ namespace mamba::detail {
                     for (const auto& handler : handlers) {
                         scope local(&enclosing);
                         if (handler.binding) bind_statement(*handler.binding, local);
+                        if (handler.saved) bind_statement(*handler.saved, local);
+                        if (handler.resume) bind_expression(*handler.resume, local);
+                        if (handler.guard) bind_expression(*handler.guard, local);
                         bind_statement(handler.body, local, enclosing_loop);
                     }
                 } else if (const auto* jump = std::get_if<return_statement>(&statement)) {
@@ -1262,7 +1289,13 @@ namespace mamba::detail {
             }
 
             std::optional<symbol_id> implicit_field(std::string_view name, const scope& enclosing) const {
-                if (enclosing.lookup(name)) return {};
+                if (const auto local = enclosing.lookup(name)) {
+                    // A nested pattern can narrow a different "this" while
+                    // the outer loop's payload remains in scope as "it".
+                    if (name == "it" && local->file_index == output.scope.file_index && case_fields.contains(local->index))
+                        return local;
+                    return {};
+                }
                 const auto receiver = enclosing.lookup("this");
                 if (!receiver) return {};
                 if (auto fields = case_fields.find(receiver->index); fields != case_fields.end() && std::ranges::contains(fields->second, name))
@@ -1425,6 +1458,7 @@ namespace mamba::detail {
                         for (const auto& handler : attempt->handlers) {
                             scope local(&enclosing);
                             if (handler.binding) bind_statement(*handler.binding, local);
+                            if (handler.guard) bind_expression(*handler.guard, local);
                             bind_expression(handler.body, local);
                         }
                     } else if (const auto* code = std::get_if<assembly_expression>(&expression)) {
@@ -2807,13 +2841,50 @@ namespace mamba {
         return analyze_sources(sources, options, {});
     }
 
-    static void bind_sources(compilation_context& context, std::vector<detail::file_effects>& effects, std::vector<detail::file_binding>& bindings, detail::template_registry& templates, std::span<const std::string_view> sources, lexer_options options, const language_pack& language, bool signatures_only) {
+    static std::vector<parse_result> probe_declarations(std::span<const extension_probe::source> inputs, const detail::member_consumer& bind_member) {
+        std::vector<std::string_view> texts;
+        std::vector<std::size_t> fresh;
+        std::size_t nodes = 0;
+        for (std::size_t i = 0; i < inputs.size(); ++i) {
+            if (const auto* syntax = inputs[i].declarations) nodes += syntax->tree.root.index + 1;
+            else {
+                texts.push_back(inputs[i].text);
+                fresh.push_back(i);
+            }
+        }
+        auto publish = [&](std::size_t slot, node_id member, std::span<const syntax_node> tree) {
+            bind_member(fresh[slot], member, tree);
+        };
+        auto bodies = [](std::size_t) { return detail::member_bodies{true}; };
+        auto parsed = detail::parse_members(texts, {}, publish, {}, {}, bodies);
+        if (fresh.size() == inputs.size()) return parsed;
+
+        // Only syntax is reusable. Restore the parser's tree in a private
+        // copy before any binding, just as for an unchanged incremental file.
+        std::vector<parse_result> result(inputs.size());
+        for (std::size_t i = 0; i < fresh.size(); ++i) result[fresh[i]] = std::move(parsed[i]);
+        auto weight = [&](std::size_t i) { return inputs[i].declarations ? inputs[i].declarations->tree.root.index + 1 : 0; };
+        detail::for_each_file_group(inputs.size(), 0, nodes / 2048, weight, [&](std::size_t i) {
+            if (!inputs[i].declarations) return;
+            result[i] = *inputs[i].declarations;
+            auto& tree = result[i].tree;
+            tree.restore();
+            tree.pending_defaults.clear();
+            tree.nodes.resize(tree.root.index + 1);
+            auto& members = std::get<compilation_unit>(tree.nodes[tree.root.index].value).members;
+            while (!members.empty() && members.back().index > tree.root.index) members.pop_back();
+        });
+        return result;
+    }
+
+    static void bind_sources(compilation_context& context, std::vector<detail::file_effects>& effects, std::vector<detail::file_binding>& bindings, detail::template_registry& templates, std::span<const std::string_view> sources, lexer_options options, const language_pack& language, bool signatures_only, std::span<const extension_probe::source> probe = {}) {
         context.files.resize(sources.size());
         effects.resize(sources.size());
         bindings.reserve(sources.size());
         for (std::size_t index = 0; index < sources.size(); ++index) {
             // Binding can report an error before the parser publishes the completed file.
             context.files[index].syntax.language = language;
+            context.files[index].scope.file_index = index;
             bindings.emplace_back(detail::file_semantics{ context, context.files[index], sources[index] }, effects[index]);
             bindings.back().signatures_only = signatures_only;
         }
@@ -2828,7 +2899,8 @@ namespace mamba {
             if (streaming) progress->transition(pipeline_stage::binding, pipeline_stage::parsing, !binding.waiting_for_types);
             if (progress && binding.waiting_for_types) ++deferred[index];
         };
-        auto syntax = detail::parse_members(sources, options, bind_member, language);
+        auto bodies = [signatures_only](std::size_t) { return detail::member_bodies{signatures_only}; };
+        auto syntax = probe.empty() ? detail::parse_members(sources, options, bind_member, language, {}, bodies) : probe_declarations(probe, bind_member);
         if (progress) progress->transition(pipeline_stage::idle, pipeline_stage::binding);
         pending_types pending;
         pending.worker_count = options.worker_count;
@@ -2879,6 +2951,13 @@ namespace mamba {
 
     extension_probe::extension_probe(std::span<const std::string_view> sources) : state(std::make_unique<session>()) {
         bind_sources(state->context, state->effects, state->bindings, state->templates, sources, {}, {}, true);
+    }
+
+    extension_probe::extension_probe(std::span<const source> sources) : state(std::make_unique<session>()) {
+        std::vector<std::string_view> texts;
+        texts.reserve(sources.size());
+        for (const auto& input : sources) texts.push_back(input.text);
+        bind_sources(state->context, state->effects, state->bindings, state->templates, texts, {}, {}, true, sources);
     }
 
     extension_probe::~extension_probe() = default;

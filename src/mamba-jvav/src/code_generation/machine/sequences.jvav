@@ -15,8 +15,8 @@ fun machine_function.array_literal(t: string, elements: vector<expression>): str
     val array = this.op("call", ".rt.alloc 24")
     val data = this.op("call", format(".rt.alloc ", stride * count))
     this.out.println("store ", array, " ", data, " 8")
-    if (elements.empty() && array_type(element) && count != 0) {
-        // Each nested array needs its own descriptor, even at length zero.
+    if (elements.empty() && (array_type(element) || text_type(element)) && count != 0) {
+        // Arrays need separate descriptors. Empty strings share an immutable one.
         val test = this.label()
         val body = this.label()
         val done = this.label()
@@ -26,7 +26,7 @@ fun machine_function.array_literal(t: string, elements: vector<expression>): str
         val index = this.op("load", array)
         this.branch(this.op("ult", format(index, " ", count)), body, done)
         this.begin(body)
-        val nested = this.array_literal(element, elements)
+        val nested = text_type(element) ? this.module.string_constant("") : this.array_literal(element, elements)
         this.out.println("store ", this.scaled_address(data, index, element), " ", nested)
         this.out.println("store ", array, " ", this.op("add", index + " 1"))
         this.jump(test)
@@ -90,10 +90,10 @@ fun machine_function.drop_array(t: string, value: string) {
     this.begin(done)
 }
 
-fun element_access(t: string): string {
-    if (text_type(t)) return format(" 0 ", storage_bytes(sequence_element(t)) * 8)
-    if (span_type(t)) return format(" 0 ", storage_bytes(span_element(t)) * 8)
-    if (array_type(t) || vector_type(t)) return format(" 0 ", storage_bytes(sequence_element(t)) * 8)
-    if (pointer_type(t)) return format(" 0 ", storage_bytes(pointed_type(t)) * 8)
+fun compilation.element_access(t: string): string {
+    if (text_type(t)) return format(" 0 ", this.slot_bytes(sequence_element(t)) * 8)
+    if (span_type(t)) return format(" 0 ", this.slot_bytes(span_element(t)) * 8)
+    if (array_type(t) || vector_type(t)) return format(" 0 ", this.slot_bytes(sequence_element(t)) * 8)
+    if (pointer_type(t)) return format(" 0 ", this.slot_bytes(pointed_type(t)) * 8)
     return ""
 }

@@ -1,0 +1,3 @@
+using Bound = uint16[-1..1]
+fun use(v: Bound) = v
+fun main(): int = 42

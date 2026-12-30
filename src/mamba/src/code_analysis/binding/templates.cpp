@@ -1153,6 +1153,42 @@ namespace mamba::detail {
         return true;
     }
 
+    bool template_registry::release_local_functions(const compilation_unit_result& file) {
+        std::size_t released = 0;
+        for (const auto& [node, info] : file.template_definitions) {
+            const auto id = file.symbol_for({node});
+            if (!id || info.primary != template_source{file.scope.file_index, node} || info.constrained) return false;
+            const auto key = context.template_key(*id);
+            const auto found = families.find(key);
+            if (found == families.end() || records.contains(key)) return false;
+            const auto& group = found->second;
+            if (!group.primary || group.primary->declaration.id != *id ||
+                !group.overloads.empty() || !group.specializations.empty() || !context.function_overloads(*id).empty()) return false;
+            const auto published = context.functions.find(context[*id].name);
+            if (published == context.functions.end() || published->second != *id) return false;
+            // IDs and linkage suffixes will be assigned in the new call
+            // order. No surviving family may reference any of these slots.
+            for (const auto& instance : group.instances) {
+                if (instance.id.file_index != file.scope.file_index || !file.function_arguments.contains(instance.id.index)) return false;
+                const auto linkage = context.functions.find(context[instance.id].name);
+                if (linkage == context.functions.end() || linkage->second != instance.id) return false;
+                context.functions.erase(linkage);
+                ++released;
+            }
+            context.functions.erase(published);
+            families.erase(found);
+        }
+        if (released != file.function_arguments.size() || released > count) return false;
+        if (selections && released) {
+            const auto index = file.scope.file_index;
+            std::erase_if(selections->owners, [&](const auto& entry) {
+                return entry.first.first == index || entry.second.file_index == index;
+            });
+        }
+        count -= released;
+        return true;
+    }
+
     bool template_registry::release_records(std::size_t first) {
         auto& types = context.declarations.native_types;
         if (first > types.size() || types.size() - first > count) return false;
@@ -3331,7 +3367,10 @@ namespace mamba::detail {
             return origins;
         };
         for (const auto& instance : instances) {
-            if (instance.types == actual && instance.origins == origins_for(instance.source)) return instance.id;
+            if (instance.types != actual || instance.origins != origins_for(instance.source)) continue;
+            // Reuse by a second request makes this predicate shared.
+            if (selections) selections->owners.erase({instance.id.file_index, instance.id.index});
+            return instance.id;
         }
         if (instances.size() >= 256 || count >= 4096) {
             diagnose(caller.file, call.name, msg::template_limit, name);
@@ -3346,9 +3385,13 @@ namespace mamba::detail {
             diagnose(caller.file, call.name, msg::template_limit, name);
             return {};
         }
+        const bool root = selections && !active_instance && probing_calls.empty();
+        if (root) selections->created.clear();
         probing_calls.push_back(primary);
         const auto* selected = select(group, actual, &failure, &candidates, enclosing);
         probing_calls.pop_back();
+        std::vector<symbol_id> predicates;
+        if (root) predicates.swap(selections->created);
         if (!selected) {
             // Only an actual constraint failure is conclusive for completion.
             // Unresolved names and the recursion limits above remain unknown.
@@ -3434,7 +3477,12 @@ namespace mamba::detail {
 
         captured.origins = origins_for(origin.id);
         const bool selection = !group.specializations.empty() || !group.overloads.empty() || selected->constrained();
-        return create_instance(caller, call, bindings, origin, std::move(actual), std::move(captured), key, instances, selection);
+        const auto id = create_instance(caller, call, bindings, origin, std::move(actual), std::move(captured), key, instances, selection);
+        if (selections && !active_instance) {
+            if (probing_calls.size() == 1) selections->created.push_back(id);
+            for (const auto child : predicates) selections->owners.emplace(std::pair{child.file_index, child.index}, id);
+        }
+        return id;
     }
 
     symbol_id template_registry::create_instance(file_semantics& caller, const call_expression& call, const substitutions* bindings, const definition& origin, arguments actual, substitutions captured, const std::string& key, instance_list& instances, bool record_selection) {

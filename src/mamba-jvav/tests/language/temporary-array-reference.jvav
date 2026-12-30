@@ -1,0 +1,15 @@
+var dropped = 0
+struct Item(val id: int) {
+    ~Item() { dropped = dropped * 10 + id }
+}
+
+fun use(): int {
+    ref selected = {Item(2), Item(4)}[1]
+    if (dropped != 0 || selected.id != 4) return 1
+    return 0
+}
+
+fun main(): int {
+    if (use() != 0) return 1
+    return dropped
+}

@@ -1,0 +1,3 @@
+struct Borrowed(val source: int*)
+fun make(b: Borrowed): () -> int = { unsafe *b.source }
+fun main() = 42

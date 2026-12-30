@@ -1,0 +1,2 @@
+fun read(index: int): int = {1, 2}[index]
+fun main(): int = 42

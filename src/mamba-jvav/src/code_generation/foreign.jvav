@@ -1,0 +1,39 @@
+import std.collections
+import std.text
+
+// AAPCS64 allocates homogeneous groups of up to four floating-point
+// members as a unit. Other records occupy one or two general registers,
+// or a caller-owned copy with its address passed in one register.
+class foreign_record(val bytes: usize, val element: string, val members: usize) {
+    val indirect: bool get() = element.empty() && bytes > 16
+}
+
+private fun compilation.floating_members(t: string, depth: int): string {
+    if (depth > 64) return ""
+    if (floating_type(t)) return t
+    if (array_type(t) && !t.ends_with("[]")) return this.floating_members(array_element(t), depth + 1)
+    val record = this.record(t)
+    if (!record.has_value || record!!.declaration.kind != record_kind.structure) return ""
+    var element = ""
+    for (field in record!!.fields) {
+        val item = this.floating_members(field.storage_type, depth + 1)
+        if (item.empty() || (!element.empty() && item != element)) return ""
+        element = item
+    }
+    return element
+}
+
+fun compilation.foreign_layout(t: string): foreign_record? {
+    val record = this.record(t)
+    if (!record.has_value || record!!.declaration.kind != record_kind.structure) return null
+    val size = this.layout(t).bytes
+    if (size == 0) return null
+    if (size <= 32) {
+        val element = this.floating_members(t, 0)
+        if (!element.empty()) {
+            val count = size / storage_bytes(element)
+            if (count >= 1 && count <= 4) return foreign_record(size, element, count)
+        }
+    }
+    return foreign_record(size, "", (size + 7) / 8)
+}

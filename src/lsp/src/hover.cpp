@@ -437,6 +437,7 @@ namespace jvav {
             auto declaration = item.name_span;
             std::optional<proof::report> facts;
             const library_signature* summary = nullptr;
+            const library_signature* proof_summary = nullptr;
             if (const auto* fun = std::get_if<function_symbol>(&item.value)) {
                 declaration = tree[fun->declaration].span;
                 const auto& syntax = context.function_syntax(*id);
@@ -445,8 +446,19 @@ namespace jvav {
                 else if (!cpp && !restricted && !syntax.external() && syntax.body()) {
                     // In targetless mode all eligible variants must agree.
                     const auto* entry = indexed_signature(*id);
-                    const auto targets = files[id->file_index].signatures.target;
-                    if (entry && !entry->hover.empty() && (entry->targets & targets) == targets) summary = entry;
+                    const auto& signatures = files[id->file_index].signatures;
+                    if (entry && !entry->hover.empty() && (entry->targets & signatures.target) == signatures.target) {
+                        summary = proof_summary = entry;
+                    } else if (entry && fun->indexed_effects && (!entry->mathematics.empty() || !entry->complexity.empty())) {
+                        // Exception lists may vary even when all targets
+                        // prove the same bounds. Keep only shared facts.
+                        unsigned covered = 0;
+                        for (const auto& variant : std::ranges::equal_range(signatures.entries, entry->offset, {}, &library_signature::offset)) {
+                            if (variant.name == entry->name && variant.mathematics == entry->mathematics && variant.complexity == entry->complexity)
+                                covered |= variant.targets;
+                        }
+                        if ((covered & signatures.target) == signatures.target) proof_summary = entry;
+                    }
                 }
             }
             if (summary) code = summary->hover;
@@ -502,8 +514,8 @@ namespace jvav {
                     const auto bounds = proof::format_complexity(*facts->complexity, proof::detail_level::hover);
                     if (!bounds.empty()) add_detail("```text\n" + bounds + "\n```");
                 }
-                if (summary) {
-                    for (auto detail : {summary->mathematics, summary->complexity})
+                if (proof_summary) {
+                    for (auto detail : {proof_summary->mathematics, proof_summary->complexity})
                         if (!detail.empty()) add_detail("```text\n" + std::string(detail) + "\n```");
                 }
             } else if (const auto* param = std::get_if<parameter_symbol>(&item.value); param && param->function.file_index == index) {

@@ -3,31 +3,12 @@ import std.text
 
 // The native bootstrap seed operates on words. Keep constant evaluation
 // independent of host precision and rounding mode, including subnormals.
-private fun magnitude.assign_word(value: uint64) {
-    var n = value
-    while (n != 0) {
-        this.limbs.push_back((n & 0x3fffffff) as usize)
-        n = n >> 30
-    }
-}
-
 private fun magnitude.shift(bits: int) {
     var count = bits
     while (count > 0) {
         val n = count > 29 ? 29 : count
         this.multiply((1 as usize) << (n as usize))
         count -= n
-    }
-}
-
-private fun magnitude.add(other: magnitude) {
-    var carry: usize = 0
-    for (var i: usize = 0; i < other.limbs.size() || carry != 0; i += 1) {
-        if (i == this.limbs.size()) this.limbs.push_back(0)
-        if (i < other.limbs.size()) carry += other.limbs[i]
-        val sum = this.limbs[i] + carry
-        this.limbs[i] = sum & 0x3fffffff
-        carry = sum >> 30
     }
 }
 
@@ -161,3 +142,49 @@ fun expression.floating_binary(op: token_kind, right: expression): uint64 {
 }
 
 fun expression.floating_sign(): uint64 = binary_float(this.result_type == "float").sign
+
+// The saturating unchecked cast cannot by itself prove representability.
+// In particular, converting 2^64 to uint64 and back rounds to 2^64 again.
+private fun binary_float.exact_integer(bits: uint64, target: string): bool {
+    if ((bits & ~this.sign) == 0) return true
+    val negative = (bits & this.sign) != 0
+    if (negative && !signed_integer(target)) return false
+    val limit = integer_limit(target, !negative)
+    val n = this.significand(bits)
+    val power = this.scale(bits)
+    if (power >= 64 || power <= -64) return false
+    if (power >= 0) return n <= (limit >> (power as uint64))
+    return (n & integer_mask(-power)) == 0 && (n >> ((-power) as uint64)) <= limit
+}
+
+private fun expression.exact_conversion(result: expression): bool {
+    val source = this.result_type
+    val target = result.result_type
+    if (floating_type(source)) {
+        val repr = binary_float(source == "float")
+        if (integer_type(target)) return repr.exact_integer(this.constant, target)
+        return (this.constant & ~repr.sign) > repr.infinity || result.numeric_constant(source) == this.constant
+    }
+    if (floating_type(target)) {
+        val repr = binary_float(target == "float")
+        return repr.exact_integer(result.constant, source) && result.numeric_constant(source) == (this.constant & integer_mask(integer_bits(source)))
+    }
+    if (signed_integer(source) && this.signed_constant() < 0) {
+        return signed_integer(target) && 0 - (this.signed_constant() as uint64) <= integer_limit(target, false)
+    }
+    return this.constant <= integer_limit(target, true)
+}
+
+fun checked_constant(site: token, input: expression, target: string): expression? {
+    val t = optional_element(target)
+    if ((nominal(input.result_type) || nominal(t)) && underlying(input.result_type) == underlying(t)) {
+        return constant_optional(site, target, retyped_constant(input, t))
+    }
+    if (!numeric_type(input.result_type) || !numeric_type(t)) return null
+    if (integer_bits(t) > 64 || integer_bits(input.result_type) > 64) return constant_optional(site, target, input.convert_wide_number(t, true))
+    val output = expression(site, expression_form.literal)
+    output.result_type = t
+    output.constant = input.numeric_constant(t)
+    output.folded = true
+    return constant_optional(site, target, input.exact_conversion(output) ? output : null)
+}

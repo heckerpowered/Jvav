@@ -28,9 +28,8 @@ namespace jvav {
             if (text.contains("std")) {
                 for (std::size_t i = 0; i + 2 < tokens.kinds.size(); ++i) {
                     if (tokens.kinds[i] != identifier || spelling(i) != "std") continue;
-                    // Directives already have exact edges in scope. Importing
-                    // std.io.device does not also import the parent std.io.
-                    if (i && (tokens.kinds[i - 1] == namespace_keyword || tokens.kinds[i - 1] == import_keyword)) continue;
+                    if (i && tokens.kinds[i - 1] == namespace_keyword) continue;
+                    const bool directive = i && tokens.kinds[i - 1] == import_keyword;
                     const bool rooted = i >= 2 && tokens.kinds[i - 2] == colon && tokens.kinds[i - 1] == colon &&
                         tokens.starts[i - 2] + 1 == tokens.starts[i - 1];
                     std::string path = "std";
@@ -39,8 +38,12 @@ namespace jvav {
                             result->rooted_modules.insert(path);
                         path += '.';
                         path += spelling(j + 1);
-                        result->qualified_namespaces.insert(path);
+                        if (!directive) result->qualified_namespaces.insert(path);
                     }
+                    // Recovery accepts a misplaced import after a declaration.
+                    // The initial scope scan stops earlier. Keep the exact
+                    // provider for diagnostics without importing its parents.
+                    if (directive && !std::ranges::contains(result->scope.imports, path)) result->qualified_namespaces.insert(path);
                 }
             }
             // Index a superset of importable names in the existing lexer
@@ -51,6 +54,21 @@ namespace jvav {
             if (std::ranges::any_of(result->scope.imports, [](const auto& name) { return name.starts_with("std."); }))
                 result->import_uses.emplace();
             std::size_t depth = 0, parentheses = 0, directive_end = 0;
+            auto parameter = tokens.kinds.size();
+            // Closed literal argument lists cannot substitute a consumer's
+            // record into a provider template. Stop at the first expression.
+            const auto literal_call = [&](std::size_t next) {
+                if (next >= tokens.kinds.size() || tokens.kinds[next] != open_parenthesis) return false;
+                if (next + 1 < tokens.kinds.size() && tokens.kinds[next + 1] == close_parenthesis) return true;
+                for (auto j = next + 1; j + 1 < tokens.kinds.size(); j += 2) {
+                    const auto value = tokens.kinds[j];
+                    if (value != number && value != wide_number && value != floating_number && value != true_keyword &&
+                        value != false_keyword && value != string_literal && value != character_literal) break;
+                    if (tokens.kinds[j + 1] == close_parenthesis) return true;
+                    if (tokens.kinds[j + 1] != comma) break;
+                }
+                return false;
+            };
             for (std::size_t i = 0; i < tokens.kinds.size(); ++i) {
                 const auto kind = tokens.kinds[i];
                 if (kind == identifier && i + 1 < tokens.kinds.size() && tokens.kinds[i + 1] == dot &&
@@ -64,19 +82,41 @@ namespace jvav {
                 }
                 if (kind == pure_keyword || kind == isolated_keyword || kind == noalloc_keyword || kind == noexcept_keyword)
                     result->needs_effect_trace = true;
+                // Only walk the simple prefix of a function's parameter list.
+                // In an expression the same colon can introduce a named argument.
+                if (kind == open_parenthesis && i >= 2 && tokens.kinds[i - 2] == function_keyword && tokens.kinds[i - 1] == identifier)
+                    parameter = i + 1;
                 if (kind == identifier && i >= directive_end && result->import_uses) {
                     using role = source_index::import_use::role;
                     auto use = role::name;
-                    if (i && tokens.kinds[i - 1] == dot) {
+                    const auto previous = i ? tokens.kinds[i - 1] : bad_token;
+                    if (previous == var_keyword || previous == val_keyword || previous == function_keyword || previous == struct_keyword || previous == enum_keyword)
+                        use = role::declaration;
+                    else if (i == parameter && i + 1 < tokens.kinds.size() && tokens.kinds[i + 1] == colon) use = role::declaration;
+                    else if (i >= 3 && tokens.kinds[i - 1] == colon && tokens.kinds[i - 2] == identifier && i + 1 < tokens.kinds.size()) {
+                        const auto next = tokens.kinds[i + 1];
+                        if (i - 2 == parameter && (next == close_parenthesis || next == comma)) {
+                            use = role::type_name;
+                            if (next == comma) parameter = i + 2;
+                        } else if (next == equals && (tokens.kinds[i - 3] == var_keyword || tokens.kinds[i - 3] == val_keyword)) {
+                            // A repeated type before its factory adds no call.
+                            // A conversion from an unrelated initializer might.
+                            auto init = i + 2;
+                            if (init < tokens.kinds.size() && tokens.kinds[init] == try_keyword) ++init;
+                            if (init + 1 < tokens.kinds.size() && tokens.kinds[init] == identifier && spelling(init) == spelling(i) && tokens.kinds[init + 1] == dot)
+                                use = role::type_name;
+                        }
+                    } else if (i && tokens.kinds[i - 1] == dot) {
                         use = role::member;
                         if (i + 1 < tokens.kinds.size()) {
                             const auto next = tokens.kinds[i + 1];
-                            if (next == close_parenthesis || next == close_bracket || next == close_brace || next == comma || next == semicolon)
+                            if (next == close_parenthesis || next == close_bracket || next == close_brace || next == comma || next == semicolon || next == return_keyword || next == dot)
                                 use = role::member_value;
                         }
                     }
                     if (i >= 2 && tokens.kinds[i - 2] == close_parenthesis && tokens.kinds[i - 1] == colon &&
                         i + 1 < tokens.kinds.size() && tokens.kinds[i + 1] == less) use = role::result_type;
+                    if (use == role::name && literal_call(i + 1)) use = role::literal_call;
                     result->import_uses->push_back({{tokens.starts[i], tokens.lengths[i]}, use});
                 }
                 if (kind == open_brace) ++depth;

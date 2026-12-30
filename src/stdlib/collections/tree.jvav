@@ -68,8 +68,7 @@ class map<K, V, A = default_allocator<tree_node<K, V>>> : iterable<pair<K, V>>, 
         links[node].count = 1 + left_size + right_size
     }
 
-    // A link or unlink changes every ancestor by exactly one. Walk only
-    // the parent chain, without touching the opposite subtree at each step.
+    // A link or unlink changes every ancestor by exactly one.
     private inline fun resize_path(links: span<tree_node<K, V>>, start: usize, growing: bool) {
         var node = start
         while (node != usize.max_value) {
@@ -162,7 +161,9 @@ class map<K, V, A = default_allocator<tree_node<K, V>>> : iterable<pair<K, V>>, 
         if constexpr ((is_integer<K>() || typeof(K) == typeof(string)) && is_trivially_copyable<V>()) {
             var parent = usize.max_value
             var right = false
-            val found = this.insertion_point(key, parent, right)
+            var trail: usize[16] = {}
+            var depth: usize = 0
+            val found = this.insertion_point(key, parent, right, span<usize>(trail), depth)
             if (found != usize.max_value) return this.nodes[found].value
 
             // A factory can mutate this map. A saved index survives reserve,
@@ -174,7 +175,7 @@ class map<K, V, A = default_allocator<tree_node<K, V>>> : iterable<pair<K, V>>, 
             } else {
                 val index = this.size()
                 this.nodes.push_back(tree_node<K, V>(move key, value, parent, usize.max_value, usize.max_value, true, 1))
-                this.link_leaf(parent, right, index)
+                this.link_leaf(parent, right, index, span<view usize>(trail), depth)
             }
             return value
         } else {
@@ -250,56 +251,73 @@ class map<K, V, A = default_allocator<tree_node<K, V>>> : iterable<pair<K, V>>, 
     fun put(move key: K, move value: V): bool {
         var parent = usize.max_value
         var right = false
-        val found = this.insertion_point(key, parent, right)
+        var trail: usize[16] = {}
+        var depth: usize = 0
+        val found = this.insertion_point(key, parent, right, span<usize>(trail), depth)
         if (found != usize.max_value) {
             this.nodes[found].value = move value
             return false
         }
         val index = this.size()
         this.nodes.push_back(tree_node<K, V>(move key, move value, parent, usize.max_value, usize.max_value, true, 1))
-        this.link_leaf(parent, right, index)
+        this.link_leaf(parent, right, index, span<view usize>(trail), depth)
         return true
     }
 
-    private fun link_leaf(parent: usize, right: bool, index: usize) {
+    private fun link_leaf(parent: usize, right: bool, index: usize, trail: span<view usize>, depth: usize) {
         val links = this.nodes.map_storage()
         // Rotations preserve the in-order endpoints. Update them only
         // after the backing allocation and element construction succeed.
         if (parent == usize.max_value || (!right && parent == this.first)) this.first = index
         if (parent == usize.max_value || (right && parent == this.last)) this.last = index
         this.attach(links, parent, right, index)
-        this.resize_path(links, parent, true)
+        // Reuse the descent only after insertion succeeds. End hints, long
+        // paths and generic keys use the tree's parent links instead.
+        if (depth != 0 && depth <= trail.length) {
+            for (var i: usize = 0; i < depth; i += 1) links[trail[i]].count += 1
+        } else this.resize_path(links, parent, true)
         this.repair_insert(links, index)
     }
 
     // Return the equivalent node or leave parent and right at the vacant link.
     // For monotone integer inserts the endpoint is already the parent.
-    private inline fun insertion_point(view key: K, parent: mut usize, right: mut bool): usize {
+    private inline fun insertion_point(view key: K, parent: mut usize, right: mut bool, trail: span<usize>, depth: mut usize): usize {
         var node = this.root
         if constexpr (is_integer<K>()) {
+            val links = this.nodes.map_storage()
             if (this.size() >= 32) {
-                val lower = key < this.nodes[this.first].key
-                val upper = this.nodes[this.last].key < key
+                val lower = key < links[this.first].key
+                val upper = links[this.last].key < key
                 if (((lower as int) | (upper as int)) != 0) {
                     parent = lower ? this.first : this.last
                     right = upper
                     return usize.max_value
                 }
             }
-        }
-        while (node != usize.max_value) {
-            parent = node
-            var equal = false
-            if constexpr (typeof(K) == typeof(string)) {
-                val cmp = compare_key(key, this.nodes[node].key)
-                right = cmp > 0
-                equal = cmp == 0
-            } else {
-                right = collection_less<K>(this.nodes[node].key, key)
-                equal = !right && !collection_less<K>(key, this.nodes[node].key)
+            while (node != usize.max_value) {
+                val current = links[node].key
+                if (current == key) return node
+                if (depth < trail.length) trail[depth] = node
+                depth += 1
+                parent = node
+                right = current < key
+                node = right ? links[node].right : links[node].left
             }
-            if (equal) return node
-            node = right ? this.nodes[node].right : this.nodes[node].left
+        } else {
+            while (node != usize.max_value) {
+                parent = node
+                var equal = false
+                if constexpr (typeof(K) == typeof(string)) {
+                    val cmp = compare_key(key, this.nodes[node].key)
+                    right = cmp > 0
+                    equal = cmp == 0
+                } else {
+                    right = collection_less<K>(this.nodes[node].key, key)
+                    equal = !right && !collection_less<K>(key, this.nodes[node].key)
+                }
+                if (equal) return node
+                node = right ? this.nodes[node].right : this.nodes[node].left
+            }
         }
         return usize.max_value
     }

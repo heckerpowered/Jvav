@@ -1,0 +1,303 @@
+import std.collections
+
+// Widths are in bits. Preserve the base-2^30 representation used by
+// literals and round only at the boundary of each typed operation.
+private fun magnitude.part(i: usize): usize = i < this.limbs.size() ? this.limbs[i] : 0
+
+private fun magnitude.truncate(width: usize) {
+    val count = (width + 29) / 30
+    while (this.limbs.size() > count) discard this.limbs.pop_back()
+    if (width % 30 != 0 && this.limbs.size() == count) this.limbs[count - 1] &= ((1 as usize) << (width % 30)) - 1
+    while (!this.limbs.empty() && this.limbs[this.limbs.size() - 1] == 0) discard this.limbs.pop_back()
+}
+
+fun magnitude.with_width(width: usize): magnitude {
+    val result = magnitude()
+    for (var i: usize = 0; i < this.limbs.size() && i * 30 < width; i += 1) result.limbs.push_back(this.limbs[i])
+    result.truncate(width)
+    return result
+}
+
+private fun magnitude.set_bit(index: usize) {
+    while (this.limbs.size() <= index / 30) this.limbs.push_back(0)
+    this.limbs[index / 30] |= (1 as usize) << (index % 30)
+}
+
+private fun magnitude.inverted(width: usize): magnitude {
+    val result = magnitude()
+    for (var i: usize = 0; i * 30 < width; i += 1) result.limbs.push_back(this.part(i) ^ 0x3fffffff)
+    result.truncate(width)
+    return result
+}
+
+private fun magnitude.negated(width: usize): magnitude {
+    val result = this.inverted(width)
+    result.multiply(1, 1)
+    result.truncate(width)
+    return result
+}
+
+private fun magnitude.left_shift(count: usize): magnitude {
+    val result = magnitude()
+    if (this.limbs.empty()) return result
+    for (var i: usize = 0; i < count / 30; i += 1) result.limbs.push_back(0)
+    var carry: usize = 0
+    for (part in this.limbs) {
+        val n = (part << (count % 30)) | carry
+        result.limbs.push_back(n & 0x3fffffff)
+        carry = n >> 30
+    }
+    if (carry != 0) result.limbs.push_back(carry)
+    return result
+}
+
+private fun magnitude.right_shift(count: usize): magnitude {
+    val result = magnitude()
+    val shift = count % 30
+    for (var i = count / 30; i < this.limbs.size(); i += 1) {
+        val n = (this.limbs[i] >> shift) | (this.part(i + 1) << (30 - shift))
+        result.limbs.push_back(n & 0x3fffffff)
+    }
+    if (!result.limbs.empty() && result.limbs[result.limbs.size() - 1] == 0) discard result.limbs.pop_back()
+    return result
+}
+
+fun magnitude.product(other: magnitude, width: usize): magnitude {
+    val result = magnitude()
+    val size = (width + 29) / 30
+    for (var i: usize = 0; i < this.limbs.size() && i < size; i += 1) {
+        val factor = this.limbs[i]
+        if (factor == 0) continue
+        var carry: usize = 0
+        for (var j: usize = 0; i + j < size && (j < other.limbs.size() || carry != 0); j += 1) {
+            while (result.limbs.size() <= i + j) result.limbs.push_back(0)
+            val n = result.limbs[i + j] + factor * other.part(j) + carry
+            result.limbs[i + j] = n & 0x3fffffff
+            carry = n >> 30
+        }
+    }
+    result.truncate(width)
+    return result
+}
+
+fun magnitude.quotient_or_remainder(divisor: magnitude, remainder: bool): magnitude {
+    val quotient = magnitude()
+    val dividend = this.with_width(this.bit_width())
+    val bits = divisor.bit_width()
+    while (dividend.at_least(divisor)) {
+        var shift = dividend.bit_width() - bits
+        var multiple = divisor.left_shift(shift)
+        if (!dividend.at_least(multiple)) {
+            shift -= 1
+            multiple = divisor.left_shift(shift)
+        }
+        dividend.subtract(multiple)
+        quotient.set_bit(shift)
+    }
+    return remainder ? dividend : quotient
+}
+
+private fun magnitude.modulo(width: usize): usize {
+    var result: usize = 0
+    var i = this.limbs.size()
+    while (i > 0) {
+        i -= 1
+        result = ((result << 30) | this.limbs[i]) % width
+    }
+    return result
+}
+
+private fun magnitude.negative(t: string): bool = signed_integer(t) && this.bit_width() == integer_bits(t) as usize
+
+private fun magnitude.resized(source: string, width: usize): magnitude {
+    if (width <= integer_bits(source) as usize || !this.negative(source)) return this.with_width(width)
+    return this.inverted(integer_bits(source) as usize).inverted(width)
+}
+
+private fun expression.integer_value_bits(): magnitude {
+    val source = this.constant_type()
+    val width = integer_bits(source) as usize
+    if (this.wide.has_value) return this.wide!!.with_width(width)
+    val value = magnitude()
+    value.assign_word(this.constant)
+    value.truncate(width)
+    return value
+}
+
+private fun magnitude.as_constant(site: token, target: string): expression {
+    val result = expression(site, expression_form.literal)
+    result.result_type = target
+    result.folded = true
+    val width = integer_bits(target)
+    this.truncate(width as usize)
+    if (width > 64) result.wide = this
+    result.constant = (this.part(0) | (this.part(1) << 30) | (this.part(2) << 60)) as uint64
+    return result
+}
+
+// Convert a compile-time wide integer using the same two's-complement
+// truncation and sign extension as the runtime emitters.
+fun expression.integer_conversion(target: string, exact: bool): expression? {
+    val source = this.constant_type()
+    val input = this.integer_value_bits()
+    val width = integer_bits(target) as usize
+    val converted = input.resized(source, width)
+    if (exact) {
+        if (input.negative(source) != converted.negative(target)) return null
+        val original = converted.resized(target, integer_bits(source) as usize)
+        if (!input.at_least(original) || !original.at_least(input)) return null
+    }
+    return converted.as_constant(this.anchor, target)
+}
+
+private fun expression.to_wide_float(target: string, exact: bool): expression? {
+    val source = this.constant_type()
+    val bits = this.integer_value_bits()
+    val negative = bits.negative(source)
+    val absolute = negative ? bits.negated(integer_bits(source) as usize) : bits
+    val repr = binary_float(target == "float")
+    val size = absolute.bit_width()
+    val output = expression(this.anchor, expression_form.literal)
+    output.folded = true
+    output.result_type = target
+    if (size > (repr.bias + 1) as usize) {
+        if (exact) return null
+        output.constant = repr.infinity | (negative ? repr.sign : 0)
+        return output
+    }
+    val precision = (repr.fraction_bits + 1) as usize
+    if (exact && size > precision && !absolute.with_width(size - precision).limbs.empty()) return null
+    val value = decimal_literal()
+    value.numerator.add(absolute)
+    value.denominator.assign_word(1)
+    output.constant = repr.round(value, 0, negative)
+    return output
+}
+
+private fun expression.from_wide_float(target: string, exact: bool): expression? {
+    val repr = binary_float(this.constant_type() == "float")
+    val width = integer_bits(target) as usize
+    val negative = (this.constant & repr.sign) != 0
+    val absolute = this.constant & ~repr.sign
+    if (absolute == 0) return magnitude().as_constant(this.anchor, target)
+    if (absolute > repr.infinity || (negative && !signed_integer(target))) {
+        if (exact) return null
+        return magnitude().as_constant(this.anchor, target)
+    }
+    val scale = repr.scale(this.constant)
+    val significand = magnitude()
+    significand.assign_word(repr.significand(this.constant))
+    if (scale < 0 && exact && !significand.with_width((-scale) as usize).limbs.empty()) return null
+    var n = scale < 0 ? significand.right_shift((-scale) as usize) : significand.left_shift(scale as usize)
+    val limit = magnitude()
+    limit.set_bit(signed_integer(target) ? width - 1 : width)
+    if (!negative) {
+        val one = magnitude()
+        one.assign_word(1)
+        limit.subtract(one)
+    }
+    if (absolute == repr.infinity || !limit.at_least(n)) {
+        if (exact) return null
+        n = limit
+    }
+    if (negative) n = n.negated(width)
+    return n.as_constant(this.anchor, target)
+}
+
+fun expression.convert_wide_number(target: string, exact: bool = false): expression? {
+    if (floating_type(target)) return this.to_wide_float(target, exact)
+    if (floating_type(this.constant_type())) return this.from_wide_float(target, exact)
+    return this.integer_conversion(target, exact)
+}
+
+private fun expression.wide_operand(width: usize): magnitude {
+    val bits = this.integer_value_bits()
+    return bits.resized(this.constant_type(), width)
+}
+
+private fun expression.wide_binary(left: expression, right: expression): expression? {
+    val op = this.anchor.kind
+    val t = left.result_type
+    val width = integer_bits(t) as usize
+    if (width == 0 || !integer_type(right.result_type)) return null
+    val a = left.wide_operand(width)
+    val negative = a.negative(t)
+    if (op == token_kind.shift_left || op == token_kind.shift_right) {
+        val amount = right.integer_value_bits()
+        val count_type = right.constant_type()
+        var count = amount.modulo(width)
+        if (amount.negative(count_type)) count = (width - amount.negated(integer_bits(count_type) as usize).modulo(width)) % width
+        if (op == token_kind.shift_left) return a.left_shift(count).as_constant(this.anchor, t)
+        if (negative) return a.inverted(width).right_shift(count).inverted(width).as_constant(this.anchor, t)
+        return a.right_shift(count).as_constant(this.anchor, t)
+    }
+    val b = right.wide_operand(width)
+    val other_negative = b.negative(t)
+    if (this.constant_type() == "bool") {
+        val less = negative != other_negative ? negative : !a.at_least(b)
+        val equal = negative == other_negative && !less && b.at_least(a)
+        if (op == token_kind.double_equals) return boolean_value(this.anchor, equal)
+        if (op == token_kind.bang_equals) return boolean_value(this.anchor, !equal)
+        if (op == token_kind.less) return boolean_value(this.anchor, less)
+        if (op == token_kind.less_equals) return boolean_value(this.anchor, less || equal)
+        if (op == token_kind.greater) return boolean_value(this.anchor, !less && !equal)
+        if (op == token_kind.greater_equals) return boolean_value(this.anchor, !less)
+        return null
+    }
+    if (op == token_kind.plus || op == token_kind.minus) {
+        a.add(op == token_kind.plus ? b : b.negated(width))
+        return a.as_constant(this.anchor, t)
+    }
+    if (op == token_kind.star) return a.product(b, width).as_constant(this.anchor, t)
+    if (op == token_kind.slash || op == token_kind.percent) {
+        if (b.limbs.empty()) return null
+        val numerator = negative ? a.negated(width) : a
+        val divisor = other_negative ? b.negated(width) : b
+        val remainder = op == token_kind.percent
+        val answer = numerator.quotient_or_remainder(divisor, remainder)
+        val negate = remainder ? negative : negative != other_negative
+        return (negate ? answer.negated(width) : answer).as_constant(this.anchor, t)
+    }
+    val result = magnitude()
+    for (var i: usize = 0; i < a.limbs.size() || i < b.limbs.size(); i += 1) {
+        if (op == token_kind.ampersand) result.limbs.push_back(a.part(i) & b.part(i))
+        else if (op == token_kind.pipe) result.limbs.push_back(a.part(i) | b.part(i))
+        else if (op == token_kind.hat) result.limbs.push_back(a.part(i) ^ b.part(i))
+        else return null
+    }
+    return result.as_constant(this.anchor, t)
+}
+
+fun expression.fold_wide_integer(): bool {
+    val form = this.form
+    val t = this.constant_type()
+    val width = integer_bits(t) as usize
+    if (this.binding == reference_kind.intrinsic && this.text == "limit") {
+        val sign = magnitude()
+        if (signed_integer(t)) sign.set_bit(width - 1)
+        this.wide = this.symbol == 1 ? sign.inverted(width) : sign
+        return true
+    }
+    if (form is expression_form.literal) return this.wide.has_value
+    var result: expression? = null
+    if (form is expression_form.conversion) {
+        if (this.checked || !numeric_type(t) || !numeric_type(form.input.constant_type()) || !form.input.fold_constant()) return false
+        result = form.input.convert_wide_number(t)
+    } else if (form is expression_form.binary) {
+        if (!form.left.fold_constant() || !form.right.fold_constant()) return false
+        result = this.wide_binary(form.left, form.right)
+    } else if (form is expression_form.unary) {
+        if (!form.operand.fold_constant()) return false
+        val bits = form.operand.wide_operand(width)
+        if (this.anchor.kind == token_kind.minus) result = bits.negated(width).as_constant(this.anchor, t)
+        if (this.anchor.kind == token_kind.tilde) result = bits.inverted(width).as_constant(this.anchor, t)
+        if (this.anchor.kind == token_kind.plus) result = bits.as_constant(this.anchor, t)
+    } else if (form is expression_form.conditional) {
+        if (!form.condition.fold_constant()) return false
+        val chosen = form.condition.constant == 0 ? form.no : form.yes
+        if (chosen.fold_constant()) result = chosen.convert_wide_number(t)
+    }
+    if (!result.has_value) return false
+    discard this.copy_constant(result!!)
+    return true
+}

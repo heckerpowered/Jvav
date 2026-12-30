@@ -1,0 +1,3 @@
+class Box(var n: int)
+struct Wrapper(val b: Box) { val n at b.n }
+fun main(): int = 42

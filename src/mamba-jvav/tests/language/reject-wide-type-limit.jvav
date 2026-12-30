@@ -1,0 +1,3 @@
+using Word = bitint(65)
+
+fun bound(): Word = Word.max_value

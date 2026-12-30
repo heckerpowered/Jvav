@@ -1,0 +1,9 @@
+class Store<T>(val value: T) {
+    fun create(factory: () -> T): T = factory()
+}
+
+fun main(): int {
+    val unused = Store<string>("hello")
+    if (unused.value.size() != 5) return 1
+    return Store<int>(0).create { 42 }
+}

@@ -1,0 +1,9 @@
+import std.math
+import std.time
+
+fun main(): int {
+    constexpr val root = isqrt(uint64.max_value)
+    constexpr val timeout = seconds(5) + milliseconds(500)
+    if (root != 4294967295 || timeout.nanoseconds != 5500000000) return 1
+    return 42
+}

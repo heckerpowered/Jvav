@@ -1,0 +1,8 @@
+using Word = ubitint(128)
+
+fun main(): int {
+    var data: Word[] = {0xffffffffffffffff, 1}
+    data[0] += data[1]
+    if (data[0] != 0x10000000000000000 || data[1] != 1) return 1
+    return 42
+}

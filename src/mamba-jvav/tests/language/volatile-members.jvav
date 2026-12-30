@@ -1,0 +1,18 @@
+struct Pair(var a: int, var b: int[2])
+
+unsafe fun adjust(p: volatile Pair*) {
+    unsafe {
+        p.a += 1
+        p.b[0] += 2
+        p[0].b[1] += 3
+    }
+}
+
+unsafe fun read(p: view volatile Pair*): int {
+    unsafe { return p.a + p.b[0] + p[0].b[1] }
+}
+
+fun main(): int {
+    var item = Pair(10, {12, 14})
+    unsafe { adjust(&item); return read(&item) }
+}

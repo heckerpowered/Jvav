@@ -1,0 +1,2 @@
+fun locate(name: string_view): usize = __link_address(name)
+fun main(): int = locate("puts") != 0 ? 42 : 1

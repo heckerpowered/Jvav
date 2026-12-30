@@ -1,0 +1,3 @@
+class Entry(val name: string, val value: string)
+fun invalid(item: Entry): bool = item.name.size() < 2 || item.value[1] != ':'
+fun main(): int = 42

@@ -1,0 +1,102 @@
+fun proof_state.merge(test: proof_test, yes: proof_state, no: proof_state) {
+    if (yes.locals.has_value || no.locals.has_value) {
+        for (var i: usize = 0; i < this.run.symbol.locals.size(); i += 1) {
+            val local = this.run.symbol.locals[i]
+            if (!local.writable || !integer_type(local.value_type)) continue
+            this.write(i, proof_choice(test, yes.read(i, local.value_type), no.read(i, local.value_type)))
+        }
+    }
+}
+
+// An exception can take the handler edge after any prefix of the body.
+// Preserve facts about immutable inputs and forget mutable storage.
+fun proof_state.forget_writes() {
+    for (var i: usize = 0; i < this.run.symbol.locals.size(); i += 1) {
+        val local = this.run.symbol.locals[i]
+        if (integer_type(local.value_type) && (local.writable || local.indirect || local.exposed_to_writes)) this.write(i, proof_domain(local.value_type))
+    }
+}
+
+fun proof_state.join_locals(other: proof_state) {
+    for (var i: usize = 0; i < this.run.symbol.locals.size(); i += 1) {
+        val local = this.run.symbol.locals[i]
+        if (!integer_type(local.value_type) || (!local.writable && !local.indirect && !local.exposed_to_writes)) continue
+        val a = this.read(i, local.value_type)
+        val b = other.read(i, local.value_type)
+        if (!a.same(b)) this.write(i, proof_value(proof_min(a.low, b.low), proof_max(a.high, b.high)))
+    }
+}
+
+// True means that execution may reach the next statement.
+fun proof_state.execute(node: statement): bool {
+    if (this.run.query.remaining <= 0) return true
+    this.run.query.remaining -= 1
+    if (node.expansion.has_value) return this.execute(node.expansion!!)
+    val form = node.form
+    if (form is statement_form.block) {
+        for (child in form.statements) if (!this.execute(child)) return false
+        return true
+    }
+    if (form is statement_form.variable) {
+        val value = this.evaluate(form.initializer)
+        this.write(node.local_slot, value)
+        return true
+    }
+    if (form is statement_form.bytecode) {
+        for (id in form.first.writes) {
+            val t = this.run.symbol.locals[id].value_type
+            if (integer_type(t)) this.write(id, proof_domain(t))
+        }
+        return true
+    }
+    if (form is statement_form.evaluate) {
+        discard this.evaluate(form.value)
+        return true
+    }
+    if (form is statement_form.raise) { discard this.evaluate(form.value); return false }
+    if (form is statement_form.attempt) {
+        this.run.has_handlers = true
+        val handler_entry = this.fork()
+        handler_entry.forget_writes()
+        val body = this.fork()
+        var next = body.execute(form.body)
+        if (next) this.locals = body.locals
+        for (handler in form.handlers) {
+            val path = handler_entry.fork()
+            if (handler.head.guard.has_value) path.assume(handler.head.guard!!, true)
+            if (!path.execute(handler.body)) continue
+            if (next) this.join_locals(path)
+            else this.locals = path.locals
+            next = true
+        }
+        return next
+    }
+    if (form is statement_form.return_statement) {
+        val result = form.result
+        val value = result.has_value ? this.evaluate(result!!, true) : proof_domain(this.run.symbol.body_type)
+        this.finish(node.anchor, value)
+        return false
+    }
+    if (form is statement_form.branch) {
+        val test = this.test(form.condition)
+        val alternative = form.no
+        if (proof_order(this.facts).proves(test)) return this.execute(form.yes)
+        if (proof_order(this.facts).proves(test.negated())) return !alternative.has_value || this.execute(alternative!!)
+        val yes = this.fork()
+        val no = this.fork()
+        yes.learn(test)
+        no.learn(test.negated())
+        val then_next = yes.execute(form.yes)
+        val else_next = !alternative.has_value || no.execute(alternative!!)
+        if (then_next && else_next) this.merge(test, yes, no)
+        else if (then_next || else_next) {
+            val active = then_next ? yes : no
+            this.locals = active.locals
+            this.facts = active.facts
+        }
+        return then_next || else_next
+    }
+    if (this.counted_loop(node)) return true
+    this.run.incomplete = true
+    return true
+}

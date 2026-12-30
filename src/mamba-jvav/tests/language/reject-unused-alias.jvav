@@ -1,0 +1,3 @@
+import std.type_traits
+using Invalid = make_signed<float>
+fun main(): int = 42

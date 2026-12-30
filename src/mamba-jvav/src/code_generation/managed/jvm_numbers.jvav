@@ -1,0 +1,137 @@
+fun vm_comparison(op: token_kind): usize = match (op) {
+    token_kind.double_equals -> 0
+    token_kind.bang_equals -> 1
+    token_kind.less -> 2
+    token_kind.greater_equals -> 3
+    token_kind.greater -> 4
+    else -> 5
+}
+
+private fun jvm_body.compare(op: token_kind, t: string) {
+    var base: usize = 0x99
+    if (floating_type(t)) {
+        // Ordered predicates must be false for NaN. Select the result of
+        // fcmp/dcmp on unordered operands before testing it against zero.
+        val greater = op == token_kind.less || op == token_kind.less_equals
+        this.out.u8((t == "float" ? 0x95 : 0x97) as usize + (greater ? 1 : 0) as usize)
+    } else if (vm_unsigned(t)) {
+        val wide = vm_wide(t)
+        this.operand(0xb8, this.pool.member(wide ? "java/lang/Long" : "java/lang/Integer", "compareUnsigned", wide ? "(JJ)I" : "(II)I"))
+    } else if (vm_wide(t)) this.out.u8(0x94)
+    else base = vm_reference(t) ? 0xa5 : 0x9f
+    this.operand(base + vm_comparison(op), 7)
+    this.out.u8(3)
+    this.operand(0xa7, 4)
+    this.out.u8(4)
+}
+
+fun jvm_body.binary(op: token_kind, t: string) {
+    if (t == "string") {
+        if (op == token_kind.plus) this.operand(0xb6, this.pool.member("java/lang/String", "concat", "(Ljava/lang/String;)Ljava/lang/String;"))
+        else {
+            this.operand(0xb6, this.pool.member("java/lang/String", "equals", "(Ljava/lang/Object;)Z"))
+            if (op == token_kind.bang_equals) {
+                this.out.u8(4)
+                this.out.u8(0x82)
+            }
+        }
+        return
+    }
+    if (integer_comparison(op)) {
+        this.compare(op, t)
+        return
+    }
+    val kind = jvm_kind(t)
+    if ((op == token_kind.slash || op == token_kind.percent) && vm_unsigned(t)) {
+        val name = op == token_kind.slash ? "divideUnsigned" : "remainderUnsigned"
+        this.operand(0xb8, this.pool.member(kind == 1 ? "java/lang/Long" : "java/lang/Integer", name, kind == 1 ? "(JJ)J" : "(II)I"))
+    } else {
+        val opcode: usize = match (op) {
+            token_kind.plus -> 0x60
+            token_kind.minus -> 0x64
+            token_kind.star -> 0x68
+            token_kind.slash -> 0x6c
+            token_kind.percent -> 0x70
+            token_kind.shift_left -> 0x78
+            token_kind.shift_right -> vm_unsigned(t) ? 0x7c : 0x7a
+            token_kind.ampersand -> 0x7e
+            token_kind.pipe -> 0x80
+            token_kind.hat -> 0x82
+            else -> 0
+        }
+        if (opcode == 0) throw vm_error.unsupported
+        this.out.u8(opcode + kind)
+    }
+    this.normalize(t)
+}
+
+private fun jvm_body.unsigned_to_real(to: string) {
+    val negative = this.branches.label()
+    val done = this.branches.label()
+    val conversion: usize = to == "float" ? 0x89 : 0x8a
+    this.out.u8(0x5c)
+    this.out.u8(9)
+    this.out.u8(0x94)
+    this.operand(0x9c, 8)
+    this.jump(negative)
+    this.out.u8(conversion)
+    this.jump(done)
+    this.branches.mark(negative)
+    // Keep a sticky low bit across the shift so rounding occurs just once.
+    this.out.u8(0x5c)
+    this.out.u8(4)
+    this.out.u8(0x7d)
+    this.out.u8(0x5e)
+    this.out.u8(0x58)
+    this.out.u8(10)
+    this.out.u8(0x7f)
+    this.out.u8(0x81)
+    this.out.u8(conversion)
+    this.out.u8(to == "float" ? 0x59 : 0x5c)
+    this.out.u8(to == "float" ? 0x62 : 0x63)
+    this.branches.mark(done)
+}
+
+private fun jvm_body.real_to_unsigned(from: string) {
+    val wide = from == "double"
+    val high = this.branches.label()
+    val done = this.branches.label()
+    val pivot: usize = wide ? 0x43e0000000000000 : 0x5f000000
+    this.out.u8(wide ? 0x5c : 0x59)
+    this.number(from, pivot)
+    this.out.u8(wide ? 0x97 : 0x95)
+    this.operand(0x9b, 8)
+    this.jump(high)
+    this.out.u8(wide ? 0x8f : 0x8c)
+    this.jump(done)
+    this.branches.mark(high)
+    this.number(from, pivot)
+    this.out.u8(wide ? 0x67 : 0x66)
+    this.out.u8(wide ? 0x8f : 0x8c)
+    this.number("uint64", 0x8000000000000000)
+    this.out.u8(0x83)
+    this.branches.mark(done)
+}
+
+fun jvm_body.convert(from: string, to: string) {
+    val a = jvm_kind(from)
+    val b = jvm_kind(to)
+    if (a == 0 && b != 0) {
+        if (vm_unsigned(from) && integer_bits(from) == 32) {
+            this.operand(0xb8, this.pool.member("java/lang/Integer", "toUnsignedLong", "(I)J"))
+            if (b > 1) this.out.u8(b == 2 ? 0x89 : 0x8a)
+        } else this.out.u8(0x84 + b)
+    } else if (a == 1 && b != 1) {
+        if (b == 0) this.out.u8(0x88)
+        else if (vm_unsigned(from) && integer_bits(from) == 64) this.unsigned_to_real(to)
+        else this.out.u8(b == 2 ? 0x89 : 0x8a)
+    } else if (a > 1 && b != a) {
+        if (b >= 2) this.out.u8(b == 2 ? 0x90 : 0x8d)
+        else if (vm_unsigned(to) && integer_bits(to) == 64) this.real_to_unsigned(from)
+        else if (b == 1 || (vm_unsigned(to) && integer_bits(to) == 32)) {
+            this.out.u8(a == 2 ? 0x8c : 0x8f)
+            if (b == 0) this.out.u8(0x88)
+        } else this.out.u8(a == 2 ? 0x8b : 0x8e)
+    }
+    this.normalize(to)
+}

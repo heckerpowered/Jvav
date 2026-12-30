@@ -1,32 +1,66 @@
+import std.collections
 import std.text
 
-// System headers are described by the generated declarations shipped with
-// the target sysroot. Only a header name can select one of those modules.
 fun parser.c_header() {
     discard this.take()
     val site = this.take()
     val text = site.text(this.input.source.text)
-    if (!text.starts_with("\"") || !text.ends_with(".h\"") || text.size() < 5) this.fail("expected a C system header")
-    val path = string(text.slice(1, text.size() - 3))
-    var leaf = ""
-    var start: usize = 0
-    for (var i: usize = 0; i < path.size(); i += 1) {
-        val c = path[i]
-        if (c == '/') {
-            if (i == start) this.fail("expected a header name")
-            leaf += string(path.slice(start, i)) + "."
-            start = i + 1
-        } else if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) {
-            this.fail("expected a header from the target sysroot")
+    if (!text.starts_with("\"") || text.size() <= 2 || text.contains("\\") || text.contains("\0")) this.fail("expected a C header path")
+    val name = string(text.slice(1, text.size() - 1))
+    if (name.starts_with("-") || name.starts_with("@")) this.fail("expected a C header path")
+    if (this.word("link") && !this.line_break()) {
+        discard this.take()
+        discard this.native_import(false)
+    }
+    val source = this.input.source
+    for (header in source.c_headers) if (name == header) return
+    if (source.c_headers.empty()) {
+        source.imports.push_back("C")
+        source.import_sites.push_back(site.span)
+    }
+    source.c_headers.push_back(name)
+}
+
+fun parser.host_header() {
+    val source = this.input.source
+    val cpp = this.word("cpp")
+    discard this.take()
+    val site = this.take()
+    var name = ""
+    if (site.kind == token_kind.less) {
+        val start = site.span.offset
+        while (this.kind != token_kind.greater && this.kind != token_kind.end_of_file) discard this.take()
+        val end = this.expect(token_kind.greater, "expected '>' after header name")
+        name = string(source.text.slice(start, end.span.offset + 1))
+    } else name = string(site.text(source.text))
+    if (name.size() <= 2 || name.contains("\n") || name.contains("\r") || name.contains("\\") || name.contains("\0")) this.fail("expected a header name")
+    val path = string(name.slice(1, name.size() - 1))
+    if (path.contains("\"") || path.contains("<") || path.contains(">") || path.starts_with("@") || path.starts_with("-")) this.fail("invalid header name")
+    val headers = cpp ? source.cpp_headers : source.objc_headers
+    for (header in headers) if (header == name) return
+    if (headers.empty()) {
+        source.imports.push_back(cpp ? "cpp" : "objc")
+        source.import_sites.push_back(site.span)
+    }
+    headers.push_back(name)
+}
+
+fun token_stream.collect_header_uses() {
+    val source = this.source
+    for (var i: usize = 0; i < this.tokens.size(); i += 1) {
+        val item = this.tokens[i]
+        if (item.kind != token_kind.identifier) continue
+        val name = string(item.text(source.text))
+        source.header_names.push_back(name)
+        if (source.cpp_headers.empty() || i + 1 >= this.tokens.size() || this.tokens[i + 1].kind != token_kind.less) continue
+        var count: usize = 1
+        for (var k = i + 2; k < this.tokens.size(); k += 1) {
+            val next = this.tokens[k].kind
+            if (next == token_kind.comma) count += 1
+            else if (next == token_kind.greater) {
+                source.header_arities[name] = count
+                break
+            } else if (next != token_kind.identifier) break
         }
     }
-    if (start == path.size()) this.fail("expected a header name")
-    leaf += string(path.slice(start, path.size()))
-    val darwin = host_darwin() && (leaf.starts_with("mach.") || leaf == "sys.event" || leaf == "objc")
-    val module = (darwin ? "std.system.darwin." : "std.system.posix.") + leaf
-    val source = this.input.source
-    for (name in source.c_headers) if (name == module) return
-    source.c_headers.push_back(module)
-    source.imports.push_back(module)
-    source.import_sites.push_back(site.span)
 }

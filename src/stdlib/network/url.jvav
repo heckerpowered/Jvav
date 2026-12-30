@@ -12,7 +12,23 @@ import std.network.hostname
 
 using url = http_url
 
-fun format_url(base: http_url): string = (base.secure ? "https://" : "http://") + base.authority + base.target
+fun format_url(base: http_url): string {
+    val prefix = base.secure ? "https://" : "http://"
+    val scheme = prefix.as_bytes()
+    val authority = base.authority.as_bytes()
+    val target = base.target.as_bytes()
+    if (authority.length > usize.max_value - scheme.length) string_size_overflow()
+    val offset = scheme.length + authority.length
+    if (target.length > usize.max_value - offset) string_size_overflow()
+    var result = ""
+    unsafe {
+        val data = allocate_string_storage(offset + target.length, &result)
+        copy_string_fragment(data, scheme.data, scheme.length)
+        copy_string_fragment(data + scheme.length, authority.data, authority.length)
+        copy_string_fragment(data + offset, target.data, target.length)
+    }
+    return result
+}
 
 private inline fun unreserved(b: char8): bool = is_alnum(b as int) || b == '-' || b == '.' || b == '_' || b == '~'
 
@@ -167,7 +183,10 @@ fun url_authority(host: string, port: int, default_port: int): string {
 
 fun address_authority(address: ip_address, port: int, default_port: int): string {
     val host = address.to_string()
-    return url_authority(address.is_ipv6() ? "[" + host + "]" : host, port, default_port)
+    if (!address.is_ipv6()) return url_authority(host, port, default_port)
+    if (port < 1 || port > 65535) throw network_error.invalid_port
+    if (port == default_port) return format("[", host, "]")
+    return format("[", host, "]:", port)
 }
 
 fun append_segment(base: http_url, part: string_view): http_url {

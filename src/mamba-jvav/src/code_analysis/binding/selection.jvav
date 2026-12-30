@@ -26,24 +26,82 @@ private fun binder.match_slots(t: string, arm: match_arm, item: variant_symbol, 
     }
 }
 
+// Keys use the converted value, so e.g. a folded sum and its literal
+// result identify the same label. NaNs never match, and both zeros do.
+private fun expression.match_key(): string? {
+    if (this.range_end.has_value) return null
+    if (this.binding == reference_kind.variant) return format(this.symbol)
+    val t = this.result_type
+    if (integer_type(t) && this.wide.has_value) return this.wide!!.decimal()
+    if (!this.fold_constant()) return null
+    if (text_type(t)) return this.text
+    if (t == "bool") return this.constant == 0 ? "false" : "true"
+    if (integer_type(t)) return format(this.numeric_constant(t))
+    if (floating_type(t)) {
+        val repr = binary_float(t == "float")
+        val bits = this.numeric_constant(t)
+        if ((bits & ~repr.sign) > repr.infinity) return null
+        return (bits & ~repr.sign) == 0 ? "0" : format(bits)
+    }
+    return null
+}
+
+// An unguarded label covers later arms. A guarded label excludes repeats
+// only in that same arm, since its guard may fail at run time.
+class match_coverage {
+    val labels = hash_map<string, usize>()
+    var arm_index: usize = 0
+    var guarded = false
+
+    fun add(key: string): bool {
+        if (labels.contains(key) && (labels[key] == 0 || labels[key] == arm_index)) return false
+        labels[key] = guarded ? arm_index : 0
+        return true
+    }
+
+    fun covers(key: string): bool = labels.contains(key) && labels[key] == 0
+}
+
 fun binder.selection(node: expression, subject: expression, arms: vector<match_arm>, otherwise: expression?): string {
     val t = this.bind_expression(subject)
     val record = this.program.record(t)
     val enumeration = record.has_value && record!!.declaration.kind == record_kind.enumeration
-    val seen = vector<bool>()
-    if (enumeration) for (item in record!!.variants) seen.push_back(false)
-    var result = node.expected_type
-    if (node.statement_match) result = "void"
-    var covered: usize = 0
+    val iteration = node.anchor.kind == token_kind.for_keyword
+    // Use the loop slot itself. An anonymous payload bound by match_slots
+    // takes precedence, just as in a standalone match.
+    val element: usize? = iteration ? this.lookup(this.fn.spelling(subject.anchor)) : null
+    val coverage = match_coverage()
+    val values = vector<expression>()
+    val condition_binding = node.anchor.kind == token_kind.if_keyword || node.anchor.kind == token_kind.while_keyword
+    var variant: variant_symbol? = null
+    if (enumeration && record!!.has_payload) {
+        for (item in record!!.variants) {
+            if (this.matches_variant(subject, item)) { variant = item; break }
+        }
+    }
     var all_exit = true
     var exhaustive = false
     val inactive = this.inactive
-    val known = subject.known_boolean()
+    val known = variant.has_value ? format(variant!!.tag) : subject.match_key()
     var selected = false
-    var transferred = false
     for (arm in arms) {
+        coverage.arm_index += 1
+        coverage.guarded = arm.guard.has_value
+        var impossible = known.has_value && !arm.labels.empty()
+        var matches = arm.pattern.has_value && !arm.guard.has_value
         if (exhaustive) this.report(arm.value.anchor, "unreachable match arm")
         val scope = this.visible.size()
+        if (arm.optional_name.has_value) {
+            val name = arm.optional_name!!
+            if (!optional_type(t)) this.report(name, "expected an optional value in the condition binding")
+            val payload = optional_type(t) ? optional_element(t) : "<error>"
+            arm.first_slot = this.symbol.locals.size()
+            val local = local_symbol(this.fn.spelling(name), payload, false)
+            local.pointer_origin = subject.pointer_origin
+            local.extent = subject.extent
+            this.symbol.locals.push_back(local)
+            this.visible.push_back(arm.first_slot)
+        }
         if (arm.pattern.has_value) {
             arm.first_slot = this.symbol.locals.size()
             this.symbol.locals.push_back(local_symbol("", t, false))
@@ -59,17 +117,24 @@ fun binder.selection(node: expression, subject: expression, arms: vector<match_a
                     val high = label.range_end!!
                     this.require_type(high, this.bind_expression(high), t, "the range endpoint")
                 }
+                val key = label.match_key()
+                if (!node.subjectless_match && key.has_value && !coverage.add(key!!)) this.report(label.anchor, "an earlier label already covers this value")
+                if (!key.has_value || !known.has_value || key!! == known!!) impossible = false
+                if (known.has_value && key.has_value && key!! == known!! && !arm.guard.has_value) matches = true
                 continue
             }
             val member = label.form
             if (member is expression_form.member) {
                 val base = this.program.type_name(this.fn.source, this.fn.spelling(member.receiver.anchor))
-                val variant = record!!.variant(this.fn.spelling(label.anchor))
-                if (variant.has_value && (base == t || t.starts_with(base + "<"))) {
-                    val item = variant!!
+                val member_case = record!!.variant(this.fn.spelling(label.anchor))
+                if (member_case.has_value && (base == t || t.starts_with(base + "<"))) {
+                    val item = member_case!!
                     val tag = item.tag
-                    if (seen[tag]) this.report(label.anchor, "duplicate match label")
-                    else if (!arm.guard.has_value) { seen[tag] = true; covered += 1 }
+                    if (variant.has_value && variant!!.tag != tag) this.report(label.anchor, "expected a case of the matched variant")
+                    if (!coverage.add(format(tag))) this.report(label.anchor, "an earlier label already covers this value")
+                    if (!known.has_value || known!! == format(tag)) impossible = false
+                    if (known.has_value && known!! == format(tag) && !arm.guard.has_value) matches = true
+                    label.result_type = t
                     label.symbol = tag
                     label.binding = reference_kind.variant
                     if (arm.labels.size() == 1 && record!!.has_payload) {
@@ -85,43 +150,59 @@ fun binder.selection(node: expression, subject: expression, arms: vector<match_a
             }
             this.report(label.anchor, "expected a member of '" + t + "'")
         }
+        if (element.has_value && !arm.pattern.has_value && arm.bindings.empty()) this.symbol.locals[element!!].iteration_it = true
         if (arm.guard.has_value) this.condition(arm.guard!!, "the match guard")
-        var impossible = known >= 0
-        var matches = false
-        for (label in arm.labels) {
-            val value = label.known_boolean()
-            if (value < 0 || value == known) impossible = false
-            if (value >= 0 && value == known && !arm.guard.has_value) matches = true
-        }
         this.inactive = inactive || selected || impossible
-        val actual = this.bind_expression(arm.value)
-        if (matches && !selected) {
-            selected = true
-            transferred = arm.value.terminates
-        }
+        arm.value.expected_type = node.expected_type
+        discard this.bind_expression(arm.value)
+        if (!this.inactive && !arm.value.terminates) all_exit = false
+        if (matches) selected = true
         this.inactive = inactive
-        if (actual != "<never>") all_exit = false
-        if (result.empty() || result == "<never>") result = actual
-        if (!node.statement_match) this.require_type(arm.value, actual, result, "the match arm")
+        if (!node.statement_match) values.push_back(arm.value)
         this.restore_guards(depth)
         this.restore_scope(scope)
     }
     if (otherwise.has_value) {
+        if (element.has_value) this.symbol.locals[element!!].iteration_it = true
         if (exhaustive) this.report(otherwise!!.anchor, "unreachable match arm")
         val value = otherwise!!
+        if (selected && !inactive && !this.probing && this.constant_depth == 0 && this.expanding == 0 && !condition_binding) {
+            if (node.statement_match) {
+                val fallback = value.form
+                if (fallback is expression_form.block_value) discard this.warn_unreachable(fallback.body)
+            } else this.fn.source.warn(value.span, "unreachable code")
+        }
         this.inactive = inactive || selected
-        val actual = this.bind_expression(value)
+        value.expected_type = node.expected_type
+        discard this.bind_expression(value)
+        if (!this.inactive && !value.terminates) all_exit = false
         this.inactive = inactive
-        if (actual != "<never>") all_exit = false
-        if (result.empty() || result == "<never>") result = actual
-        if (!node.statement_match) this.require_type(value, actual, result, "the match arm")
-    } else if (!exhaustive && (!enumeration || covered != seen.size())) {
-        all_exit = false
-        if (!node.statement_match) this.report(node.anchor, "non-exhaustive match")
+        if (!node.statement_match) values.push_back(value)
+    } else if (!exhaustive) {
+        if (!iteration && !condition_binding && enumeration) {
+            exhaustive = true
+            for (item in record!!.variants) {
+                if (variant.has_value && variant!!.tag != item.tag) continue
+                if (coverage.covers(format(item.tag))) continue
+                this.report(subject.anchor, "match does not cover '" + t + "." + item.name + "' without a guard")
+                exhaustive = false
+            }
+        } else if (!iteration && !node.subjectless_match && t == "bool") {
+            val yes = coverage.covers("true")
+            val no = coverage.covers("false")
+            if (!no) this.report(subject.anchor, "match does not cover 'false' without a guard")
+            if (!yes) this.report(subject.anchor, "match does not cover 'true' without a guard")
+            exhaustive = yes && no
+        } else if (!node.statement_match) this.report(node.anchor, "a match that returns a value needs a final 'else' arm")
+        if (!exhaustive && !selected) all_exit = false
     }
-    node.terminates = all_exit || (selected && transferred)
+    if (element.has_value) this.symbol.locals[element!!].iteration_it = false
+    node.terminates = all_exit
     if (node.statement_match) return all_exit ? "<never>" : "void"
-    if (result.empty() || result == "void") this.report(node.anchor, "expected a value from match")
+    var result = node.expected_type
+    if (result.empty() || result == "void") result = this.common_result(values)
+    if (values.empty() || result == "void") this.report(node.anchor, "expected a value from match")
+    for (value in values) this.require_type(value, value.result_type, result, "the match arm")
     node.symbol = this.symbol.locals.size()
     this.symbol.locals.push_back(local_symbol("", result, false))
     return result

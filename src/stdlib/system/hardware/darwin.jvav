@@ -1,0 +1,89 @@
+// jvav:target darwin
+namespace std.system.hardware.detail
+
+import std.collections
+import std.system.hardware
+import std.system.darwin.mach.mach_host
+import std.system.posix.unistd
+import std.memory
+import std.text.encoding
+
+private fun number(name: view char*): uint64 {
+    var value: uint64 = 0
+    var size: usize = 8
+    unsafe { if (sysctlbyname(name, &value as void*, &size, null, 0) != 0) return 0 }
+    return value
+}
+
+fun cpu_name(): string {
+    var data: byte[256] = {}
+    var size: usize = data.length
+    unsafe {
+        if (sysctlbyname(c"machdep.cpu.brand_string", &data[0] as void*, &size, null, 0) != 0 || size < 2 || size > data.length) throw hardware_error.query_failed
+        return decode_utf8(span<view byte>(&data[0], size - 1))
+    }
+}
+fun logical_count(): uint32 = number(c"hw.logicalcpu") as uint32
+fun line_size(): uint32 {
+    val n = number(c"hw.cachelinesize")
+    if (n == 0) throw hardware_error.unavailable
+    return n as uint32
+}
+fun feature_available(feature: cpu_feature): bool {
+    if (feature == cpu_feature.sse2) return number(c"hw.optional.sse2") != 0
+    if (feature == cpu_feature.avx) return number(c"hw.optional.avx1_0") != 0
+    if (feature == cpu_feature.avx2) return number(c"hw.optional.avx2_0") != 0
+    if (feature == cpu_feature.neon) return number(c"hw.optional.neon") != 0
+    if (feature == cpu_feature.aes) return number(c"hw.optional.arm.FEAT_AES") != 0 || number(c"hw.optional.aes") != 0
+    return number(c"hw.optional.armv8_crc32") != 0
+}
+fun native_nodes(): vector<numa_node> = vector<numa_node>()
+fun native_cores(): vector<cpu_core> {
+    val result = vector<cpu_core>()
+    val n = number(c"hw.physicalcpu") as uint32
+    if (n == 0) throw hardware_error.query_failed
+    val fast = number(c"hw.perflevel0.physicalcpu") as uint32
+    val slow = number(c"hw.perflevel1.physicalcpu") as uint32
+    val threads = logical_count() / n
+    for (var i: uint32 = 0; i < n; i += 1) {
+        var kind = core_kind.general
+        if (slow > 0 && fast + slow == n) kind = i < fast ? core_kind.performance : core_kind.efficiency
+        result.push_back(cpu_core(kind, threads))
+    }
+    return result
+}
+
+private fun add_cache(result: mut vector<cpu_cache>, level: int, kind: cache_kind, size: uint64, line: uint32) {
+    if (size != 0) result.push_back(cpu_cache(level, kind, size, line))
+}
+fun native_caches(): vector<cpu_cache> {
+    val result = vector<cpu_cache>()
+    val line = line_size()
+    add_cache(result, 1, cache_kind.data, number(c"hw.l1dcachesize"), line)
+    add_cache(result, 1, cache_kind.instruction, number(c"hw.l1icachesize"), line)
+    add_cache(result, 2, cache_kind.unified, number(c"hw.l2cachesize"), line)
+    add_cache(result, 3, cache_kind.unified, number(c"hw.l3cachesize"), line)
+    return result
+}
+
+// A single send right shared for the lifetime of this process.
+private val host_port = unsafe mach_host_self()
+fun cpu_sample(): cpu_statistics {
+    var ticks: uint32[4] = {}
+    var n: uint32 = 4
+    unsafe {
+        if (host_statistics(host_port, 3, &ticks[0] as void* as int*, &n) != 0 || n < 4) throw hardware_error.query_failed
+    }
+    return cpu_statistics(ticks[0] as uint64 + ticks[1] as uint64 + ticks[3] as uint64, ticks[2] as uint64)
+}
+
+fun memory_sample(): memory_statistics {
+    var stats: uint64[32] = {}
+    var count: uint32 = 64
+    val total = number(c"hw.memsize")
+    unsafe {
+        if (total == 0 || host_statistics64(host_port, 4, &stats[0] as void* as int*, &count) != 0 || count < 4) throw hardware_error.query_failed
+        val pages = &stats[0] as void* as uint32*
+        return memory_statistics(total, (pages[0] as uint64 + pages[2] as uint64) * getpagesize() as uint64)
+    }
+}

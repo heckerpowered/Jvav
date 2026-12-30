@@ -1,0 +1,297 @@
+import std.collections
+import std.io
+import std.text
+
+private fun cpp_sequence(name: string): bool = name == "std::vector" || name == "std::list" || name == "std::deque"
+
+private fun cpp_call.sequence_call(owner: string, element: string): bool {
+    val args = this.parameters
+    val size = args.size()
+    this.sequence = true
+    this.checked = true
+    val name = this.name
+    if (this.constructor) {
+        if (size > 2) return false
+        if (size >= 1) args[0] = "uint64"
+        if (size >= 2) args[1] = element
+        this.result = this.owner
+        return true
+    }
+    this.result = "void"
+    if (name == "size" || (name == "capacity" && owner == "std::vector")) {
+        this.result = "uint64"
+        return size == 0
+    }
+    if (name == "empty") {
+        this.result = "bool"
+        return size == 0
+    }
+    if (name == "clear") return size == 0
+    if (name == "front" || name == "back" || name == "pop_back" || (name == "pop_front" && owner != "std::vector")) {
+        this.check_empty = true
+        if (name == "front" || name == "back") this.result = element
+        return size == 0
+    }
+    if (name == "push_back" || (name == "push_front" && owner != "std::vector")) {
+        if (size != 1) return false
+        args[0] = element
+        return true
+    }
+    if (name == "resize" || (name == "reserve" && owner == "std::vector")) {
+        if (size != 1) return false
+        args[0] = "uint64"
+        return true
+    }
+    if (owner == "std::list" || (name != "at" && name != "[]" && name != "[]=")) return false
+    if (name == "[]=") {
+        if (size != 2) return false
+        args[1] = element
+    } else {
+        if (size != 1) return false
+        this.result = element
+    }
+    args[0] = "uint64"
+    return true
+}
+
+private fun binder.cpp_safe_call(node: expression, call: cpp_call, args: vector<expression>, standard: bool) {
+    if (call.checked || this.inactive) return
+    var safe = false
+    var failed = false
+    val name = call.native
+    if (standard && call.kind == cpp_operation.function &&
+        (call.result == "int" || call.result == "int64" || call.result == "uint32" || call.result == "uint64")) {
+        var same = true
+        for (t in call.parameters) if (t != call.result) same = false
+        if (same && args.size() == 2 && (name == "std::max" || name == "std::min")) safe = true
+        if (same && args.size() == 2 && name == "std::gcd") {
+            safe = true
+            if (signed_integer(call.result)) {
+                val minimum = call.result == "int" ? int.min_value as int64 : int64.min_value
+                for (arg in args) {
+                    val range = arg.bounds()
+                    if (!range.has_value || range!!.low <= minimum) safe = false
+                    if (range.has_value && range!!.high <= minimum) failed = true
+                }
+            }
+        }
+        if (same && args.size() == 3 && name == "std::clamp") {
+            val a = args[1].bounds()
+            val b = args[2].bounds()
+            if (a.has_value && b.has_value) {
+                safe = a!!.high <= b!!.low
+                failed = a!!.low > b!!.high
+            }
+        }
+    }
+    if (failed) this.report(node.anchor, "C++ call precondition is false")
+    else if (!safe && this.unsafe_depth == 0 && !this.fn.dangerous) this.report(node.anchor, "this C++ call requires explicit unsafe")
+}
+
+private fun cpp_call.optional_call(element: string): bool {
+    val args = this.parameters
+    if (this.constructor) return args.empty() || (args.size() == 1 && args[0] == element)
+    if (args.empty()) return (this.name == "value" && this.result == element) || (this.name == "has_value" && this.result == "bool") || (this.name == "reset" && this.result == "void")
+    return this.name == "value_or" && this.result == element && args.size() == 1 && args[0] == element
+}
+
+private fun binder.cpp_bridge(env: mut cpp_environment, call: mut cpp_call, key: string): bool {
+    val source = call.bridge(env.operations.size(), env.adapter)
+    source.library_module = true
+    env.generated.push_back(source)
+    val input = declarations()
+    val tokens = lex(source)
+    if (source.diagnostics.empty()) parser(tokens).parse_into(input)
+    if (!source.diagnostics.empty() || input.functions.size() != 2) return false
+    discard this.program.declare_function(input.functions[0])
+    call.function_index = this.program.declare_function(input.functions[1])
+    if (!source.diagnostics.empty()) return false
+    env.calls[key] = env.operations.size()
+    env.operations.push_back(call)
+    return true
+}
+
+private fun binder.declare_cpp_result(env: mut cpp_environment, item: cpp_name): bool {
+    if (this.program.known_type("cpp." + item.local)) return true
+    val out = code_writer(string_buffer())
+    out.println("namespace cpp")
+    item.write_record(out)
+    val source = source_file("<C++ result " + item.path + ">", out.take())
+    source.generated_binding = true
+    env.generated.push_back(source)
+    val input = declarations()
+    val tokens = lex(source)
+    if (source.diagnostics.empty()) parser(tokens).parse_into(input)
+    if (!source.diagnostics.empty() || input.types.size() != 1) return false
+    this.program.declare_types(input.types)
+    for (fn in input.functions) discard this.program.declare_function(fn)
+    return source.diagnostics.empty()
+}
+
+private fun binder.resolve_cpp(node: expression, env: mut cpp_environment, call: mut cpp_call, base: string, types: vector<string>): string {
+    if (call.stream) {
+        call.checked = true
+        call.result = "cpp.ostream"
+        return ""
+    }
+    if (cpp_sequence(base) && types.size() == 1) {
+        if (!call.sequence_call(base, types[0])) return call.constructor ? "no supported C++ constructor" : "no supported C++ method '" + call.name + "'"
+        return ""
+    }
+    if (!call.constructor && call.member && call.kind == cpp_operation.method && !c_identifier(call.name)) return "invalid C++ method name"
+    val resolved = env.resolve(call.invocation(true))
+    if (resolved.empty()) return "no supported C++ call to " + call.native + (call.member ? "." + call.name : "")
+    if (call.constructor) {
+        if (resolved == "void") return "C++ objects require a nonthrowing destructor"
+        call.result = call.owner
+    } else {
+        val t = cpp_result(resolved)
+        if (!t.empty()) call.result = t
+        else if (node.unused_result) call.result = "void"
+        else {
+            val entry = env.catalog.returned_record(resolved)
+            if (!entry.has_value || !this.declare_cpp_result(env, entry!!)) return "type '" + resolved + "' cannot cross the C++ boundary"
+            call.object_type = entry!!.native
+            call.result = "cpp." + entry!!.local
+        }
+    }
+    if (env.trusted && base == "std::optional" && types.size() == 1) call.checked = call.optional_call(types[0])
+    return ""
+}
+
+private fun binder.cpp_invoke(node: expression, operation: cpp_operation, base: string, owner: string, name: string, receiver: expression?, args: vector<expression>): string {
+    val env = this.program.cpp!!
+    val types = vector<string>()
+    if (!owner.empty() && operation != cpp_operation.insert) {
+        val record = this.program.record(owner)
+        if (!record.has_value) return "<error>"
+        for (t in record!!.type_arguments) types.push_back(t)
+    }
+    val native = cpp_type(base, types)
+    if (native.empty() || (cpp_sequence(base) && !types.empty() && types[0] == "bool")) {
+        this.report(node.anchor, "unsupported C++ template argument")
+        return "<error>"
+    }
+    val proposed = cpp_call(operation, native, owner, name)
+    val inputs = vector<expression>()
+    if (receiver.has_value) inputs.push_back(receiver!!)
+    for (arg in args) {
+        val t = this.bind_expression(arg)
+        if (t == "<error>") return t
+        var argument = ""
+        if (cpp_scalar(t).empty() && !(proposed.stream && t == "cpp.stream_endl")) {
+            val cls = env.catalog.declaration(t)
+            val record = this.program.record(t)
+            if (!cls.has_value || !record.has_value || proposed.stream) {
+                this.report(arg.anchor, "type '" + t + "' cannot cross the C++ boundary")
+                return "<error>"
+            }
+            argument = cpp_type(cls!!.native, record!!.type_arguments)
+            if (argument.empty()) return "<error>"
+        }
+        proposed.add_parameter(t, argument)
+        inputs.push_back(arg)
+    }
+    proposed.ignored = node.unused_result
+    val key = proposed.key()
+    var selected = proposed
+    val existing = env.calls.get(key)
+    if (existing.has_value) selected = env.operations[existing!!]
+    else {
+        try {
+            val error = this.resolve_cpp(node, env, proposed, base, types)
+            if (!error.empty()) {
+                this.report(node.anchor, error)
+                return "<error>"
+            }
+            if (!this.cpp_bridge(env, proposed, key)) {
+                this.report(node.anchor, "invalid C++ binding for " + native)
+                return "<error>"
+            }
+        } catch {
+            this.report(node.anchor, "cannot resolve C++ call to " + native)
+            return "<error>"
+        }
+    }
+    this.cpp_safe_call(node, selected, args, env.trusted)
+    return node.replace_with(this.selected_call(node.anchor, selected.function_index, null, inputs))
+}
+
+fun binder.module_path(receiver: expression): string {
+    val form = receiver.form
+    val name = this.fn.spelling(receiver.anchor)
+    if (form is expression_form.name) return this.value_receiver(name) ? "" : name
+    if (form is expression_form.member) {
+        val base = this.module_path(form.receiver)
+        if (!base.empty()) return base + "." + name
+    }
+    return ""
+}
+
+fun binder.cpp_named(node: expression, name: string, types: vector<type_syntax>, args: vector<expression>, explicit: bool): string {
+    val env = this.program.cpp!!
+    val entry = env.catalog.lookup(name)
+    if (!entry.has_value) {
+        val choices = env.catalog.ambiguous(name)
+        if (choices.empty() && !explicit) return ""
+        this.report(node.anchor, choices.empty() ? "unknown C++ declaration '" + name + "'" : "ambiguous C++ declaration: " + choices)
+        return "<error>"
+    }
+    val found = entry!!
+    if (!found.record) {
+        val arguments = vector<string>()
+        for (t in types) arguments.push_back(this.program.resolve_type(this.fn.source, t))
+        val native = cpp_type(found.native, arguments)
+        if (native.empty()) {
+            this.report(node.anchor, "unsupported C++ template argument")
+            return "<error>"
+        }
+        return this.cpp_invoke(node, cpp_operation.function, native, "", found.name, null, args)
+    }
+    if (!explicit && this.fn.source.imports_module("std.collections") && this.program.known_type("std.collections." + name)) {
+        this.report(node.anchor, "ambiguous type '" + name + "'")
+        return "<error>"
+    }
+    if (found.arity != types.size()) {
+        this.report(node.anchor, "wrong number of C++ template arguments")
+        return "<error>"
+    }
+    val owner = this.program.type_key(this.fn.source, node.anchor, types, "cpp." + found.local)
+    if (owner == "<error>") return owner
+    return this.cpp_invoke(node, cpp_operation.create, found.native, owner, "", null, args)
+}
+
+fun binder.cpp_constructor(node: expression, info: record_symbol, args: vector<expression>): string {
+    val entry = this.program.cpp!!.catalog.declaration(info.name)
+    if (!entry.has_value) {
+        this.report(node.anchor, "unsupported C++ constructor")
+        return "<error>"
+    }
+    return this.cpp_invoke(node, cpp_operation.create, entry!!.native, info.name, "", null, args)
+}
+
+fun binder.cpp_method(node: expression, receiver: expression, name: string, args: vector<expression>): string {
+    val t = receiver.result_type
+    val owner = this.program.cpp!!.catalog.declaration(t)
+    if (!owner.has_value) return ""
+    val catalog = this.program.cpp!!.catalog
+    if (!catalog.paths.contains(owner!!.path + "." + name) && catalog.lookup(name).has_value && !cpp_sequence(owner!!.native)) return ""
+    return this.cpp_invoke(node, cpp_operation.method, owner!!.native, t, name, receiver, args)
+}
+
+fun binder.cpp_index(node: expression, receiver: expression, index: expression, assigned: expression?): string {
+    val t = this.bind_receiver(receiver)
+    val owner = this.program.cpp!!.catalog.declaration(t)
+    if (!owner.has_value) return ""
+    val args = vector<expression>()
+    args.push_back(index)
+    if (assigned.has_value) args.push_back(assigned!!)
+    val operation = assigned.has_value ? cpp_operation.assign : cpp_operation.index
+    return this.cpp_invoke(node, operation, owner!!.native, t, assigned.has_value ? "[]=" : "[]", receiver, args)
+}
+
+fun binder.cpp_insert(node: expression, stream: expression, item: expression): string {
+    val args = vector<expression>()
+    args.push_back(item)
+    return this.cpp_invoke(node, cpp_operation.insert, "std::ostream", stream.result_type, "<<", stream, args)
+}

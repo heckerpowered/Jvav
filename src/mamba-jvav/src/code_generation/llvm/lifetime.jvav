@@ -95,9 +95,9 @@ private fun llvm_function.visit_variant(record: record_symbol, destroy: bool, mo
             val index = destroy ? item.fields.size() - i : i + 1
             val t = item.fields[index - 1].value_type
             if (destroy && !this.program.managed(t)) continue
-            val value = this.read_value(this.field_address("%object", index), t)
+            val value = this.read_slot(this.field_address("%object", index), t)
             if (destroy) this.drop(t, value)
-            else this.write_value(this.field_address("%duplicate", index), t, this.duplicate(t, value, moving))
+            else this.write_slot(this.field_address("%duplicate", index), t, this.duplicate(t, value, moving))
         }
         this.jump(done)
         this.begin(next)
@@ -109,6 +109,12 @@ private fun llvm_function.visit_variant(record: record_symbol, destroy: bool, mo
 // Copy and move in initialization order. Unwind precisely the initialized
 // prefix in reverse, including when a child copy constructor throws.
 private fun llvm_function.visit_fields(record: record_symbol, destroy: bool, moving: bool) {
+    // Embedded child records have no independent lifetime header. A raw
+    // copy also preserves the inactive views of a union.
+    if (this.program.native_record(record.name)) {
+        if (!destroy) this.move_bytes("%duplicate", "%object", record.native_layout!!.bytes)
+        return
+    }
     if (record.has_payload) {
         this.visit_variant(record, destroy, moving)
         return
@@ -321,7 +327,7 @@ fun llvm_function.drop(t: string, value: string) {
     this.out.println("  call void @.drop.", this.program.record(t)!!.polymorphic ? "dynamic" : this.program.record(t)!!.linkage, "(ptr ", value, ")")
 }
 
-fun llvm_function.acquire(node: expression, value: string, before_conversion: string = ""): string {
+fun llvm_function.acquire(node: expression, value: string, before_conversion: string = "", defer_move: bool = false): string {
     val t = before_conversion.empty() ? node.result_type : before_conversion
     if (!this.program.managed(t) || this.lifetime.consume(value) || this.lifetime.take_operand(node)) return value
     if (node.elided_return) {
@@ -329,13 +335,13 @@ fun llvm_function.acquire(node: expression, value: string, before_conversion: st
         return value
     }
     val form = node.form
-    if (form is expression_form.unary && node.anchor.kind == token_kind.unsafe_keyword) return this.acquire(form.operand, value, before_conversion)
+    if (form is expression_form.unary && node.anchor.kind == token_kind.unsafe_keyword) return this.acquire(form.operand, value, before_conversion, defer_move)
     // A packed element has no ownership header before its address. Moving
     // it into a local must materialize a value before the slot is reused.
     if (node.move_value && this.program.native_record(t) && (node.binding != reference_kind.local || this.symbol.locals[node.symbol].indirect)) {
         return this.copy_value(t, value)
     }
-    val result = this.duplicate(t, value, node.move_value)
+    val result = node.move_value && defer_move ? value : this.duplicate(t, value, node.move_value)
     if (node.move_value && node.binding == reference_kind.local) this.store(node.symbol, "null")
     return result
 }

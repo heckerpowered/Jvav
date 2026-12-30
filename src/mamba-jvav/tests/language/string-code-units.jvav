@@ -1,0 +1,15 @@
+constexpr val bytes = u"😀".code_units().byte_size()
+constexpr fun label(): string = "abc"
+constexpr val units = label().code_units()
+
+fun size(text: string_view): usize = text.code_units().byte_size()
+fun main(): int {
+    val a = "é🌗"
+    val b = u"é🌗"
+    val c = U"é🌗"
+    if (a.code_units().size() != 6 || size(a) != 6) return 1
+    if (b.code_units().size() != 3 || b.byte_size() != 6) return 2
+    if (c.code_units().size() != 2 || c.byte_size() != 8) return 3
+    if (bytes != 4 || units.size() != 3) return 4
+    return 42
+}

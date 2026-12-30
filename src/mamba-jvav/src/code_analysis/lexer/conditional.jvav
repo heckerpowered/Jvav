@@ -1,8 +1,8 @@
 import std.collections
+import std.text
 import std.text.ascii
 
-// This driver always targets its host. Capture the seed compiler's target
-// when building the driver and carry it through subsequent bootstrap stages.
+// The bootstrap host supplies the default for an unspecified target.
 fun host_darwin(): bool {
 #if target.darwin
     return true
@@ -27,19 +27,43 @@ fun host_x86_64(): bool {
 #endif
 }
 
-fun target_condition(name: string_view, release: bool): bool? {
-    if (name == "target.hosted") return true
-    if (name == "target.release") return release
-    if (name == "target.debug") return !release
-    if (name == "target.darwin") return host_darwin()
-    if (name == "target.linux") return host_linux()
-    if (name == "target.posix") return host_linux() || host_darwin()
-    if (name == "target.windows") return !host_linux() && !host_darwin()
-    if (name == "target.x86_64") return host_x86_64()
-    if (name == "target.aarch64") return !host_x86_64()
-    if (name == "target.ios" || name == "target.android" || name == "target.uefi" || name == "target.freestanding" || name == "target.provider") return false
-    if (name == "target.jvm" || name == "target.msil" || name == "target.wasm" || name == "target.vulkan") return false
-    return null
+class source_target(val machine: string) {
+    val managed: bool = machine == "jvm" || machine == "msil" || machine == "wasm"
+    val shader: bool = machine == "vulkan"
+    val native: bool = !managed && !shader
+    val default_os: bool = machine.empty() || machine == "x86_64" || machine == "aarch64"
+    val darwin: bool = default_os ? host_darwin() : (machine.ends_with("_darwin") || machine == "aarch64_bootstrap")
+    val linux: bool = default_os ? host_linux() : machine.ends_with("_linux")
+    val windows: bool = default_os ? (!host_linux() && !host_darwin()) : machine.ends_with("_windows")
+    val ios: bool = machine == "aarch64_ios"
+    val android: bool = machine.ends_with("_android")
+    val uefi: bool = machine.ends_with("_uefi")
+    val hosted: bool = native && (darwin || linux || windows || ios || android)
+    val provider: bool = native && !hosted && !uefi
+    val x86: bool = machine.empty() ? host_x86_64() : (machine == "x86_64" || machine.starts_with("x86_64_"))
+    val arm: bool = machine.empty() ? !host_x86_64() : (machine == "aarch64" || machine.starts_with("aarch64_"))
+
+    fun condition(name: string_view, release: bool): bool? {
+        if (name == "target.release") return release
+        if (name == "target.debug") return !release
+        if (name == "target.darwin") return darwin
+        if (name == "target.linux") return linux
+        if (name == "target.windows") return windows
+        if (name == "target.posix") return hosted && !windows
+        if (name == "target.x86_64") return x86
+        if (name == "target.aarch64") return arm
+        if (name == "target.ios") return ios
+        if (name == "target.android") return android
+        if (name == "target.uefi") return uefi
+        if (name == "target.freestanding") return provider || uefi
+        if (name == "target.provider") return provider
+        if (name == "target.hosted") return hosted
+        if (name == "target.jvm") return machine == "jvm"
+        if (name == "target.msil") return machine == "msil"
+        if (name == "target.wasm") return machine == "wasm"
+        if (name == "target.vulkan") return shader
+        return null
+    }
 }
 
 class conditional_group(val start: source_span, val parent_active: bool) {

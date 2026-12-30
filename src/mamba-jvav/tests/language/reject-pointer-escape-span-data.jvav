@@ -1,0 +1,4 @@
+import std.memory
+fun escape(items: span<int>): int* = items.data
+
+fun main(): int = 42

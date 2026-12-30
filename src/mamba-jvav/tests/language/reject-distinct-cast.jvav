@@ -1,0 +1,3 @@
+distinct Id<T> = uint16
+fun bad(value: Id<int>): Id<bool> = value as Id<bool>
+fun main(): int = 42

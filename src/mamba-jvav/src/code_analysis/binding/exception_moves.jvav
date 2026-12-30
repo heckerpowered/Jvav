@@ -1,0 +1,91 @@
+import std.collections
+
+class moved_errors(val slot: usize) {
+    val errors = error_effect()
+}
+
+// Each protected region tracks which errors can leave it after a given
+// move. A later move cannot invalidate a reference on an earlier throw.
+class move_region(val parent: move_region?, val depth: usize) {
+    val paths = vector<moved_errors>()
+    val continuing = vector<local_move>()
+
+    fun after_move(slot: usize): error_effect {
+        for (item in paths) if (item.slot == slot) return item.errors
+        val edge = moved_errors(slot)
+        paths.push_back(edge)
+        return edge.errors
+    }
+}
+
+fun binder.begin_attempt(): move_region {
+    val region = move_region(this.protected_moves, this.moves.size())
+    this.protected_moves = region
+    return region
+}
+
+private fun binder.note_exception(errors: error_effect, caught: error_effect? = null) {
+    if (!this.protected_moves.has_value || this.probing || this.inactive) return
+    val region = this.protected_moves!!
+    for (var i = region.depth; i < this.moves.size(); i += 1) {
+        val change = this.moves[i]
+        this.program.calls.push_back(call_edge(region.after_move(change.slot), errors, caught, gate: change.guard))
+    }
+}
+
+fun binder.call_errors(errors: error_effect) {
+    this.program.calls.push_back(call_edge(this.effects, errors))
+    this.note_exception(errors)
+}
+
+fun binder.raise_error(code: usize) {
+    discard this.effects.add(code)
+    if (!this.protected_moves.has_value) return
+    val errors = error_effect()
+    discard errors.add(code)
+    this.note_exception(errors)
+}
+
+fun binder.raise_value(value: expression, t: string) {
+    this.effects.record(this.program, value, t)
+    if (!this.protected_moves.has_value) return
+    val errors = error_effect()
+    errors.record(this.program, value, t)
+    this.note_exception(errors)
+}
+
+fun binder.unknown_error(indirect: bool = false) {
+    if (indirect) this.effects.indirect_call = true
+    else this.effects.unknown_error = true
+    if (!this.protected_moves.has_value) return
+    val errors = error_effect()
+    errors.unknown_error = true
+    this.note_exception(errors)
+}
+
+fun binder.finish_attempt_branch(region: mut move_region, continues: bool) {
+    this.protected_moves = region.parent
+    val taken = this.take_moves(region.depth)
+    if (continues && taken.has_value) for (change in taken!!) region.continuing.push_back(change)
+}
+
+fun binder.enter_handler(region: move_region, earlier: error_effect, matched: error_effect?) {
+    for (path in region.paths) {
+        val reaching = error_effect()
+        this.program.calls.push_back(call_edge(reaching, path.errors, earlier, matched))
+        this.consume_local(path.slot, reaching)
+    }
+}
+
+fun binder.end_attempt(region: move_region, errors: error_effect, caught: error_effect, handles_all: bool) {
+    if (!handles_all) {
+        this.program.calls.push_back(call_edge(this.effects, errors, caught))
+        // Propagate both moves preceding the nested try and those made
+        // inside its body before an unhandled error.
+        this.note_exception(errors, caught)
+        if (region.parent.has_value) {
+            for (path in region.paths) this.program.calls.push_back(call_edge(region.parent!!.after_move(path.slot), path.errors, caught))
+        }
+    }
+    this.merge_moves(region.continuing)
+}

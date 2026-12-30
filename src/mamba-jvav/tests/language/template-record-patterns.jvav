@@ -1,0 +1,15 @@
+struct Pair<T, U> { val first: T, val second: U }
+struct Pair<T, T> { val left: T, val right: T }
+struct Pair<T*, T> { val inner: T }
+
+class Box<bool> { var flag: bool }
+class Box<T> { var value: T }
+
+fun main(): int {
+    val same = Pair<int, int>(10, 12)
+    val mixed = Pair<int, bool>(10, true)
+    val pointer = Pair<int*, int>(10)
+    val box = Box<bool>(mixed.second)
+    if (!box.flag) return 1
+    return same.left + same.right + mixed.first + pointer.inner
+}

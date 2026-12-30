@@ -35,7 +35,27 @@ fun function_symbol.order(args: vector<expression>): argument_order {
     return order
 }
 
-fun function_symbol.rank(program: compilation, args: vector<expression>): int {
+class overload_match(val index: usize, val defaults: usize) {
+    val ranks = vector<int>()
+
+    fun record(position: usize, rank: int) {
+        while (ranks.size() <= position) ranks.push_back(0)
+        ranks[position] = rank
+    }
+
+    // A cheaper conversion for one argument cannot compensate for a
+    // worse conversion for another. Compare defaults only after a tie.
+    fun better_than(other: overload_match): bool {
+        var better = false
+        for (var i: usize = 0; i < ranks.size(); i += 1) {
+            if (ranks[i] > other.ranks[i]) return false
+            if (ranks[i] < other.ranks[i]) better = true
+        }
+        return better || defaults < other.defaults
+    }
+}
+
+fun function_symbol.rank(program: compilation, args: vector<expression>, match: overload_match? = null): int {
     val count = this.declaration.parameters.size()
     if (args.size() < this.minimum_arguments || args.size() > count) return -1
     val order = this.order(args)
@@ -49,15 +69,22 @@ fun function_symbol.rank(program: compilation, args: vector<expression>): int {
         }
         val arg = args[pos]
         if (arg.trailing && !callable(optional_payload(this.locals[i].value_type))) return -1
-        if (!arg.bound && arg.result_type.empty()) continue
+        if (!arg.bound && arg.result_type.empty()) {
+            if (match.has_value) match!!.record(pos, 0)
+            continue
+        }
         if (arg.form is expression_form.output && !this.locals[i].writable) return -1
-        val rank = conversion_rank(arg, arg.result_type, this.locals[i].value_type)
-        if (rank >= 0) cost += rank
-        else if (program.function_conversion(arg.result_type, this.locals[i].value_type)) cost += 1
-        else if (program.conversion_index(arg, this.locals[i].value_type, false).has_value) cost += 5
-        else if (this.locals[i].value_type == "object") cost += 8
-        else if (program.subtype(arg.result_type, this.locals[i].value_type)) cost += 1
-        else return -1
+        val expected = this.locals[i].value_type
+        var rank = conversion_rank(arg, arg.result_type, expected)
+        if (rank < 0) {
+            if (program.function_conversion(arg.result_type, expected)) rank = 1
+            else if (program.conversion_index(arg, expected, false).has_value) rank = 5
+            else if (expected == "object") rank = 8
+            else if (program.subtype(arg.result_type, expected)) rank = 1
+            else return -1
+        }
+        if (match.has_value) match!!.record(pos, rank)
+        cost += rank
     }
     return cost
 }
@@ -65,6 +92,13 @@ fun function_symbol.rank(program: compilation, args: vector<expression>): int {
 // A ref argument cannot select an ordinary by-value overload. It may
 // still select a function template with a reference parameter.
 fun binder.accepts_arguments(first: usize, args: vector<expression>): bool {
+    // A nested call may rule out the concrete overload in favour of a
+    // template. Bind independent arguments in source order so a later
+    // mutation still sees earlier references to the same storage.
+    val fn = this.program.functions[first].declaration
+    if (this.program.template_names.contains(fn.qualified_name()) || this.program.known_type(this.program.type_name(this.fn.source, fn.spelling(fn.name)))) {
+        for (arg in args) if (!this.contextual(arg)) discard this.bind_expression(arg)
+    }
     var index: usize? = first
     while (index.has_value) {
         val candidate = this.program.functions[index!!]
@@ -81,10 +115,10 @@ fun binder.accepts_arguments(first: usize, args: vector<expression>): bool {
             if (arg.form is expression_form.output) {
                 if (!formal.writable) matches = false
             } else if (formal.by_reference != arg.reference_arg) matches = false
-            else if (arg.bound || arg.form is expression_form.literal || arg.form is expression_form.conversion ||
-                arg.form is expression_form.binary || arg.form is expression_form.unary ||
-                (arg.form is expression_form.name && this.lookup(this.fn.spelling(arg.anchor)).has_value)) {
-                val t = this.bind_expression(arg)
+            // This loop follows formal order. Never bind a later named
+            // argument here before an earlier call that can throw.
+            else if (arg.bound) {
+                val t = arg.result_type
                 val expected = candidate.locals[i].value_type
                 if (conversion_rank(arg, t, expected) < 0 && !this.program.subtype(t, expected) &&
                     !this.program.function_conversion(t, expected) && !this.program.variant_conversion(t, expected)) matches = false
@@ -99,25 +133,37 @@ fun binder.resolve_overload(node: expression, first: usize, args: vector<express
     val origin = this.program.functions[first]
     if (!origin.overload.has_value) return first
     var index: usize? = first
-    var selected: usize? = null
-    var minimum = 2147483647
-    var tied = false
+    val viable = vector<overload_match>()
     while (index.has_value) {
         val candidate = this.program.functions[index!!]
-        val rank = candidate.rank(this.program, args)
-        if (rank >= 0 && rank < minimum) {
-            selected = index
-            minimum = rank
-            tied = false
-        } else if (rank == minimum) tied = true
+        if (candidate.declaration.parameters.size() >= args.size()) {
+            val item = overload_match(index!!, candidate.declaration.parameters.size() - args.size())
+            if (candidate.rank(this.program, args, item) >= 0) viable.push_back(item)
+        }
         index = candidate.overload
     }
-    if (tied || !selected.has_value) {
-        val reason = tied ? "ambiguous call to '" : "no matching overload for '"
-        this.report(node.anchor, reason + origin.declaration.qualified_name() + "'")
-        return null
+    for (item in viable) {
+        var best = true
+        for (other in viable) {
+            if (item.index == other.index || item.better_than(other)) continue
+            best = false
+            break
+        }
+        if (best) return item.index
     }
-    return selected
+    val reason = viable.empty() ? "no matching overload for '" : "ambiguous call to '"
+    val types = string_buffer()
+    for (var i: usize = 0; i < args.size(); i += 1) {
+        if (i != 0) types.print(", ")
+        if (!args[i].argument_name.empty()) {
+            types.print(args[i].argument_name)
+            types.print(": ")
+        }
+        val t = args[i].result_type
+        types.print(t.empty() ? "?" : t)
+    }
+    this.report(node.anchor, reason + origin.declaration.qualified_name() + "' with arguments (" + types.take() + ")")
+    return null
 }
 
 fun binder.check_arguments(node: expression, target: function_symbol, args: vector<expression>) {
@@ -128,7 +174,7 @@ fun binder.check_arguments(node: expression, target: function_symbol, args: vect
         for (var i: usize = 0; i < args.size(); i += 1) {
             val arg = args[i]
             order.push_back(i)
-            if (i < count) this.require_type(arg, arg.result_type, target.locals[i].value_type, "the fixed argument")
+            if (i < count) this.require_type(arg, arg.result_type, target.locals[i].value_type, "the fixed argument", node.checked_call)
             else if (arg.result_type == "float") discard this.convert(arg, "float", "double")
             else if (integer_type(arg.result_type) && integer_bits(arg.result_type) < 32) discard this.convert(arg, arg.result_type, "int")
         }
@@ -155,15 +201,23 @@ fun binder.check_arguments(node: expression, target: function_symbol, args: vect
             continue
         }
         for (slot in arg.bound_outputs) this.register_output(node, slot, arg.anchor, target.result_type)
+        if (arg.borrowed_conversion && span_type(target.locals[i].value_type) && span_type(arg.result_type) && arg.result_type != target.locals[i].value_type) {
+            this.report(arg.anchor, "a borrow requires addressable storage of exactly the parameter type and matching permissions")
+        }
         if (span_type(target.locals[i].value_type) && arg.readonly_span && !fn.parameters[i].type_name.arguments.empty() && !target.locals[i].readonly_span) {
             this.report(arg.anchor, "expected a writable span for this argument")
         }
-        if (fn.parameters[i].owns_argument() && this.program.retains_reference(target.locals[i].value_type) && this.from_view(arg)) {
+        // A requirement tests the expression's signature. It never hands
+        // an owning argument to a callee.
+        if (!this.probing && fn.parameters[i].owns_argument() && this.program.retains_reference(target.locals[i].value_type) && this.from_view(arg)) {
             this.report(arg.anchor, "a view cannot escape the call")
         }
         if (fn.parameters[i].writable) {
-            if (array_type(arg.result_type)) this.mark_receiver_write(arg)
+            if (array_type(arg.result_type) || (!fn.parameters[i].forwards && this.program.retains_reference(arg.result_type))) this.mark_receiver_write(arg)
             if (this.from_view(arg)) this.report(arg.anchor, "cannot pass a view as a mutable argument")
+            else if (this.program.retains_reference(arg.result_type) && !array_type(arg.result_type) && this.read_only_path(arg)) {
+                this.report(arg.anchor, "cannot pass a read-only object as a mutable argument")
+            }
         }
         if (fn.operation.empty() && arg.reference_arg != fn.parameters[i].by_reference) this.report(arg.anchor, "expected matching ref argument")
         if (target.locals[i].indirect) {
@@ -179,10 +233,14 @@ fun binder.check_arguments(node: expression, target: function_symbol, args: vect
                 this.require_type(arg, arg.result_type, "object", "the reference")
             } else if (arg.result_type != target.locals[i].value_type &&
                 !this.program.subtype(arg.result_type, target.locals[i].value_type)) this.report(arg.anchor, "reference type mismatch")
-        } else this.require_type(arg, arg.result_type, target.locals[i].value_type, format("argument ", i + 1))
+        } else this.require_type(arg, arg.result_type, target.locals[i].value_type, format("argument ", i + 1), node.checked_call)
         if (!fn.external && fn.parameters[i].owns_argument() && arg.is_location() && !arg.transfers_value() && !this.inactive && !this.probing) {
             this.program.prepare_copy(arg.result_type)
         }
+        // A final consuming argument takes the caller's slot. Earlier
+        // arguments still need their own storage in case a later one throws.
+        if (fn.parameters[i].moving && pos + 1 == args.size() && arg.move_value && arg.binding == reference_kind.local &&
+            !arg.implicit_local && arg.converted_from.empty() && !this.symbol.locals[arg.symbol].indirect) arg.elided_return = true
         this.check_borrowed_argument(node, target, i, arg)
     }
 }

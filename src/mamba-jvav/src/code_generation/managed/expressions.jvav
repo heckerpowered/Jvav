@@ -1,0 +1,289 @@
+import std.collections
+import std.text
+
+private fun vm_builder.read_value(node: expression, t: string): usize {
+    if (node.binding == reference_kind.local) {
+        val id = this.defaults.has_value ? this.defaults!![node.symbol] : this.slot(node.symbol)
+        if (this.wasm && this.code.types[id] == "@address") return this.read_memory(id, t)
+        this.code.load(id)
+    } else if (node.binding == reference_kind.receiver) return this.code.receiver
+    else if (this.wasm && node.binding == reference_kind.field) return this.read_memory(this.address(node), t)
+    else if (node.binding == reference_kind.global_binding) this.code.emit(vm_op.get_static, t, node.symbol)
+    else throw vm_error.unsupported
+    return this.code.save(t)
+}
+
+private fun vm_builder.assign(node: expression, target: expression, source: expression, t: string): usize {
+    if (this.wasm && (target.binding != reference_kind.local || this.code.types[this.slot(target.symbol)] == "@address" || wasm_inline(this.program, target.result_type))) {
+        return this.assign_place(node, target, source, t)
+    }
+    val op = node.anchor.kind
+    val update = op != token_kind.equals
+    val value_type = target.result_type
+    var value = node.conditional_write ? usize.max_value : this.evaluate(source)
+    val form = target.form
+    var base = usize.max_value
+    var key = usize.max_value
+    var old = usize.max_value
+    if (form is expression_form.subscript) {
+        base = this.evaluate(form.receiver)
+        key = this.convert(this.evaluate(form.index), form.index.result_type, "int")
+        if (update) old = this.element(base, key, value_type)
+    } else if (update) old = this.read_value(target, value_type)
+    if (node.conditional_write) value = this.evaluate(source)
+    if (update) value = this.binary(compound_operator(op), value_type, old, value)
+    if (base != usize.max_value) this.put(base, key, value, value_type)
+    else if (target.binding == reference_kind.local) this.code.copy(this.slot(target.symbol), value)
+    else if (target.binding == reference_kind.global_binding) {
+        this.code.load(value)
+        this.code.emit(vm_op.put_static, value_type, target.symbol)
+    } else throw vm_error.unsupported
+    if (t == "void") return usize.max_value
+    return node.postfix ? old : value
+}
+
+private fun vm_builder.choice(test: expression, yes: expression?, no: expression?, t: string): usize {
+    val result = this.code.local(t)
+    val alternative = this.code.label()
+    val done = this.code.label()
+    this.code.branch(this.evaluate(test), alternative, false)
+    this.code.copy(result, yes.has_value ? this.evaluate(yes!!) : this.number("bool", 1))
+    this.code.jump(done)
+    this.code.mark(alternative)
+    this.code.copy(result, no.has_value ? this.evaluate(no!!) : this.number("bool", 0))
+    this.code.mark(done)
+    return result
+}
+
+private fun vm_builder.select_value(subject: expression, arms: vector<match_arm>, otherwise: expression?, t: string): usize {
+    val result = this.code.local(t)
+    val done = this.code.label()
+    val place = subject.binding == reference_kind.local || subject.binding == reference_kind.global_binding
+    val input = place ? usize.max_value : this.evaluate(subject)
+    val kind = subject.result_type
+    for (arm in arms) {
+        val value = place ? this.evaluate(subject) : input
+        val next = this.code.label()
+        val hit = this.code.label()
+        for (item in arm.labels) {
+            if (item.binding == reference_kind.variant) {
+                val tag = this.tag(value, kind)
+                this.code.branch(this.binary(token_kind.double_equals, "int", tag, this.number("int", item.symbol)), hit)
+                continue
+            }
+            val label = this.evaluate(item)
+            if (item.range_end.has_value) {
+                val more = this.code.label()
+                this.code.branch(this.binary(token_kind.greater_equals, kind, value, label), more, false)
+                val op = item.closed_range ? token_kind.less_equals : token_kind.less
+                this.code.branch(this.binary(op, kind, value, this.evaluate(item.range_end!!)), hit)
+                this.code.mark(more)
+            } else if (optional_type(kind) && item.result_type == "null") this.code.branch(this.length(value), hit, false)
+            else this.code.branch(this.binary(token_kind.double_equals, kind, value, label), hit)
+        }
+        if (arm.optional_name.has_value) this.code.branch(this.length(value), hit)
+        this.code.jump(arm.pattern.has_value ? hit : next)
+        this.code.mark(hit)
+        if (arm.pattern.has_value || arm.payload.has_value) this.unpack(arm, value)
+        if (arm.optional_name.has_value) this.code.copy(this.slot(arm.first_slot), this.payload(value, optional_element(kind)))
+        if (arm.guard.has_value) this.code.branch(this.evaluate(arm.guard!!), next, false)
+        this.code.copy(result, this.evaluate(arm.value))
+        this.code.jump(done)
+        this.code.mark(next)
+    }
+    if (otherwise.has_value) this.code.copy(result, this.evaluate(otherwise!!))
+    else if (t != "void") this.code.emit(vm_op.trap)
+    this.code.mark(done)
+    return result
+}
+
+fun vm_builder.value(node: expression, t: string): usize {
+    for (step in node.setup) {
+        var value = this.wasm && step.alias ? this.reference(step.source) : this.evaluate(step.source)
+        if (step.slot == usize.max_value) continue
+        if (!step.alias && step.snapshot) value = this.copy_value(step.source, value)
+        this.code.copy(this.slot(step.slot), value)
+    }
+    if (node.lowered.has_value) return this.value(node.lowered!!, t)
+    val form = node.form
+    val op = node.anchor.kind
+    if (node.binding == reference_kind.function_value) return this.closure(node.symbol)
+    if (form is expression_form.constant_optional) {
+        val payload = form.payload
+        if (!payload.has_value) return this.zero(t)
+        return this.boxed(t, this.evaluate(payload!!))
+    }
+    if (this.wasm && node.wide.has_value) return this.wide_literal(t, node.wide!!.words())
+    if (node.folded || form is expression_form.literal) {
+        if (text_type(t) || op == token_kind.string_literal) {
+            if (this.module.target != "wasm") {
+                if (t != "string") throw vm_error.unsupported
+                return this.text(node.text)
+            }
+            this.code.emit(vm_op.text, t, 0, node.text)
+            return this.code.save(t)
+        }
+        if (op == token_kind.true_keyword) return this.number(t, 1)
+        return this.number(t, node.constant)
+    }
+    if (form is expression_form.block_value) {
+        this.statement_body(form.body)
+        val value = form.result
+        return value.has_value ? this.evaluate(value!!) : usize.max_value
+    }
+    if (form is expression_form.loop_value) {
+        val result = t == "void" ? usize.max_value : this.slot(node.symbol)
+        this.code.copy(result, this.zero(t))
+        this.statement_body(form.loop)
+        return result
+    }
+    if (form is expression_form.attempt_value) return this.attempt(node, form.body, form.handlers, t)
+    if (form is expression_form.safe_access) {
+        val input = this.evaluate(form.receiver)
+        val result = this.zero(t)
+        val done = this.code.label()
+        this.code.branch(this.length(input), done, false)
+        this.code.copy(this.slot(form.parameter.symbol), this.payload(input, optional_element(form.receiver.result_type)))
+        this.code.copy(result, this.convert(this.evaluate(form.body), form.body.result_type, t))
+        this.code.mark(done)
+        return result
+    }
+    if (form is expression_form.array_literal) {
+        val size = t.ends_with("[]") ? form.elements.size() : array_extent(t)
+        if (this.wasm && !t.ends_with("[]")) {
+            val element = array_element(t)
+            val pointer = this.storage(wasm_bytes_of(this.program, t))
+            for (var i: usize = 0; i < form.elements.size(); i += 1) {
+                val place = this.offset(pointer, i * wasm_bytes_of(this.program, element))
+                this.write_memory(place, this.evaluate(form.elements[i]), element)
+            }
+            return pointer
+        }
+        val array = this.array(t, size)
+        for (var i: usize = 0; i < form.elements.size(); i += 1) this.put(array, this.number("int", i), this.evaluate(form.elements[i]), array_element(t))
+        return array
+    }
+    if (form is expression_form.name || form is expression_form.member) {
+        if (node.binding == reference_kind.variant) return this.variant(node, vector<expression>(), t)
+        if (this.wasm && node.binding == reference_kind.payload && form is expression_form.member) {
+            val offset = wasm_payload_offset(this.program, node.payload_variant!!, node.symbol - 1)
+            return this.read_memory(this.offset(this.evaluate(form.receiver), offset), t)
+        }
+        if (node.binding == reference_kind.intrinsic) {
+            if (t == "string") return this.text(node.text)
+            if (form is expression_form.member && node.text != "limit") {
+                val length = this.length(this.evaluate(form.receiver))
+                if (node.text == "size") return this.convert(length, "int", t)
+                return this.binary(token_kind.bang_equals, "int", length, this.number("int", 0))
+            }
+            return this.number(t, node.constant)
+        }
+        if (node.binding == reference_kind.function_call) {
+            val args = vector<expression>()
+            if (form is expression_form.member) return this.direct(node, args, t, form.receiver)
+            return this.direct(node, args, t)
+        }
+        if (t == "null") return this.number("int", 0)
+        return this.read_value(node, t)
+    }
+    if (form is expression_form.call) {
+        if (node.binding == reference_kind.invocation) return this.invoke(form.callee, form.arguments, t)
+        val callee = form.callee.form
+        if (callee is expression_form.member) return this.direct(node, form.arguments, t, callee.receiver)
+        return this.direct(node, form.arguments, t)
+    }
+    if (form is expression_form.subscript) {
+        if (this.wasm) return this.read_memory(this.address(node), t)
+        val input = this.evaluate(form.receiver)
+        val index = this.convert(this.evaluate(form.index), form.index.result_type, "int")
+        return this.element(input, index, t)
+    }
+    if (form is expression_form.unwrap) {
+        val input = this.evaluate(form.operand)
+        this.require_value(this.length(input), library_error_code("empty_optional")!!)
+        return this.payload(input, t)
+    }
+    if (form is expression_form.unary) {
+        if (op == token_kind.ampersand || op == token_kind.star) {
+            if (!this.wasm) throw vm_error.unsupported
+            if (op == token_kind.ampersand) return this.address(form.operand)
+            return this.read_memory(this.evaluate(form.operand), t)
+        }
+        val value = this.evaluate(form.operand)
+        if (op == token_kind.minus && this.wasm && integer_bits(t) > 64) return this.wide_binary(op, t, this.number(t, 0), value)
+        if (op == token_kind.minus) return this.unary(vm_op.negate, t, value)
+        if (op == token_kind.plus || op == token_kind.unsafe_keyword) return value
+        return this.binary(token_kind.hat, t, value, this.number(t, op == token_kind.bang ? 1 : usize.max_value))
+    }
+    if (form is expression_form.binary) {
+        if (op == token_kind.double_ampersand) return this.choice(form.left, form.right, null, t)
+        if (op == token_kind.double_pipe) return this.choice(form.left, null, form.right, t)
+        if (node.test_null) {
+            val value = this.evaluate(form.left.result_type == "null" ? form.right : form.left)
+            return this.binary(op, "int", this.length(value), this.number("int", 0))
+        }
+        val left = this.evaluate(form.left)
+        val right = this.evaluate(form.right)
+        if (this.wasm && pointer_type(form.left.result_type) && (op == token_kind.plus || op == token_kind.minus)) {
+            val stride = wasm_bytes_of(this.program, pointed_type(form.left.result_type))
+            if (pointer_type(form.right.result_type)) {
+                val delta = this.binary(token_kind.minus, "int", left, right)
+                val distance = this.binary(token_kind.slash, "int", delta, this.number("int", stride))
+                return this.convert(distance, "int", t)
+            }
+            val index = this.convert(right, form.right.result_type, "int")
+            return this.scaled(left, op == token_kind.minus ? this.unary(vm_op.negate, "int", index) : index, stride)
+        }
+        return this.binary(op, form.left.result_type, left, right)
+    }
+    if (form is expression_form.assignment) return this.assign(node, form.target, form.value, t)
+    if (form is expression_form.conditional) return this.choice(form.condition, form.yes, form.no, t)
+    if (form is expression_form.fallback) {
+        val input = this.evaluate(form.input)
+        val other = this.code.label()
+        val done = this.code.label()
+        val result = this.code.local(t)
+        this.code.branch(this.length(input), other, false)
+        this.code.copy(result, this.payload(input, t))
+        this.code.jump(done)
+        this.code.mark(other)
+        this.code.copy(result, this.evaluate(form.alternative))
+        this.code.mark(done)
+        return result
+    }
+    if (form is expression_form.conversion) {
+        val input = this.evaluate(form.input)
+        if (this.wasm && !node.tested_type.empty()) return this.checked_cast(node, input, form.input.result_type, t)
+        if (node.checked && optional_type(t)) return this.checked_number(input, form.input.result_type, t)
+        return this.convert(input, form.input.result_type, t)
+    }
+    if (form is expression_form.type_test) {
+        if (this.wasm && !node.tested_type.empty()) {
+            val matches = this.type_test(this.evaluate(form.input), form.input.result_type, node.tested_type)
+            return op == token_kind.bang ? this.binary(token_kind.hat, "bool", matches, this.number("bool", 1)) : matches
+        }
+        val op_kind = op == token_kind.bang ? token_kind.bang_equals : token_kind.double_equals
+        return this.binary(op_kind, "int", this.tag(this.evaluate(form.input), form.input.result_type), this.number("int", node.symbol))
+    }
+    if (form is expression_form.selection) return this.select_value(form.subject, form.arms, form.otherwise, t)
+    throw vm_error.unsupported
+}
+
+fun vm_builder.evaluate(node: expression): usize {
+    val t = node.converted_from.empty() ? node.result_type : node.converted_from
+    var actual = node.unwrap_from.empty() ? t : node.unwrap_from
+    if (!this.wasm || !this.symbol.declaration.source.library_module) {
+        this.module.check_storage(actual)
+        if (actual != node.result_type) this.module.check_storage(node.result_type)
+        if (!this.wasm && node.form is expression_form.query && node.anchor.kind != token_kind.noexcept_keyword) throw vm_error.native_storage
+    }
+    var result = this.value(node, actual)
+    if (this.wasm && node.yields_address) result = this.read_memory(result, actual)
+    while (actual != t && optional_type(actual)) {
+        this.require_value(this.length(result), library_error_code("empty_optional")!!)
+        actual = optional_element(actual)
+        result = this.payload(result, actual)
+    }
+    if (node.range_guard.has_value) this.check_range(result, node.range_guard!!)
+    return this.convert(result, t, node.result_type)
+}

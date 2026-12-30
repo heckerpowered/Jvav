@@ -1,0 +1,10 @@
+struct Pair(val x: int, val y: int)
+struct Point(val coordinates: Pair)
+
+constexpr fun sum(p: Point): int {
+    val (a, b) = p.coordinates
+    return a + b
+}
+
+constexpr val answer = sum(Point(Pair(20, 22)))
+fun main(): int = answer

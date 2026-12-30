@@ -73,8 +73,8 @@ private fun records_and_variants_require_valid_members() {
     reject("class item { private fun secret() = 1 } fun f(x: item) = x.secret()", "inaccessible function")
     reject("enum shape { point(x: int), empty } fun f(v: shape) = v.x", "no accessible field")
     reject("enum e { a(x: int), b } fun f(v: e) = v is e.a || v.x == 2", "no accessible field")
-    reject("enum kind { a, b } fun f(k: kind) = match(k) { kind.a -> 0 }", "non-exhaustive match")
-    reject("enum kind { a } fun f(k: kind) = match(k) { kind.a, kind.a -> 1 }", "duplicate match label")
+    reject("enum kind { a, b } fun f(k: kind) = match(k) { kind.a -> 0 }", "match does not cover 'kind.b' without a guard")
+    reject("enum kind { a } fun f(k: kind) = match(k) { kind.a, kind.a -> 1 }", "an earlier label already covers this value")
     reject("class item { val x = y; val y = 1 }", "not initialized yet")
 }
 

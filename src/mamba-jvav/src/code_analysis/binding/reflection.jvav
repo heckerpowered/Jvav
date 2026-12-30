@@ -172,10 +172,11 @@ private fun binder.inspect_type(node: expression, t: string, name: string): stri
     if (range_type(t)) return this.inspect_type(node, range_base(t), name)
     val category = this.program.type_category(t)
     if (name == "name" && nominal(t)) return node.string_value(type_parts(t)[2])
-    if (name == "name") return node.string_value(t)
+    if (name == "name") return node.string_value(integer_spelling(t))
     if (name == "kind") return node.string_value(category)
     if (name == "is_struct") return node.truth(category == "struct")
     if (name == "copy_constructor" || name == "move_constructor" || name == "destructor") {
+        if (t == "void") { this.report(node.anchor, "invalid reflection property or operation"); return "<error>" }
         return node.describe(descriptor(name, t, 0))
     }
     if (name == "is_trivially_destructible") return node.truth(this.program.member_traits(t, "destructor").trivial)
@@ -191,7 +192,7 @@ private fun binder.inspect_type(node: expression, t: string, name: string): stri
     if (name == "has_fieldwise_constructor") return node.truth(record.has_value && !record!!.declaration.has_constructor && record!!.declaration.blocks.empty())
     if (name == "size") return node.byte_count(this.program.layout(t).bytes)
     if (name == "alignment") return node.byte_count(this.program.layout(t).alignment)
-    if (name == "bit_width") return node.count(integer_bits(t) as usize)
+    if (name == "bit_width" && integer_type(t)) return node.count(integer_bits(t) as usize)
     if (name == "extent" && array_type(t)) return node.count(array_extent(t))
     if (name == "base" && record.has_value && !record!!.parent.empty()) return node.describe(descriptor("type", record!!.parent, 0))
     if (name == "underlying_type" && (category == "enum" || category == "data_enum")) return node.describe(descriptor("type", "int", 0))

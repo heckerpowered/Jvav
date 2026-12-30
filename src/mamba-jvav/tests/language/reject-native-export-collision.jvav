@@ -1,0 +1,4 @@
+[export("same")] fun f(): int = 0
+[export("same")] var x = 1
+
+fun main(): int = 42

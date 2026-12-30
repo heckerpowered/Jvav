@@ -18,6 +18,7 @@ fun machine_function.member_width(owner: string, index: usize): string {
 
 fun machine_function.read_member(address: string, owner: string, index: usize, t: string): string {
     if (this.program.embedded_array(owner, t)) return this.text_view(address, format(array_extent(t)))
+    if (this.program.embedded_record(owner, t)) return address
     return this.op("load", address + this.member_width(owner, index))
 }
 
@@ -32,6 +33,7 @@ fun machine_function.store_member(receiver: string, record: record_symbol, index
         val address = this.member_address(receiver, record.name, index)
         val t = record.fields[index].storage_type
         if (this.program.embedded_array(record.name, t)) this.store_array(address, t, value)
+        else if (this.program.embedded_record(record.name, t)) this.write_bytes(address, 0, t, value)
         else this.out.println("store ", address, " ", value, this.member_width(record.name, index))
     }
 }
@@ -44,7 +46,7 @@ fun machine_function.write_bytes(address: string, offset: usize, t: string, valu
     }
     val record = this.program.record(t)
     if (!record.has_value || record!!.declaration.kind != record_kind.structure) {
-        this.out.println("store ", address, " ", value, " ", offset, " ", this.program.layout(t).bytes * 8)
+        this.out.println("store " + address + " " + value + " ", offset, " ", this.program.layout(t).bytes * 8)
         return
     }
     val layout = this.program.layout(t)

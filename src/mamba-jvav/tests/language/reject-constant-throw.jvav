@@ -1,0 +1,4 @@
+enum Failure { invalid }
+constexpr fun fail(): int { throw Failure.invalid }
+constexpr val n = fail()
+fun main(): int = n

@@ -12,6 +12,7 @@
 #include <charconv>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
 #include <iomanip>
 #include <optional>
 #include <map>
@@ -580,13 +581,32 @@ namespace mamba {
 
         declarations bindings(sources, language);
         const auto macros = bindings.needs_locations() ? clang_query::macro_locations : clang_query::macros;
+        // The editor needs both complete outputs before it can publish the
+        // first binding. The queries share only immutable driver arguments.
+        // Keep batch compilation sequential and preserve macro errors first.
+        // Parse while Clang is writing. The arena must outlive the future
+        // even when the macro query fails before the AST is ready.
+        json::monotonic_resource arena;
+        auto declarations_query = [&] {
+            json::parse_options options;
+            options.max_depth = 512;
+            json::stream_parser parser({}, options);
+            parser.reset(&arena);
+            boost::system::error_code error;
+            stream_c_declarations(command, includes.front(), language, [&](std::string_view chunk) {
+                // Drain malformed output so the driver can exit and report
+                // its own failure before we diagnose an incomplete dump.
+                if (!error) parser.write(chunk, error);
+            });
+            if (!error) parser.finish(error);
+            if (error) throw std::runtime_error(language(msg::c_header_ast, includes.front()));
+            return parser.release();
+        };
+        std::future<json::value> pending;
+        if (sources.empty()) pending = std::async(declarations_query);
         bindings.macros(run_clang(command, macros, includes.front(), language));
-        const auto ast = run_clang(command, clang_query::declarations, includes.front(), language);
-        boost::system::error_code error;
-        json::parse_options options;
-        options.max_depth = 512;
-        const auto tree = json::parse(ast, error, {}, options);
-        if (error || !tree.is_object() || field(tree.as_object(), "kind") != "TranslationUnitDecl")
+        const auto tree = pending.valid() ? pending.get() : declarations_query();
+        if (!tree.is_object() || field(tree.as_object(), "kind") != "TranslationUnitDecl")
             throw std::runtime_error(language(msg::c_header_ast, includes.front()));
         return bindings.generate(tree.as_object());
     }

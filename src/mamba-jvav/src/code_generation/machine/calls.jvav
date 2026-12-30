@@ -35,8 +35,9 @@ fun machine_function.selection(node: expression, subject: expression, arms: vect
     val t = subject.result_type
     val info = this.program.record(t)
     val payload = info.has_value && info!!.has_payload
-    val place = subject.binding == reference_kind.local || subject.binding == reference_kind.global_binding ||
-        subject.binding == reference_kind.field
+    // Expanded range elements have a local symbol but no runtime storage.
+    val place = !subject.folded && (subject.binding == reference_kind.local || subject.binding == reference_kind.global_binding ||
+        subject.binding == reference_kind.field)
     val location = place ? this.address(subject) : this.emit_expression(subject)
     val end = this.label()
     for (arm in arms) {
@@ -46,21 +47,25 @@ fun machine_function.selection(node: expression, subject: expression, arms: vect
         val selected = this.label()
         val next = this.label()
         for (item in arm.labels) {
+            val more = this.label()
             var equal = ""
             if (item.binding == reference_kind.variant) {
                 equal = this.operation(token_kind.double_equals, "int", tag, format(item.symbol))
             } else if (item.range_end.has_value) {
                 val lower = this.operation(token_kind.greater_equals, t, value, this.emit_expression(item))
+                val check_end = this.label()
+                this.branch(lower, check_end, more)
+                this.begin(check_end)
                 val op = item.closed_range ? token_kind.less_equals : token_kind.less
-                val upper = this.operation(op, t, value, this.emit_expression(item.range_end!!))
-                equal = this.operation(token_kind.ampersand, "bool", lower, upper)
+                equal = this.operation(op, t, value, this.emit_expression(item.range_end!!))
             } else equal = this.operation(token_kind.double_equals, t, value, this.emit_expression(item))
-            val more = this.label()
             this.branch(equal, selected, more)
             this.begin(more)
         }
-        this.jump(arm.pattern.has_value ? selected : next)
+        if (arm.optional_name.has_value) this.branch(value, selected, next)
+        else this.jump(arm.pattern.has_value ? selected : next)
         this.begin(selected)
+        if (arm.optional_name.has_value) this.store(arm.first_slot, this.op("load", value))
         if (arm.pattern.has_value) {
             this.store(arm.first_slot, value)
             for (projection in arm.pattern!!.projections) {
@@ -156,8 +161,10 @@ fun machine_function.text_view(pointer: string, length: string): string {
 private fun machine_function.intrinsic(node: expression, receiver: expression?, args: vector<expression>, t: string): string {
     val key = node.text
     if (key == "fail" || key.starts_with("assert_")) return this.assertion(node, args)
+    if (key == "__link_address") return this.module.link_address(this.program.link_symbols[node.symbol])
+    if (key == "__entry_address") return "@" + this.module.function_name(this.program.functions[node.symbol].declaration)
     if (key == "syscall") {
-        val values = string_buffer()
+        val values = code_writer(string_buffer())
         for (arg in args) {
             val input = this.emit_expression(arg)
             values.print(input, " ")
@@ -256,7 +263,7 @@ private fun machine_function.intrinsic(node: expression, receiver: expression?, 
             this.write_bytes(left, 0, element, right)
             this.write_bytes(right, 0, element, saved)
         } else {
-            val access = element_access(sequence)
+            val access = this.program.element_access(sequence)
             val saved = this.op("load", left + access)
             this.out.println("store ", left, " ", this.op("load", right + access), access)
             this.out.println("store ", right, " ", saved, access)
@@ -306,9 +313,9 @@ private fun machine_function.intrinsic(node: expression, receiver: expression?, 
         if (key == "construct_at") {
             val value = this.acquire(args[1], this.emit_expression(args[1]))
             if (this.program.native_record(element) || integer_bits(element) > 64) this.write_bytes(address, 0, element, value)
-            else this.out.println("store ", address, " ", value, " 0 ", storage_bytes(element) * 8)
+            else this.out.println("store ", address, " ", value, " 0 ", this.program.slot_bytes(element) * 8)
         } else if (key == "destroy_at") {
-            if (!this.program.native_record(element) && integer_bits(element) <= 64) this.drop(element, this.op("load", format(address, " 0 ", storage_bytes(element) * 8)))
+            if (!this.program.native_record(element) && integer_bits(element) <= 64) this.drop(element, this.op("load", format(address, " 0 ", this.program.slot_bytes(element) * 8)))
         }
         else discard this.emit_expression(args[1])
         return ""
@@ -351,6 +358,8 @@ private fun machine_function.intrinsic(node: expression, receiver: expression?, 
         val view = this.op("call", format(".rt.slice ", this.scaled_text(base, t, true), " ", start, " ", end))
         return this.scaled_text(view, t, false)
     }
+    if (key == "code_units") return base
+    if (key == "byte_size") return this.text_scale(this.op("load", base), receiver!!.result_type, true)
     if (key == "size") return this.op("load", base)
     if (key == "capacity") return this.op("load", base + " 16")
     if (key == "version") return this.op("load", base + " 24")
@@ -361,7 +370,7 @@ private fun machine_function.intrinsic(node: expression, receiver: expression?, 
         val data = this.op("load", base + " 8")
         val address = this.scaled_address(data, index, t)
         val inline_value = this.program.native_record(t) || integer_bits(t) > 64
-        val removed = inline_value ? this.read_bytes(address, 0, t) : this.op("load", address + element_access(receiver!!.result_type))
+        val removed = inline_value ? this.read_bytes(address, 0, t) : this.op("load", address + this.program.element_access(receiver!!.result_type))
         val last = this.op("sub", size + " 1")
         val stride = this.program.memory_stride(t)
         if (key == "swap_remove") {
@@ -420,7 +429,7 @@ private fun machine_function.intrinsic(node: expression, receiver: expression?, 
         this.out.println("store ", base, " ", i)
         val place = this.scaled_address(this.op("load", base + " 8"), i, t)
         if (this.program.native_record(t) || integer_bits(t) > 64) return this.read_bytes(place, 0, t)
-        return this.op("load", place + element_access(receiver!!.result_type))
+        return this.op("load", place + this.program.element_access(receiver!!.result_type))
     }
     if (key == "push_back" || key == "insert") {
         val sequence = receiver!!.result_type
@@ -443,7 +452,7 @@ private fun machine_function.intrinsic(node: expression, receiver: expression?, 
             this.out.println("call _ memmove ", next, " ", address, " ", bytes)
         }
         if (inline_value) this.write_bytes(address, 0, element, value)
-        else this.out.println("store ", address, " ", value, element_access(sequence))
+        else this.out.println("store ", address, " ", value, this.program.element_access(sequence))
         val version = this.op("load", base + " 24")
         this.out.println("store ", base, " ", this.op("add", version + " 1"), " 24")
         return "0"
@@ -455,7 +464,7 @@ private fun machine_function.intrinsic(node: expression, receiver: expression?, 
     }
     val search_mode = text_search_mode(key)
     val find = !search_mode.empty()
-    val call = string_buffer()
+    val call = code_writer(string_buffer())
     call.print(".rt.", find ? "find" : key)
     if (member) call.print(" ", base)
     for (arg in args) {
@@ -485,7 +494,8 @@ fun machine_function.emit_call(node: expression, receiver: expression?, args: ve
     val construct = node.binding == reference_kind.constructor
     val symbol = construct ? this.program.record(t)!!.initializer : this.program.functions[node.symbol]
     val fn = symbol.declaration
-    val call = string_buffer()
+    val foreign = fn.external && (!fn.dynamic_link.has_value || node.resolved_slot.has_value)
+    val call = code_writer(string_buffer())
     if (construct) call.print(".new." + this.program.record(t)!!.linkage)
     else if (node.resolved_slot.has_value) call.print("s", node.resolved_slot!!)
     else if (fn.virtual_method && !node.direct_call) call.print(".virtual.", node.symbol)
@@ -519,13 +529,22 @@ fun machine_function.emit_call(node: expression, receiver: expression?, args: ve
             val pos = node.arguments_in_order[i]
             val value = pos < values.size() ? values[pos] : this.argument(symbol.defaults[i]!!, fn.parameters[i].owns_argument(), pending)
             formals.push_back(value)
-            call.print(" ", value)
+            call.print(" ", foreign ? this.foreign_argument(symbol, i, value) : value)
+        }
+        if (node.call_checks.has_value) {
+            for (check in node.call_checks!!) {
+                val pass = this.label()
+                val fail = this.label()
+                this.branch(this.emit_expression(check.condition), pass, fail)
+                this.begin(fail)
+                this.raise_code(format(check.code))
+                this.begin(pass)
+            }
         }
         discard this.default_frames.pop_back()
         discard this.default_receivers.pop_back()
     }
     this.lifetime.hand_off(pending)
-    val foreign = fn.external && (!fn.dynamic_link.has_value || node.resolved_slot.has_value)
     val result = foreign ? this.foreign_call(symbol, node.resolved_slot.has_value, call.take()) : this.op("call", call.take())
     if (symbol.errors.may_throw || this.program.fallible_copies) this.check_error()
     return result

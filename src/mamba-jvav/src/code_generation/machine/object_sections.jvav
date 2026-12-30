@@ -1,0 +1,44 @@
+import std.collections
+
+// Section numbers are shared by all three writers. Symbols in the assembled
+// image have segment addresses, while ELF and COFF use section offsets.
+class link_section(val name: string, val address: usize, val size: usize, val align_bits: usize, val executable: bool, val writable: bool, val relocations: vector<word_relocation>)
+
+private fun object_section.link_section_for(name: string, writable: bool): link_section {
+    return link_section(name, this.address, this.length, this.align_bits, this.executable, writable, this.relocations)
+}
+
+fun word_object.link_sections(): vector<link_section> {
+    val windows = this.target == word_target.windows
+    val result = vector<link_section>()
+    result.push_back(this.text.link_section_for(".text", false))
+    result.push_back(this.constants.link_section_for(windows ? ".rdata" : ".rodata", false))
+    result.push_back(this.writable.link_section_for(".data", true))
+    val init = vector<word_relocation>()
+    init.push_back(word_relocation(0, this.initializer, 0))
+    result.push_back(link_section(windows ? ".CRT$XCU" : ".init_array", this.init_address, 8, 3, false, !windows, init))
+    for (item in this.custom) result.push_back(item.link_section_for(item.name, !item.executable))
+    return result
+}
+
+fun object_symbol.section_offset(sections: vector<link_section>): usize {
+    return this.section == 0 ? 0 : this.address - sections[this.section - 1].address
+}
+
+class object_names(var size: usize) {
+    val strings = vector<string>()
+
+    fun add(name: string): usize {
+        val offset = size
+        strings.push_back(name)
+        size += name.size() + 1
+        return offset
+    }
+
+    fun write(out: mut object_writer) {
+        for (name in strings) {
+            out.text(name)
+            out.u8(0)
+        }
+    }
+}

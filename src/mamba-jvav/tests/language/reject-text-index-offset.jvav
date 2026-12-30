@@ -1,0 +1,5 @@
+fun read(s: string_view, i: usize): int {
+    if (i + 1 >= s.size()) return 0
+    return s[i + 2] as int
+}
+fun main(): int = 42

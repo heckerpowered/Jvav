@@ -1,0 +1,21 @@
+import std.concurrency.async
+
+enum event { stop, data(int) }
+
+async fun stream(): async_generator<event> {
+    yield event.stop
+    yield event.data(0)
+    await yield_now()
+    yield event.data(42)
+}
+
+async fun main(): awaitable<int> {
+    val n = for await match (event.data if it > 0 in stream()) break it
+    if ((n ?: 0) != 42) return 1
+    var total = 0
+    for await match (val event.data(x) if x > 0 in stream()) {
+        await yield_now()
+        total += x
+    }
+    return total
+}

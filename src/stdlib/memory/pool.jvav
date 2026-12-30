@@ -1,0 +1,96 @@
+// jvav:target desktop
+namespace std.memory.pool
+
+import std.memory
+import std.memory.allocator
+import std.memory.resource
+
+/** A bump arena with checkpoints, cleanup and bulk reset. */
+using arena = linear_allocator
+
+/** Shared ownership of aligned storage. Bytes are zeroed before publication. */
+class aligned_buffer {
+    private val address: void*
+    val size: usize
+    val alignment: usize
+    aligned_buffer(size: usize, alignment: usize) {
+        if (alignment == 0 || (alignment & (alignment - 1)) != 0) throw allocation_error.invalid_alignment
+        if (size == 0 || size > isize.max_value as usize - (alignment - 1)) throw allocation_error.size_overflow
+        this.size = size
+        this.alignment = alignment
+        unsafe {
+            this.address = try_allocate_bytes(size, alignment) ?: throw allocation_error.out_of_memory
+            fill_bytes(this.address as byte*, 0, size)
+        }
+    }
+    ~aligned_buffer() { unsafe { heap.deallocate(this.address, this.size, this.alignment) } }
+    val writable: span<byte> get() { unsafe { return span<byte>(this.address as byte*, this.size) } }
+    /** Borrow the numeric address while this allocation is alive. */
+    unsafe fun base(): uintptr = unsafe this.address as uintptr
+}
+
+fun aligned_alloc(size: usize, alignment: usize): aligned_buffer = aligned_buffer(size, alignment)
+
+/** Align the stored value, independently of the wrapper. The default is 128 bytes. */
+class cache_aligned<T> {
+    private val storage: aligned_buffer
+    cache_aligned(value: T, alignment: usize = 128) {
+        if (alignment < alignof(T)) throw allocation_error.invalid_alignment
+        this.storage = aligned_buffer(sizeof(T), alignment)
+        unsafe { allocator<T>().construct_at(this.storage.writable.data as void* as T*, move value) }
+    }
+    ~cache_aligned() { unsafe { allocator<T>().destroy_at(this.storage.writable.data as void* as T*) } }
+    fun get(): T { unsafe { return *(this.storage.writable.data as void* as T*) } }
+    fun set(value: T) { unsafe { *(this.storage.writable.data as void* as T*) = move value } }
+    unsafe fun address(): uintptr { unsafe { return this.storage.base() } }
+}
+
+enum pool_error { exhausted }
+
+/** Fixed-size aligned slots. Serialize access, including release, on one thread. */
+class memory_pool {
+    private val storage: aligned_buffer
+    private val stride: usize
+    private val length: usize
+    private mut var head: usize
+
+    memory_pool(block_size: usize, capacity: usize, alignment: usize = 16) {
+        if (alignment < alignof(usize) || (alignment & (alignment - 1)) != 0) throw allocation_error.invalid_alignment
+        if (block_size == 0 || block_size > usize.max_value - alignment) throw allocation_error.size_overflow
+        val stride = (block_size + alignment - 1) & ~(alignment - 1)
+        if (capacity == 0 || capacity > isize.max_value as usize / stride) throw allocation_error.size_overflow
+        this.storage = aligned_buffer(stride * capacity, alignment)
+        this.stride = stride
+        this.length = block_size
+        this.head = 0
+        unsafe {
+            for (var i: usize = 0; i < capacity; i += 1)
+                *((this.storage.writable.data + i * stride) as void* as usize*) = (i + 1) * stride
+        }
+    }
+    /** A block stays valid until the last copy of the handle is dropped. */
+    nodiscard fun acquire(): pool_block {
+        if (this.head == this.storage.size) throw pool_error.exhausted
+        val offset = this.head
+        val result = pool_block(this, offset)
+        unsafe { this.head = *((this.storage.writable.data + offset) as void* as usize*) }
+        return result
+    }
+    friend(pool_block) private fun slice(offset: usize): span<byte> = this.storage.writable.subspan(offset, this.length)
+    friend(pool_block) private fun recycle(offset: usize) {
+        unsafe { *((this.storage.writable.data + offset) as void* as usize*) = this.head }
+        this.head = offset
+    }
+}
+
+class pool_block {
+    private val owner: memory_pool
+    private val offset: usize
+    friend(memory_pool) private pool_block(owner: memory_pool, offset: usize) {
+        this.owner = owner
+        this.offset = offset
+    }
+    /** Reused slots retain unspecified contents. */
+    val writable: span<byte> get() = this.owner.slice(this.offset)
+    ~pool_block() { this.owner.recycle(this.offset) }
+}

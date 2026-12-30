@@ -2,7 +2,7 @@ import std.io
 
 // Check the first continuation byte separately to reject overlong encodings,
 // surrogate code points and scalar values above U+10FFFF.
-fun emit_utf8(out: string_buffer) {
+fun emit_utf8(out: code_writer) {
     out.println("define internal i1 @jv.utf8(ptr %text) {")
     out.println("entry:")
     out.println("  %length = load i64, ptr %text")
@@ -60,7 +60,7 @@ fun emit_utf8(out: string_buffer) {
     out.println("}")
 }
 
-fun llvm_module.emit_arguments(out: string_buffer) {
+fun llvm_module.emit_arguments(out: code_writer) {
     out.println("@jv.argc = internal global i32 0")
     out.println("@jv.argv = internal global ptr null")
     this.declare_function("strlen", "i64", "ptr")

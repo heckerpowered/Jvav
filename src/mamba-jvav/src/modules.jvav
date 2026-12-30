@@ -2,13 +2,15 @@ import std.collections
 import std.io.filesystem
 import std.text
 
-fun parse_source(name: string, sources: mut vector<source_file>, output: mut declarations, conditions: compilation_conditions? = null, runtime: bool = false, progress: compile_progress? = null): bool {
+fun parse_source(name: string, sources: mut vector<source_file>, output: mut declarations, conditions: compilation_conditions? = null, runtime: bool = false, progress: compile_progress? = null, library_path: string = "src/stdlib"): bool {
     try {
         val source = source_file(name, file.read_text(name))
         source.runtime_dependency = runtime
         sources.push_back(source)
         val stream = lex(source, conditions)
+        stream.library_path = library_path
         if (source.diagnostics.empty()) parser(stream).parse_into(output)
+        if (!source.c_headers.empty() || !source.cpp_headers.empty() || !source.objc_headers.empty()) stream.collect_header_uses()
         return source.diagnostics.empty()
     } catch (file_error.invalid_encoding) {
         if (progress.has_value) progress!!.clear()
@@ -25,7 +27,7 @@ private fun module_file(root: string, name: string): string {
     var relative = ""
     var last: usize = 0
     for (var i: usize = 0; i < name.size(); i += 1) {
-        if (name[i] == '.' && !name.slice(i, name.size()).starts_with(".extension")) {
+        if (name[i] == '.' && name.slice(i, name.size()) != ".extension") {
             relative += string(name.slice(last, i)) + "/"
             last = i + 1
         }
@@ -40,9 +42,19 @@ private fun module_file(root: string, name: string): string {
 
 // Multi-file modules share a namespace. Load all their declarations before
 // binding a use, regardless of which import first brought the module in.
-private fun module_parts(name: string): vector<string> {
+private fun module_parts(name: string, conditions: compilation_conditions, environment: bool = true): vector<string> {
+    val target = conditions.target
+    val propagate = conditions.allocation_failure == "propagate"
+    val darwin = target.managed ? host_darwin() : target.darwin
+    val x86 = target.managed ? host_x86_64() : target.x86
+    val windows = target.windows
+    val wasm = target.machine == "wasm"
     val parts = vector<string>()
-    if (name == "std.intrinsic.aarch64") {
+    if (name == "std.intrinsic") {
+        parts.push_back("intrinsic.intrinsic")
+        parts.push_back("intrinsic.architecture")
+    } else if (name == "std.intrinsic.aarch64") {
+        parts.push_back("intrinsic.aarch64.cpu_feature")
         parts.push_back("intrinsic.aarch64.aarch64")
         parts.push_back("intrinsic.aarch64.integer")
         parts.push_back("intrinsic.aarch64.branch")
@@ -51,15 +63,22 @@ private fun module_parts(name: string): vector<string> {
         parts.push_back("intrinsic.aarch64.floating")
         parts.push_back("intrinsic.aarch64.atomic")
         parts.push_back("intrinsic.aarch64.vector")
+    } else if (name == "std.intrinsic.jvm") {
+        parts.push_back("intrinsic.jvm.instructions")
+    } else if (name == "std.intrinsic.msil") {
+        parts.push_back("intrinsic.msil.instructions")
+    } else if (name == "std.intrinsic.x86_64") {
+        parts.push_back("intrinsic.x86_64.cpu_feature")
     } else if (name == "std.detail.native") {
         parts.push_back("detail.object")
-        parts.push_back("detail.object_posix")
+        if (!windows) parts.push_back("detail.object_posix")
         parts.push_back("detail.async")
         parts.push_back("detail.async_reactor")
-        if (host_darwin()) parts.push_back("detail.async_darwin")
+        if (windows) parts.push_back("detail.async_windows")
+        else if (darwin) parts.push_back("detail.async_darwin")
         else {
             parts.push_back("detail.async_linux")
-            parts.push_back(host_x86_64() ? "detail.async_linux_x86_64" : "detail.async_linux_arm64")
+            parts.push_back(x86 ? "detail.async_linux_x86_64" : "detail.async_linux_arm64")
         }
         parts.push_back("detail.coroutine")
         parts.push_back("detail.bootstrap_frames")
@@ -67,6 +86,7 @@ private fun module_parts(name: string): vector<string> {
         parts.push_back("detail.async_process")
         parts.push_back("detail.thread")
     } else if (name == "std.collections") {
+        parts.push_back("collections.ring")
         parts.push_back("collections.iterable")
         parts.push_back("collections.vector")
         parts.push_back("collections.maps")
@@ -81,22 +101,65 @@ private fun module_parts(name: string): vector<string> {
         parts.push_back("concurrency.concurrent")
         parts.push_back("concurrency.group")
     } else if (name == "std.concurrency.thread") {
+        parts.push_back("concurrency.thread_local")
         parts.push_back("concurrency.thread")
+        parts.push_back("concurrency.current_thread")
         parts.push_back("concurrency.thread_pool")
         parts.push_back("concurrency.parallel")
-        parts.push_back("concurrency.pool_posix")
-        parts.push_back(host_darwin() ? "concurrency.pool_darwin" : "concurrency.pool_linux")
+        if (windows) parts.push_back("concurrency.pool_windows")
+        else {
+            parts.push_back("concurrency.pool_posix")
+            parts.push_back(darwin ? "concurrency.pool_darwin" : "concurrency.pool_linux")
+        }
     } else if (name == "std.concurrency.thread.device") {
+        parts.push_back("concurrency.thread_info")
+        if (windows) {
+            parts.push_back("concurrency.thread_info_windows")
+            parts.push_back("concurrency.thread_windows")
+        } else {
+            parts.push_back(darwin ? "concurrency.thread_info_darwin" : "concurrency.thread_info_linux")
+            parts.push_back("concurrency.thread_info_posix")
+            parts.push_back("concurrency.thread_posix")
+            parts.push_back(darwin ? "concurrency.thread_darwin" : "concurrency.thread_linux")
+        }
         parts.push_back("concurrency.thread_device")
-        parts.push_back("concurrency.thread_posix")
-        parts.push_back(host_darwin() ? "concurrency.thread_darwin" : "concurrency.thread_linux")
     } else if (name == "std.concurrency.sync") {
+        parts.push_back("concurrency.named_mutex")
+        parts.push_back("concurrency.condition")
+        parts.push_back("concurrency.wait")
         parts.push_back("concurrency.sync")
         parts.push_back("concurrency.spin_mutex")
     } else if (name == "std.concurrency.sync.device") {
+        if (windows) {
+            parts.push_back("concurrency.condition_windows")
+            parts.push_back("concurrency.named_mutex_windows")
+            parts.push_back("concurrency.sync_windows")
+        } else {
+            parts.push_back("concurrency.named_mutex_posix")
+            parts.push_back(darwin ? "concurrency.named_mutex_darwin" : "concurrency.named_mutex_linux")
+            parts.push_back("concurrency.condition_posix")
+            if (!darwin) parts.push_back(x86 ? "concurrency.named_mutex_linux_x86_64" : "concurrency.named_mutex_linux_arm64")
+            parts.push_back(darwin ? "concurrency.sync_darwin" : "concurrency.sync_linux")
+        }
         parts.push_back("concurrency.sync_scope")
-        parts.push_back(host_darwin() ? "concurrency.sync_darwin" : "concurrency.sync_linux")
+    } else if (wasm && name == "std.network") {
+        parts.push_back("network.ip")
+        parts.push_back("network.mac")
+        parts.push_back("network.url")
+        parts.push_back("network.url_freestanding")
     } else if (name == "std.network") {
+        parts.push_back("network.interface")
+        parts.push_back("network.pipe")
+        parts.push_back("network.local")
+        parts.push_back("network.management")
+        parts.push_back("network.mac")
+        parts.push_back("network.ip6.control")
+        parts.push_back("network.dial")
+        parts.push_back("network.http_trace")
+        parts.push_back("network.quic_api")
+        parts.push_back("network.dns_records")
+        parts.push_back("network.dns_secure")
+        parts.push_back("network.ip")
         parts.push_back("network.address")
         parts.push_back("network.resolver")
         parts.push_back("network.url")
@@ -127,9 +190,10 @@ private fun module_parts(name: string): vector<string> {
         parts.push_back("network.http_server")
         parts.push_back("network.router")
         parts.push_back("network.client")
+        if (windows) parts.push_back("network.local_named_pipe")
     } else if (name == "std.network.udp") {
         parts.push_back("network.udp.socket")
-        parts.push_back("network.udp.posix")
+        parts.push_back(windows ? "network.udp.windows" : "network.udp.posix")
     } else if (name == "std.network.websocket") {
         parts.push_back("network.websocket.client")
         parts.push_back("network.websocket.handshake")
@@ -166,16 +230,28 @@ private fun module_parts(name: string): vector<string> {
         parts.push_back("cryptography.ml_kem")
         parts.push_back("cryptography.ml_dsa")
     } else if (name == "std.cryptography.primitives.random.device") {
-        parts.push_back("cryptography.primitives.random_posix")
-        if (host_darwin()) parts.push_back("cryptography.primitives.random_darwin")
+        if (windows) parts.push_back("cryptography.primitives.random_windows")
+        else {
+            parts.push_back("cryptography.primitives.random_posix")
+            if (darwin) parts.push_back("cryptography.primitives.random_darwin")
+        }
     } else if (name == "std.network.tcp.device") {
+        parts.push_back("network.numeric")
+        if (wasm) return parts
         parts.push_back("network.device")
-        parts.push_back("network.posix")
-        parts.push_back(host_darwin() ? "network.darwin" : "network.linux")
+        if (windows) parts.push_back("network.windows")
+        else {
+            parts.push_back("network.posix")
+            parts.push_back(darwin ? "network.darwin" : "network.linux")
+        }
     } else if (name == "std.network.tcp.events") {
-        parts.push_back("network.async_posix")
+        parts.push_back(windows ? "network.async_windows" : "network.async_posix")
     } else if (name == "std.network.host") {
-        parts.push_back(host_darwin() ? "network.host_darwin" : "network.host_linux")
+        if (windows) parts.push_back("network.host_windows")
+        else {
+            parts.push_back("network.host_posix")
+            parts.push_back(darwin ? "network.host_darwin" : "network.host_linux")
+        }
     } else if (name == "std.concurrency.atomic") {
         parts.push_back("concurrency.atomic")
         parts.push_back("concurrency.cell")
@@ -187,6 +263,11 @@ private fun module_parts(name: string): vector<string> {
         parts.push_back("memory.indirect")
         parts.push_back("memory.span")
     } else if (name == "std.io") {
+        if (wasm) parts.push_back("io.wasm")
+        else {
+            parts.push_back("io.stdout")
+            parts.push_back("io.hosted")
+        }
         parts.push_back("io.io")
         parts.push_back("io.transfer")
         parts.push_back("io.streams")
@@ -203,43 +284,74 @@ private fun module_parts(name: string): vector<string> {
     } else if (name == "std.io.archive") {
         parts.push_back("io.archive.zip")
         parts.push_back("io.archive.writer")
+        if (wasm) {
+            parts.push_back("io.archive.freestanding")
+            parts.push_back("io.archive.no_encryption")
+            return parts
+        }
         parts.push_back("io.archive.aes")
         parts.push_back("io.archive.entropy")
         parts.push_back("io.archive.files")
-        parts.push_back("io.archive.posix")
-        parts.push_back(host_darwin() ? "io.archive.darwin" : "io.archive.linux")
+        if (windows) parts.push_back("io.archive.windows")
+        else {
+            parts.push_back("io.archive.posix")
+            parts.push_back(darwin ? "io.archive.darwin" : "io.archive.linux")
+        }
     } else if (name == "std.io.filesystem") {
         parts.push_back("io.filesystem.path")
+        if (wasm) return parts
         parts.push_back("io.filesystem.file")
         parts.push_back("io.filesystem.directory")
         parts.push_back("io.filesystem.random")
+        parts.push_back("io.filesystem.watch")
+    } else if (name == "std.io.temporary") {
+        parts.push_back("io.filesystem.temporary")
+    } else if (name == "std.io.temporary.detail") {
+        parts.push_back(windows ? "io.filesystem.temporary_windows" : "io.filesystem.temporary_posix")
+    } else if (name == "std.io.storage") {
+        parts.push_back("io.filesystem.volume")
+    } else if (name == "std.io.storage.detail") {
+        parts.push_back(windows ? "io.filesystem.volume_windows" : darwin ? "io.filesystem.volume_darwin" : "io.filesystem.volume_linux")
+    } else if (name == "std.io.async") {
+        parts.push_back("io.queue")
     } else if (name == "std.io.filesystem.syntax") {
-        parts.push_back("io.filesystem.path_posix")
+        parts.push_back(wasm ? "io.filesystem.path_freestanding" : windows ? "io.filesystem.path_windows" : "io.filesystem.path_posix")
     } else if (name == "std.io.filesystem.device") {
         parts.push_back("io.filesystem.device")
-        parts.push_back("io.filesystem.posix")
-        parts.push_back("io.filesystem.random_posix")
-        parts.push_back(host_darwin() ? "io.filesystem.random_darwin" : "io.filesystem.random_linux")
-        parts.push_back(host_darwin() ? "system.darwin.headers.random_support" : "system.linux.headers.random_support")
-        if (host_darwin()) parts.push_back("io.filesystem.darwin")
-        else {
-            parts.push_back("io.filesystem.linux")
-            parts.push_back(host_x86_64() ? "io.filesystem.linux_x86_64" : "io.filesystem.linux_arm64")
+        if (windows) {
+            parts.push_back("io.filesystem.random_windows")
+            parts.push_back("io.filesystem.watch_windows")
+            parts.push_back("io.filesystem.windows")
+            parts.push_back("io.filesystem.windows_entries")
+        } else {
+            parts.push_back("io.filesystem.posix")
+            parts.push_back("io.filesystem.random_posix")
+            parts.push_back("io.filesystem.watch_posix")
+            parts.push_back(darwin ? "io.filesystem.random_darwin" : "io.filesystem.random_linux")
+            parts.push_back(darwin ? "system.darwin.headers.random_support" : "system.linux.headers.random_support")
+            if (darwin) parts.push_back("io.filesystem.darwin")
+            else {
+                parts.push_back("io.filesystem.linux")
+                parts.push_back(x86 ? "io.filesystem.linux_x86_64" : "io.filesystem.linux_arm64")
+            }
         }
     } else if (name == "std.io.file.device") {
         parts.push_back("io.file_device")
     } else if (name == "std.detail.file") {
-        parts.push_back("detail.file_posix")
-        parts.push_back(host_darwin() ? "detail.file_darwin" : "detail.file_linux")
+        if (windows) parts.push_back("detail.file_windows")
+        else {
+            parts.push_back("detail.file_posix")
+            parts.push_back(darwin ? "detail.file_darwin" : "detail.file_linux")
+        }
     } else if (name == "std.io.device") {
-        parts.push_back("io.device")
+        parts.push_back(wasm ? "io.provider" : "io.device")
         parts.push_back("io.stream_device")
         parts.push_back("io.vector")
-        parts.push_back("io.posix")
+        if (!wasm) parts.push_back(windows ? "io.windows" : "io.posix")
     } else if (name == "std.system.posix") {
         parts.push_back("system.posix.syscall")
-        val os = host_darwin() ? "darwin" : "linux"
-        val isa = host_x86_64() ? "x86_64" : "arm64"
+        val os = darwin ? "darwin" : "linux"
+        val isa = x86 ? "x86_64" : "arm64"
         parts.push_back("system.posix." + os + "_" + isa)
     } else if (name == "std.text") {
         parts.push_back("text.view")
@@ -251,13 +363,20 @@ private fun module_parts(name: string): vector<string> {
         parts.push_back("memory.buffer")
     } else if (name == "std.memory.allocator") {
         parts.push_back("memory.allocator")
-        parts.push_back("memory.default_terminate")
+        parts.push_back(propagate ? "memory.default_propagate" : "memory.default_terminate")
         parts.push_back("memory.linear")
     } else if (name == "std.memory.pages") {
-        parts.push_back("memory.pages_posix")
+        if (wasm) parts.push_back("memory.pages_provider")
+        else {
+            parts.push_back("memory.pages_cache")
+            parts.push_back(windows ? "memory.pages_windows" : "memory.pages_posix")
+        }
     } else if (name == "std.io.terminal.device") {
-        parts.push_back("io.terminal_posix")
-        parts.push_back(host_darwin() ? "io.terminal_darwin" : "io.terminal_linux")
+        if (windows) parts.push_back("io.terminal_windows")
+        else {
+            parts.push_back("io.terminal_posix")
+            parts.push_back(darwin ? "io.terminal_darwin" : "io.terminal_linux")
+        }
     } else if (name == "std.text.ascii") {
         parts.push_back("text.ascii_operations")
     } else if (name == "std.text.decimal") {
@@ -265,24 +384,41 @@ private fun module_parts(name: string): vector<string> {
     } else if (name == "std.serialization") {
         parts.push_back("serialization.record")
     } else if (name == "std.system") {
-        parts.push_back("system.streams")
-        parts.push_back("system.environment")
+        if (wasm) {
+            parts.push_back("system.provider")
+            parts.push_back("system.wasm")
+        } else {
+            parts.push_back("system.streams")
+            if (environment) parts.push_back("system.environment")
+        }
+    } else if (name == "std.system.command_line") {
+        parts.push_back(windows ? "system.arguments_windows" : "system.arguments_posix")
     } else if (name == "std.system.process") {
         parts.push_back("system.process.process")
         parts.push_back("system.process.streams")
     } else if (name == "std.system.process.device") {
-        parts.push_back("system.process.posix")
-        parts.push_back(host_darwin() ? "system.process.darwin" : "system.process.linux")
+        parts.push_back("system.process.inspection")
+        if (windows) parts.push_back("system.process.windows")
+        else {
+            parts.push_back("system.process.posix")
+            parts.push_back(darwin ? "system.process.darwin" : "system.process.linux")
+        }
     } else if (name == "std.system.signal") {
         parts.push_back("system.signal.signal")
-        parts.push_back("system.signal.posix")
-        parts.push_back(host_darwin() ? "system.signal.darwin" : "system.signal.linux")
+        if (windows) parts.push_back("system.signal.windows")
+        else {
+            parts.push_back("system.signal.posix")
+            parts.push_back(darwin ? "system.signal.darwin" : "system.signal.linux")
+        }
     } else if (name == "std.system.dynamic_library") {
         parts.push_back("system.dynamic_library.library")
-        parts.push_back("system.dynamic_library.posix")
+        parts.push_back(windows ? "system.dynamic_library.windows" : "system.dynamic_library.posix")
     } else if (name == "std.system.host") {
-        parts.push_back("system.environment_posix")
-        parts.push_back(host_darwin() ? "system.environment_darwin" : "system.environment_linux")
+        if (windows) parts.push_back("system.environment_windows")
+        else {
+            parts.push_back("system.environment_posix")
+            parts.push_back(darwin ? "system.environment_darwin" : "system.environment_linux")
+        }
     } else if (name == "std.algorithm") {
         parts.push_back("algorithm.algorithm")
         parts.push_back("algorithm.ranges")
@@ -293,8 +429,141 @@ private fun module_parts(name: string): vector<string> {
     } else if (name == "std.utility.uuid") {
         parts.push_back("utility.uuid")
         parts.push_back("utility.uuid_random")
-    } else if (name == "std.math") parts.push_back("math.integer")
-    else if (name == "std.format") parts.push_back("format.integer")
+    } else if (name == "std.build") {
+        parts.push_back("build.project")
+    } else if (name == "std.image") {
+        parts.push_back("image.buffer")
+    } else if (name == "std.math.random") {
+        parts.push_back("math.random")
+        parts.push_back("math.distribution")
+    } else if (name == "std.memory.mapping.detail") {
+        if (windows) parts.push_back("memory.mapping_windows")
+        else {
+            parts.push_back("memory.mapping_posix")
+            parts.push_back(darwin ? "memory.mapping_darwin" : "memory.mapping_linux")
+        }
+    } else if (name == "std.network.interfaces.detail") {
+        parts.push_back("network.interface_detail")
+        if (windows) {
+            parts.push_back("network.interface_windows")
+            parts.push_back("network.management_windows")
+        } else {
+            parts.push_back("network.interface_posix")
+            parts.push_back(darwin ? "network.interface_darwin" : "network.interface_linux")
+            parts.push_back("network.management_posix")
+            parts.push_back(darwin ? "network.management_darwin" : "network.management_linux")
+        }
+        parts.push_back("network.management_detail")
+    } else if (name == "std.network.pipes.detail") {
+        parts.push_back(windows ? "network.pipe_windows" : "network.pipe_posix")
+    } else if (name == "std.network.ipc.detail") {
+        if (windows) parts.push_back("network.local_windows")
+        else {
+            parts.push_back("network.local_posix")
+            parts.push_back(darwin ? "network.local_darwin" : "network.local_linux")
+        }
+    } else if (name == "std.network.raw") {
+        parts.push_back("network.raw")
+        parts.push_back("network.transport")
+        parts.push_back("network.reassembly")
+        parts.push_back("network.raw_socket")
+        parts.push_back("network.ip6.extensions")
+    } else if (name == "std.network.raw.fragments.detail") {
+        parts.push_back("network.fragments")
+    } else if (name == "std.network.raw.detail") {
+        if (windows) parts.push_back("network.raw_windows")
+        else {
+            parts.push_back("network.raw_posix")
+            parts.push_back(darwin ? "network.raw_darwin" : "network.raw_linux")
+        }
+    } else if (name == "std.network.ip6") {
+        parts.push_back("network.ip6.headers")
+    } else if (name == "std.network.ip6.detail") {
+        parts.push_back("network.ip6.messages")
+        if (windows) parts.push_back("network.ip6.windows")
+        else {
+            parts.push_back("network.ip6.posix")
+            parts.push_back(darwin ? "network.ip6.darwin" : "network.ip6.linux")
+        }
+    } else if (name == "std.network.sockets.detail") {
+        parts.push_back("network.tcp_fast_open")
+        if (windows) {
+            parts.push_back("network.options_windows")
+            parts.push_back("network.tcp_info_windows")
+        } else {
+            parts.push_back(darwin ? "network.tcp_info_darwin" : "network.tcp_info_linux")
+            parts.push_back("network.options_posix")
+            parts.push_back(darwin ? "network.options_darwin" : "network.options_linux")
+        }
+        parts.push_back("network.options")
+    } else if (name == "std.network.tcp") {
+        parts.push_back("network.tcp")
+        parts.push_back("network.tcp_info")
+        parts.push_back("network.tcp_io")
+    } else if (name == "std.network.tcp.io_detail") {
+        if (windows) parts.push_back("network.tcp_io_windows")
+        else {
+            parts.push_back("network.tcp_io_posix")
+            parts.push_back(darwin ? "network.tcp_io_darwin" : "network.tcp_io_linux")
+        }
+    } else if (name == "std.network.dns") {
+        parts.push_back("network.dns")
+        parts.push_back("network.dns_hosted")
+    } else if (name == "std.network.dns.device") {
+        parts.push_back(windows ? "network.dns_windows" : "network.dns_posix")
+    } else if (name == "std.network.host.detail") {
+        parts.push_back("network.host")
+        parts.push_back("network.https_records")
+        parts.push_back("network.https_policy")
+        if (windows) parts.push_back("network.https_windows")
+        else {
+            parts.push_back("network.https_posix")
+            parts.push_back(darwin ? "network.https_darwin" : "network.https_linux")
+        }
+    } else if (name == "std.network.udp.detail") {
+        parts.push_back("network.udp.batch")
+        if (windows) parts.push_back("network.udp.batch_windows")
+        else {
+            parts.push_back("network.udp.batch_posix")
+            parts.push_back(darwin ? "network.udp.batch_darwin" : "network.udp.batch_linux")
+            parts.push_back(darwin ? "network.udp.darwin" : "network.udp.linux")
+        }
+        parts.push_back("network.udp.control")
+    } else if (name == "std.network.protocols.detail") {
+        parts.push_back("network.protocol_stream")
+    } else if (name == "std.vulkan") {
+        parts.push_back("vulkan.shader")
+    } else if (name == "std.ui") {
+        parts.push_back("ui.ui")
+        if (windows) parts.push_back("ui.run_windows")
+        else {
+            if (darwin) parts.push_back("ui.run_darwin")
+        }
+    } else if (name == "std.ui.host") {
+        if (windows) parts.push_back("ui.windows")
+        else {
+            if (darwin) parts.push_back("ui.darwin")
+        }
+    } else if (name == "std.io.buffer") {
+        parts.push_back("io.buffer")
+        if (!x86) parts.push_back("io.decimal_arm64")
+    } else if (name == "std.io.logging") {
+        parts.push_back("io.logging")
+        parts.push_back("io.logging_hosted")
+    } else if (name == "std.memory.virtual.detail") {
+        if (windows) parts.push_back("memory.virtual_windows")
+        else {
+            parts.push_back(darwin ? "memory.virtual_darwin" : "memory.virtual_linux")
+            parts.push_back("memory.virtual_posix")
+        }
+    } else if (name == "std.concurrency.sync.waiters.detail") {
+        parts.push_back("concurrency.waiters")
+    } else if (name == "std.math") {
+        parts.push_back("math.floating")
+        parts.push_back("math.hosted")
+        parts.push_back("math.conversion")
+        parts.push_back("math.integer")
+    } else if (name == "std.format") parts.push_back("format.integer")
     else if (name == "std.format.integer") parts.push_back("format.print")
     else if (name == "std.time") {
         parts.push_back("time.duration")
@@ -302,15 +571,42 @@ private fun module_parts(name: string): vector<string> {
         parts.push_back("time.timestamp")
         parts.push_back("time.stopwatch")
         parts.push_back("time.calendar")
-    } else if (name == "std.time.clock") parts.push_back("time.posix")
-    else if (host_darwin() && name.starts_with("std.system.darwin.")) {
+    } else if (name == "std.time.clock") parts.push_back(wasm ? "time.wasm" : windows ? "time.windows" : "time.posix")
+    else if (windows && name == "std.device.detail") {
+        parts.push_back("device.stream_windows")
+        parts.push_back("device.windows")
+    }
+    else if (windows && name == "std.system.clipboard.detail") {
+        parts.push_back("system.desktop.clipboard_windows")
+    }
+    else if (windows && name == "std.system.desktop.detail") {
+        parts.push_back("system.desktop.windows")
+    }
+    else if (windows && name == "std.system.graphics.detail") {
+        parts.push_back("system.desktop.graphics_windows")
+    }
+    else if (windows && name == "std.system.hardware.detail") {
+        parts.push_back("system.hardware.windows")
+    }
+    else if (windows && name == "std.system.windows") parts.push_back("system.windows.types")
+    else if (windows && name.starts_with("std.system.windows.")) {
+        val suffix = string(name.slice(19, name.size()))
+        parts.push_back("system.windows." + suffix)
+        parts.push_back("system.windows.headers." + suffix)
+        if (suffix == "virtualization") parts.push_back("system.windows.virtualization.real_mode")
+        if (suffix == "virtualization.detail") {
+            parts.push_back("system.windows.virtualization.vmx")
+            parts.push_back("system.windows.virtualization.cpu")
+            parts.push_back("system.windows.virtualization.svm")
+        }
+    }
+    else if (darwin && name.starts_with("std.system.darwin.")) {
         parts.push_back("system.darwin.headers." + string(name.slice(18, name.size())))
     } else if (name.starts_with("std.system.posix.")) {
-#if target.darwin
-        parts.push_back("system.darwin.headers." + string(name.slice(17, name.size())))
-#else
-        parts.push_back("system.linux.headers." + string(name.slice(17, name.size())))
-#endif
+        val headers = darwin ? "system.darwin.headers." : "system.linux.headers."
+        parts.push_back(headers + string(name.slice(17, name.size())))
+        if (name == "std.system.posix.netdb") parts.push_back(headers + "addrinfo")
+        if (name == "std.system.posix.sys.socket") parts.push_back(headers + "sys.socket_message")
     }
     else if (name.starts_with("std.") && !supported_import(name)) parts.push_back(string(name.slice(4, name.size())))
     return parts
@@ -332,7 +628,10 @@ private fun load_runtime(config: options, part: string, sources: mut vector<sour
     val file_name = module_file(config.library_path, part)
     if (file_name.empty()) return config.progress.fail("missing runtime " + part)
     val start = output.functions.size()
-    if (!parse_source(file_name, sources, output, runtime: true, progress: config.progress)) return false
+    val conditions = compilation_conditions()
+    conditions.target = config.conditions.target
+    if (part == "detail.buffer") discard conditions.define("compact_buffer_runtime", condition_value.flag(true))
+    if (!parse_source(file_name, sources, output, conditions, true, config.progress)) return false
     sources[sources.size() - 1].scope = "std." + part + ".runtime"
     for (var i = start; i < output.functions.size(); i += 1) {
         val fn = output.functions[i]
@@ -341,20 +640,30 @@ private fun load_runtime(config: options, part: string, sources: mut vector<sour
     return true
 }
 
+private fun environment_module(name: string): bool = name == "std.system" || name == "std.system.host" || name == "std.io.terminal" || name == "std.io.terminal.device"
+
 fun resolve_modules(config: options, sources: mut vector<source_file>, output: mut declarations): bool {
     val loaded = hash_map<string, usize>()
-    for (source in sources) if (!source.scope.empty()) loaded[source.scope] = 1
+    var environment = false
+    for (source in sources) {
+        if (!source.scope.empty()) loaded[source.scope] = 1
+        for (name in source.imports) if (environment_module(name)) environment = true
+        for (name in source.rooted_modules) if (environment_module(name)) environment = true
+    }
+    if (loaded.contains("std.detail.native")) environment = false
     var success = true
     for (var i: usize = 0; i < sources.size(); i += 1) {
         val source = sources[i]
-        val count = source.default_hash_site.has_value ? source.imports.size() + 1 : source.imports.size()
+        val paths = source.imports.size() + source.rooted_modules.size()
+        val count = source.default_hash_site.has_value ? paths + 1 : paths
         for (var k: usize = 0; k < count; k += 1) {
-            val implicit = k == source.imports.size()
-            val name = implicit ? "std.utility" : source.imports[k]
-            if (loaded.contains(name)) continue
+            val rooted = k >= source.imports.size()
+            val name = k == paths ? "std.utility" : rooted ? source.rooted_modules[k - source.imports.size()] : source.imports[k]
+            if (loaded.contains(name) || (name == "C" && !source.c_headers.empty())) continue
+            if ((name == "cpp" && !source.cpp_headers.empty()) || (name == "objc" && !source.objc_headers.empty())) continue
             val files = vector<string>()
             if (name.starts_with("std.")) {
-                for (part in module_parts(name)) {
+                for (part in module_parts(name, config.conditions, environment)) {
                     val found = module_file(config.library_path, part)
                     if (!found.empty()) files.push_back(found)
                 }
@@ -368,34 +677,41 @@ fun resolve_modules(config: options, sources: mut vector<source_file>, output: m
             }
             if (files.empty()) continue
             loaded[name] = 1
-            if (name == "std.concurrency.thread") {
+            val frames = name == "std.concurrency.async" || name == "std.concurrency.coroutine"
+            val regions = name == "std.io.file.device" || (config.managed_target != "wasm" && name == "std.cryptography.storage")
+            // Both the async object runtime and its concurrent extension use owner_hash.
+            if ((frames || regions || name == "std.detail.native" || name == "std.concurrency.thread") && !loaded.contains("std.detail.settlement")) {
+                loaded["std.detail.settlement"] = 1
                 val settlement = module_file(config.library_path, "detail.settlement")
                 if (settlement.empty()) return config.progress.fail("missing shared object runtime")
-                if (!parse_source(settlement, sources, output, runtime: true, progress: config.progress)) success = false
+                if (!parse_source(settlement, sources, output, config.conditions, runtime: true, progress: config.progress)) success = false
+            }
+            if (name == "std.concurrency.thread") {
                 val shared = module_file(config.library_path, "detail.object_concurrent")
                 if (shared.empty()) return config.progress.fail("missing shared object runtime")
-                if (!parse_source(shared, sources, output, runtime: true, progress: config.progress)) success = false
+                if (!parse_source(shared, sources, output, config.conditions, runtime: true, progress: config.progress)) success = false
             }
+            if (config.managed_target != "wasm" && name == "std.detail.string_storage" && !load_runtime(config, "detail.buffer", sources, output)) success = false
             if (name == "std.io.file.device" && !load_runtime(config, "detail.file", sources, output)) success = false
-            if (name == "std.cryptography.storage" && !load_runtime(config, "detail.crypto", sources, output)) success = false
+            if (config.managed_target != "wasm" && name == "std.cryptography.storage" && !load_runtime(config, "detail.crypto", sources, output)) success = false
             // Generated code also calls the native retain/release and frame
             // entry points without an explicit source-level call.
-            val frames = name == "std.concurrency.async" || name == "std.concurrency.coroutine"
-            val regions = name == "std.io.file.device" || name == "std.cryptography.storage"
             if ((frames || regions) && !loaded.contains("std.detail.native")) {
                 loaded["std.detail.native"] = 1
-                for (part in module_parts("std.detail.native")) {
+                for (part in module_parts("std.detail.native", config.conditions)) {
                     val runtime = module_file(config.library_path, part)
                     if (runtime.empty()) return config.progress.fail("missing native runtime " + part)
-                    if (!parse_source(runtime, sources, output, runtime: true, progress: config.progress)) success = false
+                    if (!parse_source(runtime, sources, output, config.conditions, runtime: true, progress: config.progress)) success = false
                 }
             }
             library_extension(config.library_path, loaded, files, "std.cryptography.primitives.field25519", "cryptography.primitives.field25519.extension", "std.cryptography.primitives")
             library_extension(config.library_path, loaded, files, "std.cryptography.primitives.x25519", "cryptography.x25519.extension", "std.cryptography")
+            if (config.managed_target == "wasm") library_extension(config.library_path, loaded, files, "std.format.integer", "io.wasm_integer.extension")
             library_extension(config.library_path, loaded, files, "std.io.file", "io.file.extension")
             library_extension(config.library_path, loaded, files, "std.io.filesystem", "io.filesystem.print.extension")
             library_extension(config.library_path, loaded, files, "std.system.process", "system.process.print.extension")
             library_extension(config.library_path, loaded, files, "std.io.compression", "io.compression.streams.extension")
+            if (loaded.contains("std.io.buffer")) library_extension(config.library_path, loaded, files, "std.io.compression", "io.compression.transfer.extension")
             if (loaded.contains("std.concurrency.async")) library_extension(config.library_path, loaded, files, "std.io.compression", "io.compression.async.extension")
             library_extension(config.library_path, loaded, files, "std.time", "time.print.extension")
             library_extension(config.library_path, loaded, files, "std.serialization.json", "serialization.print.extension")
@@ -408,7 +724,8 @@ fun resolve_modules(config: options, sources: mut vector<source_file>, output: m
             library_extension(config.library_path, loaded, files, "std.io.terminal", "io.terminal.extension")
             for (file_name in files) {
                 if (config.progress.due()) config.progress.phase(16, "IMPORTING", file_name)
-                if (!parse_source(file_name, sources, output, config.conditions, progress: config.progress)) {
+                val runtime = source.runtime_dependency && name.starts_with("std.detail.")
+                if (!parse_source(file_name, sources, output, config.conditions, runtime, config.progress, config.library_path)) {
                     success = false
                     continue
                 }
@@ -419,7 +736,8 @@ fun resolve_modules(config: options, sources: mut vector<source_file>, output: m
                 if (matches_module) {
                     parsed.library_module = name.starts_with("std.")
                 } else {
-                    source.report(implicit ? source.default_hash_site!! : source.import_sites[k], "module '" + name + "' does not match " + file_name)
+                    val site = k == paths ? source.default_hash_site!! : rooted ? source.rooted_sites[k - source.imports.size()] : source.import_sites[k]
+                    source.report(site, "module '" + name + "' does not match " + file_name)
                     success = false
                 }
             }

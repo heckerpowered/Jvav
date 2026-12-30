@@ -1,0 +1,2 @@
+constexpr val text: view char* = c"ab"
+constexpr val offset = 56

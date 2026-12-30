@@ -1,0 +1,6 @@
+fun f<T>(x: T): int {
+    val T = 0
+    return T
+}
+
+fun main(): int = f(42)

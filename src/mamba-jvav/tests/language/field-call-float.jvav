@@ -1,0 +1,9 @@
+using op = (double, int) -> double
+struct Table(val f: op)
+fun add(x: double, y: int): double = x + y
+fun load(t: Table): op = t.f
+fun main(): int {
+    val item = Table(add)
+    val fn = load(item)
+    return fn(41.75, 1) as int
+}

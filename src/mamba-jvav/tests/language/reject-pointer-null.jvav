@@ -1,0 +1,6 @@
+fun read(): int {
+    val p: int* = null
+    unsafe { return *p }
+}
+
+fun main(): int = 42

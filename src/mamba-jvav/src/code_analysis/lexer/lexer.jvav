@@ -6,6 +6,8 @@ fun lex(source: source_file, initial: compilation_conditions? = null): token_str
     val scanner = lexer(source, output)
     if (initial.has_value) {
         scanner.conditions.release = initial!!.release
+        scanner.conditions.target = initial!!.target
+        scanner.conditions.allocation_failure = initial!!.allocation_failure
         scanner.conditions.definitions = initial!!.definitions
     }
     scanner.scan()
@@ -122,8 +124,16 @@ class lexer(val source: source_file, val output: token_stream) {
             if (next == '"') { this.quoted(1); return }
             if ((next == 'u' || next == 'U') && this.peek(2) == '"') { this.quoted(2); return }
         }
+        val vector_register = c == 'v' && is_digit(next) && (this.peek(2) == '.' || is_digit(this.peek(2)))
         position += 1
         while (is_alnum(this.peek()) || this.peek() == '_') position += 1
+        // A vector arrangement is part of the register operand. Without
+        // the suffix, the leading dot would start a floating-point literal.
+        if (vector_register && position <= start + 3 && this.peek() == '.' && is_digit(this.peek(1))) {
+            val end: usize = is_digit(this.peek(2)) ? 3 : 2
+            val letter = this.peek(end)
+            if (letter == 'b' || letter == 'h' || letter == 's' || letter == 'd' || letter == 'q') position += end + 1
+        }
         this.emit(classify_keyword(source.text.slice(start, position)))
     }
 

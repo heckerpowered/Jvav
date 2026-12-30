@@ -1,0 +1,3 @@
+[keep, keep] fun f(): int = 42
+
+fun main(): int = 42

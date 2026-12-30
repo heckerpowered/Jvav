@@ -1,0 +1,104 @@
+import std.collections
+
+private fun vm_builder.exception(): usize {
+    if (this.exception_slot == usize.max_value) this.exception_slot = this.code.local("int")
+    return this.exception_slot
+}
+
+fun vm_builder.raise(value: usize) {
+    this.destroy_locals(this.handler_depth)
+    if (this.handler == usize.max_value && this.partial.has_value) this.abandon_record()
+    if (this.handler != usize.max_value) {
+        this.code.copy(this.exception(), value)
+        this.code.jump(this.handler)
+    } else if (this.code.output_error != usize.max_value) {
+        this.put(this.code.output_error, this.number("int", 0), value, "int")
+        this.code.finish(this.zero(this.code.result))
+    } else this.code.emit(vm_op.trap)
+}
+
+fun vm_builder.require_value(test: usize, error: usize) {
+    val ok = this.code.label()
+    this.code.branch(test, ok)
+    this.raise(this.number("int", error))
+    this.code.mark(ok)
+}
+
+fun vm_builder.error_value(value: expression): usize {
+    val tag = value.binding == reference_kind.variant ? this.number("int", value.symbol) : this.evaluate(value)
+    if (!this.program.type_names.contains(value.result_type)) return tag
+    return this.binary(token_kind.plus, "int", tag, this.number("int", this.program.error_base(value.result_type)))
+}
+
+private fun vm_builder.match_handler(head: catch_head, next: usize) {
+    val error = this.exception()
+    val hit = this.code.label()
+    for (item in head.alternatives) this.code.branch(this.binary(token_kind.double_equals, "int", error, this.error_value(item)), hit)
+    if (head.pattern.has_value) {
+        val item = head.pattern!!
+        val t = item.result_type
+        if (t == "exception") this.code.copy(this.slot(item.symbol), error)
+        else if (item.binding == reference_kind.local) {
+            val first = this.program.error_base(t)
+            val last = this.program.error_last(t)
+            val offset = this.binary(token_kind.minus, "int", error, this.number("int", first))
+            this.code.branch(this.binary(token_kind.greater, "uint32", offset, this.number("int", last - first)), next)
+            this.code.copy(this.slot(item.symbol), this.program.type_names.contains(t) ? offset : error)
+        } else this.code.branch(this.binary(token_kind.bang_equals, "int", error, this.error_value(item)), next)
+    }
+    this.code.mark(hit)
+    if (head.guard.has_value) this.code.branch(this.evaluate(head.guard!!), next, false)
+}
+
+fun vm_builder.attempt_statement(body: statement, handlers: vector<catch_clause>) {
+    val dispatch = this.code.label()
+    val done = this.code.label()
+    val outer = this.handler
+    val depth = this.handler_depth
+    this.handler_depth = this.owners.size()
+    this.handler = dispatch
+    this.statement_body(body)
+    this.code.jump(done)
+    this.handler_depth = depth
+    this.handler = outer
+    this.code.mark(dispatch)
+    for (clause in handlers) {
+        val next = this.code.label()
+        this.match_handler(clause.head, next)
+        this.statement_body(clause.body)
+        this.code.jump(done)
+        this.code.mark(next)
+    }
+    this.raise(this.exception())
+    this.code.mark(done)
+}
+
+fun vm_builder.attempt(node: expression, body: expression, handlers: vector<value_handler>, t: string): usize {
+    val dispatch = this.code.label()
+    val done = this.code.label()
+    val outer = this.handler
+    val result = this.code.local(t)
+    val depth = this.handler_depth
+    this.handler_depth = this.owners.size()
+    this.handler = dispatch
+    val value = this.evaluate(body)
+    this.code.copy(result, this.convert(value, body.result_type, t))
+    this.code.jump(done)
+    this.handler_depth = depth
+    this.handler = outer
+    this.code.mark(dispatch)
+    if (node.checked) this.code.copy(result, this.zero(t))
+    else if (handlers.empty()) this.code.emit(vm_op.trap)
+    else {
+        for (clause in handlers) {
+            val next = this.code.label()
+            this.match_handler(clause.head, next)
+            this.code.copy(result, this.evaluate(clause.value))
+            this.code.jump(done)
+            this.code.mark(next)
+        }
+        this.raise(this.exception())
+    }
+    this.code.mark(done)
+    return result
+}

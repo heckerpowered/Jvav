@@ -1,0 +1,95 @@
+// Exact quadratic certificates for two independent integer inputs.
+// A proof over the reals is sufficient over the integer subdomain. An
+// inconclusive result falls back to the other bounds, never to sampling.
+class quadratic(val xx: proof_number, val xy: proof_number, val yy: proof_number, val x: proof_number, val y: proof_number, val c: proof_number) {
+    val linear: bool get = xx.sign == 0 && xy.sign == 0 && yy.sign == 0
+    val constant: bool get = this.linear && x.sign == 0 && y.sign == 0
+
+    fun plus(b: quadratic): quadratic {
+        return quadratic(xx.plus(b.xx), xy.plus(b.xy), yy.plus(b.yy), x.plus(b.x), y.plus(b.y), c.plus(b.c))
+    }
+
+    fun scale(k: proof_number): quadratic {
+        return quadratic(xx.times(k), xy.times(k), yy.times(k), x.times(k), y.times(k), c.times(k))
+    }
+
+    fun product(b: quadratic): quadratic? {
+        if (this.constant) return b.scale(c)
+        if (b.constant) return this.scale(b.c)
+        if (!this.linear || !b.linear) return null
+        return quadratic(x.times(b.x), x.times(b.y).plus(y.times(b.x)), y.times(b.y), x.times(b.c).plus(c.times(b.x)), y.times(b.c).plus(c.times(b.y)), c.times(b.c))
+    }
+
+    fun nonnegative(strict: bool): bool {
+        // Strict positivity on integers means a lower bound of one.
+        val offset = strict ? c.previous() : c
+        if (xx.sign < 0 || yy.sign < 0 || offset.sign < 0) return false
+        val four = proof_signed(4)
+        if (xx.sign == 0) {
+            if (xy.sign != 0 || x.sign != 0) return false
+            return four.times(yy).times(offset).compare(y.times(y)) >= 0
+        }
+        // Complete the square in x, multiplying by 4*xx to avoid
+        // rounding, then check the remaining univariate polynomial.
+        val factor = four.times(xx)
+        val a = factor.times(yy).minus(xy.times(xy))
+        val b = factor.times(y).minus(proof_signed(2).times(xy).times(x))
+        val d = factor.times(offset).minus(x.times(x))
+        return a.sign >= 0 && d.sign >= 0 && four.times(a).times(d).compare(b.times(b)) >= 0
+    }
+}
+
+class proof_polynomial {
+    var first = usize.max_value
+    var second = usize.max_value
+    var width = 0
+    var remaining = 128
+    val zero = proof_signed(0)
+    val one = proof_signed(1)
+
+    fun expand(value: proof_value): quadratic? {
+        if (remaining <= 0) return null
+        remaining -= 1
+        if (value.exact) return quadratic(zero, zero, zero, zero, zero, value.low)
+        val form = value.shape
+        if (form is proof_shape.parameter) {
+            if (first == usize.max_value) first = form.id
+            if (form.id == first) return quadratic(zero, zero, zero, one, zero, zero)
+            if (second == usize.max_value) second = form.id
+            if (form.id == second) return quadratic(zero, zero, zero, zero, one, zero)
+            return null
+        }
+        if (form !is proof_shape.operation) return null
+        if (form.op != token_kind.plus && form.op != token_kind.minus && form.op != token_kind.star) return null
+        if (form.wrap != 0) {
+            if (width != 0 && width != form.wrap) return null
+            width = form.wrap
+        }
+        val a = this.expand(form.left)
+        val b = this.expand(form.right)
+        if (!a.has_value || !b.has_value) return null
+        if (form.op == token_kind.plus) return a!!.plus(b!!)
+        if (form.op == token_kind.minus) return a!!.plus(b!!.scale(one.negated()))
+        return a!!.product(b!!)
+    }
+
+    fun proves(test: proof_test): bool {
+        val op = test.op
+        val a = this.expand(test.left)
+        if (!a.has_value) return false
+        val b = this.expand(test.right)
+        if (!b.has_value) return false
+        val diff = a!!.plus(b!!.scale(one.negated()))
+        // Ring identities survive modular operations of the same width.
+        // Ordering does not, and requires an overflow-free expression.
+        if (width != 0) {
+            if (op != token_kind.double_equals || !diff.constant || diff.c.sign != 0) return false
+            val domain = proof_width_domain(width)
+            return domain.contains(test.left) && domain.contains(test.right)
+        }
+        if (op == token_kind.double_equals) return diff.constant && diff.c.sign == 0
+        if (op == token_kind.bang_equals) return diff.nonnegative(true) || diff.scale(one.negated()).nonnegative(true)
+        if (op == token_kind.less || op == token_kind.less_equals) return diff.scale(one.negated()).nonnegative(op == token_kind.less)
+        return diff.nonnegative(op == token_kind.greater)
+    }
+}

@@ -111,11 +111,30 @@ namespace mamba {
             }
         };
 
-        bool ordinary_function(const function_declaration& fn) {
-            return fn.body() && !fn.extension && !fn.owner.length && fn.overloaded_operator == token_kind::bad_token &&
-                fn.patterns.empty() && !fn.constraint && !fn.is_lambda && !fn.contracts.batch && !fn.has_constant_parameters() &&
-                fn.inlining == inline_policy::none && fn.machine_target.empty() && !fn.is_instruction &&
-                std::ranges::none_of(fn.parameters, [](const auto& p) { return p.default_value.has_value(); });
+        bool replayable_body(const function_declaration& fn) {
+            return fn.body() && fn.overloaded_operator == token_kind::bad_token &&
+                !fn.constraint && !fn.is_lambda && !fn.contracts.batch && !fn.has_constant_parameters() &&
+                fn.inlining == inline_policy::none && fn.machine_target.empty() && !fn.is_instruction;
+        }
+
+        bool simple_defaults(const function_declaration& fn, const syntax_tree* unchanged) {
+            return std::ranges::all_of(fn.parameters, [&](const auto& p) {
+                if (!p.default_value) return true;
+                if (!unchanged) return false;
+                if (p.default_from) return true;
+                const auto& value = (*unchanged)[*p.default_value].value;
+                return std::holds_alternative<literal_expression>(value) || std::holds_alternative<null_expression>(value);
+            });
+        }
+
+        bool ordinary_function(const function_declaration& fn, const syntax_tree* unchanged = nullptr) {
+            return fn.patterns.empty() && !fn.extension && !fn.owner.length && replayable_body(fn) && simple_defaults(fn, unchanged);
+        }
+
+        bool local_template(const syntax_tree& tree, const function_declaration& fn) {
+            return !fn.patterns.empty() && (!fn.owner.length || fn.extension) && fn.evaluation == evaluation_policy::ordinary &&
+                !fn.resumable() && !fn.interface_default && fn.constructor == constructor_kind::none && !fn.destructor &&
+                replayable_body(fn) && simple_defaults(fn, &tree);
         }
 
         // Only ordinary functions can be replaced without allocating project-wide
@@ -193,7 +212,7 @@ namespace mamba {
         struct exports {
             std::unordered_map<std::string, std::vector<signature>> declarations;
 
-            void collect(const compilation_context& context, std::span<const symbol_id> functions, const identifier_set* observed = nullptr) {
+            void collect(const compilation_context& context, std::span<const symbol_id> functions, const identifier_set* observed = nullptr, bool declared_receivers = false) {
                 for (const auto id : functions) {
                     const auto& item = context[id];
                     if (observed && !observed->contains(item.name)) continue;
@@ -208,7 +227,10 @@ namespace mamba {
                     for (const auto parameter : function.parameters) {
                         const auto& param = std::get<parameter_symbol>(context[parameter].value);
                         const auto& declared = syntax.parameters[entry.parameters.size()];
-                        entry.parameters.push_back({ context[parameter].name, param.type, param.borrow, param.reference, declared.default_value.has_value(), context[parameter].scalar });
+                        // Before receiver inference a fresh 'this' can still
+                        // be writable even if its previous body only read it.
+                        const auto borrow = declared_receivers && syntax.has_receiver() && entry.parameters.empty() ? syntax.receiver_access : param.borrow;
+                        entry.parameters.push_back({ context[parameter].name, param.type, borrow, param.reference, declared.default_value.has_value(), context[parameter].scalar });
                     }
                     declarations[item.name].push_back(std::move(entry));
                 }
@@ -241,6 +263,7 @@ namespace mamba {
         struct template_state {
             compilation_context& context;
             std::vector<std::optional<detail::file_binding>> bindings;
+            detail::template_registry::selection_calls selections;
             detail::template_registry registry;
             detail::incremental_analysis analysis;
             std::optional<detail::analysis_functions> function_index;
@@ -275,14 +298,79 @@ namespace mamba {
                 struct variant {
                     symbol_id root;
                     std::vector<symbol_id> instances;
+                    std::optional<symbol_id> failed_assertion{};
                 };
-                variant active;
+                std::optional<variant> active;
                 std::vector<variant> inactive;
+                // A failed deduction can remove the local caller entirely.
+                // Until that edge is proved again, no parent ID is usable.
+                std::optional<source_span> detached;
                 std::vector<std::size_t> providers;
                 using arguments = decltype(compilation_unit_result::function_arguments)::node_type;
                 std::vector<std::pair<std::size_t, arguments>> hidden;
 
-                alternatives(std::size_t consumer, std::size_t retained) : consumer(consumer), retained(retained), active{} {}
+                alternatives(std::size_t consumer, std::size_t retained) : consumer(consumer), retained(retained) {}
+
+                static bool literal_predicate(const compilation_context& context, symbol_id id) {
+                    const auto& fn = context.function_syntax(id);
+                    if (fn.evaluation != evaluation_policy::immediate || !fn.parameters.empty() || !fn.body()) return false;
+                    const auto& tree = context.files[id.file_index].syntax.tree;
+                    const auto* block = std::get_if<block_statement>(&tree[*fn.body()].value);
+                    if (!block || block->statements.size() != 1) return false;
+                    const auto* result = std::get_if<return_statement>(&tree[block->statements.front()].value);
+                    if (!result || !result->expression) return false;
+                    const auto* literal = std::get_if<literal_expression>(&tree[*result->expression].value);
+                    return literal && std::holds_alternative<bool>(literal->value);
+                }
+
+                bool track_providers(const compilation_context& context, std::span<const symbol_id> group) {
+                    for (const auto id : group) {
+                        const auto& provider = context.files[id.file_index];
+                        if (!provider.closures.empty() || !provider.binding_diagnostics.empty()) return false;
+                        // Reflection metadata belongs to specific syntax
+                        // nodes. An unrelated declaration in the provider can
+                        // reflect types without this specialization doing so.
+                        if (!provider.reflection_kinds.empty()) {
+                            const auto& fn = context.function_syntax(id);
+                            if (fn.evaluation != evaluation_policy::immediate || !fn.body()) return false;
+                            const auto& tree = provider.syntax.tree;
+                            const auto scope = tree[std::get<function_symbol>(context[id].value).declaration].span;
+                            if (std::ranges::any_of(provider.reflection_kinds, [&](const auto& item) {
+                                if (item.first >= tree.nodes.size() || !scope.length) return true;
+                                const auto span = tree.nodes[item.first].span;
+                                return span.offset >= scope.offset && span.offset < scope.offset + scope.length;
+                            })) return false;
+                        }
+                        if (!std::ranges::contains(providers, id.file_index)) providers.push_back(id.file_index);
+                    }
+                    return true;
+                }
+
+                void set_inactive_parent(compilation_context& context, std::optional<symbol_id> parent) const {
+                    for (const auto& group : inactive)
+                        context.files[group.root.file_index].instantiation_sites.at(group.root.index).parent = parent;
+                }
+
+                void relocate(compilation_context& context, source_span name) const {
+                    if (active) context.files[active->root.file_index].instantiation_sites.at(active->root.index).call = name;
+                    for (const auto& group : inactive)
+                        context.files[group.root.file_index].instantiation_sites.at(group.root.index).call = name;
+                }
+
+                // Only a custom assertion in an exclusively owned instance
+                // can be withdrawn with its argument variant. Other errors
+                // can change ordinary callers in the same provider.
+                bool track_assertions(const compilation_context& context) {
+                    for (const auto i : providers) {
+                        for (const auto& issue : context.files[i].binding_diagnostics) {
+                            if (!active || !issue.custom_assertion || !issue.instance || !issue.argument || issue.argument->file_index != consumer ||
+                                !std::ranges::contains(active->instances, *issue.instance)) return false;
+                            if (active->failed_assertion && active->failed_assertion != issue.instance) return false;
+                            active->failed_assertion = issue.instance;
+                        }
+                    }
+                    return true;
+                }
 
                 void hide_inactive(compilation_context& context) {
                     for (const auto& group : inactive) {
@@ -299,13 +387,17 @@ namespace mamba {
                 }
             };
             std::optional<alternatives> variants;
+            std::optional<symbol_id> active_variant() const {
+                if (variants && variants->active) return variants->active->root;
+                return {};
+            }
             bool checks_pending = false;
             // Replacing this file cannot introduce a reference to it from
             // another file. A different consumer invalidates that proof.
             std::optional<std::size_t> independent;
 
-            explicit template_state(compilation_context& context) :
-                context(context), bindings(context.files.size()), registry(context) {}
+            template_state(compilation_context& context, purpose target) :
+                context(context), bindings(context.files.size()), registry(context, target == purpose::editor ? &selections : nullptr) {}
         };
         std::unique_ptr<template_state> instances;
 
@@ -325,7 +417,7 @@ namespace mamba {
             }
             effects[i] = {};
             auto& binding = slot.emplace(detail::file_semantics{ state.context, state.context.files[i], text }, effects[i]);
-            binding.signatures_only = source.dependency && (target == purpose::completion || source.index_only);
+            binding.signatures_only = source.dependency && (target != purpose::full || source.index_only);
             return binding;
         }
 
@@ -408,7 +500,7 @@ namespace mamba {
         }
 
         static void restore_provider_effects(compilation_context& context, std::size_t index, const source_revision& source) {
-            if (source.effects.empty() || !source.dependency || !source.index_only) return;
+            if (source.effects.empty() || !source.dependency) return;
             auto& file = context.files[index];
             for (auto& symbol : file.symbols) {
                 auto* fn = std::get_if<function_symbol>(&symbol.value);
@@ -465,9 +557,18 @@ namespace mamba {
             // A consumer introducing a closure takes the rebuild path.
             if (!instances || state.checks_pending) detail::publish_closures(context, effects);
             state.checks_pending = false;
-            if (changed && (!context.files[*changed].access_overloads.empty() || !context.files[*changed].access_writes.empty() || !context.files[*changed].forwarded_calls.empty() ||
-                std::ranges::any_of(context.files[*changed].receiver_calls, [](const auto& call) { return call.enclosing_receiver.has_value(); }))) changed.reset();
-            analysis.receivers.update(context, changed, [&](auto local) {
+            // A rebound method needs its receiver mode inferred again. No
+            // other file can call into an independent consumer, so this need
+            // not invalidate later checks in unrelated files.
+            const bool methods = changed && (!context.files[*changed].function_arguments.empty() ||
+                std::ranges::any_of(files[*changed].functions, [&](auto id) { return context.function_syntax(id).has_receiver(); }));
+            if (changed) {
+                const auto& file = context.files[*changed];
+                if (!file.access_overloads.empty() || !file.forwarded_calls.empty() ||
+                    (!methods && (!file.access_writes.empty() || std::ranges::any_of(file.receiver_calls, [](const auto& call) { return call.enclosing_receiver.has_value(); })))) changed.reset();
+            }
+            std::optional<std::size_t> all_receivers;
+            analysis.receivers.update(context, methods ? all_receivers : changed, [&](auto local) {
                 if (!local) return detail::infer_receivers(context);
                 // Free functions have no receiver of their own. Their only
                 // obligation is to respect the already inferred callee mode.
@@ -512,19 +613,48 @@ namespace mamba {
             if (cacheable) detail::check_purity(context, effects, functions.flows, analysis, changed);
             else detail::check_purity(context, effects, functions.flows, 0);
             check_declarations(state.clean.constant_time, [&] { detail::check_constant_time(context, effects); });
-            if (cacheable) detail::evaluate_constants(context, functions, analysis, changed, reuse_allocations);
+            std::vector<symbol_id> inactive_assertions;
+            if (state.variants) {
+                for (const auto& group : state.variants->inactive)
+                    if (group.failed_assertion) inactive_assertions.push_back(*group.failed_assertion);
+            }
+            if (cacheable) detail::evaluate_constants(context, functions, analysis, changed, reuse_allocations, inactive_assertions);
             else detail::evaluate_constants(context, functions);
             check_declarations(state.clean.machines, [&] { machine::bind_declarations(context); });
         }
 
-        // A caller can reuse specializations only while it owns none of their
-        // declarations. Compare the source outside function bodies as well as
-        // the bound signatures: contracts and modifiers also affect callers.
-        static std::optional<std::vector<std::string_view>> consumer_declarations(const parse_result& syntax, std::string_view text, bool ignore_private_arguments = false) {
+        // Keep source node IDs for records, enums and generated constructors
+        // only if the entire prefix containing those declarations is unchanged.
+        static bool stable_data_declaration(const syntax_tree& tree, const syntax_value& value, std::string_view text) {
+            if (std::holds_alternative<enum_declaration>(value)) return true;
+            const auto literal = [&](std::optional<node_id> initializer) {
+                return !initializer || std::holds_alternative<literal_expression>(tree[*initializer].value);
+            };
+            if (const auto* fn = std::get_if<function_declaration>(&value)) {
+                if (fn->constructor == constructor_kind::none) {
+                    if (!fn->owner.length || !fn->body() || fn->extension || fn->deduce_result || fn->asynchronous || fn->yielding ||
+                        fn->evaluation != evaluation_policy::ordinary || fn->overloaded_operator != token_kind::bad_token ||
+                        !fn->machine_target.empty() || fn->has_constant_parameters() || fn->constraint || fn->destructor) return false;
+                } else if (fn->constructor != constructor_kind::field_defaults && fn->constructor != constructor_kind::primary) return false;
+                return fn->patterns.empty() && std::ranges::all_of(fn->parameters, literal, &parameter::default_value);
+            }
+            const auto* decl = std::get_if<native_type_declaration>(&value);
+            if (!decl || !decl->fields || decl->is_class || decl->is_interface || decl->is_annotation || decl->is_union ||
+                !decl->patterns.empty() || !decl->interfaces.empty() || !decl->variants.empty() || decl->enum_owner.length ||
+                !decl->properties.empty() || !decl->mapped_fields.empty() || !decl->lifetime_permissions.empty() ||
+                decl->has_destructor || decl->explicit_copy || decl->initialized_base || !decl->fieldwise_constructor) return false;
+            return std::ranges::all_of(*decl->fields, [&](const auto& field) {
+                return field.type.length && !field.type.text(text).contains('<') && literal(field.initializer);
+            });
+        }
+
+        // Compare all text outside ordinary bodies, including contracts,
+        // modifiers and the entire source of locally replayed templates.
+        std::optional<std::vector<std::string_view>> consumer_declarations(const parse_result& syntax, std::string_view text, const compilation_unit_result* prior, bool ignore_private_arguments = false) const {
             const auto& tree = syntax.tree;
             if (!syntax.lexical.diagnostics.empty() || !tree.annotations.empty() || !tree.concepts.empty() || !tree.interfaces.empty() ||
                 !tree.function_types.empty() || !syntax.machines.architectures.empty() || !syntax.machines.instructions.empty() ||
-                syntax.has_constant_evaluation || !tree.original_nodes.empty() ||
+                syntax.has_constant_evaluation ||
                 std::ranges::any_of(tree.nodes, [](const auto& node) {
                     return node.query || std::holds_alternative<lambda_expression>(node.value);
                 })) return {};
@@ -536,17 +666,36 @@ namespace mamba {
             for (const auto node : unit.members) {
                 const auto& value = tree[node].value;
                 if (std::holds_alternative<namespace_directive>(value)) continue;
+                if (target == purpose::editor && node.index > tree.root.index) {
+                    const auto* instance = std::get_if<function_declaration>(&value);
+                    if (instance && instance->template_origin) continue;
+                    if (instance && prior) {
+                        const auto id = prior->symbol_for(node);
+                        if (id && id->file_index == prior->scope.file_index &&
+                            std::get<function_symbol>(prior->symbols[id->index].value).default_inputs) continue;
+                    }
+                }
+                if (target == purpose::editor && stable_data_declaration(tree, value, text)) {
+                    // A type can follow a function. Pin the complete prefix
+                    // through the last declaration that keeps source node IDs,
+                    // including any earlier bodies that could shift them.
+                    parts.clear();
+                    start = 0;
+                    continue;
+                }
                 const auto* fn = std::get_if<function_declaration>(&value);
-                if (!fn || !ordinary_function(*fn) || fn->deduce_result || fn->yielding || fn->evaluation != evaluation_policy::ordinary) return {};
+                if (target == purpose::editor && fn && local_template(tree, *fn)) continue;
+                if (!fn || !ordinary_function(*fn, target == purpose::editor ? &tree : nullptr) || fn->deduce_result || fn->yielding || fn->evaluation != evaluation_policy::ordinary) return {};
                 if (fn->asynchronous && !fn->return_type) return {};
                 const auto body = tree[*fn->body()].span;
                 if (body.offset < start || body.offset + body.length > text.size()) return {};
                 // Recovery inside a delimited body cannot change a declaration
-                // outside it. A missing brace or a broken signature still can.
+                // outside it. A missing ')' can be reported on the final
+                // brace itself. A missing brace or broken signature still can.
                 if (errors && body.text(text).starts_with('{') && body.text(text).ends_with('}')) {
                     for (const auto& diagnostic : syntax.syntax_diagnostics) {
                         if (diagnostic.severity == diagnostic_severity::error && diagnostic.span.offset > body.offset &&
-                            diagnostic.span.offset + diagnostic.span.length < body.offset + body.length) --errors;
+                            diagnostic.span.offset < body.offset + body.length && diagnostic.span.offset + diagnostic.span.length <= body.offset + body.length) --errors;
                     }
                 }
                 if (ignore_private_arguments && fn->contracts.file_private) {
@@ -621,6 +770,43 @@ namespace mamba {
             }
         };
 
+        // Local specializations disappear on each rebind. A generated
+        // call may reuse an external root already tracked at a direct call.
+        // If the local body itself owns that root, its parent ID and the
+        // requesting call must survive the edit together.
+        bool local_instances(const compilation_context& context, const compilation_unit_result& file, std::vector<symbol_id>& nested) const {
+            if (file.instantiation_sites.size() != file.function_arguments.size()) return false;
+            for (const auto& [key, site] : file.instantiation_sites) {
+                if (!file.function_arguments.contains(key) || site.file_index != file.scope.file_index ||
+                    (site.parent && site.parent->file_index != file.scope.file_index)) return false;
+            }
+            const auto& tree = file.syntax.tree;
+            for (auto i = tree.root.index + 1; i < tree.nodes.size(); ++i) {
+                const auto id = file.binding_for({i});
+                if (!id || id->file_index == file.scope.file_index) continue;
+                const auto& owner = context.files[id->file_index];
+                if (!owner.function_arguments.contains(id->index) || std::ranges::contains(nested, *id)) continue;
+                const auto site = owner.instantiation_sites.find(id->index);
+                if (site == owner.instantiation_sites.end() || site->second.file_index != file.scope.file_index) return false;
+                const auto& request = site->second;
+                if (!request.parent) {
+                    const auto root = request_site(file, *id);
+                    if (!root || root->offset != request.call.offset || root->length != request.call.length) return false;
+                    continue;
+                }
+                // A local ID can be reused for a different generated body.
+                // Verify the actual edge, including its original source span.
+                if (request.parent->file_index != file.scope.file_index || !file.function_arguments.contains(request.parent->index) ||
+                    request_site(file, *id) || nested.size() == template_state::alternatives::limit) return false;
+                if (std::ranges::none_of(effects[file.scope.file_index].sites, [&](const auto& edge) {
+                    return edge.kind == detail::effect_kind::call && edge.target == id && edge.function == *request.parent &&
+                        edge.span.offset == request.call.offset && edge.span.length == request.call.length;
+                })) return false;
+                nested.push_back(*id);
+            }
+            return true;
+        }
+
         // Compare requests in syntax order. Losing a request can invalidate
         // the first call site or the numbering of later instances even if no
         // new specialization was created.
@@ -629,7 +815,7 @@ namespace mamba {
             std::vector<type_symbol> constructors;
             for (std::size_t i = 0; i < file.syntax.tree.root.index; ++i) {
                 const auto id = file.binding_for({i});
-                if (id && context.files[id->file_index].function_arguments.contains(id->index)) calls.push_back(*id);
+                if (id && id->file_index != file.scope.file_index && context.files[id->file_index].function_arguments.contains(id->index)) calls.push_back(*id);
                 if (const auto it = file.record_constructors.find(i); it != file.record_constructors.end()) constructors.push_back(it->second);
             }
             return std::pair{std::move(calls), std::move(constructors)};
@@ -697,6 +883,12 @@ namespace mamba {
 
         using relocated_sites = std::map<std::pair<std::size_t, std::size_t>, symbol_id>;
 
+        struct consumer_requests {
+            relocated_sites moved;
+            std::optional<symbol_id> unmatched;
+            std::vector<symbol_id> nested;
+        };
+
         static bool same_request(const compilation_context& context, std::size_t index, symbol_id id, const relocated_sites& moved_calls, bool failed) {
             const auto& file = context.files[index];
             const auto& owner = context.files[id.file_index];
@@ -729,11 +921,22 @@ namespace mamba {
         // with a live incoming call. Never detach a shared root.
         std::vector<symbol_id> exclusive_instances(const template_state& state, symbol_id root, std::size_t consumer) const {
             const auto& context = state.context;
+            // A compile-time concept can create a predicate before overload
+            // selection finishes. Admit only independent Boolean literals
+            // owned by this same provider. A shared predicate stays live.
+            auto parent = [&](symbol_id child, const instantiation_site& site) -> std::optional<symbol_id> {
+                if (site.parent) return site.parent;
+                if (site.file_index != root.file_index || child.file_index == consumer) return {};
+                const auto found = state.selections.owners.find({child.file_index, child.index});
+                if (found == state.selections.owners.end() || found->second != root ||
+                    !template_state::alternatives::literal_predicate(context, child)) return {};
+                return root;
+            };
             std::vector<symbol_id> result{root};
             for (std::size_t j = 0; j < result.size(); ++j) {
                 for (std::size_t i = 0; i < context.files.size(); ++i) {
                     for (const auto& [id, site] : context.files[i].instantiation_sites) {
-                        if (site.parent != result[j]) continue;
+                        if (parent({i, id}, site) != result[j]) continue;
                         if (result.size() == template_state::alternatives::limit) return {};
                         result.push_back({i, id});
                     }
@@ -754,39 +957,96 @@ namespace mamba {
                 for (std::size_t j = 1; j < result.size();) {
                     const auto child = result[j];
                     const auto& site = context.files[child.file_index].instantiation_sites.at(child.index);
-                    if (!std::ranges::contains(result, *site.parent)) result.erase(result.begin() + j);
+                    if (const auto owner = parent(child, site); !owner || !std::ranges::contains(result, *owner)) result.erase(result.begin() + j);
                     else ++j;
                 }
             } while (result.size() != count);
             return result;
         }
 
-        bool select_variant(template_state& state, std::size_t index, std::optional<symbol_id> old, symbol_id next, std::size_t added) {
+        // A deletion can leave a single independent template request with
+        // no call site. Keep its bounded, private subtree in the same cache
+        // as inactive argument variants. Do not expose it to editor queries.
+        bool retire_request(template_state& state, std::size_t index, symbol_id id, bool delegated) const {
+            auto& context = state.context;
+            const auto& sites = context.files[id.file_index].instantiation_sites;
+            const auto site = sites.find(id.index);
+            if (site == sites.end() || site->second.file_index != index || site->second.parent.has_value() != delegated) return false;
+            if (!state.variants) {
+                auto group = exclusive_instances(state, id, index);
+                if (group.empty()) return false;
+                auto& variants = state.variants.emplace(index, group.size());
+                if (!variants.track_providers(context, group)) return false;
+                variants.inactive.push_back({id, std::move(group)});
+            } else {
+                auto& variants = *state.variants;
+                variants.inactive.push_back(std::move(*variants.active));
+                variants.active.reset();
+            }
+            if (delegated) {
+                state.variants->detached = site->second.call;
+                state.variants->set_inactive_parent(context, {});
+            }
+            state.variants->relocate(context, {});
+            state.suspended.reset();
+            return true;
+        }
+
+        // The caller has exactly one template use. Require the actual bound
+        // call, since a matching spelling could also name a local or an overload.
+        static std::optional<source_span> request_site(const compilation_unit_result& caller, symbol_id next) {
+            for (std::size_t i = 0; i < caller.syntax.tree.root.index; ++i) {
+                const auto* call = std::get_if<call_expression>(&caller.syntax.tree.nodes[i].value);
+                if (call && caller.binding_for({i}) == next) return call->name;
+            }
+            return {};
+        }
+
+        bool select_variant(template_state& state, std::size_t index, std::optional<symbol_id> old, symbol_id next, std::size_t added, bool delegated) {
+            if (!old && state.variants && !added) {
+                auto& variants = *state.variants;
+                const auto match = std::ranges::find(variants.inactive, next, &template_state::alternatives::variant::root);
+                if (match == variants.inactive.end()) return false;
+                if (!delegated) {
+                    const auto site = request_site(state.context.files[index], next);
+                    if (!site) return false;
+                    variants.relocate(state.context, *site);
+                }
+                variants.active.emplace(std::move(*match));
+                variants.inactive.erase(match);
+                return true;
+            }
             const auto& context = state.context;
-            if (next.file_index == index || !same_request(context, index, next, {}, false)) return false;
+            if (next.file_index == index || (!delegated && !same_request(context, index, next, {}, false))) return false;
             const auto& owner = context.files[next.file_index];
             if (old) {
-                if (old->file_index != next.file_index) return false;
-                const auto prior = owner.instantiation_sites.find(old->index);
+                const auto& previous = context.files[old->file_index].instantiation_sites;
+                const auto prior = previous.find(old->index);
                 const auto& current = owner.instantiation_sites.at(next.index);
-                if (prior == owner.instantiation_sites.end() || prior->second.parent || prior->second.file_index != index ||
+                if (prior == previous.end() || prior->second.parent != current.parent || prior->second.file_index != index ||
                     prior->second.call.offset != current.call.offset || prior->second.call.length != current.call.length) return false;
-            } else if (state.variants || !added) return false;
+            } else if (!added) return false;
             if (!added) {
                 if (!state.variants) return false;
                 auto& variants = *state.variants;
                 const auto match = std::ranges::find_if(variants.inactive, [&](const auto& group) { return group.root == next; });
                 if (match == variants.inactive.end()) return false;
-                std::swap(variants.active, *match);
+                std::swap(*variants.active, *match);
                 return true;
             }
             const auto origin = context.function_syntax(next).template_origin;
             if (!origin || !owner.template_definitions.contains(origin->index)) return false;
             std::vector<symbol_id> spare;
-            if (old) {
-                const auto prior = context.function_syntax(*old).template_origin;
+            // A delegated call retains the parent's template argument
+            // mapping. A direct call can change families at the same site.
+            if (delegated && (old || state.variants)) {
+                const auto previous = old ? *old : state.variants->inactive.front().root;
+                if (previous.file_index != next.file_index) return false;
+                const auto prior = context.function_syntax(previous).template_origin;
                 if (!prior || !owner.template_definitions.contains(prior->index) ||
                     owner.template_definitions.at(prior->index).primary != owner.template_definitions.at(origin->index).primary) return false;
+            }
+            if (old) {
                 spare = exclusive_instances(state, *old, index);
                 if (spare.empty()) return false;
             }
@@ -805,18 +1065,15 @@ namespace mamba {
             if (variants.retained + added > 2 * template_state::alternatives::limit) return false;
             for (auto& group : variants.inactive) {
                 group.instances = exclusive_instances(state, group.root, index);
-                if (group.instances.empty()) return false;
+                if (group.instances.empty() || (group.failed_assertion && !std::ranges::contains(group.instances, *group.failed_assertion))) return false;
             }
-            for (const auto* group : {&active, &spare}) {
-                for (const auto id : *group) {
-                    const auto& provider = context.files[id.file_index];
-                    if (!provider.closures.empty() || !provider.reflection_kinds.empty() || !provider.binding_diagnostics.empty()) return false;
-                    if (!std::ranges::contains(variants.providers, id.file_index)) variants.providers.push_back(id.file_index);
-                }
-            }
+            if (!variants.track_providers(context, active) || !variants.track_providers(context, spare)) return false;
             variants.retained += added;
-            variants.active = {next, std::move(active)};
-            if (old) variants.inactive.push_back({*old, std::move(spare)});
+            const auto previous_failure = variants.active ? variants.active->failed_assertion : std::nullopt;
+            if (previous_failure && !std::ranges::contains(spare, *previous_failure)) return false;
+            variants.active.emplace(next, std::move(active));
+            if (old) variants.inactive.push_back({*old, std::move(spare), previous_failure});
+            else if (!variants.inactive.empty()) variants.relocate(state.context, owner.instantiation_sites.at(next.index).call);
             return true;
         }
 
@@ -888,7 +1145,7 @@ namespace mamba {
         }
 
         static std::optional<detail::template_extension> appended_bodies(const template_state& state) {
-            const auto& active = state.variants->active.instances;
+            const auto& active = state.variants->active->instances;
             detail::template_extension extension{state.variants->consumer, {}};
             std::size_t count = 0;
             for (std::size_t i = 0; i < state.context.files.size(); ++i) {
@@ -913,7 +1170,68 @@ namespace mamba {
             return extension;
         }
 
-        bool rebind_consumer(std::size_t index, std::span<const source_revision> sources, parse_result syntax, bool private_arguments, const relocated_sites& moved_calls, const binding_observer& on_bound) {
+        // A single local specialization can delegate its sole request to
+        // another file. Compare those roots like direct calls, but prove
+        // the edge in the regenerated body before reusing a detached tree.
+        bool reconcile_nested_calls(template_state& state, const compilation_unit_result& file, const std::vector<symbol_id>& nested, bool first_call, bool& delegated, std::vector<symbol_id>& calls) const {
+            auto& context = state.context;
+            const auto detached = state.variants ? state.variants->detached : std::nullopt;
+            if ((delegated || detached) && !file.function_arguments.empty()) {
+                if (file.function_arguments.size() != 1) return false;
+                // A new local can renumber the sole enclosing specialization.
+                // Reattach its retained children provisionally. local_instances
+                // below verifies the actual edge, target and unchanged call site.
+                const symbol_id parent{file.scope.file_index, file.function_arguments.begin()->first};
+                if (delegated) {
+                    const auto root = nested.front();
+                    context.files[root.file_index].instantiation_sites.at(root.index).parent = parent;
+                }
+                if (state.variants) state.variants->set_inactive_parent(context, parent);
+                if (detached) state.variants->relocate(context, *detached);
+            }
+            std::vector<symbol_id> next;
+            if (!local_instances(context, file, next)) return false;
+            const bool first_nested = first_call && nested.empty() && !next.empty() && !state.variants;
+            if (!delegated && !detached && !first_nested) return next == nested;
+            if (!calls.empty() || next.size() > 1 || file.function_arguments.size() != next.size()) return false;
+            if (next.empty()) return true;
+            const auto root = next.front();
+            if (detached) {
+                const auto& site = context.files[root.file_index].instantiation_sites.at(root.index);
+                if (site.call.offset != detached->offset || site.call.length != detached->length) return false;
+                state.variants->detached.reset();
+            }
+            delegated = true;
+            calls.push_back(root);
+            return true;
+        }
+
+        // Stable calls before the edit keep their original instances. Only
+        // the final independent call may acquire, retire or restore a tree.
+        static bool isolate_trailing_call(template_state& state, std::vector<symbol_id>& before, std::vector<symbol_id>& after) {
+            const bool idle = state.variants && !state.variants->active;
+            const bool append = after.size() > before.size();
+            const auto pinned = before.size() - (!before.empty() && !append && !idle);
+            if (!pinned) return true;
+            if (after.size() < pinned || after.size() > pinned + 1) return false;
+            const auto prefix = std::span(before).first(pinned);
+            if (!std::ranges::starts_with(after, prefix)) return false;
+            if (before.size() > pinned && std::ranges::contains(prefix, before.back())) return false;
+            if (after.size() > pinned && std::ranges::contains(prefix, after.back())) return false;
+            if (append && !idle) {
+                // A live tree now belongs to the unchanged prefix. Keep
+                // other versions hidden and charge them to the same budget.
+                if (state.suspended || (state.variants && state.variants->active->failed_assertion)) return false;
+                if (state.variants && !state.variants->inactive.empty()) state.variants->active.reset();
+                else state.variants.reset();
+            }
+            before.erase(before.begin(), before.begin() + pinned);
+            after.erase(after.begin(), after.begin() + pinned);
+            return true;
+        }
+
+        bool rebind_consumer(std::size_t index, std::span<const source_revision> sources, parse_result syntax, bool private_arguments, const consumer_requests& requests, const binding_observer& on_bound) {
+            const auto& [moved_calls, unmatched, nested] = requests;
             auto& state = *instances;
             auto& context = state.context;
             auto& analysis = state.analysis;
@@ -923,27 +1241,54 @@ namespace mamba {
             const auto signatures = context.declarations.signatures.size();
             auto [calls, constructors] = template_calls(context, file);
             if (state.suspended) calls.push_back(*state.suspended);
-            const bool clean_provider = calls.size() == 1 && calls.front().file_index != index &&
-                context.files[calls.front().file_index].binding_diagnostics.empty();
+            bool delegated = calls.empty() && nested.size() == 1 && file.function_arguments.size() == 1;
+            if (delegated) calls.push_back(nested.front());
+            const auto previous_variant = state.active_variant();
+            const bool previously_rejected = previous_variant && state.variants->active->failed_assertion;
+            const bool idle = state.variants && !previous_variant;
+            const bool clean_provider = !idle && !calls.empty() && calls.back().file_index != index &&
+                (previously_rejected || context.files[calls.back().file_index].binding_diagnostics.empty());
             const bool reuse = !state.checks_pending && local_constants(context, file);
             const bool can_retain = target == purpose::editor && clean_provider && reuse && !private_arguments &&
                 !state.local && independent_consumer(context, index);
-            if (state.variants && (!can_retain || state.variants->active.root != calls.front())) return false;
             // The first template call in an independent editor buffer can
             // append its own specialization tree. There is no previous tree
             // to retain and no existing request may move or become shared.
-            const bool first_call = calls.empty() && target == purpose::editor && reuse && !private_arguments &&
+            const bool first_call = (calls.empty() || idle) && target == purpose::editor && reuse && !private_arguments &&
                 !state.local && independent_consumer(context, index);
+            if (state.variants && !state.variants->active && !first_call) return false;
+            if (const auto active = state.active_variant(); active && (!can_retain || active != calls.back())) return false;
+            if (unmatched && (!can_retain || unmatched != calls.back() || !moved_calls.empty())) return false;
             const bool can_extend = (can_retain || first_call) && moved_calls.empty();
-            const bool stable_registry = !state.local && !state.variants && !state.suspended;
+            const bool had_local_records = state.local.has_value();
             const auto previous_text = cached.text;
             const bool reuse_bodies = target == purpose::editor && reuse && !private_arguments && cached.functions.size() > 1 &&
                 !file.syntax.has_errors() && !syntax.has_errors() && file.binding_diagnostics.empty();
             if (reuse) analysis.saved.resize(sources.size());
+            const auto local_definitions = file.template_definitions.size();
+            // Default evaluators live outside the source overload groups.
+            // Drop their old linkage names before reusing any local IDs.
+            const bool had_defaults = !file.default_evaluators.empty();
+            for (const auto id : file.default_evaluators) {
+                const auto found = context.functions.find(context[id].name);
+                if (found == context.functions.end() || found->second != id) return false;
+                context.functions.erase(found);
+            }
+            if (local_definitions && (private_arguments || state.local || !state.registry.release_local_functions(file))) return false;
             const auto annotations = std::move(file.record_annotations);
             exports before, after;
-            before.collect(context, cached.functions);
-            for (auto id : cached.functions) context.functions.erase(context[id].name);
+            before.collect(context, cached.functions, nullptr, true);
+            // update_consumer requires exclusive ownership of every overload
+            // set. Unpublish both the group and its concrete linkage names.
+            for (const auto id : cached.functions) {
+                const auto& name = context[id].name;
+                const auto& fn = std::get<function_symbol>(context[id].value);
+                if (!fn.overload_linkage.empty()) {
+                    context.functions.erase(fn.overload_linkage);
+                    context.overloads.erase(name);
+                }
+                context.functions.erase(name);
+            }
             std::set<std::size_t> index_only;
             for (std::size_t i = 0; i < sources.size(); ++i) {
                 if (sources[i].index_only) index_only.insert(i);
@@ -967,9 +1312,10 @@ namespace mamba {
             }
             const auto first = context.declarations.native_types.size();
             const auto count = state.registry.instance_count();
-            const auto records_only = [&] {
-                return state.registry.instance_count() - count == context.declarations.native_types.size() - first;
-            };
+            // Local specializations are regenerated with their caller. Only
+            // additions to other files consume the retained variant budget.
+            const auto shared_instances = [&] { return state.registry.instance_count() - count - file.function_arguments.size(); };
+            const auto records_only = [&] { return shared_instances() == context.declarations.native_types.size() - first; };
             file.syntax = std::move(syntax);
             auto& binding = start_binding(state, index, source);
             state.registry.collect_records(index, binding);
@@ -979,7 +1325,7 @@ namespace mamba {
                 });
                 previous_file.reset();
             } else binding.bind_remaining(index);
-            after.collect(context, binding.functions);
+            after.collect(context, binding.functions, nullptr, true);
             if (!records_only()) return false;
             std::optional<reusable_records> reusable;
             const bool same_signatures = !private_arguments && before.declarations == after.declarations;
@@ -1000,32 +1346,68 @@ namespace mamba {
             }
             cached.record_calls(binding);
             detail::publish_functions(context, binding.functions, source.text);
+            if (local_definitions != binding.template_members.size()) return false;
+            if (local_definitions) {
+                // The same primary can move when a local is inserted above
+                // it. Recollect its parameter slots before resolving calls.
+                state.registry.collect(index, binding);
+                for (const auto range : binding.template_members) {
+                    const auto id = file.symbol_for(range.root);
+                    if (!id || !file.template_definitions.contains(range.root.index)) return false;
+                    detail::publish_functions(context, { &*id, 1 }, source.text);
+                }
+            }
             std::vector<detail::file_binding*> active(files.size());
             active[index] = &binding;
             detail::finish_bindings(active, state.registry);
-            const bool extending = !records_only();
-            if (extending && (!can_extend || context.declarations.native_types.size() != first)) return false;
-            if (extending && state.variants && state.variants->inactive.size() + 1 >= template_state::alternatives::max_variants) return false;
+            const bool extended_before_bodies = !records_only();
+            if (extended_before_bodies && (!can_extend || context.declarations.native_types.size() != first)) return false;
             state.registry.bind_bodies();
             state.registry.index_defaults(binding.semantics);
-            if ((!extending && !records_only()) || signatures != context.declarations.signatures.size() ||
-                !file.closures.empty() || !file.reflection_kinds.empty() || !file.template_definitions.empty()) return false;
+            const bool extending = !records_only();
+            if (extending && !can_extend) return false;
+            if (extending && state.variants && state.variants->inactive.size() + state.variants->active.has_value() >= template_state::alternatives::max_variants) return false;
+            if (signatures != context.declarations.signatures.size() ||
+                !file.closures.empty() || !file.reflection_kinds.empty() || file.template_definitions.size() != local_definitions) return false;
+            if (local_definitions) {
+                if (!file.record_arguments.empty() || context.declarations.native_types.size() != first) return false;
+            } else if (!file.function_arguments.empty()) return false;
             if (extending) {
-                if (context.declarations.native_types.size() != first || state.registry.instance_count() - count > template_state::alternatives::limit ||
-                    !file.binding_diagnostics.empty() || !file.function_arguments.empty()) return false;
+                if (context.declarations.native_types.size() != first || shared_instances() > template_state::alternatives::limit ||
+                    !file.binding_diagnostics.empty()) return false;
                 state.independent.reset();
                 if (!independent_consumer(context, index)) return false;
-            } else if (state.registry.instance_count() != count) {
+            } else if (shared_instances()) {
                 if (state.variants) return false;
                 if (!records_stay_local(state, index, first)) return false;
                 state.local = template_state::local_records{index, first};
             }
             auto [next_calls, next_constructors] = template_calls(context, file);
-            const bool suspended = clean_provider && next_calls.empty() && !private_arguments && reuse && independent_consumer(context, index);
+            if (local_definitions && !reconcile_nested_calls(state, file, nested, first_call, delegated, next_calls)) return false;
+            if (extending && !extended_before_bodies && !delegated) return false;
+            // A partially typed name can bind as an ordinary function value.
+            // Only addresses of specializations can keep a hidden tree live.
+            if ((state.variants || can_retain) && std::ranges::any_of(file.function_addresses, [&](const auto& entry) {
+                const auto id = entry.second;
+                return context.files[id.file_index].function_arguments.contains(id.index);
+            })) return false;
+            if ((calls.size() > 1 || next_calls.size() > 1 || (idle && !calls.empty())) &&
+                (calls != next_calls || unmatched || state.suspended)) {
+                if (target != purpose::editor || delegated || local_definitions || !moved_calls.empty() || !can_extend ||
+                    (unmatched && next_calls.size() > calls.size()) || !isolate_trailing_call(state, calls, next_calls)) return false;
+            }
+            const bool suspended = clean_provider && !calls.empty() && next_calls.empty() && !private_arguments && reuse && independent_consumer(context, index);
+            if (unmatched && !next_calls.empty()) {
+                if (next_calls.size() != 1 || (!extending && !state.variants && next_calls.front() != unmatched)) return false;
+                const auto site = request_site(file, next_calls.front());
+                if (!site) return false;
+                if (state.variants) state.variants->relocate(context, *site);
+                else context.files[unmatched->file_index].instantiation_sites.at(unmatched->index).call = *site;
+            }
             if (calls != next_calls && !suspended) {
                 if (!can_extend || next_calls.size() != 1) return false;
                 const auto prior = calls.empty() ? std::nullopt : std::optional{calls.front()};
-                if (!select_variant(state, index, prior, next_calls.front(), state.registry.instance_count() - count)) return false;
+                if (!select_variant(state, index, prior, next_calls.front(), shared_instances(), delegated)) return false;
                 if (extending) {
                     // Rebuild the receiver index only in the providers that
                     // acquired bodies. A further specialization needs replay.
@@ -1043,8 +1425,12 @@ namespace mamba {
                 return false;
             } else if (suspended || state.suspended) {
                 const auto id = calls.front();
-                if (!same_request(context, index, id, moved_calls, suspended)) return false;
-                state.suspended = suspended ? std::optional{id} : std::nullopt;
+                if (suspended && (delegated || unmatched || !same_request(context, index, id, moved_calls, true))) {
+                    if (!can_retain || !moved_calls.empty() || shared_instances() || !retire_request(state, index, id, delegated)) return false;
+                } else {
+                    if (!suspended && !same_request(context, index, id, moved_calls, false)) return false;
+                    state.suspended = suspended ? std::optional{id} : std::nullopt;
+                }
             }
             // A matching byte suffix alone is insufficient. The same call
             // must still select this instance after overload resolution.
@@ -1059,11 +1445,8 @@ namespace mamba {
                 }
                 if (matched != moved_calls.size()) return false;
                 for (const auto& [span, id] : moved_calls) {
-                    context.files[id.file_index].instantiation_sites.at(id.index).call.offset = span.first;
-                    if (state.variants && state.variants->active.root == id) {
-                        for (const auto& group : state.variants->inactive)
-                            context.files[group.root.file_index].instantiation_sites.at(group.root.index).call.offset = span.first;
-                    }
+                    if (state.active_variant() == id) state.variants->relocate(context, {span.first, span.second});
+                    else context.files[id.file_index].instantiation_sites.at(id.index).call.offset = span.first;
                 }
             }
             if (annotations != file.record_annotations || constructors != next_constructors) {
@@ -1087,20 +1470,47 @@ namespace mamba {
                 else changed = index;
             }
             // consumer_declarations excludes library links and machine syntax.
-            // Only ordinary bodies may have changed, with no new or replaced
-            // template instances and no body inspected by a declaration pass.
-            const bool same_declarations = target == purpose::editor && changed && same_signatures && stable_registry && !state.local && !state.variants && !state.suspended &&
+            // Rebuild the function index if local template instances could
+            // have changed their symbol IDs or acquired different callees.
+            // Restoring or hiding an existing variant changes only its
+            // visibility. All variants participate in the checks above.
+            const bool same_declarations = target == purpose::editor && changed && !local_definitions && !had_defaults && file.default_evaluators.empty() &&
+                same_signatures && !had_local_records && !state.local && !extending &&
                 effects[index].constant_time.empty() && std::ranges::none_of(cached.functions, [&](symbol_id id) {
                     const auto& fn = context.function_syntax(id);
                     return fn.external() || fn.constructor != constructor_kind::none || fn.destructor;
                 });
+            // An assertion changes whether later passes can rely on values
+            // from this provider. Re-evaluate those passes on transitions.
+            const auto current = state.active_variant();
+            if (current != previous_variant && (previously_rejected || (current && state.variants->active->failed_assertion))) {
+                changed.reset();
+                analysis.extension.reset();
+            }
             analyze(state, sources, index_only, changed, same_declarations);
             analysis.extension.reset();
             analysis.leaves = {};
             if (state.variants) {
-                for (const auto i : state.variants->providers)
-                    if (!context.files[i].binding_diagnostics.empty()) return false;
+                if (!state.variants->track_assertions(context)) return false;
                 state.variants->hide_inactive(context);
+            }
+            return true;
+        }
+
+        // Reading a field or a getter preserves the parsed node ID. Its
+        // receiver may be synthesized, but the call is still visible to
+        // template_calls. Other rewrites can replace entire statements.
+        static bool only_member_reads(const syntax_tree& tree) {
+            const auto member = [](const syntax_value& value) {
+                const auto* dot = std::get_if<unary_expression>(&value);
+                return dot && dot->operation == token_kind::dot;
+            };
+            for (const auto& [id, original] : tree.original_nodes) {
+                if (!std::holds_alternative<qualified_name_expression>(original.value) && !member(original.value)) return false;
+                const auto& current = tree[id].value;
+                if (member(current)) continue;
+                const auto* call = std::get_if<call_expression>(&current);
+                if (!call || call->protocol_member != "$get") return false;
             }
             return true;
         }
@@ -1114,59 +1524,96 @@ namespace mamba {
             auto& context = session.context;
             const auto& file = context.files[index];
             if (source.dependency || source.index_only || source.module != context.module(index) ||
-                !file.template_definitions.empty() || !file.record_arguments.empty() || !file.function_arguments.empty() ||
+                !file.record_arguments.empty() || (!file.function_arguments.empty() && file.template_definitions.empty()) ||
                 !file.closures.empty() || !file.reflection_kinds.empty() || !file.native_symbols.empty() ||
                 file.scope.name == "std.memory.resource") return {};
             bool asynchronous = false;
+            bool defaults = !file.default_evaluators.empty();
             for (auto id : files[index].functions) {
                 const auto found = context.functions.find(context[id].name);
-                if (found == context.functions.end() || found->second != id || !context.function_overloads(id).empty()) return {};
-                asynchronous |= context.function_syntax(id).asynchronous;
+                if (found == context.functions.end() || found->second.file_index != index) return {};
+                // Visit each group once. Other members must have been
+                // published successfully under their own linkage name.
+                if (found->second == id) {
+                    const auto group = context.function_overloads(id);
+                    if (!group.empty() && (target != purpose::editor || group.front() != id ||
+                        std::ranges::any_of(group, [&](symbol_id member) { return member.file_index != index; }))) return {};
+                } else if (target != purpose::editor || context.find_function(context.linkage_name(id)) != id) return {};
+                const auto& syntax = context.function_syntax(id);
+                asynchronous |= syntax.asynchronous;
+                defaults |= std::ranges::any_of(syntax.parameters, [](const auto& p) { return p.default_value.has_value(); });
             }
+            consumer_requests requests;
+            if (!file.template_definitions.empty() && (target != purpose::editor || !independent_consumer(context, index) || !local_instances(context, file, requests.nested))) return {};
             const auto& text = *files[index].text;
-            const auto original = consumer_declarations(file.syntax, text);
+            if (!file.syntax.tree.original_nodes.empty() && (target != purpose::editor || !only_member_reads(file.syntax.tree) || !independent_consumer(context, index))) return {};
+            const auto original = consumer_declarations(file.syntax, text, &file);
             if (!original) return {};
             auto parsed = parse_sources({&source.text, 1}, {}, session.language);
             auto& syntax = parsed.front();
-            const auto revised = consumer_declarations(syntax, source.text);
+            const auto revised = consumer_declarations(syntax, source.text, nullptr);
             if (!revised) return {};
             const bool private_arguments = revised != original;
-            // Rebind await expressions only within an independent consumer
-            // whose entire declared signature (including awaitable<T>) is fixed.
-            if (asynchronous && (private_arguments || !independent_consumer(context, index))) return {};
-            if (private_arguments && (consumer_declarations(file.syntax, text, true) != consumer_declarations(syntax, source.text, true) ||
+            // Await expressions and generated defaults require an independent
+            // consumer whose entire declared signature is fixed.
+            if ((asynchronous || defaults) && (private_arguments || !independent_consumer(context, index))) return {};
+            if (private_arguments && (consumer_declarations(file.syntax, text, &file, true) != consumer_declarations(syntax, source.text, nullptr, true) ||
                 !independent_consumer(context, index))) return {};
             // Editing above an unchanged template call (e.g. println at the
             // end of main) moves its diagnostic site but not the instance.
             const std::size_t prefix = std::ranges::mismatch(text, source.text).in1 - text.begin();
-            relocated_sites moved_calls;
+            if (const auto& alternatives = instances->variants; alternatives && alternatives->detached) {
+                const auto call = *alternatives->detached;
+                if (call.offset + call.length > prefix) return {};
+            }
+            // An assertion can retain a parameter location inside the
+            // unchanged local template. Never relocate an argument by name.
+            const auto pinned = [&](const pack_argument& value) {
+                return instances->variants && value.call.offset + value.call.length <= prefix && value.span.offset + value.span.length <= prefix;
+            };
+            auto& [moved_calls, unmatched, nested] = requests;
             for (const auto& other : context.files) {
                 for (const auto& [id, site] : other.instantiation_sites) {
+                    // Local sites disappear with their file. A callee
+                    // outside it must never retain a replaced parent ID.
+                    if (&other == &file && site.file_index == index) continue;
+                    if (site.parent && site.parent->file_index == index) {
+                        if (site.call.offset + site.call.length > prefix) return {};
+                        const symbol_id root{other.scope.file_index, id};
+                        if (!std::ranges::contains(nested, root) && (!instances->variants ||
+                            !std::ranges::contains(instances->variants->inactive, root, &template_state::alternatives::variant::root))) return {};
+                        continue;
+                    }
                     if (site.file_index != index || site.call.offset + site.call.length <= prefix) continue;
                     if (&other == &file || site.parent || site.call.offset > text.size()) return {};
-                    const auto tail = std::string_view(text).substr(site.call.offset);
-                    if (!source.text.ends_with(tail)) return {};
-                    const auto span = std::pair{source.text.size() - tail.size(), site.call.length};
-                    const symbol_id target{other.scope.file_index, id};
+                    const symbol_id instance{other.scope.file_index, id};
                     // All retained argument variants describe one source call.
                     // Only its active binding can validate a relocated span.
                     if (const auto& variants = instances->variants; variants &&
-                        std::ranges::contains(variants->inactive, target, &template_state::alternatives::variant::root)) continue;
-                    if (!moved_calls.emplace(span, target).second) return {};
+                        std::ranges::contains(variants->inactive, instance, &template_state::alternatives::variant::root)) continue;
+                    const auto tail = std::string_view(text).substr(site.call.offset);
+                    if (!source.text.ends_with(tail)) {
+                        if (target != purpose::editor || unmatched) return {};
+                        unmatched = instance;
+                        continue;
+                    }
+                    const auto span = std::pair{source.text.size() - tail.size(), site.call.length};
+                    if (!moved_calls.emplace(span, instance).second) return {};
                 }
                 for (const auto& [node, message] : other.assertion_messages)
-                    if (message.input && message.input->file_index == index) return {};
+                    if (message.input && message.input->file_index == index && !pinned(*message.input)) return {};
                 if (&other == &file) continue;
                 for (const auto& diagnostic : other.binding_diagnostics) {
-                    if (diagnostic.argument && diagnostic.argument->file_index == index) return {};
+                    if (diagnostic.argument && diagnostic.argument->file_index == index && (!diagnostic.custom_assertion || !pinned(*diagnostic.argument))) return {};
                     if (std::ranges::contains(diagnostic.candidates, index, &template_source::file_index) ||
                         std::ranges::contains(diagnostic.requirements, index, &diagnostic_note::file_index)) return {};
                 }
             }
-            const auto active = instances->variants ? std::optional{instances->variants->active.root} : std::nullopt;
-            if (rebind_consumer(index, sources, std::move(syntax), private_arguments, moved_calls, on_bound)) {
+            const auto active = instances->active_variant();
+            const bool had_variants = instances->variants.has_value();
+            if (rebind_consumer(index, sources, std::move(syntax), private_arguments, requests, on_bound)) {
                 std::vector<std::size_t> updated{index};
-                if (instances->variants && instances->variants->active.root != active) {
+                if (instances->variants && (!had_variants || instances->active_variant() != active)) {
                     const auto& providers = instances->variants->providers;
                     updated.insert(updated.end(), providers.begin(), providers.end());
                 }
@@ -1402,7 +1849,7 @@ namespace mamba {
             const auto cores = std::thread::hardware_concurrency();
             options.worker_count = std::max(1u, cores * 3 / 4);
         }
-        auto state = std::make_unique<cache::template_state>(context);
+        auto state = std::make_unique<cache::template_state>(context, previous->target);
         auto& bindings = state->bindings;
         auto& templates = state->registry;
         auto start_binding = [&](std::size_t i) -> detail::file_binding& {
@@ -1423,7 +1870,7 @@ namespace mamba {
             auto bodies = [&](std::size_t slot) -> detail::member_bodies {
                 const auto i = changed[slot];
                 if (previous->target == purpose::completion) return {bindings[i]->signatures_only, sources[i].completion_offset};
-                return {previous->target == purpose::editor && sources[i].index_only && bindings[i]->signatures_only};
+                return {previous->target == purpose::editor && bindings[i]->signatures_only};
             };
             auto parsed = detail::parse_members(texts, options, bind, language, collect_names, bodies);
             for (std::size_t slot = 0; slot < changed.size(); ++slot) {

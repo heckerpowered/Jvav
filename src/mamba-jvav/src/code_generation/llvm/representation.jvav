@@ -1,27 +1,27 @@
 import std.collections
 import std.io
 
-fun llvm_function.move_bytes(dest: string, source: string, size: usize) {
+fun llvm_function.move_bytes(dest: string, source: string, size: usize, device: bool = false) {
     this.module.needs_vectors = true
-    this.out.println("  call void @llvm.memmove.p0.p0.i64(ptr ", dest, ", ptr ", source, ", i64 ", size, ", i1 false)")
+    this.out.println("  call void @llvm.memmove.p0.p0.i64(ptr ", dest, ", ptr ", source, ", i64 ", size, device ? ", i1 true)" : ", i1 false)")
 }
 
 // Marshal nested records recursively at their declared byte offsets.
-fun llvm_function.write_bytes(address: string, t: string, value: string) {
+fun llvm_function.write_bytes(address: string, t: string, value: string, device: bool = false) {
     val record = this.program.record(t)
     if (!record.has_value || record!!.declaration.kind != record_kind.structure) {
-        this.out.println("  store ", this.program.llvm_type(t), " ", value, ", ptr ", address, ", align 1")
+        this.write_value(address, t, value, device)
         return
     }
     val layout = this.program.layout(t)
     if (this.program.native_record(t)) {
-        this.move_bytes(address, value, layout.bytes)
+        this.move_bytes(address, value, layout.bytes, device)
         return
     }
     for (var i: usize = 0; i < record!!.fields.size(); i += 1) {
         val field = record!!.fields[i]
         val dst = this.instruction(format("getelementptr i8, ptr ", address, ", i64 ", layout.offsets[i]))
-        this.write_bytes(dst, field.value_type, this.read_value(this.member_address(value, t, i), field.value_type))
+        this.write_bytes(dst, field.value_type, this.read_value(this.member_address(value, t, i), field.value_type), device)
     }
 }
 

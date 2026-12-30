@@ -1,0 +1,4 @@
+extern "C" import "sample.dll!answer" fun first(value: int): int
+extern "system" import "sample.dll!answer" fun second(value: int): int
+
+fun main(): int = 42

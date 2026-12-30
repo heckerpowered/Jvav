@@ -1,0 +1,96 @@
+// jvav:target windows
+namespace std.device.detail
+
+import std.device
+import std.format
+import std.system.windows.joystickapi
+import std.system.windows.mmeapi
+import std.collections
+import std.memory.buffer
+import std.text
+import std.text.encoding
+import std.system.windows.setupapi
+import std.system.windows.errhandlingapi
+
+class device_set {
+    val handle: void*
+    device_set(handle: void*) { this.handle = handle }
+    ~device_set() { unsafe { discard SetupDiDestroyDeviceInfoList(this.handle) } }
+}
+
+private fun property_text(set: void*, storage: byte[], key: uint32): string {
+    var size: uint32 = 0
+    unsafe {
+        val item = storage.writable.data as void* as SP_DEVINFO_DATA*
+        discard SetupDiGetDeviceRegistryPropertyW(set, item, key, null, null, 0, &size)
+        if (size < 2 || size % 2 != 0) return ""
+        val buffer = byte[](size as usize)
+        if (SetupDiGetDeviceRegistryPropertyW(set, item, key, null, buffer.writable.data, size, null) == 0) return ""
+        return decode_utf16(buffer.bytes.subspan(0, (size - 2) as usize))
+    }
+}
+private fun matches(kind: device_kind, id: string_view, category: string_view): bool {
+    if (kind == device_kind.usb) return id.starts_with("USB\\")
+    if (kind == device_kind.hid) return category == "HIDClass"
+    if (kind == device_kind.bluetooth) return category == "Bluetooth"
+    if (kind == device_kind.disk) return category == "DiskDrive"
+    if (kind == device_kind.gpu) return category == "Display"
+    if (kind == device_kind.camera) return category == "Camera"
+    if (kind == device_kind.audio_output) return category == "AudioEndpoint" && id.contains("{0.0.0.")
+    if (kind == device_kind.audio_input) return category == "AudioEndpoint" && id.contains("{0.0.1.")
+    return false
+}
+
+fun enumerate_devices(kind: device_kind): vector<system_device> {
+    if (kind == device_kind.midi || kind == device_kind.gamepad) return multimedia_devices(kind)
+    if (kind == device_kind.can || kind == device_kind.gpio || kind == device_kind.i2c || kind == device_kind.spi) throw device_error.unsupported
+    val result = vector<system_device>()
+    unsafe {
+        val handle = SetupDiGetClassDevsW(null, null, 0, 6)
+        if (handle as uintptr == uintptr.max_value) throw device_error.query_failed
+        val set = device_set(handle)
+        val storage = byte[](32)
+        val item = storage.writable.data as void* as SP_DEVINFO_DATA*
+        item.cbSize = 32
+        val buffer = byte[](400)
+        for (var index: uint32 = 0; true; index += 1) {
+            if (SetupDiEnumDeviceInfo(set.handle, index, item) == 0) {
+                if (GetLastError() == 259) break
+                throw device_error.query_failed
+            }
+            var size: uint32 = 0
+            if (SetupDiGetDeviceInstanceIdW(set.handle, item, buffer.writable.data as void* as char16*, 200, &size) == 0 || size < 2) continue
+            val id = decode_utf16(buffer.bytes.subspan(0, (size - 1) as usize * 2))
+            if (!matches(kind, id, property_text(set.handle, storage, 7))) continue
+            var name = property_text(set.handle, storage, 12)
+            if (name.empty()) name = property_text(set.handle, storage, 0)
+            result.push_back(system_device(kind, id, name, null))
+        }
+    }
+    return result
+}
+
+private fun multimedia_devices(kind: device_kind): vector<system_device> {
+    val result = vector<system_device>()
+    val buffer = byte[](732)
+    unsafe {
+        val data = buffer.writable.data as void*
+        for (var pass = 0; pass < 2; pass += 1) {
+            val game = kind == device_kind.gamepad
+            val count = game ? joyGetNumDevs() : pass == 0 ? midiInGetNumDevs() : midiOutGetNumDevs()
+            for (var i: uint32 = 0; i < count; i += 1) {
+                if (game && joyGetPos(i, data) != 0) continue
+                val error = game ? joyGetDevCapsW(i as uintptr, data, 732) : pass == 0 ? midiInGetDevCapsW(i as uintptr, data, 76) : midiOutGetDevCapsW(i as uintptr, data, 84)
+                if (error != 0) continue
+                val offset: usize = game ? 4 : 8
+                var length: usize = 0
+                while (length < 64 && (buffer.bytes[offset + length] != 0 || buffer.bytes[offset + length + 1] != 0)) length += 2
+                val label = decode_utf16(buffer.bytes.subspan(offset, length))
+                val prefix = game ? "joy:" : pass == 0 ? "in:" : "out:"
+                result.push_back(system_device(kind, prefix + decimal(i as int64), label, null))
+            }
+            if (game) break
+        }
+    }
+    return result
+}

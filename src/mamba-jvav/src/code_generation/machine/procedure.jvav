@@ -43,18 +43,26 @@ class word_line {
     fun first_argument(): usize = fields[0] == "varcall" ? 4 : 3
 }
 
+private fun scalar_size(t: char8): usize {
+    if (t == 'f' || t == 'i') return 4
+    if (t == 'h') return 2
+    if (t == 'b') return 1
+    return 8
+}
+
 class word_branch(val position: usize, val target: string, val conditional: bool)
 
-class word_procedure(val header: word_line) {
+class word_procedure(val header: word_line, val target: word_target, val standalone: bool) {
     val body = vector<word_line>()
     val fn = word_function(header.arg(1), header.arg(0) == "export")
     val slots = hash_map<string, usize>()
     val labels = hash_map<string, usize>()
     val jumps = vector<word_branch>()
     var bytes: usize = 0
+    var return_abi = ""
 
     private fun reserve(count: usize): usize {
-        if (count == 0 || count > 32768 - bytes) throw assembly_error.frame_limit
+        if (count == 0 || bytes >= machine_frame_limit() || count > machine_frame_limit() - bytes) throw assembly_error.frame_limit
         val start = bytes
         bytes += align_eight(count)
         return start
@@ -78,15 +86,42 @@ class word_procedure(val header: word_line) {
         }
     }
 
+    private fun foreign_result(code: char8, dest: string) {
+        if (code == 's') return
+        if (code == 'r' || code == 'q') {
+            this.operand(10, dest)
+            fn.store(0, 10, 0)
+            if (code == 'q') fn.store(1, 10, 8)
+            return
+        }
+        if (code >= 'A' && code <= 'H') {
+            this.operand(10, dest)
+            val single = code <= 'D'
+            val count = (code as usize) - (single ? 65 : 69) + 1
+            val size: usize = single ? 4 : 8
+            for (var i: usize = 0; i < count; i += 1) {
+                // fmov w9, sN / fmov x9, dN
+                fn.words.push_back((single ? 0x1e260009 as usize : 0x9e660009 as usize) | (i << 5))
+                fn.store(9, 10, i * size, size * 8)
+            }
+            return
+        }
+        if (code == 'd') fn.words.push_back(0x9e660000)
+        if (code == 'f') fn.words.push_back(0x1e260000)
+        this.assign(dest, 0)
+    }
+
     // The first signature byte describes the return. Fixed arguments
     // allocate x0..x7 and v0..v7 independently. Darwin packs fixed spills
     // at natural alignment and starts each variadic argument on a word.
     private fun foreign_call(line: word_line, emit: bool): usize {
         val types = line.arg(2)
         val name = line.arg(3)
-        if (types.empty() || types.size() > line.fields.size() - 3) throw assembly_error.invalid
+        if (types.size() == 0 || types.size() > line.fields.size() - 3) throw assembly_error.invalid
+        val result_type = types[0]
         for (var i: usize = 0; i < types.size(); i += 1) {
             val t = types[i]
+            if (t == 'r' || t == 'q' || (t == 's' && i == 0) || (t >= 'A' && t <= 'H')) continue
             if (t != 'i' && t != 'w' && t != 'b' && t != 'h' && t != 'f' && t != 'd') throw assembly_error.invalid
         }
         var general: usize = 0
@@ -95,6 +130,31 @@ class word_procedure(val header: word_line) {
         for (var i: usize = 4; i < line.fields.size(); i += 1) {
             val index = i - 3
             val t = index < types.size() ? types[index] : 'w'
+            val hfa = t >= 'A' && t <= 'H'
+            if (hfa || t == 'r' || t == 'q') {
+                val single = hfa && t <= 'D'
+                val size: usize = single ? 4 : 8
+                val count: usize = hfa ? (t as usize) - (single ? 65 : 69) + 1 : (t == 'q' ? 2 : 1)
+                val first = hfa ? floating : general
+                val spilled = first + count > 8
+                if (spilled) stack = aligned_size(stack, size)
+                if (emit) {
+                    this.operand(10, line.fields[i])
+                    for (var part: usize = 0; part < count; part += 1) {
+                        if (spilled) {
+                            fn.load(9, 10, part * size, size * 8)
+                            fn.store(9, 31, stack + part * size, size * 8)
+                        } else if (hfa) {
+                            fn.load(9, 10, part * size, size * 8)
+                            fn.words.push_back((single ? 0x1e270120 as usize : 0x9e670120 as usize) | (first + part))
+                        } else fn.load(first + part, 10, part * 8)
+                    }
+                }
+                if (spilled) stack += target == word_target.darwin ? count * size : align_eight(count * size)
+                if (hfa) floating = spilled ? 8 : first + count
+                else general = spilled ? 8 : first + count
+                continue
+            }
             val fp = t == 'f' || t == 'd'
             if (fp && floating < 8) {
                 if (emit) {
@@ -102,36 +162,32 @@ class word_procedure(val header: word_line) {
                     fn.words.push_back((t == 'd' ? 0x9e670120 as usize : 0x1e270120 as usize) | floating)
                 }
                 floating += 1
-            } else if (index < types.size() && !fp && general < 8) {
+            } else if ((index < types.size() || target != word_target.darwin) && !fp && general < 8) {
                 if (emit) this.operand(general, line.fields[i])
                 general += 1
             } else {
-                var size: usize = 8
-                if (t == 'f' || t == 'i') size = 4
-                if (t == 'h') size = 2
-                if (t == 'b') size = 1
+                val size = scalar_size(t)
                 stack = aligned_size(stack, size)
                 if (emit) {
                     this.operand(9, line.fields[i])
                     fn.store(9, 31, stack, size * 8)
                 }
-                stack += size
+                stack += target == word_target.darwin ? size : 8
             }
         }
         if (!emit) return align_eight(stack)
+        if (types.starts_with("s")) this.operand(8, line.arg(1))
         if (line.fields[0] == "ccallptr") {
             this.operand(16, name)
             fn.words.push_back(0xd63f0200)
         } else fn.invoke(name)
-        if (types.starts_with("d")) fn.words.push_back(0x9e660000)
-        if (types.starts_with("f")) fn.words.push_back(0x1e260000)
-        this.assign(line.arg(1), 0)
+        this.foreign_result(result_type, line.arg(1))
         return align_eight(stack)
     }
 
     private fun call(line: word_line) {
         val start = line.first_argument()
-        val fixed = line.registers()
+        val fixed = target == word_target.darwin ? line.registers() : 8
         val name = line.arg(start - 1)
         for (var i = start; i < line.fields.size(); i += 1) {
             val reg = i - start
@@ -144,7 +200,8 @@ class word_procedure(val header: word_line) {
         if (line.fields[0] == "callptr") {
             this.operand(16, name)
             fn.words.push_back(0xd63f0200) // blr x16
-        } else fn.invoke(name)
+        } else if (standalone && (name == "memmove" || name == "memcpy")) fn.invoke(".rt.move")
+        else fn.invoke(name)
         this.assign(line.arg(1), 0)
     }
 
@@ -188,10 +245,14 @@ class word_procedure(val header: word_line) {
         else if (op == "call" || op == "varcall" || op == "callptr") this.call(line)
         else if (op == "syscall") {
             if (line.fields.size() != 6 && line.fields.size() != 9) throw assembly_error.invalid
-            this.operand(16, line.arg(2))
+            if (target == word_target.windows) throw assembly_error.invalid
+            this.operand(target == word_target.linux ? 8 : 16, line.arg(2))
             for (var i: usize = 3; i < line.fields.size(); i += 1) this.operand(i - 3, line.arg(i))
-            fn.words.push_back(0xd4001001) // svc #0x80
-            fn.words.push_back(0xda803400) // cneg x0, x0, cs
+            if (target == word_target.linux) fn.words.push_back(0xd4000001) // svc #0
+            else {
+                fn.words.push_back(0xd4001001) // svc #0x80
+                fn.words.push_back(0xda803400) // cneg x0, x0, cs
+            }
             this.assign(line.arg(1), 0)
         }
         else if (op == "atomic") {
@@ -213,6 +274,8 @@ class word_procedure(val header: word_line) {
         } else if (op == "trap") fn.words.push_back(0xd4200060)
         else if (op == "return") {
             if (line.fields.size() > 1) this.operand(0, line.arg(1))
+            if (return_abi == "d") fn.words.push_back(0x9e670000) // fmov d0, x0
+            if (return_abi == "f") fn.words.push_back(0x1e270000) // fmov s0, w0
             fn.end_frame()
         } else if (op == "store") {
             this.operand(10, line.arg(1))
@@ -227,6 +290,37 @@ class word_procedure(val header: word_line) {
             }
             else this.operation(line, op)
             this.assign(line.arg(1), 9)
+        }
+    }
+
+    // A C caller uses independent general and floating-point banks. The
+    // internal word ABI instead passes each argument in a machine word.
+    private fun receive_callback(signature: string) {
+        if (signature.empty() || signature.size() + 1 != header.fields.size()) throw assembly_error.invalid
+        return_abi = string(signature.slice(0, 1))
+        var general: usize = 0
+        var floating: usize = 0
+        var stack: usize = 16
+        for (var i: usize = 0; i < signature.size(); i += 1) {
+            val t = signature[i]
+            val fp = t == 'f' || t == 'd'
+            if (!fp && t != 'i' && t != 'w' && t != 'b' && t != 'h') throw assembly_error.invalid
+            if (i == 0) continue
+            val slot = header.fields[i + 1]
+            if (!fp && general < 8) {
+                this.assign(slot, general)
+                general += 1
+            } else if (fp && floating < 8) {
+                fn.words.push_back((t == 'f' ? 0x1e260009 as usize : 0x9e660009 as usize) | (floating << 5))
+                floating += 1
+                this.assign(slot, 9)
+            } else {
+                val size = scalar_size(t)
+                stack = aligned_size(stack, size)
+                fn.load(9, 29, stack, size * 8)
+                this.assign(slot, 9)
+                stack += target == word_target.darwin ? size : 8
+            }
         }
     }
 
@@ -253,14 +347,21 @@ class word_procedure(val header: word_line) {
             val outgoing = (line.fields.size() - start) * 8
             if (outgoing > bytes) bytes = outgoing
         }
-        for (var i: usize = 2; i < header.fields.size(); i += 1) {
-            if (i < 10) this.assign(header.fields[i], i - 2)
-            else {
-                fn.load(9, 29, 16 + (i - 10) * 8)
-                this.assign(header.fields[i], 9)
+        var first: usize = 0
+        if (body[0].arg(0) == "cabi") {
+            if (body[0].fields.size() != 2 || body.size() < 2) throw assembly_error.invalid
+            this.receive_callback(body[0].arg(1))
+            first = 1
+        } else {
+            for (var i: usize = 2; i < header.fields.size(); i += 1) {
+                if (i < 10) this.assign(header.fields[i], i - 2)
+                else {
+                    fn.load(9, 29, 16 + (i - 10) * 8)
+                    this.assign(header.fields[i], 9)
+                }
             }
         }
-        for (line in body) this.lower(line)
+        for (var i = first; i < body.size(); i += 1) this.lower(body[i])
         for (branch in jumps) {
             val target = labels.get(branch.target)
             if (!target.has_value) throw assembly_error.invalid

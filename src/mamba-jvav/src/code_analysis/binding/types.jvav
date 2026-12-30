@@ -5,6 +5,7 @@ import std.text
 // Type keys are canonical spellings. Only the resolver builds compound keys.
 // The empty key denotes a pending inference and <error> suppresses cascades.
 fun supported_import(name: string): bool {
+    if (name == "std.intrinsic.jvm" || name == "std.intrinsic.msil") return true
     if (name == "std.intrinsic.aarch64" || name == "std.intrinsic.x86_64") return true
     return name == "std.runtime" || name == "std.memory.allocator" || name == "std.memory.buffer" || name == "std.memory" || name == "std.collections" || name == "std.io" || name == "std.text" || name == "std.text.ascii" ||
         name == "std.testing" || name == "std.io.filesystem" || name == "std.system" || name == "std.system.command_line" ||
@@ -39,6 +40,14 @@ fun nominal(t: string): bool = t.starts_with("$distinct<") && t.ends_with(">")
 fun underlying(t: string): string {
     if (!nominal(t)) return t
     return type_parts(t)[1]
+}
+
+// Nonstandard integer widths use compact internal keys. Source-level
+// spelling and reflection use bitint(N) and ubitint(N).
+fun integer_spelling(t: string): string {
+    val bits = integer_bits(t)
+    if (bits == 0 || bits == 8 || bits == 16 || bits == 32 || bits == 64) return t
+    return format(signed_integer(t) ? "bitint(" : "ubitint(", bits, ")")
 }
 
 fun primitive(t: string): bool {
@@ -115,7 +124,13 @@ fun compilation.default_allocator(t: string): string {
 
 fun compilation.type_key(source: source_file, site: token, arguments: vector<type_syntax>, substitution: string = "", usage: type_syntax? = null): string {
     val spelling = substitution.empty() ? string(site.text(source.text)) : substitution
-    val name = this.type_name(source, canonical_type(spelling))
+    var name = this.type_name(source, canonical_type(spelling))
+    // A replayed specialization may bind the template identifier to a
+    // concrete instance. Explicit arguments apply to the original template.
+    if (!arguments.empty() && !substitution.empty() && this.type_names.contains(name)) {
+        val instance = this.records[this.type_names[name]]
+        if (!instance.template_name.empty()) name = instance.template_name
+    }
     if (this.alias_names.contains(name)) return this.expand_alias(source, site, name, arguments, usage)
     if (name == "std.collections.hash_map" && arguments.size() == 2) {
         val key = this.resolve_type(source, arguments[0])
@@ -125,7 +140,7 @@ fun compilation.type_key(source: source_file, site: token, arguments: vector<typ
     if (this.type_templates.contains(name)) return this.instantiate_type(source, site, name, arguments)
     if (arguments.empty()) {
         if (name == "object") { this.uses_object = true; return name }
-        if (primitive(name)) return name
+        if (primitive(name) && (!substitution.empty() || integer_spelling(name) == name)) return name
         if (this.type_names.contains(name)) {
             val type_decl = this.records[this.type_names[name]].declaration
             if (type_decl.hidden && type_decl.source.path != source.path) source.report(site.span, "private type '" + name + "'")
@@ -170,20 +185,21 @@ fun compilation.type_key(source: source_file, site: token, arguments: vector<typ
     return "<error>"
 }
 
-fun compilation.resolve_type(source: source_file, syntax: type_syntax): string {
+fun compilation.resolve_type(source: source_file, syntax: type_syntax, check_callback: bool = true): string {
     var t = syntax.substitution
     if (syntax.query.has_value || syntax.width.has_value) t = this.resolve_query(source, syntax)
-    else if (syntax.function_result.has_value) t = this.resolve_signature(source, syntax)
+    else if (syntax.function_result.has_value) t = this.resolve_signature(source, syntax, check_callback)
     else if (t.empty() || !syntax.prefix.empty() || !syntax.arguments.empty()) {
         t = this.type_key(source, syntax.name, syntax.arguments, syntax.substitution, syntax)
     }
-    if (syntax.lower_bound.has_value && t != "<error>") t = this.range_key(source, syntax, t)
+    if ((syntax.lower_bound.has_value || syntax.upper_bound.has_value) && t != "<error>") t = this.range_key(source, syntax, t)
     if (t != "<error>") {
         if (syntax.extent.has_value) {
             val width = this.query_number(source, syntax.extent!!)
             t += format("[", width, "]")
+        } else if (syntax.suffix.starts_with("*")) {
+            t = pointer_to(t, syntax.read_only, syntax.is_volatile) + string(syntax.suffix.slice(1, syntax.suffix.size()))
         } else t += syntax.suffix
-        if (pointer_type(t) && syntax.read_only) t = "view " + t
         if (array_type(t) && !t.ends_with("[]") && (array_extent(t) == 0 || array_extent(t) > 2147483647)) {
             source.report(syntax.name.span, "expected a positive array extent")
             return "<error>"
@@ -203,30 +219,37 @@ private fun compilation.add_field(record: record_symbol, fields: mut vector<fiel
     if (field_index(fields, name).has_value) decl.source.report(field.name.span, "duplicate field '" + name + "'")
     val t = field.annotation.has_value ? this.resolve_type(decl.source, field.annotation!!) : ""
     if (t == "void") decl.source.report(field.name.span, "a field cannot have type void")
+    if (decl.union_type && !field.writable) decl.source.report(field.name.span, "union requires var fields")
     if (decl.fields.size() > decl.parameter_count && fields.size() >= decl.parameter_count &&
         decl.kind != record_kind.enumeration && !decl.has_constructor && decl.blocks.empty() && !field.initializer.has_value) {
         decl.source.report(field.name.span, "missing initializer for field '" + name + "'")
     }
-    fields.push_back(field_symbol(field, name, t))
+    // A native callback field has one storage representation, including
+    // aggregate initialization and reads through an alias or a pointer.
+    val callback = decl.kind == record_kind.structure && !field.by_reference && t.starts_with("$fn<") && this.native_callback_type(t)
+    fields.push_back(field_symbol(field, name, callback ? this.callback_type(t) : t))
 }
 
 fun compilation.declare_types(types: vector<type_declaration>) {
+    val first = this.records.size()
+    val templates = this.record_templates.size()
     for (decl in types) {
         val name = decl.qualified_name()
-        if (primitive(canonical_type(name)) || this.known_type(name)) {
+        if (primitive(canonical_type(name)) || this.type_names.contains(name) || this.alias_names.contains(name) || (!decl.patterns.has_value && this.type_templates.contains(name))) {
             decl.source.report(decl.name.span, "duplicate declaration of '" + name + "'")
             continue
         }
         if (decl.patterns.has_value) {
-            this.type_templates[name] = this.record_templates.size()
+            if (!this.type_templates.contains(name)) this.type_templates[name] = this.record_templates.size()
             this.record_templates.push_back(decl)
             continue
         }
         this.type_names[name] = this.records.size()
         this.records.push_back(record_symbol(decl, name))
     }
+    this.register_record_patterns(templates)
     val count = this.records.size()
-    for (var i: usize = 0; i < count; i += 1) this.define_record(this.records[i])
+    for (var i = first; i < count; i += 1) this.define_record(this.records[i])
 }
 
 fun compilation.define_record(record: mut record_symbol) {

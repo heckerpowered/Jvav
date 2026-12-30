@@ -1,0 +1,68 @@
+import std.io
+import std.text
+
+// Clang materializes a temporary string inside constant evaluation. Read
+// a type containing its bytes, never run code from the translation unit.
+fun cpp_text_probe(name: string): string {
+    val call = "::" + cpp_path(name) + "()"
+    val out = code_writer(string_buffer())
+    out.println("static constexpr auto __jvav_text_bytes = []() consteval {")
+    out.println("    constexpr auto n = " + call + ".size();")
+    out.println("    struct storage { char data[n + 1]; };")
+    out.println("    storage result{};")
+    out.println("    auto text = " + call + ";")
+    out.println("    for (__SIZE_TYPE__ i = 0; i < n; ++i) result.data[i] = text[i];")
+    out.println("    return result;")
+    out.println("}();")
+    out.println("template<unsigned... C> struct jvav_literal {};")
+    out.println("template<class T, T... I> struct jvav_indices {};")
+    out.println("template<__SIZE_TYPE__... I> auto __jvav_read_bytes(jvav_indices<__SIZE_TYPE__, I...>)")
+    out.println("    -> jvav_literal<static_cast<unsigned char>(__jvav_text_bytes.data[I])...>;")
+    out.println("using __jvav_constant = decltype(__jvav_read_bytes(__make_integer_seq<jvav_indices, __SIZE_TYPE__, sizeof(__jvav_text_bytes.data) - 1>{}));")
+    return out.take()
+}
+
+fun cpp_text_literal(type: string): string {
+    val prefix = "jvav_literal<"
+    if (!type.starts_with(prefix) || !type.ends_with(">")) throw clang_error.bad_output
+    val out = string_buffer()
+    out.print('"')
+    val text = type.slice(0, type.size() - 1)
+    var start = prefix.size()
+    var first: char8 = '\0'
+    var second: char8 = '\0'
+    var third: char8 = '\0'
+    var count: usize = 0
+    var needed: usize = 0
+    while (start < text.size()) {
+        val end = c_find(text, ',', start)
+        val value = c_integer(c_trim(text.slice(start, end))) ?: -1
+        if (value < 0 || value > 255) throw clang_error.bad_output
+        start = end + 1
+        val c = value as char8
+        if (count == 0) {
+            if (c == '"' || c == '\\') out.print('\\')
+            if (value == 0) { out.print("\\0"); continue }
+            if (c == '\r' || c == '\n') return ""
+            if (value < 128) { out.print(c); continue }
+            if (value < 194 || value > 244) throw clang_error.bad_output
+            needed = value < 224 ? 2 : (value < 240 ? 3 : 4)
+        } else if (value < 128 || value >= 192) throw clang_error.bad_output
+        count += 1
+        if (count != needed) {
+            if (count == 1) first = c
+            if (count == 2) second = c
+            if (count == 3) third = c
+            continue
+        }
+        var valid = false
+        if (count == 2) valid = out.print(first, c)
+        if (count == 3) valid = out.print(first, second, c)
+        if (count == 4) valid = out.print(first, second, third, c)
+        if (!valid) throw clang_error.bad_output
+        count = 0
+    }
+    if (count != 0) throw clang_error.bad_output
+    out.print('"')
+    return out.take()
+}

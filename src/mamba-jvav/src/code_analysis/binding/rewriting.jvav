@@ -2,14 +2,14 @@ import std.collections
 
 // Lower overloads to bound calls. When the same operand occurs in the getter,
 // computation and setter, save it once before executing the lowered expression.
-fun binder.stage(node: expression, input: expression, alias: bool = false): expression {
+fun binder.stage(node: expression, input: expression, alias: bool = false, snapshot: bool = false): expression {
     val local = local_symbol("", input.result_type, alias && this.writable(input))
     local.indirect = alias
     val slot = input.result_type == "void" ? usize.max_value : this.symbol.locals.size()
     if (slot != usize.max_value) this.symbol.locals.push_back(local)
     val steps = vector<staged_value>()
     for (earlier in node.setup) steps.push_back(earlier)
-    steps.push_back(staged_value(slot, input, alias))
+    steps.push_back(staged_value(slot, input, alias, snapshot))
     node.setup = steps
     return local_value(input.anchor, slot, input.result_type)
 }
@@ -53,6 +53,7 @@ fun expression.input_value(): expression {
     input.converted_from = this.converted_from
     input.unwrap_from = this.unwrap_from
     input.pointer_origin = this.pointer_origin
+    input.extent = this.extent
     input.readonly_span = this.readonly_span
     input.field_owner = this.field_owner
     input.indirect_field = this.indirect_field
@@ -63,6 +64,10 @@ fun expression.input_value(): expression {
     input.can_fail = this.can_fail
     input.folded = this.folded
     input.checked = this.checked
+    input.checked_call = this.checked_call
+    input.range_guard = this.range_guard
+    this.range_guard = null
+    input.call_checks = this.call_checks
     input.tested_type = this.tested_type
     input.move_value = this.move_value
     input.postfix = this.postfix
@@ -109,6 +114,13 @@ fun binder.apply_conversion(node: expression, id: usize) {
 }
 
 fun binder.scalar_operand(node: expression) {
+    // Arithmetic on a range uses its underlying integer. Assigning the
+    // result back to a range requires an independent bounds check.
+    if (range_type(node.result_type)) {
+        if (!node.known_bounds.has_value) node.known_bounds = integer_domain(node.result_type)
+        node.result_type = range_base(node.result_type)
+        return
+    }
     if (this.program.conversions.empty() || primitive(node.result_type)) return
     val id = this.program.conversion_index(node, "", false)
     if (id.has_value) this.apply_conversion(node, id!!)

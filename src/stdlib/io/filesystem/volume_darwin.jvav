@@ -1,0 +1,44 @@
+// jvav:target darwin
+namespace std.io.storage.detail
+
+import std.collections
+import std.io.storage
+import std.io.file
+import std.memory
+import std.memory.buffer
+import std.system.posix
+import std.text.encoding
+
+private unsafe fun field(p: view byte*, capacity: usize): string {
+    unsafe {
+        var n: usize = 0
+        while (n < capacity && p[n] != 0) n += 1
+        return decode_utf8(span<view byte>(p, n))
+    }
+}
+
+fun mounted_volumes(): vector<volume> {
+    val result = vector<volume>()
+    // getfsstat64 with MNT_NOWAIT. A caller-owned buffer avoids getmntinfo's
+    // process-wide static storage. Grow if mounts appeared between calls.
+    unsafe {
+        val count = __syscall3(347, 0, 0, 2)
+        if (count < 0) throw file_error.read_failed
+        var capacity = count as usize + 1
+        while (capacity <= 2147483647 / 2168) {
+            val records = byte[](capacity * 2168)
+            val n = __syscall3(347, records.writable.data as uintptr, records.size(), 2)
+            if (n < 0) throw file_error.read_failed
+            if (n as usize < capacity) {
+                for (var i: usize = 0; i < n as usize; i += 1) {
+                    val p = records.bytes.data + i * 2168
+                    val unit = read_unaligned<uint32>(p) as uint64
+                    result.push_back(volume(field(p + 88, 1024), field(p + 1112, 1024), field(p + 72, 16), unit * read_unaligned<uint64>(p + 8), unit * read_unaligned<uint64>(p + 24)))
+                }
+                return result
+            }
+            capacity *= 2
+        }
+        throw file_error.too_large
+    }
+}

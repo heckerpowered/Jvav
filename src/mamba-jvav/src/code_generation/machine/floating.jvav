@@ -60,6 +60,8 @@ fun float_word_op(op: token_kind): string = match (op) {
 }
 
 fun machine_function.float_convert(value: string, source: string, target: string): string {
+    if (integer_bits(source) > 64) return emit_wide_to_float(this, value, source, target)
+    if (integer_bits(target) > 64) return emit_float_to_wide(this, value, source, target)
     if (floating_type(target)) {
         if (floating_type(source)) return this.op("fconvert", value + (source == "float" ? " 0 32" : " 0 64"))
         val wide = this.convert(value, source, "uint64")
@@ -77,4 +79,34 @@ fun machine_function.float_convert(value: string, source: string, target: string
         limited = this.op("choose", format(small, " ", low, " ", limited))
     }
     return this.convert(limited, "uint64", target)
+}
+
+fun machine_function.select_number(t: string, condition: string, yes: string, no: string): string = this.op("choose", condition + " " + yes + " " + no)
+
+fun machine_function.float_bits(value: string, t: string): string = value
+fun machine_function.float_from_bits(bits: string, t: string): string = bits
+
+fun machine_function.integer_boundary(t: string, maximum: bool): string = wide_lowering(this, integer_bits(t)).limit(signed_integer(t), maximum)
+
+fun machine_function.significant_bits(value: string, t: string): string {
+    val wide = wide_lowering(this, integer_bits(t))
+    val index = this.op("move", format(wide.words))
+    val inspect = this.label()
+    val count = this.label()
+    val step = this.label()
+    val end = this.label()
+    this.begin(inspect)
+    this.out.println("sub ", index, " ", index, " 1")
+    val word = wide.word(value, index)
+    val more = this.op("and", this.op("eq", word + " 0") + " " + this.op("ne", index + " 0"))
+    this.branch(more, inspect, count)
+    this.begin(count)
+    val result = this.op("shl", index + " 6")
+    this.branch(word, step, end)
+    this.begin(step)
+    this.out.println("add ", result, " ", result, " 1")
+    this.out.println("lshr ", word, " ", word, " 1")
+    this.branch(word, step, end)
+    this.begin(end)
+    return result
 }

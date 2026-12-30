@@ -1,0 +1,129 @@
+enum proof_shape {
+    opaque,
+    parameter(id: usize),
+    operation(op: token_kind, left: proof_value, right: proof_value, wrap: int),
+    extreme(left: proof_value, right: proof_value, minimum: bool),
+    between(left: proof_value, right: proof_value),
+    choice(test: proof_test, yes: proof_value, no: proof_value)
+}
+
+class proof_value(val low: proof_number, val high: proof_number, val shape: proof_shape = proof_shape.opaque) {
+    val exact = low.compare(high) == 0
+
+    fun contains(other: proof_value): bool = low.compare(other.low) <= 0 && high.compare(other.high) >= 0
+    fun bounded(lo: proof_number, hi: proof_number): proof_value {
+        if (lo.compare(high) > 0 || hi.compare(low) < 0 || lo.compare(hi) > 0) return this
+        return proof_value(proof_max(low, lo), proof_min(high, hi), shape)
+    }
+
+    fun same(other: proof_value, depth: int = 0): bool {
+        if (this.exact && other.exact) return low.compare(other.low) == 0
+        if (depth >= 8) return false
+        val a = shape
+        val b = other.shape
+        if (a is proof_shape.parameter && b is proof_shape.parameter) return a.id == b.id
+        if (a is proof_shape.operation && b is proof_shape.operation) {
+            return a.op == b.op && a.wrap == b.wrap && a.left.same(b.left, depth + 1) && a.right.same(b.right, depth + 1)
+        }
+        if (a is proof_shape.choice && b is proof_shape.choice) {
+            return a.test.op == b.test.op && a.test.left.same(b.test.left, depth + 1) && a.test.right.same(b.test.right, depth + 1) &&
+                a.yes.same(b.yes, depth + 1) && a.no.same(b.no, depth + 1)
+        }
+        if (a is proof_shape.extreme && b is proof_shape.extreme && a.minimum == b.minimum) {
+            return (a.left.same(b.left, depth + 1) && a.right.same(b.right, depth + 1)) ||
+                (a.left.same(b.right, depth + 1) && a.right.same(b.left, depth + 1))
+        }
+        return false
+    }
+}
+
+fun proof_exact(n: proof_number): proof_value = proof_value(n, n)
+fun proof_constant(n: int64): proof_value = proof_exact(proof_signed(n))
+
+fun proof_domain(t: string, shape: proof_shape = proof_shape.opaque): proof_value {
+    if (t == "bool") return proof_value(proof_signed(0), proof_signed(1), shape)
+    val width = integer_bits(t)
+    if (width < 1 || width > 64) return proof_value(proof_signed(int64.min_value), proof_unsigned(uint64.max_value))
+    if (range_type(t)) {
+        val parts = type_parts(t)
+        val a = range_endpoint_value(parts[2])
+        val b = range_endpoint_value(parts[3])
+        if (signed_integer(t)) return proof_value(proof_signed(a), proof_signed(b), shape)
+        return proof_value(proof_unsigned(a as uint64), proof_unsigned(b as uint64), shape)
+    }
+    return proof_value(proof_unsigned(integer_limit(t, false)).negated(), proof_unsigned(integer_limit(t, true)), shape)
+}
+
+fun proof_reverse(op: token_kind): token_kind {
+    if (op == token_kind.less) return token_kind.greater
+    if (op == token_kind.greater) return token_kind.less
+    if (op == token_kind.less_equals) return token_kind.greater_equals
+    if (op == token_kind.greater_equals) return token_kind.less_equals
+    return op
+}
+
+fun proof_opposite(op: token_kind): token_kind {
+    if (op == token_kind.less) return token_kind.greater_equals
+    if (op == token_kind.greater) return token_kind.less_equals
+    if (op == token_kind.less_equals) return token_kind.greater
+    if (op == token_kind.greater_equals) return token_kind.less
+    return op == token_kind.double_equals ? token_kind.bang_equals : token_kind.double_equals
+}
+
+class proof_test(val left: proof_value, val op: token_kind, val right: proof_value) {
+    fun negated(): proof_test = proof_test(left, proof_opposite(op), right)
+    fun reversed(): proof_test = proof_test(right, proof_reverse(op), left)
+
+    fun restrict(value: proof_value): proof_value {
+        if (left.same(value)) return this.restrict_left(value)
+        if (right.same(value)) return this.reversed().restrict_left(value)
+        return value
+    }
+
+    private fun restrict_left(value: proof_value): proof_value {
+        if (op == token_kind.double_equals) return value.bounded(right.low, right.high)
+        if (op == token_kind.less) return value.bounded(value.low, right.high.previous())
+        if (op == token_kind.less_equals) return value.bounded(value.low, right.high)
+        if (op == token_kind.greater) return value.bounded(right.low.next(), value.high)
+        if (op == token_kind.greater_equals) return value.bounded(right.low, value.high)
+        if (right.exact && right.low.compare(value.low) == 0) return value.bounded(value.low.next(), value.high)
+        if (right.exact && right.low.compare(value.high) == 0) return value.bounded(value.low, value.high.previous())
+        return value
+    }
+}
+
+// Preserve the comparison across joins. This also describes a selector
+// implemented in a user constexpr function, regardless of its source name.
+fun proof_choice(test: proof_test, yes: proof_value, no: proof_value): proof_value {
+    val lo = proof_min(yes.low, no.low)
+    val hi = proof_max(yes.high, no.high)
+    if (yes.same(no)) return proof_value(lo, hi, yes.shape)
+    val op = test.op
+    if (op != token_kind.double_equals && op != token_kind.bang_equals) {
+        val smaller = op == token_kind.less || op == token_kind.less_equals
+        val a = test.left
+        val b = test.right
+        val direct = a.same(yes) && b.same(no)
+        if (direct || (a.same(no) && b.same(yes))) {
+            val minimum = direct == smaller
+            val shape = proof_shape.extreme(a, b, minimum)
+            if (minimum) return proof_value(lo, proof_min(hi, proof_min(a.high, b.high)), shape)
+            return proof_value(proof_max(lo, proof_max(a.low, b.low)), hi, shape)
+        }
+    }
+    return proof_value(lo, hi, proof_shape.choice(test, yes, no))
+}
+
+class proof_fact(val test: proof_test, val previous: proof_fact?) {
+    val count: int = previous.has_value ? previous!!.count + 1 : 1
+}
+
+fun proof_restrict(facts: proof_fact?, input: proof_value): proof_value {
+    var cursor = facts
+    var value = input
+    while (cursor.has_value) {
+        value = cursor!!.test.restrict(value)
+        cursor = cursor!!.previous
+    }
+    return value
+}

@@ -1,0 +1,2 @@
+import cpp <vector>
+fun demo() { val xs = vector<bool>() }

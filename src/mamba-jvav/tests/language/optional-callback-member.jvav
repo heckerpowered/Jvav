@@ -1,0 +1,15 @@
+using action = (int) -> int
+struct Holder(val callback: action?)
+
+var calls = 0
+fun next(): int { calls += 1; return 40 }
+fun add(n: int): int = n + 2
+
+fun main(): int {
+    val empty = Holder(null)
+    val present = Holder(add)
+    if (empty.callback?.(next()) != null || calls != 0) return 1
+    val answer = present.callback?.(next()) ?: 0
+    if (calls != 1) return 2
+    return answer
+}

@@ -1,0 +1,163 @@
+import std.collections
+import std.io
+import std.text
+
+fun cpp_source_file(name: string): bool {
+    return name.ends_with(".cpp") || name.ends_with(".cc") || name.ends_with(".cxx") || cpp_module_file(name)
+}
+
+fun cpp_module_file(name: string): bool {
+    return name.ends_with(".cppm") || name.ends_with(".ixx") || name.ends_with(".cxxm") || name.ends_with(".ccm") || name.ends_with(".mpp")
+}
+
+fun mixed_qualified(scope: string, name: string): string = scope.empty() ? name : scope + "." + name
+
+fun mixed_scope(path: string): string {
+    var i = path.size()
+    while (i != 0 && path[i - 1] != '.') i -= 1
+    return i == 0 ? "" : string(path.slice(0, i - 1))
+}
+
+fun mixed_leaf(path: string): string {
+    var i = path.size()
+    while (i != 0 && path[i - 1] != '.') i -= 1
+    return string(path.slice(i, path.size()))
+}
+
+fun cpp_path(path: string): string {
+    var result = ""
+    var start: usize = 0
+    while (start < path.size()) {
+        val end = c_find(path, '.', start)
+        val part = string(path.slice(start, end))
+        if (!c_identifier(part)) return ""
+        if (!result.empty()) result += "::"
+        result += part
+        start = end + 1
+    }
+    return result
+}
+
+fun cpp_namespace(scope: string, definition: string): string {
+    if (scope.empty()) return definition + "\n"
+    return "namespace " + cpp_path(scope) + " { " + definition + " }\n"
+}
+
+fun mixed_scalar(t: string): bool {
+    return t == "int" || t == "uint32" || t == "int64" || t == "uint64" || t == "bool" || t == "float" || t == "double"
+}
+
+fun mixed_cpp_type(t: string): string {
+    if (t == "int64") return "__INT64_TYPE__"
+    if (t == "uint64") return "__UINT64_TYPE__"
+    if (t == "uint32") return "__UINT32_TYPE__"
+    if (mixed_scalar(t) || t == "void") return t
+    return "::" + cpp_path(t)
+}
+
+fun mixed_scalar_type(t: string): string {
+    if (t == "int32_t" || t == "std::int32_t") return "int"
+    if (t == "uint32_t" || t == "std::uint32_t") return "uint32"
+    if (t == "int64_t" || t == "std::int64_t") return "int64"
+    if (t == "uint64_t" || t == "std::uint64_t" || t == "size_t" || t == "std::size_t") return "uint64"
+    val result = cpp_result(t)
+    return mixed_scalar(result) || result == "void" ? result : ""
+}
+
+class mixed_field(val name: string, val value_type: string)
+
+class mixed_record(val name: string, val jvav: bool) {
+    val fields = vector<mixed_field>()
+
+    fun equivalent(other: mixed_record): bool {
+        if (fields.size() != other.fields.size()) return false
+        for (var i: usize = 0; i < fields.size(); i += 1) {
+            if (fields[i].name != other.fields[i].name || fields[i].value_type != other.fields[i].value_type) return false
+        }
+        return true
+    }
+
+    fun cpp_declaration(): string {
+        val out = code_writer(string_buffer())
+        out.print("struct ", mixed_leaf(name), " { ")
+        for (field in fields) out.print(mixed_cpp_type(field.value_type), " ", field.name, "; ")
+        out.print("};")
+        return cpp_namespace(mixed_scope(name), out.take())
+    }
+
+    fun jvav_declaration(): string {
+        val out = code_writer(string_buffer())
+        out.println("struct ", mixed_leaf(name), " {")
+        for (field in fields) out.println("    var ", field.name, ": ", field.value_type)
+        out.println("}")
+        return out.take()
+    }
+}
+
+class mixed_function(val name: string, val result: string) {
+    val inputs = vector<string>()
+}
+
+class mixed_types {
+    val records = vector<mixed_record>()
+    val names = hash_map<string, usize>()
+
+    fun get(t: string): mixed_record? {
+        val index = names.get(t)
+        if (!index.has_value) return null
+        return records[index!!]
+    }
+
+    fun publish(record: mixed_record) {
+        val other = this.get(record.name)
+        if (other.has_value) {
+            if (!record.equivalent(other!!)) throw clang_error.query_failed
+            return
+        }
+        names[record.name] = records.size()
+        records.push_back(record)
+    }
+
+    fun collect(decl: type_declaration) {
+        if (decl.kind != record_kind.structure || decl.union_type || decl.patterns.has_value || decl.fields.empty()) return
+        val name = decl.qualified_name()
+        if (cpp_path(name).empty()) return
+        val record = mixed_record(name, true)
+        for (field in decl.fields) {
+            if (!field.annotation.has_value || field.by_reference) return
+            val syntax = field.annotation!!
+            if (!syntax.suffix.empty() || syntax.optional || syntax.extent.has_value || !syntax.prefix.empty()) return
+            val t = canonical_type(decl.spelling(syntax.name))
+            val key = decl.spelling(field.name)
+            if (!mixed_scalar(t) || !c_identifier(key)) return
+            record.fields.push_back(mixed_field(key, t))
+        }
+        this.publish(record)
+    }
+
+    fun foreign_type(spelling: string, scope: string): string {
+        var t = spelling
+        if (t.starts_with("const ")) t = string(t.slice(6, t.size()))
+        if (t.starts_with("struct ")) t = string(t.slice(7, t.size()))
+        val scalar = mixed_scalar_type(t)
+        if (!scalar.empty()) return scalar
+        var name = ""
+        var start: usize = t.starts_with("::") ? 2 : 0
+        while (start < t.size()) {
+            val end = c_find(t, ':', start)
+            val part = string(t.slice(start, end))
+            if (!c_identifier(part)) return ""
+            name = mixed_qualified(name, part)
+            if (end == t.size()) break
+            if (end + 1 >= t.size() || t[end + 1] != ':') return ""
+            start = end + 2
+        }
+        var owner = scope
+        while (!owner.empty()) {
+            val target = mixed_qualified(owner, name)
+            if (names.contains(target)) return target
+            owner = mixed_scope(owner)
+        }
+        return names.contains(name) ? name : ""
+    }
+}

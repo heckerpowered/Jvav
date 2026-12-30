@@ -1,0 +1,9 @@
+import std.collections
+
+private fun first<T, A>(input: vector<T, A>): T = input[0]
+private fun accepts<T>(input: view T): bool = requires { first(input) }
+
+fun main(): int {
+    val data = vector<int>()
+    return accepts(data) && !accepts(0) ? 42 : 0
+}

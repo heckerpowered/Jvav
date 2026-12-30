@@ -1,0 +1,6 @@
+fun f(x: int): int ensures result == x {
+    var x = x
+    x += 1
+    return x
+}
+fun main(): int = 42

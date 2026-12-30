@@ -7,7 +7,8 @@ fun machine_function.emit_registers(op: register_operation) {
         return
     }
     val code = op.mnemonic == "orr" ? "or" : (op.mnemonic == "eor" ? "xor" : op.mnemonic)
-    this.out.println(code, " s", op.destination, " s", op.left, " s", op.right!!, " ", op.width)
+    this.out.print(code + " s", op.destination, " s", op.left)
+    this.out.println(" s", op.right!!, " ", op.width)
 }
 fun machine_function.emit_instruction(call: instruction_call): string {
     val inputs = vector<string>()

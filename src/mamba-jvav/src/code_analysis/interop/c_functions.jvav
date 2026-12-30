@@ -1,0 +1,51 @@
+import std.collections
+import std.io
+import std.text
+
+// An imported name alone is insufficient evidence for a safe pointer call.
+// Require the SDK declaration, its ABI and agreement of every redeclaration.
+private fun checked_prototype(name: string, signature: string): bool {
+    if (name == "printf") return signature == "int (const char *, ...)" || signature == "int (const char *restrict, ...)"
+    if (name == "puts") return signature == "int (const char *)"
+    if (name == "strlen") return signature == "unsigned long (const char *)" || signature == "unsigned int (const char *)" || signature == "size_t (const char *)"
+    if (name == "strcmp") return signature == "int (const char *, const char *)"
+    if (name == "mach_timebase_info") return signature == "kern_return_t (mach_timebase_info_t)"
+    if (name == "clock_gettime" || name == "clock_getres") return signature == "int (clockid_t, struct timespec *)"
+    if (name == "time") return signature == "time_t (time_t *)"
+    if (name == "gettimeofday") return signature == "int (struct timeval *restrict, void *restrict)" || signature == "int (struct timeval *, void *)"
+    if (name == "read") return signature == "ssize_t (int, void *, size_t)"
+    if (name == "write") return signature == "ssize_t (int, const void *, size_t)"
+    return false
+}
+
+fun c_declarations.prototype(node: clang_node) {
+    val open = c_find(node.spelling, '(')
+    val result = this.convert(string(node.spelling.slice(0, open)))
+    if (result.empty()) return
+    var args = ""
+    var index = 0
+    for (param in node.children) {
+        if (param.kind != "ParmVarDecl") continue
+        var t = this.convert(param.spelling)
+        if (t.empty()) t = this.callback_type(param.spelling)
+        if (t.empty()) return
+        if (index != 0) args += ", "
+        args += format("arg", index, ": ", t)
+        index += 1
+    }
+    if (node.variadic) {
+        if (index == 0) return
+        args += ", ..."
+    }
+    val declaration = "    fun " + node.name + "(" + args + "): " + result
+    val checked = this.system_headers.contains(node.file_name) && checked_prototype(node.name, node.spelling)
+    val existing = this.function_index.get(node.name)
+    if (existing.has_value) {
+        val fn = this.functions[existing!!]
+        if (fn.declaration != declaration) throw clang_error.bad_output
+        if (!checked) fn.checked = false
+        return
+    }
+    this.function_index[node.name] = this.functions.size()
+    this.functions.push_back(c_function(node.name, declaration, checked))
+}

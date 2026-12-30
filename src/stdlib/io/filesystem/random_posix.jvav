@@ -14,7 +14,7 @@ fun open_random(name: byte[], writable: bool, create: bool, direct: bool, tempor
     if (direct) flags |= direct_flag
     unsafe {
         val path = name.bytes.data as view void* as view char*
-        val fd = std.system.posix.fcntl.open(path, flags, 384)
+        val fd = fcntl.open(path, flags, 384)
         if (fd < 0) {
             val code = *random_errno()
             if (code == 17) throw file_error.already_exists

@@ -1,0 +1,5 @@
+class Row(val items: int[2], val n: int = 1) {
+    Row(w: double): this(items: {42, 0}, n: w as int)
+}
+
+fun main(): int = Row(items: {42, 0}, n: 1).items[0]

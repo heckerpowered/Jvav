@@ -1,0 +1,18 @@
+var actions = 0
+
+struct Item {
+    val n: int
+    Item(n: int) { this.n = n }
+    Item(view source: Item) { n = source.n; actions = actions * 10 + 1 }
+    Item(move source: Item) { n = source.n; actions = actions * 10 + 2 }
+    ~Item() { actions = actions * 10 + 3 }
+}
+
+fun main(): int {
+    var first = Item(0)
+    val second = Item(41)
+    first = second
+    if (actions != 132 || first.n != 41) return 1
+    first = Item(42)
+    return actions == 13232 ? first.n : 0
+}

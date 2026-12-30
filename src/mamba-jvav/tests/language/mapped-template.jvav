@@ -1,0 +1,11 @@
+struct Packed<N: int> {
+    var raw: ubitint(N * 2) = 0
+    var low: ubitint(N) at raw[0]
+    var high: ubitint(N) at raw[N]
+}
+fun main(): int {
+    var bits = Packed<4>()
+    bits.low = 10
+    bits.high = 2
+    return bits.raw
+}

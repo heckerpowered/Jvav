@@ -1,7 +1,23 @@
 import std.io
 
 fun machine_module.emit_thread_setup() {
+    if (this.program.needs_heap_lock) {
+        // Foreign worker entry points do not load the thread library.
+        // Keep the allocator lock distinct from the module arena lock.
+        this.globals.println("global .heap.lock")
+        this.functions.println("local std.detail.native.lock_heap")
+        this.functions.println(this.object_entry.empty() ? "call _ os_unfair_lock_lock @.heap.lock" : "call _ .rt.lock @.heap.lock")
+        this.functions.println("return 0")
+        this.functions.println("end")
+        this.functions.println("local std.detail.native.unlock_heap")
+        this.functions.println(this.object_entry.empty() ? "call _ os_unfair_lock_unlock @.heap.lock" : "call _ .rt.unlock @.heap.lock")
+        this.functions.println("return 0")
+        this.functions.println("end")
+    }
     this.globals.println("init .thread.setup")
+    // Separate entry objects can discard every use of the exception slot.
+    // Let the assembler decide whether their initializer needs a TLS key.
+    if (!this.object_entry.empty()) return
     this.functions.println("local .thread.free slot")
     this.functions.println("call _ free slot")
     this.functions.println("return 0")

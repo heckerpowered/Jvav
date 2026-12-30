@@ -1,0 +1,20 @@
+// jvav:target desktop_posix
+namespace std.system.desktop.detail
+
+import std.system.desktop
+import std.time
+import std.system.posix.time
+import std.system.posix.types
+
+private fun clock_read<T>(id: T): duration {
+    var t = timespec(0, 0)
+    unsafe { if (clock_gettime(id, &t) != 0) throw desktop_error.query_failed }
+    return seconds(t.tv_sec) + nanoseconds(t.tv_nsec)
+}
+fun sample_clocks(): clock_sample {
+    val wall = timestamp.now()
+    var t = wall.unix_seconds
+    var local: int64[7] = {}
+    unsafe { if (localtime_r(&t, &local[0] as void*) == null) throw desktop_error.query_failed }
+    return clock_sample(wall, clock_read(continuous_clock), clock_read(awake_clock), local[5] as int)
+}

@@ -1,0 +1,5 @@
+annotation struct keep()
+
+[keep] fun identity<T>(x: T): T = x
+
+fun main(): int = identity(42)

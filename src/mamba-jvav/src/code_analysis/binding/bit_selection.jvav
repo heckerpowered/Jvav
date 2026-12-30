@@ -3,21 +3,23 @@ import std.text
 
 // Read and write projections share the same offset, width and backing place.
 // A one-bit interval is an unsigned integer. A single index yields bool.
-class bit_selection(val storage: expression, val first: usize, val width: usize, val single: bool) {
+class bit_selection(val storage: expression, val first: usize, val width: usize, val single: bool, val declared: string = "") {
     val element: string get() = format("uint", width)
     val container: string get() = format("uint", integer_bits(storage.result_type))
 
     fun read(value: expression): expression {
         val bits = bit_cast(value, this.container)
         val part = bit_cast(bit_shift(bits, token_kind.shift_right, first), this.element)
-        if (!single) return part
+        if (!single) return declared.empty() ? part : bit_cast(part, declared)
         return bit_binary(part, token_kind.bang_equals, bit_cast(bit_number(value.anchor, 0), this.element), "bool")
     }
 
     fun insert(original: expression, input: expression): expression {
-        val placed = bit_shift(bit_cast(input, this.container), token_kind.shift_left, first)
+        val placed = bit_shift(bit_cast(bit_cast(input, this.element), this.container), token_kind.shift_left, first)
         if (width == integer_bits(storage.result_type) as usize) return bit_cast(placed, storage.result_type)
-        val all = bit_cast(bit_number(input.anchor, 0xffffffff), this.element)
+        val all = expression(synthetic_token(input.anchor, token_kind.tilde), expression_form.unary(bit_cast(bit_number(input.anchor, 0), this.element)))
+        all.result_type = this.element
+        all.bound = true
         val mask = bit_shift(bit_cast(all, this.container), token_kind.shift_left, first)
         val inverse = expression(synthetic_token(input.anchor, token_kind.tilde), expression_form.unary(mask))
         inverse.result_type = this.container
@@ -57,7 +59,7 @@ private fun bit_shift(value: expression, op: token_kind, count: usize): expressi
     return bit_binary(value, op, bit_number(value.anchor, count), value.result_type)
 }
 
-private fun binder.bit_position(node: expression): usize? {
+fun binder.bit_position(node: expression): usize? {
     val t = this.bind_expression(node)
     if (!integer_type(t) || !node.fold_constant()) {
         this.report(node.anchor, "expected a constant integer bit position")

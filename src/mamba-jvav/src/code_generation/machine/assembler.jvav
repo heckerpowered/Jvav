@@ -1,4 +1,5 @@
 import std.collections
+import std.io
 import std.memory.buffer
 import std.text
 import std.text.ascii
@@ -14,12 +15,12 @@ private fun split_words(source: string, first: usize, end: usize): word_line {
         val start = i
         while (i < end && i < source.size() && !space(source[i])) i += 1
         line.fields.push_back(string(source.slice(start, i)))
-        if (line.fields.size() > 4096) throw assembly_error.frame_limit
+        if (line.fields.size() > 4096) throw assembly_error.operand_limit
     }
     return line
 }
 
-private fun append_raw(data: mut vector<usize>, hex: string) {
+private fun append_raw(data: mut vector<usize>, hex: string, terminate: bool = true) {
     if (hex.size() % 2 != 0) throw assembly_error.invalid
     for (var i: usize = 0; i < hex.size(); i += 2) {
         if (i + 1 >= hex.size()) throw assembly_error.invalid
@@ -28,33 +29,78 @@ private fun append_raw(data: mut vector<usize>, hex: string) {
         if (high < 0 || low < 0) throw assembly_error.invalid
         data.push_back((high * 16 + low) as usize)
     }
-    data.push_back(0)
+    if (terminate) data.push_back(0)
 }
 
-class word_assembler {
-    val image = macho_object()
+private fun native_name(raw: string): string {
+    if (raw == "-") return ""
+    if (raw.empty()) throw assembly_error.invalid
+    val bytes = vector<usize>()
+    append_raw(bytes, raw, false)
+    val out = code_writer(string_buffer())
+    for (value in bytes) {
+        if (value < 32 || value == 127) throw assembly_error.invalid
+        out.print(value as char8)
+    }
+    return out.take()
+}
+
+enum word_target { darwin, linux, windows }
+
+class word_assembler(val target: word_target = word_target.darwin) {
+    val image = word_object(target)
+    var standalone = false
+    var threaded = false
     val library = vector<word_procedure>()
     val routines = hash_map<string, usize>()
     val used = hash_map<string, usize>()
-    val initializers = vector<string>()
+    var initializers = vector<string>()
+    val deferred = hash_map<string, usize>()
+    val optional_initializers = hash_map<string, usize>()
     val strings = vector<string>()
+
+    private fun storage(line: word_line, name: string) {
+        if (line.fields.size() != 5 || !image.directives.contains(name)) throw assembly_error.invalid
+        val size = line.number(2)
+        val alignment = line.number(3)
+        val raw = line.arg(4)
+        if (size > 0x1000000 || (raw != "-" && raw.size() != size * 2)) throw assembly_error.object_limit
+        val section = image.placement(name, false)
+        section.allocate(name, alignment)
+        if (raw != "-") append_raw(section.bytes, raw, false)
+        else for (var i: usize = 0; i < size; i += 1) section.bytes.push_back(0)
+    }
 
     private fun global(line: word_line) {
         val op = line.arg(0)
         var name = line.arg(1)
-        if (op == "init") { initializers.push_back(name); return }
+        if (op == "init") {
+            if (name == ".thread.setup") threaded = true
+            if (line.fields.size() > 2) {
+                optional_initializers[name] = 1
+                for (var i: usize = 2; i < line.fields.size(); i += 1) deferred[line.fields[i]] = initializers.size()
+            }
+            initializers.push_back(name)
+            return
+        }
+        if (op == "native") {
+            if (line.fields.size() != 5 || line.number(2) > 1) throw assembly_error.invalid
+            image.describe(native_directive(name, line.number(2) != 0, native_name(line.arg(3)), native_name(line.arg(4))))
+            return
+        }
+        if (op == "storage") { this.storage(line, name); return }
         val raw = line.fields.size() == 2 ? "" : line.arg(2)
         if (op == "global" || op == "text") {
-            image.writable_names.push_back(word_data(name, image.writable.size()))
+            image.writable.allocate(name, 8)
             val length = raw.size() / 2
-            for (var shift: usize = 0; shift < 64; shift += 8) image.writable.push_back((length >> shift) & 255)
+            for (var shift: usize = 0; shift < 64; shift += 8) image.writable.bytes.push_back((length >> shift) & 255)
             if (op == "global") return
-            for (i in 0..<8) image.writable.push_back(0)
+            for (i in 0..<8) image.writable.bytes.push_back(0)
             strings.push_back(name)
             name += ".data"
         } else if (op != "bytes") throw assembly_error.invalid
-        image.immutable_names.push_back(word_data(name, image.constants.size()))
-        append_raw(image.constants, raw)
+        image.constants.allocate(name, 1)
+        append_raw(image.constants.bytes, raw)
     }
 
     fun read(source: string, runtime: bool) {
@@ -76,7 +122,7 @@ class word_assembler {
                 } else image.functions.push_back(procedure.compile())
                 current = null
             } else if (current.has_value) current!!.body.push_back(line)
-            else if (op == "local" || op == "export") current = word_procedure(line)
+            else if (op == "local" || op == "export") current = word_procedure(line, target, standalone)
             else this.global(line)
         }
         if (current.has_value) throw assembly_error.invalid
@@ -92,7 +138,7 @@ class word_assembler {
     }
 
     private fun initialize(release: bool) {
-        val fn = word_function(".jv.bootstrap.init", false)
+        val fn = word_function(image.initializer, false)
         fn.begin_frame(0)
         for (name in strings) {
             fn.address(9, name)
@@ -108,10 +154,51 @@ class word_assembler {
         image.functions.push_back(fn)
     }
 
-    fun assemble(source: string): byte[] {
+    // One object per selected entry. References to other compiled functions
+    // stay local, so two entry objects may share a source file.
+    private fun select_entry(entry: string) {
+        val indices = hash_map<string, usize>()
+        val pending = vector<string>()
+        val seen = hash_map<string, usize>()
+        pending.push_back(entry)
+        for (name in initializers) if (!optional_initializers.contains(name)) pending.push_back(name)
+        for (var i: usize = 0; i < image.functions.size(); i += 1) {
+            val fn = image.functions[i]
+            if (indices.contains(fn.name)) throw assembly_error.invalid
+            indices[fn.name] = i
+            if (image.directives.contains(fn.name)) pending.push_back(fn.name)
+        }
+        if (!indices.contains(entry)) throw assembly_error.invalid
+        for (var i: usize = 0; i < pending.size(); i += 1) {
+            val name = pending[i]
+            if (seen.contains(name) || !indices.contains(name)) continue
+            seen[name] = 1
+            for (ref in image.functions[indices[name]].references) {
+                val dependency = deferred.get(ref.name)
+                pending.push_back(dependency.has_value ? initializers[dependency!!] : ref.name)
+            }
+        }
+        val active = vector<string>()
+        for (name in initializers) if (!optional_initializers.contains(name) || seen.contains(name)) active.push_back(name)
+        initializers = active
+        val selected = vector<word_function>()
+        for (fn in image.functions) {
+            if (!seen.contains(fn.name)) continue
+            fn.exported = fn.name == entry
+            selected.push_back(fn)
+        }
+        image.functions = selected
+    }
+
+    fun assemble(source: string, entry: string = "", libraries: vector<string> = vector<string>()): byte[] {
+        standalone = !entry.empty()
         this.read(source, false)
+        if (!entry.empty()) {
+            image.initializer = ".jvav.init"
+            this.select_entry(entry)
+        }
         if (image.functions.empty()) throw assembly_error.invalid
-        this.read(word_runtime(), true)
+        this.read(word_runtime(standalone ? target : null, threaded), true)
         // Append dependencies in first-use order, including transitive calls.
         for (var i: usize = 0; i < image.functions.size(); i += 1) {
             val fn = image.functions[i]
@@ -119,9 +206,10 @@ class word_assembler {
                 if (ref.kind == 2 && ref.name.starts_with(".rt.")) this.include_routine(ref.name)
             }
         }
-        val release = used.contains(".rt.alloc")
+        if (standalone && threaded) this.read(object_thread_setup(target, used.contains(".rt.error.slot")), false)
+        val release = !standalone && used.contains(".rt.alloc")
         if (release) this.include_routine(".rt.release")
         this.initialize(release)
-        return image.finish()
+        return image.finish(libraries)
     }
 }

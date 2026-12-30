@@ -1,0 +1,12 @@
+import C "unistd.h"
+import C "time.h"
+fun main(): int {
+    var seconds: time_t = 0
+    if (time(&seconds) <= 0 || time(null) <= 0) return 1
+    var stamp = timespec(0, 0)
+    if (clock_getres(CLOCK_MONOTONIC, &stamp) != 0 || clock_gettime(CLOCK_MONOTONIC, &stamp) != 0) return 2
+    var bytes: uint8[4] = {0, 74, 86, 0}
+    if (write(STDOUT_FILENO, &bytes[1], 2) != 2) return 3
+    if (read(-1, &bytes[0], 4) >= 0) return 4
+    return 42
+}

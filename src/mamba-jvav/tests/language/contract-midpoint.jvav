@@ -1,0 +1,11 @@
+import std.math
+constexpr fun identity(n: int): int = n
+fun lower(a: int, b: int): int ensures result == identity(min(a, b)) && max(result, b) == b = min(a, b)
+fun first(a: int, b: int): int requires min(a, b) >= 0 ensures result >= 0 = a
+fun midpoint(a: int, b: int): int ensures min(a, b) <= result && result <= max(a, b) = ((a as int64 + b) / 2) as int
+fun ordered(a: int, b: int): int requires a >= 0 && a <= b ensures result >= a && result <= b = a + (b - a) / 2
+fun main(): int {
+    if (midpoint(int.min_value, int.max_value) != 0 || lower(9, 3) != 3) return 1
+    if (ordered(int.max_value, int.max_value) != int.max_value) return 2
+    return first(42, 1)
+}

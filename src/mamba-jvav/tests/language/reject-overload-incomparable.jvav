@@ -1,0 +1,3 @@
+fun mix(a: int, b: double) = 1
+fun mix(a: int64, b: int) = 42
+fun main(): int = mix(1, 2 as int16)

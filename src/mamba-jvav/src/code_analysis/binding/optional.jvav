@@ -1,6 +1,22 @@
 import std.collections
 import std.text
 
+// An explicit !! participates in exception inference even inside a
+// presence guard. A nonempty constant operand needs no exceptional edge.
+fun binder.constant_present(operand: expression): bool {
+    var value = operand
+    if (value.binding == reference_kind.local) {
+        val initial = this.symbol.locals[value.symbol].immutable_initializer
+        if (!initial.has_value) return false
+        value = initial!!
+    } else if (value.binding == reference_kind.global_binding) {
+        val initial = this.program.globals[value.symbol].immutable_initializer
+        if (!initial.has_value) return false
+        value = initial!!
+    }
+    return value.converted_from != "null" && !value.converted_from.empty() && (value.folded || value.form is expression_form.literal)
+}
+
 fun binder.bind_receiver(receiver: expression): string {
     val t = this.bind_expression(receiver)
     var result = t
@@ -9,7 +25,7 @@ fun binder.bind_receiver(receiver: expression): string {
 }
 
 fun binder.unwrap_receiver(receiver: expression): string {
-    if (!receiver.proven_present) discard this.effects.add(library_error_code("empty_optional")!!)
+    if (!receiver.proven_present) this.raise_error(library_error_code("empty_optional")!!)
     if (receiver.unwrap_from.empty()) receiver.unwrap_from = receiver.result_type
     receiver.result_type = optional_element(receiver.result_type)
     return receiver.result_type
@@ -46,7 +62,9 @@ fun binder.safe_access(receiver: expression, parameter: expression, body: expres
     parameter.binding = reference_kind.local
     parameter.symbol = this.symbol.locals.size()
     parameter.result_type = optional_payload(t)
-    this.symbol.locals.push_back(local_symbol("", parameter.result_type, this.writable(receiver)))
+    val local = local_symbol("", parameter.result_type, this.writable(receiver))
+    if (array_type(parameter.result_type) || text_type(parameter.result_type)) this.note_array_length(local, receiver)
+    this.symbol.locals.push_back(local)
     val result = this.bind_expression(body)
     val access = body.form
     if (access is expression_form.subscript && !this.inactive) {

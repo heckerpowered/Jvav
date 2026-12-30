@@ -1,0 +1,168 @@
+import std.collections
+import std.io
+import std.io.filesystem
+import std.text
+
+private fun mixed_export(symbol: function_symbol, types: mixed_types): mixed_function? {
+    val fn = symbol.declaration
+    val name = fn.qualified_name()
+    if (name == "main" || fn.external || fn.file_private || !fn.owner.empty() || fn.extension ||
+        fn.dangerous || fn.lambda || fn.immediate || fn.test.has_value || fn.patterns.has_value ||
+        fn.constant_origin.has_value || !fn.preconditions.empty() || !fn.operation.empty() ||
+        symbol.errors.may_throw || !symbol.template_arguments.empty() || cpp_path(name).empty()) return null
+    val result = symbol.result_type
+    if (result != "void" && !mixed_scalar(result) && !types.names.contains(result)) return null
+    val exported = mixed_function(name, result)
+    for (var i: usize = 0; i < fn.parameters.size(); i += 1) {
+        val param = fn.parameters[i]
+        if (!param.owns_argument() || param.inline_argument || param.forwards) return null
+        val t = symbol.locals[i].value_type
+        if (!mixed_scalar(t) && !types.names.contains(t)) return null
+        exported.inputs.push_back(t)
+    }
+    return exported
+}
+
+class mixed_project {
+    val units = vector<mixed_unit>()
+    val types = mixed_types()
+    val users = hash_map<string, usize>()
+    val imported = hash_map<string, usize>()
+    var header = ""
+    var has_main = false
+
+    fun load(name: string): bool {
+        try {
+            units.push_back(mixed_unit(source_file(name, file.read_text(name))))
+            return true
+        } catch {
+            return error("cannot read C++ source " + name)
+        }
+    }
+
+    private fun parse(source: mut source_file, sources: mut vector<source_file>, output: mut declarations): bool {
+        source.generated_binding = true
+        sources.push_back(source)
+        val stream = lex(source)
+        if (source.diagnostics.empty()) parser(stream).parse_into(output)
+        return source.diagnostics.empty()
+    }
+
+    private fun publish(scope: string, text: string, sources: mut vector<source_file>, output: mut declarations): bool {
+        val prefix = scope.empty() ? "" : "namespace " + scope + "\n"
+        val source = source_file("<C++ " + scope + ">", prefix + text)
+        return this.parse(source, sources, output)
+    }
+
+    private fun import_function(config: mut options, unit: mut mixed_unit, fn: mixed_function, sources: mut vector<source_file>, output: mut declarations): bool {
+        if (!unit.accepts(fn, types)) return true
+        var scope = mixed_scope(fn.name)
+        if (!scope.empty()) {
+            if (types.names.contains(fn.result) && !fn.result.contains(".")) return true
+            for (t in fn.inputs) if (types.names.contains(t) && !t.contains(".")) return true
+        } else scope = unit.module_name
+        val name = mixed_qualified(scope, mixed_leaf(fn.name))
+        if (imported.contains(name)) return error("multiple C++ definitions or overloads cannot be imported as '" + name + "'")
+        imported[name] = 1
+        val symbol = format("jvav_cpp_import_", imported.size())
+        if (fn.result == "string") return this.publish(scope, unit.text_binding(config, header, fn, symbol), sources, output)
+        val bridge = mixed_bridge(fn, symbol, true)
+        bridge.generate(types)
+        unit.definitions.print(bridge.cpp_abi + bridge.cpp_body)
+        return this.publish(scope, bridge.imported(), sources, output)
+    }
+
+    fun imports(config: mut options, sources: mut vector<source_file>, output: mut declarations): bool {
+        if (units.empty()) return true
+        if (config.kind != output_kind.check && config.kind != output_kind.executable) return error("mixed C++ builds require a check or executable output")
+        for (source in sources) users[source.path] = 1
+        for (decl in output.types) types.collect(decl)
+        for (record in types.records) header += record.cpp_declaration()
+        try {
+            val input = config.work_files.temporary(header)
+            for (unit in units) {
+                unit.scan(config, input, types)
+                if (unit.has_main && has_main) return error("multiple C++ entry points")
+                if (unit.has_main) has_main = true
+            }
+            for (record in types.records) {
+                if (record.jvav) continue
+                if (!this.publish(mixed_scope(record.name), record.jvav_declaration(), sources, output)) return false
+                for (unit in units) {
+                    if (!unit.records.contains(record.name)) continue
+                    unit.declarations.print(cpp_namespace(mixed_scope(record.name), "struct " + mixed_leaf(record.name) + ";"))
+                }
+            }
+            for (unit in units) {
+                for (fn in unit.functions) if (!this.import_function(config, unit, fn, sources, output)) return false
+            }
+            return true
+        } catch {
+            return error("cannot read mixed C++ declarations with Clang++")
+        }
+    }
+
+    private fun add_exports(program: mut compilation, sources: mut vector<source_file>, text: string): bool {
+        if (text.empty()) return true
+        val output = declarations()
+        if (!this.parse(source_file("<Jvav exports>", text), sources, output)) return false
+        val start = program.functions.size()
+        for (fn in output.functions) {
+            fn.native_callback = fn.qualified_name() != "main"
+            discard program.declare_function(fn)
+        }
+        for (var i = start; i < program.functions.size(); i += 1) {
+            val symbol = program.functions[i]
+            program.resolve_result(symbol)
+            program.bind_body(symbol)
+        }
+        return true
+    }
+
+    fun exports(config: mut options, program: mut compilation, sources: mut vector<source_file>): bool {
+        if (units.empty()) return true
+        if (has_main && program.names.contains("main")) return error("multiple definitions of main")
+        val has_entry = has_main || program.names.contains("main")
+        var entry = ""
+        val wrappers = code_writer(string_buffer())
+        for (index in program.package_functions) {
+            val symbol = program.functions[index]
+            if (!users.contains(symbol.declaration.source.path) || symbol.overload.has_value) continue
+            val exported = mixed_export(symbol, types)
+            if (!exported.has_value) continue
+            val fn = exported!!
+            if (program.names[fn.name] != index) continue
+            if (!has_entry && fn.name.ends_with(".main") && fn.inputs.empty() && (fn.result == "int" || fn.result == "void")) {
+                if (!entry.empty()) return error("multiple namespaced entry points")
+                val call = fn.name + "()"
+                entry = "noexcept fun main(): int {\n" + (fn.result == "int" ? "return " + call : call + "\nreturn 0") + "\n}\n"
+                continue
+            }
+            val bridge = mixed_bridge(fn, format("jvav_cpp_export_", index), false)
+            bridge.generate(types)
+            var used = false
+            for (unit in units) {
+                if (!unit.accepts(fn, types)) continue
+                val scope = mixed_scope(fn.name)
+                unit.declarations.print(cpp_namespace(scope, bridge.cpp_signature + ";"))
+                unit.definitions.println(bridge.cpp_abi + ";")
+                unit.definitions.print(cpp_namespace(scope, "inline " + bridge.cpp_signature + bridge.cpp_body))
+                used = true
+            }
+            if (used) {
+                program.concurrent_entry = true
+                wrappers.print(bridge.exported())
+            }
+        }
+        if (!this.add_exports(program, sources, wrappers.take() + entry)) return false
+        for (unit in units) {
+            sources.push_back(unit.source)
+            try {
+                if (!unit.compile(config, header)) return error("cannot compile " + unit.source.path)
+            } catch {
+                return error("cannot compile C++ source " + unit.source.path)
+            }
+        }
+        return true
+    }
+}

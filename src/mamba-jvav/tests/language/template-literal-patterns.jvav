@@ -1,0 +1,14 @@
+fun offset<N: int>(): int = N
+fun offset<-1>(): int = 2
+fun size<N: double>(): int = 0
+fun size<1.5>(): int = 4
+fun flag<V: bool>(): int = 0
+fun flag<false>(): int = 8
+fun text<S: string>(): int = 0
+fun text<"test">(): int = 16
+fun literal<C: char>(): char = C
+
+fun main(): int {
+    if (literal<'*'>() as int != 42) return 1
+    return offset<12>() + offset<0 - 1>() + size<1.5>() + flag<false>() + text<"test">()
+}

@@ -1,0 +1,13 @@
+import std.memory
+
+enum tag { first, second, third }
+
+fun main(): int {
+    var data: uint32[4] = {0, 0, 0, 42}
+    unsafe {
+        var values = span<tag>(&data[0] as void* as tag*, 3)
+        values[1] = tag.second
+        values[2] = tag.third
+    }
+    return data[1] == 1 && data[2] == 2 ? data[3] as int : 0
+}

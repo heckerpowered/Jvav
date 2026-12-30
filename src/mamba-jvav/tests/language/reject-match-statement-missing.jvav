@@ -1,0 +1,7 @@
+enum Choice { first(int), second(int) }
+fun check(n: Choice) {
+    match (n) {
+        val Choice.first(k) -> { return }
+    }
+}
+fun main() { check(Choice.second(42)) }

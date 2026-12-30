@@ -854,6 +854,15 @@ namespace mamba::detail {
             }
         };
 
+        // A member's subtree is contiguous in postorder. A template copy
+        // keeps its original byte offsets, which can overlap earlier copies.
+        std::optional<key> first_member_node(const syntax_tree& tree, node_id owner) {
+            const auto& members = std::get<compilation_unit>(tree[tree.root].value).members;
+            const auto member = std::ranges::lower_bound(members, owner.index, {}, &node_id::index);
+            if (member == members.end() || member->index != owner.index) return {};
+            return member == members.begin() ? 0 : (member - 1)->index + 1;
+        }
+
         class memory_checker {
             const compilation_context& context;
             std::span<std::optional<file_layout>> layouts;
@@ -2741,11 +2750,9 @@ namespace mamba::detail {
                         add({ pointer, instruction_kind::readable, size });
                     if (store != stores.end()) add({ pointer, instruction_kind::writable, size });
                 };
-                const auto& members = std::get<compilation_unit>(tree[tree.root].value).members;
-                const auto member = std::ranges::lower_bound(members, fn.declaration.index, {}, &node_id::index);
-                if (member == members.end() || member->index != fn.declaration.index) return {};
-                const auto first = member == members.begin() ? 0 : (member - 1)->index + 1;
-                for (key i = fn.declaration.index; i > first;) {
+                const auto first = first_member_node(tree, fn.declaration);
+                if (!first) return {};
+                for (key i = fn.declaration.index; i > *first;) {
                     const node_id node{ --i };
                     const auto& syntax = tree[node].value;
                     if (node.index == tree.root.index) break;
@@ -3554,9 +3561,15 @@ namespace mamba::detail {
                         evaluate(values, arg);
                         continue;
                     }
-                    if (const auto* bound = file.expression_for(arg); bound &&
+                    // A named compile-time receiver has no runtime storage. Materialize
+                    // it for the method call just as for a parenthesized constant.
+                    const auto* bound = file.expression_for(arg);
+                    const bool constant_receiver = i == 0 && call.method && function.has_receiver() &&
+                        bound && is_struct_type(bound->type) && !std::holds_alternative<std::monostate>(bound->constant) &&
+                        std::holds_alternative<name_expression>(tree[arg].value) && !has_storage_root(name(arg));
+                    if (constant_receiver || (bound &&
                         (bound->category != value_category::lvalue || (param.borrow == borrow_kind::view && std::holds_alternative<literal_expression>(tree[arg].value))) &&
-                        !std::holds_alternative<name_expression>(tree[arg].value) && !std::holds_alternative<qualified_name_expression>(tree[arg].value)) {
+                        !std::holds_alternative<name_expression>(tree[arg].value) && !std::holds_alternative<qualified_name_expression>(tree[arg].value))) {
                         inputs[i] = evaluate(values, arg);
                         // A temporary adapter occupies fresh storage, but the references
                         // it carries still borrow their source through the outer call.
@@ -4094,10 +4107,14 @@ namespace mamba::detail {
                     bool exhaustive = attempt->kind == try_kind::optional || attempt->kind == try_kind::forced;
                     for (const auto& handler : attempt->handlers) {
                         auto branch = *failed;
+                        if (handler.guard) {
+                            evaluate(branch, *handler.guard);
+                            join(*failed, branch, false);
+                        }
                         const auto alternate = evaluate(branch, handler.body);
                         if (alternate.ptr.lifetime != none) error(handler.body, msg::address_escape);
                         join(values, branch, false);
-                        exhaustive |= catches_all(file.source, handler.pattern);
+                        exhaustive |= !handler.guard && catches_all(file.source, handler.pattern);
                     }
                     if (!exhaustive) record_exception(*failed);
                     if (value.ptr.lifetime != none) error(attempt->body, msg::address_escape);
@@ -4536,11 +4553,9 @@ namespace mamba::detail {
                     if (context.function_syntax(*current_function).unsafe_call) {
                         if (!result.checked_call && (!result.owned_parameters.empty() ||
                             std::ranges::any_of(result.conditions, [](const auto& c) { return c.safety; }))) {
-                            const auto& members = std::get<compilation_unit>(tree[tree.root].value).members;
-                            const auto member = std::ranges::lower_bound(members, owner.index, {}, &node_id::index);
-                            const auto first = member == members.begin() ? 0 : (member - 1)->index + 1;
-                            result.checked_call = member != members.end() && member->index == owner.index &&
-                                std::none_of(tree.nodes.begin() + first, tree.nodes.begin() + owner.index,
+                            const auto first = first_member_node(tree, owner);
+                            result.checked_call = first &&
+                                std::none_of(tree.nodes.begin() + *first, tree.nodes.begin() + owner.index,
                                              [](const auto& n) { return n.unsafe_context; });
                         }
                     }
@@ -4646,6 +4661,12 @@ namespace mamba::detail {
                 frame = scope.outer;
             }
         };
+    }
+
+    static bool has_call_checks(const compilation_context& context, symbol_id id) {
+        const auto& fn = std::get<function_symbol>(context[id].value);
+        return !fn.inferred.conditions.empty() || !fn.overrides.empty() || !context.function_syntax(id).contracts.conditions.empty() ||
+               std::ranges::any_of(fn.parameters, [&](symbol_id param) { return context[param].scalar.has_value(); });
     }
 
     static bool analyze_memory(compilation_context& context, std::optional<std::size_t> changed, std::size_t worker_count, incremental_analysis* cache = nullptr) {
@@ -4766,14 +4787,17 @@ namespace mamba::detail {
             auto& item = work[i];
             const auto& source = context.files[item.id.file_index];
             const auto& tree = source.syntax.tree;
+            const auto first = first_member_node(tree, item.owner).value_or(0);
             const auto start = tree[item.owner].span.offset;
-            for (key n = item.owner.index; n > 0 && tree.nodes[n - 1].span.offset >= start; --n) {
+            for (key n = item.owner.index; n > first && tree.nodes[n - 1].span.offset >= start; --n) {
                 if (!std::holds_alternative<call_expression>(tree.nodes[n - 1].value)) continue;
                 const auto target = source.symbol_for({ n - 1 });
                 if (!target) continue;
                 const auto& functions = by_symbol[target->file_index];
-                if (const auto it = functions.find(target->index); it != functions.end())
-                    work[it->second].callers.push_back(i);
+                if (const auto it = functions.find(target->index); it != functions.end()) {
+                    auto& callers = work[it->second].callers;
+                    if (callers.empty() || callers.back() != i) callers.push_back(i);
+                }
             }
         }
         // The queued flag makes each entry in this prefix unique. Workers
@@ -4857,10 +4881,7 @@ namespace mamba::detail {
             for (auto& warning : item.observations.warnings) source.binding_diagnostics.push_back(std::move(warning));
         }
         const auto has_contract = [&](symbol_id id) {
-            const auto& fn = std::get<function_symbol>(context[id].value);
-            return context[id].scalar || !fn.inferred.conditions.empty() ||
-                   !fn.overrides.empty() || !context.function_syntax(id).contracts.conditions.empty() || !context.function_syntax(id).contracts.ownership.empty() ||
-                   std::ranges::any_of(fn.parameters, [&](symbol_id param) { return context[param].scalar.has_value(); });
+            return context[id].scalar || has_call_checks(context, id) || !context.function_syntax(id).contracts.ownership.empty();
         };
         // Contract inference has converged. Selecting bodies only reads those
         // summaries. Proofs can consult earlier diagnostics, so run them in order.
@@ -4982,15 +5003,40 @@ namespace mamba::detail {
         return converged;
     }
 
+    // Most try expressions just propagate a callee's exceptions. Only
+    // check_range and invoke can add a runtime check: a checked integer,
+    // a scalar argument to a checked call, or a comparison precondition.
+    static bool needs_runtime_checks(const compilation_context& context, const compilation_unit_result& file) {
+        const auto& nodes = file.syntax.tree.nodes;
+        for (key i = 0; i < nodes.size(); ++i) {
+            if (!nodes[i].checked_prefix) continue;
+            if (!context.declarations.scalars.empty()) {
+                const auto* value = file.expression_for({i});
+                if (value && is_integer(value->type)) return true;
+            }
+            const auto target = file.symbol_for({i});
+            if (target && std::holds_alternative<function_symbol>(context[*target].value) && has_call_checks(context, *target)) return true;
+        }
+        return false;
+    }
+
     void plan_runtime_checks(compilation_context& context) {
-        std::vector<std::optional<file_layout>> layouts(context.files.size());
-        for (key i = 0; i < context.files.size(); ++i) layouts[i].emplace(context.files[i]);
+        plan_runtime_checks(context, {});
+    }
+
+    void plan_runtime_checks(compilation_context& context, lifetime_scope scope) {
+        std::vector<std::optional<file_layout>> layouts;
         for (key i = 0; i < context.files.size(); ++i) {
+            if (!scope.includes(i)) continue;
             auto& file = context.files[i];
             file.runtime_checks.clear();
             if (!file.syntax.has_exception_syntax || file.syntax.has_errors() ||
                 std::ranges::any_of(file.binding_diagnostics, [](const auto& d) { return d.severity == diagnostic_severity::error; }) ||
-                !std::ranges::any_of(file.syntax.tree.nodes, &syntax_node::checked_prefix)) continue;
+                !needs_runtime_checks(context, file)) continue;
+            if (layouts.empty()) {
+                layouts.resize(context.files.size());
+                for (key j = 0; j < context.files.size(); ++j) layouts[j].emplace(context.files[j]);
+            }
             std::vector<binding_diagnostic> ignored;
             memory_checker(context, layouts, i, file.evaluated, ignored).plan_checks();
         }

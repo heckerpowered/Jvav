@@ -1,0 +1,7 @@
+unsafe fun adjust(p: volatile int*) { unsafe { *p = 40; p[0] += 2 } }
+unsafe fun read(p: view volatile int*): int { unsafe { return *p } }
+
+fun main(): int {
+    var value = 0
+    unsafe { adjust(&value); return read(&value) }
+}

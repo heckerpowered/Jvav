@@ -1,0 +1,4 @@
+enum Fault { io }
+extern "C" fun invoke(op: () -> int): int
+fun fail(): int { throw Fault.io }
+fun main(): int = invoke { -> fail() }

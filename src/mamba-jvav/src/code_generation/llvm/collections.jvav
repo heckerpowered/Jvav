@@ -7,7 +7,7 @@ fun llvm_function.indexed(receiver: expression, index: expression): indexed_targ
     return indexed_target(base, receiver.result_type, key, index.result_type)
 }
 
-fun llvm_function.element_address(target: indexed_target, insert: bool = false): string {
+fun llvm_function.element_address(target: indexed_target, insert: bool = false, extent: pointer_extent? = null): string {
     val t = target.collection
     val base = target.base
     val key = target.key
@@ -23,10 +23,12 @@ fun llvm_function.element_address(target: indexed_target, insert: bool = false):
     if (span_type(t)) {
         val limit = this.read_value(this.field_address(base, 1), "uint64")
         this.guard(this.instruction("icmp uge i64 " + i + ", " + limit))
+        if (extent.has_value && extent!!.remaining.has_value) this.store(extent!!.remaining!!, this.instruction("sub i64 " + limit + ", " + i))
         return this.packed_slot(this.read_value(base, "void*"), i, span_element(t))
     }
     val count = this.read_value(base, "uint64")
     this.guard(this.instruction("icmp uge i64 " + i + ", " + count))
+    if (extent.has_value && extent!!.remaining.has_value) this.store(extent!!.remaining!!, this.instruction("sub i64 " + count + ", " + i))
     if (array_type(t) || text_type(t) || vector_type(t)) {
         val data = this.read_value(this.field_address(base, 1), "uint64*")
         return this.packed_slot(data, i, sequence_element(t))
@@ -108,8 +110,8 @@ fun llvm_function.array_literal(t: string, elements: vector<expression>): string
     val array = this.allocate(3)
     val data = this.allocate((count * this.program.memory_stride(element) + 7) / 8)
     this.write_value(this.field_address(array, 1), "uint64*", data)
-    if (elements.empty() && array_type(element) && count != 0) {
-        // Each nested array needs its own descriptor, even at length zero.
+    if (elements.empty() && (array_type(element) || text_type(element)) && count != 0) {
+        // Arrays need separate descriptors. Empty strings share an immutable one.
         val test = this.label()
         val body = this.label()
         val done = this.label()
@@ -119,7 +121,7 @@ fun llvm_function.array_literal(t: string, elements: vector<expression>): string
         val index = this.read_value(array, "uint64")
         this.branch(this.instruction(format("icmp ult i64 ", index, ", ", count)), body, done)
         this.begin(body)
-        val nested = this.array_literal(element, elements)
+        val nested = text_type(element) ? this.module.string_constant("") : this.array_literal(element, elements)
         this.write_value(this.packed_slot(data, index, element), element, nested)
         this.write_value(array, "uint64", this.instruction("add i64 " + index + ", 1"))
         this.jump(test)

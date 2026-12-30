@@ -11,9 +11,11 @@ private inline noalloc noexcept fun invalid_unit(prev3: byte, prev2: byte, prev1
     val required = (prev3 >= 0xf0) as byte | (prev2 >= 0xe0) as byte | (prev1 >= 0xc0) as byte
     val continuation = ((current & 0xc0) == 0x80) as byte
     val bad_lead = ((current & 0xfe) == 0xc0) as byte | (current > 0xf4) as byte
-    val too_low = ((prev1 == 0xe0) as byte & (current < 0xa0) as byte) | ((prev1 == 0xf0) as byte & (current < 0x90) as byte)
-    val too_high = ((prev1 == 0xed) as byte & (current >= 0xa0) as byte) | ((prev1 == 0xf4) as byte & (current >= 0x90) as byte)
-    return (required ^ continuation) | bad_lead | too_low | too_high
+    // Each side of a continuation threshold rules out one particular
+    // lead byte. The continuation test above covers non-continuations.
+    val forbidden_three = current < 0xa0 ? 0xe0 as byte : 0xed as byte
+    val forbidden_four = current < 0x90 ? 0xf0 as byte : 0xf4 as byte
+    return (required ^ continuation) | bad_lead | (prev1 == forbidden_three) as byte | (prev1 == forbidden_four) as byte
 }
 
 private noalloc noexcept fun valid_multibyte(data: span<view byte>): bool {

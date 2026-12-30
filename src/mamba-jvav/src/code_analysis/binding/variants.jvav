@@ -40,10 +40,34 @@ fun binder.generic_variant(node: expression, base: expression, name: string, arg
     return "<error>"
 }
 
+fun binder.known_variant(value: expression): variant_symbol? {
+    if (value.binding == reference_kind.local) return this.symbol.locals[value.symbol].active_variant
+    if (value.binding == reference_kind.global_binding) return this.program.globals[value.symbol].inferred_variant
+    if (value.binding == reference_kind.variant) {
+        val owner = this.program.record(value.result_type)
+        if (owner.has_value && value.symbol < owner!!.variants.size()) return owner!!.variants[value.symbol]
+    }
+    return null
+}
+
+fun binder.remember_variant(local: mut local_symbol, value: expression, inferred: bool, alias: bool) {
+    if (value.binding == reference_kind.variant) {
+        val info = this.program.record(local.value_type)
+        if (!info.has_value || value.symbol >= info!!.variants.size()) return
+        local.active_variant = info!!.variants[value.symbol]
+        if (inferred && info!!.has_payload) local.inferred_variant = local.active_variant
+        return
+    }
+    if (value.binding != reference_kind.local && value.binding != reference_kind.global_binding) return
+    val input = value.binding == reference_kind.local ? this.symbol.locals[value.symbol] : this.program.globals[value.symbol]
+    if (inferred) local.inferred_variant = input.inferred_variant
+    local.active_variant = alias ? input.active_variant : local.inferred_variant
+}
+
 fun binder.matches_variant(value: expression, item: variant_symbol): bool {
     if (value.binding == reference_kind.variant) return value.symbol == item.tag
-    if (value.binding == reference_kind.local) {
-        val variant = this.symbol.locals[value.symbol].inferred_variant
+    if (value.binding == reference_kind.local || value.binding == reference_kind.global_binding) {
+        val variant = value.binding == reference_kind.local ? this.symbol.locals[value.symbol].inferred_variant : this.program.globals[value.symbol].inferred_variant
         return variant.has_value && variant!!.tag == item.tag
     }
     val form = value.form
@@ -82,8 +106,7 @@ fun binder.variant_join(a: string, b: string, site: token): string {
 
 fun binder.variant_method(node: expression, receiver: expression, name: string, args: vector<expression>): string {
     val t = receiver.result_type
-    if (receiver.binding != reference_kind.local) return ""
-    val active = this.symbol.locals[receiver.symbol].active_variant
+    val active = this.known_variant(receiver)
     if (!active.has_value) return ""
     val owner = t + "." + active!!.name
     val first = this.program.find_method(this.fn.source, owner, name)

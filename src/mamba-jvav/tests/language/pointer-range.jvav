@@ -1,0 +1,10 @@
+unsafe fun read(p: int*): int unsafe requires __aligned(p, 4) = *p
+
+fun main(): int {
+    var a: int[3] = {2, 40, 9}
+    val end = &a[1] + 2
+    val n = read(end - 2)
+    val p = &a[0] as void* as int*
+    val name = c"ok"
+    return n + *p + name[2] as int
+}

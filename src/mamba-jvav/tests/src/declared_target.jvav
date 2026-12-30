@@ -35,6 +35,63 @@ private fun check_words(work: workspace, name: string, expected: byte[]) {
     for (var i: usize = 0; i < compared.length; i += 1) assert_equals(wanted[i], compared[i])
 }
 
+private fun compile_entry(work: workspace, tool: string, target: string, entry: string, output: path): process_output {
+    val cmd = command(tool).working_directory(work.root.text).env("PATH", "")
+    if (tool == compiler()) discard cmd.arg("--stdlib").arg(test_library())
+    return cmd.arg("--emit-machine-object").arg("aarch64_" + target).arg("--entry").arg(entry).arg("object.jvav").arg("-o").arg(output.text).output()
+}
+
+private fun check_object_format(work: workspace, tool: string, target: string, magic: byte[]) {
+    val object = work.root / "entry.o"
+    val result = compile_entry(work, tool, target, "offset", object)
+    if (!result.success) println(stderr(), result.stderr)
+    assert_true(result.success)
+    val contents = object.read_bytes()
+    assert_true(contents.length > magic.length)
+    val expected = magic.bytes
+    val data = contents.bytes
+    for (var i: usize = 0; i < expected.length; i += 1) assert_equals(expected[i], data[i])
+}
+
+private fun check_object_targets(work: workspace, target: string, magic: byte[]) {
+    (work.root / "object.jvav").write_text("#if target.aarch64 && target." + target + "\nfun offset(n: int): int = n + 1\n#else\n#error wrong object target\n#endif\n")
+    check_object_format(work, compiler(), target, magic)
+    val reference = environment.get("MAMBA_REFERENCE")
+    if (reference.has_value) check_object_format(work, reference!!, target, magic)
+}
+
+[test, timeout(30000)]
+fun machine_object_targets() {
+    val work = workspace.create()
+    check_object_targets(work, "darwin", {0xcf, 0xfa, 0xed, 0xfe})
+    check_object_targets(work, "linux", {0x7f, 0x45, 0x4c, 0x46})
+    check_object_targets(work, "windows", {0x64, 0xaa})
+    val saved = work.root / "saved.o"
+    saved.write_text("unchanged")
+    val result = compile_entry(work, compiler(), "windows", "absent", saved)
+    assert_true(result.exit_code == 1 && result.stderr.contains("unknown entry"))
+    assert_true(saved.read_text() == "unchanged")
+}
+
+[test, timeout(30000)]
+fun machine_object_entries_link_independently() {
+    val work = workspace.create()
+    val input = work.root / "object.jvav"
+    input.write_text("fun increment(n: int): int = n + 1\nfun answer(): int = increment(40)\n")
+    val first = work.root / "increment.o"
+    val second = work.root / "answer.o"
+    val entry = work.root / "entry.o"
+    assert_true(compile_entry(work, compiler(), "darwin", "increment", first).success)
+    assert_true(compile_entry(work, compiler(), "darwin", "answer", second).success)
+    input.write_text("extern \"C\" fun increment(n: int): int\nextern \"C\" fun answer(): int\nfun main(): int = increment(answer())\n")
+    assert_true(compile_entry(work, compiler(), "darwin", "main", entry).success)
+    val program = work.root / "program"
+    val link = command("/usr/bin/clang").arg(first.text).arg(second.text).arg(entry.text).arg("-o").arg(program.text).output()
+    if (!link.success) println(stderr(), link.stderr)
+    assert_true(link.success)
+    assert_equals(42, command(program.text).run().exit_code)
+}
+
 [test, timeout(30000)]
 fun declared_instruction_words() {
     val work = workspace.create()

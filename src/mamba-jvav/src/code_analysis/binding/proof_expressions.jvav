@@ -1,0 +1,190 @@
+import std.collections
+
+fun proof_state.evaluate(node: expression, returned: bool = false): proof_value {
+    if (this.run.query.remaining <= 0 || node.result_type == "<error>") return proof_domain(node.result_type)
+    this.run.query.remaining -= 1
+    val t = node.constant_type()
+    val value = this.evaluate_input(node, t, returned)
+    if (node.converted_from.empty()) return value
+    if (range_type(node.result_type)) return this.range_result(node.anchor, value, node.result_type)
+    return proof_convert(value, node.result_type)
+}
+
+private fun proof_state.range_result(site: token, value: proof_value, t: string): proof_value {
+    if (this.run.depth == 0) {
+        var goal = this.run.query.at(site)
+        while (goal.has_value) {
+            if (goal!!.site.span.offset == site.span.offset && goal!!.range_target == t) goal!!.record_range(value)
+            goal = goal!!.previous
+        }
+    }
+    val domain = proof_domain(t)
+    return value.bounded(domain.low, domain.high)
+}
+
+private fun proof_state.evaluate_input(node: expression, t: string, returned: bool): proof_value {
+    val form = node.form
+    val op = node.anchor.kind
+    if (node.binding == reference_kind.local) return this.read(node.symbol, t)
+    if (node.lowered.has_value) return this.evaluate(node.lowered!!)
+    if (op == token_kind.true_keyword) return proof_constant(1)
+    if (op == token_kind.false_keyword) return proof_constant(0)
+    if (node.folded || form is expression_form.literal || (node.binding == reference_kind.intrinsic && node.text == "limit")) {
+        if (integer_bits(t) > 64 && op != token_kind.number) return proof_domain(t)
+        if (signed_integer(t) && integer_bits(t) <= 64) return proof_constant(node.signed_constant())
+        if (integer_type(t) || t == "bool") return proof_exact(proof_unsigned(node.constant))
+    }
+    if (form is expression_form.block_value) {
+        val tail = form.result
+        if (this.execute(form.body) && tail.has_value) return this.evaluate(tail!!)
+        return proof_domain(t)
+    }
+    if (form is expression_form.attempt_value) {
+        val result = this.evaluate(form.body)
+        if (form.handlers.empty() && !node.checked) return result
+        this.forget_writes()
+        for (handler in form.handlers) {
+            val path = this.fork()
+            if (handler.head.guard.has_value) path.assume(handler.head.guard!!, true)
+            discard path.evaluate(handler.value)
+        }
+        return proof_domain(t)
+    }
+    if (form is expression_form.fallback) {
+        discard this.evaluate(form.input)
+        val other = this.fork()
+        discard other.evaluate(form.alternative)
+        this.join_locals(other)
+        return proof_domain(t)
+    }
+    if (form is expression_form.conversion) return proof_convert(this.evaluate(form.input), t)
+    if (form is expression_form.unary) {
+        val input = this.evaluate(form.operand)
+        if (op == token_kind.minus) return proof_arithmetic(this.facts, token_kind.minus, proof_constant(0), input, t)
+        if (op == token_kind.plus) return input
+        if (op == token_kind.bang && input.exact) return proof_constant(input.low.sign == 0 ? 1 : 0)
+    }
+    if (form is expression_form.binary) {
+        if (op == token_kind.double_ampersand || op == token_kind.double_pipe) {
+            val either = op == token_kind.double_pipe
+            val test = this.test(form.left)
+            val enter = either ? test.negated() : test
+            if (proof_order(this.facts).proves(enter.negated())) return proof_constant(either ? 1 : 0)
+            val other = this.fork()
+            other.learn(enter)
+            val second = other.evaluate(form.right)
+            if (proof_order(this.facts).proves(enter)) return second
+            return proof_choice(enter, second, proof_constant(either ? 1 : 0))
+        }
+        val a = this.evaluate(form.left)
+        val b = this.evaluate(form.right)
+        if (integer_comparison(op)) {
+            val test = proof_test(a, op, b)
+            if (proof_order(this.facts).proves(test)) return proof_constant(1)
+            if (proof_order(this.facts).proves(test.negated())) return proof_constant(0)
+            return proof_choice(test, proof_constant(1), proof_constant(0))
+        }
+        this.check_divisor(node.anchor, b)
+        return proof_arithmetic(this.facts, op, a, b, t)
+    }
+    if (form is expression_form.conditional) {
+        val test = this.test(form.condition)
+        if (proof_order(this.facts).proves(test)) return this.evaluate(form.yes)
+        if (proof_order(this.facts).proves(test.negated())) return this.evaluate(form.no)
+        val yes = this.fork()
+        val no = this.fork()
+        // Only a direct conditional return splits the enclosing function's
+        // proof paths. A nested choice contributes ordinary interval bounds.
+        val nested = this.run.depth == 0 && this.run.query.checks_ranges && (!returned || node.inner_span.has_value)
+        if (!nested || test.left.exact || test.right.exact) {
+            yes.learn(test)
+            no.learn(test.negated())
+        }
+        val a = yes.evaluate(form.yes)
+        val b = no.evaluate(form.no)
+        this.merge(test, yes, no)
+        if (nested) return proof_value(proof_min(a.low, b.low), proof_max(a.high, b.high))
+        return proof_choice(test, a, b)
+    }
+    if (form is expression_form.call && node.binding == reference_kind.function_call) return this.invoke(node, form.arguments)
+    if (form is expression_form.assignment) {
+        val dst = form.target
+        val rhs = this.evaluate(form.value)
+        if (dst.binding != reference_kind.local) return proof_domain(t)
+        var value = rhs
+        if (op != token_kind.equals) {
+            this.check_divisor(node.anchor, rhs)
+            value = proof_arithmetic(this.facts, compound_operator(op), this.evaluate(dst), rhs, dst.result_type)
+            if (range_type(dst.result_type)) value = this.range_result(node.anchor, value, dst.result_type)
+        }
+        this.write(dst.symbol, value)
+        return value
+    }
+    if (!node.converted_from.empty() && range_type(node.result_type)) return proof_domain(t)
+    val bounds = node.bounds()
+    if (bounds.has_value) return proof_value(proof_signed(bounds!!.low), proof_signed(bounds!!.high))
+    return proof_domain(t)
+}
+
+private fun proof_state.check_divisor(site: token, value: proof_value) {
+    if (this.run.depth != 0 || !this.run.query.goals.has_value) return
+    val op = compound_operator(site.kind)
+    if (op != token_kind.slash && op != token_kind.percent) return
+    var goal = this.run.query.at(site)
+    while (goal.has_value) {
+        if (goal!!.site.span.offset == site.span.offset && goal!!.range_target.empty() && !goal!!.condition.has_value) {
+            goal!!.record(proof_order(this.facts).proves(proof_test(value, token_kind.bang_equals, proof_constant(0))))
+        }
+        goal = goal!!.previous
+    }
+}
+
+private fun proof_state.invoke(node: expression, args: vector<expression>): proof_value {
+    val query = this.run.query
+    val target = query.program.functions[node.symbol]
+    val fn = target.declaration
+    if (this.run.depth >= 12 || query.remaining <= 0) return proof_domain(target.result_type)
+    val callee = proof_execution(query, target, this.run.depth + 1)
+    val state = proof_state(callee)
+    state.facts = this.facts
+    val inputs = this.fork()
+    // Evaluate once in source order. The callee then sees the permutation
+    // selected by overload resolution, including named and default arguments.
+    for (var i: usize = 0; i < args.size(); i += 1) {
+        val arg = args[i]
+        val input = this.evaluate(arg)
+        inputs.write(i, input)
+        if (arg.reference_arg && arg.binding == reference_kind.local) this.write(arg.symbol, proof_domain(arg.result_type))
+    }
+    for (var i: usize = 0; i < fn.parameters.size(); i += 1) {
+        if (i >= node.arguments_in_order.size()) return proof_domain(target.result_type)
+        val pos = node.arguments_in_order[i]
+        if (pos < args.size()) state.write(i, inputs.read(pos, args[pos].result_type))
+        else if (i < target.defaults.size() && target.defaults[i].has_value) state.write(i, state.evaluate(target.defaults[i]!!))
+        else return proof_domain(target.result_type)
+    }
+    if (this.run.depth == 0) {
+        var goal = query.at(node.anchor)
+        while (goal.has_value) {
+            if (goal!!.site.span.offset == node.anchor.span.offset && goal!!.condition.has_value) goal!!.record(state.proves(goal!!.condition!!))
+            goal = goal!!.previous
+        }
+    }
+    if (fn.external || fn.returns_reference || fn.asynchronous || fn.yielding || (fn.virtual_method && !node.direct_call)) return proof_domain(target.result_type)
+    query.program.bind_body(target)
+    if (target.state != binding_state.complete || !integer_type(target.result_type)) return proof_domain(target.result_type)
+    if (target.behavior.impure) {
+        // A write to unrelated storage cannot change an immutable value
+        // parameter. Preserve a direct return without executing the callee.
+        if (target.return_values.size() != 1) return proof_domain(target.result_type)
+        val result = target.return_values[0]
+        if (result.binding != reference_kind.local || result.symbol >= fn.parameters.size() || result.local_revision != 0) return proof_domain(target.result_type)
+        val local = target.locals[result.symbol]
+        if (local.writable || local.indirect || local.exposed_to_writes) return proof_domain(target.result_type)
+        return proof_convert(state.read(result.symbol, local.value_type), target.result_type)
+    }
+    callee.inputs = state.locals
+    if (state.facts.has_value) callee.base = state.facts!!.count
+    if (state.execute(fn.body)) return proof_domain(target.result_type)
+    return callee.result()
+}

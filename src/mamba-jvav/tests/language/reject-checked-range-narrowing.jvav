@@ -1,0 +1,3 @@
+using percent = int[0..100]
+fun value(n: int64): percent = try n
+fun main(): int = value(42)

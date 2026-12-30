@@ -1,0 +1,3 @@
+unsafe fun update(p: int*) unsafe requires __readable(p, 1) { *p = 1 }
+
+fun main(): int = 42

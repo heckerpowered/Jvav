@@ -1,0 +1,18 @@
+fun fee(total: int): int {
+    if (total >= 42) return 0
+    return 1
+}
+fun reward(total: int): int requires total >= 42 = total
+fun choose(total: int): int ensures result >= 42 {
+    if (fee(total) == 0) return reward(total)
+    return 42
+}
+fun split(amount: int, count: int): int requires true {
+    if (count == 0) return 0
+    return amount / count
+}
+fun available(active: bool, count: int): int requires !active || count > 0 = active ? 84 / count : 0
+fun main(): int {
+    if (choose(7) != 42 || choose(50) != 50 || split(42, 0) != 0) return 1
+    return available(true, 2) + split(0, 1)
+}

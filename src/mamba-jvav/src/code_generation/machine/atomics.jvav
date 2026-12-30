@@ -22,7 +22,7 @@ fun machine_function.atomic_call(key: string, args: vector<expression>): string 
             if (valid_order(key, success, 4)) valid = this.op("or", valid + " " + this.op("eq", values[4] + " 4"))
             this.out.println("zero ", valid, " ", next)
         }
-        this.out.print("atomic ", result, " ", key, " ", bits, " ", success)
+        this.out.print("atomic " + result + " " + key + " ", bits, " ", success)
         for (var i: usize = 0; i < order; i += 1) this.out.print(" ", values[i])
         this.out.println()
         this.jump(done)

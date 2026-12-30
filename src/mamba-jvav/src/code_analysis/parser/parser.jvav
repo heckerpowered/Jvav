@@ -70,6 +70,11 @@ class parser(val input: token_stream) {
         return false
     }
 
+    fun rooted_path(index: usize): bool {
+        val site = input.tokens[index]
+        return site.kind == token_kind.colon && input.source.text.slice(site.span.offset, input.source.text.size()).starts_with("::")
+    }
+
     fun line_break(): bool = this.line_break_before(cursor)
 
     fun line_break_before(index: usize): bool {
@@ -105,6 +110,7 @@ class parser(val input: token_stream) {
     }
 
     private var pending_close = false
+    val closing_angle: bool get() = pending_close
 
     private fun range_suffix(): bool {
         for (var i = cursor; i < input.tokens.size(); i += 1) {
@@ -137,7 +143,9 @@ class parser(val input: token_stream) {
         if (kind != token_kind.number && kind != token_kind.identifier) return false
         val op = this.next_kind()
         if (op != token_kind.star) return infix_precedence(op) >= 12
-        val following = input.tokens[cursor + 2].kind
+        val next = input.tokens[cursor + 2]
+        val following = next.kind
+        if (following == token_kind.identifier && (next.text(input.source.text) == "view" || next.text(input.source.text) == "volatile")) return false
         return following == token_kind.number || following == token_kind.identifier || following == token_kind.open_parenthesis
     }
 
@@ -149,7 +157,7 @@ class parser(val input: token_stream) {
                 arg.query = this.parse_expression(12, true)
                 args.push_back(arg)
             } else if (kind == token_kind.number || kind == token_kind.true_keyword || kind == token_kind.false_keyword ||
-                kind == token_kind.floating_number || kind == token_kind.string_literal || kind == token_kind.minus) {
+                kind == token_kind.floating_number || kind == token_kind.string_literal || kind == token_kind.character_literal || kind == token_kind.minus) {
                 val negative = this.accept(token_kind.minus)
                 if (negative && kind != token_kind.number && kind != token_kind.floating_number) this.fail("expected a numeric template argument")
                 val arg = type_syntax(this.take())
@@ -180,6 +188,31 @@ class parser(val input: token_stream) {
         else discard this.expect(token_kind.greater, message)
     }
 
+    // A star or question mark after a cast can also start an infix
+    // expression. Keep the suffix only when no right operand follows.
+    private fun cast_suffix(): bool {
+        if (this.line_break()) return false
+        if (kind != token_kind.star && kind != token_kind.question) return true
+        if (this.next_line()) return true
+        val next = input.tokens[cursor + 1]
+        val k = next.kind
+        if (k == token_kind.identifier) {
+            val word = next.text(input.source.text)
+            return word == "as" || word == "is" || (kind == token_kind.star && (word == "view" || word == "volatile"))
+        }
+        if (k == token_kind.colon) {
+            return kind == token_kind.star && !input.source.text.slice(next.span.offset, input.source.text.size()).starts_with("::")
+        }
+        if (kind == token_kind.question && (k == token_kind.minus || k == token_kind.plus || k == token_kind.bang ||
+            k == token_kind.ampersand || k == token_kind.star)) return false
+        return k != token_kind.number && k != token_kind.wide_number && k != token_kind.floating_number &&
+            k != token_kind.string_literal && k != token_kind.character_literal && k != token_kind.true_keyword &&
+            k != token_kind.false_keyword && k != token_kind.open_parenthesis && k != token_kind.tilde &&
+            k != token_kind.unsafe_keyword && k != token_kind.try_keyword && k != token_kind.noexcept_keyword &&
+            k != token_kind.return_keyword && k != token_kind.throw_keyword && k != token_kind.break_keyword &&
+            k != token_kind.continue_keyword && k != token_kind.if_keyword
+    }
+
     fun parse_type(message: string, allow_optional: bool = true, allow_range: bool = false): type_syntax {
         this.enter()
         if (kind == token_kind.open_parenthesis || kind == token_kind.extern_keyword) {
@@ -187,10 +220,13 @@ class parser(val input: token_stream) {
             this.leave()
             return function_type
         }
-        val view_type = this.word("view") && this.next_kind() == token_kind.identifier
+        var view_type = this.word("view") && this.next_kind() == token_kind.identifier
         if (view_type || (this.word("value") && this.next_kind() == token_kind.identifier)) discard this.take()
         val volatile_type = this.word("volatile") && this.next_kind() == token_kind.identifier
-        if (volatile_type) discard this.take()
+        if (volatile_type) {
+            discard this.take()
+            if (!view_type && this.accept_word("view")) view_type = true
+        }
         val query = this.word("typeof") && this.next_kind() == token_kind.open_parenthesis
         val result = type_syntax(query ? this.current : this.expect(token_kind.identifier, message))
         if (query) result.query = this.reflection_expression()
@@ -214,7 +250,7 @@ class parser(val input: token_stream) {
         if (kind == token_kind.less && (allow_optional || this.has_type_arguments())) {
             this.type_arguments(result.arguments)
         }
-        if (kind == token_kind.dot && this.next_kind() == token_kind.open_parenthesis && allow_optional) {
+        if (kind == token_kind.dot && this.next_kind() == token_kind.open_parenthesis) {
             discard this.take()
             val function_type = this.callable_type(result)
             this.leave()
@@ -223,24 +259,22 @@ class parser(val input: token_stream) {
         if (!pending_close) {
             result.read_only = view_type
             result.is_volatile = volatile_type
-            while (!pending_close && kind == token_kind.star && (allow_optional || this.next_line() ||
-                this.next_kind() == token_kind.star || this.next_kind() == token_kind.close_parenthesis ||
-                (this.next_kind() == token_kind.identifier && input.tokens[cursor + 1].text(input.source.text) == "as") ||
-                this.next_kind() == token_kind.val_keyword || this.next_kind() == token_kind.var_keyword ||
-                this.next_kind() == token_kind.if_keyword || this.next_kind() == token_kind.return_keyword ||
-                this.next_kind() == token_kind.bang_equals || this.next_kind() == token_kind.double_equals ||
-                this.next_kind() == token_kind.double_ampersand || this.next_kind() == token_kind.double_pipe ||
-                this.next_kind() == token_kind.comma || this.next_kind() == token_kind.close_brace ||
-                this.next_kind() == token_kind.end_of_file || this.next_kind() == token_kind.semicolon)) {
+            while (kind == token_kind.star && (allow_optional || this.cast_suffix())) {
                 discard this.take()
                 result.suffix += "*"
-                if (result.fixed_pointer) result.read_only = true
-                result.fixed_pointer = this.accept_word("view")
+                val fixed = this.accept_word("view")
+                val device = this.accept_word("volatile")
+                val read_only = fixed || (device && this.accept_word("view"))
+                if (this.kind == token_kind.star && (allow_optional || this.cast_suffix())) {
+                    if (read_only) result.suffix += " view"
+                    if (device) result.suffix += " volatile"
+                } else {
+                    result.fixed_pointer = read_only
+                    if (device) this.fail("volatile must qualify the pointee of a pointer")
+                }
             }
-            while (allow_optional || kind == token_kind.open_bracket ||
-                (kind == token_kind.question && (this.next_kind() == token_kind.close_parenthesis ||
-                this.next_kind() == token_kind.open_bracket || this.next_kind() == token_kind.double_ampersand ||
-                this.next_kind() == token_kind.double_pipe || this.next_kind() == token_kind.end_of_file || this.next_line()))) {
+            if (volatile_type && result.suffix.empty()) this.fail("volatile must qualify the pointee of a pointer")
+            while (allow_optional || this.cast_suffix()) {
                 if (allow_optional && this.accept(token_kind.star)) result.suffix += "*"
                 else if (this.accept(token_kind.question)) {
                     if (kind != token_kind.open_bracket && kind != token_kind.question && kind != token_kind.coalesce && kind != token_kind.star) {
@@ -249,16 +283,19 @@ class parser(val input: token_stream) {
                     }
                     result.suffix += "?"
                 } else if (this.accept(token_kind.coalesce)) result.suffix += "??"
-                else if (this.accept(token_kind.open_bracket)) {
+                else if (kind == token_kind.open_bracket) {
+                    if (this.line_break() && this.next_kind() == token_kind.identifier &&
+                        bindings.find(string(input.tokens[cursor + 1].text(input.source.text))).empty()) break
+                    discard this.take()
                     var extent = ""
                     if (this.range_suffix()) {
                         if (!allow_range) this.fail("an integer range requires a type alias")
-                        result.lower_bound = this.parse_expression(1, true)
-                        result.open_upper = this.accept(token_kind.range_until)
-                        if (!result.open_upper) discard this.expect(token_kind.range_closed, "expected a range separator")
-                        result.upper_bound = this.parse_expression(1, true)
+                        if (kind != token_kind.range_closed) result.lower_bound = this.parse_expression(1, true)
+                        discard this.expect(token_kind.range_closed, "expected '..' in an integer range")
+                        if (kind != token_kind.close_bracket) result.upper_bound = this.parse_expression(1, true)
+                        if (!result.lower_bound.has_value && !result.upper_bound.has_value) this.fail("expected a nonempty integer interval")
                         discard this.expect(token_kind.close_bracket, "expected ']' after integer range")
-                        continue
+                        return result
                     }
                     if (kind == token_kind.number) extent = format(this.take().integer_value)
                     else if (this.word("typeof")) result.extent = this.parse_expression(1, true)
@@ -287,6 +324,8 @@ class parser(val input: token_stream) {
         else {
             input.source.imports.push_back(name)
             input.source.import_sites.push_back(site.span)
+            if (name == "std.intrinsic.jvm" && !input.jvm.has_value) input.jvm = this.load_opcodes("jvm", site)
+            if (name == "std.intrinsic.msil" && !input.msil.has_value) input.msil = this.load_opcodes("msil", site)
         }
     }
 
@@ -300,28 +339,33 @@ class parser(val input: token_stream) {
             try {
                 if (imports && input.source.imports.empty() && input.source.scope.empty() && this.accept(token_kind.namespace_keyword)) {
                     this.module_path(false)
+                    this.require_separator(true)
                     continue
                 }
                 if (imports && this.word("link") && this.next_kind() == token_kind.string_literal) {
                     discard this.take()
                     discard this.native_import(false)
+                    this.require_separator(true)
                     continue
                 }
                 if (imports && this.accept(token_kind.import_keyword)) {
                     if (this.word("C") && this.next_kind() == token_kind.string_literal) this.c_header()
+                    else if ((this.word("cpp") || this.word("objc")) && (this.next_kind() == token_kind.string_literal || this.next_kind() == token_kind.less)) this.host_header()
                     else this.module_path(true)
+                    this.require_separator(true)
                     continue
                 }
                 val attributes = this.annotations()
                 if (imports && attributes.has_value && attributes!!.primitive_marker && attributes!!.items.empty() &&
                     input.source.imports.empty() && input.source.scope.empty() && this.accept(token_kind.namespace_keyword)) {
                     this.module_path(false)
+                    this.require_separator(true)
                     continue
                 }
                 imports = false
                 val hidden = this.accept_word("private")
                 if (!hidden) discard this.accept_word("public")
-                if (kind == token_kind.extern_keyword) this.external_declarations(output)
+                if (kind == token_kind.extern_keyword) this.external_declarations(output, attributes)
                 else if (this.accept_word("architecture")) this.architecture_declaration(output)
                 else if (this.word("instruction") && this.next_kind() == token_kind.open_parenthesis) output.instructions.push_back(this.instruction_definition())
                 else if (this.word("using") || this.word("distinct")) output.aliases.push_back(this.alias_declaration(hidden))
@@ -339,9 +383,11 @@ class parser(val input: token_stream) {
                 else {
                     val item = this.parse_statement()
                     item.file_private = hidden
+                    item.attributes = attributes
                     init.statements.push_back(item)
                 }
                 if (pending_close) this.fail("unexpected '>'")
+                this.require_separator(true)
             } catch (parse_error.invalid) {
                 depth = 0
                 pending_close = false

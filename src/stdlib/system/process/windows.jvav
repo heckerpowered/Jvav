@@ -16,6 +16,7 @@ import std.system.windows.winternl
 import std.system.windows.winbase
 import std.system.windows.winnt
 import std.time
+import std.utility
 
 extern "system" import "kernel32.dll!CompareStringOrdinal" fun CompareStringOrdinal(a: view char16*, n: int, b: view char16*, m: int, ignore_case: int): int
 
@@ -48,6 +49,15 @@ fun pipe_ready(handle: uintptr): bool {
         if (PeekNamedPipe(handle, null, 0, null, &available, null) != 0) return available != 0
         if (GetLastError() == 109) return true
         throw process_error.pipe_failed
+    }
+}
+
+fun wait_pipes(output: uintptr, error: uintptr): pair<bool, bool> {
+    while (true) {
+        val out_ready = output != 0 && pipe_ready(output)
+        val err_ready = error != 0 && pipe_ready(error)
+        if (out_ready || err_ready) return pair<bool, bool>(out_ready, err_ready)
+        pause_wait()
     }
 }
 

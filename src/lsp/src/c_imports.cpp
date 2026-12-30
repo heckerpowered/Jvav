@@ -214,7 +214,7 @@ namespace jvav {
         }
     }
 
-    void analysis::suggest_header_imports(std::vector<import_candidate>& imports, json::array& visible, std::size_t index, std::string_view qualifier, std::string_view prefix, bool types_only, member_names existing, const receiver_argument* receiver, header_completion* completion) const {
+    void analysis::suggest_header_imports(std::vector<import_candidate>& imports, json::array& visible, std::size_t index, std::string_view qualifier, std::string_view prefix, bool types_only, member_names existing, const receiver_argument* receiver, header_completion* completion, bool captured) const {
         if (!host_tools || !available_headers || (!receiver && prefix.empty() && qualifier.empty()) || prefix.starts_with("__")) return;
         if (!qualifier.empty() && !native_namespace(qualifier)) return;
         const auto& file = files[index];
@@ -272,6 +272,9 @@ namespace jvav {
             if (literal.size() > 2)
                 included.emplace(token(i - 1) == "cpp", fs::path(literal.substr(1, literal.size() - 2)).lexically_normal().generic_string());
         }
+        // The text index can see declarations behind inactive preprocessor
+        // guards. Use those provisional names only until Clang has answered.
+        const bool provisional_c = preview && !captured && !std::ranges::binary_search(files, header_uri, {}, &analysis::file::uri);
         for (const auto& match : matches) {
             if (existing.contains(match.name)) continue;
             if (receiver) {
@@ -291,7 +294,8 @@ namespace jvav {
             const bool needs_import = !included.contains({match.cpp, name});
             if (receiver) rank_member(item, unsafe ? member_group::unsafe_ufcs : member_group::ufcs, needs_import, receiver_match::generic);
             if (!needs_import) {
-                if ((preview || (receiver && match.cpp)) && existing.insert(match.name).second) visible.push_back(std::move(item));
+                const bool suggest = match.cpp ? receiver || (preview && !cpp_headers.cpp_names) : provisional_c;
+                if (suggest && existing.insert(match.name).second) visible.push_back(std::move(item));
                 continue;
             }
             imports.push_back({(match.cpp ? "cpp " : "C ") + match.literal, std::make_shared<const json::object>(std::move(item))});
@@ -374,6 +378,7 @@ namespace jvav {
             cache.origins.emplace(offset, header_symbol{file.uri, origin.spelling, row, column, name.size()});
         }
         cache.text = std::make_shared<const std::string>(std::move(index.source));
+        if (&cache != &objc_headers) cache.index = index_source(*cache.text);
     }
 
     void analysis::configure_headers(const documents& inputs, std::span<const std::string> flags, std::string_view project, std::span<const std::string> nested_projects) {
@@ -391,7 +396,8 @@ namespace jvav {
         available_headers = std::make_shared<header_index>(*header_paths, path_from_uri(project), std::move(directories), std::move(nested));
     }
 
-    bool analysis::needs_headers(const documents& inputs) {
+    analysis::header_plan analysis::plan_headers(const documents& inputs, const mamba::language_pack& language) const {
+        bool imported = false;
         for (const auto& [uri, input] : inputs) {
             if (!uri.starts_with("file:") && !uri.starts_with("untitled:")) continue;
             const std::string_view text = *input.text();
@@ -400,10 +406,53 @@ namespace jvav {
             for (std::size_t i = 2; i < tokens.kinds.size(); ++i) {
                 if (tokens.kinds[i - 2] != mamba::token_kind::import_keyword || tokens.kinds[i] != mamba::token_kind::string_literal) continue;
                 const auto mode = text.substr(tokens.starts[i - 1], tokens.lengths[i - 1]);
-                if (mode == "C" || mode == "cpp" || mode == "objc") return true;
+                // C++ and Objective-C can bind new specializations or selectors
+                // even when the list of headers does not change.
+                if (mode == "cpp" || mode == "objc") return header_plan::load;
+                if (mode == "C") imported = true;
             }
         }
-        return false;
+        // A completion catalog may still contain the previous binding
+        // while its last import is being erased.
+        if (!imported) return inputs.contains(header_uri) || inputs.contains(cpp_header_uri) ? header_plan::load : header_plan::none;
+        if (!headers.index || headers.dirty || !headers.error.empty() || cpp_headers.text || objc_headers.text)
+            return header_plan::load;
+        try {
+            // Resolve quoted paths exactly as the importer does. The same
+            // spelling can refer to different files in different directories.
+            const header_sources sources(inputs);
+            if (mamba::c_headers(sources.paths, sources.texts, language) == headers.includes) return header_plan::cached_c;
+        } catch (const std::exception&) {
+            // Let the worker report invalid directives and inaccessible paths.
+        }
+        return header_plan::load;
+    }
+
+    void analysis::attach_c_headers(documents& inputs) const {
+        auto& binding = inputs[std::string(header_uri)];
+        binding.saved = headers.text;
+        binding.index = headers.index;
+    }
+
+    std::optional<documents> analysis::cpp_completion_sources(const documents& inputs, const mamba::language_pack& language) const {
+        if (!cpp_headers.cpp_names || !cpp_headers.index || cpp_headers.dirty || !cpp_headers.error.empty()) return {};
+        if (objc_headers.text || headers.dirty || !headers.error.empty()) return {};
+        // Only plain names are independent of the new call sites. The worker
+        // still binds templates, overloads and selectors for every revision.
+        const header_sources sources(inputs);
+        try {
+            if (mamba::host_headers(sources.paths, sources.texts, language, "cpp") != cpp_headers.includes ||
+                mamba::c_headers(sources.paths, sources.texts, language) != headers.includes ||
+                !mamba::host_headers(sources.paths, sources.texts, language, "objc").empty()) return {};
+        } catch (const std::exception&) {
+            return {};
+        }
+        auto result = inputs;
+        if (headers.index) attach_c_headers(result);
+        auto& binding = result[std::string(cpp_header_uri)];
+        binding.saved = cpp_headers.text;
+        binding.index = cpp_headers.index;
+        return result;
     }
 
     std::unique_ptr<analysis> analysis::header_preview(const mamba::language_pack& language) const {
@@ -413,13 +462,15 @@ namespace jvav {
         result->system_header_paths = system_header_paths;
         result->cpp_system_header_paths = cpp_system_header_paths;
         result->framework_directory = framework_directory;
-        // Only immutable generated source crosses threads. The compiler
-        // session, Clang environment and origin maps stay with the worker.
+        // Share only immutable declarations and names. The compiler session,
+        // Clang environment and origin maps stay with the worker.
         auto reuse = [](header_cache& to, const header_cache& from) {
             if (from.dirty || !from.error.empty()) return;
             to.includes = from.includes;
             to.calls = from.calls;
             to.text = from.text;
+            to.index = from.index;
+            to.cpp_names = from.cpp_names;
         };
         reuse(result->headers, headers);
         reuse(result->cpp_headers, cpp_headers);
@@ -444,7 +495,7 @@ namespace jvav {
         update(inputs, edited_uri);
     }
 
-    void analysis::update_with_headers(documents& inputs, const mamba::language_pack& language, std::span<const std::string> flags, const token_consumer& on_tokens, const std::function<void()>& check_current, const project_observer& observe) {
+    void analysis::update_with_headers(documents& inputs, const mamba::language_pack& language, std::span<const std::string> flags, const token_consumer& on_tokens, const project_observer& observe) {
         const header_sources sources(inputs);
         const auto& paths = sources.paths;
         const auto& texts = sources.texts;
@@ -472,6 +523,7 @@ namespace jvav {
                     } else if (cpp) {
                         cpp_environment.reset();
                         cpp_environment = mamba::read_cpp_headers(cache.includes, flags, language, true);
+                        cache.cpp_names = std::make_shared<const std::vector<mamba::cpp_candidate>>(mamba::cpp_candidates(*cpp_environment, {}, {}, false));
                     } else {
                         auto index = mamba::read_c_headers(cache.includes, flags, {}, language);
                         cache_declarations(cache, index);
@@ -483,7 +535,8 @@ namespace jvav {
                     cache.error.clear();
                 }
                 if (cpp && cpp_environment) {
-                    bindings = mamba::bind_cpp_headers(*cpp_environment, texts);
+                    bindings = mamba::bind_cpp_headers(*cpp_environment, texts, language);
+                    if (bindings.origins_changed) cache.text.reset();
                     cache_declarations(cache, bindings.declarations);
                     cache.error.clear();
                 }
@@ -503,7 +556,9 @@ namespace jvav {
         include(headers, "C", header_uri);
         include(cpp_headers, "cpp", cpp_header_uri);
         include(objc_headers, "objc", objc_header_uri);
-        if (!bindings.plan || !cpp_environment) return update(inputs, {}, on_tokens, check_current, observe);
+        if (observe.c_headers_ready && headers.index && headers.error.empty() && !cpp_headers.text && !objc_headers.text &&
+            !observe.c_headers_ready()) return;
+        if (!bindings.plan || !cpp_environment) return update(inputs, {}, on_tokens, observe);
         update(inputs);
 
         // Reuse the same Clang environment for every incremental revision.

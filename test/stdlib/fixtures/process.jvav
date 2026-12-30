@@ -3,6 +3,7 @@ import std.system.process
 import std.concurrency.async
 import std.io
 import std.time
+import std.text
 
 extern "C" unsafe fun waitpid(pid: int, status: int*, flags: int): int
 
@@ -27,6 +28,13 @@ async fun main(): awaitable<int> {
     if (output.exit_code != 29 || output.stdout_bytes.length != 4194304 || output.stderr_bytes.length != 4194304) return 2
     for (byte in output.stdout_bytes) if (byte != 97) return 3
     for (byte in output.stderr_bytes) if (byte != 98) return 4
+    // A closed pipe may have a last buffered record. The other stream
+    // can still produce more bytes than its kernel buffer can hold.
+    val remaining = "q".repeat(9 * 8192) + "!"
+    val late_error = process.output(python, "probe.py", "close-out")
+    if (late_error.exit_code != 23 || late_error.stdout != "end" || late_error.stderr != remaining) return 22
+    val late_output = process.output(python, "probe.py", "close-err")
+    if (late_output.exit_code != 23 || late_output.stderr != "end" || late_output.stdout != remaining) return 23
     val binary = process.output(python, "probe.py", "binary")
     if (binary.stdout_bytes.length != 2) return 5
     try { discard binary.stdout; return 6 } catch (process_error.invalid_encoding) {}

@@ -1,0 +1,58 @@
+import std.collections
+
+// The module defines private, unshared memory. No other agent can observe
+// the interval between the load and store. Evaluate operands and validate
+// dynamic memory orders before accessing the cell.
+fun vm_builder.wasm_atomic(key: string, args: vector<expression>): usize {
+    val operands = vector<usize>()
+    for (arg in args) operands.push_back(this.evaluate(arg))
+    val compare = key == "__atomic_compare_exchange"
+    val order = operands.size() - (compare ? 2 : 1)
+    val ready = this.code.label()
+    for (var success: usize = 0; success <= 4; success += 1) {
+        if (!valid_order(key, success, 0)) continue
+        val matches = this.binary(token_kind.double_equals, "int", operands[order], this.number("int", success))
+        if (!compare) {
+            this.code.branch(matches, ready)
+            continue
+        }
+        val next = this.code.label()
+        this.code.branch(matches, next, false)
+        for (var failure: usize = 0; failure <= 4; failure += 1) {
+            if (!valid_order(key, success, failure)) continue
+            this.code.branch(this.binary(token_kind.double_equals, "int", operands[4], this.number("int", failure)), ready)
+        }
+        this.code.mark(next)
+    }
+    this.code.emit(vm_op.trap)
+    this.code.mark(ready)
+    if (key == "__fence") return usize.max_value
+    val place = operands[0]
+    val t = pointed_type(args[0].result_type)
+    if (key == "__atomic_store") {
+        this.write_memory(place, operands[1], t)
+        return usize.max_value
+    }
+    val old = this.read_memory(place, t)
+    if (key == "__atomic_load") return old
+    if (compare) {
+        val done = this.code.label()
+        this.code.branch(this.binary(token_kind.bang_equals, t, old, operands[1]), done)
+        this.write_memory(place, operands[2], t)
+        this.code.mark(done)
+        return old
+    }
+    var update = operands[1]
+    if (key != "__atomic_exchange") {
+        val op = match (key) {
+            "__atomic_fetch_add" -> token_kind.plus
+            "__atomic_fetch_sub" -> token_kind.minus
+            "__atomic_fetch_and" -> token_kind.ampersand
+            "__atomic_fetch_or" -> token_kind.pipe
+            else -> token_kind.hat
+        }
+        update = this.binary(op, t, old, update)
+    }
+    this.write_memory(place, update, t)
+    return old
+}

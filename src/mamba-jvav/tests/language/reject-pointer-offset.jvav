@@ -1,0 +1,3 @@
+fun advance(p: int*, i: usize): int* = p + i
+
+fun main(): int = 42

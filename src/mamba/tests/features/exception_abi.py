@@ -2,6 +2,45 @@
 
 
 def verify(run, reject):
+    run("fun main(): int try {}")
+    reject("fun missing(): int try {}", "not all paths")
+    reject("enum fault { bad }\nfun missing(): int try { throw fault.bad } catch {}", "not all paths")
+    reject("fun nested() { try {} }", "expected 'catch'")
+    reject("fun bad() try {} catch {} catch (e) {}", "catch-all handler must be last")
+    reject("enum fault { bad }\nnoexcept fun bad() try { throw fault.bad }", "can escape")
+    reject("enum fault { bad }\nnoexcept fun fail(ok: bool): int try { throw fault.bad } catch (e) if ok { return 0 }", "can escape")
+    reject("enum fault { bad }\nnoexcept fun fail(ok: bool): int try { throw fault.bad } catch (e) if ok { throw e } catch (fault.bad) { return 1 }", "can escape")
+    run("""
+enum fault { missing, busy, denied }
+fun fetch(n: int): int {
+    if (n == 0) throw fault.missing
+    if (n == 1) throw fault.busy
+    throw fault.denied
+}
+fun accepts(e: fault): bool {
+    val status = try fetch(2) catch 0
+    return status == 0 && e == fault.busy
+}
+noexcept fun recover(n: int): int try {
+    return fetch(n)
+} catch (e: fault) if accepts(e) {
+    return 20
+} catch (fault.missing, fault.busy) {
+    return 21
+} catch {
+    return 0
+}
+noexcept fun fee(n: int): int = try fetch(n) catch (fault.missing, fault.busy) 0 catch 1
+fun main(): int = recover(0) + recover(1) + fee(2) - 42
+""")
+    run("""
+enum fault { initial, replacement }
+fun check(): bool { throw fault.replacement }
+fun inner(): int try { throw fault.initial }
+catch (e) if check() { return 1 }
+catch { return 2 }
+fun main(): int try { return inner() } catch (fault.replacement) { return 0 }
+""")
     provider = """
 namespace calculations
 enum failure { invalid, missing }
@@ -20,6 +59,22 @@ fun label(n: int): string {
     return "ok"
 }
 """
+    run([provider, """
+import calculations
+fun read(n: int): int try {
+    return answer(n)
+} catch (failure.invalid) {
+    return 1
+} catch (e) {
+    throw e
+}
+fun main(): int try {
+    if (read(-1) != 1 || read(21) != 42) return 1
+    return read(0)
+} catch (failure.missing) {
+    return 0
+}
+"""])
     run([provider, """
 import calculations
 var count = 0

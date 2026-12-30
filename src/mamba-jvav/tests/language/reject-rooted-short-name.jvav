@@ -1,0 +1,1 @@
+fun main(): int = ::std.math.gcd(84, 42) as int + gcd(84, 42) as int

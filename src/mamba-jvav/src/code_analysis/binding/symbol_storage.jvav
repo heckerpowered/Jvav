@@ -1,0 +1,46 @@
+import std.collections
+import std.text
+
+// Native globals expose the actual elements, while ordinary Jvav arrays
+// have a descriptor. Keep the stride and initial bits common to both writers.
+class symbol_storage(val element: string, val width: usize, val count: usize, val fixed: bool) {
+    val words = vector<usize>()
+    var initialized = false
+
+    fun append_constant(input: expression): bool {
+        if (input.converted_from == "null") { words.push_back(0); return true }
+        if (width > 8 || (!numeric_type(element) && element != "bool") || !input.fold_constant()) return false
+        val value = element == "bool" ? input.constant : input.numeric_constant(element)
+        words.push_back(value)
+        return true
+    }
+}
+
+fun compilation.symbol_storage(t: string, input: expression): symbol_storage {
+    val array = array_type(t) && !t.ends_with("[]")
+    val element = array ? array_element(t) : t
+    val width = this.memory_stride(element)
+    val storage = symbol_storage(element, width, array ? array_extent(t) : 1, array)
+    val form = input.form
+    if (!array) storage.initialized = storage.append_constant(input)
+    else if (form is expression_form.array_literal) {
+        for (item in form.elements) if (!storage.append_constant(item)) return storage
+        storage.initialized = true
+    }
+    return storage
+}
+
+fun local_symbol.symbol_data(): symbol_storage? {
+    if (!this.native_symbol.has_value) return null
+    return this.native_symbol!!.storage
+}
+
+fun compilation.symbol_data(node: expression): symbol_storage? {
+    if (node.binding != reference_kind.global_binding) return null
+    return this.globals[node.symbol].symbol_data()
+}
+
+fun compilation.native_array(node: expression): bool {
+    val data = this.symbol_data(node)
+    return data.has_value && data!!.fixed
+}

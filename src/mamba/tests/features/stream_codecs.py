@@ -977,3 +977,92 @@ fun main(): int {
 }
 """ % (path_literal, empty_literal))
         assert payload.read_bytes() == bytes(165)
+
+    run(r"""
+import std.network
+import std.text
+import std.text.encoding
+import std.text.ascii
+import std.memory.buffer
+
+fun request_from_slice(name: string_view, url: http_url): http_request =
+    http_request.create(name.slice(1, name.size() - 1), url)
+
+private fun check_fields(): int {
+    val ascii = "AzZ-9^_K@x!4[A\0`"
+    val raw = encode_utf8(ascii)
+    val block = encode_utf8("Mixed-Name-01234: ok\r\nZ: yes\r\n")
+    for (var i: usize = 0; i < ascii.size(); i += 1) {
+        val previous = block.bytes[i]
+        val expected = to_lower(ascii[i] as int)
+        for (var c = 0; c <= 255; c += 1) {
+            raw.writable[i] = c as byte
+            if (http_field_matches(raw.bytes, ascii) != (to_lower(c) == expected)) return 1
+            block.writable[i] = c as byte
+            val valid = http_token(c) || (c == 58 && i != 0)
+            if ((http_field(block, "z") == "yes") != valid) return 2
+        }
+        raw.writable[i] = ascii[i] as byte
+        block.writable[i] = previous
+    }
+    for (var n: usize = 0; n <= 36; n += 1) {
+        val name = "a".repeat(n)
+        val bytes = encode_utf8("_" + "A".repeat(n) + "!")
+        if (!http_field_matches(bytes.bytes.subspan(1, n), name)) return 3
+        if (http_field_matches(bytes.bytes.subspan(1, n + 1), name)) return 4
+        if (n != 0 && http_field_matches(bytes.bytes.subspan(2, n), name)) return 5
+    }
+    val other = encode_utf8("mixed-Ä-名")
+    if (!http_field_matches(other.bytes, "MIXED-Ä-名") || http_field_matches(other.bytes, "MIXED-ä-名")) return 6
+    if (http_field(block, "miXed-nAME-01234") != "ok") return 7
+    // Cross a word boundary at every offset, with digits before the first
+    // punctuation byte and a second field after a nonmatching value.
+    for (var n: usize = 0; n <= 24; n += 1) {
+        val head = "X0-12349" + "9".repeat(n)
+        val key = head + "_Tag!"
+        val fields = encode_utf8(head + ": a\r\n" + key + ":\tb \r\n" + key + ": c\r\nZ: end\r\n")
+        if (http_field(fields, head) != "a" || http_field(fields, key) != "b") return 8
+        if (http_list_field(fields, key) != "b, c" || http_field(fields, "z") != "end") return 9
+        val bad = encode_utf8(head + " missing: a\r\nZ: end\r\n")
+        if (http_field(bad, "Z") != "") return 10
+    }
+    return 0
+}
+
+fun main(): int {
+    val headers = check_fields()
+    if (headers != 0) return 100 + headers
+    val a = ipv6(8193, 3512, 0, 0, 0, 0, 0, 1)
+    if (address_authority(a, 443, 443) != "[" + a.to_string() + "]") return 1
+    if (address_authority(a, 8080, 80) != "[" + a.to_string() + "]:8080") return 2
+    try { discard address_authority(a, 65536, 443); return 3 } catch (network_error.invalid_port) {}
+    try { discard address_authority(a, 0, 0); return 4 } catch (network_error.invalid_port) {}
+    val empty = http_url(false, "", 80, "", "")
+    if (empty.to_string() != "http://") return 5
+    val raw = http_url(true, "example.test", 443, "example.test", "/图\0片")
+    if (raw.to_string() != "https://example.test/图\0片") return 6
+    for (var n: usize = 0; n < 35; n += 1) {
+        val host = "h" + "a".repeat(n)
+        val route = "/" + "x".repeat(n)
+        val url = http_url(true, host, 443, host, route)
+        var method = "HE" + "AD"
+        val first = http_request.create(method, url)
+        method = "GET"
+        val second = request_from_slice("!HEAD?", url)
+        if (first.method != "HEAD" || second.method != "HEAD") return 7
+        if (first.url != "https://" + host + route || first.url != second.url) return 8
+        val expected = "HEAD " + route + " HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n\r\n"
+        if (decode_utf8(first.encode(url)) != expected || decode_utf8(second.encode(url)) != expected) return 9
+        try { discard first.encode_target(host, route + "#"); return 10 } catch (network_error.invalid_url) {}
+        try { discard first.encode_target(host, route + "\\"); return 11 } catch (network_error.invalid_url) {}
+        try { discard first.encode_target(host + "\r", route); return 12 } catch (network_error.invalid_url) {}
+        try { discard first.encode_target(host, route + " "); return 13 } catch (network_error.invalid_url) {}
+    }
+    val limit = "/" + "p".repeat(8191)
+    val url = http_url(false, "test", 80, "test", limit)
+    val req = http_request.create("GET", url)
+    if (req.url != "http://test" + limit || req.encode(url).size() < 8192) return 14
+    try { discard req.encode_target("test", limit + "q"); return 15 } catch (network_error.invalid_url) {}
+    return 0
+}
+""")

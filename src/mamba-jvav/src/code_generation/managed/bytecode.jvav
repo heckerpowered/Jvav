@@ -1,0 +1,102 @@
+import std.collections
+import std.text
+
+private fun jvm_body.constant_operand(item: vm_instruction) {
+    var index: usize = 0
+    if (item.t == "@object") index = this.pool.type(jvm_reference(item.word))
+    else if (item.t == "string") index = this.pool.text(item.word)
+    else {
+        val tag: usize = item.t == "int" ? 3 : (item.t == "float" ? 4 : (item.t == "int64" ? 5 : 6))
+        index = this.pool.constant(tag, item.index)
+    }
+    if (item.name == "ldc" && index <= 255) {
+        this.out.u8(0x12)
+        this.out.u8(index)
+    } else this.operand(item.name == "ldc2_w" ? 0x14 : 0x13, index)
+}
+
+fun jvm_body.bytecode(step: vm_step) {
+    val item = step.decoded!!
+    val name = item.name
+    val kind = item.row[4]
+    if (step.frame != usize.max_value && item.logical != usize.max_value) {
+        val slot = this.slots[step.frame + item.logical]
+        if (kind == "INCREMENT") {
+            this.out.u8(0xc4)
+            this.operand(0x84, slot)
+            this.out.u16(item.extra)
+        } else {
+            val t = this.method.types[step.frame + item.logical]
+            this.local((kind == "LOAD" ? 0x15 : 0x36) as usize + jvm_kind(t), slot)
+        }
+        return
+    }
+    val offset = this.out.size
+    if (name.starts_with("ldc")) {
+        this.constant_operand(item)
+        return
+    }
+    if (item.opcode > 255) this.out.u8(item.opcode >> 8)
+    this.out.u8(item.opcode)
+    if (item.row[2] == "-") return
+    if (kind == "BRANCH") {
+        this.branches.branch(step.index + item.targets[0], offset, item.row[2] == "offset:i16" ? 2 : 4)
+    } else if (name == "tableswitch" || name == "lookupswitch") {
+        this.out.align(4)
+        this.branches.branch(step.index + item.targets[0], offset)
+        if (name == "tableswitch") {
+            this.out.u32(item.keys[0])
+            this.out.u32(item.keys[1])
+        } else this.out.u32(item.keys.size())
+        for (var i: usize = 1; i < item.targets.size(); i += 1) {
+            if (name == "lookupswitch") this.out.u32(item.keys[i - 1])
+            this.branches.branch(step.index + item.targets[i], offset)
+        }
+    } else if (kind == "LOAD" || kind == "STORE" || kind == "INCREMENT") {
+        if (name.ends_with("_w")) this.out.u16(item.index)
+        else this.out.u8(item.index)
+        if (name == "iinc") this.out.u8(item.extra)
+        if (name == "iinc_w") this.out.u16(item.extra)
+    } else if (name == "invokestatic") this.out.u16(this.owner.methods[item.index])
+    else if (kind == "FIELD_ACCESS") this.out.u16(this.owner.fields[item.index])
+    else if (name == "bipush") this.out.u8(item.index)
+    else if (name == "sipush") this.out.u16(item.index)
+    else if (name == "newarray") this.out.u8(jvm_array_code(item.t))
+    else {
+        this.out.u16(this.pool.type(jvm_reference(item.t)))
+        if (name == "multianewarray") this.out.u8(item.index)
+    }
+}
+
+fun cil_body.bytecode(step: vm_step) {
+    val item = step.decoded!!
+    if (step.frame != usize.max_value && item.logical != usize.max_value) {
+        this.extended(cil_address(item.name) ? 13 : (item.name.starts_with("st") ? 14 : 12))
+        this.out.u16(step.frame + item.logical - this.method.arity)
+        return
+    }
+    val kind = item.row[5]
+    if (item.opcode > 255) this.out.u8(item.opcode >> 8)
+    this.out.u8(item.opcode)
+    if (kind == "InlineNone") return
+    if (item.source.branch) {
+        val width: usize = kind == "ShortInlineBrTarget" ? 1 : 4
+        this.branches.branch(step.index + item.targets[0], this.out.size + width, width)
+    } else if (kind == "InlineSwitch") {
+        this.out.u32(item.targets.size())
+        val origin = this.out.size + 4 * item.targets.size()
+        for (id in item.targets) this.branches.branch(step.index + id, origin)
+    } else if (kind == "ShortInlineI" || kind == "ShortInlineVar") this.out.u8(item.index)
+    else if (kind == "InlineVar") this.out.u16(item.index)
+    else if (kind == "InlineI" || kind == "ShortInlineR") this.out.u32(item.index)
+    else if (kind == "InlineI8" || kind == "InlineR") this.out.u64(item.index)
+    else if (kind == "InlineString") this.out.u32(this.metadata.literal(item.word))
+    else if (kind == "InlineField") this.out.u32(0x04000001 + item.index)
+    else if (kind == "InlineMethod") this.out.u32(0x06000001 + item.index)
+    else if (kind == "InlineType") this.out.u32(this.metadata.type_token(item.t))
+    else if (kind == "InlineTok") this.out.u32(item.index == 0 ? this.metadata.type_token(item.t) : item.index)
+    else if (kind == "InlineSig") {
+        val target = this.metadata.module.methods[item.index]
+        this.out.u32(this.metadata.standalone(this.metadata.signature(target)))
+    } else throw vm_error.invalid_operand
+}

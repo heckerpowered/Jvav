@@ -1,0 +1,2 @@
+fun make(value: bitint(155)): () -> int = { (value >> 90) as int }
+fun main(): int = make(0)()

@@ -1,0 +1,17 @@
+unsafe fun copy(dst: int*, src: view int*, count: usize) unsafe requires __writable(dst, count) && __readable(src, count) && disjoint(dst, src, count) {
+    for (var i: usize = 0; i < count; i += 1) dst[i] = src[i]
+}
+
+unsafe fun increment(p: int*) { *p += 1 }
+unsafe fun last(data: view int*, count: usize): int unsafe requires __readable(data, count) {
+    if (count == 0) return 0
+    return data[count - 1]
+}
+
+fun main(): int {
+    var dst: int[3] = {0, 0, 0}
+    val src: int[2] = {17, 24}
+    copy(src: &src[0], count: 2, dst: &dst[1])
+    increment(&dst[2])
+    return dst[1] + last(&dst[0], 3)
+}

@@ -1,0 +1,21 @@
+struct Flags {
+    private var raw: uint16 = 0
+    var enabled: bool at raw[0]
+    var mode: ubitint(3) at raw[1]
+    var priority at raw[4..7]
+    val low at raw[0..7]
+    var delta: bitint(5) at raw[8]
+    val byte_at_top at raw[8..15]
+}
+fun main(): int {
+    var value = Flags()
+    value.enabled = true
+    value.mode = 4
+    value.priority = 2
+    value.delta = -3
+    if (!value.enabled || value.mode != 4 || value.priority != 2 || value.low != 41) return 1
+    if (value.delta != -3 || value.byte_at_top != 29) return 2
+    value.enabled = false
+    value.mode += 1
+    return value.low
+}

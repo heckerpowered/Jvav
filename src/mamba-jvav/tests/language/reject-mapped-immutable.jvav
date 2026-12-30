@@ -1,0 +1,2 @@
+struct Flags { var x = 0; val flag at x[0] }
+fun main(): int { var flags = Flags(); flags.flag = true; return 42 }

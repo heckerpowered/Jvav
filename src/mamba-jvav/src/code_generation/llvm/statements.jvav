@@ -118,11 +118,16 @@ fun llvm_function.emit_statement(node: statement) {
             this.release_temps(temps, true)
             return
         }
-        val value = node.alias ? this.reference(form.initializer) : this.acquire(form.initializer, this.emit_expression(form.initializer))
+        val data = node.global_slot.has_value ? this.program.globals[node.global_slot!!].symbol_data() : null
+        if (data.has_value && data!!.initialized) return
+        val initializer = this.program.storage_initializer(this.symbol, node, form.initializer)
+        val value = node.alias ? this.reference(initializer) : this.acquire(initializer, this.emit_expression(initializer))
         if (!node.alias && !node.global_slot.has_value && this.program.managed(form.initializer.result_type)) {
             this.lifetime.locals.push_back(node.local_slot)
         }
-        if (node.global_slot.has_value) this.write_value(format("@.binding.", node.global_slot!!), form.initializer.result_type, value)
+        if (data.has_value && data!!.fixed) this.store_array(this.module.global_address(node.global_slot!!), form.initializer.result_type, value)
+        else if (data.has_value && this.program.native_record(data!!.element)) this.write_bytes(this.module.global_address(node.global_slot!!), data!!.element, value)
+        else if (node.global_slot.has_value) this.write_value(this.module.global_address(node.global_slot!!), form.initializer.result_type, value)
         else this.store(node.local_slot, value)
     } else if (form is statement_form.evaluate) {
         discard this.emit_expression(form.value)

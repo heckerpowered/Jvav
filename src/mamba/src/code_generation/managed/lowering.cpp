@@ -444,9 +444,13 @@ namespace mamba::managed {
                 const auto count = optional || forced ? 1 : attempt.handlers.size();
                 const auto join = body.labels++;
                 std::vector<handler> targets;
+                std::vector<std::size_t> first;
                 for (std::size_t i = 0; i < count; ++i) {
-                    auto pattern = optional || forced ? std::optional<node_id>{} : attempt.handlers[i].pattern;
-                    targets.push_back({ pattern, body.labels++, operands.size() });
+                    first.push_back(targets.size());
+                    const auto label = body.labels++;
+                    auto target = [&](auto pattern) { targets.push_back({ pattern, label, operands.size() }); };
+                    if (optional || forced) target(std::optional<node_id>{});
+                    else attempt.handlers[i].for_each_pattern(target);
                 }
                 handlers.insert(handlers.begin(), targets.begin(), targets.end());
                 expression(attempt.body, depth);
@@ -454,7 +458,7 @@ namespace mamba::managed {
                 if (optional && type != void_type) wrap_optional(type, depth);
                 emit(opcode::jump, void_type, join);
                 for (std::size_t i = 0; i < count; ++i) {
-                    emit(opcode::label, void_type, targets[i].label);
+                    emit(opcode::label, void_type, targets[first[i]].label);
                     if (forced) {
                         emit(opcode::trap);
                         continue;
@@ -467,6 +471,20 @@ namespace mamba::managed {
                             const auto id = *file.symbol_for(*arm.binding);
                             slots.emplace(id.index, local(file.expression_for(*arm.pattern)->type));
                             statement(*arm.binding);
+                        }
+                        if (arm.guard) {
+                            const auto saved = local(integer);
+                            emit(opcode::load, integer, exception_slot());
+                            emit(opcode::store, integer, saved);
+                            const auto accepted = body.labels++;
+                            expression(*arm.guard, depth);
+                            emit(opcode::if_true, boolean, accepted);
+                            const auto next = first[i] + 1 + arm.alternatives.size();
+                            handlers.insert(handlers.begin(), targets.begin() + next, targets.end());
+                            emit(opcode::load, integer, saved);
+                            propagate();
+                            handlers.erase(handlers.begin(), handlers.begin() + (targets.size() - next));
+                            emit(opcode::label, void_type, accepted);
                         }
                         expression(arm.body, depth);
                     }

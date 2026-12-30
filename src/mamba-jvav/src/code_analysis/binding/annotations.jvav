@@ -8,10 +8,12 @@ fun compilation.bind_annotations(group: annotation_group?) {
     attributes.checked = true
     val found = hash_map<string, usize>()
     for (use in attributes.items) {
+        if (use.native_attribute) continue
         val name = this.type_name(attributes.source, use.name)
         val info = this.record(name)
         if (!info.has_value || !info!!.declaration.is_annotation) {
-            attributes.source.report(use.site.span, "expected an annotation type '" + name + "'")
+            if (use.native_name() && !info.has_value) attributes.source.report(use.site.span, "native symbol attributes require a top-level runtime function or variable")
+            else attributes.source.report(use.site.span, "expected an annotation type '" + name + "'")
             continue
         }
         val decl = info!!.declaration

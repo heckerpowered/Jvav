@@ -7,4 +7,15 @@ struct token(val kind: token_kind, val span: source_span, val integer_value: uin
 class token_stream(val source: source_file) {
     val tokens = vector<token>()
     val comments = vector<source_span>()
+    var library_path = "src/stdlib"
+    var jvm: opcode_catalog? = null
+    var msil: opcode_catalog? = null
+}
+
+// Template replays share the instruction vocabulary of their token stream.
+class opcode_catalog(val target: string) {
+    val rows = vector<string>()
+    val entries = hash_map<string, usize>()
+    val restrictions = hash_map<string, usize>()
+    val reasons = vector<string>()
 }

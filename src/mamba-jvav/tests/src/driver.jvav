@@ -11,6 +11,7 @@ import std.text
 import std.utility.uuid
 
 fun compiler(): string = environment.get("MAMBA_JVAV") ?: "mamba-jvav"
+fun test_library(): string = (environment.current_directory.parent.parent / "stdlib").text
 private fun fixture(name: string): string = (environment.current_directory / "fixtures" / (name + ".jvav")).text
 
 fun sources(root: path, include_tests: bool = false): vector<string> {
@@ -37,10 +38,10 @@ private fun use_architecture(): bool = (environment.get("MAMBA_ARCHITECTURE") ?:
     environment.get("MAMBA_MACHINE_ASSEMBLER").has_value
 
 private fun test_compiler(program: string): command {
-    if (!use_architecture()) return command(program)
+    if (!use_architecture()) return command(program).arg("--stdlib").arg(test_library())
     val sdk = process.output("/usr/bin/xcrun", "--show-sdk-path")
     assert_true(sdk.success)
-    return compiler_command(program, true, sdk.stdout.trim())
+    return compiler_command(program, true, sdk.stdout.trim()).arg("--stdlib").arg(test_library())
 }
 
 private fun add_sources(build: command, root: path) {
@@ -59,6 +60,7 @@ fun add_fixture(build: command, name: string) {
         discard build.arg((analysis / "parser" / "operators.jvav").text)
     }
     if (name == "frontend") {
+        discard build.arg((src / "progress.jvav").text)
         add_sources(build, analysis)
         add_sources(build, src / "code_generation")
     }
@@ -283,6 +285,64 @@ fun check_and_output_modes() {
 
 #if target.darwin
 [test, timeout(30000)]
+fun large_frame_machine_accesses() {
+    val work = workspace.create()
+    val assembly = work.root / "large.masm"
+    val obj = work.root / "large.o"
+    val exe = work.root / "large"
+    assembly.write_text("export main\nstack padding 40000\nmove n 40\nmove m 2\nadd result n m\nreturn result\nend\n")
+    assert_true(command(compiler()).arg("--assemble-bootstrap").arg(assembly.text).arg("-o").arg(obj.text).run().success)
+    val sdk = process.output("/usr/bin/xcrun", "--show-sdk-path")
+    assert_true(sdk.success && link_object(obj.text, exe.text, sdk.stdout.trim()).success)
+    assert_equals(42, command(exe.text).run().exit_code)
+    assembly.write_text("export main\nstack padding 16777217\nreturn 0\nend\n")
+    assert_equals(1, command(compiler()).arg("--assemble-bootstrap").arg(assembly.text).arg("-o").arg(obj.text).output().exit_code)
+}
+
+[test, timeout(30000)]
+fun native_symbol_layout_and_retention() {
+    val work = workspace.create()
+    val source = environment.current_directory / "language" / "native-symbols.jvav"
+    val ir = command(compiler()).arg("--stdlib").arg(test_library()).arg("--emit-llvm").arg(source.text).arg("-o").arg("-").output()
+    assert_true(ir.success)
+    assert_true(ir.stdout.contains("[4 x i8] c\"JVAV\", section \"__DATA,__jmeta\""))
+    assert_true(ir.stdout.contains("@llvm.used = appending global [7 x ptr]"))
+    assert_true(ir.stdout.contains("@values = dso_local global [3 x i32] zeroinitializer"))
+    val obj = work.root / "symbols.o"
+    assert_true(work.driver().arg("-c").arg(source.text).arg("-o").arg(obj.name).run().success)
+    val symbols = command("/usr/bin/nm").arg("-m").arg(obj.text).output()
+    assert_true(symbols.success)
+    assert_true(symbols.stdout.contains("(__DATA,__jmeta) external [no dead strip] _values"))
+    assert_true(symbols.stdout.contains("(__TEXT,__boot) external [no dead strip] _start_up"))
+    assert_true(symbols.stdout.contains("(__DATA,__data) external [no dead strip] _boot_count"))
+    assert_true(symbols.stdout.contains("(__DATA,__jmeta) non-external [no dead strip]"))
+}
+
+[test, timeout(30000)]
+fun link_exported_symbol_across_objects() {
+    val work = workspace.create()
+    val api = work.root / "api.jvav"
+    val call = work.root / "call.jvav"
+    api.write_text("[section(\"__TEXT,__api\"), export(\"answer\")] private fun read(): int = 42\n")
+    call.write_text("extern \"C\" fun answer(): int\nfun main(): int = answer()\n")
+    assert_true(work.driver().arg("-c").arg(api.name).arg("-o").arg("api.o").run().success)
+    assert_true(work.driver().arg("-c").arg(call.name).arg("-o").arg("call.o").run().success)
+    val link = command("/usr/bin/clang").working_directory(work.root.text).arg("api.o").arg("call.o").arg("-o").arg("app").output()
+    if (!link.success) println(stderr(), link.stderr)
+    assert_true(link.success)
+    assert_equals(42, command((work.root / "app").text).run().exit_code)
+}
+
+[test, timeout(30000)]
+fun volatile_field_accesses_in_llvm() {
+    val source = environment.current_directory / "language" / "volatile-members.jvav"
+    val result = command(compiler()).arg("--stdlib").arg(test_library()).arg("--emit-llvm").arg(source.text).arg("-o").arg("-").output()
+    assert_true(result.success)
+    assert_true(result.stdout.contains("load volatile i32"))
+    assert_true(result.stdout.contains("store volatile i32"))
+}
+
+[test, timeout(30000)]
 fun built_in_assembler_and_failed_publication() {
     val work = workspace.create()
     val source = fixture("hosted")
@@ -307,6 +367,28 @@ fun built_in_assembler_and_failed_publication() {
     assert_equals(contents.length as uint64, object.info().size)
 }
 #endif
+
+[test, timeout(30000)]
+fun managed_instruction_statements() {
+    val work = workspace.create()
+    val jvm = work.root / "jvm.jvav"
+    val msil = work.root / "msil.jvav"
+    jvm.write_text("import std.intrinsic.jvm\nfun read(n: int): int {\n" +
+        "    ldc(int[]); pop(); iload(n); ifeq(zero); bipush(42); ireturn()\n" +
+        "    label(zero); iconst_0(); ireturn()\n}\n")
+    msil.write_text("import std.intrinsic.msil\nfun add(a: int, b: int): int = a + b\n" +
+        "fun another(n: int): int { add(n, n); ldarg(n); ldc_i4_1(); add(); ret() }\n")
+    assert_true(work.driver().arg(jvm.name).arg(msil.name).run().success)
+    val reference = environment.get("MAMBA_REFERENCE")
+    if (reference.has_value) assert_true(command(reference!!).arg(jvm.text).arg(msil.text).run().success)
+    val native = command(compiler()).arg("--stdlib").arg(test_library()).arg("--emit-llvm").arg(jvm.text).arg("-o").arg("-").output()
+    assert_equals(1, native.exit_code)
+    assert_true(native.stderr.contains("instruction set does not match target"))
+    jvm.write_text("import std.intrinsic.jvm\nfun f() { goto(done); var x = 1; label(done); return_() }\n")
+    assert_true(work.driver().arg(jvm.name).output().stderr.contains("invalid label"))
+    msil.write_text("import std.intrinsic.msil\nfun f() { callvirt(m); ret() }\n")
+    assert_true(work.driver().arg(msil.name).output().stderr.contains("cannot emit instruction"))
+}
 
 [test, timeout(30000)]
 fun invalid_options_and_unreadable_sources() {
@@ -335,6 +417,80 @@ fun command_line_conditions_are_local_to_each_source() {
     assert_true(result.success && result.stdout.empty() && result.stderr.empty())
     val duplicate = work.driver().arg("--define").arg("GLOBAL").arg("--define").arg("GLOBAL=false").arg(first.name).output()
     assert_true(duplicate.exit_code == 1 && duplicate.stderr.contains("Compilation condition 'GLOBAL' is already defined"))
+}
+
+[test, timeout(60000)]
+fun import_local_c_headers_and_return_records() {
+    val work = workspace.create()
+    val include = work.root / "header files"
+    include.create_directory()
+    (include / "division.h").write_text("typedef struct { int quot; int rem; } small_result;\ntypedef struct { long long quot; long long rem; } large_result;\nsmall_result div(int, int);\nlarge_result lldiv(long long, long long);\nenum { FIRST = 1, SECOND };\n#define SCALE (0x2A)\n")
+    (work.root / "math.h").write_text("#include \"division.h\"\n")
+    val source = work.root / "main.jvav"
+    source.write_text("import C \"./math.h\"\nimport C \"./math.h\"\nfun main(): int {\n    val small: small_result = div(INPUT, SECOND)\n    val wide = C.lldiv(-169, 4)\n    if (small.rem != 0 || wide.quot != -SCALE || wide.rem != -1) return 1\n    return small.quot + (wide.rem as int)\n}\n")
+    val generated = work.driver().arg("-I").arg(include.name).arg("-DINPUT=86").arg("-c").arg(source.name).arg("-o").arg("main.o").output()
+    if (!generated.success) println(stderr(), generated.stderr)
+    assert_true(generated.success)
+    assert_true(command("/usr/bin/clang").working_directory(work.root.text).arg("main.o").arg("-o").arg("main").run().success)
+    assert_equals(42, command((work.root / "main").text).run().exit_code)
+
+    (work.root / "local.h").write_text("int printf(const char *, ...);\n")
+    source.write_text("import C \"stdio.h\"\nimport C \"./local.h\"\nfun test(): int = printf(c\"%d\", 42)\n")
+    val rejected = work.driver().arg(source.name).output()
+    assert_equals(1, rejected.exit_code)
+    assert_true(rejected.stderr.contains("cannot verify the foreign call"))
+}
+
+[test, timeout(90000)]
+fun cpp_factory_results_and_borrowed_arguments() {
+    val work = workspace.create()
+    val source = work.root / "owner.jvav"
+    (work.root / "counter.hpp").write_text("namespace model {\ninline int live = 0;\nstruct Counter {\n    int value;\n    explicit Counter(int n) : value(n) { ++live; }\n    Counter(const Counter&) = delete;\n    Counter(Counter&&) = delete;\n    ~Counter() noexcept { --live; }\n};\ninline Counter make_counter(int n) { return Counter(n); }\ninline void increment(Counter& c) { ++c.value; }\ninline int read_counter(const Counter& c) { return c.value; }\ninline Counter& borrow(Counter& c) { return c; }\ninline int active_count() { return live; }\n}\n")
+    source.write_text("import cpp \"./counter.hpp\"\nfun answer(): int { unsafe {\n    val c = make_counter(41)\n    val same = c\n    same.increment()\n    return read_counter(c)\n} }\nfun main(): int { try { unsafe { return answer() + active_count() } } catch { return 1 } }\n")
+    val result = work.driver().arg(source.name).arg("-o").arg("owner").output()
+    if (!result.success) println(stderr(), result.stderr)
+    assert_true(result.success)
+    assert_equals(42, command((work.root / "owner").text).run().exit_code)
+    source.write_text("import cpp \"./counter.hpp\"\nfun test() { unsafe { val item = make_counter(42); val alias = borrow(item) } }\n")
+    assert_equals(1, work.driver().arg(source.name).output().exit_code)
+}
+
+[test, timeout(60000)]
+fun mixed_cpp_callbacks_and_flat_records() {
+    val work = workspace.create()
+    val source = work.root / "mixed.jvav"
+    val native = work.root / "geometry.cpp"
+    source.write_text("namespace sample\nimport geom\nfun reverse(p: Point): Point = Point(p.y, p.x, !p.flag)\nfun main(): int {\n    val p = turn(40.25, 2.0)\n    return p.flag ? 0 : (p.x + p.y) as int\n}\n")
+    native.write_text("namespace geom {\n    struct Point { double x; double y; bool flag; };\n    Point turn(double x, double y) { return sample::reverse(Point{x,y,true}); }\n}\n")
+    val result = work.driver().arg(source.name).arg(native.name).arg("-o").arg("geometry").output()
+    if (!result.success) println(stderr(), result.stderr)
+    assert_true(result.success)
+    assert_equals(42, command((work.root / "geometry").text).run().exit_code)
+    source.write_text("private fun secret(): int = 42\n")
+    native.write_text("int main() { return secret(); }\n")
+    assert_equals(1, work.driver().arg(source.name).arg(native.name).output().exit_code)
+}
+
+[test, timeout(90000)]
+fun project_products_definitions_and_nested_sources() {
+    val work = workspace.create()
+    (work.root / "build.jvav").write_text("import std.build\nimport std.io.filesystem\nfun build(ctx: build_context) {\n    ctx.library(\"common\")\n    val app = ctx.executable(\"sample\")\n    app.define(\"answer\", 40 as int64)\n    app.define(\"label\", \"a:b中文\")\n    app.define(\"active\", ctx.release && path(\"sample/src\").exists())\n}\n")
+    val product = work.root / "sample"
+    product.create_directory()
+    val src = product / "src"
+    src.create_directory()
+    (src / "entry.jvav").write_text("#if active && label == \"a:b中文\" && answer == 40\nfun main(): int = calculate(40)\n#else\n#error missing product definitions\n#endif\n")
+    (src / "math.cc").write_text("int calculate(int value) { return value + 2; }\n")
+    val nested = src / "nested"
+    nested.create_directory()
+    (nested / "build.jvav").write_text("not a build script")
+    (nested / "invalid.jvav").write_text("not a source")
+    val result = work.driver().arg("--release").arg("--project").arg(".").arg("--product").arg("sample").arg("-o").arg("app").output()
+    if (!result.success) println(stderr(), result.stderr)
+    assert_true(result.success)
+    assert_equals(42, command((work.root / "app").text).run().exit_code)
+    val unknown = work.driver().arg("--project").arg(".").arg("--product").arg("missing").output()
+    assert_true(unknown.exit_code == 1 && unknown.stderr.contains("unknown product"))
 }
 
 [test, timeout(30000)]

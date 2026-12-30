@@ -1,0 +1,6 @@
+fun main(): int {
+    for match (1..4 in 0..5) {
+        if (it == 3) break
+    }
+    return it
+}

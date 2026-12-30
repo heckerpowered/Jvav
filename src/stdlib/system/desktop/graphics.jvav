@@ -1,0 +1,27 @@
+// jvav:target desktop
+namespace std.system.graphics
+
+import std.collections
+import std.system.desktop
+import std.system.graphics.detail
+
+/** One native graphics adapter. All memory figures are bytes. A working
+ * set recommendation is a budget, independent of dedicated video memory.
+ * A null field means that the host did not publish that measurement. */
+struct graphics_adapter(val name: string, val dedicated_memory: uint64?, val shared_memory: uint64?, val unified: bool?, val recommended_working_set: uint64?) {
+    static fun adapters(): vector<graphics_adapter> = gpu.adapters()
+}
+
+struct gpu {
+    static fun adapters(): vector<graphics_adapter> = adapters_snapshot()
+}
+
+/** Horizontal pixels per physical inch and the current extended range state.
+ * The host may supply either value independently. Query on the UI thread. */
+struct display_info(val dpi: double?, val hdr: bool?)
+val display.dpi: double? = output_info(this).dpi
+val display.hdr: bool? = output_info(this).hdr
+/** Read both fields in a single host query. */
+fun display.info(): display_info = output_info(this)
+/** Block for the next output blanking interval when supported by the driver. */
+fun display.wait_vsync() { wait_output(this.id) }

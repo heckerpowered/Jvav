@@ -2,10 +2,14 @@ import std.collections
 
 fun binder.can_access(source: source_file, owner: string, protected_member: bool, friends: vector<friend_declaration>): bool {
     val caller = this.fn
+    if (source.generated_binding && caller.source.generated_binding) return true
     if (!caller.extension && (owner == caller.owner || (protected_member && this.program.subtype(caller.owner, owner)))) return true
     if (friends.empty()) return false
     val info = this.program.record(caller.owner)
-    val base = info.has_value && !info!!.template_name.empty() ? info!!.template_name : caller.owner
+    // A default method uses the concrete receiver for dispatch, while
+    // friend declarations name the concept that supplied its body.
+    val base = caller.concept_default ? caller.concept_owner :
+        (info.has_value && !info!!.template_name.empty() ? info!!.template_name : caller.owner)
     val local = source.imports_module(caller.source.scope)
     val member = base.empty() ? caller.qualified_name() : base + "." + caller.spelling(caller.name)
     for (item in friends) {

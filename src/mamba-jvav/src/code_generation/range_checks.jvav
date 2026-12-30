@@ -1,0 +1,20 @@
+import std.text
+
+// Check the loaded result before the conversion, using the source type's
+// signedness. Both backends branch through their ordinary exception cleanup.
+fun emit_integer_check<F>(f: F, check: integer_check, t: string, value: string) {
+    if (!check.lower && !check.upper) return
+    val limits = type_parts(check.target)
+    var valid = ""
+    if (check.lower) valid = f.operation(token_kind.greater_equals, t, value, limits[2])
+    if (check.upper) {
+        val upper = f.operation(token_kind.less_equals, t, value, limits[3])
+        valid = check.lower ? f.operation(token_kind.ampersand, "bool", valid, upper) : upper
+    }
+    val ok = f.label()
+    val fail = f.label()
+    f.branch(valid, ok, fail)
+    f.begin(fail)
+    f.raise_code(format(library_error_code("check_failure")!!))
+    f.begin(ok)
+}

@@ -5,7 +5,8 @@ import std.text
 fun specialized_name(base: string, args: vector<string>): string {
     if (args.empty()) return base
     val key = string_buffer()
-    key.print(base, "<")
+    key.print(base)
+    key.print("<")
     for (var i: usize = 0; i < args.size(); i += 1) {
         if (i != 0) key.print(",")
         key.print(args[i])
@@ -32,8 +33,23 @@ fun binder.template_argument(arg: type_syntax): string {
 }
 
 fun compilation.template_argument(source: source_file, arg: type_syntax): string {
-    if (arg.query.has_value) return range_base(this.resolve_query(source, arg))
+    if (arg.query.has_value) return range_base(this.resolve_query(source, arg, true))
     if (arg.name.kind == token_kind.number) return arg.prefix + format(arg.name.integer_value)
+    if (arg.name.kind == token_kind.character_literal) {
+        val text = arg.name.text(source.text)
+        val t = text.starts_with("u'") ? "char16" : (text.starts_with("U'") ? "char32" : "char8")
+        val start: usize = text.starts_with("u8") ? 3 : (text.starts_with("'") ? 1 : 2)
+        val decoded = decode_string(text, start)
+        if (decoded.has_value) {
+            if (t == "char8" && decoded!!.size() == 1) return format("$value<char8,", decoded!![0] as usize, ">")
+            if (t != "char8") {
+                val units = decode_units(decoded!!, t == "char16" ? "string16" : "string32").units
+                if (units.size() == 1) return format("$value<", t, ",", units[0], ">")
+            }
+        }
+        source.report(arg.name.span, "invalid template character literal")
+        return "<error>"
+    }
     if (arg.name.kind == token_kind.floating_number) {
         val text = string(arg.name.text(source.text))
         val decimal = decimal_literal()
@@ -58,13 +74,19 @@ fun compilation.template_argument(source: source_file, arg: type_syntax): string
         key.print("#s")
         for (var i: usize = 0; i < value.size(); i += 1) {
             val code = value[i] as usize
-            key.print(digits[code >> 4], digits[code & 15])
+            key.print(digits[code >> 4])
+            key.print(digits[code & 15])
         }
         return key.take()
     }
     if (arg.name.kind == token_kind.true_keyword || arg.name.kind == token_kind.false_keyword) {
         return string(arg.name.text(source.text))
     }
+    if (!arg.projection.empty() && arg.suffix.empty() && !arg.optional) {
+        val member = this.enum_argument(source, arg)
+        if (!member.empty()) return member
+    }
+    if (arg.suffix.empty() && !arg.optional && template_value(arg.substitution)) return arg.substitution
     if (arg.arguments.empty() && arg.suffix.empty() && !arg.optional && arg.substitution.empty()) {
         val name = this.type_name(source, string(arg.name.text(source.text)))
         if (name == "vector" || name == "allocator" || this.type_templates.contains(name)) return name
@@ -80,13 +102,34 @@ fun compilation.default_argument(params: template_header, index: usize, known: v
     return mapping.hint(this, fallback)
 }
 
+// A template parameter such as C<class> takes the template itself. A
+// specialization such as vector<int> cannot be applied to a second type.
+fun compilation.matches_template(name: string, arity: usize): bool {
+    if (!this.type_templates.contains(name)) return (name == "vector" || name == "allocator") && arity == 1
+    val params = this.record_templates[this.type_templates[name]].patterns!!
+    if (arity > params.names.size() && !params.has_pack) return false
+    for (var i: usize = 0; i < params.names.size(); i += 1) {
+        if (i >= arity && !params.defaults[i].has_value && !(params.has_pack && i + 1 == params.names.size())) return false
+        if (i < params.template_arities.size() && params.template_arities[i] != 0) return false
+        val value = params.value_types[i]
+        if (value.has_value && primitive(canonical_type(string(value!!.name.text(params.stream.source.text))))) return false
+    }
+    return true
+}
+
 private fun compilation.collect_types(source: source_file, site: token, patterns: template_header?,
     arguments: vector<type_syntax>): vector<string> {
     val result = vector<string>()
     if (patterns.has_value) {
         val params = patterns!!
         for (var i: usize = 0; i < params.names.size(); i += 1) {
-            if (i < arguments.size()) result.push_back(this.template_argument(source, arguments[i]))
+            if (i < arguments.size()) {
+                val argument = this.template_argument(source, arguments[i])
+                if (i < params.template_arities.size() && params.template_arities[i] != 0 && !this.matches_template(argument, params.template_arities[i])) {
+                    source.report(arguments[i].name.span, "expected a class or struct template for '" + params.names[i] + "'")
+                }
+                result.push_back(argument)
+            }
             else if (params.defaults[i].has_value) result.push_back(this.default_argument(params, i, result))
             else {
                 source.report(site.span, "missing template argument '" + params.names[i] + "'")
@@ -203,9 +246,8 @@ fun compilation.instantiate_type(source: source_file, site: token, name: string,
 }
 
 fun compilation.instantiate_record(source: source_file, site: token, name: string, args: vector<string>): string {
-    val decl = this.record_templates[this.type_templates[name]]
-    val header = decl.patterns!!
-    if (args.size() != header.names.size()) return "<error>"
+    val primary = this.record_templates[this.type_templates[name]]
+    if (args.size() != primary.patterns!!.names.size()) return "<error>"
     // A recursive pattern may double a type argument at each step. Check
     // growth before replaying a declaration or allocating nested signatures.
     var bytes = name.size()
@@ -220,8 +262,12 @@ fun compilation.instantiate_record(source: source_file, site: token, name: strin
         source.report(site.span, "type instantiation is too deeply nested")
         return "<error>"
     }
+    val values = vector<string>()
+    val selected = this.select_record(primary, source, site, args, values)
+    if (!selected.has_value) return "<error>"
+    val decl = selected!!
     val input = declarations()
-    val p = header.replay(args)
+    val p = decl.patterns!!.replay(values)
     p.instance = key
     if (decl.kind == record_kind.enumeration) p.enumeration(input, decl.hidden)
     else p.record(input, decl.hidden, decl.attributes)

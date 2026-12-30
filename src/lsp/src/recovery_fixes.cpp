@@ -64,7 +64,7 @@ namespace jvav {
                 const auto& file = project.files[i];
                 const source_text input = i == index ? next : file.text;
                 const auto previous = i != index && reusable ? std::optional{i} : std::nullopt;
-                inputs.push_back({*input, previous, file.dependency, file.module, file.index_only, input, file.signatures.static_imports_only, {}, file.signatures.effects});
+                inputs.push_back({*input, previous, file.dependency, file.module, file.index_only && !file.link_imports, input, file.signatures.static_imports_only, {}, file.signatures.effects});
             }
             try {
                 (void)preview->update(inputs, project.context.c_calls);

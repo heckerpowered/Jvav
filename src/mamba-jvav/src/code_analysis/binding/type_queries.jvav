@@ -21,29 +21,52 @@ fun signed_decimal(n: int64): string {
     return format(n as uint64)
 }
 
-fun compilation.range_key(source: source_file, syntax: type_syntax, t: string): string {
-    val lo = syntax.lower_bound!!
-    val hi = syntax.upper_bound!!
-    val context = this.query_context(source, syntax.name)
-    val left = context.bind_expression(lo)
-    val right = context.bind_expression(hi)
-    if (!integer_type(t) || !integer_type(left) || !integer_type(right) || !lo.fold_constant() || !hi.fold_constant()) {
-        source.report(syntax.name.span, "expected constant integer range endpoints")
-        return "<error>"
+private fun binder.range_endpoint(bound: expression?, t: string, maximum: bool): uint64? {
+    if (!bound.has_value) {
+        if (maximum) return integer_limit(t, true)
+        return (0 as uint64) - integer_limit(t, false)
     }
-    val low = lo.signed_constant()
-    var high = hi.signed_constant()
-    if (syntax.open_upper && high > int64.min_value) high -= 1
-    val domain = integer_domain(t)
-    if (low > high || (syntax.open_upper && hi.signed_constant() == int64.min_value) ||
-        (domain.has_value && (low < domain!!.low || high > domain!!.high))) {
-        source.report(syntax.name.span, "invalid integer range")
-        return "<error>"
+    val value = bound!!
+    // An unsigned 64-bit endpoint can need 65 bits as an untyped
+    // literal. Compare its magnitude before ordinary literal inference.
+    if (value.anchor.kind == token_kind.number) return value.anchor.integer_value <= integer_limit(t, true) ? value.anchor.integer_value : null
+    val form = value.form
+    if (form is expression_form.unary && value.anchor.kind == token_kind.minus && form.operand.anchor.kind == token_kind.number) {
+        val n = form.operand.anchor.integer_value
+        if (n != 0 && (!signed_integer(t) || n > integer_limit(t, false))) return null
+        return (0 as uint64) - n
     }
-    return format("$range<", range_base(t), ",", signed_decimal(low), ",", signed_decimal(high), ">")
+    val source = this.bind_expression(value)
+    if (!integer_type(source) || integer_bits(source) > 64 || !value.fold_constant()) return null
+    if (value.text != "limit") return null
+    if (signed_integer(source) && value.signed_constant() < 0) {
+        val bits = value.signed_constant() as uint64
+        if (!signed_integer(t) || 0 - bits > integer_limit(t, false)) return null
+        return bits
+    }
+    if (value.constant > integer_limit(t, true)) return null
+    return value.constant
 }
 
-fun compilation.resolve_query(source: source_file, syntax: type_syntax): string {
+fun compilation.range_key(source: source_file, syntax: type_syntax, t: string): string {
+    if (!integer_type(t) || integer_bits(t) > 64 || range_type(t)) {
+        source.report(syntax.name.span, "expected a built-in integer type of at most 64 bits")
+        return "<error>"
+    }
+    val context = this.query_context(source, syntax.name)
+    val low = context.range_endpoint(syntax.lower_bound, t, false)
+    val high = context.range_endpoint(syntax.upper_bound, t, true)
+    val sign: uint64 = signed_integer(t) ? 9223372036854775808 : 0
+    if (!low.has_value || !high.has_value || (low!! ^ sign) > (high!! ^ sign)) {
+        source.report(syntax.name.span, "expected a nonempty integer interval within the underlying type")
+        return "<error>"
+    }
+    val lower = signed_integer(t) ? signed_decimal(low!! as int64) : format(low!!)
+    val upper = signed_integer(t) ? signed_decimal(high!! as int64) : format(high!!)
+    return format("$range<", t, ",", lower, ",", upper, ">")
+}
+
+fun compilation.resolve_query(source: source_file, syntax: type_syntax, allow_value: bool = false): string {
     if (syntax.width.has_value) {
         val width = this.query_number(source, syntax.width!!)
         if (width == 0 || width > 8388608) {
@@ -55,13 +78,17 @@ fun compilation.resolve_query(source: source_file, syntax: type_syntax): string 
     val value = syntax.query!!
     val t = this.query_context(source, syntax.name).bind_expression(value)
     if (t == "<type>" && !value.reflected_type.empty()) return value.reflected_type
+    if (!allow_value) {
+        if (t != "<error>") source.report(syntax.name.span, "invalid reflection property or operation")
+        return "<error>"
+    }
     if (nominal(t) && integer_bits(underlying(t)) <= 64) {
         val frame = constant_frame(this, constant_budget(), true)
         val result = frame.evaluate(value)
         if (result.has_value) return format("$value<", t, ",", result!!.constant, ">")
     }
     if (t == "bool" && value.fold_constant()) return value.constant == 0 ? "false" : "true"
-    if (integer_type(t) && value.fold_constant()) return format(value.constant)
+    if (integer_type(t) && value.fold_constant()) return signed_integer(t) ? signed_decimal(value.signed_constant()) : format(value.constant)
     if (t != "<error>") source.report(syntax.name.span, "expected a compile-time type or value")
     return "<error>"
 }
@@ -72,10 +99,8 @@ fun binder.prepare_type(syntax: type_syntax) {
         discard this.bind_expression(syntax.query!!)
         return
     }
-    if (syntax.lower_bound.has_value) {
-        discard this.bind_expression(syntax.lower_bound!!)
-        discard this.bind_expression(syntax.upper_bound!!)
-    }
+    if (syntax.lower_bound.has_value) discard this.bind_expression(syntax.lower_bound!!)
+    if (syntax.upper_bound.has_value) discard this.bind_expression(syntax.upper_bound!!)
     if (syntax.width.has_value) discard this.bind_expression(syntax.width!!)
     if (syntax.extent.has_value) discard this.bind_expression(syntax.extent!!)
     if (syntax.name.kind != token_kind.identifier) return
@@ -129,7 +154,7 @@ private fun function_symbol.witness(value: expression): string {
     val site = value.anchor
     if (form is expression_form.literal) {
         if (site.kind == token_kind.true_keyword || site.kind == token_kind.false_keyword) return "bool"
-        if (site.kind == token_kind.number) return site.integer_value <= 2147483647 ? "int" : "uint64"
+        if (site.kind == token_kind.number) return integer_literal_type(site.integer_value)
         if (site.kind == token_kind.string_literal) return "string"
     }
     if (form is expression_form.name) {

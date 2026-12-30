@@ -1,0 +1,7 @@
+enum Fault { a, b }
+enum Other { c }
+fun pure_value(): int = 42
+noexcept fun test1(): int { try { return pure_value() } catch (err: Fault) { throw err } }
+noexcept fun test2(): int { try { return 42 } catch { throw Fault.a } }
+noexcept fun test3(): int { try { throw Fault.b } catch (err: Other) { throw err } catch (Fault.b) { return 42 } }
+fun main(): int = test3()

@@ -1,0 +1,14 @@
+constexpr fun square(n: int): int = (n + 1) * (n + 1)
+fun expanded(n: int): int ensures result == square(n) = n * n + 2 * n + 1
+fun distance(a: int, b: int): int64 requires a >= -1000 && a <= 1000 && b >= -1000 && b <= 1000 ensures result > 0 {
+    val x: int64 = a
+    val y: int64 = b
+    var s = x * x
+    s -= 2 * x * y
+    s += y * y
+    return s - 2 * x + 2 * y + 2
+}
+fun main(): int {
+    if (expanded(int.max_value) != 0 || distance(42, 41) != 1) return 1
+    return expanded(5) + 6
+}

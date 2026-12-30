@@ -359,6 +359,42 @@ class concurrent_item<T>(val value: awaitable<T>, val position: usize,
 }
 \end{lstlisting}
 \Needspace{6\baselineskip}
+\phantomsection\label{libns:std.concurrency.sync.device}
+\begin{lstlisting}[style=synopsis]
+// jvav:target desktop_posix
+namespace std.concurrency.sync.device
+import std.concurrency.sync
+import std.system.posix.pthread
+import std.runtime
+
+class native_condition {
+    native_condition()
+    ~native_condition()
+    fun acquire()
+    fun release()
+    fun wait()
+    fun wake(all: bool)
+}
+fun lock_thread_id(): uintptr
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+// jvav:target windows
+namespace std.concurrency.sync.device
+import std.concurrency.sync
+import std.system.windows.winnt
+import std.system.windows.synchapi
+import std.system.windows.processthreadsapi
+
+class native_condition {
+    fun acquire()
+    fun release()
+    fun wait()
+    fun wake(all: bool)
+}
+fun lock_thread_id(): uintptr
+\end{lstlisting}
+\Needspace{6\baselineskip}
 \phantomsection\label{libns:std.concurrency.coroutine}
 \begin{lstlisting}[style=synopsis]
 namespace std.concurrency.coroutine
@@ -417,7 +453,6 @@ fun task_group(): task_scope
 fun task_group<R>(body: task_scope.() -> R)
 \end{lstlisting}
 \Needspace{6\baselineskip}
-\phantomsection\label{libns:std.concurrency.sync.device}
 \begin{lstlisting}[style=synopsis]
 // jvav:target darwin
 namespace std.concurrency.sync.device
@@ -489,7 +524,6 @@ class native_named_mutex {
 }
 \end{lstlisting}
 \Needspace{6\baselineskip}
-\phantomsection\label{libns:std.concurrency.thread}
 \begin{lstlisting}[style=synopsis]
 // jvav:target desktop
 namespace std.concurrency.thread
@@ -564,14 +598,9 @@ fun close_permits(handle: uintptr)
 namespace std.concurrency.thread
 import std.memory.allocator
 import std.runtime
+import std.system.posix.semaphore
 import std.concurrency.thread.device
 
-extern "C" import "libc.so.6" {
-    fun sem_init(storage: void*, shared: int, value: uint32): int
-    fun sem_destroy(storage: void*): int
-    fun sem_wait(storage: void*): int
-    fun sem_post(storage: void*): int
-}
 fun open_permits(): uintptr
 fun wait_permit(handle: uintptr)
 fun post_permit(handle: uintptr)
@@ -701,7 +730,7 @@ namespace std.concurrency.sync
 import std.concurrency.sync.device
 import std.time
 
-enum sync_error { creation_failed, wait_failed }
+enum sync_error { creation_failed, wait_failed, invalid_count }
 using mutex<T> = protected_value<T>
 using mutex<void> = basic_mutex
 fun mutex(): mutex<void>
@@ -802,36 +831,6 @@ class native_mutex {
 }
 \end{lstlisting}
 \Needspace{6\baselineskip}
-\begin{lstlisting}[style=synopsis]
-// jvav:target desktop
-namespace std.concurrency.thread
-import std.concurrency.async
-import std.concurrency.coroutine
-import std.concurrency.thread.device
-import std.math
-import std.time
-
-enum thread_error { invalid_argument, start_failed, wait_failed }
-using thread<T> = thread_handle<T>
-
-class thread_handle<T> {
-    ~thread_handle()
-    val id: uintptr get()
-    fun join(): T
-    operator await(): awaitable<T>
-}
-fun thread<T, F: () -> T>(name: string_view = "", stack_size: usize = 0,
-    action: F): thread<T>
-fun hardware_concurrency(): uint32
-fun available_parallelism(): int
-
-struct this_thread {
-    static fun id(): uintptr
-    static fun sleep(delay: duration)
-    static fun yield()
-}
-\end{lstlisting}
-\Needspace{6\baselineskip}
 \phantomsection\label{libns:std.concurrency.thread.device}
 \begin{lstlisting}[style=synopsis]
 // jvav:target darwin
@@ -881,6 +880,108 @@ class native_thread {
 }
 unsafe fun launch(job: view void*, name: string_view, stack_size: usize): native_thread
 fun prepare_worker<T, F>(state: thread_action<F>): coroutine<T>
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+// jvav:target desktop
+namespace std.concurrency.thread.device
+import std.runtime
+
+struct binding_restore(val key: storage_key, val previous: void*) {
+    ~binding_restore()
+}
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+// jvav:target darwin
+namespace std.concurrency.thread.device
+import std.system.posix.pthread
+import std.concurrency.thread
+
+using storage_key = uint64
+unsafe fun rename_worker(name: view char*): int
+fun current_stack_size(): usize
+fun read_affinity(): thread_affinity
+fun write_affinity(value: thread_affinity)
+fun read_qos(): uint32
+fun write_qos(value: uint32)
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+// jvav:target linux
+namespace std.concurrency.thread.device
+import std.system.posix.pthread
+import std.system.posix.sched
+import std.concurrency.thread
+import std.collections
+import std.memory
+
+using storage_key = uint32
+unsafe fun rename_worker(name: view char*): int
+fun current_stack_size(): usize
+fun read_affinity(): thread_affinity
+fun write_affinity(value: thread_affinity)
+fun read_qos(): uint32
+fun write_qos(value: uint32)
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+// jvav:target desktop_posix
+namespace std.concurrency.thread.device
+import std.concurrency.thread
+import std.system.posix.pthread
+import std.system.posix.types
+import std.system.posix.time
+import std.memory
+import std.memory.buffer
+import std.text.encoding
+import std.time
+
+fun create_key(): storage_key
+fun destroy_key(key: storage_key)
+fun read_key(key: storage_key): void*
+unsafe fun write_key(key: storage_key, value: void*): bool
+fun current_name(): string
+fun rename_current(text: string_view)
+fun current_schedule(): thread_schedule
+fun update_schedule(value: thread_schedule)
+fun thread_time(): duration
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+// jvav:target windows
+namespace std.concurrency.thread.device
+import std.concurrency.thread
+import std.collections
+import std.memory
+import std.memory.buffer
+import std.text.encoding
+import std.time
+import std.system.windows
+import std.system.windows.winnt
+import std.system.windows.kernel32
+import std.system.windows.processthreadsapi
+import std.system.windows.processtopologyapi
+
+using storage_key = uint32
+fun create_key(): storage_key
+fun destroy_key(key: storage_key)
+fun read_key(key: storage_key): void*
+unsafe fun write_key(key: storage_key, value: void*): bool
+
+struct thread_text(val data: char16*) {
+    ~thread_text()
+}
+fun current_name(): string
+fun rename_current(text: string_view)
+fun current_stack_size(): usize
+fun thread_time(): duration
+fun current_schedule(): thread_schedule
+fun update_schedule(value: thread_schedule)
+fun read_affinity(): thread_affinity
+fun write_affinity(value: thread_affinity)
+fun read_qos(): uint32
+fun write_qos(value: uint32)
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
@@ -2812,6 +2913,7 @@ enum file_error {
     read_failed,
     write_failed,
     close_failed,
+    lock_failed,
     closed,
     unsupported,
     rename_failed
@@ -2949,132 +3051,6 @@ fun move_at(base: uintptr, source: string_view, destination: string_view, overwr
 fun copy_at(base: uintptr, source: string_view, destination: string_view, overwrite: bool)
 \end{lstlisting}
 \Needspace{6\baselineskip}
-\phantomsection\label{libns:std.io.filesystem}
-\begin{lstlisting}[style=synopsis]
-// jvav:target desktop
-namespace std.io.filesystem
-import std.memory.buffer
-import std.io.filesystem.device
-import std.io.filesystem.syntax
-import std.concurrency.coroutine
-import std.memory
-
-class directory_entry {
-    val name: string
-    val location: path
-    val info: file_info
-    fun is_file(): bool
-    fun is_directory(): bool
-    fun is_symlink(): bool
-}
-
-class directory_handle {
-    directory_handle(name: string_view)
-    fun close()
-    fun is_open(): bool
-    fun open_directory(name: string_view): directory_handle
-    fun open_file(name: string_view): mapped_file
-    fun create_file(name: string_view): output_file
-    fun overwrite_file(name: string_view): output_file
-    fun append_file(name: string_view): output_file
-    fun create_directory(name: string_view)
-    fun info(name: string_view): file_info
-    fun read_bytes(name: string_view): byte[]
-    fun read_text(name: string_view): string
-    fun write_bytes(name: string_view, data: span<view byte>)
-    fun write_bytes(name: string_view, data: view byte[])
-    fun write_text(name: string_view, text: string_view)
-    fun append_bytes(name: string_view, data: span<view byte>)
-    fun append_bytes(name: string_view, data: view byte[])
-    fun append_text(name: string_view, text: string_view)
-    fun remove_file(name: string_view)
-    fun remove_if_exists(name: string_view): bool
-    fun remove_directory(name: string_view, recursive: bool = false)
-    fun copy(source: string_view, destination: string_view, overwrite: bool = false)
-    fun move(source: string_view, destination: string_view, overwrite: bool = false)
-    fun replace(source: string_view, destination: string_view)
-    fun enumerate(recursive: bool = false): generator<directory_entry>
-    fun enumerate_files(recursive: bool = false): generator<path>
-}
-
-class directory {
-    static fun open(name: string_view): directory_handle
-    static fun create(name: string_view)
-    static fun exists(name: string_view): bool
-    static fun remove(name: string_view, recursive: bool = false)
-    static fun move(source: string_view, destination: string_view)
-    static fun enumerate(name: string_view,
-        recursive: bool = false): generator<directory_entry>
-    static fun enumerate_files(name: string_view,
-        recursive: bool = false): generator<path>
-}
-fun path.open_directory(): directory_handle
-fun path.create_directory()
-fun path.remove_directory(recursive: bool = false)
-fun path.enumerate(recursive: bool = false): generator<directory_entry>
-fun path.enumerate_files(recursive: bool = false): generator<path>
-\end{lstlisting}
-\Needspace{6\baselineskip}
-\begin{lstlisting}[style=synopsis]
-// jvav:target desktop
-namespace std.io.filesystem
-import std.io.file
-import std.io.filesystem.device
-import std.memory
-import std.memory.buffer
-
-using file_error = std.io.file.file_error
-using file_loading = std.io.file.file_loading
-using mapped_file = std.io.file.mapped_file
-using output_file = std.io.file.output_file
-using file_info = std.io.filesystem.device.file_info
-using file_kind = std.io.filesystem.device.file_kind
-
-class file {
-    static fun open(name: string_view): mapped_file
-    static fun map(name: string_view, loading: file_loading): mapped_file
-    static fun create(name: string_view): output_file
-    static fun overwrite(name: string_view): output_file
-    static fun append(name: string_view): output_file
-    static fun read_bytes(name: string_view): byte[]
-    static fun read_text(name: string_view): string
-    static fun write_bytes(name: string_view, data: span<view byte>)
-    static fun write_bytes(name: string_view, data: view byte[])
-    static fun write_text(name: string_view, text: string_view)
-    static fun append_bytes(name: string_view, data: span<view byte>)
-    static fun append_bytes(name: string_view, data: view byte[])
-    static fun append_text(name: string_view, text: string_view)
-    static fun info(name: string_view): file_info
-    static fun exists(name: string_view): bool
-    static fun remove(name: string_view)
-    static fun remove_if_exists(name: string_view): bool
-    static fun copy(source: string_view, destination: string_view,
-        overwrite: bool = false)
-    static fun move(source: string_view, destination: string_view,
-        overwrite: bool = false)
-    static fun replace(source: string_view, destination: string_view)
-}
-fun path.open(): mapped_file
-fun path.map(loading: file_loading): mapped_file
-fun path.create(): output_file
-fun path.info(): file_info
-fun path.exists(): bool
-fun path.is_file(): bool
-fun path.is_directory(): bool
-fun path.read_bytes(): byte[]
-fun path.read_text(): string
-fun path.write_bytes(data: span<view byte>)
-fun path.write_bytes(data: view byte[])
-fun path.write_text(text: string_view)
-fun path.append_bytes(data: span<view byte>)
-fun path.append_bytes(data: view byte[])
-fun path.append_text(text: string_view)
-fun path.copy_to(destination: string_view, overwrite: bool = false)
-fun path.move_to(destination: string_view, overwrite: bool = false)
-fun path.remove()
-fun path.remove_if_exists(): bool
-\end{lstlisting}
-\Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
 // jvav:target linux
 namespace std.io.filesystem.device
@@ -3186,6 +3162,118 @@ unsafe fun print_value_nolock<Output, path>(channel: value Output, item: path): 
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
+// jvav:target darwin
+namespace std.io.filesystem.device
+import std.io.file
+import std.memory.buffer
+import std.system.posix.fcntl
+
+using mode_bits = uint16
+
+extern "C" import "libSystem.dylib!__error" fun random_errno(): int*
+unsafe fun enable_direct(fd: int): bool
+unsafe fun get_attribute(fd: int, name: view char*, data: byte*, size: usize): isize
+unsafe fun put_attribute(fd: int, name: view char*, data: view byte*, size: usize): int
+fun clone_file(source: byte[], destination: byte[])
+fun reserve_file(fd: uintptr, old: uint64, size: uint64)
+fun discard_file_range(fd: uintptr, offset: uint64, length: uint64)
+fun change_file_lock(fd: uintptr, offset: uint64, length: uint64, acquire: bool)
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+// jvav:target linux
+namespace std.io.filesystem.device
+import std.io.file
+import std.memory.buffer
+import std.system.posix
+import std.system.posix.unistd
+import std.system.posix.fcntl
+
+using mode_bits = uint32
+
+extern "C" import "libc.so.6!__errno_location" fun random_errno(): int*
+unsafe fun enable_direct(fd: int): bool
+unsafe fun put_attribute(fd: int, name: view char*, data: view byte*, size: usize): int
+fun clone_file(source: byte[], destination: byte[])
+fun reserve_file(fd: uintptr, old: uint64, size: uint64)
+fun discard_file_range(fd: uintptr, offset: uint64, length: uint64)
+fun change_file_lock(fd: uintptr, offset: uint64, length: uint64, acquire: bool)
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+// jvav:target desktop_posix
+namespace std.io.filesystem.device
+import std.io.file
+import std.memory
+import std.memory.buffer
+import std.system.posix.unistd
+import std.system.posix.fcntl
+import std.system.posix.sys.stat
+
+fun open_random(name: byte[], writable: bool, create: bool, direct: bool,
+    temporary: bool): uintptr
+fun positioned_read(fd: uintptr, offset: uint64, data: span<byte>): usize
+fun positioned_write(fd: uintptr, offset: uint64, data: span<view byte>): usize
+fun sync_data(fd: uintptr)
+fun resize_file(fd: uintptr, size: uint64)
+fun set_file_mode(fd: uintptr, mode: uint32)
+fun create_link(source: byte[], destination: byte[], symbolic: bool, directory: bool)
+fun read_attribute(fd: uintptr, name: byte[]): byte[]
+fun write_attribute(fd: uintptr, name: byte[], data: view byte[])
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+// jvav:target windows
+namespace std.io.filesystem.device
+import std.io.file
+import std.memory
+import std.memory.buffer
+import std.system.windows.fileapi
+import std.system.windows.ioapiset
+import std.system.windows.errhandlingapi
+import std.system.windows.ntdll
+import std.system.windows.winbase
+
+fun open_random(name: byte[], writable: bool, create: bool, direct: bool,
+    temporary: bool): uintptr
+fun positioned_read(fd: uintptr, offset: uint64, data: span<byte>): usize
+fun positioned_write(fd: uintptr, offset: uint64, data: span<view byte>): usize
+fun sync_data(fd: uintptr)
+fun resize_file(fd: uintptr, size: uint64)
+fun reserve_file(fd: uintptr, old: uint64, size: uint64)
+fun discard_file_range(fd: uintptr, offset: uint64, length: uint64)
+fun change_file_lock(fd: uintptr, offset: uint64, length: uint64, acquire: bool)
+fun create_link(source: byte[], destination: byte[], symbolic: bool, directory: bool)
+
+struct clone_handle(val value: uintptr) {
+    ~clone_handle()
+}
+fun clone_file(source: byte[], destination: byte[])
+fun set_file_mode(fd: uintptr, mode: uint32)
+fun read_attribute(fd: uintptr, name: byte[]): byte[]
+fun write_attribute(fd: uintptr, name: byte[], data: view byte[])
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+// jvav:target desktop_posix
+namespace std.io.filesystem.device
+import std.io.filesystem
+import std.memory.buffer
+import std.system.posix
+
+fun entry_time(base: uintptr, name: byte[], info: file_info): entry_snapshot
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+// jvav:target windows
+namespace std.io.filesystem.device
+import std.io.filesystem
+import std.system.windows.winternl
+
+fun entry_time(base: uintptr, name: byte[], info: file_info): entry_snapshot
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
 // jvav:target windows
 namespace std.io.filesystem.device
 import std.io.file
@@ -3197,7 +3285,9 @@ import std.system.windows.kernel32
 import std.system.windows.winbase
 
 fun rooted_name(name: string_view): bool
+fun windows_error(code: uint32): file_error
 fun check_nt(status: int)
+fun wide_name(bytes: byte[]): byte[]
 fun native_open(base: uintptr, name: byte[], access: fs_access): uintptr
 fun native_close(handle: uintptr): bool
 fun native_read(handle: uintptr, dst: span<byte>): usize
@@ -4822,7 +4912,7 @@ async fun select_h2(peer: http_peer): awaitable<bool>
 class h2_session(val peer: http_peer, val router: http_router?,
     val origin: http_origin? = null, val alternatives: h3_pool? = null) {
     mut var blocking = false
-    val executor = this_thread.id()
+    val executor: uintptr = thread.current.id
     mut var used = instant.now()
     mut var concurrent: usize = 100
     val decoder = hpack_decoder()
@@ -5205,7 +5295,7 @@ class h3_cached(val origin: http_origin, val executor: uintptr,
 }
 
 class h3_opening(val origin: http_origin, val port: int) {
-    val executor = this_thread.id()
+    val executor: uintptr = thread.current.id
     val done = async_event()
     mut var connection: quic_connection? = null
     mut var tcp: http_connection? = null
@@ -7103,48 +7193,13 @@ unsafe fun lookup_symbol(handle: uintptr, name: byte[]): uintptr
 unsafe fun unload_module(handle: uintptr): bool
 \end{lstlisting}
 \Needspace{6\baselineskip}
-\begin{lstlisting}[style=synopsis]
-// jvav:target desktop
-namespace std.system
-import std.system.host
-import std.system.command_line
-import std.collections
-import std.memory
-import std.io.filesystem
-
-enum operating_system { windows, linux, macos }
-
-enum processor_architecture { x86_64, arm64 }
-
-enum environment_error { invalid_name, invalid_value, unavailable, invalid_encoding }
-
-enum process_environment { current }
-inline fun process_environment.get(name: string_view): string?
-inline fun process_environment.set(name: string_view, value: string_view)
-inline fun process_environment.remove(name: string_view)
-val process_environment.current_directory: path
-val process_environment.executable_path: path
-val process_environment.temp_directory: path
-val process_environment.home_directory: path
-val process_environment.application_data_directory: path
-val process_environment.os: operating_system
-val process_environment.architecture: processor_architecture
-val process_environment.processor_count: uint32
-val process_environment.process_id: uint32
-val process_environment.machine_name: string
-val process_environment.user_name: string
-val process_environment.os_version: string
-val process_environment.arguments: vector<string>
-val process_environment.exit_code: int
-fun process_environment.set_exit_code(code: int)
-\end{lstlisting}
-\Needspace{6\baselineskip}
 \phantomsection\label{libns:std.system.host}
 \begin{lstlisting}[style=synopsis]
 // jvav:target darwin
 namespace std.system.host
 import std.system
 import std.memory.buffer
+import std.system.posix.time
 
 fun host_os(): operating_system
 fun application_data_path(): string
@@ -7178,7 +7233,11 @@ import std.system.posix.types
 import std.system.posix.sys.utsname
 import std.system.posix.string
 import std.detail.string_storage
+import std.time
+import std.system.posix.time
 
+fun boot_elapsed(): duration
+fun effective_user(): user
 inline unsafe fun copy_native(p: view char*): string
 inline fun read_variable(name: string_view): string?
 inline fun write_variable(name: string_view, value: string_view)
@@ -7207,7 +7266,10 @@ import std.system.windows.ntdll
 import std.memory.buffer
 import std.memory
 import std.format
+import std.time
 
+fun boot_elapsed(): duration
+fun effective_user(): user
 fun read_variable(name: string_view): string?
 fun write_variable(name: string_view, value: string_view)
 fun erase_variable(name: string_view)
@@ -7244,6 +7306,7 @@ import std.collections
 import std.memory
 import std.memory.buffer
 import std.system.posix.types
+import std.system.posix.sys.resource
 import std.time
 import std.system.posix.pthread
 import std.system.posix.sys.socket
@@ -7264,6 +7327,8 @@ fun still_running(info: process_sample): bool
 fun read_process(id: uint32): process_sample
 fun process_image(info: process_sample): string
 fun terminate_observed(info: process_sample)
+fun native_limits(info: process_sample): process_limits
+fun native_io(info: process_sample): process_io
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
@@ -7293,6 +7358,7 @@ import std.io
 import std.memory
 import std.memory.buffer
 import std.time
+import std.text
 import std.system.posix.dirent
 import std.system.posix.fcntl
 import std.system.posix.sys.stat
@@ -7320,6 +7386,8 @@ fun read_process(id: uint32): process_sample
 fun still_running(info: process_sample): bool
 fun process_image(info: process_sample): string
 fun terminate_observed(info: process_sample)
+fun native_io(info: process_sample): process_io
+fun native_limits(info: process_sample): process_limits
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
@@ -7333,6 +7401,7 @@ import std.memory.allocator
 import std.memory.buffer
 import std.time
 import std.system.posix.types
+import std.system.posix.sys.resource
 import std.system.posix.unistd
 import std.system.posix.fcntl
 import std.system.posix.poll
@@ -7381,6 +7450,7 @@ class spawn_actions {
 fun launch(program: string, args: vector<string>, directory: string,
     keys: vector<string>, values: vector<string>, stdin: redirect, stdout: redirect,
     stderr: redirect, streams: mut process_streams): native_child
+fun native_priority(info: process_sample): int
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
@@ -7399,6 +7469,7 @@ import std.system.windows.namedpipeapi
 import std.system.windows.processenv
 import std.system.windows.winternl
 import std.system.windows.winbase
+import std.system.windows.winnt
 import std.time
 
 extern "system" import "kernel32.dll!CompareStringOrdinal" fun CompareStringOrdinal(a:
@@ -7470,6 +7541,9 @@ class observed_handle(val handle: uintptr) {
 fun still_running(info: process_sample): bool
 fun process_image(info: process_sample): string
 fun terminate_observed(info: process_sample)
+fun native_priority(info: process_sample): int
+fun native_io(info: process_sample): process_io
+fun native_limits(info: process_sample): process_limits
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.system.signal}
@@ -7666,6 +7740,11 @@ namespace std.system.windows.ntdll
 import std.system.windows
 
 extern "system" import "ntdll.dll" {
+    fun NtQueryEaFile(handle: HANDLE, io: void*, buffer: void*, length: uint32,
+        single: uint8, names: view void*, names_size: uint32, index: uint32*,
+        restart: uint8): NTSTATUS
+    fun NtSetEaFile(handle: HANDLE, io: void*, buffer: view void*,
+        length: uint32): NTSTATUS
     fun NtQueryDirectoryFile(handle: HANDLE, event: HANDLE, apc: extern "system" (void*,
         void*, uint32) -> void, context: void*, io: void*, buffer: void*, length: uint32,
         kind: uint32, single: uint8, pattern: UNICODE_STRING*, restart: uint8): NTSTATUS
@@ -7881,7 +7960,7 @@ import std.memory
 import std.detail.string_storage
 
 enum text_error { empty_separator }
-noalloc fun trim_view(text: string_view): string_view
+inline noalloc fun trim_view(text: string_view): string_view
 fun trim(text: string_view): string
 fun string.trim(): string
 fun string_view.trim(): string

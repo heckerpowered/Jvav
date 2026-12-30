@@ -1,0 +1,9 @@
+struct Box<T, U> { val x: T }
+struct Box<T, bool> { val y: T }
+struct Box<int, T> { val z: T }
+struct Box<int, bool> { val v: int }
+
+struct Cell<T> { val x: T }
+struct Cell<int> { val y: int }
+
+fun main(): int = Cell(40).y + Box<int, bool>(2).v

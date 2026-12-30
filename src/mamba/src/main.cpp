@@ -831,7 +831,7 @@ namespace {
             }
             if (!cpp_includes.empty()) {
                 cpp_environment = mamba::read_cpp_headers(cpp_includes, arguments.cpp_flags, language);
-                bindings = mamba::bind_cpp_headers(*cpp_environment, sources);
+                bindings = mamba::bind_cpp_headers(*cpp_environment, sources, language);
                 if (!arguments.output.empty() && std::filesystem::exists(arguments.output)) {
                     for (const auto& path : bindings.declarations.dependencies)
                         if (std::filesystem::equivalent(path, arguments.output)) throw std::invalid_argument(language(msg::overwrite_input));

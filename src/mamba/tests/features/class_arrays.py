@@ -237,3 +237,59 @@ fun main(): int {
     return 0
 }
 """)
+
+    run(r"""
+import std.text
+import std.serialization.binary
+
+struct Header(val kind: byte, val code: uint16, val value: uint32)
+struct Message(val header: Header, [binary_field(max_length: 128)] val text: string)
+
+fun measure(n: int, length: usize): usize {
+    val short = "a".repeat(3)
+    val long = "b".repeat(length)
+    var total: usize = 0
+    for (var i = 0; i < n; i += 1) {
+        val text = (i & 1) == 0 ? short : long
+        total += binary.encoded_size(Message(Header(1, 2, 3), text))
+    }
+    return total
+}
+
+var drops = 0
+class Item(val bit: int) { ~Item() { drops += bit } }
+struct Entry(val index: int, val item: Item)
+enum Failure { stop, invalid }
+
+fun select(first: bool, stop: bool): Entry {
+    var left = Item(1)
+    val right = Item(2)
+    for (var i = 0; i < 4; i += 1) {
+        val owner = first ? left : right
+        val entry = Entry(i, owner)
+        if (i != 2) continue
+        left = Item(4)
+        if (drops != (first ? 0 : 1)) throw Failure.invalid
+        if (stop) throw Failure.stop
+        return entry
+    }
+    throw Failure.invalid
+}
+
+fun check(first: bool): bool {
+    val saved = select(first, false)
+    return saved.index == 2 && saved.item.bit == (first ? 1 : 2) && drops == (first ? 6 : 5)
+}
+
+fun main(): int {
+    if (measure(64, 128) != (11 + 137) * 32) return 1
+    try { discard measure(8, 129); return 2 } catch (binary_error.byte_limit) {}
+    if (!check(true) || drops != 7) return 3
+    drops = 0
+    if (!check(false) || drops != 7) return 4
+    drops = 0
+    try { discard select(true, true); return 5 } catch (Failure.stop) {}
+    if (drops != 7) return 6
+    return 0
+}
+""")

@@ -627,6 +627,8 @@ namespace mamba::codegen {
                         auto* owner = borrow_object_address(array);
                         auto* ptr = builder.getPtrTy();
                         auto* data = builder.CreateCall(module.getOrInsertFunction("std.detail.native.payload", ptr, ptr), { owner });
+                        if (element_type(file.expression_for(array)->type) == type_symbol::byte_type)
+                            data->setMetadata("jvav.byte_span", llvm::MDNode::get(builder.getContext(), {}));
                         auto* size = builder.getIntNTy(integer_width(usize_type));
                         auto* count = builder.CreateCall(module.getOrInsertFunction("std.detail.native.array_size", size, ptr), { owner });
                         return builder.CreateInsertValue(builder.CreateInsertValue(value, data, 0), count, 1);
@@ -1568,10 +1570,13 @@ namespace mamba::codegen {
         const bool forced = attempt.kind == try_kind::forced;
         std::vector<handler> targets;
         const auto count = optional || forced ? 1 : attempt.handlers.size();
+        std::vector<std::size_t> first;
         for (std::size_t i = 0; i < count; ++i) {
             auto* destination = llvm::BasicBlock::Create(builder.getContext(), "catch", &function);
-            const auto pattern = optional || forced ? std::optional<node_id>{} : attempt.handlers[i].pattern;
-            targets.push_back({ pattern, destination, pending_references.size(), temporary_owners.size() });
+            first.push_back(targets.size());
+            auto target = [&](auto pattern) { targets.push_back({ pattern, destination, pending_references.size(), temporary_owners.size() }); };
+            if (optional || forced) target(std::optional<node_id>{});
+            else attempt.handlers[i].for_each_pattern(target);
         }
         handlers.insert(handlers.begin(), targets.begin(), targets.end());
         auto* value = emit_expression(attempt.body, wrap ? payload_address(type, destination) : destination);
@@ -1587,7 +1592,7 @@ namespace mamba::codegen {
         }
         builder.CreateBr(join);
         for (std::size_t i = 0; i < count; ++i) {
-            builder.SetInsertPoint(targets[i].destination);
+            builder.SetInsertPoint(targets[first[i]].destination);
             if (forced) {
                 builder.CreateIntrinsic(llvm::Intrinsic::trap, llvm::ArrayRef<llvm::Type*>{}, {});
                 builder.CreateUnreachable();
@@ -1605,6 +1610,19 @@ namespace mamba::codegen {
                         allocate_local(id, file.expression_for(*arm.pattern)->type);
                     }
                     emit_operation(*arm.binding);
+                }
+                if (arm.guard) {
+                    auto* original = builder.CreateLoad(builder.getInt32Ty(), exception_address());
+                    auto* accepted = llvm::BasicBlock::Create(builder.getContext(), "catch.accept", &function);
+                    auto* retry = llvm::BasicBlock::Create(builder.getContext(), "catch.resume", &function);
+                    auto* condition = emit_expression(*arm.guard);
+                    builder.CreateCondBr(condition, accepted, retry);
+                    builder.SetInsertPoint(retry);
+                    const auto next = first[i] + 1 + arm.alternatives.size();
+                    handlers.insert(handlers.begin(), targets.begin() + next, targets.end());
+                    propagate(original);
+                    handlers.erase(handlers.begin(), handlers.begin() + (targets.size() - next));
+                    builder.SetInsertPoint(accepted);
                 }
                 value = emit_expression(arm.body, destination);
             }

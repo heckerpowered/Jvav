@@ -1,0 +1,7 @@
+architecture base {
+    address_space program: uint8
+    address_space data: uint16
+    fun finish()
+}
+
+fun main(): int = 42

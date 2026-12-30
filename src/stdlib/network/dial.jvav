@@ -80,7 +80,7 @@ private async fun retire_lookup(lookup: pending_resolution) {
 // System resolver answers have no portable TTL. Share only outstanding
 // work. A caller timing out must not cancel another caller's lookup.
 fun resolve_shared(host: string): awaitable<ip_addresses> {
-    val owner = this_thread.id()
+    val owner = thread.current.id
     val loop = unsafe jvav_async_enter(0)
     unsafe { if (loop != 0) discard jvav_async_enter(loop) }
     {

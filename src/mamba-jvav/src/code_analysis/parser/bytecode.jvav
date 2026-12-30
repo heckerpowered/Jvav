@@ -1,0 +1,126 @@
+import std.collections
+import std.text
+
+private fun operand_word(item: token, text: string): bool {
+    val kind = item.kind
+    if (kind == token_kind.identifier || kind == token_kind.number || kind == token_kind.wide_number || kind == token_kind.floating_number) return true
+    val offset = item.span.offset
+    if (kind == token_kind.string_literal || kind == token_kind.character_literal || offset >= text.size()) return false
+    // Keywords can also be operands (for instance a type or a prefix).
+    val c = text[offset]
+    return c >= 'a' && c <= 'z'
+}
+
+private fun parser.bytecode_operands(op: mut bytecode_operation, end: usize) {
+    val text = this.input.source.text
+    if (op.mnemonic == "label" && (this.cursor + 1 != end || this.kind != token_kind.identifier)) this.fail("invalid instruction label")
+    val delimiters = vector<usize>()
+    var operand = ""
+    var previous_word = false
+    var after: usize = 0
+    while (this.cursor < end) {
+        val item = this.current
+        val k = item.kind
+        if (k == token_kind.comma && delimiters.empty()) {
+            if (operand.empty()) this.fail("invalid instruction operand list")
+            op.operands.push_back(operand)
+            operand = ""
+            previous_word = false
+            discard this.take()
+            continue
+        }
+        val word = operand_word(item, text)
+        if (k == token_kind.open_parenthesis) delimiters.push_back(1)
+        else if (k == token_kind.open_bracket) delimiters.push_back(2)
+        else if (k == token_kind.open_brace) delimiters.push_back(3)
+        else if (k == token_kind.close_parenthesis || k == token_kind.close_bracket || k == token_kind.close_brace) {
+            val expected: usize = k == token_kind.close_parenthesis ? 1 : (k == token_kind.close_bracket ? 2 : 3)
+            if (delimiters.empty() || delimiters[delimiters.size() - 1] != expected) this.fail("unbalanced instruction operand")
+            discard delimiters.pop_back()
+        } else if (!word && k != token_kind.plus && k != token_kind.minus && k != token_kind.dot && k != token_kind.comma &&
+            k != token_kind.string_literal && k != token_kind.character_literal) this.fail("invalid instruction operand")
+        if (word && previous_word && after < item.span.offset) operand += " "
+        operand += string(item.text(text))
+        previous_word = word
+        after = item.span.offset + item.span.length
+        discard this.take()
+    }
+    if (!delimiters.empty() || (operand.empty() && !op.operands.empty())) this.fail("invalid instruction operand list")
+    if (!operand.empty()) op.operands.push_back(operand)
+}
+
+private fun parser.bytecode_op(target: string): bytecode_operation? {
+    if (this.kind != token_kind.identifier || this.next_kind() != token_kind.open_parenthesis || this.next_line()) return null
+    val item = this.current
+    val name = string(item.text(this.input.source.text))
+    val stream = this.input
+    val args = stream.tokens[this.cursor + 2].kind != token_kind.close_parenthesis
+    var selected: bytecode_operation? = null
+    if (target != "msil" && stream.jvm.has_value) selected = stream.jvm!!.operation(name, item, args)
+    var ambiguous = false
+    if (target != "jvm" && stream.msil.has_value) {
+        val other = stream.msil!!.operation(name, item, args)
+        ambiguous = selected.has_value && other.has_value
+        if (!selected.has_value) selected = other
+    }
+    if (!selected.has_value) return null
+    var end = this.cursor + 2
+    var depth = 1
+    while (end < stream.tokens.size()) {
+        val k = stream.tokens[end].kind
+        if (k == token_kind.semicolon || k == token_kind.end_of_file) return null
+        if (k == token_kind.open_parenthesis) depth += 1
+        if (k == token_kind.close_parenthesis) depth -= 1
+        if (depth == 0) break
+        end += 1
+    }
+    if (end + 1 >= stream.tokens.size()) return null
+    val next = stream.tokens[end + 1].kind
+    if (next == token_kind.dot || next == token_kind.double_ampersand || next == token_kind.double_pipe) return null
+    if (!this.line_break_before(end + 1) && (next == token_kind.open_bracket || infix_precedence(next) != 0)) return null
+    if (ambiguous) this.fail("multiple imported instruction sets provide this instruction")
+    this.cursor += 2
+    this.bytecode_operands(selected!!, end)
+    discard this.take()
+    val op = selected!!
+    if (op.target == "jvm" && op.mnemonic == "wide" && !op.operands.empty()) {
+        val modified = stream.jvm!!.operation(op.operands[0] + "_w", item, true)
+        if (modified.has_value && modified!!.description[1].starts_with("C4")) {
+            for (var i: usize = 1; i < op.operands.size(); i += 1) modified!!.operands.push_back(op.operands[i])
+            return modified
+        }
+    }
+    return selected
+}
+
+fun parser.bytecode_sequence(in_block: bool): bytecode_operation? {
+    val first = this.bytecode_op("")
+    if (!first.has_value) return null
+    val labels = hash_map<string, usize>()
+    var last = first!!
+    while (true) {
+        if (last.mnemonic == "label") {
+            val name = last.operands[0]
+            if (name.starts_with("__") || labels.contains(name)) this.input.source.report(last.site.span, "missing, duplicate or invalid label")
+            labels[name] = last.site.span.offset
+        }
+        if (!in_block || (this.kind != token_kind.semicolon && !this.line_break())) break
+        while (this.accept(token_kind.semicolon)) {}
+        val next = this.bytecode_op(last.target)
+        if (!next.has_value) break
+        last.next = next
+        last = next!!
+    }
+    var current: bytecode_operation? = first
+    while (current.has_value) {
+        val item = current!!
+        for (var i: usize = 0; i < item.operands.size(); i += 1) {
+            if (item.label_operand(i) && !labels.contains(item.operands[i])) {
+                this.input.source.report(item.site.span, "missing, duplicate or invalid label")
+                break
+            }
+        }
+        current = item.next
+    }
+    return first
+}

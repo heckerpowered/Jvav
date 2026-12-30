@@ -1,0 +1,148 @@
+import std.collections
+import std.text
+
+private fun vm_builder.loop_body(body: statement, done: usize, step: usize) {
+    this.breaks.push_back(done)
+    this.continues.push_back(step)
+    this.loop_depths.push_back(this.owners.size())
+    this.statement_body(body)
+    discard this.loop_depths.pop_back()
+    discard this.continues.pop_back()
+    discard this.breaks.pop_back()
+}
+
+private fun vm_builder.loop(condition: expression, body: statement, update: expression?, once: bool) {
+    val test = this.code.label()
+    val start = this.code.label()
+    val done = this.code.label()
+    val step = update.has_value ? this.code.label() : test
+    if (once) this.code.jump(start)
+    this.code.mark(test)
+    this.code.branch(this.evaluate(condition), done, false)
+    this.code.mark(start)
+    this.loop_body(body, done, step)
+    if (update.has_value) {
+        this.code.mark(step)
+        discard this.evaluate(update!!)
+    }
+    this.code.jump(test)
+    this.code.mark(done)
+}
+
+private fun vm_builder.range(slot: usize, first: usize, limit: usize, t: string, closed: bool, body: statement, array: usize = usize.max_value) {
+    val test = this.code.label()
+    val done = this.code.label()
+    val step = this.code.label()
+    val counter = array == usize.max_value ? slot : this.code.local(t)
+    this.code.copy(counter, first)
+    this.code.mark(test)
+    val comparison = closed ? token_kind.less_equals : token_kind.less
+    this.code.branch(this.binary(comparison, t, counter, limit), done, false)
+    if (array != usize.max_value) this.code.copy(slot, this.element(array, counter, this.code.types[slot]))
+    this.loop_body(body, done, step)
+    this.code.mark(step)
+    if (closed) this.code.branch(this.binary(token_kind.double_equals, t, counter, limit), done)
+    this.code.copy(counter, this.binary(token_kind.plus, t, counter, this.number(t, 1)))
+    this.code.jump(test)
+    this.code.mark(done)
+}
+
+fun vm_builder.statement_body(node: statement) {
+    if (node.discarded) return
+    if (node.compile_time && !node.expansion.has_value) {
+        val declaration = node.form
+        if (!(declaration is statement_form.variable) || !array_type(declaration.initializer.result_type)) return
+    }
+    if (node.native_words.has_value || node.registers.has_value) throw vm_error.unsupported
+    if (node.expansion.has_value) {
+        val expanded = node.expansion!!.form
+        if (node.unrolled && expanded is statement_form.block) {
+            val done = this.code.label()
+            for (body in expanded.statements) {
+                val next = this.code.label()
+                this.loop_body(body, done, next)
+                this.code.mark(next)
+            }
+            this.code.mark(done)
+        } else this.statement_body(node.expansion!!)
+        return
+    }
+    val form = node.form
+    if (form is statement_form.block) {
+        val depth = this.owners.size()
+        for (item in form.statements) this.statement_body(item)
+        if (this.owners.size() > depth) {
+            val last = this.code.steps[this.code.steps.size() - 1].kind
+            if (last != vm_op.ret && last != vm_op.jump && last != vm_op.trap) this.destroy_locals(depth)
+            while (this.owners.size() > depth) discard this.owners.pop_back()
+        }
+    } else if (form is statement_form.variable) {
+        if (this.wasm && node.global_slot.has_value) {
+            val initial = form.initializer.form
+            val t = form.initializer.result_type
+            if (initial is expression_form.array_literal && initial.elements.empty() && array_type(t) && !t.ends_with("[]")) return
+        }
+        this.check_function_value(form.initializer)
+        val input = this.wasm && node.alias ? this.reference(form.initializer) : this.evaluate(form.initializer)
+        if (node.global_slot.has_value) {
+            this.code.load(input)
+            this.code.emit(vm_op.put_static, this.module.globals[node.global_slot!!], node.global_slot!!)
+        } else {
+            val slot = this.slot(node.local_slot)
+            this.code.copy(slot, node.alias ? input : this.copy_value(form.initializer, input))
+            if (this.wasm && !node.alias) this.own(slot)
+        }
+        if (node.pattern.has_value) for (item in node.pattern!!.projections) this.statement_body(item)
+    } else if (form is statement_form.evaluate) {
+        discard this.evaluate(form.value)
+    } else if (form is statement_form.raise) {
+        this.raise(this.error_value(form.value))
+    } else if (form is statement_form.attempt) {
+        this.attempt_statement(form.body, form.handlers)
+    } else if (form is statement_form.return_statement) {
+        val result = form.result
+        var value = usize.max_value
+        if (result.has_value) this.check_function_value(result!!)
+        if (this.symbol.declaration.constructor) value = this.code.receiver
+        else if (result.has_value && this.symbol.declaration.returns_reference && this.wasm) value = this.reference(result!!)
+        else if (result.has_value) value = this.copy_value(result!!, this.evaluate(result!!))
+        this.destroy_locals(0)
+        this.code.finish(value)
+    } else if (form is statement_form.branch) {
+        val other = this.code.label()
+        val done = this.code.label()
+        this.code.branch(this.evaluate(form.condition), other, false)
+        this.statement_body(form.yes)
+        this.code.jump(done)
+        this.code.mark(other)
+        val alternative = form.no
+        if (alternative.has_value) this.statement_body(alternative!!)
+        this.code.mark(done)
+    } else if (form is statement_form.while_loop) {
+        this.loop(form.condition, form.body, null, false)
+    } else if (form is statement_form.do_loop) {
+        this.loop(form.condition, form.body, null, true)
+    } else if (form is statement_form.for_loop) {
+        this.statement_body(form.initializer)
+        this.loop(form.condition, form.body, form.update, false)
+    } else if (form is statement_form.range_loop) {
+        val first = this.evaluate(form.first)
+        val limit = this.evaluate(form.limit)
+        this.range(this.slot(node.local_slot), first, limit, form.first.result_type, form.closed, form.body)
+    } else if (form is statement_form.iteration) {
+        val input = this.evaluate(form.collection)
+        this.range(this.slot(node.local_slot), this.number("int", 0), this.length(input), "int", false, form.body, input)
+    } else if (form is statement_form.loop_jump) {
+        if (node.break_value.has_value) {
+            val value = this.evaluate(node.break_value!!)
+            if (node.break_slot.has_value) this.code.copy(this.slot(node.break_slot!!), value)
+        }
+        this.destroy_locals(this.loop_depths[this.loop_depths.size() - 1])
+        val targets = node.anchor.kind == token_kind.break_keyword ? this.breaks : this.continues
+        this.code.jump(targets[targets.size() - 1])
+    } else if (form is statement_form.bytecode) {
+        val step = vm_step(vm_op.instruction)
+        step.raw = form.first
+        this.code.steps.push_back(step)
+    } else throw vm_error.unsupported
+}

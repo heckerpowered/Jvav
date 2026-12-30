@@ -1,0 +1,13 @@
+fun combine(x: int, y: int = x + 1) = x + y
+fun combine(x: int64, y: int64 = x + 2) = x + y
+fun prefer(x: int) = true
+fun prefer(x: int, extra: int = 2) = x + extra
+fun change(x: int, active: bool) = 2
+fun change(active: bool, x: int64) = true
+
+fun main(): int {
+    val n: int64 = 15
+    if (combine(3) != 7 || combine(n) != 32 || combine(y: n, x: 4 as int64) != 19) return 1
+    if (!prefer(3)) return 2
+    return 40 + change(active: true, x: 3)
+}

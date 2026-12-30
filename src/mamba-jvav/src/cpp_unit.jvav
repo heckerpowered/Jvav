@@ -1,0 +1,206 @@
+import std.collections
+import std.io
+import std.io.filesystem
+import std.system
+import std.system.host
+import std.system.process
+import std.text
+
+private fun module_word(text: string, word: string, offset: usize): usize {
+    var pos = offset
+    while (pos < text.size() && text[pos] <= ' ') pos += 1
+    if (pos + word.size() > text.size() || text.slice(pos, pos + word.size()) != word) return offset
+    return pos + word.size()
+}
+
+class mixed_unit(val source: source_file) {
+    val functions = vector<mixed_function>()
+    val records = hash_map<string, usize>()
+    val declarations = code_writer(string_buffer())
+    val definitions = code_writer(string_buffer())
+    var module_name = ""
+    var body_start: usize = 0
+    var has_main = false
+
+    private fun read_module() {
+        val text = source.text
+        var pos: usize = 0
+        while (pos < text.size()) {
+            val after = module_word(text, "export", pos)
+            if (after != pos) {
+                val start = module_word(text, "module", after)
+                if (start != after) {
+                    val end = c_find(text, ';', start)
+                    if (end == text.size()) break
+                    module_name = c_trim(text.slice(start, end))
+                    if (cpp_path(module_name).empty()) break
+                    body_start = end + 1
+                    return
+                }
+            }
+            pos = c_find(text, '\n', pos) + 1
+        }
+        throw clang_error.query_failed
+    }
+
+    private fun collect_record(item: clang_node, scope: string, types: mut mixed_types) {
+        if (!item.complete || item.tag != "struct" || !item.aggregate || !item.standard_layout ||
+            !item.trivially_copyable || item.has_bases || !c_identifier(item.name)) return
+        val record = mixed_record(mixed_qualified(scope, item.name), false)
+        for (child in item.children) {
+            if (child.kind != "FieldDecl") continue
+            if (child.bit_field || !c_identifier(child.name)) return
+            val t = mixed_scalar_type(child.canonical.empty() ? child.spelling : child.canonical)
+            if (!mixed_scalar(t)) return
+            record.fields.push_back(mixed_field(child.name, t))
+        }
+        if (record.fields.empty()) return
+        types.publish(record)
+        records[record.name] = 1
+    }
+
+    private fun collect_function(item: clang_node, scope: string, types: mixed_types) {
+        if (item.is_static || item.variadic || !c_identifier(item.name)) return
+        if (item.file_name != source.path && !item.file_name.ends_with("/" + source.path)) return
+        var definition = false
+        for (child in item.children) if (child.kind == "CompoundStmt" || child.kind == "CXXTryStmt") definition = true
+        if (!definition) return
+        if (scope.empty() && item.name == "main") {
+            has_main = true
+            return
+        }
+        if (item.symbol == "_" + item.name || item.symbol == item.name) return
+        val spelling = item.spelling
+        val end = c_find(spelling, '(')
+        if (end == spelling.size()) return
+        val raw = c_trim(spelling.slice(0, end))
+        var result = types.foreign_type(raw, scope)
+        if (item.constant && (raw == "std::string" || raw == "std::string_view" || raw == "std::basic_string<char>" || raw == "std::basic_string_view<char>")) result = "string"
+        else if (item.immediate || result.empty()) return
+        val fn = mixed_function(mixed_qualified(scope, item.name), result)
+        for (param in item.children) {
+            if (param.kind != "ParmVarDecl") continue
+            if (result == "string") return
+            val type = types.foreign_type(param.canonical.empty() ? param.spelling : param.canonical, scope)
+            if (type.empty() || type == "void") return
+            fn.inputs.push_back(type)
+        }
+        functions.push_back(fn)
+    }
+
+    private fun collect(node: clang_node, scope: string, exported: bool, types: mut mixed_types, signatures: bool) {
+        for (item in node.children) {
+            if (item.kind == "NamespaceDecl") {
+                if (c_identifier(item.name)) this.collect(item, mixed_qualified(scope, item.name), exported, types, signatures)
+            } else if (item.kind == "ExportDecl" || item.kind == "LinkageSpecDecl") {
+                this.collect(item, scope, exported || item.kind == "ExportDecl", types, signatures)
+            } else if (module_name.empty() || exported) {
+                if (!signatures && item.kind == "CXXRecordDecl") this.collect_record(item, scope, types)
+                if (signatures && item.kind == "FunctionDecl") this.collect_function(item, scope, types)
+            }
+        }
+    }
+
+    private fun driver(): string {
+        var driver = clang_driver(true)
+        if (!module_name.empty() && host_darwin() && !read_variable("MAMBA_CLANGXX").has_value) {
+            // Some versions of the Apple driver disable named modules.
+            val installed = "/opt/homebrew/opt/llvm/bin/clang++"
+            if (path(installed).exists()) driver = installed
+        }
+        return driver
+    }
+
+    private fun compiler(config: options, cmd: command): command {
+        discard cmd.arg(config.cpp_standard)
+        if (!config.sysroot.empty()) discard cmd.arg("-isysroot").arg(config.sysroot)
+        if (host_darwin()) discard cmd.arg("-mmacosx-version-min=13.0")
+        if (!config.optimization.empty()) discard cmd.arg(config.optimization)
+        if (config.debug_info) discard cmd.arg("-g")
+        for (flag in config.header_flags) discard cmd.arg(flag)
+        val parent = path(source.path).parent.text
+        discard cmd.arg("-iquote").arg(parent.empty() ? "." : parent)
+        return cmd.arg("-x").arg("c++")
+    }
+
+    fun scan(config: mut options, header: string, types: mut mixed_types) {
+        if (cpp_module_file(source.path)) this.read_module()
+        val file_name = config.work_files.temporary()
+        val query = this.compiler(config, redirected_compiler(file_name, true).arg(this.driver()))
+        if (module_name.empty()) discard query.arg("-include").arg(header)
+        // Body references to Jvav are unresolved until binding. Read the
+        // declaration AST, then require a clean compilation with callbacks.
+        discard query.arg("-Xclang").arg("-ast-dump=json").arg("-ferror-limit=0").arg("-fsyntax-only").arg("--").arg(source.path).run()
+        val ast = clang_reader(file.read_text(file_name), true).parse()
+        this.collect(ast, "", false, types, false)
+        this.collect(ast, "", false, types, true)
+    }
+
+    fun visible(t: string, types: mixed_types): bool {
+        val record = types.get(t)
+        if (!record.has_value) return mixed_scalar(t) || t == "void" || t == "string"
+        return record!!.jvav ? module_name.empty() : records.contains(t)
+    }
+
+    fun accepts(fn: mixed_function, types: mixed_types): bool {
+        if (!this.visible(fn.result, types)) return false
+        for (t in fn.inputs) if (!this.visible(t, types)) return false
+        return true
+    }
+
+    private fun translation(header: string, callbacks: string, body: string): string {
+        val text = source.text
+        val name = source.path
+        if (name.contains("\"") || name.contains("\n") || name.contains("\r") || name.contains("\\")) throw clang_error.query_failed
+        val out = code_writer(string_buffer())
+        if (!module_name.empty()) out.println(text.slice(0, body_start))
+        else out.print(header)
+        out.print(callbacks)
+        out.println("#line 1 \"", name, "\"")
+        out.println(text.slice(body_start, text.size()))
+        out.print(body)
+        return out.take()
+    }
+
+    fun text_binding(config: mut options, header: string, fn: mixed_function, symbol: string): string {
+        val probe = config.work_files.temporary(this.translation(header, "", cpp_text_probe(fn.name)))
+        val result = config.work_files.temporary()
+        val cmd = this.compiler(config, redirected_compiler(result, true).arg(this.driver()))
+        discard cmd.arg("-Xclang").arg("-ast-dump=json").arg("-Xclang").arg("-ast-dump-filter=__jvav_constant")
+        discard cmd.arg("-fsyntax-only").arg(probe).run()
+        val alias = clang_reader(file.read_text(result)).parse("TypeAliasDecl")
+        val literal = cpp_text_literal(alias.canonical)
+        val name = mixed_leaf(fn.name)
+        if (!literal.empty()) return "constexpr noexcept fun " + name + "(): string = " + literal + "\n"
+
+        // Keep physical line breaks in native storage, preserving embedded NULs.
+        val call = "::" + cpp_path(fn.name) + "()"
+        definitions.println("extern \"C\" const char* " + symbol + "(__SIZE_TYPE__* count) noexcept {")
+        definitions.println("    static constexpr auto storage = []() consteval {")
+        definitions.println("        constexpr auto size = " + call + ".size();")
+        definitions.println("        struct bytes { char data[size + 1]; };")
+        definitions.println("        bytes result{};")
+        definitions.println("        auto text = " + call + ";")
+        definitions.println("        for (__SIZE_TYPE__ i = 0; i < size; ++i) result.data[i] = text[i];")
+        definitions.println("        return result;")
+        definitions.println("    }();")
+        definitions.println("    *count = sizeof(storage.data) - 1;")
+        definitions.println("    return storage.data;")
+        definitions.println("}")
+        return "extern \"C\" fun " + symbol + "(count: usize*): view char8*\n" +
+            "noexcept fun " + name + "(): string { unsafe {\nvar count: usize = 0\nval data = " + symbol +
+            "(&count)\nreturn string(string_view(data, count))\n} }\n"
+    }
+
+    fun compile(config: mut options, header: string): bool {
+        val input = config.work_files.temporary(this.translation(header, declarations.take(), definitions.take()))
+        val cmd = this.compiler(config, command(this.driver()))
+        if (config.kind == output_kind.check) discard cmd.arg("-fsyntax-only")
+        else {
+            val obj = config.work_files.temporary()
+            discard cmd.arg("-c").arg("-o").arg(obj)
+            config.adapters.push_back(obj)
+        }
+        return cmd.arg(input).run().success
+    }
+}

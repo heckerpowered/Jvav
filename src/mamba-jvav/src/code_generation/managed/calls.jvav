@@ -1,0 +1,136 @@
+import std.collections
+import std.text
+
+fun vm_builder.call(id: usize, arguments: vector<usize>): usize {
+    if (id == usize.max_value) throw vm_error.unsupported
+    val target = this.module.methods[id]
+    target.called = true
+    val throws_error = target.output_error != usize.max_value
+    val error = throws_error ? this.array("int[]", 1) : usize.max_value
+    if (arguments.size() + (throws_error ? 1 : 0) != target.arity) throw vm_error.invalid_operand
+    for (arg in arguments) this.code.load(arg)
+    if (throws_error) this.code.load(error)
+    this.code.emit(vm_op.call, target.result, id)
+    val result = this.code.save(target.result)
+    if (throws_error) {
+        val failure = this.payload(error, "int")
+        val ok = this.code.label()
+        this.code.branch(failure, ok, false)
+        this.raise(failure)
+        this.code.mark(ok)
+    }
+    return result
+}
+
+fun vm_builder.direct(node: expression, args: vector<expression>, t: string, receiver: expression? = null): usize {
+    if (node.binding == reference_kind.variant) return this.variant(node, args, t)
+    if (this.wasm && node.binding == reference_kind.slice_value) return this.slice_record(this.evaluate(args[0]), t)
+    if (this.wasm && node.binding == reference_kind.constructor) return this.construct(node, args, t)
+    if (node.binding == reference_kind.intrinsic) {
+        if (node.text == "array_allocate") return this.allocate(t, this.convert(this.evaluate(args[0]), args[0].result_type, "int"))
+        if (node.text == "distinct_value") return this.evaluate(args[0])
+        if (!this.wasm && (node.text == "assume" || node.text == "fastfail")) throw vm_error.native_storage
+        if (node.text == "assume") return usize.max_value
+        if (node.text == "fastfail") {
+            this.code.emit(vm_op.trap)
+            return usize.max_value
+        }
+        if (this.wasm) return this.wasm_intrinsic(node, receiver, args, t)
+        throw vm_error.unsupported
+    }
+    if (node.binding != reference_kind.function_call) throw vm_error.unsupported
+    val target = this.program.functions[node.symbol]
+    val fn = target.declaration
+    val operands = vector<usize>()
+    if (fn.has_receiver && !fn.constructor) {
+        val self = receiver.has_value ? this.evaluate(receiver!!) : this.code.receiver
+        if (self == usize.max_value) throw vm_error.unsupported
+        operands.push_back(self)
+    }
+    val depth = this.owners.size()
+    val values = vector<usize>()
+    for (arg in args) {
+        if (!target.template_origin.has_value && !fn.linkage.starts_with(".specialization.")) this.check_function_value(arg)
+        if (arg.pass_address) {
+            if (!this.wasm) throw vm_error.unsupported
+            values.push_back(this.reference(arg))
+        } else {
+            values.push_back(this.wasm && node.owned_argument(fn, values.size()) ? this.pending_argument(arg) : this.evaluate(arg))
+        }
+    }
+    val previous = this.defaults
+    val caller = this.code.receiver
+    if (fn.has_receiver && !fn.constructor) this.code.receiver = operands[0]
+    val formals = vector<usize>()
+    this.defaults = formals
+    for (var i: usize = 0; i < node.arguments_in_order.size(); i += 1) {
+        val pos = node.arguments_in_order[i]
+        val value = pos < values.size() ? values[pos] : this.evaluate(target.defaults[i]!!)
+        formals.push_back(value)
+        if (!target.declaration.parameters[i].requires_constant) operands.push_back(value)
+    }
+    if (node.call_checks.has_value) {
+        for (check in node.call_checks!!) this.require_value(this.evaluate(check.condition), check.code)
+    }
+    this.defaults = previous
+    this.code.receiver = caller
+    this.hand_off(depth)
+    if (this.wasm && fn.virtual_method && !node.direct_call) return this.virtual_call(target, operands, node.yields_address ? "@address" : t)
+    return this.call(this.module.indices[node.symbol], operands)
+}
+
+// Only the generated helpers see this environment. Each captured value
+// keeps its own array type, including nested closures and floating values.
+fun vm_builder.closure(id: usize): usize {
+    val target = this.program.functions[id]
+    val env = this.array("@object[]", target.captures.size() + 1)
+    val tag = this.boxed("int[]", this.number("int", id))
+    this.put(env, this.number("int", 0), tag, "@object")
+    for (var i: usize = 0; i < target.captures.size(); i += 1) {
+        val capture = target.captures[i]
+        val source = this.slot(capture.source_slot)
+        val value = this.wasm && target.declaration.borrowed_closure ? this.local_address(source) : source
+        val box = this.boxed(capture.value_type + "[]", value)
+        this.put(env, this.number("int", i + 1), box, "@object")
+    }
+    return env
+}
+
+private fun vm_builder.vm_callable(target: function_symbol, signature: callable_signature): bool {
+    val fn = target.declaration
+    if (!target.addressed && !fn.lambda) return false
+    if (fn.has_receiver != !signature.receiver.empty() || (fn.has_receiver && fn.owner != signature.receiver)) return false
+    if (fn.parameters.size() != signature.inputs.size() || !this.program.subtype(vm_storage(target.result_type), vm_storage(signature.result))) return false
+    for (var i: usize = 0; i < signature.inputs.size(); i += 1) {
+        if (!this.program.subtype(vm_storage(signature.inputs[i]), vm_storage(target.locals[i].value_type))) return false
+    }
+    return true
+}
+
+fun vm_builder.invoke(callee: expression, args: vector<expression>, t: string): usize {
+    val signature = this.program.signature(callee.result_type)
+    val env = this.evaluate(callee)
+    val values = vector<usize>()
+    for (arg in args) {
+        if (this.wasm && arg.pass_address) values.push_back(this.reference(arg))
+        else values.push_back(this.evaluate(arg))
+    }
+    val id = this.payload(this.unary(vm_op.cast_array, "int[]", this.payload(env, "@object")), "int")
+    val result = this.code.local(t)
+    val done = this.code.label()
+    for (var i: usize = 0; i < this.program.functions.size(); i += 1) {
+        val target = this.program.functions[i]
+        if (this.module.indices[i] == usize.max_value || !this.vm_callable(target, signature)) continue
+        val next = this.code.label()
+        this.code.branch(this.binary(token_kind.bang_equals, "int", id, this.number("int", i)), next)
+        val operands = vector<usize>()
+        if (target.declaration.lambda) operands.push_back(env)
+        for (value in values) operands.push_back(value)
+        this.code.copy(result, this.call(this.module.indices[i], operands))
+        this.code.jump(done)
+        this.code.mark(next)
+    }
+    this.code.emit(vm_op.trap)
+    this.code.mark(done)
+    return result
+}

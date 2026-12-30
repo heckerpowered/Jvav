@@ -1,0 +1,89 @@
+import std.collections
+import std.text
+import std.text.ascii
+
+fun vm_integer(spelling: string, bits: usize): usize {
+    val negative = spelling.starts_with("-")
+    var at: usize = negative || spelling.starts_with("+") ? 1 : 0
+    val text = spelling.slice(at, spelling.size())
+    var base: usize = 10
+    if (text.starts_with("0x") || text.starts_with("0X")) base = 16
+    if (text.starts_with("0o") || text.starts_with("0O")) base = 8
+    if (text.starts_with("0b") || text.starts_with("0B")) base = 2
+    if (base != 10) at += 2
+    if (at >= spelling.size()) throw vm_error.invalid_operand
+    var value: usize = 0
+    for (var i = at; i < spelling.size(); i += 1) {
+        val digit = hex_value(spelling[i] as int) as usize
+        if (digit >= base || value > (usize.max_value - digit) / base) throw vm_error.invalid_operand
+        value = value * base + digit
+    }
+    val sign = (1 as usize) << (bits - 1)
+    if (negative) {
+        if (value > sign) throw vm_error.invalid_operand
+        return 0 - value
+    }
+    if (value < sign) return value
+    if (base == 10 || value - sign >= sign) throw vm_error.invalid_operand
+    return value - sign - sign
+}
+
+fun vm_real(value: string, single: bool): usize {
+    val negative = value.starts_with("-")
+    val first: usize = negative || value.starts_with("+") ? 1 : 0
+    val literal = decimal_literal()
+    literal.read(string(value.slice(first, value.size())))
+    val repr = binary_float(single)
+    val bits = literal.encode(repr.fraction_bits, repr.bias)
+    if (!bits.has_value) throw vm_error.invalid_operand
+    return negative ? bits!! | repr.sign : bits!!
+}
+
+fun vm_string_literal(value: string): string {
+    val raw = value.starts_with("r\"")
+    if ((!raw && !value.starts_with("\"")) || !value.ends_with("\"")) throw vm_error.invalid_operand
+    val decoded = decode_string(value, raw ? 2 : 1)
+    if (!decoded.has_value) throw vm_error.invalid_operand
+    return decoded!!
+}
+
+fun vm_metadata_type(value: string, jvm: bool): string {
+    var end = value.size()
+    while (end >= 2 && value[end - 2] == '[' && value[end - 1] == ']') end -= 2
+    if (value.size() - end > 510) throw vm_error.invalid_operand
+    var name = string(value.slice(0, end))
+    if (!jvm && name == "System.Single") name = "float"
+    else if (!jvm && name == "System.IntPtr") name = "@native"
+    else if (name == "char") name = "char8"
+    else if (name == "int32") name = "int"
+    else if (name != "string" && name != "bool" && !numeric_type(name)) throw vm_error.invalid_operand
+    if (integer_bits(name) > 64) throw vm_error.invalid_operand
+    return name + string(value.slice(end, value.size()))
+}
+
+fun vm_opcode(value: string): usize {
+    var n: usize = 0
+    for (var i: usize = 0; i < value.size(); i += 1) n = 16 * n + hex_value(value[i] as int) as usize
+    return n
+}
+
+class vm_instruction(val source: bytecode_operation) {
+    val args = source.operands
+    val name = source.mnemonic
+    val row = source.description
+    val opcode = name == "label" ? 0 : vm_opcode(row[1])
+    val targets = vector<usize>()
+    val keys = vector<usize>()
+    mut var index: usize = 0
+    mut var extra: usize = 0
+    mut var t = ""
+    mut var word = ""
+    mut var scratch = false
+    mut var low: usize = usize.max_value
+    mut var high: usize = usize.max_value
+    mut var logical: usize = usize.max_value
+
+    fun arity(count: usize) {
+        if (args.size() != count) throw vm_error.invalid_operand
+    }
+}

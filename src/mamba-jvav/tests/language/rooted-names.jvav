@@ -1,0 +1,12 @@
+fun twice(x: int): int = x * 2
+fun run(twice: int): int = ::twice(twice)
+
+class Scope {
+    fun twice(x: int): int = 1
+    fun invoke(): int = ::twice(7)
+}
+
+fun main(): int {
+    val twice: (int) -> int = ::twice
+    return run(7) + Scope().invoke() + twice(::std.math.gcd(21, 14) as int)
+}

@@ -1,0 +1,11 @@
+struct Token(val id: int)
+extern "C" fun get(ref item: Token): ref Token ensures result from item
+fun bad(): int {
+    val token = Token(42)
+    unsafe {
+        ref r = get(ref token)
+        val moved = move token
+        return r.id
+    }
+}
+fun main(): int = 42

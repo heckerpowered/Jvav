@@ -1,0 +1,3 @@
+fun limit(a: int): int = a
+fun f(x: int): int ensures result == limit(x) = x
+fun main(): int = 42

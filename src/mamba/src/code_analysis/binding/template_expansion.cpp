@@ -384,12 +384,7 @@ namespace mamba::detail {
         }
         // The generated bodies participate in whole-program analyses, but
         // are never candidates during source name lookup.
-        for (const auto& file : context.files) {
-            for (std::size_t i = 0; i < file.symbols.size(); ++i) {
-                const auto& symbol = file.symbols[i];
-                const auto* fn = std::get_if<function_symbol>(&symbol.value);
-                if (fn && fn->default_inputs) context.functions.emplace(symbol.name, symbol_id{ file.scope.file_index, i });
-            }
-        }
+        for (const auto& file : context.files)
+            for (const auto id : file.default_evaluators) context.functions.try_emplace(context[id].name, id);
     }
 }

@@ -118,11 +118,19 @@ fun machine_function.emit_statement(node: statement) {
             this.release_temps(temps, true)
             return
         }
-        val value = node.alias ? this.reference(form.initializer) : this.acquire(form.initializer, this.emit_expression(form.initializer))
+        val data = node.global_slot.has_value ? this.program.globals[node.global_slot!!].symbol_data() : null
+        if (data.has_value && data!!.initialized) return
+        val initializer = this.program.storage_initializer(this.symbol, node, form.initializer)
+        val value = node.alias ? this.reference(initializer) : this.acquire(initializer, this.emit_expression(initializer))
         if (!node.alias && !node.global_slot.has_value && this.program.managed(form.initializer.result_type)) {
             this.lifetime.locals.push_back(node.local_slot)
         }
-        if (node.global_slot.has_value) this.out.println("store @.binding.", node.global_slot!!, " ", value)
+        if (data.has_value) {
+            val place = format("@.binding.", node.global_slot!!)
+            if (data!!.fixed) this.store_array(place, form.initializer.result_type, value)
+            else if (this.program.native_record(data!!.element) || integer_bits(data!!.element) > 64) this.write_bytes(place, 0, data!!.element, value)
+            else this.out.println("store ", place, " ", value, " 0 ", data!!.width * 8)
+        } else if (node.global_slot.has_value) this.out.println("store @.binding.", node.global_slot!!, " ", value)
         else this.store(node.local_slot, value)
     } else if (form is statement_form.evaluate) {
         discard this.emit_expression(form.value)
@@ -203,7 +211,7 @@ private fun machine_function.emit_iteration(node: statement, collection: express
         address = this.scaled_address(data, i, element)
     } else address = this.op("call", format(".rt.at ", base, " ", i))
     val inline_value = this.program.inline_element(t, element) || integer_bits(element) > 64
-    this.store(slot, node.alias || inline_value ? address : this.op("load", address + element_access(t)))
+    this.store(slot, node.alias || inline_value ? address : this.op("load", address + this.program.element_access(t)))
     val depth = this.lifetime.locals.size()
     if (node.moving) {
         this.out.println("store ", drain, " ", this.op("add", i + " 1"), " 8")

@@ -14,8 +14,8 @@ class storage_layout(var bytes: usize, var alignment: usize) {
     }
 }
 
-// A record made of scalar fields can use the same bytes for member access,
-// a raw pointer and an atomic view. Other records contain indirect slots.
+// A record with trivial field storage uses the same offsets for member
+// access, native pointers and atomic views. Resolve children before parents.
 fun compilation.scalar_layout(record: record_symbol): storage_layout? {
     if (record.declaration.kind != record_kind.structure || record.polymorphic || !record.parent.empty() ||
         !record.payload_owner.empty() || record.fields.empty()) return null
@@ -26,14 +26,17 @@ fun compilation.scalar_layout(record: record_symbol): storage_layout? {
             if (record.destructor.has_value || record.copy_constructor.has_value || record.move_constructor.has_value) return null
             t = array_element(t)
         }
-        if (pointer_type(t) || callable(t) || t == "bool" || floating_type(t) || (integer_type(t) && integer_bits(t) <= 64)) continue
+        if (pointer_type(t) || (callable(t) && this.signature(t).native) || t == "bool" || floating_type(t) || (integer_type(t) && integer_bits(t) <= 64)) continue
         val other = this.record(t)
-        if (!other.has_value || other!!.declaration.kind != record_kind.enumeration || other!!.has_payload) return null
+        if (other.has_value && other!!.declaration.kind == record_kind.enumeration && !other!!.has_payload) continue
+        if (record.destructor.has_value || record.copy_constructor.has_value || record.move_constructor.has_value || !this.native_record(t)) return null
     }
     val result = this.layout(record.name)
     if (result.offsets.size() != record.fields.size()) return null
     return result
 }
+
+fun compilation.embedded_record(owner: string, t: string): bool = !owner.empty() && this.native_record(owner) && this.native_record(t)
 
 fun compilation.embedded_array(owner: string, t: string): bool =
     array_type(t) && !t.ends_with("[]") && this.native_record(owner)
@@ -46,9 +49,15 @@ fun compilation.native_record(t: string): bool {
         !record!!.copy_constructor.has_value && !record!!.move_constructor.has_value
 }
 
+fun compilation.slot_bytes(t: string): usize {
+    val record = this.record(underlying(t))
+    if (record.has_value && record!!.declaration.kind == record_kind.enumeration && !record!!.has_payload) return 4
+    return storage_bytes(t)
+}
+
 fun compilation.memory_stride(t: string): usize {
     if (this.native_record(t)) return this.record(t)!!.native_layout!!.bytes
-    return storage_bytes(t)
+    return this.slot_bytes(t)
 }
 
 fun compilation.inline_element(collection: string, t: string): bool {
@@ -150,14 +159,19 @@ fun binder.queried_type(syntax: type_syntax?, operand: expression?): string {
         val name = this.fn.spelling(value.anchor)
         if (!this.lookup(name).has_value && !this.program.global_names.contains(name + "@" + this.fn.source.path)) {
             if (name == "object") return "object"
+            val key = this.program.type_name(this.fn.source, name)
+            if (this.program.alias_names.contains(key)) return this.program.type_key(this.fn.source, value.anchor, value.type_arguments)
             val t = this.static_receiver(value)
             if (!t.empty()) return t
         }
     }
     val outer = this.effects
+    val inactive = this.inactive
+    this.inactive = true
     this.effects = error_effect()
     val t = this.bind_expression(value)
     this.effects = outer
+    this.inactive = inactive
     return t
 }
 
@@ -178,6 +192,7 @@ private fun binder.query_errors(node: expression, operand: expression): string {
 
 fun binder.query(node: expression, syntax: type_syntax?, operand: expression?, path: vector<token>): string {
     if (node.anchor.kind == token_kind.noexcept_keyword && operand.has_value) return this.query_errors(node, operand!!)
+    if (!this.probing) this.symbol.uses_layout_query = true
     var t = this.queried_type(syntax, operand)
     if (t == "<error>") return t
     val name = this.fn.spelling(node.anchor)
@@ -192,7 +207,19 @@ fun binder.query(node: expression, syntax: type_syntax?, operand: expression?, p
         this.report(node.anchor, "type '" + t + "' has no finite storage layout")
         return "<error>"
     }
-    if (name == "sizeof") node.constant = layout.bytes
+    if (name == "sizeof") {
+        node.constant = layout.bytes
+        // Nontrivial records use an indirect element slot. The backing
+        // allocator must have room for it even when the payload is smaller.
+        if (layout.bytes < 8 && !this.fn.allocator_operation().empty()) {
+            val record = this.program.record(t)
+            if (record.has_value && !this.program.scalar_layout(record!!).has_value ||
+                record.has_value && (record!!.destructor.has_value || record!!.copy_constructor.has_value || record!!.move_constructor.has_value)) {
+                val slot = this.program.slot_bytes(t)
+                if (slot > layout.bytes) node.constant = slot
+            }
+        }
+    }
     else if (name == "alignof") node.constant = layout.alignment
     else for (part in path) {
         val key = this.fn.spelling(part)

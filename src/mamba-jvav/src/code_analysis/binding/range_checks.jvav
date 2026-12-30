@@ -1,0 +1,43 @@
+// Only the failing paths of a checked conversion contribute an exception.
+// Keep the edge in its original try region while proof is still pending.
+class integer_check(val target: string, val source: string) {
+    val errors = error_effect()
+    mut var lower = false
+    mut var upper = false
+
+    fun plan(input: proof_value): bool {
+        val domain = proof_domain(target)
+        if (input.high.compare(domain.low) < 0 || input.low.compare(domain.high) > 0) return false
+        lower = input.low.compare(domain.low) < 0
+        upper = input.high.compare(domain.high) > 0
+        if (lower || upper) discard errors.add(library_error_code("check_failure")!!)
+        return true
+    }
+}
+
+fun binder.require_range(node: expression, expected: string, checked: bool, update: token? = null) {
+    val site = update ?: node.anchor
+    val message = "cannot prove that the value belongs to the integer range"
+    val form = node.form
+    val forced = form is expression_form.attempt_value && form.handlers.empty() && !node.checked
+    var guard: integer_check? = null
+    if (node.checked_call || checked || forced) {
+        val check = integer_check(expected, update.has_value ? range_base(expected) : node.result_type)
+        guard = check
+        if (form is expression_form.attempt_value && forced) form.body.range_guard = check
+        else {
+            node.range_guard = check
+            this.call_errors(check.errors)
+        }
+    }
+    if (this.checking_body && !this.probing && !this.inactive) {
+        this.obligations = proof_goal(site, message, null, this.obligations, expected, guard)
+        return
+    }
+    // Initializers and unevaluated queries have no enclosing function body
+    // to revisit. Evaluate their independent input in an empty proof state.
+    val state = proof_state(proof_execution(proof_query(this.program, null), this.symbol, 0))
+    val value = state.evaluate(node)
+    if (proof_domain(expected).contains(value)) return
+    if (!guard.has_value || !guard!!.plan(value)) this.report(site, message)
+}

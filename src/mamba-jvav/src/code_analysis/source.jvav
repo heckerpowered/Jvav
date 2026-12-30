@@ -10,19 +10,28 @@ class source_file(val path: string, val text: string) {
     var runtime_dependency = false
     var default_hash_site: source_span? = null
     val import_sites = vector<source_span>()
+    // Rooted name lookup can load a module without importing its short names.
+    val rooted_modules = vector<string>()
+    val rooted_sites = vector<source_span>()
 
     fun qualify(name: string): string = scope.empty() ? name : scope + "." + name
 
     val imports = vector<string>()
     val c_headers = vector<string>()
+    val header_names = vector<string>()
+    val cpp_headers = vector<string>()
+    val objc_headers = vector<string>()
+    val header_arities = hash_map<string, usize>()
+    var generated_binding = false
+    val checked_prototypes = vector<string>()
     val libraries = vector<string>()
     val line_starts = vector<usize>()
     val diagnostics = vector<diagnostic>()
     val warnings = vector<diagnostic>()
 
-    fun warn(span: source_span, message: string) {
-        if (span.length == 0) return
-        for (issue in warnings) if (issue.span.offset == span.offset && issue.message == message) return
+    fun warn(span: source_span, message: string, repeated: bool = false) {
+        if (library_module || runtime_dependency || span.length == 0) return
+        if (!repeated) for (issue in warnings) if (issue.span.offset == span.offset && issue.message == message) return
         warnings.push_back(diagnostic(span, message))
     }
 

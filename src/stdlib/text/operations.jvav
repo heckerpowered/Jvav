@@ -9,8 +9,54 @@ import std.detail.string_storage
 
 enum text_error { empty_separator }
 
+// Set the high bit of each non-space byte. Clear the original
+// high bits before adding so no carry can enter the next byte.
+// The constants set bit 7 for values >= 9 and >= 14 respectively.
+private inline noalloc fun non_space_mask(bytes: span<view byte>, offset: usize): uint64 {
+    val word = unsafe read_unaligned<uint64>(bytes.subspan(offset, 8).data)
+    val low: uint64 = 0x7f7f7f7f7f7f7f7f
+    val ascii = word & low
+    val control = (ascii + 0x7777777777777777) & ~(ascii + 0x7272727272727272)
+    val space = ~((ascii ^ 0x2020202020202020) + low)
+    val mask = (~(control | space) | word) & ~low
+    val order: uint16[1] = { 1 }
+    val little = unsafe *(&order[0] as view void* as view byte*) != 0
+    return little ? mask : byteswap(mask)
+}
+
+// The last load can overlap the previous word. Its repeated bytes
+// were already found to be spaces. A zero mask counts as eight spaces.
+private noalloc fun trim_front(bytes: span<view byte>): usize {
+    var first: usize = 0
+    val last = bytes.length - 8
+    while (first < last) {
+        val mask = non_space_mask(bytes, first)
+        if (mask != 0) return first + (count_trailing_zeros(mask) >> 3) as usize
+        first += 8
+    }
+    val mask = non_space_mask(bytes, last)
+    return last + (count_trailing_zeros(mask) >> 3) as usize
+}
+
+private noalloc fun trim_back(bytes: span<view byte>): usize {
+    var end = bytes.length
+    while (end > 8) {
+        val mask = non_space_mask(bytes, end - 8)
+        if (mask != 0) return end - (count_leading_zeros(mask) >> 3) as usize
+        end -= 8
+    }
+    return 8 - (count_leading_zeros(non_space_mask(bytes, 0)) >> 3) as usize
+}
+
 /** Removes leading and trailing ASCII whitespace without copying. */
-noalloc fun trim_view(text: string_view): string_view {
+inline noalloc fun trim_view(text: string_view): string_view {
+    if (text.empty() || (text[0] > 32 && text[text.size() - 1] > 32)) return text
+    if (text.size() >= 8) {
+        val bytes = text.as_bytes()
+        val first = trim_front(bytes)
+        if (first == bytes.length) return text.slice(first, first)
+        return text.slice(first, trim_back(bytes))
+    }
     var first: usize = 0
     var end = text.size()
     while (first < text.size() && is_space(text[first])) first += 1

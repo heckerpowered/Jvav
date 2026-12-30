@@ -1,0 +1,145 @@
+import std.collections
+import std.text
+
+class vm_builder(val module: vm_module, val code: vm_method, val symbol: function_symbol) {
+    val program = module.program
+    val wasm = module.target == "wasm"
+    val breaks = vector<usize>()
+    val continues = vector<usize>()
+    val loop_depths = vector<usize>()
+    val owners = vector<usize>()
+    val initialized = vector<usize>()
+    mut var partial: record_symbol? = null
+    mut var handler_depth: usize = 0
+    mut var defaults: vector<usize>? = null
+    mut var handler: usize = usize.max_value
+    mut var exception_slot: usize = usize.max_value
+
+    fun slot(id: usize): usize {
+        if (id >= code.slots.size() || code.slots[id] == usize.max_value) throw vm_error.invalid_operand
+        return code.slots[id]
+    }
+
+    fun number(t: string, n: usize): usize {
+        if (wasm && integer_bits(underlying(t)) > 64) return this.wide_constant(t, n)
+        code.emit(vm_op.number, t, n)
+        return code.save(t)
+    }
+
+    fun text(value: string): usize {
+        code.emit(vm_op.text, "string", 0, value)
+        return code.save("string")
+    }
+
+    fun zero(t: string): usize {
+        if (t == "void" || t == "never") return usize.max_value
+        if (optional_type(t)) return this.array(t, 0)
+        if (vm_reference(t)) {
+            code.emit(vm_op.null_value, t)
+            return code.save(t)
+        }
+        return this.number(t, 0)
+    }
+
+    fun allocate(t: string, length: usize): usize {
+        code.load(length)
+        code.emit(vm_op.new_array, vm_element(t))
+        return code.save(t)
+    }
+
+    fun array(t: string, size: usize): usize {
+        code.emit(vm_op.number, "int", size)
+        code.emit(vm_op.new_array, vm_element(t))
+        return code.save(t)
+    }
+
+    fun length(input: usize): usize {
+        code.load(input)
+        code.emit(vm_op.length, code.types[input])
+        return code.save("int")
+    }
+
+    fun element(input: usize, index: usize, t: string): usize {
+        code.load(input)
+        code.load(index)
+        code.emit(vm_op.element, t)
+        return code.save(t)
+    }
+
+    fun put(input: usize, index: usize, value: usize, t: string) {
+        code.load(input)
+        code.load(index)
+        code.load(value)
+        code.emit(vm_op.put_element, t)
+    }
+
+    fun boxed(t: string, value: usize): usize {
+        val box = this.array(t, 1)
+        this.put(box, this.number("int", 0), value, vm_element(t))
+        return box
+    }
+
+    fun payload(input: usize, t: string): usize = this.element(input, this.number("int", 0), t)
+
+    fun unary(op: vm_op, t: string, input: usize): usize {
+        code.load(input)
+        code.emit(op, t)
+        return code.save(t)
+    }
+
+    fun binary(op: token_kind, t: string, left: usize, right: usize): usize {
+        if (left == usize.max_value || right == usize.max_value) return usize.max_value
+        if (wasm && integer_bits(underlying(t)) > 64) return this.wide_binary(op, underlying(t), left, right)
+        var operand = right
+        if (op == token_kind.shift_left || op == token_kind.shift_right) operand = this.shift_count(right, integer_bits(t))
+        code.load(left)
+        code.load(operand)
+        code.emit(vm_op.binary, t, 0, code.types[operand], op)
+        return code.save(integer_comparison(op) ? "bool" : t)
+    }
+
+    fun convert(value: usize, source: string, target: string): usize {
+        if (value == usize.max_value || source == target || target == "void") return value
+        if (wasm && pointer_type(target) && integer_bits(source) > 32) return this.index_word(value)
+        if (optional_type(target)) {
+            if (source == "null") return this.zero(target)
+            return this.boxed(target, this.convert(value, source, optional_element(target)))
+        }
+        if (vm_reference(source) || vm_reference(target)) return value
+        if (wasm && (integer_bits(underlying(source)) > 64 || integer_bits(underlying(target)) > 64)) return this.wide_cast(value, underlying(source), underlying(target))
+        if (floating_type(source) && integer_type(target)) return this.clamp(value, source, target)
+        return this.cast(value, source, target)
+    }
+
+    fun lower() {
+        if (code.output_error != usize.max_value) this.put(code.output_error, this.number("int", 0), this.number("int", 0), "int")
+        for (var i: usize = 0; i < symbol.captures.size(); i += 1) {
+            val item = symbol.captures[i]
+            val box = this.element(0, this.number("int", i + 1), "@object")
+            val payload = this.unary(vm_op.cast_array, item.value_type + "[]", box)
+            code.copy(this.slot(item.local_slot), this.payload(payload, item.value_type))
+        }
+        if (wasm && !code.primary) {
+            for (var i: usize = 0; i < symbol.declaration.parameters.size(); i += 1) {
+                val param = symbol.declaration.parameters[i]
+                if (!param.requires_constant && param.owns_argument()) this.own(this.slot(i))
+            }
+        }
+        if (wasm && (code.primary || symbol.declaration.constructor)) this.initialize_record()
+        if (!code.primary) this.statement_body(symbol.declaration.body)
+        if (!code.steps.empty()) {
+            val last = code.steps[code.steps.size() - 1]
+            if (last.kind == vm_op.ret || last.kind == vm_op.trap || last.kind == vm_op.jump) return
+            if (last.raw.has_value) {
+                var item = last.raw!!
+                while (item.next.has_value) item = item.next!!
+                if (item.terminates()) return
+            }
+        }
+        this.destroy_locals(0)
+        if (code.primary || symbol.declaration.constructor) code.finish(code.receiver)
+        else if (code.result == "void") code.finish()
+        else if (symbol.implicit_zero_return()) code.finish(this.zero(code.result))
+        else code.emit(vm_op.trap)
+    }
+}

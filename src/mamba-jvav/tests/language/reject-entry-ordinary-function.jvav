@@ -1,0 +1,2 @@
+fun ordinary(): int = 1
+fun main(): int = __entry_address(ordinary()) as int

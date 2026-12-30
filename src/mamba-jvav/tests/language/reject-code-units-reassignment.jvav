@@ -1,0 +1,6 @@
+fun main(): int {
+    var text = "old"
+    val units = text.code_units()
+    text = "new"
+    return units.size() as int
+}

@@ -1,0 +1,19 @@
+import std.collections
+
+enum event { stop, data(int), shift(x: int, y: int) }
+
+fun main(): int {
+    val events = vector<event>()
+    events.push_back(event.stop)
+    events.push_back(event.data(18))
+    events.push_back(event.shift(3, 4))
+    var total = 0
+    val it = 6
+    for match (event.data if it > 10 in events) {
+        for match (val event.shift(x, _) if x == 3 in events) total += it
+    }
+    for match (val event.shift(x, y) if x < y in events) total += x * y
+    for match (it in 0..<8) total += it
+    for match (0, 1..3 if it > 0 in 0..6) total += it
+    return total
+}

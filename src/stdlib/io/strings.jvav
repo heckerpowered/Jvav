@@ -211,6 +211,24 @@ inline fun format<integer_format>(item: integer_format): string {
     return result
 }
 
+// Only for format's fresh, disjoint storage. False leaves the output
+// unchanged so that the original printer can handle the value once.
+unsafe forceinline fun __format_text<T>(output: string_output*, item: view T): bool
+    unsafe requires __exclusive(output) {
+    if constexpr (typeof(T) == typeof(string) || typeof(T) == typeof(string_view)) {
+        unsafe {
+            val size = item.size()
+            if (output.used > output.capacity || size > output.capacity - output.used) fastfail()
+            if (size != 0) {
+                val dst = span<byte>(output.data, output.capacity).subspan(output.used, size)
+                copy_string_fragment(dst.data, item.as_bytes().data, size)
+                output.used += size
+            }
+        }
+        return true
+    } else return false
+}
+
 inline fun format<T...>(items: view T...): string {
     val count = required_bytes(false, items...)
     if (count == 0) return ""
@@ -219,7 +237,10 @@ inline fun format<T...>(items: view T...): string {
         unsafe {
             val data = allocate_string_storage(count, &text)
             var output = string_output(data, count, 0)
-            if (!print_buffered(&output, false, items...) || output.used != count) fastfail()
+            for (item in items) {
+                if (!__format_text(&output, item) && !print_value_nolock(&output, item)) fastfail()
+            }
+            if (output.used != count) fastfail()
             if (!valid_string_fragment(span<view byte>(data, count))) fastfail()
         }
         return text

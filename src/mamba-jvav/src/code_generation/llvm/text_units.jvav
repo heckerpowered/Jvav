@@ -9,7 +9,7 @@ fun llvm_module.wide_constant(text: string, t: string): string {
     this.wide_strings[key] = id
     val code = this.program.llvm_type(sequence_element(t))
     val units = decode_units(text, t).units
-    this.globals.print("@jv.units.", id, " = private constant [", units.size(), " x ", code, "] [")
+    this.globals.print("@jv.units.", id, " = private constant [", units.size(), " x " + code + "] [")
     for (var i: usize = 0; i < units.size(); i += 1) {
         if (i != 0) this.globals.print(", ")
         this.globals.print(code, " ", units[i])

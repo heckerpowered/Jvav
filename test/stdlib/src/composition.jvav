@@ -14,6 +14,20 @@ import std.memory.allocator
 struct reading(val value: int, val source: string = "local")
 
 [test]
+fun plain_format_keeps_styled_text_alive_and_omits_terminal_codes() {
+    var name = format("一", 42, "\0二")
+    val saved = format(name.red.bold)
+    val line = format("[", name.rgb(8, 64, 255), "]=", hex(255).cyan, '\n')
+    name = ""
+    assert_equals("一42\0二", saved)
+    assert_equals("[一42\0二]=ff\n", line)
+    assert_equals("", format("".bold, "".red))
+    val buffer = string_buffer()
+    assert_true(buffer.print(saved.green, " ", saved.white.bold))
+    assert_equals("一42\0二 一42\0二", buffer.take())
+}
+
+[test]
 fun structured_log_to_memory() {
     val output = string_buffer()
     val sink = logger("reader", output) { this.print(name, " ") }

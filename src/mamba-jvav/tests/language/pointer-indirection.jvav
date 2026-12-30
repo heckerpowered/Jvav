@@ -1,0 +1,8 @@
+fun main(): int {
+    var a = 1
+    var b = 42
+    var p = &a
+    val q = &p
+    *q = &b
+    return **q
+}

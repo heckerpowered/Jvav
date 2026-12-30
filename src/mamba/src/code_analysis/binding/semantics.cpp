@@ -2539,13 +2539,15 @@ namespace mamba::detail {
                         }
                     }
                     for (const auto& handler : attempt->handlers) {
-                        if (handler.pattern) {
-                            const auto& pattern = expression(*handler.pattern);
+                        handler.for_each_pattern([&](auto member) {
+                            if (!member) return;
+                            const auto& pattern = expression(*member);
                             if (pattern.type != error && !(handler.binding && pattern.type == exception_type) && (!is_enum_type(pattern.type) ||
                                 (!handler.binding && !std::holds_alternative<std::int32_t>(pattern.constant)))) {
-                                report(*handler.pattern, language(msg::exception_type), source_problem::exception_type);
+                                report(*member, language(msg::exception_type), source_problem::exception_type);
                             }
-                        }
+                        });
+                        if (handler.guard) require_type(*handler.guard, boolean, msg::match_guard);
                         if (!statement) require_type(handler.body, type, msg::try_result);
                     }
                     if (statement) return std::nullopt;
@@ -5911,6 +5913,12 @@ namespace mamba::detail {
                     return { target, lvalue, {}, bound_operator{ unary.operation, operand.type, target } };
                 }
                 if (unary.interval) return bind_interval(unary, operand);
+                if (unary.case_projection && unary.operation == token_kind::unwrap) {
+                    // The successful arm already tested this saved optional.
+                    if (is_optional(operand.type)) return unwrap(operand, false);
+                    if (operand.type != error) report_invalid_operator(unary.operator_span, operand.type);
+                    return {};
+                }
                 if (unary.case_projection) {
                     const auto type = case_type(operand.type, unary.operator_span.text(source));
                     if (type == error) return {};

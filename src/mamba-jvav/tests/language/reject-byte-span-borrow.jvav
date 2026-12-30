@@ -1,0 +1,5 @@
+import std.memory
+
+fun observe(data: view span<byte>) {}
+fun bad(data: span<uint8>) { var part = data; observe(part) }
+fun main(): int = 42

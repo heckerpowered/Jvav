@@ -1,0 +1,3 @@
+struct Pair<T, U>(val left: T, val right: U)
+fun pass<C<class T, class U>>(): int = 42
+fun main(): int = pass<Pair>()

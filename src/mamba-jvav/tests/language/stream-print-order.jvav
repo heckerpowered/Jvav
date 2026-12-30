@@ -1,0 +1,12 @@
+import std.format.integer
+import std.io
+import std.system
+
+fun main(): int {
+    if (print(stdin(), "read only")) return 1
+    if (!println(u"你好 ", U"🌏 ", hex(65535), " ", -1 as uint64)) return 2
+    if (!print("pending")) return 3
+    if (!println(stderr(), "errors ", -128 as int8)) return 4
+    if (!flush(stdout())) return 5
+    return 42
+}

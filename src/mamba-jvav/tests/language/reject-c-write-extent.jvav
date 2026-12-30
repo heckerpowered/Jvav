@@ -1,0 +1,6 @@
+import C "unistd.h"
+fun main(): int {
+    var bytes: uint8[4] = {}
+    discard write(1, &bytes[1], 4)
+    return 42
+}

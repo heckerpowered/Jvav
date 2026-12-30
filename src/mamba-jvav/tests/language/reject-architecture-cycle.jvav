@@ -1,0 +1,4 @@
+architecture a : b {}
+architecture b : a {}
+
+fun main(): int = 42

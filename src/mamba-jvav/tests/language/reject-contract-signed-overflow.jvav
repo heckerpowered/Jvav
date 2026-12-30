@@ -1,0 +1,2 @@
+fun sum(x: int, y: int): int64 ensures result >= 0 = x as int64 * x + y as int64 * y
+fun main(): int = 42

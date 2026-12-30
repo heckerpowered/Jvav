@@ -2,8 +2,10 @@ import std.collections
 
 class type_syntax(val name: token) {
     var function_result: type_syntax? = null
+    var concrete_query = false
     var receiver_type: type_syntax? = null
     var native = false
+    var system_abi = false
     val arguments = vector<type_syntax>()
     var optional = false
     mut var prefix = ""
@@ -14,7 +16,6 @@ class type_syntax(val name: token) {
     var extent: expression? = null
     var lower_bound: expression? = null
     var upper_bound: expression? = null
-    var open_upper = false
     val projection = vector<token>()
     var inferred = false
     // Prefix view qualifies the pointee. A view after the star fixes the pointer itself.
@@ -32,6 +33,7 @@ class binding_pattern(val opening: token, val named: bool) {
 
 class match_arm(val labels: vector<expression>, val value: expression) {
     var pattern: binding_pattern? = null
+    var optional_name: token? = null
     var guard: expression? = null
     mut var payload: variant_symbol? = null
     mut var first_slot: usize = 0
@@ -70,7 +72,13 @@ enum expression_form {
     selection(subject: expression, arms: vector<match_arm>, otherwise: expression?)
 }
 
-class staged_value(val slot: usize, val source: expression, val alias: bool)
+class staged_value(val slot: usize, val source: expression, val alias: bool, val snapshot: bool = false)
+
+// A checked cast can need the bound long after the address was taken.
+// Allocate a local only when such a cast actually consumes the extent.
+class pointer_extent {
+    mut var remaining: usize? = null
+}
 
 class expression(val anchor: token, val form: expression_form) {
     mut var selection_bits: bit_selection? = null
@@ -99,11 +107,13 @@ class expression(val anchor: token, val form: expression_form) {
     var range_end: expression? = null
     var closed_range = false
     var statement_match = false
+    var subjectless_match = false
     var postfix = false
     var conditional_write = false
     var checked = false
     mut var indirect_field = false
     mut var field_owner = ""
+    mut var payload_variant: variant_symbol? = null
     mut var direct_call = false
     mut var reflected_type = ""
     mut var metadata: descriptor? = null
@@ -114,9 +124,12 @@ class expression(val anchor: token, val form: expression_form) {
     var omitted_parameters = false
     mut var bound = false
     mut var terminates = false
+    mut var breaks_loop = false
+    mut var continues_loop = false
     mut var tested_type = ""
     var tested_syntax: type_syntax? = null
     mut var implicit_local = false
+    mut var rooted_name = ""
     mut var optional_import: usize? = null
     mut var resolved_slot: usize? = null
     mut var proven_present = false
@@ -125,15 +138,22 @@ class expression(val anchor: token, val form: expression_form) {
     mut var test_null = false
     mut var move_value = false
     mut var elided_return = false
+    mut var initializes_field = false
+    mut var readonly_mapping = false
     mut var unused_result = false
     mut var output_condition = false
     mut var bound_outputs = vector<usize>()
     mut var element_source: element_loan? = null
     mut var pointer_origin = ""
+    mut var extent: pointer_extent? = null
     mut var readonly_span = false
     mut var known_bounds: integer_bounds? = null
     mut var literal_integer = false
     var unsafe_contract = false
+    var contract_failure: expression? = null
+    var checked_call = false
+    mut var range_guard: integer_check? = null
+    mut var call_checks: vector<contract_check>? = null
     var reference_arg = false
     mut var borrowed_conversion = false
     var expand_pack = false
@@ -146,8 +166,13 @@ class expression(val anchor: token, val form: expression_form) {
     mut var text = ""
 }
 
-class value_handler(val pattern: expression?, val value: expression)
-class catch_clause(val pattern: expression?, val body: statement)
+class contract_check(val condition: expression, val code: usize)
+class catch_head(val pattern: expression?, val alternatives: vector<expression>, val guard: expression?) {
+    val exhaustive: bool get = !guard.has_value && (!pattern.has_value || pattern!!.result_type == "exception")
+}
+
+class value_handler(val head: catch_head, val value: expression)
+class catch_clause(val head: catch_head, val body: statement)
 
 enum statement_form {
     suspension(value: expression?),
@@ -163,10 +188,12 @@ enum statement_form {
     range_loop(name: token, first: expression, limit: expression, closed: bool, body: statement),
     iteration(name: token, collection: expression, body: statement),
     loop_jump,
+    bytecode(first: bytecode_operation),
     return_statement(result: expression?)
 }
 
 class statement(val anchor: token, val form: statement_form) {
+    var attributes: annotation_group? = null
     mut var registers: register_operation? = null
     mut var native_words: vector<usize>? = null
     var asynchronous = false
@@ -174,6 +201,7 @@ class statement(val anchor: token, val form: statement_form) {
     mut var definite_break = false
     var compile_time = false
     var replay: template_header? = null
+    var match_start: usize? = null
     mut var unrolled = false
     mut var expansion: statement? = null
     var break_value: expression? = null
@@ -247,6 +275,7 @@ class function_declaration(val source: source_file, val name: token, val paramet
     var dangerous = false
     var naked = false
     var forced_inline = false
+    var inline_requested = false
     mut var native_body = false
     var mutable_receiver = false
     var view_receiver = false
@@ -259,7 +288,8 @@ class function_declaration(val source: source_file, val name: token, val paramet
     var explicit_only = false
     var default_equality = false
     var default_hash = false
-    mut var concept_default = false
+    mut var concept_owner = ""
+    val concept_default: bool get() = !concept_owner.empty()
     val requirements = vector<requirement>()
     var constraint: expression? = null
     var extension_type: type_syntax? = null
@@ -271,9 +301,12 @@ class function_declaration(val source: source_file, val name: token, val paramet
     var is_static = false
     val has_receiver: bool get() = !owner.empty() && !is_static
     var external = false
+    var system_abi = false
+    var native_library_name = ""
     var dynamic_link: dynamic_import? = null
     var variadic = false
     var getter = false
+    var setter = false
     var friends = vector<friend_declaration>()
     var restricted = false
     var hidden = false
@@ -286,6 +319,7 @@ class function_declaration(val source: source_file, val name: token, val paramet
     }
 
     fun qualified_name(): string {
+        if (setter) return owner + ".set." + this.spelling(name)
         if (extension && getter) return owner + ".get." + this.spelling(name)
         if (!operation.empty()) {
             val label = "operator" + operation
@@ -313,6 +347,10 @@ class field_declaration(val name: token, val annotation: type_syntax?, val initi
     var restricted = false
 }
 
+class mapped_field(val member: field_declaration, val path: expression) {
+    mut var resolved = false
+}
+
 class enum_member(val name: token) {
     var has_methods = false
     val fields = vector<field_declaration>()
@@ -326,6 +364,7 @@ class type_declaration(val source: source_file, val name: token, val kind: recor
     var is_annotation = false
     var attributes: annotation_group? = null
     val fields = vector<field_declaration>()
+    val mappings = vector<mapped_field>()
     val members = vector<enum_member>()
     val bases = vector<base_specifier>()
     val blocks = vector<initializer_block>()
@@ -336,6 +375,7 @@ class type_declaration(val source: source_file, val name: token, val kind: recor
     val concept_methods = vector<function_declaration>()
     val interface_methods = vector<function_declaration>()
     val static_methods = vector<function_declaration>()
+    val template_members = vector<function_declaration>()
     var contract = false
     var abstract_type = false
     var final_type = false

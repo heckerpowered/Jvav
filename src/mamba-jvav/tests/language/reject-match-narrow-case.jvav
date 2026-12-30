@@ -1,0 +1,8 @@
+enum Choice { first(int), second(int) }
+fun main(): int {
+    val n = Choice.first(42)
+    return match (n) {
+        val Choice.second(k) -> k
+        else -> 0
+    }
+}

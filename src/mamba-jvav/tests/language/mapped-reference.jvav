@@ -1,0 +1,14 @@
+struct Color {
+    var data: byte[4] = { 1, 2, 3, 4 }
+    var blue at data[1]
+    var green at data[2]
+    val alias at data[1]
+}
+fun change(mut ref b: byte) { b = 37 }
+fun main(): int {
+    var color = Color()
+    change(ref color.blue)
+    color.green += 2
+    if (color.data[3] != 4) return 1
+    return (color.alias as int) + (color.green as int)
+}

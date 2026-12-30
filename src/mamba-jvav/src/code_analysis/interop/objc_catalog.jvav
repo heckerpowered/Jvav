@@ -1,0 +1,174 @@
+import std.collections
+import std.io
+import std.text
+
+class objc_type(val name: string, val native: string, val object: bool = false) {
+    val storage: string get() = object ? "void*" : (name == "bool" ? "uint8" : name)
+}
+
+class objc_parameter(val label: string, val part: string, val type: objc_type)
+class objc_method(val name: string, val selector: string, val class_method: bool, val result: objc_type) {
+    val parameters = vector<objc_parameter>()
+    var valid = true
+    var next: usize = 0
+
+    fun parameter(line: string_view) {
+        val colon = c_find(selector, ':', next)
+        if (colon >= selector.size()) { valid = false; return }
+        val part = string(selector.slice(next, colon))
+        next = colon + 1
+        val type = objc_value_type(line, false)
+        if (!type.has_value || !c_identifier(part)) { valid = false; return }
+        var label = parameters.empty() ? objc_last_word(line.slice(0, c_find(line, '\''))) : part
+        if (!c_identifier(label) || label.starts_with("_") || label == "this" || label == "null") label = format("arg", parameters.size())
+        for (existing in parameters) if (existing.label == label) label = format("arg", parameters.size())
+        parameters.push_back(objc_parameter(label, part, type!!))
+    }
+}
+
+class objc_class(val name: string) {
+    var base = ""
+    var framework = ""
+    val methods = vector<objc_method>()
+}
+
+private fun objc_last_word(text: string_view): string {
+    val value = c_trim(text)
+    var start: usize = 0
+    for (var i: usize = 0; i < value.size(); i += 1) if (value[i] == ' ') start = i + 1
+    return string(value.slice(start, value.size()))
+}
+
+private fun objc_quoted(text: string_view, offset: usize = 0): string {
+    val start = c_find(text, '\'', offset)
+    if (start >= text.size()) return ""
+    val end = c_find(text, '\'', start + 1)
+    if (end >= text.size()) return ""
+    return string(text.slice(start + 1, end))
+}
+
+private fun objc_value_type(line: string_view, result: bool): objc_type? {
+    val first = c_find(line, '\'')
+    if (first == line.size()) return null
+    val original = objc_quoted(line, first)
+    if (original.empty() || original.contains("^") || original.contains("**")) return null
+    if (result && original.starts_with("instancetype")) return objc_type("instancetype", "void*", true)
+    if (original == "BOOL" || original == "bool" || original == "_Bool") return objc_type("bool", "unsigned char")
+    val canonical = objc_quoted(line, first + original.size() + 2)
+    var t = canonical.empty() ? original : canonical
+    if (!result && t == "const char *") return objc_type("view char8*", "const char*")
+    if (t == "_Bool" || t == "bool") return objc_type("bool", "unsigned char")
+    val scalar = cpp_result(t)
+    if (!scalar.empty() && scalar != "string") return objc_type(scalar, t)
+    if (t.starts_with("__strong ")) t = string(t.slice(9, t.size()))
+    if (t == "id" || t.starts_with("id<") || t == "Class") return objc_type("objc_object", "void*", true)
+    if (!t.contains("*") || t.contains("**") || t.contains("const ") || t.contains("struct ")) return null
+    val star = c_find(t, '*')
+    var name = c_trim(t.slice(0, star))
+    if (name.starts_with("__kindof ")) name = string(name.slice(9, name.size()))
+    name = string(name.slice(0, c_find(name, '<')))
+    if (!c_identifier(name) || name == "void" || !cpp_result(name).empty()) return null
+    return objc_type(name, "void*", true)
+}
+
+private fun objc_selector(name: string): bool {
+    if (!c_identifier(name) || name.starts_with("_")) return false
+    if (name == "alloc" || name == "allocWithZone" || name == "release" || name == "retain" ||
+        name == "dealloc" || name == "autorelease" || name == "retainCount") return false
+    if (!name.starts_with("init")) return true
+    return name.size() > 4 && name[4] >= 'a' && name[4] <= 'z'
+}
+
+fun objc_framework(text: string_view): string {
+    var start: usize = 0
+    while (start < text.size()) {
+        val end = c_find(text, '/', start)
+        val part = text.slice(start, end)
+        if (part.ends_with(".framework")) {
+            val name = string(part.slice(0, part.size() - 10))
+            if (c_identifier(name)) return name
+        }
+        start = end + 1
+    }
+    return ""
+}
+
+// The text dump keeps each method next to its containing interface or
+// category. Retain only selectors requested by the program. Full framework
+// JSON includes implementation bodies and is much larger than the index.
+class objc_catalog {
+    val used = hash_map<string, usize>()
+    val entries = vector<objc_class>()
+    val classes = hash_map<string, usize>()
+    var current: objc_class? = null
+    var method: objc_method? = null
+    var category = false
+    var framework = ""
+
+    private fun owner(name: string): objc_class? {
+        if (name.starts_with("_") || !c_identifier(name)) return null
+        val index = classes.get(name)
+        if (index.has_value) return entries[index!!]
+        classes[name] = entries.size()
+        val result = objc_class(name)
+        entries.push_back(result)
+        return result
+    }
+
+    private fun add_method(line: string_view) {
+        if (line.ends_with(" variadic") || !current.has_value) return
+        val end = c_find(line, '\'')
+        if (end >= line.size()) return
+        val head = line.slice(0, end)
+        val selector = objc_last_word(head)
+        val name = string(selector.slice(0, c_find(selector, ':')))
+        if (!used.contains(name) && !used.contains("class_" + name)) return
+        if (!objc_selector(name)) return
+        val result = objc_value_type(line, true)
+        if (!result.has_value) return
+        val class_method = head.contains(" + ")
+        val type = class_method && name == "new" && result!!.object ? objc_type("instancetype", "void*", true) : result!!
+        val item = objc_method(name, selector, class_method, type)
+        current!!.methods.push_back(item)
+        method = item
+    }
+
+    private fun line(text: string_view) {
+        if (text.size() < 3) return
+        if (text[1] == '-') {
+            current = null
+            method = null
+            val line = text.slice(2, text.size())
+            category = line.starts_with("ObjCCategoryDecl ")
+            if (!line.starts_with("ObjCInterfaceDecl ")) return
+            val decl = this.owner(objc_last_word(line))
+            if (!decl.has_value) return
+            if (line.contains(".framework/")) framework = objc_framework(line)
+            if (decl!!.framework.empty() || !line.contains("prev ")) decl!!.framework = framework
+            current = decl
+            return
+        }
+        if ((!category && !current.has_value) || text.size() < 5) return
+        if (text[3] == '-') {
+            method = null
+            val line = text.slice(4, text.size())
+            if (category && line.starts_with("ObjCInterface ")) current = this.owner(objc_quoted(line))
+            else if (line.starts_with("super ObjCInterface ") && current.has_value) current!!.base = objc_quoted(line)
+            else if (line.starts_with("ObjCMethodDecl ")) this.add_method(line)
+            return
+        }
+        if (!method.has_value || text.size() < 7 || text[5] != '-') return
+        val child = text.slice(6, text.size())
+        if (child.starts_with("ParmVarDecl ")) method!!.parameter(child)
+        if (child.starts_with("UnavailableAttr ") || (child.starts_with("AvailabilityAttr ") && child.contains(" macos ") && child.contains("Unavailable"))) method!!.valid = false
+    }
+
+    fun index(text: string) {
+        var start: usize = 0
+        while (start < text.size()) {
+            val end = c_find(text, '\n', start)
+            this.line(text.slice(start, end))
+            start = end + 1
+        }
+    }
+}

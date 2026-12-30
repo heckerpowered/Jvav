@@ -25,7 +25,7 @@ fun llvm_function.emit_host(node: expression, receiver: expression?, args: vecto
     else if (key == "uuid_v4") this.module.needs_uuid = true
     else if (key == "write_all") this.module.needs_format = true
     else if (key != "arguments") this.module.needs_files = true
-    val code = string_buffer()
+    val code = code_writer(string_buffer())
     code.print("call ", this.program.llvm_type(t), " @jv.", key, "(")
     if (member) code.print("ptr ", base)
     var comma = member

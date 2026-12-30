@@ -78,6 +78,40 @@ private fun binder.indexed_update(node: expression, target: expression, args: ve
     return node.replace_with(node.postfix && old.has_value ? old!! : value)
 }
 
+fun binder.property_assignment(node: expression, target: expression, receiver: expression, rhs: expression): string {
+    val name = this.fn.spelling(target.anchor)
+    val t = this.member_receiver(receiver, name, true)
+    val setter = this.program.find_method(this.fn.source, t, "set." + name)
+    if (!setter.has_value) return ""
+    val property = this.program.functions[setter!!]
+    if (!property.declaration.setter) return ""
+    val update = node.anchor.kind != token_kind.equals
+    if (!update) rhs.expected_type = property.locals[0].value_type
+    discard this.bind_expression(rhs)
+    val right = node.conditional_write ? rhs : this.stage(node, rhs)
+    val base = this.stage(node, receiver, receiver.is_location())
+    var previous: expression? = null
+    var value = right
+    if (update) {
+        val getter = this.program.find_method(this.fn.source, t, name)
+        if (!getter.has_value) {
+            this.report(target.anchor, "a compound assignment needs a readable property")
+            return "<error>"
+        }
+        previous = this.stage(node, this.selected_call(target.anchor, getter!!, base, vector<expression>()))
+        value = this.updated(node, previous!!, right)
+    }
+    val arguments = vector<expression>()
+    val change = this.fn.spelling(node.anchor)
+    val snapshot = !node.unused_result && (change == "++" || change == "--")
+    if (snapshot) value = this.stage(node, value)
+    arguments.push_back(value)
+    val write = this.selected_call(target.anchor, setter!!, base, arguments)
+    if (!snapshot) return node.replace_with(write)
+    discard this.stage(node, write)
+    return node.replace_with(node.postfix ? previous!! : value)
+}
+
 fun binder.overloaded_assignment(node: expression, target: expression, rhs: expression): string {
     val form = target.form
     if (form is expression_form.subscript) {
@@ -108,7 +142,9 @@ fun binder.overloaded_assignment(node: expression, target: expression, rhs: expr
             return "<error>"
         }
         if (node.unused_result) return node.replace_with(special!!)
-        val previous = node.postfix ? this.stage(node, location) : location
+        // Postfix operators must preserve the value before the mutating
+        // overload runs, even when the operand is represented by a pointer.
+        val previous = node.postfix ? this.stage(node, location, snapshot: true) : location
         discard this.stage(node, special!!)
         return node.replace_with(previous)
     }

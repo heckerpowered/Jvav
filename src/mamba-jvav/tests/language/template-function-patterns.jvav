@@ -1,0 +1,7 @@
+fun select<T, U>(x: T, y: U): int = 0
+fun select<T, T>(x: T, y: T): int = 40
+fun select<T, bool>(x: T, y: bool): int = 1
+fun pointer<T>(): int = 0
+fun pointer<T*>(): int = 1
+
+fun main(): int = select(1, 2) + select(1, true) + select(1, 2.5) + pointer<int*>()

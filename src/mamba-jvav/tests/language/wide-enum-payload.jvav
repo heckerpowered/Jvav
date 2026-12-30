@@ -1,0 +1,12 @@
+using Wide = bitint(155)
+enum Data { empty, triple(left: Wide, middle: int, right: Wide) }
+
+fun read(d: Data): int = match (d) {
+    Data.empty -> 0
+    val Data.triple(a, k, b) -> ((a >> 90) as int) + k + ((b >> 80) as int)
+}
+
+fun main(): int {
+    val x = Data.triple((1 as Wide) << 90, 39, (2 as Wide) << 80)
+    return read(x)
+}

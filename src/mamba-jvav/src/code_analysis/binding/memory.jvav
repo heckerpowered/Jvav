@@ -42,15 +42,32 @@ fun binder.memory_predicate(node: expression, name: string, args: vector<express
         val t = args.empty() ? "<error>" : this.bind_expression(args[0])
         return this.intrinsic(node, "memory_predicate", "bool", args, t)
     }
-    if (name != "__readable" && name != "__writable" && name != "__initialized") return ""
+    val disjoint_range = name == "disjoint"
+    if (name != "__readable" && name != "__writable" && name != "__aligned" && !disjoint_range) return ""
     if (!this.assuming) this.report(node.anchor, "memory predicates require an assumption or a contract")
-    if (args.size() != 2) {
-        this.report(node.anchor, "a memory predicate expects a pointer and a count")
+    val pointers: usize = disjoint_range ? 2 : 1
+    if (args.size() != pointers + 1) {
+        this.report(node.anchor, "invalid arguments to " + name)
         return "<error>"
     }
-    val t = this.bind_expression(args[0])
-    if (!pointer_type(t) || (name == "__writable" && t.starts_with("view "))) this.report(node.anchor, "incompatible pointer for " + name)
-    return this.intrinsic(node, "memory_predicate", "bool", args, t, "uint64")
+    for (var i: usize = 0; i < pointers; i += 1) {
+        val t = this.bind_expression(args[i])
+        if (!pointer_type(t) || (name == "__writable" && readonly_pointer(t))) this.report(node.anchor, "incompatible pointer for " + name)
+        if (this.binding_contract && (args[i].binding != reference_kind.local || args[i].symbol >= this.fn.parameters.size())) {
+            this.report(node.anchor, "expected a pointer parameter in the resource contract")
+        }
+    }
+    val amount = args[pointers]
+    amount.expected_type = "uint64"
+    this.require_type(amount, this.bind_expression(amount), "uint64", "the memory range")
+    if (name == "__aligned") {
+        if (!amount.fold_constant() || amount.constant == 0 || (amount.constant & (amount.constant - 1)) != 0) this.report(amount.anchor, "alignment must be a constant power of two")
+    } else if (this.binding_contract && amount.anchor.kind != token_kind.number && (amount.binding != reference_kind.local || amount.symbol >= this.fn.parameters.size())) {
+        this.report(amount.anchor, "expected a count parameter or integer constant in the resource contract")
+    }
+    node.binding = reference_kind.intrinsic
+    node.text = "memory_predicate"
+    return "bool"
 }
 
 // Each scalar field must occupy all of its bytes. A checked destination
@@ -97,7 +114,7 @@ fun binder.representation_call(node: expression, name: string, types: vector<typ
     var target = types.empty() ? "" : this.program.resolve_type(this.fn.source, types[0])
     if (access) {
         val ptr = this.bind_expression(args[0])
-        if (!pointer_type(ptr) || (pointed_type(ptr) != "byte" && pointed_type(ptr) != "uint8") || (write && ptr.starts_with("view "))) {
+        if (!pointer_type(ptr) || (pointed_type(ptr) != "byte" && pointed_type(ptr) != "uint8") || (write && readonly_pointer(ptr))) {
             this.report(node.anchor, "expected a byte pointer")
         }
         if (write) {

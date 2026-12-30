@@ -1,0 +1,47 @@
+import std.collections
+
+// The pending error follows calls sharing this evaluation budget. An
+// unevaluable expression has no pending error and must not enter a handler.
+private fun handles(pattern: expression, raised: expression): bool {
+    if (pattern.result_type == "exception") return true
+    if (pattern.result_type != raised.result_type) return false
+    return pattern.binding == reference_kind.local || pattern.symbol == raised.constant
+}
+
+fun constant_frame.catch_raised(head: catch_head): bool? {
+    val raised = this.budget.raised!!
+    val pattern = head.pattern
+    var matches = !pattern.has_value || handles(pattern!!, raised)
+    for (alternative in head.alternatives) {
+        if (handles(alternative, raised)) matches = true
+    }
+    if (!matches) return false
+    this.budget.raised = null
+    if (pattern.has_value && pattern!!.binding == reference_kind.local) this.save(pattern!!.symbol, raised)
+    if (head.guard.has_value) {
+        val condition = this.evaluate(head.guard!!)
+        if (!condition.has_value) return null
+        if (condition!!.constant == 0) {
+            this.budget.raised = raised
+            return false
+        }
+    }
+    return true
+}
+
+fun constant_frame.attempt_value(node: expression, body: expression, handlers: vector<value_handler>): expression? {
+    val value = this.evaluate(body)
+    if (node.checked) {
+        if (!value.has_value && !this.budget.raised.has_value) return null
+        this.budget.raised = null
+        if (node.constant_type() == "void") return this.unit(node.anchor)
+        return constant_optional(node.anchor, node.constant_type(), value)
+    }
+    if (!this.budget.raised.has_value) return value
+    for (handler in handlers) {
+        val matched = this.catch_raised(handler.head)
+        if (!matched.has_value) return null
+        if (matched!!) return this.evaluate(handler.value)
+    }
+    return null
+}

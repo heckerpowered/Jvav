@@ -1,0 +1,107 @@
+import std.collections
+
+fun integer_comparison(op: token_kind): bool {
+    return op == token_kind.double_equals || op == token_kind.bang_equals || op == token_kind.less || op == token_kind.greater ||
+        op == token_kind.less_equals || op == token_kind.greater_equals
+}
+
+private fun binder.contract_input(node: expression, flag: bool): bool {
+    if (node.binding != reference_kind.local) return false
+    if (node.symbol < this.fn.parameters.size() && this.fn.parameters[node.symbol].by_reference) return false
+    val t = this.symbol.locals[node.symbol].value_type
+    if (flag) return t == "bool"
+    return integer_type(t) && integer_bits(t) <= 64
+}
+
+private fun binder.contract_operand(node: expression, argument: bool = false) {
+    if (node.result_type == "<error>") return
+    val form = node.form
+    if (node.inner_span.has_value && !argument) {
+        this.report(node.anchor, "expected an integer operand in the contract")
+        return
+    }
+    if (form is expression_form.call) {
+        if (node.binding == reference_kind.function_call) {
+            val target = this.program.functions[node.symbol]
+            val fn = target.declaration
+            if (fn.constant_function && !fn.has_receiver && !fn.returns_reference && fn.parameters.size() == form.arguments.size() &&
+                integer_type(target.result_type) && integer_bits(target.result_type) <= 64 && target.state != binding_state.binding) {
+                this.program.bind_body(target)
+                for (input in form.arguments) this.contract_operand(input, true)
+                return
+            }
+        }
+        this.report(node.anchor, "a contract call requires a symbolically evaluable constexpr function")
+        return
+    }
+    if (form is expression_form.unary && (node.anchor.kind == token_kind.minus || node.anchor.kind == token_kind.plus)) {
+        if (argument || form.operand.form is expression_form.literal) {
+            this.contract_operand(form.operand, argument)
+            return
+        }
+    }
+    if (form is expression_form.literal && node.anchor.kind == token_kind.number) return
+    if (form is expression_form.member && node.binding == reference_kind.intrinsic && node.text == "limit") return
+    if (this.contract_input(node, false)) return
+    this.report(node.anchor, "expected a by-value integer parameter of at most 64 bits or an integer constant in the contract")
+}
+
+fun binder.validate_contract(condition: expression, post: bool, single: bool = true, unsafe_clause: bool = false) {
+    if (condition.result_type == "<error>" || this.fn.access_condition(condition).has_value) return
+    val safety = unsafe_clause || condition.unsafe_contract
+    val form = condition.form
+    val op = condition.anchor.kind
+    if (op == token_kind.true_keyword && !post) {
+        if (!single || safety || condition.contract_failure.has_value) this.report(condition.anchor, "requires true must be the only precondition")
+        for (other in this.fn.preconditions) {
+            if (!other.unsafe_contract && other.anchor.span.offset != condition.anchor.span.offset) {
+                this.report(condition.anchor, "requires true must be the only precondition")
+                return
+            }
+        }
+        return
+    }
+    if (form is expression_form.call && condition.text == "memory_predicate" && safety) return
+    if (form is expression_form.binary && !condition.inner_span.has_value) {
+        if (op == token_kind.double_ampersand) {
+            this.validate_contract(form.left, post, false, safety)
+            this.validate_contract(form.right, post, false, safety)
+            return
+        }
+        if (op == token_kind.double_pipe && !post) {
+            var flag = form.left
+            val test = flag.form
+            if (test is expression_form.unary && flag.anchor.kind == token_kind.bang) flag = test.operand
+            if (!this.contract_input(flag, true)) this.report(flag.anchor, "expected a by-value bool parameter in the contract guard")
+            this.validate_contract(form.right, false, false, safety)
+            return
+        }
+        if (integer_comparison(op)) {
+            this.contract_operand(form.left)
+            this.contract_operand(form.right)
+            return
+        }
+    }
+    this.report(condition.anchor, "expected an integer comparison in the contract")
+}
+
+// The postcondition sees entry parameters and the normal result. In
+// particular a same-named variable in the body cannot hide an argument.
+fun binder.bind_postconditions() {
+    val signature = function_symbol(this.fn)
+    val scope = binder(this.program, signature, this.fn)
+    scope.assuming = true
+    for (var i: usize = 0; i < this.fn.parameters.size(); i += 1) {
+        val param = this.symbol.locals[i]
+        signature.locals.push_back(local_symbol(param.name, param.value_type, false))
+        scope.visible.push_back(i)
+    }
+    for (test in this.fn.preconditions) scope.assume(test, true)
+    scope.visible.push_back(signature.locals.size())
+    signature.locals.push_back(local_symbol("result", this.symbol.body_type, false))
+    for (condition in this.fn.postconditions) {
+        if (this.fn.access_condition(condition).has_value) continue
+        scope.condition(condition, "a postcondition")
+        scope.validate_contract(condition, true)
+    }
+}

@@ -1,0 +1,240 @@
+// A goal not discharged by the binder's local bounds is checked again
+// against the function's paths once all of its statements have types.
+class proof_goal(val site: token, val message: string, val condition: expression?, val previous: proof_goal?, val range_target: string = "", val guard: integer_check? = null) {
+    mut var input: proof_value? = null
+    mut var observed = false
+    mut var failed = false
+
+    fun record_range(value: proof_value) {
+        this.record(proof_domain(range_target).contains(value))
+        val earlier = input
+        input = earlier.has_value ? proof_value(proof_min(earlier!!.low, value.low), proof_max(earlier!!.high, value.high)) : value
+    }
+
+    fun record(proved: bool) {
+        observed = true
+        if (!proved) failed = true
+    }
+}
+
+class proof_local(val slot: usize, val value: proof_value, val previous: proof_local?)
+class proof_implication(val guard: proof_test, val consequence: proof_test, val previous: proof_implication?)
+class proof_exit(val value: proof_value, val facts: proof_fact?, val earlier: proof_exit?)
+
+class proof_query(val program: compilation, val goals: proof_goal?) {
+    mut var remaining = 8192
+    mut var checks_ranges = false
+
+    fun at(site: token): proof_goal? {
+        var cursor = goals
+        while (cursor.has_value) {
+            if (cursor!!.site.span.offset == site.span.offset) return cursor
+            cursor = cursor!!.previous
+        }
+        return null
+    }
+}
+
+class proof_execution(val query: proof_query, val symbol: function_symbol, val depth: int) {
+    val fn = symbol.declaration
+    mut var inputs: proof_local? = null
+    mut var exits: proof_exit? = null
+    mut var base = 0
+    mut var incomplete = false
+    mut var has_handlers = false
+    mut var rejected = false
+
+    fun result(): proof_value {
+        if (incomplete || !exits.has_value || query.remaining <= 0) return proof_domain(symbol.body_type)
+        var value = exits!!.value
+        var cursor = exits!!.earlier
+        while (cursor.has_value) {
+            // A catch edge is not described by a condition on the inputs.
+            // A callee summary must include both normal and handled exits.
+            if (has_handlers) {
+                val other = cursor!!.value
+                value = proof_value(proof_min(value.low, other.low), proof_max(value.high, other.high))
+                cursor = cursor!!.earlier
+                continue
+            }
+            // Earlier returns cover only the conjunction of their path
+            // conditions. A later exit supplies the alternative.
+            var branch = cursor!!.value
+            var path = cursor!!.facts
+            while (path.has_value && path!!.count > base) {
+                branch = proof_choice(path!!.test, branch, value)
+                path = path!!.previous
+            }
+            value = branch
+            cursor = cursor!!.earlier
+        }
+        return value
+    }
+}
+
+class proof_state(val run: proof_execution) {
+    var facts: proof_fact? = null
+    var locals: proof_local? = null
+    var implications: proof_implication? = null
+
+    fun fork(): proof_state {
+        val branch = proof_state(run)
+        branch.facts = facts
+        branch.locals = locals
+        branch.implications = implications
+        return branch
+    }
+
+    fun write(slot: usize, value: proof_value) {
+        locals = proof_local(slot, value, locals)
+    }
+
+    fun read(slot: usize, t: string): proof_value {
+        var cursor = locals
+        while (cursor.has_value) {
+            if (cursor!!.slot == slot) return proof_restrict(facts, cursor!!.value)
+            cursor = cursor!!.previous
+        }
+        return proof_domain(t)
+    }
+
+    fun learn(test: proof_test) {
+        if (facts.has_value && facts!!.count >= 128) return
+        facts = proof_fact(test, facts)
+        var pending = implications
+        while (pending.has_value) {
+            if (proof_order(facts).proves(pending!!.guard) && !proof_order(facts).proves(pending!!.consequence)) {
+                facts = proof_fact(pending!!.consequence, facts)
+            }
+            pending = pending!!.previous
+        }
+        this.learn_choice(test)
+        this.learn_choice(test.reversed())
+        val form = test.left.shape
+        if (form is proof_shape.extreme) {
+            if (test.op == token_kind.double_equals || (form.minimum ?
+                (test.op == token_kind.greater || test.op == token_kind.greater_equals) :
+                (test.op == token_kind.less || test.op == token_kind.less_equals))) {
+                val op = test.op == token_kind.double_equals ? (form.minimum ? token_kind.greater_equals : token_kind.less_equals) : test.op
+                this.learn(proof_test(form.left, op, test.right))
+                this.learn(proof_test(form.right, op, test.right))
+            }
+        }
+    }
+
+    private fun learn_choice(test: proof_test) {
+        val form = test.left.shape
+        if (form !is proof_shape.choice) return
+        val opposite = proof_opposite(test.op)
+        // A short-circuit result constrains both the arm taken and its
+        // value. Reuse the captured operands so no side effect is replayed.
+        if (proof_order(facts).proves(proof_test(form.no, opposite, test.right))) {
+            this.learn(form.test)
+            if (!form.yes.exact) this.learn(proof_test(form.yes, test.op, test.right))
+        } else if (proof_order(facts).proves(proof_test(form.yes, opposite, test.right))) {
+            this.learn(form.test.negated())
+            if (!form.no.exact) this.learn(proof_test(form.no, test.op, test.right))
+        }
+    }
+
+    fun assume(node: expression, truth: bool) {
+        val form = node.form
+        if (form is expression_form.binary && node.anchor.kind == (truth ? token_kind.double_ampersand : token_kind.double_pipe)) {
+            this.assume(form.left, truth)
+            this.assume(form.right, truth)
+            return
+        }
+        if (form is expression_form.binary && truth && node.anchor.kind == token_kind.double_pipe) {
+            val guard = this.test(form.left).negated()
+            val consequence = this.test(form.right) // Capture entry values before any assignments.
+            if (proof_order(facts).proves(guard)) this.learn(consequence)
+            else implications = proof_implication(guard, consequence, implications)
+            return
+        }
+        val test = this.test(node)
+        this.learn(truth ? test : test.negated())
+    }
+
+    fun test(node: expression): proof_test {
+        val form = node.form
+        val op = node.anchor.kind
+        if (form is expression_form.unary && op == token_kind.bang) return this.test(form.operand).negated()
+        if (form is expression_form.binary && integer_comparison(op)) {
+            val left = this.evaluate(form.left)
+            val right = this.evaluate(form.right)
+            return proof_test(left, op, right)
+        }
+        return proof_test(this.evaluate(node), token_kind.bang_equals, proof_constant(0))
+    }
+
+    fun proves(node: expression): bool {
+        val form = node.form
+        if (form is expression_form.binary && node.anchor.kind == token_kind.double_ampersand) return this.proves(form.left) && this.proves(form.right)
+        if (form is expression_form.binary && node.anchor.kind == token_kind.double_pipe) {
+            if (this.proves(form.left)) return true
+            val other = this.fork()
+            other.assume(form.left, false)
+            return other.proves(form.right)
+        }
+        val test = this.test(node)
+        return proof_order(facts).proves(test) || proof_polynomial().proves(test)
+    }
+
+    fun finish(site: token, value: proof_value) {
+        val result = proof_convert(value, run.symbol.body_type)
+        run.exits = proof_exit(result, facts, run.exits)
+        if (run.depth != 0 || run.rejected || run.fn.postconditions.empty()) return
+        val scope = this.fork()
+        scope.locals = run.inputs
+        scope.write(run.fn.parameters.size(), result)
+        for (test in run.fn.postconditions) {
+            if (run.fn.access_condition(test).has_value || !test.bound) continue
+            if (scope.proves(test)) continue
+            run.fn.source.report(site.span, "cannot prove postcondition of " + run.fn.qualified_name() + " on this return")
+            run.rejected = true
+            return
+        }
+    }
+}
+
+fun binder.prove_contracts() {
+    if (!this.obligations.has_value && this.fn.postconditions.empty()) return
+    val query = proof_query(this.program, this.obligations)
+    var pending = this.obligations
+    while (pending.has_value) {
+        if (!pending!!.range_target.empty()) { query.checks_ranges = true; break }
+        pending = pending!!.previous
+    }
+    val run = proof_execution(query, this.symbol, 0)
+    val state = proof_state(run)
+    for (var i: usize = 0; i < this.fn.parameters.size(); i += 1) {
+        val param = this.symbol.locals[i]
+        state.write(i, proof_domain(param.value_type, proof_shape.parameter(i)))
+    }
+    run.inputs = state.locals
+    for (test in this.fn.preconditions) {
+        if (test.bound && !this.fn.access_condition(test).has_value) state.assume(test, true)
+    }
+    if (state.execute(this.fn.body)) state.finish(this.fn.name, proof_domain(this.symbol.body_type))
+    if ((run.incomplete || query.remaining <= 0) && !run.rejected) {
+        for (post in this.fn.postconditions) {
+            if (!post.bound || this.fn.access_condition(post).has_value) continue
+            this.report(post.anchor, "cannot prove postcondition of " + this.fn.qualified_name() + " on every return")
+            break
+        }
+    }
+    var goal = this.obligations
+    while (goal.has_value) {
+        val current = goal!!
+        val incomplete = !current.observed || query.remaining <= 0 || (run.incomplete && !current.range_target.empty())
+        if (incomplete || current.failed) {
+            val guard = current.guard
+            if (!guard.has_value) this.report(current.site, current.message)
+            else {
+                val value = incomplete ? proof_domain(guard!!.source) : current.input
+                if (!value.has_value || !guard!!.plan(value!!)) this.report(current.site, current.message)
+            }
+        }
+        goal = goal!!.previous
+    }
+}

@@ -18,7 +18,7 @@ fun llvm_function.function_value(node: expression, t: string): string {
         val item = target.captures[i]
         val copy = fn.borrowed_closure ? this.reference(local_value(node.anchor, item.source_slot,
             this.symbol.locals[item.source_slot].value_type)) : this.copy_value(item.value_type, this.load(item.source_slot))
-        this.write_value(this.field_address(value, i + 4), item.value_type, copy)
+        this.write_slot(this.field_address(value, i + 4), item.value_type, copy)
     }
     return value
 }
@@ -27,7 +27,7 @@ fun llvm_function.invoke_function(callee: expression, args: vector<expression>):
     val target = this.emit_expression(callee)
     val signature = this.program.signature(callee.result_type)
     val code = signature.native ? target : this.read_value(this.field_address(target, 1), "void*")
-    val operands = string_buffer()
+    val operands = code_writer(string_buffer())
     operands.print("call ", this.program.llvm_type(signature.result), " ", code, "(")
     var comma = false
     if (!signature.native) {
@@ -57,15 +57,61 @@ fun llvm_function.callback_address(value: string, native: bool = false): string 
     val done = this.label()
     this.branch(this.instruction("icmp ne ptr " + value + ", null"), present, done)
     this.begin(present)
-    val address = this.read_value(this.field_address(value, native ? (3 as usize) : (1 as usize)), "void*")
+    var address = this.read_value(this.field_address(value, native ? (3 as usize) : (1 as usize)), "void*")
     if (native) this.guard(this.instruction("icmp eq ptr " + address + ", null"))
+    else if (this.program.uses_native_callbacks) {
+        val entry = this.read_value(this.field_address(value, 3), "void*")
+        val present_entry = this.instruction("icmp ne ptr " + entry + ", null")
+        address = this.instruction("select i1 " + present_entry + ", ptr " + entry + ", ptr " + address)
+    }
     val ready = this.current_block
     this.jump(done)
     this.begin(done)
     return this.instruction("phi ptr [null, %" + start + "], [" + address + ", %" + ready + "]")
 }
 
+fun llvm_function.box_callback(value: string, source: string): string {
+    val start = this.current_block
+    val present = this.label()
+    val done = this.label()
+    this.branch(this.instruction("icmp ne ptr " + value + ", null"), present, done)
+    this.begin(present)
+    val result = this.allocate(4)
+    this.write_value(result, "uint64", "1")
+    this.write_value(this.field_address(result, 1), "void*", format("@.native.invoke.", this.program.signature_keys[source]))
+    this.write_value(this.field_address(result, 2), "uint64", "-1")
+    this.write_value(this.field_address(result, 3), "void*", value)
+    val ready = this.current_block
+    this.jump(done)
+    this.begin(done)
+    return this.instruction("phi ptr [null, %" + start + "], [" + result + ", %" + ready + "]")
+}
+
+private fun llvm_function.callback_invoker(signature: callable_signature, index: usize) {
+    val result = this.program.llvm_type(signature.result)
+    this.out.print("define internal ", result, " @.native.invoke.", index, "(ptr %env")
+    val args = code_writer(string_buffer())
+    for (var i: usize = 0; i < signature.inputs.size(); i += 1) {
+        val input = format(this.program.llvm_type(signature.inputs[i]), " %a", i)
+        this.out.print(", ", input)
+        if (i != 0) args.print(", ")
+        args.print(input)
+    }
+    this.out.println(") {")
+    this.begin("entry")
+    val entry = this.read_value(this.field_address("%env", 3), "void*")
+    this.out.print(result == "void" ? "  " : "  %value = ")
+    this.out.println("call ", result, " ", entry, "(", args.take(), ")")
+    if (result == "void") this.out.println("  ret void")
+    else this.out.println("  ret ", result, " %value")
+    this.out.println("}")
+}
+
 fun llvm_function.emit_closure_runtime() {
+    for (var i: usize = 0; i < this.program.signatures.size(); i += 1) {
+        val signature = this.program.signatures[i]
+        if (signature.boxed_callback) this.callback_invoker(signature, i)
+    }
     this.out.println("define internal ptr @.closure.retain(ptr %env) {")
     this.begin("entry")
     this.branch(this.instruction("icmp eq ptr %env, null"), "done", "retain")
@@ -93,7 +139,7 @@ fun llvm_function.emit_closure_runtime() {
         while (pos > 0) {
             pos -= 1
             val t = target.captures[pos].value_type
-            if (this.program.managed(t)) this.drop(t, this.read_value(this.field_address("%env", pos + 4), t))
+            if (this.program.managed(t)) this.drop(t, this.read_slot(this.field_address("%env", pos + 4), t))
         }
         this.jump("done")
         this.begin(next)
@@ -109,7 +155,7 @@ fun llvm_function.emit_closure_runtime() {
         if (!target.addressed && !native) continue
         val result = this.program.llvm_type(target.result_type)
         this.out.print("define internal ", result, native ? " @.callback." : " @.adapter.", i, native ? "(" : "(ptr %env")
-        val args = string_buffer()
+        val args = code_writer(string_buffer())
         if (native) args.print("ptr null")
         for (var k: usize = 0; k < fn.parameters.size(); k += 1) {
             val param = format(this.program.llvm_type(target.locals[k].value_type), " %a", k)

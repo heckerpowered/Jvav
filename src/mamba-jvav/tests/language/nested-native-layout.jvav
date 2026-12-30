@@ -1,0 +1,22 @@
+struct Pair { var tag: uint8 var value: uint32 }
+union Alias { var record: Pair var words: uint32[2] }
+pack(1) struct Message { var marker: uint8 var first: Pair var entries: Pair[2] var payload: Alias }
+extern "C" fun calloc(count: usize, size: usize): void*
+extern "C" fun free(data: void*)
+
+fun main(): int {
+    unsafe {
+        val raw = calloc(1, sizeof(Message)) as Message*
+        if (raw == null || sizeof(Message) != 33 || offsetof(Message, first.value) != 5) return 1
+        raw.marker = 7
+        raw.first = Pair(2, 11)
+        raw.entries[1] = raw.first
+        raw.payload.words[1] = 31
+        var copy = *raw
+        raw.entries[1].value = 8
+        raw.payload.record.value = 99
+        if (raw.marker != 7 || raw.entries[1].value != 8 || raw.payload.words[1] != 99) return 2
+        free(raw)
+        return (copy.entries[1].value + copy.payload.record.value) as int
+    }
+}

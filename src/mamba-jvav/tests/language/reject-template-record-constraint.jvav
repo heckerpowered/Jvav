@@ -1,0 +1,3 @@
+concept interface Readable { fun read(): int }
+struct Box<T: Readable> { val item: T }
+fun main(): int = Box<int>(42).item

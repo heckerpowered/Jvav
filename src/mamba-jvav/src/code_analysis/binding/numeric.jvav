@@ -14,7 +14,7 @@ fun decimal_width(t: string, start: usize): int {
 fun range_type(t: string): bool = t.starts_with("$range<") && t.ends_with(">")
 fun range_base(t: string): string = range_type(t) ? type_parts(t)[1] : t
 
-private fun endpoint(text: string): int64 {
+fun range_endpoint_value(text: string): int64 {
     val negative = text.starts_with("-")
     var value: uint64 = 0
     for (var i: usize = negative ? 1 : 0; i < text.size(); i += 1) value = value * 10 + (text[i] as uint64) - 48
@@ -24,7 +24,9 @@ private fun endpoint(text: string): int64 {
 fun integer_domain(t: string): integer_bounds? {
     if (range_type(t)) {
         val parts = type_parts(t)
-        return integer_bounds(endpoint(parts[2]), endpoint(parts[3]))
+        val high = range_endpoint_value(parts[3])
+        if (!signed_integer(parts[1]) && high < 0) return null
+        return integer_bounds(range_endpoint_value(parts[2]), high)
     }
     val width = integer_bits(t)
     if (width == 0 || width > 64 || (width == 64 && !signed_integer(t))) return null
@@ -78,7 +80,7 @@ fun integer_limit(t: string, maximum: bool): uint64 {
 
 fun exact_literal(node: expression, limit: uint64): bool {
     val form = node.form
-    if (integer_type(node.result_type) && (node.folded || (form is expression_form.binary && node.fold_constant()))) {
+    if (integer_type(node.result_type) && (node.folded || (node.binding == reference_kind.intrinsic && node.text == "constant") || (form is expression_form.binary && node.fold_constant()))) {
         return (!signed_integer(node.result_type) || node.signed_constant() >= 0) && node.constant <= limit
     }
     if (form is expression_form.conditional) return exact_literal(form.yes, limit) && exact_literal(form.no, limit)
@@ -98,11 +100,28 @@ fun expression.constant_integer_input(): bool {
 
 fun numeric_rank(node: expression, actual: string, expected: string): int {
     if (range_type(expected)) {
-        val target = integer_domain(expected)!!
+        if (!integer_type(actual)) return -1
+        val target = integer_domain(expected)
         var span = node.bounds()
         if (!span.has_value) span = integer_domain(actual)
-        if (!span.has_value || span!!.low < target.low || span!!.high > target.high) return -1
-        return 2
+        if (target.has_value) {
+            if (!span.has_value || span!!.low < target!!.low || span!!.high > target!!.high) return -1
+            return 2
+        }
+        // Unsigned intervals can extend past the signed analysis domain.
+        val parts = type_parts(expected)
+        val low = range_endpoint_value(parts[2]) as uint64
+        val high = range_endpoint_value(parts[3]) as uint64
+        if (span.has_value && span!!.low >= 0 && (span!!.low as uint64) >= low && (span!!.high as uint64) <= high) return 2
+        if (!signed_integer(actual) && integer_bits(actual) == 64) {
+            if (node.fold_constant() && node.constant >= low && node.constant <= high) return 2
+            if (range_type(actual)) {
+                val from = type_parts(actual)
+                if ((range_endpoint_value(from[2]) as uint64) >= low && (range_endpoint_value(from[3]) as uint64) <= high) return 2
+            }
+            if (low == 0 && high == uint64.max_value) return 2
+        }
+        return -1
     }
     if (actual == "float" && expected == "double") return 1
     val from = integer_bits(actual)
@@ -118,7 +137,7 @@ fun numeric_rank(node: expression, actual: string, expected: string): int {
     val to = integer_bits(expected)
     if (to == 0) return -1
     if (node.wide.has_value && node.wide!!.bit_width() <= (to - (signed_integer(expected) ? 1 : 0)) as usize) return 2
-    if (actual == "int" || actual == "uint64") {
+    if (actual == "int" || actual == "int64" || actual == "uint64" || node.form is expression_form.conditional) {
         if (exact_literal(node, integer_limit(expected, true))) return 2
         val form = node.form
         if (form is expression_form.unary && node.anchor.kind == token_kind.minus &&

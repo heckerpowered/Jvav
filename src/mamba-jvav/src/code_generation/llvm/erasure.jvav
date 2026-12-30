@@ -110,10 +110,7 @@ fun llvm_function.reference(node: expression): string {
     if (node.temporary_slot.has_value) {
         val slot = node.temporary_slot!!
         val value = this.emit_expression(node)
-        this.store(slot, value)
-        if (node.extend_lifetime && this.program.managed(node.result_type) && this.lifetime.consume(value)) {
-            this.lifetime.locals.push_back(slot)
-        }
+        if (!node.extend_lifetime) this.store(slot, value)
         if (this.program.native_record(node.result_type)) return value
         return format("%slot.", slot)
     }

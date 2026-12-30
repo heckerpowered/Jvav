@@ -57,7 +57,8 @@ namespace mamba::cpp {
         std::string qualify(std::string_view name) const;
     };
 
-    void read_declarations(cpp_header_environment& environment, const std::string& names, const language_pack& language);
+    std::set<std::string> project_headers(const cpp_header_environment& environment, const std::string& first, const language_pack& language);
+    void read_declarations(cpp_header_environment& environment, const std::string& names, const std::set<std::string>& files, const language_pack& language);
 
     // The expression probe and the compiled bridge must use the same
     // overload and the same subscript semantics.

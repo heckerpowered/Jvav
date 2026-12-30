@@ -1,0 +1,12 @@
+using percent = int[0..100]
+fun add(a: int, b: int): int = a + b
+fun sum(a: percent, b: percent): percent = try add(a, b)
+fun pass(n: int): percent = try (n + 1)
+fun recover(a: percent, b: percent): int {
+    try { return sum(a, b) }
+    catch (check_failure) { return 21 }
+}
+fun main(): int {
+    if (recover(80, 20) != 100 || recover(80, 21) != 21) return 1
+    return pass(41)
+}

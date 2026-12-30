@@ -3,9 +3,9 @@ import std.collections
 import std.io
 import std.io.filesystem
 import std.system
+import std.system.host
 import std.system.process
 import std.text
-import std.utility.uuid
 
 private fun check_destination(output: string, sources: vector<source_file>): bool {
     if (!path(output).exists()) return true
@@ -23,6 +23,8 @@ private fun check_destination(output: string, sources: vector<source_file>): boo
 }
 
 private fun link_libraries(tool: command, config: options) {
+    for (name in config.frameworks) discard tool.arg("-framework").arg(name)
+    if (!config.objc_source.empty()) discard tool.arg("-lobjc")
     for (library in config.libraries) {
         var name = library
         if (library.starts_with("lib") && library.ends_with(".dylib") && library.size() > 9) name = string(library.slice(3, library.size() - 6))
@@ -33,8 +35,11 @@ private fun link_libraries(tool: command, config: options) {
 
 private fun run_clang(input: string, image: string, config: options): bool {
 #if target.darwin
-    val compiler = command("/usr/bin/clang")
+    val compiler = command("/usr/bin/clang").arg("-mmacosx-version-min=13.0")
     if (config.kind == output_kind.executable) {
+        // Match the direct linker's deployment and SDK versions. Darwin's
+        // fallback search for bare dlopen names depends on the SDK version.
+        discard compiler.arg("-Wl,-platform_version,macos,13.0,13.0")
         // Darwin derives the ad-hoc signing identifier from the final filename.
         // Keep the staging UUID out of the signature without giving up rename.
         val name = config.output.starts_with("/") ? config.output : "./" + config.output
@@ -43,23 +48,19 @@ private fun run_clang(input: string, image: string, config: options): bool {
 #else
     val compiler = command("clang")
 #endif
+    if (!config.optimization.empty()) discard compiler.arg(config.optimization)
+    if (config.debug_info) discard compiler.arg("-g")
     discard compiler.arg("-Wno-override-module").arg("-x").arg("ir")
     if (config.kind == output_kind.object_file) discard compiler.arg("-c")
     discard compiler.arg(input)
-    if (config.kind == output_kind.executable) link_libraries(compiler, config)
+    if (config.kind == output_kind.executable) {
+        if (!config.adapters.empty()) discard compiler.arg("-x").arg("none")
+        for (adapter in config.adapters) discard compiler.arg(adapter)
+        link_libraries(compiler, config)
+    }
     if (config.kind == output_kind.executable) config.progress.phase(90, "LINKING", "Clang code generation and linking", true)
     else config.progress.phase(90, "ASSEMBLING", "Clang object emission", true)
     return compiler.arg("-o").arg(image).run().success
-}
-
-private fun create_file(name: string, text: string) {
-    val dest = file.create(name)
-    val written = print(dest, text)
-    val status = dest.close()
-    if (!written || status != 0) {
-        file.remove(name)
-        throw file_error.write_failed
-    }
 }
 
 private fun write_object_file(name: string, data: byte[]) {
@@ -77,6 +78,7 @@ private fun link_machine(obj: string, image: string, config: options): bool {
     val linker = command("/usr/bin/ld").arg("-arch").arg("arm64").arg("-syslibroot").arg(config.sysroot)
         .arg("-platform_version").arg("macos").arg("13.0").arg("13.0").arg("-lSystem")
         .arg("-final_output").arg(name).arg(obj)
+    for (adapter in config.adapters) discard linker.arg(adapter)
     link_libraries(linker, config)
     config.progress.phase(95, "LINKING", "Darwin arm64 executable", true)
     return linker.arg("-o").arg(image).run().success
@@ -100,13 +102,6 @@ private fun run_external(input: string, image: string, config: options): bool {
     return success
 }
 
-// Reserve sibling paths exclusively. Only publish the requested file after
-// successful code generation, a successful close and (if needed) a successful link.
-private fun staging_path(output: string): string {
-    val parent = path(output).parent
-    return (parent / (".mamba-" + uuid_v4().to_string())).text
-}
-
 private fun publish_text(output: string, text: string): bool {
     val temp = staging_path(output)
     create_file(temp, text)
@@ -119,20 +114,47 @@ private fun publish_text(output: string, text: string): bool {
     }
 }
 
+private fun generate_native(config: options, input: string, image: string): bool {
+    val merge = !config.adapters.empty() && config.kind == output_kind.object_file
+    if (config.architecture_output && !merge) return link_machine(input, image, config)
+    var object_file = input
+    if (!config.architecture_output) {
+        object_file = merge ? config.work_files.temporary() : image
+        val generated = config.machine_assembler.empty() ? run_clang(input, object_file, config) : run_external(input, object_file, config)
+        if (!generated || !merge) return generated
+    }
+    val linker = command("/usr/bin/ld").arg("-r").arg(object_file)
+    if (host_darwin()) discard linker.arg("-platform_version").arg("macos").arg("13.0").arg("13.0")
+    for (adapter in config.adapters) discard linker.arg(adapter)
+    return linker.arg("-o").arg(image).run().success
+}
+
+private fun link_ir(config: options, code: string): string {
+    val input = config.work_files.temporary(code)
+    val linked = config.work_files.temporary()
+    val homebrew = "/opt/homebrew/opt/llvm/bin/llvm-link"
+    val driver = read_variable("MAMBA_LLVM_LINK") ?: (path(homebrew).exists() ? homebrew : "llvm-link")
+    val linker = command(driver).arg("-S").arg(input)
+    for (adapter in config.adapters) discard linker.arg(adapter)
+    if (!linker.arg("-o").arg(linked).run().success) throw clang_error.query_failed
+    return file.read_text(linked)
+}
+
 private fun publish_native(config: options, code: string): bool {
     val base = staging_path(config.output)
     val input = base + (config.architecture_output ? ".o" : (config.machine_assembler.empty() ? ".ll" : ".masm"))
     val image = base + ".out"
     if (config.architecture_output) {
         config.progress.phase(86, "ASSEMBLING", "Encoding AArch64 instructions and relocations")
-        val data = word_assembler().assemble(code)
-        config.progress.phase(90, "WRITING", "Writing Mach-O object")
-        if (config.kind != output_kind.executable && config.output == "-") {
+        val entry = config.machine_target.empty() ? "" : config.entry
+        val data = word_assembler(config.object_target).assemble(code, entry, config.libraries)
+        config.progress.phase(90, "WRITING", "Writing object file")
+        if (config.kind != output_kind.executable && config.adapters.empty() && config.output == "-") {
             config.progress.clear()
             return write_all(stdout(), data.bytes).error == 0 && stdout().flush()
         }
         write_object_file(input, data)
-        if (config.kind != output_kind.executable) {
+        if (config.kind != output_kind.executable && config.adapters.empty()) {
             try {
                 file.replace(input, config.output)
                 return true
@@ -150,8 +172,7 @@ private fun publish_native(config: options, code: string): bool {
     try {
         create_file(image, "")
         has_image = true
-        val generated = config.architecture_output ? link_machine(input, image, config) :
-            (config.machine_assembler.empty() ? run_clang(input, image, config) : run_external(input, image, config))
+        val generated = generate_native(config, input, image)
         if (generated) {
             config.progress.phase(99, "WRITING", "Publishing output")
             if (config.output == "-") {
@@ -199,24 +220,28 @@ fun assemble_input(config: options): bool {
     }
 }
 
+private fun publish_bytes(config: options, data: byte[]): bool {
+    if (config.output == "-") {
+        config.progress.clear()
+        return write_all(stdout(), data.bytes).error == 0 && stdout().flush()
+    }
+    val temporary = staging_path(config.output) + ".bin"
+    write_object_file(temporary, data)
+    try { file.replace(temporary, config.output) }
+    catch {
+        discard file.remove_if_exists(temporary)
+        return config.progress.fail("cannot replace " + config.output)
+    }
+    return true
+}
+
 fun write_declared_target(config: options, program: compilation, sources: vector<source_file>, target: target_architecture): bool {
     try {
         if (config.output != "-" && !check_destination(config.output, sources)) return false
         config.progress.phase(62, "CODEGEN", target.name)
         val data = emit_declared_target(program, target, config.entry)
         config.progress.phase(98, "WRITING", "Writing machine image")
-        if (config.output == "-") {
-            config.progress.clear()
-            return write_all(stdout(), data.bytes).error == 0 && stdout().flush()
-        }
-        val temporary = staging_path(config.output) + ".bin"
-        write_object_file(temporary, data)
-        try { file.replace(temporary, config.output) }
-        catch {
-            discard file.remove_if_exists(temporary)
-            return config.progress.fail("cannot replace " + config.output)
-        }
-        return true
+        return publish_bytes(config, data)
     } catch (target_error.missing_entry) { return config.progress.fail("unknown machine entry '" + config.entry + "'") }
     catch (target_error.stack) { return config.progress.fail("operand stack overflow, underflow or type mismatch") }
     catch (target_error.slots) { return config.progress.fail("machine slot out of range") }
@@ -228,27 +253,74 @@ fun write_declared_target(config: options, program: compilation, sources: vector
     catch { return config.progress.fail("unsupported operation for machine target '" + target.name + "'") }
 }
 
-fun write_output(config: options, program: compilation, sources: vector<source_file>): bool {
+fun write_output(config: mut options, program: compilation, sources: vector<source_file>): bool {
     try {
         if (config.output != "-" && !check_destination(config.output, sources)) return false
 
+        if (config.kind == output_kind.managed) {
+            config.progress.phase(62, "CODEGEN", config.managed_target)
+            val name = path(config.output == "-" ? config.sources[0] : config.output).stem
+            val data = emit_managed(program, name, config.managed_target)
+            config.progress.phase(98, "WRITING", "Writing " + config.managed_target + " module")
+            return publish_bytes(config, data)
+        }
         val native_output = config.kind == output_kind.executable || config.kind == output_kind.object_file
         val use_machine_emitter = config.kind == output_kind.machine_code ||
             (native_output && (config.architecture_output || !config.machine_assembler.empty()))
         val executable_mode = config.kind == output_kind.executable || config.kind == output_kind.machine_code
 
         config.progress.phase(62, "CODEGEN", use_machine_emitter ? "Generating machine instructions" : "Generating LLVM IR")
-        val code = use_machine_emitter ? emit_machine(program, executable_mode) : emit_llvm(program, executable_mode)
+        val entry = config.machine_target.empty() ? "" : config.entry
+        var code = use_machine_emitter ? emit_machine(program, executable_mode, entry) : emit_llvm(program, executable_mode)
+        if (config.kind != output_kind.machine_code) {
+            val ir = config.kind == output_kind.llvm_ir
+            if (program.cpp.has_value) config.adapters.push_back(program.cpp!!.compile(ir))
+            if (!config.objc_source.empty()) config.adapters.push_back(compile_objc(config, ir))
+            if (ir && !config.adapters.empty()) code = link_ir(config, code)
+        }
         if (native_output) return publish_native(config, code)
 
         config.progress.phase(98, "WRITING", "Writing compiler output")
         config.progress.clear()
         if (config.output == "-") return print(code) && stdout().flush()
         return publish_text(config.output, code)
+    } catch (vm_error.native_storage) {
+        if (config.managed_target == "wasm") return config.progress.fail("the WebAssembly backend cannot represent this type or storage operation")
+        return config.progress.fail("this output target does not support native memory operations, string views, wide strings, string indexing, string methods or fastfail")
+    } catch (vm_error.invalid_name) {
+        return config.progress.fail("invalid managed type name")
+    } catch (vm_error.invalid_stack) {
+        return config.progress.fail("operand stack underflow or type mismatch")
+    } catch (vm_error.incompatible_stacks) {
+        return config.progress.fail("incompatible stacks at branch target")
+    } catch (vm_error.invalid_slot) {
+        return config.progress.fail("invalid local slot")
+    } catch (vm_error.displacement) {
+        return config.progress.fail("branch displacement does not fit the selected instruction")
+    } catch (vm_error.invalid_label) {
+        return config.progress.fail("invalid instruction label")
+    } catch (vm_error.return_type) {
+        return config.progress.fail("return instruction does not match method signature")
+    } catch (vm_error.precondition) {
+        return config.progress.fail("instruction cannot establish the target precondition")
+    } catch (vm_error.recursive_inline) {
+        return config.progress.fail("recursive forceinline call")
+    } catch (vm_error.read_only) {
+        return config.progress.fail("cannot write to a read-only variable")
+    } catch (vm_error.invalid_operand) {
+        return config.progress.fail("instruction operand is invalid or out of range")
+    } catch (vm_error.limit) {
+        return config.progress.fail("exceeded a " + config.managed_target + " format limit")
+    } catch (vm_error.unsupported) {
+        return config.progress.fail("unsupported operation for " + config.managed_target)
+    } catch (clang_error.query_failed) {
+        return config.progress.fail("cannot compile or link imported declarations")
     } catch (assembly_error.invalid) {
         return config.progress.fail("invalid machine assembly")
     } catch (assembly_error.frame_limit) {
-        return config.progress.fail("machine frame exceeds 32 KiB")
+        return config.progress.fail("machine frame exceeds 16 MiB")
+    } catch (assembly_error.operand_limit) {
+        return config.progress.fail("too many operands in a machine instruction")
     } catch (assembly_error.branch_range) {
         return config.progress.fail("machine branch out of range")
     } catch {

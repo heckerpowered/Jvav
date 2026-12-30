@@ -1,0 +1,19 @@
+enum Fault { before, after }
+
+struct Ticket(val id: int) {
+    ~Ticket() {}
+}
+
+fun check(fail: bool): int {
+    if (fail) throw Fault.before
+    return 0
+}
+
+fun consume(ticket: Ticket, status: int): int = ticket.id + status
+
+fun pick(fail: bool): int {
+    val ticket = Ticket(21)
+    return try { consume(status: check(fail), ticket: move ticket) } catch (Fault.before) { ticket.id }
+}
+
+fun main(): int = pick(true) + pick(false)

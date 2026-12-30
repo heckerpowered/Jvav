@@ -64,13 +64,15 @@ fun start(raw: int) {
 \lead{A handler can recover from one enumerator, every value of a type or any exception reaching the protected block.}
 
 \begin{draftclause}{Handler selection}{except.handle}
-\pnum Search the handlers of the innermost enclosing protected block in source order. A member pattern compares both type and value. An enumeration binding matches its exact type. Each handler binding introduces a read-only local.
+\pnum Search the innermost handlers in source order. \code{catch (E.a, E.b)} matches any listed member by type and value. An enum binding matches its exact type. \code{catch}, \code{catch (e: exception)} and \code{catch (e)} match any exception. The last two bind the original exception. Bindings are read-only. No handler catches a trap.
 
-\pnum A catch-all handler matches every exception left by earlier handlers and must come last. The forms are \code{catch}, \code{catch (e: exception)} and its shorthand \code{catch (e)}. The latter two bind the original exception value to \code{e}. No handler catches a trap.
+\pnum Evaluate an optional \code{if} guard once after a match, with the binding in scope. The guard has type \code{bool}. On false, test the next handler with the original exception. Exceptions raised by the guard propagate outward. A guarded match alone need not remove the exception from the inferred set. An unguarded catch-all must come last.
 
 \pnum If no handler matches, continue the search in the next enclosing protected block. The handlers of a block do not protect one another. On normal completion of the protected block, skip all its handlers.
 
-\pnum Value-producing protected blocks and handlers may contain several statements and yield a final expression. Apply the common result rules of \clause{expr.control}. A statement-form \code{try} permits ordinary statement blocks.
+\pnum Value-producing protected blocks and handlers may contain several statements and yield a final expression. Apply the common result rules of \clause{expr.control}. A \code{try} statement requires at least one handler. A function body introduced by \code{try} permits zero or more handlers (\clause{expr.call}). Both forms use statement blocks. A final expression in a statement block does not implicitly return a value.
+
+\pnum In an expression, \code{try} may protect a single unary expression and a handler may give its result directly, as in \code{try check(n) catch (input\_error.negative) 0}. Use parentheses or a block to protect a larger expression.
 
 \begin{lstlisting}[language=Jvav]
 enum input_error { negative, too_large }
@@ -90,6 +92,7 @@ pure fun bounded(n: int): int {
 
 \example{The set of \code{bounded} is empty. Removing its last handler lets \code{input\_error.too\_large} escape. Adding \code{noexcept} to the shortened definition makes it ill-formed.}
 
+\clausebreak
 \pnum The built-in value type \code{exception} preserves the original exception type and member. It can be copied and passed by value. Catching, copying and rethrowing it require no dynamic allocation. For a payload-free enumeration \code{E}, \code{e is E} tests the exception type. The comparison \code{e == E.m} tests both type and member. Two \code{exception} values compare by the identity of their original exceptions. Equality is symmetric. The operators \code{!is} and \code{!=} negate the respective tests.
 
 \pnum The read-only properties \code{name}, \code{type\_name} and \code{member\_name} have type \code{string}. For \code{input\_error.too\_large} they yield \code{"input\_error.too\_large"}, \code{"input\_error"} and \code{"too\_large"}, respectively. For a runtime exception without an enumeration, \code{type\_name} is \code{"exception"} and both other properties give the exception name, for example \code{"empty\_optional"}.
@@ -97,15 +100,13 @@ pure fun bounded(n: int): int {
 \pnum A statement \code{throw e} raises the original exception. For a catch-all binding or a direct read-only copy of it, the throw contributes only the values that can reach that handler. An \code{exception} value of unknown origin contributes all catchable exceptions.
 
 \begin{lstlisting}[language=Jvav]
-fun checked(n: int): int {
-    try {
-        return check(n)
-    } catch (input_error.negative) {
-        return 0
-    } catch (e) {
-        log(e)
-        throw e
-    }
+fun checked(n: int): int try {
+    return check(n)
+} catch (input_error.negative) {
+    return 0
+} catch (e) {
+    log(e)
+    throw e
 }
 \end{lstlisting}
 

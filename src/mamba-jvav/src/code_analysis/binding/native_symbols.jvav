@@ -1,0 +1,138 @@
+import std.collections
+import std.text
+
+class symbol_attributes(val source: source_file, val site: token) {
+    mut var storage: symbol_storage? = null
+    mut var keep = false
+    mut var exported = ""
+    mut var section = ""
+    val retained: bool get() = keep || !exported.empty()
+}
+
+fun function_declaration.symbol_attributes(): symbol_attributes? {
+    if (!this.attributes.has_value) return null
+    return this.attributes!!.symbol
+}
+
+fun annotation_use.native_name(): bool = this.name == "keep" || this.name == "section" || this.name == "export"
+
+private fun annotation_use.attribute_value(source: source_file, subject: string): string {
+    if (this.name == "export" && this.arguments.empty()) return subject
+    if (this.arguments.size() != 1) return ""
+    val arg = this.arguments[0]
+    if (!arg.argument_name.empty() || arg.anchor.kind != token_kind.string_literal || !(arg.form is expression_form.literal)) return ""
+    val text = arg.anchor.text(source.text)
+    if (text.size() < 2) return ""
+    var prefix: usize = 1
+    if (text.starts_with("u8\"")) prefix = 3
+    else if (text[0] != '"') return ""
+    val result = decode_string(text, prefix)
+    if (!result.has_value) return ""
+    val value = result!!
+    for (var i: usize = 0; i < value.size(); i += 1) if (value[i] < 32 || value[i] == 127) return ""
+    return value
+}
+
+fun compilation.bind_symbol_attributes(group: annotation_group, subject: string) {
+    for (use in group.items) {
+        if (!use.native_name() || this.known_type(this.type_name(group.source, use.name))) continue
+        use.native_attribute = true
+        if (subject.empty()) {
+            group.source.report(use.site.span, "native symbol attributes require a top-level runtime function or variable")
+            continue
+        }
+        val value = use.attribute_value(group.source, subject)
+        if (use.name == "keep" ? !use.arguments.empty() : value.empty()) {
+            group.source.report(use.site.span, "expected [keep], [export] or a nonempty UTF-8 string literal")
+            continue
+        }
+        if (!group.symbol.has_value) group.symbol = symbol_attributes(group.source, use.site)
+        val attributes = group.symbol!!
+        if ((use.name == "keep" && attributes.keep) || (use.name == "export" && !attributes.exported.empty()) ||
+            (use.name == "section" && !attributes.section.empty())) {
+            group.source.report(use.site.span, "duplicate native symbol attribute")
+            continue
+        }
+        if (use.name == "keep") attributes.keep = true
+        else if (use.name == "export") attributes.exported = value
+        else attributes.section = value
+    }
+}
+
+private fun symbol_attributes.claim(names: mut hash_map<string, usize>, owner: usize) {
+    val name = this.exported
+    if (name.empty()) return
+    if ((names.contains(name) && names[name] != owner) || name.starts_with("llvm.") || name.starts_with(".jvav.")) {
+        this.source.report(this.site.span, "export name '" + name + "' conflicts with another symbol")
+    }
+    names[name] = owner
+}
+
+fun compilation.check_exports(input: declarations) {
+    var active = false
+    for (fn in input.functions) {
+        if (!fn.attributes.has_value) continue
+        val runtime = fn.owner.empty() && !fn.external && !fn.patterns.has_value && !fn.constant_origin.has_value && !fn.immediate && !fn.asynchronous && !fn.yielding
+        this.bind_symbol_attributes(fn.attributes!!, runtime ? fn.spelling(fn.name) : "")
+        if (fn.attributes!!.symbol.has_value) active = true
+    }
+    for (item in this.globals) if (item.native_symbol.has_value) active = true
+    if (!active) return
+    val names = hash_map<string, usize>()
+    for (var i: usize = 0; i < this.functions.size(); i += 1) {
+        val fn = this.functions[i].declaration
+        if (fn.dynamic_link.has_value) continue
+        names[fn.linkage.empty() ? fn.qualified_name() : fn.linkage] = i
+    }
+    for (var i: usize = 0; i < this.functions.size(); i += 1) {
+        val attributes = this.functions[i].declaration.symbol_attributes()
+        if (attributes.has_value) attributes!!.claim(names, i)
+    }
+    for (var i: usize = 0; i < this.globals.size(); i += 1) {
+        val attributes = this.globals[i].native_symbol
+        if (attributes.has_value) attributes!!.claim(names, this.functions.size() + i)
+    }
+}
+private fun valid_link_symbol(name: string): bool {
+    if (name.empty() || name.starts_with("llvm.")) return false
+    for (var i: usize = 0; i < name.size(); i += 1) if (name[i] <= 32 || name[i] == 127) return false
+    return true
+}
+
+fun binder.bind_native_address(node: expression, name: string, args: vector<expression>): string {
+    node.binding = reference_kind.intrinsic
+    node.text = name
+    if (name == "__entry_address") {
+        if (args.size() == 1) {
+            val call = args[0]
+            discard this.bind_expression(call)
+            if (call.form is expression_form.call && call.binding == reference_kind.function_call) {
+                val target = this.program.functions[call.symbol]
+                var valid = target.declaration.naked
+                for (param in target.declaration.parameters) if (!param.requires_constant) valid = false
+                if (valid) {
+                    node.symbol = call.symbol
+                    target.addressed = true
+                    return "uint64"
+                }
+            }
+        }
+        this.report(node.anchor, "expected an unsafe naked function with only compile-time arguments")
+        return "<error>"
+    }
+    if (args.size() == 1 && this.bind_expression(args[0]) == "string") {
+        // As with the native linker, require a concrete symbol only when
+        // materializing the specialization that takes its address.
+        if (this.program.instruction_target.empty() || this.fn.constant_origin.has_value) return "uint64"
+        val frame = constant_frame(this.program, constant_budget(), true)
+        frame.caller = this.symbol
+        val value = frame.evaluate(args[0])
+        if (value.has_value && valid_link_symbol(value!!.text)) {
+            node.symbol = this.program.link_symbols.size()
+            this.program.link_symbols.push_back(value!!.text)
+            return "uint64"
+        }
+    }
+    this.report(node.anchor, "expected a nonempty constant linker symbol name")
+    return "<error>"
+}

@@ -1,0 +1,108 @@
+import std.collections
+import std.io.filesystem
+import std.text
+
+// Both compilers use the same TSV specification. Keep the original row so
+// parsing and bytecode emission agree about operand shapes and branch kinds.
+fun opcode_fields(row: string, separator: char8): vector<string> {
+    val result = vector<string>()
+    var first: usize = 0
+    for (var i: usize = 0; i < row.size(); i += 1) {
+        if (row[i] != separator) continue
+        result.push_back(string(row.slice(first, i)))
+        first = i + 1
+    }
+    result.push_back(string(row.slice(first, row.size())))
+    return result
+}
+
+fun instruction_spelling(mnemonic: string): string {
+    if (mnemonic == "break" || mnemonic == "return" || mnemonic == "throw") return mnemonic + "_"
+    var key = ""
+    var first: usize = 0
+    for (var i: usize = 0; i < mnemonic.size(); i += 1) {
+        if (mnemonic[i] != '.') continue
+        key += string(mnemonic.slice(first, i)) + "_"
+        first = i + 1
+    }
+    return key + string(mnemonic.slice(first, mnemonic.size()))
+}
+
+private fun opcode_catalog.read(text: string, restricted: bool) {
+    var start: usize = 0
+    while (start < text.size()) {
+        var end = start
+        while (end < text.size() && text[end] != '\n' && text[end] != '\r') end += 1
+        if (start != 0 && end > start) {
+            val row = string(text.slice(start, end))
+            val fields = opcode_fields(row, '\t')
+            if (restricted) {
+                if (fields.size() != 3) throw parse_error.invalid
+                if (fields[0] == this.target) {
+                    for (name in opcode_fields(fields[1], ' ')) this.restrictions[name] = this.reasons.size()
+                    this.reasons.push_back(fields[2])
+                }
+            } else {
+                if (fields.size() < 7) throw parse_error.invalid
+                val key = instruction_spelling(fields[0])
+                if (this.entries.contains(key)) throw parse_error.invalid
+                this.entries[key] = this.rows.size()
+                this.rows.push_back(row)
+            }
+        }
+        start = end + 1
+    }
+}
+
+fun parser.load_opcodes(target: string, site: token): opcode_catalog? {
+    val catalog = opcode_catalog(target)
+    val root = this.input.library_path + "/intrinsic/"
+    try {
+        catalog.read(file.read_text(root + target + "/instructions.tsv"), false)
+        catalog.read(file.read_text(root + "reference_only.tsv"), true)
+        return catalog
+    } catch {
+        this.input.source.report(site.span, "cannot read the " + target + " instruction tables from " + root)
+        return null
+    }
+}
+
+class bytecode_operation(val site: token, val target: string, val mnemonic: string) {
+    val operands = vector<string>()
+    mut var next: bytecode_operation? = null
+    mut var visible = vector<usize>()
+    mut var writes = vector<usize>()
+    var restricted = ""
+    var branch = false
+    var description = vector<string>()
+
+    fun label_operand(index: usize): bool {
+        if (mnemonic == "switch") return true
+        if (mnemonic == "tableswitch") return index != 1
+        if (mnemonic == "lookupswitch") return index % 2 == 0
+        return branch && index == 0
+    }
+
+    fun returns_to_caller(): bool = target == "jvm" ? mnemonic.ends_with("return") : mnemonic == "ret" || mnemonic == "jmp"
+
+    fun terminates(): bool {
+        if (this.returns_to_caller()) return true
+        if (target == "jvm") return mnemonic == "athrow" || mnemonic == "goto" || mnemonic == "goto_w" || mnemonic == "tableswitch" || mnemonic == "lookupswitch"
+        return mnemonic == "throw" || mnemonic == "rethrow" || mnemonic == "br" || mnemonic == "br.s" || mnemonic == "leave" || mnemonic == "leave.s"
+    }
+}
+
+fun opcode_catalog.operation(name: string, site: token, arguments: bool): bytecode_operation? {
+    if (name == "label") return bytecode_operation(site, this.target, name)
+    val index = this.entries.get(name)
+    if (!index.has_value) return null
+    val row = opcode_fields(this.rows[index!!], '\t')
+    // A zero-operand mnemonic must not hide a normal call like add(a, b).
+    if (arguments && row[2] == "-") return null
+    val op = bytecode_operation(site, this.target, row[0])
+    op.description = row
+    op.branch = row[4] == "BRANCH" || row[5].ends_with("InlineBrTarget")
+    val reason = this.restrictions.get(op.mnemonic)
+    if (reason.has_value) op.restricted = this.reasons[reason!!]
+    return op
+}

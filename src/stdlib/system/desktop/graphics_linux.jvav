@@ -1,0 +1,30 @@
+// jvav:target linux
+namespace std.system.graphics.detail
+
+import std.system.graphics
+import std.system.desktop
+import std.system.proc.detail
+import std.io.filesystem
+import std.text
+import std.collections
+
+fun adapters_snapshot(): vector<graphics_adapter> {
+    val result = vector<graphics_adapter>()
+    val root = "/sys/class/drm"
+    if (!directory.exists(root)) return result
+    for (entry in directory.enumerate(root)) {
+        if (!entry.name.starts_with("card") || entry.name.contains("-")) continue
+        val path = entry.location.text + "/device/"
+        val driver = field(record(path + "uevent"), "DRIVER=")
+        val label = driver.empty() ? entry.name : entry.name + " (" + driver + ")"
+        val bytes = record(path + "mem_info_vram_total")
+        var memory: uint64? = null
+        if (!bytes.empty()) memory = digits(bytes)
+        result.push_back(graphics_adapter(label, memory, null, null, null))
+    }
+    return result
+}
+
+// DRM connector status and preferred modes do not identify an active CRTC.
+fun output_info(screen: display): display_info = display_info(null, null)
+fun wait_output(id: string_view) { throw desktop_error.unavailable }

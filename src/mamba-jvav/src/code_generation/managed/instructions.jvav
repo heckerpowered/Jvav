@@ -1,0 +1,237 @@
+import std.collections
+import std.text
+
+fun vm_category(t: string, jvm: bool): string {
+    if (t == "void" || t == "@native" || t == "@null") return t
+    if (vm_reference(t)) return vm_storage(t)
+    if (floating_type(t)) return jvm ? t : "double"
+    return vm_wide(t) ? "int64" : "int"
+}
+
+fun vm_matches(actual: string, required: string): bool {
+    if (actual == required || required == "*") return true
+    if (required == "ref") return vm_reference(actual) || actual == "@null"
+    return actual == "@null" && vm_reference(required)
+}
+
+fun vm_copy_stack(input: vector<string>): vector<string> {
+    val values = vector<string>()
+    for (entry in input) values.push_back(entry)
+    return values
+}
+
+// A sequence owns its labels, operand stack and JVM scratch slots. Ordinary
+// Jvav statements can only be reached with the operand stack empty.
+class vm_sequence(val module: vm_module, val method: vm_method, val first: bytecode_operation) {
+    val jvm = first.target == "jvm"
+    val operations = vector<vm_step>()
+    val labels = hash_map<string, usize>()
+    val physical = vector<usize>()
+    val incoming = vector<vector<string>>()
+    val initialized = vector<vector<string>>()
+    val known = vector<usize>()
+    val work = vector<usize>()
+    mut var stack = vector<string>()
+    mut var scratch = vector<string>()
+    val scratch_slots = hash_map<string, usize>()
+    mut var local_count: usize = 0
+    mut var max_stack: usize = 0
+
+    fun target(name: string): usize {
+        val index = labels.get(name)
+        if (!index.has_value) throw vm_error.invalid_label
+        return index!!
+    }
+
+    fun resolve_method(name: string): usize? {
+        val source = method.symbol!!.declaration.source
+        var index = module.program.names.get(name + "@" + source.path)
+        if (!index.has_value) index = module.program.names.get(source.qualify(name))
+        if (!index.has_value) index = module.program.names.get(name)
+        if (!index.has_value) return null
+        val symbol = module.program.functions[index!!]
+        val id = module.indices[index!!]
+        if (id == usize.max_value || symbol.overload.has_value || symbol.errors.may_throw || symbol.declaration.dangerous) throw vm_error.unsupported
+        for (param in symbol.declaration.parameters) if (param.requires_constant) throw vm_error.unsupported
+        return id
+    }
+
+    fun resolve_field(name: string, write: bool): usize? {
+        val source = method.symbol!!.declaration.source
+        var id = module.program.global_names.get(name + "@" + source.path)
+        if (!id.has_value) id = module.program.global_names.get(source.qualify(name))
+        if (!id.has_value) id = module.program.global_names.get(name)
+        if (id.has_value && write && !module.program.globals[id!!].writable) throw vm_error.read_only
+        if (id.has_value && write && range_type(module.globals[id!!])) throw vm_error.invalid_operand
+        return id
+    }
+
+    // A wide literal can name slot 65534. Save flow state only for slots
+    // referenced by this sequence, including the high half of wide values.
+    private fun scratch_slot(slot: usize): usize {
+        val key = format(slot)
+        val existing = scratch_slots.get(key)
+        if (existing.has_value) return existing!!
+        val index = scratch.size()
+        scratch_slots[key] = index
+        scratch.push_back("")
+        return index
+    }
+
+    fun local(item: mut vm_instruction, spelling: string, argument: bool, write: bool, expected: string, limit: usize) {
+        val fn = method.symbol!!
+        val numeric = !spelling.empty() && spelling[0] >= '0' && spelling[0] <= '9'
+        val requested = numeric ? vm_integer(spelling, 32) : usize.max_value
+        if (numeric && requested > limit) throw vm_error.invalid_slot
+        if (numeric && jvm && requested >= physical[method.first_temp]) {
+            val width: usize = vm_wide(expected) ? 2 : 1
+            if (requested + width > 65535) throw vm_error.invalid_slot
+            if (requested + width > local_count) local_count = requested + width
+            item.index = requested
+            item.t = expected
+            item.scratch = true
+            item.low = this.scratch_slot(requested)
+            if (width == 2) item.high = this.scratch_slot(requested + 1)
+            return
+        }
+        var i = first.visible.size()
+        while (i != 0) {
+            i -= 1
+            val id = first.visible[i]
+            val slot = method.slots[id]
+            if (slot == usize.max_value) continue
+            val entry = fn.locals[id]
+            if (!jvm && argument != (slot < method.arity)) continue
+            val index = jvm ? physical[slot] : (argument ? slot : slot - method.arity)
+            if (numeric ? requested != index : entry.name != spelling) continue
+            if (index > limit) throw vm_error.invalid_slot
+            if (write && range_type(entry.value_type)) throw vm_error.invalid_operand
+            if (write && id < fn.declaration.parameters.size()) {
+                val param = fn.declaration.parameters[id]
+                if (entry.read_only_view || param.type_name.read_only || param.requires_constant) throw vm_error.read_only
+            } else if (write && !entry.writable) throw vm_error.read_only
+            if (jvm && !vm_matches(vm_category(entry.value_type, true), expected)) throw vm_error.invalid_slot
+            item.index = index
+            item.logical = slot
+            item.t = entry.value_type
+            return
+        }
+        throw vm_error.invalid_slot
+    }
+
+    fun pop(required: string = "*"): string {
+        if (stack.empty()) throw vm_error.invalid_stack
+        val top = stack[stack.size() - 1]
+        if (!vm_matches(top, required)) throw vm_error.invalid_stack
+        discard stack.pop_back()
+        return top
+    }
+
+    fun push(t: string) {
+        if (t == "void") return
+        stack.push_back(t)
+        val height = jvm ? stack.size() * 2 : stack.size()
+        if (height > 65535) throw vm_error.limit
+        if (height > max_stack) max_stack = height
+    }
+
+    fun apply_call(id: usize) {
+        val other = module.methods[id]
+        var i = other.arity
+        while (i > 0) {
+            i -= 1
+            discard this.pop(vm_category(other.types[i], jvm))
+        }
+        this.push(vm_category(other.result, jvm))
+    }
+
+    private fun merge(index: usize) {
+        if (index == operations.size()) {
+            if (!stack.empty()) throw vm_error.invalid_stack
+            return
+        }
+        if (known[index] == 0) {
+            known[index] = 1
+            incoming[index] = vm_copy_stack(stack)
+            initialized[index] = vm_copy_stack(scratch)
+            work.push_back(index)
+            return
+        }
+        val expected = incoming[index]
+        if (stack.size() != expected.size()) throw vm_error.incompatible_stacks
+        var changed = false
+        for (var i: usize = 0; i < stack.size(); i += 1) {
+            if (stack[i] == expected[i]) continue
+            if (stack[i] == "@null" && vm_reference(expected[i])) continue
+            if (expected[i] != "@null" || !vm_reference(stack[i])) throw vm_error.incompatible_stacks
+            expected[i] = stack[i]
+            changed = true
+        }
+        val slots = initialized[index]
+        for (var i: usize = 0; i < slots.size(); i += 1) {
+            if (slots[i].empty() || slots[i] == scratch[i]) continue
+            slots[i] = ""
+            changed = true
+        }
+        if (changed) work.push_back(index)
+    }
+
+    fun check() {
+        for (var i: usize = 0; i < method.first_temp; i += 1) {
+            physical.push_back(local_count)
+            local_count += 1
+            if (vm_wide(method.types[i])) local_count += 1
+        }
+        physical.push_back(local_count)
+        var current: bytecode_operation? = first
+        while (current.has_value) {
+            val op = current!!
+            val item = vm_instruction(op)
+            if (item.name == "label") {
+                item.arity(1)
+                val key = item.args[0]
+                if (labels.contains(key)) throw vm_error.invalid_label
+                labels[key] = operations.size()
+            }
+            val step = vm_step(vm_op.instruction)
+            step.decoded = item
+            operations.push_back(step)
+            incoming.push_back(vector<string>())
+            initialized.push_back(vector<string>())
+            known.push_back(0)
+            current = op.next
+        }
+        for (var i: usize = 0; i < operations.size(); i += 1) {
+            val item = operations[i].decoded!!
+            if (item.name == "label") continue
+            if (jvm) this.bind_jvm(item)
+            else this.bind_cil(item, i)
+        }
+        this.merge(0)
+        while (!work.empty()) {
+            val index = work[work.size() - 1]
+            discard work.pop_back()
+            stack = vm_copy_stack(incoming[index])
+            scratch = vm_copy_stack(initialized[index])
+            // Only labels can have multiple predecessors. Walk straight-line
+            // instructions without cloning the stack at every step.
+            var cursor = index
+            while (cursor < operations.size()) {
+                val item = operations[cursor].decoded!!
+                if (item.name == "label") {
+                    if (cursor != index) {
+                        this.merge(cursor)
+                        break
+                    }
+                } else {
+                    if (jvm) this.apply_jvm(item)
+                    else this.apply_cil(item)
+                }
+                for (target in item.targets) this.merge(target)
+                if (item.source.terminates()) break
+                cursor += 1
+            }
+            if (cursor == operations.size() && !stack.empty()) throw vm_error.invalid_stack
+        }
+    }
+}

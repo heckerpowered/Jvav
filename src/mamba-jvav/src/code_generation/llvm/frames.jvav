@@ -51,7 +51,7 @@ fun llvm_function.emit_frame_start() {
     val clone = this.symbol.producer ? "@.clone." + name : "null"
     val managed = this.program.managed(this.symbol.element_type)
     val cleanup = managed ? "@.cleanup.result." + name : "null"
-    this.out.println("  %handle = call ptr @std.detail.native.frame_start(i32 ", frame_id(this.symbol.frame), ", ptr @.resume.", name, ", ptr ", args, ", ptr ", clone, ", ptr @.drop.args.", name, ", ptr ", cleanup, ")")
+    this.out.println("  %handle = call ptr @std.detail.native.frame_start(i32 ", frame_id(this.symbol.frame), ", ptr @.resume.", name + ", ptr " + args + ", ptr " + clone + ", ptr @.drop.args." + name + ", ptr " + cleanup + ")")
     this.out.println("  ret ptr %handle")
     this.out.println("}")
     if (managed) {
@@ -82,7 +82,7 @@ fun llvm_function.emit_frame_start() {
     this.begin("entry")
     for (var i: usize = 0; i < this.fn.parameters.size(); i += 1) {
         val address = this.field_address("%args", i * 2)
-        this.out.println("  %arg.", i, " = load ", this.local_type(i), ", ptr ", address, ", align 1")
+        this.out.println("  %arg.", i, " = load " + this.local_type(i) + ", ptr " + address + ", align 1")
     }
 }
 
@@ -127,7 +127,7 @@ fun llvm_function.emit_frame_operation() {
     var value = ""
     if (op == "async_any" || op == "async_join") {
         val tasks = this.save_arguments(false, true)
-        value = this.instruction(format("call ptr ", target, "(ptr ", tasks, ", i64 ", this.fn.parameters.size(), ")"))
+        value = this.instruction(format("call ptr " + target + "(ptr " + tasks + ", i64 ", this.fn.parameters.size(), ")"))
     } else if (op == "async_fire_signal" || op == "async_disarm_timer") {
         this.out.println("  call void ", target, "(ptr %arg.0)")
         if (this.fn.parameters[0].owns_argument()) this.drop(this.symbol.locals[0].value_type, "%arg.0")

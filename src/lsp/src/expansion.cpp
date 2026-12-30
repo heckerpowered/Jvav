@@ -349,7 +349,10 @@ namespace jvav {
                         const auto& visit = std::get<block_statement>(tree[loop.body].value).statements;
                         const auto& item = std::get<variable_declaration>(tree[visit.front()].value);
                         const auto binding = item.name.text(text);
-                        out += cursor->protocol_member.starts_with("async_") ? "for await (" : "for (";
+                        const auto* selection = std::get_if<match_statement>(&tree[visit.back()].value);
+                        const bool matching = selection && selection->form == match_form::iteration;
+                        out += cursor->protocol_member.starts_with("async_") ? "for await " : "for ";
+                        out += matching ? "match " : "(";
                         if (item.explicit_alias) out += item.keyword == token_kind::var_keyword ? "mut ref " : "ref ";
                         else if (cursor->protocol_member.ends_with("move_iterator")) out += "move ";
                         out += binding;
@@ -359,7 +362,8 @@ namespace jvav {
                             print(std::get<variable_declaration>(tree[block->statements.front()].value).initializer);
                         } else print(cursor->arguments.front());
                         out += ") ";
-                        if (binding.starts_with('(') || binding.starts_with('[')) print(std::get<block_statement>(tree[visit.back()].value).statements.back());
+                        if (matching) print(selection->arms.front().body);
+                        else if (binding.starts_with('(') || binding.starts_with('[')) print(std::get<block_statement>(tree[visit.back()].value).statements.back());
                         else print(visit.back());
                         return;
                     }
@@ -426,8 +430,52 @@ namespace jvav {
                 }
                 const auto returned = selection->form == match_form::result;
                 if (returned) out += "return ";
+                if (selection->subject && selection->arms.size() == 1) {
+                    const auto& saved = tree[*selection->subject];
+                    const auto header = saved.span.text(text);
+                    const auto& arm = selection->arms.front();
+                    if (header.starts_with("if") || header.starts_with("while")) {
+                        // The parser lowers a binding condition to a single match arm.
+                        // Preserve the pattern and hide its synthetic fallback.
+                        const auto& subject = std::get<variable_declaration>(saved.value);
+                        const auto offset = tree[subject.initializer].span.offset;
+                        out += text.substr(saved.span.offset, offset - saved.span.offset);
+                        print(subject.initializer);
+                        out += ") ";
+                        auto branch = [&](node_id id) {
+                            if (returned) id = *std::get<return_statement>(tree[id].value).expression;
+                            print(id);
+                        };
+                        branch(arm.body);
+                        if (header.starts_with("if") && selection->fallback && tree[*selection->fallback].span.length) {
+                            out += " else ";
+                            branch(*selection->fallback);
+                        }
+                        return;
+                    }
+                }
+                // A constexpr expansion has one block per element. Render
+                // the actual element instead of its synthetic header span.
+                const bool iteration = selection->form == match_form::iteration;
+                bool implicit_element = false;
+                if (iteration) {
+                    const auto& saved = std::get<variable_declaration>(tree[*selection->subject].value);
+                    const auto id = unit.symbol_for(*selection->subject);
+                    implicit_element = id && context[*id].name == "it";
+                    if (implicit_element) {
+                        out += "val it = ";
+                        print(saved.initializer);
+                        line();
+                    }
+                    const auto& arm = selection->arms.front();
+                    if (arm.tests.empty() && !arm.pattern.length) {
+                        print(arm.body);
+                        return;
+                    }
+                }
                 out += "match";
-                if (selection->subject) {
+                if (implicit_element) out += " (it)";
+                else if (selection->subject) {
                     const auto& subject = std::get<variable_declaration>(tree[*selection->subject].value);
                     out += " ("; print(subject.initializer); out += ")";
                 }
@@ -459,14 +507,18 @@ namespace jvav {
                             print(std::get<binary_expression>(tree[op.right].value).right);
                         }
                     }
-                    if (arm.pattern.length) {
+                    if (arm.pattern.length && arm.tests.empty()) {
                         out += "val ";
                         out += arm.pattern.text(text);
                     }
                     if (arm.guard) { out += " if "; print(*arm.guard); }
                     arm_body(arm.body);
                 }
-                if (selection->fallback) { line(); out += "else"; arm_body(*selection->fallback); }
+                if (selection->fallback) {
+                    line();
+                    if (iteration) out += "else -> {}";
+                    else { out += "else"; arm_body(*selection->fallback); }
+                }
                 --indent;
                 line();
                 out += "}";
@@ -474,21 +526,26 @@ namespace jvav {
                 out += "if ("; print(branch->condition); out += ") "; print(branch->then_branch);
                 if (branch->else_branch) { out += " else "; print(*branch->else_branch); }
             } else if (const auto* loop = std::get_if<while_statement>(&v)) {
-                out += "while ("; print(loop->condition); out += ") "; print(loop->body);
+                if (tree[loop->body].span.offset != n.span.offset) {
+                    out += "while ("; print(loop->condition); out += ") ";
+                }
+                print(loop->body);
             } else if (const auto* loop = std::get_if<do_while_statement>(&v)) {
                 out += "do "; print(loop->body); out += " while ("; print(loop->condition); out += ")";
             } else if (const auto* loop = std::get_if<for_statement>(&v)) {
                 if (const auto* range = std::get_if<range_initializer>(&tree[loop->initializer].value)) {
                     const auto& visit = std::get<block_statement>(tree[loop->body].value).statements;
                     const auto& item = std::get<variable_declaration>(tree[visit.front()].value);
-                    out += "for (";
+                    const auto* selection = std::get_if<match_statement>(&tree[visit.back()].value);
+                    const bool matching = selection && selection->form == match_form::iteration;
+                    out += matching ? "for match " : "for (";
                     out += item.name.text(text);
                     out += " in ";
                     print(std::get<variable_declaration>(tree[range->counter].value).initializer);
                     out += loop->last_iteration ? ".." : "..<";
                     print(std::get<variable_declaration>(tree[range->limit].value).initializer);
                     out += ") ";
-                    print(visit.back());
+                    print(matching ? selection->arms.front().body : visit.back());
                 } else {
                     out += "for ("; print(loop->initializer); out += "; "; print(loop->condition); out += "; ";
                     if (loop->discard_update) out += "discard ";
@@ -512,9 +569,22 @@ namespace jvav {
                         if (handler.binding) {
                             const auto& var = std::get<variable_declaration>(tree[*handler.binding].value);
                             out += var.name.text(text);
-                            out += ": ";
+                            if (var.type) {
+                                out += ": ";
+                                print(*handler.pattern);
+                            }
+                        } else {
+                            print(*handler.pattern);
+                            for (auto member : handler.alternatives) {
+                                out += ", ";
+                                print(member);
+                            }
                         }
-                        print(*handler.pattern);
+                        out += ") ";
+                    }
+                    if (handler.guard) {
+                        out += "if (";
+                        print(*handler.guard);
                         out += ") ";
                     }
                     body(handler.body);
@@ -619,7 +689,11 @@ namespace jvav {
             } else if (unit.substituted_types.contains(node.index)) {
                 out += decls.spelling(unit.substituted_types.at(node.index));
             } else if (symbol && std::holds_alternative<name_expression>(v)) {
-                out += local_name(*symbol);
+                // Alias resolution can point at the hidden loop element.
+                if (context[*symbol].name.starts_with('(') && n.span.text(text) == "it") out += "it";
+                else if (context[*symbol].name.starts_with('(') && bound && !std::holds_alternative<std::monostate>(bound->constant))
+                    out += constant_text(bound->type, bound->constant);
+                else out += local_name(*symbol);
             } else if (!symbol && bound && !std::holds_alternative<std::monostate>(bound->constant) &&
                        (std::holds_alternative<name_expression>(v) || std::holds_alternative<qualified_name_expression>(v) ||
                         std::holds_alternative<layout_expression>(v) || std::holds_alternative<literal_expression>(v))) {
@@ -637,6 +711,14 @@ namespace jvav {
         };
         const auto& body = tree[*syntax.body()];
         const auto* block = std::get_if<block_statement>(&body.value);
+        if (block && body.span.text(text).starts_with("try")) {
+            // Only the synthetic outer block starts at the same token as its try statement.
+            if (block->statements.size() == 1 && tree[block->statements.front()].span.offset == body.span.offset) {
+                print(block->statements.front());
+                return out + "\n";
+            }
+            out += "try ";
+        }
         if (block && block->statements.size() == 1 && body.span.text(text).starts_with('=')) {
             const auto* ret = std::get_if<return_statement>(&tree[block->statements.front()].value);
             if (ret && ret->expression) {

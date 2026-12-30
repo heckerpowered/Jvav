@@ -29,7 +29,7 @@ fieldParam = name typeClause
 visibility = "public" | "private"
 function   = { specifier | "view" | "mut" } ( header | opHeader )
              [ constraint ] { contract } definition
-definition = block | "=" ( expression | "default" )
+definition = block | "try" block { handler } | "=" ( expression | "default" )
 specifier  = inlining | "pure" | "noexcept" | "constexpr" | "consteval"
            | "noalloc" | "isolated" | "noreturn" | "nodiscard" | "unsafe"
            | "constant_time" | "naked" | "async"
@@ -127,8 +127,12 @@ transfer   = "break" [ expression ] | "continue" | "throw" expression
            | "return" [ [ "ref" ] expression ]
 instructionStatement = name "(" [ targetOperands ] ")"
 handler    = catchHead block
-catchHead  = "catch" [ "(" ( name [ ":" path ] | path "." name ) ")" ]
-selection  = "if" [ "constexpr" ] expression body [ [ ";" ] "else" body ]
+catchHead  = "catch" [ "(" caught ")" ] [ "if" expression ]
+caught     = name [ ":" path ] | path "." name { "," path "." name }
+condition  = "(" ( "val" name | "val" path "(" name { "," name } ")" )
+             "=" expression ")"
+selection  = "if" ( [ "constexpr" ] expression | condition ) body
+             [ [ ";" ] "else" body ]
            | matchHead "{" arm { arm } "}"
 matchHead  = "match" [ "(" expression ")" ]
 labels     = ( alternatives | unpack ) [ "if" expression ] | "else"
@@ -142,10 +146,14 @@ valueArm   = labels "->" branch
 branch     = expression | valueBlock
 \end{lstlisting}
 
+\clausebreak
 \begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
-iteration  = "while" expression body
+iteration  = "while" ( expression | condition ) body
            | "for" [ "constexpr" ] "(" bindItem "in" iterationSource ")" body
+           | "for" [ "constexpr" ] "match" "(" labels "in"
+                   iterationSource ")" body
            | "for" "await" "(" bindItem "in" expression ")" body
+           | "for" "await" "match" "(" labels "in" expression ")" body
            | "do" statement "while" expression
            | "for" "(" statement ";" expression ";"
                    [ "discard" ] expression ")" body
@@ -156,7 +164,7 @@ iterationSource = expression [ ( ".." | "..<" ) expression ]
 
 \pnum 语句边界遵循 \clause{lex.syntax}。\code{body} 中的单个分号表示空体。三段式 \code{for} 循环头中的两个分号均不可省略（\clause{stmt.iteration}）。
 
-\pnum 上下文名称 \code{match} 后可以直接跟左花括号，或先跟圆括号括起的主体表达式，再在右圆括号所在行跟左花括号。语句开头的匹配采用语句形式，其他表达式位置采用 \code{valueMatch}。各分支按语句的规则分隔。\code{else ->} 引入最后一个分支，优先于下述结合规则。
+\pnum 紧跟在 \code{for}、\code{for await} 或 \code{for constexpr} 后的上下文名称 \code{match} 引入按分支匹配的循环（\clause{stmt.iteration}）。在 \code{matchHead} 中， \code{match} 后可以直接跟左花括号，或先跟圆括号括起的主体表达式，再在右圆括号所在行跟左花括号。语句开头的匹配采用语句形式，其他表达式位置采用 \code{valueMatch}。各分支按语句的规则分隔。\code{else ->} 引入最后一个分支，优先于下述结合规则。
 
 \pnum \code{else} 与最近的尚未匹配的 \code{if} 结合（\clause{stmt.selection}）。第一分支与 \code{else} 之间至多有一个分号，包括表示空体的分号。
 \end{draftclause}
@@ -288,9 +296,9 @@ product     = conversion { ( "*" | "/" | "%" ) conversion }
 conversion  = unary { "as" [ "?" ] type }
 unary       = ( unaryOp | "&" | "move" | "unsafe" | "await" ) unary | postfix
             | "try" [ "?" | "!" ] unary
-            | "try" valueBlock valueHandler { valueHandler }
+            | "try" ( unary | valueBlock ) valueHandler { valueHandler }
 valueBlock  = "{" { statement | localBind | ";" } [ expression ] [ ";" ] "}"
-valueHandler = catchHead valueBlock
+valueHandler = catchHead branch
 postfix     = primary { [ "?" ] "[" indices "]" | "!" "!" | "++" | "--"
                       | callSuffix | "?" "." callSuffix
                       | [ "?" ] "." name [ [ templateArgs ] callSuffix ] }
@@ -298,7 +306,7 @@ indices     = expression { "," expression }
             | expression ( ".." | "..<" ) expression
 callSuffix  = "(" [ arguments ] ")" [ trailingBlock ] | trailingBlock
 trailingBlock = closure | block
-primary     = valueMatch | "if" expression branch "else" branch
+primary     = valueMatch | "if" ( expression | condition ) branch "else" branch
             | "do" valueBlock | iteration | transfer
             | "requires" requirements | path templateArgs
             | literal | query "(" ( type | expression ) ")"

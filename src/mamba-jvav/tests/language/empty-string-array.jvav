@@ -1,0 +1,5 @@
+fun main(): int {
+    var cache: string[3] = {}
+    cache[1] = "abc"
+    return cache[0] == "" && cache[1] == "abc" && cache[2] == "" ? 42 : 0
+}

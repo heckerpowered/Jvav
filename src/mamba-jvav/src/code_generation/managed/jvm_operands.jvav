@@ -1,0 +1,114 @@
+import std.collections
+import std.text
+
+fun jvm_category(value: string): string {
+    if (value == "long") return "int64"
+    if (value.starts_with("ref")) return "ref"
+    if (value == "-") return "void"
+    return value
+}
+
+private fun vm_instruction.jvm_constant() {
+    val value = this.args[0]
+    val wide = this.name == "ldc2_w"
+    val start: usize = value.starts_with("-") || value.starts_with("+") ? 1 : 0
+    if (value.size() == start) throw vm_error.invalid_operand
+    val digits = value.slice(start, value.size())
+    if (digits.empty()) throw vm_error.invalid_operand
+    if (value.starts_with("\"") && !wide) {
+        this.t = "string"
+        this.word = vm_string_literal(value)
+    } else if (!wide && digits[0] != '.' && (digits[0] < '0' || digits[0] > '9')) {
+        this.t = "@object"
+        this.word = vm_metadata_type(value, true)
+        if (!vm_reference(this.word)) throw vm_error.invalid_operand
+    } else if (!digits.starts_with("0x") && !digits.starts_with("0X") && (digits.contains(".") || digits.contains("e") || digits.contains("E"))) {
+        this.t = wide ? "double" : "float"
+        this.index = vm_real(value, !wide)
+    } else {
+        this.t = wide ? "int64" : "int"
+        this.index = vm_integer(value, wide ? 64 : 32)
+    }
+}
+
+private fun vm_sequence.jvm_switch(item: mut vm_instruction) {
+    val args = item.args
+    if (args.empty()) throw vm_error.invalid_operand
+    item.targets.push_back(this.target(args[0]))
+    if (item.name == "tableswitch") {
+        if (args.size() < 3) throw vm_error.invalid_operand
+        val low = vm_integer(args[1], 32)
+        val high = low + args.size() - 3
+        if (high as int64 > 2147483647) throw vm_error.invalid_operand
+        item.keys.push_back(low)
+        item.keys.push_back(high)
+        for (var i: usize = 2; i < args.size(); i += 1) item.targets.push_back(this.target(args[i]))
+    } else {
+        if (args.size() % 2 == 0) throw vm_error.invalid_operand
+        for (var i: usize = 1; i < args.size(); i += 2) {
+            val key = vm_integer(args[i], 32)
+            if (!item.keys.empty() && key as int <= item.keys[item.keys.size() - 1] as int) throw vm_error.invalid_operand
+            item.keys.push_back(key)
+            item.targets.push_back(this.target(args[i + 1]))
+        }
+    }
+}
+
+fun vm_sequence.bind_jvm(item: mut vm_instruction) {
+    val name = item.name
+    val args = item.args
+    val kind = item.row[4]
+    if (kind == "LOAD" || kind == "STORE" || kind == "INCREMENT") {
+        val implicit = item.row[2] == "-"
+        val increment = kind == "INCREMENT"
+        item.arity(implicit ? 0 : (increment ? 2 : 1))
+        val slot = implicit ? string(name.slice(name.size() - 1, name.size())) : args[0]
+        if (increment) item.extra = vm_integer(args[1], name == "iinc_w" ? 16 : 8)
+        val expected = increment ? "int" : jvm_category(kind == "LOAD" ? item.row[6] : item.row[5])
+        this.local(item, slot, false, kind != "LOAD", expected, item.row[2].contains(":u8") ? 255 : 65535)
+    } else if (kind == "RETURN") {
+        item.arity(0)
+        if (!vm_matches(vm_category(this.method.result, true), jvm_category(item.row[5]))) throw vm_error.return_type
+    } else if (kind == "BRANCH") {
+        item.arity(1)
+        item.targets.push_back(this.target(args[0]))
+    } else if (name == "tableswitch" || name == "lookupswitch") this.jvm_switch(item)
+    else if (name == "invokestatic") {
+        item.arity(1)
+        val id = this.resolve_method(args[0])
+        if (!id.has_value) throw vm_error.invalid_operand
+        item.index = id!!
+    } else if (kind == "FIELD_ACCESS") {
+        item.arity(1)
+        val id = this.resolve_field(args[0], name == "putstatic")
+        if (!id.has_value) throw vm_error.invalid_operand
+        item.index = id!!
+        item.t = this.module.globals[item.index]
+    } else if (name == "bipush" || name == "sipush") {
+        item.arity(1)
+        item.index = vm_integer(args[0], name == "bipush" ? 8 : 16)
+    } else if (name.starts_with("ldc")) {
+        item.arity(1)
+        item.jvm_constant()
+    } else if (name == "multianewarray") {
+        item.arity(2)
+        item.t = vm_metadata_type(args[0], true)
+        item.index = vm_integer(args[1], 32)
+        if (item.index == 0 || item.index > 255) throw vm_error.invalid_operand
+        var t = item.t
+        for (var i: usize = 0; i < item.index; i += 1) {
+            if (!array_type(t)) throw vm_error.invalid_operand
+            t = array_element(t)
+        }
+    } else if (name == "newarray" || name == "anewarray" || kind == "TYPE_CHECK") {
+        item.arity(1)
+        val text = args[0]
+        if (name == "newarray" && !text.empty() && text[0] >= '0' && text[0] <= '9') {
+            val id = vm_integer(text, 32)
+            if (id < 4 || id > 11) throw vm_error.invalid_operand
+            item.t = opcode_fields("bool char16 float double int8 int16 int int64", ' ')[id - 4]
+        } else item.t = vm_metadata_type(text, true)
+        if (vm_reference(item.t) != (name != "newarray")) throw vm_error.invalid_operand
+    } else if (name == "wide") throw vm_error.unsupported
+    else item.arity(0)
+}

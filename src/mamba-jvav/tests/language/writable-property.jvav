@@ -1,0 +1,12 @@
+class Counter {
+    private mut var count = 0
+    mut var value: int
+        get() = this.count
+        set(input) { this.count = input }
+}
+fun main(): int {
+    val counter = Counter()
+    counter.value = 40
+    counter.value += 2
+    return counter.value
+}

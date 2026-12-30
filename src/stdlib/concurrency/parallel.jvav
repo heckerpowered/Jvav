@@ -95,7 +95,7 @@ class parallel_cursor<T, A, U, F> {
 
     parallel_cursor(source: vector_iterator<T, A>, pool: thread_pool?, width: usize, ordered: bool, action: F, remaining: usize) {
         this.source = source
-        this.pool = this_thread.id() == dispatch_thread ? pool : null
+        this.pool = thread.current.id == dispatch_thread ? pool : null
         this.width = width
         this.ordered = ordered
         this.action = action
@@ -126,7 +126,7 @@ struct parallel_map<T, A, U, F>(private val source: vector<T, A>, private val po
         // A throwing callback must still report failure at its own element
         // and use the per-element admission window.
         if constexpr (is_integer<T>() && is_integer<U>() && is_trivially_copyable<F>()) {
-            if (this.width != 0 && this.pool != null && this_thread.id() == dispatch_thread && noexcept((this.action)(0 as T))) {
+            if (this.width != 0 && this.pool != null && thread.current.id == dispatch_thread && noexcept((this.action)(0 as T))) {
                 val size = this.source.size()
                 val count = size < this.limit ? size : this.limit
                 if (count > this.width) return map_blocks<T, A, U, F>(this.source, this.pool!!, this.width, this.ordered, this.action, count)
@@ -144,7 +144,7 @@ struct parallel_sequence<T, A>(private val source: vector<T, A>, private val poo
         parallel_map<T, A, U, F>(this.source, this.pool, this.width, this.ordered, action, usize.max_value)
 
     fun for_each<F: (T) -> void>(action: F) {
-        if (this.pool == null || this_thread.id() != dispatch_thread) {
+        if (this.pool == null || thread.current.id != dispatch_thread) {
             for (item in this.source) action(item)
             return
         }
@@ -166,7 +166,7 @@ struct parallel_sequence<T, A>(private val source: vector<T, A>, private val poo
     /** Pair adjacent inputs in a fixed tree, carrying an odd tail to the next level. */
     fun reduce<F: (T, T) -> T>(combine: F): T? {
         if (this.source.empty()) return null
-        val local = this.pool == null || this_thread.id() != dispatch_thread
+        val local = this.pool == null || thread.current.id != dispatch_thread
         var values = vector<T>()
         for (item in this.source) values.push_back(item)
         while (values.size() > 1) {
@@ -198,7 +198,7 @@ struct parallel_sequence<T, A>(private val source: vector<T, A>, private val poo
 
 // Only the event thread may subscribe to worker completions. A nested
 // traversal on a worker runs inline so even a one-worker pool makes progress.
-private val dispatch_thread = this_thread.id()
+private val dispatch_thread = thread.current.id
 private var shared_workers: thread_pool? = null
 
 private fun default_workers(): thread_pool {
@@ -214,7 +214,7 @@ struct parallel_options(val pool: thread_pool?, val width: int) {
 
 fun as_parallel<T, A>(values: vector<T, A>, execution: parallel_options = parallel_options(null, int.max_value)): parallel_sequence<T, A> {
     if (execution.width <= 0) throw thread_error.invalid_argument
-    if (this_thread.id() != dispatch_thread) return parallel_sequence<T, A>(values, null, 1, true)
+    if (thread.current.id != dispatch_thread) return parallel_sequence<T, A>(values, null, 1, true)
     val pool = execution.pool ?: default_workers()
     val count = execution.width < pool.worker_count ? execution.width : pool.worker_count
     return parallel_sequence<T, A>(values, pool, count as usize, true)

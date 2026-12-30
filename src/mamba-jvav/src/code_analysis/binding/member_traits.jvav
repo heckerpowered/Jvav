@@ -109,7 +109,7 @@ fun binder.require_transfer(site: token, t: string, moving: bool, suspended: boo
     if (!this.probing && !this.inactive) {
         val target = this.program.functions[operation!!]
         if (moving && target.lazy_body) this.program.bind_body(target)
-        this.program.calls.push_back(call_edge(this.effects, target.errors))
+        this.call_errors(target.errors)
     }
     val fn = this.program.functions[operation!!].declaration
     if ((fn.hidden || fn.restricted) && !this.can_access(fn.source, fn.owner, fn.restricted, fn.friends)) {
@@ -147,7 +147,7 @@ private fun binder.check_subobject_copy(site: token, parent: record_symbol, t: s
     if (!child.has_value || child!!.declaration.kind != record_kind.structure) return
     val id = child!!.copy_constructor
     if (id.has_value) {
-        if (!this.probing && !this.inactive) this.program.calls.push_back(call_edge(this.effects, this.program.functions[id!!].errors))
+        if (!this.probing && !this.inactive) this.call_errors(this.program.functions[id!!].errors)
         val fn = this.program.functions[id!!].declaration
         val caller = parent.template_name.empty() ? parent.name : parent.template_name
         var accessible = !fn.hidden && !fn.restricted || fn.restricted && this.program.subtype(parent.name, child!!.name)

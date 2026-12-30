@@ -8,7 +8,33 @@ fun span_type(t: string): bool = t.starts_with("std.memory.span<") && t.ends_wit
 fun span_element(t: string): string = string(t.slice(16, t.size() - 1))
 fun array_type(t: string): bool = t.ends_with("]")
 fun pointer_type(t: string): bool = t.ends_with("*")
-fun pointed_type(t: string): string = string(t.slice((t.starts_with("view ") ? 5 : 0) as usize, t.size() - 1))
+// Qualifiers apply to one level of indirection. A view int** can
+// replace the pointer at *p, whereas an int* view* can write through it.
+fun pointer_to(element: string, readonly: bool = false, device: bool = false): string {
+    if (!readonly && !device) return element + "*"
+    val qualifiers = readonly ? (device ? "view volatile" : "view") : "volatile"
+    if (pointer_type(element)) return element + " " + qualifiers + "*"
+    return qualifiers + " " + element + "*"
+}
+
+fun readonly_pointer(t: string): bool {
+    if (t.ends_with("**")) return false
+    if (t.ends_with(" view*") || t.ends_with(" view volatile*")) return true
+    return !t.ends_with(" volatile*") && t.starts_with("view ")
+}
+
+fun volatile_pointer(t: string): bool {
+    if (t.ends_with("**") || t.ends_with(" view*")) return false
+    return t.ends_with(" volatile*") || t.starts_with("volatile ") || t.starts_with("view volatile ")
+}
+
+fun pointed_type(t: string): string {
+    var skip: usize = 0
+    if (readonly_pointer(t)) skip += 5
+    if (volatile_pointer(t)) skip += 9
+    if (t.ends_with(" view*") || t.ends_with(" volatile*")) return string(t.slice(0, t.size() - 1 - skip))
+    return string(t.slice(skip, t.size() - 1))
+}
 
 private fun extent_position(t: string): usize {
     var i = t.size()

@@ -1,0 +1,26 @@
+// jvav:target desktop
+namespace std.system.clipboard
+
+import std.system.desktop
+import std.system.clipboard.detail
+
+/** Use on the UI thread. Reading returns null when there is no plain text.
+ * Replacing the clipboard may clear its old contents even if publication fails.
+ * Windows requires an active window owned by the calling thread for writes. */
+struct clipboard {
+    /** Null and embedded NULs are invalid on assignment. */
+    mut var text: string?
+        get() = clipboard.read_text()
+        set(value) {
+            if (value == null) throw desktop_error.invalid_argument
+            clipboard.write_text(value!!)
+        }
+
+    static fun read_text(): string? = read_clipboard()
+    static fun write_text(text: string_view) {
+        for (var i: usize = 0; i < text.size(); i += 1) if (text[i] == 0) throw desktop_error.invalid_argument
+        write_clipboard(text)
+    }
+}
+
+constexpr val clipboard = clipboard()

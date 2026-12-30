@@ -1,0 +1,5 @@
+using percent = int[0..100]
+var calls = 0
+fun pass(n: int): int { calls += 1; return n }
+fun read(n: percent): int = n
+fun main(): int = try? read(pass(-1)) ?: 42

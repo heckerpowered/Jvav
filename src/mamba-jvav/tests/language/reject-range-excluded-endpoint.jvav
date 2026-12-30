@@ -1,0 +1,3 @@
+using Bound = int[1..<9]
+fun use(v: Bound) = v
+fun main(): int = 42

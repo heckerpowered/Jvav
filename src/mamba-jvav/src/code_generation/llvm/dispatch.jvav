@@ -29,13 +29,13 @@ fun llvm_module.emit_dispatch() {
         val base = program.functions[i]
         if (!base.declaration.virtual_method) continue
         val result = program.return_type(base)
-        val args = string_buffer()
+        val args = code_writer(string_buffer())
         for (var k: usize = 0; k < base.declaration.parameters.size(); k += 1) {
             val local = base.locals[k]
             args.print(", ", local.indirect ? "ptr" : program.llvm_type(local.value_type), " %a", k)
         }
         val params = args.take()
-        functions.println("define internal ", result, " @.virtual.", i, "(ptr %self", params, ") {")
+        functions.println("define internal " + result + " @.virtual.", i, "(ptr %self" + params + ") {")
         functions.println("entry:")
         functions.println("  %header = getelementptr i64, ptr %self, i64 -2")
         functions.println("  %tag = load i64, ptr %header")

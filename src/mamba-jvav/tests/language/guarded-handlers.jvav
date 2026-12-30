@@ -1,0 +1,26 @@
+enum fault { missing, busy, denied }
+
+fun read(n: int): int {
+    if (n == 0) throw fault.missing
+    if (n == 1) throw fault.busy
+    throw fault.denied
+}
+
+fun accepts(e: fault): bool {
+    val ignored = try read(2) catch 0
+    return ignored == 0 && e == fault.busy
+}
+
+noexcept fun recover(n: int): int try {
+    return read(n)
+} catch (e: fault) if accepts(e) {
+    return 20
+} catch (fault.missing, fault.busy) {
+    return 21
+} catch {
+    return 0
+}
+
+noexcept fun fee(n: int): int = try read(n) catch (fault.missing, fault.busy) 0 catch 1
+
+fun main(): int = recover(0) + recover(1) + fee(2)

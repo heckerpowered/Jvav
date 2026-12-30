@@ -1,0 +1,6 @@
+architecture target {
+    address_space program: uint8
+    address_space data: uint8
+}
+
+fun main(): int = 42

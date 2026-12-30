@@ -1,0 +1,128 @@
+import std.collections
+
+private fun compilation.check_record_members(primary: type_declaration, decl: type_declaration) {
+    if (decl.has_primary) {
+        // A primary constructor also declares a function template. Its
+        // parameter pattern must stay general under this specialization.
+        var matches = primary.has_primary && primary.parameter_count == decl.parameter_count
+        for (var i: usize = 0; i < primary.patterns!!.names.size(); i += 1) {
+            if (!this.value_parameter(primary.patterns!!, i).empty() && !decl.patterns!!.fixed[i].empty()) matches = false
+        }
+        for (var i: usize = 0; matches && i < decl.parameter_count; i += 1) {
+            val a = primary.fields[i].annotation
+            val b = decl.fields[i].annotation
+            if (!a.has_value || !b.has_value || primary.spelling(a!!.name) != decl.spelling(b!!.name) || a!!.suffix != b!!.suffix) matches = false
+            if (a.has_value) {
+                val label = primary.spelling(a!!.name)
+                for (var k: usize = 0; k < primary.patterns!!.names.size(); k += 1) {
+                    if (label == primary.patterns!!.names[k] && primary.patterns!!.shape[k] != decl.patterns!!.shape[k]) matches = false
+                }
+            }
+        }
+        if (!matches) decl.source.report(decl.name.span, "no matching primary constructor template")
+    }
+    for (fn in decl.template_members) {
+        val name = fn.spelling(fn.name)
+        var found = false
+        for (base in primary.template_members) {
+            if (base.spelling(base.name) == name && base.is_static == fn.is_static && base.parameters.size() == fn.parameters.size()) {
+                found = true
+                break
+            }
+        }
+        if (!found) fn.source.report(fn.name.span, "no general template found for '" + name + "'")
+    }
+}
+
+fun compilation.register_record_patterns(first: usize) {
+    // All nominal types must be visible before deciding whether an
+    // identifier is a parameter, including types declared after its use.
+    for (var i = first; i < this.record_templates.size(); i += 1) {
+        val decl = this.record_templates[i]
+        val name = decl.qualified_name()
+        val header = decl.patterns!!
+        this.prepare_pattern(header)
+        if (header.specialized) continue
+        val index = this.type_templates[name]
+        if (i != index && !this.record_templates[index].patterns!!.specialized) {
+            decl.source.report(decl.name.span, "duplicate declaration of '" + name + "'")
+        } else this.type_templates[name] = i
+    }
+    for (var i = first; i < this.record_templates.size(); i += 1) {
+        val decl = this.record_templates[i]
+        val header = decl.patterns!!
+        if (!header.specialized) continue
+        val name = decl.qualified_name()
+        val primary = this.record_templates[this.type_templates[name]]
+        val base = primary.patterns!!
+        if (base.specialized) {
+            decl.source.report(decl.name.span, "no general template found for '" + name + "'")
+            continue
+        }
+        if (primary.kind != decl.kind || primary.union_type != decl.union_type || primary.contract != decl.contract || primary.hidden != decl.hidden) {
+            decl.source.report(decl.name.span, "a specialization must have the same kind and visibility as its primary")
+            continue
+        }
+        if (!this.compatible_pattern(base, header)) {
+            decl.source.report(decl.name.span, "specialization of '" + name + "' does not match its template parameters")
+            continue
+        }
+        for (other in base.alternatives) {
+            if (header.same_positions(this.record_templates[other].patterns!!)) decl.source.report(decl.name.span, "duplicate declaration of '" + name + "'")
+        }
+        this.check_record_members(primary, decl)
+        base.alternatives.push_back(i)
+    }
+}
+
+private fun compilation.record_constraints(header: template_header, args: vector<string>): bool {
+    for (var i: usize = 0; i < header.value_types.size() && i < args.size(); i += 1) {
+        val syntax = header.value_types[i]
+        if (!syntax.has_value || syntax!!.function_result.has_value || !this.value_parameter(header, i).empty()) continue
+        val source = header.stream.source
+        val decl = this.concept_declaration(source, syntax!!)
+        if (decl.has_value && !this.implements_concept(args[i], source, syntax!!, decl!!)) return false
+        val predicate = this.predicate(source, string(syntax!!.name.text(source.text)))
+        if (!predicate.has_value) continue
+        val substitution = deduction(header)
+        substitution.initialize(args)
+        val types = vector<string>()
+        for (arg in syntax!!.arguments) types.push_back(substitution.hint(this, arg))
+        if (types.empty()) types.push_back(args[i])
+        if (!this.check_predicate(predicate!!, types)) return false
+    }
+    return true
+}
+
+fun compilation.select_record(primary: type_declaration, source: source_file, site: token, args: vector<string>, values: mut vector<string>): type_declaration? {
+    val header = primary.patterns!!
+    for (var i: usize = 0; i < args.size(); i += 1) {
+        if (!this.accepts_argument(header, i, args[i])) {
+            source.report(site.span, "invalid template argument for '" + header.names[i] + "'")
+            return null
+        }
+    }
+    val matches = vector<usize>()
+    for (index in header.alternatives) {
+        val pattern = this.record_templates[index].patterns!!
+        val current = vector<string>()
+        if (pattern.match_positions(args, current) && this.record_constraints(pattern, current)) matches.push_back(index)
+    }
+    if (matches.empty()) {
+        if (!this.record_constraints(header, args)) {
+            source.report(site.span, "no viable constrained candidate for '" + primary.qualified_name() + "'")
+            return null
+        }
+        for (arg in args) values.push_back(arg)
+        return primary
+    }
+    for (index in matches) {
+        val decl = this.record_templates[index]
+        val pattern = decl.patterns!!
+        var best = true
+        for (other in matches) if (index != other && !pattern.more_specific(this.record_templates[other].patterns!!)) { best = false; break }
+        if (best && pattern.match_positions(args, values)) return decl
+    }
+    source.report(site.span, "several specializations of '" + primary.qualified_name() + "' match")
+    return null
+}

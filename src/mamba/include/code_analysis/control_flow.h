@@ -39,6 +39,7 @@ namespace mamba {
     struct catch_target {
         std::optional<node_id> pattern;
         block_id target;
+        std::optional<node_id> saved{};
     };
 
     // A transfer inside an expression leaves before its enclosing operation

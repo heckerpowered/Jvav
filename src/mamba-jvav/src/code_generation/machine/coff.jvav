@@ -1,0 +1,112 @@
+import std.collections
+import std.io
+import std.text
+
+private fun coff_relocation(kind: usize): usize {
+    if (kind == 0) return 14 // ADDR64
+    if (kind == 2) return 3 // BRANCH26
+    if (kind == 3) return 4 // PAGEBASE_REL21
+    if (kind == 4) return 6 // PAGEOFFSET_12A
+    throw assembly_error.invalid
+}
+
+private fun object_writer.coff_name(name: string, offset: usize, section: bool) {
+    if (offset == 0 || section) {
+        val text = offset == 0 ? name : format("/", offset)
+        if (text.size() > 8) throw assembly_error.object_limit
+        this.text(text)
+        this.cursor += 8 - text.size()
+    } else {
+        this.u32(0)
+        this.u32(offset)
+    }
+}
+
+private fun coff_directives(libraries: vector<string>): string {
+    val out = code_writer(string_buffer())
+    for (library in libraries) {
+        val name = library.ends_with(".dll") ? string(library.slice(0, library.size() - 4)) + ".lib" : library
+        out.print(" /DEFAULTLIB:", name)
+    }
+    return out.take()
+}
+
+fun word_object.coff_object(libraries: vector<string>): byte[] {
+    val sections = this.link_sections()
+    val directives = coff_directives(libraries)
+    if (!directives.empty()) sections.push_back(link_section(".drectve", this.data_size, directives.size(), 0, false, false, vector<word_relocation>()))
+    val names = object_names(4)
+    val section_names = vector<usize>()
+    val symbol_names = vector<usize>()
+    var alignment: usize = 8
+    var count: usize = 0
+    for (section in sections) {
+        section_names.push_back(section.name.size() > 8 ? names.add(section.name) : 0)
+        val size = (1 as usize) << section.align_bits
+        if (size > alignment) alignment = size
+        count += section.relocations.size()
+        if (section.relocations.size() >= 65535) count += 1
+    }
+    for (item in this.symbols) symbol_names.push_back(item.name.size() > 8 ? names.add(item.name) : 0)
+    val first = aligned_size(20 + 40 * sections.size(), alignment)
+    val reloc = align_eight(first + this.data_size + directives.size())
+    val table = reloc + 10 * count
+    val strings = table + this.symbols.size() * 18
+    if (strings + names.size > 0xffffffff || sections.size() > 0x7fff) throw assembly_error.object_limit
+
+    val out = object_writer(byte[](strings + names.size), first)
+    out.u16(0xaa64)
+    out.u16(sections.size())
+    out.u32(0)
+    out.u32(table)
+    out.u32(this.symbols.size())
+    out.u32(0)
+    var offset = reloc
+    for (var i: usize = 0; i < sections.size(); i += 1) {
+        val item = sections[i]
+        val n = item.relocations.size()
+        out.coff_name(item.name, section_names[i], true)
+        out.u64(0)
+        out.u32(item.size)
+        out.u32(first + item.address)
+        out.u32(n == 0 ? 0 : offset)
+        out.u32(0)
+        out.u16(n >= 65535 ? 65535 : n)
+        out.u16(0)
+        var flags: usize = item.executable ? 0x60000020 : (item.writable ? 0xc0000040 : 0x40000040)
+        if (item.name == ".drectve") flags = 0x00000a00
+        if (n >= 65535) flags |= 0x01000000
+        out.u32(flags | ((item.align_bits + 1) << 20))
+        offset += 10 * (n + (n >= 65535 ? 1 : 0))
+    }
+    this.payload(out)
+    out.cursor = first + this.data_size
+    out.text(directives)
+    out.cursor = reloc
+    for (section in sections) {
+        if (section.relocations.size() >= 65535) {
+            out.u32(section.relocations.size() + 1)
+            out.u32(0)
+            out.u16(0)
+        }
+        for (ref in section.relocations) {
+            out.u32(ref.position)
+            out.u32(this.indices[ref.name])
+            out.u16(coff_relocation(ref.kind))
+        }
+    }
+    if (out.cursor != table) throw assembly_error.invalid
+    for (var i: usize = 0; i < this.symbols.size(); i += 1) {
+        val item = this.symbols[i]
+        out.coff_name(item.name, symbol_names[i], false)
+        out.u32(item.section_offset(sections))
+        out.u16(item.section)
+        out.u16(item.section != 0 && sections[item.section - 1].executable ? 0x20 : 0)
+        out.u8(i < this.locals ? 3 : 2)
+        out.u8(0)
+    }
+    if (out.cursor != strings) throw assembly_error.invalid
+    out.u32(names.size)
+    names.write(out)
+    return out.data
+}

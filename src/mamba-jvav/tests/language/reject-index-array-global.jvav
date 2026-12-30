@@ -1,0 +1,2 @@
+val items = {1, 2}
+fun main(): int = items[2]

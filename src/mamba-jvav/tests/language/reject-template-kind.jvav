@@ -1,0 +1,3 @@
+struct Row<T>(val value: T)
+fun read<C<Z>>(): int = 42
+fun main(): int = read<Row>()

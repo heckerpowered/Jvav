@@ -64,13 +64,15 @@ fun start(raw: int) {
 \lead{处理器可以匹配单个枚举成员、某一类型的全部值或传到受保护块的任意异常。}
 
 \begin{draftclause}{处理器的选择}{except.handle}
-\pnum 从最内层受保护块开始，按源码顺序查找处理器。枚举成员模式同时比较类型和值。枚举类型的绑定精确匹配该类型。处理器引入的局部绑定均为只读。
+\pnum 从最内层受保护块开始，按源码顺序查找处理器。\code{catch (E.a, E.b)} 匹配所列任一成员，类型和值都须相同。枚举绑定精确匹配其类型。\code{catch}、\code{catch (e: exception)} 和 \code{catch (e)} 匹配任意异常。后两者绑定原异常。所有绑定均为只读。陷阱不能被捕获。
 
-\pnum \code{catch}、\code{catch (e: exception)} 和简写 \code{catch (e)} 匹配前面处理器未匹配的全部异常，必须放在最后。后两种形式将原异常值绑定到 \code{e}。陷阱不能被捕获。
+\pnum 模式匹配后才对可选的 \code{if} 守卫求值一次。守卫须为 \code{bool}，可以使用处理器的绑定。为假时，用原异常继续测试下一个处理器。守卫抛出的异常向外传播。只有无守卫的匹配才保证消除相应的异常。无守卫且匹配任意异常的处理器必须放在最后。
 
 \pnum 若没有匹配的处理器，则继续在外一层受保护块中查找。同一受保护块的处理器不相互保护。受保护块正常完成时，跳过其全部处理器。
 
-\pnum 产生值的受保护块和处理块可含多条语句，以末尾表达式为结果。适用 \clause{expr.control} 的共同结果规则。语句形式的 \code{try} 允许普通语句块。
+\pnum 产生值的受保护块和处理块可含多条语句，以末尾表达式为结果。适用 \clause{expr.control} 的共同结果规则。\code{try} 语句至少需要一个处理器。以 \code{try} 引入的函数体允许零个或多个处理器（\clause{expr.call}）。这两种形式都使用语句块，块末尾的表达式不会隐式返回值。
+
+\pnum 在表达式中，\code{try} 可直接保护一个一元表达式，处理器也可直接给出结果，如 \code{try check(n) catch (input\_error.negative) 0}。用圆括号或块可扩大保护范围。
 
 \begin{lstlisting}[language=Jvav]
 enum input_error { negative, too_large }
@@ -90,6 +92,7 @@ pure fun bounded(n: int): int {
 
 \example{\code{bounded} 的异常集合为空。移除最后一个处理器后，\code{input\_error.too\_large} 可以向外传播。此时再给函数加上 \code{noexcept}，该定义就非良构。}
 
+\clausebreak
 \pnum 内建值类型 \code{exception} 保留原异常的类型和成员，可按值复制和传参。捕获、复制和重抛它无需动态分配。对无载荷枚举类型 \code{E}，\code{e is E} 检查异常是否属于 \code{E}。\code{e == E.m} 同时比较类型和成员。两个 \code{exception} 值也按原异常的身份比较。可交换相等比较的操作数，\code{!is} 和 \code{!=} 分别取反。
 
 \pnum 只读属性 \code{name}、\code{type\_name} 和 \code{member\_name} 的类型为 \code{string}。对于 \code{input\_error.too\_large}，三者分别为 \code{"input\_error.too\_large"}、\code{"input\_error"} 和 \code{"too\_large"}。对于没有对应枚举的运行时异常，\code{type\_name} 为 \code{"exception"}，另两项均为该异常的名称，例如 \code{"empty\_optional"}。
@@ -97,15 +100,13 @@ pure fun bounded(n: int): int {
 \pnum \code{throw e} 重新抛出原异常。若操作数为兜底绑定或其直接的只读副本，则仅计入能到达该处理器的异常值。无法确定来源的 \code{exception} 值按所有可捕获异常推导。
 
 \begin{lstlisting}[language=Jvav]
-fun checked(n: int): int {
-    try {
-        return check(n)
-    } catch (input_error.negative) {
-        return 0
-    } catch (e) {
-        log(e)
-        throw e
-    }
+fun checked(n: int): int try {
+    return check(n)
+} catch (input_error.negative) {
+    return 0
+} catch (e) {
+    log(e)
+    throw e
 }
 \end{lstlisting}
 

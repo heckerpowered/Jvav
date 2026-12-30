@@ -1,0 +1,6 @@
+fun f(flag: bool): uint64 {
+    var result: uint64 = 0
+    result = result | (flag ? 2147483648 : 9223372036854775808)
+    return result
+}
+fun main(): int = f(true) == 2147483648 && f(false) == 9223372036854775808 ? 42 : 0

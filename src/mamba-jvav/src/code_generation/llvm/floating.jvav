@@ -19,6 +19,8 @@ fun llvm_function.float_operation(op: token_kind, t: string, left: string, right
 }
 
 fun llvm_function.float_conversion(value: string, source: string, target: string): string {
+    if (integer_bits(source) > 64) return emit_wide_to_float(this, value, source, target)
+    if (integer_bits(target) > 64) return emit_float_to_wide(this, value, source, target)
     val from = this.program.llvm_type(source)
     val to = this.program.llvm_type(target)
     if (!floating_type(target)) {
@@ -30,4 +32,34 @@ fun llvm_function.float_conversion(value: string, source: string, target: string
     var op = target == "float" ? "fptrunc" : "fpext"
     if (!floating_type(source)) op = signed_integer(source) ? "sitofp" : "uitofp"
     return this.instruction(format(op, " ", from, " ", value, " to ", to))
+}
+
+fun llvm_function.select_number(t: string, condition: string, yes: string, no: string): string {
+    val bits = this.program.llvm_type(t)
+    return this.instruction(format("select i1 ", condition, ", ", bits, " ", yes, ", ", bits, " ", no))
+}
+
+fun llvm_function.float_bits(value: string, t: string): string {
+    if (t == "double") return this.instruction("bitcast double " + value + " to i64")
+    return this.instruction("zext i32 " + this.instruction("bitcast float " + value + " to i32") + " to i64")
+}
+
+fun llvm_function.float_from_bits(bits: string, t: string): string {
+    if (t == "double") return this.instruction("bitcast i64 " + bits + " to double")
+    return this.instruction("bitcast i32 " + this.instruction("trunc i64 " + bits + " to i32") + " to float")
+}
+
+fun llvm_function.significant_bits(value: string, t: string): string {
+    val width = this.program.llvm_type(t)
+    val name = "llvm.ctlz." + width
+    this.module.declare_function(name, width, width + ", i1 immarg")
+    val zeros = this.instruction(format("call ", width, " @", name, "(", width, " ", value, ", i1 false)"))
+    return this.instruction(format("sub i64 ", integer_bits(t), ", ", this.convert(zeros, t, "uint64")))
+}
+
+fun llvm_function.integer_boundary(t: string, maximum: bool): string {
+    if (!signed_integer(t)) return maximum ? "-1" : "0"
+    val width = this.program.llvm_type(t)
+    if (maximum) return this.instruction("lshr " + width + " -1, 1")
+    return this.instruction(format("shl ", width, " 1, ", integer_bits(t) - 1))
 }

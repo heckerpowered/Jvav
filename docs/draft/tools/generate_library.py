@@ -27,6 +27,10 @@ GROUPS = {
     "memory": "memory/mapping concurrency/named_mutex memory/span memory/bytes memory/representation memory/indirect runtime/fastfail",
     "fences": "concurrency/atomic concurrency/atomic_word concurrency/cell intrinsic/intrinsic",
     "streams": "system/streams system/provider",
+    "platform": "memory/virtual memory/pool collections/ring concurrency/condition concurrency/wait concurrency/queue "
+                "concurrency/thread concurrency/current_thread concurrency/thread_local system/environment system/hardware/hardware "
+                "io/filesystem/file io/filesystem/directory io/filesystem/random io/filesystem/watch "
+                "io/filesystem/temporary io/filesystem/volume io/queue device/device system/desktop/desktop system/desktop/graphics system/desktop/clipboard",
     "process": "system/process/process system/process/streams system/process/print.extension",
     "io": "io/io",
     "network": "network/ip network/interface network/management network/management_detail network/management_posix network/management_darwin network/management_linux network/management_windows "
@@ -291,7 +295,7 @@ def main():
     for name, group in groups.items():
         blocks = []
         for module in group.split():
-            code = synopsis(sources[module], show_constants=name == "syscalls" or module in {"math/floating", "network/ip6/headers"})
+            code = synopsis(sources[module], show_constants=name == "syscalls" or module in {"math/floating", "network/ip6/headers", "system/hardware/hardware", "system/desktop/desktop", "system/desktop/clipboard", "concurrency/current_thread", "system/environment"})
             if name == "managed":
                 code += "\n\n" + managed_index(module)
             namespace = re.search(r"^namespace ([\w.]+)$", code, re.M)

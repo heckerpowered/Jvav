@@ -1,0 +1,89 @@
+import std.collections
+import std.text
+
+// The two header words identify the base subobject and the concrete type.
+// Keep the complete receiver for dispatch, walking the chain only to find
+// the storage owned by a particular declaration.
+private fun vm_builder.dynamic_type(value: usize): usize = this.read_memory(this.offset(value, 4), "int")
+
+fun vm_builder.project(value: usize, owner: record_symbol): usize {
+    if (!owner.polymorphic) return value
+    val cursor = this.code.local("@address")
+    this.code.copy(cursor, value)
+    val target = this.number("int", this.program.type_names[owner.name] + 1)
+    val again = this.code.label()
+    val found = this.code.label()
+    this.code.mark(again)
+    this.guard(cursor)
+    this.code.branch(this.binary(token_kind.double_equals, "int", this.dynamic_type(cursor), target), found)
+    this.code.copy(cursor, this.read_memory(cursor, "int"))
+    this.code.jump(again)
+    this.code.mark(found)
+    return cursor
+}
+
+fun vm_builder.slice_record(value: usize, t: string): usize {
+    val owner = this.program.record(t)!!
+    val source = this.project(value, owner)
+    val size = wasm_field_offset(this.program, owner, owner.fields.size())
+    val copy = this.storage(size)
+    this.code.load(copy)
+    this.code.load(source)
+    this.code.emit(vm_op.copy_memory, t, size)
+    return copy
+}
+
+fun vm_builder.virtual_call(fn: function_symbol, operands: vector<usize>, t: string): usize {
+    val tag = this.dynamic_type(operands[0])
+    val result = this.code.local(t)
+    val done = this.code.label()
+    for (target in fn.targets) {
+        val next = this.code.label()
+        this.code.branch(this.binary(token_kind.bang_equals, "int", tag, this.number("int", target.type_index + 1)), next)
+        this.code.copy(result, this.call(this.module.indices[target.function_index], operands))
+        this.code.jump(done)
+        this.code.mark(next)
+    }
+    this.code.emit(vm_op.trap)
+    this.code.mark(done)
+    return result
+}
+
+fun vm_builder.type_test(value: usize, from: string, to: string): usize {
+    if (from == "exception") {
+        val first = this.program.error_base(to)
+        val last = this.program.error_last(to)
+        val offset = this.binary(token_kind.minus, "uint32", value, this.number("int", first))
+        return this.binary(token_kind.less_equals, "uint32", offset, this.number("int", last - first))
+    }
+    val target = this.program.record(to)
+    if (target.has_value && target!!.payload_owner == from) {
+        return this.binary(token_kind.double_equals, "int", this.read_memory(value, "int"), this.number("int", target!!.payload_tag))
+    }
+    if (this.program.subtype(from, to)) return this.number("bool", 1)
+    val record = this.program.record(from)
+    var result = this.number("bool", 0)
+    if (!record.has_value || !record!!.polymorphic) return result
+    val tag = this.dynamic_type(value)
+    for (var i: usize = 0; i < this.program.records.size(); i += 1) {
+        val candidate = this.program.records[i]
+        if (candidate.declaration.contract || !this.program.subtype(candidate.name, to)) continue
+        val matches = this.binary(token_kind.double_equals, "int", tag, this.number("int", i + 1))
+        result = this.binary(token_kind.pipe, "bool", result, matches)
+    }
+    return result
+}
+
+fun vm_builder.checked_cast(node: expression, value: usize, from: string, t: string): usize {
+    val matches = this.type_test(value, from, node.tested_type)
+    if (!node.checked) {
+        this.require_value(matches, library_error_code("bad_cast")!!)
+        return this.convert(value, node.tested_type, t)
+    }
+    val result = this.zero(t)
+    val done = this.code.label()
+    this.code.branch(matches, done, false)
+    this.code.copy(result, this.convert(value, node.tested_type, t))
+    this.code.mark(done)
+    return result
+}

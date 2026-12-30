@@ -1,0 +1,84 @@
+// jvav:target windows
+namespace std.device.detail
+
+import std.device
+import std.collections
+import std.memory
+import std.memory.buffer
+import std.text
+import std.text.encoding
+import std.system.windows.fileapi
+import std.system.windows.handleapi
+import std.system.windows.errhandlingapi
+import std.system.windows.winbase
+
+fun serial_ports(): vector<serial_port> {
+    val list = vector<serial_port>()
+    var capacity: usize = 8192
+    while (capacity <= 0x7fffffff) {
+        val buffer = byte[](capacity * 2)
+        unsafe {
+            val p = buffer.writable.data as void* as char16*
+            val n = QueryDosDeviceW(null, p, capacity as uint32) as usize
+            if (n == 0) {
+                if (GetLastError() != 122) throw device_error.query_failed
+                capacity *= 2
+                continue
+            }
+            var start: usize = 0
+            while (start < n && p[start] != 0) {
+                var end = start
+                while (end < n && p[end] != 0) end += 1
+                val name = decode_utf16(buffer.bytes.subspan(start * 2, (end - start) * 2))
+                if (name.starts_with("COM") && name.size() > 3) {
+                    var valid = true
+                    for (var i: usize = 3; i < name.size(); i += 1) if (name[i] < 48 || name[i] > 57) valid = false
+                    if (valid) list.push_back(serial_port(name, "\\\\.\\" + name))
+                }
+                start = end + 1
+            }
+        }
+        return list
+    }
+    throw device_error.query_failed
+}
+
+fun open_device(path: string_view, writable: bool, serial: bool): uintptr {
+    if (path.empty() || path.contains("\0")) throw device_error.invalid_argument
+    val text = encode_utf16(string(path) + "\0")
+    val access: uint32 = writable ? 0xc0000000 : 0x80000000
+    unsafe {
+        val handle = CreateFileW(text.bytes.data as view void* as view char16*, access, serial ? 0 : 3, null, 3, 0, 0)
+        if (handle == uintptr.max_value) throw device_error.open_failed
+        return handle
+    }
+}
+fun release_device(handle: uintptr) { unsafe { discard CloseHandle(handle) } }
+fun configure_serial(handle: uintptr, rate: uint32, rs485: bool) {
+    if (rs485) throw device_error.unsupported
+    var dcb: uint32[7] = {}
+    dcb[0] = 28
+    unsafe {
+        val p = &dcb[0] as void*
+        if (GetCommState(handle, p) == 0) throw device_error.configure_failed
+        dcb[1] = rate
+        dcb[2] = 1
+        val fields = p as byte*
+        fields[18] = 8
+        fields[19] = 0
+        fields[20] = 0
+        if (SetCommState(handle, p) == 0) throw device_error.configure_failed
+    }
+}
+fun device_read(handle: uintptr, data: span<byte>): device_transfer {
+    var n: uint32 = 0
+    val count = data.length > 0x7fffffff ? 0x7fffffff as uint32 : data.length as uint32
+    unsafe { if (ReadFile(handle, data.data, count, &n, null) == 0) return device_transfer(n as usize, GetLastError() as int) }
+    return device_transfer(n as usize, 0)
+}
+fun device_write(handle: uintptr, data: span<view byte>): device_transfer {
+    var n: uint32 = 0
+    val count = data.length > 0x7fffffff ? 0x7fffffff as uint32 : data.length as uint32
+    unsafe { if (WriteFile(handle, data.data, count, &n, null) == 0) return device_transfer(n as usize, GetLastError() as int) }
+    return device_transfer(n as usize, 0)
+}

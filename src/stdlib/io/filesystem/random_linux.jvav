@@ -17,7 +17,7 @@ fun clone_file(source: byte[], destination: byte[]) {
     unsafe {
         val input = open_random(source, false, false, false, false)
         val path = destination.bytes.data as view void* as view char*
-        val output = std.system.posix.fcntl.open(path, O_CLOEXEC | O_RDWR | O_CREAT | O_EXCL, 384)
+        val output = fcntl.open(path, O_CLOEXEC | O_RDWR | O_CREAT | O_EXCL, 384)
         if (output < 0) {
             discard native_close(input)
             throw file_error.open_failed

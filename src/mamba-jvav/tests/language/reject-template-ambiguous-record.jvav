@@ -1,0 +1,8 @@
+struct Box<T, U> { val x: T }
+struct Box<T, bool> { val y: T }
+struct Box<int, T> { val z: T }
+
+fun main(): int {
+    val box = Box<int, bool>(true)
+    return 42
+}

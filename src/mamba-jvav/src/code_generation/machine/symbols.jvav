@@ -1,0 +1,68 @@
+import std.io
+
+private fun code_writer.hex_byte(value: usize) {
+    val digits = "0123456789ABCDEF"
+    this.print(digits[(value >> 4) & 15], digits[value & 15])
+}
+
+// The word format is whitespace-delimited. Escaping the names keeps
+// spaces, comment delimiters and UTF-8 bytes out of its grammar.
+private fun code_writer.hex_name(name: string) {
+    if (name.empty()) this.print("-")
+    for (var i: usize = 0; i < name.size(); i += 1) this.hex_byte(name[i] as usize)
+}
+
+fun code_writer.emit_symbol(name: string, attributes: symbol_attributes) {
+    this.print("native ", name, attributes.retained ? " 1 " : " 0 ")
+    this.hex_name(attributes.exported)
+    this.print(" ")
+    this.hex_name(attributes.section)
+    this.println()
+}
+
+// Native declarations have separate internal and exported names. Refer
+// to the word label for definitions, and let the assembler use the GOT for imports.
+fun machine_module.link_address(name: string): string {
+    for (var i: usize = 0; i < this.program.globals.size(); i += 1) {
+        val attributes = this.program.globals[i].native_symbol
+        if (attributes.has_value && attributes!!.exported == name) return format("@.binding.", i)
+    }
+    for (symbol in this.program.functions) {
+        val attributes = symbol.declaration.symbol_attributes()
+        if (attributes.has_value && attributes!!.exported == name) return "@" + this.function_name(symbol.declaration)
+    }
+    return "@" + name
+}
+
+// In a selected-entry object, implicit runtime files can contribute
+// private state for features the entry never uses. Preserve all explicit
+// source initializers and all ordered top-level statements unconditionally.
+fun machine_module.emit_initializer(fn: function_declaration) {
+    this.globals.print("init ", fn.linkage)
+    val body = fn.body.form
+    if (!this.object_entry.empty() && fn.source.runtime_dependency && body is statement_form.block) {
+        var bindings_only = true
+        for (item in body.statements) if (!item.global_slot.has_value) bindings_only = false
+        if (bindings_only) for (item in body.statements) this.globals.print(" .binding.", item.global_slot!!)
+    }
+    this.globals.println()
+}
+
+fun machine_module.emit_globals() {
+    for (var i: usize = 0; i < this.program.globals.size(); i += 1) {
+        val entry = this.program.globals[i].native_symbol
+        if (!entry.has_value) {
+            this.globals.println("global .binding.", i)
+            continue
+        }
+        val name = format(".binding.", i)
+        val data = entry!!.storage!!
+        this.globals.emit_symbol(name, entry!!)
+        this.globals.print("storage ", name, " ", data.width * data.count, " ", this.program.layout(data.element).alignment, " ")
+        if (!data.initialized || data.words.empty()) this.globals.print("-")
+        else for (bits in data.words) {
+            for (var j: usize = 0; j < data.width; j += 1) this.globals.hex_byte(bits >> (j * 8))
+        }
+        this.globals.println()
+    }
+}

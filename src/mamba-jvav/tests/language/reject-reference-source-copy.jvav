@@ -1,0 +1,2 @@
+extern "C" fun expose(value: int): ref int ensures result from value
+fun main(): int = 42

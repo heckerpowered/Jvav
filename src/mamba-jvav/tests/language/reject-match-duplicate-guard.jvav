@@ -1,0 +1,6 @@
+enum Choice { a, b }
+fun select(n: Choice) = match (n) {
+    Choice.a, Choice.a if true -> 42
+    else -> 0
+}
+fun main() = select(Choice.a)

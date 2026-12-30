@@ -7,6 +7,21 @@ import std.time
 import std.testing
 
 [test]
+fun process_text_checks_current_bytes_and_returns_independent_text() {
+    val bytes = "ok\0猫🙂".to_utf8()
+    val before = process_text(bytes)
+    bytes.writable[0] = 0xff
+    assert_true(before == "ok\0猫🙂")
+    try {
+        discard process_text(bytes)
+        fail()
+    } catch (process_error.invalid_encoding) {}
+    bytes.writable[0] = 0x6f
+    assert_true(process_text(bytes) == before)
+    assert_true(process_text(byte[](0)) == "")
+}
+
+[test]
 fun invalid_launch_and_environment_are_not_exit_codes() {
     try {
         discard command("tool").env("bad=name", "value")

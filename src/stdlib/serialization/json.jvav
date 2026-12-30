@@ -377,25 +377,31 @@ class json_value {
     inline fun find_object(key: string): json_value? = this.find<json_value>(key)?.expect(json_kind.object_value)
     inline fun find_array(key: string): json_value? = this.find<json_value>(key)?.expect(json_kind.array_value)
 
-    inline fun at(key: string): json_value {
+    inline fun at(key: string): json_value = this.child(key, null)
+    private inline fun child(key: string, shape: json_kind?): json_value {
         if (kind != json_kind.object_value) throw json_error.wrong_type
         val index = this.member_index(key) ?: throw json_error.missing
-        return (members ?: fastfail())[index].second
+        val value = (members ?: fastfail())[index].second
+        if (shape != null && value.kind != shape!!) throw json_error.wrong_type
+        return value
     }
-    inline fun at(index: usize): json_value {
+    inline fun at(index: usize): json_value = this.child(index, null)
+    private inline fun child(index: usize, shape: json_kind?): json_value {
         if (kind != json_kind.array_value) throw json_error.wrong_type
         val values = items ?: fastfail()
         if (index >= values.size()) throw json_error.missing
-        return values[index]
+        val value = values[index]
+        if (shape != null && value.kind != shape!!) throw json_error.wrong_type
+        return value
     }
     private inline fun expect(shape: json_kind): json_value {
         if (kind != shape) throw json_error.wrong_type
         return this
     }
-    inline fun object(key: string): json_value = this.at(key).expect(json_kind.object_value)
-    inline fun object(index: usize): json_value = this.at(index).expect(json_kind.object_value)
-    inline fun array(key: string): json_value = this.at(key).expect(json_kind.array_value)
-    inline fun array(index: usize): json_value = this.at(index).expect(json_kind.array_value)
+    inline fun object(key: string): json_value = this.child(key, json_kind.object_value)
+    inline fun object(index: usize): json_value = this.child(index, json_kind.object_value)
+    inline fun array(key: string): json_value = this.child(key, json_kind.array_value)
+    inline fun array(index: usize): json_value = this.child(index, json_kind.array_value)
     inline fun get<T>(key: string): T = this.at(key).get<T>()
     inline fun get<T>(index: usize): T = this.at(index).get<T>()
     fun get<T>(): T {

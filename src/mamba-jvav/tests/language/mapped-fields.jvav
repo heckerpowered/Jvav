@@ -1,0 +1,14 @@
+struct Inner(var bytes: uint8[4])
+struct Color {
+    private var data = Inner({1, 2, 3, 4})
+    var blue at data.bytes[2]
+    var alpha at data.bytes[3]
+    val opacity at data.bytes[3]
+    fun set() { blue = 20 }
+}
+fun main(): int {
+    var color = Color()
+    color.set()
+    color.alpha = 22
+    return (color.blue as int) + (color.opacity as int)
+}

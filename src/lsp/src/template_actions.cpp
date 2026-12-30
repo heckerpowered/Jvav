@@ -238,7 +238,7 @@ namespace jvav {
         return json::object{ { "changes", std::move(changes) } };
     }
 
-    json::array analysis::code_actions(std::size_t index, const json::value& params) const {
+    json::array analysis::code_actions(std::size_t index, const json::value& params, const json::value* suggestions) const {
         const auto& requested = params.at("range");
         const auto first = byte_offset(index, requested.at("start"));
         const auto last = byte_offset(index, requested.at("end"));
@@ -268,7 +268,7 @@ namespace jvav {
         if ((quick || fix_all) && editable(file.uri))
             diagnostic_actions(result, index, action_context, first, last, quick, fix_all);
         if (!quick && !allowed("refactor.rewrite") && !allowed("refactor.extract")) return result;
-        if (quick && editable(file.uri)) suggest_import_fixes(result, index, first, last);
+        if (quick && editable(file.uri)) suggest_import_fixes(result, index, first, last, suggestions);
         // Verifying a rewrite rebinds the entire project. Reserve that work
         // for explicit Quick Fix and Refactor requests so lightbulb refreshes
         // cannot hold up diagnostics for the next edit.

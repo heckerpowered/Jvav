@@ -2,6 +2,7 @@ import std.collections
 import std.text
 
 fun expression.copy_constant(input: expression): string {
+    if (input.anchor.kind == token_kind.string_literal && pointer_type(input.result_type)) return this.replace_with(input)
     this.constant = input.constant
     this.wide = input.wide
     this.text = input.text
@@ -24,14 +25,17 @@ fun expression.fold_constant(): bool {
         this.constant = this.lowered!!.constant
         return true
     }
-    if (integer_bits(this.result_type) > 64) return false
     val op = this.anchor.kind
     val form = this.form
+    if (integer_bits(this.constant_type()) > 64) return this.fold_wide_integer()
+    if (form is expression_form.binary && (integer_bits(form.left.result_type) > 64 || integer_bits(form.right.result_type) > 64)) return this.fold_wide_integer()
+    if (form is expression_form.conversion && integer_bits(form.input.result_type) > 64) return this.fold_wide_integer()
     if (form is expression_form.literal) {
         if (op == token_kind.true_keyword) this.constant = 1
-        return numeric_type(this.constant_type()) || this.result_type == "bool" || text_type(this.result_type)
+        val t = this.constant_type()
+        return numeric_type(t) || t == "bool" || text_type(t)
     }
-    if (form is expression_form.name && this.binding == reference_kind.intrinsic) return true
+    if (this.binding == reference_kind.intrinsic && (form is expression_form.name || this.text == "limit")) return true
     if (form is expression_form.unary) {
         if (!form.operand.fold_constant()) return false
         val a = form.operand.constant
@@ -111,6 +115,8 @@ fun binder.expand_values(node: statement, name: token, values: vector<expression
     node.expansion = statement(node.anchor, statement_form.block(unrolled))
     var may_exit = false
     var ends_sequence = false
+    val outer = this.match_reachability
+    if (node.match_start.has_value) this.match_reachability = expansion_reachability()
     this.expanding += 1
     this.loop_depth += 1
     for (item in values) {
@@ -124,10 +130,18 @@ fun binder.expand_values(node: statement, name: token, values: vector<expression
         if (item.result_type == "<type>" && !item.reflected_type.empty()) {
             input.bindings.add(this.fn.spelling(name), item.reflected_type)
         }
-        val body = input.parse_statement()
+        var head: match_head? = null
+        if (node.match_start.has_value) {
+            val body_start = input.cursor
+            input.cursor = node.match_start!!
+            head = input.parse_match_head()
+            input.cursor = body_start
+        }
+        val body = input.iteration_body(node.anchor, name, head)
         val next = this.scoped(body)
         this.restore_scope(start)
         unrolled.push_back(body)
+        if (node.match_start.has_value) this.match_reachability!!.iteration += 1
         if (next.breaks) may_exit = true
         if (!next.falls_through && !next.continues) {
             node.definite_break = true
@@ -137,6 +151,13 @@ fun binder.expand_values(node: statement, name: token, values: vector<expression
     }
     this.loop_depth -= 1
     this.expanding -= 1
+    if (node.match_start.has_value) {
+        val reachability = this.match_reachability!!
+        this.match_reachability = outer
+        for (var i: usize = 0; i < reachability.sites.size(); i += 1) {
+            if (reachability.seen[i] == reachability.iteration) this.report_unreachable(reachability.sites[i])
+        }
+    }
     return exits(!node.definite_break || may_exit, false, false, ends_sequence && !may_exit)
 }
 

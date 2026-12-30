@@ -49,7 +49,7 @@ fun listen_https(address: ip_address, port: int, identity: tls_server, capacity:
 
 class h3_endpoint(val origin: http_origin, val port: int, val expires: instant)
 
-private val h3_event_thread = this_thread.id()
+private val h3_event_thread = thread.current.id
 
 // Eviction can run on a different thread. Only the original event loop
 // may touch the QUIC state or drive I/O. Do not retain the pool in its task.
@@ -65,14 +65,14 @@ class h3_cached(val origin: http_origin, val executor: uintptr, val connection: 
         this.watch.stop()
         // The owner may retire an idle entry before its next QUIC timer.
         // Foreign evictions can only mark the watch as detached.
-        if (this.executor == this_thread.id()) this.connection.socket.wake_reader()
+        if (this.executor == thread.current.id) this.connection.socket.wake_reader()
     }
 }
 
 // Only one request owns the ClientHello, any ticket, and any 0-RTT
 // flight. Other requests on the same event loop wait for the result.
 class h3_opening(val origin: http_origin, val port: int) {
-    val executor = this_thread.id()
+    val executor: uintptr = thread.current.id
     val done = async_event()
     mut var connection: quic_connection? = null
     mut var tcp: http_connection? = null
@@ -166,7 +166,7 @@ class h3_pool(private val capacity: usize, private val timeout: duration) {
     private fun cached(target: http_url, options: tls_options, port: int): quic_connection? {
         val guard = this.gate.lock()
         for (entry in this.connections) {
-            if (entry.executor != this_thread.id() || !entry.origin.matches(target) || !entry.origin.accepts(options)) continue
+            if (entry.executor != thread.current.id || !entry.origin.matches(target) || !entry.origin.accepts(options)) continue
             val c = entry.connection
             val now = instant.now()
             if ((c.handshake_port == port || (port == 0 && entry.discovered)) && c.reusable(now) && (now - c.last < this.timeout || !c.pool_idle())) return c
@@ -185,7 +185,7 @@ class h3_pool(private val capacity: usize, private val timeout: duration) {
 
     fun add(origin: http_origin, c: quic_connection, discovered: bool = false) {
         if (this.capacity == 0) return
-        val entry = h3_cached(origin, this_thread.id(), c, discovered)
+        val entry = h3_cached(origin, thread.current.id, c, discovered)
         // Timers resume on the event thread. Worker-owned connections
         // make progress in find() and during synchronous reads instead.
         if (entry.executor == h3_event_thread) discard watch_h3(c, entry.watch, this.timeout.nanoseconds)
@@ -204,7 +204,7 @@ class h3_pool(private val capacity: usize, private val timeout: duration) {
     fun close_idle() {
         val previous = this.release()
         for (entry in previous) {
-            if (entry.executor == this_thread.id()) try? entry.connection.close_idle()
+            if (entry.executor == thread.current.id) try? entry.connection.close_idle()
         }
     }
 }

@@ -1,0 +1,10 @@
+using Word = bitint(64)
+using Code = ubitint(13)
+
+fun upper<T>(): T = T.max_value
+
+fun main(): int {
+    if (Word.min_value != int64.min_value || upper<Word>() != int64.max_value) return 1
+    if (Code.min_value != 0 || upper<Code>() != 8191) return 2
+    return 42
+}

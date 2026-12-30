@@ -88,7 +88,7 @@ class http_pool(private val capacity: usize, private val timeout: duration, val 
             i -= 1
             val connection = this.sessions[i]
             val session = connection.multiplex!!
-            if (session.blocking != blocking || session.executor != this_thread.id() || session.reading_idle) continue
+            if (session.blocking != blocking || session.executor != thread.current.id || session.reading_idle) continue
             if (session.closed || session.draining || (session.streams.empty() && instant.now() - session.used >= this.timeout)) {
                 discard this.sessions.remove_at(i)
                 continue

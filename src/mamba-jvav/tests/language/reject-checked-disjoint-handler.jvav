@@ -1,0 +1,8 @@
+using percent = int[0..100]
+fun pass(n: int): int = n
+fun read(n: percent): int = n
+
+fun main(): int {
+    try { return try read(pass(-10)) }
+    catch (check_failure) { return 42 }
+}

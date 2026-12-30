@@ -1,0 +1,4 @@
+import std.memory
+fun escape(items: span<void*>): void* { unsafe { return items[0] } }
+
+fun main(): int = 42

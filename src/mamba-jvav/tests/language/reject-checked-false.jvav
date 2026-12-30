@@ -1,0 +1,6 @@
+enum failure { range }
+fun positive(n: int): int requires n >= 1 && n < 43 else throw failure.range = n
+fun checked(n: int): int {
+    try { return try positive(0) } catch (failure.range) { return 42 }
+}
+fun main(): int = checked(0)

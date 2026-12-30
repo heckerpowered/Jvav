@@ -1,0 +1,2 @@
+extern "C" fun arguments(n: int, ...): int
+fun main(): int = arguments(1, 2)

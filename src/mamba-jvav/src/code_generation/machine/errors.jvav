@@ -28,6 +28,29 @@ fun machine_function.exception_text(code: string, key: string): string {
     return result
 }
 
+fun machine_function.enter_handler(head: catch_head, code: string, next: string) {
+    if (!head.alternatives.empty()) {
+        val hit = this.label()
+        for (member in head.alternatives) {
+            val more = this.label()
+            this.branch(this.op("eq", code + " " + this.error_code(member)), hit, more)
+            this.begin(more)
+        }
+        this.match_error(head.pattern!!, code, next)
+        this.jump(hit)
+        this.begin(hit)
+    } else if (head.pattern.has_value) this.match_error(head.pattern!!, code, next)
+    this.out.println("store ", this.error_address(), " 0")
+    if (!head.guard.has_value) return
+    val accepted = this.label()
+    val retry = this.label()
+    this.branch(this.arm_value(head.guard!!), accepted, retry)
+    this.begin(retry)
+    this.out.println("store ", this.error_address(), " ", code)
+    this.jump(next)
+    this.begin(accepted)
+}
+
 fun machine_function.match_error(pattern: expression, code: string, next: string) {
     if (pattern.result_type == "exception") {
         this.store(pattern.symbol, code)
@@ -115,13 +138,11 @@ fun machine_function.emit_attempt(body: statement, handlers: vector<catch_clause
     this.begin(dispatch)
     val code = this.op("load", this.error_address())
     for (clause in handlers) {
-        val pattern = clause.pattern
         val next = this.label()
-        if (pattern.has_value) this.match_error(pattern!!, code, next)
-        this.out.println("store ", this.error_address(), " 0")
+        this.enter_handler(clause.head, code, next)
         this.emit_statement(clause.body)
         this.jump(end)
-        if (!pattern.has_value || pattern!!.result_type == "exception") break
+        if (clause.head.exhaustive) break
         this.begin(next)
     }
     if (!this.current_block.empty()) this.propagate()

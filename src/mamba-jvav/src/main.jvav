@@ -5,21 +5,35 @@ import std.system
 import std.system.command_line
 import std.text
 
-enum output_kind { check, llvm_ir, machine_code, assembly_input, object_file, executable }
+enum output_kind { check, managed, llvm_ir, machine_code, assembly_input, object_file, executable }
 
 class options {
     val progress = compile_progress("compact")
     val sources = vector<string>()
+    var build_file = ""
+    var product = ""
+    var sources_only = false
     val libraries = vector<string>()
     val module_paths = vector<string>()
     val conditions = compilation_conditions()
     val cpu_features = vector<string>()
+    val header_flags = vector<string>()
+    var cpp_standard = "-std=gnu++20"
+    val work_files = temporary_files()
+    val adapters = vector<string>()
+    val frameworks = vector<string>()
+    var objc_source = ""
+    var optimization = ""
+    var debug_info = false
     var library_path = "src/stdlib"
     var output = ""
     var test_manifest = ""
     var architecture_output = false
     var machine_assembler = ""
     var machine_target = ""
+    var managed_target = ""
+    val managed_suffix: string get() = managed_target == "jvm" ? ".class" : (managed_target == "msil" ? ".dll" : ".wasm")
+    var object_target = word_target.darwin
     var entry = ""
     var sysroot = ""
     var kind = output_kind.check
@@ -35,6 +49,33 @@ class options {
             else if (arg == "--progress=plain") progress.mode = "plain"
             else if (arg == "--progress=compact" || arg == "--progress") progress.mode = "compact"
             else if (arg == "--release") conditions.release = true
+            else if (arg == "--sources-only") sources_only = true
+            else if (arg == "--project" || arg == "--product" || arg == "--allocation-failure") {
+                i += 1
+                if (i == args.size() || args[i].empty() || args[i].starts_with("-")) return error("missing argument after " + arg)
+                if (arg == "--project") {
+                    if (!build_file.empty()) return error("multiple project paths")
+                    build_file = args[i]
+                    if (build_file != "build.jvav" && !build_file.ends_with("/build.jvav")) build_file = (path(build_file) / "build.jvav").text
+                } else if (arg == "--product") {
+                    if (!product.empty()) return error("multiple products")
+                    product = args[i]
+                } else {
+                    if (!conditions.allocation_failure.empty() || (args[i] != "terminate" && args[i] != "propagate")) return error("invalid allocation failure policy")
+                    conditions.allocation_failure = args[i]
+                }
+            }
+            else if (arg.starts_with("-std=c++") || arg.starts_with("-std=gnu++")) cpp_standard = arg
+            else if (arg.starts_with("-march=") || arg.starts_with("-mcpu=")) header_flags.push_back(arg)
+            else if (arg == "-g") debug_info = true
+            else if (arg == "-O0" || arg == "-O1" || arg == "-O2" || arg == "-O3" || arg == "-Os" || arg == "-Oz") optimization = arg
+            else if (arg.starts_with("-I") || arg.starts_with("-D") || arg.starts_with("-U")) {
+                if (arg.size() == 2) {
+                    i += 1
+                    if (i == args.size() || args[i].empty()) return error("missing argument after " + arg)
+                    header_flags.push_back(arg + args[i])
+                } else header_flags.push_back(arg)
+            }
             else if (arg == "--cpu-feature") {
                 i += 1
                 if (i == args.size() || args[i].empty() || args[i].starts_with("-")) return error("missing CPU feature")
@@ -82,6 +123,20 @@ class options {
                 if (i == args.size() || args[i].empty() || args[i].starts_with("-")) return error("missing entry function")
                 if (!entry.empty()) return error("multiple entry functions")
                 entry = args[i]
+            } else if (arg == "--emit-jvm" || arg == "--emit-msil" || arg == "--emit-wasm") {
+                if (kind != output_kind.check) return error("choose one output format")
+                kind = output_kind.managed
+                managed_target = string(arg.slice(7, arg.size()))
+            } else if (arg == "--emit-machine-object") {
+                if (kind != output_kind.check || architecture_output || !machine_assembler.empty()) return error("choose one output format")
+                i += 1
+                if (i == args.size() || args[i].empty() || args[i].starts_with("-")) return error("missing machine architecture")
+                machine_target = args[i]
+                if (machine_target == "aarch64_linux" || machine_target == "aarch64_native") object_target = word_target.linux
+                else if (machine_target == "aarch64_windows") object_target = word_target.windows
+                else if (machine_target != "aarch64_darwin" && machine_target != "aarch64_bootstrap") return error("unsupported object architecture '" + machine_target + "'")
+                architecture_output = true
+                kind = output_kind.object_file
             } else if (arg == "--emit-llvm" || arg == "--emit-machine" || arg == "-c") {
                 if (kind != output_kind.check) return error("choose one output format")
                 if (arg == "--emit-machine" && i + 1 < args.size()) {
@@ -95,11 +150,16 @@ class options {
                 else kind = arg == "--emit-llvm" ? output_kind.llvm_ir : output_kind.machine_code
             } else return error("unknown option " + arg)
         }
+        if (kind == output_kind.managed && (architecture_output || !machine_assembler.empty())) return error("choose one output format")
+        conditions.target = source_target(managed_target.empty() ? machine_target : managed_target)
         for (argument in definitions) {
             val problem = conditions.define_option(argument)
             if (!problem.empty()) return error(problem)
         }
-        if (sources.empty()) return error("no input files")
+        if (build_file.empty()) {
+            if (sources.empty()) return error("no input files")
+            if (sources_only || !product.empty()) return error("expected --project")
+        } else if (!sources.empty() || kind == output_kind.assembly_input) return error("cannot combine a project with input files")
         if (machine_target.empty() && !entry.empty()) return error("--entry requires a declared machine target")
         if (entry.empty()) entry = "main"
         if (kind == output_kind.check && !output.empty()) {
@@ -107,15 +167,16 @@ class options {
             kind = output_kind.executable
         }
         if (kind == output_kind.assembly_input && sources.size() != 1) return error("expected one machine assembly file")
-        if (kind != output_kind.check && output.empty()) {
+        if (kind != output_kind.check && output.empty() && build_file.empty()) {
             var suffix = ".ll"
             if (kind == output_kind.object_file || kind == output_kind.assembly_input) suffix = ".o"
             if (kind == output_kind.machine_code) suffix = machine_target.empty() ? ".masm" : ".bin"
+            if (kind == output_kind.managed) suffix = managed_suffix
             output = path(sources[0]).stem + suffix
         }
         if (!sysroot.empty() && machine_assembler.empty() && !architecture_output) return error("--sysroot requires architecture output")
         if (architecture_output || !machine_assembler.empty()) {
-            if (!host_darwin() || host_x86_64()) return error("machine output requires Darwin arm64")
+            if (machine_target.empty() && (!host_darwin() || host_x86_64())) return error("machine output requires Darwin arm64")
             if (kind == output_kind.executable && sysroot.empty()) return error("machine linking requires --sysroot SDK")
         }
         if (!test_manifest.empty() && test_manifest == output) return error("test manifest and output need different paths")
@@ -124,37 +185,56 @@ class options {
 }
 
 fun error(message: string): bool {
-    println(stderr(), "mamba-jvav: error: ", message)
+    println(stderr(), "mamba-jvav: error: " + message)
     return false
+}
+
+fun compile_progress.fail(message: string): bool {
+    this.clear()
+    return error(message)
 }
 
 private fun print_issue(source: source_file, issue: diagnostic, severity: string) {
     val line = source.line_number(issue.span.offset)
     val column = issue.span.offset - source.line_starts[line - 1] + 1
-    println(stderr(), source.path, ":", line, ":", column, ": ", severity, ": ", issue.message)
+    println(stderr(), source.path + ":" + format(line) + ":" + format(column) + ": " + severity + ": " + issue.message)
 }
 
-private fun compile(config: mut options): bool {
+fun compile(config: mut options, build_flags: int = -1): bool {
     config.progress.phase(1, "LOADING", "Reading compiler inputs")
     if (config.kind == output_kind.assembly_input) return assemble_input(config)
     val sources = vector<source_file>()
     val functions = declarations()
+    val mixed = mixed_project()
     var success = true
     config.progress.phase(4, "COMPILING", "Lexing and parsing sources")
     for (name in config.sources) {
         if (config.progress.due()) config.progress.phase(4 + (sources.size() * 10 / config.sources.size()) as int, "COMPILING", name)
-        if (!parse_source(name, sources, functions, config.conditions, progress: config.progress)) success = false
+        if (cpp_source_file(name)) {
+            if (!mixed.load(name)) success = false
+        } else if (!parse_source(name, sources, functions, config.conditions, progress: config.progress, library_path: config.library_path)) success = false
     }
+    if (success && build_flags >= 0 && !add_build_driver(sources, functions, build_flags)) success = false
     config.progress.phase(15, "IMPORTING", "Resolving modules and runtime dependencies")
-    if (success && !resolve_modules(config, sources, functions)) success = false
     val program = compilation()
+    if (success && !mixed.imports(config, sources, functions)) success = false
+    if (success && !import_objc_headers(config, sources, functions)) success = false
+    if (success && !import_cpp_headers(config, sources, functions, program)) success = false
+    if (success && !resolve_modules(config, sources, functions)) success = false
+    if (success && !import_c_headers(config, sources, functions)) success = false
     program.progress = config.progress
     for (target in functions.architectures) {
         target.checking = config.kind == output_kind.check
         for (feature in config.cpu_features) target.features.push_back(feature)
     }
+    program.instruction_target = config.kind == output_kind.check ? "" : (config.managed_target.empty() ? "native" : config.managed_target)
     program.test_mode = !config.test_manifest.empty()
     if (success) program.bind(functions)
+    if (success && !mixed.units.empty()) {
+        for (source in sources) if (!source.diagnostics.empty()) success = false
+        if (success && !mixed.exports(config, program, sources)) success = false
+    }
+    if (program.cpp.has_value) for (unit in program.cpp!!.generated) sources.push_back(unit)
     config.progress.clear()
     for (source in sources) {
         // Runtime sources are linked into the compiler's output implicitly.
@@ -169,13 +249,24 @@ private fun compile(config: mut options): bool {
     if (program.test_mode) config.progress.phase(60, "DISCOVERING", "Writing test manifest", true)
     if (program.test_mode && !write_manifest(config.test_manifest, program, sources)) return false
     if (config.kind == output_kind.check) return true
-    if (!config.machine_target.empty()) {
+    if (!config.machine_target.empty() && config.kind == output_kind.object_file) {
+        val entry = program.names.get(config.entry)
+        if (!entry.has_value) return error("unknown entry function '" + config.entry + "'")
+        val fn = program.functions[entry!!].declaration
+        if (fn.external || fn.deleted || fn.immediate || fn.abstract_method || fn.constant_origin.has_value) return error("invalid machine entry '" + config.entry + "'")
+        if (config.object_target != word_target.darwin && (!config.objc_source.empty() || program.cpp.has_value || !mixed.units.empty())) return error("foreign source adapters require a matching target toolchain")
+    } else if (!config.machine_target.empty()) {
         for (target in functions.architectures) {
             if (target.name == config.machine_target) return write_declared_target(config, program, sources, target)
         }
         return error("unknown machine target '" + config.machine_target + "'")
     }
     val linked = hash_map<string, usize>()
+    if (program.cpp.has_value || !mixed.units.empty()) {
+        val library = host_darwin() ? "c++" : "stdc++"
+        linked[library] = 1
+        config.libraries.push_back(library)
+    }
     if (host_linux() && !program.dynamic_libraries.empty()) {
         config.libraries.push_back("dl")
         linked["dl"] = 1
@@ -188,7 +279,7 @@ private fun compile(config: mut options): bool {
         }
     }
     if ((config.kind == output_kind.executable || config.kind == output_kind.machine_code) &&
-        !program.test_mode && !valid_entry(program)) {
+        !program.test_mode && !mixed.has_main && !valid_entry(program)) {
         return error("executable output requires a global main() returning int or void")
     }
     return write_output(config, program, sources)
@@ -199,12 +290,14 @@ fun main(): int {
     try {
         val args = arguments()
         if (args.size() == 1 && args[0] == "--help") {
-            println("Usage: mamba-jvav [--emit-llvm | --emit-machine | -c] [--test-manifest JSON] [-o FILE] [--] SOURCE...")
+            println("Usage: mamba-jvav [--emit-llvm | --emit-machine | --emit-jvm | --emit-msil | --emit-wasm | -c] [--test-manifest JSON] [-o FILE] [--] SOURCE...")
             println("Use --progress=compact (default), --progress=plain or --progress=off.")
+            println("Use --project DIR [--product NAME] to run build.jvav and compile project sources.")
             println("Use --stdlib DIR to locate the standard library and --module-path DIR to resolve imports.")
             println("Check sources by default. Use -o FILE to link a host executable.")
             println("Use --architecture for built-in Darwin arm64 output and --sysroot SDK to link.")
             println("Use --emit-machine TARGET --entry NAME for a declared architecture. Use --cpu-feature NAME to enable an extension.")
+            println("Use --emit-machine-object aarch64_darwin|aarch64_linux|aarch64_windows [--entry NAME] for relocatable output.")
             println("Use --define NAME[=VALUE] for source conditions and --release for target.release.")
             println("Use --assemble-bootstrap FILE to assemble machine text directly into a Mach-O object.")
             println("Use --test-manifest JSON to list tests or build a test runner with -o FILE.")
@@ -212,10 +305,12 @@ fun main(): int {
         }
         if (!config.parse(args)) return 1
         config.progress.begin(config.kind == output_kind.check)
-        val success = compile(config)
+        val success = (config.build_file.empty() || configure_project(config)) && compile(config)
+        config.work_files.close()
         config.progress.finish(success)
         return success ? 0 : 1
     } catch {
+        config.work_files.close()
         config.progress.clear()
         println(stderr(), "mamba-jvav: error: cannot read command-line arguments")
         return 1

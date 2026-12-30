@@ -1,0 +1,18 @@
+enum Fault { late }
+
+struct Ticket(val id: int) {
+    ~Ticket() {}
+}
+
+fun check() { throw Fault.late }
+
+fun main(): int {
+    val ticket = Ticket(42)
+    try {
+        val accepted = move ticket
+        check()
+    } catch (Fault.late) {
+        return ticket.id
+    }
+    return 0
+}

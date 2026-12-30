@@ -252,3 +252,45 @@ fun main(): int {
     return 0
 }
 """)
+
+    run(r"""
+import std.serialization.json
+import std.io
+
+fun read_child(count: int): json_value {
+    val parent = json.object {
+        array("rows") {
+            object {
+                for (var i = 0; i < count; i += 1) field(format("key", i), i)
+                field("末尾", "值")
+                field("zero", 0)
+            }
+        }
+    }
+    return parent.array("rows").object(0)
+}
+
+fun main(): int {
+    for (var n = 0; n <= 65; n += 1) {
+        val child = read_child(n)
+        val parsed = json.parse(child.to_string())
+        for (var j = 0; j < n; j += 1) {
+            val key = format("key", j)
+            if (child.get<int>(key) != j || parsed.at(key).get<int>() != j) return 1
+            if ((parsed.find<int>(key) ?: -1) != j) return 2
+        }
+        if (child.get<string>("末尾") != "值" || parsed.get<string>("末尾") != "值") return 3
+        if (child.get<int>("zero") != 0 || child.find<int>("missing") != null) return 4
+        try { discard child.array("末尾"); return 5 } catch (json_error.wrong_type) {}
+        try { discard child.object("absent"); return 6 } catch (json_error.missing) {}
+    }
+    val values = json.parse("{\"values\":[0, null, 256, [1], {\"a\":2}]}").array("values")
+    if (values.get<int?>(1) != null || values.array(3).get<int>(0) != 1) return 7
+    if (values.object(4).get<int>("a") != 2) return 8
+    try { discard values.get<uint8>(2); return 9 } catch (json_error.overflow) {}
+    try { discard values.get<int>("x"); return 10 } catch (json_error.wrong_type) {}
+    try { discard values.object(0); return 11 } catch (json_error.wrong_type) {}
+    try { discard values.array(5); return 12 } catch (json_error.missing) {}
+    return 0
+}
+""")

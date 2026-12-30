@@ -1,0 +1,3 @@
+[keep] fun f<T>(x: T): T = x
+
+fun main(): int = 42

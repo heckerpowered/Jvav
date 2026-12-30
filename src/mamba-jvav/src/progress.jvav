@@ -42,11 +42,6 @@ class compile_progress(mut var mode: string = "off") {
         visible = false
     }
 
-    fun fail(message: string): bool {
-        this.clear()
-        return error(message)
-    }
-
     private fun label(text: string, width: usize): string {
         var first: usize = 0
         if (text.size() > width) first = text.size() - width + 3
@@ -77,11 +72,11 @@ class compile_progress(mut var mode: string = "off") {
         }
         if (color) bar = "\x1b[32m" + bar + "\x1b[0m"
         this.clear()
-        val heading = format("|", bar, "| ", percent, "% ", status, " [", (elapsed_ms / 1000) as uint64, ".", (elapsed_ms / 100 % 10) as int, "s]")
+        val heading = format("|" + bar + "| ", percent, "% " + status + " [", (elapsed_ms / 1000) as uint64, ".", (elapsed_ms / 100 % 10) as int, "s]")
         if (permanent || mode == "plain") {
-            println(stderr(), heading, task.empty() ? "" : "  " + this.label(task, (columns - 40) as usize))
+            println(stderr(), heading + (task.empty() ? "" : "  " + this.label(task, (columns - 40) as usize)))
         } else {
-            println(stderr(), heading, "\n> ", this.label(task, (columns - 4) as usize))
+            println(stderr(), heading + "\n> " + this.label(task, (columns - 4) as usize))
             visible = true
         }
         discard stderr().flush()

@@ -1,0 +1,7 @@
+fun main(): int {
+    val values = {41, 42}
+    val alias = values
+    alias[0] = 42
+    constexpr val stale = values[0]
+    return stale
+}

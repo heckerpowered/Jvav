@@ -158,11 +158,11 @@ private fun compilation.concept_view(t: string, decl: type_declaration): type_de
     return parsed.types[0]
 }
 
-private fun compilation.default_method(fn: function_declaration): usize {
+private fun compilation.default_method(fn: function_declaration, owner: string): usize {
     val key = format(fn.owner, ":", fn.source.path, ":", fn.name.span.offset)
     val previous = this.default_methods.get(key)
     if (previous.has_value) return previous!!
-    fn.concept_default = true
+    fn.concept_owner = owner
     if (fn.patterns.has_value) {
         val id = this.function_templates.size()
         this.default_methods[key] = id
@@ -196,7 +196,7 @@ fun binder.concept_call(node: expression, t: string, name: string, types: vector
             val view = program.concept_view(t, decl)
             if (!view.has_value) break
             val fn = view!!.concept_methods[k]
-            val id = program.default_method(fn)
+            val id = program.default_method(fn, decl.qualified_name())
             if (!fn.patterns.has_value) return this.bind_function(node, id, args)
             val explicit_args = vector<string>()
             for (item in types) explicit_args.push_back(this.template_argument(item))

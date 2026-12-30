@@ -147,5 +147,28 @@ private fun check_http_splits(): int {
     val input = network_buffer(64, byte[](8), 0)
     if (!input.append("123456789".as_bytes()) || input.data.size() != 16) return 39
     if (!input.append("a".as_bytes()) || input.bytes().to_utf8() != "123456789a") return 40
+    return check_http_field_names()
+}
+
+private fun check_http_field_names(): int {
+    val data = encode_utf8("hTtP/1.1 200 OK\r\nX-Length-Value:\talpha  \r\nLongName-12345678: b\r\nLong_Name: c\r\nContent-Length: 2\r\n\r\nok")
+    for (var split: usize = 0; split <= data.size(); split += 1) {
+        val input = http_input.create(8)
+        input.data = data
+        input.end = split
+        if (!input.consume(false) || input.cursor != split) return 42
+        input.end = data.size()
+        if (!input.consume(false) || !input.complete() || input.cursor != data.size()) return 43
+        val response = input.response()
+        if (response.status_code != 200 || response.text() != "ok") return 44
+        if (response.header("x-length-value") != "alpha" || response.header("longname-12345678") != "b" || response.header("Long_Name") != "c") return 45
+    }
+    for (var i: usize = 0; i < 16; i += 1) {
+        val bad = http_input.create(8)
+        bad.data = encode_utf8("HTTP/1.1 200 OK\r\nabcdefghijklmnop: value\r\n\r\n")
+        bad.data.writable[17 + i] = 32
+        bad.end = bad.data.size()
+        if (bad.consume(false) || bad.error != network_error.invalid_response) return 46
+    }
     return 0
 }

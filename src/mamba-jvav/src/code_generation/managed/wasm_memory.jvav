@@ -1,0 +1,124 @@
+import std.collections
+import std.text
+
+fun wasm_inline(program: compilation, t: string): bool {
+    if (integer_bits(underlying(t)) > 64) return true
+    if (array_type(t)) return !t.ends_with("[]")
+    val record = program.record(t)
+    return record.has_value && record!!.declaration.kind == record_kind.structure
+}
+
+fun wasm_bytes_of(program: mut compilation, t: string): usize {
+    if (t == "void") return 1
+    if (wasm_inline(program, t)) {
+        if (array_type(t)) return array_extent(t) * wasm_bytes_of(program, array_element(t))
+        val record = program.record(t)
+        if (!record.has_value) return program.layout(t).bytes
+        return wasm_record_bytes(program, record!!)
+    }
+    return program.slot_bytes(t)
+}
+
+// Nontrivial records may carry a destruction order after the field storage.
+// It follows copies and moves, and stays out of source-level layout queries.
+fun wasm_record_bytes(program: mut compilation, record: record_symbol): usize {
+    val size = wasm_field_offset(program, record, record.fields.size())
+    if (!record.ordered_fields) return size
+    return size + (record.fields.size() + 1) * 4
+}
+
+fun wasm_field_offset(program: mut compilation, record: record_symbol, field: usize): usize {
+    if (!record.polymorphic && record.declaration.kind == record_kind.structure) {
+        val layout = program.layout(record.name)
+        if (layout.bytes != 0) {
+            var fits = true
+            for (item in record.fields) {
+                if (item.declaration.parameter_only || wasm_bytes_of(program, item.storage_type) > program.layout(item.storage_type).bytes) {
+                    fits = false
+                    break
+                }
+            }
+            if (fits) return field == layout.offsets.size() ? layout.bytes : layout.offsets[field]
+        }
+    }
+    var offset: usize = record.polymorphic ? 8 : 0
+    for (var i: usize = 0; i < field; i += 1) offset += aligned_size(wasm_bytes_of(program, record.fields[i].storage_type), 8)
+    return offset
+}
+
+fun wasm_body.allocate(bytes: usize) {
+    if (bytes > 0x7fffffff) throw vm_error.limit
+    this.out.literal(bytes == 0 ? 1 : bytes)
+    this.out.literal(1)
+    this.out.call(this.program.allocator())
+    this.out.literal(8)
+    this.out.u8(0x6a)
+}
+
+fun wasm_body.check_address() {
+    val slot = this.fn.locals.size() + this.fn.inputs.size()
+    this.fn.locals.push_back(0x7e)
+    this.out.tee(slot)
+    this.out.literal(0xffffffff, 0x7e)
+    this.out.u8(0x56)
+    this.out.trap_if()
+    this.out.get(slot)
+    this.out.u8(0xa7)
+}
+
+// Values with an observable address have a single home from function entry,
+// even if an alias is created only on one side of a branch.
+fun wasm_body.frame() {
+    for (t in this.method.types) this.cells.push_back(usize.max_value)
+    for (item in this.method.steps) {
+        if (item.kind != vm_op.address || this.cells[item.index] != usize.max_value) continue
+        val t = item.t
+        val slot = this.fn.locals.size() + this.fn.inputs.size()
+        this.cells[item.index] = slot
+        this.fn.locals.push_back(0x7f)
+        val size = wasm_bytes_of(this.program.module.program, t)
+        this.allocate(size)
+        this.out.set(slot)
+        if (item.index < this.method.arity) {
+            this.out.get(slot)
+            this.out.get(item.index)
+            this.out.access(t, size, true)
+        }
+    }
+}
+
+fun wasm_body.slot(item: vm_step) {
+    val id = item.index
+    val cell = this.cells[id]
+    if (item.kind == vm_op.store) this.out.set(id)
+    if (cell == usize.max_value) {
+        if (item.kind == vm_op.load) this.out.get(id)
+        return
+    }
+    this.out.get(cell)
+    if (item.kind == vm_op.address) return
+    if (item.kind == vm_op.store) this.out.get(id)
+    this.out.access(item.t, wasm_bytes_of(this.program.module.program, item.t), item.kind == vm_op.store)
+}
+
+fun wasm_body.global(item: vm_step) {
+    val index = item.index
+    val t = this.program.module.globals[index]
+    val source = this.program.module.program
+    val bytes = wasm_bytes_of(source, t)
+    val store = item.kind == vm_op.put_static
+    val slot = this.fn.inputs.size() + this.fn.locals.size()
+    if (store) {
+        this.fn.locals.push_back(wasm_type(t))
+        this.out.set(slot)
+    }
+    this.out.literal(this.program.static_storage[index])
+    if (item.kind == vm_op.global_address) return
+    if (store) this.out.get(slot)
+    if (wasm_inline(source, t)) {
+        if (store) {
+            this.out.literal(bytes)
+            this.out.memory_copy()
+        }
+    } else this.out.access(t, bytes, store)
+}

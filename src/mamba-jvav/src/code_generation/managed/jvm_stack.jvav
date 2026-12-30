@@ -1,0 +1,108 @@
+import std.collections
+import std.text
+
+// The TSV uses A/B for one word and X/Y for two words. A two-word
+// group can hold one category-2 value or two category-1 values.
+private fun vm_sequence.rearrange(item: vm_instruction) {
+    val inputs = opcode_fields(item.row[5], ' ')
+    val parts = vector<vector<string>>()
+    var i = inputs.size()
+    while (i > 0) {
+        i -= 1
+        val symbol = inputs[i]
+        var count = symbol == "X" || symbol == "Y" ? 2 : 1
+        val group = vector<string>()
+        while (count > 0) {
+            val value = this.pop()
+            group.push_back(value)
+            count -= vm_wide(value) ? 2 : 1
+        }
+        if (count != 0) throw vm_error.invalid_stack
+        parts.push_back(group)
+    }
+    if (item.row[6] == "-") return
+    for (output in opcode_fields(item.row[6], ' ')) {
+        for (var j: usize = 0; j < inputs.size(); j += 1) {
+            if (inputs[j] != output) continue
+            val group = parts[parts.size() - 1 - j]
+            var k = group.size()
+            while (k > 0) {
+                k -= 1
+                this.push(group[k])
+            }
+        }
+    }
+}
+
+private fun vm_sequence.jvm_local(item: vm_instruction, kind: string) {
+    var t = item.scratch ? item.t : vm_category(item.t, true)
+    if (kind == "STORE") {
+        val value = this.pop(t)
+        if (!item.scratch) return
+        val id = item.low
+        if (this.scratch[id] == "@high") throw vm_error.invalid_slot
+        if (vm_wide(t)) {
+            if (!this.scratch[item.high].empty() && this.scratch[item.high] != "@high") throw vm_error.invalid_slot
+            this.scratch[item.high] = "@high"
+        } else if (vm_wide(this.scratch[id])) throw vm_error.invalid_slot
+        this.scratch[id] = value
+        return
+    }
+    if (item.scratch) {
+        val saved = this.scratch[item.low]
+        if (!vm_matches(saved, t)) throw vm_error.invalid_slot
+        t = saved
+    }
+    if (kind == "LOAD") this.push(t)
+}
+
+fun vm_sequence.apply_jvm(item: vm_instruction) {
+    val name = item.name
+    val kind = item.row[4]
+    if (kind == "STACK") this.rearrange(item)
+    else if (kind == "LOAD" || kind == "STORE" || kind == "INCREMENT") this.jvm_local(item, kind)
+    else if (kind == "RETURN") {
+        if (this.method.result != "void") discard this.pop(vm_category(this.method.result, true))
+        if (!this.stack.empty()) throw vm_error.invalid_stack
+    } else if (name == "aconst_null") this.push("@null")
+    else if (name == "athrow") discard this.pop("@null")
+    else if (name == "invokestatic") this.apply_call(item.index)
+    else if (name == "getstatic") this.push(vm_category(item.t, true))
+    else if (name == "putstatic") discard this.pop(vm_category(item.t, true))
+    else if (name.starts_with("ldc")) this.push(item.t)
+    else if (name == "multianewarray") {
+        for (var i: usize = 0; i < item.index; i += 1) discard this.pop("int")
+        this.push(item.t)
+    } else if (name == "newarray" || name == "anewarray") {
+        discard this.pop("int")
+        this.push(item.t + "[]")
+    } else if (name == "arraylength") {
+        if (!vm_array(this.pop("ref"))) throw vm_error.invalid_stack
+        this.push("int")
+    } else if (kind == "TYPE_CHECK") {
+        discard this.pop("ref")
+        this.push(name == "checkcast" ? item.t : "int")
+    } else if (kind == "ARRAY_LOAD" || kind == "ARRAY_STORE") {
+        val store = kind == "ARRAY_STORE"
+        val value = store ? this.pop() : ""
+        discard this.pop("int")
+        val array = this.pop("ref")
+        if (!vm_array(array)) throw vm_error.invalid_stack
+        val element = vm_element(array)
+        val expected = jvm_element(element) + (store ? 0x4f : 0x2e) as usize
+        if (item.opcode != expected) throw vm_error.invalid_stack
+        val t = vm_category(element, true)
+        if (!store) this.push(t)
+        else if (!vm_matches(value, t)) throw vm_error.invalid_stack
+    } else {
+        if (item.row[5] != "-") {
+            val inputs = opcode_fields(item.row[5], ' ')
+            var i = inputs.size()
+            while (i != 0) {
+                i -= 1
+                discard this.pop(jvm_category(inputs[i]))
+            }
+        }
+        this.push(jvm_category(item.row[6]))
+    }
+}

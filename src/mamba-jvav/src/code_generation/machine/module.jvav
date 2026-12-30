@@ -3,12 +3,12 @@ import std.io
 
 // The assembly boundary uses one word per value, including pointers to
 // aggregates. Function and slot names are independent of target registers.
-class machine_module(val program: compilation, val wrap_main: bool) {
-    val globals = string_buffer()
-    val functions = string_buffer()
+class machine_module(val program: compilation, val wrap_main: bool, val object_entry: string = "") {
+    val globals = code_writer(string_buffer())
+    val functions = code_writer(string_buffer())
     val strings = hash_map<string, usize>()
     val wide_strings = hash_map<string, usize>()
-    val integer_helpers = string_buffer()
+    val integer_helpers = code_writer(string_buffer())
     val integer_operations = hash_map<string, usize>()
 
     fun string_constant(text: string): string {
@@ -46,11 +46,16 @@ class machine_module(val program: compilation, val wrap_main: bool) {
         functions.println("label done")
     }
 
+    private fun finish_output() {
+        if (program.output_finish.has_value) functions.println("call _ ", this.function_name(program.output_finish!!.declaration))
+    }
+
     fun entry() {
         functions.println("export main argc argv")
         functions.println("word count argc")
         functions.println("store @.argc count")
         functions.println("store @.argv argv")
+        if (program.argument_capture.has_value) functions.println("call _ ", this.function_name(program.argument_capture!!.declaration), " count argv")
         if (program.test_mode) {
             functions.println("call index .rt.selector")
             for (var i: usize = 0; i < program.tests.size(); i += 1) {
@@ -58,6 +63,7 @@ class machine_module(val program: compilation, val wrap_main: bool) {
                 functions.println("zero selected next", i)
                 functions.println("call _ ", this.function_name(program.tests[i].declaration))
                 this.load_entry_error()
+                this.finish_output()
                 functions.println("ne failed code 0")
                 functions.println("return failed")
                 functions.println("label next", i)
@@ -69,10 +75,12 @@ class machine_module(val program: compilation, val wrap_main: bool) {
                 functions.println("stack failure 8")
                 functions.println("call task .jvav.main")
                 functions.println("call status std.detail.native.frame_run task failure")
+                this.finish_output()
                 functions.println("load code failure 0 32")
                 this.check_entry_error()
             } else {
                 functions.println("call status .jvav.main")
+                this.finish_output()
                 if (entry.errors.may_throw) {
                     this.load_entry_error()
                     this.check_entry_error()
@@ -86,9 +94,9 @@ class machine_module(val program: compilation, val wrap_main: bool) {
     fun emit(): string {
         this.emit_dynamic_imports()
         if (program.threaded) this.emit_thread_setup()
-        for (var i: usize = 0; i < program.globals.size(); i += 1) globals.println("global .binding.", i)
+        this.emit_globals()
         for (init in program.initializers) {
-            globals.println("init ", init.declaration.linkage)
+            this.emit_initializer(init.declaration)
             machine_function(this, program, functions, init).emit()
         }
         if (!program.signatures.empty() && (!program.functions.empty() || !program.initializers.empty())) {
@@ -122,17 +130,16 @@ class machine_module(val program: compilation, val wrap_main: bool) {
     }
 }
 
-fun emit_machine(program: compilation, executable: bool): string {
+fun emit_machine(program: compilation, executable: bool, entry_name: string = ""): string {
     var wrap = program.test_mode
     if (valid_entry(program)) {
         val entry = program.functions[program.names["main"]]
-        wrap = wrap || executable || program.uses_arguments || entry.errors.may_throw || entry.frame == frame_kind.task
+        wrap = wrap || executable || program.output_finish.has_value || program.needs_arguments || entry.errors.may_throw || entry.frame == frame_kind.task
     }
-    return machine_module(program, wrap).emit()
+    return machine_module(program, wrap, entry_name).emit()
 }
 
-class machine_function(val module: machine_module, val program: compilation, val out: string_buffer,
-    val symbol: function_symbol) {
+class machine_function(val module: machine_module, val program: compilation, val out: code_writer, val symbol: function_symbol) {
     private var next_id: usize = 0
     val lifetime = lifetime_stack()
     val default_frames = vector<vector<string>>()
@@ -179,13 +186,19 @@ class machine_function(val module: machine_module, val program: compilation, val
         val fn = symbol.declaration
         if (symbol.lazy_body && symbol.state == binding_state.declared) return
         if (fn.external && (!fn.dynamic_link.has_value || fn.dynamic_link!!.optional)) return
-        if (fn.deleted || fn.defaulted || fn.abstract_method) return
+        if (fn.deleted || fn.defaulted || fn.abstract_method || fn.constant_origin.has_value) return
         val name = module.function_name(fn)
+        val attributes = fn.symbol_attributes()
+        if (attributes.has_value) out.emit_symbol(name, attributes!!)
         out.print(fn.dynamic_link.has_value || fn.hidden || name == ".jvav.main" ? "local " : "export ", name)
         if (fn.lambda && !fn.native_callback) out.print(" env")
         if (fn.has_receiver && !fn.constructor) out.print(" self")
         for (var i: usize = 0; i < fn.parameters.size(); i += 1) out.print(" s", i)
         out.println()
+        if (fn.native_callback || (!module.object_entry.empty() && name == module.object_entry && !fn.native_body)) {
+            val abi = program.foreign_signature(symbol)
+            if (!abi.empty()) out.println("cabi ", abi)
+        }
         if (fn.dynamic_link.has_value) {
             this.dispatch_import(fn.dynamic_link!!)
             if (!fn.dynamic_link!!.fallback) {

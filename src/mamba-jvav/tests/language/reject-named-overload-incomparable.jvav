@@ -1,0 +1,7 @@
+fun choose(x: int, y: int) = 1
+fun choose(x: int64, y: int64) = 2
+
+fun main(): int {
+    val n: int64 = 15
+    return choose(y: n, x: 4)
+}

@@ -1,0 +1,3 @@
+architecture child : absent {}
+
+fun main(): int = 42

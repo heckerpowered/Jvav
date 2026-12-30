@@ -524,7 +524,7 @@ namespace mamba {
         std::optional<node_id> constant_begin{};
     };
 
-    enum class match_form { statement, value, result };
+    enum class match_form { statement, value, result, iteration };
 
     struct match_arm {
         // Tests run before introducing bindings and evaluating the guard.
@@ -609,6 +609,17 @@ namespace mamba {
         std::optional<node_id> pattern;
         std::optional<node_id> binding;
         node_id body;
+        std::vector<node_id> alternatives;
+        std::optional<node_id> guard;
+        // Statement guards preserve the original exception across calls.
+        std::optional<node_id> saved;
+        std::optional<node_id> resume;
+
+        template<class Visit>
+        void for_each_pattern(Visit visit) const {
+            visit(pattern);
+            for (auto member : alternatives) visit(std::optional{ member });
+        }
     };
 
     enum class try_kind { statement, value, optional, forced };

@@ -1,0 +1,7 @@
+constexpr fun positive(n: int): int {
+    unsafe { __assume(n > 0) }
+    return n
+}
+
+constexpr val invalid = positive(0)
+fun main(): int = invalid

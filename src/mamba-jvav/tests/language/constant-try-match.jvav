@@ -1,0 +1,36 @@
+enum Mode { count, skip }
+enum Result { empty, item(int) }
+enum Failure { invalid, missing }
+
+constexpr fun read(n: int): int {
+    if (n < 0) throw Failure.invalid
+    return n
+}
+
+constexpr fun safe(n: int): int {
+    try { return read(n) }
+    catch (Failure.invalid) { return 42 }
+}
+
+constexpr fun pick(mode: Mode): int = match (mode) {
+    Mode.count -> 21
+    Mode.skip -> 0
+}
+
+constexpr fun value(n: int?): int {
+    if (val k = n) return k
+    return 0
+}
+
+constexpr val mode = Mode.count
+constexpr val message = Result.item(42)
+constexpr val first = message.it
+constexpr val second = pick(mode)
+constexpr val third = try? read(-1) ?: 42
+constexpr val last = safe(-1)
+constexpr val bound = value(21)
+
+fun main(): int {
+    if (first != 42 || second != 21 || third != 42 || last != 42 || bound != 21) return 1
+    return match (message) { val Result.item(n) -> n }
+}

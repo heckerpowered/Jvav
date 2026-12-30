@@ -1,0 +1,108 @@
+import std.collections
+
+// A direct access in an unsafe function can become a call obligation.
+// Positions refer to formal parameters, independently of named arguments.
+class memory_requirement(val slot: usize, val writing: bool, val count: usize, val previous: memory_requirement?, val count_slot: usize? = null)
+
+fun binder.can_infer_memory(input: expression): bool {
+    if (!this.fn.dangerous || this.fn.variadic || input.binding != reference_kind.local || input.symbol >= this.fn.parameters.size() ||
+        this.fn.returns_reference || pointer_type(this.symbol.result_type) || text_view(this.symbol.result_type) || span_type(this.symbol.result_type)) return false
+    for (var i: usize = 0; i < this.fn.parameters.size(); i += 1) {
+        val param = this.fn.parameters[i]
+        val t = this.symbol.locals[i].value_type
+        if ((param.borrowed && !pointer_type(t)) || param.by_reference) return false
+        if (pointer_type(t)) {
+            val element = pointed_type(t)
+            if (volatile_pointer(t) || pointer_type(element) || element == "void" || (param.type_name.read_only && !readonly_pointer(t))) return false
+        } else if (!numeric_type(t) && t != "bool") {
+            val record = this.program.record(t)
+            if (!record.has_value || record!!.declaration.kind != record_kind.enumeration) return false
+        }
+    }
+    return true
+}
+
+private fun binder.infer_access(input: expression, index: expression?, writing: bool): bool {
+    if (!this.can_infer_memory(input)) return false
+    var count: usize = 1
+    var count_slot: usize? = null
+    if (index.has_value) {
+        val range = this.index_range(index!!)
+        if (range.has_value && range!!.low >= 0 && range!!.low == range!!.high) count = (range!!.low as usize) + 1
+        else {
+            for (var i: usize = 0; i < this.fn.parameters.size(); i += 1) {
+                if (this.symbol.locals[i].value_type == "uint64" && this.proven_below(index!!, i, 0)) {
+                    count_slot = i
+                    break
+                }
+            }
+            if (!count_slot.has_value) return false
+        }
+    }
+    if (this.unsafe_depth == 0 && !this.symbol.implicit_access.has_value) this.symbol.implicit_access = input.anchor
+    this.symbol.inferred_memory = memory_requirement(input.symbol, writing, count, this.symbol.inferred_memory, count_slot)
+    return true
+}
+
+private fun binder.check_assumed_range(input: expression, index: expression?, writing: bool): bool {
+    if (!this.access.has_value || input.binding != reference_kind.local) return false
+    val slot = this.access_slot(input.symbol)
+    val permission = writing ? access_state.writable : access_state.readable
+    val amount = range_for(this.access, slot, permission)
+    if (!amount.has_value) {
+        if (!range_for(this.access, slot, writing ? access_state.readable : access_state.writable).has_value) return false
+        this.report(input.anchor, "the assumed range does not grant the required read or write access")
+        return true
+    }
+    val count = amount!!
+    if (count.binding == reference_kind.local && count.local_revision != this.symbol.locals[count.symbol].revision) return false
+    if (this.prove_pointer_index(index, count)) return true
+    val range = index.has_value ? this.index_range(index!!) : integer_bounds(0, 0)
+    val limit = this.index_range(count)
+    if (range.has_value && limit.has_value) {
+        if (range!!.low >= 0 && range!!.high < limit!!.low) return true
+        if (range!!.high < 0 || range!!.low >= limit!!.high) {
+            this.report(input.anchor, "null pointer or address outside the accessible range")
+            return true
+        }
+    }
+    if (this.unsafe_depth == 0) this.report(input.anchor, "cannot prove that the index is below the available length")
+    return true
+}
+
+fun binder.check_pointer_access(input: expression, index: expression?, writing: bool, projection: bool = false) {
+    if (this.inactive || this.probing || !pointer_type(input.result_type)) return
+    val storage = this.pointer_storage(input)
+    if (storage.has_value) {
+        val region = storage!!
+        val layout = this.program.layout(pointed_type(input.result_type))
+        val range = index.has_value ? this.index_range(index!!) : integer_bounds(0, 0)
+        if (region.address.has_value && region.address!! == 0) {
+            this.report(input.anchor, "null pointer or address outside the accessible range")
+            return
+        }
+        if ((region.address.has_value || region.alignment >= layout.alignment) && !region.aligned_to(layout.alignment)) {
+            this.report(input.anchor, "the address is not aligned for this access")
+            return
+        }
+        if (!region.address.has_value && range.has_value) {
+            val start = region.shift(range!!.low, layout.bytes)
+            val end = region.shift(range!!.high, layout.bytes)
+            if (start.has_value && end.has_value && start!!.covers(1, layout.bytes) && end!!.covers(1, layout.bytes)) return
+            if (region.exact && range!!.low == range!!.high) {
+                this.report(input.anchor, "null pointer or address outside the accessible range")
+                return
+            }
+        }
+    }
+    if (this.check_assumed_range(input, index, writing)) return
+    if ((!projection && this.infer_access(input, index, writing)) || this.unsafe_depth > 0) return
+    // The allocation pass checks nullability, lifetime and initialization
+    // together, following direct allocation wrappers in the caller's frame.
+    if (input.binding == reference_kind.function_call) return
+    if (input.binding == reference_kind.local) {
+        val initial = this.symbol.locals[this.access_slot(input.symbol)].immutable_initializer
+        if (initial.has_value && (initial!!.binding == reference_kind.function_call || initial!!.text == "allocate")) return
+    }
+    this.report(input.anchor, "cannot prove that the pointer designates a live element within bounds")
+}

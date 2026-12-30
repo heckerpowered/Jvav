@@ -1,0 +1,16 @@
+struct pair_of_ints(val first: int, val second: int)
+
+fun fits(data: int[], i: int): bool {
+    if (i < 0 || i >= data.length) return false
+    val start = &data[i]
+    return unsafe (start as? view pair_of_ints*) != null
+}
+
+fun main(): int {
+    if (!fits({1, 2, 3}, 1) || fits({1, 2, 3}, 2)) return 1
+    var data = {42}
+    val first = &data[0]
+    data = {1, 2}
+    if (unsafe (first as? view pair_of_ints*) != null) return 2
+    return *first
+}

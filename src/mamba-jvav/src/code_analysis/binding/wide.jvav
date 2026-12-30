@@ -3,6 +3,25 @@ import std.io
 import std.text
 import std.text.ascii
 
+fun magnitude.assign_word(value: uint64) {
+    var n = value
+    while (n != 0) {
+        this.limbs.push_back((n & 0x3fffffff) as usize)
+        n = n >> 30
+    }
+}
+
+fun magnitude.add(other: magnitude) {
+    var carry: usize = 0
+    for (var i: usize = 0; i < other.limbs.size() || carry != 0; i += 1) {
+        if (i == this.limbs.size()) this.limbs.push_back(0)
+        if (i < other.limbs.size()) carry += other.limbs[i]
+        val sum = this.limbs[i] + carry
+        this.limbs[i] = sum & 0x3fffffff
+        carry = sum >> 30
+    }
+}
+
 fun magnitude.parse_integer(text: string_view) {
     var radix: usize = 10
     if (text.starts_with("0x") || text.starts_with("0X")) radix = 16

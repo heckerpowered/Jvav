@@ -230,6 +230,36 @@ fun string_keys_survive_rehash_replacement_and_tombstones() {
 }
 
 [test]
+fun string_maps_and_sets_keep_the_first_entry_across_growth_and_reuse() {
+    val items = hash_map<string, int>()
+    val keys = hash_set<string>()
+    for (var pass = 0; pass < 3; pass += 1) {
+        val prefix = pass == 0 ? "" : "猫".repeat(64)
+        assert_true(items.put(prefix, 0))
+        assert_true(keys.insert(prefix))
+        for (var n: usize = 1; n <= 16; n += 1) {
+            val name = prefix + "x".repeat(n)
+            assert_true(items.put(name, n as int))
+            assert_true(keys.insert(name))
+        }
+        assert_true(!items.put(prefix, 42))
+        assert_true(!keys.insert(prefix))
+        assert_equals(42, items[prefix])
+        assert_true(items.size() == 17 && keys.size() == 17)
+        for (var n: usize = 0; n <= 16; n += 1) {
+            val name = prefix + "x".repeat(n)
+            assert_true(items.remove(name))
+            assert_true(keys.remove(name))
+        }
+        assert_true(items.empty() && keys.empty())
+        if (pass == 0) {
+            items.clear()
+            keys.clear()
+        }
+    }
+}
+
+[test]
 fun string_map_growth_keeps_values_after_deletions_and_reserve() {
     val items = hash_map<string, int>()
     val prefix = "a".repeat(128)
@@ -301,6 +331,22 @@ fun lookup_preserves_an_owned_output_on_a_miss() {
     items.clear()
     assert_false(items.try_get("", result))
     assert_equals("after".repeat(7), result)
+}
+
+[test]
+fun ordered_map_ranks_survive_deep_insertions_and_failed_factories() {
+    val tree = map<int, int>()
+    for (var key = 0; key <= 8192; key += 2) assert_true(tree.put(key, key))
+    try { discard tree.get_or_put(17) { throw factory_error.failed }; fail() } catch (factory_error.failed) {}
+    assert_true(tree.size() == 4097 && tree.lower_bound(17) == 9)
+    for (var key = 8191; key > 0; key -= 2) assert_equals(key, tree.get_or_put(key) { key })
+    assert_true(tree.size() == 8193)
+    for (var key = 0; key <= 8192; key += 1) {
+        assert_true(tree.lower_bound(key) == key as usize)
+        val entry = tree.entry_at(key as usize)
+        assert_equals(key, entry.first)
+        assert_equals(key, entry.second)
+    }
 }
 
 [test]

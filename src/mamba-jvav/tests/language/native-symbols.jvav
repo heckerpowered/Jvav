@@ -1,0 +1,26 @@
+[section("__DATA,__jmeta"), keep]
+private val signature: uint8[4] = {74, 86, 65, 86}
+
+[export("boot_count")]
+private var count: uint32 = 25
+
+[section("__TEXT,__boot"), export("start_up")]
+private fun start(): int = count as int + 2
+
+[section("__TEXT,__boot"), keep]
+private fun check(): int = start() + signature[0] as int - 74
+
+[section("__DATA,__jmeta"), export]
+var values: int[3] = {1, check(), 2}
+
+[section("__DATA,__jmeta"), export("weight")]
+private var scale: double = 3.5
+
+[keep] private var bits: uint8 = 4
+
+fun main(): int {
+    if (scale != 3.5 || values[1] != 27) return 1
+    count += 1
+    values[1] += bits as int
+    return values[1] + start() - 17
+}

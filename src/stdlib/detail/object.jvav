@@ -770,8 +770,78 @@ unsafe noexcept fun retain(owner: object_header*) {
 // A mutable binding may be replaced while an earlier field address is live.
 // The borrowing frame owns these entries, never the raw pointer copies.
 struct object_borrow {
-    var owner: object_header*
-    var next: object_borrow*
+    var count: usize
+    var capacity: usize
+}
+
+constexpr val linear_borrow_capacity: usize = 8
+
+private unsafe noexcept fun borrowed_slots(head: object_borrow*): object_header** {
+    unsafe { return (head + 1) as void* as object_header** }
+}
+
+private noexcept fun borrow_bytes(capacity: usize): usize {
+    val slots = capacity <= linear_borrow_capacity ? capacity : capacity * 3
+    return sizeof(object_borrow) + slots * sizeof(usize)
+}
+
+private unsafe noexcept fun borrow_bucket(head: object_borrow*, owner: object_header*): usize* {
+    unsafe {
+        val items = borrowed_slots(head)
+        val table = (items + head.capacity) as void* as usize*
+        val mask = head.capacity * 2 - 1
+        var at = owner_hash(owner) & mask
+        while (table[at] != 0 && items[table[at] - 1] != owner) at = (at + 1) & mask
+        return table + at
+    }
+}
+
+// A failed allocation leaves both the index and the original references
+// intact for the caller's cleanup. Moving the slots transfers their owners.
+private unsafe noexcept fun grow_borrows(head: object_borrow*, status: int*): object_borrow* {
+    unsafe {
+        var capacity: usize = 1
+        var count: usize = 0
+        if (head != null) {
+            count = head.count
+            // At most three words per slot after doubling.
+            if (count > (~(0 as usize) - sizeof(object_borrow)) / (6 * sizeof(usize))) {
+                discard allocation_overflow(status)
+                return null
+            }
+            capacity = count * 2
+        }
+        val next = raw_storage(borrow_bytes(capacity), alignof(object_borrow), status) as object_borrow*
+        if (next == null) return null
+        next.count = count
+        next.capacity = capacity
+        val items = borrowed_slots(next)
+        if (head != null) {
+            val old = borrowed_slots(head)
+            for (var i: usize = 0; i < count; i += 1) items[i] = old[i]
+            heap.deallocate(head as void*, borrow_bytes(head.capacity), alignof(object_borrow))
+        }
+        if (capacity > linear_borrow_capacity) {
+            fill_bytes((items + capacity) as void* as uint8*, 0, capacity * 2 * sizeof(usize))
+            for (var i: usize = 0; i < count; i += 1) { *borrow_bucket(next, items[i]) = i + 1 }
+        }
+        return next
+    }
+}
+
+private unsafe noexcept fun append_borrow(head: object_borrow*, owner: object_header*, status: int*): object_borrow* {
+    unsafe {
+        var record = head
+        if (record == null || record.count == record.capacity) {
+            record = grow_borrows(record, status)
+            if (record == null) return null
+        }
+        retain(owner)
+        borrowed_slots(record)[record.count] = owner
+        record.count += 1
+        if (record.capacity > linear_borrow_capacity) { *borrow_bucket(record, owner) = record.count }
+        return record
+    }
 }
 
 unsafe noexcept fun borrow_object(head: object_borrow*, owner: object_header*): object_borrow* {
@@ -780,29 +850,26 @@ unsafe noexcept fun borrow_object(head: object_borrow*, owner: object_header*): 
 
 unsafe noexcept fun try_borrow_object(head: object_borrow*, owner: object_header*, status: int*): object_borrow* {
     unsafe {
-        var entry = head
-        while (entry != null) {
-            if (entry.owner == owner) return head
-            entry = entry.next
+        if (head != null) {
+            val items = borrowed_slots(head)
+            if (items[0] == owner) return head
+            if (head.capacity > linear_borrow_capacity) {
+                if (*borrow_bucket(head, owner) != 0) return head
+            } else {
+                for (var i: usize = 1; i < head.count; i += 1) {
+                    if (items[i] == owner) return head
+                }
+            }
         }
-        entry = raw_storage(sizeof(object_borrow), alignof(object_borrow), status) as object_borrow*
-        if (entry == null) return null
-        retain(owner)
-        entry.owner = owner
-        entry.next = head
-        return entry
+        return append_borrow(head, owner, status)
     }
 }
 
 unsafe noexcept fun end_object_borrows(head: object_borrow*) {
+    if (head == null) return
     unsafe {
-        var entry = head
-        while (entry != null) {
-            val next = entry.next
-            release(entry.owner)
-            heap.deallocate(entry as void*, sizeof(object_borrow), alignof(object_borrow))
-            entry = next
-        }
+        release_slots(borrowed_slots(head) as void*, head.count, sizeof(object_header*))
+        heap.deallocate(head as void*, borrow_bytes(head.capacity), alignof(object_borrow))
     }
 }
 

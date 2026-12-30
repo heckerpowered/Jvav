@@ -287,10 +287,32 @@ namespace mamba::detail {
                 if (const auto* attempt = std::get_if<try_expression>(&statement)) {
                     const auto join = new_block();
                     std::vector<catch_target> targets;
+                    std::vector<block_id> entries;
                     for (const auto& handler : attempt->handlers) {
                         const auto entry = new_block();
-                        targets.push_back({ handler.pattern, entry });
+                        entries.push_back(entry);
+                        std::optional<node_id> saved;
+                        if (handler.saved) saved = std::get<variable_declaration>(nodes[handler.saved->index].value).initializer;
+                        handler.for_each_pattern([&](auto pattern) { targets.push_back({ pattern, entry, saved }); });
+                    }
+                    std::size_t next = 0;
+                    for (std::size_t i = 0; i < entries.size(); ++i) {
+                        const auto& handler = attempt->handlers[i];
+                        auto entry = entries[i];
+                        next += 1 + handler.alternatives.size();
                         if (handler.binding) graph.blocks[entry.index].operations.push_back(*handler.binding);
+                        if (handler.guard) {
+                            // Only a false guard retries the original exception.
+                            // Throws from the guard and body use the enclosing list.
+                            graph.blocks[entry.index].operations.push_back(*handler.saved);
+                            const auto accepted = new_block();
+                            const auto retry = new_block();
+                            auto& block = graph.blocks[retry.index];
+                            block.handlers.insert(block.handlers.begin(), targets.begin() + next, targets.end());
+                            block.terminator = throw_terminator{ *handler.resume };
+                            lower_condition(entry, *handler.guard, accepted, retry);
+                            entry = accepted;
+                        }
                         connect(lower_body(handler.body, entry, start), join);
                     }
                     handlers.insert(handlers.begin(), targets.begin(), targets.end());
@@ -412,7 +434,10 @@ namespace mamba::detail {
 
             block_id lower_match(const match_statement& selection, block_id start) {
                 const auto keep = owners.size();
-                if (selection.subject) lower_statement(*selection.subject, start);
+                if (selection.subject) {
+                    const auto& saved = std::get<variable_declaration>(nodes[selection.subject->index].value);
+                    if (!saved.requires_constant || compile_time) lower_statement(*selection.subject, start);
+                }
                 const auto join = new_block();
                 auto next = start;
                 bool matches_variants = false;

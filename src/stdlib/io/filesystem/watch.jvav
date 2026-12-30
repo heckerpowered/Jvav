@@ -1,0 +1,48 @@
+// jvav:target desktop
+namespace std.io.filesystem
+
+import std.collections
+import std.io.filesystem.device
+
+enum change_kind { created, removed, modified }
+struct directory_change(val location: path, val kind: change_kind)
+struct entry_snapshot(val kind: file_kind, val size: uint64, val modified: uint64, val fraction: uint64)
+
+private fun snapshot_entries(root: directory_handle, recursive: bool): hash_map<string, entry_snapshot> {
+    val entries = hash_map<string, entry_snapshot>()
+    for (item in root.enumerate(recursive)) entries[item.location.text] = root.snapshot(item.location.text, item.info)
+    return entries
+}
+
+/** Compare the directory with its last successful snapshot. Paths are relative
+ * to the open root. Changes reverted between polls can be missed. */
+class directory_watch {
+    private val root: directory_handle
+    private val recursive: bool
+    private var previous: hash_map<string, entry_snapshot>
+
+    directory_watch(name: string_view, recursive: bool = false) {
+        this.root = directory.open(name)
+        this.recursive = recursive
+        this.previous = snapshot_entries(this.root, recursive)
+    }
+    fun poll(): vector<directory_change> {
+        val next = snapshot_entries(this.root, this.recursive)
+        val changes = vector<directory_change>()
+        for (item in next) {
+            val prior = this.previous.get(item.first)
+            if (prior == null) changes.push_back(directory_change(path(item.first), change_kind.created))
+            else {
+                val a = prior!!
+                val b = item.second
+                if (a.kind != b.kind || a.size != b.size || a.modified != b.modified || a.fraction != b.fraction)
+                    changes.push_back(directory_change(path(item.first), change_kind.modified))
+            }
+        }
+        for (item in this.previous) {
+            if (!next.contains(item.first)) changes.push_back(directory_change(path(item.first), change_kind.removed))
+        }
+        this.previous = next
+        return changes
+    }
+}

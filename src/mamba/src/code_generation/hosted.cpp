@@ -139,7 +139,7 @@ namespace mamba {
                         auto match = matches(code, exception_pattern(context, file.source, handler.pattern));
                         line("zero " + match + " " + next);
                     }
-                    if (handler.pattern && std::holds_alternative<caught_value>(syntax(*handler.pattern)))
+                    if (handler.saved || (handler.pattern && std::holds_alternative<caught_value>(syntax(*handler.pattern))))
                         line("move caught " + code);
                     line("store @.error 0");
                     line("jump " + block_name(handler.target));

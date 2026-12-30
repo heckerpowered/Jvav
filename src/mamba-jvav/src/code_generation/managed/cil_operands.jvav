@@ -1,0 +1,81 @@
+import std.text
+
+fun cil_local(name: string): bool = name.starts_with("ldarg") || name.starts_with("ldloc") || name.starts_with("starg") || name.starts_with("stloc")
+fun cil_address(name: string): bool = name.starts_with("ldloca") || name.starts_with("ldarga")
+
+private fun vm_sequence.cil_prefix(item: mut vm_instruction, i: usize) {
+    val name = item.name
+    if (i + 1 >= this.operations.size()) throw vm_error.invalid_operand
+    val next = this.operations[i + 1].decoded!!
+    if (name == "tail.") {
+        if (next.name != "call" && next.name != "calli") throw vm_error.invalid_operand
+        if (i + 2 >= this.operations.size() || this.operations[i + 2].decoded!!.name != "ret") throw vm_error.invalid_operand
+        if (this.method.symbol!!.declaration.forced_inline) throw vm_error.unsupported
+        next.extra = 1
+    } else if (name == "readonly.") {
+        if (next.name != "ldelema") throw vm_error.invalid_operand
+        next.extra = 1
+    } else if (name == "volatile." || name == "unaligned.") {
+        if (name == "unaligned.") {
+            item.index = vm_integer(item.args[0], 32)
+            if (item.index != 1 && item.index != 2 && item.index != 4) throw vm_error.invalid_operand
+        }
+        if (item.extra == 1) return
+        var target = next.name
+        if (target == "volatile." || target == "unaligned.") {
+            if (target == name || i + 2 >= this.operations.size()) throw vm_error.invalid_operand
+            next.extra = 1
+            target = this.operations[i + 2].decoded!!.name
+        } else if (name == "volatile." && (target == "ldsfld" || target == "stsfld")) return
+        if (!target.starts_with("ldind.") && !target.starts_with("stind.") && target != "ldobj" && target != "stobj") throw vm_error.invalid_operand
+    } else throw vm_error.unsupported
+}
+
+private fun vm_sequence.cil_token(item: mut vm_instruction) {
+    val name = item.args[0]
+    val method = this.resolve_method(name)
+    val field = this.resolve_field(name, false)
+    if (field.has_value && method.has_value) throw vm_error.invalid_operand
+    if (method.has_value) item.index = 0x06000001 + method!!
+    else if (field.has_value) item.index = 0x04000001 + field!!
+    else item.t = vm_metadata_type(name, false)
+}
+
+fun vm_sequence.bind_cil(item: mut vm_instruction, position: usize) {
+    val name = item.name
+    val args = item.args
+    val operand = item.row[5]
+    if (name == "switch") {
+        for (entry in args) item.targets.push_back(this.target(entry))
+        return
+    }
+    val implicit = operand == "InlineNone"
+    item.arity(implicit ? 0 : 1)
+    if (item.row[4] == "Prefix") this.cil_prefix(item, position)
+    else if (cil_local(name)) {
+        val slot = implicit ? string(name.slice(name.size() - 1, name.size())) : args[0]
+        this.local(item, slot, name.contains("arg"), name.starts_with("st") || cil_address(name), "", operand == "ShortInlineVar" ? 255 : 65535)
+    } else if (item.source.branch) item.targets.push_back(this.target(args[0]))
+    else if (name == "ldtoken") this.cil_token(item)
+    else if (operand == "InlineMethod" || name == "calli") {
+        val id = this.resolve_method(args[0])
+        if (!id.has_value) throw vm_error.invalid_operand
+        item.index = id!!
+        val target = this.module.methods[item.index]
+        if (name == "jmp" && this.method.symbol!!.declaration.forced_inline) throw vm_error.unsupported
+        if (target.symbol!!.declaration.forced_inline && (name == "calli" || name == "jmp" || item.extra == 1)) throw vm_error.unsupported
+    } else if (operand == "InlineField") {
+        val id = this.resolve_field(args[0], name != "ldsfld")
+        if (!id.has_value) throw vm_error.invalid_operand
+        item.index = id!!
+        item.t = this.module.globals[item.index]
+    } else if (operand == "InlineType") {
+        item.t = vm_metadata_type(args[0], false)
+        if ((name == "box" || name == "unbox") && vm_reference(item.t)) throw vm_error.invalid_operand
+    } else if (name == "ldstr") item.word = vm_string_literal(args[0])
+    else if (name == "ldc.i4.s") item.index = vm_integer(args[0], 8)
+    else if (name == "ldc.i4") item.index = vm_integer(args[0], 32)
+    else if (name == "ldc.i8") item.index = vm_integer(args[0], 64)
+    else if (name == "ldc.r4" || name == "ldc.r8") item.index = vm_real(args[0], name == "ldc.r4")
+    else if (!implicit) throw vm_error.unsupported
+}

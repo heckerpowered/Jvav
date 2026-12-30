@@ -1,0 +1,11 @@
+enum failure { unavailable }
+
+noexcept fun read(allow: bool): int try {
+    throw failure.unavailable
+} catch (e) if allow {
+    throw e
+} catch (failure.unavailable) {
+    return 42
+}
+
+fun main(): int = read(true)

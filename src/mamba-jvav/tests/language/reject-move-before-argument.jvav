@@ -1,0 +1,13 @@
+enum Fault { late }
+
+struct Ticket(val id: int) {
+    ~Ticket() {}
+}
+
+fun fail(): int { throw Fault.late }
+fun consume(ticket: Ticket, status: int): int = ticket.id + status
+
+fun main(): int {
+    val ticket = Ticket(42)
+    return try { consume(move ticket, fail()) } catch (Fault.late) { ticket.id }
+}

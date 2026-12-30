@@ -1,0 +1,6 @@
+fun read(p: int*, enabled: bool): int {
+    if (enabled) unsafe { __assume(__readable(p, 1)) }
+    return *p
+}
+
+fun main(): int = 42

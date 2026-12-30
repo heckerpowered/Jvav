@@ -1,6 +1,6 @@
 import std.io
 
-fun llvm_module.emit_errno(out: string_buffer) {
+fun llvm_module.emit_errno(out: code_writer) {
     val accessor = host_darwin() ? "__error" : "__errno_location"
     this.declare_function(accessor, "ptr", "")
     out.println("define internal i32 @jv.errno() {")
@@ -10,7 +10,7 @@ fun llvm_module.emit_errno(out: string_buffer) {
     out.println("}")
 }
 
-fun llvm_module.emit_files(out: string_buffer) {
+fun llvm_module.emit_files(out: code_writer) {
     // Match the 64-bit Darwin and Linux stat layouts in std.system.posix.
     // lstat keeps a symbolic link distinct from the regular file it names.
     val suffix = host_darwin() && host_x86_64() ? "$INODE64" : ""
@@ -92,7 +92,7 @@ fun llvm_module.emit_files(out: string_buffer) {
     emit_file_output(out)
 }
 
-private fun emit_file_input(out: string_buffer, suffix: string) {
+private fun emit_file_input(out: code_writer, suffix: string) {
     // Nonblocking open lets fstat reject a FIFO even without a writer.
     val flags = host_darwin() ? 0x01020004 : 0x80900
     out.println("define internal ptr @jv.file.read_bytes(ptr %path) {")
@@ -178,7 +178,7 @@ private fun emit_file_input(out: string_buffer, suffix: string) {
     out.println("}")
 }
 
-private fun emit_file_output(out: string_buffer) {
+private fun emit_file_output(out: code_writer) {
     // O_CREAT | O_EXCL reserves the staging name without overwriting it.
     val flags = host_darwin() ? 0x01000a01 : 0x800c1
     out.println("define internal ptr @jv.file.create(ptr %path) {")

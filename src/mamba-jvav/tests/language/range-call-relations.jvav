@@ -1,0 +1,18 @@
+import std.math
+
+using amount = int[0..1000000]
+using coupon = int[0..5000]
+
+fun fee(net: amount): int = net >= 9900 ? 0 : 800
+fun discount(total: amount, face: coupon): amount = total - min(total, face)
+fun savings(total: amount, face: coupon): amount {
+    val net = discount(total, face)
+    val deduction = total - net
+    val extra = fee(net) - fee(total)
+    return max(0, deduction - extra)
+}
+
+fun main(): int {
+    if (savings(9901, 2) != 0 || discount(10, 11) != 0) return 1
+    return savings(42000, 42)
+}

@@ -6,10 +6,12 @@ import std.io
 import std.memory
 import std.memory.buffer
 import std.text.utf8
+import std.detail.string_storage
 
 fun process_text(data: view byte[]): string {
-    if (!is_valid_utf8(data.bytes)) throw process_error.invalid_encoding
-    return data.as_string()
+    val source = data.bytes
+    if (!is_valid_utf8(source)) throw process_error.invalid_encoding
+    unsafe { return copy_valid_utf8(source) }
 }
 
 /** Parent end of the child's standard input. Close to send EOF. */
@@ -48,6 +50,8 @@ class process_reader {
     }
 
     fun ready(): bool = this.is_open() && pipe_ready(this.handle)
+
+    friend(command) private fun descriptor(): uintptr = this.handle
 
     /** Read to EOF and close the pipe. Use command.output when capturing both streams. */
     fun read_bytes(): byte[] {

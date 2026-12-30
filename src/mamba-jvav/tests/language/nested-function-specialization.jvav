@@ -1,0 +1,13 @@
+struct Box<T>(val value: T)
+
+fun pick<T, U>(first: T, second: U): int = 0
+fun pick<int, Box<int>>(first: int, second: Box<int>): int = first + second.value
+
+fun kind<T>(): int = 0
+fun kind<Box<int>*>(): int = 1
+fun kind<int?>(): int = 2
+
+fun main(): int {
+    if (pick(1, Box<bool>(false)) != 0) return 1
+    return pick(19, Box<int>(20)) + kind<Box<int>*>() + kind<int?>()
+}

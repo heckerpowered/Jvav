@@ -1,0 +1,5 @@
+import std.memory
+class Wrap(val pointer: int*)
+fun wrap(values: span<int*>): Wrap = Wrap(values[0])
+
+fun main(): int = 42

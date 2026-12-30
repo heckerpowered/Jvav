@@ -407,7 +407,10 @@ fun width(b: box): int {
 
 \pnum 递归调用可使用从能独立确定类型的返回值推导出的候选返回类型，返回语句的顺序不影响推导。若返回值依赖另一声明，可继续从该声明推导类型。使用候选类型重新检查所有返回语句。若循环依赖中没有独立的类型来源，或重新检查所得的共同类型发生变化，则推导失败。
 
+\clausebreak
 \pnum 在未指定命名空间的文件中，若公开的全局函数 \code{main} 的返回类型为 \code{int}，则控制流到达函数体的右花括号等同于在该处执行 \code{return 0}。此规则适用于具有运行时入口的非模板函数。显式写出的 \code{return} 仍须带有操作数。
+
+\pnum 函数定义可在函数头及所有约束和契约之后写 \code{try}。若带有处理器，函数体等效于仅含这条 \code{try} 语句的块（\clause{except.handle}）。受保护块和各处理器中的返回语句均参与返回类型推导。若没有处理器，块的行为与省略 \code{try} 时相同，异常照常传播。因此 \code{fun main(): int try \{\}} 返回零。
 
 \pnum 函数定义可以用 \code{= expression} 代替块，称为表达式函数体。表达式按 \clause{lex.syntax} 确定边界。每次调用对表达式求值一次。\code{void} 表达式按表达式语句执行，函数返回类型为 \code{void}。有值的表达式按返回操作数处理，适用相同的转换和推导规则。函数模板及专用化也可使用此形式。
 
@@ -1014,6 +1017,18 @@ constexpr val hundreds = digit(2)
 
 \pnum 条件为真时，\code{if} 语句执行第一个分支。否则，若有 \code{else} 分支，则执行该分支。每个分支各有独立的作用域，即使省略花括号也如此。
 
+\pnum 在 \code{if} 语句、\code{if} 表达式和 \code{while} 循环中，\code{(val x = e)} 每次测试只对 \code{e} 求值一次。若结果为有值的 \code{T?}，则测试成功，\code{x} 绑定其类型为 \code{T} 的内容。也可用枚举分支模式，如 \code{(val message.shift(x, y) = e)}，按 \code{match} 的规则测试并解构。只读绑定仅在成功分支或当次循环体内可见。测试失败时，\code{if} 选择另一分支（若有），\code{while} 结束。
+
+\begin{lstlisting}[language=Jvav]
+fun sum(next: () -> int?): int {
+    var total = 0
+    while (val n = next()) total += n
+    return total
+}
+
+fun offset(m: message): int = if (val message.shift(x, y) = m) x + y else 0
+\end{lstlisting}
+
 \pnum 在外围块结构允许的范围内，\code{else} 与最近的尚未匹配的 \code{if} 结合。
 
 \pnum \code{match} 对括号内的主体只求值一次。匹配等同于依次进行 \code{if} 测试，沿用相同的复制、移动、权限和生存期规则。成员标签测试活跃成员，值标签按源码顺序用 \code{==} 比较。\code{a..b} 为闭区间，\code{a..<b} 不含上端点。先测试下界，仅成功时求值上界。没有主体时，标签须为 \code{bool} 条件。范围和解构须有主体。
@@ -1124,6 +1139,32 @@ fun sum_except(limit: int, skip: int): int {
 对象遍历 & 获取迭代器 & 再次调用 \code{has\_next()} \\
 异步遍历 & 获取异步迭代器 & 再次等待 \code{has\_next\_async()} \\
 \end{drafttable}
+
+\clausebreak
+\pnum \code{for match (labels in source)} 按普通 \code{for} 循环的方式遍历 \code{source}，依次以每个元素为主体匹配一个 \code{match} 分支。对于该主体，凡是能写在单个分支箭头左侧的内容，包括可选的守卫，都可原样写在 \code{labels} 处（\clause{grammar.statement}、\clause{stmt.selection}）。单独的 \code{else} 匹配每个元素。
+
+\pnum 该分支无须穷尽所有取值。若没有标签匹配或守卫为假，循环按 \code{continue} 的规则继续。否则，对当前元素执行一次循环体。匹配引入的绑定和收窄后的接收者仅在本轮的守卫和循环体中可见。
+
+\pnum 未写 \code{val} 模式时，守卫和循环体中的只读名称 \code{it} 指代当前元素。若分支只匹配一个枚举成员，且该成员有名为 \code{it} 的字段（包括匿名载荷，见 \clause{dcl.enum}），则 \code{it} 指代该字段，\code{this} 指代收窄后的枚举成员。\code{val} 模式只引入显式指定的分量名。遍历来源和匹配标签均看不到本轮引入的绑定。
+
+\pnum 在 \code{for await match} 中，每次等待结果为真时，只调用一次 \code{next()}，再以其结果进行匹配。匹配失败或守卫为假时，继续等待下一项。只有等待结果为假才表示序列耗尽。
+
+\pnum 在 \code{for constexpr match} 中，按 \clause{temp.for} 展开序列。每一项都在独立作用域内实例化一个匹配分支。整数范围中的 \code{it} 是编译期常量。守卫可以读取运行时的值。
+
+\note{保留 \code{match} 是为了让读者从循环头就能看出循环会筛选元素。\code{for (target in values)} 中的 \code{target} 声明一个新的局部变量，\code{for match (target in values)} 中的 \code{target} 则指代一个已有的值，用来与当前元素比较。读者无需查找声明就能区分这两种用法。}
+
+\begin{lstlisting}[language=Jvav]
+for match (0 in numbers) zeros += 1
+for match (60..<90 if it % 2 == 0 in scores) total += it
+for match (message.write in messages) print(it)
+for match (val message.shift(dx, _) if dx > 0 in messages) {
+    distance += dx
+}
+for await match (message.write in stream) print(it)
+for constexpr match (1..4 if it <= limit in 0..<8) total += it
+\end{lstlisting}
+
+\example{第二个循环累加 60 至 88 之间的偶数分数。第三个循环中的 \code{it} 是 \code{message.write} 携带的字符串。第四个循环绑定 \code{dx}，遇到其他成员时直接跳过，不求值守卫。}
 \end{draftclause}
 
 \begin{draftclause}{循环的结果}{expr.loop}

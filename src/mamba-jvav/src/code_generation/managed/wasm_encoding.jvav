@@ -1,0 +1,72 @@
+// WebAssembly lengths, indices and memory immediates are unsigned LEB128.
+// Integer literals and block type indices use the signed encoding.
+fun vm_bytes.uleb(value: usize) {
+    var rest = value
+    while (rest >= 128) {
+        this.u8((rest & 127) | 128)
+        rest >>= 7
+    }
+    this.u8(rest)
+}
+
+fun vm_bytes.sleb(value: usize) {
+    var rest = value
+    while (rest > 63 && rest < usize.max_value - 63) {
+        this.u8((rest & 127) | 128)
+        rest = ((rest as int64) >> 7) as usize
+    }
+    this.u8(rest & 127)
+}
+
+fun vm_bytes.blob(value: vm_bytes) {
+    this.uleb(value.size)
+    this.append(value)
+}
+
+fun vm_bytes.name(value: string) {
+    this.uleb(value.size())
+    this.text(value)
+}
+
+fun vm_bytes.section(id: usize, body: vm_bytes) {
+    this.u8(id)
+    this.blob(body)
+}
+
+fun vm_bytes.op(code: usize, argument: usize) {
+    this.u8(code)
+    this.uleb(argument)
+}
+
+fun vm_bytes.get(slot: usize) { this.op(0x20, slot) }
+fun vm_bytes.set(slot: usize) { this.op(0x21, slot) }
+fun vm_bytes.tee(slot: usize) { this.op(0x22, slot) }
+fun vm_bytes.call(index: usize) { this.op(0x10, index) }
+
+fun vm_bytes.mem(opcode: usize, alignment: usize, offset: usize = 0) {
+    this.op(opcode, alignment)
+    this.uleb(offset)
+}
+
+fun vm_bytes.trap_if() {
+    this.op(0x04, 0x40)
+    this.u8(0)
+    this.u8(0x0b)
+}
+
+fun vm_bytes.literal(bits: usize, repr: usize = 0x7f) {
+    if (repr == 0x7c) {
+        this.u8(0x44)
+        this.u64(bits)
+    } else if (repr == 0x7d) {
+        this.u8(0x43)
+        this.u32(bits)
+    } else if (repr == 0x7e) {
+        this.u8(0x42)
+        this.sleb(bits)
+    } else {
+        this.u8(0x41)
+        val low = bits & 0xffffffff
+        this.sleb(low >= 0x80000000 ? low | 0xffffffff00000000 : low)
+    }
+}

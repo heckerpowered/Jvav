@@ -123,6 +123,18 @@ fun box(): reader = big(1, 2, 3)
 fun copy(value: reader): reader = value
 noexcept fun small(): object = 1
 class item(val value: int)
+fun borrow_many(values: vector<item>): int {
+    var current = values[0]
+    unsafe {
+        val first = __addressof(current)
+        for (var i: usize = 0; i < values.size(); i += 1) {
+            current = values[i]
+            val p = __addressof(current)
+            if (__addressof(current) != p || (p == first) != (i == 0)) return 1
+        }
+    }
+    return 0
+}
 fun pins(first: item, second: item): int {
     var current = first
     unsafe {
@@ -159,6 +171,23 @@ fun main(): int {
     if (live_blocks() != count) return 14
     deny_after(100)
     if (pins(first, second) != 0 || copy(original).read() != 6) return 11
+    // Deny growth after several distinct owners have already been pinned.
+    // Each failed attempt must still release the previous set at exit.
+    deny_after(256)
+    val owners = vector<item>()
+    for (i in 0..<65) owners.push_back(item(i))
+    val held = live_blocks()
+    for (limit in 0..<100) {
+        deny_after(limit)
+        val result = try? borrow_many(owners)
+        if (live_blocks() != held) return 16
+        if (result.has_value) {
+            if (result!! != 0) return 17
+            break
+        }
+    }
+    deny_after(100)
+    if (borrow_many(owners) != 0 || live_blocks() != held) return 18
     if (!buffer.print("x") || buffer.view() != "abcx" || snapshot != "abc") return 12
     if (hex_encoding.encode(bytes) != "0102") return 13
     stable_sort(values)

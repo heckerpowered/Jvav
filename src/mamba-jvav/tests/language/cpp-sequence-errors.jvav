@@ -1,0 +1,28 @@
+import cpp <vector>
+import cpp <list>
+import cpp <iostream>
+
+fun first<T>(x: T): T {
+    val items = vector<T>()
+    items.push_back(x)
+    return items[0]
+}
+
+fun main(): int {
+    try {
+        val names = vector<string>(1, "first")
+        val alias = names
+        names[0] = "中文"
+        val copy = alias.at(0)
+        names.clear()
+        if (!alias.empty() || first(42) != 42 || first(3.25) != 3.25) return 1
+        val list = list<int>()
+        try { list.pop_front() } catch (cpp_error.out_of_range) {
+            try { discard names[0] } catch (cpp_error.out_of_range) {
+                cout << copy << ' ' << true << endl
+                return 42
+            }
+        }
+        return 2
+    } catch { return 3 }
+}

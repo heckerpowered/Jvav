@@ -1,0 +1,2 @@
+import cpp <algorithm>
+fun demo(n: int): int = unsafe clamp(1, 4, 2)

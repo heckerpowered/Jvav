@@ -97,7 +97,14 @@ namespace mamba::detail {
     class template_registry {
         friend struct type_deduction;
     public:
-        explicit template_registry(compilation_context& context) : context(context) {}
+        // Constraint evaluation precedes creation of the selected instance,
+        // so its calls have no active parent in the normal diagnostic trace.
+        // Only the editor tracks the exclusive edges needed for retirement.
+        struct selection_calls {
+            std::vector<symbol_id> created;
+            std::map<std::pair<std::size_t, std::size_t>, symbol_id> owners;
+        };
+        explicit template_registry(compilation_context& context, selection_calls* selections = nullptr) : context(context), selections(selections) {}
         std::size_t instance_count() const { return count; }
         // A single consumer may append plain records without publishing new
         // callable symbols. The caller must discard its references before
@@ -105,6 +112,9 @@ namespace mamba::detail {
         bool can_release_records(std::size_t first) const;
         // If the suffix no longer matches, discard the binding session.
         bool release_records(std::size_t first);
+        // Remove complete function families owned and called by a single
+        // independent file before rebinding it. Discard the session on failure.
+        bool release_local_functions(const compilation_unit_result& file);
         void collect_concepts(file_binding& binding);
         void index_defaults(file_semantics& caller);
         void index_defaults(std::span<file_binding*> files);
@@ -342,6 +352,7 @@ namespace mamba::detail {
         member_range bind_body(request next);
         void bind_pending();
         std::size_t count = 0;
+        selection_calls* selections;
 
         static bool matches(const arguments& patterns, const arguments& actual, substitutions* result = nullptr);
         std::optional<arguments> deduce(file_semantics& caller, const call_expression& call, const candidate& primary, const substitutions* bindings, type_symbol desired = type_symbol::error, type_symbol reflected_owner = type_symbol::error);

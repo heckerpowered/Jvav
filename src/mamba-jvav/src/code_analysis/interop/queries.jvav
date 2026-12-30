@@ -1,0 +1,61 @@
+import std.collections
+import std.io
+import std.io.filesystem
+import std.system
+import std.system.host
+import std.system.process
+import std.text
+import std.utility.uuid
+
+fun clang_driver(cpp: bool): string {
+    val selected = read_variable(cpp ? "MAMBA_CLANGXX" : "MAMBA_CLANG") ?: ""
+    if (!selected.empty()) return selected
+    val driver = cpp ? "clang++" : "clang"
+    return host_darwin() ? "/usr/bin/" + driver : driver
+}
+
+fun create_file(name: string, text: string) {
+    val dest = file.create(name)
+    val written = print(dest, text)
+    val status = dest.close()
+    if (!written || status != 0) {
+        file.remove(name)
+        throw file_error.write_failed
+    }
+}
+
+// Reserve sibling paths exclusively. Only publish the requested file after
+// successful code generation, a successful close and (if needed) a successful link.
+fun staging_path(output: string): string {
+    val parent = path(output).parent
+    return (parent / (".mamba-" + uuid_v4().to_string())).text
+}
+
+fun clang_temp(): string {
+    val directory = read_variable("TMPDIR") ?: ""
+    return staging_path((path(directory.empty() ? "/tmp" : directory) / "mamba").text)
+}
+
+fun redirected_compiler(output: string, quiet: bool = false): command {
+    val script = "out=$1; shift; exec \"$@\" > \"$out\""
+    return command("/bin/sh").arg("-c").arg(quiet ? script + " 2>/dev/null" : script).arg("clang").arg(output)
+}
+
+class temporary_files {
+    val files = vector<string>()
+
+    fun temporary(data: string = ""): string {
+        val name = clang_temp()
+        create_file(name, data)
+        files.push_back(name)
+        return name
+    }
+
+    fun close() {
+        while (!files.empty()) {
+            val name = files.pop_back()
+            try { discard file.remove_if_exists(name) }
+            catch { println(stderr(), "cannot remove temporary file " + name) }
+        }
+    }
+}

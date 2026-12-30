@@ -28,6 +28,20 @@ fun statement.returns_value(): bool {
         val alternative = item.no
         return item.yes.returns_value() || (alternative.has_value && alternative!!.returns_value())
     }
+    if (item is statement_form.evaluate && item.value.statement_match) {
+        val selection = item.value.form
+        if (selection is expression_form.selection) {
+            for (arm in selection.arms) {
+                val branch = arm.value.form
+                if (branch is expression_form.block_value && branch.body.returns_value()) return true
+            }
+            val alternative = selection.otherwise
+            if (alternative.has_value) {
+                val branch = alternative!!.form
+                if (branch is expression_form.block_value) return branch.body.returns_value()
+            }
+        }
+    }
     if (item is statement_form.while_loop) return item.body.returns_value()
     if (item is statement_form.do_loop) return item.body.returns_value()
     if (item is statement_form.for_loop) return item.body.returns_value()
@@ -58,16 +72,24 @@ private fun binder.loop(body: statement, condition: expression, enter_once: bool
     this.loop_depth -= 1
     val reaches_test = !enter_once || flow.falls_through || flow.continues
     val may_stop = reaches_test && known.definite != 1
+    // With no break the last test was false. The loop may have written
+    // the counter, so constrain its current revision, not the entry value.
+    val test = condition.form
+    if (may_stop && !flow.breaks && test is expression_form.binary && test.left.binding == reference_kind.local &&
+        test.left.converted_from.empty() && integer_type(test.left.result_type) && test.right.fold_constant()) {
+        val current = local_value(test.left.anchor, test.left.symbol, test.left.result_type)
+        current.local_revision = this.symbol.locals[current.symbol].revision
+        this.assume_bounds(current, test.right, condition.anchor.kind, false)
+    }
     return exits(may_stop || flow.breaks, false, false)
 }
 
-// Choose one result for the entire body before converting a return. The
-// expression retains the numeric bounds established on its own branch.
-fun binder.finish_return_inference() {
-    if (this.inferred_returns.empty()) return
+// Match arms and return sites use the same join. Keep each expression's
+// original bounds until all alternatives have contributed their type.
+fun binder.common_result(values: vector<expression>): string {
     var common = ""
     var absent = false
-    for (value in this.inferred_returns) {
+    for (value in values) {
         val actual = value.result_type
         if (actual == "null") { absent = true; continue }
         if (common.empty() || common == "<never>") common = actual
@@ -75,8 +97,8 @@ fun binder.finish_return_inference() {
         else if (numeric_type(common) && numeric_type(actual)) common = numeric_result_type(common, value)
         else if (this.program.subtype(common, actual) || (optional_type(actual) && optional_element(actual) == common)) common = actual
         else if (pointer_type(common) && pointer_type(actual)) {
-            val prefix = common.starts_with("view ") || actual.starts_with("view ") ? "view " : ""
-            common = prefix + (pointed_type(common) == pointed_type(actual) ? pointed_type(common) : "void") + "*"
+            val element = pointed_type(common) == pointed_type(actual) ? pointed_type(common) : "void"
+            common = pointer_to(element, readonly_pointer(common) || readonly_pointer(actual), volatile_pointer(common) || volatile_pointer(actual))
         } else {
             val merged = this.variant_join(common, actual, value.anchor)
             if (!merged.empty()) common = merged
@@ -84,12 +106,39 @@ fun binder.finish_return_inference() {
     }
     if (common.empty()) common = "void*"
     else if (absent && !nullable_value(common) && !optional_type(common)) common += "?"
+    return common
+}
+
+fun binder.finish_return_inference() {
+    if (this.inferred_returns.empty()) return
+    val common = this.common_result(this.inferred_returns)
     this.symbol.result_type = common
     for (value in this.inferred_returns) this.require_type(value, value.result_type, common, "the return value")
 }
 
+// When every return designates the same named value the caller owns
+// that slot directly. Explicit moves still invoke the move constructor.
+fun binder.select_return_slot() {
+    if (this.result_locals.empty()) return
+    val result = this.symbol.body_type
+    val record = this.program.record(result)
+    if (!record.has_value || record!!.declaration.kind != record_kind.structure) return
+    val slot = this.result_locals[0].symbol
+    for (value in this.result_locals) {
+        if (value.symbol != slot || value.move_value || !value.converted_from.empty()) this.shared_result = false
+    }
+    for (value in this.result_locals) {
+        if (result != this.symbol.locals[value.symbol].value_type) continue
+        if (this.shared_result) value.elided_return = true
+        else if (record!!.move_constructor.has_value && !this.program.functions[record!!.move_constructor!!].declaration.deleted) value.move_value = true
+    }
+}
+
 private fun binder.bind_return(site: token, result: expression?) {
-    if (result.has_value) result!!.expected_type = this.symbol.body_type
+    if (result.has_value) {
+        result!!.expected_type = this.symbol.body_type
+        result!!.concrete_closure = this.symbol.body_type.empty() && this.fn.body.form is statement_form.return_statement
+    }
     val actual = result.has_value ? this.bind_expression(result!!, returned: true) : "void"
     if (actual == "<type>" && !this.fn.constant_function) this.report(site, "reflection descriptors can only be used at compile time")
     if (this.fn.constructor) {
@@ -125,7 +174,7 @@ private fun binder.bind_return(site: token, result: expression?) {
         val value = result!!
         if (inferred) this.inferred_returns.push_back(value)
         else this.require_type(value, actual, expected, "the return value")
-        if (!this.inactive && (integer_type(expected) || expected.ends_with("[]"))) this.symbol.return_values.push_back(value)
+        if (!this.inactive && (integer_type(expected) || text_type(expected) || expected.ends_with("[]"))) this.symbol.return_values.push_back(value)
         this.check_borrowed_return(value, expected)
         if (value.is_location() && !value.move_value) this.check_value_copy(value, expected)
         if (actual == "object" && value.is_location() && !value.move_value) {
@@ -137,16 +186,9 @@ private fun binder.bind_return(site: token, result: expression?) {
             this.report(site, "cannot return a read-only span as a writable span")
         }
         if (value.binding == reference_kind.local && value.symbol >= this.fn.parameters.size() && !this.symbol.locals[value.symbol].indirect) {
-            val record = this.program.record(actual)
-            if (record.has_value && record!!.copy_constructor.has_value && this.program.functions[record!!.copy_constructor!!].declaration.deleted) {
-                // Preserve the address of a nonmovable named result. The
-                // caller takes ownership of this very allocation.
-                val move = record!!.move_constructor
-                if (!value.move_value && expected == actual && move.has_value && this.program.functions[move!!].declaration.deleted) value.elided_return = true
-                else value.move_value = true
-            }
+            if (!this.inactive) this.result_locals.push_back(value)
             if (this.symbol.frame != frame_kind.ordinary) value.move_value = true
-        }
+        } else if (!this.inactive) this.shared_result = false
     }
 }
 
@@ -158,9 +200,30 @@ fun binder.check_error_type(value: expression, t: string) {
     }
 }
 
-// Keep a dependency on the protected body. Its callees may acquire more
-// errors during inference, even after this handler has been bound.
-fun binder.bind_catch(pattern: expression, protected_errors: error_effect, caught: error_effect) {
+// Compute each handler's incoming errors after excluding earlier catches.
+// The guarded edge stays in the inference graph so a callee that acquires
+// an error later can make the handler reachable on the next iteration.
+fun binder.bind_handler(head: catch_head, protected_errors: error_effect, caught: error_effect, outer: error_effect, region: move_region): bool {
+    val earlier = error_effect()
+    discard earlier.include(caught, null)
+    val matched = error_effect()
+    val entering = error_effect()
+    this.effects = error_effect()
+    this.program.calls.push_back(call_edge(outer, this.effects, gate: entering))
+    if (head.pattern.has_value) this.bind_catch(head.pattern!!, entering, matched)
+    for (member in head.alternatives) this.bind_catch(member, entering, matched)
+    val all_errors = !head.pattern.has_value || head.pattern!!.result_type == "exception"
+    this.program.calls.push_back(call_edge(entering, protected_errors, earlier, all_errors ? null : matched))
+    this.enter_handler(region, earlier, all_errors ? null : matched)
+    if (head.guard.has_value) {
+        this.condition(head.guard!!, "the catch guard")
+        if (head.guard!!.known_boolean() != 1) return false
+    }
+    discard caught.include(matched, null)
+    return all_errors
+}
+
+private fun binder.bind_catch(pattern: expression, entering: error_effect, matched: error_effect) {
     val form = pattern.form
     if (form is expression_form.output) {
         val annotation = form.annotation
@@ -171,38 +234,38 @@ fun binder.bind_catch(pattern: expression, protected_errors: error_effect, caugh
         pattern.symbol = this.symbol.locals.size()
         this.symbol.locals.push_back(local_symbol(this.fn.spelling(form.name), t, false))
         this.visible.push_back(pattern.symbol)
-        if (t == "exception") {
-            val remaining = error_effect()
-            this.program.calls.push_back(call_edge(remaining, protected_errors, caught))
-            this.symbol.locals[pattern.symbol].caught_errors = remaining
-        } else caught.record(this.program, pattern, t)
+        // The erased exception preserves the exact incoming alternatives.
+        // Throwing a typed enum variable has the enum's ordinary effect.
+        if (t == "exception") this.symbol.locals[pattern.symbol].caught_errors = entering
+        else matched.record(this.program, pattern, t)
         return
     }
     val t = this.bind_expression(pattern)
     if (t != "<error>" && pattern.binding != reference_kind.variant) this.report(pattern.anchor, "expected an enum variant in catch")
     else {
         this.check_error_type(pattern, t)
-        caught.record(this.program, pattern, t)
+        matched.record(this.program, pattern, t)
     }
 }
 
-private fun binder.rethrow_errors(input: expression) {
+private fun binder.rethrow_errors(input: expression): bool {
     var value = input
     while (value.binding == reference_kind.local) {
         val local = this.symbol.locals[value.symbol]
         if (local.caught_errors.has_value) {
-            this.program.calls.push_back(call_edge(this.effects, local.caught_errors!!))
-            return
+            this.call_errors(local.caught_errors!!)
+            return true
         }
         if (local.writable || !local.immutable_initializer.has_value) break
         value = local.immutable_initializer!!
     }
-    this.effects.unknown_error = true
+    return false
 }
 
 fun binder.bind_statement(node: statement): exits {
     val normal = exits(true, false, false)
     val form = node.form
+    if (form is statement_form.bytecode) return this.bind_bytecode(form.first)
     if (form is statement_form.block) {
         this.block_depth += 1
         val start = this.visible.size()
@@ -213,7 +276,10 @@ fun binder.bind_statement(node: statement): exits {
         var reported = false
         var bound: usize = 0
         for (child in form.statements) {
-            if (this.expanding > 0 && !flow.falls_through) break
+            if (this.expanding > 0 && !flow.falls_through) {
+                if (flow.continues && !flow.breaks && bound > 0 && !form.statements[bound - 1].compile_time) discard this.warn_unreachable(child)
+                break
+            }
             bound += 1
             val inactive = this.inactive
             if (!reported && flow.ends_sequence) reported = this.warn_unreachable(child)
@@ -232,13 +298,16 @@ fun binder.bind_statement(node: statement): exits {
         }
         if (node.unsafe_block) this.unsafe_depth -= 1
         if (node.compile_time) this.constant_depth -= 1
-        this.restore_guards(guards)
+        // An unsafe block delimits operations, not the lifetime of facts
+        // promised by __assume. The enclosing branch still restores them.
+        if (!node.unsafe_block) this.restore_guards(guards)
         this.restore_scope(start)
         this.block_depth -= 1
         return flow
     }
     if (form is statement_form.variable) {
         form.initializer.borrowed_conversion = node.alias
+        form.initializer.concrete_closure = node.anchor.kind == token_kind.val_keyword && !form.annotation.has_value
         val t = this.initializer_type(form.name, form.annotation, form.initializer)
         if (node.pattern.has_value) {
             node.local_slot = this.symbol.locals.size()
@@ -248,7 +317,7 @@ fun binder.bind_statement(node: statement): exits {
         }
         if (node.alias) {
             this.prepare_reference(form.initializer, node.writable_alias && form.initializer.is_location())
-            extend_borrows(form.initializer)
+            this.extend_borrows(form.initializer)
         } else if (form.initializer.is_location() && !form.initializer.yields_address) {
             this.require_transfer(form.initializer.anchor, t, form.initializer.transfers_value())
         }
@@ -263,7 +332,8 @@ fun binder.bind_statement(node: statement): exits {
             local.alias_of = this.access_slot(form.initializer.symbol)
         }
         local.indirect = node.alias
-        if (vector_type(t) && !node.alias) this.assign_vector(node.local_slot, form.initializer, false)
+        if (callable(optional_payload(t))) local.callback_source = form.initializer
+        if (vector_storage_type(t) && !node.alias) this.assign_vector(node.local_slot, form.initializer, false)
         if (node.alias) local.borrowed_type = this.borrowed_type(form.initializer)
         else if (form.initializer.is_location() && !form.initializer.transfers_value()) this.check_value_copy(form.initializer, t)
         if (this.program.stores_view(t)) local.view_owner = this.view_sources(form.initializer)
@@ -271,6 +341,7 @@ fun binder.bind_statement(node: statement): exits {
         if (node.alias) local.borrowed_from = form.initializer
         if (node.compile_time && array_type(t)) local.read_only_view = true
         else if (this.program.retains_reference(t) || pointer_type(optional_payload(t))) local.read_only_view = this.from_view(form.initializer)
+        if (this.program.record(optional_payload(t)).has_value || array_type(optional_payload(t))) local.read_only_path = this.read_only_path(form.initializer)
         local.readonly_span = form.initializer.readonly_span
         if (!local.writable && !node.alias && integer_type(t)) local.known_bounds = form.initializer.bounds()
         if (integer_type(t)) {
@@ -278,45 +349,41 @@ fun binder.bind_statement(node: statement): exits {
             if (!this.fn.preconditions.empty() || (local.writable && !node.alias)) local.initial_integer = form.initializer
             local.declaration_loop_depth = this.loop_depth
         }
-        if (array_type(optional_payload(t)) && !node.alias) this.note_array_length(local, form.initializer)
+        if ((array_type(optional_payload(t)) || text_type(optional_payload(t))) && !node.alias) this.note_array_length(local, form.initializer)
         val annotation = form.annotation
         if (span_type(t) && annotation.has_value && !annotation!!.arguments.empty()) {
             if (annotation!!.readonly_elements()) local.readonly_span = true
             else if (local.readonly_span) this.report(form.name, "cannot initialize a writable span from a read-only span")
         }
+        if (pointer_type(optional_payload(t))) {
+            if (this.fn.dangerous && !this.inactive) this.symbol.opaque_memory = true
+            local.declaration_loop_depth = this.loop_depth
+            local.storage = this.pointer_storage(form.initializer)
+        }
         if (!local.writable && pointer_type(optional_payload(t))) {
             local.pointer_origin = form.initializer.pointer_origin
+            local.extent = form.initializer.extent
             local.uninitialized_storage = form.initializer.binding == reference_kind.intrinsic && form.initializer.text == "allocate"
         }
-        if (form.initializer.binding == reference_kind.variant) {
-            val info = this.program.record(t)
-            if (info.has_value && form.initializer.symbol < info!!.variants.size()) {
-                local.active_variant = info!!.variants[form.initializer.symbol]
-                if (!form.annotation.has_value && info!!.has_payload) local.inferred_variant = local.active_variant
-            }
-        } else if (form.initializer.binding == reference_kind.local) {
-            val input = this.symbol.locals[form.initializer.symbol]
-            if (!form.annotation.has_value) local.inferred_variant = input.inferred_variant
-            local.active_variant = node.alias ? input.active_variant : local.inferred_variant
-        }
+        this.remember_variant(local, form.initializer, !form.annotation.has_value, node.alias)
         if (node.alias && form.initializer.proven_present) this.symbol.locals[node.local_slot].present = true
         if (node.anchor.kind == token_kind.val_keyword && optional_type(t) &&
             !form.initializer.converted_from.empty() && form.initializer.converted_from != "null") {
             this.symbol.locals[node.local_slot].present = true
         }
-        if (form.initializer.terminates) return exits(false, true, false)
-        return normal
+        return exits(!form.initializer.terminates, form.initializer.breaks_loop, form.initializer.continues_loop)
     }
     if (form is statement_form.evaluate) {
         if (!node.discarded && this.bind_registers(node, form.value)) return normal
         form.value.unused_result = true
-        if (this.bind_expression(form.value) == "<never>" || form.value.terminates) return exits(false, false, false)
+        val ends = this.bind_expression(form.value) == "<never>" || form.value.terminates
+        if (ends || form.value.statement_match) return exits(!ends, form.value.breaks_loop, form.value.continues_loop)
         if (form.value.produces_owner()) this.record_drop(form.value.result_type)
         if (!node.discarded && form.value.binding == reference_kind.function_call &&
             this.program.functions[form.value.symbol].declaration.must_use) {
             this.fn.source.warn(node.anchor.span, "use the result of the nodiscard call or explicitly discard it")
         }
-        return normal
+        return exits(true, form.value.breaks_loop, form.value.continues_loop)
     }
     if (form is statement_form.suspension) {
         this.bind_yield(node.anchor, form.value)
@@ -324,46 +391,59 @@ fun binder.bind_statement(node: statement): exits {
     }
     if (form is statement_form.raise) {
         val error_type = this.bind_expression(form.value)
+        if (!this.inactive && this.rethrow_errors(form.value)) return exits(false, false, false)
         if (error_type == "exception") {
-            if (!this.inactive) this.rethrow_errors(form.value)
+            if (!this.inactive) this.unknown_error()
             return exits(false, false, false)
         }
         this.check_error_type(form.value, error_type)
         val record = this.program.record(error_type)
         if (record.has_value) record!!.raised = true
-        if (!this.inactive) this.effects.record(this.program, form.value, error_type)
+        if (!this.inactive) this.raise_value(form.value, error_type)
         return exits(false, false, false)
     }
     if (form is statement_form.attempt) {
         val outer = this.effects
         val caught = error_effect()
         this.effects = error_effect()
+        val region = this.begin_attempt()
         var flow = this.scoped(form.body)
-        // Only errors from the protected block are filtered. A handler's
-        // own throws and calls go directly to the surrounding scope.
+        this.finish_attempt_branch(region, flow.falls_through || flow.breaks || flow.continues)
         val protected_errors = this.effects
         var handles_all = false
         this.effects = outer
         for (handler in form.handlers) {
             val depth = this.visible.size()
-            if (handler.pattern.has_value) this.bind_catch(handler.pattern!!, protected_errors, caught)
-            handles_all = !handler.pattern.has_value || handler.pattern!!.result_type == "exception"
-            flow = flow.either(this.scoped(handler.body))
+            val covered = this.bind_handler(handler.head, protected_errors, caught, outer, region)
+            handles_all = handles_all || covered
+            val inactive = this.inactive
+            val skipped = handler.head.guard.has_value && handler.head.guard!!.known_boolean() == 0
+            this.inactive = inactive || skipped
+            val branch = this.scoped(handler.body)
+            this.effects = outer
+            this.inactive = inactive
+            this.finish_attempt_branch(region, !skipped && (branch.falls_through || branch.breaks || branch.continues))
+            if (!skipped) flow = flow.either(branch)
             this.restore_scope(depth)
         }
-        if (!handles_all) this.program.calls.push_back(call_edge(outer, protected_errors, caught))
+        this.end_attempt(region, protected_errors, caught, handles_all)
         return flow
     }
     if (form is statement_form.return_statement) {
-        this.bind_return(node.anchor, form.result)
+        val value = form.result
+        this.bind_return(node.anchor, value)
         this.finish_views()
         this.check_access_result(node.anchor)
+        if (value.has_value) return exits(false, value!!.breaks_loop, value!!.continues_loop)
         return exits(false, false, false)
     }
     if (form is statement_form.branch) {
         form.condition.output_call().output_condition = true
+        val layout_before = this.symbol.uses_layout_query
         this.condition(form.condition, "the if condition")
         if (node.compile_time) {
+            // The selected branch replaces the condition before code generation.
+            this.symbol.uses_layout_query = layout_before
             val choice = this.constant_boolean(form.condition)
             if (choice < 0) {
                 this.report(form.condition.anchor, "if constexpr requires a Boolean constant after substitution")
@@ -440,12 +520,18 @@ fun binder.bind_statement(node: statement): exits {
         }
         if (node.compile_time || form.collection.substitution.starts_with("$pack")) return this.expand_iteration(node, form.name, form.collection)
         val t = this.bind_expression(form.collection)
-        if (node.asynchronous || (!vector_type(t) && !array_type(t) && !text_type(t) && !span_type(t))) {
+        if (node.writable_alias && span_type(t) && form.collection.readonly_span) {
+            this.report(form.name, "cannot take a mutable reference to a read-only element")
+            return normal
+        }
+        val array_cursor = array_type(t) && this.program.type_templates.contains(t.ends_with("[]") ? "std.collections.array_iterator" : "std.collections.span_iterator")
+        val span_cursor = span_type(t) && this.program.type_templates.contains("std.collections.span_iterator")
+        if (node.asynchronous || (!vector_type(t) && !array_cursor && !span_cursor)) {
             if (t == "<error>") return normal
             return this.bind_iteration(node, form.name, form.collection, form.body)
         }
         val start = this.visible.size()
-        if (node.writable_alias && (text_type(t) || form.collection.readonly_span || (array_type(t) && !this.writable(form.collection)))) {
+        if (node.writable_alias && array_type(t) && !this.writable(form.collection)) {
             this.report(form.name, "cannot take a mutable reference to a read-only element")
         }
         if (node.moving) {

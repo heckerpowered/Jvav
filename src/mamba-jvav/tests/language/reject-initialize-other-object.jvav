@@ -1,0 +1,5 @@
+class Node {
+    val count: int
+    Node(other: Node) { count = 1; other.count = 3 }
+}
+fun main():int = 42

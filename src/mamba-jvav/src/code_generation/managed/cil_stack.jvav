@@ -1,0 +1,164 @@
+import std.io
+import std.text
+
+private fun cil_integer(t: string): bool = t == "int" || t == "int64" || t == "@native"
+private fun cil_number(t: string): bool = cil_integer(t) || t == "double"
+private fun cil_ref(t: string): bool = vm_matches(t, "ref") || t.starts_with("box:")
+
+private fun cil_matches_element(suffix: string_view, t: string): bool {
+    if (vm_reference(t)) return suffix == "ref"
+    if (t == "@native") return suffix == "i"
+    if (t == "float") return suffix == "r4"
+    if (t == "double") return suffix == "r8"
+    val tag = cli_element(t)
+    if (tag == 2 || tag == 4 || tag == 5) return suffix == "i1" || suffix == "u1"
+    if (tag == 3 || tag == 6 || tag == 7) return suffix == "i2" || suffix == "u2"
+    if (tag == 8 || tag == 9) return suffix == "i4" || suffix == "u4"
+    return suffix == "i8"
+}
+
+private fun vm_sequence.address_type(writable: bool): string {
+    val value = this.pop()
+    if (!value.starts_with("&") && (writable || !value.starts_with("^"))) throw vm_error.invalid_stack
+    return string(value.slice(1, value.size()))
+}
+
+private fun vm_sequence.cil_memory(item: vm_instruction) {
+    val name = item.name
+    val t = item.t
+    if (name == "mkrefany") {
+        discard this.pop("&" + t)
+        this.push("typed:" + t)
+    } else if (name == "refanyval") {
+        discard this.pop("typed:" + t)
+        this.push("&" + t)
+    } else if (name == "refanytype") {
+        if (!this.pop().starts_with("typed:")) throw vm_error.invalid_stack
+        this.push("@type")
+    } else if (name == "box" || name == "unbox" || name == "unbox.any" || name == "isinst" || name == "castclass") {
+        if (name == "box") discard this.pop(vm_category(t, false))
+        else if (!cil_ref(this.pop())) throw vm_error.invalid_stack
+        if (name == "unbox") this.push("&" + t)
+        else if (name == "unbox.any") this.push(vm_category(t, false))
+        else this.push(vm_reference(t) ? t : "box:" + t)
+    } else if (name == "ldobj" || name == "initobj" || name == "cpobj" || name == "stobj") {
+        if (name == "stobj") discard this.pop(vm_category(t, false))
+        if (name == "cpobj" && this.address_type(false) != t) throw vm_error.invalid_stack
+        if (this.address_type(name != "ldobj") != t) throw vm_error.invalid_stack
+        if (name == "ldobj") this.push(vm_category(t, false))
+    } else if (name.starts_with("ldind.") || name.starts_with("stind.")) {
+        val store = name.starts_with("st")
+        val value = store ? this.pop() : ""
+        val element = this.address_type(store)
+        if (!cil_matches_element(name.slice(6, name.size()), element)) throw vm_error.invalid_stack
+        if (store && !vm_matches(value, vm_category(element, false))) throw vm_error.invalid_stack
+        if (!store) this.push(vm_category(element, false))
+    } else if (name == "ldlen") {
+        if (!vm_array(this.pop("ref"))) throw vm_error.invalid_stack
+        this.push("@native")
+    } else if (name == "newarr" || name.starts_with("ldelem") || name.starts_with("stelem")) {
+        val store = name.starts_with("st")
+        val value = store ? this.pop() : ""
+        val index = this.pop()
+        if (index != "int" && index != "@native") throw vm_error.invalid_stack
+        if (name == "newarr") {
+            this.push(t + "[]")
+            return
+        }
+        val input = this.pop("ref")
+        if (!vm_array(input)) throw vm_error.invalid_stack
+        val element = vm_element(input)
+        if (!t.empty() && t != element) throw vm_error.invalid_stack
+        if (t.empty() && !cil_matches_element(name.slice(7, name.size()), element)) throw vm_error.invalid_stack
+        if (name == "ldelema") this.push((item.extra == 1 ? "^" : "&") + element)
+        else if (!store) this.push(vm_category(element, false))
+        else if (!vm_matches(value, vm_category(element, false))) throw vm_error.invalid_stack
+    } else throw vm_error.unsupported
+}
+
+private fun vm_sequence.cil_call(item: vm_instruction) {
+    val name = item.name
+    val target = this.module.methods[item.index]
+    if (name == "jmp") {
+        if (!this.stack.empty() || target.arity != this.method.arity || target.result != this.method.result) throw vm_error.invalid_stack
+        for (var i: usize = 0; i < target.arity; i += 1) {
+            if (target.types[i] != this.method.types[i]) throw vm_error.invalid_stack
+        }
+        return
+    }
+    if (name == "ldftn") {
+        this.push(format("method", item.index))
+        return
+    }
+    if (name == "calli") discard this.pop(format("method", item.index))
+    if (item.extra == 1 && (target.arity != this.stack.size() || target.result != this.method.result)) throw vm_error.invalid_stack
+    this.apply_call(item.index)
+}
+
+fun vm_sequence.apply_cil(item: vm_instruction) {
+    val name = item.name
+    val t = item.t
+    val flow = item.row[6]
+    if (name.starts_with("leave")) {
+        while (!this.stack.empty()) discard this.stack.pop_back()
+        return
+    }
+    if (name == "nop" || name == "break" || item.row[4] == "Prefix" || (flow == "Branch" && name != "jmp")) return
+    if (name == "ret") {
+        if (this.method.result != "void") discard this.pop(vm_category(this.method.result, false))
+        if (!this.stack.empty()) throw vm_error.invalid_stack
+    } else if (cil_local(name)) {
+        if (cil_address(name)) this.push("&" + t)
+        else if (name.starts_with("st")) discard this.pop(vm_category(t, false))
+        else this.push(vm_category(t, false))
+    } else if (name == "dup" || name == "pop") {
+        val value = this.pop()
+        if (name == "dup") {
+            this.push(value)
+            this.push(value)
+        }
+    } else if (name == "ldnull") this.push("@null")
+    else if (name == "throw") discard this.pop("@null")
+    else if (name == "ldtoken") this.push(item.index == 0 ? "@type" : (item.index < 0x06000000 ? "@field" : "@method"))
+    else if (name == "ldsfld") this.push(vm_category(t, false))
+    else if (name == "ldsflda") this.push("&" + t)
+    else if (name == "stsfld") discard this.pop(vm_category(t, false))
+    else if (name == "call" || name == "calli" || name == "jmp" || name == "ldftn") this.cil_call(item)
+    else if (name == "ldstr") this.push("string")
+    else if (name.starts_with("ldc.i4") || name == "sizeof") this.push("int")
+    else if (name == "ldc.i8") this.push("int64")
+    else if (name == "ldc.r4" || name == "ldc.r8") this.push("double")
+    else if (name == "switch") discard this.pop("int")
+    else if (name.starts_with("brtrue") || name.starts_with("brfalse")) {
+        val value = this.pop()
+        if (!cil_ref(value) && !cil_integer(value)) throw vm_error.invalid_stack
+    } else if (flow == "Cond_Branch" || name == "ceq" || name.starts_with("cgt") || name.starts_with("clt")) {
+        val right = this.pop()
+        val left = this.pop()
+        if (cil_ref(left) && cil_ref(right)) {
+            if (name != "ceq" && name != "cgt.un" && !name.starts_with("beq") && !name.starts_with("bne.un")) throw vm_error.invalid_stack
+        } else if (left != right || !cil_number(left)) throw vm_error.invalid_stack
+        if (flow != "Cond_Branch") this.push("int")
+    } else if (name.starts_with("conv.")) {
+        val source = this.pop()
+        if (!cil_number(source) || (name.ends_with(".un") && !cil_integer(source))) throw vm_error.invalid_stack
+        if (name.starts_with("conv.r")) this.push("double")
+        else if (name.ends_with(".i") || name.ends_with(".u") || name.ends_with(".i.un") || name.ends_with(".u.un")) this.push("@native")
+        else if (name.contains(".i8") || name.contains(".u8")) this.push("int64")
+        else this.push("int")
+    } else if (name == "neg" || name == "not" || name == "ckfinite") {
+        val value = this.pop()
+        if (!cil_number(value) || (name == "not" && !cil_integer(value)) || (name == "ckfinite" && value != "double")) throw vm_error.invalid_stack
+        this.push(value)
+    } else if (name == "shl" || name.starts_with("shr")) {
+        val count = this.pop()
+        val value = this.pop()
+        if (!cil_integer(value) || (count != "int" && count != "@native")) throw vm_error.invalid_stack
+        this.push(value)
+    } else if (name.starts_with("add") || name.starts_with("sub") || name.starts_with("mul") || name.starts_with("div") || name.starts_with("rem") || name == "and" || name == "or" || name == "xor") {
+        val value = this.pop()
+        val whole = name == "and" || name == "or" || name == "xor" || name.contains(".")
+        if (this.pop() != value || !cil_number(value) || (whole && !cil_integer(value))) throw vm_error.invalid_stack
+        this.push(value)
+    } else this.cil_memory(item)
+}

@@ -1,0 +1,165 @@
+import std.collections
+
+class checked_range(val slot: usize, val region: pointer_region, val bytes: usize, val writing: bool, val previous: checked_range?) {
+    fun separate(other: checked_range): bool {
+        if (bytes == 0 || other.bytes == 0) return true
+        if (!region.owner.has_value || !other.region.owner.has_value) return false
+        if (region.owner!! != other.region.owner!!) return true
+        return (region.offset as usize) + bytes <= (other.region.offset as usize) || (other.region.offset as usize) + other.bytes <= (region.offset as usize)
+    }
+}
+
+// Map each obligation to the caller before comparing ranges. Multiple
+// loads and stores via one formal may overlap one another, but independent
+// parameters cannot both claim the same writable storage.
+class memory_call(val scope: binder, val call: call_contract) {
+    private var checked: checked_range? = null
+    private val trusted = scope.unsafe_depth > 0
+
+    private fun argument(slot: usize): expression? {
+        if (slot >= call.node.arguments_in_order.size()) return null
+        val pos = call.node.arguments_in_order[slot]
+        if (pos < call.args.size()) return call.args[pos]
+        return call.target.defaults[slot]
+    }
+
+    private fun extent(amount: expression): usize? {
+        val range = scope.index_range(amount)
+        if (!range.has_value || range!!.low < 0 || range!!.high < range!!.low) return null
+        return range!!.high as usize
+    }
+
+    private fun region(slot: usize, count: usize, writing: bool): checked_range? {
+        val pointer = this.argument(slot)
+        if (!pointer.has_value) return null
+        val storage = scope.pointer_storage(pointer!!)
+        if (!storage.has_value) return null
+        val t = call.target.locals[slot].value_type
+        if (!pointer_type(t)) return null
+        val layout = scope.program.layout(pointed_type(t))
+        if (!storage!!.aligned_to(layout.alignment) || !storage!!.covers(count, layout.bytes)) return null
+        return checked_range(slot, storage!!, count * layout.bytes, writing, checked)
+    }
+
+    private fun allows(slot: usize, writing: bool, count: usize?, amount: expression?): bool {
+        if (count.has_value && count!! == 0) return true
+        val pointer = this.argument(slot)
+        if (!pointer.has_value) return false
+        if (pointer!!.binding == reference_kind.local) {
+            val mode = writing ? access_state.writable : access_state.readable
+            val limit = range_for(scope.access, scope.access_slot(pointer!!.symbol), mode)
+            if (limit.has_value) {
+                val bound = limit!!
+                if (bound.binding == reference_kind.local && bound.local_revision != scope.symbol.locals[bound.symbol].revision) return false
+                if (amount.has_value && bound.binding == reference_kind.local && amount!!.binding == reference_kind.local &&
+                    bound.symbol == amount!!.symbol && bound.local_revision == amount!!.local_revision) return true
+                val range = scope.index_range(bound)
+                if (range.has_value && range!!.low >= 0 && count.has_value && count!! <= (range!!.low as usize)) return true
+            }
+        }
+        if (scope.can_infer_memory(pointer!!)) {
+            var extent_slot: usize? = null
+            if (amount.has_value && amount!!.binding == reference_kind.local && amount!!.symbol < scope.fn.parameters.size()) extent_slot = amount!!.symbol
+            if (count.has_value || extent_slot.has_value) {
+                scope.symbol.inferred_memory = memory_requirement(pointer!!.symbol, writing, count ?: 0, scope.symbol.inferred_memory, extent_slot)
+                return true
+            }
+        }
+        if (!count.has_value) return trusted
+        if (trusted) {
+            val storage = scope.pointer_storage(pointer!!)
+            if (!storage.has_value) return true
+            val layout = scope.program.layout(pointed_type(call.target.locals[slot].value_type))
+            if (storage!!.address.has_value) return storage!!.address!! != 0 && storage!!.aligned_to(layout.alignment)
+            val bounds = amount.has_value ? scope.index_range(amount!!) : null
+            val minimum = bounds.has_value && bounds!!.low >= 0 ? bounds!!.low as usize : count!!
+            if (storage!!.exact && !storage!!.covers(minimum, layout.bytes)) return false
+        }
+        val access = this.region(slot, count!!, writing)
+        if (!access.has_value) return trusted
+        var current = checked
+        while (current.has_value) {
+            val other = current!!
+            val comparable = access!!.region.owner.has_value && other.region.owner.has_value
+            if ((comparable || !trusted) && slot != other.slot && (writing || other.writing) && !access!!.separate(other)) return false
+            current = other.previous
+        }
+        checked = access
+        return true
+    }
+
+    private fun satisfies(condition: expression): bool {
+        val fn = call.target.declaration
+        val form = condition.form
+        if (form is expression_form.binary && condition.anchor.kind == token_kind.double_ampersand) {
+            return this.satisfies(form.left) && this.satisfies(form.right)
+        }
+        if (trusted && fn.access_condition(condition).has_value) return true
+        val exclusive = scope.call_access(call.node, fn, call.args, condition)
+        if (exclusive.has_value) return trusted || access_for(scope.access, exclusive!!.slot) == exclusive!!.state
+        if (!(form is expression_form.call) || condition.text != "memory_predicate") return trusted || (call.proves(condition) ?: false)
+        val args = form.arguments
+        if (args.size() < 2 || args[0].binding != reference_kind.local) return false
+        val name = fn.spelling(form.callee.anchor)
+        val slot = args[0].symbol
+        val amount = call.actual(args[args.size() - 1])
+        val count = this.extent(amount)
+        if (name == "__readable" || name == "__writable") return this.allows(slot, name == "__writable", count, amount)
+        if (!count.has_value) return trusted
+        if (name == "__aligned") {
+            if (trusted) return true
+            val storage = scope.pointer_storage(call.actual(args[0]))
+            return storage.has_value && storage!!.aligned_to(count!!)
+        }
+        if (name != "disjoint" || args.size() != 3 || args[1].binding != reference_kind.local) return false
+        if (count!! == 0) return true
+        val first = this.region(slot, count!!, false)
+        val second = this.region(args[1].symbol, count!!, false)
+        if (!first.has_value || !second.has_value || !first!!.region.owner.has_value || !second!!.region.owner.has_value) return trusted
+        return first!!.separate(second!!)
+    }
+
+    fun proven(): bool {
+        val target = call.target
+        val fn = target.declaration
+        if (fn.variadic) return trusted
+        var audited = false
+        for (condition in fn.preconditions) {
+            if (!condition.unsafe_contract) continue
+            if (!this.satisfies(condition)) return false
+            audited = true
+        }
+        var current = target.inferred_memory
+        while (current.has_value) {
+            val requirement = current!!
+            var count: usize? = requirement.count
+            var amount: expression? = null
+            if (requirement.count_slot.has_value) {
+                amount = this.argument(requirement.count_slot!!)
+                if (!amount.has_value) return false
+                count = this.extent(amount!!)
+            }
+            if (!this.allows(requirement.slot, requirement.writing, count, amount)) return false
+            audited = true
+            current = requirement.previous
+        }
+        return trusted || audited
+    }
+}
+
+// Escaping a stack address and replacing a pointer slot are separate
+// effects. Even an unsafe call may replace the value in an out parameter.
+fun binder.check_pointer_arguments(node: expression, target: function_symbol, args: vector<expression>) {
+    val fn = target.declaration
+    for (var i: usize = 0; i < fn.parameters.size() && i < node.arguments_in_order.size(); i += 1) {
+        val pos = node.arguments_in_order[i]
+        if (pos >= args.size() || !pointer_type(target.locals[i].value_type)) continue
+        val arg = args[pos]
+        if (!fn.dangerous && !fn.external && !fn.variadic && !fn.parameters[i].by_reference && !fn.parameters[i].forwards) {
+            this.check_view_lifetime(arg.anchor, this.address_sources(arg), true, true)
+        }
+        if (readonly_pointer(target.locals[i].value_type)) continue
+        val owner = this.addressed_pointer(arg)
+        if (owner.has_value) this.symbol.locals[owner!!].storage = null
+    }
+}

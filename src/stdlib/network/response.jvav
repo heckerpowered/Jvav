@@ -110,23 +110,67 @@ private inline fun field_end(data: span<view byte>, begin: usize): usize {
     return i
 }
 
-private fun field_split(line: span<view uint8>): usize {
-    for (var i: usize = 0; i < line.length; i += 1) {
+// Most long field names start with letters, digits or hyphens. Restrict
+// this fast path to that subset and check all other tokens bytewise.
+private inline fun name_exceptions(word: uint64): uint64 {
+    val low = word & 0x7f7f7f7f7f7f7f7f
+    val folded = low | 0x2020202020202020
+    val letters = (folded + 0x1f1f1f1f1f1f1f1f) & ~(folded + 0x0505050505050505)
+    val hyphens = ~((low ^ 0x2d2d2d2d2d2d2d2d) + 0x7f7f7f7f7f7f7f7f)
+    val high = 0x8080808080808080 as uint64
+    val digits = (low + 0x5050505050505050) & ~(low + 0x4646464646464646)
+    return (~(letters | hyphens | digits) | word) & high
+}
+
+private inline fun field_split(line: span<view uint8>): usize {
+    var i: usize = 0
+    val order: uint16[1] = { 1 }
+    unsafe {
+        while (line.length - i >= 8) {
+            val marker = name_exceptions(read_unaligned<uint64>(line.data + i))
+            if (marker != 0) {
+                if (*(&order[0] as view void* as view byte*) != 0) i += (count_trailing_zeros(marker) >> 3) as usize
+                break
+            }
+            i += 8
+        }
+    }
+    while (i < line.length) {
         if (line[i] == 58) return i
         if (!http_token(line[i] as int)) return 0
+        i += 1
     }
     return 0
 }
 
-fun http_field_matches(bytes: span<view uint8>, text: string_view): bool {
+// Each lane is at most 127 before addition. The top bits select A..Z
+// without carries between bytes. Leave opaque non-ASCII bytes alone.
+private inline fun fold_field_word(word: uint64): uint64 {
+    val low = word & 0x7f7f7f7f7f7f7f7f
+    val upper = (low + 0x3f3f3f3f3f3f3f3f) & ~(low + 0x2525252525252525) & ~word & 0x8080808080808080
+    return word | (upper >> 2)
+}
+
+inline fun http_field_matches(bytes: span<view uint8>, text: string_view): bool {
     if (bytes.length != text.size()) return false
-    for (var i: usize = 0; i < text.size(); i += 1) {
-        if (to_lower(bytes[i] as int) != to_lower(text[i] as int)) return false
+    val expected = text.as_bytes()
+    var i: usize = 0
+    unsafe {
+        while (bytes.length - i >= 8) {
+            val a = read_unaligned<uint64>(bytes.data + i)
+            val b = read_unaligned<uint64>(expected.data + i)
+            if (fold_field_word(a) != fold_field_word(b)) return false
+            i += 8
+        }
+    }
+    while (i < bytes.length) {
+        if (to_lower(bytes[i] as int) != to_lower(expected[i] as int)) return false
+        i += 1
     }
     return true
 }
 
-private fun field_value(line: span<view uint8>, split: usize): wire_range {
+private inline fun field_value(line: span<view uint8>, split: usize): wire_range {
     var begin = split + 1
     var end = line.length
     while (begin < end && is_blank(line[begin] as int)) begin += 1
@@ -154,8 +198,14 @@ private fun permits_reuse(value: span<view uint8>): bool {
     return true
 }
 
-private fun status_code(line: span<view uint8>): int {
-    if (line.length < 13 || !http_field_matches(line.subspan(0, 7), "HTTP/1.") || (line[7] != 48 && line[7] != 49) || line[8] != 32 || line[12] != 32) return 0
+private inline fun status_code(line: span<view uint8>): int {
+    if (line.length < 13 || line[8] != 32 || line[12] != 32) return 0
+    unsafe {
+        val version = fold_field_word(read_unaligned<uint64>(line.data))
+        val first = read_unaligned<uint64>("http/1.0".as_bytes().data)
+        val second = read_unaligned<uint64>("http/1.1".as_bytes().data)
+        if (version != first && version != second) return 0
+    }
     var code = 0
     for (var i: usize = 9; i < 12; i += 1) {
         if (!is_digit(line[i] as int)) return 0
@@ -166,6 +216,12 @@ private fun status_code(line: span<view uint8>): int {
 
 // The two sources have different EOF semantics. Both feed the same bounded HTTP parser.
 enum http_phase { request_line, status_line, headers, fixed_body, until_close, chunk_size, chunk_body, chunk_end, trailers, complete }
+
+private val http_line_limit: usize = 8192
+
+// Zero means that all eight bytes are printable ASCII. A carry may mark
+// a later byte too, so only the first marked byte is exact on little endian.
+private inline fun line_exceptions(word: uint64): uint64 = (word | (word - 0x2020202020202020) | (word + 0x0101010101010101)) & 0x8080808080808080
 
 class http_input {
     mut var error: network_error
@@ -220,7 +276,7 @@ class http_input {
 
     static fun create(limit: usize): http_input {
         val empty = byte[](0)
-        return http_input(network_error.none, empty, empty, 0, 0, byte[](8192), 65536, byte[](65536), 0, 0, ~(0 as usize), false, network_buffer.create(limit))
+        return http_input(network_error.none, empty, empty, 0, 0, byte[](http_line_limit), 65536, byte[](65536), 0, 0, ~(0 as usize), false, network_buffer.create(limit))
     }
 
     // Connection-local parsers never publish the scratch buffers. Start
@@ -243,7 +299,7 @@ class http_input {
 
     private fun grow_line(): bool {
         if (!this.compact || this.extended_line != null) return false
-        val full = byte[](8192)
+        val full = byte[](http_line_limit)
         if (!wire_copy(full.writable, this.line.bytes)) return false
         this.extended_line = full
         return true
@@ -415,7 +471,7 @@ class http_input {
             if (src.data != dest.data || pos >= n) {
                 while (this.end - pos >= 8 && dest.length - n >= 8) {
                     val word = read_unaligned<uint64>(src.data + pos)
-                    if (((word | (word - 0x2020202020202020) | (word + 0x0101010101010101)) & 0x8080808080808080) != 0) break
+                    if (line_exceptions(word) != 0) break
                     move_bytes(dest.data + n, src.data + pos, 8)
                     pos += 8
                     n += 8
@@ -450,20 +506,60 @@ class http_input {
         return true
     }
 
+    // Borrow only a complete, valid CRLF line in a private connection
+    // buffer. Return end for partial lines and errors so the incremental
+    // reader still owns growth, error codes and precise cursor positions.
+    private fun complete_line_end(src: span<view byte>): usize {
+        val start = this.cursor
+        val end = this.end
+        if (end > src.length || start >= end) return end
+        var pos = start
+        unsafe {
+            while (end - pos >= 8 && pos - start <= http_line_limit - 8) {
+                val word = read_unaligned<uint64>(src.data + pos)
+                val stop = line_exceptions(word)
+                if (stop != 0) {
+                    val order: uint16[1] = { 1 }
+                    if (*(&order[0] as view void* as view byte*) != 0) pos += (count_trailing_zeros(stop) >> 3) as usize
+                    break
+                }
+                pos += 8
+            }
+        }
+        while (pos < end && pos - start <= http_line_limit) {
+            val c = src[pos]
+            if (c == 13) {
+                if (pos + 1 < end && src[pos + 1] == 10) return pos
+                return end
+            }
+            if ((c < 32 && c != 9) || c >= 127) return end
+            pos += 1
+        }
+        return end
+    }
+
     // Consecutive lines share one scratch owner. Growth returns to consume
     // before using the replacement buffer, with the partial line intact.
     private fun read_lines(src: span<view byte>, head: bool, headers_only: bool): bool {
         val scratch = this.line_storage()
         val dest = scratch.writable
         while (this.cursor < this.end) {
-            if (!this.cr) {
-                if (!this.read_line_bytes(src, dest)) return false
-                if (!this.cr || this.cursor == this.end) return true
+            val line_end = this.compact && !this.cr && this.line_size == 0 ? this.complete_line_end(src) : this.end
+            if (line_end != this.end) {
+                val line = src.subspan(this.cursor, line_end - this.cursor)
+                this.cursor = line_end + 2
+                this.line_size = line.length
+                if (!this.finish_line(line, head)) return this.fail(network_error.invalid_response)
+            } else {
+                if (!this.cr) {
+                    if (!this.read_line_bytes(src, dest)) return false
+                    if (!this.cr || this.cursor == this.end) return true
+                }
+                val c = src[this.cursor]
+                this.cursor += 1
+                this.cr = false
+                if (c != 10 || !this.finish_line(dest.subspan(0, this.line_size), head)) return this.fail(network_error.invalid_response)
             }
-            val c = src[this.cursor]
-            this.cursor += 1
-            this.cr = false
-            if (c != 10 || !this.finish_line(dest.subspan(0, this.line_size), head)) return this.fail(network_error.invalid_response)
             this.line_size = 0
             if (this.complete() || this.outstanding != 0 || this.phase == http_phase.until_close) break
             if (headers_only && this.headers_ready()) break

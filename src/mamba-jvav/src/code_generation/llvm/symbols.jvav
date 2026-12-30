@@ -1,0 +1,113 @@
+import std.collections
+import std.io
+import std.text
+
+private fun llvm_identifier(name: string): string {
+    for (var i: usize = 0; i < name.size(); i += 1) {
+        val c = name[i]
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (i != 0 && c >= '0' && c <= '9') ||
+            c == '.' || c == '_' || c == '$' || c == '-') continue
+        return "\"" + llvm_bytes(name) + "\""
+    }
+    return name
+}
+
+fun llvm_module.link_address(name: string): string {
+    val symbol = llvm_identifier(name)
+    this.link_references.push_back(symbol)
+    return "ptrtoint (ptr @" + symbol + " to i64)"
+}
+
+// A source export or a runtime declaration may supply this symbol later
+// in the same module. LLVM permits only one declaration of a given name.
+fun llvm_module.declare_link_references() {
+    for (name in this.link_references) {
+        if (this.declared.contains(name)) continue
+        this.declared[name] = 1
+        this.globals.println("@", name, " = external global i8")
+    }
+}
+
+fun symbol_attributes.llvm_name(): string = llvm_identifier(this.exported)
+
+fun symbol_attributes.llvm_section(): string {
+    if (this.section.empty()) return ""
+    return "section \"" + llvm_bytes(this.section) + "\""
+}
+
+fun llvm_module.global_address(index: usize): string {
+    val attributes = this.program.globals[index].native_symbol
+    if (attributes.has_value && !attributes!!.exported.empty()) return "@" + attributes!!.llvm_name()
+    return format("@.binding.", index)
+}
+
+private fun llvm_module.emit_initial(element: string, bits: usize) {
+    val t = this.program.llvm_type(element)
+    if (floating_type(t)) this.globals.print("bitcast (", t == "float" ? "i32 " : "i64 ", bits, " to ", t, ")")
+    else if (t == "ptr") this.globals.print("null")
+    else this.globals.print(bits)
+}
+
+private fun llvm_module.emit_storage(storage: symbol_storage) {
+    if (this.program.native_record(storage.element)) {
+        this.globals.print("[", storage.width * storage.count, " x i8] zeroinitializer")
+        return
+    }
+    val t = this.program.llvm_type(storage.element)
+    if (!storage.fixed) {
+        this.globals.print(t, " ")
+        if (storage.initialized) this.emit_initial(storage.element, storage.words[0])
+        else this.globals.print("zeroinitializer")
+        return
+    }
+    this.globals.print("[", storage.count, " x ", t, "] ")
+    if (!storage.initialized || storage.words.empty()) {
+        this.globals.print("zeroinitializer")
+        return
+    }
+    if (t == "i8") {
+        val text = code_writer(string_buffer())
+        for (value in storage.words) text.print(value as char8)
+        this.globals.print("c\"", llvm_bytes(text.take()), "\"")
+        return
+    }
+    this.globals.print("[")
+    for (var i: usize = 0; i < storage.words.size(); i += 1) {
+        if (i != 0) this.globals.print(", ")
+        this.globals.print(t, " ")
+        this.emit_initial(storage.element, storage.words[i])
+    }
+    this.globals.print("]")
+}
+
+fun llvm_module.emit_globals() {
+    val used = vector<string>()
+    for (var i: usize = 0; i < this.program.globals.size(); i += 1) {
+        val local = this.program.globals[i]
+        val name = this.global_address(i)
+        this.declared[string(name.slice(1, name.size()))] = 1
+        val entry = local.native_symbol
+        if (!entry.has_value) {
+            this.globals.println(name, " = internal global ", this.program.llvm_type(local.value_type), " zeroinitializer")
+            continue
+        }
+        val attributes = entry!!
+        if (attributes.retained) used.push_back(name)
+        this.globals.print(name, attributes.exported.empty() ? " = internal global " : " = dso_local global ")
+        this.emit_storage(attributes.storage!!)
+        if (!attributes.section.empty()) this.globals.print(", ", attributes.llvm_section())
+        if (this.program.native_record(attributes.storage!!.element)) this.globals.print(", align ", this.program.layout(attributes.storage!!.element).alignment)
+        this.globals.println()
+    }
+    for (fn in this.program.functions) {
+        val item = fn.declaration.symbol_attributes()
+        if (item.has_value && item!!.retained) used.push_back("@" + this.function_name(fn.declaration))
+    }
+    if (used.empty()) return
+    this.globals.print("@llvm.used = appending global [", used.size(), " x ptr] [")
+    for (var i: usize = 0; i < used.size(); i += 1) {
+        if (i != 0) this.globals.print(", ")
+        this.globals.print("ptr ", used[i])
+    }
+    this.globals.println("], section \"llvm.metadata\"")
+}

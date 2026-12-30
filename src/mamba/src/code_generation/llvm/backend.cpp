@@ -3,6 +3,7 @@
 #include "exception_abi.h"
 #include "vector_storage.h"
 #include <code_generation/llvm.h>
+#include <code_analysis/conditional.h>
 #include <code_analysis/flow/closures.h>
 #include <code_analysis/standard_library.h>
 #include <llvm/ADT/StringSet.h>
@@ -36,6 +37,7 @@
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/SmallString.h>
+#include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/StringSwitch.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
@@ -47,6 +49,7 @@
 #include <llvm/Config/llvm-config.h>
 #include <llvm/IR/DiagnosticInfo.h>
 #include <llvm/IR/DiagnosticPrinter.h>
+#include <llvm/IR/Dominators.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/PatternMatch.h>
 #include <llvm/IR/IntrinsicInst.h>
@@ -433,7 +436,11 @@ namespace mamba::codegen {
             const bool async_frames = llvm::any_of(module, [&](const llvm::Function& fn) {
                 return fn.getName().starts_with("std.detail.native.async_") || async_entry(fn.getName());
             });
-            for (const auto& file : native) {
+            // Native helpers have their own definitions, independent of the
+            // application. Keep the selected source alive through IR emission.
+            std::vector<std::string> selected_sources;
+            selected_sources.reserve(std::size(native));
+            for (auto file : native) {
                 const std::string_view path(file.path);
                 if (path == "stdlib/detail/integer.jvav" && !module.getFunction("std.detail.native.integer_text")) continue;
                 if (!concurrent && path == "stdlib/detail/object_concurrent.jvav") continue;
@@ -442,7 +449,13 @@ namespace mamba::codegen {
                 // Only a throwing entry point needs the standard error stream.
                 if (path == "stdlib/detail/exception.jvav" && !module.getFunction("std.detail.native.report_uncaught_exception")) continue;
 
-                if (source_enabled(file.text, platform) || (standalone_bytes && path == "stdlib/detail/bytes.jvav")) append(file);
+                if (!source_enabled(file.text, platform) && !(standalone_bytes && path == "stdlib/detail/bytes.jvav")) continue;
+                auto selected = select_branches(file.text, {}, language);
+                for (const auto& issue : selected.issues) {
+                    if (!issue.warning) throw std::runtime_error(std::string(path) + ": " + issue.message);
+                }
+                if (selected.masked) file.text = selected_sources.emplace_back(std::move(*selected.masked));
+                append(file);
             }
             for (const auto& file : standard_library_for(sources, {}, platform, program.allocation_error.has_value())) append(file);
             const auto library = analyze_sources(sources, {}, language);
@@ -495,7 +508,7 @@ namespace mamba::codegen {
                 if (name == "integer_text" || name == "record_exchange" || name == "record_indexed" || name == "record_uncached" || name == "find_change" ||
                     name == "new_pooled_class" || name == "new_placed_class" || name == "take_class_slot" || name == "class_position" || name == "side_counter" || name == "drop_reference" ||
                     name == "change_shared" || name == "change_count" || name == "retain" || name == "release" || name == "destroy_object") fn.addFnAttr(llvm::Attribute::AlwaysInline);
-                if (name == "destroy_pooled_class" || name == "destroy_other_object" || name == "open_class_page") fn.addFnAttr(llvm::Attribute::NoInline);
+                if (name == "append_borrow" || name == "destroy_pooled_class" || name == "destroy_other_object" || name == "open_class_page") fn.addFnAttr(llvm::Attribute::NoInline);
                 if (name == "retain_overflow" || name == "drop_overflow") {
                     fn.addFnAttr(llvm::Attribute::NoInline);
                     fn.addFnAttr(llvm::Attribute::Cold);
@@ -710,51 +723,109 @@ namespace mamba::codegen {
             }
         }
 
-        // For cache-sized buffers on Apple arm64, one broadcast and a
-        // pair of stores per iteration can beat a call to memset. Expand
-        // after the last optimization pipeline so loop idiom recognition
-        // cannot turn it back into a call. Other sizes keep the intrinsic.
-        void expand_aligned_fills(llvm::Module& module) {
-            constexpr unsigned stride = 32;
-            constexpr unsigned minimum = 16 * 1024;
-            constexpr unsigned maximum = 8 * 1024 * 1024;
-            llvm::SmallVector<llvm::MemSetInst*> fills;
+        // Run after loop idiom recognition. These sizes benefit from inlined
+        // vector operations on Apple arm64. Keep the system routine for larger
+        // transfers, partial strides and addresses lacking vector alignment.
+        unsigned memory_stride(llvm::MemIntrinsic& operation) {
+            if (operation.isVolatile() || operation.hasOperandBundles() || operation.getDestAddressSpace()) return 0;
+            auto* fn = operation.getFunction();
+            if (fn->getSubprogram() || fn->hasOptSize() || fn->hasFnAttribute(llvm::Attribute::OptimizeNone) ||
+                fn->hasFnAttribute("jvav.crypto_primitive") || fn->hasFnAttribute("jvav.constant_time")) return 0;
+            auto* length = llvm::dyn_cast<llvm::ConstantInt>(operation.getLength());
+            if (!length || !length->getType()->isIntegerTy(64)) return 0;
+            const auto bytes = length->getZExtValue();
+            if (bytes < 16 * 1024) return 0;
+            if (auto* fill = llvm::dyn_cast<llvm::MemSetInst>(&operation)) {
+                if (!fill->getMetadata("jvav.byte_fill") || llvm::isa<llvm::Constant>(fill->getValue())) return 0;
+                return bytes <= 8 * 1024 * 1024 && bytes % 32 == 0 ? 32 : 0;
+            }
+            auto* transfer = llvm::cast<llvm::MemTransferInst>(&operation);
+            if (transfer->getSourceAddressSpace()) return 0;
+            if (!transfer->getMetadata("jvav.disjoint_copy") && !transfer->getMetadata("jvav.byte_move")) return 0;
+            constexpr unsigned stride = 128;
+            return bytes >= 32 * 1024 && bytes <= 64 * 1024 && bytes % stride == 0 ? stride : 0;
+        }
+
+        void expand_aligned_memory(llvm::Module& module) {
+            using expansion = std::pair<llvm::MemIntrinsic*, unsigned>;
+            llvm::SmallVector<expansion> work;
+            llvm::MapVector<llvm::Function*, llvm::SmallVector<expansion, 2>> copies;
             for (auto& intrinsic : module) {
-                if (intrinsic.getIntrinsicID() != llvm::Intrinsic::memset) continue;
+                const auto id = intrinsic.getIntrinsicID();
+                if (id != llvm::Intrinsic::memset && id != llvm::Intrinsic::memcpy && id != llvm::Intrinsic::memmove) continue;
                 for (auto* user : intrinsic.users()) {
-                    auto* fill = llvm::dyn_cast<llvm::MemSetInst>(user);
-                    if (!fill || fill->isVolatile() || fill->hasOperandBundles() || fill->getDestAddressSpace() ||
-                        llvm::isa<llvm::Constant>(fill->getValue()) || !fill->getMetadata("jvav.byte_fill")) continue;
-                    auto* fn = fill->getFunction();
-                    if (fn->getSubprogram() || fn->hasOptSize() || fn->hasFnAttribute(llvm::Attribute::OptimizeNone) ||
-                        fn->hasFnAttribute("jvav.crypto_primitive") || fn->hasFnAttribute("jvav.constant_time")) continue;
-                    auto* n = llvm::dyn_cast<llvm::ConstantInt>(fill->getLength());
-                    if (n && n->getType()->isIntegerTy(64) && n->getZExtValue() >= minimum && n->getZExtValue() <= maximum && n->getZExtValue() % stride == 0)
-                        fills.push_back(fill);
+                    auto* op = llvm::dyn_cast<llvm::MemIntrinsic>(user);
+                    if (!op || op->getCalledFunction() != &intrinsic) continue;
+                    const auto stride = memory_stride(*op);
+                    if (!stride) continue;
+                    if (id == llvm::Intrinsic::memset) work.emplace_back(op, stride);
+                    else copies[op->getFunction()].emplace_back(op, stride);
                 }
             }
-            for (auto* fill : fills) {
-                auto* entry = fill->getParent();
-                auto* end = entry->splitBasicBlock(fill, "fill.end");
+
+            // An unrolled copy or one advancing through a stream can touch
+            // much more data than its block size suggests. Only specialize
+            // a single repeated transfer between loop-invariant addresses.
+            for (auto& [fn, candidates] : copies) {
+                llvm::DominatorTree dom(*fn);
+                llvm::LoopInfo loops(dom);
+                llvm::DenseMap<const llvm::Loop*, unsigned> counts;
+                for (const auto& candidate : candidates)
+                    ++counts[loops.getLoopFor(candidate.first->getParent())];
+                for (auto [op, stride] : candidates) {
+                    auto* loop = loops.getLoopFor(op->getParent());
+                    if (loop && counts[loop] == 1 && loop->hasLoopInvariantOperands(op)) work.emplace_back(op, stride);
+                }
+            }
+
+            for (auto [operation, stride] : work) {
+                auto* entry = operation->getParent();
+                auto* end = entry->splitBasicBlock(operation, "memory.end");
                 entry->getTerminator()->eraseFromParent();
-                auto* fallback = llvm::BasicBlock::Create(module.getContext(), "fill.unaligned", fill->getFunction(), end);
-                auto* loop = llvm::BasicBlock::Create(module.getContext(), "fill.aligned", fill->getFunction(), end);
+                auto* fallback = llvm::BasicBlock::Create(module.getContext(), "memory.fallback", operation->getFunction(), end);
+                auto* loop = llvm::BasicBlock::Create(module.getContext(), "memory.aligned", operation->getFunction(), end);
                 auto* exit = llvm::IRBuilder<>(fallback).CreateBr(end);
-                fill->moveBefore(*fallback, exit->getIterator());
+                operation->moveBefore(*fallback, exit->getIterator());
+
                 llvm::IRBuilder<> ir(entry);
-                auto* dst = fill->getRawDest();
-                auto* value = ir.CreateVectorSplat(16, fill->getValue());
-                auto* offset = ir.CreateAnd(ir.CreatePtrToInt(dst, ir.getInt64Ty()), ir.getInt64(15));
-                ir.CreateCondBr(ir.CreateICmpEQ(offset, ir.getInt64(0)), loop, fallback);
+                auto* dst = operation->getRawDest();
+                auto* to = ir.CreatePtrToInt(dst, ir.getInt64Ty());
+                llvm::Value* addresses = to;
+                llvm::Value* safe = ir.getTrue();
+                llvm::Value* source = nullptr;
+                llvm::Value* fill = nullptr;
+                if (auto* transfer = llvm::dyn_cast<llvm::MemTransferInst>(operation)) {
+                    source = transfer->getRawSource();
+                    auto* from = ir.CreatePtrToInt(source, ir.getInt64Ty());
+                    addresses = ir.CreateOr(to, from);
+                    if (llvm::isa<llvm::MemMoveInst>(transfer)) {
+                        // Unsigned subtraction permits dst < src and disjoint
+                        // regions. Only a forward overwrite needs memmove.
+                        auto* distance = ir.CreateSub(to, from);
+                        safe = ir.CreateICmpUGE(distance, operation->getLength());
+                    }
+                } else {
+                    fill = ir.CreateVectorSplat(16, llvm::cast<llvm::MemSetInst>(operation)->getValue());
+                }
+                auto* aligned = ir.CreateIsNull(ir.CreateAnd(addresses, ir.getInt64(15)));
+                ir.CreateCondBr(ir.CreateAnd(safe, aligned), loop, fallback);
+
                 ir.SetInsertPoint(loop);
                 auto* index = ir.CreatePHI(ir.getInt64Ty(), 2);
                 index->addIncoming(ir.getInt64(0), entry);
                 auto* base = ir.CreateGEP(ir.getInt8Ty(), dst, index);
+                llvm::SmallVector<llvm::Value*, 8> blocks;
+                if (source) {
+                    auto* src = ir.CreateGEP(ir.getInt8Ty(), source, index);
+                    auto* block = llvm::FixedVectorType::get(ir.getInt8Ty(), 16);
+                    for (unsigned i = 0; i < stride; i += 16)
+                        blocks.push_back(ir.CreateAlignedLoad(block, ir.CreateConstGEP1_64(ir.getInt8Ty(), src, i), llvm::Align(16)));
+                }
                 for (unsigned i = 0; i < stride; i += 16)
-                    ir.CreateAlignedStore(value, ir.CreateConstGEP1_64(ir.getInt8Ty(), base, i), llvm::Align(16));
+                    ir.CreateAlignedStore(source ? blocks[i / 16] : fill, ir.CreateConstGEP1_64(ir.getInt8Ty(), base, i), llvm::Align(16));
                 auto* next = ir.CreateAdd(index, ir.getInt64(stride));
                 index->addIncoming(next, loop);
-                ir.CreateCondBr(ir.CreateICmpEQ(next, fill->getLength()), end, loop);
+                ir.CreateCondBr(ir.CreateICmpEQ(next, operation->getLength()), end, loop);
             }
         }
 
@@ -1076,7 +1147,7 @@ namespace mamba::codegen {
             if (simd && optimization == llvm_optimization::O3 && target.getTargetTriple().isAArch64())
                 fold_literal_copies(module);
             if (simd && optimization == llvm_optimization::O3 && target.getTargetTriple().isMacOSX() && target.getTargetTriple().getArch() == llvm::Triple::aarch64)
-                expand_aligned_fills(module);
+                expand_aligned_memory(module);
         }
 
         llvm::ModulePassManager prelink_pipeline(optimization_pipeline& passes, llvm::OptimizationLevel level) {

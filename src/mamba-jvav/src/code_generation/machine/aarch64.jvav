@@ -1,7 +1,8 @@
 import std.collections
 
-// Scalar encodings shared by the word operations. Registers x9..x11
-// are scratch, x29 is the frame pointer, and x31 denotes SP for memory.
+// A page-scaled ADD plus a byte offset covers 24 bits. x17 is scratch
+// for these addresses, x29 is the frame pointer and x31 denotes SP.
+fun machine_frame_limit(): usize = 16777216
 private fun store_word(reg: usize, base: usize, offset: usize, bits: usize): usize {
     val scale = bits / 8
     if (bits != 8 && bits != 16 && bits != 32 && bits != 64) throw assembly_error.invalid
@@ -13,16 +14,26 @@ private fun store_word(reg: usize, base: usize, offset: usize, bits: usize): usi
     return fields | 0xf9000000
 }
 
+private fun word_function.memory_word(reg: usize, base: usize, offset: usize, bits: usize): usize {
+    if (bits != 8 && bits != 16 && bits != 32 && bits != 64) throw assembly_error.invalid
+    if (offset / (bits / 8) < 4096) return store_word(reg, base, offset, bits)
+    if (offset >= machine_frame_limit() || reg == 17 || base == 17) throw assembly_error.invalid
+    this.words.push_back(0x91400011 | ((offset / 4096) << 10) | (base << 5))
+    return store_word(reg, 17, offset % 4096, bits)
+}
+
 fun word_function.load(reg: usize, base: usize, offset: usize, bits: usize = 64) {
-    this.words.push_back(store_word(reg, base, offset, bits) | 0x00400000)
+    val access = this.memory_word(reg, base, offset, bits)
+    this.words.push_back(access | 0x00400000)
 }
 
 fun word_function.store(reg: usize, base: usize, offset: usize, bits: usize = 64) {
-    this.words.push_back(store_word(reg, base, offset, bits))
+    val access = this.memory_word(reg, base, offset, bits)
+    this.words.push_back(access)
 }
 
 fun word_function.begin_frame(bytes: usize) {
-    if (bytes > 32768) throw assembly_error.frame_limit
+    if (bytes > machine_frame_limit()) throw assembly_error.frame_limit
     this.prefix.push_back(0xa9bf7bfd)
     this.prefix.push_back(0x910003fd)
     this.prefix.push_back(0x910003f0)

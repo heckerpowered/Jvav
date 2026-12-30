@@ -1,0 +1,2 @@
+struct Flags { var x = 0; var flag: uint8 at x[28] }
+fun main(): int = 42

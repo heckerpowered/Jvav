@@ -1,0 +1,250 @@
+import std.collections
+import std.io
+import std.io.filesystem
+import std.system.process
+import std.text
+
+private fun build_flags(config: options): int {
+    var flags = host_darwin() ? 16 : (host_linux() ? 8 : 4)
+    flags |= host_x86_64() ? 64 : 32
+    if (config.conditions.release) flags |= 128
+    return flags
+}
+
+// Keep build(context) in its own compilation. The result travels through a
+// separate file so script output cannot be confused with the product list.
+fun add_build_driver(sources: mut vector<source_file>, functions: mut declarations, flags: int): bool {
+    var entry: function_declaration? = null
+    for (fn in functions.functions) {
+        if (fn.qualified_name() != "build" || fn.patterns.has_value) continue
+        if (entry.has_value || fn.parameters.size() != 1 || fn.hidden || fn.immediate || fn.asynchronous) return error("expected one build(context: build_context) function")
+        val input = fn.parameters[0]
+        if (input.by_reference || input.writable || input.requires_constant) return error("build must take its context by value")
+        entry = fn
+    }
+    if (!entry.has_value) return error("expected build(context: build_context)")
+    val fn = entry!!
+    val declarations_only = fn.result.has_value ? fn.spelling(fn.result!!.name) == "void" : !fn.body.returns_value()
+    val driver = code_writer(string_buffer())
+    driver.println("import std.build")
+    driver.println("import std.io")
+    driver.println("import std.io.filesystem")
+    driver.println("import std.system.command_line")
+    driver.println("fun main(): int {")
+    driver.println("    val context = build_context(", flags, ")")
+    driver.println(declarations_only ? "    build(context)" : "    val app = build(context)")
+    driver.println("    val output = file.overwrite(arguments()[0])")
+    if (declarations_only) driver.println("    val written = output.print(context.declarations(), \".\")")
+    else driver.println("    val written = output.print(app.name.size(), \":\", app.name, app.version.size(), \":\", app.version, app.build_data(), \".\")")
+    driver.println("    val status = output.close()")
+    driver.println("    return written && status == 0 ? 0 : 1")
+    driver.println("}")
+    val source = source_file("<build driver>", driver.take())
+    sources.push_back(source)
+    parser(lex(source)).parse_into(functions)
+    return source.diagnostics.empty()
+}
+
+private fun run_build_script(config: mut options, directory: string, result: string): bool {
+    val script = options()
+    script.sources.push_back(config.build_file)
+    script.library_path = config.library_path
+    script.kind = output_kind.executable
+    script.architecture_output = config.architecture_output
+    script.sysroot = config.sysroot
+    if (script.architecture_output && script.sysroot.empty()) {
+        val sdk = config.work_files.temporary()
+        if (!redirected_compiler(sdk).arg("/usr/bin/xcrun").arg("--show-sdk-path").run().success) return error("cannot locate the SDK for build.jvav")
+        val bytes = file.read_text(sdk)
+        var end: usize = 0
+        while (end < bytes.size() && bytes[end] != '\n' && bytes[end] != '\r') end += 1
+        script.sysroot = string(bytes.slice(0, end))
+    }
+    script.output = config.work_files.temporary()
+    var ready = false
+    try { ready = compile(script, build_flags(config)) }
+    catch {
+        script.work_files.close()
+        return error("cannot compile " + config.build_file)
+    }
+    script.work_files.close()
+    if (!ready) return false
+    val launch = command("/bin/sh").arg("-c").arg("CDPATH=; cd \"$1\" && exec \"$2\" \"$3\"").arg("build.jvav")
+    if (!launch.arg(directory).arg(script.output).arg(result).run().success) return error("build script failed in " + directory)
+    return true
+}
+
+enum project_error { invalid_result }
+
+// std.build prefixes each UTF-8 field with its byte count, including fields
+// containing line breaks and colons. Check lengths before any slice or copy.
+class build_records(val bytes: string) {
+    var offset: usize = 0
+
+    private fun current(): int {
+        val text = bytes
+        val index = offset
+        if (index >= text.size()) throw project_error.invalid_result
+        return text[index] as int
+    }
+
+    fun tag(): int {
+        val code = this.current()
+        offset += 1
+        return code
+    }
+
+    fun field(): string {
+        val start = offset
+        var length: usize = 0
+        while (this.current() != ':') {
+            val digit = this.tag() - 48
+            if (digit < 0 || digit > 9 || length > bytes.size() / 10) throw project_error.invalid_result
+            length = length * 10 + digit as usize
+        }
+        if (offset == start || this.tag() != ':' || length > bytes.size() - offset) throw project_error.invalid_result
+        val begin = offset
+        offset += length
+        return string(bytes.slice(begin, offset))
+    }
+
+    fun setting(config: mut options): bool {
+        val kind = this.tag()
+        if (kind == 'A' || kind == 'K') return true
+        val name = this.field()
+        if (kind == 'F' || kind == 'E') return !name.empty() && (kind != 'E' || !name.contains("="))
+        if (kind == 'P' || kind == 'G' || kind == 'L' || kind == 'N') return error("project dependencies require a dependency plan")
+        if (kind == 'M') {
+            if (name != "terminate" && name != "propagate") return error("invalid allocation failure policy")
+            if (config.conditions.allocation_failure.empty()) config.conditions.allocation_failure = name
+            return true
+        }
+        if (kind == 'H') {
+            val environment = this.field()
+            val model = this.field()
+            val red_zone = this.tag()
+            val simd = this.tag()
+            val arch = host_x86_64() ? "x86_64" : "aarch64"
+            if ((!name.empty() && name != arch) || !environment.empty() || !model.empty() || red_zone != '1' || simd != '1') return error("project requests unsupported native settings")
+            return true
+        }
+        if (kind != 'T' && kind != 'B' && kind != 'S' && kind != 'I') return error("unsupported build setting")
+        val input = condition_parser(condition_tokens(name), config.conditions)
+        if (input.definition_name() != name || !input.problem.empty() || !input.done) return error("invalid compilation condition " + name)
+        var value: condition_value = condition_value.flag(kind == 'T')
+        if (kind == 'S') value = condition_value.text(this.field())
+        if (kind == 'I') {
+            val number = condition_parser(condition_tokens(this.field()), config.conditions)
+            value = number.value()
+            if (!number.problem.empty() || value !is condition_value.integer) throw project_error.invalid_result
+        }
+        val problem = config.conditions.define(name, value)
+        if (!problem.empty()) return error(problem)
+        return true
+    }
+
+    fun settings(config: mut options): bool {
+        while (offset < bytes.size()) if (!this.setting(config)) return false
+        return true
+    }
+}
+
+class project_selection {
+    var name = ""
+    var multiple = false
+
+    private fun valid_product(value: string): bool {
+        if (value.empty() || value.ends_with(".") || value.ends_with(" ")) return false
+        for (var i: usize = 0; i < value.size(); i += 1) {
+            val c = value[i] as int
+            if (c < 32 || c == '/' || c == '\\' || c == ':' || c == '"' || c == '<' || c == '>' || c == '|' || c == '?' || c == '*') return false
+        }
+        return true
+    }
+
+    fun read(config: mut options, data: string): bool {
+        if (!data.ends_with(".") || data.contains("\0")) throw project_error.invalid_result
+        val input = build_records(string(data.slice(0, data.size() - 1)))
+        if (!data.starts_with("!")) {
+            name = input.field()
+            discard input.field()
+            if (!this.valid_product(name)) return error("invalid project name")
+            return input.settings(config)
+        }
+        input.offset = 1
+        val products = hash_map<string, usize>()
+        var selected = ""
+        while (input.offset < input.bytes.size()) {
+            val kind = input.tag()
+            if (kind != 'L' && kind != 'P' && kind != 'W') throw project_error.invalid_result
+            val product = input.field()
+            discard input.field()
+            val settings = input.field()
+            if (kind == 'L') {
+                discard input.field()
+                discard input.field()
+            }
+            if (!this.valid_product(product) || products.contains(product)) return error("invalid or repeated product '" + product + "'")
+            if (!products.empty()) multiple = true
+            products[product] = 1
+            if (config.product.empty() ? name.empty() : product == config.product) {
+                name = product
+                selected = settings
+            }
+        }
+        if (name.empty()) return error(config.product.empty() ? "build script declared no products" : "unknown product '" + config.product + "'")
+        return build_records(selected).settings(config)
+    }
+}
+
+private fun discover_project_sources(config: mut options, root: string): bool {
+    val listing = config.work_files.temporary()
+    val scan = redirected_compiler(listing).arg("/usr/bin/find").arg(root)
+    // Do not descend into separate projects, even below the initial src/.
+    discard scan.arg("(").arg("-type").arg("d").arg("-exec").arg("/bin/sh").arg("-c").arg("test -e \"$1/build.jvav\"").arg("project").arg("{}").arg(";").arg("-prune").arg(")")
+    discard scan.arg("-o").arg("-type").arg("f").arg("(").arg("-name").arg("*.jvav")
+    discard scan.arg("-o").arg("-name").arg("*.cpp").arg("-o").arg("-name").arg("*.cc").arg("-o").arg("-name").arg("*.cxx")
+    discard scan.arg("-o").arg("-name").arg("*.cppm").arg("-o").arg("-name").arg("*.ixx").arg("-o").arg("-name").arg("*.mpp")
+    discard scan.arg("-o").arg("-name").arg("*.cxxm").arg("-o").arg("-name").arg("*.ccm").arg(")").arg("-print0")
+    if (!scan.run().success) return error("cannot list project sources in " + root)
+    val names = file.read_text(listing)
+    var start: usize = 0
+    for (var i: usize = 0; i < names.size(); i += 1) {
+        if (names[i] != 0) continue
+        val name = string(names.slice(start, i))
+        start = i + 1
+        var position = config.sources.size()
+        config.sources.push_back(name)
+        while (position > 0 && byte_order(config.sources[position - 1], name) > 0) {
+            config.sources[position] = config.sources[position - 1]
+            position -= 1
+        }
+        config.sources[position] = name
+    }
+    if (config.sources.empty()) return error("no project sources in " + root)
+    return true
+}
+
+fun configure_project(config: mut options): bool {
+    config.progress.phase(2, "CONFIGURING", config.build_file, true)
+    try {
+        val folder = path(config.build_file).parent.text
+        val directory = folder.empty() ? "." : folder
+        val selected = project_selection()
+        if (!config.sources_only) {
+            val result = config.work_files.temporary()
+            if (!run_build_script(config, directory, result) || !selected.read(config, file.read_text(result))) return false
+        }
+        val root = selected.multiple ? (path(directory) / selected.name).text : directory
+        if (!discover_project_sources(config, (path(root) / "src").text)) return false
+        if (config.output.empty() && config.kind != output_kind.check) {
+            val suffix = config.kind == output_kind.managed ? config.managed_suffix : config.kind == output_kind.object_file ? ".o" : (config.kind == output_kind.llvm_ir ? ".ll" : (config.machine_target.empty() ? ".masm" : ".bin"))
+            config.output = (selected.name.empty() ? path(config.sources[0]).stem : selected.name) + suffix
+        }
+        return true
+    } catch (project_error.invalid_result) {
+        return config.progress.fail("invalid result from " + config.build_file)
+    } catch {
+        return config.progress.fail("cannot load " + config.build_file)
+    }
+}

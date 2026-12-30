@@ -220,7 +220,10 @@ namespace mamba::detail {
             } else if (const auto* selection = std::get_if<match_statement>(&syntax)) {
                 selection->for_each_child([&](node_id child) { pending.push_back(child); });
             } else if (attempt) {
-                for (const auto& handler : attempt->handlers) pending.push_back(handler.body);
+                for (const auto& handler : attempt->handlers) {
+                    if (handler.guard) pending.push_back(*handler.guard);
+                    pending.push_back(handler.body);
+                }
                 pending.push_back(attempt->body);
             } else if (const auto* array = std::get_if<array_expression>(&syntax)) {
                 pending.insert(pending.end(), array->elements.rbegin(), array->elements.rend());

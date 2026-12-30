@@ -1,9 +1,24 @@
 // The default heap shares its page lists across worker threads. Only
 // these allocator boundaries need the runtime lock.
 fun compilation.serialized_heap(fn: function_declaration): bool {
-    if (fn.owner != "std.memory.resource.heap" || !this.threaded) return false
+    if (!this.threaded || !fn.source.library_module) return false
+    if (fn.qualified_name() == "std.memory.resource.try_allocate_bytes") return true
+    if (fn.owner != "std.memory.resource.heap") return false
     val name = fn.spelling(fn.name)
     return name == "allocate" || name == "deallocate" || name == "trim"
+}
+
+// Reuse evaluated constants when storage is still needed (for example
+// to take an address). Aggregates with an owner retain their normal
+// construction and lifetime handling.
+fun compilation.storage_initializer(fn: function_symbol, declaration: statement, input: expression): expression {
+    if (!declaration.compile_time || declaration.alias) return input
+    val global = declaration.global_slot
+    val local = global.has_value ? this.globals[global!!] : fn.locals[declaration.local_slot]
+    if (local.constant_value.has_value && !local.constant_value!!.metadata.has_value) return local.constant_value!!
+    val initial = local.immutable_initializer
+    if (initial.has_value && initial!!.form is expression_form.constant_optional && numeric_type(optional_payload(local.value_type))) return initial!!
+    return input
 }
 
 // The two text runtimes use the same mode numbers.

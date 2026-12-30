@@ -64,6 +64,8 @@ private fun llvm_function.emit_output(key: string, receiver: string, args: vecto
 
 fun llvm_function.intrinsic(node: expression, receiver: expression?, args: vector<expression>, t: string): string {
     val key = node.text
+    if (key == "__link_address") return this.module.link_address(this.program.link_symbols[node.symbol])
+    if (key == "__entry_address") return "ptrtoint (ptr @" + this.module.function_name(this.program.functions[node.symbol].declaration) + " to i64)"
     if (key == "syscall") return this.native_syscall(args)
     if (key == "fail" || key.starts_with("assert_")) {
         var ok = "false"
@@ -234,6 +236,8 @@ fun llvm_function.intrinsic(node: expression, receiver: expression?, args: vecto
         }
         return this.allocate(3)
     }
+    if (key == "code_units") return base
+    if (key == "byte_size") return this.text_scale(this.read_value(base, "uint64"), receiver!!.result_type, true)
     if (key == "size") return this.read_value(base, "uint64")
     if (key == "empty") return this.instruction("icmp eq i64 " + this.read_value(base, "uint64") + ", 0")
     if (key == "take") {

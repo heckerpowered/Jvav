@@ -1,0 +1,74 @@
+import std.collections
+import std.io
+
+fun foreign_record.llvm_transport(result: bool): string {
+    if (this.indirect) return result ? "void" : "ptr"
+    if (!this.element.empty()) return format("[", this.members, " x ", this.element, "]")
+    if (this.members == 2) return "[2 x i64]"
+    return result ? format("i", this.bytes * 8) : "i64"
+}
+
+fun foreign_record.llvm_sret(): string = format("ptr sret([", this.bytes, " x i8])")
+
+fun compilation.foreign_result(target: function_symbol): foreign_record? {
+    if (target.declaration.returns_reference) return null
+    return this.foreign_layout(target.result_type)
+}
+
+private fun extension_attribute(t: string): string {
+    if (t == "bool") return "zeroext"
+    if (!integer_type(t) || integer_bits(t) >= 32) return ""
+    return signed_integer(t) ? "signext" : "zeroext"
+}
+
+fun compilation.external_return(target: function_symbol): string {
+    val shape = this.foreign_result(target)
+    if (shape.has_value) return shape!!.llvm_transport(true)
+    if (target.declaration.returns_reference) return "ptr"
+    val t = target.result_type
+    val attr = extension_attribute(t)
+    return (attr.empty() ? "" : attr + " ") + this.llvm_type(t)
+}
+
+fun compilation.external_parameter(local: local_symbol, attributes: bool): string {
+    if (local.indirect) return "ptr"
+    val t = local.value_type
+    val shape = this.foreign_layout(t)
+    if (shape.has_value) return shape!!.llvm_transport(false)
+    val attr = attributes ? extension_attribute(t) : ""
+    return this.llvm_type(t) + (attr.empty() ? "" : " " + attr)
+}
+
+fun llvm_function.external_argument(local: local_symbol, value: string): string {
+    val typed = this.program.external_parameter(local, true)
+    if (local.indirect) return typed + " " + value
+    val t = local.value_type
+    val shape = this.program.foreign_layout(t)
+    if (!shape.has_value) return typed + " " + value
+    val layout = shape!!
+    var data = value
+    if (!this.program.native_record(t) || layout.indirect || (layout.element.empty() && layout.bytes % 8 != 0)) {
+        data = this.allocate((layout.bytes + 7) / 8)
+        this.write_bytes(data, t, value)
+    }
+    if (layout.indirect) return "ptr " + data
+    return typed + " " + this.instruction("load " + typed + ", ptr " + data + ", align 1")
+}
+
+fun llvm_function.foreign_storage(t: string, shape: foreign_record): string {
+    if (!this.program.native_record(t)) return this.allocate((shape.bytes + 7) / 8)
+    val record = this.program.record(t)!!
+    val storage = this.allocate(record.llvm_words())
+    if (!record.managed) return storage
+    this.write_value(storage, "uint64", "1")
+    return this.field_address(storage, 1)
+}
+
+fun llvm_function.foreign_value(t: string, shape: foreign_record, storage: string, call: string): string {
+    if (shape.indirect) this.out.println("  ", call)
+    else {
+        val result = this.instruction(call)
+        this.out.println("  store ", shape.llvm_transport(true), " ", result, ", ptr ", storage, ", align 1")
+    }
+    return this.program.native_record(t) ? storage : this.read_bytes(storage, t)
+}

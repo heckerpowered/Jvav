@@ -44,18 +44,20 @@ namespace jvav {
         if (!id) return {};
         const auto& provider = files[id->file_index];
         const auto& scope = context.files[id->file_index].scope;
-        if (provider.index_only || scope.name.starts_with("cpp.")) return {};
+        if ((provider.index_only && !provider.uri.starts_with("jvav-stdlib:")) || scope.name.starts_with("cpp.")) return {};
         const auto& symbol = context[*id];
         auto name = symbol.name_span;
         const bool function = std::holds_alternative<function_symbol>(symbol.value);
         bool top_level = true;
+        bool getter = false;
         if (function) {
             const auto& fn = context.function_syntax(*id);
             // Constructors, operators and template families can be selected
-            // without spelling their name. A named static call cannot.
-            if ((fn.owner.length && !fn.is_static) || fn.extension || fn.is_lambda || fn.template_origin || !fn.patterns.empty() ||
-                fn.overloaded_operator != token_kind::bad_token || fn.constructor != constructor_kind::none || fn.destructor ||
-                !fn.accessor_name.empty()) return {};
+            // without spelling their name. A named extension getter cannot.
+            getter = fn.extension && fn.accessor_name.starts_with("$get$");
+            if (!getter && ((fn.owner.length && !fn.is_static) || fn.extension || !fn.accessor_name.empty())) return {};
+            if (fn.is_lambda || fn.template_origin || !fn.patterns.empty() ||
+                fn.overloaded_operator != token_kind::bad_token || fn.constructor != constructor_kind::none || fn.destructor) return {};
             name = fn.name;
             top_level = !fn.owner.length && symbol.name == qualify(scope.name, name.text(*provider.text));
         } else {
@@ -72,7 +74,13 @@ namespace jvav {
         std::set<std::string_view> needed;
         for (std::size_t i = 0; i < files.size(); ++i) {
             const auto& file = files[i];
-            if (!file.text->contains(spelling)) continue;
+            const auto first = file.text->find(spelling);
+            if (first == std::string::npos) continue;
+            if (file.index_only && (getter || provider.index_only)) {
+                // The declaration itself is already bound. Only answer from
+                // this snapshot if no deferred body could mention the name.
+                if (i != id->file_index || first != name.offset || file.text->find(spelling, first + spelling.size()) != std::string::npos) return {};
+            }
             if (file.index_only && !file.uri.starts_with("jvav-stdlib:")) {
                 if (!top_level) return {};
                 const auto source = sources.find(file.uri);

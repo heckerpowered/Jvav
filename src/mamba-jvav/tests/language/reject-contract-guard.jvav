@@ -1,0 +1,2 @@
+fun f(x:int): int requires x >= 0 = 1 / x
+fun main(): int = 42

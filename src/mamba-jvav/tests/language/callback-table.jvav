@@ -1,0 +1,35 @@
+using op = extern "system" (int) -> int
+using many = (int, int, int, int, int, int, int, int, int, int) -> int
+
+pack(1) struct Table {
+    var tag: uint8
+    var pick: (bool) -> op
+    var apply: (double, int8, uint16, bool) -> double
+    var sum: many
+}
+
+extern "C" fun abs(x: int): int
+extern "C" fun calloc(n: usize, size: usize): void*
+extern "C" fun free(p: void*)
+
+fun twice(x: int): int = x * 2
+fun plus(x: int): int = x + 1
+fun select(yes: bool): op { if (yes) return twice; return plus }
+fun measure(x: double, n: int8, m: uint16, flag: bool): double = flag ? x + n + m : 0.0
+
+fun main(): int {
+    unsafe {
+        val p = calloc(1, sizeof(Table)) as Table*
+        if (p == null) return 1
+        p.tag = 11
+        p.pick = select
+        p.apply = measure
+        p.sum = { a,b,c,d,e,f,g,h,i,j -> a + b + c + d + e + f + g + h + i + j }
+        val imported = abs
+        if (p.pick(true)(21) != 42 || p.pick(false)(41) != 42 || imported(-42) != 42) return 2
+        if (p.apply(2.5, -2, 42, true) != 42.5 || p.tag != 11) return 3
+        val result = p.sum(1, 2, 3, 4, 5, 6, 7, 8, 9, -3)
+        free(p)
+        return result
+    }
+}

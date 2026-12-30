@@ -1,0 +1,175 @@
+import std.collections
+import std.io
+import std.text
+
+// ECMA-335 II.23.2. Blobs use compressed unsigned lengths even though
+// the metadata tables themselves use fixed-size heap indices.
+fun vm_bytes.compressed(n: usize) {
+    if (n > 0x1fffffff) throw vm_error.limit
+    if (n > 0x3fff) {
+        this.u8(0xc0 | (n >> 24))
+        this.u8(n >> 16)
+        this.u8(n >> 8)
+    } else if (n > 127) this.u8(0x80 | (n >> 8))
+    this.u8(n)
+}
+
+fun cli_element(t: string): usize {
+    if (t == "void") return 1
+    if (t == "bool") return 2
+    if (t == "char16") return 3
+    if (t == "float") return 12
+    if (t == "double") return 13
+    if (t == "string") return 14
+    if (t == "@native") return 24
+    if (t == "@object") return 28
+    val bits = integer_bits(t)
+    if (bits > 64 || pointer_type(t)) throw vm_error.unsupported
+    if (bits == 0) return 8
+    val base: usize = bits <= 8 ? 4 : (bits <= 16 ? 6 : (bits <= 32 ? 8 : 10))
+    return vm_unsigned(t) ? base + 1 : base
+}
+
+fun vm_bytes.cli_type(t: string) {
+    if (vm_array(t)) {
+        this.u8(0x1d)
+        this.cli_type(vm_element(vm_storage(t)))
+    } else this.u8(cli_element(t))
+}
+
+class cli_metadata(val module: vm_module) {
+    val strings = vm_bytes()
+    val literals = vm_bytes()
+    val blobs = vm_bytes()
+    val fields = vm_bytes()
+    val methods = vm_bytes()
+    val signatures = vm_bytes()
+    val array_specs = vm_bytes()
+    val specs = hash_map<string, usize>()
+    val primitive_names = opcode_fields("Object String Thread BitConverter Boolean Char SByte Byte Int16 UInt16 Int32 UInt32 Int64 UInt64 Single Double IntPtr", ' ')
+
+    fun name(value: string): usize {
+        val offset = strings.size
+        strings.text(value)
+        strings.u8(0)
+        return offset
+    }
+
+    fun blob(value: vm_bytes): usize {
+        val offset = blobs.size
+        blobs.compressed(value.size)
+        blobs.append(value)
+        return offset
+    }
+
+    fun literal(value: string): usize {
+        val offset = literals.size
+        if (offset > 0xffffff) throw vm_error.limit
+        val text = decode_units(value, "string16")
+        literals.compressed(2 * text.units.size() + 1)
+        var special = false
+        for (c in text.units) {
+            literals.u16(c)
+            if (c >= 127 || (c >= 1 && c <= 8) || (c >= 14 && c <= 31) || c == 39 || c == 45) special = true
+        }
+        literals.u8(special ? 1 : 0)
+        return 0x70000000 + offset
+    }
+
+    fun type_token(t: string): usize {
+        if (vm_array(t)) {
+            val known = specs.get(t)
+            if (known.has_value) return known!!
+            val sig = vm_bytes()
+            sig.cli_type(t)
+            array_specs.u32(this.blob(sig))
+            val id = array_specs.size / 4
+            if (id >= 8192) throw vm_error.limit
+            specs[t] = 0x1b000000 + id
+            return 0x1b000000 + id
+        }
+        val tag = cli_element(t)
+        if (tag == 28) return 0x01000001
+        if (tag == 14) return 0x01000002
+        if (tag == 24) return 0x01000011
+        if (tag < 2 || tag > 13) throw vm_error.invalid_operand
+        return 0x01000003 + tag
+    }
+
+    fun signature(method: vm_method): usize {
+        val sig = vm_bytes()
+        sig.u8(0)
+        sig.compressed(method.arity)
+        sig.cli_type(method.result)
+        for (var i: usize = 0; i < method.arity; i += 1) sig.cli_type(method.types[i])
+        return this.blob(sig)
+    }
+
+    fun standalone(blob: usize): usize {
+        signatures.u32(blob)
+        val id = signatures.size / 4
+        if (id > 0xffffff) throw vm_error.limit
+        return 0x11000000 + id
+    }
+
+    private fun local_token(method: vm_method): usize {
+        val count = method.types.size() - method.arity
+        if (count == 0) return 0
+        if (count > 65535) throw vm_error.limit
+        val sig = vm_bytes()
+        sig.u8(7)
+        sig.compressed(count)
+        for (var i = method.arity; i < method.types.size(); i += 1) sig.cli_type(method.types[i])
+        return this.standalone(this.blob(sig))
+    }
+
+    private fun declare_field(i: usize) {
+        val sig = vm_bytes()
+        sig.u8(6)
+        sig.cli_type(module.globals[i])
+        fields.u16(0x11)
+        fields.u32(this.name(format("$field", i)))
+        fields.u32(this.blob(sig))
+    }
+
+    private fun emit_method(section: vm_bytes, method: vm_method) {
+        if (method.name.size() > 1023 || method.arity > 65535) throw vm_error.limit
+        val init = method.name == "<clinit>"
+        section.align(4)
+        methods.u32(0x2000 + section.size)
+        methods.u16(0)
+        methods.u16(init ? 0x1891 : (method.exposed ? 0x96 : 0x91))
+        methods.u32(this.name(init ? ".cctor" : method.name))
+        methods.u32(this.signature(method))
+        methods.u16(1)
+        val body = cil_body(this, method)
+        body.encode()
+        section.u16(0x3013)
+        section.u16(body.max_stack)
+        section.u32(body.out.size)
+        section.u32(this.local_token(method))
+        section.append(body.out)
+    }
+
+    fun finish(): byte[] {
+        if (module.methods.size() >= 65535 || module.globals.size() >= 65535) throw vm_error.limit
+        strings.u8(0)
+        literals.u8(0)
+        blobs.u8(0)
+        val section = vm_bytes()
+        section.u32(72)
+        section.u16(2)
+        section.u16(5)
+        section.zeros(8)
+        section.u32(1)
+        section.zeros(52)
+        for (var i: usize = 0; i < module.globals.size(); i += 1) this.declare_field(i)
+        for (method in module.methods) this.emit_method(section, method)
+        section.align(4)
+        val metadata = this.root(section)
+        section.patch(8, 0x2000 + section.size)
+        section.patch(12, metadata.size)
+        section.append(metadata)
+        return cli_image(section)
+    }
+}

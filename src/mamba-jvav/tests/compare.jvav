@@ -54,6 +54,7 @@ class comparison(val name: string, val program: string, val mode: backend, val s
 
     private fun build(): command {
         val cmd = compiler_command(program, direct, sdk).working_directory(work.root.text)
+        if (mode == backend.jvav) discard cmd.arg("--stdlib").arg(test_library())
         if (mode == backend.machine) discard cmd.arg("--emit-machine-object").arg("aarch64_darwin")
         if (mode == backend.llvm) discard cmd.arg("-O0")
         return cmd
@@ -231,7 +232,7 @@ private fun compare_stages(reference: comparison, other: comparison): bool {
 // It receives the same word assembly as each built-in assembler.
 private fun compare_assemblers(seed: string, stages: vector<comparison>, files: vector<string>, root: path): bool {
     val source = (root / "compiler.masm").text
-    val emit = command(stages[0].program).arg("--emit-machine")
+    val emit = command(stages[0].program).arg("--stdlib").arg(test_library()).arg("--emit-machine")
     for (file in files) discard emit.arg(file)
     if (!emit.arg("-o").arg(source).run().success) return false
     val reference = root / "reference.o"
@@ -280,7 +281,7 @@ private fun stages(llvm: comparison, first: string, sdk: string, machine_seed: s
         val dir = work.root / name
         dir.create_directory()
         val next = (dir / "mamba-jvav").text
-        val build = compiler_command(compiler, direct, sdk)
+        val build = compiler_command(compiler, direct, sdk).arg("--stdlib").arg(test_library())
         for (file in files) discard build.arg(file)
         val result = build.arg("-o").arg(next).output()
         if (!result.success) { println(stderr(), name, " bootstrap failed ", result.stderr); return false }

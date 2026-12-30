@@ -1,0 +1,4 @@
+class Node(val previous: Node?) {
+    val count: int = previous.has_value ? previous!!.count + 1 : 1
+}
+fun main(): int {return Node(Node(null)).count + 40}

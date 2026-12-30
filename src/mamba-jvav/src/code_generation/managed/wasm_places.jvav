@@ -1,0 +1,144 @@
+import std.collections
+import std.text
+
+fun vm_builder.storage(size: usize): usize {
+    this.code.emit(vm_op.allocate_bytes, "@address", size)
+    return this.code.save("@address")
+}
+
+fun vm_builder.offset(base: usize, bytes: usize): usize {
+    if (bytes == 0) return base
+    return this.binary(token_kind.plus, "@address", base, this.number("@address", bytes))
+}
+
+fun vm_builder.read_memory(place: usize, t: string): usize {
+    if (wasm_inline(this.program, t)) return place
+    this.code.load(place)
+    this.code.emit(vm_op.read_memory, t, wasm_bytes_of(this.program, t))
+    return this.code.save(t)
+}
+
+fun vm_builder.write_memory(place: usize, value: usize, t: string) {
+    this.code.load(place)
+    this.code.load(value)
+    val op = wasm_inline(this.program, t) ? vm_op.copy_memory : vm_op.write_memory
+    this.code.emit(op, t, wasm_bytes_of(this.program, t))
+}
+
+fun vm_builder.index_word(index: usize): usize {
+    if (wasm_type(this.code.types[index]) != 0x7e) return index
+    return this.unary(vm_op.checked_address, "@address", index)
+}
+
+fun vm_builder.scaled(base: usize, index: usize, stride: usize): usize {
+    val delta = stride == 1 ? index : this.binary(token_kind.star, "uint32", index, this.number("uint32", stride))
+    return this.binary(token_kind.plus, "@address", base, delta)
+}
+
+fun vm_builder.index_place(input: usize, index: usize, collection: string, element: string): usize {
+    val pos = this.index_word(index)
+    if (span_type(collection)) {
+        val length = this.read_memory(this.offset(input, 8), "uint64")
+        this.guard(this.binary(token_kind.less, "uint64", this.convert(pos, "uint32", "uint64"), length))
+        return this.scaled(this.read_memory(input, "@address"), pos, wasm_bytes_of(this.program, element))
+    }
+    if (pointer_type(collection)) return this.scaled(input, pos, wasm_bytes_of(this.program, element))
+    if (array_type(collection) && !collection.ends_with("[]")) {
+        val ok = this.binary(token_kind.less, "uint32", pos, this.number("uint32", array_extent(collection)))
+        this.guard(ok)
+        return this.scaled(input, pos, wasm_bytes_of(this.program, element))
+    }
+    this.code.load(input)
+    this.code.load(pos)
+    this.code.emit(vm_op.element_address, "@address", wasm_bytes_of(this.program, element))
+    return this.code.save("@address")
+}
+
+fun vm_builder.guard(condition: usize) {
+    val pass = this.code.label()
+    this.code.branch(condition, pass)
+    this.code.emit(vm_op.trap)
+    this.code.mark(pass)
+}
+
+fun vm_builder.local_address(id: usize): usize {
+    val t = this.code.types[id]
+    if (t == "@address" || wasm_inline(this.program, t)) return id
+    this.code.emit(vm_op.address, t, id)
+    return this.code.save("@address")
+}
+
+fun vm_builder.reference(node: expression): usize {
+    if (node.temporary_slot.has_value) {
+        val id = this.slot(node.temporary_slot!!)
+        val value = this.evaluate(node)
+        this.code.copy(id, value)
+        return this.local_address(id)
+    }
+    if (node.form is expression_form.output) return this.local_address(this.slot(node.symbol))
+    if (wasm_inline(this.program, node.result_type)) return this.evaluate(node)
+    return this.address(node)
+}
+
+fun vm_builder.address(node: expression): usize {
+    if (node.lowered.has_value) return this.address(node.lowered!!)
+    if (node.yields_address) return this.value(node, node.result_type)
+    val form = node.form
+    if (form is expression_form.unary) {
+        if (node.anchor.kind == token_kind.star) return this.evaluate(form.operand)
+        if (node.anchor.kind == token_kind.unsafe_keyword) return this.address(form.operand)
+    }
+    if (form is expression_form.subscript) {
+        val input = this.evaluate(form.receiver)
+        val index = this.evaluate(form.index)
+        return this.index_place(input, index, form.receiver.result_type, node.result_type)
+    }
+    if (form is expression_form.unwrap) {
+        val input = this.evaluate(form.operand)
+        this.require_value(this.length(input), library_error_code("empty_optional")!!)
+        return this.offset(input, 8)
+    }
+    if (node.binding == reference_kind.receiver) return this.code.receiver
+    if (node.binding == reference_kind.local) return this.local_address(this.slot(node.symbol))
+    if (node.binding == reference_kind.global_binding) {
+        this.code.emit(vm_op.global_address, "@address", node.symbol)
+        return this.code.save("@address")
+    }
+    if (node.binding == reference_kind.field) {
+        val owner = this.program.record(node.field_owner)
+        if (!owner.has_value) throw vm_error.unsupported
+        val base = form is expression_form.member ? this.evaluate(form.receiver) : this.code.receiver
+        if (base == usize.max_value) throw vm_error.unsupported
+        val place = this.offset(this.project(base, owner!!), wasm_field_offset(this.program, owner!!, node.symbol))
+        if (node.indirect_field) return this.read_memory(place, "@address")
+        return place
+    }
+    throw vm_error.unsupported
+}
+
+fun vm_builder.assign_place(node: expression, target: expression, source: expression, t: string): usize {
+    if (source.reference_arg) {
+        val pointer = this.reference(source)
+        this.write_memory(this.address(target), pointer, "@address")
+        return usize.max_value
+    }
+    val update = node.anchor.kind != token_kind.equals
+    var value = node.conditional_write ? usize.max_value : this.evaluate(source)
+    val place = this.address(target)
+    val type_name = target.result_type
+    val old = update ? this.read_memory(place, type_name) : usize.max_value
+    if (node.conditional_write) value = this.evaluate(source)
+    if (update) value = this.binary(compound_operator(node.anchor.kind), type_name, old, value)
+    val initializing = this.partial.has_value && target.own_field() && target.field_owner == this.partial!!.name && this.module.needs_drop(type_name)
+    if (initializing) {
+        value = this.copy_value(source, value)
+        val first = this.code.label()
+        this.code.branch(this.initialized[target.symbol], first, false)
+        this.release(this.read_memory(place, type_name), type_name)
+        this.code.mark(first)
+    }
+    this.write_memory(place, value, type_name)
+    if (initializing) this.note_field(target.symbol)
+    if (t == "void") return usize.max_value
+    return node.postfix ? old : value
+}

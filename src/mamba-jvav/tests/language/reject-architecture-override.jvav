@@ -1,0 +1,6 @@
+import std.intrinsic.aarch64
+architecture child : aarch64 {
+    override fun missing() {}
+}
+
+fun main(): int = 42

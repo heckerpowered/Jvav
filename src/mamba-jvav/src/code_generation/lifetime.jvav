@@ -41,7 +41,7 @@ class lifetime_stack {
         while (i > 0) {
             i -= 1
             val item = temps[i]
-            if (item.phase != ownership_phase.available || item.saved_slot != node.symbol || item.value_type != node.result_type) continue
+            if (item.phase != ownership_phase.available || item.saved_slot != node.symbol || (item.value_type != node.result_type && item.value_type != node.converted_from)) continue
             item.phase = ownership_phase.transferred
             return true
         }

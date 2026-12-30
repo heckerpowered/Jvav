@@ -310,22 +310,9 @@ namespace mamba::cpp {
         return symbols;
     }
 
-    void read_declarations(cpp_header_environment& env, const std::string& names, const language_pack& language) {
-        auto& api = env.declarations;
-        auto& index = env.index;
+    std::set<std::string> project_headers(const cpp_header_environment& env, const std::string& first, const language_pack& language) {
         const auto& command = env.command;
         const auto& includes = env.includes;
-        if (env.editor) {
-            for (auto& record : api.classes) {
-                const auto& symbols = locate(env, record.qualified, language);
-                if (!symbols.declaration.path.empty()) {
-                    record.origin = symbols.declaration;
-                    record.origin.spelling += "<T>";
-                }
-                for (auto& op : record.operations) op.origin = symbols.origin(op.name, op.parameters.size());
-            }
-        }
-        const auto& first = *index.direct_headers.begin();
         auto files = dependencies(run_clang(command, clang_query::dependencies, first, language, includes));
 #ifdef __APPLE__
         // Apple Clang lists its SDK manifest in both -MM and -H, even
@@ -336,6 +323,14 @@ namespace mamba::cpp {
             if (implicit == files) files.clear();
         }
 #endif
+        return files;
+    }
+
+    void read_declarations(cpp_header_environment& env, const std::string& names, const std::set<std::string>& files, const language_pack& language) {
+        auto& index = env.index;
+        const auto& command = env.command;
+        const auto& includes = env.includes;
+        const auto& first = *index.direct_headers.begin();
         env.system_headers_only = files.empty();
         if (files.empty()) return;
         index.dependencies.insert(files.begin(), files.end());

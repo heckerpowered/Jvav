@@ -1,0 +1,3 @@
+struct Callback { val call: () -> int }
+fun wrap(value: int): Callback = Callback({ -> value })
+fun main(): int = wrap(42).call()

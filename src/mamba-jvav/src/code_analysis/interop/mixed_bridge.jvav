@@ -1,0 +1,92 @@
+import std.collections
+import std.io
+import std.text
+
+private fun mixed_append(list: string, item: string): string = list.empty() ? item : list + ", " + item
+
+// Keep aggregate layout local to each compiler. At the boundary every
+// field is a scalar input or an output pointer, in declaration order.
+class mixed_bridge(val fn: mixed_function, val symbol: string, val to_cpp: bool) {
+    var cpp_params = ""
+    var jvav_params = ""
+    var cpp_abi = ""
+    var jvav_abi = ""
+    var inputs = ""
+    var arguments = ""
+    var cpp_signature = ""
+    var jvav_signature = ""
+    var cpp_body = ""
+    var jvav_body = ""
+    var aggregate = false
+
+    private fun parameter(name: string, t: string, output: bool) {
+        cpp_abi = mixed_append(cpp_abi, mixed_cpp_type(t) + (output ? "* " : " ") + name)
+        jvav_abi = mixed_append(jvav_abi, name + ": " + t + (output ? "*" : ""))
+    }
+
+    private fun input(name: string, t: string, types: mixed_types) {
+        cpp_params = mixed_append(cpp_params, mixed_cpp_type(t) + " " + name)
+        jvav_params = mixed_append(jvav_params, name + ": " + t)
+        val record = types.get(t)
+        if (!record.has_value) {
+            this.parameter(name, t, false)
+            inputs = mixed_append(inputs, name)
+            arguments = mixed_append(arguments, name)
+            return
+        }
+        var parts = ""
+        for (field in record!!.fields) {
+            val key = name + "_" + field.name
+            this.parameter(key, field.value_type, false)
+            inputs = mixed_append(inputs, name + "." + field.name)
+            parts = mixed_append(parts, key)
+        }
+        arguments = mixed_append(arguments, to_cpp ? mixed_cpp_type(t) + "{" + parts + "}" : t + "(" + parts + ")")
+    }
+
+    fun generate(types: mixed_types) {
+        for (var i: usize = 0; i < fn.inputs.size(); i += 1) this.input(format("a", i), fn.inputs[i], types)
+        val result = types.get(fn.result)
+        aggregate = result.has_value
+        val call = (to_cpp ? "::" + cpp_path(fn.name) : fn.name) + "(" + arguments + ")"
+        var caller = ""
+        var callee = ""
+        if (result.has_value) {
+            callee = (to_cpp ? "auto result = " : "val result = ") + call + (to_cpp ? ";\n" : "\n")
+            var parts = ""
+            for (field in result!!.fields) {
+                val key = "out_" + field.name
+                val flag = field.value_type == "bool"
+                val storage = flag ? "int" : field.value_type
+                this.parameter(key, storage, true)
+                inputs = mixed_append(inputs, "&" + key)
+                parts = mixed_append(parts, flag ? key + " != 0" : key)
+                val zero = storage == "double" ? "0.0" : (storage == "float" ? "0.0f" : "0")
+                if (to_cpp) caller += "var " + key + ": " + storage + " = " + zero + "\n"
+                else caller += mixed_cpp_type(storage) + " " + key + "{};\n"
+                val read = "result." + field.name
+                callee += "*" + key + " = " + (flag && !to_cpp ? "(" + read + " ? 1 : 0)" : read) + (to_cpp ? ";\n" : "\n")
+            }
+            caller += symbol + "(" + inputs + ")" + (to_cpp ? "\n" : ";\n")
+            if (to_cpp) caller += "return " + fn.result + "(" + parts + ")\n"
+            else caller += "return {" + parts + "};\n"
+        } else {
+            val action = fn.result == "void" ? "" : "return "
+            callee = action + call + (to_cpp ? ";\n" : "\n")
+            caller = action + symbol + "(" + inputs + ")" + (to_cpp ? "\n" : ";\n")
+        }
+        val returned = aggregate ? "void" : fn.result
+        val name = mixed_leaf(fn.name)
+        cpp_signature = mixed_cpp_type(fn.result) + " " + name + "(" + cpp_params + ") noexcept"
+        jvav_signature = "noexcept fun " + name + "(" + jvav_params + "): " + fn.result
+        cpp_abi = "extern \"C\" " + mixed_cpp_type(returned) + " " + symbol + "(" + cpp_abi + ") noexcept"
+        jvav_abi = "fun " + symbol + "(" + jvav_abi + "): " + returned
+        cpp_body = " {\n" + (to_cpp ? callee : caller) + "}\n"
+        jvav_body = " {\n" + (to_cpp ? caller : callee) + "}\n"
+        if (aggregate) jvav_body = " { unsafe " + jvav_body + "}\n"
+    }
+
+    fun imported(): string = "extern \"C\" " + jvav_abi + "\n" + jvav_signature + jvav_body
+
+    fun exported(): string = (aggregate ? "unsafe " : "") + "noexcept " + jvav_abi + jvav_body
+}

@@ -1,0 +1,58 @@
+// jvav:target darwin
+namespace std.system.clipboard.detail
+
+import std.system.desktop
+import std.system.desktop.detail
+import std.system.darwin.objc
+import std.memory
+import std.text.encoding
+
+link "AppKit.framework"
+
+union pasteboard_messages {
+    var get: extern "C" (void*, void*) -> void*
+    var clear: extern "C" (void*, void*) -> isize
+    var read: extern "C" (void*, void*, void*) -> void*
+    var write: extern "C" (void*, void*, void*, void*) -> bool
+    var size: extern "C" (void*, void*, usize) -> usize
+}
+class pasteboard_pool {
+    val pool: void*
+    pasteboard_pool() { unsafe { this.pool = objc_autoreleasePoolPush() } }
+    ~pasteboard_pool() { unsafe { objc_autoreleasePoolPop(this.pool) } }
+}
+fun read_clipboard(): string? {
+    val pool = pasteboard_pool()
+    val kind = cf_string("public.utf8-plain-text")
+    unsafe {
+        val address = __link_address("objc_msgSend") as uintptr as void*
+        val send = *(&address as view void* as view pasteboard_messages*)
+        val get = send.get
+        val read = send.read
+        val size = send.size
+        val board = get(objc_getClass(c"NSPasteboard"), sel_registerName(c"generalPasteboard"))
+        if (board == null) throw desktop_error.unavailable
+        val value = read(board, sel_registerName(c"stringForType:"), kind.ref)
+        if (value == null) return null
+        val n = size(value, sel_registerName(c"lengthOfBytesUsingEncoding:"), 4)
+        val data = get(value, sel_registerName(c"UTF8String"))
+        if (data == null) throw desktop_error.query_failed
+        return decode_utf8(span<view byte>(data as byte*, n))
+    }
+}
+fun write_clipboard(text: string_view) {
+    val pool = pasteboard_pool()
+    val value = cf_string(text)
+    val kind = cf_string("public.utf8-plain-text")
+    unsafe {
+        val address = __link_address("objc_msgSend") as uintptr as void*
+        val send = *(&address as view void* as view pasteboard_messages*)
+        val get = send.get
+        val clear = send.clear
+        val write = send.write
+        val board = get(objc_getClass(c"NSPasteboard"), sel_registerName(c"generalPasteboard"))
+        if (board == null) throw desktop_error.unavailable
+        discard clear(board, sel_registerName(c"clearContents"))
+        if (!write(board, sel_registerName(c"setString:forType:"), value.ref, kind.ref)) throw desktop_error.query_failed
+    }
+}

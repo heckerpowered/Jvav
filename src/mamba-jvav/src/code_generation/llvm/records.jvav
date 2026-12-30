@@ -39,24 +39,44 @@ fun llvm_function.member_address(receiver: string, owner: string, index: usize):
     return this.instruction(format("getelementptr i8, ptr ", receiver, ", i64 ", offset))
 }
 
-fun llvm_function.read_member(address: string, owner: string, t: string): string {
+fun llvm_function.read_member(address: string, owner: string, t: string, device: bool = false): string {
     if (this.program.embedded_array(owner, t)) return this.text_view(address, format(array_extent(t)))
-    return this.read_value(address, t)
+    if (this.program.embedded_record(owner, t)) return address
+    return this.read_value(address, t, device)
 }
 
-fun llvm_function.store_member(address: string, owner: string, t: string, value: string) {
+fun llvm_function.store_array(address: string, t: string, value: string, device: bool = false) {
+    val data = this.read_value(this.field_address(value, 1), "void*")
+    this.move_bytes(address, data, this.program.layout(t).bytes, device)
+}
+
+fun llvm_function.store_member(address: string, owner: string, t: string, value: string, device: bool = false) {
     if (this.program.embedded_array(owner, t)) {
-        val data = this.read_value(this.field_address(value, 1), "void*")
-        this.move_bytes(address, data, this.program.layout(t).bytes)
-    } else this.write_value(address, t, value)
+        this.store_array(address, t, value, device)
+    } else if (this.program.embedded_record(owner, t)) this.write_bytes(address, t, value, device)
+    else this.write_value(address, t, value, device)
 }
 
-fun llvm_function.write_value(address: string, t: string, value: string) {
-    this.out.println("  store ", this.program.llvm_type(t), " ", value, ", ptr ", address, ", align 1")
+fun llvm_function.write_value(address: string, t: string, value: string, device: bool = false) {
+    this.out.println(device ? "  store volatile " : "  store ", this.program.llvm_type(t), " ", value, ", ptr ", address, ", align 1")
 }
 
-fun llvm_function.read_value(address: string, t: string): string {
-    return this.instruction("load " + this.program.llvm_type(t) + ", ptr " + address + ", align 1")
+fun llvm_function.read_value(address: string, t: string, device: bool = false): string {
+    return this.instruction((device ? "load volatile " : "load ") + this.program.llvm_type(t) + ", ptr " + address + ", align 1")
+}
+
+// Closure environments and enum payloads use a fixed offset for each
+// field. Keep values wider than a slot in separately allocated storage.
+fun llvm_function.write_slot(address: string, t: string, value: string) {
+    if (integer_bits(t) <= 64) { this.write_value(address, t, value); return }
+    val data = this.allocate((storage_bytes(t) + 7) / 8)
+    this.write_value(data, t, value)
+    this.write_value(address, "void*", data)
+}
+
+fun llvm_function.read_slot(address: string, t: string): string {
+    val data = integer_bits(t) > 64 ? this.read_value(address, "void*") : address
+    return this.read_value(data, t)
 }
 
 fun llvm_function.emit_constructor(record: record_symbol) {
@@ -125,7 +145,7 @@ fun llvm_function.variant(node: expression, t: string, args: vector<expression>)
     this.lifetime.hand_off(pending)
     for (var i: usize = 0; i < args.size(); i += 1) {
         val pos = node.arguments_in_order[i]
-        this.write_value(this.field_address(result, i + 1), args[pos].result_type, values[pos])
+        this.write_slot(this.field_address(result, i + 1), args[pos].result_type, values[pos])
     }
     return result
 }
@@ -140,8 +160,9 @@ fun llvm_function.selection(node: expression, subject: expression, arms: vector<
     val t = subject.result_type
     val info = this.program.record(t)
     val payload = info.has_value && info!!.has_payload
-    val place = subject.binding == reference_kind.local || subject.binding == reference_kind.global_binding ||
-        subject.binding == reference_kind.field
+    // Expanded range elements have a local symbol but no runtime storage.
+    val place = !subject.folded && (subject.binding == reference_kind.local || subject.binding == reference_kind.global_binding ||
+        subject.binding == reference_kind.field)
     val location = place ? this.address(subject) : this.emit_expression(subject)
     val end = this.label()
     for (arm in arms) {
@@ -151,21 +172,25 @@ fun llvm_function.selection(node: expression, subject: expression, arms: vector<
         val selected = this.label()
         val next = this.label()
         for (item in arm.labels) {
+            val more = this.label()
             var equal = ""
             if (item.binding == reference_kind.variant) {
                 equal = this.operation(token_kind.double_equals, "int", tag, format(item.symbol))
             } else if (item.range_end.has_value) {
                 val lower = this.operation(token_kind.greater_equals, t, value, this.emit_expression(item))
+                val check_end = this.label()
+                this.branch(lower, check_end, more)
+                this.begin(check_end)
                 val op = item.closed_range ? token_kind.less_equals : token_kind.less
-                val upper = this.operation(op, t, value, this.emit_expression(item.range_end!!))
-                equal = this.operation(token_kind.ampersand, "bool", lower, upper)
+                equal = this.operation(op, t, value, this.emit_expression(item.range_end!!))
             } else equal = this.operation(token_kind.double_equals, t, value, this.emit_expression(item))
-            val more = this.label()
             this.branch(equal, selected, more)
             this.begin(more)
         }
-        this.jump(arm.pattern.has_value ? selected : next)
+        if (arm.optional_name.has_value) this.branch(this.instruction("icmp ne ptr " + value + ", null"), selected, next)
+        else this.jump(arm.pattern.has_value ? selected : next)
         this.begin(selected)
+        if (arm.optional_name.has_value) this.store(arm.first_slot, this.read_value(value, optional_element(t)))
         if (arm.pattern.has_value) {
             this.store(arm.first_slot, value)
             for (projection in arm.pattern!!.projections) {
@@ -177,7 +202,7 @@ fun llvm_function.selection(node: expression, subject: expression, arms: vector<
             this.store(arm.first_slot, value)
             val fields = arm.payload!!.fields
             for (var i: usize = 0; i < fields.size(); i += 1) {
-                val field = this.read_value(this.field_address(value, i + 1), fields[i].value_type)
+                val field = this.read_slot(this.field_address(value, i + 1), fields[i].value_type)
                 this.store(arm.first_slot + i + 1, field)
             }
         }
@@ -212,11 +237,13 @@ fun llvm_function.emit_call(node: expression, receiver: expression?, args: vecto
     if (node.binding == reference_kind.variant) return this.variant(node, t, args)
     if (node.binding == reference_kind.host_call) return this.emit_host(node, receiver, args, t)
     if (node.binding == reference_kind.intrinsic) return this.intrinsic(node, receiver, args, t)
-    val code = string_buffer()
-    code.print("call ", node.yields_address ? "ptr" : this.program.llvm_type(t))
-    if (node.binding != reference_kind.constructor && this.program.functions[node.symbol].declaration.variadic) {
-        code.print(" (", this.program.external_parameters(this.program.functions[node.symbol]), ")")
-    }
+    val code = code_writer(string_buffer())
+    val constructing = node.binding == reference_kind.constructor
+    val fn = constructing ? this.symbol.declaration : this.program.functions[node.symbol].declaration
+    val foreign = !constructing && fn.external && (!fn.dynamic_link.has_value || node.resolved_slot.has_value)
+    val returns = foreign ? this.program.external_return(this.program.functions[node.symbol]) : (node.yields_address ? "ptr" : this.program.llvm_type(t))
+    code.print("call ", returns)
+    if (foreign && fn.variadic) code.print(" (", this.program.external_parameters(this.program.functions[node.symbol], false), ")")
     code.print(node.resolved_slot.has_value ? " " : " @")
     var comma = false
     var required = args.size()
@@ -245,7 +272,18 @@ fun llvm_function.emit_call(node: expression, receiver: expression?, args: vecto
     }
     val values = vector<string>()
     val pending = vector<usize>()
-    val fn = node.binding == reference_kind.constructor ? this.symbol.declaration : this.program.functions[node.symbol].declaration
+    var shape: foreign_record? = null
+    var storage = ""
+    if (foreign) {
+        shape = this.program.foreign_result(this.program.functions[node.symbol])
+        if (shape.has_value) {
+            storage = this.foreign_storage(t, shape!!)
+            if (shape!!.indirect) {
+                code.print(shape!!.llvm_sret(), " ", storage)
+                comma = true
+            }
+        }
+    }
     for (arg in args) values.push_back(this.argument(arg, node.owned_argument(fn, values.size()), pending))
     val formals = vector<string>()
     this.default_frames.push_back(formals)
@@ -261,19 +299,29 @@ fun llvm_function.emit_call(node: expression, receiver: expression?, args: vecto
             val target = this.program.functions[node.symbol]
             val value = pos < values.size() ? values[pos] : this.argument(target.defaults[i]!!, fn.parameters[i].owns_argument(), pending)
             formals.push_back(value)
-            var parameter_type = ""
-            if (i >= target.declaration.parameters.size()) parameter_type = this.program.llvm_type(args[pos].result_type)
-            else parameter_type = target.locals[i].indirect ? "ptr" : this.program.llvm_type(target.locals[i].value_type)
-            code.print(parameter_type, " ", value)
+            if (i >= target.declaration.parameters.size()) code.print(this.program.llvm_type(args[pos].result_type), " ", value)
+            else if (foreign) code.print(this.external_argument(target.locals[i], value))
+            else code.print(target.locals[i].indirect ? "ptr" : this.program.llvm_type(target.locals[i].value_type), " ", value)
         }
         comma = true
+    }
+    if (node.call_checks.has_value) {
+        for (check in node.call_checks!!) {
+            val pass = this.label()
+            val fail = this.label()
+            this.branch(this.emit_expression(check.condition), pass, fail)
+            this.begin(fail)
+            this.raise_code(format(check.code))
+            this.begin(pass)
+        }
     }
     discard this.default_frames.pop_back()
     discard this.default_receivers.pop_back()
     this.lifetime.hand_off(pending)
     code.print(")")
     var result = ""
-    if (t != "void") result = this.instruction(code.take())
+    if (shape.has_value) result = this.foreign_value(t, shape!!, storage, code.take())
+    else if (t != "void") result = this.instruction(code.take())
     else this.out.println("  ", code.take())
     val target = node.binding == reference_kind.constructor ? this.program.record(t)!!.initializer : this.program.functions[node.symbol]
     if (target.errors.may_throw || this.program.fallible_copies) this.check_error()

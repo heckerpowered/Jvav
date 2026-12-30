@@ -1,0 +1,85 @@
+import std.collections
+import std.text
+
+class native_directive(val name: string, val retained: bool, val exported: string, val section: string)
+
+class object_section(val index: usize, val segment: string, val name: string, val executable: bool, mut var align_bits: usize) {
+    val bytes = vector<usize>()
+    val symbols = vector<word_data>()
+    val relocations = vector<word_relocation>()
+    mut var instructions: usize = 0
+    mut var address: usize = 0
+    mut var flags: usize = 0
+    val length: usize get() = executable ? instructions : bytes.size()
+
+    fun allocate(name: string, alignment: usize) {
+        if (executable || alignment == 0 || alignment > 16384 || (alignment & (alignment - 1)) != 0) throw assembly_error.invalid
+        while (((1 as usize) << align_bits) < alignment) align_bits += 1
+        while (bytes.size() % alignment != 0) bytes.push_back(0)
+        symbols.push_back(word_data(name, bytes.size()))
+    }
+
+    fun contents(out: mut object_writer) {
+        out.cursor = out.data_offset + address
+        for (value in bytes) out.u8(value)
+    }
+}
+
+fun word_object.describe(info: native_directive) {
+    if (this.directives.contains(info.name)) throw assembly_error.invalid
+    this.directives[info.name] = this.attributes.size()
+    this.attributes.push_back(info)
+}
+
+fun word_object.directive(name: string): native_directive? {
+    if (this.attributes.empty()) return null
+    val index = this.directives.get(name)
+    if (!index.has_value) return null
+    return this.attributes[index!!]
+}
+
+private fun section_parts(spec: string): vector<string> {
+    val parts = vector<string>()
+    var start: usize = 0
+    var end: usize = 0
+    for (var i: usize = 0; i < spec.size(); i += 1) {
+        if (spec[i] == ',' || (parts.size() >= 3 && spec[i] == '+')) {
+            parts.push_back(string(spec.slice(start, end)))
+            start = i + 1
+            end = start
+        } else if (spec[i] != ' ') end = i + 1
+        else if (start == i) { start += 1; end = start }
+    }
+    parts.push_back(string(spec.slice(start, end)))
+    if (parts.size() < 2 || parts[0].empty() || parts[0].size() > 16 || parts[1].empty() || parts[1].size() > 16) throw assembly_error.invalid
+    return parts
+}
+
+private fun word_object.section(segment: string, name: string, executable: bool): object_section {
+    if (segment == "__TEXT" && name == "__text") return this.text
+    if (segment == "__TEXT" && name == "__const") return this.constants
+    if (segment == "__DATA" && name == "__data") return this.writable
+    if (segment == "__DATA" && name == "__mod_init_func") throw assembly_error.invalid
+    for (item in this.custom) if (item.segment == segment && item.name == name) return item
+    if (this.custom.size() >= 251) throw assembly_error.object_limit
+    val item = object_section(5 + this.custom.size(), segment, name, executable, executable ? 2 : 0)
+    this.custom.push_back(item)
+    return item
+}
+
+fun word_object.placement(name: string, executable: bool): object_section {
+    val info = this.directive(name)
+    if (!info.has_value || info!!.section.empty()) return executable ? this.text : this.writable
+    val parts = section_parts(info!!.section)
+    val result = this.section(parts[0], parts[1], executable)
+    if (result.executable != executable) throw assembly_error.invalid
+    if (parts.size() > 2 && !parts[2].empty() && parts[2] != "regular") throw assembly_error.invalid
+    for (var i: usize = 3; i < parts.size(); i += 1) {
+        val flag = parts[i]
+        if (flag == "no_dead_strip") result.flags |= 0x10000000
+        else if (flag == "pure_instructions") result.flags |= 0x80000000
+        else if (flag == "some_instructions") result.flags |= 0x400
+        else if (!flag.empty() && flag != "none") throw assembly_error.invalid
+    }
+    return result
+}

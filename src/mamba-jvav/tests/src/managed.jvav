@@ -1,0 +1,86 @@
+import std.io
+import std.io.filesystem
+import std.memory.buffer
+import std.system
+import std.system.process
+import std.testing
+
+private fun managed_driver(work: workspace, program: string, target: string, source: string, output: string): process_output {
+    val build = command(program).working_directory(work.root.text)
+    if (program == compiler()) discard build.arg("--stdlib").arg(test_library())
+    return build.arg("--emit-" + target).arg(source).arg("-o").arg(output).output()
+}
+
+private fun check_managed_image(work: workspace, program: string, target: string, source: string) {
+    val result = managed_driver(work, program, target, source, "-")
+    if (!result.success) println(stderr(), result.stderr)
+    assert_true(result.success)
+    val storage = result.stdout_bytes
+    val bytes = storage.bytes
+    assert_true(bytes.length >= 8)
+    if (target == "jvm") {
+        assert_equals(0xcafebabe as uint32, (bytes[0] as uint32 << 24) | (bytes[1] as uint32 << 16) | (bytes[2] as uint32 << 8) | bytes[3] as uint32)
+        assert_equals(49, bytes[7] as int)
+    } else {
+        assert_true(bytes.length > 512)
+        assert_equals(77, bytes[0] as int)
+        assert_equals(90, bytes[1] as int)
+        val pe = bytes[60] as usize
+        assert_equals(80, bytes[pe] as int)
+        assert_equals(69, bytes[pe + 1] as int)
+    }
+}
+
+private fun compare_managed_image(work: workspace, target: string, source: string) {
+    check_managed_image(work, compiler(), target, source)
+    val reference = environment.get("MAMBA_REFERENCE")
+    if (reference.has_value) check_managed_image(work, reference!!, target, source)
+}
+
+[test, timeout(30000)]
+fun managed_library() {
+    val work = workspace.create()
+    val source = work.root / "Calc.jvav"
+    source.write_text("var title = \"Hello\\0世界𐐀\"\n" +
+        "fun next(n: int?): int = try { 1 + n!! } catch { 42 }\n" +
+        "fun add(n: int): (int) -> int = { x -> n + x }\n" +
+        "fun apply(n: int): int = add(n)(next(null))\n" +
+        "fun cast(n: int): float? = n as? float\n" +
+        "fun nested(n: int?): int?? = n\n" +
+        "fun count(n: int): int { var v = 0; for (i in 0..n) { if (i < 4) continue; v += i }; return v }\n")
+    compare_managed_image(work, "jvm", source.name)
+    compare_managed_image(work, "msil", source.name)
+}
+
+private fun invalid_managed(work: workspace, target: string, body: string) {
+    val source = work.root / "Invalid.jvav"
+    val saved = work.root / "Existing.bin"
+    saved.write_text("unchanged")
+    source.write_text("import std.intrinsic." + target + "\nfun bad(n: int): int { " + body + " }\n")
+    assert_equals(1, managed_driver(work, compiler(), target, source.name, saved.name).exit_code)
+    assert_equals("unchanged", saved.read_text())
+    val reference = environment.get("MAMBA_REFERENCE")
+    if (reference.has_value) assert_equals(1, managed_driver(work, reference!!, target, source.name, "-").exit_code)
+}
+
+[test, timeout(30000)]
+fun managed_instruction_encoding() {
+    val work = workspace.create()
+    val source = work.root / "Instructions.jvav"
+    source.write_text("import std.intrinsic.jvm\n" +
+        "forceinline fun inner(n: int): int { iload_0(); wide(istore, 300); iinc_w(300, -100); iload_w(300); ireturn() }\n" +
+        "fun f(n: int): int { iload(n); invokestatic(inner); tableswitch(other, -1, hit); label(hit); ldc(42); ireturn(); label(other); iconst_0(); ireturn() }\n")
+    compare_managed_image(work, "jvm", source.name)
+    invalid_managed(work, "jvm", "iload(n); ifeq(skip); iconst_1(); label(skip); iload(n); ireturn()")
+    invalid_managed(work, "jvm", "val x = n; iinc(x, 1); iload(x); ireturn()")
+    invalid_managed(work, "jvm", "iload_0(); ifeq(done); iconst_1(); istore_1(); label(done); iload_1(); ireturn()")
+    invalid_managed(work, "jvm", "lconst_1(); dup(); pop2(); ireturn()")
+    source.write_text("import std.intrinsic.msil\n" +
+        "forceinline fun inner(n: int): int { ldarg_0(); ldc_i4_1(); add(); ret() }\n" +
+        "fun f(n: int): int { ldarga(n); ldind_i4(); call(inner); switch(hit); ldc_i4_0(); ret(); label(hit); ldc_i4_s(42); ret() }\n")
+    compare_managed_image(work, "msil", source.name)
+    invalid_managed(work, "msil", "ldarg_0(); brfalse(skip); ldc_i4_1(); label(skip); ldarg(n); ret()")
+    invalid_managed(work, "msil", "val x = n; ldloca(x); ldind_i4(); ret()")
+    invalid_managed(work, "msil", "ldarga(0); mkrefany(int); refanyval(double); ret()")
+    invalid_managed(work, "msil", "ldc_i4_1(); newarr(int); ldc_i4_0(); readonly_(); ldelema(int); ldc_i4_1(); stind_i4(); ret()")
+}

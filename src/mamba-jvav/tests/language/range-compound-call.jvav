@@ -1,0 +1,8 @@
+using percent = int[0..100]
+fun cap(a: int, b: int): int = a < b ? a : b
+fun change(a: percent, b: percent): percent {
+    var x: percent = a
+    x -= cap(x, b)
+    return x
+}
+fun main(): int = change(64, 22)

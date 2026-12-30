@@ -1,0 +1,94 @@
+import std.collections
+
+// Compare the entire usize before narrowing to a linear-memory offset.
+// The end is a valid boundary even for an empty view.
+fun wasm_program.boundary(t: string): usize {
+    val key = "boundary:" + owned_text(t)
+    val existing = this.helper_ids.get(key)
+    if (existing.has_value) return existing!!
+    val width = text_unit_size(t)
+    val fn = wasm_function(0x7f)
+    fn.inputs.push_back(0x7f)
+    fn.inputs.push_back(0x7e)
+    fn.locals.push_back(0x7e)
+    val out = fn.out
+    out.get(1)
+    out.get(0)
+    out.mem(0x28, 2)
+    out.u8(0xad)
+    if (width == 4) out.u8(0x58)
+    else {
+        out.tee(2)
+        out.u8(0x5a)
+        out.op(0x04, 0x40)
+        out.get(1)
+        out.get(2)
+        out.u8(0x51)
+        out.u8(0x0f)
+        out.u8(0x0b)
+        out.get(0)
+        out.get(1)
+        out.u8(0xa7)
+        if (width == 2) {
+            out.literal(2)
+            out.u8(0x6c)
+        }
+        out.u8(0x6a)
+        if (width == 1) out.mem(0x2d, 0, 8)
+        else out.mem(0x2f, 1, 8)
+        out.literal((width == 1 ? 0xc0 : 0xfc00) as usize)
+        out.u8(0x71)
+        out.literal((width == 1 ? 0x80 : 0xdc00) as usize)
+        out.u8(0x47)
+    }
+    return this.helper(key, fn)
+}
+
+fun wasm_program.slice_text(t: string): usize {
+    val key = "slice:" + owned_text(t)
+    val existing = this.helper_ids.get(key)
+    if (existing.has_value) return existing!!
+    val width = text_unit_size(t)
+    val fn = wasm_function(0x7f)
+    fn.inputs.push_back(0x7f)
+    fn.inputs.push_back(0x7e)
+    fn.inputs.push_back(0x7e)
+    fn.locals.push_back(0x7f)
+    fn.locals.push_back(0x7f)
+    val out = fn.out
+    out.get(1)
+    out.get(2)
+    out.u8(0x56)
+    out.trap_if()
+    for (var i: usize = 1; i <= 2; i += 1) {
+        out.get(0)
+        out.get(i)
+        out.call(this.boundary(t))
+        out.u8(0x45)
+        out.trap_if()
+    }
+    out.get(2)
+    out.get(1)
+    out.u8(0x7d)
+    out.u8(0xa7)
+    out.tee(3)
+    out.literal(width)
+    out.call(this.allocator())
+    out.tee(4)
+    out.literal(8)
+    out.u8(0x6a)
+    out.get(0)
+    out.literal(8)
+    out.u8(0x6a)
+    out.get(1)
+    out.u8(0xa7)
+    out.literal(width)
+    out.u8(0x6c)
+    out.u8(0x6a)
+    out.get(3)
+    out.literal(width)
+    out.u8(0x6c)
+    out.memory_copy()
+    out.get(4)
+    return this.helper(key, fn)
+}

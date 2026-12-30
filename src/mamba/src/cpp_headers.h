@@ -26,12 +26,12 @@ namespace mamba {
         // Compile in a separate translation unit. No C++ record crosses the ABI.
         std::string adapter;
         std::shared_ptr<cpp_binding_plan> plan;
+        bool origins_changed = false;
     };
 
     std::shared_ptr<cpp_header_environment> read_cpp_headers(std::span<const std::string> includes,
         std::span<const std::string> flags, const language_pack& language, bool editor = false);
-    cpp_header_index bind_cpp_headers(cpp_header_environment& environment,
-        std::span<const std::string_view> sources);
+    cpp_header_index bind_cpp_headers(cpp_header_environment& environment, std::span<const std::string_view> sources, const language_pack& language);
 
     struct cpp_candidate {
         std::string name, detail;

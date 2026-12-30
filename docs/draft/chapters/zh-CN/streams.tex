@@ -59,9 +59,9 @@
 
 \pnum 在 macOS、Linux 和 Windows 上，\code{std.system.process} 用同一类型 \code{process} 表示所启动的子进程和查询得到的进程。\code{start} 或 \code{spawn} 返回的对象负责等待并回收子进程，持有重定向的管道。查询得到的对象独立观察进程，其三个标准流均处于关闭状态。释放任一种对象均不会终止进程。
 
-\pnum 静态函数 \code{get\_current\_process()} 和 \code{get\_process\_by\_id(id)} 分别返回观察当前进程和指定进程的对象。进程标识符为零或不存在时抛出 \code{process\_error.not\_found}。查询将观察对象绑定到该进程实例。标识符被复用时，原进程视为已退出。
+\pnum 静态函数 \code{process.current()} 和 \code{process.find(id)} 分别返回观察当前进程和指定进程的对象。进程标识符为零或不存在时抛出 \code{process\_error.not\_found}。查询将观察对象绑定到该进程实例。标识符被复用时，原进程视为已退出。
 
-\pnum 函数 \code{process.processes()} 返回调用方可见进程构成的向量，顺序未指定。枚举无须是原子操作，可以略过已消失或无法识别的条目。\code{get\_processes\_by\_name(name)} 选取所有匹配项，无匹配项时返回空向量。宿主提供的进程短名可能被截断。macOS 和 Linux 逐字节精确匹配。Windows 返回的名称省去末尾的 \code{.exe}，查询时忽略大小写及可选的 \code{.exe} 后缀。
+\pnum 函数 \code{process.processes()} 返回调用方可见进程构成的向量，顺序未指定。枚举无须是原子操作，可以略过已消失或无法识别的条目。\code{process.processes(name)} 选取所有匹配项，无匹配项时返回空向量。宿主提供的进程短名可能被截断。macOS 和 Linux 逐字节精确匹配。Windows 返回的名称省去末尾的 \code{.exe}，查询时忽略大小写及可选的 \code{.exe} 后缀。
 
 \pnum 对象的各副本共享一份快照，包含名称、父进程标识符、启动时间戳、用户态与内核态累计 CPU 时长、以字节计的驻留内存和虚拟内存大小以及线程数。查询时取得初始快照，启动子进程得到的对象按需取得快照。首次访问可执行文件路径时单独查询。成功调用 \code{refresh()} 会替换快照并使路径缓存失效。刷新失败时保留此前取得的数据。
 
@@ -73,7 +73,7 @@
 
 \pnum 操作 \code{kill()} 请求强制终止绑定的实例。若已观察到退出，则无效果。该请求需要相应权限，无法安全识别目标时必须失败。调用方可另行等待以确认退出。
 
-\example{执行 \code{val child = process.start(program)} 后，可通过 \code{process.get\_process\_by\_id(child.id)} 取得另一个对象来等待同一进程。只有 \code{child.wait()} 提供退出码。}
+\example{执行 \code{val child = process.start(program)} 后，可通过 \code{process.find(child.id)} 取得另一个对象来等待同一进程。只有 \code{child.wait()} 提供退出码。}
 \end{draftclause}
 
 \input{chapters/generated/process}

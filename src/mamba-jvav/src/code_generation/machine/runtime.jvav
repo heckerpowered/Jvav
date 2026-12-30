@@ -2,12 +2,14 @@ import std.io
 
 // Both assemblers consume these lines in order. The C++ seed embeds the
 // literal lines at configuration time so it can build the first compiler.
-fun word_runtime(): string {
-    val out = string_buffer()
-    runtime_arena(out)
-    runtime_push_back(out)
-    runtime_lookup(out)
+fun word_runtime(target: word_target?, threaded: bool): string {
+    val out = code_writer(string_buffer())
+    if (target.has_value) object_memory(out)
+    runtime_arena(out, target, threaded)
+    runtime_push_back(out, target.has_value)
+    runtime_lookup(out, target)
     runtime_utf8(out)
+    runtime_terminal(out)
     runtime_filename(out)
     runtime_file_read_bytes(out)
     runtime_command(out)
@@ -15,7 +17,7 @@ fun word_runtime(): string {
     return out.take()
 }
 
-private fun runtime_arena(out: string_buffer) {
+private fun runtime_arena(out: code_writer, target: word_target?, threaded: bool) {
     out.println("global .error")
     out.println("global .threaded")
     out.println("global .error.key")
@@ -31,22 +33,30 @@ private fun runtime_arena(out: string_buffer) {
     out.println("text .false 66616c7365")
 
     out.println("local .rt.error.slot")
-    out.println("load shared @.threaded")
-    out.println("zero shared single")
-    out.println("load key @.error.key")
-    out.println("call slot pthread_getspecific key")
-    out.println("zero slot create")
-    out.println("return slot")
-    out.println("label create")
-    out.println("call slot calloc 1 8")
-    out.println("zero slot failed")
-    out.println("call status pthread_setspecific key slot")
-    out.println("zero status done")
-    out.println("label failed")
-    out.println("trap")
-    out.println("label done")
-    out.println("return slot")
-    out.println("label single")
+    if (!target.has_value || threaded) {
+        out.println("load shared @.threaded")
+        out.println("zero shared single")
+        out.println("load key @.error.key")
+        if (target.has_value && target!! == word_target.windows) object_error_lookup(out)
+        else {
+            out.println("call slot pthread_getspecific key")
+        }
+        out.println("zero slot create")
+        out.println("return slot")
+        out.println("label create")
+        out.println("call slot calloc 1 8")
+        out.println("zero slot failed")
+        if (target.has_value && target!! == word_target.windows) object_error_store(out)
+        else {
+            out.println("call status pthread_setspecific key slot")
+        }
+        out.println("zero status done")
+        out.println("label failed")
+        out.println("trap")
+        out.println("label done")
+        out.println("return slot")
+        out.println("label single")
+    }
     out.println("return @.error")
     out.println("end")
 
@@ -63,7 +73,10 @@ private fun runtime_arena(out: string_buffer) {
     out.println("zero valid trap")
     out.println("load shared @.threaded")
     out.println("zero shared unlocked")
-    out.println("call _ os_unfair_lock_lock @.arena.lock")
+    if (target.has_value) object_arena_lock(out, false)
+    else {
+        out.println("call _ os_unfair_lock_lock @.arena.lock")
+    }
     out.println("label unlocked")
     out.println("load room @.available")
     out.println("ule fits total room")
@@ -72,7 +85,10 @@ private fun runtime_arena(out: string_buffer) {
     out.println("label grow")
     out.println("ult small total 65536")
     out.println("choose room small 65536 total")
-    out.println("call page calloc 1 room")
+    if (target.has_value) object_page(out, target!!)
+    else {
+        out.println("call page calloc 1 room")
+    }
     out.println("ne ok page 0")
     out.println("zero ok trap")
     out.println("load prev @.page")
@@ -89,7 +105,10 @@ private fun runtime_arena(out: string_buffer) {
     out.println("sub room room size")
     out.println("store @.available room")
     out.println("zero shared done")
-    out.println("call _ os_unfair_lock_unlock @.arena.lock")
+    if (target.has_value) object_arena_lock(out, true)
+    else {
+        out.println("call _ os_unfair_lock_unlock @.arena.lock")
+    }
     out.println("label done")
     out.println("return p")
     out.println("label trap")
@@ -170,7 +189,7 @@ private fun runtime_arena(out: string_buffer) {
     out.println("end")
 }
 
-private fun runtime_push_back(out: string_buffer) {
+private fun runtime_push_back(out: code_writer, standalone: bool) {
     out.println("local .rt.push_back seq value")
     out.println("call p .rt.extend seq 1 8")
     out.println("store p value")
@@ -274,33 +293,36 @@ private fun runtime_push_back(out: string_buffer) {
     out.println("return 1")
     out.println("end")
 
-    out.println("local .rt.decimal buf number negative")
-    out.println("stack tmp 32")
-    out.println("choose fmt negative @.signed @.unsigned")
-    out.println("signed s number")
-    out.println("choose v negative s number")
-    out.println("varcall n 3 snprintf tmp 32 fmt v")
-    out.println("ult ok n 32")
-    out.println("zero ok trap")
-    out.println("call p .rt.extend buf n 1")
-    out.println("call _ memcpy p tmp n")
-    out.println("return 1")
-    out.println("label trap")
-    out.println("trap")
-    out.println("end")
+    if (standalone) object_integer(out)
+    else {
+        out.println("local .rt.decimal buf number negative")
+        out.println("stack tmp 32")
+        out.println("choose fmt negative @.signed @.unsigned")
+        out.println("signed s number")
+        out.println("choose v negative s number")
+        out.println("varcall n 3 snprintf tmp 32 fmt v")
+        out.println("ult ok n 32")
+        out.println("zero ok trap")
+        out.println("call p .rt.extend buf n 1")
+        out.println("call _ memcpy p tmp n")
+        out.println("return 1")
+        out.println("label trap")
+        out.println("trap")
+        out.println("end")
 
-    out.println("local .rt.integer buf v negative")
-    out.println("stack tmp 32")
-    out.println("choose fmt negative @.signed @.unsigned")
-    out.println("varcall n 3 snprintf tmp 32 fmt v")
-    out.println("ult ok n 32")
-    out.println("zero ok trap")
-    out.println("call p .rt.extend buf n 1")
-    out.println("call _ memcpy p tmp n")
-    out.println("return 1")
-    out.println("label trap")
-    out.println("trap")
-    out.println("end")
+        out.println("local .rt.integer buf v negative")
+        out.println("stack tmp 32")
+        out.println("choose fmt negative @.signed @.unsigned")
+        out.println("varcall n 3 snprintf tmp 32 fmt v")
+        out.println("ult ok n 32")
+        out.println("zero ok trap")
+        out.println("call p .rt.extend buf n 1")
+        out.println("call _ memcpy p tmp n")
+        out.println("return 1")
+        out.println("label trap")
+        out.println("trap")
+        out.println("end")
+    }
 
     out.println("local .rt.take buf")
     out.println("call result .rt.alloc 16")
@@ -394,7 +416,7 @@ private fun runtime_push_back(out: string_buffer) {
     out.println("end")
 }
 
-private fun runtime_lookup(out: string_buffer) {
+private fun runtime_lookup(out: code_writer, target: word_target?) {
     // String-keyed maps use power-of-two tables and linear probing.
     out.println("local .rt.lookup map key insert")
     out.println("load n map")
@@ -489,29 +511,32 @@ private fun runtime_lookup(out: string_buffer) {
     out.println("return present")
     out.println("end")
 
-    out.println("local .rt.write fd text")
-    out.println("load n text")
-    out.println("load data text 8")
-    out.println("label loop")
-    out.println("ne more n 0")
-    out.println("zero more done")
-    out.println("call count write fd data n")
-    out.println("sgt ok count 0")
-    out.println("zero ok failed")
-    out.println("add data data count")
-    out.println("sub n n count")
-    out.println("jump loop")
-    out.println("label failed")
-    out.println("call err __error")
-    out.println("load code err 0 32")
-    out.println("eq retry code 4")
-    out.println("zero retry stop")
-    out.println("jump loop")
-    out.println("label stop")
-    out.println("return 0")
-    out.println("label done")
-    out.println("return 1")
-    out.println("end")
+    if (target.has_value) object_write(out, target!!)
+    else {
+        out.println("local .rt.write fd text")
+        out.println("load n text")
+        out.println("load data text 8")
+        out.println("label loop")
+        out.println("ne more n 0")
+        out.println("zero more done")
+        out.println("call count write fd data n")
+        out.println("sgt ok count 0")
+        out.println("zero ok failed")
+        out.println("add data data count")
+        out.println("sub n n count")
+        out.println("jump loop")
+        out.println("label failed")
+        out.println("call err __error")
+        out.println("load code err 0 32")
+        out.println("eq retry code 4")
+        out.println("zero retry stop")
+        out.println("jump loop")
+        out.println("label stop")
+        out.println("return 0")
+        out.println("label done")
+        out.println("return 1")
+        out.println("end")
+    }
 
     out.println("local .rt.write_all fd text")
     out.println("call ok .rt.write fd text")
@@ -520,7 +545,7 @@ private fun runtime_lookup(out: string_buffer) {
     out.println("end")
 }
 
-private fun runtime_utf8(out: string_buffer) {
+private fun runtime_utf8(out: code_writer) {
     out.println("local .rt.utf8 text")
     out.println("load n text")
     out.println("load p text 8")
@@ -734,7 +759,67 @@ private fun runtime_utf8(out: string_buffer) {
     out.println("end")
 }
 
-private fun runtime_filename(out: string_buffer) {
+// The seed uses the Darwin word ABI for these standard library calls.
+// CLOCK_MONOTONIC is 6. TIOCGWINSZ stores rows and columns as two uint16s.
+// A failed size query yields an unusable terminal so compact output stops.
+private fun runtime_terminal(out: code_writer) {
+    out.println("bytes .term 5445524d")
+    out.println("bytes .dumb 64756d62")
+
+    out.println("local .rt.monotonic_nanoseconds")
+    out.println("call ns clock_gettime_nsec_np 6")
+    out.println("return ns")
+    out.println("end")
+
+    out.println("local .rt.supports_ansi fd")
+    out.println("zero fd no")
+    out.println("call terminal isatty fd")
+    out.println("zero terminal no")
+    out.println("call term getenv @.term")
+    out.println("zero term yes")
+    out.println("call different strcmp term @.dumb")
+    out.println("zero different no")
+    out.println("label yes")
+    out.println("return 1")
+    out.println("label no")
+    out.println("return 0")
+    out.println("end")
+
+    out.println("local .rt.dimensions fd")
+    out.println("stack data 8")
+    out.println("call size .rt.alloc 16")
+    out.println("varcall result 2 ioctl fd 1074295912 data")
+    out.println("zero result read")
+    out.println("return size")
+    out.println("label read")
+    out.println("load packed data")
+    out.println("and rows packed 65535")
+    out.println("lshr upper packed 16")
+    out.println("and columns upper 65535")
+    out.println("store size columns")
+    out.println("store size rows 8")
+    out.println("return size")
+    out.println("end")
+
+    out.println("local .rt.read_variable key")
+    out.println("call name .rt.cstr key 1")
+    out.println("zero name missing")
+    out.println("call data getenv name")
+    out.println("zero data missing")
+    out.println("call len strlen data")
+    out.println("call text .rt.alloc 16")
+    out.println("store text len")
+    out.println("store text data 8")
+    out.println("call valid .rt.utf8 text")
+    out.println("zero valid missing")
+    out.println("call value .rt.box text")
+    out.println("return value")
+    out.println("label missing")
+    out.println("return 0")
+    out.println("end")
+}
+
+private fun runtime_filename(out: code_writer) {
     out.println("local .rt.filename path")
     out.println("load n path")
     out.println("sub last n 1")
@@ -793,7 +878,7 @@ private fun runtime_filename(out: string_buffer) {
     out.println("end")
 }
 
-private fun runtime_file_read_bytes(out: string_buffer) {
+private fun runtime_file_read_bytes(out: code_writer) {
     out.println("local .rt.file.read_bytes path")
     out.println("call name .rt.filename path")
     out.println("ne ok name 0")
@@ -942,7 +1027,7 @@ private fun runtime_file_read_bytes(out: string_buffer) {
     out.println("end")
 }
 
-private fun runtime_command(out: string_buffer) {
+private fun runtime_command(out: code_writer) {
     out.println("local .rt.command name")
     out.println("call cmd .rt.alloc 24")
     out.println("call _ .rt.arg cmd name")
@@ -991,7 +1076,7 @@ private fun runtime_command(out: string_buffer) {
     out.println("end")
 }
 
-private fun runtime_is_blank(out: string_buffer) {
+private fun runtime_is_blank(out: code_writer) {
     out.println("local .rt.is_blank c")
     out.println("eq space c 32")
     out.println("eq tab c 9")

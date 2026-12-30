@@ -1,0 +1,113 @@
+import std.collections
+import std.io
+import std.text
+
+fun cpp_scalar(t: string): string {
+    if (t == "bool" || t == "float" || t == "double" || t == "int") return t
+    if (t == "char8") return "char"
+    if (t == "byte") return "std::uint8_t"
+    if (t == "int8" || t == "int16" || t == "int64" || t == "uint8" || t == "uint16" || t == "uint32" || t == "uint64") return "std::" + t + "_t"
+    if (t == "string" || t == "string_view") return "std::string"
+    return ""
+}
+
+fun cpp_result(t: string): string {
+    if (t == "void" || t == "bool" || t == "float" || t == "double" || t == "int") return t
+    if (t == "char") return "char8"
+    if (t == "signed char") return "int8"
+    if (t == "unsigned char") return "uint8"
+    if (t == "short") return "int16"
+    if (t == "unsigned short") return "uint16"
+    if (t == "unsigned int") return "uint32"
+    if (t == "long" || t == "long long") return "int64"
+    if (t == "unsigned long" || t == "unsigned long long") return "uint64"
+    if (t == "std::string" || t == "std::basic_string<char>" || t == "std::__1::basic_string<char>") return "string"
+    return ""
+}
+
+fun cpp_type(native: string, types: vector<string>): string {
+    if (types.empty()) return native
+    var result = native + "<"
+    for (var i: usize = 0; i < types.size(); i += 1) {
+        val t = cpp_scalar(types[i])
+        if (t.empty() || types[i] == "string_view") return ""
+        if (i != 0) result += ", "
+        result += t
+    }
+    return result + ">"
+}
+
+enum cpp_operation { create, function, method, index, assign, insert }
+
+class cpp_call(val kind: cpp_operation, val native: string, val owner: string, val name: string) {
+    val parameters = vector<string>()
+    private val object_types = vector<string>()
+    var function_index: usize = 0
+    var result = ""
+    var checked = false
+    var check_empty = false
+    var sequence = false
+    var ignored = false
+    var object_type = ""
+
+    fun add_parameter(t: string, native_object: string) {
+        parameters.push_back(t)
+        object_types.push_back(native_object)
+    }
+
+    fun object_parameter(index: usize): bool = !object_types[index].empty()
+
+    fun key(): string {
+        val out = code_writer(string_buffer())
+        out.print(native, ":", owner, ":", name)
+        for (param in parameters) out.print(":", param)
+        if (ignored) out.print(":discard")
+        return out.take()
+    }
+
+    val member: bool get() = kind == cpp_operation.method || kind == cpp_operation.index || kind == cpp_operation.assign
+    val stream: bool get() = kind == cpp_operation.insert
+    val constructor: bool get() = kind == cpp_operation.create
+
+    private fun argument(index: usize, query: bool): string {
+        val t = parameters[index]
+        val arg = format("a", index)
+        if (this.object_parameter(index)) {
+            val object_type = object_types[index]
+            if (query) return "std::declval<::" + object_type + "&>()"
+            return "static_cast<jvav_cpp_box<::" + object_type + ">*>(static_cast<jvav_cpp_owner*>(" + arg + "))->value"
+        }
+        val type = cpp_scalar(t)
+        if (t == "cpp.stream_endl") return "std::endl"
+        if (query) return "std::declval<" + type + ">()"
+        if (narrow_text(t)) return "std::string(" + arg + "->data, " + arg + "->size)"
+        return "static_cast<" + type + ">(" + arg + ")"
+    }
+
+    fun invocation(query: bool): string {
+        if (this.stream) return "(channel == 1 ? std::cout : (channel == 2 ? std::cerr : std::clog)) << " + this.argument(0, false)
+        if (this.member) {
+            val base = query ? "std::declval<" + native + "&>()" : "object"
+            if (kind == cpp_operation.index || kind == cpp_operation.assign) {
+                val key = this.argument(0, query)
+                val access = base + ((sequence || kind == cpp_operation.index) ? ".at(" + key + ")" : "[" + key + "]")
+                if (kind == cpp_operation.index) return access
+                return "static_cast<void>(" + access + " = " + this.argument(1, query) + ")"
+            }
+        }
+        var args = ""
+        for (var i: usize = 0; i < parameters.size(); i += 1) {
+            if (i != 0) args += ", "
+            args += this.argument(i, query)
+        }
+        if (this.constructor) {
+            if (query) return "std::declval<std::conditional_t<std::is_nothrow_destructible_v<" + native + ">, decltype(new " + native + "(" + args + ")), void>>()"
+            return "new jvav_cpp_box<" + native + ">(" + args + ")"
+        }
+        if (this.member) {
+            val base = query ? "std::declval<" + native + "&>()" : "object"
+            return base + "." + name + "(" + args + ")"
+        }
+        return "::" + native + "(" + args + ")"
+    }
+}

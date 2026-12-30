@@ -560,10 +560,14 @@ namespace mamba::detail {
                         if (attempt->kind == try_kind::optional) merge(values, *failed);
                         for (const auto& handler : attempt->handlers) {
                             auto branch = *failed;
+                            if (handler.guard) {
+                                evaluate(branch, *handler.guard);
+                                merge(*failed, branch);
+                            }
                             result.merge(evaluate(branch, handler.body));
                             merge(values, branch);
                         }
-                        if (attempt->kind == try_kind::value && std::ranges::none_of(attempt->handlers, [&](const auto& arm) { return catches_all(file.source, arm.pattern); }))
+                        if (attempt->kind == try_kind::value && std::ranges::none_of(attempt->handlers, [&](const auto& arm) { return !arm.guard && catches_all(file.source, arm.pattern); }))
                             record_exception(*failed);
                     }
                 } else if (const auto* unary = std::get_if<unary_expression>(&syntax)) {

@@ -1,6 +1,6 @@
 import std.io
 
-fun llvm_module.emit_uuid(out: string_buffer) {
+fun llvm_module.emit_uuid(out: code_writer) {
     this.declare_function("getentropy", "i32", "ptr, i64")
     out.println("@jv.hex = private constant [16 x i8] c\"0123456789abcdef\"")
     out.println("define internal ptr @jv.uuid_v4() {")

@@ -1,0 +1,7 @@
+unsafe fun copy(p: int*, q: int*) unsafe requires __writable(p, 1) && __readable(q, 1) { *p = *q }
+fun call() {
+    var a = 1
+    copy(&a, &a)
+}
+
+fun main(): int = 42

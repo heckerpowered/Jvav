@@ -1,0 +1,95 @@
+import std.collections
+import std.io
+import std.io.filesystem
+import std.system.process
+import std.text
+
+class cpp_environment(val driver: string, val files: temporary_files) {
+    val flags = vector<string>()
+    var standard = "-std=gnu++20"
+    val headers = vector<string>()
+    val catalog = cpp_catalog()
+    val adapter = code_writer(string_buffer())
+    val calls = hash_map<string, usize>()
+    val operations = vector<cpp_call>()
+    val generated = vector<source_file>()
+    var trusted = true
+    var precompiled = ""
+    var prefix = ""
+
+    private fun arguments(cmd: command): command {
+        discard cmd.arg(standard).arg("-iquote").arg(".")
+        for (flag in flags) discard cmd.arg(flag)
+        return cmd
+    }
+
+    fun prepare() {
+        val input = code_writer(string_buffer())
+        for (header in headers) input.println("#include ", header)
+        val source = input.take()
+        val listing = files.temporary()
+        val name = files.temporary(source)
+        val index = this.arguments(redirected_compiler(listing).arg(driver))
+        if (!index.arg("-x").arg("c++").arg("-Xclang").arg("-ast-list").arg("-fsyntax-only").arg(name).run().success) throw clang_error.query_failed
+        catalog.index(file.read_text(listing))
+        // Resolve only expressions that reach the binder. Keep the exact
+        // same declarations and compiler options across all queries.
+        prefix = source + cpp_prefix()
+        val header = files.temporary(prefix)
+        precompiled = files.temporary()
+        val compile = this.arguments(command(driver))
+        if (!compile.arg("-x").arg("c++-header").arg(header).arg("-o").arg(precompiled).run().success) throw clang_error.query_failed
+        adapter.println("extern \"C\" void jvav_cpp_delete(void* p) noexcept { delete static_cast<jvav_cpp_owner*>(p); }")
+        adapter.println("extern \"C\" void jvav_cpp_free_text(void* p) noexcept { delete[] static_cast<char*>(p); }")
+    }
+
+    fun resolve(expression: string): string {
+        val input = files.temporary("using __jvav_probe = jvav_cpp_result<decltype(" + expression + ")>;\n")
+        val result = files.temporary()
+        val query = this.arguments(redirected_compiler(result, true).arg(driver))
+        discard query.arg("-include-pch").arg(precompiled).arg("-Xclang").arg("-ast-dump=json").arg("-Xclang").arg("-ast-dump-filter=__jvav_probe")
+        if (!query.arg("-x").arg("c++").arg("-fsyntax-only").arg(input).run().success) return ""
+        val node = clang_reader(file.read_text(result)).parse("TypeAliasDecl")
+        return node.canonical.empty() ? node.spelling : node.canonical
+    }
+
+    fun compile(llvm: bool): string {
+        val input = files.temporary(adapter.take())
+        val output = files.temporary()
+        val compiler = this.arguments(command(driver))
+        if (llvm) discard compiler.arg("-S").arg("-emit-llvm")
+        else discard compiler.arg("-c")
+        if (!compiler.arg("-include-pch").arg(precompiled).arg("-x").arg("c++").arg(input).arg("-o").arg(output).run().success) throw clang_error.query_failed
+        return output
+    }
+}
+
+private fun cpp_prefix(): string {
+    val out = code_writer(string_buffer())
+    out.println("#include <cstdint>")
+    out.println("#include <cstddef>")
+    out.println("#include <cstring>")
+    out.println("#include <stdexcept>")
+    out.println("#include <string>")
+    out.println("#include <type_traits>")
+    out.println("#include <utility>")
+    // A reference to a class cannot become a new owner. String and
+    // scalar results always cross by value, including reference results.
+    out.println("template<class T, class U = std::remove_cvref_t<T>> using jvav_cpp_result = std::conditional_t<")
+    out.println("    std::is_class_v<U> && !std::is_same_v<U, std::string> &&")
+    out.println("    (std::is_reference_v<T> || !std::is_nothrow_destructible_v<U>), void*, U>;")
+    out.println("struct jvav_cpp_factory {};")
+    out.println("struct jvav_cpp_owner { virtual ~jvav_cpp_owner() = default; };")
+    out.println("template<class T> struct jvav_cpp_box final : jvav_cpp_owner {")
+    out.println("    T value;")
+    out.println("    template<class F> jvav_cpp_box(jvav_cpp_factory, F&& make) : value(make()) {}")
+    out.println("    template<class... Args> explicit jvav_cpp_box(Args&&... args) : value(std::forward<Args>(args)...) {}")
+    out.println("};")
+    out.println("struct jvav_cpp_text { std::size_t size; const char* data; };")
+    out.println("static void jvav_cpp_copy(void** out, std::size_t* count, const std::string& text) {")
+    out.println("    auto* data = new char[text.size()];")
+    out.println("    std::memcpy(data, text.data(), text.size());")
+    out.println("    *out = data; *count = text.size();")
+    out.println("}")
+    return out.take()
+}

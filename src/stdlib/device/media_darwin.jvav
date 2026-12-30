@@ -1,0 +1,111 @@
+// jvav:target darwin
+namespace std.device.detail
+
+import std.device
+import std.collections
+import std.format
+import std.memory
+import std.memory.buffer
+import std.text.encoding
+import std.system.desktop.detail
+
+link "CoreAudio.framework"
+link "CoreMediaIO.framework"
+link "CoreMIDI.framework"
+
+extern "C" {
+    fun IORegistryEntryCreateCFProperty(entry: uint32, key: void*, allocator: void*, options: uint32): void*
+    fun CFStringGetCString(value: void*, data: byte*, size: isize, encoding: uint32): bool
+    fun AudioObjectGetPropertyDataSize(id: uint32, key: uint32*, size: uint32, qualifier: void*, count: uint32*): int
+    fun AudioObjectGetPropertyData(id: uint32, key: uint32*, size: uint32, qualifier: void*, count: uint32*, data: void*): int
+    fun CMIOObjectGetPropertyDataSize(id: uint32, key: uint32*, size: uint32, qualifier: void*, count: uint32*): int
+    fun CMIOObjectGetPropertyData(id: uint32, key: uint32*, size: uint32, qualifier: void*, capacity: uint32, count: uint32*, data: void*): int
+    fun MIDIGetNumberOfSources(): usize
+    fun MIDIGetNumberOfDestinations(): usize
+    fun MIDIGetSource(index: usize): uint32
+    fun MIDIGetDestination(index: usize): uint32
+    fun MIDIObjectGetStringProperty(id: uint32, key: void*, value: void**): int
+}
+private fun hid_number(item: uint32, field: string_view): int {
+    val name = cf_string(field)
+    unsafe {
+        val p = IORegistryEntryCreateCFProperty(item, name.ref, null, 0)
+        if (p == null) return -1
+        val owner = cf_owner(p)
+        var result = 0
+        if (!CFNumberGetValue(owner.ref, 3, &result as void*)) return -1
+        return result
+    }
+}
+fun is_controller(item: uint32): bool {
+    if (hid_number(item, "PrimaryUsagePage") != 1) return false
+    val usage = hid_number(item, "PrimaryUsage")
+    return usage == 4 || usage == 5 || usage == 8
+}
+
+private fun media_name(ref: void*): string {
+    if (ref == null) return ""
+    val name = cf_owner(ref)
+    var bytes: byte[1024] = {}
+    unsafe {
+        if (!CFStringGetCString(name.ref, &bytes[0], 1024, 0x08000100)) return ""
+        var n: usize = 0
+        while (n < 1024 && (&bytes[0])[n] != 0) n += 1
+        return decode_utf8(span<view byte>(&bytes[0], n))
+    }
+}
+
+fun midi_devices(): vector<system_device> {
+    val result = vector<system_device>()
+    val key = cf_string("displayName")
+    unsafe {
+        for (var pass = 0; pass < 2; pass += 1) {
+            val count = pass == 0 ? MIDIGetNumberOfSources() : MIDIGetNumberOfDestinations()
+            for (var i: usize = 0; i < count; i += 1) {
+                val id = pass == 0 ? MIDIGetSource(i) : MIDIGetDestination(i)
+                if (id == 0) continue
+                var name: void* = null
+                discard MIDIObjectGetStringProperty(id, key.ref, &name)
+                val prefix = pass == 0 ? "in:" : "out:"
+                result.push_back(system_device(device_kind.midi, prefix + decimal(id as int64), media_name(name), null))
+            }
+        }
+    }
+    return result
+}
+
+fun media_devices(kind: device_kind): vector<system_device> {
+    val result = vector<system_device>()
+    val camera = kind == device_kind.camera
+    // Property addresses are selector, scope and element. 'dev#', 'glob'.
+    var key: uint32[3] = { 0x64657623, 0x676c6f62, 0 }
+    var size: uint32 = 0
+    unsafe {
+        val p = &key[0]
+        val error = camera ? CMIOObjectGetPropertyDataSize(1, p, 0, null, &size) : AudioObjectGetPropertyDataSize(1, p, 0, null, &size)
+        if (error != 0 || size % 4 != 0) throw device_error.query_failed
+        if (size == 0) return result
+        val data = byte[](size as usize)
+        val storage = data.writable.data as void*
+        val limit = size
+        val status = camera ? CMIOObjectGetPropertyData(1, p, 0, null, limit, &size, storage) : AudioObjectGetPropertyData(1, p, 0, null, &size, storage)
+        if (status != 0 || size > limit) throw device_error.query_failed
+        val ids = storage as uint32*
+        for (var i: uint32 = 0; i < size / 4; i += 1) {
+            val id = ids[i]
+            key[0] = 0x73746d23 // 'stm#'
+            key[1] = kind == device_kind.audio_output ? 0x6f757470 : 0x696e7074
+            var bytes: uint32 = 0
+            val err = camera ? CMIOObjectGetPropertyDataSize(id, p, 0, null, &bytes) : AudioObjectGetPropertyDataSize(id, p, 0, null, &bytes)
+            if (err != 0 || bytes == 0) continue
+            key[0] = 0x6c6e616d // 'lnam'
+            key[1] = 0x676c6f62
+            var name: void* = null
+            bytes = 8
+            if (camera) discard CMIOObjectGetPropertyData(id, p, 0, null, 8, &bytes, &name as void*)
+            else discard AudioObjectGetPropertyData(id, p, 0, null, &bytes, &name as void*)
+            result.push_back(system_device(kind, decimal(id as int64), media_name(name), null))
+        }
+    }
+    return result
+}

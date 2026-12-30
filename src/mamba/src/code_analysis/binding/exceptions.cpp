@@ -101,13 +101,14 @@ namespace mamba::detail {
             mutable std::unordered_map<std::size_t, exception_set> caught;
             mutable std::size_t changes = 0;
 
-            bool match(std::optional<node_id> pattern, exception_set& raised) const {
+            bool match(std::optional<node_id> pattern, exception_set& raised, std::optional<node_id> saved = {}) const {
                 const auto range = exception_pattern(context, file, pattern);
                 const auto* input = pattern ? file.expression_for(*pattern) : nullptr;
                 auto* values = input && input->type == type_symbol::exception_type ? &caught[pattern->index] : nullptr;
                 return std::erase_if(raised, [&](auto value) {
                     if (!range.contains(exception_code(context, value))) return false;
                     if (values && values->insert(value).second) ++changes;
+                    if (saved && caught[saved->index].insert(value).second) ++changes;
                     return true;
                 }) != 0;
             }
@@ -338,7 +339,20 @@ namespace mamba::detail {
                         exception_set nested;
                         collect(attempt->body, nested);
                         for (const auto& handler : attempt->handlers) {
-                            if (match(handler.pattern, nested)) pending.push_back(handler.body);
+                            // A failed guard leaves its candidates for later arms.
+                            exception_set remaining;
+                            if (handler.guard) remaining = nested;
+                            bool reachable = false;
+                            handler.for_each_pattern([&](auto pattern) { reachable |= match(pattern, nested); });
+                            if (!reachable) continue;
+                            if (handler.guard) {
+                                pending.push_back(*handler.guard);
+                                const auto* test = file.expression_for(*handler.guard);
+                                const auto* known = test ? std::get_if<bool>(&test->constant) : nullptr;
+                                if (!known || !*known) nested = std::move(remaining);
+                                if (known && !*known) continue;
+                            }
+                            pending.push_back(handler.body);
                         }
                         result.insert(nested.begin(), nested.end());
                     } else if (const auto* op = std::get_if<binary_expression>(&value)) {
@@ -427,7 +441,7 @@ namespace mamba::detail {
                     if (refined) refined->blocks[id.index].handlers.clear();
                     if (dependencies && !block.handlers.empty()) dependencies->filtered = true;
                     for (const auto& handler : block.handlers) {
-                        if (!match(handler.pattern, raised)) continue;
+                        if (!match(handler.pattern, raised, handler.saved)) continue;
                         visit(handler.target);
                         if (refined) refined->blocks[id.index].handlers.push_back(handler);
                     }
@@ -457,13 +471,15 @@ namespace mamba::detail {
     }
 
     static void propagate_exceptions(compilation_context& context, std::size_t worker_count, std::vector<exception_work>& work, std::optional<std::size_t> consumer, std::span<const unsigned char> static_imports = {}, const incremental_analysis* cache = nullptr, std::optional<std::span<const symbol_id>> resumable = {}) {
-        plan_runtime_checks(context);
         const bool active = context.allocation_error || std::ranges::any_of(context.files, [](const auto& file) { return file.syntax.has_exception_syntax; });
         // An independent, non-resumable consumer has no external callers,
         // including those through erased coroutine handles. Its callees
         // retain their fixed point. Rebuild its own cycles from empty sets.
         // A changed producer can reach a callback in an otherwise unchanged file.
         if (!active || work.size() != context.files.size() || context.closure_layouts) consumer.reset();
+        // Checks live on the bound file, independently of the evaluated flows.
+        // Replan the same private call graph whose exceptions we will reseed.
+        plan_runtime_checks(context, consumer && cache ? cache->lifetime_files(consumer) : lifetime_scope{});
         work.resize(context.files.size());
         struct dependencies {
             std::vector<symbol_id> callers;

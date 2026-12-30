@@ -1,0 +1,167 @@
+import std.collections
+
+class cil_body(val metadata: cli_metadata, val method: vm_method) {
+    val out = vm_bytes()
+    val branches = vm_branches(out)
+    mut var max_stack: usize = 8
+
+    fun operand(op: usize, value: usize) {
+        out.u8(op)
+        out.u32(value)
+    }
+
+    fun extended(op: usize) {
+        out.u8(0xfe)
+        out.u8(op)
+    }
+
+    fun number(t: string, value: usize) {
+        if (t == "float") this.operand(0x22, value)
+        else if (t == "double" || vm_wide(t)) {
+            out.u8(t == "double" ? 0x23 : 0x21)
+            out.u64(value)
+        } else if (value as int >= -1 && value as int <= 8) out.u8(((value as int) + 0x16) as usize)
+        else this.operand(0x20, value)
+    }
+
+    private fun normalize(t: string) {
+        val width = integer_bits(t)
+        if (width == 0 || width == 32 || width == 64) return
+        if (width > 64) throw vm_error.unsupported
+        val count = ((width > 32 ? 64 : 32) - width) as usize
+        this.number("int", count)
+        out.u8(0x62)
+        this.number("int", count)
+        out.u8(vm_unsigned(t) ? 0x64 : 0x63)
+    }
+
+    private fun convert(from: string, to: string) {
+        if (floating_type(to)) {
+            if (vm_unsigned(from)) out.u8(0x76)
+            out.u8(to == "float" ? 0x6b : 0x6c)
+        } else if (floating_type(from)) {
+            if (vm_wide(to)) out.u8(vm_unsigned(to) ? 0x6e : 0x6a)
+            else out.u8(vm_unsigned(to) ? 0x6d : 0x69)
+        } else if (vm_wide(from) && !vm_wide(to)) out.u8(0x69)
+        else if (!vm_wide(from) && vm_wide(to)) out.u8(vm_unsigned(from) ? 0x6e : 0x6a)
+        this.normalize(to)
+    }
+
+    private fun compare(op: token_kind, t: string) {
+        val invert = op == token_kind.bang_equals || op == token_kind.less_equals || op == token_kind.greater_equals
+        val unordered = vm_unsigned(t) || (floating_type(t) && invert)
+        if (op == token_kind.double_equals || op == token_kind.bang_equals) this.extended(1)
+        else if (op == token_kind.less || op == token_kind.greater_equals) this.extended(unordered ? 5 : 4)
+        else this.extended(unordered ? 3 : 2)
+        if (invert) {
+            out.u8(0x16)
+            this.extended(1)
+        }
+    }
+
+    private fun divide(t: string, remainder: bool) {
+        if (vm_unsigned(t)) {
+            out.u8(remainder ? 0x5e : 0x5c)
+            return
+        }
+        // Jvav wraps MIN / -1, whereas the CLI reports overflow even for
+        // the corresponding remainder. Rewrite x / -1 as (-x) / 1.
+        val width = integer_bits(t)
+        if (width == 32 || width == 64) {
+            out.u8(0x25)
+            out.u8(0x15)
+            if (width == 64) out.u8(0x6a)
+            out.u8(0x33)
+            out.u8(width == 64 ? 4 : 3)
+            out.u8(0x26)
+            out.u8(0x65)
+            out.u8(0x17)
+            if (width == 64) out.u8(0x6a)
+        }
+        out.u8(remainder ? 0x5d : 0x5b)
+    }
+
+    private fun binary(op: token_kind, t: string) {
+        if (t == "string") {
+            val id: usize = op == token_kind.plus ? 1 : (op == token_kind.double_equals ? 2 : 3)
+            this.operand(0x28, 0x0a000000 + id)
+            return
+        }
+        if (integer_comparison(op)) {
+            this.compare(op, t)
+            return
+        }
+        if (op == token_kind.slash || op == token_kind.percent) this.divide(t, op == token_kind.percent)
+        else {
+            val opcode: usize = match (op) {
+                token_kind.plus -> 0x58
+                token_kind.minus -> 0x59
+                token_kind.star -> 0x5a
+                token_kind.ampersand -> 0x5f
+                token_kind.pipe -> 0x60
+                token_kind.hat -> 0x61
+                token_kind.shift_left -> 0x62
+                token_kind.shift_right -> vm_unsigned(t) ? 0x64 : 0x63
+                else -> 0
+            }
+            if (opcode == 0) throw vm_error.unsupported
+            out.u8(opcode)
+        }
+        this.normalize(t)
+    }
+
+    private fun step(item: vm_step) {
+        val op = item.kind
+        val n = item.index
+        val t = item.t
+        if (op == vm_op.label) branches.mark(n)
+        else if (op == vm_op.jump || op == vm_op.on_true || op == vm_op.on_false) {
+            out.u8(op == vm_op.jump ? 0x38 : (op == vm_op.on_true ? 0x3a : 0x39))
+            branches.branch(n, out.size + 4)
+        } else if (op == vm_op.ret) out.u8(0x2a)
+        else if (op == vm_op.trap) {
+            out.u8(0x14)
+            out.u8(0x7a)
+        } else if (op == vm_op.load || op == vm_op.store) {
+            val argument = n < method.arity
+            if (argument) this.extended(op == vm_op.load ? 9 : 11)
+            else this.extended(op == vm_op.load ? 12 : 14)
+            out.u16(argument ? n : n - method.arity)
+            if (argument && op == vm_op.load) this.normalize(t)
+        } else if (op == vm_op.get_static) this.operand(0x7e, 0x04000001 + n)
+        else if (op == vm_op.put_static) this.operand(0x80, 0x04000001 + n)
+        else if (op == vm_op.number) {
+            this.number(t, n)
+            this.normalize(t)
+        } else if (op == vm_op.text) this.operand(0x72, metadata.literal(item.text))
+        else if (op == vm_op.null_value) out.u8(0x14)
+        else if (op == vm_op.new_array) this.operand(0x8d, metadata.type_token(t))
+        else if (op == vm_op.length) {
+            out.u8(0x8e)
+            out.u8(0x69)
+        } else if (op == vm_op.element) {
+            this.operand(0xa3, metadata.type_token(t))
+            this.normalize(t)
+        } else if (op == vm_op.put_element) this.operand(0xa4, metadata.type_token(t))
+        else if (op == vm_op.cast_array) this.operand(0x74, metadata.type_token(t))
+        else if (op == vm_op.binary) this.binary(item.op, t)
+        else if (op == vm_op.negate) {
+            out.u8(0x65)
+            this.normalize(t)
+        } else if (op == vm_op.convert) this.convert(item.text, t)
+        else if (op == vm_op.call) {
+            val arity = metadata.module.methods[n].arity
+            if (arity >= 65535) throw vm_error.limit
+            if (arity + 1 > max_stack) max_stack = arity + 1
+            this.operand(0x28, 0x06000001 + n)
+        } else if (op == vm_op.instruction) this.bytecode(item)
+        else throw vm_error.unsupported
+    }
+
+    fun encode() {
+        if (method.raw_stack > max_stack) max_stack = method.raw_stack
+        for (var i: usize = 0; i < method.labels; i += 1) discard branches.label()
+        for (item in method.steps) this.step(item)
+        branches.resolve()
+    }
+}

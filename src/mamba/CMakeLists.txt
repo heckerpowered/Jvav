@@ -163,7 +163,7 @@ foreach(module IN ITEMS
     concurrency/named_mutex concurrency/named_mutex_posix concurrency/named_mutex_darwin concurrency/named_mutex_linux concurrency/named_mutex_linux_x86_64 concurrency/named_mutex_linux_arm64 concurrency/named_mutex_windows
     concurrency/sync concurrency/sync_scope concurrency/sync_darwin concurrency/sync_linux concurrency/sync_windows concurrency/spin_mutex
     concurrency/thread_pool concurrency/parallel concurrency/pool_posix concurrency/pool_darwin concurrency/pool_linux concurrency/pool_windows
-    concurrency/completion concurrency/thread concurrency/thread_device concurrency/thread_posix concurrency/thread_linux concurrency/thread_darwin concurrency/thread_windows
+    concurrency/completion concurrency/thread concurrency/current_thread concurrency/thread_device concurrency/thread_posix concurrency/thread_linux concurrency/thread_darwin concurrency/thread_windows
     concurrency/async concurrency/group concurrency/async_sequence concurrency/concurrent concurrency/executor concurrency/scheduler concurrency/coroutine concurrency/atomic concurrency/atomic_word concurrency/cell concurrency/shared testing/testing testing/runner vulkan/shader
     time/duration time/calendar time/instant time/timestamp time/stopwatch time/posix time/windows time/freestanding time/print.extension
     ui/ui ui/run_windows ui/run_darwin ui/windows ui/darwin
@@ -189,15 +189,20 @@ foreach(module IN ITEMS
     system/x86_64/interrupt system/aarch64/interrupt
     system/environment system/environment_posix system/environment_darwin system/environment_linux system/environment_windows
     system/arguments_posix system/arguments_windows system/android/errno system/ios/errno
-    memory/virtual memory/virtual_darwin memory/virtual_linux memory/virtual_posix
-    concurrency/condition concurrency/condition_posix concurrency/condition_windows
-    memory/virtual_windows
-    collections/ring
-    concurrency/queue
+    memory/pool memory/virtual memory/virtual_darwin memory/virtual_linux memory/virtual_posix memory/virtual_windows
+    collections/ring concurrency/queue
+    concurrency/condition concurrency/condition_posix concurrency/condition_windows concurrency/wait concurrency/waiters
     concurrency/thread_info concurrency/thread_info_darwin concurrency/thread_info_linux concurrency/thread_info_posix concurrency/thread_info_windows concurrency/thread_local
-    concurrency/wait
-    concurrency/waiters
+    io/filesystem/temporary io/filesystem/temporary_posix io/filesystem/temporary_windows io/queue
     io/filesystem/random io/filesystem/random_darwin io/filesystem/random_linux io/filesystem/random_posix io/filesystem/random_windows
+    io/filesystem/watch io/filesystem/watch_posix io/filesystem/watch_windows
+    io/filesystem/volume io/filesystem/volume_darwin io/filesystem/volume_linux io/filesystem/volume_windows
+    system/hardware/darwin system/hardware/hardware system/hardware/linux system/hardware/proc_linux system/hardware/windows
+    system/desktop/graphics system/desktop/graphics_darwin system/desktop/graphics_linux system/desktop/graphics_windows
+    system/desktop/clipboard system/desktop/clipboard_darwin system/desktop/clipboard_linux system/desktop/clipboard_windows
+    system/desktop/clock_posix system/desktop/darwin system/desktop/desktop system/desktop/linux system/desktop/windows
+    device/stream_darwin device/stream_linux device/stream_posix device/stream_windows
+    device/darwin device/device device/linux device/media_darwin device/windows
     ${windows_modules} ${system_modules} system/uefi/status
     system/windows/virtualization/real_mode system/windows/virtualization/cpu
     system/windows/virtualization/svm system/windows/virtualization/vmx

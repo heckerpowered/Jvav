@@ -1,0 +1,21 @@
+struct Leaf(val value: int)
+struct Branch(val leaf: Leaf)
+
+constexpr fun read(node: Branch?): int = node?.leaf.value ?: 0
+constexpr fun count(text: string?): int = (text?.size() ?: 0) as int
+constexpr fun select(): int {
+    val data: int[]? = {40}
+    val text: string? = "*"
+    val absent: Leaf? = null
+    if (absent?.value != null || (text?[0] ?: ' ') != '*') return 1
+    return (data?[0] ?: 0) + count("ab")
+}
+
+constexpr val answer = select()
+constexpr {
+    assert(read(null) == 0)
+    assert(read(Branch(Leaf(42))) == answer)
+    assert(count(null) == 0)
+}
+
+fun main(): int = read(Branch(Leaf(answer)))

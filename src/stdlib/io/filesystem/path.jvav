@@ -170,6 +170,8 @@ class path {
     /** Parent spelling without constructing another path. */
     val parent_text: string
 
+    /** Keep an owned spelling. A borrowed spelling is copied before this call returns. */
+    path(value: string) : this(value, root_size(value))
     path(value: string_view) : this(string(value), root_size(value))
 
     friend(std.system.environment_path) private static fun owned(value: string): path = path(value, root_size(value))
@@ -238,6 +240,11 @@ class path {
         this.parent_text = root ? value : base
     }
 
+    fun with_name(value: string): path {
+        val dot = component_dot(value)
+        if (this.name.empty()) throw path_error.invalid_component
+        return path(this.parent_text, value, dot, "")
+    }
     fun with_name(value: string_view): path {
         val dot = component_dot(value)
         if (this.name.empty()) throw path_error.invalid_component

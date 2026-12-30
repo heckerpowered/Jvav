@@ -1,0 +1,18 @@
+import cpp <numeric>
+import cpp <optional>
+import cpp <algorithm>
+
+fun checked(n: int): int {
+    if (n < 0) return 0
+    return gcd(n, 42)
+}
+
+fun main(): int {
+    try {
+        val result = optional<int>(gcd(84, 42))
+        if (!result.has_value() || checked(84) != 42) return 1
+        val n = clamp(result.value(), 0, 50)
+        result.reset()
+        return max(min(n, 100), result.value_or(1))
+    } catch { return 2 }
+}

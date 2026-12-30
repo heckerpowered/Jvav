@@ -2,6 +2,7 @@ import std.collections
 
 class annotation_use(val site: token, val name: string, val arguments: vector<expression>) {
     mut var value: expression? = null
+    mut var native_attribute = false
 }
 
 class annotation_group(val source: source_file) {
@@ -10,6 +11,7 @@ class annotation_group(val source: source_file) {
     var repeatable = false
     var primitive_marker = false
     mut var checked = false
+    mut var symbol: symbol_attributes? = null
 }
 
 private fun parser.annotation_use_site(): annotation_use {

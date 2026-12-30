@@ -4,25 +4,50 @@ import std.text
 
 // Cache by the resolved overload and the values of just its constexpr
 // parameters. Lengths delimit strings and nested aggregates without escaping.
-private fun expression.append_constant_key(out: string_buffer) {
-    discard out.print(this.result_type.size(), ":", this.result_type)
+private fun expression.append_constant_key(out: code_writer) {
+    out.print(this.result_type.size(), ":", this.result_type)
     val form = this.form
     if (form is expression_form.constant_optional) {
         val payload = form.payload
         if (payload.has_value) {
-            discard out.print("+")
+            out.print("+")
             payload!!.append_constant_key(out)
-        } else discard out.print("-")
+        } else out.print("-")
     } else if (form is expression_form.array_literal) {
-        discard out.print("[", form.elements.size(), "]")
+        out.print("[", form.elements.size(), "]")
         for (item in form.elements) item.append_constant_key(out)
-    } else if (this.binding == reference_kind.function_value) discard out.print("@", this.symbol, ".")
-    else discard out.print("=", this.constant, ".", this.text.size(), ":", this.text)
+    } else if (this.wide.has_value) out.print("w", this.wide!!.decimal(), ".")
+    else if (this.binding == reference_kind.function_value) out.print("@", this.symbol, ".")
+    else out.print("=", this.constant, ".", this.text.size(), ":", this.text)
+}
+
+// An immutable handle can still alias writable storage. Its known length
+// remains useful for bounds checks independently of its current elements.
+fun compilation.mutable_contents(value_type: string, depth: usize = 0): bool {
+    var t = value_type
+    while (optional_type(t)) t = optional_element(t)
+    while (array_type(t)) {
+        t = array_element(t)
+        while (optional_type(t)) t = optional_element(t)
+        if (numeric_type(t) || t == "bool") return true
+    }
+    val record = this.record(t)
+    if (!record.has_value || record!!.declaration.kind != record_kind.structure) return false
+    if (depth >= this.records.size()) return true
+    for (field in record!!.fields) {
+        if (field.declaration.mutable || this.mutable_contents(field.value_type, depth + 1)) return true
+    }
+    return false
 }
 
 private fun local_symbol.bind_constant(value: expression) {
     if (value.form is expression_form.array_literal || value.form is expression_form.constant_optional || value.binding == reference_kind.function_value) {
         this.immutable_initializer = value
+        this.constant_contents = true
+        return
+    }
+    if (value.anchor.kind == token_kind.string_literal && pointer_type(value.result_type)) {
+        this.constant_value = value
         return
     }
     val item = expression(value.anchor, expression_form.literal)
@@ -35,6 +60,10 @@ private fun local_symbol.bind_constant(value: expression) {
 fun binder.remember_initializer(local: local_symbol, value: expression, required: bool) {
     if (!local.writable) local.immutable_initializer = value
     if (!required) return
+    if (array_type(local.value_type) && !local.value_type.ends_with("[]")) {
+        this.report(value.anchor, "a compile-time value is required here")
+        return
+    }
     if (value.metadata.has_value) {
         local.constant_value = value
         return
@@ -44,7 +73,9 @@ fun binder.remember_initializer(local: local_symbol, value: expression, required
     val result = frame.evaluate(value)
     if (result.has_value) {
         if (result!!.result_type == local.value_type) local.bind_constant(result!!)
-    } else if (frame.budget.runtime_input && !this.fn.constant_origin.has_value) {
+    } else if (frame.budget.failed_assumption) {
+        this.report(value.anchor, "assumption failed during constant evaluation")
+    } else if (!this.fn.constant_origin.has_value && !this.probing) {
         this.report(value.anchor, "a compile-time value is required here")
     }
 }
@@ -60,8 +91,8 @@ fun binder.specialize_constants(index: usize, args: vector<expression>): usize? 
     val inputs = constant_frame(this.program, constant_budget(), true)
     inputs.caller = this.symbol
     val values = constant_frame(this.program, inputs.budget, true)
-    val key = string_buffer()
-    discard key.print(".constant.", index, ".")
+    val key = code_writer(string_buffer())
+    key.print(".constant.", index, ".")
     var complete = true
     for (var i: usize = 0; i < fn.parameters.size(); i += 1) {
         val pos = order.indices[i]

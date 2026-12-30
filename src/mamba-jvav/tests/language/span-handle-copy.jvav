@@ -1,0 +1,25 @@
+import std.memory
+
+class Elements<T> {
+    val items: span<view T>
+    Elements(data: T*, count: usize) {
+        unsafe { this.items = span<view T>(data, count) }
+    }
+}
+
+fun first(box: Elements<int*>): int* = box.items[0]
+fun data(box: Elements<int*>): int* view* = box.items.data
+
+unsafe fun extract(values: int**): int {
+    val box = Elements<int*>(values, 1)
+    unsafe {
+        if (first(box) != *data(box)) return 1
+        return *first(box)
+    }
+}
+
+fun main(): int {
+    var x = 42
+    var pointers: int*[1] = {&x}
+    unsafe { return extract(&pointers[0]) }
+}

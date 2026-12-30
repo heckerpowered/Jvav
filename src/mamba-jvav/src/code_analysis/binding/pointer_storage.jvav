@@ -1,0 +1,123 @@
+import std.collections
+import std.text
+
+// Use byte offsets so a cast through void* never changes the available
+// storage. A one-past pointer is valid for arithmetic, but not for a load.
+class pointer_region(val bytes: usize, val offset: int64, val alignment: usize, val owner: usize? = null, val address: usize? = null, val exact: bool = true) {
+    fun shift(elements: int64, size: usize): pointer_region? {
+        if (size == 0 || (size > 1 && (elements > int64.max_value / (size as int64) || elements < int64.min_value / (size as int64)))) return null
+        val delta = elements * (size as int64)
+        if ((delta > 0 && offset > int64.max_value - delta) || (delta < 0 && offset < int64.min_value - delta)) return null
+        return pointer_region(bytes, offset + delta, alignment, owner, address, exact)
+    }
+
+    fun covers(elements: usize, size: usize): bool {
+        if (address.has_value || offset < 0 || (offset as usize) > bytes || size == 0) return false
+        return elements <= (bytes - (offset as usize)) / size
+    }
+
+    fun aligned_to(required: usize): bool {
+        if (required <= 1) return true
+        if (address.has_value) return (address!! + (offset as usize)) % required == 0
+        return alignment >= required && (offset as usize) % required == 0
+    }
+}
+
+private fun binder.addressed_storage(operand: expression): pointer_region? {
+    val layout = this.program.layout(operand.result_type)
+    val form = operand.form
+    if (form is expression_form.unary && operand.anchor.kind == token_kind.star) return this.pointer_storage(form.operand)
+    if (form is expression_form.subscript) {
+        val t = form.receiver.result_type
+        val index = this.index_range(form.index)
+        if (pointer_type(t)) {
+            val region = this.pointer_storage(form.receiver)
+            if (region.has_value && index.has_value && index!!.low == index!!.high) return region!!.shift(index!!.low, layout.bytes)
+            return null
+        }
+        if (array_type(t)) {
+            var count: usize? = null
+            if (!t.ends_with("[]")) count = array_extent(t)
+            else if (form.receiver.binding == reference_kind.local) count = this.symbol.locals[form.receiver.symbol].element_count
+            if (count.has_value && index.has_value && index!!.low == index!!.high) {
+                return pointer_region(count!! * layout.bytes, 0, layout.alignment, this.root_slot(form.receiver)).shift(index!!.low, layout.bytes)
+            }
+        }
+    }
+    // A checked span or dynamic array index witnesses at least one
+    // element. Its tail can be longer when the total length is unknown.
+    val element = form is expression_form.subscript
+    return pointer_region(layout.bytes, 0, layout.alignment, this.root_slot(operand), exact: !element)
+}
+
+fun binder.pointer_storage(node: expression): pointer_region? {
+    if (node.lowered.has_value) return this.pointer_storage(node.lowered!!)
+    if (node.result_type == "null" || node.converted_from == "null") return pointer_region(0, 0, 1, null, 0)
+    if (node.binding == reference_kind.local) {
+        val local = this.symbol.locals[this.access_slot(node.symbol)]
+        if (local.revision != node.local_revision || (local.writable && this.loop_depth > local.declaration_loop_depth)) return null
+        return local.storage
+    }
+    if ((node.anchor.kind == token_kind.string_literal || node.folded) && pointer_type(node.result_type)) {
+        val element = pointed_type(node.result_type)
+        val size = this.program.layout(element).bytes
+        var length = node.text.size()
+        if (size == 2 || size == 4) length = decode_units(node.text, size == 2 ? "string16" : "string32").units.size()
+        return pointer_region((length + 1) * size, 0, size)
+    }
+    val form = node.form
+    if (form is expression_form.unary) {
+        if (node.anchor.kind == token_kind.ampersand) return this.addressed_storage(form.operand)
+        if (node.anchor.kind == token_kind.star) {
+            val slot = this.addressed_pointer(form.operand)
+            if (slot.has_value) return this.symbol.locals[slot!!].storage
+        }
+        if (node.anchor.kind == token_kind.unsafe_keyword) return this.pointer_storage(form.operand)
+    }
+    if (form is expression_form.unwrap) return this.pointer_storage(form.operand)
+    if (form is expression_form.conversion) {
+        if (!integer_type(form.input.result_type)) return this.pointer_storage(form.input)
+        if (form.input.fold_constant()) return pointer_region(0, 0, 1, null, form.input.constant)
+    }
+    if (form is expression_form.binary && pointer_type(form.left.result_type) && integer_type(form.right.result_type)) {
+        val lhs = this.pointer_storage(form.left)
+        val amount = this.index_range(form.right)
+        if (lhs.has_value && amount.has_value && amount!!.low == amount!!.high) {
+            val delta = node.anchor.kind == token_kind.minus ? -amount!!.low : amount!!.low
+            return lhs!!.shift(delta, this.program.layout(pointed_type(form.left.result_type)).bytes)
+        }
+    }
+    return null
+}
+
+fun binder.addressed_pointer(node: expression): usize? {
+    val address = this.pointer_storage(node)
+    if (!address.has_value || address!!.offset != 0 || !address!!.owner.has_value) return null
+    val slot = address!!.owner!!
+    if (!pointer_type(this.symbol.locals[slot].value_type)) return null
+    return slot
+}
+
+fun binder.check_pointer_offset(input: expression, index: expression, subtract: bool) {
+    if (this.inactive || this.probing) return
+    val size = this.program.layout(pointed_type(input.result_type)).bytes
+    val storage = this.pointer_storage(input)
+    if (storage.has_value) {
+        val region = storage!!
+        if (region.address.has_value && region.address!! == 0) {
+            this.report(input.anchor, "null pointer or address outside the accessible range")
+            return
+        }
+        val range = this.index_range(index)
+        if (!region.address.has_value && range.has_value) {
+            val start = region.shift(subtract ? -range!!.high : range!!.low, size)
+            val end = region.shift(subtract ? -range!!.low : range!!.high, size)
+            if (start.has_value && end.has_value && start!!.covers(0, size) && end!!.covers(0, size)) return
+            if (region.exact && range!!.low == range!!.high) {
+                this.report(index.anchor, "null pointer or address outside the accessible range")
+                return
+            }
+        }
+    }
+    if (this.unsafe_depth == 0) this.report(input.anchor, "cannot prove that the pointer remains within the accessible range")
+}

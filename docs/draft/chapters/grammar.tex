@@ -29,7 +29,7 @@ fieldParam = name typeClause
 visibility = "public" | "private"
 function   = { specifier | "view" | "mut" } ( header | opHeader )
              [ constraint ] { contract } definition
-definition = block | "=" ( expression | "default" )
+definition = block | "try" block { handler } | "=" ( expression | "default" )
 specifier  = inlining | "pure" | "noexcept" | "constexpr" | "consteval"
            | "noalloc" | "isolated" | "noreturn" | "nodiscard" | "unsafe"
            | "constant_time" | "naked" | "async"
@@ -127,8 +127,12 @@ transfer   = "break" [ expression ] | "continue" | "throw" expression
            | "return" [ [ "ref" ] expression ]
 instructionStatement = name "(" [ targetOperands ] ")"
 handler    = catchHead block
-catchHead  = "catch" [ "(" ( name [ ":" path ] | path "." name ) ")" ]
-selection  = "if" [ "constexpr" ] expression body [ [ ";" ] "else" body ]
+catchHead  = "catch" [ "(" caught ")" ] [ "if" expression ]
+caught     = name [ ":" path ] | path "." name { "," path "." name }
+condition  = "(" ( "val" name | "val" path "(" name { "," name } ")" )
+             "=" expression ")"
+selection  = "if" ( [ "constexpr" ] expression | condition ) body
+             [ [ ";" ] "else" body ]
            | matchHead "{" arm { arm } "}"
 matchHead  = "match" [ "(" expression ")" ]
 labels     = ( alternatives | unpack ) [ "if" expression ] | "else"
@@ -142,10 +146,14 @@ valueArm   = labels "->" branch
 branch     = expression | valueBlock
 \end{lstlisting}
 
+\clausebreak
 \begin{lstlisting}[basicstyle=\ttfamily\fontsize{10}{12}\selectfont\color{ink}]
-iteration  = "while" expression body
+iteration  = "while" ( expression | condition ) body
            | "for" [ "constexpr" ] "(" bindItem "in" iterationSource ")" body
+           | "for" [ "constexpr" ] "match" "(" labels "in"
+                   iterationSource ")" body
            | "for" "await" "(" bindItem "in" expression ")" body
+           | "for" "await" "match" "(" labels "in" expression ")" body
            | "do" statement "while" expression
            | "for" "(" statement ";" expression ";"
                    [ "discard" ] expression ")" body
@@ -156,7 +164,7 @@ iterationSource = expression [ ( ".." | "..<" ) expression ]
 
 \pnum Statement boundaries follow \clause{lex.syntax}. A semicolon alone denotes an empty \code{body}. Both semicolons in a three-part \code{for} header are required (\clause{stmt.iteration}).
 
-\pnum The contextual name \code{match} precedes an opening brace, optionally with a parenthesized subject whose closing parenthesis is on the same line as the brace. A match at the start of a statement takes the statement form. In expression position it takes the form \code{valueMatch}. Arm boundaries follow the statement separator rules. An \code{else ->} introduces the final arm and takes precedence over the following rule.
+\pnum Immediately after \code{for}, \code{for await} or \code{for constexpr}, the contextual name \code{match} introduces a loop that matches each element (\clause{stmt.iteration}). In a \code{matchHead}, \code{match} precedes an opening brace, optionally with a parenthesized subject whose closing parenthesis is on the same line as the brace. A match at the start of a statement takes the statement form. In expression position it takes the form \code{valueMatch}. Arm boundaries follow the statement separator rules. An \code{else ->} introduces the final arm and takes precedence over the following rule.
 
 \pnum An \code{else} binds to the nearest unmatched \code{if} (\clause{stmt.selection}). At most one semicolon may precede \code{else}, including one denoting an empty branch.
 \end{draftclause}
@@ -288,9 +296,9 @@ product     = conversion { ( "*" | "/" | "%" ) conversion }
 conversion  = unary { "as" [ "?" ] type }
 unary       = ( unaryOp | "&" | "move" | "unsafe" | "await" ) unary | postfix
             | "try" [ "?" | "!" ] unary
-            | "try" valueBlock valueHandler { valueHandler }
+            | "try" ( unary | valueBlock ) valueHandler { valueHandler }
 valueBlock  = "{" { statement | localBind | ";" } [ expression ] [ ";" ] "}"
-valueHandler = catchHead valueBlock
+valueHandler = catchHead branch
 postfix     = primary { [ "?" ] "[" indices "]" | "!" "!" | "++" | "--"
                       | callSuffix | "?" "." callSuffix
                       | [ "?" ] "." name [ [ templateArgs ] callSuffix ] }
@@ -298,7 +306,7 @@ indices     = expression { "," expression }
             | expression ( ".." | "..<" ) expression
 callSuffix  = "(" [ arguments ] ")" [ trailingBlock ] | trailingBlock
 trailingBlock = closure | block
-primary     = valueMatch | "if" expression branch "else" branch
+primary     = valueMatch | "if" ( expression | condition ) branch "else" branch
             | "do" valueBlock | iteration | transfer
             | "requires" requirements | path templateArgs
             | literal | query "(" ( type | expression ) ")"

@@ -1,0 +1,10 @@
+using op = (int) -> int
+struct Holder(val f: op)
+fun inc(x: int): int = x + 1
+fun take(h: Holder): op = h.f
+fun apply(f: op, x: int): int = f(x)
+fun main(): int {
+    val h = Holder(inc)
+    val x = take(h)
+    return apply(x, 40) + apply(h.f, 0)
+}

@@ -8,16 +8,26 @@ fun machine_function.unwrap(value: string, t: string, boxed: bool = true): strin
     this.raise_code(format(library_error_code("empty_optional")!!))
     this.begin(present)
     if (!boxed) return value
-    return this.op("load", format(value, " 0 ", storage_bytes(t) * 8))
+    // .rt.box always stores one machine word. Wide integers are passed
+    // by address and the word contains their backing storage pointer.
+    if (integer_bits(t) > 64) return this.op("load", value)
+    return this.op("load", format(value, " 0 ", this.program.slot_bytes(t) * 8))
 }
 
 // A null pointer needs no backing storage. Even an incompatible pointee type
 // succeeds for that address and produces a present optional containing null.
-fun machine_function.checked_null_pointer(value: string, t: string): string {
+fun machine_function.checked_pointer(value: string, t: string, node: expression): string {
     val present = this.label()
     val done = this.label()
     val result = this.op("move", "0")
-    this.branch(this.op("eq", value + " 0"), present, done)
+    var valid = this.op("eq", value + " 0")
+    if (node.constant > 1 && node.extent.has_value && node.extent!!.remaining.has_value) {
+        val enough = this.op("uge", format("s", node.extent!!.remaining!!, " ", node.constant))
+        val mask = this.program.layout(pointed_type(optional_element(t))).alignment - 1
+        val aligned = this.op("eq", this.op("and", format(value, " ", mask)) + " 0")
+        valid = this.op("or", valid + " " + this.op("and", enough + " " + aligned))
+    }
+    this.branch(valid, present, done)
     this.begin(present)
     val some = this.convert(value, optional_element(t), t)
     this.out.println("move ", result, " ", some)

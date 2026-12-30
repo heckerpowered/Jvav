@@ -109,7 +109,7 @@ fun binder.deduce_record(node: expression, name: string, args: vector<expression
     return this.program.instantiate_record(this.fn.source, node.anchor, name, match_args.values)
 }
 
-fun deduction.hint(program: compilation, pattern: type_syntax): string {
+fun deduction.hint(program: mut compilation, pattern: type_syntax): string {
     val source = this.header.stream.source
     var t = pattern.substitution
     if (pattern.function_result.has_value) {
@@ -122,7 +122,7 @@ fun deduction.hint(program: compilation, pattern: type_syntax): string {
         val output = this.hint(program, pattern.function_result!!)
         val receiver = pattern.receiver_type.has_value ? this.hint(program, pattern.receiver_type!!) : ""
         if (pattern.receiver_type.has_value && receiver.empty()) return ""
-        t = program.intern_signature(callable_signature(inputs, output, receiver, pattern.native))
+        t = program.intern_signature(callable_signature(inputs, output, receiver, pattern.native, pattern.system_abi))
     } else if (t.empty()) {
         val name = (pattern.inferred ? "$" : "") + string(pattern.name.text(source.text))
         for (var i: usize = 0; i < this.header.names.size(); i += 1) {
@@ -242,4 +242,35 @@ fun binder.static_template_owner(receiver: expression, name: string, types: vect
         selected = result
     }
     return selected
+}
+fun binder.has_constructor_shape(first: usize, args: vector<expression>): bool {
+    var index: usize? = first
+    while (index.has_value) {
+        val fn = this.program.functions[index!!]
+        if (args.size() >= fn.minimum_arguments && args.size() <= fn.declaration.parameters.size() && fn.order(args).error.empty()) return true
+        index = fn.overload
+    }
+    return false
+}
+
+// An overload in a derived type does not hide a viable base overload.
+// Look at labels and arity before giving contextual arguments a type.
+fun binder.instance_method(t: string, name: string, args: vector<expression>, depth: int): usize? {
+    if (depth >= 64) return null
+    val first = this.program.find_function(this.fn.source, t + "." + name)
+    var index = first
+    while (index.has_value) {
+        val fn = this.program.functions[index!!]
+        if (!fn.declaration.is_static && fn.rank(this.program, args) >= 0) return index
+        index = fn.overload
+    }
+    if (!this.program.polymorphism) return null
+    val record = this.program.record(t)
+    if (record.has_value) {
+        for (base in record!!.parents) {
+            val inherited = this.instance_method(base, name, args, depth + 1)
+            if (inherited.has_value) return inherited
+        }
+    }
+    return null
 }

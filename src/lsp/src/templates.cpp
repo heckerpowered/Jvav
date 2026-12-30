@@ -887,12 +887,8 @@ namespace jvav {
         // The written callback signature belongs to the receiver's file,
         // which need not declare any of the candidate functions.
         if (is_function_pointer(receiver)) modules.insert(scope.name);
-        // A named caller can share one session across the concrete records
-        // supplied by its imports. Keep template arguments in their original
-        // provider scope. Adding the caller could resolve an otherwise unknown
-        // argument, changing which generic candidates we reject.
-        if (!scope.name.empty() && !scalar && !key.contains('<') && (is_struct_type(receiver) || is_class_type(receiver)))
-            modules.insert(scope.name);
+        const bool record = !scalar && (is_struct_type(receiver) || is_class_type(receiver));
+        const bool pointer = is_pointer(receiver);
         while (is_pointer(receiver)) receiver = pointee(receiver);
         if (is_struct_type(receiver) || is_class_type(receiver))
             modules.insert(context.files[context.declarations.native_definition(receiver).file_index].scope.name);
@@ -901,14 +897,17 @@ namespace jvav {
         // The private compiler can share the provider modules and their
         // imports across every receiver that needs this same set of sources.
         std::set<std::size_t> selected;
-        for (bool changed = true; changed;) {
-            changed = false;
-            for (std::size_t i = 0; i < files.size(); ++i) {
-                const auto& scope = context.files[i].scope;
-                if (!modules.contains(scope.name) || !selected.insert(i).second) continue;
-                for (const auto& name : scope.imports) changed |= modules.insert(name).second;
+        auto select_providers = [&] {
+            for (bool changed = true; changed;) {
+                changed = false;
+                for (std::size_t i = 0; i < files.size(); ++i) {
+                    const auto& scope = context.files[i].scope;
+                    if (!modules.contains(scope.name) || !selected.insert(i).second) continue;
+                    for (const auto& name : scope.imports) changed |= modules.insert(name).second;
+                }
             }
-        }
+        };
+        select_providers();
         // A named receiver can use the same proof during a preview when
         // every candidate and its dependencies still match the bundle.
         if (!scalar && !selected.empty() && std::ranges::all_of(selected, [&](std::size_t i) {
@@ -916,29 +915,51 @@ namespace jvav {
             })) {
             const auto& index = files[*selected.begin()].signatures;
             const auto rows = std::ranges::equal_range(index.exclusions, key, {}, &library_exclusion::receiver);
-            if (!rows.empty()) {
-                for (const auto& row : rows)
-                    if ((row.targets & index.target) && !row.function.empty()) excluded.emplace(row.function);
-                return excluded;
+            const auto target = record || pointer ? index.record_target : index.target;
+            bool covered = false;
+            for (const auto& row : rows) {
+                if (!(row.targets & target)) continue;
+                covered = true;
+                for (const auto& name : row.functions) excluded.emplace(name);
             }
+            if (covered) return excluded;
         }
+        // Only a live probe benefits from including the caller to share a
+        // session across concrete records from different imports. Template
+        // arguments must still be resolved in their original provider scope.
+        if (record && !key.contains('<') && !scope.name.empty() && modules.insert(scope.name).second) select_providers();
         // Each probe owns a compiler session for the entire import closure.
         // Keep the answers per receiver, but only one scratch session alive.
-        if (!extension_probe || probe_sources != selected) {
-            extension_probe.reset();
-            std::vector<std::string_view> sources;
-            for (const auto i : selected) sources.emplace_back(*files[i].text);
-            probe_sources = std::move(selected);
-            extension_probe = std::make_unique<mamba::extension_probe>(sources);
+        // Each receiver can specialize many generic functions. Bound the
+        // speculative registry before its instance budget can change which
+        // methods a later receiver appears to support.
+        constexpr std::size_t receiver_limit = 4;
+        if (!probe || probe->sources != selected || (probe->receivers.size() >= receiver_limit && !probe->receivers.contains(key))) {
+            probe.reset();
+            auto next = std::make_unique<member_probe>();
+            std::vector<mamba::extension_probe::source> sources;
+            sources.reserve(selected.size());
+            next->buffers.reserve(selected.size());
+            for (const auto i : selected) {
+                const auto& input = files[i];
+                const auto& syntax = context.files[i].syntax;
+                const bool indexed = input.dependency && input.index_only && !syntax.tree.nodes.empty() && !syntax.has_errors();
+                next->buffers.push_back(input.text);
+                sources.push_back({*input.text, indexed ? &syntax : nullptr});
+            }
+            next->sources = std::move(selected);
+            next->compiler = std::make_unique<mamba::extension_probe>(sources);
+            probe = std::move(next);
         }
+        probe->receivers.insert(key);
         for (const auto id : candidates) {
             const auto& name = context[id].name;
-            if (extension_probe->rejects(name, key)) excluded.insert(name);
+            if (probe->compiler->rejects(name, key)) excluded.insert(name);
         }
         return excluded;
     }
 
-    std::optional<json::array> analysis::suggest_fields(std::size_t index, std::string_view before_word, const bound_expression& literal, bool safe_context, const completion_scope* peers, bool& resolved) const {
+    std::optional<json::array> analysis::suggest_fields(std::size_t index, std::string_view before_word, const bound_expression& literal, bool safe_context, const completion_scope* peers, bool& resolved, const unbound_members* missing) const {
         const auto dot = before_word.find_last_not_of(" \r\n\t");
         if (dot == before_word.npos || before_word[dot] != '.') return {};
         const bool safe_dot = dot && before_word[dot - 1] == '?';
@@ -978,6 +999,7 @@ namespace jvav {
                 }
             }
         }
+        if (missing && type == type_symbol::error && receiver && !pack) return {};
         if (receiver && !pack && type == type_symbol::error) {
             std::optional<std::size_t> owner;
             if (const auto* id = std::get_if<symbol_id>(&receiver->target); id && id->file_index == index)
@@ -1088,9 +1110,10 @@ namespace jvav {
             argument.safe_context = safe_context;
             argument.caller = caller;
             if (safe_dot && is_optional(type)) type = element_type(type);
+            if (missing && !covers_receiver(*missing, argument)) return {};
             const auto key = member_cache_key(argument);
-            resolved = !key.type.empty() && (!peers || peers->members.contains(key));
-            return member_completions(index, argument, peers);
+            resolved = peers ? !key.type.empty() && peers->members.contains(key) : !key.type.empty() || (missing && library_receiver_type(type));
+            return member_completions(index, argument, peers, missing);
         }
         if (before_word[last] == ')' || before_word[last] == ']') return json::array{};
         return {};
@@ -1188,7 +1211,7 @@ namespace jvav {
         return candidate;
     }
 
-    std::optional<analysis::argument_list> analysis::arguments_at(std::size_t index, std::size_t byte, bool inside_initializer) const {
+    std::optional<analysis::argument_list> analysis::arguments_at(std::size_t index, std::size_t byte, bool inside_initializer, std::string_view* unresolved_name) const {
         using enum token_kind;
         const std::string_view text = *files[index].text;
         const auto& unit = context.files[index];
@@ -1410,6 +1433,10 @@ namespace jvav {
         auto& current = stack.back();
         // Look up only the active call, after discarding completed calls.
         if (!current.unresolved.empty()) {
+            if (unresolved_name) {
+                *unresolved_name = current.unresolved;
+                return {};
+            }
             const auto target = unique_importable_function(index, current.unresolved);
             if (!target) return {};
             current.list->source = context.function_source(*target);
@@ -1440,12 +1467,13 @@ namespace jvav {
         return choices;
     }
 
-    std::optional<json::value> analysis::member_preview::lookup(std::string_view text, const json::value& params) const {
+    std::optional<analysis::member_preview::request> analysis::member_preview::parse(std::string_view text, const json::value& params) {
         using enum token_kind;
-        if (members.empty() || !matches(text)) return {};
-        const auto cursor = text_before_cursor(text, params).size();
-        if (cursor <= start || cursor > text.size() - suffix) return {};
-        const auto tokens = parts(text, {start, cursor - start});
+        const auto prefix = text_before_cursor(text, params);
+        const auto last = prefix.find_last_not_of(identifier_characters);
+        if (last == prefix.npos || prefix[last] != '.') return {};
+        const auto start = prefix.find_last_of("\r\n") + 1;
+        const auto tokens = parts(text, {start, prefix.size() - start});
         auto remaining = std::span(tokens);
         if (remaining.size() >= 3 && (remaining[0].kind == val_keyword || remaining[0].kind == var_keyword) &&
             remaining[1].kind == identifier && remaining[2].kind == equals) remaining = remaining.subspan(3);
@@ -1460,10 +1488,8 @@ namespace jvav {
             else break;
         }
         if (remaining.size() == 3 && remaining.back().kind == identifier) remaining = remaining.first(2);
-        if (remaining.size() != 2 || remaining[0].kind != identifier || remaining[1].kind != dot || end_of(tokens.back().span) != cursor) return {};
-        const auto found = members.find(remaining.front().span.text(text));
-        if (found == members.end()) return {};
-        return found->second;
+        if (remaining.size() != 2 || remaining[0].kind != identifier || remaining[1].kind != dot || end_of(tokens.back().span) != prefix.size()) return {};
+        return request{text, remaining.front().span.text(text), params.at("position").at("line").to_number<std::size_t>()};
     }
 
     void analysis::signature_preview::prepare(const analysis& snapshot, std::string_view uri, std::string_view text, const json::value& change) {
@@ -1505,6 +1531,8 @@ namespace jvav {
 
     bool analysis::signature_preview::matches(std::string_view text, std::size_t cursor) const {
         if (signature.is_null() || cursor < prefix.size() || cursor > text.size() || !text.starts_with(prefix)) return false;
+        // The first argument can change which overload is selected.
+        if (cursor != prefix.size() && signature.at("signatures").as_array().size() != 1) return false;
         const auto rest = text.substr(cursor);
         return rest == suffix || (prefix.ends_with('(') && suffix.starts_with(')') && rest == std::string_view(suffix).substr(1));
     }
@@ -1553,7 +1581,7 @@ namespace jvav {
         return open && tokens[open - 1].kind == identifier ? open : 0;
     }
 
-    json::value analysis::startup_signature(const documents& inputs, const std::string& uri, std::size_t cursor, signature_preview& preview, const language_pack& language) const {
+    json::value analysis::startup_signature(const documents& inputs, const std::string& uri, std::size_t cursor, signature_preview& preview, const language_pack& language, bool loading_headers) const {
         const auto current = inputs.find(uri);
         if (current == inputs.end() || uri.starts_with("jvav-stdlib:")) return nullptr;
         const auto& source = current->second;
@@ -1590,6 +1618,7 @@ namespace jvav {
             else if (tokens[i + 1].kind != token_kind::open_parenthesis && (!qualified || tokens[i + 1].kind != token_kind::dot)) return nullptr;
         }
 
+        if (loading_headers && (!same_file || scope.name == "C" || scope.name == "cpp" || scope.name == "objc")) return nullptr;
         auto provider = same_file ? current : inputs.end();
         bool imported = same_file, ambiguous = false;
         for (auto it = inputs.begin(); it != inputs.end(); ++it) {
@@ -1601,27 +1630,29 @@ namespace jvav {
             const auto& page = file.completions;
             if (!page.target) {
                 if (!file.text()->contains(name)) continue;
-                if (!file.index->preview_names) return nullptr;
-                const auto& names = *file.index->preview_names;
-                if (std::ranges::none_of(names, [&](source_span span) { return span.text(*file.text()) == name; })) continue;
+                // A generated C extern block has no lexical export list.
+                // Bind it with the caller and let normal lookup verify the hit.
+                if (!file.index->preview_names) {
+                    if (it->first != header_uri) return nullptr;
+                } else {
+                    const auto& names = *file.index->preview_names;
+                    if (std::ranges::none_of(names, [&](source_span span) { return span.text(*file.text()) == name; })) continue;
+                }
                 if (!visible || imported) return nullptr;
                 provider = it;
                 imported = true;
                 ambiguous = false;
                 continue;
             }
-            const auto last = std::ranges::partition_point(page.names, [](const auto& entry) { return !entry.instruction; });
-            auto label = [&](const library_name& entry) { return page.labels.substr(entry.label, entry.length); };
-            auto first = std::ranges::lower_bound(page.names.begin(), last, name, {}, label);
-            for (; first != last && label(*first) == name; ++first) {
-                if (!(first->targets & page.target)) continue;
+            for (const auto& entry : page.named(name)) {
+                if (!(entry.targets & page.target)) continue;
                 if (visible && !imported) {
                     provider = inputs.end();
                     ambiguous = false;
                     imported = true;
                 }
-                const bool callable = qualified ? first->kind == 7 || first->kind == 22 : first->kind == 3;
-                if (!callable || first->primitive || (provider != inputs.end() && (provider != it || !visible || qualified))) ambiguous = true;
+                const bool callable = qualified ? entry.kind == 7 || entry.kind == 22 : entry.kind == 3;
+                if (!callable || entry.primitive || (provider != inputs.end() && (provider != it || !visible || qualified))) ambiguous = true;
                 provider = it;
             }
         }
@@ -1631,7 +1662,22 @@ namespace jvav {
         auto local = header_preview(language);
         documents files_to_bind{*current};
         if (provider != current) files_to_bind.insert(*provider);
-        local->update(files_to_bind, uri, {}, {}, {}, cursor);
+        local->update(files_to_bind, uri, {}, {}, cursor);
+        if (loading_headers) {
+            // A local declaration takes precedence over imports. Its signature
+            // must also be independent of foreign types and overloads.
+            const auto& bound = local->context;
+            if (bound.files.size() != 1) return nullptr;
+            bool conflict = false;
+            const auto fn = bound.lookup_call(bound.files.front().scope, name, conflict);
+            if (conflict || fn == bound.functions.end() || !bound.function_overloads(fn->second).empty()) return nullptr;
+            const auto& syntax = bound.function_syntax(fn->second);
+            if (!syntax.return_type || lookup_type(syntax.return_type->text(text)) == type_symbol::error ||
+                !syntax.patterns.empty() || syntax.owner.length) return nullptr;
+            for (const auto& p : syntax.parameters)
+                if (p.default_value || lookup_type(p.type.text(text)) == type_symbol::error) return nullptr;
+            return local->edited_signature(uri, text, cursor, preview);
+        }
         auto hint = local->edited_signature(uri, text, cursor, preview);
         if (!hint.is_null() || !imported) return hint;
         const auto index = static_cast<std::size_t>(std::ranges::find(local->files, uri, &file::uri) - local->files.begin());
@@ -1683,14 +1729,21 @@ namespace jvav {
             if (!id || !std::holds_alternative<function_symbol>(context[*id].value)) return nullptr;
             target = *id;
         } else if (qualified) {
-            // The receiver must already denote this exact type. A local of
-            // the same name or an unresolved value needs the normal binder.
+            // Require a binding at the unchanged receiver. A local can
+            // shadow a type with the same spelling.
             if (open < 3 || tokens[open - 3].kind != identifier || (open >= 4 && tokens[open - 4].kind == dot)) return nullptr;
-            const auto type = file->bound_type(tokens[open - 3].span);
-            if (!is_native_type(type)) return nullptr;
+            const auto receiver = tokens[open - 3].span;
+            auto type = file->bound_type(receiver);
+            const bool instance = !is_native_type(type);
+            if (instance) {
+                const auto* binding = file->name_at(receiver.offset);
+                if (!binding || binding->declaration || !binding->selections.empty() || binding->span.length != receiver.length) return nullptr;
+                type = binding_type(binding->target);
+                if (!is_native_type(type)) return nullptr;
+            }
             const auto& record = context.declarations.native_definition(type);
             const auto fn = context.functions.find(method_key(record.name, name.text(prefix)));
-            if (fn == context.functions.end() || !context.function_syntax(fn->second).is_static ||
+            if (fn == context.functions.end() || context.function_syntax(fn->second).is_static == instance ||
                 !access_scope(index, caller_at(index, name.offset)).allows(fn->second)) return nullptr;
             target = fn->second;
         } else {
@@ -1706,8 +1759,15 @@ namespace jvav {
                 needs_import = true;
             }
         }
-        if (!context.function_overloads(*target).empty() || !context.function_syntax(*target).patterns.empty() ||
-            context.files[target->file_index].function_arguments.contains(target->index)) return nullptr;
+        const auto ordinary = [&](symbol_id id) {
+            return context.function_syntax(id).patterns.empty() && !context.files[id.file_index].function_arguments.contains(id.index);
+        };
+        if (!ordinary(*target)) return nullptr;
+        // Before any arguments, the declared overload set is sufficient.
+        // Never rank it using bindings from an older call.
+        const auto overloads = context.function_overloads(*target);
+        const bool opening = open + 1 == tokens.size();
+        if (!overloads.empty() && (!qualified || hit || !opening || !std::ranges::all_of(overloads, ordinary))) return nullptr;
         argument_list list{context.function_source(*target), 0, false, name.offset};
         list.needs_import = needs_import;
         for (auto i = open + 1; i < tokens.size(); ++i) {
@@ -1721,7 +1781,7 @@ namespace jvav {
             }
         }
         auto result = signature_help(index, name.offset, list);
-        if (!result.is_null() && result.at("signatures").as_array().size() == 1) {
+        if (!result.is_null() && (opening || result.at("signatures").as_array().size() == 1)) {
             // Named arguments require the original label mapping. Only a
             // positional call can reuse the signature across argument edits.
             const bool positional = list.argument_label.empty() && list.supplied_labels.empty();

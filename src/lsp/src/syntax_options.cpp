@@ -247,7 +247,7 @@ namespace jvav {
             } else {
                 const auto* attempt = std::get_if<try_expression>(&node.value);
                 if (!attempt || attempt->handlers.size() < 2) continue;
-                const auto first = std::ranges::find_if(attempt->handlers, [](const auto& handler) { return !handler.pattern; });
+                const auto first = std::ranges::find_if(attempt->handlers, [](const auto& handler) { return !handler.pattern && !handler.guard; });
                 if (first == attempt->handlers.end() || !attempt->handlers.back().pattern) continue;
                 body = tree[first->body].span;
                 at = end_of(node.span);

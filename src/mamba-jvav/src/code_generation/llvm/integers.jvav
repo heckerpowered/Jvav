@@ -40,7 +40,7 @@ private fun llvm_function.divide_large(t: string, left: string, right: string, m
     val rem = "%residue." + loop
     this.jump(loop)
     this.begin(loop)
-    val count = this.instruction(format("phi i32 [ ", integer_bits(t), ", %", start, " ], [ ", next, ", %", loop, " ]"))
+    val count = this.instruction(format("phi i32 [ ", integer_bits(t), ", %" + start + " ], [ " + next + ", %" + loop + " ]"))
     val a = this.instruction(format("phi ", width, " [ 0, %", start, " ], [ ", quot, ", %", loop, " ]"))
     val b = this.instruction(format("phi ", width, " [ 0, %", start, " ], [ ", rem, ", %", loop, " ]"))
     this.out.println("  ", next, " = sub i32 ", count, ", 1")
@@ -51,7 +51,7 @@ private fun llvm_function.divide_large(t: string, left: string, right: string, m
     val trial = this.instruction("or " + width + " " + high + ", " + bit)
     val fits = this.instruction("icmp uge " + width + " " + trial + ", " + y)
     val diff = this.instruction("sub " + width + " " + trial + ", " + y)
-    this.out.println("  ", rem, " = select i1 ", fits, ", ", width, " ", diff, ", ", width, " ", trial)
+    this.out.println("  " + rem + " = select i1 " + fits, ", ", width, " ", diff, ", ", width, " ", trial)
     val flag = this.instruction("zext i1 " + fits + " to " + width)
     val twice = this.instruction("shl " + width + " " + a + ", 1")
     this.out.println("  ", quot, " = or ", width, " ", twice, ", ", flag)

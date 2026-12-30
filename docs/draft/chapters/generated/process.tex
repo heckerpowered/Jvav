@@ -15,6 +15,13 @@ enum process_error { invalid_argument, start_failed, wait_failed, still_running,
     kill_failed, pipe_failed, invalid_encoding, output_too_large, not_found,
     access_denied, query_failed, exit_code_unavailable }
 
+struct process_io(val read_bytes: uint64, val written_bytes: uint64)
+
+struct resource_limit(val soft: uint64, val hard: uint64)
+
+struct process_limits(val open_files: resource_limit?, val stack_bytes: resource_limit?,
+    val working_set_bytes: resource_limit?)
+
 enum redirect { inherit, pipe, null_device }
 
 class process_result {
@@ -51,13 +58,22 @@ class process {
     val stdin: process_input
     val stdout: process_reader
     val stderr: process_reader
+    static fun current(): process
+    static fun find(id: uint32): process
+    static fun processes(): vector<process>
+    static fun processes(name: string_view): vector<process>
     static fun get_current_process(): process
     static fun get_process_by_id(id: uint32): process
-    static fun processes(): vector<process>
     static fun get_processes_by_name(name: string_view): vector<process>
     view fun refresh()
     val name: string get()
     val parent_id: uint32 get()
+    val parent: process? get()
+    fun children(): vector<process>
+    val cpu_time: duration get()
+    val priority: int get()
+    val io_statistics: process_io get()
+    val limits: process_limits get()
     val start_time: timestamp get()
     val total_processor_time: duration get()
     val working_set: uint64 get()
@@ -81,6 +97,12 @@ class process {
     fun wait_async(): awaitable<process_result>
     fun wait_async(timeout: duration): awaitable<bool>
     fun kill()
+}
+
+class process_group {
+    fun spawn(settings: command): process
+    fun wait(): vector<process_result>
+    ~process_group()
 }
 \end{lstlisting}
 \Needspace{6\baselineskip}

@@ -1,0 +1,7 @@
+unsafe fun read(p: int*): int = p[1]
+fun call(): int {
+    var a = 1
+    return read(&a)
+}
+
+fun main(): int = 42

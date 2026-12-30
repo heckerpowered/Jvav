@@ -25,8 +25,14 @@ class template_header(val stream: token_stream, val start: usize, val outer: tem
     val names = vector<string>()
     var has_pack = false
     val variance = vector<int>()
+    val positions = vector<type_syntax>()
+    val shape = vector<string>()
+    val fixed = vector<string>()
+    val alternatives = vector<usize>()
+    mut var specialized = false
     val defaults = vector<type_syntax?>()
     val value_types = vector<type_syntax?>()
+    val template_arities = vector<usize>()
 
     fun replay(args: vector<string>): parser {
         val p = parser(stream)
@@ -37,7 +43,7 @@ class template_header(val stream: token_stream, val start: usize, val outer: tem
     }
 }
 
-fun parser.template_parameters(start: usize): template_header {
+fun parser.template_parameters(start: usize, function_pattern: bool = false): template_header {
     val header = template_header(this.input, start, this.bindings)
     if (!this.accept(token_kind.less)) return header
     do {
@@ -46,17 +52,35 @@ fun parser.template_parameters(start: usize): template_header {
         else if (this.next_kind() == token_kind.identifier && this.accept_word("in")) direction = -1
         header.variance.push_back(direction)
         if (header.has_pack) this.fail("a parameter pack must be last")
-        val specialized = this.kind == token_kind.true_keyword || this.kind == token_kind.false_keyword || this.kind == token_kind.number
-        val name = specialized ? this.take() : this.expect(token_kind.identifier, "expected a template parameter")
-        header.names.push_back(string(name.text(this.input.source.text)))
-        // Pointer specializations infer the pointee from the matching parameter.
-        while (this.accept(token_kind.star)) {}
+        val negative = this.accept(token_kind.minus)
+        if (negative && this.kind != token_kind.number && this.kind != token_kind.floating_number) this.fail("expected a numeric template argument")
+        val literal = this.kind == token_kind.true_keyword || this.kind == token_kind.false_keyword || this.kind == token_kind.number ||
+            this.kind == token_kind.floating_number || this.kind == token_kind.string_literal || this.kind == token_kind.character_literal
+        val signature = function_pattern && this.kind == token_kind.identifier && this.next_kind() == token_kind.less &&
+            this.input.tokens[this.cursor + 2].text(this.input.source.text) == "class"
+        val position = literal || signature ? type_syntax(this.take()) : this.parse_type("expected a template parameter")
+        val name = position.name
+        var key = string(name.text(this.input.source.text))
+        if (negative) { position.prefix = "-"; key = "-" + key }
+        if (!position.projection.empty()) key = position.substitution
+        if (!position.arguments.empty() || position.width.has_value || position.function_result.has_value) {
+            if (!function_pattern) this.fail("expected a template parameter or a simple specialization pattern")
+            // Concrete applications must never substitute the bare template
+            // name when the selected declaration is parsed a second time.
+            val span = this.consumed_span(name.span.offset)
+            key = string(this.input.source.text.slice(span.offset, span.offset + span.length))
+        }
+        if (position.optional) { position.suffix += "?"; position.optional = false }
+        header.names.push_back(key)
+        header.positions.push_back(position)
         var t: type_syntax? = null
-        if (this.accept(token_kind.less)) {
+        header.template_arities.push_back(0)
+        if (signature) {
+            discard this.take()
             val nested_names = vector<string>()
             do {
-                if (this.word("_")) this.fail("expected a template parameter kind")
-                discard this.expect(token_kind.identifier, "expected a template parameter kind")
+                header.template_arities[header.names.size() - 1] += 1
+                if (!this.accept_word("class")) this.fail("expected a template parameter kind")
                 if (this.kind == token_kind.identifier) {
                     val nested = string(this.current.text(this.input.source.text))
                     for (earlier in nested_names) if (earlier == nested) this.fail("duplicate type parameter name in template signature")
@@ -64,20 +88,15 @@ fun parser.template_parameters(start: usize): template_header {
                     discard this.take()
                 }
             } while (this.accept(token_kind.comma))
-            if (this.accept(token_kind.shift_right)) {
-                header.value_types.push_back(null)
-                header.defaults.push_back(null)
-                return header
-            }
-            discard this.expect(token_kind.greater, "expected '>' after template parameter kind")
+            this.close_angle("expected '>' after template parameter kind")
         }
-        if (this.accept(token_kind.colon)) t = this.parse_type("expected a template value type")
-        header.has_pack = this.accept(token_kind.ellipsis)
+        if (!this.closing_angle && this.accept(token_kind.colon)) t = this.parse_type("expected a template value type")
+        header.has_pack = !this.closing_angle && this.accept(token_kind.ellipsis)
         header.value_types.push_back(t)
         var fallback: type_syntax? = null
-        if (this.accept(token_kind.equals)) fallback = this.parse_type("expected a default template argument")
+        if (!this.closing_angle && this.accept(token_kind.equals)) fallback = this.parse_type("expected a default template argument")
         header.defaults.push_back(fallback)
-    } while (this.accept(token_kind.comma))
+    } while (!this.closing_angle && this.accept(token_kind.comma))
     this.close_angle("expected '>' after template parameters")
     return header
 }

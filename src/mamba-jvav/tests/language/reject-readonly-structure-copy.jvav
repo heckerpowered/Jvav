@@ -1,0 +1,3 @@
+struct Point(var x: int)
+fun translate(p: Point) { val q = p; q.x += 1 }
+fun main(): int = 42

@@ -69,7 +69,10 @@ fun compilation.stores_view(t: string, depth: int = 0): bool {
     return false
 }
 
-fun type_syntax.readonly_elements(): bool = !this.arguments.empty() && this.arguments[0].read_only
+// In span<view T*> the pointed-to T is read-only. The pointer stored in
+// the span is writable unless the qualifier follows the final star.
+fun type_syntax.readonly_element(): bool = this.suffix.ends_with("*") ? this.fixed_pointer : this.read_only
+fun type_syntax.readonly_elements(): bool = !this.arguments.empty() && this.arguments[0].readonly_element()
 
 fun binder.view_sources(node: expression): view_source? {
     val form = node.form
@@ -113,7 +116,7 @@ fun binder.view_sources(node: expression): view_source? {
     }
     if (form is expression_form.call) {
         val callee = form.callee.form
-        if ((node.text == "slice" || node.text == "subspan" || node.text == "text_bytes") && callee is expression_form.member) return this.view_sources(callee.receiver)
+        if ((node.text == "slice" || node.text == "code_units" || node.text == "subspan" || node.text == "text_bytes") && callee is expression_form.member) return this.view_sources(callee.receiver)
         if (node.text == "array_span" && !form.arguments.empty()) {
             val array = form.arguments[0]
             val sources = this.view_sources(array)
@@ -125,7 +128,7 @@ fun binder.view_sources(node: expression): view_source? {
         if (node.binding == reference_kind.constructor && span_pair(node.result_type) && form.arguments.size() == 2) {
             return merge_sources(this.view_sources(form.arguments[0]), this.view_sources(form.arguments[1]))
         }
-        if (node.binding == reference_kind.constructor && span_type(node.result_type) && form.arguments.size() == 2) {
+        if ((node.text == "string_range" || node.binding == reference_kind.constructor && span_type(node.result_type)) && form.arguments.size() == 2) {
             return this.address_sources(form.arguments[0])
         }
         if ((node.binding == reference_kind.constructor || node.binding == reference_kind.function_call && this.program.functions[node.symbol].declaration.constructor) &&
@@ -156,6 +159,17 @@ fun binder.view_sources(node: expression): view_source? {
     return view_source(usize.max_value, "", this.storage_writes.size(), null)
 }
 
+private fun binder.span_pointer_sources(span: expression): view_source? {
+    // The native checker does not attach the lifetime of a generic
+    // class handle to the storage reached through its span fields.
+    val access = span.form
+    if (access is expression_form.member && span.binding == reference_kind.field) {
+        val record = this.program.record(access.receiver.result_type)
+        if (record.has_value && record!!.declaration.kind == record_kind.reference && !record!!.declaration.instance.empty()) return null
+    }
+    return this.view_sources(span)
+}
+
 fun binder.address_sources(node: expression): view_source? {
     val form = node.form
     if (form is expression_form.block_value) {
@@ -165,6 +179,8 @@ fun binder.address_sources(node: expression): view_source? {
     if (form is expression_form.unary) {
         if (node.anchor.kind == token_kind.unsafe_keyword) return this.address_sources(form.operand)
         if (node.anchor.kind != token_kind.ampersand) return null
+        val element = form.operand.form
+        if (element is expression_form.subscript && span_type(element.receiver.result_type)) return this.span_pointer_sources(element.receiver)
         val slot = this.root_slot(form.operand)
         if (!slot.has_value) return null
         val source = this.symbol.locals[slot!!]
@@ -175,12 +191,13 @@ fun binder.address_sources(node: expression): view_source? {
     if (form is expression_form.unwrap) return this.address_sources(form.operand)
     if (form is expression_form.binary) return this.address_sources(form.left)
     if (form is expression_form.conditional) return merge_sources(this.address_sources(form.yes), this.address_sources(form.no))
-    if (form is expression_form.member && span_type(form.receiver.result_type)) return this.view_sources(form.receiver)
+    if (form is expression_form.member && span_type(form.receiver.result_type)) return this.span_pointer_sources(form.receiver)
+    if (form is expression_form.subscript && span_type(form.receiver.result_type)) return this.span_pointer_sources(form.receiver)
     if (node.binding == reference_kind.local) return this.symbol.locals[node.symbol].view_owner
     return null
 }
 
-fun binder.check_view_lifetime(site: token, sources: view_source?, escaping: bool) {
+fun binder.check_view_lifetime(site: token, sources: view_source?, escaping: bool, address: bool = false) {
     var current = sources
     while (current.has_value) {
         val owner = current!!
@@ -191,6 +208,10 @@ fun binder.check_view_lifetime(site: token, sources: view_source?, escaping: boo
         val storage = this.symbol.locals[owner.slot]
         val supplied = owner.slot < this.fn.parameters.size() && (borrowed_view(storage.value_type) || storage.value_type.ends_with("[]") ||
             this.fn.parameters[owner.slot].by_reference || this.fn.parameters[owner.slot].borrowed)
+        if (address && escaping && span_type(storage.value_type)) {
+            this.report(site, "the address may outlive its local storage or call-scoped borrow")
+            return
+        }
         if (!storage.in_scope || (escaping && !supplied)) {
             this.report(site, "the view may outlive its storage")
             return

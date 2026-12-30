@@ -1,0 +1,138 @@
+import std.collections
+
+// Wide integers travel by address. Their representation in a field or an
+// array is the integer itself, with the low word at the lowest address.
+private fun vm_builder.wide_storage(t: string): usize {
+    val result = this.code.local(t)
+    this.code.copy(result, this.storage(storage_bytes(t)))
+    return result
+}
+
+private fun vm_builder.wide_word(base: usize, index: usize): usize = this.read_memory(this.offset(base, 8 * index), "uint64")
+
+private fun vm_builder.store_word(base: usize, index: usize, value: usize, bits: usize) {
+    val used = bits - index * 64
+    var word = value
+    if (used < 64) word = this.binary(token_kind.ampersand, "uint64", value, this.number("uint64", (1 as usize << used) - 1))
+    this.write_memory(this.offset(base, 8 * index), word, "uint64")
+}
+
+fun vm_builder.wide_literal(t: string, words: vector<usize>): usize {
+    val bits = integer_bits(underlying(t)) as usize
+    if (bits <= 64) return this.number(t, words.empty() ? 0 : words[0])
+    val result = this.wide_storage(t)
+    for (var i: usize = 0; i < words.size() && i * 64 < bits; i += 1) {
+        this.store_word(result, i, this.number("uint64", words[i]), bits)
+    }
+    return result
+}
+
+fun vm_builder.wide_constant(t: string, n: usize): usize {
+    val bits = integer_bits(underlying(t)) as usize
+    val result = this.wide_storage(t)
+    if (n == 0) return result
+    val word = this.number("uint64", n)
+    this.store_word(result, 0, word, bits)
+    if (n == usize.max_value) {
+        for (var i: usize = 1; i * 64 < bits; i += 1) this.store_word(result, i, word, bits)
+    }
+    return result
+}
+
+private fun vm_builder.signed_word(word: usize, bits: usize): usize {
+    if (bits % 64 == 0) return word
+    val n = this.number("int", 64 - bits % 64)
+    val shifted = this.binary(token_kind.shift_left, "uint64", word, n)
+    return this.binary(token_kind.shift_right, "int64", shifted, n)
+}
+
+fun vm_builder.wide_cast(value: usize, from: string, to: string): usize {
+    if (floating_type(from) || floating_type(to)) throw vm_error.unsupported
+    val source = integer_bits(from) as usize
+    val bits = integer_bits(to) as usize
+    if (bits <= 64) return this.cast(this.wide_word(value, 0), "uint64", to)
+    val result = this.wide_storage(to)
+    var fill = this.number("uint64", 0)
+    for (var i: usize = 0; i * 64 < bits; i += 1) {
+        var word = fill
+        if (i * 64 < source) {
+            word = source <= 64 ? this.cast(value, from, "uint64") : this.wide_word(value, i)
+            if (source < bits && signed_integer(from) && (i + 1) * 64 >= source) {
+                word = this.signed_word(word, source)
+                fill = this.binary(token_kind.shift_right, "int64", word, this.number("int", 63))
+            }
+        }
+        this.store_word(result, i, word, bits)
+    }
+    return result
+}
+
+// Compare the most significant differing word. Only the high word of a
+// signed comparison is sign extended.
+private fun vm_builder.compare_wide(op: token_kind, t: string, left: usize, right: usize): usize {
+    val bits = integer_bits(t) as usize
+    val result = this.code.local("bool")
+    val done = this.code.label()
+    var i = (bits + 63) / 64
+    while (i != 0) {
+        i -= 1
+        var a = this.wide_word(left, i)
+        var b = this.wide_word(right, i)
+        val signed = signed_integer(t) && (i + 1) * 64 >= bits
+        if (signed) {
+            a = this.signed_word(a, bits)
+            b = this.signed_word(b, bits)
+        }
+        this.code.copy(result, this.binary(op, signed ? "int64" : "uint64", a, b))
+        if (i > 0) this.code.branch(this.binary(token_kind.bang_equals, "uint64", a, b), done)
+    }
+    this.code.mark(done)
+    return result
+}
+
+private fun vm_builder.digit(base: usize, i: usize): usize = this.convert(this.read_memory(this.offset(base, i * 4), "uint32"), "uint32", "uint64")
+
+// The product of two 32-bit digits plus a result digit and carry fits
+// exactly in 64 bits, even when all four operands are maximal.
+private fun vm_builder.multiply_wide(t: string, left: usize, right: usize): usize {
+    val bits = integer_bits(t) as usize
+    val result = this.wide_storage(t)
+    val digits = (bits + 31) / 32
+    for (var i: usize = 0; i < digits; i += 1) {
+        val a = this.digit(left, i)
+        var carry = this.number("uint64", 0)
+        for (var j: usize = 0; j + i < digits; j += 1) {
+            val product = this.binary(token_kind.star, "uint64", a, this.digit(right, j))
+            val partial = this.binary(token_kind.plus, "uint64", this.digit(result, i + j), carry)
+            val sum = this.binary(token_kind.plus, "uint64", product, partial)
+            this.write_memory(this.offset(result, (i + j) * 4), this.cast(sum, "uint64", "uint32"), "uint32")
+            carry = this.binary(token_kind.shift_right, "uint64", sum, this.number("int", 32))
+        }
+    }
+    val high = (bits - 1) / 64
+    if (bits % 64 != 0) this.store_word(result, high, this.wide_word(result, high), bits)
+    return result
+}
+
+fun vm_builder.wide_binary(op: token_kind, t: string, left: usize, right: usize): usize {
+    if (integer_comparison(op)) return this.compare_wide(op, t, left, right)
+    if (op == token_kind.star) return this.multiply_wide(t, left, right)
+    val arithmetic = op == token_kind.plus || op == token_kind.minus
+    if (!arithmetic && op != token_kind.hat && op != token_kind.ampersand && op != token_kind.pipe) throw vm_error.unsupported
+    val bits = integer_bits(t) as usize
+    val result = this.wide_storage(t)
+    var carry = this.number("uint64", 0)
+    val overflow = op == token_kind.plus ? token_kind.less : token_kind.greater
+    for (var i: usize = 0; i * 64 < bits; i += 1) {
+        val a = this.wide_word(left, i)
+        val b = this.wide_word(right, i)
+        val partial = this.binary(op, "uint64", a, b)
+        val word = arithmetic ? this.binary(op, "uint64", partial, carry) : partial
+        this.store_word(result, i, word, bits)
+        if (!arithmetic || (i + 1) * 64 >= bits) continue
+        val first = this.binary(overflow, "uint64", partial, a)
+        val second = this.binary(overflow, "uint64", word, partial)
+        carry = this.cast(this.binary(token_kind.pipe, "bool", first, second), "uint32", "uint64")
+    }
+    return result
+}

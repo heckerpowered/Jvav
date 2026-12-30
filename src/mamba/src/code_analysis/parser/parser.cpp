@@ -507,7 +507,7 @@ namespace mamba::detail {
             bool trailing_lambda() const {
                 return !condition_body && current.kind == open_brace && !machine_body && machine_tokens.empty() && !in_constraint && !line_break_before_current();
             }
-            parse_task parse_function(std::optional<external_declaration> external = std::nullopt, bool interface_member = false, source_span constructor_type = {});
+            parse_task parse_function(std::optional<external_declaration> external = std::nullopt, bool interface_member = false, source_span constructor_type = {}, bool generic_owner = false);
             enum class line_mode { statement, condition, parenthesized, template_argument, alias_argument, match_label };
             parser_task<token_kind> next_kind() {
                 if (!machine_tokens.empty()) co_return machine_tokens.front().kind;
@@ -640,9 +640,9 @@ namespace mamba::detail {
             parse_task parse_control_body();
 
             // Prove the complete block lies in this delivery before skipping
-            // anything. A yield changes the signature and a new declaration
-            // may be the parser's recovery point for a missing closing brace.
-            std::size_t indexed_block_tokens() const {
+            // anything. Yields and inferred returns can change the signature.
+            // A new declaration may be the recovery point for a missing brace.
+            std::size_t indexed_block_tokens(bool declared_result) const {
                 if (current.kind != open_brace) return 0;
                 return std::visit([&](const auto& chunk) -> std::size_t {
                     if (current.offset < chunk.file_offset) return 0;
@@ -653,7 +653,7 @@ namespace mamba::detail {
                     std::size_t depth = 1;
                     for (auto i = begin + 1; i < chunk.kinds.size(); ++i) {
                         const auto kind = chunk.kinds[i];
-                        if (has_lexical_error(kind) || kind == function_keyword || kind == extern_keyword) return 0;
+                        if (has_lexical_error(kind) || kind == function_keyword || kind == extern_keyword || (!declared_result && kind == return_keyword)) return 0;
                         if (kind == identifier && source.substr(chunk.file_offset + chunk.starts[i], chunk.lengths[i]) == "yield") return 0;
                         if (kind == open_brace) ++depth;
                         if (kind == close_brace && --depth == 0) {
@@ -685,6 +685,7 @@ namespace mamba::detail {
             parse_task parse_match(match_form form);
             node_id implicit_reference(source_span subject);
             parse_task parse_match_test(source_span subject);
+            parser_task<bool> parse_match_arm(match_statement& selection, source_span subject);
             void add_case_receiver(source_span subject, source_span member, match_arm& arm) {
                 unary_expression project{ dot, implicit_reference(subject), member };
                 project.case_projection = true;
@@ -695,7 +696,13 @@ namespace mamba::detail {
                 arm.bindings.push_back(add(member.offset, std::move(receiver)));
             }
 
-            parse_task parse_variant_pattern(source_span subject, match_arm& arm);
+            struct variant_pattern {
+                token keyword, first, separator, member;
+                std::vector<source_span> names;
+            };
+            parser_task<variant_pattern> parse_variant_pattern(token keyword);
+            node_id variant_test(source_span subject, match_arm& arm, const variant_pattern& pattern);
+            parse_task parse_condition_binding(token keyword, match_form form, line_mode mode);
             struct binding_pattern {
                 source_span span{};
                 source_span field{};
@@ -709,14 +716,19 @@ namespace mamba::detail {
             parse_task parse_return_value(std::size_t start);
             parse_task parse_while();
             parse_task parse_do_while();
+            struct iteration_binding {
+                source_span element;
+                const binding_pattern* fields = nullptr;
+                std::vector<token>* labels = nullptr;
+            };
             parse_task parse_for();
             token_read for_separator(message_id<0> message);
             enum class iteration_access { value, read, write, consume };
             parser_task<iteration_access> iteration_prefix(bool callback);
-            parse_task parse_iteration(source_span keyword, source_span element, const binding_pattern* pattern, source_span await_modifier = {}, iteration_access access = iteration_access::value);
-            parse_task iterator_loop(source_span keyword, source_span element, const binding_pattern* pattern, source_span await_modifier, iteration_access access, node_id input, bool callback);
-            parse_task parse_iteration_body(source_span element, const binding_pattern* pattern);
-            parse_task parse_range_iteration(source_span keyword, source_span element, node_id first, const binding_pattern* pattern);
+            parse_task parse_iteration(source_span keyword, iteration_binding binding, bool expand, source_span await_modifier, iteration_access access);
+            parse_task iterator_loop(source_span keyword, iteration_binding binding, source_span await_modifier, iteration_access access, node_id input, bool callback);
+            parse_task parse_iteration_body(iteration_binding binding);
+            parse_task parse_range_iteration(source_span keyword, iteration_binding binding, node_id first);
             bool ends_transfer() const {
                 switch (current.kind) {
                     case close_parenthesis: case close_brace: case close_bracket:
@@ -729,7 +741,8 @@ namespace mamba::detail {
             parse_task parse_return();
             parse_task parse_yield();
             parse_task parse_throw();
-            parse_task parse_try(line_mode mode, bool statement);
+            enum class try_context { expression, statement, function_body };
+            parse_task parse_try(line_mode mode, try_context context);
             parse_task parse_value_block();
             parse_task parse_expression_statement(line_mode mode, bool in_block);
 
@@ -1546,6 +1559,7 @@ namespace mamba::detail {
                     if (attempt->kind == try_kind::optional) pending.emplace_back(step{ alternative });
                     for (auto arm = attempt->handlers.rbegin(); arm != attempt->handlers.rend(); ++arm) {
                         pending.emplace_back(arm->body);
+                        if (arm->guard) pending.emplace_back(*arm->guard);
                         pending.emplace_back(step{ alternative });
                     }
                     pending.emplace_back(attempt->body);
@@ -1954,7 +1968,7 @@ namespace mamba::detail {
                     if (starts_method() || (current.kind == mut_keyword && !mutable_reference && (co_await next_kind()) != var_keyword)) {
                         if (decl.is_union) report(msg::union_fields);
                         sibling_calls = &calls;
-                        auto method = co_await parse_function({}, modifiers.abstract);
+                        auto method = co_await parse_function({}, modifiers.abstract, {}, !decl.patterns.empty());
                         sibling_calls = nullptr;
                         if (modifiers.abstract) {
                             auto abstract = std::get<function_declaration>(output.tree.nodes[method.index].value);
@@ -2209,7 +2223,7 @@ namespace mamba::detail {
                             break;
                         }
                         sibling_calls = &calls;
-                        auto method = co_await parse_function();
+                        auto method = co_await parse_function({}, false, {}, !data.patterns.empty());
                         sibling_calls = nullptr;
                         active_patterns = data.patterns;
                         auto& fn = std::get<function_declaration>(output.tree.nodes[method.index].value);
@@ -2572,7 +2586,7 @@ namespace mamba::detail {
             co_return node_id{};
         }
 
-        parse_task parser::parse_function(std::optional<external_declaration> external, bool interface_member, source_span constructor_type) {
+        parse_task parser::parse_function(std::optional<external_declaration> external, bool interface_member, source_span constructor_type, bool generic_owner) {
             const auto start = current.offset;
             function_contracts contracts;
             if (!external && !sibling_calls && current.kind == identifier && (current.text(source) == "private" || current.text(source) == "public")) {
@@ -3024,7 +3038,8 @@ namespace mamba::detail {
                         contracts.conditions[j].failure = failure;
                 }
             }
-            if (interface_member && current.kind != open_brace && current.kind != equals) {
+            const bool try_body = current.kind == try_keyword && !constructor_type.length && !destructor && !extension_getter;
+            if (interface_member && current.kind != open_brace && current.kind != equals && !try_body) {
                 active_patterns = {};
                 function_declaration fn{
                     .name = span_of(name),
@@ -3074,7 +3089,7 @@ namespace mamba::detail {
                     external->fallback = add(fallback.offset, std::move(block));
                 }
             }
-            if (external && current.kind != open_brace && current.kind != equals) {
+            if (external && current.kind != open_brace && current.kind != equals && (!try_body || line_break_before_current())) {
                 active_patterns = {};
                 function_declaration fn{
                     .name = span_of(name),
@@ -3144,9 +3159,12 @@ namespace mamba::detail {
                 } else result = co_await parse_return_value(marker.offset);
                 body = add(marker.offset, block_statement{ { result } });
             } else {
-                const bool simple_provider = (bodies.declarations_only || bodies.completion_offset) && !external && !interface_member && !sibling_calls && return_type &&
+                // A generic owner's patterns are attached after parsing its
+                // methods. Their bodies must survive for later specialization.
+                const bool simple_provider = (bodies.declarations_only || bodies.completion_offset) && !external && !interface_member && !generic_owner && !destructor &&
+                    (bodies.declarations_only || (!sibling_calls && return_type)) &&
                     patterns.empty() && !asynchronous && evaluation == evaluation_policy::ordinary && inlining == inline_policy::none;
-                if (const auto count = simple_provider ? indexed_block_tokens() : 0) {
+                if (const auto count = simple_provider ? indexed_block_tokens(return_type.has_value()) : 0) {
                     // Keep the original definition span and token flags. The
                     // binder consumes only this provider's signature.
                     const auto opening = current.offset;
@@ -3157,7 +3175,8 @@ namespace mamba::detail {
                     if (!instruction_sets.empty()) {
                         for (const auto& parameter : parameters) local_names.push_back(parameter.name.text(source));
                     }
-                    body = co_await parse_block();
+                    if (try_body) body = co_await parse_try(line_mode::statement, try_context::function_body);
+                    else body = co_await parse_block();
                     local_names.resize(start_locals);
                 }
             }
@@ -3276,7 +3295,7 @@ namespace mamba::detail {
                 case continue_keyword: return parse_loop_jump();
                 case return_keyword: return parse_return();
                 case throw_keyword: return parse_throw();
-                case try_keyword: return parse_try(mode, true);
+                case try_keyword: return parse_try(mode, try_context::statement);
                 default: return parse_expression_statement(mode, in_block);
             }
         }
@@ -3451,8 +3470,65 @@ namespace mamba::detail {
                    std::holds_alternative<break_statement>(value) || std::holds_alternative<continue_statement>(value);
         }
 
+        // A condition binding is a one-arm match. Save the input before
+        // introducing any names, even when the source shadows a binding.
+        parse_task parser::parse_condition_binding(token keyword, match_form form, line_mode mode) {
+            const auto subject = span_of(co_await take());
+            const auto start_locals = local_names.size();
+            std::optional<variant_pattern> pattern;
+            source_span name{};
+            const auto marker = co_await take();
+            if ((co_await next_kind()) == dot) {
+                pattern = co_await parse_variant_pattern(marker);
+            } else name = span_of(co_await expect(identifier, msg::expected_variable_name));
+            co_await expect(equals, msg::expected_initializer);
+            const auto input = co_await parse_expression(assignment, line_mode::parenthesized);
+            co_await expect(close_parenthesis, msg::expected_expression_end);
+            variable_declaration saved{ val_keyword, subject, {}, input };
+            saved.match_subject = true;
+            match_statement selection{ form, add(keyword.offset, std::move(saved)), {}, {} };
+            match_arm arm{};
+            if (pattern) arm.tests.push_back(variant_test(subject, arm, *pattern));
+            else {
+                const auto reference = implicit_reference(subject);
+                const auto empty = add(name.offset, null_expression{});
+                arm.tests.push_back(add(name.offset, binary_expression{ reference, bang_equals, empty, name }));
+                unary_expression projection{ unwrap, implicit_reference(subject), name };
+                projection.case_projection = true;
+                const auto payload = add(name.offset, std::move(projection));
+                arm.bindings.push_back(add(name.offset, variable_declaration{ val_keyword, name, {}, payload }));
+                if (!instruction_sets.empty()) local_names.push_back(name.text(source));
+            }
+            if (form == match_form::statement) arm.body = co_await parse_control_body();
+            else if (current.kind == open_brace) arm.body = co_await parse_value_block();
+            else arm.body = co_await parse_expression(assignment, mode);
+            local_names.resize(start_locals);
+            selection.arms.push_back(std::move(arm));
+            if (keyword.kind == while_keyword) {
+                selection.fallback = add(previous_end, break_statement{});
+                const auto body = add(keyword.offset, std::move(selection));
+                const auto repeat = add(previous_end, literal_expression{ true });
+                co_return add(keyword.offset, while_statement{ repeat, body });
+            }
+            if (form == match_form::value) {
+                co_await expect(else_keyword, msg::expected_value_else);
+                if (current.kind == open_brace) selection.fallback = co_await parse_value_block();
+                else selection.fallback = co_await parse_expression(assignment, mode);
+            } else {
+                if (previous_kind != semicolon && current.kind == semicolon) co_await take();
+                if (current.kind == else_keyword && !((co_await next_kind()) == minus && !lookahead.empty() &&
+                    source.substr(lookahead.front().offset).starts_with("->"))) {
+                    co_await take();
+                    selection.fallback = co_await parse_control_body();
+                } else selection.fallback = add(previous_end, block_statement{});
+            }
+            co_return add(keyword.offset, std::move(selection));
+        }
+
         parse_task parser::parse_if(output_bindings* guard_outputs) {
             const auto keyword = co_await take();
+            if (current.kind == open_parenthesis && (co_await next_kind()) == val_keyword)
+                co_return co_await parse_condition_binding(keyword, match_form::statement, line_mode::statement);
             std::optional<node_id> constant_begin;
             if (current.kind == constexpr_keyword) {
                 constant_begin = node_id{ output.tree.nodes.size() };
@@ -3551,8 +3627,7 @@ namespace mamba::detail {
             co_return add(site.offset, binary_expression{ lower, double_ampersand, upper, span_of(delimiter) });
         }
 
-        parse_task parser::parse_variant_pattern(source_span subject, match_arm& arm) {
-            const auto keyword = co_await take();
+        parser_task<parser::variant_pattern> parser::parse_variant_pattern(token keyword) {
             const auto first = co_await expect(identifier, msg::expected_enum_name);
             auto separator = co_await expect(dot, msg::expected_member);
             auto member = co_await expect(identifier, msg::expected_enumerator);
@@ -3568,6 +3643,11 @@ namespace mamba::detail {
                 co_await take();
             }
             co_await expect(close_parenthesis, msg::expected_parameters_end);
+            co_return variant_pattern{ keyword, first, separator, member, std::move(names) };
+        }
+
+        node_id parser::variant_test(source_span subject, match_arm& arm, const variant_pattern& pattern) {
+            const auto& [keyword, first, separator, member, names] = pattern;
             const auto reference = implicit_reference(subject);
             const source_span owner{ first.offset, separator.offset - first.offset };
             const auto label = add(first.offset, qualified_name_expression{
@@ -3586,7 +3666,7 @@ namespace mamba::detail {
                 arm.bindings.push_back(add(names[i].offset, std::move(binding)));
                 if (!instruction_sets.empty()) local_names.push_back(names[i].text(source));
             }
-            co_return comparison;
+            return comparison;
         }
 
         parser_task<bool> parser::parse_pattern(binding_pattern& pattern, std::set<std::string_view>& names) {
@@ -3673,6 +3753,84 @@ namespace mamba::detail {
             co_return true;
         }
 
+        parser_task<bool> parser::parse_match_arm(match_statement& selection, source_span subject) {
+            const bool iteration = selection.form == match_form::iteration;
+            const auto locals = local_names.size();
+            const bool fallback = current.kind == else_keyword;
+            match_arm arm{};
+            std::vector<std::pair<node_id, node_id>> calls;
+            auto* enclosing_calls = sibling_calls;
+            if (fallback) {
+                co_await take();
+            } else {
+                if (current.kind == val_keyword) {
+                    if (!selection.subject) {
+                        report(msg::match_field_subject);
+                        co_return false;
+                    }
+                    if (iteration) arm.pattern = span_of(current);
+                    if ((co_await next_kind()) == identifier) {
+                        const auto marker = co_await take();
+                        const auto pattern = co_await parse_variant_pattern(marker);
+                        arm.tests.push_back(variant_test(subject, arm, pattern));
+                    } else {
+                        co_await take();
+                        if (current.kind == open_brace) report(msg::binding_braces);
+                        else if (!starts_pattern(current.kind)) {
+                            report(msg::binding_pattern);
+                            co_return false;
+                        }
+                        binding_pattern pattern;
+                        std::set<std::string_view> names;
+                        if (!(co_await parse_pattern(pattern, names))) co_return false;
+                        arm.pattern = pattern.span;
+                        append_bindings(pattern, subject, val_keyword, arm.bindings);
+                    }
+                } else {
+                    arm.tests.push_back(co_await parse_match_test(subject));
+                    while (current.kind == comma) {
+                        co_await take();
+                        arm.tests.push_back(co_await parse_match_test(subject));
+                    }
+                }
+                if (selection.subject && arm.tests.size() == 1) {
+                    const auto* test = std::get_if<binary_expression>(&output.tree[arm.tests.front()].value);
+                    if (test && test->match_label) {
+                        const auto* label = std::get_if<qualified_name_expression>(&output.tree[test->right].value);
+                        if (label && arm.bindings.empty()) add_case_receiver(subject, label->member, arm);
+                        if (label) sibling_calls = &calls;
+                    }
+                }
+                if (current.kind == if_keyword) {
+                    co_await take();
+                    arm.guard = co_await parse_expression(assignment, line_mode::match_label);
+                }
+            }
+            if (!iteration) {
+                const auto dash = co_await expect(minus, msg::match_arrow);
+                const auto tip = co_await expect(greater, msg::match_arrow);
+                if (tip.length && tip.offset != dash.offset + dash.length)
+                    report(msg::match_arrow, syntax_diagnostic::expected_token{greater, {dash.offset + dash.length, tip.offset - dash.offset - dash.length + 1}});
+            } else {
+                if (current.kind != identifier || current.text(source) != "in") report(msg::binding_in);
+                else co_await take();
+                co_await expect(close_parenthesis, msg::expected_for_end);
+            }
+            if (selection.form == match_form::statement || iteration) arm.body = co_await parse_control_body();
+            else if (current.kind == open_brace) arm.body = co_await parse_value_block();
+            else arm.body = co_await parse_expression();
+            sibling_calls = enclosing_calls;
+            for (const auto [call, argument] : calls) {
+                auto& invocation = std::get<call_expression>(output.tree.nodes[call.index].value);
+                output.tree.nodes[argument.index].value = name_expression{};
+                invocation.implicit_receiver = call_expression::receiver_candidate{ argument, instruction_kind::none };
+            }
+            local_names.resize(locals);
+            if (fallback && !iteration) selection.fallback = arm.body;
+            else selection.arms.push_back(std::move(arm));
+            co_return true;
+        }
+
         parse_task parser::parse_match(match_form form) {
             const auto keyword = co_await take();
             match_statement selection{ form, {}, {}, {} };
@@ -3695,71 +3853,7 @@ namespace mamba::detail {
                 }
                 if (selection.has_total_arm()) report(msg::match_else_last);
                 const auto start = current.offset;
-                const auto locals = local_names.size();
-                const bool fallback = current.kind == else_keyword;
-                match_arm arm{};
-                std::vector<std::pair<node_id, node_id>> calls;
-                auto* enclosing_calls = sibling_calls;
-                if (fallback) {
-                    co_await take();
-                } else {
-                    if (current.kind == val_keyword) {
-                        if (!selection.subject) {
-                            report(msg::match_field_subject);
-                            break;
-                        }
-                        if ((co_await next_kind()) == identifier) {
-                            const auto test = co_await parse_variant_pattern(subject, arm);
-                            arm.tests.push_back(test);
-                        } else {
-                            co_await take();
-                            if (current.kind == open_brace) report(msg::binding_braces);
-                            else if (!starts_pattern(current.kind)) {
-                                report(msg::binding_pattern);
-                                break;
-                            }
-                            binding_pattern pattern;
-                            std::set<std::string_view> names;
-                            if (!(co_await parse_pattern(pattern, names))) break;
-                            arm.pattern = pattern.span;
-                            append_bindings(pattern, subject, val_keyword, arm.bindings);
-                        }
-                    } else {
-                        arm.tests.push_back(co_await parse_match_test(subject));
-                        while (current.kind == comma) {
-                            co_await take();
-                            arm.tests.push_back(co_await parse_match_test(subject));
-                        }
-                    }
-                    if (selection.subject && arm.tests.size() == 1) {
-                        const auto* test = std::get_if<binary_expression>(&output.tree[arm.tests.front()].value);
-                        if (test && test->match_label) {
-                            const auto* label = std::get_if<qualified_name_expression>(&output.tree[test->right].value);
-                            if (label && arm.bindings.empty()) add_case_receiver(subject, label->member, arm);
-                            if (label) sibling_calls = &calls;
-                        }
-                    }
-                    if (current.kind == if_keyword) {
-                        co_await take();
-                        arm.guard = co_await parse_expression(assignment, line_mode::match_label);
-                    }
-                }
-                const auto dash = co_await expect(minus, msg::match_arrow);
-                const auto tip = co_await expect(greater, msg::match_arrow);
-                if (tip.length && tip.offset != dash.offset + dash.length)
-                    report(msg::match_arrow, syntax_diagnostic::expected_token{greater, {dash.offset + dash.length, tip.offset - dash.offset - dash.length + 1}});
-                if (form == match_form::statement) arm.body = co_await parse_control_body();
-                else if (current.kind == open_brace) arm.body = co_await parse_value_block();
-                else arm.body = co_await parse_expression();
-                sibling_calls = enclosing_calls;
-                for (const auto [call, argument] : calls) {
-                    auto& invocation = std::get<call_expression>(output.tree.nodes[call.index].value);
-                    output.tree.nodes[argument.index].value = name_expression{};
-                    invocation.implicit_receiver = call_expression::receiver_candidate{ argument, instruction_kind::none };
-                }
-                local_names.resize(locals);
-                if (fallback) selection.fallback = arm.body;
-                else selection.arms.push_back(std::move(arm));
+                if (!(co_await parse_match_arm(selection, subject))) break;
                 if (current.offset == start) break;
                 require_separator();
             }
@@ -3773,6 +3867,8 @@ namespace mamba::detail {
 
         parse_task parser::parse_while() {
             const auto keyword = co_await take();
+            if (current.kind == open_parenthesis && (co_await next_kind()) == val_keyword)
+                co_return co_await parse_condition_binding(keyword, match_form::statement, line_mode::statement);
             output_bindings outputs;
             const auto enclosing = std::exchange(pending_outputs, &outputs);
             const auto condition = co_await parse_expression(assignment, line_mode::condition);
@@ -3853,7 +3949,33 @@ namespace mamba::detail {
             if (expand) co_await take();
             else if (current.kind == identifier && current.text(source) == "await") await_modifier = span_of(co_await take());
             const auto start_locals = local_names.size();
-            co_await expect(open_parenthesis, msg::expected_for_header);
+            const bool matching = current.kind == identifier && current.text(source) == "match";
+            if (matching) co_await take();
+            const auto opening = co_await expect(open_parenthesis, msg::expected_for_header);
+            if (matching) {
+                // The AST is in evaluation order. Defer the arm until the
+                // source and the current element have been parsed.
+                std::vector<token> labels;
+                int depth = 0;
+                while (current.kind != end_of_file) {
+                    if (!depth && current.kind == identifier && current.text(source) == "in" &&
+                        !labels.empty() && previous_kind != dot) break;
+                    if (current.kind == open_parenthesis || current.kind == open_bracket || current.kind == open_brace) ++depth;
+                    if (current.kind == close_parenthesis || current.kind == close_bracket || current.kind == close_brace) {
+                        if (!depth) break;
+                        --depth;
+                    }
+                    labels.push_back(co_await take());
+                }
+                if (current.kind != identifier || current.text(source) != "in") {
+                    report(msg::binding_in);
+                    if (current.kind == close_parenthesis) co_await take();
+                    co_return add(keyword.offset, block_statement{});
+                }
+                const source_span hidden{ opening.offset, previous_end - opening.offset };
+                labels.push_back(co_await take());
+                co_return co_await parse_iteration(span_of(keyword), { hidden, nullptr, &labels }, expand, await_modifier, iteration_access::value);
+            }
             const auto access = expand ? iteration_access::value : co_await iteration_prefix(false);
             const bool structured = starts_pattern(current.kind) && (co_await starts_binding_list(true));
             if (structured || (current.kind == identifier && (co_await next_kind()) == identifier &&
@@ -3868,22 +3990,7 @@ namespace mamba::detail {
                 if (current.kind != identifier || current.text(source) != "in") report(msg::binding_in, syntax_diagnostic::correction::binding_in);
                 else co_await take();
                 const auto* fields = structured ? &pattern : nullptr;
-                if (expand) {
-                    if (!active_patterns.empty() && active_patterns.back().pack && current.kind == identifier &&
-                        (current.text(source) == active_patterns.back().spelling.text(source) || current.text(source) == active_parameter_pack) &&
-                        (co_await next_kind()) == close_parenthesis)
-                        co_return co_await parse_iteration(span_of(keyword), element, fields);
-                    const auto input = co_await parse_expression(assignment, line_mode::parenthesized);
-                    std::optional<node_id> limit;
-                    const bool inclusive = current.kind == range_closed;
-                    if (inclusive || current.kind == range_until) {
-                        co_await take();
-                        limit = co_await parse_expression(assignment, line_mode::parenthesized);
-                    }
-                    const auto body = co_await parse_iteration_body(element, fields);
-                    co_return add(keyword.offset, pack_iteration{ element, {}, body, input, limit, inclusive });
-                }
-                co_return co_await parse_iteration(span_of(keyword), element, fields, await_modifier, access);
+                co_return co_await parse_iteration(span_of(keyword), { element, fields }, expand, await_modifier, access);
             }
             if (expand) report(msg::constant_sequence);
             if (await_modifier.length) report(msg::async_iteration);
@@ -3901,7 +4008,27 @@ namespace mamba::detail {
             co_return add(keyword.offset, for_statement{ initializer, condition, update, body, discard_update });
         }
 
-        parse_task parser::parse_iteration_body(source_span element, const binding_pattern* pattern) {
+        parse_task parser::parse_iteration_body(iteration_binding binding) {
+            const auto element = binding.element;
+            const auto* pattern = binding.fields;
+            if (binding.labels) {
+                // The element and the match subject use distinct private
+                // spellings. Keep the subject a read-only alias.
+                const source_span subject{ element.offset, 1 };
+                variable_declaration saved{ val_keyword, subject, {}, implicit_reference(element) };
+                saved.explicit_alias = true;
+                saved.match_subject = true;
+                match_statement selection{ match_form::iteration, add(element.offset, saved), {}, {} };
+                const auto& labels = *binding.labels;
+                lookahead.push_front(current);
+                lookahead.insert(lookahead.begin(), labels.begin() + 1, labels.end());
+                current = labels.front();
+                previous_end = element.offset + 1;
+                previous_kind = open_parenthesis;
+                if (!(co_await parse_match_arm(selection, subject))) co_return add(element.offset, block_statement{});
+                selection.fallback = add(previous_end, block_statement{});
+                co_return add(element.offset, std::move(selection));
+            }
             co_await expect(close_parenthesis, msg::expected_for_end);
             const auto start_locals = local_names.size();
             block_statement visit;
@@ -3914,26 +4041,38 @@ namespace mamba::detail {
             co_return add(element.offset, std::move(visit));
         }
 
-        parse_task parser::parse_iteration(source_span keyword, source_span element, const binding_pattern* pattern, source_span await_modifier, iteration_access access) {
+        parse_task parser::parse_iteration(source_span keyword, iteration_binding binding, bool expand, source_span await_modifier, iteration_access access) {
+            const auto element = binding.element;
             const bool asynchronous = await_modifier.length != 0;
             if (!asynchronous && access == iteration_access::value && current.kind == identifier && !active_patterns.empty() && active_patterns.back().pack &&
                 (current.text(source) == active_patterns.back().spelling.text(source) || current.text(source) == active_parameter_pack) &&
                 (co_await next_kind()) == close_parenthesis) {
                 const auto pack = co_await take();
-                const auto body = co_await parse_iteration_body(element, pattern);
+                const auto body = co_await parse_iteration_body(binding);
                 co_return add(keyword.offset, pack_iteration{ element, span_of(pack), body });
             }
             const auto input = co_await parse_expression(assignment, line_mode::parenthesized);
+            if (expand) {
+                std::optional<node_id> limit;
+                const bool inclusive = current.kind == range_closed;
+                if (inclusive || current.kind == range_until) {
+                    co_await take();
+                    limit = co_await parse_expression(assignment, line_mode::parenthesized);
+                }
+                const auto body = co_await parse_iteration_body(binding);
+                co_return add(keyword.offset, pack_iteration{ element, {}, body, input, limit, inclusive });
+            }
             if (current.kind == range_until || current.kind == range_closed) {
                 if (asynchronous) report(msg::async_iteration);
                 if (access != iteration_access::value) report(msg::invalid_borrow);
-                co_return co_await parse_range_iteration(keyword, element, input, pattern);
+                co_return co_await parse_range_iteration(keyword, binding, input);
             }
 
-            co_return co_await iterator_loop(keyword, element, pattern, await_modifier, access, input, false);
+            co_return co_await iterator_loop(keyword, binding, await_modifier, access, input, false);
         }
 
-        parse_task parser::iterator_loop(source_span keyword, source_span element, const binding_pattern* pattern, source_span await_modifier, iteration_access access, node_id input, bool callback) {
+        parse_task parser::iterator_loop(source_span keyword, iteration_binding binding, source_span await_modifier, iteration_access access, node_id input, bool callback) {
+            const auto element = binding.element;
             const bool asynchronous = await_modifier.length != 0;
             // The cursor lives in its own block so nested traversals can
             // use the same private binding site.
@@ -3961,10 +4100,10 @@ namespace mamba::detail {
             const bool write = access == iteration_access::write;
             const bool read = access == iteration_access::read;
             const auto next = invoke(implicit_reference(keyword), write ? "next_mut" : read ? "next_ref" : "next");
-            variable_declaration binding{ write ? var_keyword : val_keyword, element, {}, next };
-            binding.explicit_alias = read || write;
-            const auto item = add(element.offset, binding);
-            const auto body = callback ? co_await parse_block_contents(keyword.offset) : co_await parse_iteration_body(element, pattern);
+            variable_declaration value{ write ? var_keyword : val_keyword, element, {}, next };
+            value.explicit_alias = read || write;
+            const auto item = add(element.offset, value);
+            const auto body = callback ? co_await parse_block_contents(keyword.offset) : co_await parse_iteration_body(binding);
             const auto visit = add(keyword.offset, block_statement{ { item, body } });
             const auto loop = add(keyword.offset, while_statement{ condition, visit });
             scope.statements.push_back(local);
@@ -3972,7 +4111,8 @@ namespace mamba::detail {
             co_return add(keyword.offset, std::move(scope));
         }
 
-        parse_task parser::parse_range_iteration(source_span keyword, source_span element, node_id first, const binding_pattern* pattern) {
+        parse_task parser::parse_range_iteration(source_span keyword, iteration_binding binding, node_id first) {
+            const auto element = binding.element;
             const auto counter = add(keyword.offset, variable_declaration{ var_keyword, keyword, {}, first });
             const auto delimiter = co_await take();
             const auto site = span_of(delimiter);
@@ -3994,7 +4134,7 @@ namespace mamba::detail {
 
             // The body sees only a fresh read-only copy of the counter.
             const auto item = add(element.offset, variable_declaration{ val_keyword, element, {}, implicit_reference(keyword) });
-            const auto body = co_await parse_iteration_body(element, pattern);
+            const auto body = co_await parse_iteration_body(binding);
             const auto visit = add(element.offset, block_statement{ { item, body } });
             co_return add(keyword.offset, for_statement{ initializer, condition, update, visit, false, last });
         }
@@ -4088,14 +4228,16 @@ namespace mamba::detail {
             co_return add(open.offset, control_expression{ body, control_kind::block });
         }
 
-        parse_task parser::parse_try(line_mode mode, bool statement) {
-            if (statement) {
+        parse_task parser::parse_try(line_mode mode, try_context context) {
+            if (context == try_context::statement) {
                 const auto next = co_await next_kind();
                 if (next != open_brace) co_return co_await parse_expression_statement(mode, false);
             }
             const auto keyword = co_await take();
             const auto start = keyword.offset;
-            if (current.kind != open_brace) {
+            const bool statement = context != try_context::expression;
+            try_expression attempt{ statement ? try_kind::statement : try_kind::value, {}, {} };
+            if (current.kind != open_brace && context != try_context::function_body) {
                 const auto kind = current.kind;
                 if (kind == bang || kind == question) co_await take();
                 const auto operand = co_await parse_expression(prefix, mode);
@@ -4107,18 +4249,22 @@ namespace mamba::detail {
                 nodes[inner.index].checked_prefix = true;
                 if (kind == bang || kind == question)
                     co_return add(start, try_expression{ kind == bang ? try_kind::forced : try_kind::optional, operand, {} });
-                co_return operand;
-            }
-
-            try_expression attempt{ statement ? try_kind::statement : try_kind::value, {}, {} };
-            if (statement) attempt.body = co_await parse_block();
+                if (current.kind != catch_keyword) co_return operand;
+                attempt.body = operand;
+            } else if (statement) attempt.body = co_await parse_block();
             else attempt.body = co_await parse_value_block();
+            // With no handlers a function propagates normally. Keep the
+            // prefix in the body span for source edits and template previews.
+            if (context == try_context::function_body && current.kind != catch_keyword) {
+                output.tree.nodes[attempt.body.index].span = { start, previous_end - start };
+                co_return attempt.body;
+            }
             if (current.kind != catch_keyword) report(msg::expected_catch);
             bool catch_all = false;
             while (current.kind == catch_keyword) {
                 if (catch_all) report(msg::catch_after_all);
                 catch_all = true;
-                co_await take();
+                const auto site = span_of(co_await take());
                 exception_handler handler{};
                 const auto start_locals = local_names.size();
                 if (current.kind == open_parenthesis) {
@@ -4131,32 +4277,51 @@ namespace mamba::detail {
                             type = co_await parse_path(msg::expected_variable_type, false);
                             catch_all = type->text(source) == "exception";
                         }
-                        const auto site = type.value_or(source_span{ first.offset, 0 });
-                        handler.pattern = add(site.offset, caught_value{ site });
+                        const auto type_site = type.value_or(source_span{ first.offset, 0 });
+                        handler.pattern = add(type_site.offset, caught_value{ type_site });
                         handler.binding = add(first.offset, variable_declaration{ val_keyword, span_of(first), type, *handler.pattern });
                         if (!instruction_sets.empty()) local_names.push_back(first.text(source));
                     } else {
-                        auto qualifier = span_of(first);
-                        while (current.kind == dot) {
-                            const auto separator = co_await take();
-                            const auto member = co_await expect(identifier, msg::expected_member);
-                            if (current.kind != dot) {
-                                handler.pattern = add(first.offset, qualified_name_expression{ qualifier, separator.offset, span_of(member) });
-                                break;
+                        auto head = first;
+                        for (;;) {
+                            auto qualifier = span_of(head);
+                            auto separator = co_await expect(dot, msg::expected_member);
+                            auto member = co_await expect(identifier, msg::expected_member);
+                            while (current.kind == dot) {
+                                qualifier.length = previous_end - head.offset;
+                                separator = co_await take();
+                                member = co_await expect(identifier, msg::expected_member);
                             }
-                            qualifier.length = previous_end - first.offset;
+                            const auto id = add(head.offset, qualified_name_expression{ qualifier, separator.offset, span_of(member) });
+                            if (!handler.pattern) handler.pattern = id;
+                            else handler.alternatives.push_back(id);
+                            if (current.kind != comma) break;
+                            co_await take();
+                            head = co_await expect(identifier, msg::expected_handler);
                         }
                         catch_all = false;
-                        if (!handler.pattern) report(msg::expected_handler);
                     }
                     co_await expect(close_parenthesis, msg::expected_expression_end);
                 }
+                if (current.kind == if_keyword) {
+                    co_await take();
+                    catch_all = false;
+                    if (statement) {
+                        const auto original = add(site.offset, caught_value{ {site.offset, 0} });
+                        handler.saved = add(site.offset, variable_declaration{ val_keyword, site, {}, original });
+                        handler.resume = implicit_reference(site);
+                    }
+                    handler.guard = co_await parse_expression(assignment, line_mode::condition);
+                }
                 if (statement) handler.body = co_await parse_block();
-                else handler.body = co_await parse_value_block();
+                else if (current.kind == open_brace) handler.body = co_await parse_value_block();
+                else handler.body = co_await parse_expression(assignment, mode);
                 local_names.resize(start_locals);
                 attempt.handlers.push_back(handler);
             }
-            co_return add(start, std::move(attempt));
+            const auto result = add(start, std::move(attempt));
+            if (context == try_context::function_body) co_return add(start, block_statement{ { result } });
+            co_return result;
         }
 
         parser_task<bool> parser::read_instruction(assembly_expression& code) {
@@ -4359,7 +4524,7 @@ namespace mamba::detail {
                 --unsafe_depth;
                 output.tree.nodes[left.index].unsafe_prefix = true;
             } else if (current.kind == try_keyword) {
-                left = co_await parse_try(mode, false);
+                left = co_await parse_try(mode, try_context::expression);
             } else if (co_await doubled_sign()) {
                 const auto operation = co_await take();
                 co_await take();
@@ -4564,7 +4729,9 @@ namespace mamba::detail {
                     co_return add(start, control_expression{ transfer, control_kind::transfer });
                 }
                 case if_keyword: {
-                    co_await take();
+                    const auto keyword = co_await take();
+                    if (current.kind == open_parenthesis && (co_await next_kind()) == val_keyword)
+                        co_return co_await parse_condition_binding(keyword, match_form::value, mode);
                     co_await expect(open_parenthesis, msg::expected_parameters);
                     const auto condition = co_await parse_expression(assignment, line_mode::parenthesized);
                     co_await expect(close_parenthesis, msg::expected_expression_end);
@@ -5130,7 +5297,7 @@ namespace mamba::detail {
                         const auto element = span_of(co_await take());
                         co_await expect(minus, msg::lambda_arrow);
                         co_await expect(greater, msg::lambda_arrow);
-                        const auto loop = co_await iterator_loop(span_of(brace), element, nullptr, {}, access, receiver, true);
+                        const auto loop = co_await iterator_loop(span_of(brace), { element }, {}, access, receiver, true);
                         co_return add(start, control_expression{ loop, control_kind::loop });
                     }
                 }

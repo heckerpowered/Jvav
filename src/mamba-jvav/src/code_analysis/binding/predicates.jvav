@@ -78,6 +78,56 @@ fun compilation.predicate(source: source_file, name: string): function_declarati
     return null
 }
 
+// Check dependencies on declarations, even when a particular application
+// would short-circuit. Requirements inside a probe are checked on substitution.
+class predicate_graph(val program: compilation) {
+    val visits = hash_map<string, usize>()
+
+    fun visit(fn: function_declaration, depth: usize) {
+        val key = fn.lookup_key()
+        if (visits.contains(key)) return
+        visits[key] = 1
+        val body = fn.body.form
+        if (body is statement_form.return_statement) {
+            val result = body.result
+            if (result.has_value) this.inspect(fn, result!!, depth)
+        }
+        visits[key] = 2
+    }
+
+    private fun inspect(fn: function_declaration, node: expression, depth: usize) {
+        val form = node.form
+        if (form is expression_form.binary) {
+            this.inspect(fn, form.left, depth)
+            this.inspect(fn, form.right, depth)
+        } else if (form is expression_form.unary) this.inspect(fn, form.operand, depth)
+        else if (form is expression_form.name && !node.type_arguments.empty()) {
+            val name = fn.spelling(node.anchor)
+            val dependency = program.predicate(fn.source, name)
+            if (!dependency.has_value) {
+                fn.source.report(node.anchor.span, "unknown concept " + name)
+                return
+            }
+            val key = dependency!!.lookup_key()
+            if (depth >= 64 || (visits.contains(key) && visits[key] == 1)) {
+                fn.source.report(node.anchor.span, "cyclic definition of concept " + name)
+                return
+            }
+            this.visit(dependency!!, depth + 1)
+        }
+    }
+}
+
+fun compilation.declare_predicates(input: vector<function_declaration>) {
+    val graph = predicate_graph(this)
+    for (fn in input) {
+        val previous = this.predicate(fn.source, fn.spelling(fn.name))
+        if (previous.has_value && previous!!.source.scope == fn.source.scope) fn.source.report(fn.name.span, "duplicate declaration of '" + fn.spelling(fn.name) + "'")
+        else this.predicates.push_back(fn)
+    }
+    for (fn in this.predicates) graph.visit(fn, 0)
+}
+
 // A recursive requirement that has not established a result is unsatisfied.
 // Probe diagnostics are local to the substitution being considered.
 fun compilation.check_predicate(fn: function_declaration, args: vector<string>, required: constraint_set? = null): bool {
@@ -99,15 +149,20 @@ fun compilation.check_predicate(fn: function_declaration, args: vector<string>, 
     for (var i: usize = 0; i < concrete.parameters.size(); i += 1) probe.visible.push_back(i)
     val form = concrete.body.form
     var valid = false
+    var invalid: token? = null
     val terms = constraint_set()
     if (form is statement_form.return_statement) {
         val result = form.result
         val value = result!!
-        valid = probe.bind_expression(value) == "bool" && value.fold_constant() && value.constant != 0
+        val t = probe.bind_expression(value)
+        val result_value = t == "bool" ? probe.constant_boolean(value) : -1
+        if (t != "<error>" && result_value < 0) invalid = value.anchor
+        valid = result_value == 1
         if (valid) probe.collect_terms(value, terms)
     }
     if (fn.source.diagnostics.size() != start) valid = false
     fn.source.discard_diagnostics(start)
+    if (invalid.has_value) fn.source.report(invalid!!.span, "expected a compile-time boolean constraint")
     if (valid) {
         terms.add(key)
         this.predicate_terms.push_back(terms)

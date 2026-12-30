@@ -1,0 +1,5 @@
+import std.memory
+
+fun overwrite(items: span<view int>) {
+    for (mut ref item in items) item = 3
+}

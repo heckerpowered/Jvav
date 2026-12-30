@@ -152,13 +152,14 @@ namespace mamba::detail {
     struct analysis_functions;
     void check_purity(compilation_context& context, std::span<const file_effects> files, std::span<const symbol_id> flows, incremental_analysis& cache, std::optional<std::size_t> changed);
     void finish_control_flow(compilation_context& context, const analysis_functions& functions, std::size_t worker_count, std::optional<std::size_t> changed);
+    void plan_runtime_checks(compilation_context& context, lifetime_scope scope);
     void infer_exceptions(compilation_context& context, incremental_analysis& cache, std::optional<std::size_t> changed, std::span<const symbol_id> resumable);
     void check_references(compilation_context& context, lifetime_scope scope);
     void check_borrow_requirements(compilation_context& context, const restricted_copies& restrictions, std::vector<borrow_sites>& sites, lifetime_scope scope, std::size_t worker_count = 0);
     void bind_lifetimes(compilation_context& context, const source_lookup& source, incremental_analysis& cache, std::optional<std::size_t>& changed);
     void check_lifetime_paths(compilation_context& context, incremental_analysis& cache, std::optional<std::size_t>& changed);
     struct analysis_functions;
-    void evaluate_constants(compilation_context& context, const analysis_functions& functions, incremental_analysis& cache, std::optional<std::size_t>& changed, bool reuse_allocations);
+    void evaluate_constants(compilation_context& context, const analysis_functions& functions, incremental_analysis& cache, std::optional<std::size_t>& changed, bool reuse_allocations, std::span<const symbol_id> inactive_assertions);
     void check_memory(compilation_context& context, incremental_analysis& cache, std::optional<std::size_t>& changed);
     void check_view_lifetimes(compilation_context& context, incremental_analysis& cache, std::optional<std::size_t>& changed);
 }

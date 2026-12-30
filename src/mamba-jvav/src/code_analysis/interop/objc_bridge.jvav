@@ -1,0 +1,135 @@
+import std.collections
+import std.io
+import std.text
+
+class objc_bindings(val catalog: objc_catalog) {
+    val source = code_writer(string_buffer())
+    val declarations = code_writer(string_buffer())
+    val adapter = code_writer(string_buffer())
+    val frameworks = vector<string>()
+    val active = vector<string>()
+    val visible = hash_map<string, usize>()
+    val types = hash_map<string, usize>()
+    var count: usize = 0
+
+    fun framework(name: string) {
+        if (name.empty() || !c_identifier(name)) return
+        for (known in frameworks) if (known == name) return
+        frameworks.push_back(name)
+    }
+
+    private fun activate(name: string) {
+        if (!catalog.classes.contains(name) || visible.contains(name)) return
+        visible[name] = 1
+        active.push_back(name)
+    }
+
+    private fun translate(value: objc_type, owner: string): string {
+        if (!value.object) return value.name
+        if (value.name == "instancetype") return owner
+        if (!catalog.classes.contains(value.name)) return "objc_object"
+        types[value.name] = 1
+        return value.name
+    }
+
+    private fun emit(owner: string, name: string, method: objc_method) {
+        val symbol = format("jvav_objc_send_", count)
+        count += 1
+        val result = this.translate(method.result, owner)
+        val storage = method.result.storage
+        val signature = foreign_signature()
+        var message = "[" + owner
+        if (!method.class_method) {
+            signature.pass("this._objc_address", "receiver: void*", "void* receiver")
+            message = "[(__bridge " + owner + "*)receiver"
+        }
+        if (method.parameters.empty()) message += " " + method.selector
+        for (var i: usize = 0; i < method.parameters.size(); i += 1) {
+            val arg = method.parameters[i]
+            val t = this.translate(arg.type, owner)
+            val key = format("a", i)
+            signature.argument(arg.label, t)
+            signature.pass(arg.label + (arg.type.object ? "._objc_address" : ""), key + ": " + (arg.type.object ? "void*" : t), arg.type.native + " " + key)
+            message += " " + arg.part + ":" + (arg.type.object ? "(__bridge id)" : "") + key
+        }
+        message += "]"
+        if (result != "void") signature.pass("&_result", "output: " + storage + "*", method.result.native + "* output")
+        if (method.result.object) this.activate(result)
+        source.print("    ", method.class_method ? "static " : "", "unsafe fun ", name, "(", signature.wrapper, "): ", result)
+        source.println(" {")
+        if (result != "void") {
+            var initial = method.result.object ? "null" : "0"
+            if (result == "float") initial = "0.0f"
+            if (result == "double") initial = "0.0"
+            source.println("        var _result: ", storage, " = ", initial)
+        }
+        source.println("        unsafe { if (", symbol, "(", signature.inputs, ") != 0) throw objc_error.exception }")
+        if (method.result.object) {
+            source.println("        if (_result == null) throw objc_error.nil_result")
+            source.println("        return ", result, "(_result)")
+        } else if (result != "void") source.println(result == "bool" ? "        return _result != 0" : "        return _result")
+        source.println("    }")
+        declarations.println("extern \"C\" unsafe fun ", symbol, "(", signature.foreign, "): int")
+
+        // Retain a +0 result before its autorelease pool is drained. The
+        // final Jvav class owner releases that reference exactly once.
+        adapter.println("int ", symbol, "(", signature.adapter.empty() ? "void" : signature.adapter, ") {")
+        adapter.println("    @autoreleasepool { @try {")
+        if (method.result.object) adapter.print("        *output = (__bridge_retained void*)")
+        else if (result != "void") adapter.print(result == "bool" ? "        *output = !!" : "        *output = ")
+        else adapter.print("        ")
+        adapter.println(message, ";")
+        adapter.println("        return 0;")
+        adapter.println("    } @catch (id error) { (void)error; return 1; } }")
+        adapter.println("}")
+    }
+
+    private fun define(item: objc_class) {
+        this.framework(item.framework)
+        source.println("class ", item.name, "(_address: void*) : objc_object(_address) {")
+        val visited = hash_map<string, usize>()
+        val seen = hash_map<string, usize>()
+        val instances = hash_map<string, usize>()
+        val methods = vector<objc_method>()
+        var owner = item.name
+        while (catalog.classes.contains(owner) && !visited.contains(owner)) {
+            visited[owner] = 1
+            val decl = catalog.entries[catalog.classes[owner]]
+            for (method in decl.methods) {
+                if (!method.valid || (method.selector.contains(":") && method.next != method.selector.size())) continue
+                val key = (method.class_method ? "+" : "-") + method.selector
+                if (seen.contains(key)) continue
+                seen[key] = 1
+                methods.push_back(method)
+                if (!method.class_method) instances[method.name] = 1
+            }
+            owner = decl.base
+        }
+        for (method in methods) {
+            val name = method.class_method && instances.contains(method.name) ? "class_" + method.name : method.name
+            if (name != item.name && catalog.used.contains(name)) this.emit(item.name, name, method)
+        }
+        source.println("}")
+    }
+
+    fun generate(): source_file {
+        source.println("namespace objc")
+        source.println("enum objc_error { nil_result, exception }")
+        source.println("extern \"C\" unsafe fun jvav_objc_release(address: void*)")
+        source.println("class objc_object {")
+        source.println("    private val _objc_address: void*")
+        source.println("    objc_object(address: void*) { _objc_address = address }")
+        source.println("    ~objc_object() { unsafe { jvav_objc_release(_objc_address) } }")
+        source.println("}")
+        adapter.println("void jvav_objc_release(void* address) { @autoreleasepool { (void)(__bridge_transfer id)address; } }")
+        for (item in catalog.entries) if (catalog.used.contains(item.name)) this.activate(item.name)
+        for (var i: usize = 0; i < active.size(); i += 1) this.define(catalog.entries[catalog.classes[active[i]]])
+        for (item in catalog.entries) {
+            if (visible.contains(item.name) || !types.contains(item.name)) continue
+            source.println("class ", item.name, "(_address: void*) : objc_object(_address)")
+        }
+        val unit = source_file("<Objective-C headers>", source.take() + declarations.take())
+        unit.generated_binding = true
+        return unit
+    }
+}

@@ -52,24 +52,121 @@ private fun function_symbol.permitted_values(slot: usize): integer_bounds? {
 
 private fun integer_bounds.includes(other: integer_bounds): bool = this.low <= other.low && this.high >= other.high
 
+// Evaluate the contract in the caller's argument order. Bounds attached to
+// the callee's formal include assumptions from earlier requires clauses.
+class call_contract(val node: expression, val target: function_symbol, val args: vector<expression>) {
+    fun actual(input: expression): expression {
+        if (input.binding != reference_kind.local || input.symbol >= node.arguments_in_order.size()) return input
+        val pos = node.arguments_in_order[input.symbol]
+        if (pos < args.size()) return args[pos]
+        return target.defaults[input.symbol] ?: input
+    }
+
+    fun constant_condition(program: compilation, condition: expression): bool? {
+        val frame = constant_frame(program, constant_budget(), true)
+        for (var i: usize = 0; i < target.declaration.parameters.size(); i += 1) {
+            if (i >= node.arguments_in_order.size()) return null
+            val pos = node.arguments_in_order[i]
+            val value = pos < args.size() ? args[pos] : target.defaults[i]
+            if (value.has_value && value!!.fold_constant()) frame.locals.push_back(value)
+            else frame.locals.push_back(null)
+        }
+        val result = frame.evaluate(condition)
+        if (result.has_value && result!!.result_type == "bool") return result!!.constant != 0
+        return null
+    }
+
+    fun interval(input: expression): integer_bounds? {
+        val value = this.actual(input)
+        val bounds = value.bounds()
+        if (bounds.has_value) return bounds
+        val domain = integer_domain(value.result_type)
+        if (domain.has_value) return domain
+        if (value.anchor.kind == token_kind.true_keyword) return integer_bounds(1, 1)
+        if (value.anchor.kind == token_kind.false_keyword) return integer_bounds(0, 0)
+        return null
+    }
+
+    fun proves(test: expression): bool? {
+        val form = test.form
+        val op = test.anchor.kind
+        if (form is expression_form.unary && op == token_kind.bang) {
+            val value = this.proves(form.operand)
+            if (value.has_value) return !value!!
+            return null
+        }
+        if (!(form is expression_form.binary)) {
+            val flag = this.interval(test)
+            if (flag.has_value && flag!!.low == flag!!.high) return flag!!.low != 0
+            return null
+        }
+        if (op == token_kind.double_ampersand || op == token_kind.double_pipe) {
+            val either = op == token_kind.double_pipe
+            val a = this.proves(form.left)
+            if (a.has_value && a!! == either) return either
+            val b = this.proves(form.right)
+            if (b.has_value && b!! == either) return either
+            if (a.has_value && b.has_value) return !either
+            return null
+        }
+        val reverse = op == token_kind.greater || op == token_kind.greater_equals
+        val left = reverse ? form.right : form.left
+        val right = reverse ? form.left : form.right
+        val a = this.interval(left)
+        val b = this.interval(right)
+        val strict = op == token_kind.less || op == token_kind.greater
+        val ordered = strict || op == token_kind.less_equals || op == token_kind.greater_equals
+        if (ordered && a.has_value && integer_type(right.result_type) && !signed_integer(right.result_type) && a!!.high < (strict ? 0 : 1)) return true
+        if (!a.has_value || !b.has_value) return null
+        if (ordered) {
+            if (strict ? a!!.high < b!!.low : a!!.high <= b!!.low) return true
+            if (strict ? a!!.low >= b!!.high : a!!.low > b!!.high) return false
+        } else if (op == token_kind.double_equals || op == token_kind.bang_equals) {
+            if (a!!.high < b!!.low || b!!.high < a!!.low) return op == token_kind.bang_equals
+            if (a!!.high == b!!.low && a!!.low == b!!.high) return op == token_kind.double_equals
+        }
+        return null
+    }
+}
+
 fun binder.check_call_bounds(node: expression, target: function_symbol, args: vector<expression>) {
     if (this.inactive || this.probing) return
     val fn = target.declaration
-    for (var i: usize = 0; i < node.arguments_in_order.size() && i < fn.parameters.size(); i += 1) {
-        val pos = node.arguments_in_order[i]
-        if (pos >= args.size() || !integer_type(target.locals[i].value_type)) continue
-        val name = fn.spelling(fn.parameters[i].name)
-        for (condition in fn.preconditions) {
-            if (condition.unsafe_contract) continue
-            val required = fn.contract_bound(condition, name)
-            if (!required.has_value) continue
-            val actual = args[pos].bounds()
-            if (actual.has_value && required!!.includes(actual!!)) continue
-            if (!actual.has_value && !signed_integer(args[pos].result_type) && required!!.low <= 0 && required!!.high == int64.max_value) continue
-            this.report(node.anchor, "cannot prove precondition on '" + name + "' at this call")
+    this.program.bind_body(target)
+    if (!fn.preconditions[0].bound && target.state == binding_state.complete) binder(this.program, target, fn).bind_parameters()
+    val call = call_contract(node, target, args)
+    val checks = vector<contract_check>()
+    for (condition in fn.preconditions) {
+        if (condition.unsafe_contract) continue
+        val access = this.call_access(node, fn, args, condition)
+        if (access.has_value && access_for(this.access, access!!.slot) == access!!.state) continue
+        var proof = call.proves(condition)
+        if (!proof.has_value) proof = call.constant_condition(this.program, condition)
+        if (proof.has_value && proof!!) continue
+        if (proof.has_value || !node.checked_call) {
+            val message = "cannot prove precondition of " + fn.qualified_name() + " at this call"
+            if (!proof.has_value && !this.assuming && this.symbol.state == binding_state.binding && !access.has_value) {
+                this.obligations = proof_goal(node.anchor, message, condition, this.obligations)
+                continue
+            }
+            this.report(node.anchor, message)
             return
         }
+        var code = library_error_code("check_failure")!!
+        if (condition.contract_failure.has_value) {
+            val failure = condition.contract_failure!!
+            if (failure.binding != reference_kind.variant) continue
+            code = failure.symbol
+            val record = this.program.record(failure.result_type)
+            if (record.has_value) {
+                record!!.raised = true
+                code += this.program.error_base(failure.result_type)
+            }
+        }
+        checks.push_back(contract_check(condition, code))
+        this.raise_error(code)
     }
+    if (!checks.empty()) node.call_checks = checks
 }
 
 private fun function_symbol.check_override(base: function_symbol) {

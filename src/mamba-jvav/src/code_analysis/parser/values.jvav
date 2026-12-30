@@ -1,6 +1,15 @@
 import std.collections
 
-fun parser.catch_pattern(): expression? {
+fun parser.handler_head(): catch_head {
+    discard this.expect(token_kind.catch_keyword, "expected 'catch' after 'try'")
+    val alternatives = vector<expression>()
+    val pattern = this.catch_pattern(alternatives)
+    var guard: expression? = null
+    if (this.accept(token_kind.if_keyword)) guard = this.parse_expression(condition: true)
+    return catch_head(pattern, alternatives, guard)
+}
+
+private fun parser.catch_pattern(alternatives: mut vector<expression>): expression? {
     if (!this.accept(token_kind.open_parenthesis)) return null
     var pattern: expression? = null
     if (this.kind == token_kind.identifier && this.next_kind() == token_kind.colon) {
@@ -10,12 +19,17 @@ fun parser.catch_pattern(): expression? {
     } else if (this.kind == token_kind.identifier && this.next_kind() == token_kind.close_parenthesis) {
         val name = this.take()
         pattern = expression(name, expression_form.output(name, null, false))
-    } else pattern = this.parse_expression(1, true)
+    } else {
+        pattern = this.parse_expression(1, true)
+        while (this.accept(token_kind.comma)) alternatives.push_back(this.parse_expression(1, true))
+    }
     discard this.expect(token_kind.close_parenthesis, "expected ')' after the catch pattern")
     return pattern
 }
 
-fun parser.catch_all(pattern: expression?): bool {
+fun parser.catch_all(head: catch_head): bool {
+    if (head.guard.has_value) return false
+    val pattern = head.pattern
     if (!pattern.has_value) return true
     val form = pattern!!.form
     if (form is expression_form.output) {
@@ -50,7 +64,7 @@ private fun parser.result_of_arm(value: expression): expression {
     return value
 }
 
-private fun parser.statement_value(node: statement): expression {
+fun parser.statement_value(node: statement): expression {
     val form = node.form
     if (form is statement_form.block) return this.value_block(node)
     if (form is statement_form.evaluate && !node.discarded) {
@@ -60,6 +74,7 @@ private fun parser.statement_value(node: statement): expression {
         for (arm in action.arms) {
             val branch = match_arm(arm.labels, this.result_of_arm(arm.value))
             branch.pattern = arm.pattern
+            branch.optional_name = arm.optional_name
             branch.guard = arm.guard
             for (item in arm.bindings) branch.bindings.push_back(item)
             arms.push_back(branch)
@@ -88,6 +103,7 @@ fun parser.branch_value(parenthesized: bool = false, condition: bool = false): e
 fun parser.control_value(parenthesized: bool, in_condition: bool): expression {
     val item = this.current
     if (this.accept(token_kind.if_keyword)) {
+        if (this.starts_condition_binding()) return this.condition_binding(item, false, parenthesized, in_condition)
         discard this.expect(token_kind.open_parenthesis, "expected '(' after 'if'")
         val condition = this.parse_expression(1, true)
         discard this.expect(token_kind.close_parenthesis, "expected ')' after the condition")
@@ -97,23 +113,26 @@ fun parser.control_value(parenthesized: bool, in_condition: bool): expression {
     }
     if (this.accept(token_kind.try_keyword)) {
         val handlers = vector<value_handler>()
+        var body: expression? = null
         if (this.kind != token_kind.open_brace) {
             val optional = this.accept(token_kind.question)
             val force = !optional && this.accept(token_kind.bang)
             val operand = this.parse_expression(15, parenthesized, in_condition)
-            if (!optional && !force) return operand
-            val result = expression(item, expression_form.attempt_value(operand, handlers))
-            result.checked = optional
-            return result
-        }
-        val body = this.value_block(this.block())
+            operand.checked_call = true
+            if (optional || force) {
+                val result = expression(item, expression_form.attempt_value(operand, handlers))
+                result.checked = optional
+                return result
+            }
+            if (this.kind != token_kind.catch_keyword) return operand
+            body = operand
+        } else body = this.value_block(this.block())
         do {
-            discard this.expect(token_kind.catch_keyword, "expected 'catch' after 'try'")
-            val pattern = this.catch_pattern()
-            handlers.push_back(value_handler(pattern, this.value_block(this.block())))
-            if (this.catch_all(pattern)) break
+            val head = this.handler_head()
+            handlers.push_back(value_handler(head, this.branch_value(parenthesized, in_condition)))
+            if (this.kind == token_kind.catch_keyword && this.catch_all(head)) this.fail("a catch-all handler must be last")
         } while (this.kind == token_kind.catch_keyword)
-        return expression(item, expression_form.attempt_value(body, handlers))
+        return expression(item, expression_form.attempt_value(body!!, handlers))
     }
     if (this.accept(token_kind.do_keyword)) {
         val body = this.block()

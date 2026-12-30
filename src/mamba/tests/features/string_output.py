@@ -261,3 +261,51 @@ fun main(): int {
     return 0
 }
 """)
+
+    run(r"""
+import std.io
+import std.io.buffer
+import std.text
+import std.memory
+import std.memory.buffer
+
+fun main(): int {
+    for (var n: usize = 0; n <= 67; n += 1) {
+        val name = "A".repeat(n) + "\0" + "字💎"
+        val tail = string_view(name)
+        val expected = "v=" + name + "\n"
+        for (var cap: usize = 0; cap <= expected.size() + 1; cap += 1) {
+            val out = memory_buffer(cap)
+            val alias = out
+            if (!out.print("")) return 1
+            if (out.println("v=", tail) != (cap >= expected.size())) return 2
+            if (alias.size != (cap >= expected.size() ? expected.size() : 0)) return 3
+            for (var i: usize = 0; i < cap && i < expected.size(); i += 1) {
+                if (i >= alias.bytes.length || alias.bytes[i] != expected[i]) return 4
+            }
+            alias.clear()
+            if (print(out, "9") != (cap > 0)) return 5
+            val prior = out.size
+            val fits = prior + tail.size() <= cap
+            if (print(alias, tail) != fits) return 6
+            if (out.size != (fits ? prior + tail.size() : prior)) return 7
+            if (cap > 0 && (out.bytes.length == 0 || out.bytes[0] != 57)) return 8
+            if (!alias.print(string_view(""))) return 9
+        }
+        val data = byte[](name.size() + 4)
+        val bytes = data.writable
+        for (var cap: usize = 0; cap < bytes.length; cap += 1) {
+            bytes[cap] = 77
+            var output = memory_print_buffer(bytes.data, cap, 0)
+            unsafe {
+                if (print_value_nolock(&output, tail) != (name.size() <= cap)) return 10
+            }
+            if (output.used != (name.size() <= cap ? name.size() : cap) || bytes[cap] != 77) return 11
+            for (var i: usize = 0; i < output.used; i += 1) {
+                if (i >= bytes.length || i >= name.size() || bytes[i] != name[i]) return 12
+            }
+        }
+    }
+    return 0
+}
+""")

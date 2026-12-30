@@ -1,0 +1,9 @@
+enum Fault { unavailable, overflow }
+fun fail(): int { throw Fault.unavailable }
+noexcept fun read(): int {
+    try {
+        try { return fail() }
+        catch (e: Fault) { throw e }
+    } catch (Fault.unavailable) { return 42 }
+}
+fun main(): int = read()

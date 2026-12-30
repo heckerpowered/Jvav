@@ -1,0 +1,12 @@
+constexpr val narrow = 300 as? uint8
+constexpr val rounded = 16777217 as? float
+constexpr val exact = 16777218 as? float
+constexpr val fraction = 3.75 as? int
+constexpr val large = 18446744073709551616.0 as? uint64
+constexpr val negative = -1 as? uint32
+
+fun main(): int {
+    if (narrow.has_value || rounded.has_value || !exact.has_value || fraction.has_value) return 1
+    if (large.has_value || negative.has_value) return 2
+    return 42
+}

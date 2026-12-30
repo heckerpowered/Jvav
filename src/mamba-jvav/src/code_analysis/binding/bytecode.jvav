@@ -1,0 +1,61 @@
+import std.collections
+import std.text
+
+private fun binder.bytecode_clobber(writes: mut vector<usize>, site: token, slot: usize) {
+    val source = this.access_slot(slot)
+    for (id in writes) if (id == source) return
+    writes.push_back(source)
+    val local = this.symbol.locals[source]
+    local.exposed_to_writes = true
+    this.replace_local(local_value(site, source, local.value_type))
+}
+
+private fun binder.bytecode_write(op: bytecode_operation, writes: mut vector<usize>) {
+    var mnemonic = op.mnemonic
+    var operand: usize = 0
+    if (mnemonic == "wide" && !op.operands.empty()) {
+        mnemonic = op.operands[0]
+        operand = 1
+    }
+    val jvm = op.target == "jvm"
+    if (jvm) {
+        if (!mnemonic.contains("store") && !mnemonic.starts_with("iinc")) return
+    } else if (!mnemonic.starts_with("stloc") && !mnemonic.starts_with("starg") && !mnemonic.starts_with("ldarga") && !mnemonic.starts_with("ldloca")) return
+
+    // Named slots resolve in the lexical scope of the instruction. Numeric
+    // slots are VM offsets and may be aliases of source variables.
+    if (operand < op.operands.size()) {
+        val slot = this.lookup(op.operands[operand])
+        if (slot.has_value) {
+            this.bytecode_clobber(writes, op.site, slot!!)
+            return
+        }
+    }
+    for (slot in this.visible) this.bytecode_clobber(writes, op.site, slot)
+}
+
+fun binder.bind_bytecode(first: bytecode_operation): exits {
+    if (this.fn.linkage.starts_with(".initialize.") || this.constant_depth > 0 || this.fn.immediate) this.report(first.site, "instruction statements require a run-time function body")
+    if (!this.program.instruction_target.empty() && this.program.instruction_target != first.target) this.report(first.site, "instruction set does not match target")
+    if (!this.probing && !this.inactive) this.symbol.behavior.impure = true
+    // Preserve the lexical scope until the backend can map physical slots.
+    val scope = vector<usize>()
+    for (slot in this.visible) scope.push_back(slot)
+    first.visible = scope
+    val writes = vector<usize>()
+    first.writes = writes
+    var current: bytecode_operation? = first
+    var terminated = false
+    while (current.has_value) {
+        val op = current!!
+        if (!op.restricted.empty()) this.report(op.site, "cannot emit instruction '" + op.mnemonic + "': " + op.restricted)
+        if (op.returns_to_caller()) {
+            if (this.fn.never_returns) this.report(op.site, "noreturn function cannot return")
+            if (!this.fn.postconditions.empty()) this.report(op.site, "instruction return cannot establish a postcondition")
+        }
+        if (!this.inactive && !this.probing) this.bytecode_write(op, writes)
+        terminated = op.terminates()
+        current = op.next
+    }
+    return exits(!terminated, false, false)
+}

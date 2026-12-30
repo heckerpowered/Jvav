@@ -1,0 +1,2 @@
+alignas(4) struct Counter { var count: uint64 }
+fun main(): int = sizeof(Counter) as int

@@ -8,10 +8,7 @@ fun llvm_module.emit_test_entry() {
     val out = this.functions
     out.println("define i32 @main(i32 %argc, ptr %argv) {")
     out.println("entry:")
-    if (this.program.uses_arguments) {
-        out.println("  store i32 %argc, ptr @jv.argc")
-        out.println("  store ptr %argv, ptr @jv.argv")
-    }
+    this.capture_arguments()
     out.println("%one = icmp eq i32 %argc, 2")
     out.println("  br i1 %one, label %start, label %invalid")
     out.println("start:")
@@ -52,6 +49,7 @@ fun llvm_module.emit_test_entry() {
         out.println("  br label %done")
     }
     out.println("done:")
+    this.finish_output()
     out.println("  %error = load i64, ptr @jv.error")
     out.println("  %failed = icmp ne i64 %error, 0")
     out.println("  %status = zext i1 %failed to i32")

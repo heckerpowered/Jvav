@@ -1,0 +1,4 @@
+enum Failure { bad }
+fun fail(): int { throw Failure.bad }
+val unhandled = fail()
+fun main(): int = unhandled

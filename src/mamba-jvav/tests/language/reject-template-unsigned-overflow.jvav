@@ -1,0 +1,2 @@
+fun select<N: uint8>(): int = 42
+fun main(): int = select<256>()

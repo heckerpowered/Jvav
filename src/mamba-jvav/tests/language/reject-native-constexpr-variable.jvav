@@ -1,0 +1,3 @@
+[keep] constexpr val x: int = 42
+
+fun main(): int = 42

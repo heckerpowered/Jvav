@@ -1,0 +1,87 @@
+import std.io
+
+// Both backends implement these conversions with operations on the original
+// integer width and an unsigned 64-bit significand. This avoids target ABI
+// helpers for arbitrary bit widths.
+fun emit_wide_to_float<F>(f: F, value: string, source: string, target: string): string {
+    val width = integer_bits(source)
+    val whole = format("uint", width)
+    val repr = binary_float(target == "float")
+    var magnitude = value
+    var negative = ""
+    if (signed_integer(source)) {
+        negative = f.operation(token_kind.less, source, value, "0")
+        val opposite = f.operation(token_kind.minus, whole, "0", value)
+        magnitude = f.select_number(whole, negative, opposite, value)
+    }
+
+    // Retain 63 high bits and fold all discarded bits into the low bit.
+    // This leaves more than a guard and a round bit for both IEEE formats,
+    // so conversion of the shortened integer performs the only rounding.
+    val length = f.significant_bits(magnitude, whole)
+    val large = f.operation(token_kind.greater, "uint64", length, "63")
+    val count = f.select_number("uint64", large, f.operation(token_kind.minus, "uint64", length, "63"), "0")
+    val high = f.operation(token_kind.shift_right, whole, magnitude, count, "uint64")
+    val restored = f.operation(token_kind.shift_left, whole, high, count, "uint64")
+    val sticky = f.operation(token_kind.bang_equals, whole, restored, magnitude)
+    val parts = f.operation(token_kind.pipe, "uint64", f.convert(high, whole, "uint64"), f.convert(sticky, "bool", "uint64"))
+    val rounded = f.convert(parts, "uint64", target)
+    val overflow = f.operation(token_kind.greater, "uint64", count, format(repr.bias))
+    val exponent = f.operation(token_kind.plus, "uint64", count, format(repr.bias))
+    val scale = f.operation(token_kind.shift_left, "uint64", exponent, format(repr.fraction_bits))
+    var factor = f.select_number("uint64", overflow, format(repr.infinity), scale)
+    if (!negative.empty()) {
+        val sign = f.select_number("uint64", negative, format(repr.sign), "0")
+        factor = f.operation(token_kind.pipe, "uint64", factor, sign)
+    }
+    return f.operation(token_kind.star, target, rounded, f.float_from_bits(factor, target))
+}
+
+fun emit_float_to_wide<F>(f: F, value: string, source: string, target: string): string {
+    val width = integer_bits(target)
+    val signed_target = signed_integer(target)
+    val repr = binary_float(source == "float")
+    val raw = f.float_bits(value, source)
+    val sign = f.operation(token_kind.ampersand, "uint64", raw, format(repr.sign))
+    val negative = f.operation(token_kind.bang_equals, "uint64", sign, "0")
+    val absolute = f.operation(token_kind.ampersand, "uint64", raw, format(repr.sign - 1))
+    val exponent = f.operation(token_kind.shift_right, "uint64", absolute, format(repr.fraction_bits))
+    val fraction = f.operation(token_kind.ampersand, "uint64", raw, format(repr.implicit_bit - 1))
+    val mantissa = f.operation(token_kind.pipe, "uint64", fraction, format(repr.implicit_bit))
+
+    // Values below one truncate to zero, including all subnormals. For a
+    // negative scale discard the fractional bits before widening.
+    val origin = format(repr.bias + repr.fraction_bits)
+    val shrinking = f.operation(token_kind.less, "uint64", exponent, origin)
+    val right = f.operation(token_kind.minus, "uint64", origin, exponent)
+    val left = f.operation(token_kind.minus, "uint64", exponent, origin)
+    val digits = f.operation(token_kind.shift_right, "uint64", mantissa, f.select_number("uint64", shrinking, right, "0"))
+    val widened = f.convert(digits, "uint64", target)
+    val magnitude = f.operation(token_kind.shift_left, target, widened, f.select_number("uint64", shrinking, "0", left), "uint64")
+    val zero = f.convert("0", "uint64", target)
+    val maximum = f.integer_boundary(target, true)
+    val bound = repr.bias + width - (signed_target ? 1 : 0)
+    val overflow = f.operation(token_kind.greater_equals, "uint64", exponent, format(bound > 2 * repr.bias ? 2 * repr.bias + 1 : bound))
+    var capped = f.select_number(target, overflow, maximum, magnitude)
+    if (signed_target) {
+        val minimum = f.integer_boundary(target, false)
+        val opposite = f.operation(token_kind.minus, target, zero, magnitude)
+        val minus = f.select_number(target, overflow, minimum, opposite)
+        capped = f.select_number(target, negative, minus, capped)
+    } else capped = f.select_number(target, negative, zero, capped)
+    val small = f.operation(token_kind.less, "uint64", exponent, format(repr.bias))
+    val nan = f.operation(token_kind.greater, "uint64", absolute, format(repr.infinity))
+    return f.select_number(target, f.operation(token_kind.pipe, "bool", small, nan), zero, capped)
+}
+
+// A saturating cast of the next power of two can round back to its input.
+// Exclude the open upper bound and infinities when checking for exactness.
+fun emit_exact_float_range<F>(f: F, value: string, real: string, whole: string): string {
+    val repr = binary_float(real == "float")
+    val exponent = integer_bits(whole) - (signed_integer(whole) ? 1 : 0)
+    val bits = exponent > repr.bias ? repr.infinity : ((exponent + repr.bias) as uint64) << (repr.fraction_bits as uint64)
+    val within = f.operation(token_kind.less, real, value, f.float_from_bits(format(bits), real))
+    if (exponent <= repr.bias) return within
+    val finite = f.operation(token_kind.greater, real, value, f.float_from_bits(format(repr.sign | repr.infinity), real))
+    return f.operation(token_kind.ampersand, "bool", within, finite)
+}

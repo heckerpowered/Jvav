@@ -2,7 +2,7 @@ import std.collections
 import std.io
 import std.text
 
-fun parser.function(owner: string, hidden: bool, external: bool = false, constructing: bool = false, contract: bool = false): function_declaration {
+fun parser.function(owner: string, hidden: bool, external: bool = false, constructing: bool = false, contract: bool = false, interface_default: bool = false): function_declaration {
     val start = this.cursor
     var constant_function = false
     var immediate = false
@@ -92,7 +92,7 @@ fun parser.function(owner: string, hidden: bool, external: bool = false, constru
             name = this.expect(token_kind.identifier, "expected a method name")
         }
     }
-    val patterns = this.template_parameters(start)
+    val patterns = this.template_parameters(start, true)
     if (owner.empty() && !receiver.empty() && !extension_type.has_value) {
         for (label in patterns.names) {
             if (label == receiver_site.text(this.input.source.text)) extension_type = type_syntax(receiver_site)
@@ -112,7 +112,7 @@ fun parser.function(owner: string, hidden: bool, external: bool = false, constru
             break
         }
         val attributes = this.annotations()
-        val inline_argument = this.accept(token_kind.inline_keyword)
+        val inline_argument = (contract || interface_default) && this.accept(token_kind.inline_keyword)
         val required = this.accept(token_kind.constexpr_keyword)
         if (required && external) this.fail("an external parameter cannot be constexpr")
         val mut_ref = this.accept(token_kind.mut_keyword)
@@ -129,6 +129,7 @@ fun parser.function(owner: string, hidden: bool, external: bool = false, constru
             if (constructing) moving = true
         }
         val param = this.expect(token_kind.identifier, "expected a parameter name")
+        for (label in patterns.names) if (label == param.text(this.input.source.text)) this.input.source.report(param.span, "the name '" + label + "' already belongs to a template parameter")
         val typed = this.accept(token_kind.colon)
         val writable = mut_ref || (typed && this.accept(token_kind.mut_keyword))
         if (required && writable) this.fail("a constexpr parameter cannot be writable")
@@ -206,6 +207,18 @@ fun parser.function(owner: string, hidden: bool, external: bool = false, constru
         else constraint = this.parse_expression(2)
         this.delegation = false
     }
+    if (this.accept_word("batch_for")) {
+        if (!hidden || !dangerous || !no_throw || external || !patterns.names.empty() || !receiver.empty() || constant_function || parameters.size() != 3) {
+            this.fail("expected a private unsafe noexcept batch implementation with three parameters")
+        }
+        discard this.expect(token_kind.open_parenthesis, "expected '(' after batch_for")
+        for (var i = 0; i < 2; i += 1) {
+            if (i != 0) discard this.expect(token_kind.comma, "expected a batch factory")
+            discard this.expect(token_kind.identifier, "expected a function name")
+            while (this.accept(token_kind.dot)) discard this.expect(token_kind.identifier, "expected a qualified function name")
+        }
+        discard this.expect(token_kind.close_parenthesis, "expected ')' after batch_for")
+    }
     var origin: expression? = null
     val preconditions = vector<expression>()
     val postconditions = vector<expression>()
@@ -227,6 +240,17 @@ fun parser.function(owner: string, hidden: bool, external: bool = false, constru
         } else {
             val condition = this.parse_expression(2)
             condition.unsafe_contract = unsafe_contract
+            if (this.accept(token_kind.else_keyword)) {
+                if (ensures || unsafe_contract) this.fail("only an ordinary precondition can specify a failure")
+                discard this.expect(token_kind.throw_keyword, "expected 'throw' after 'else'")
+                val first = this.expect(token_kind.identifier, "expected an error name")
+                var failure = expression(first, expression_form.name)
+                while (this.accept(token_kind.dot)) {
+                    val part = this.expect(token_kind.identifier, "expected an error name")
+                    failure = expression(part, expression_form.member(failure))
+                }
+                condition.contract_failure = failure
+            }
             if (ensures) postconditions.push_back(condition)
             else preconditions.push_back(condition)
         }
@@ -250,10 +274,14 @@ fun parser.function(owner: string, hidden: bool, external: bool = false, constru
         discard this.take()
         body = statement(name, statement_form.return_statement(expression(name, expression_form.name)))
     }
-    if (contract && this.kind != token_kind.open_brace && this.kind != token_kind.equals) abstract_method = true
+    val try_body = this.kind == token_kind.try_keyword && !constructing
+    if (external && try_body && !this.line_break()) this.fail("an external function cannot have a body")
+    if (contract && this.kind != token_kind.open_brace && this.kind != token_kind.equals && !try_body) abstract_method = true
     val outer_yield = this.yielding
     this.yielding = false
-    if (!comparison && !hashing && !external && !abstract_method && (!constructing || this.kind == token_kind.open_brace)) body = this.function_body(result.has_value && result!!.function_result.has_value, returns_reference)
+    if (!comparison && !hashing && !external && !abstract_method && (!constructing || this.kind == token_kind.open_brace)) {
+        body = this.function_body(result.has_value && result!!.function_result.has_value, returns_reference, try_body)
+    }
     val fn = function_declaration(this.input.source, name, parameters, result, body, pure_function, receiver)
     fn.asynchronous = asynchronous
     fn.yielding = this.yielding
@@ -295,6 +323,13 @@ fun parser.function(owner: string, hidden: bool, external: bool = false, constru
     fn.defaulted = defaulted
     fn.external = external
     fn.variadic = variadic
+    for (param in parameters) {
+        if (!param.inline_argument) continue
+        if (parameters.size() != 1 || !param.type_name.function_result.has_value || param.type_name.arguments.size() != 1 ||
+            param.borrowed || param.moving || param.requires_constant || dangerous || abstract_method || static_method) {
+            fn.source.report(param.name.span, "invalid inline block parameter")
+        }
+    }
     if (external) {
         if (!patterns.names.empty() || !receiver.empty()) this.fail("expected a non-template external function")
         fn.linkage = fn.spelling(name)
@@ -312,15 +347,16 @@ fun parser.function(owner: string, hidden: bool, external: bool = false, constru
     fn.dangerous = dangerous
     fn.naked = naked
     fn.forced_inline = forced_inline
+    fn.inline_requested = inline_policy
     fn.extension = owner.empty() && !receiver.empty()
     return fn
 }
 
-private fun parser.function_body(callback: bool = false, returns_reference: bool = false): statement {
+private fun parser.function_body(callback: bool = false, returns_reference: bool = false, try_body: bool = false): statement {
     if (!this.accept(token_kind.equals)) {
         val enclosing = this.returns_closure
         this.returns_closure = callback
-        val body = this.block()
+        val body = try_body ? this.try_statement(function_body: true) : this.block()
         this.returns_closure = enclosing
         return body
     }
@@ -365,6 +401,7 @@ fun parser.enumeration(output: mut declarations, hidden: bool) {
             while (this.kind != token_kind.close_brace) {
                 if (this.accept(token_kind.semicolon)) continue
                 val method = this.function(owner, this.accept_word("private"))
+                this.require_separator(true)
                 if (!decl.patterns.has_value) output.functions.push_back(method)
             }
             discard this.take()
@@ -411,6 +448,15 @@ private fun parser.field(decl: mut type_declaration, output: mut declarations, h
     var annotation: type_syntax? = null
     if (this.accept(token_kind.colon)) annotation = this.parse_type("expected a field type")
     if (primary && !annotation.has_value) this.fail("expected a field type")
+    if (!primary && this.accept_word("at")) {
+        if (by_ref || decl.union_type || decl.contract || decl.is_annotation) this.fail("invalid storage mapping")
+        val member = field_declaration(name, annotation, null, writable, mutable, hidden)
+        member.restricted = restricted
+        member.friends = friends
+        val path = this.parse_expression(15)
+        decl.mappings.push_back(mapped_field(member, path))
+        return
+    }
     if (!primary && this.accept_word("get")) {
         if (this.accept(token_kind.open_parenthesis)) discard this.expect(token_kind.close_parenthesis, "expected ')' after get(")
         val getter = function_declaration(decl.source, name, vector<parameter>(), annotation,
@@ -421,6 +467,23 @@ private fun parser.field(decl: mut type_declaration, output: mut declarations, h
         getter.friends = friends
         getter.attributes = attributes
         output.functions.push_back(getter)
+        if (this.accept_word("set")) {
+            if (!writable || !annotation.has_value) this.fail("expected a typed var property for a setter")
+            discard this.expect(token_kind.open_parenthesis, "expected '(' after set")
+            val input = this.expect(token_kind.identifier, "expected a setter parameter")
+            discard this.expect(token_kind.close_parenthesis, "expected ')' after the setter parameter")
+            val parameters = vector<parameter>()
+            parameters.push_back(parameter(input, annotation!!, null, false))
+            val setter = function_declaration(decl.source, name, parameters, null, this.function_body(), false, decl.qualified_name())
+            setter.setter = true
+            setter.mutable_receiver = !mutable
+            setter.view_receiver = mutable
+            setter.hidden = hidden
+            setter.restricted = restricted
+            setter.friends = friends
+            setter.attributes = attributes
+            output.functions.push_back(setter)
+        }
         return
     }
     var initializer: expression? = null
@@ -503,7 +566,7 @@ fun parser.record(output: mut declarations, hidden: bool, attributes: annotation
             }
         }
     }
-    if (this.accept(token_kind.colon)) {
+    if (!structural && this.accept(token_kind.colon)) {
         do {
             val base = this.parse_type("expected a base type")
             val invoked = this.accept(token_kind.open_parenthesis)
@@ -524,9 +587,11 @@ fun parser.record(output: mut declarations, hidden: bool, attributes: annotation
             }
             val callee = expression(base.name, expression_form.name)
             val call = expression(base.name, expression_form.call(callee, args))
+            if (contract && invoked) this.fail("an interface cannot call a base constructor")
             decl.bases.push_back(base_specifier(base, call, invoked))
         } while (this.accept(token_kind.comma))
     }
+    if (contract && this.kind != token_kind.open_brace) this.fail("expected an interface body")
     if (this.accept(token_kind.open_brace)) {
         while (this.kind != token_kind.close_brace) {
             if (this.accept(token_kind.semicolon) || this.accept(token_kind.comma)) continue
@@ -542,7 +607,7 @@ fun parser.record(output: mut declarations, hidden: bool, attributes: annotation
             val explicit_ctor = this.word("explicit") && this.next_kind() == token_kind.identifier &&
                 this.input.tokens[this.cursor + 1].text(this.input.source.text) != "operator"
             if (explicit_ctor) discard this.take()
-            if (structural && this.accept_word("type")) {
+            if (contract && this.accept_word("type")) {
                 decl.associated_names.push_back(this.expect(token_kind.identifier, "expected an associated type"))
                 discard this.expect(token_kind.colon, "expected an associated type constraint")
                 decl.associated.push_back(this.parse_type("expected the associated interface"))
@@ -572,6 +637,7 @@ fun parser.record(output: mut declarations, hidden: bool, attributes: annotation
                 members.functions.push_back(fn)
             } else if (this.starts_function()) {
                 val method = this.function(decl.qualified_name(), hidden, contract: contract)
+                this.require_separator(true)
                 method.friends = friends
                 method.attributes = labels
                 method.restricted = restricted
@@ -581,11 +647,13 @@ fun parser.record(output: mut declarations, hidden: bool, attributes: annotation
                     method.virtual_method = false
                     decl.concept_methods.push_back(method)
                 } else members.functions.push_back(method)
-            } else this.field(decl, members, hidden, false, friends, restricted, labels)
+            } else if (contract) this.fail("expected a function or an associated type in an interface")
+            else this.field(decl, members, hidden, false, friends, restricted, labels)
         }
         discard this.take()
     }
     if (!primary && !decl.has_constructor) decl.parameter_count = decl.fields.size()
+    if (decl.patterns.has_value) for (method in members.functions) decl.template_members.push_back(method)
     output.types.push_back(decl)
 }
 
@@ -617,15 +685,16 @@ fun parser.native_import(single: bool, dynamic: bool = false): native_library {
     return native_library(name, symbol)
 }
 
-fun parser.calling_convention() {
+fun parser.calling_convention(): bool {
     val abi = this.expect(token_kind.string_literal, "expected an external calling convention")
     val text = abi.text(this.input.source.text)
     if (text != "\"C\"" && text != "\"\"" && text != "\"system\"") this.fail("unsupported calling convention")
+    return text == "\"system\""
 }
 
-fun parser.external_declarations(output: mut declarations) {
+fun parser.external_declarations(output: mut declarations, attributes: annotation_group?) {
     discard this.take()
-    this.calling_convention()
+    val system_abi = this.calling_convention()
     val dynamic = this.accept_word("dynamic")
     var optional = false
     var library = native_library("", "")
@@ -634,12 +703,18 @@ fun parser.external_declarations(output: mut declarations) {
         library = this.native_import(this.next_kind() != token_kind.open_brace, dynamic)
     } else if (dynamic) this.fail("expected import after dynamic")
     val group = this.accept(token_kind.open_brace)
+    if (group && attributes.has_value) this.fail("an external group cannot have annotations")
     while (!group || !this.accept(token_kind.close_brace)) {
         if (group && this.accept(token_kind.semicolon)) continue
+        val prefix = group ? this.annotations() : attributes
         val fn = this.function("", hidden: false, external: true)
+        fn.system_abi = system_abi
+        fn.attributes = prefix
         if (!library.symbol.empty()) fn.linkage = library.symbol
         if (dynamic) this.dynamic_declaration(fn, library.name, optional)
+        else fn.native_library_name = library.name
         output.functions.push_back(fn)
+        this.require_separator(true)
         if (!group) break
     }
 }

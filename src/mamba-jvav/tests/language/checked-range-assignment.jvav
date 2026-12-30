@@ -1,0 +1,10 @@
+using percent = int[0..100]
+fun assign(n: int): int {
+    var x: percent = 42
+    try { x = try n } catch (check_failure) { return x }
+    return x
+}
+fun main(): int {
+    if (assign(-1) != 42 || assign(101) != 42 || assign(0) != 0) return 1
+    return assign(42)
+}

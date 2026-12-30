@@ -1,0 +1,44 @@
+import std.io
+
+private fun write_part(buffer: string_buffer, item: string_view) { discard buffer.print(item) }
+private fun write_part(buffer: string_buffer, item: char8) { discard buffer.print(item) }
+private fun write_part(buffer: string_buffer, item: bool) { discard buffer.print(item ? "true" : "false") }
+private fun write_part(buffer: string_buffer, item: usize) {
+    var n = item
+    var divisor: usize = 1
+    while (n / divisor >= 10) divisor *= 10
+    while (divisor != 0) {
+        discard buffer.print((48 + n / divisor) as char8)
+        n %= divisor
+        divisor /= 10
+    }
+}
+private fun write_part(buffer: string_buffer, item: int) { write_part(buffer, item as int64) }
+private fun write_part(buffer: string_buffer, item: int64) {
+    if (item < 0) discard buffer.print('-')
+    write_part(buffer, item < 0 ? 0 - (item as usize) : item as usize)
+}
+
+// Emission only writes plain text and numbers. Share the scalar printers
+// across instruction shapes instead of instantiating the full formatting
+// pipeline for every combination of operands in both backends.
+class code_writer(val buffer: string_buffer) {
+    fun take(): string = buffer.take()
+
+    inline fun print<T...>(items: view T...) {
+        for (item in items) write_part(buffer, item)
+    }
+
+    inline fun println<T...>(items: view T...) {
+        for (item in items) write_part(buffer, item)
+        discard buffer.print('\n')
+    }
+}
+
+// The compiler formats the same plain values when assembling names,
+// operands and diagnostics. Use its scalar output path for these as well.
+inline fun format<T...>(items: view T...): string {
+    val buffer = string_buffer()
+    for (item in items) write_part(buffer, item)
+    return buffer.take()
+}

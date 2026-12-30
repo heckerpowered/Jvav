@@ -1,0 +1,10 @@
+unsafe fun read(p: view int*, index: usize, count: usize): int {
+    unsafe { __assume(__readable(p, count)) }
+    if (index >= count) return 0
+    return p[index]
+}
+
+fun main(): int {
+    val a: int[2] = {20, 22}
+    return read(&a[0], 0, 2) + read(&a[0], 1, 2)
+}

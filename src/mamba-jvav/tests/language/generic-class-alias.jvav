@@ -1,0 +1,9 @@
+class Counter(var n: int) { fun increment() { n += 1 } }
+fun sum<T>(left: T, right: T): int {
+    left.increment()
+    return left.n + right.n
+}
+fun main(): int {
+    var c = Counter(20)
+    return sum(c, c)
+}

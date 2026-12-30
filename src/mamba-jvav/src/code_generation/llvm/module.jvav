@@ -19,9 +19,10 @@ fun compilation.llvm_type(t: string): string {
 }
 
 class llvm_module(val program: compilation, val wrap_main: bool) {
-    val globals = string_buffer()
-    val functions = string_buffer()
+    val globals = code_writer(string_buffer())
+    val functions = code_writer(string_buffer())
     val declared = hash_map<string, usize>()
+    val link_references = vector<string>()
     val strings = hash_map<string, usize>()
     val wide_strings = hash_map<string, usize>()
     var needs_errors = false
@@ -44,8 +45,24 @@ class llvm_module(val program: compilation, val wrap_main: bool) {
         globals.println("declare ", result, " @", name, "(", parameters, ")")
     }
 
+    fun finish_output() {
+        if (program.output_finish.has_value) functions.println("  call void @", this.function_name(program.output_finish!!.declaration), "()")
+    }
+
+    fun capture_arguments() {
+        if (program.argument_capture.has_value) {
+            functions.println("  call void @", this.function_name(program.argument_capture!!.declaration), "(i32 %argc, ptr %argv)")
+        }
+        if (program.uses_arguments) {
+            functions.println("  store i32 %argc, ptr @jv.argc")
+            functions.println("  store ptr %argv, ptr @jv.argv")
+        }
+    }
+
     fun function_name(fn: function_declaration): string {
         val name = fn.qualified_name()
+        val attributes = fn.symbol_attributes()
+        if (attributes.has_value && !attributes!!.exported.empty() && !(wrap_main && name == "main")) return attributes!!.llvm_name()
         if (!fn.linkage.empty()) return fn.linkage
         return wrap_main && name == "main" ? ".jvav.main" : name
     }
@@ -80,9 +97,7 @@ class llvm_module(val program: compilation, val wrap_main: bool) {
             if (!fn.external && !(symbol.lazy_body && symbol.state == binding_state.declared)) declared[this.function_name(fn)] = 1
         }
         this.emit_dynamic_imports()
-        for (var i: usize = 0; i < program.globals.size(); i += 1) {
-            globals.println("@.binding.", i, " = internal global ", program.llvm_type(program.globals[i].value_type), " zeroinitializer")
-        }
+        this.emit_globals()
         if (!program.initializers.empty()) {
             globals.println("@llvm.global_ctors = appending global [1 x {i32, ptr, ptr}] [{i32, ptr, ptr} {i32 65535, ptr @jv.initialize, ptr null}]")
             functions.println("define internal void @jv.initialize() {")
@@ -122,22 +137,23 @@ class llvm_module(val program: compilation, val wrap_main: bool) {
         }
         if (program.test_mode) this.emit_test_entry()
         else if (wrap_main) {
-            if (program.uses_arguments) {
+            if (program.needs_arguments) {
                 functions.println("define i32 @main(i32 %argc, ptr %argv) {")
-                functions.println("  store i32 %argc, ptr @jv.argc")
-                functions.println("  store ptr %argv, ptr @jv.argv")
+                this.capture_arguments()
             } else functions.println("define i32 @main() {")
             val entry = program.functions[program.names["main"]]
             if (entry.frame == frame_kind.task) {
                 functions.println("  %failure = alloca i32")
                 functions.println("  %task = call ptr @.jvav.main()")
                 functions.println("  %status = call i32 @std.detail.native.frame_run(ptr %task, ptr %failure)")
+                this.finish_output()
                 functions.println("  %error = load i32, ptr %failure")
                 functions.println("  %code = zext i32 %error to i64")
                 this.check_entry_error()
             } else {
                 if (entry.result_type == "void") functions.println("  call void @.jvav.main()")
                 else functions.println("  %status = call i32 @.jvav.main()")
+                this.finish_output()
                 if (entry.errors.may_throw && needs_errors) {
                     functions.println("  %code = load i64, ptr @jv.error")
                     this.check_entry_error()
@@ -154,11 +170,11 @@ fun emit_llvm(program: compilation, executable: bool): string {
     var wrap_main = false
     if (entry.has_value) {
         val fn = program.functions[entry!!]
-        wrap_main = valid_entry(program) && (program.uses_arguments || fn.errors.may_throw || fn.frame == frame_kind.task || (executable && fn.result_type == "void"))
+        wrap_main = valid_entry(program) && (program.needs_arguments || program.output_finish.has_value || fn.errors.may_throw || fn.frame == frame_kind.task || (executable && fn.result_type == "void"))
     }
     val module = llvm_module(program, wrap_main || program.test_mode)
     module.emit()
-    val out = string_buffer()
+    val out = code_writer(string_buffer())
     out.println("source_filename = \"jvav\"")
     module.declare_function("llvm.trap", "void", "")
     if (module.needs_errors) out.println("@jv.error = internal thread_local global i64 0")
@@ -167,7 +183,24 @@ fun emit_llvm(program: compilation, executable: bool): string {
         out.println("  ret ptr @jv.error")
         out.println("}")
     }
+    if (program.needs_heap_lock) {
+        out.println("@jv.heap.lock = internal global i32 0, align 4")
+        out.println("define internal void @std.detail.native.lock_heap() {")
+        out.println("  br label %try")
+        out.println("try:")
+        out.println("  %locked = atomicrmw xchg ptr @jv.heap.lock, i32 1 acquire")
+        out.println("  %ready = icmp eq i32 %locked, 0")
+        out.println("  br i1 %ready, label %done, label %try")
+        out.println("done:")
+        out.println("  ret void")
+        out.println("}")
+        out.println("define internal void @std.detail.native.unlock_heap() {")
+        out.println("  store atomic i32 0, ptr @jv.heap.lock release, align 4")
+        out.println("  ret void")
+        out.println("}")
+    }
     module.emit_support(out)
+    module.declare_link_references()
     out.print(module.globals.take())
     out.print(module.functions.take())
     return out.take()
@@ -175,15 +208,17 @@ fun emit_llvm(program: compilation, executable: bool): string {
 
 // Darwin passes variadic arguments on the stack. LLVM needs the fixed
 // signature at the call site as well as on the external declaration.
-fun compilation.external_parameters(symbol: function_symbol): string {
+fun compilation.external_parameters(symbol: function_symbol, attributes: bool = true): string {
     val fn = symbol.declaration
-    val parameters = string_buffer()
+    val parameters = code_writer(string_buffer())
+    val result = this.foreign_result(symbol)
+    val sret = result.has_value && result!!.indirect
+    if (sret) parameters.print(attributes ? result!!.llvm_sret() : "ptr")
     for (var i: usize = 0; i < fn.parameters.size(); i += 1) {
-        if (i != 0) parameters.print(", ")
-        val local = symbol.locals[i]
-        parameters.print(local.indirect ? "ptr" : this.llvm_type(local.value_type))
+        if (i != 0 || sret) parameters.print(", ")
+        parameters.print(this.external_parameter(symbol.locals[i], attributes))
     }
-    if (fn.variadic) parameters.print(fn.parameters.empty() ? "..." : ", ...")
+    if (fn.variadic) parameters.print(fn.parameters.empty() && !sret ? "..." : ", ...")
     return parameters.take()
 }
 
@@ -191,8 +226,7 @@ fun compilation.return_type(symbol: function_symbol): string {
     return symbol.declaration.returns_reference ? "ptr" : this.llvm_type(symbol.result_type)
 }
 
-class llvm_function(val module: llvm_module, val program: compilation, val out: string_buffer,
-    val symbol: function_symbol, val fn: function_declaration) {
+class llvm_function(val module: llvm_module, val program: compilation, val out: code_writer, val symbol: function_symbol, val fn: function_declaration) {
     // A suspended frame may resume on another thread. Isolate TLS access
     // so the target cannot hoist the address above a yield.
     fun error_address(): string {
@@ -259,13 +293,16 @@ class llvm_function(val module: llvm_module, val program: compilation, val out: 
     fun emit() {
         out.println()
         if (symbol.lazy_body && symbol.state == binding_state.declared) return
-        if (fn.deleted || fn.defaulted || fn.abstract_method) return
+        if (fn.deleted || fn.defaulted || fn.abstract_method || fn.constant_origin.has_value) return
         if (fn.dynamic_link.has_value && fn.dynamic_link!!.optional) return
         if (fn.external && !fn.dynamic_link.has_value) {
-            module.declare_function(module.function_name(fn), program.return_type(symbol), program.external_parameters(symbol))
+            module.declare_function(module.function_name(fn), program.external_return(symbol), program.external_parameters(symbol))
             return
         }
-        val linkage = fn.hidden || fn.dynamic_link.has_value ? "internal " : ""
+        val attrs = fn.symbol_attributes()
+        val exported = attrs.has_value && !attrs!!.exported.empty()
+        val section = attrs.has_value && !attrs!!.section.empty() ? " " + attrs!!.llvm_section() : ""
+        val linkage = !exported && (fn.hidden || fn.dynamic_link.has_value) ? "internal " : ""
         out.print("define ", linkage, program.return_type(symbol), " @", module.function_name(fn), "(")
         val environment = fn.lambda && !fn.native_callback
         if (environment) out.print("ptr %env")
@@ -275,14 +312,14 @@ class llvm_function(val module: llvm_module, val program: compilation, val out: 
             out.print(this.local_type(i), " %arg.", i)
         }
         if (fn.native_body) {
-            out.println(") naked {")
+            out.println(") naked", section, " {")
             this.begin("entry")
             this.emit_native(fn.body.native_words!!, true)
             out.println("  unreachable")
             out.println("}")
             return
         }
-        out.println(") {")
+        out.println(")", section, " {")
         this.begin("entry")
         if (fn.dynamic_link.has_value) {
             this.dispatch_import(fn.dynamic_link!!)
@@ -305,7 +342,7 @@ class llvm_function(val module: llvm_module, val program: compilation, val out: 
         for (var i: usize = 0; i < fn.parameters.size(); i += 1) this.store(i, format("%arg.", i))
         for (var i: usize = 0; i < symbol.captures.size(); i += 1) {
             val item = symbol.captures[i]
-            this.store(item.local_slot, this.read_value(this.field_address("%env", i + 4), item.value_type))
+            this.store(item.local_slot, this.read_slot(this.field_address("%env", i + 4), item.value_type))
         }
         lifetime.own_parameters(program, symbol)
         if (fn.constructor) {

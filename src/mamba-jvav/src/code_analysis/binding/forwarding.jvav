@@ -4,14 +4,19 @@ import std.text
 // A bare type parameter forwards the source category. A value parameter
 // deliberately starts a new value, even when it receives a variable.
 fun binder.argument_origin_of(arg: expression): argument_origin {
-    if (arg.move_value || (arg.binding == reference_kind.receiver && !this.fn.mutable_receiver)) return argument_origin.ordinary
+    if (arg.move_value) return argument_origin.ordinary
+    val owner = this.program.record(arg.result_type)
+    if (owner.has_value && owner!!.declaration.kind == record_kind.reference) {
+        return this.read_only_path(arg) ? argument_origin.read_only : argument_origin.writable
+    }
+    if (arg.binding == reference_kind.receiver && !this.fn.mutable_receiver) return argument_origin.ordinary
     if (arg.form is expression_form.literal || arg.result_type == "null") return argument_origin.literal
     if (arg.form is expression_form.output) return argument_origin.writable
     if (arg.binding == reference_kind.local && arg.symbol < this.fn.parameters.size()) {
         val origin = this.fn.parameters[arg.symbol].origin
         if (origin != argument_origin.ordinary) return origin
     }
-    if (arg.is_location()) return this.writable(arg) ? argument_origin.writable : argument_origin.read_only
+    if (arg.is_location()) return !this.from_view(arg) && this.writable(arg) ? argument_origin.writable : argument_origin.read_only
     if (arg.form is expression_form.call) {
         val record = this.program.record(arg.result_type)
         if (record.has_value && record!!.declaration.kind == record_kind.structure) {

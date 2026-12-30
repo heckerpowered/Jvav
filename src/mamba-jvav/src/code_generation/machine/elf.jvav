@@ -1,0 +1,131 @@
+import std.collections
+
+private fun elf_relocation(kind: usize): usize {
+    if (kind == 0) return 257 // ABS64
+    if (kind == 2) return 283 // CALL26
+    if (kind == 3) return 275 // ADR_PREL_PG_HI21
+    if (kind == 4) return 277 // ADD_ABS_LO12_NC
+    if (kind == 5) return 311 // ADR_GOT_PAGE
+    if (kind == 6) return 312 // LD64_GOT_LO12_NC
+    throw assembly_error.invalid
+}
+
+private fun object_writer.elf_section(name: usize, kind: usize, flags: usize, offset: usize, length: usize, link: usize, info: usize, alignment: usize, stride: usize) {
+    this.u32(name)
+    this.u32(kind)
+    this.u64(flags)
+    this.u64(0)
+    this.u64(offset)
+    this.u64(length)
+    this.u32(link)
+    this.u32(info)
+    this.u64(alignment)
+    this.u64(stride)
+}
+
+private fun object_writer.elf_symbol(name: usize, info: usize, section: usize, value: usize, size: usize) {
+    this.u32(name)
+    this.u8(info)
+    this.u8(0)
+    this.u16(section)
+    this.u64(value)
+    this.u64(size)
+}
+
+fun word_object.elf_object(libraries: vector<string>): byte[] {
+    val sections = this.link_sections()
+    val names = object_names(1)
+    val section_names = vector<usize>()
+    val relocation_names = vector<usize>()
+    var symtab = sections.size() + 1
+    var alignment: usize = 64
+    for (section in sections) {
+        section_names.push_back(names.add(section.name))
+        val size = (1 as usize) << section.align_bits
+        if (size > alignment) alignment = size
+        if (!section.relocations.empty()) {
+            relocation_names.push_back(names.add(".rela" + section.name))
+            symtab += 1
+        }
+    }
+    val strtab = symtab + 1
+    val count = strtab + (libraries.empty() ? 2 : 3)
+    val symbols_name = names.add(".symtab")
+    val strings_name = names.add(".strtab")
+    val stack_name = names.add(".note.GNU-stack")
+    val deps_name: usize = libraries.empty() ? 0 : names.add(".deplibs")
+    val dependencies = object_names(0)
+    for (library in libraries) discard dependencies.add(library)
+    val code_name = names.add("$x")
+    val data_name = names.add("$d")
+    val symbol_names = vector<usize>()
+    for (item in this.symbols) symbol_names.push_back(names.add(item.name))
+
+    // STN_UNDEF and one AAELF64 mapping symbol per loadable section.
+    val first = sections.size() + 1
+    val reloc = alignment + this.data_size
+    val table = reloc + (this.relocation_count + 1) * 24
+    val strings = table + (first + this.symbols.size()) * 24
+    val headers = align_eight(strings + names.size + dependencies.size)
+    if (headers > 0xffffffff || count > 0xffff) throw assembly_error.object_limit
+    val out = object_writer(byte[](headers + count * 64), alignment)
+    out.u32(0x464c457f)
+    out.u32(0x010102)
+    out.cursor = 16
+    out.u16(1)
+    out.u16(183)
+    out.u32(1)
+    out.cursor = 40
+    out.u64(headers)
+    out.u32(0)
+    out.u16(64)
+    out.u32(0)
+    out.u16(64)
+    out.u16(count)
+    out.u16(strtab)
+    this.payload(out)
+
+    out.cursor = reloc
+    for (section in sections) {
+        for (ref in section.relocations) {
+            out.u64(ref.position)
+            out.u32(elf_relocation(ref.kind))
+            out.u32(first + this.indices[ref.name])
+            out.u64(0)
+        }
+    }
+    if (out.cursor != table) throw assembly_error.invalid
+    out.cursor += 24
+    for (var i: usize = 0; i < sections.size(); i += 1) out.elf_symbol(sections[i].executable ? code_name : data_name, 0, i + 1, 0, 0)
+    for (var i: usize = 0; i < this.symbols.size(); i += 1) {
+        val item = this.symbols[i]
+        val code = item.section == 0 || sections[item.section - 1].executable
+        val binding: usize = i < this.locals ? 0 : 16
+        out.elf_symbol(symbol_names[i], binding | (code ? 2 : 1), item.section, item.section_offset(sections), item.size)
+    }
+    if (out.cursor != strings) throw assembly_error.invalid
+    out.cursor += 1
+    names.write(out)
+    dependencies.write(out)
+
+    out.cursor = headers + 64
+    for (var i: usize = 0; i < sections.size(); i += 1) {
+        val item = sections[i]
+        val flags: usize = item.executable ? 6 : (item.writable ? 3 : 2)
+        out.elf_section(section_names[i], i == 3 ? 14 as usize : 1, flags, alignment + item.address, item.size, 0, 0, (1 as usize) << item.align_bits, i == 3 ? 8 as usize : 0)
+    }
+    var offset = reloc
+    var pos: usize = 0
+    for (var i: usize = 0; i < sections.size(); i += 1) {
+        val length = sections[i].relocations.size() * 24
+        if (length == 0) continue
+        out.elf_section(relocation_names[pos], 4, 0x40, offset, length, symtab, i + 1, 8, 24)
+        offset += length
+        pos += 1
+    }
+    out.elf_section(symbols_name, 2, 0, table, strings - table, strtab, first + this.locals, 8, 24)
+    out.elf_section(strings_name, 3, 0, strings, names.size, 0, 0, 1, 0)
+    out.elf_section(stack_name, 1, 0, strings, 0, 0, 0, 1, 0)
+    if (!libraries.empty()) out.elf_section(deps_name, 0x6fff4c04, 0, strings + names.size, dependencies.size, 0, 0, 1, 0)
+    return out.data
+}

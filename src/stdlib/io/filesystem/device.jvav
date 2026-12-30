@@ -6,6 +6,7 @@ import std.io.file.device
 import std.memory
 import std.memory.buffer
 import std.text.utf8
+import std.detail.string_storage
 
 enum file_kind { regular, directory, symlink, other }
 
@@ -86,8 +87,9 @@ fun read_at(base: uintptr, name: string_view): byte[] {
 
 fun text_at(base: uintptr, name: string_view): string {
     val bytes = read_at(base, name)
-    if (!is_valid_utf8(bytes.bytes)) throw file_error.invalid_encoding
-    return bytes.as_string()
+    val source = bytes.bytes
+    if (!is_valid_utf8(source)) throw file_error.invalid_encoding
+    unsafe { return copy_valid_utf8(source) }
 }
 
 fun map_existing(name: string_view, loading: file_loading): mapped_file = file.map(name, loading)
@@ -151,4 +153,3 @@ fun copy_at(base: uintptr, source: string_view, destination: string_view, overwr
     val data = read_at(base, source)
     write_at(base, destination, data.bytes, overwrite ? fs_access.overwrite : fs_access.create)
 }
-

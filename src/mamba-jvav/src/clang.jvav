@@ -1,0 +1,118 @@
+import std.collections
+import std.io.filesystem
+import std.system
+import std.system.host
+import std.system.process
+import std.text
+
+fun local_header(source: source_file, header: string): string {
+    if (header.starts_with("/")) return header
+    val name = path(source.path).parent / header
+    if (header.starts_with(".") || (name.exists() && file.info(name.text).is_file())) return name.text
+    return header
+}
+
+fun clang_arguments(compiler: command, config: options, headers: vector<string>) {
+    if (!config.sysroot.empty()) discard compiler.arg("-isysroot").arg(config.sysroot)
+    for (flag in config.header_flags) discard compiler.arg(flag)
+    for (header in headers) discard compiler.arg("-include").arg(header)
+}
+
+// Clang's AST dumper always writes to stdout. The bootstrap process API
+// inherits stdout, so redirect it with a fixed command and separate argv.
+fun clang_query(config: options, headers: vector<string>, macros: bool): string {
+    val output = clang_temp()
+    create_file(output, "")
+    try {
+        val compiler = redirected_compiler(output)
+        discard compiler.arg(clang_driver(false)).arg("-x").arg("c").arg("-std=gnu17")
+        clang_arguments(compiler, config, headers)
+        if (macros) discard compiler.arg("-E").arg("-dD")
+        else discard compiler.arg("-fsyntax-only").arg("-Xclang").arg("-ast-dump=json")
+        if (!compiler.arg("/dev/null").run().success) throw clang_error.query_failed
+        if (file.info(output).size > 48 * 1024 * 1024) throw clang_error.bad_output
+        val result = file.read_text(output)
+        file.remove(output)
+        return result
+    } catch {
+        discard file.remove_if_exists(output)
+        throw clang_error.query_failed
+    }
+}
+
+fun import_c_headers(config: options, sources: mut vector<source_file>, output: mut declarations): bool {
+    val headers = vector<string>()
+    try {
+        for (source in sources) {
+            for (name in source.c_headers) {
+                val header = local_header(source, name)
+                var seen = false
+                for (other in headers) if (other == header) seen = true
+                if (!seen) headers.push_back(header)
+            }
+        }
+        if (headers.empty()) return true
+        val bindings = c_declarations()
+        for (source in sources) {
+            for (name in source.header_names) bindings.used[name] = 1
+        }
+        bindings.macros(clang_query(config, headers, true))
+        val ast = clang_reader(clang_query(config, headers, false)).parse()
+        val imported = bindings.generate(ast)
+        sources.push_back(imported)
+        val stream = lex(imported, config.conditions)
+        if (imported.diagnostics.empty()) parser(stream).parse_into(output)
+        return imported.diagnostics.empty()
+    } catch (clang_error.bad_output) {
+        return config.progress.fail("invalid declaration tree from Clang")
+    } catch {
+        if (headers.empty()) return config.progress.fail("cannot resolve C header")
+        return config.progress.fail("cannot import C header '" + headers[0] + "'")
+    }
+}
+
+fun import_cpp_headers(config: options, sources: mut vector<source_file>, output: mut declarations, program: mut compilation): bool {
+    var needed = false
+    for (source in sources) if (!source.cpp_headers.empty()) needed = true
+    if (!needed) return true
+    try {
+        val env = cpp_environment(clang_driver(true), config.work_files)
+        env.standard = config.cpp_standard
+        if (!config.sysroot.empty()) {
+            env.flags.push_back("-isysroot")
+            env.flags.push_back(config.sysroot)
+        }
+        if (host_darwin()) env.flags.push_back("-mmacosx-version-min=13.0")
+        if (!config.optimization.empty()) env.flags.push_back(config.optimization)
+        if (config.debug_info) env.flags.push_back("-g")
+        for (flag in config.header_flags) {
+            env.flags.push_back(flag)
+            if (flag.starts_with("-I")) env.trusted = false
+        }
+        for (source in sources) {
+            env.catalog.collect(source)
+            for (name in source.cpp_headers) {
+                var spelling = name
+                if (name.starts_with("\"")) {
+                    env.trusted = false
+                    val header = local_header(source, string(name.slice(1, name.size() - 1)))
+                    if (header.contains("\"") || header.contains("\n") || header.contains("\r") || header.contains("\\")) return config.progress.fail("invalid C++ header name")
+                    spelling = "\"" + header + "\""
+                }
+                var duplicate = false
+                for (other in env.headers) if (other == spelling) duplicate = true
+                if (!duplicate) env.headers.push_back(spelling)
+            }
+        }
+        env.prepare()
+        val source = source_file("<C++ headers>", env.catalog.support())
+        source.generated_binding = true
+        sources.push_back(source)
+        val stream = lex(source, config.conditions)
+        if (source.diagnostics.empty()) parser(stream).parse_into(output)
+        program.cpp = env
+        return source.diagnostics.empty()
+    } catch {
+        return config.progress.fail("cannot import C++ headers using MAMBA_CLANGXX")
+    }
+}

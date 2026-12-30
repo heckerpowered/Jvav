@@ -1,0 +1,4 @@
+using percent = int[0..100]
+fun read(n: int): int = n
+fun value(): percent = try read(101)
+fun main(): int = value()

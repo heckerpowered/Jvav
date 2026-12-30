@@ -48,7 +48,7 @@ fun binder.reflect_call(node: expression, item: descriptor, name: string, types:
         val call = expression(node.anchor, expression_form.call(expression(node.anchor, expression_form.name), args))
         call.binding = reference_kind.constructor
         this.bind_fields(call, args, record.fields, record.declaration.parameter_count, this.unsafe_depth == 0 ? record : null)
-        this.program.calls.push_back(call_edge(this.effects, record.initializer.errors))
+        this.call_errors(record.initializer.errors)
         call.result_type = item.owner
         return node.replace_with(call)
     }

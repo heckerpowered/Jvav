@@ -1,0 +1,2 @@
+using Size = typeof(int).size
+fun main(): int = 42

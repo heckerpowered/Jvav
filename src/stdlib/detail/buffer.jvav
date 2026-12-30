@@ -1,5 +1,7 @@
-import std.detail.native
 import std.memory
+
+#if !defined(compact_buffer_runtime)
+import std.detail.native
 import std.concurrency.atomic
 import std.runtime
 
@@ -34,6 +36,8 @@ unsafe noexcept fun jvav_try_string_storage(capacity: usize, result: object_head
         return payload(owner)
     }
 }
+
+#endif
 
 // Mix two independent words per step. Overlap the final block if
 // necessary. No load crosses the end of the key.
@@ -83,6 +87,10 @@ unsafe noexcept fun jvav_string_bucket_hash(data: view byte*, length: usize, mas
     if (length == 0) return 0
     unsafe {
         val text = span<view byte>(data, length)
+#if defined(compact_buffer_runtime)
+        // Compact strings have no extended header preceding their payload.
+        if (mask <= 0xffffffff) return hash_string_bytes(text) as uint32 as usize
+#else
         if constexpr (alignof(usize) == 8) {
             val header = (data as uintptr - sizeof(extended_header)) as extended_header*
             if (mask <= 0xffffffff) {
@@ -94,6 +102,7 @@ unsafe noexcept fun jvav_string_bucket_hash(data: view byte*, length: usize, mas
                 return computed as usize
             }
         }
+#endif
         return hash_string_bytes(text)
     }
 }

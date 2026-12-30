@@ -5,6 +5,7 @@ import std.system.posix.pthread
 import std.system.posix.sched
 import std.concurrency.thread
 import std.collections
+import std.memory
 
 using storage_key = uint32
 constexpr val cpu_clock = 3
@@ -22,20 +23,28 @@ fun current_stack_size(): usize {
     return size
 }
 fun read_affinity(): thread_affinity {
-    var mask: uint64[16] = {}
-    unsafe { if (sched_getaffinity(0, 128, &mask[0] as void*) != 0) throw thread_error.query_failed }
-    val words = vector<uint64>()
-    for (var i: usize = 0; i < mask.length; i += 1) words.push_back(mask[i])
-    return thread_affinity(0, words)
+    // The kernel mask can be larger than glibc's fixed cpu_set_t.
+    var size: usize = 128
+    while (true) {
+        val data = uint64[](size / 8)
+        val mask = span<uint64>(data)
+        unsafe {
+            if (sched_getaffinity(0, size, mask.data as void*) == 0) {
+                val words = vector<uint64>()
+                for (var i: usize = 0; i < mask.length; i += 1) words.push_back(mask[i])
+                return thread_affinity(0, words)
+            }
+            if (*thread_errno() != 22 || size > 0x3fffffff) throw thread_error.query_failed
+        }
+        size *= 2
+    }
 }
 fun write_affinity(value: thread_affinity) {
-    var mask: uint64[16] = {}
-    if (value.group != 0 || value.masks.size() > mask.length) throw thread_error.invalid_argument
-    for (var i: usize = 0; i < mask.length; i += 1) {
-        if (i == value.masks.size()) break
-        mask[i] = value.masks[i]
-    }
-    unsafe { if (sched_setaffinity(0, 128, &mask[0] as void*) != 0) throw thread_error.update_failed }
+    if (value.group != 0 || value.masks.empty() || value.masks.size() > 0x7fffffff / 8) throw thread_error.invalid_argument
+    val data = uint64[](value.masks.size())
+    val mask = span<uint64>(data)
+    for (var i: usize = 0; i < mask.length; i += 1) mask[i] = value.masks[i]
+    unsafe { if (sched_setaffinity(0, mask.length * 8, mask.data as view void*) != 0) throw thread_error.update_failed }
 }
 fun read_qos(): uint32 { throw thread_error.unavailable }
 fun write_qos(value: uint32) { throw thread_error.unavailable }

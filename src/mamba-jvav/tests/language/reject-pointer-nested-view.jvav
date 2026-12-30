@@ -1,0 +1,3 @@
+unsafe fun load(p: view int**): int* { unsafe { return *p } }
+
+fun main(): int = 42

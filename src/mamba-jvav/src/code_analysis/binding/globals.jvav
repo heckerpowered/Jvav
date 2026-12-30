@@ -2,17 +2,25 @@ import std.collections
 import std.io
 import std.text
 
-// Initialize imported modules before a variable can call into them. Mark
-// files on entry so cyclic imports cannot initialize a file twice.
+// Claim a whole namespace before following imports. In an import cycle a
+// dependency must not initialize the remaining files of the same module
+// ahead of the file that declares their constants.
 fun compilation.bind_module(source: source_file, input: declarations, initialized: mut hash_map<string, usize>) {
     if (initialized.contains(source.path)) return
-    initialized[source.path] = 1
-    for (name in source.imports) {
-        for (dependency in input.sources) {
-            if (dependency.scope == name) this.bind_module(dependency, input, initialized)
+    val files = vector<source_file>()
+    for (file in input.sources) {
+        if (file.path != source.path && (source.scope.empty() || file.scope != source.scope)) continue
+        initialized[file.path] = 1
+        files.push_back(file)
+    }
+    for (file in files) {
+        for (name in file.imports) {
+            for (dependency in input.sources) if (dependency.scope == name) this.bind_module(dependency, input, initialized)
         }
     }
-    for (init in input.initializers) if (init.source.path == source.path) this.bind_initializer(init)
+    for (file in files) {
+        for (init in input.initializers) if (init.source.path == file.path) this.bind_initializer(init)
+    }
 }
 
 // File bindings have private storage. The initializer functions preserve
@@ -32,18 +40,30 @@ fun compilation.bind_initializer(init: initialization) {
             val name = fn.spelling(form.name)
             val key = name + "@" + fn.source.path
             if (this.global_names.contains(key) || this.names.contains(key)) context.report(form.name, "duplicate declaration of '" + name + "'")
+            form.initializer.concrete_closure = node.anchor.kind == token_kind.val_keyword && !form.annotation.has_value
             val t = context.initializer_type(form.name, form.annotation, form.initializer)
             node.global_slot = this.globals.size()
             this.global_names[key] = this.globals.size()
             val binding = local_symbol(name, t, node.anchor.kind == token_kind.var_keyword && !fixed_pointer_binding(form.annotation))
+            if (node.attributes.has_value) {
+                this.bind_symbol_attributes(node.attributes!!, node.alias || node.compile_time ? "" : name)
+                this.bind_annotations(node.attributes)
+                binding.native_symbol = node.attributes!!.symbol
+                if (binding.native_symbol.has_value) binding.native_symbol!!.storage = this.symbol_storage(t, form.initializer)
+            }
             context.remember_initializer(binding, form.initializer, node.compile_time)
-            if (!node.file_private && !fn.source.scope.empty()) {
+            if (!binding.writable && array_type(t)) context.note_array_length(binding, form.initializer)
+            context.remember_variant(binding, form.initializer, !form.annotation.has_value, false)
+            if (!node.file_private && (node.compile_time || !fn.source.scope.empty())) {
                 val qualified = fn.source.qualify(name)
                 if (this.global_names.contains(qualified)) context.report(form.name, "duplicate declaration of '" + qualified + "'")
                 this.global_names[qualified] = this.globals.size()
             }
             this.globals.push_back(binding)
-        } else discard context.bind_statement(node)
+        } else {
+            if (node.attributes.has_value) context.report(node.anchor, "expected a declaration after annotations")
+            discard context.bind_statement(node)
+        }
     }
     this.initializers.push_back(symbol)
 }

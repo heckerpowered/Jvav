@@ -686,13 +686,28 @@ namespace mamba::detail {
         results->custom_pages = context.allocations->custom_pages;
         results->allocator_source = context.allocations->allocator_source;
         results->bytes_source = context.allocations->bytes_source;
+        // Only an executable heap root can produce a fresh region or a
+        // release event. An editor index may contain just its declaration.
+        // Returning an input pointer can still prove an alias in that case.
+        const auto has_body = [&](symbol_id id) {
+            const auto& fn = std::get<function_symbol>(context[id].value);
+            return context.files[id.file_index].flow_for(fn.declaration) != nullptr;
+        };
+        const bool can_allocate = results->trusted_heap && context.heap &&
+            (has_body(context.heap->allocate) || (results->try_allocate && has_body(*results->try_allocate)));
+        const bool can_release = results->trusted_heap && context.heap && has_body(context.heap->deallocate);
         std::set<std::pair<type_symbol, type_symbol>> allocated, released;
         for (const auto id : candidates) {
             auto& fn = std::get<function_symbol>(context.files[id.file_index].symbols[id.index].value);
             if (fn.allocation == allocation_effect::allocate || fn.allocation == allocation_effect::deallocate) fn.allocation = allocation_effect::none;
-            if (!is_pointer(fn.return_type) && !(fn.return_type == type_symbol::void_type && std::ranges::any_of(fn.parameters, [&](symbol_id param) {
+            if (is_pointer(fn.return_type)) {
+                if (!can_allocate && (!fn.is_noexcept() || std::ranges::none_of(fn.parameters, [&](symbol_id param) {
+                    const auto& input = std::get<parameter_symbol>(context[param].value);
+                    return !input.by_address() && input.type == fn.return_type;
+                }))) continue;
+            } else if (!can_release || fn.return_type != type_symbol::void_type || std::ranges::none_of(fn.parameters, [&](symbol_id param) {
                 return is_pointer(std::get<parameter_symbol>(context[param].value).type);
-            }))) continue;
+            })) continue;
             auto facts = execution(context, *results, id, false).infer(id, *results);
             // Raw allocation facts do not grant permission to invoke an
             // arbitrary unsafe function outside an unsafe region.

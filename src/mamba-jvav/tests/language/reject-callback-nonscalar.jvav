@@ -1,0 +1,3 @@
+struct Item(val n: int)
+fun apply(callback: (Item) -> int) = callback(Item(42))
+fun main(): int = apply { item -> item.n }

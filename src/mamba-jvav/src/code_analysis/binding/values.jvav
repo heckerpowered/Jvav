@@ -56,21 +56,46 @@ fun binder.loop_value(node: expression, loop: statement): string {
     return result
 }
 
-fun binder.block_value(body: statement, result: expression?, expected: string): string {
+fun binder.block_value(node: expression, body: statement, result: expression?): string {
     val depth = this.visible.size()
     val form = body.form
+    val inactive = this.inactive
     var reachable = true
+    var ended = false
+    var reported = false
     if (form is statement_form.block) {
         for (item in form.statements) {
+            if (!reported && ended) reported = this.warn_unreachable(item)
+            if (!reachable) this.inactive = true
             val flow = this.bind_statement(item)
-            if (!flow.falls_through) reachable = false
+            if (!reachable) continue
+            node.breaks_loop = node.breaks_loop || flow.breaks
+            node.continues_loop = node.continues_loop || flow.continues
+            reachable = flow.falls_through
+            ended = ended || flow.ends_sequence
         }
-    } else reachable = this.bind_statement(body).falls_through
+    } else {
+        val flow = this.bind_statement(body)
+        node.breaks_loop = flow.breaks
+        node.continues_loop = flow.continues
+        reachable = flow.falls_through
+        ended = flow.ends_sequence
+    }
+    node.terminates = !reachable
     var t = reachable ? "void" : "<never>"
     if (result.has_value) {
-        result!!.expected_type = expected
-        t = this.bind_expression(result!!)
+        val value = result!!
+        if (ended && !reported && !this.probing && this.constant_depth == 0 && this.expanding == 0) this.fn.source.warn(value.span, "unreachable code")
+        if (!reachable) this.inactive = true
+        value.expected_type = node.expected_type
+        t = this.bind_expression(value)
+        if (reachable) {
+            node.breaks_loop = node.breaks_loop || value.breaks_loop
+            node.continues_loop = node.continues_loop || value.continues_loop
+            node.terminates = value.terminates
+        }
     }
+    this.inactive = inactive
     this.restore_scope(depth)
     return t
 }
@@ -79,21 +104,30 @@ fun binder.attempt_value(node: expression, body: expression, handlers: vector<va
     val outer = this.effects
     val caught = error_effect()
     this.effects = error_effect()
+    val region = this.begin_attempt()
     var result = this.bind_expression(body)
+    this.finish_attempt_branch(region, !body.terminates || body.breaks_loop || body.continues_loop)
     val protected_errors = this.effects
     var handles_all = node.checked || handlers.empty()
     this.effects = outer
     if (node.checked && result != "void") result += "?"
     for (handler in handlers) {
         val depth = this.visible.size()
-        if (handler.pattern.has_value) this.bind_catch(handler.pattern!!, protected_errors, caught)
-        handles_all = !handler.pattern.has_value || handler.pattern!!.result_type == "exception"
+        val covered = this.bind_handler(handler.head, protected_errors, caught, outer, region)
+        handles_all = handles_all || covered
+        val inactive = this.inactive
+        this.inactive = inactive || (handler.head.guard.has_value && handler.head.guard!!.known_boolean() == 0)
         val t = this.bind_expression(handler.value)
+        this.finish_attempt_branch(region, !this.inactive && (!handler.value.terminates || handler.value.breaks_loop || handler.value.continues_loop))
+        this.inactive = inactive
         this.restore_scope(depth)
         if (result == "<never>") result = t
         this.require_type(handler.value, t, result, "the handler result")
+        this.effects = outer
     }
-    if (!handles_all) this.program.calls.push_back(call_edge(outer, protected_errors, caught))
+    // try? also reaches the join through its implicit null result.
+    if (handlers.empty() && node.checked) this.enter_handler(region, caught, null)
+    this.end_attempt(region, protected_errors, caught, handles_all)
     node.symbol = this.symbol.locals.size()
     if (result != "void") this.symbol.locals.push_back(local_symbol("", result, false))
     return result

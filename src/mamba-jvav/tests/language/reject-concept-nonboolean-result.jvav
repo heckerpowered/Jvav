@@ -1,0 +1,3 @@
+concept Invalid<T>(v: T) = v + v
+val ok = Invalid<int>
+fun main(): int = 42

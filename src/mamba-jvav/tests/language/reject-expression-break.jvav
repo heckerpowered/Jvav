@@ -1,0 +1,6 @@
+fun pick(stop: bool): int {
+    while (true) {
+        val n = 1 + (stop ? break : 2)
+    }
+}
+fun main() = pick(true)

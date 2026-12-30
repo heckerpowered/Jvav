@@ -1,0 +1,2 @@
+fun convert(value: () -> int): extern "system" () -> int = value
+fun main(): int = 42

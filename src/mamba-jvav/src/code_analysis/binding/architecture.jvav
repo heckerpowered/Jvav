@@ -1,0 +1,205 @@
+import std.collections
+import std.text
+
+private fun hook_type(fn: function_declaration, syntax: type_syntax): string {
+    val name = syntax.substitution.empty() ? fn.spelling(syntax.name) : syntax.substitution
+    return name + syntax.suffix
+}
+
+private fun hook_parameter(fn: function_declaration, position: usize): string = hook_type(fn, fn.parameters[position].type_name)
+private fun storage_operation(name: string): bool = name == "copy" || name == "load" || name == "store" || name == "materialize"
+private fun data_width(bits: usize): bool = bits == 8 || bits == 16 || bits == 32 || bits == 64
+
+private fun target_architecture.group(name: string): register_group? {
+    for (item in this.groups) if (item.name == name) return item
+    return null
+}
+
+private fun target_architecture.layout_owner(): target_architecture {
+    var current = this
+    while (current.base.has_value && !current.base!!.abstract_layout) current = current.base!!
+    return current
+}
+
+private fun target_architecture.hook_matches(program: compilation, parent: function_declaration, child: function_declaration): bool {
+    if (parent.parameters.size() != child.parameters.size() || parent.result.has_value != child.result.has_value) return false
+    if (parent.result.has_value && hook_type(parent, parent.result!!) != hook_type(child, child.result!!)) return false
+    for (var i: usize = 0; i < child.parameters.size(); i += 1) {
+        val expected = hook_parameter(parent, i)
+        val actual = hook_parameter(child, i)
+        if (expected == actual) {
+            if (program.type_name(parent.source, expected) != program.type_name(child.source, actual)) return false
+            continue
+        }
+        if (this.abstract_layout) return false
+        if (expected == "register[]" && this.layout_owner().group(actual).has_value) continue
+        if (expected == "data_type" && integer_type(actual)) continue
+        return false
+    }
+    return true
+}
+
+private fun target_architecture.inherited_hook(program: compilation, hook: function_declaration): function_declaration? {
+    val name = hook.spelling(hook.name)
+    var owner = this.base
+    while (owner.has_value) {
+        val item = owner!!
+        for (prior in item.hooks) {
+            if (prior.spelling(prior.name) != name) continue
+            if (storage_operation(name) && !this.stack_model && !prior.abstract_method && !this.hook_matches(program, prior, hook)) continue
+            return prior
+        }
+        owner = item.base
+    }
+    return null
+}
+
+private fun target_architecture.implements_hook(name: string, group: string = ""): bool {
+    var owner: target_architecture? = this
+    while (owner.has_value) {
+        val item = owner!!
+        for (hook in item.hooks) {
+            if (hook.spelling(hook.name) != name || hook.abstract_method) continue
+            if (group.empty()) return true
+            val position: usize = name == "store" ? 1 : 0
+            if (position < hook.parameters.size() && hook_parameter(hook, position) == group) return true
+        }
+        owner = item.base
+    }
+    return false
+}
+
+private fun target_architecture.require_hook(name: string, group: string = "") {
+    if (this.implements_hook(name, group)) return
+    val role = group.empty() ? name : name + "(" + group + ")"
+    this.source.report(this.site.span, "missing machine hook '" + role + "'")
+}
+
+private fun target_architecture.check_layout() {
+    val layout = this.layout_owner()
+    val data = layout.spaces.get("data") ?: (this.stack_model ? 32 as usize : 0 as usize)
+    val program = layout.spaces.get("program") ?: 0
+    if (this.stack_model) {
+        if (layout.spaces.contains("stack") || !layout.groups.empty() || !layout.regions.empty() ||
+            program == 0 || data != 32 || layout.operand_stack > 65536 || layout.local_slots > 65536) {
+            this.source.report(this.site.span, "invalid stack architecture layout")
+        }
+        this.require_hook("load")
+        this.require_hook("store")
+        this.require_hook("materialize")
+    } else {
+        if (layout.operand_stack != 0 || layout.local_slots != 0 || program == 0 || !data_width(data) || !data_width(layout.spaces.get("stack") ?: data)) {
+            this.source.report(this.site.span, "invalid register architecture layout")
+        }
+        this.require_hook("copy")
+        for (hook in layout.hooks) {
+            if (hook.spelling(hook.name) != "copy") continue
+            if (hook.parameters.size() != 2 || hook_parameter(hook, 0) != hook_parameter(hook, 1)) {
+                hook.source.report(hook.name.span, "copy requires two parameters from the same register array")
+                continue
+            }
+            val name = hook_parameter(hook, 0)
+            val bank = layout.group(name)
+            if (!bank.has_value || bank!!.members.size() < 2) hook.source.report(hook.name.span, "copy requires at least two allocation registers")
+            this.require_hook("load", name)
+            this.require_hook("store", name)
+            this.require_hook("materialize", name)
+        }
+    }
+    this.require_hook("finish")
+}
+
+private fun operation_selection(hook: function_declaration): bool {
+    if (!hook.abstract_method || hook.parameters.size() < 2 || hook.parameters.size() > 4) return false
+    for (var i: usize = 0; i < hook.parameters.size(); i += 1) if (hook_parameter(hook, i) != "operand") return false
+    return true
+}
+
+private fun target_architecture.bind_definition(program: compilation) {
+    val inherited = this.base
+    if (inherited.has_value) this.stack_model = inherited!!.stack_model
+    val storage = this.spaces.contains("program") || this.spaces.contains("data") || this.spaces.contains("stack") ||
+        this.operand_stack > 0 || this.local_slots > 0 || !this.regions.empty() || !this.groups.empty()
+    for (hook in this.hooks) if (hook.abstract_method) this.abstract_layout = true
+    if (this.abstract_layout && (storage || (inherited.has_value && !inherited!!.abstract_layout))) {
+        this.source.report(this.site.span, "an architecture contract can only contain overridable signatures")
+        return
+    }
+    if (storage && inherited.has_value && !inherited!!.abstract_layout) {
+        this.source.report(this.site.span, "a derived architecture cannot replace its inherited machine layout")
+        return
+    }
+    val keys = hash_map<string, usize>()
+    for (hook in this.hooks) {
+        val name = hook.spelling(hook.name)
+        var key = name
+        val specialized = !this.abstract_layout && !this.stack_model && storage_operation(name)
+        if (this.abstract_layout && (!hook.abstract_method || hook.final_method)) this.source.report(hook.name.span, "invalid architecture contract member")
+        for (var i: usize = 0; i < hook.parameters.size(); i += 1) {
+            val t = hook_parameter(hook, i)
+            if (specialized) key += ":" + t
+            if (this.abstract_layout && t == "local_slot") this.stack_model = true
+        }
+        if (keys.contains(key)) this.source.report(hook.name.span, "duplicate architecture member '" + name + "'")
+        keys[key] = 1
+        val prior = this.inherited_hook(program, hook)
+        val matches = prior.has_value && this.hook_matches(program, prior!!, hook)
+        if (hook.overrides && !matches) this.source.report(hook.name.span, "member '" + name + "' has no matching base declaration to override")
+        if (prior.has_value) {
+            if (prior!!.final_method) this.source.report(hook.name.span, "cannot override a final architecture member")
+            else if (!hook.overrides && (matches || !operation_selection(prior!!))) this.source.report(hook.name.span, "inherited machine hook requires override")
+        }
+    }
+    if (this.abstract_layout) return
+    var current = this.base
+    while (current.has_value) {
+        val base = current!!
+        for (hook in base.hooks) {
+            if (!hook.abstract_method || operation_selection(hook)) continue
+            val name = hook.spelling(hook.name)
+            if (!storage_operation(name) && name != "finish") this.require_hook(name)
+        }
+        current = base.base
+    }
+    this.check_layout()
+}
+
+// Resolve names across the whole compilation before walking the
+// inheritance graph. An invalid parent must not stall unrelated targets.
+fun compilation.resolve_architectures(input: declarations) {
+    if (input.architectures.empty() && input.instructions.empty()) return
+    val names = hash_map<string, usize>()
+    for (var i: usize = 0; i < input.architectures.size(); i += 1) {
+        val target = input.architectures[i]
+        if (names.contains(target.name)) target.source.report(target.site.span, "duplicate architecture '" + target.name + "'")
+        names[target.name] = i
+    }
+    var pending = input.architectures.size()
+    while (pending > 0) {
+        val before = pending
+        for (target in input.architectures) {
+            if (target.resolved) continue
+            if (!target.parent.empty()) {
+                val parent = names.get(target.parent)
+                if (!parent.has_value) target.source.report(target.parent_site.span, "unknown architecture '" + target.parent + "'")
+                else {
+                    val base = input.architectures[parent!!]
+                    if (!base.resolved) continue
+                    target.base = base
+                }
+            }
+            target.resolved = true
+            pending -= 1
+            if (target.parent.empty() || target.base.has_value) target.bind_definition(this)
+        }
+        if (pending == before) {
+            for (item in input.architectures) if (!item.resolved) item.source.report(item.parent_site.span, "cyclic architecture inheritance through '" + item.parent + "'")
+            break
+        }
+    }
+    for (ins in input.instructions) {
+        val owner = names.get(ins.target)
+        if (!owner.has_value) ins.source.report(ins.body.anchor.span, "unknown architecture '" + ins.target + "'")
+        else if (input.architectures[owner!!].abstract_layout) ins.source.report(ins.body.anchor.span, "instructions require a concrete architecture")
+    }
+}

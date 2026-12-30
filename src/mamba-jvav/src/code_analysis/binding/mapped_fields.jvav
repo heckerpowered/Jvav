@@ -1,0 +1,133 @@
+import std.io
+import std.text
+
+// Resolve paths in the declaring type, so a public alias can expose a
+// private word without giving callers access to the rest of its bits.
+private fun binder.mapping_field(node: expression, record: record_symbol, member: field_declaration, root: bool): string {
+    val slot = field_index(record.fields, this.fn.spelling(node.anchor))
+    if (!slot.has_value || record.declaration.union_type || (!root && record.declaration.kind != record_kind.structure)) return ""
+    val field = record.fields[slot!!]
+    val decl = field.declaration
+    if (decl.by_reference || decl.parameter_only || (member.writable && !decl.writable) || (root && member.mutable && !decl.mutable)) return ""
+    if (!root && (decl.hidden || decl.restricted) && !this.can_access(record.declaration.source, record.name, decl.restricted, decl.friends)) return ""
+    if (field.value_type.empty()) this.program.bind_fields(record)
+    node.binding = reference_kind.field
+    node.symbol = slot!!
+    node.field_owner = record.name
+    return field.value_type
+}
+
+private fun binder.mapping_index(node: expression, base: expression, first: expression, last: expression?, inclusive: bool, annotation: string): string {
+    val t = base.result_type
+    val start = this.bit_position(first)
+    if (!start.has_value) return "<error>"
+    if (array_type(t) && !t.ends_with("[]") && !last.has_value) {
+        if (start!! >= array_extent(t)) return ""
+        return sequence_element(t)
+    }
+    if (!integer_type(t)) return ""
+    val bits = integer_bits(t) as usize
+    if (start!! >= bits) return ""
+    var count: usize = 1
+    if (last.has_value) {
+        val end = this.bit_position(last!!)
+        if (!end.has_value) return "<error>"
+        if (end!! > bits || (inclusive && end!! == bits) || end!! < start!! || (!inclusive && end!! == start!!)) return ""
+        count = end!! - start!! + (inclusive ? 1 : 0)
+    }
+    val result = !annotation.empty() ? annotation : (last.has_value ? canonical_type(format("uint", count)) : "bool")
+    if (!integer_type(result) && result != "bool") return ""
+    val width: usize = result == "bool" ? (1 as usize) : integer_bits(result) as usize
+    if (width > bits - start!! || (last.has_value && count != width)) return ""
+    node.selection_bits = bit_selection(base, start!!, width, result == "bool", result)
+    return result
+}
+
+private fun binder.mapping_path(record: record_symbol, member: field_declaration, path: expression, annotation: string): string {
+    val form = path.form
+    if (form is expression_form.name) return this.mapping_field(path, record, member, true)
+    var receiver: expression? = null
+    if (form is expression_form.member) receiver = form.receiver
+    if (form is expression_form.bit_range) receiver = form.receiver
+    if (form is expression_form.subscript && path.indices.empty()) receiver = form.receiver
+    if (!receiver.has_value) return ""
+    val base = receiver!!
+    base.result_type = this.mapping_path(record, member, base, "")
+    if (base.result_type.empty() || base.result_type == "<error>" || base.selection_bits.has_value) return ""
+    if (form is expression_form.subscript) return this.mapping_index(path, base, form.index, null, false, annotation)
+    if (form is expression_form.bit_range) return this.mapping_index(path, base, form.first, form.last, form.inclusive, annotation)
+    val parent = this.program.record(base.result_type)
+    return parent.has_value ? this.mapping_field(path, parent!!, member, false) : ""
+}
+
+fun binder.resolve_mapping(record: record_symbol, mapping: mapped_field) {
+    if (mapping.resolved) return
+    mapping.resolved = true
+    val member = mapping.member
+    val name = this.fn.spelling(member.name)
+    if (field_index(record.fields, name).has_value) this.report(member.name, "duplicate field '" + name + "'")
+    for (other in record.declaration.mappings) {
+        if (other.member.name.span.offset == member.name.span.offset) break
+        if (this.fn.spelling(other.member.name) == name) this.report(member.name, "duplicate field '" + name + "'")
+    }
+    val declared = member.annotation.has_value ? this.program.resolve_type(this.fn.source, member.annotation!!) : ""
+    val t = this.mapping_path(record, member, mapping.path, declared)
+    if (t.empty() || (!declared.empty() && t != declared)) {
+        this.report(member.name, "invalid storage mapping for '" + name + "'")
+        return
+    }
+    mapping.path.result_type = t
+}
+
+// Rebase the path on this particular receiver. The indices are constants
+// and never need to be evaluated in the caller's scope.
+private fun binder.project_mapping(site: token, path: expression, receiver: expression?): expression {
+    val step = path.form
+    var form: expression_form = expression_form.name
+    if (step is expression_form.name) {
+        if (receiver.has_value) form = expression_form.member(receiver!!)
+    } else if (step is expression_form.member) form = expression_form.member(this.project_mapping(site, step.receiver, receiver))
+    else if (step is expression_form.subscript) form = expression_form.subscript(this.project_mapping(site, step.receiver, receiver), step.index)
+    val value = expression(site, form)
+    value.binding = path.binding
+    value.field_owner = path.field_owner
+    value.symbol = path.symbol
+    value.result_type = path.result_type
+    value.bound = true
+    if (step is expression_form.name && !this.inactive) this.record_field_read(value, path.field_owner, path.symbol)
+    return value
+}
+
+fun binder.mapped_member(node: expression, t: string, name: string, receiver: expression?, writing: bool): string {
+    var owner = this.program.record(t)
+    while (owner.has_value) {
+        val record = owner!!
+        for (mapping in record.declaration.mappings) {
+            val field = mapping.member
+            if (record.declaration.spelling(field.name) != name) continue
+            if (!mapping.resolved) this.program.bind_fields(record)
+            if (mapping.path.result_type == "<error>") return "<error>"
+            if ((field.hidden || field.restricted) && !this.can_access(record.declaration.source, record.name, field.restricted, field.friends)) this.report(node.anchor, "inaccessible field '" + name + "'")
+            node.readonly_mapping = !field.writable || (!field.mutable && (receiver.has_value ? this.from_view(receiver!!) : this.fn.view_receiver))
+            if (writing && node.readonly_mapping) this.report(node.anchor, "cannot assign to read-only field '" + name + "'")
+            if (writing && !this.inactive) {
+                if (receiver.has_value) this.mark_receiver_write(receiver!!)
+                else this.symbol.behavior.writes_receiver = true
+            }
+            val bits = mapping.path.selection_bits
+            if (bits.has_value) {
+                val storage = this.project_mapping(node.anchor, bits!!.storage, receiver)
+                val selection = bit_selection(storage, bits!!.first, bits!!.width, bits!!.single, bits!!.declared)
+                node.selection_bits = selection
+                return node.replace_with(selection.read(storage))
+            }
+            val place = this.project_mapping(node.anchor, mapping.path, receiver)
+            node.field_owner = place.field_owner
+            node.symbol = place.symbol
+            return node.replace_with(place)
+        }
+        if (record.parent.empty()) break
+        owner = this.program.record(record.parent)
+    }
+    return ""
+}

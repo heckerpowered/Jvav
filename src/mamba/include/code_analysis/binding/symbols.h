@@ -165,7 +165,7 @@ namespace mamba {
         std::variant<function_symbol, parameter_symbol, variable_symbol> value;
         // A match subject, iteration cursor or saved bound has no source name.
         [[nodiscard]] static bool implicit_local_name(std::string_view name) {
-            return name.starts_with("(") || name.starts_with("[") || name == "for" || name == ".." || name == "..<";
+            return name.starts_with("(") || name.starts_with("[") || name == "for" || name == "catch" || name == ".." || name == "..<";
         }
         [[nodiscard]] bool is_implicit_local() const { return implicit_local_name(name); }
 

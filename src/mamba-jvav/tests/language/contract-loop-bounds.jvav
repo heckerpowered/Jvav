@@ -1,0 +1,14 @@
+fun triangular(n: uint32): uint32 requires n <= 100 ensures result <= 4950 {
+    var total: uint32 = 0
+    for (var i: uint32 = 0; i < n; i += 1) total += i
+    return total
+}
+fun ranged(n: int): int64 requires n >= 0 ensures result >= 0 {
+    var sum: int64 = 0
+    for (i in 0..<n) sum += i
+    return sum
+}
+fun main(): int {
+    if (triangular(100) != 4950 || ranged(0) != 0) return 1
+    return ranged(9) as int + triangular(4) as int
+}

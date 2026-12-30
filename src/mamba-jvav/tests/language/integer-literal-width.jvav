@@ -1,0 +1,6 @@
+fun main(): int {
+    if (typeof(2147483648).name != "int64") return 1
+    if (typeof(0x8000000000000000).name != "bitint(65)") return 2
+    if (typeof(1 as ubitint(5)).name != "ubitint(5)") return 3
+    return 42
+}

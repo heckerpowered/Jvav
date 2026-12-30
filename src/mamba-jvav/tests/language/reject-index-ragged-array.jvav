@@ -1,0 +1,6 @@
+fun read(x: int): int {
+    val a = {{x}, {1, 2}}
+    return a[0][1]
+}
+
+fun main(): int = read(42)

@@ -406,6 +406,8 @@ namespace mamba {
         std::unordered_map<std::size_t, type_symbol> record_constructors;
         parse_result syntax;
         std::vector<symbol> symbols;
+        // Publish generated default arguments after source name lookup.
+        std::vector<symbol_id> default_evaluators;
         std::vector<binding_diagnostic> binding_diagnostics;
 
         // Declaration, name and call nodes map to the same symbol identity.

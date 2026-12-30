@@ -638,6 +638,31 @@ namespace jvav {
         return prefix + statement + " ";
     }
 
+    // A function try body's last brace closes the last handler. Only offer
+    // a local edit if the missing return can belong to a single block.
+    static std::optional<node_id> return_block(const syntax_tree& tree, node_id body) {
+        const auto* block = std::get_if<block_statement>(&tree[body].value);
+        if (!block || block->statements.size() != 1) return body;
+        const auto& first = tree[block->statements.front()];
+        const auto* attempt = std::get_if<try_expression>(&first.value);
+        if (!attempt || attempt->kind != try_kind::statement || first.span.offset != tree[body].span.offset) return body;
+
+        auto may_fall_through = [&](node_id branch) {
+            const auto& statements = std::get<block_statement>(tree[branch].value).statements;
+            if (statements.empty()) return true;
+            const auto& last = tree[statements.back()].value;
+            return !std::holds_alternative<return_statement>(last) && !std::holds_alternative<throw_statement>(last);
+        };
+        std::optional<node_id> target;
+        if (may_fall_through(attempt->body)) target = attempt->body;
+        for (const auto& handler : attempt->handlers) {
+            if (!may_fall_through(handler.body)) continue;
+            if (target) return {};
+            target = handler.body;
+        }
+        return target;
+    }
+
     void analysis::quick_fixes::missing_return(const diagnostic_site& site, const binding_diagnostic::missing_return& missing) {
         if (missing.site.index >= tree.root.index || source.conditional) return;
         const auto& node = tree[missing.site];
@@ -646,7 +671,9 @@ namespace jvav {
         source_span block{};
         if (fn) {
             if (!fn->body() || fn->expression_body || !fn->patterns.empty()) return;
-            const auto& body = tree[*fn->body()];
+            const auto target = return_block(tree, *fn->body());
+            if (!target) return;
+            const auto& body = tree[*target];
             const auto* statements = std::get_if<block_statement>(&body.value);
             if (!statements || !body.span.text(text).ends_with('}')) return;
             block = body.span;

@@ -1,0 +1,7 @@
+// jvav:target darwin
+namespace std.system.hardware.detail
+
+extern "C" import "libSystem.dylib" {
+    fun sysctlbyname(name: view char*, out: void*, size: usize*, input: void*, count: usize): int
+    fun mach_host_self(): uint32
+}

@@ -119,10 +119,10 @@ struct linear_allocator {
         unsafe { return this.reserve_bytes(sizeof(T) * count, alignof(T)) as T* }
     }
 
-    mut fun try_allocate<T>(count: usize): T* = try? this.allocate<T>(count) ?: null
+    inline mut fun try_allocate<T>(count: usize): T* = try? this.allocate<T>(count) ?: null
 
     /** Construct a single value. Cleanups run in reverse order, including on rollback. */
-    mut fun create<T, Args...>(args: Args...): T* {
+    inline mut fun create<T, Args...>(args: Args...): T* {
         val saved = this.cursor
         var cp = this.checkpoint()
         val address = this.allocate<T>(1)

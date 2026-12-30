@@ -1,0 +1,3 @@
+unsafe fun read(p: int*): int unsafe requires __writable(p, 1) = *p
+
+fun main(): int = 42

@@ -1,0 +1,74 @@
+import std.collections
+import std.io
+import std.io.filesystem
+import std.system.process
+import std.text
+
+private fun objc_arguments(tool: command, config: options): command {
+    discard tool.arg("-x").arg("objective-c").arg("-fobjc-arc").arg("-iquote").arg(".")
+    discard tool.arg("-mmacosx-version-min=13.0")
+    if (!config.sysroot.empty()) discard tool.arg("-isysroot").arg(config.sysroot)
+    for (flag in config.header_flags) discard tool.arg(flag)
+    return tool
+}
+
+fun import_objc_headers(config: mut options, sources: mut vector<source_file>, output: mut declarations): bool {
+    var needed = false
+    for (source in sources) if (!source.objc_headers.empty()) needed = true
+    if (!needed) return true
+    if (!host_darwin()) return config.progress.fail("Objective-C header imports require macOS")
+    try {
+        val index = objc_catalog()
+        val bindings = objc_bindings(index)
+        val seen = hash_map<string, usize>()
+        val includes = code_writer(string_buffer())
+        for (source in sources) {
+            if (source.objc_headers.empty()) continue
+            for (name in source.header_names) index.used[name] = 1
+            for (name in source.objc_headers) {
+                var spelling = name
+                if (name.starts_with("\"")) {
+                    val header = local_header(source, string(name.slice(1, name.size() - 1)))
+                    if (header.contains("\"") || header.contains("\n") || header.contains("\r") || header.contains("\\")) return config.progress.fail("invalid Objective-C header name")
+                    spelling = "\"" + header + "\""
+                } else {
+                    val slash = c_find(name, '/')
+                    if (slash < name.size()) {
+                        val framework = string(name.slice(1, slash))
+                        if (c_identifier(framework) && path("/System/Library/Frameworks/" + framework + ".framework").exists()) bindings.framework(framework)
+                    }
+                }
+                if (seen.contains(spelling)) continue
+                seen[spelling] = 1
+                includes.println("#import ", spelling)
+            }
+        }
+        val prefix = includes.take()
+        val input = config.work_files.temporary(prefix)
+        val tree = config.work_files.temporary()
+        val compiler = objc_arguments(redirected_compiler(tree).arg(clang_driver(false)), config)
+        if (!compiler.arg("-fsyntax-only").arg("-Xclang").arg("-ast-dump").arg(input).run().success) throw clang_error.query_failed
+        index.index(file.read_text(tree))
+        val imported = bindings.generate()
+        sources.push_back(imported)
+        val stream = lex(imported, config.conditions)
+        if (imported.diagnostics.empty()) parser(stream).parse_into(output)
+        for (framework in bindings.frameworks) config.frameworks.push_back(framework)
+        config.objc_source = prefix + bindings.adapter.take()
+        return imported.diagnostics.empty()
+    } catch {
+        return config.progress.fail("cannot import Objective-C headers")
+    }
+}
+
+fun compile_objc(config: options, llvm: bool): string {
+    val input = config.work_files.temporary(config.objc_source)
+    val output = config.work_files.temporary()
+    val compiler = objc_arguments(command(clang_driver(false)), config)
+    if (!config.optimization.empty()) discard compiler.arg(config.optimization)
+    if (config.debug_info) discard compiler.arg("-g")
+    if (llvm) discard compiler.arg("-S").arg("-emit-llvm")
+    else discard compiler.arg("-c")
+    if (!compiler.arg(input).arg("-o").arg(output).run().success) throw clang_error.query_failed
+    return output
+}

@@ -23,15 +23,17 @@ class constructor_failures(val outer: constructor_failures?) {
         for (code in errors.raised) this.record(code, state)
     }
 
-    fun take(program: compilation, pattern: expression?): int {
+    fun take(program: compilation, head: catch_head): int {
         val handled = error_effect()
+        val pattern = head.pattern
         if (pattern.has_value) handled.record(program, pattern!!, pattern!!.result_type)
+        for (member in head.alternatives) handled.record(program, member, member.result_type)
         var state = unknown
-        if (!pattern.has_value) unknown = 0
+        if (head.exhaustive) unknown = 0
         for (failure in failures) {
             if (pattern.has_value && !handled.contains(failure.code)) continue
             state = state | failure.state
-            failure.state = 0
+            if (!head.guard.has_value) failure.state = 0
         }
         return state
     }
@@ -90,7 +92,10 @@ class field_initialization(val program: compilation, val record: record_symbol, 
         if (form is expression_form.assignment) {
             val state = this.evaluate(form.value, start)
             val target = form.target
-            if (target.own_field() && target.symbol == index && target.field_owner == record.name) return this.store(target.anchor, state)
+            if (target.own_field() && target.symbol == index && target.field_owner == record.name) {
+                target.initializes_field = state == missing
+                return this.store(target.anchor, state)
+            }
             return state
         }
         if (form is expression_form.block_value) {
@@ -119,8 +124,12 @@ class field_initialization(val program: compilation, val record: record_symbol, 
             exceptions = pending
             var result = this.evaluate(form.body, start)
             exceptions = pending.outer
-            if (node.checked) result = result | pending.take(program, null)
-            for (handler in form.handlers) result = result | this.evaluate(handler.value, pending.take(program, handler.pattern))
+            if (node.checked) result = result | pending.take(program, catch_head(null, vector<expression>(), null))
+            for (handler in form.handlers) {
+                var path = pending.take(program, handler.head)
+                if (handler.head.guard.has_value) path = this.evaluate(handler.head.guard!!, path)
+                result = result | this.evaluate(handler.value, path)
+            }
             pending.propagate()
             return result
         }
@@ -186,7 +195,11 @@ class field_initialization(val program: compilation, val record: record_symbol, 
             exceptions = pending
             var state = this.visit(form.body, start)
             exceptions = pending.outer
-            for (handler in form.handlers) state = state | this.visit(handler.body, pending.take(program, handler.pattern))
+            for (handler in form.handlers) {
+                var path = pending.take(program, handler.head)
+                if (handler.head.guard.has_value) path = this.evaluate(handler.head.guard!!, path)
+                state = state | this.visit(handler.body, path)
+            }
             pending.propagate()
             return state
         }

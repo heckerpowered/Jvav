@@ -1,0 +1,143 @@
+// jvav:target desktop
+namespace std.io.async
+
+import std.io.filesystem
+import std.memory
+import std.memory.buffer
+import std.collections
+import std.concurrency.thread
+import std.concurrency.sync
+import std.concurrency.async
+import std.time
+
+enum io_queue_error { busy, invalid_interval }
+struct transfer_result(val bytes: usize, val error: int)
+
+/** Reusable storage with one outstanding request. Access on the scheduler
+ * thread only. Do not touch previous borrows while a transfer is pending. */
+class io_buffer {
+    private val data: byte[]
+    private mut var busy = false
+    io_buffer(size: usize) { this.data = byte[](size) }
+    io_buffer(data: byte[]) { this.data = data }
+    val bytes: span<view byte> get() {
+        if (this.busy) throw io_queue_error.busy
+        return this.data.bytes
+    }
+    friend(submit_read, submit_write) private fun claim(): byte[] {
+        if (this.busy) throw io_queue_error.busy
+        this.busy = true
+        return this.data
+    }
+    friend(complete_read, complete_write) private view fun finish() { this.busy = false }
+}
+
+struct transfer<Device>(val device: Device, val storage: byte[], val offset: uint64)
+
+private fun execute_read<Device>(job: mutex<transfer<Device>>): transfer_result {
+    val guard = job.lock()
+    val op = guard.value
+    if constexpr (typeof(Device) == typeof(random_file)) return transfer_result(op.device.read_at(op.offset, op.storage), 0)
+    else {
+        val result = op.device.read_some(op.storage.writable)
+        return transfer_result(result.bytes, result.error)
+    }
+}
+
+private fun execute_write<Device>(job: mutex<transfer<Device>>): transfer_result {
+    val guard = job.lock()
+    val op = guard.value
+    if constexpr (typeof(Device) == typeof(random_file)) return transfer_result(op.device.write_at(op.offset, op.storage), 0)
+    else {
+        val result = op.device.write_some(op.storage.bytes)
+        return transfer_result(result.bytes, result.error)
+    }
+}
+
+/** Share a worker pool across files and blocking byte devices. A request
+ * retains its device and buffer through completion. Never close a device
+ * while it is in use. Cancellation before submission does not touch it. */
+class io_queue {
+    private val pool: thread_pool
+    io_queue(workers: int = 2) { this.pool = thread_pool(workers, name: "jvav-io") }
+    io_queue(pool: thread_pool) { this.pool = pool }
+
+    fun read_at(file: random_file, offset: uint64, buffer: io_buffer, token: cancellation_token? = null): awaitable<transfer_result> = submit_read(this.pool, file, offset, buffer, token)
+    fun write_at(file: random_file, offset: uint64, buffer: io_buffer, token: cancellation_token? = null): awaitable<transfer_result> = submit_write(this.pool, file, offset, buffer, token)
+    fun read<Device>(device: Device, buffer: io_buffer, token: cancellation_token? = null): awaitable<transfer_result> = submit_read(this.pool, device, 0, buffer, token)
+    fun write<Device>(device: Device, buffer: io_buffer, token: cancellation_token? = null): awaitable<transfer_result> = submit_write(this.pool, device, 0, buffer, token)
+}
+
+private fun submit_read<Device>(pool: thread_pool, device: Device, offset: uint64, buffer: io_buffer, token: cancellation_token?): awaitable<transfer_result> {
+    if (token != null) token.throw_if_cancelled()
+    val data = buffer.claim()
+    return complete_read<Device>(pool, device, offset, buffer, data)
+}
+
+private async fun complete_read<Device>(pool: thread_pool, device: Device, offset: uint64, owner: io_buffer, data: byte[]): awaitable<transfer_result> {
+    try {
+        val job = mutex(transfer<Device>(device, data, offset))
+        val result = await pool.submit { execute_read<Device>(job) }
+        owner.finish()
+        return result
+    } catch {
+        owner.finish()
+        throw file_error.read_failed
+    }
+}
+private fun submit_write<Device>(pool: thread_pool, device: Device, offset: uint64, buffer: io_buffer, token: cancellation_token?): awaitable<transfer_result> {
+    if (token != null) token.throw_if_cancelled()
+    val data = buffer.claim()
+    return complete_write<Device>(pool, device, offset, buffer, data)
+}
+
+private async fun complete_write<Device>(pool: thread_pool, device: Device, offset: uint64, owner: io_buffer, data: byte[]): awaitable<transfer_result> {
+    try {
+        val job = mutex(transfer<Device>(device, data, offset))
+        val result = await pool.submit { execute_write<Device>(job) }
+        owner.finish()
+        return result
+    } catch {
+        owner.finish()
+        throw file_error.write_failed
+    }
+}
+
+/** Explicit polling cadence. A cancelled wait does not discard a snapshot. */
+fun directory_watch.wait_async(interval: duration, token: cancellation_token? = null): awaitable<vector<directory_change>> = wait_changes(mutex(this), interval.nanoseconds, token)
+
+private fun poll_changes(watch: mutex<directory_watch>): vector<directory_change> {
+    val guard = watch.lock()
+    return guard.value.poll()
+}
+private async fun wait_changes(watch: mutex<directory_watch>, delay: int64, token: cancellation_token?): awaitable<vector<directory_change>> {
+    val interval = nanoseconds(delay)
+    if (delay <= 0) throw io_queue_error.invalid_interval
+    while (true) {
+        if (token != null) token.throw_if_cancelled()
+        val changes = poll_changes(watch)
+        if (!changes.empty()) return changes
+        if (token == null) await sleep(interval)
+        else await sleep(interval, token)
+    }
+}
+
+/** Collect transfers already submitted on this scheduler. Each drain takes
+ * the current batch, waits for every transfer even after failure, then returns
+ * results in insertion order or rethrows the first failure in that order. */
+class io_batch {
+    private var requests: vector<awaitable<transfer_result>> = vector<awaitable<transfer_result>>()
+    fun add(request: awaitable<transfer_result>) { this.requests.push_back(request) }
+    fun drain(): awaitable<vector<transfer_result>> {
+        val pending = this.requests
+        this.requests = vector<awaitable<transfer_result>>()
+        return drain_requests(pending)
+    }
+}
+private async fun drain_requests(pending: vector<awaitable<transfer_result>>): awaitable<vector<transfer_result>> {
+    for (request in pending) try? await request
+    val results = vector<transfer_result>()
+    results.reserve(pending.size())
+    for (request in pending) results.push_back(request.result())
+    return results
+}

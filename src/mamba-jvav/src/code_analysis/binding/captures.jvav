@@ -1,0 +1,49 @@
+import std.text
+
+fun callback_scalar(t: string): bool {
+    val bits = integer_bits(t)
+    return floating_type(t) || callable(t) || pointer_type(t) || bits == 8 || bits == 16 || bits == 32 || bits == 64
+}
+
+// An erased function value must be callable without the concrete closure
+// type. A concrete closure can additionally use a plain record directly.
+fun compilation.callback_value(t: string, concrete: bool = false): bool {
+    val base = optional_payload(t)
+    if (base == "<error>" || base == "bool" || base == "exception" || nominal(base) || callback_scalar(base)) return true
+    val info = this.record(base)
+    if (!info.has_value) return false
+    if (info!!.declaration.kind == record_kind.reference) return true
+    return concrete && info!!.declaration.kind == record_kind.structure && this.can_capture(t, false)
+}
+
+private fun shared_capture(t: string): bool {
+    return t == "std.concurrency.sync.basic_mutex" || t.starts_with("std.concurrency.sync.protected_value<") ||
+        t == "std.concurrency.sync.condition_variable" || t == "std.concurrency.sync.semaphore" ||
+        t == "std.concurrency.sync.barrier" || t == "std.concurrency.sync.latch" ||
+        t == "std.concurrency.sync.once_flag" || t == "std.concurrency.sync.shared_mutex" ||
+        t == "std.concurrency.sync.recursive_mutex" || t.starts_with("std.concurrency.thread.thread_local<") ||
+        t.starts_with("std.concurrency.queue.bounded_queue<")
+}
+
+fun compilation.can_capture(t: string, retain_handles: bool, depth: usize = 0): bool {
+    val base = optional_payload(t)
+    if (base == "<error>" || base == "bool") return true
+    if (callback_scalar(underlying(base))) return !pointer_type(base)
+    if (text_type(base)) return retain_handles && !base.ends_with("_view")
+    if (base.ends_with("[]") || vector_type(base)) return retain_handles
+    if (depth > this.records.size()) return false
+    val info = this.record(base)
+    if (!info.has_value) return false
+    val record = info!!
+    if (record.declaration.kind == record_kind.enumeration) return !record.has_payload
+    if (record.declaration.kind == record_kind.reference) {
+        if (this.cpp.has_value && this.cpp!!.catalog.declaration(base).has_value) return false
+        return retain_handles || shared_capture(base)
+    }
+    if (record.declaration.union_type || record.polymorphic || !record.parent.empty() ||
+        record.copy_constructor.has_value || record.move_constructor.has_value || record.destructor.has_value) return false
+    for (field in record.fields) {
+        if (field.declaration.by_reference || !this.can_capture(field.value_type, retain_handles, depth + 1)) return false
+    }
+    return true
+}

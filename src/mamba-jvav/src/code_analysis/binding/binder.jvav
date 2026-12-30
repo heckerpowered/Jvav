@@ -3,10 +3,13 @@ import std.collections
 class binder(val program: compilation, val symbol: function_symbol, val fn: function_declaration) {
     var enclosing: binder? = null
     var nesting = 0
+    var concrete_closure = false
     var effects = symbol.errors
     val visible = vector<usize>()
     val guards = vector<variant_guard>()
-    val moves = vector<usize>()
+    var statement_guards = usize.max_value
+    val moves = vector<local_move>()
+    var protected_moves: move_region? = null
     val storage_writes = vector<storage_write>()
     val integer_writes = vector<integer_write>()
     var views: view_binding? = null
@@ -14,25 +17,38 @@ class binder(val program: compilation, val symbol: function_symbol, val fn: func
     var block_depth = 0
     var conditional_depth = 0
     var assuming = false
+    var binding_contract = false
+    var obligations: proof_goal? = null
+    var checking_body = false
     var access: access_fact? = null
     var loop_depth = 0
+    var enclosing_expression: expression? = null
     var induction: induction_loop? = null
     val counters = vector<loop_counter>()
     var expanding = 0
+    var match_reachability: expansion_reachability? = null
     var constant_depth = 0
     var inactive = false
     var probing = false
     var querying_errors = false
     val loop_results = vector<loop_result>()
     val inferred_returns = vector<expression>()
+    val result_locals = vector<expression>()
+    var shared_result = true
     var field_limit = usize.max_value
 
     fun report(site: token, message: string) { fn.source.report(site.span, message) }
 
-    fun require_type(node: expression, actual: string, expected: string, role: string) {
+    fun require_type(node: expression, actual: string, expected: string, role: string, checked: bool = false) {
         if (actual == expected || actual == "<error>" || expected == "<error>") return
         if (this.convert(node, actual, expected)) return
-        if (actual == "uint64" && expected == "int" && node.anchor.kind == token_kind.number) {
+        if (range_type(expected) && integer_type(actual) && integer_bits(actual) <= 64 && numeric_rank(node, actual, range_base(expected)) >= 0) {
+            this.require_range(node, expected, checked)
+            node.converted_from = actual
+            node.result_type = expected
+            return
+        }
+        if (integer_type(actual) && expected == "int" && node.anchor.kind == token_kind.number) {
             this.report(node.anchor, "integer value cannot be represented by int")
             return
         }
@@ -44,13 +60,17 @@ class binder(val program: compilation, val symbol: function_symbol, val fn: func
         while (i != 0) {
             i -= 1
             val slot = visible[i]
-            if (symbol.locals[slot].name == name) return slot
+            if (symbol.locals[slot].name == name || (name == "it" && symbol.locals[slot].iteration_it)) return slot
         }
         if (enclosing.has_value) return this.capture(name)
         return null
     }
 
     fun declare_local(node: statement, name: token, t: string, writable: bool) {
+        if (fn.patterns.has_value && name.kind == token_kind.identifier) {
+            val local = fn.spelling(name)
+            for (parameter in fn.patterns!!.names) if (local == parameter) this.report(name, "duplicate declaration of '" + local + "'")
+        }
         node.local_slot = symbol.locals.size()
         symbol.locals.push_back(local_symbol(fn.spelling(name), t, writable))
         symbol.locals[node.local_slot].block_depth = block_depth
@@ -64,7 +84,7 @@ class binder(val program: compilation, val symbol: function_symbol, val fn: func
         }
     }
 
-    fun bind_body() {
+    fun bind_parameters() {
         for (var i: usize = 0; i < fn.parameters.size(); i += 1) {
             val value = fn.parameters[i].default_value
             if (value.has_value) {
@@ -74,11 +94,25 @@ class binder(val program: compilation, val symbol: function_symbol, val fn: func
             visible.push_back(i)
         }
         for (condition in fn.preconditions) {
+            if (condition.unsafe_contract && !fn.dangerous) this.report(condition.anchor, "unsafe requires needs an unsafe function")
             this.assuming = true
+            this.binding_contract = true
             this.condition(condition, "a precondition")
+            this.binding_contract = false
             this.assuming = false
+            this.validate_contract(condition, false)
+            if (condition.contract_failure.has_value) {
+                val failure = condition.contract_failure!!
+                val t = this.bind_expression(failure)
+                this.check_error_type(failure, t)
+                if (t != "<error>" && failure.binding != reference_kind.variant) this.report(failure.anchor, "expected an enum variant for a precondition failure")
+            }
             this.assume(condition, true)
         }
+    }
+
+    fun bind_body() {
+        this.bind_parameters()
         if (fn.dynamic_link.has_value && !fn.dynamic_link!!.fallback) {
             if (!fn.dynamic_link!!.optional) discard this.effects.add(library_error_code("dynamic_import_error")!!)
             return
@@ -103,9 +137,18 @@ class binder(val program: compilation, val symbol: function_symbol, val fn: func
         }
         if (fn.default_equality) this.default_comparison()
         if (fn.default_hash) this.default_hash()
+        checking_body = true
         val exits = this.bind_statement(fn.body)
         if (fn.naked && (!fn.dangerous || !fn.native_body)) this.report(fn.name, "naked requires a complete unsafe native function")
         this.finish_return_inference()
+        checking_body = false
+        if (symbol.opaque_memory) {
+            symbol.inferred_memory = null
+            if (symbol.implicit_access.has_value) this.report(symbol.implicit_access!!, "cannot prove that the pointer designates a live element within bounds")
+        }
+        if (!fn.postconditions.empty()) this.bind_postconditions()
+        this.prove_contracts()
+        this.select_return_slot()
         if (exits.falls_through) {
             this.check_access_result(fn.name)
             this.finish_views()

@@ -28,3 +28,4 @@ fun platform_error(status: isize): file_error {
     if (status == -78 || status == -45) return file_error.unsupported
     return file_error.open_failed
 }
+constexpr val mtime_index = 6

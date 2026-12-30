@@ -1,0 +1,5 @@
+import std.memory
+class Elements<T>(val items: span<view T>)
+fun extract(box: Elements<int*>): int** = box.items.data
+
+fun main(): int = 42

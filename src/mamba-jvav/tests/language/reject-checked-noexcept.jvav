@@ -1,0 +1,4 @@
+enum problem { invalid }
+fun value(n: int): int requires n > 0 else throw problem.invalid = n
+noexcept fun checked(n: int): int = try value(n)
+fun main(): int = checked(0)

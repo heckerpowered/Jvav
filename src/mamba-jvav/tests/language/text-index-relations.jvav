@@ -1,0 +1,22 @@
+fun equal(left: string_view, right: string_view): bool {
+    if (left.size() != right.size()) return false
+    val limit = left.size()
+    for (var i: usize = 0; i < limit; i += 1) {
+        if (left[i] != right[i]) return false
+    }
+    return true
+}
+
+fun last(text: string_view): int {
+    var i = text.size()
+    while (i != 0) {
+        i -= 1
+        if (text[i] != ' ') return text[i] as int
+    }
+    return 0
+}
+
+fun main(): int {
+    if (!equal("ab", "ab") || equal("ab", "ac")) return 1
+    return last("a*  ")
+}

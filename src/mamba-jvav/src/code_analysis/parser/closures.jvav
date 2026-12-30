@@ -2,11 +2,12 @@ import std.collections
 
 fun parser.callable_type(receiver: type_syntax?): type_syntax {
     val native = this.accept(token_kind.extern_keyword)
-    if (native) this.calling_convention()
+    val system = native && this.calling_convention()
     val open = this.expect(token_kind.open_parenthesis, "expected a function type")
     val signature = type_syntax(open)
     signature.receiver_type = receiver
     signature.native = native
+    signature.system_abi = system
     while (this.kind != token_kind.close_parenthesis) {
         if (this.kind == token_kind.identifier && this.next_kind() == token_kind.colon) {
             discard this.take()
@@ -16,6 +17,7 @@ fun parser.callable_type(receiver: type_syntax?): type_syntax {
         if (!this.accept(token_kind.comma)) break
     }
     discard this.take()
+    val dash = this.current
     if (!this.accept(token_kind.minus)) {
         if (signature.arguments.size() != 1 || native || receiver.has_value) this.fail("expected '->' in the function type")
         val inner = signature.arguments[0]
@@ -24,6 +26,7 @@ fun parser.callable_type(receiver: type_syntax?): type_syntax {
         }
         return inner
     }
+    if (dash.span.offset + 1 != this.current.span.offset) this.fail("expected '->' in the function type")
     discard this.expect(token_kind.greater, "expected '->' in the function type")
     signature.function_result = this.parse_type("expected the result of a function type")
     return signature
@@ -69,7 +72,7 @@ fun parser.closure(): expression {
     }
     val enclosing = this.returns_closure
     this.returns_closure = false
-    val body = this.block_content(open)
+    val body = this.block_content(open, true)
     this.returns_closure = enclosing
     // Only the contextual signature supplies an implicit parameter. An inner
     // closure can use its own `it` without changing the outer signature.

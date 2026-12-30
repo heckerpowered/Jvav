@@ -37,7 +37,7 @@ fun compilation.check_dynamic_imports() {
         }
         if (symbols.contains(key)) {
             val previous = this.functions[symbols[key]]
-            if (!matching_import(item, previous)) fn.source.report(fn.name.span, "conflicting dynamic import for '" + key + "'")
+            if (fn.system_abi != previous.declaration.system_abi || !matching_import(item, previous)) fn.source.report(fn.name.span, "conflicting dynamic import for '" + key + "'")
             link.resolver = previous.declaration.dynamic_link!!.resolver
         } else {
             symbols[key] = i

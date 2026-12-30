@@ -1,0 +1,17 @@
+// jvav:target windows
+namespace std.io.filesystem.device
+
+import std.io.filesystem
+import std.system.windows.winternl
+
+fun entry_time(base: uintptr, name: byte[], info: file_info): entry_snapshot {
+    val handle = native_open(base, name, fs_access.metadata)
+    var io: uint64[2] = {}
+    var data: uint64[5] = {}
+    unsafe {
+        val status = NtQueryInformationFile(handle, &io[0] as void*, &data[0] as void*, 40, 4)
+        discard native_close(handle)
+        check_nt(status)
+    }
+    return entry_snapshot(info.kind, info.size, data[2], data[3])
+}

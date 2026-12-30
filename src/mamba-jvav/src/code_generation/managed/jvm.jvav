@@ -1,0 +1,149 @@
+import std.collections
+import std.text
+
+// Offsets within the iload/lload/fload/dload/aload instruction families.
+fun jvm_kind(t: string): usize {
+    if (t == "float") return 2
+    if (t == "double") return 3
+    if (vm_reference(t)) return 4
+    return vm_wide(t) ? 1 : 0
+}
+
+fun jvm_element(t: string): usize {
+    if (t == "bool" || t == "int8") return 5
+    if (t == "uint16" || t == "char16") return 6
+    if (t == "int16") return 7
+    return jvm_kind(t)
+}
+
+fun jvm_array_code(t: string): usize {
+    if (t == "bool") return 4
+    if (t == "uint16" || t == "char16") return 5
+    if (t == "float") return 6
+    if (t == "double") return 7
+    if (t == "int8") return 8
+    if (t == "int16") return 9
+    return vm_wide(t) ? 11 : 10
+}
+
+class jvm_body(val owner: jvm_class, val method: vm_method) {
+    val pool = owner.pool
+    val out = vm_bytes(true)
+    val branches = vm_branches(out)
+    val slots = vector<usize>()
+    mut var slot_count: usize = 0
+    mut var max_stack: usize = 256
+
+    fun operand(op: usize, index: usize) {
+        out.u8(op)
+        out.u16(index)
+    }
+
+    fun local(op: usize, slot: usize) {
+        if (slot > 255) {
+            out.u8(0xc4)
+            this.operand(op, slot)
+        } else {
+            out.u8(op)
+            out.u8(slot)
+        }
+    }
+
+    fun number(t: string, n: usize) {
+        if (t == "float") this.operand(0x13, pool.constant(4, n))
+        else if (t == "double") this.operand(0x14, pool.constant(6, n))
+        else if (vm_wide(t)) {
+            if (n <= 1) out.u8(9 + n)
+            else this.operand(0x14, pool.constant(5, n))
+        } else {
+            val signed = n as int
+            if (signed >= -1 && signed <= 5) out.u8((signed + 3) as usize)
+            else if (signed >= -128 && signed <= 127) {
+                out.u8(0x10)
+                out.u8(n)
+            } else if (signed >= -32768 && signed <= 32767) this.operand(0x11, n)
+            else this.operand(0x13, pool.constant(3, n & 0xffffffff))
+        }
+    }
+
+    fun normalize(t: string) {
+        val bits = integer_bits(t)
+        if (bits == 0 || bits == 32 || bits == 64) return
+        if (bits > 64) throw vm_error.unsupported
+        val wide = bits > 32
+        val distance = ((wide ? 64 : 32) - bits) as usize
+        this.number("int", distance)
+        out.u8(wide ? 0x79 : 0x78)
+        this.number("int", distance)
+        out.u8((signed_integer(t) ? 0x7a : 0x7c) as usize + (wide ? 1 : 0) as usize)
+    }
+
+    fun jump(id: usize) {
+        out.u8(0xc8)
+        branches.branch(id, out.size - 1)
+    }
+
+    private fun step(item: vm_step) {
+        val op = item.kind
+        val t = item.t
+        val n = item.index
+        if (op == vm_op.label) branches.mark(n)
+        else if (op == vm_op.jump) this.jump(n)
+        else if (op == vm_op.on_true || op == vm_op.on_false) {
+            this.operand(op == vm_op.on_true ? 0x99 : 0x9a, 8)
+            this.jump(n)
+        } else if (op == vm_op.ret) {
+            if (t == "void") out.u8(0xb1)
+            else out.u8(0xac + jvm_kind(t))
+        } else if (op == vm_op.trap) {
+            out.u8(1)
+            out.u8(0xbf)
+        } else if (op == vm_op.load) {
+            this.local(0x15 + jvm_kind(t), slots[n])
+            if (n < method.arity) this.normalize(t)
+        } else if (op == vm_op.store) this.local(0x36 + jvm_kind(t), slots[n])
+        else if (op == vm_op.get_static) this.operand(0xb2, owner.fields[n])
+        else if (op == vm_op.put_static) this.operand(0xb3, owner.fields[n])
+        else if (op == vm_op.number) {
+            this.number(t, n)
+            this.normalize(t)
+        } else if (op == vm_op.text) this.operand(0x13, pool.text(item.text))
+        else if (op == vm_op.null_value) out.u8(1)
+        else if (op == vm_op.new_array) {
+            if (vm_reference(t)) this.operand(0xbd, pool.type(jvm_reference(t)))
+            else {
+                out.u8(0xbc)
+                out.u8(jvm_array_code(t))
+            }
+        } else if (op == vm_op.length) {
+            if (t == "string") this.operand(0xb6, pool.member("java/lang/String", "length", "()I"))
+            else out.u8(0xbe)
+        } else if (op == vm_op.element) {
+            out.u8(0x2e + jvm_element(t))
+            this.normalize(t)
+        } else if (op == vm_op.put_element) out.u8(0x4f + jvm_element(t))
+        else if (op == vm_op.cast_array) this.operand(0xc0, pool.type(jvm_reference(t)))
+        else if (op == vm_op.binary) this.binary(item.op, t)
+        else if (op == vm_op.negate) {
+            out.u8(0x74 + jvm_kind(t))
+            this.normalize(t)
+        } else if (op == vm_op.convert) this.convert(item.text, t)
+        else if (op == vm_op.call) this.operand(0xb8, owner.methods[n])
+        else if (op == vm_op.instruction) this.bytecode(item)
+        else throw vm_error.unsupported
+    }
+
+    fun encode() {
+        for (var i: usize = 0; i < method.types.size(); i += 1) {
+            slots.push_back(slot_count)
+            slot_count += 1
+            if (vm_wide(method.types[i])) slot_count += 1
+            if (i < method.arity && slot_count > 255) throw vm_error.limit
+        }
+        if (method.raw_stack > max_stack) max_stack = method.raw_stack
+        if (method.raw_slots > slot_count) slot_count = method.raw_slots
+        for (var i: usize = 0; i < method.labels; i += 1) discard branches.label()
+        for (item in method.steps) this.step(item)
+        branches.resolve()
+    }
+}

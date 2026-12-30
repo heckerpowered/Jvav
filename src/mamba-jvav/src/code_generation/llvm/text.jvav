@@ -1,6 +1,17 @@
 import std.collections
 import std.io
 
+fun llvm_bytes(text: string): string {
+    val digits = "0123456789ABCDEF"
+    val bytes = code_writer(string_buffer())
+    for (var i: usize = 0; i < text.size(); i += 1) {
+        val c = text[i] as usize
+        if (c >= 32 && c <= 126 && c != 34 && c != 92) bytes.print(c as char8)
+        else bytes.print("\\", digits[c >> 4], digits[c & 15])
+    }
+    return bytes.take()
+}
+
 // Hexadecimal escapes keep the IR ASCII even for zero bytes and UTF-8 source.
 fun llvm_module.string_constant(text: string): string {
     this.needs_text = true
@@ -8,19 +19,12 @@ fun llvm_module.string_constant(text: string): string {
     if (known.has_value) return format("@jv.str.", known!!)
     val index = this.strings.size()
     this.strings[text] = index
-    val digits = "0123456789ABCDEF"
-    val bytes = string_buffer()
-    for (var i: usize = 0; i < text.size(); i += 1) {
-        val c = text[i] as usize
-        if (c >= 32 && c <= 126 && c != 34 && c != 92) bytes.print(c as char8)
-        else bytes.print("\\", digits[c >> 4], digits[c & 15])
-    }
-    this.globals.println("@jv.bytes.", index, " = private constant [", text.size() + 1, " x i8] c\"", bytes.take(), "\\00\"")
+    this.globals.println("@jv.bytes.", index, " = private constant [", text.size() + 1, " x i8] c\"", llvm_bytes(text), "\\00\"")
     this.globals.println("@jv.str.", index, " = private constant { i64, ptr } { i64 ", text.size(), ", ptr @jv.bytes.", index, " }")
     return format("@jv.str.", index)
 }
 
-fun llvm_module.emit_strings(out: string_buffer) {
+fun llvm_module.emit_strings(out: code_writer) {
     this.declare_function("memcmp", "i32", "ptr, ptr, i64")
     out.println("define internal i1 @jv.equal(ptr %a, ptr %b) {")
     out.println("entry:")
@@ -113,7 +117,7 @@ fun llvm_module.emit_strings(out: string_buffer) {
     out.println("}")
 }
 
-fun llvm_module.emit_format(out: string_buffer) {
+fun llvm_module.emit_format(out: code_writer) {
     this.declare_function("snprintf", "i32", "ptr, i64, ptr, ...")
     out.println("@jv.fmt.s = private constant [5 x i8] c\"%lld\\00\"")
     out.println("@jv.fmt.u = private constant [5 x i8] c\"%llu\\00\"")
@@ -141,7 +145,7 @@ fun llvm_module.emit_format(out: string_buffer) {
     out.println("}")
 }
 
-fun llvm_module.emit_write(out: string_buffer) {
+fun llvm_module.emit_write(out: code_writer) {
     this.declare_function("write", "i64", "i32, ptr, i64")
     out.println("define internal i1 @jv.write(i32 %fd, ptr %text) {")
     out.println("entry:")

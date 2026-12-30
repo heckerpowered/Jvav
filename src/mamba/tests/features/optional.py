@@ -2,6 +2,32 @@
 
 
 def verify(run, reject):
+    reject("fun read(value: int?): int { while (val n = value) return n }", "not all paths")
+    reject("fun bad(value: int?): int { if (val n = value) return n; return n }")
+    run("""
+enum token { end, number(int) }
+var calls = 0
+fun next(): int? {
+    calls += 1
+    if (calls > 3) return null
+    return calls
+}
+fun pick(input: int?) {
+    if (val n = input) return n
+    else return 0
+}
+fun read(item: token): int = if (val token.number(n) = item) n else 0
+fun main(): int {
+    var total = 0
+    while (val n = next()) {
+        if (n == 2) continue
+        total += n
+    }
+    if (total != 4 || calls != 4) return 1
+    if (pick(null) != 0 || read(token.end) != 0) return 2
+    return pick(20) + read(token.number(22)) - 42
+}
+""")
     run("""
 struct Pair<T> {
     val first: T

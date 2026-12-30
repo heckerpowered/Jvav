@@ -1,0 +1,92 @@
+// Narrow only after computing the result in the mathematical domain.
+// A widened sum divided by two is between its operands. Once that sum
+// has wrapped, the same deduction would be invalid.
+fun proof_arithmetic(facts: proof_fact?, op: token_kind, a: proof_value, b: proof_value, t: string): proof_value {
+    val width = integer_bits(t)
+    if (width < 1 || width > 64) return proof_domain(t)
+    var low = proof_signed(0)
+    var high = proof_signed(0)
+    if (op == token_kind.plus) {
+        if (a.exact && a.low.sign == 0) return b
+        if (b.exact && b.low.sign == 0) return a
+        val midpoint = offset_midpoint(a, b)
+        if (midpoint.has_value) return midpoint!!
+        low = a.low.plus(b.low)
+        high = a.high.plus(b.high)
+    } else if (op == token_kind.minus) {
+        if (a.same(b)) return proof_constant(0)
+        if (b.exact && b.low.sign == 0) return a
+        val difference = b.shape
+        if (difference is proof_shape.operation && difference.op == token_kind.minus && difference.wrap == 0 && a.same(difference.left)) {
+            return proof_convert(difference.right, range_base(t))
+        }
+        low = a.low.minus(b.high)
+        high = a.high.minus(b.low)
+        if (low.sign < 0 && proof_order(facts).before(b, a, false)) low = proof_signed(0)
+        if (high.sign > 0 && proof_order(facts).before(a, b, false)) high = proof_signed(0)
+    } else if (op == token_kind.star) {
+        val p = a.low.times(b.low)
+        val q = a.high.times(b.high)
+        val r = a.low.times(b.high)
+        val s = a.high.times(b.low)
+        low = proof_min(proof_min(p, q), proof_min(r, s))
+        high = proof_max(proof_max(p, q), proof_max(r, s))
+        if (a.same(b)) low = a.low.sign <= 0 && a.high.sign >= 0 ? proof_signed(0) : proof_min(p, q)
+    } else if (op == token_kind.slash) {
+        if (b.exact && b.low.sign == 0) return proof_domain(t)
+        if (a.exact && a.low.sign == 0) return proof_constant(0)
+        if (b.exact && b.low.fits_word(1)) return a
+        val sum = a.shape
+        if (b.exact && b.low.fits_word(2) && sum is proof_shape.operation && sum.op == token_kind.plus && sum.wrap == 0) {
+            return proof_value(a.low.divide(proof_signed(2)), a.high.divide(proof_signed(2)), proof_shape.between(sum.left, sum.right))
+        }
+        if (b.low.sign <= 0 && b.high.sign >= 0) {
+            val magnitude = proof_max(a.low.negated(), a.high)
+            low = b.low.sign >= 0 && a.low.sign >= 0 ? proof_signed(0) : magnitude.negated()
+            high = magnitude
+        } else {
+            val p = a.low.divide(b.low)
+            val q = a.high.divide(b.high)
+            val r = a.low.divide(b.high)
+            val s = a.high.divide(b.low)
+            low = proof_min(proof_min(p, q), proof_min(r, s))
+            high = proof_max(proof_max(p, q), proof_max(r, s))
+        }
+    } else if (op == token_kind.percent) {
+        val magnitude = proof_max(b.low.negated(), b.high)
+        if (magnitude.sign == 0) return proof_domain(t)
+        low = proof_max(magnitude.previous().negated(), proof_min(a.low, proof_signed(0)))
+        high = proof_min(magnitude.previous(), proof_max(a.high, proof_signed(0)))
+        if (a.exact && b.exact) return proof_exact(a.low.divide(b.low, true))
+    } else if (op == token_kind.ampersand && (b.low.sign >= 0 || a.low.sign >= 0)) {
+        low = proof_signed(0)
+        high = a.low.sign < 0 ? b.high : (b.low.sign < 0 ? a.high : proof_min(a.high, b.high))
+    } else return proof_domain(t)
+    val limit = proof_domain(range_base(t))
+    if (low.compare(limit.low) >= 0 && high.compare(limit.high) <= 0) return proof_value(low, high, proof_shape.operation(op, a, b, 0))
+    val wrap = signed_integer(t) ? width : -width
+    val first = low.wrapped(width, signed_integer(t))
+    val last = high.wrapped(width, signed_integer(t))
+    val shape = proof_shape.operation(op, a, b, wrap)
+    if (high.minus(low).digits.bit_width() <= width as usize && first.compare(last) <= 0) return proof_value(first, last, shape)
+    return proof_value(limit.low, limit.high, shape)
+}
+
+private fun offset_midpoint(a: proof_value, b: proof_value): proof_value? {
+    val fraction = b.shape
+    if (fraction !is proof_shape.operation || fraction.op != token_kind.slash || fraction.wrap != 0 ||
+        !fraction.right.exact || fraction.right.low.sign <= 0) return null
+    val distance = fraction.left.shape
+    if (distance !is proof_shape.operation || distance.op != token_kind.minus || distance.wrap != 0 || !distance.right.same(a)) return null
+    val endpoint = distance.left
+    return proof_value(proof_min(a.low, endpoint.low), proof_max(a.high, endpoint.high), proof_shape.between(a, endpoint))
+}
+
+fun proof_convert(value: proof_value, t: string): proof_value {
+    val width = integer_bits(t)
+    if (width < 1 || width > 64) return value
+    val domain = proof_domain(range_base(t))
+    if (domain.contains(value)) return value
+    if (value.exact) return proof_exact(value.low.wrapped(width, signed_integer(t)))
+    return domain
+}

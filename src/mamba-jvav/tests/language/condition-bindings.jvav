@@ -1,0 +1,27 @@
+enum token { end, number(int) }
+
+var calls = 0
+
+fun next(): int? {
+    calls += 1
+    if (calls > 3) return null
+    return calls
+}
+
+fun pick(input: int?) {
+    if (val n = input) return n
+    else return 0
+}
+
+fun read(item: token): int = if (val token.number(n) = item) n else 0
+
+fun main(): int {
+    var sum = 0
+    while (val n = next()) {
+        if (n == 2) continue
+        sum += n
+    }
+    if (sum != 4 || calls != 4) return 1
+    if (pick(null) != 0 || read(token.end) != 0) return 2
+    return pick(20) + read(token.number(22))
+}

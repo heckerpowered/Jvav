@@ -17,7 +17,7 @@ fun binder.bind_selected(node: expression, index: usize, args: vector<expression
         if (selected!! != index) return this.bind_selected(node, selected!!, args, reflected)
     }
     if (target.lazy_body) this.program.resolve_result(target)
-    if (!target.declaration.asynchronous && !target.declaration.yielding) this.program.calls.push_back(call_edge(this.effects, target.errors))
+    if (!target.declaration.asynchronous && !target.declaration.yielding) this.call_errors(target.errors)
     val fn = target.declaration
     val name = fn.qualified_name()
     if (fn.dynamic_link.has_value && fn.dynamic_link!!.optional && !node.resolved_slot.has_value) {
@@ -33,8 +33,15 @@ fun binder.bind_selected(node: expression, index: usize, args: vector<expression
     // Validate those together once all forwarding bodies are bound.
     if (allocation == "deallocate") unsafe_call = false
     if (fn.external) {
-        if (pointer_type(target.result_type)) unsafe_call = true
-        for (param in target.locals) if (pointer_type(param.value_type)) unsafe_call = true
+        if (fn.variadic || pointer_type(target.result_type)) unsafe_call = true
+        // A foreign caller can enter a callback on an arbitrary thread
+        // even if the program never imports the thread library.
+        for (param in target.locals) {
+            if (pointer_type(param.value_type)) unsafe_call = true
+            if (!this.inactive && !this.probing && callable(optional_payload(param.value_type))) this.program.concurrent_entry = true
+        }
+        if (fn.linkage == "pthread_create" || fn.linkage == "pthread_create_suspended_np" || fn.linkage == "CreateThread" ||
+            fn.linkage == "_beginthreadex" || fn.linkage == "thrd_create") this.program.concurrent_entry = true
     }
     if (!vector_factory && !(reflected && this.unsafe_depth > 0) && (fn.hidden || fn.restricted) && !fn.file_private &&
         !this.can_access(fn.source, fn.owner, fn.restricted, fn.friends)) {
@@ -51,8 +58,12 @@ fun binder.bind_selected(node: expression, index: usize, args: vector<expression
     this.check_arguments(node, target, args)
     this.check_argument_borrows(node, target, args)
     if (!fn.preconditions.empty()) this.check_call_bounds(node, target, args)
+    // A named dynamic fallback receives the import's arguments unchanged.
+    // The import call site checks them and check_dynamic_imports verifies the ABI.
+    if (unsafe_call && fn.external && this.fn.dynamic_link.has_value && this.fn.dynamic_link!!.forwarded_call.has_value && this.fn.preconditions.empty() && fn.preconditions.empty()) unsafe_call = false
     if (unsafe_call && fn.external && !fn.dangerous && this.checked_header_call(fn, args)) unsafe_call = false
     if (unsafe_call || !fn.postconditions.empty()) this.apply_contract(node, fn, args, unsafe_call)
+    if (!this.probing && !this.inactive) this.check_pointer_arguments(node, target, args)
     if (fn.external && (fn.source.scope == "std.io" || fn.source.scope == "std.detail.string_storage") && fn.spelling(fn.name) == "jvav_string_storage") {
         node.binding = reference_kind.intrinsic
         node.text = "string_storage"
@@ -66,7 +77,7 @@ fun binder.bind_selected(node: expression, index: usize, args: vector<expression
         val call = node.form
         if (call is expression_form.call) {
             val method = call.callee.form
-            if (method is expression_form.member && method.receiver.is_location() && !this.writable(method.receiver)) {
+            if (method is expression_form.member && this.read_only_receiver(method.receiver, fn.owner)) {
                 this.report(node.anchor, "a mutating method requires a writable receiver")
             }
         }
@@ -96,7 +107,7 @@ fun binder.bind_selected(node: expression, index: usize, args: vector<expression
         if (fn.immediate) frame.caller = this.symbol
         val value = frame.invoke(target, node, args)
         if (value.has_value && value!!.form !is expression_form.array_literal && value!!.form !is expression_form.constant_optional && value!!.binding != reference_kind.function_value) discard node.copy_constant(value!!)
-        if (!value.has_value && fn.immediate && frame.budget.runtime_input && !this.fn.constant_origin.has_value && !this.probing) {
+        if (!value.has_value && fn.immediate && !this.fn.constant_origin.has_value && !this.probing) {
             this.report(node.anchor, "call to consteval function '" + name + "' must complete at compile time")
         }
     }
@@ -168,6 +179,24 @@ private fun binder.method(node: expression, callee: expression, receiver: expres
         !this.lookup("file").has_value && this.fn.source.imports_module("std.io.filesystem") && !this.program.known_type("std.io.filesystem.file")) {
         return this.file_call(node, name, args)
     }
+    val prefix = this.module_path(receiver)
+    if (!prefix.empty()) {
+        if (!this.fn.source.cpp_headers.empty() && this.program.cpp.has_value && (prefix == "cpp" || prefix.starts_with("cpp."))) {
+            val path = prefix == "cpp" ? name : string(prefix.slice(4, prefix.size())) + "." + name
+            return this.cpp_named(node, path, types, args, true)
+        }
+        val qualified = prefix + "." + name
+        if (this.fn.source.generated_binding || this.fn.source.imports_module(prefix)) {
+            val index = this.program.names.get(qualified)
+            if (index.has_value && this.program.functions[index!!].declaration.owner.empty()) return this.bind_function(node, index!!, args)
+        }
+        if ((this.fn.source.generated_binding || this.fn.source.imports_module(prefix)) && this.program.known_type(qualified)) {
+            val type = expression(node.anchor, expression_form.name)
+            type.substitution = prefix + "." + name
+            for (t in types) type.type_arguments.push_back(t)
+            return this.bind_call(node, type, args)
+        }
+    }
     val variant = this.generic_variant(node, receiver, name, args)
     if (!variant.empty()) return variant
     val method_types = vector<type_syntax>()
@@ -186,10 +215,8 @@ private fun binder.method(node: expression, callee: expression, receiver: expres
     if (receiver.form is expression_form.name && !this.lookup(this.fn.spelling(receiver.anchor)).has_value) {
         val owner_name = this.fn.spelling(receiver.anchor)
         if (owner_name == "C" && !this.fn.source.c_headers.empty() && !this.value_receiver(owner_name)) {
-            for (header in this.fn.source.c_headers) {
-                val imported = this.program.names.get(header + "." + name)
-                if (imported.has_value) return this.bind_function(node, imported!!, args)
-            }
+            val imported = this.program.names.get("C." + name)
+            if (imported.has_value) return this.bind_function(node, imported!!, args)
             this.report(node.anchor, "unknown C function '" + name + "'")
             return "<error>"
         }
@@ -205,9 +232,17 @@ private fun binder.method(node: expression, callee: expression, receiver: expres
     }
     val t = this.member_receiver(receiver, name, false)
     if (t == "<error>") return t
-    if (name == "for_each" && args.size() == 1 && (vector_type(t) || array_type(t) || span_type(t))) {
+    if (t.starts_with("cpp.") && this.program.cpp.has_value && !this.fn.source.generated_binding) {
+        val result = this.cpp_method(node, receiver, name, args)
+        if (!result.empty()) return result
+    }
+    if (name == "for_each" && args.size() == 1 && (vector_storage_type(t) || array_type(t) || span_type(t))) {
         val inline_result = this.inline_iteration(node, receiver, args[0])
         if (!inline_result.empty()) return inline_result
+    }
+    if (vector_storage_type(t) && (name == "reserve" || name == "clear" || name == "pop_back" ||
+        name == "push_back" || name == "insert" || name == "remove_at" || name == "swap_remove")) {
+        this.mutate_vector(receiver)
     }
     val narrowed = this.variant_method(node, receiver, name, args)
     if (!narrowed.empty()) return narrowed
@@ -235,8 +270,14 @@ private fun binder.method(node: expression, callee: expression, receiver: expres
         }
     }
     node.direct_call = receiver.direct_call
-    val method = this.program.find_method(this.fn.source, t, name)
+    var method = this.program.find_method(this.fn.source, t, name)
     if (method.has_value && types.empty()) {
+        val inherited = this.instance_method(t, name, args, 0)
+        if (inherited.has_value) method = inherited
+        else if (this.program.functions[method!!].declaration.is_static) {
+            this.report(node.anchor, "call static member function '" + name + "' through its type")
+            return "<error>"
+        }
         this.bind_arguments(method!!, args)
         var id: usize? = method!!
         while (id.has_value) {
@@ -276,6 +317,8 @@ private fun binder.method(node: expression, callee: expression, receiver: expres
         if (name == "empty") return this.intrinsic(node, name, "bool", args)
     }
     if (text_type(t)) {
+        if (name == "code_units") return this.intrinsic(node, name, owned_text(t) + "_view", args)
+        if (name == "byte_size") return this.intrinsic(node, name, "uint64", args)
         if (name == "slice") return this.slice_call(node, args, owned_text(t) + "_view", false)
         if (name == "as_bytes" && this.program.type_templates.contains("std.memory.span")) {
             val arguments = vector<string>()
@@ -317,10 +360,6 @@ private fun binder.method(node: expression, callee: expression, receiver: expres
             }
         }
         if (name == "push_back" || name == "insert" || name == "append_copies") this.check_heap_element(node.anchor, vector_element(t))
-        if (receiver.binding == reference_kind.local && (name == "reserve" || name == "clear" || name == "pop_back" ||
-            name == "push_back" || name == "insert" || name == "remove_at" || name == "swap_remove")) {
-            this.mutate_vector(receiver)
-        }
         if (name == "append_copies" && this.fn.source.scope == "std.algorithm" && this.program.member_traits(vector_element(t), "copy_constructor").trivial) {
             return this.intrinsic(node, name, "void", args, t)
         }
@@ -371,6 +410,10 @@ private fun binder.method(node: expression, callee: expression, receiver: expres
         call.bound = true
         return node.replace_with(call)
     }
+    if (this.program.cpp.has_value && !this.fn.source.cpp_headers.empty()) {
+        val foreign = this.cpp_named(node, name, types, inputs, false)
+        if (!foreign.empty()) return foreign
+    }
     this.report(node.anchor, "unknown method '" + t + "." + name + "'")
     return "<error>"
 }
@@ -398,7 +441,8 @@ private fun binder.forward_pack(node: expression, callee: expression, args: vect
 
 fun binder.bind_call(node: expression, callee: expression, args: vector<expression>): string {
     for (arg in args) if (arg.expand_pack) return this.forward_pack(node, callee, args)
-    val name = this.fn.spelling(node.anchor)
+    val rooted = !callee.rooted_name.empty()
+    val name = rooted ? callee.rooted_name : this.fn.spelling(node.anchor)
     for (arg in callee.type_arguments) this.prepare_type(arg)
     val target = callee.form
     if (callee.optional_import.has_value) {
@@ -411,16 +455,22 @@ fun binder.bind_call(node: expression, callee: expression, args: vector<expressi
             node.anchor.kind == token_kind.range_until ? "range_until" : name
         return this.method(node, callee, target.receiver, args, member, callee.type_arguments)
     }
-    if (callee.implicit_local || target !is expression_form.name || this.value_receiver(name)) {
+    if (callee.implicit_local || target !is expression_form.name || (!rooted && this.value_receiver(name, true))) {
         discard this.bind_expression(callee)
         return this.indirect_call(node, callee, args)
+    }
+    if (this.program.cpp.has_value && !this.fn.source.cpp_headers.empty() && callee.substitution.empty() &&
+        this.program.known_type("cpp." + name) && !this.program.names.contains(this.fn.source.qualify(name)) && !this.program.known_type(this.fn.source.qualify(name))) {
+        val foreign = this.cpp_named(node, name, callee.type_arguments, args, false)
+        if (!foreign.empty()) return foreign
     }
     if (name == "is_literal" && args.size() == 1) {
         discard this.bind_expression(args[0])
         return node.truth(this.argument_origin_of(args[0]) == argument_origin.literal)
     }
     if (name == "assert" && this.constant_depth > 0) return this.constant_assertion(node, args)
-    if (name.starts_with("__")) {
+    if (name.starts_with("__") || (name == "disjoint" && this.binding_contract)) {
+        if (name == "__link_address" || name == "__entry_address") return this.bind_native_address(node, name, args)
         if (name == "__syscall3" || name == "__syscall6") {
             if (this.unsafe_depth == 0 && !this.fn.dangerous) this.report(node.anchor, "system calls require an unsafe context")
             val count: usize = name == "__syscall3" ? 4 : 7
@@ -464,7 +514,7 @@ fun binder.bind_call(node: expression, callee: expression, args: vector<expressi
     } else if (this.program.alias_names.contains(type_name) || this.program.type_templates.contains(type_name) ||
         ((type_name == "vector" || type_name == "hash_map" || type_name == "allocator") && !callee.type_arguments.empty())) {
         type_name = this.program.type_key(this.fn.source, node.anchor, callee.type_arguments, callee.substitution)
-        if (span_type(type_name) && !callee.type_arguments.empty()) node.readonly_span = callee.type_arguments[0].read_only
+        if (span_type(type_name) && !callee.type_arguments.empty()) node.readonly_span = callee.type_arguments[0].readonly_element()
         if (type_name == "<error>") return type_name
     }
     if (type_name.starts_with("allocator<")) return this.intrinsic(node, "allocator", type_name, args)
@@ -475,6 +525,13 @@ fun binder.bind_call(node: expression, callee: expression, args: vector<expressi
     if (nominal(type_name)) return this.intrinsic(node, "distinct_value", type_name, args, underlying(type_name))
     val record = this.program.record(type_name)
     if (record.has_value && record!!.declaration.kind != record_kind.enumeration) {
+        // An imported free function and a type from another namespace can
+        // share a short name. Check the call signature before construction.
+        if (callee.type_arguments.empty() && callee.substitution.empty()) {
+            val choice = this.program.find_function(this.fn.source, name)
+            if (choice.has_value && this.program.functions[choice!!].declaration.owner.empty() &&
+                this.accepts_arguments(choice!!, args)) return this.bind_function(node, choice!!, args)
+        }
         if (record!!.declaration.contract && args.size() == 1) {
             val actual = this.bind_expression(args[0])
             if (this.program.subtype(actual, type_name)) {
@@ -487,18 +544,18 @@ fun binder.bind_call(node: expression, callee: expression, args: vector<expressi
         return this.bind_constructor(node, record!!, args)
     }
     val subject = this.lookup("this")
-    if (subject.has_value) {
+    if (!rooted && subject.has_value) {
         val value = local_value(node.anchor, subject!!, this.symbol.locals[subject!!].value_type)
         val member = this.variant_method(node, value, name, args)
         if (!member.empty()) return member
     }
-    if (this.fn.extension && callee.type_arguments.empty()) {
+    if (!rooted && this.fn.extension && callee.type_arguments.empty()) {
         val global = this.program.find_function(this.fn.source, name)
         if (global.has_value && this.program.functions[global!!].declaration.owner.empty()) {
             return this.bind_function(node, global!!, args)
         }
     }
-    if (!this.fn.owner.empty()) {
+    if (!rooted && !this.fn.owner.empty()) {
         val method = this.program.find_method(this.fn.source, this.fn.owner, name)
         if (method.has_value && (!this.fn.extension || this.program.functions[method!!].declaration.parameters.size() == args.size())) {
             return this.bind_function(node, method!!, args)
@@ -509,10 +566,13 @@ fun binder.bind_call(node: expression, callee: expression, args: vector<expressi
     if (name == "object" && args.size() == 1) {
         return this.object_cast(node, this.bind_expression(args[0]), "object")
     }
-    val index = this.program.find_function(this.fn.source, name)
+    var index = this.program.find_function(this.fn.source, name, node.anchor)
+    if (rooted && index.has_value && !this.program.functions[index!!].declaration.owner.empty()) index = null
     if (index.has_value && callee.type_arguments.empty() && this.accepts_arguments(index!!, args)) return this.bind_function(node, index!!, args)
     if (this.fn.source.imports_module("std.io") && callee.type_arguments.empty()) {
-        if ((name == "format" || name == "print" || name == "println") && this.fn.source.scope != "std.io" &&
+        // Standard streams own buffering, locking and error reporting. A raw
+        // write here could overtake a previous formatted write to the stream.
+        if (this.program.instruction_target != "wasm" && (name == "format" || (!this.program.output_finish.has_value && (name == "print" || name == "println"))) && this.fn.source.scope != "std.io" &&
             this.simple_output(name, args)) return this.output_call(node, name, args)
         if (name == "write_all" && args.size() == 2) {
             val dest = this.bind_expression(args[0])
@@ -525,6 +585,10 @@ fun binder.bind_call(node: expression, callee: expression, args: vector<expressi
     val generic = this.template_call(node, name, callee.type_arguments, args)
     if (!generic.empty()) return generic
     if (index.has_value && callee.type_arguments.empty()) return this.bind_function(node, index!!, args)
+    if (this.program.cpp.has_value && !this.fn.source.cpp_headers.empty() && callee.substitution.empty()) {
+        val foreign = this.cpp_named(node, name, callee.type_arguments, args, false)
+        if (!foreign.empty()) return foreign
+    }
     if (!callee.type_arguments.empty()) {
         this.report(node.anchor, "unknown function template '" + name + "'")
         return "<error>"
@@ -561,8 +625,45 @@ fun binder.bind_call(node: expression, callee: expression, args: vector<expressi
     return "<error>"
 }
 
+// std.build's declaration interpreter uses a positional name and optional
+// version. Supply its initial settings in the ordinary aggregate field order.
+private fun binder.build_declaration(node: expression, info: record_symbol, args: vector<expression>): string {
+    if (args.empty() || args.size() > 2) {
+        this.report(node.anchor, "expected a name and optional version")
+        return "<error>"
+    }
+    val values = vector<expression>()
+    for (arg in args) {
+        if (!arg.argument_name.empty()) this.report(arg.anchor, "expected a positional argument")
+        values.push_back(arg)
+    }
+    for (var i = args.size(); i < info.fields.size(); i += 1) {
+        val field = info.fields[i]
+        val value = expression(node.anchor, expression_form.literal)
+        value.result_type = field.value_type == "bool" ? value.truth(true) : value.string_value(field.name == "version" ? "0.1.0" : "")
+        value.bound = true
+        values.push_back(value)
+    }
+    val call = expression(node.anchor, expression_form.call(expression(node.anchor, expression_form.name), values))
+    call.binding = reference_kind.constructor
+    this.bind_fields(call, values, info.fields, info.declaration.parameter_count, info)
+    call.result_type = info.name
+    call.bound = true
+    return node.replace_with(call)
+}
+
 fun binder.bind_constructor(node: expression, info: record_symbol, args: vector<expression>): string {
+    val source = info.declaration.source
+    if (source.generated_binding && !this.fn.source.generated_binding && info.declaration.kind == record_kind.reference) {
+        if (source.scope == "cpp" && this.program.cpp.has_value) return this.cpp_constructor(node, info, args)
+        this.report(node.anchor, "an imported object requires a factory")
+        return "<error>"
+    }
     this.program.bind_fields(info)
+    if (info.declaration.union_type) {
+        this.report(node.anchor, "a union has no field-wise constructor")
+        return "<error>"
+    }
     if (!this.inactive) {
         if (info.declaration.kind == record_kind.reference) this.symbol.behavior.allocates = true
         this.program.dependencies.push_back(effect_link(this.symbol.behavior, info.initializer.behavior, false))
@@ -594,6 +695,14 @@ fun binder.bind_constructor(node: expression, info: record_symbol, args: vector<
         var selected: usize? = null
         var minimum = 2147483647
         var tied = false
+        if (info.declaration.has_primary && !this.has_constructor_shape(index!!, args)) {
+            // Only the primary accepts these labels. Its field types supply the
+            // context for array literals and closures before binding them.
+            this.call_errors(info.initializer.errors)
+            node.binding = reference_kind.constructor
+            this.bind_fields(node, args, info.fields, info.declaration.parameter_count, info)
+            return info.name
+        }
         this.bind_arguments(index!!, args)
         while (candidate.has_value) {
             val item = this.program.functions[candidate!!]
@@ -618,7 +727,8 @@ fun binder.bind_constructor(node: expression, info: record_symbol, args: vector<
             return "<error>"
         }
     }
-    this.program.calls.push_back(call_edge(this.effects, info.initializer.errors))
+    this.call_errors(info.initializer.errors)
+    if (info.name == "std.build.project" || info.name == "std.build.library") return this.build_declaration(node, info, args)
     node.binding = reference_kind.constructor
     this.bind_fields(node, args, info.fields, info.declaration.parameter_count, info)
     return info.name

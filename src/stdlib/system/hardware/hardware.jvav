@@ -1,0 +1,45 @@
+// jvav:target desktop
+namespace std.system.hardware
+
+import std.collections
+import std.system.hardware.detail
+
+enum hardware_error { unavailable, query_failed, invalid_sample }
+enum cpu_feature { sse2, avx, avx2, neon, aes, crc32 }
+enum core_kind { general, performance, efficiency }
+enum cache_kind { data, instruction, unified, other }
+struct cpu_core(val kind: core_kind, val logical_processors: uint32)
+struct cpu_cache(val level: int, val kind: cache_kind, val size: uint64, val line_size: uint32)
+struct memory_statistics(val total: uint64, val available: uint64)
+
+/** Accumulated system-wide ticks. Only ratios of differences have portable units. */
+struct cpu_statistics(val busy: uint64, val idle: uint64) {
+    fun utilization_since(previous: cpu_statistics): double {
+        if (this.busy < previous.busy || this.idle < previous.idle) throw hardware_error.invalid_sample
+        val work = (this.busy - previous.busy) as double
+        val total = work + (this.idle - previous.idle) as double
+        if (total == 0.0) throw hardware_error.invalid_sample
+        return work / total
+    }
+}
+
+struct numa_node(val index: uint32) {
+    /** Empty when the OS exposes no NUMA nodes. */
+    static fun nodes(): vector<numa_node> = native_nodes()
+}
+
+enum processor_info { host }
+constexpr val cpu = processor_info.host
+val processor_info.name: string = cpu_name()
+val processor_info.logical_cores: uint32 = logical_count()
+val processor_info.physical_cores: usize = native_cores().size()
+val processor_info.cache_line_size: uint32 = line_size()
+fun processor_info.supports(feature: cpu_feature): bool = feature_available(feature)
+fun processor_info.cores(): vector<cpu_core> = native_cores()
+fun processor_info.caches(): vector<cpu_cache> = native_caches()
+fun processor_info.statistics(): cpu_statistics = cpu_sample()
+
+struct system_memory {
+    /** Physical bytes. Available memory is the host's estimate of reusable memory. */
+    static fun statistics(): memory_statistics = memory_sample()
+}

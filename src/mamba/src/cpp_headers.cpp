@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <future>
 #include <sstream>
 #include <stdexcept>
 
@@ -154,6 +155,15 @@ namespace mamba {
                     const auto count = tokens.kinds.size();
                     const auto text = [&](std::size_t i) { return source.substr(tokens.starts[i], tokens.lengths[i]); };
                     for (std::size_t i = 0; i < count; ++i) {
+                        // The full lexer splits <vector> into tokens. A
+                        // header path is not a use of the type it provides.
+                        if (tokens.kinds[i] == less && i >= 2 && tokens.kinds[i - 2] == import_keyword && text(i - 1) == "cpp") {
+                            const auto end = source.find_first_of(">\r\n", tokens.starts[i]);
+                            if (end != source.npos && source[end] == '>') {
+                                while (i + 1 < count && tokens.starts[i + 1] <= end) ++i;
+                                continue;
+                            }
+                        }
                         if (text(i) == "[") subscript = true;
                         if (tokens.kinds[i] != identifier) continue;
                         auto word = std::string(text(i));
@@ -293,6 +303,10 @@ namespace mamba {
         // Use the very same include directives for discovery, queries and
         // compilation. Clang resolves frameworks, relative -I paths, system
         // directories and extensionless files using its own search rules.
+        // The dependency scan uses the same immutable command and includes.
+        // Overlap it with the larger name index for interactive clients.
+        std::future<std::set<std::string>> pending;
+        if (editor) pending = std::async([env, header = headers.front(), &language] { return cpp::project_headers(*env, header, language); });
         std::string trace;
         const auto names = run_clang(env->command, clang_query::cpp_index, headers.front(), language, env->includes, &trace);
         index_includes(env->index, trace);
@@ -311,8 +325,10 @@ namespace mamba {
             for (const auto& path : env->index.dependencies)
                 if (path.ends_with("/iostream")) api.iostream = path;
         }
-        if (!env->index.direct_headers.empty())
-            cpp::read_declarations(*env, names, language);
+        if (!env->index.direct_headers.empty()) {
+            const auto files = pending.valid() ? pending.get() : cpp::project_headers(*env, *env->index.direct_headers.begin(), language);
+            cpp::read_declarations(*env, names, files, language);
+        }
         // Never flatten two unrelated scopes to one Jvav declaration. Both
         // remain addressable through their full cpp.namespace.name paths.
         std::map<std::string, std::set<std::string>> exported;
@@ -333,7 +349,7 @@ namespace mamba {
         cpp::generate_adapter(bindings, bindings.plan->api, bindings.plan->arguments);
     }
 
-    cpp_header_index bind_cpp_headers(cpp_header_environment& environment, std::span<const std::string_view> sources) {
+    cpp_header_index bind_cpp_headers(cpp_header_environment& environment, std::span<const std::string_view> sources, const language_pack& language) {
         usage used;
         for (const auto text : sources) used.collect(text);
         cpp_header_index result;
@@ -341,8 +357,24 @@ namespace mamba {
         auto& plan = *result.plan;
         plan.arguments = std::move(used.templates);
         auto& api = plan.api;
-        for (const auto& record : environment.declarations.classes) {
-            if (!environment.editor && !used.words.contains(record.name)) continue;
+        for (auto& record : environment.declarations.classes) {
+            const bool referenced = used.words.contains(record.name);
+            if (!environment.editor && !referenced) continue;
+            // A standard header can transitively expose several container
+            // profiles. Their signatures are already available. Only ask Clang
+            // for locations and extra members once a source names the type.
+            if (environment.editor && record.trusted && (referenced || used.words.contains(record.qualified)) && !environment.locations.contains(record.qualified)) {
+                const auto& symbols = cpp::locate(environment, record.qualified, language);
+                if (!symbols.declaration.path.empty()) {
+                    record.origin = symbols.declaration;
+                    record.origin.spelling += "<T>";
+                }
+                for (auto& op : record.operations) op.origin = symbols.origin(op.name, op.parameters.size());
+                // The generated text can be identical even though both the
+                // previous call plan and the editor's origin map are stale.
+                environment.previous.reset();
+                result.origins_changed = true;
+            }
             auto& selected = api.classes.emplace_back(record);
             if (!environment.editor)
                 std::erase_if(selected.operations, [&](const auto& op) {

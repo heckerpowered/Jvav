@@ -2,7 +2,7 @@ import std.io
 
 // OS APIs use nul-terminated byte strings. Never pass through a truncated
 // name or argument when the Jvav string contains an embedded zero.
-fun llvm_module.emit_c_string(out: string_buffer) {
+fun llvm_module.emit_c_string(out: code_writer) {
     this.declare_function("memchr", "ptr", "ptr, i32, i64")
     out.println("define internal ptr @jv.cstr(ptr %text) {")
     out.println("entry:")
@@ -24,7 +24,7 @@ fun llvm_module.emit_c_string(out: string_buffer) {
     out.println("}")
 }
 
-fun emit_paths(out: string_buffer) {
+fun emit_paths(out: code_writer) {
     out.println("@jv.dot = private constant i8 46")
     out.println("@jv.here = private constant {i64, ptr} {i64 1, ptr @jv.dot}")
     out.println("define internal i64 @jv.trim(ptr %data, i64 %length) {")

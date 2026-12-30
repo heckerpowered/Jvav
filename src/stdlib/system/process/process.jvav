@@ -104,9 +104,9 @@ class command {
         val out = process_buffer()
         val err = process_buffer()
         while (child.stdout.is_open() || child.stderr.is_open()) {
-            val out_progress = out.pump(child.stdout)
-            val err_progress = err.pump(child.stderr)
-            if (!out_progress && !err_progress) pause_wait()
+            val (out_ready, err_ready) = wait_pipes(child.stdout.descriptor(), child.stderr.descriptor())
+            if (out_ready) discard out.receive(child.stdout)
+            if (err_ready) discard err.receive(child.stderr)
         }
         return process_output(child.wait().exit_code, out.finish(), err.finish())
     }
@@ -146,15 +146,20 @@ class process {
         this.stderr = process_reader()
     }
 
-    static fun get_current_process(): process = process.get_process_by_id(own_pid())
-    static fun get_process_by_id(id: uint32): process {
+    static fun current(): process = process.find(own_pid())
+    /** Look up an existing process. A zero or missing PID raises not_found. */
+    static fun find(id: uint32): process {
         if (id == 0) throw process_error.not_found
         return process(read_process(id))
     }
 
     /** Enumerate visible processes in unspecified order. A process may exit during enumeration. */
     static fun processes(): vector<process> = process.collect(null)
-    static fun get_processes_by_name(name: string_view): vector<process> = process.collect(checked_text(name))
+    static fun processes(name: string_view): vector<process> = process.collect(checked_text(name))
+
+    static fun get_current_process(): process = process.current()
+    static fun get_process_by_id(id: uint32): process = process.find(id)
+    static fun get_processes_by_name(name: string_view): vector<process> = process.processes(name)
 
     private static fun collect(name: string?): vector<process> {
         val found = vector<process>()

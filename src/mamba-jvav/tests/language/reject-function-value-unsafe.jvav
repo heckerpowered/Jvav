@@ -1,0 +1,5 @@
+unsafe fun restricted(): int = 42
+fun main(): int {
+    val callback = restricted
+    return callback()
+}

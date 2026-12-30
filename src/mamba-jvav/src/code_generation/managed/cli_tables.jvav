@@ -1,0 +1,127 @@
+import std.collections
+import std.text
+
+private fun cli_metadata.type_definition(rows: vm_bytes, flags: usize, name: string, base: usize) {
+    rows.u32(flags)
+    rows.u32(this.name(name))
+    rows.u32(0)
+    rows.u16(base)
+    rows.u16(1)
+    rows.u16(1)
+}
+
+private fun cli_metadata.member(rows: vm_bytes, type_id: usize, name: string, result: string, first: string = "", second: string = "") {
+    val sig = vm_bytes()
+    sig.u8(0)
+    sig.u8(first.empty() ? 0 : (second.empty() ? 1 : 2))
+    sig.cli_type(result)
+    if (!first.empty()) sig.cli_type(first)
+    if (!second.empty()) sig.cli_type(second)
+    rows.u16((type_id << 3) | 1)
+    rows.u32(this.name(name))
+    rows.u32(this.blob(sig))
+}
+
+// Table numbers and coded indices are defined by ECMA-335 II.22.
+// The stream uses four-byte heap indices and two-byte table indices.
+private fun cli_metadata.tables(): vm_bytes {
+    val rows = vm_bytes()
+    rows.u32(0)
+    rows.u8(2)
+    rows.u8(0)
+    rows.u8(7)
+    rows.u8(1)
+    rows.u64(0x900020457 | (this.array_specs.size == 0 ? 0 : 0x08000000) as usize)
+    rows.u64(0)
+    rows.u32(1)
+    rows.u32(this.primitive_names.size())
+    rows.u32(2)
+    rows.u32(this.module.globals.size())
+    rows.u32(this.module.methods.size())
+    rows.u32(6)
+    rows.u32(this.signatures.size / 4)
+    if (this.array_specs.size != 0) rows.u32(this.array_specs.size / 4)
+    rows.u32(1)
+    rows.u32(1)
+    rows.u16(0)
+    rows.u32(this.name(this.module.name + ".dll"))
+    rows.u32(1)
+    rows.u64(0)
+    val system = this.name("System")
+    for (type in this.primitive_names) {
+        rows.u16(6)
+        rows.u32(this.name(type))
+        rows.u32(type == "Thread" ? this.name("System.Threading") : system)
+    }
+    this.type_definition(rows, 0, "<Module>", 0)
+    this.type_definition(rows, 0x181, this.module.name, 5)
+    rows.append(this.fields)
+    rows.append(this.methods)
+    this.member(rows, 2, "Concat", "string", "string", "string")
+    this.member(rows, 2, "op_Equality", "bool", "string", "string")
+    this.member(rows, 2, "op_Inequality", "bool", "string", "string")
+    this.member(rows, 3, "MemoryBarrier", "void")
+    this.member(rows, 4, "DoubleToInt64Bits", "int64", "double")
+    this.member(rows, 4, "Int64BitsToDouble", "double", "int64")
+    rows.append(this.signatures)
+    rows.append(this.array_specs)
+    rows.u32(0x8004)
+    rows.u64(1)
+    rows.u64(0)
+    rows.u32(this.name(this.module.name))
+    rows.u32(0)
+    rows.u64(4)
+    rows.u32(0)
+    val key = vm_bytes()
+    key.u64(0x89e03419565c7ab7)
+    rows.u32(this.blob(key))
+    rows.u32(this.name("mscorlib"))
+    rows.u64(0)
+    return rows
+}
+
+private fun cli_stream(header: vm_bytes, payload: vm_bytes, name: string, stream: vm_bytes) {
+    stream.align(4)
+    header.u32(108 + payload.size)
+    header.u32(stream.size)
+    header.text(name)
+    header.u8(0)
+    header.align(4)
+    payload.append(stream)
+}
+
+// A repeatable module version ID lets the runtime distinguish two builds
+// with the same assembly name. Include the method bodies and all metadata.
+private fun cli_stamp(bytes: vm_bytes, seed: usize): usize {
+    var stamp = seed
+    for (n in bytes.data) stamp = (stamp ^ n) * 1099511628211
+    return stamp
+}
+
+fun cli_metadata.root(section: vm_bytes): vm_bytes {
+    val header = vm_bytes()
+    header.u32(0x424a5342)
+    header.u16(1)
+    header.u16(1)
+    header.u32(0)
+    header.u32(12)
+    header.text("v4.0.30319")
+    header.zeros(2)
+    header.u16(0)
+    header.u16(5)
+    val payload = vm_bytes()
+    cli_stream(header, payload, "#~", this.tables())
+    cli_stream(header, payload, "#Strings", this.strings)
+    cli_stream(header, payload, "#US", this.literals)
+    val id = payload.size
+    val guid = vm_bytes()
+    guid.zeros(16)
+    cli_stream(header, payload, "#GUID", guid)
+    cli_stream(header, payload, "#Blob", this.blobs)
+    val body_hash = cli_stamp(section, 0xcbf29ce484222325)
+    val metadata_hash = cli_stamp(payload, body_hash)
+    payload.patch(id, body_hash, 8)
+    payload.patch(id + 8, metadata_hash, 8)
+    header.append(payload)
+    return header
+}

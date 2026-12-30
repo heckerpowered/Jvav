@@ -1,0 +1,7 @@
+class Counter(var n: int) {
+    fun increment() { n += 1 }
+    fun run(): int = update(this)
+}
+fun update<T>(c: T): int { c.increment(); return c.n }
+fun run(c: Counter): int = c.run()
+fun main(): int = run(Counter(41))

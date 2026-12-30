@@ -1,0 +1,4 @@
+struct Pair<T, U> { val x: T }
+struct Pair<T, T> { val y: T }
+struct Pair<V, V> { val z: V }
+fun main(): int = 42

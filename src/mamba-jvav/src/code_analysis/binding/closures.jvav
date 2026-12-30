@@ -2,8 +2,9 @@ import std.collections
 import std.io
 import std.text
 
-class callable_signature(val inputs: vector<string>, val result: string, val receiver: string, val native: bool) {
+class callable_signature(val inputs: vector<string>, val result: string, val receiver: string, val native: bool, val system_abi: bool = false) {
     var borrows_input = false
+    mut var boxed_callback = false
     mut var concrete_target: usize? = null
 }
 class closure_capture(val source_slot: usize, val local_slot: usize, val value_type: string)
@@ -15,7 +16,7 @@ fun compilation.signature(t: string): callable_signature = this.signatures[this.
 fun compilation.intern_signature(signature: callable_signature, concrete: usize? = null): string {
     signature.concrete_target = concrete
     val types = vector<string>()
-    types.push_back(signature.native ? "C" : "Jvav")
+    types.push_back(signature.system_abi ? "system" : (signature.native ? "C" : "Jvav"))
     types.push_back(signature.receiver)
     for (input in signature.inputs) types.push_back(input)
     types.push_back(signature.result)
@@ -27,32 +28,54 @@ fun compilation.intern_signature(signature: callable_signature, concrete: usize?
     return key
 }
 
-fun compilation.resolve_signature(source: source_file, syntax: type_syntax): string {
-    val inputs = vector<string>()
-    for (arg in syntax.arguments) {
-        val t = this.resolve_type(source, arg)
-        if (t == "void") source.report(arg.name.span, "a parameter cannot have type void")
-        inputs.push_back(t)
+fun compilation.check_signature(source: source_file, syntax: type_syntax, signature: callable_signature) {
+    for (var i: usize = 0; i < signature.inputs.size(); i += 1) {
+        val t = signature.inputs[i]
+        val site = syntax.arguments[i].name
+        if (t == "void") source.report(site.span, "a parameter cannot have type void")
+        else if (!this.callback_value(t, syntax.concrete_query)) source.report(site.span, "invalid function parameter type '" + integer_spelling(t) + "'")
     }
+    val result = signature.result
+    if (result != "void" && !this.callback_value(result, syntax.concrete_query)) source.report(syntax.name.span, "invalid function result type '" + integer_spelling(result) + "'")
+    val receiver = signature.receiver
+    if (!receiver.empty() && !this.callback_value(receiver, syntax.concrete_query)) source.report(syntax.name.span, "invalid function receiver type '" + receiver + "'")
+}
+
+fun compilation.resolve_signature(source: source_file, syntax: type_syntax, check: bool = true): string {
+    val inputs = vector<string>()
+    for (arg in syntax.arguments) inputs.push_back(this.resolve_type(source, arg))
     val receiver = syntax.receiver_type.has_value ? this.resolve_type(source, syntax.receiver_type!!) : ""
     val result = this.resolve_type(source, syntax.function_result!!)
-    val t = this.intern_signature(callable_signature(inputs, result, receiver, syntax.native))
+    val signature = callable_signature(inputs, result, receiver, syntax.native, syntax.system_abi)
+    if (check) this.check_signature(source, syntax, signature)
+    val t = this.intern_signature(signature)
     if (syntax.native && !this.native_callback_type(t)) source.report(syntax.name.span, "invalid native callback type")
     return t
 }
 
 fun compilation.native_callback_type(t: string): bool {
-    if (!callable(t)) return (!optional_type(t) && (primitive(t) || pointer_type(t) || nominal(t))) || pointer_type(optional_payload(t))
+    if (!callable(t)) return t == "void" || t == "bool" || callback_scalar(underlying(t)) || pointer_type(optional_payload(t))
     val signature = this.signature(t)
     if (!signature.receiver.empty()) return false
     for (arg in signature.inputs) if (!this.native_callback_type(arg)) return false
     return signature.result == "void" || this.native_callback_type(signature.result)
 }
 
+// An indirect load from native storage yields a code pointer. Propagate
+// that representation through callbacks which take or return callbacks.
+fun compilation.callback_type(t: string): string {
+    if (!callable(t)) return t
+    val signature = this.signature(t)
+    val args = vector<string>()
+    for (arg in signature.inputs) args.push_back(this.callback_type(arg))
+    return this.intern_signature(callable_signature(args, this.callback_type(signature.result), "", true, signature.system_abi))
+}
+
 fun compilation.function_conversion(actual: string, expected: string): bool {
     if (!callable(actual) || !callable(expected)) return false
     val from = this.signature(actual)
     val to = this.signature(expected)
+    if (from.system_abi != to.system_abi) return false
     if (from.receiver != to.receiver || from.inputs.size() != to.inputs.size() || !this.subtype(from.result, to.result)) return false
     for (var i: usize = 0; i < from.inputs.size(); i += 1) {
         if (!this.subtype(to.inputs[i], from.inputs[i])) return false
@@ -74,6 +97,8 @@ fun binder.capture(name: string): usize? {
         val index = this.symbol.locals.size()
         val alias = local_symbol(name, t, binding.writable)
         alias.indirect = true
+        alias.read_only_path = binding.read_only_path
+        alias.read_only_view = binding.read_only_view
         this.symbol.locals.push_back(alias)
         this.symbol.captures.push_back(closure_capture(slot!!, index, t + "*"))
         return index
@@ -81,9 +106,13 @@ fun binder.capture(name: string): usize? {
     if (binding.indirect || binding.read_only_view || pointer_type(t) || (array_type(t) && !t.ends_with("[]")) || t == "string_view" ||
         (slot!! < outer.fn.parameters.size() && (outer.fn.parameters[slot!!].borrowed || outer.fn.parameters[slot!!].writable))) {
         this.report(this.fn.name, "a closure cannot capture the borrowed value '" + name + "'")
+    } else if (!this.program.can_capture(t, !this.concrete_closure || this.fn.has_receiver)) {
+        this.report(this.fn.name, "cannot capture '" + name + "' of type " + integer_spelling(t) + " by value")
     }
     val index = this.symbol.locals.size()
-    this.symbol.locals.push_back(local_symbol(name, t, false))
+    val local = local_symbol(name, t, false)
+    local.read_only_path = binding.read_only_path
+    this.symbol.locals.push_back(local)
     this.symbol.captures.push_back(closure_capture(slot!!, index, t))
     return index
 }
@@ -156,6 +185,7 @@ fun binder.bind_closure(node: expression, params: vector<parameter>, body: state
             t = context!!.inputs[i]
         } else t = this.program.resolve_type(this.fn.source, param.type_name)
         if (context.has_value && t != context!!.inputs[i]) this.report(param.name, "closure parameter type mismatch")
+        if (!node.borrowed_closure && !this.program.callback_value(t, node.concrete_closure)) this.report(param.name, "invalid closure parameter type '" + integer_spelling(t) + "'")
         inputs.push_back(t)
         val syntax = type_syntax(param.name)
         syntax.substitution = t
@@ -191,8 +221,12 @@ fun binder.bind_closure(node: expression, params: vector<parameter>, body: state
     val nested = binder(this.program, symbol, fn)
     nested.enclosing = this
     nested.nesting = this.nesting + 1
+    nested.concrete_closure = node.concrete_closure
     nested.bind_body()
     symbol.state = binding_state.complete
+    if (known.empty() && symbol.result_type != "void" && !node.borrowed_closure && !this.program.callback_value(symbol.result_type, node.concrete_closure)) {
+        this.report(node.anchor, "invalid closure result type '" + integer_spelling(symbol.result_type) + "'")
+    }
     if (context.has_value && context!!.native && !symbol.captures.empty()) {
         this.report(node.anchor, "a native callback cannot capture local values")
     }
@@ -220,8 +254,12 @@ fun compilation.function_choice_for(first: usize, expected: string): function_ch
         if (target.result_type.empty()) this.bind_body(target)
         val inputs = vector<string>()
         for (var i: usize = 0; i < fn.parameters.size(); i += 1) inputs.push_back(target.locals[i].value_type)
-        val t = this.intern_signature(callable_signature(inputs, target.result_type, "", fn.external))
-        if (callable(expected) && !this.function_conversion(t, expected)) continue
+        val t = this.intern_signature(callable_signature(inputs, target.result_type, "", fn.external, fn.system_abi))
+        if (callable(expected)) {
+            val context = this.signature(expected)
+            val value_type = context.system_abi && !fn.external ? this.intern_signature(callable_signature(inputs, target.result_type, "", true, true)) : t
+            if (!this.function_conversion(value_type, expected)) continue
+        }
         if (selected.has_value) return function_choice(candidate, t, true)
         selected = function_choice(candidate, t, false)
     }
@@ -230,7 +268,7 @@ fun compilation.function_choice_for(first: usize, expected: string): function_ch
 
 fun binder.named_function(node: expression, name: string): string {
     val first = this.program.find_function(this.fn.source, name)
-    if (!first.has_value) return ""
+    if (!first.has_value || (!node.rooted_name.empty() && !this.program.functions[first!!].declaration.owner.empty())) return ""
     val expected = optional_payload(node.expected_type)
     val choice = this.program.function_choice_for(first!!, expected)
     if (!choice.has_value) {
@@ -243,7 +281,10 @@ fun binder.named_function(node: expression, name: string): string {
     }
     node.binding = reference_kind.function_value
     node.symbol = choice!!.index
-    this.program.functions[node.symbol].addressed = true
+    val target = this.program.functions[node.symbol]
+    if (target.declaration.dangerous || target.declaration.forced_inline) this.report(node.anchor, "cannot use this declaration as a function value")
+    target.addressed = true
+    if (callable(expected) && this.program.signature(expected).native) target.native_addressed = true
     this.program.bind_body(this.program.functions[node.symbol])
     return callable(expected) ? expected : choice!!.signature
 }
@@ -267,12 +308,18 @@ fun binder.indirect_call(node: expression, callee: expression, args: vector<expr
     }
     val signature = this.program.signature(t)
     val first: usize = signature.receiver.empty() ? 0 : 1
+    if (this.unsafe_depth == 0 && !this.fn.dangerous) {
+        var raw = pointer_type(signature.result)
+        for (input in signature.inputs) if (pointer_type(input)) raw = true
+        if (raw) this.report(node.anchor, "function pointer call requires an unsafe context")
+    }
     if (signature.inputs.size() + first != args.size()) {
         this.report(node.anchor, "wrong number of arguments to function value")
         return "<error>"
     }
     for (var i: usize = 0; i < args.size(); i += 1) {
         val arg = args[i]
+        if (!arg.argument_name.empty()) this.report(arg.anchor, "function values do not support named arguments")
         arg.expected_type = i < first ? signature.receiver : signature.inputs[i - first]
         this.require_type(arg, this.bind_expression(arg), arg.expected_type, "the function argument")
         if (signature.borrows_input) arg.pass_address = true
@@ -282,9 +329,59 @@ fun binder.indirect_call(node: expression, callee: expression, args: vector<expr
     if (target.has_value && !this.inactive) {
         val action = this.program.functions[target!!]
         this.program.dependencies.push_back(effect_link(this.symbol.behavior, action.behavior, false))
-        this.program.calls.push_back(call_edge(this.effects, action.errors))
+        this.call_errors(action.errors)
     }
-    if (callee.binding == reference_kind.local && callee.symbol < this.fn.parameters.size()) this.symbol.behavior.invokes_argument = true
-    if (!signature.native && !this.fn.no_throw) this.effects.indirect_call = true
+    if (callee.binding == reference_kind.local && callee.symbol < this.fn.parameters.size()) {
+        this.symbol.behavior.invokes_argument = true
+        if (!target.has_value && !this.inactive) {
+            if (this.fn.is_pure) this.report(node.anchor, "a pure function cannot call an unknown function value")
+            if (this.fn.no_allocation) this.report(node.anchor, "cannot prove noalloc for an indirect call")
+            if (this.fn.isolated_function) this.report(node.anchor, "cannot prove isolated for an indirect call")
+        }
+    }
+    if (!signature.native && !this.fn.no_throw) this.unknown_error(true)
     return signature.result
+}
+
+// Follow stored function values back to their environment. Only the
+// original creation site has capture slots in this binder's local scope.
+private fun binder.callback_source(value: expression): expression {
+    var current = value
+    for (var i: usize = 0; current.binding == reference_kind.local && i < this.symbol.locals.size(); i += 1) {
+        val source = this.symbol.locals[current.symbol].callback_source
+        if (!source.has_value) break
+        current = source!!
+    }
+    return current
+}
+
+fun binder.carries_environment(value: expression): bool {
+    val source = this.callback_source(value)
+    if (source.binding == reference_kind.function_value) return !this.program.functions[source.symbol].captures.empty()
+    val t = optional_payload(source.result_type)
+    if (!callable(t)) return false
+    val closure = this.program.signature(t).concrete_target
+    return closure.has_value && !this.program.functions[closure!!].captures.empty()
+}
+
+fun binder.assign_callback(target: expression, value: expression) {
+    if (this.probing || this.inactive) return
+    if (target.binding != reference_kind.local) {
+        if (target.binding == reference_kind.field && target.result_type.starts_with("$fn<") && this.carries_environment(value)) this.report(value.anchor, "a native function pointer cannot capture local values")
+        return
+    }
+    val local = this.symbol.locals[target.symbol]
+    val source = this.callback_source(value)
+    if (source.binding == reference_kind.function_value) {
+        for (capture in this.program.functions[source.symbol].captures) {
+            if (capture.source_slot >= this.symbol.locals.size()) continue
+            val old = local.callback_source
+            if (!old.has_value || !this.carries_environment(old!!)) continue
+            val captured = this.symbol.locals[capture.source_slot].callback_source
+            if (capture.source_slot == target.symbol || (captured.has_value && this.callback_source(captured!!) == this.callback_source(old!!))) {
+                this.report(value.anchor, "a closure cannot capture its own environment")
+            }
+        }
+    }
+    if (this.conditional_depth == 0 && this.loop_depth == 0 || this.carries_environment(value)) local.callback_source = source
 }

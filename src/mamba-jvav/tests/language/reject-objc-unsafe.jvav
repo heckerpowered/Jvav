@@ -1,0 +1,6 @@
+import objc <Foundation/Foundation.h>
+
+fun main(): int {
+    val text = NSString.stringWithUTF8String(c"Hello")
+    return text.length() as int
+}

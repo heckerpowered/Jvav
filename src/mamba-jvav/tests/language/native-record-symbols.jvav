@@ -1,0 +1,10 @@
+struct Pair(var first: int, val second: int)
+
+[export] var pair = Pair(3, 6)
+[export] var pairs: Pair[2] = {Pair(1, 7), Pair(5, 2)}
+[export] var large: bitint(128) = 33
+
+fun main(): int {
+    pair = pairs[1]
+    return pair.second + (large as int) + pairs[0].second
+}

@@ -1,0 +1,2 @@
+union Data { var value: uint32 var bytes: uint8[4] }
+fun main(): int { val data = Data(42, {42, 0, 0, 0}); unsafe { return data.value as int } }

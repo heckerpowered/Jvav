@@ -1,0 +1,5 @@
+fun read(value: int?): int {
+    while (val n = value) return n
+}
+
+fun main(): int = read(null)

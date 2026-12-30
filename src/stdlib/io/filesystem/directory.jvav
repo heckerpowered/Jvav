@@ -101,6 +101,7 @@ class directory_handle {
     fun append_file(name: string_view): output_file = output_at(this.descriptor.borrow(), name, fs_access.append)
     fun create_directory(name: string_view) { make_directories(this.descriptor.borrow(), name) }
     fun info(name: string_view): file_info = native_info(this.descriptor.borrow(), checked_path(this.descriptor.borrow(), name))
+    friend(snapshot_entries) private fun snapshot(name: string_view, info: file_info): entry_snapshot = entry_time(this.descriptor.borrow(), checked_path(this.descriptor.borrow(), name), info)
     fun read_bytes(name: string_view): byte[] = read_at(this.descriptor.borrow(), name)
     fun read_text(name: string_view): string = text_at(this.descriptor.borrow(), name)
     fun write_bytes(name: string_view, data: span<view byte>) { write_at(this.descriptor.borrow(), name, data, fs_access.overwrite) }
@@ -122,6 +123,7 @@ class directory_handle {
 }
 
 class directory {
+    static fun watch(name: string_view, recursive: bool = false): directory_watch = directory_watch(name, recursive)
     static fun open(name: string_view): directory_handle = directory_handle(name)
     /** Create missing parents. An existing directory is accepted. */
     static fun create(name: string_view) { make_directories(working_directory, name) }

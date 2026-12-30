@@ -1,0 +1,53 @@
+\begin{draftclause}{Page reservations and reusable storage}{lib.host.storage}
+\pnum In \code{std.memory.virtual}, \code{virtual\_memory.reserve} rounds a positive byte count up to a page boundary. Commit a range before accessing it. The offset and positive length of each page operation shall be multiples of the reservation's granularity. A guard denies access until protection changes. Decommit discards the contents. Large pages require host support and can require additional privileges.
+
+\pnum Keep an owner alive for each borrowed span. End conflicting borrows before changing protection or commitment. Serialize operations on a reservation. The resident page count is a sample. Prefetch advises the host that the pages will be needed and makes no residency guarantee.
+
+\pnum In \code{std.memory.pool}, \code{aligned\_alloc} requires a power-of-two alignment in bytes. A \code{memory\_pool} recycles fixed-size blocks on last release. Serialize acquisition and release. A cache-aligned owner aligns the stored value. An intrusive list borrows its nodes. Keep each node at its original address until unlinked.
+\end{draftclause}
+
+\begin{draftclause}{Thread bindings and coordination}{lib.host.coordination}
+\pnum In \code{std.concurrency.thread}, each operation on \code{thread.current} acts on the native thread executing it. Saving this value does not capture a thread identity. Read \code{thread.current.id} to record the identifier. The other read-only properties are \code{stack\_size} in bytes and \code{cpu\_time} consumed by the thread. The call \code{sleep(delay)} blocks the caller and \code{yield()} offers its time slice to the host.
+
+\pnum The properties \code{name}, \code{priority}, \code{scheduling\_policy}, \code{affinity} and \code{qos} support reads and writes. For example, \code{thread.current.name = "worker"} sets the caller's name. A name shall contain no embedded null character. Writing the priority alone preserves the scheduling policy. Affinity masks are host-specific. Darwin exposes quality of service and rejects an explicit CPU mask. The static methods of \code{this\_thread} remain available for compatibility.
+
+\pnum A \code{thread\_local<T>} binding lasts for the synchronous call to \code{with\_value}. Return and exception propagation both restore the previous binding. A scheduler may resume a suspended task on another thread.
+
+\pnum In \code{std.concurrency.sync}, a condition owns its mutex. Check the predicate in a loop under its guard. Waiting releases the mutex while blocked and reacquires it before returning. A semaphore guard restores one permit on release. Do not release that permit separately. A latch opens once. A barrier starts a new generation after all participants arrive. A failed \code{call\_once} permits a later retry.
+
+\pnum Keep an atomic cell at a stable address until all waiters have finished. Store the new value before notifying. Waiting compares representations and can miss a transient change back to the expected value. A notification alone cannot satisfy the wait.
+
+\pnum In \code{std.concurrency.queue}, the single- and multiple-producer and consumer aliases share a bounded blocking FIFO. Closing it wakes waiters and rejects further pushes. Consumers drain accepted items before a blocking pop returns null.
+\end{draftclause}
+
+\begin{draftclause}{Files and asynchronous transfers}{lib.host.transfers}
+\pnum In \code{std.io.filesystem}, \code{random\_file} reads and writes at byte offsets without sharing a logical cursor. A short transfer is a success. Advance by the returned byte count. Keep the range lock guard while using the protected region. Call \code{sync()} explicitly to observe a flush failure. Direct I/O alignment, allocation, hole punching, cloning, permissions and attribute names depend on the file system and the host.
+
+\pnum In \code{std.io.temporary}, \code{temporary\_file()} creates a new file exclusively. POSIX removes its name immediately. Windows requests deletion on close. In \code{std.io.storage}, \code{volume.volumes()} reports visible mounts or Windows drive letters. Capacity and available space are in bytes.
+
+\pnum In \code{std.io.async}, an \code{io\_queue} uses a shared or caller-supplied worker pool. Each request retains the device and its byte array through completion. Use one scheduler thread per buffer. Do not close a pending device or access any alias of the storage until the transfer finishes. Cancellation is checked before submission. A running blocking operation can delay completion. A queued stream read needs a worker free to make progress on a corresponding write. \code{io\_batch.drain()} takes the pending requests and waits for every completion before returning results or reporting the first failure in insertion order.
+
+\pnum A directory watch compares successive snapshots of names, kinds, lengths and modification times. A rename can appear as removal and creation. A failed sample preserves the previous snapshot. Use a positive interval for asynchronous waiting. Polling may miss changes reversed between samples.
+\end{draftclause}
+
+\begin{draftclause}{Processes and host measurements}{lib.host.measurements}
+\pnum In \code{std.system.process}, parent and child queries return observations. The processes may have exited by the time a caller uses them. Native priorities, accounting counters and available resource limits differ across hosts. A \code{process\_group} owns its directly launched children. Explicit waiting returns results in launch order. Destruction waits for outstanding children without terminating them. Drain redirected output before waiting.
+
+\pnum In \code{std.system}, \code{user.current()} identifies the effective account. Boot time is estimated from wall time and uptime. In \code{std.system.hardware}, compute CPU utilization from successive samples with a positive tick difference. Processor features describe the running host. Cache descriptions and NUMA nodes reflect available host data. Memory figures are bytes and the estimate of available memory varies by host.
+\end{draftclause}
+
+\begin{draftclause}{Devices and desktop observations}{lib.host.devices}
+\pnum In \code{std.device}, \code{system\_device.devices(kind)} returns a snapshot for a device kind. The calls \code{usb\_device.devices()}, \code{camera.cameras()} and \code{gamepad.controllers()} select USB devices, cameras and game controllers, respectively. Each selector provides \code{watch()} for the same kind. Enumeration grants no permission to open or operate hardware. An identifier is local to the host and may be reused. A missing stream path prevents generic byte-stream access. A native handle borrowed from an open stream expires with the last owner. Check the native error and the transferred byte count separately.
+
+\pnum A serial port opens in raw mode with eight data bits, no parity and one stop bit. The rate is in baud. RS-485 mode requires a Linux driver that implements the corresponding control operation. Device and display watches re-enumerate on request. No background poll is implicit.
+
+\pnum In \code{std.system.desktop}, a missing primary flag, pixel mode, refresh rate, external power state or battery charge denotes unavailable information. Linux DRM may report only a preferred mode. The first readable system battery supplies the Linux percentage. A sleep inhibitor requests protection against idle sleep for its lifetime on Windows and macOS. The Linux backend reports it unavailable.
+
+\pnum In \code{std.system.graphics}, \code{gpu.adapters()} reports separate fields for dedicated and shared memory and for a recommended working set. An unavailable field is null. Read \code{screen.dpi} or \code{screen.hdr} on the UI thread. Each read queries the host separately. Use \code{screen.info()} for a single snapshot of both fields. The HDR observation describes the current extended range on macOS or active HDR10 color space on Windows. Windows supports waiting for the next vertical blank. Linux does not infer active output properties from preferred modes.
+
+\pnum A clock watch compares wall, elapsed and awake time. Sampling jitter can produce small differences. Offset changes include daylight saving transitions. A memory watch reports crossings of an application-supplied available-byte threshold.
+
+\pnum In \code{std.system.clipboard}, read and write \code{clipboard.text} on the UI thread. A read returns \code{null} when plain text is absent. Assigning \code{null} or text containing a null character raises \code{desktop\_error.invalid\_argument}. A failed publication may have cleared the previous contents. Writes require an active window on Windows. The Linux backend has no display server integration and reports this operation unavailable.
+\end{draftclause}
+
+\input{chapters/generated/platform}

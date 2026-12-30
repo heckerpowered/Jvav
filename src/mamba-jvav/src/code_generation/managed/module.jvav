@@ -1,0 +1,322 @@
+import std.collections
+import std.io
+import std.text
+
+enum vm_op {
+    label, jump, on_true, on_false, ret, trap,
+    load, store, get_static, put_static, number, text, null_value,
+    new_array, length, element, put_element, cast_array,
+    binary, negate, convert, call, instruction, text_boundary, text_slice,
+    address, global_address, allocate_bytes, read_memory, write_memory, copy_memory, checked_address, element_address
+}
+
+class vm_step(val kind: vm_op, val t: string = "", mut var index: usize = 0, val text: string = "", val op: token_kind = token_kind.plus) {
+    var raw: bytecode_operation? = null
+    mut var decoded: vm_instruction? = null
+    mut var frame: usize = usize.max_value
+}
+
+fun vm_element(t: string): string = optional_type(t) ? optional_element(t) : array_element(t)
+fun vm_array(t: string): bool = optional_type(t) || array_type(t) || callable(t)
+fun vm_reference(t: string): bool = t == "string" || t == "@object" || vm_array(t)
+fun vm_wide(t: string): bool = t == "double" || integer_bits(t) > 32
+fun vm_unsigned(t: string): bool = integer_type(t) && !signed_integer(t)
+fun vm_storage(t: string): string = callable(t) ? "@object[]" : range_base(t)
+
+// Overloaded entry points use resolved type spellings. Keep the ABI
+// independent of declaration order and of the compiler's symbol indices.
+private fun vm_overload_type(t: string): string {
+    val hex = "0123456789abcdef"
+    val name = nominal(t) ? type_parts(t)[0] : integer_spelling(t)
+    var result = nominal(t) ? "$d" : "$t"
+    for (var i: usize = 0; i < name.size(); i += 1) {
+        val c = name[i]
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) result += string(name.slice(i, i + 1))
+        else {
+            val high = (c as usize) >> 4
+            val low = (c as usize) & 15
+            result += "_" + string(hex.slice(high, high + 1)) + string(hex.slice(low, low + 1))
+        }
+    }
+    return result
+}
+
+// Parameters come first, followed by bound locals and compiler temporaries.
+// A label always has an empty operand stack outside an instruction statement.
+class vm_method(val name: string, val result: string, val exposed: bool, val symbol: function_symbol? = null) {
+    var types = vector<string>()
+    val slots = vector<usize>()
+    mut var steps = vector<vm_step>()
+    mut var arity: usize = 0
+    mut var receiver: usize = usize.max_value
+    mut var primary = false
+    mut var called = false
+    mut var labels: usize = 0
+    mut var raw_slots: usize = 0
+    mut var raw_stack: usize = 0
+    mut var transfers_frame = false
+    mut var expanding = false
+    mut var expanded = false
+    mut var output_error: usize = usize.max_value
+    mut var first_temp: usize = 0
+
+    fun local(t: string): usize {
+        if (t == "void" || t == "never") return usize.max_value
+        types.push_back(t)
+        return types.size() - 1
+    }
+
+    fun signature(fn: function_symbol, wasm: compilation? = null) {
+        val decl = fn.declaration
+        if (decl.lambda) discard this.local("@object[]")
+        if (decl.has_receiver && !decl.constructor) receiver = this.local(decl.owner)
+        for (var i: usize = 0; i < decl.parameters.size(); i += 1) {
+            if (decl.parameters[i].requires_constant) slots.push_back(usize.max_value)
+            else if (wasm.has_value && fn.locals[i].indirect && !wasm_inline(wasm!!, fn.locals[i].value_type)) slots.push_back(this.local("@address"))
+            else slots.push_back(this.local(fn.locals[i].value_type))
+        }
+        if (fn.errors.may_throw) output_error = this.local("int[]")
+        arity = types.size()
+        for (var i = slots.size(); i < fn.locals.size(); i += 1) {
+            val local = fn.locals[i]
+            val alias = wasm.has_value && local.indirect && !wasm_inline(wasm!!, local.value_type)
+            slots.push_back(this.local(alias ? "@address" : local.value_type))
+        }
+        first_temp = types.size()
+    }
+
+    fun label(): usize {
+        labels += 1
+        return labels - 1
+    }
+
+    fun emit(kind: vm_op, t: string = "", index: usize = 0, text: string = "", op: token_kind = token_kind.plus) {
+        steps.push_back(vm_step(kind, t, index, text, op))
+    }
+
+    fun load(id: usize) {
+        if (id != usize.max_value) this.emit(vm_op.load, types[id], id)
+    }
+
+    fun store(id: usize) {
+        if (id != usize.max_value) this.emit(vm_op.store, types[id], id)
+    }
+
+    fun copy(to: usize, from: usize) {
+        if (to == usize.max_value || from == usize.max_value || to == from) return
+        this.load(from)
+        this.store(to)
+    }
+
+    fun save(t: string): usize {
+        val result = this.local(t)
+        this.store(result)
+        return result
+    }
+
+    fun mark(id: usize) { this.emit(vm_op.label, "", id) }
+    fun jump(id: usize) { this.emit(vm_op.jump, "", id) }
+
+    fun branch(condition: usize, id: usize, positive: bool = true) {
+        this.load(condition)
+        this.emit(positive ? vm_op.on_true : vm_op.on_false, "", id)
+    }
+
+    // A temporary read exactly once directly after its only definition
+    // already has its value on the stack. Never fold a source variable or
+    // a join with multiple incoming definitions.
+    fun fold_transfers() {
+        val reads = vector<usize>()
+        val writes = vector<usize>()
+        for (t in types) {
+            reads.push_back(0)
+            writes.push_back(0)
+        }
+        for (item in steps) {
+            if (item.kind == vm_op.load) reads[item.index] += 1
+            if (item.kind == vm_op.store) writes[item.index] += 1
+        }
+        val kept = vector<vm_step>()
+        for (var i: usize = 0; i < steps.size(); i += 1) {
+            val item = steps[i]
+            if (item.kind == vm_op.store && item.index >= first_temp && i + 1 < steps.size()) {
+                val id = item.index
+                val next = steps[i + 1]
+                if (reads[id] == 1 && writes[id] == 1 && next.kind == vm_op.load && next.index == id) {
+                    i += 1
+                    continue
+                }
+            }
+            kept.push_back(item)
+        }
+        steps = kept
+        this.compact_locals()
+    }
+
+    // Compile-time bindings may have types that have no VM representation.
+    // Explicit instructions address the original slots by number.
+    private fun compact_locals() {
+        val mapping = vector<usize>()
+        for (var i: usize = 0; i < types.size(); i += 1) mapping.push_back(usize.max_value)
+        for (item in steps) {
+            if (item.kind == vm_op.instruction) return
+            if (item.kind == vm_op.load || item.kind == vm_op.store || item.kind == vm_op.address) mapping[item.index] = 0
+        }
+        val used = vector<string>()
+        for (var i: usize = 0; i < types.size(); i += 1) {
+            if (i >= arity && mapping[i] == usize.max_value) continue
+            mapping[i] = used.size()
+            used.push_back(types[i])
+        }
+        for (item in steps) {
+            if (item.kind == vm_op.load || item.kind == vm_op.store || item.kind == vm_op.address) item.index = mapping[item.index]
+        }
+        for (var i: usize = 0; i < slots.size(); i += 1) {
+            if (slots[i] != usize.max_value) slots[i] = mapping[slots[i]]
+        }
+        types = used
+    }
+
+    fun finish(value: usize = usize.max_value) {
+        this.load(value)
+        this.emit(vm_op.ret, result)
+    }
+}
+
+class vm_module(val program: compilation, val name: string, val target: string) {
+    val methods = vector<vm_method>()
+    val indices = vector<usize>()
+    val globals = vector<string>()
+    val suffixes = hash_map<string, usize>()
+    val constructors = hash_map<string, usize>()
+    val destructible = hash_map<string, usize>()
+    val destructors = hash_map<string, usize>()
+    var initializer: usize = usize.max_value
+
+    private fun method_name(symbol: function_symbol, index: usize): string {
+        val fn = symbol.declaration
+        if (fn.lambda) return format("$lambda$", index)
+        var result = ""
+        for (part in opcode_fields(fn.qualified_name(), '.')) {
+            if (!result.empty()) result += "$"
+            result += part
+        }
+        if (fn.file_private) {
+            val key = "$file$" + fn.source.path
+            if (!suffixes.contains(key)) {
+                val next = suffixes.get("$files") ?: 0
+                suffixes[key] = next
+                suffixes["$files"] = next + 1
+            }
+            result += format("$private", suffixes[key])
+        }
+        if (fn.linkage.starts_with(".overload.")) {
+            result += "$overload"
+            for (var i: usize = 0; i < fn.parameters.size(); i += 1) result += vm_overload_type(symbol.locals[i].value_type)
+        }
+        val generic = symbol.template_origin.has_value || fn.linkage.starts_with(".specialization.")
+        if (generic || fn.linkage.starts_with(".constant.")) {
+            val id = suffixes.get(result) ?: 0
+            suffixes[result] = id + 1
+            result += format(generic ? "$T" : "$", id)
+        }
+        return result
+    }
+
+    private fun declare(symbol: function_symbol, index: usize): usize {
+        val fn = symbol.declaration
+        if (target != "wasm" && symbol.uses_layout_query) throw vm_error.native_storage
+        if (symbol.lazy_body && symbol.state == binding_state.declared) {
+            if (target != "wasm" && !fn.linkage.starts_with(".specialization.") && fn.owner.empty()) this.check_signature(symbol)
+            return usize.max_value
+        }
+        if (fn.deleted || fn.defaulted || fn.abstract_method || fn.constant_origin.has_value || fn.immediate || (fn.external && target != "wasm")) return usize.max_value
+        if (target != "wasm" || !fn.source.library_module) this.check_signature(symbol)
+        if (target != "wasm" && ((fn.has_receiver && !fn.extension) || fn.native_body || symbol.frame != frame_kind.ordinary)) throw vm_error.unsupported
+        var exposed = !fn.lambda && !fn.file_private && !callable(symbol.result_type)
+        for (var i: usize = 0; i < fn.parameters.size(); i += 1) {
+            val local = symbol.locals[i]
+            if (callable(local.value_type)) exposed = false
+            if (target == "wasm" && (local.indirect || pointer_type(local.value_type) || wasm_inline(program, local.value_type))) exposed = false
+        }
+        var name = this.method_name(symbol, index)
+        if (target == "wasm") {
+            if (fn.external) name = fn.spelling(fn.name)
+            if (fn.returns_reference || pointer_type(symbol.result_type) || wasm_inline(program, symbol.result_type)) exposed = false
+            exposed = exposed && !fn.external && !fn.source.library_module && !fn.has_receiver
+            if (name == "main" && fn.parameters.empty() && symbol.errors.may_throw) exposed = false
+        }
+        val result = target == "wasm" && fn.returns_reference ? "@address" : symbol.result_type
+        val method = vm_method(name, result, exposed, symbol)
+        method.signature(symbol, target == "wasm" ? program : null)
+        methods.push_back(method)
+        return methods.size() - 1
+    }
+
+    private fun static_fields() {
+        for (item in program.globals) globals.push_back(item.value_type)
+        if (globals.empty() && program.initializers.empty()) return
+        val startup = vm_method("<clinit>", "void", false)
+        for (var i: usize = 0; i < globals.size(); i += 1) {
+            if (globals[i] != "string") continue
+            startup.emit(vm_op.text, "string")
+            startup.emit(vm_op.put_static, "string", i)
+        }
+        for (var i: usize = 0; i < program.initializers.size(); i += 1) {
+            val symbol = program.initializers[i]
+            val method = vm_method(format("$init", i), "void", false, symbol)
+            method.signature(symbol, target == "wasm" ? program : null)
+            startup.emit(vm_op.call, "void", methods.size())
+            methods.push_back(method)
+        }
+        startup.finish()
+        initializer = methods.size()
+        methods.push_back(startup)
+    }
+
+    fun lower() {
+        if (target != "wasm") {
+            for (record in program.records) {
+                val decl = record.declaration
+                if (decl.kind != record_kind.enumeration && decl.has_primary && record.template_name.empty()) throw vm_error.native_storage
+            }
+        }
+        for (var i: usize = 0; i < program.functions.size(); i += 1) indices.push_back(this.declare(program.functions[i], i))
+        this.static_fields()
+        if (target == "wasm") {
+            this.find_destructors()
+            return
+        }
+        for (method in methods) {
+            if (method.symbol.has_value) vm_builder(this, method, method.symbol!!).lower()
+            method.fold_transfers()
+            method.bind_instructions(this)
+        }
+        for (method in methods) {
+            // Without a concrete caller there is no closure environment to
+            // specialize. An unbound callback parameter needs a native ABI.
+            if (!method.called && method.symbol.has_value && !method.symbol!!.declaration.lambda) {
+                for (var i: usize = 0; i < method.arity; i += 1) {
+                    if (callable(method.types[i])) throw vm_error.native_storage
+                }
+            }
+            method.expand_calls(this)
+        }
+    }
+}
+
+fun emit_managed(program: compilation, name: string, target: string): byte[] {
+    if (!program.dynamic_symbols.empty()) throw vm_error.unsupported
+    if (target != "wasm") {
+        if (name.empty()) throw vm_error.invalid_name
+        for (var i: usize = 0; i < name.size(); i += 1) {
+            if (".;[/\\:<>\0".contains(name.slice(i, i + 1))) throw vm_error.invalid_name
+        }
+    }
+    val module = vm_module(program, name, target)
+    module.lower()
+    if (target == "wasm") return wasm_program(module).finish()
+    if (target == "jvm") return jvm_class(module).finish()
+    if (target == "msil") return cli_metadata(module).finish()
+    throw vm_error.unsupported
+}

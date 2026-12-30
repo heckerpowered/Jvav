@@ -1,0 +1,3 @@
+using A = int[1..9]
+fun f(x:A): A {var y: A = x; y += 2;return y}
+fun main(): int = 42

@@ -1,0 +1,7 @@
+using percent = int[0..100]
+fun pass(n: int): int = n
+fun guarded(n: int): percent {
+    if (n < 0 || n > 100) return 0
+    return try pass(n)
+}
+fun main(): int = noexcept(guarded(42)) ? guarded(42) : 1
