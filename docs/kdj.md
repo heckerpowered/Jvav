@@ -66,9 +66,26 @@ lakers --language-pack translations/ja.mlang check
 
 Use `--locale auto` to return to the environment default. Arguments after `lakers run --` go directly to the program.
 
+## Compiler instance limits
+
+Mamba defaults to 8192 instances across a template registry and 256 for a single template. The constant evaluator applies the same settings to its own specialization counters. Recursion depth checks remain independent. For large projects, adjust the limit named in the diagnostic after checking that type arguments stop changing.
+
+| Scope | Mamba and Lakers option | Environment variable for Lakers and Mamba |
+| --- | --- | --- |
+| Overall | `--max-template-instances N` | `MAMBA_MAX_TEMPLATE_INSTANCES` |
+| Per template | `--max-instances-per-template N` | `MAMBA_MAX_INSTANCES_PER_TEMPLATE` |
+
+Use a positive decimal integer. Command-line values override the corresponding environment variables. Lakers forwards these options to the product compiler for `build`, `check`, `run` and `test`. To set limits for build scripts as well, use the environment variables. An unset or empty variable uses the default. These examples affect just one invocation in a POSIX shell.
+
+```sh
+lakers build --max-template-instances 16384 --max-instances-per-template 512
+MAMBA_MAX_TEMPLATE_INSTANCES=16384 MAMBA_MAX_INSTANCES_PER_TEMPLATE=512 lakers check
+mamba --max-template-instances 16384 --max-instances-per-template 512 example.jvav
+```
+
 ## Build from source
 
-After [configuring CMake](../CONTRIBUTING.md#build-from-source), build either target with `cmake --build build --target lakers` or `cmake --build build --target heli`. Lakers links the Helicopter resolver directly. Both use the [shared toolchain library](../src/toolchain/) to locate projects and call Mamba. They look for `mamba` or the development binary `project` beside the executable, then for `mamba` on `PATH`. Set `JVAV_COMPILER` to select a different compiler.
+After [configuring CMake](../CONTRIBUTING.md#build-from-source), build either target with `cmake --build build --target lakers` or `cmake --build build --target heli`. Lakers links the Helicopter resolver directly. Both use the [shared toolchain library](../src/toolchain/) to locate projects and call Mamba. They use `JVAV_COMPILER` when set. Otherwise they look for `mamba` beside the executable, then on `PATH`.
 
 To stage a complete KDJ from a Release build, run these commands at the repository root.
 
@@ -80,6 +97,33 @@ cmake --install build --config Release --component KDJ --prefix "$PWD/build/kdj"
 The installation includes `bin/jvav`, `bin/mamba`, `bin/lsp`, `bin/lakers`, `bin/heli` and `stdlib/`. Optional package sources are downloaded separately. On Windows the executables have the `.exe` suffix.
 
 For [cross-compilation with Mamba](llvm.md#native-executables), KDJ release builds use `-DMAMBA_REQUIRE_LLD=ON`. The compiler embeds LLVM's ELF, Mach-O and COFF linkers. A source build can select a matching LLD package with `-DLLD_DIR=/path/to/lib/cmake/lld`. With the release toolchain's LLVM 20.1.8, CMake can also build the linker libraries from pinned upstream sources when the development package is missing.
+
+## Use the Jvav shell
+
+Run `jvav` in a terminal to start an interactive session. Enter ordinary Jvav declarations, statements and expressions. The shell waits for closing parentheses, brackets and braces. It displays a printable final expression automatically. Use `discard` to suppress the result.
+
+```text
+> val price = 21
+> fun twice(n) = n * 2
+> twice(price)
+42
+> price.let { it + 1 }
+22
+> :imports
+import std.scope
+> :quit
+```
+
+The session retains declarations and live values. Submitting a new line does not execute earlier statements again. A compilation error leaves the previous session intact. Use `:imports` to list the session's imports and `:quit` or EOF to exit. The interactive shell requires a native LLVM build and a host linker. It loads native code into the shell process and retains the loaded images until exit. An exit or a fatal error in that code can end the session.
+
+Use `-e` for one command. With redirected standard input, `jvav` reads the entire stream as one program. Use `-i` to process successive submissions from a pipe.
+
+```sh
+jvav -e '6 * 7'
+printf 'val n = 3\nn.let { it * 4 }\n' | jvav
+```
+
+These modes resolve names in the current scope and explicit imports first. For a missing name the shell looks up public standard library declarations for the host and asks Mamba to check candidate imports. If multiple namespaces work, write an explicit `import` to select one. The shell does not load a project, fetch packages or infer C/C++ header imports. A `.jvav` file keeps its normal import and output rules.
 
 ## Run a script
 
@@ -523,10 +567,10 @@ The version 1 format uses deterministic, uncompressed ZIP entries. It includes `
 
 Run `heli list` to read the package names under [packages/](https://github.com/heckerpowered/Jvav/tree/main/packages) at the remote repository's default revision. It works outside a project and runs no build scripts. The package sources are distributed separately from KDJ and the VSIX.
 
-Inside a project, choose either workflow. For example, to add CSV support with the CLI, run
+Inside a project, choose either workflow. For example, to add SQLite support with the CLI, run
 
 ```sh
-heli add csv
+heli add sqlite
 heli tree
 ```
 
@@ -537,32 +581,19 @@ import std.build
 
 fun build(context: build_context) {
     context.executable("demo") {
-        package("csv")
+        package("sqlite")
     }
 }
 ```
 
-For example, read the second field of a CSV record in `src/main.jvav`.
+The first installation fetches the named directory from `https://github.com/heckerpowered/Jvav.git` and caches it in `.lakers/git/`. Projects and libraries can select a branch, tag or full commit with `package("sqlite", rev: "main")`, equivalent to `heli add sqlite --rev main`. The default is `HEAD`. Use `heli list --rev main` to inspect that revision.
 
-```jvav
-import csv
-import std.io
+Commit `build.jvav` and `jvav.lock`. Each named package has its own pinned commit and source checksum. Use `heli update sqlite` to follow a moving revision or `heli remove sqlite` to remove the direct dependency. On a fresh checkout, run `heli install --locked` with network access. With the snapshot cached, `lakers build --locked --offline` needs no Git fetch.
 
-fun main() {
-    val rows = try parse_csv("name,city\nAda,\"London, UK\"\n")
-    println(rows[1][1])
-}
-```
-
-The first installation fetches the named directory from `https://github.com/heckerpowered/Jvav.git` and caches it in `.lakers/git/`. Projects and libraries can select a branch, tag or full commit with `package("csv", rev: "main")`, equivalent to `heli add csv --rev main`. The default is `HEAD`. Use `heli list --rev main` to inspect that revision.
-
-Commit `build.jvav` and `jvav.lock`. Each named package has its own pinned commit and source checksum. Use `heli update csv` to follow a moving revision or `heli remove csv` to remove the direct dependency. On a fresh checkout, run `heli install --locked` with network access. With the snapshot cached, `lakers build --locked --offline` needs no Git fetch.
-
-Projects that used the earlier `app.bundled("csv")` prototype can replace it with `app.package("csv")` and run `heli install`. To use an unpublished checkout offline, use `heli add --path ../Jvav/packages/csv` with the appropriate local path instead.
+CSV is part of the [standard library](../src/stdlib/README.md#csv). To migrate an existing project, remove the CSV dependency from the product and replace `import csv` with `import std.serialization.csv`. Existing calls to `parse_csv(text)` still work.
 
 | Package | Included operations | Windows | Linux | macOS |
 | --- | --- | --- | --- | --- |
-| [csv](../packages/csv/src/csv.jvav) | Parse UTF-8 records, including quoted and multiline fields | Pure Jvav | Pure Jvav | Pure Jvav |
 | [sqlite](../packages/sqlite/src/sqlite.jvav) | Open databases, prepare SQL, bind values and read rows | `sqlite3.dll` | `libsqlite3.so.0` | `libsqlite3.dylib` |
 | [zstd](../packages/zstd/src/zstd.jvav) | Compress and decompress buffers, inspect frame sizes | `libzstd.dll` | `libzstd.so.1` | `libzstd.1.dylib` |
 | [vulkan](../packages/vulkan/) | Vulkan 1.0–1.4, graphics and compute pipelines, swapchains and extension dispatch | `vulkan-1.dll` | `libvulkan.so.1` | `libvulkan.1.dylib` |

@@ -1,4 +1,5 @@
 #include "toolchain.h"
+#include "shell.h"
 
 #include <boost/nowide/args.hpp>
 #include <boost/nowide/iostream.hpp>
@@ -6,21 +7,7 @@
 namespace {
     using namespace jvav;
 
-    int execute(const arguments& args) {
-        if (args.command == "help") {
-            boost::nowide::cout << message(msg::jvav_help) << '\n';
-            return 0;
-        }
-        if (args.command == "version") {
-            const auto version = tool_directory().parent_path() / "VERSION";
-            boost::nowide::cout << "Jvav " << (fs::is_regular_file(version) ? read_file(version) : "development\n");
-            return 0;
-        }
-
-        const auto source = fs::absolute(path_from(args.positional.front()));
-        if (source.extension() != ".jvav") {
-            throw usage_error(message(msg::jvav_file));
-        }
+    int run_script(const arguments& args, const fs::path& source) {
         const auto cwd = fs::current_path();
         temporary_directory stage;
         auto command = compiler_command({"--script"});
@@ -42,6 +29,22 @@ namespace {
         command.insert(command.end(), {"-O0", utf8(source)});
         build_executable(cwd, program, std::move(command), false, false);
         return launch(program, args.forwarded, cwd).code;
+    }
+
+    int execute(const arguments& args) {
+        if (args.command == "help") {
+            boost::nowide::cout << message(msg::jvav_help) << '\n';
+            return 0;
+        }
+        if (args.command == "version") {
+            const auto version = tool_directory().parent_path() / "VERSION";
+            boost::nowide::cout << "Jvav " << (fs::is_regular_file(version) ? read_file(version) : "development\n");
+            return 0;
+        }
+        if (args.command != "run") return run_shell(args, run_script);
+        const auto source = fs::absolute(path_from(args.positional.front()));
+        if (source.extension() != ".jvav") throw usage_error(message(msg::jvav_file));
+        return run_script(args, source);
     }
 } // namespace
 

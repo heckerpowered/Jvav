@@ -99,7 +99,7 @@ Mamba shows [compact build progress](docs/lexer.md#watching-the-pipeline) on int
 
 ### Manage a project with Lakers and Helicopter
 
-The KDJ tools `lakers` and `heli` live beside Mamba. Add the toolchain's `bin/` directory to your path. Both commands are native C++ executables and run without Python. With a local CMake build, build the `kdj` target and add the directory containing `project` to your path.
+The KDJ tools `lakers` and `heli` live beside Mamba. Add the toolchain's `bin/` directory to your path. Both commands are native C++ executables and run without Python. With a local CMake build, build the `kdj` target and add the directory containing `mamba` to your path.
 
 ```sh
 lakers new geometry --lib
@@ -111,7 +111,7 @@ lakers run
 
 Helicopter adds `dependency(path: "../geometry")` inside the executable block in `demo/build.jvav`. The application initially prints a greeting. Define a function under `namespace geometry` in the library and use `import geometry` in the application to call it. Local packages are compiled from their current sources on each build.
 
-Use `heli list` to discover [source packages](docs/kdj.md#named-packages) in the Jvav Git repository. Run `heli add csv` or add `package("csv")` inside the executable block in `build.jvav` and run `heli install`. The first install downloads the requested package. Commit `jvav.lock` to share its revision. For native applications, `lakers build --target` downloads [runtime libraries](docs/kdj.md#runtime-libraries-for-an-explicit-target) declared by packages for that target and places them beside the executable.
+Use `heli list` to discover [source packages](docs/kdj.md#named-packages) in the Jvav Git repository. Run `heli add sqlite` or add `package("sqlite")` inside the executable block in `build.jvav` and run `heli install`. The first install downloads the requested package. Commit `jvav.lock` to share its revision. For native applications, `lakers build --target` downloads [runtime libraries](docs/kdj.md#runtime-libraries-for-an-explicit-target) declared by packages for that target and places them beside the executable.
 
 Use `heli add --git URL` to depend on a public HTTPS Git repository. Commit `jvav.lock` to share the selected revision. Build the application for another platform with `lakers build --release --target aarch64_linux`. See [Lakers and Helicopter](docs/kdj.md) for all six native targets, conditional dependencies, offline builds and editor integration.
 

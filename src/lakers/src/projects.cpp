@@ -98,6 +98,11 @@ fun main(): int {
             return windows ? ".exe" : "";
         }
 
+        void append_instance_limits(strings& command, const arguments& args) {
+            for (const auto option : {"--max-template-instances", "--max-instances-per-template"})
+                if (args.has(option)) command.insert(command.end(), {option, args.get(option)});
+        }
+
         void append_cpu_features(strings& command, const arguments& args) {
             if (args.has("--cpu-features")) {
                 const auto selected = args.get("--cpu-features");
@@ -273,6 +278,9 @@ fun main(): int {
             const auto modified = std::chrono::duration_cast<std::chrono::nanoseconds>(fs::last_write_time(tool).time_since_epoch());
             std::string key = json::serialize(graph.plan()) + script_digest(utf8(tool)) +
                 std::to_string(modified.count()) + ":" + args.get("--cpu-features");
+            // A cached image must not bypass a newly requested lower budget.
+            key += script_digest(args.has("--max-template-instances") ? args.get("--max-template-instances") : environment("MAMBA_MAX_TEMPLATE_INSTANCES"));
+            key += script_digest(args.has("--max-instances-per-template") ? args.get("--max-instances-per-template") : environment("MAMBA_MAX_INSTANCES_PER_TEMPLATE"));
             const auto add = [&](const helicopter::project& package) {
                 for (const auto& source : package.description.at("sources").as_array()) {
                     const auto path = path_from(text(source));
@@ -371,6 +379,7 @@ fun main(): int {
                     std::optional<temporary_directory> temporary;
                     auto command = source_command(item->graph.root.root, item->graph.plan(), temporary);
                     item->graph.build.append_to(command);
+                    append_instance_limits(command, args);
                     // Up to four independent compilers share stderr in this recipe.
                     if (display || args.has("--progress")) command.push_back("--progress=off");
                     if (!check) {
@@ -475,6 +484,7 @@ fun main(): int {
         std::optional<temporary_directory> temporary;
         auto command = source_command(root, graph.plan(), temporary);
         graph.build.append_to(command);
+        append_instance_limits(command, args);
         if (args.has("--progress")) command.push_back("--progress=" + args.get("--progress"));
         command.insert(command.end(), {"--test-manifest", utf8(manifest)});
         if (args.has("--list")) {
@@ -519,6 +529,7 @@ fun main(): int {
         std::optional<temporary_directory> temporary;
         auto command = source_command(root, plan, temporary);
         graph.build.append_to(command);
+        append_instance_limits(command, args);
         if (args.has("--progress")) command.push_back("--progress=" + args.get("--progress"));
         if (args.command == "check") {
             invoke(compiler(), command, root);

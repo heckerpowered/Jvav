@@ -41,6 +41,15 @@ namespace jvav {
         bool help = false;
         for (int i = 1; i < argc; ++i) {
             std::string arg = argv[i];
+            if (mode == invocation::script && (arg == "-e" || arg.starts_with("-e="))) {
+                if (arg == "-e" && ++i == argc) throw usage_error(message(msg::missing_language, "-e"));
+                result.command = "eval";
+                result.positional.emplace_back(arg == "-e" ? argv[i] : arg.substr(3));
+                ++i;
+                if (i < argc && std::string_view(argv[i]) == "--") ++i;
+                result.forwarded.assign(argv + i, argv + argc);
+                break;
+            }
             if (mode == invocation::script && (!arg.starts_with('-') || arg == "--")) {
                 if (arg == "--") ++i;
                 if (i == argc) throw usage_error(message(msg::jvav_file));
@@ -69,7 +78,7 @@ namespace jvav {
             const auto key = arg.substr(0, equal);
             std::string value;
             const bool language_option = key == "--locale" || key == "--language-pack";
-            if (mode == invocation::script && !language_option && key != "--progress" && arg != "--wasm") {
+            if (mode == invocation::script && !language_option && key != "--progress" && arg != "--wasm" && arg != "-i") {
                 if (arg != "--version") throw usage_error(message(msg::unknown_option, key));
                 result.command = "version";
                 return result;
@@ -88,7 +97,12 @@ namespace jvav {
             } else if (equal != arg.npos) throw usage_error(message(msg::kdj_unexpected_value, key));
             result.options[key] = std::move(value);
         }
-        if (help || (mode == invocation::script && result.command.empty())) result.command = "help";
+        if (help) result.command = "help";
+        if (mode == invocation::script && !help) {
+            if (result.command.empty()) result.command = "shell";
+            if (result.has("-i") && result.command != "shell") throw usage_error(message(msg::kdj_unexpected_argument, "-i"));
+            if (result.has("--wasm") && result.command != "run") throw usage_error(message(msg::jvav_file));
+        }
         if (result.command.empty()) throw usage_error(message(msg::kdj_missing_command));
         return result;
     }

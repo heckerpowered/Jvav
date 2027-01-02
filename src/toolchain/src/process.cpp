@@ -56,14 +56,12 @@ namespace jvav {
     fs::path compiler() {
         auto custom = environment("JVAV_COMPILER");
         if (!custom.empty()) return executable_path(path_from(custom));
-        const auto bin = tool_directory();
 #ifdef _WIN32
-        constexpr const char* names[] = { "mamba.exe", "project.exe" };
+        const auto local = tool_directory() / "mamba.exe";
 #else
-        constexpr const char* names[] = { "mamba", "project" };
+        const auto local = tool_directory() / "mamba";
 #endif
-        for (const auto name : names)
-            if (fs::is_regular_file(bin / name)) return bin / name;
+        if (fs::is_regular_file(local)) return local;
         return executable_path("mamba");
     }
 
