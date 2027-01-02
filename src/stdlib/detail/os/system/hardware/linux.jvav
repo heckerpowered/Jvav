@@ -1,0 +1,291 @@
+#if target.linux
+namespace std.system.hardware.detail
+
+import std.collections
+import std.system.hardware
+import std.detail.os.system.proc
+import std.system.posix.unistd
+import std.io.filesystem
+import std.text
+import std.format
+
+fun cpu_name(): string {
+    val info = record("/proc/cpuinfo")
+    val name = field(info, "model name")
+    if (!name.empty()) return name
+    val hardware = field(info, "Hardware")
+    if (!hardware.empty()) return hardware
+    throw hardware_error.unavailable
+}
+fun logical_count(): uint32 {
+    val count = unsafe sysconf(84)
+    if (count < 1) throw hardware_error.query_failed
+    return count as uint32
+}
+private fun optional_digits(text: string_view): uint64? {
+    if (text.empty() || text[0] < '0' || text[0] > '9') return null
+    return digits(text)
+}
+
+private fun index_value(text: string_view): uint32? {
+    val n = optional_digits(text) ?: return null
+    if (n > uint32.max_value as uint64) return null
+    return n as uint32
+}
+
+private fun indices(text: string): vector<uint32> {
+    val result = vector<uint32>()
+    for (range in text.split(",")) {
+        if (range.empty()) continue
+        val first = index_value(range) ?: throw hardware_error.query_failed
+        val dash = range.find("-")
+        var last = first
+        if (dash < range.size()) last = index_value(range.slice(dash + 1, range.size())) ?: throw hardware_error.query_failed
+        if (first > last) throw hardware_error.query_failed
+        for (var i = first; true; i += 1) {
+            result.push_back(i)
+            if (i == last) break
+        }
+    }
+    return result
+}
+
+private fun processors(text: string): vector<logical_processor> {
+    val result = vector<logical_processor>()
+    for (index in indices(text)) result.push_back(logical_processor(index))
+    return result
+}
+
+private fun online_cpus(): vector<uint32> {
+    val root = "/sys/devices/system/cpu"
+    val ids = indices(record(root + "/online"))
+    if (!ids.empty()) return ids
+    if (!directory.exists(root)) throw hardware_error.unavailable
+    for (entry in directory.enumerate(root)) {
+        val name = entry.name
+        if (!name.starts_with("cpu") || name.size() <= 3) continue
+        if (val id = index_value(name.slice(3, name.size()))) {
+            if (record(entry.location.text + "/online") != "0") ids.push_back(id)
+        }
+    }
+    return ids
+}
+
+private fun cpu_path(id: uint32): string = "/sys/devices/system/cpu/cpu" + decimal(id as int64)
+private fun node_path(id: uint32): string = "/sys/devices/system/node/node" + decimal(id as int64)
+
+fun native_nodes(): vector<numa_node> {
+    val nodes = vector<numa_node>()
+    val root = "/sys/devices/system/node"
+    if (!directory.exists(root)) return nodes
+    val online = indices(record(root + "/online"))
+    if (online.empty()) {
+        for (entry in directory.enumerate(root)) {
+            val name = entry.name
+            if (name.size() > 4 && name.starts_with("node")) {
+                if (val id = index_value(name.slice(4, name.size()))) online.push_back(id)
+            }
+        }
+    }
+    for (id in online) nodes.push_back(numa_node(id, processors(record(node_path(id) + "/cpulist"))))
+    return nodes
+}
+
+fun node_memory(id: uint32): numa_memory {
+    val text = record(node_path(id) + "/meminfo")
+    return numa_memory(kib(text, "MemTotal:"), kib(text, "MemFree:"))
+}
+
+fun node_distance(source: uint32, destination: uint32): uint32? {
+    // Distance columns are in online-node order. Node numbers can have holes.
+    val order = indices(record("/sys/devices/system/node/online"))
+    val row = record(node_path(source) + "/distance")
+    var index: usize = 0
+    for (value in row.split(" ")) {
+        if (value.empty()) continue
+        if (index >= order.size()) return null
+        if (order[index] == destination) return index_value(value)
+        index += 1
+    }
+    return null
+}
+
+fun native_cores(): vector<cpu_core> {
+    val groups = hash_map<string, vector<logical_processor>>()
+    val node_ids = hash_map<uint32, uint32>()
+    for (node in native_nodes()) for (processor in node.processors) node_ids[processor.index] = node.index
+    val capacities = hash_map<uint32, uint32>()
+    var lowest = uint32.max_value
+    var highest: uint32 = 0
+    for (id in online_cpus()) {
+        val root = cpu_path(id)
+        val key = record(root + "/topology/thread_siblings_list")
+        if (key.empty()) continue
+        val members = groups.get_or_put(key) { vector<logical_processor>() }
+        members.push_back(logical_processor(id))
+        if (val capacity = index_value(record(root + "/cpu_capacity"))) {
+            capacities[id] = capacity
+            if (capacity < lowest) lowest = capacity
+            if (capacity > highest) highest = capacity
+        }
+    }
+    val performance = indices(record("/sys/devices/cpu_core/cpus"))
+    val efficiency = indices(record("/sys/devices/cpu_atom/cpus"))
+    val result = vector<cpu_core>()
+    for (entry in groups) {
+        val members = entry.second
+        val id = members[0].index
+        val root = cpu_path(id) + "/topology/"
+        val capacity = capacities.get(id)
+        var kind = core_kind.general
+        if (!performance.empty() && !efficiency.empty()) {
+            if (performance.contains(id)) kind = core_kind.performance
+            else if (efficiency.contains(id)) kind = core_kind.efficiency
+        } else if (capacity != null && lowest < highest) {
+            if (capacity!! == lowest) kind = core_kind.efficiency
+            else if (capacity!! == highest) kind = core_kind.performance
+        }
+        val core = index_value(record(root + "core_id"))
+        val package_id = index_value(record(root + "physical_package_id"))
+        val die = index_value(record(root + "die_id"))
+        val cluster = index_value(record(root + "cluster_id"))
+        result.push_back(cpu_core(kind, members.size() as uint32, members, core, package_id, die, cluster, node_ids.get(id), capacity: capacity))
+    }
+    if (result.empty()) throw hardware_error.unavailable
+    return result
+}
+
+private fun write_policy(text: string): cache_write_policy? {
+    if (text.empty()) return null
+    if (text == "WriteBack") return cache_write_policy.write_back
+    if (text == "WriteThrough") return cache_write_policy.write_through
+    return cache_write_policy.other
+}
+
+private fun allocation_policy(text: string): cache_allocation? {
+    if (text.empty()) return null
+    if (text == "ReadAllocate") return cache_allocation.read
+    if (text == "WriteAllocate") return cache_allocation.write
+    if (text == "ReadWriteAllocate") return cache_allocation.read_write
+    return cache_allocation.other
+}
+
+fun line_size(): uint32 {
+    for (id in online_cpus()) {
+        val line = digits(record(cpu_path(id) + "/cache/index0/coherency_line_size"))
+        if (line > 0) return line as uint32
+    }
+    throw hardware_error.unavailable
+}
+
+fun native_caches(): vector<cpu_cache> {
+    val result = vector<cpu_cache>()
+    val seen = hash_set<string>()
+    for (processor in online_cpus()) {
+        val root = cpu_path(processor) + "/cache"
+        if (!directory.exists(root)) continue
+        for (entry in directory.enumerate(root)) {
+            if (!entry.name.starts_with("index")) continue
+            val base = entry.location.text + "/"
+            val level = record(base + "level")
+            val name = record(base + "type")
+            val shared = record(base + "shared_cpu_list")
+            val id = record(base + "id")
+            val key = level + "/" + name + "/" + (id.empty() ? shared : "id" + id)
+            if ((!shared.empty() || !id.empty()) && !seen.insert(key)) continue
+            val text = record(base + "size")
+            var size = digits(text)
+            if (text.ends_with("K")) size *= 1024
+            else if (text.ends_with("M")) size *= 1048576
+            else if (text.ends_with("G")) size *= 1073741824
+            if (size == 0 || level.empty()) continue
+            var kind = cache_kind.other
+            if (name == "Unified") kind = cache_kind.unified
+            else if (name == "Data") kind = cache_kind.data
+            else if (name == "Instruction") kind = cache_kind.instruction
+            val members = processors(shared)
+            var count: uint32? = null
+            if (!members.empty()) count = members.size() as uint32
+            val line = digits(record(base + "coherency_line_size")) as uint32
+            val ways = index_value(record(base + "ways_of_associativity"))
+            val sets = optional_digits(record(base + "number_of_sets"))
+            val partitions = index_value(record(base + "physical_line_partition"))
+            result.push_back(cpu_cache(digits(level) as int, kind, size, line, members, index_value(id), ways, sets, partitions, write_policy: write_policy(record(base + "write_policy")), allocation: allocation_policy(record(base + "allocation_policy")), shared_count: count))
+        }
+    }
+    return result
+}
+
+private fun cpu_ticks(line: string_view, id: logical_processor?): cpu_statistics {
+    var ticks: uint64[10] = {}
+    var n: usize = 0
+    var pos: usize = 0
+    while (pos < line.size()) {
+        while (pos < line.size() && line[pos] == ' ') pos += 1
+        if (pos == line.size()) break
+        val start = pos
+        while (pos < line.size() && line[pos] >= '0' && line[pos] <= '9') pos += 1
+        if (n >= ticks.length) break
+        if (pos == start) throw hardware_error.query_failed
+        ticks[n] = digits(line.slice(start, pos))
+        n += 1
+    }
+    if (n < 4) throw hardware_error.query_failed
+    val busy = ticks[0] + ticks[1] + ticks[2] + ticks[5] + ticks[6] + ticks[7]
+    return cpu_statistics(busy, ticks[3] + ticks[4], id, ticks[0], ticks[2], ticks[1], n > 4 ? ticks[4] : null, n > 5 ? ticks[5] : null, n > 6 ? ticks[6] : null, n > 7 ? ticks[7] : null, n > 8 ? ticks[8] : null, n > 9 ? ticks[9] : null)
+}
+
+fun cpu_sample(): cpu_statistics = cpu_ticks(field(record("/proc/stat"), "cpu "), null)
+
+fun processor_samples(): vector<cpu_statistics> {
+    val result = vector<cpu_statistics>()
+    for (line in record("/proc/stat").split("\n")) {
+        if (!line.starts_with("cpu")) break
+        val space = line.find(" ")
+        if (space <= 3 || space == line.size()) continue
+        val id = index_value(line.slice(3, space)) ?: throw hardware_error.query_failed
+        result.push_back(cpu_ticks(line.slice(space, line.size()), logical_processor(id)))
+    }
+    if (result.empty()) throw hardware_error.unavailable
+    return result
+}
+
+private fun kib(text: string_view, label: string_view): uint64? {
+    val count = optional_digits(field(text, label)) ?: return null
+    if (count > uint64.max_value / 1024) return null
+    return count * 1024
+}
+
+fun memory_sample(): memory_statistics {
+    val data = record("/proc/meminfo")
+    val total = kib(data, "MemTotal:") ?: throw hardware_error.query_failed
+    val free = kib(data, "MemFree:")
+    val cached = kib(data, "Cached:")
+    val buffers = kib(data, "Buffers:")
+    val shared = kib(data, "Shmem:")
+    val reclaimable = kib(data, "SReclaimable:")
+    val reported = kib(data, "MemAvailable:")
+    var available: uint64 = 0
+    if (reported != null) available = reported!!
+    else {
+        // Older kernels do not export MemAvailable. Do not count shmem twice
+        // or treat a missing field as an out-of-memory observation.
+        val pages = (cached ?: 0) + (reclaimable ?: 0)
+        val pinned = shared ?: 0
+        val unused = free ?: throw hardware_error.query_failed
+        available = unused + (buffers ?: 0)
+        if (pages > pinned) available += pages - pinned
+        if (available > total) available = total
+    }
+    if (total == 0 || available > total) throw hardware_error.query_failed
+    val page = unsafe getpagesize()
+    return memory_statistics(total, available, free, cached, buffers, kib(data, "Active:"), kib(data, "Inactive:"), swap_total: kib(data, "SwapTotal:"), swap_free: kib(data, "SwapFree:"), committed: kib(data, "Committed_AS:"), commit_limit: kib(data, "CommitLimit:"), page_size: page as uint64, shared: shared, reclaimable: reclaimable, dirty: kib(data, "Dirty:"), writeback: kib(data, "Writeback:"), estimated_available: reported == null)
+}
+
+fun memory_pressure_sample(): memory_pressure {
+    val data = record("/proc/pressure/memory")
+    val some = optional_digits(field(field(data, "some "), "total="))
+    val full = optional_digits(field(field(data, "full "), "total="))
+    return memory_pressure(null, some, full)
+}
+#endif

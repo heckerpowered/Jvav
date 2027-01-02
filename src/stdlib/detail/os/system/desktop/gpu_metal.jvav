@@ -1,0 +1,487 @@
+#if target.darwin
+namespace std.detail.os.system.graphics
+
+import std.system.darwin.objc
+import std.system.graphics
+
+// A newer SDK can describe selectors an older macOS device does not implement.
+private fun responds(device: void*, send: metal_messages, selector: void*): bool {
+    unsafe {
+        val test = send.responds
+        return test(device, sel_registerName(c"respondsToSelector:"), selector)
+    }
+}
+
+fun metal_flag(device: void*, send: metal_messages, name: view char*): bool? {
+    unsafe {
+        val selector = sel_registerName(name)
+        if (!responds(device, send, selector)) return null
+        val flag = send.flag
+        return flag(device, selector)
+    }
+}
+
+private fun metal_property(report: mut gpu_report, device: void*, send: metal_messages, feature: gpu_feature, name: view char*) {
+    if (val enabled = metal_flag(device, send, name)) report.record(feature, enabled)
+}
+
+private fun metal_number(device: void*, send: metal_messages, name: view char*): uint64? {
+    unsafe {
+        val selector = sel_registerName(name)
+        if (!responds(device, send, selector)) return null
+        val count = send.count
+        return count(device, selector) as uint64
+    }
+}
+
+private fun metal_queries(report: mut gpu_report, device: void*, send: metal_messages) {
+    unsafe {
+        val test = send.supports
+        val family = sel_registerName(c"supportsFamily:")
+        if (responds(device, send, family)) {
+            report.record(gpu_feature.metal_apple1, test(device, family, 1001))
+            report.record(gpu_feature.metal_apple2, test(device, family, 1002))
+            report.record(gpu_feature.metal_apple3, test(device, family, 1003))
+            report.record(gpu_feature.metal_apple4, test(device, family, 1004))
+            report.record(gpu_feature.metal_apple5, test(device, family, 1005))
+            report.record(gpu_feature.metal_apple6, test(device, family, 1006))
+            report.record(gpu_feature.metal_apple7, test(device, family, 1007))
+            report.record(gpu_feature.metal_apple8, test(device, family, 1008))
+            report.record(gpu_feature.metal_apple9, test(device, family, 1009))
+            report.record(gpu_feature.metal_apple10, test(device, family, 1010))
+            report.record(gpu_feature.metal_apple11, test(device, family, 1011))
+            report.record(gpu_feature.metal_mac1, test(device, family, 2001))
+            report.record(gpu_feature.metal_mac2, test(device, family, 2002))
+            report.record(gpu_feature.metal_common1, test(device, family, 3001))
+            report.record(gpu_feature.metal_common2, test(device, family, 3002))
+            report.record(gpu_feature.metal_common3, test(device, family, 3003))
+            report.record(gpu_feature.metal_mac_catalyst1, test(device, family, 4001))
+            report.record(gpu_feature.metal_mac_catalyst2, test(device, family, 4002))
+            report.record(gpu_feature.metal_family_metal3, test(device, family, 5001))
+            report.record(gpu_feature.metal_family_metal4, test(device, family, 5002))
+        }
+        val feature_set = sel_registerName(c"supportsFeatureSet:")
+        if (responds(device, send, feature_set)) {
+            report.record(gpu_feature.metal_macos_gpu1_v1, test(device, feature_set, 10000))
+            report.record(gpu_feature.metal_macos_gpu1_v2, test(device, feature_set, 10001))
+            report.record(gpu_feature.metal_macos_read_write_texture_tier2, test(device, feature_set, 10002))
+            report.record(gpu_feature.metal_macos_gpu1_v3, test(device, feature_set, 10003))
+            report.record(gpu_feature.metal_macos_gpu1_v4, test(device, feature_set, 10004))
+            report.record(gpu_feature.metal_macos_gpu2_v1, test(device, feature_set, 10005))
+        }
+        val texture_sample_count = sel_registerName(c"supportsTextureSampleCount:")
+        if (responds(device, send, texture_sample_count)) {
+            report.record(gpu_feature.metal_sample_count_1, test(device, texture_sample_count, 1))
+            report.record(gpu_feature.metal_sample_count_2, test(device, texture_sample_count, 2))
+            report.record(gpu_feature.metal_sample_count_4, test(device, texture_sample_count, 4))
+            report.record(gpu_feature.metal_sample_count_8, test(device, texture_sample_count, 8))
+            report.record(gpu_feature.metal_sample_count_16, test(device, texture_sample_count, 16))
+            report.record(gpu_feature.metal_sample_count_32, test(device, texture_sample_count, 32))
+            report.record(gpu_feature.metal_sample_count_64, test(device, texture_sample_count, 64))
+        }
+        val rasterization_rate_map_with_layer_count = sel_registerName(c"supportsRasterizationRateMapWithLayerCount:")
+        if (responds(device, send, rasterization_rate_map_with_layer_count)) {
+            report.record(gpu_feature.metal_rasterization_rate_layers_1, test(device, rasterization_rate_map_with_layer_count, 1))
+            report.record(gpu_feature.metal_rasterization_rate_layers_2, test(device, rasterization_rate_map_with_layer_count, 2))
+            report.record(gpu_feature.metal_rasterization_rate_layers_3, test(device, rasterization_rate_map_with_layer_count, 3))
+            report.record(gpu_feature.metal_rasterization_rate_layers_4, test(device, rasterization_rate_map_with_layer_count, 4))
+        }
+        val vertex_amplification_count = sel_registerName(c"supportsVertexAmplificationCount:")
+        if (responds(device, send, vertex_amplification_count)) {
+            report.record(gpu_feature.metal_vertex_amplification_2, test(device, vertex_amplification_count, 2))
+            report.record(gpu_feature.metal_vertex_amplification_3, test(device, vertex_amplification_count, 3))
+            report.record(gpu_feature.metal_vertex_amplification_4, test(device, vertex_amplification_count, 4))
+            report.record(gpu_feature.metal_vertex_amplification_5, test(device, vertex_amplification_count, 5))
+            report.record(gpu_feature.metal_vertex_amplification_6, test(device, vertex_amplification_count, 6))
+            report.record(gpu_feature.metal_vertex_amplification_7, test(device, vertex_amplification_count, 7))
+            report.record(gpu_feature.metal_vertex_amplification_8, test(device, vertex_amplification_count, 8))
+            report.record(gpu_feature.metal_vertex_amplification_9, test(device, vertex_amplification_count, 9))
+            report.record(gpu_feature.metal_vertex_amplification_10, test(device, vertex_amplification_count, 10))
+            report.record(gpu_feature.metal_vertex_amplification_11, test(device, vertex_amplification_count, 11))
+            report.record(gpu_feature.metal_vertex_amplification_12, test(device, vertex_amplification_count, 12))
+            report.record(gpu_feature.metal_vertex_amplification_13, test(device, vertex_amplification_count, 13))
+            report.record(gpu_feature.metal_vertex_amplification_14, test(device, vertex_amplification_count, 14))
+            report.record(gpu_feature.metal_vertex_amplification_15, test(device, vertex_amplification_count, 15))
+            report.record(gpu_feature.metal_vertex_amplification_16, test(device, vertex_amplification_count, 16))
+        }
+        val counter_sampling = sel_registerName(c"supportsCounterSampling:")
+        if (responds(device, send, counter_sampling)) {
+            report.record(gpu_feature.metal_counter_stage, test(device, counter_sampling, 0))
+            report.record(gpu_feature.metal_counter_draw, test(device, counter_sampling, 1))
+            report.record(gpu_feature.metal_counter_dispatch, test(device, counter_sampling, 2))
+            report.record(gpu_feature.metal_counter_tile_dispatch, test(device, counter_sampling, 3))
+            report.record(gpu_feature.metal_counter_blit, test(device, counter_sampling, 4))
+        }
+    }
+}
+
+// Minimum Apple GPU families from the Metal feature tables.
+private fun apple_features(report: mut gpu_report) {
+    val metal4 = report.support(gpu_feature.metal_family_metal4) ?: false
+    val apple2 = report.support(gpu_feature.metal_apple2) ?: false
+    report.record(gpu_feature.metal_programmable_blending, apple2)
+    report.record(gpu_feature.metal_separate_depth_stencil, apple2)
+    report.record(gpu_feature.metal_pvrtc, apple2)
+    report.record(gpu_feature.metal_etc2, apple2)
+    report.record(gpu_feature.metal_astc, apple2)
+    report.record(gpu_feature.metal_wide_color, apple2)
+    report.record(gpu_feature.metal_depth16, apple2)
+    report.record(gpu_feature.metal_linear_textures, apple2)
+    report.record(gpu_feature.metal_stencil_texture_views, apple2)
+    report.record(gpu_feature.metal_sampler_anisotropy, apple2)
+    report.record(gpu_feature.metal_sampler_lod_clamp, apple2)
+    report.record(gpu_feature.metal_memoryless_render_targets, apple2)
+    report.record(gpu_feature.metal_dual_source_blend, apple2)
+    report.record(gpu_feature.metal_msaa_blit, apple2)
+    report.record(gpu_feature.metal_deferred_store, apple2)
+    report.record(gpu_feature.metal_resource_heaps, apple2)
+    report.record(gpu_feature.metal_function_specialization, apple2)
+    report.record(gpu_feature.metal_bit_operations, apple2)
+    report.record(gpu_feature.metal_texture_swizzle, apple2)
+    report.record(gpu_feature.metal_placement_heaps, apple2)
+    report.record(gpu_feature.metal_depth_compare_gradient, apple2)
+    val apple3 = report.support(gpu_feature.metal_apple3) ?: false
+    report.record(gpu_feature.metal_compressed_volume_textures, apple3)
+    report.record(gpu_feature.metal_extended_range_formats, apple3)
+    report.record(gpu_feature.metal_msaa_depth_resolve, apple3)
+    report.record(gpu_feature.metal_texture_arrays_read, apple3)
+    report.record(gpu_feature.metal_sampler_arrays, apple3)
+    report.record(gpu_feature.metal_comparison_samplers, apple3)
+    report.record(gpu_feature.metal_counting_occlusion_query, apple3)
+    report.record(gpu_feature.metal_base_vertex_instance, apple3)
+    report.record(gpu_feature.metal_msaa_store_resolve, apple3)
+    report.record(gpu_feature.metal_memory_barriers, apple3)
+    report.record(gpu_feature.metal_tessellation, apple3)
+    report.record(gpu_feature.metal_shader_read_write_buffers, apple3)
+    report.record(gpu_feature.metal_indirect_draw, apple3)
+    report.record(gpu_feature.metal_indirect_dispatch, apple3)
+    report.record(gpu_feature.metal_indirect_commands_render, apple3)
+    report.record(gpu_feature.metal_indirect_commands_compute, apple3)
+    report.record(gpu_feature.metal_shader_int64, apple3)
+    report.record(gpu_feature.metal_binary_archives, apple3)
+    val apple4 = report.support(gpu_feature.metal_apple4) ?: false
+    report.record(gpu_feature.metal_cube_map_arrays, apple4)
+    report.record(gpu_feature.metal_shader_read_write_textures, apple4)
+    report.record(gpu_feature.metal_imageblocks, apple4)
+    report.record(gpu_feature.metal_tile_shaders, apple4)
+    report.record(gpu_feature.metal_imageblock_coverage, apple4)
+    report.record(gpu_feature.metal_post_depth_coverage, apple4)
+    report.record(gpu_feature.metal_quad_permute, apple4)
+    report.record(gpu_feature.metal_nonuniform_threadgroups, apple4)
+    report.record(gpu_feature.metal_read_write_cube_maps, apple4)
+    report.record(gpu_feature.metal_dynamic_vertex_stride, apple4)
+    report.record(gpu_feature.metal_relaxed_math, apple4)
+    val apple5 = report.support(gpu_feature.metal_apple5) ?: false
+    report.record(gpu_feature.metal_layered_rendering, apple5)
+    report.record(gpu_feature.metal_indirect_tessellation, apple5)
+    report.record(gpu_feature.metal_indirect_commands_tessellation, apple5)
+    report.record(gpu_feature.metal_multiple_viewports, apple5)
+    report.record(gpu_feature.metal_stencil_feedback, apple5)
+    report.record(gpu_feature.metal_stencil_resolve, apple5)
+    report.record(gpu_feature.metal_nonsquare_tile_dispatch, apple5)
+    report.record(gpu_feature.metal_packed_float_attributes, apple5)
+    val apple6 = report.support(gpu_feature.metal_apple6) ?: false
+    report.record(gpu_feature.metal_texture_arrays_write, apple6)
+    report.record(gpu_feature.metal_quad_ballot, apple6)
+    report.record(gpu_feature.metal_simd_permute, apple6)
+    report.record(gpu_feature.metal_sparse_color_textures, apple6)
+    report.record(gpu_feature.metal_texture_atomics, apple6)
+    report.record(gpu_feature.metal_bfloat16, apple6)
+    report.record(gpu_feature.metal_residency_sets, apple6)
+    report.record(gpu_feature.metal_shader_logging, apple6)
+    report.record(gpu_feature.metal_shader_validation, apple6)
+    report.record(gpu_feature.metal_shader_memory_coherence, apple6)
+    val apple7 = report.support(gpu_feature.metal_apple7) ?: false
+    report.record(gpu_feature.metal_sampler_border_color, apple7)
+    report.record(gpu_feature.metal_layered_msaa_rendering, apple7)
+    report.record(gpu_feature.metal_quad_reduction, apple7)
+    report.record(gpu_feature.metal_simd_reduction, apple7)
+    report.record(gpu_feature.metal_simd_matrix_multiply, apple7)
+    report.record(gpu_feature.metal_primitive_id, apple7)
+    report.record(gpu_feature.metal_mesh_shading, apple7)
+    report.record(gpu_feature.metal_float_atomics, apple7)
+    report.record(gpu_feature.metal_fragment_visibility_accumulation, apple7)
+    report.record(gpu_feature.metal_color_attachment_mapping, apple7)
+    report.record(gpu_feature.metal_acquire_release_atomics, apple7)
+    report.record(gpu_feature.metal_block_texture_reads, apple7)
+    report.record(gpu_feature.metal_texture_read_clamp, apple7)
+    report.record(gpu_feature.metal_texture_coordinate_offsets, apple7)
+    report.record(gpu_feature.metal_generic_address_space, apple7)
+    report.record(gpu_feature.metal_argument_tables, metal4 && apple7)
+    report.record(gpu_feature.metal_command_allocators, metal4 && apple7)
+    report.record(gpu_feature.metal_independent_command_buffers, metal4 && apple7)
+    report.record(gpu_feature.metal_texture_view_pools, metal4 && apple7)
+    report.record(gpu_feature.metal_command_barriers, metal4 && apple7)
+    report.record(gpu_feature.metal_dedicated_compilation_contexts, metal4 && apple7)
+    report.record(gpu_feature.metal_pipeline_datasets, metal4 && apple7)
+    report.record(gpu_feature.metal_dynamic_pipeline_state, metal4 && apple7)
+    report.record(gpu_feature.metal_machine_learning, metal4 && apple7)
+    report.record(gpu_feature.metal_tensors, metal4 && apple7)
+    report.record(gpu_feature.metal_counter_heaps, metal4 && apple7)
+    val apple8 = report.support(gpu_feature.metal_apple8) ?: false
+    // Some Apple7 devices expose placement sparse support. Prefer the selector.
+    val placement = report.support(gpu_feature.metal_placement_sparse) ?: apple7
+    report.record(gpu_feature.metal_sparse_depth_stencil_textures, placement)
+    report.record(gpu_feature.metal_lossy_texture_compression, apple8)
+    report.record(gpu_feature.metal_simd_shift_fill, apple8)
+    report.record(gpu_feature.metal_placement_sparse_buffers, metal4 && placement)
+    report.record(gpu_feature.metal_placement_sparse_textures, metal4 && placement)
+    val apple9 = report.support(gpu_feature.metal_apple9) ?: false
+    report.record(gpu_feature.metal_indirect_commands_render_barriers, apple9)
+    report.record(gpu_feature.metal_indirect_mesh_draw, apple9)
+    report.record(gpu_feature.metal_indirect_commands_mesh_draw, apple9)
+    report.record(gpu_feature.metal_uint64_atomic_min_max, apple8)
+    report.record(gpu_feature.metal_int64_atomics, apple9)
+    report.record(gpu_feature.metal_acceleration_structure_row_major, apple9)
+    report.record(gpu_feature.metal_ray_tracing_motion_interpolation, apple9)
+    report.record(gpu_feature.metal_ray_intersection_storage, apple9)
+    report.record(gpu_feature.metal_acceleration_structure_build_options, apple9)
+    report.record(gpu_feature.metal_intersection_function_buffers, apple9)
+    report.record(gpu_feature.metal_address_driven_acceleration_structure_build, metal4 && apple9)
+    val apple10 = report.support(gpu_feature.metal_apple10) ?: false
+    report.record(gpu_feature.metal_sampler_minmax_reduction, apple10)
+    report.record(gpu_feature.metal_sampler_lod_bias, apple10)
+    report.record(gpu_feature.metal_pre_raster_vertex_values, apple10)
+    report.record(gpu_feature.metal_depth_bounds, apple10)
+    report.record(gpu_feature.metal_indirect_raster_state, apple10)
+    report.record(gpu_feature.metal_cube_map_atomics, apple10)
+    report.record(gpu_feature.metal_universal_texture_compression, apple10)
+    val apple11 = report.support(gpu_feature.metal_apple11) ?: false
+    report.record(gpu_feature.metal_rgb_texture_buffers, apple11)
+    report.record(gpu_feature.metal_compute_forward_progress, apple11)
+    report.record(gpu_feature.metal_vertex_interpolation_preserves_inf_nan, apple11)
+    report.record(gpu_feature.metal_fp32_denormals, apple11)
+}
+
+// Use the Mac2 column of the October 2025 family tables on Intel and AMD.
+// An Apple GPU can advertise Mac2 as well. Its Apple family takes precedence.
+private fun mac_features(report: mut gpu_report) {
+    val mac2 = report.support(gpu_feature.metal_mac2) ?: false
+    if (!mac2) return
+    report.record(gpu_feature.metal_wide_color, mac2)
+    report.record(gpu_feature.metal_depth16, mac2)
+    report.record(gpu_feature.metal_linear_textures, mac2)
+    report.record(gpu_feature.metal_stencil_texture_views, mac2)
+    report.record(gpu_feature.metal_sampler_anisotropy, mac2)
+    report.record(gpu_feature.metal_sampler_lod_clamp, mac2)
+    report.record(gpu_feature.metal_dual_source_blend, mac2)
+    report.record(gpu_feature.metal_msaa_blit, mac2)
+    report.record(gpu_feature.metal_deferred_store, mac2)
+    report.record(gpu_feature.metal_resource_heaps, mac2)
+    report.record(gpu_feature.metal_function_specialization, mac2)
+    report.record(gpu_feature.metal_bit_operations, mac2)
+    report.record(gpu_feature.metal_texture_swizzle, mac2)
+    report.record(gpu_feature.metal_placement_heaps, mac2)
+    report.record(gpu_feature.metal_compressed_volume_textures, mac2)
+    report.record(gpu_feature.metal_msaa_depth_resolve, mac2)
+    report.record(gpu_feature.metal_texture_arrays_read, mac2)
+    report.record(gpu_feature.metal_sampler_arrays, mac2)
+    report.record(gpu_feature.metal_comparison_samplers, mac2)
+    report.record(gpu_feature.metal_counting_occlusion_query, mac2)
+    report.record(gpu_feature.metal_base_vertex_instance, mac2)
+    report.record(gpu_feature.metal_msaa_store_resolve, mac2)
+    report.record(gpu_feature.metal_memory_barriers, mac2)
+    report.record(gpu_feature.metal_tessellation, mac2)
+    report.record(gpu_feature.metal_shader_read_write_buffers, mac2)
+    report.record(gpu_feature.metal_indirect_draw, mac2)
+    report.record(gpu_feature.metal_indirect_dispatch, mac2)
+    report.record(gpu_feature.metal_indirect_commands_render, mac2)
+    report.record(gpu_feature.metal_indirect_commands_compute, mac2)
+    report.record(gpu_feature.metal_binary_archives, mac2)
+    report.record(gpu_feature.metal_cube_map_arrays, mac2)
+    report.record(gpu_feature.metal_shader_read_write_textures, mac2)
+    report.record(gpu_feature.metal_quad_permute, mac2)
+    report.record(gpu_feature.metal_nonuniform_threadgroups, mac2)
+    report.record(gpu_feature.metal_read_write_cube_maps, mac2)
+    report.record(gpu_feature.metal_layered_rendering, mac2)
+    report.record(gpu_feature.metal_indirect_tessellation, mac2)
+    report.record(gpu_feature.metal_indirect_commands_tessellation, mac2)
+    report.record(gpu_feature.metal_multiple_viewports, mac2)
+    report.record(gpu_feature.metal_stencil_feedback, mac2)
+    report.record(gpu_feature.metal_stencil_resolve, mac2)
+    report.record(gpu_feature.metal_texture_arrays_write, mac2)
+    report.record(gpu_feature.metal_simd_permute, mac2)
+    report.record(gpu_feature.metal_sampler_border_color, mac2)
+    report.record(gpu_feature.metal_layered_msaa_rendering, mac2)
+    report.record(gpu_feature.metal_quad_reduction, mac2)
+    report.record(gpu_feature.metal_simd_reduction, mac2)
+    report.record(gpu_feature.metal_primitive_id, mac2)
+
+    val metal3 = report.support(gpu_feature.metal_family_metal3) ?: return
+    report.record(gpu_feature.metal_mesh_shading, metal3 && mac2)
+    report.record(gpu_feature.metal_texture_atomics, metal3 && mac2)
+    report.record(gpu_feature.metal_float_atomics, metal3 && mac2)
+    report.record(gpu_feature.metal_bfloat16, metal3 && mac2)
+    report.record(gpu_feature.metal_dynamic_vertex_stride, metal3 && mac2)
+    report.record(gpu_feature.metal_packed_float_attributes, metal3 && mac2)
+}
+
+private fun metal_family(report: gpu_report): int {
+    if (report.support(gpu_feature.metal_apple11) ?: false) return 11
+    if (report.support(gpu_feature.metal_apple10) ?: false) return 10
+    if (report.support(gpu_feature.metal_apple9) ?: false) return 9
+    if (report.support(gpu_feature.metal_apple8) ?: false) return 8
+    if (report.support(gpu_feature.metal_apple7) ?: false) return 7
+    return 0
+}
+
+// Metal has no general format bitmask query. Use the published family
+// guarantees for macOS, plus the runtime exceptions exposed by MTLDevice.
+// Mac-only GPUs retain their selector results without assuming an Apple family.
+fun metal_format(report: mut gpu_report, family: int, id: uint32, name: string) {
+    val item = gpu_format_report(graphics_backend.metal, name, id)
+    val mac2 = family == 0 && (report.support(gpu_feature.metal_mac2) ?: false)
+    val bc = id >= 130 && id <= 153
+    val d24 = id == 255 || id == 262
+    if (bc && !(report.support(gpu_feature.metal_bc_texture_compression) ?: (family >= 9 || mac2))) return
+    if (d24 && !(report.support(gpu_feature.metal_depth24_stencil8) ?: false)) return
+    if (family == 0 && !mac2) {
+        if (!bc && !d24) return
+        if (bc) item.record(gpu_format_feature.linear_filter, true)
+        if (d24 && id == 255) item.record(gpu_format_feature.depth_stencil_attachment, true)
+        report.add_format(item)
+        return
+    }
+    // Mac2 lacks the Apple-only packed, single/dual-channel sRGB, mobile
+    // compression, separate stencil and extended-range display formats.
+    if (mac2 && (id == 11 || id == 31 || (id >= 40 && id <= 43) || (id >= 160 && id <= 236) || id == 253 || id >= 552)) return
+    // Apple11 RGB formats are restricted to read-only texture buffers.
+    val rgb = (id >= 45 && id <= 48) || (id >= 95 && id <= 99) || (id >= 120 && id <= 122)
+    if (rgb && family < 11) return
+    item.record(gpu_format_feature.texture_buffer_only, rgb)
+    if (rgb) {
+        item.record(gpu_format_feature.texel_buffer, true)
+        item.record(gpu_format_feature.storage_texel_buffer, false)
+        item.record(gpu_format_feature.storage, false)
+        item.record(gpu_format_feature.color_attachment, false)
+        item.record(gpu_format_feature.shader_load, true)
+        report.add_format(item)
+        return
+    }
+    val compressed = id >= 130 && id <= 236
+    val yuv = id == 240 || id == 241
+    val depth = id >= 250 && id <= 262
+    val packed = id >= 40 && id <= 43
+    val integer = match (id) {
+        13, 14, 23, 24, 33, 34, 53, 54, 63, 64, 73, 74, 91, 103, 104, 113, 114, 123, 124 -> true
+        else -> false
+    }
+    val float32 = id == 55 || id == 105 || id == 125
+    val filter32 = report.support(gpu_feature.metal_float32_filtering) ?: (family >= 9 || mac2)
+    val msaa32 = report.support(gpu_feature.metal_float32_msaa) ?: true
+    val color = !compressed && !yuv && !depth && !(mac2 && id == 93)
+    val filter = depth ? (id == 250 || id == 255 || (id == 252 && filter32) || (id == 260 && (family >= 9 || mac2))) : !integer && (!float32 || filter32)
+    val sparse = !mac2 && (depth ? ((id == 250 || id == 252 || id == 253) && (report.support(gpu_feature.metal_placement_sparse) ?: true)) : !yuv)
+    item.record(gpu_format_feature.sampled, true)
+    item.record(gpu_format_feature.linear_filter, filter)
+    item.record(gpu_format_feature.storage, color && !packed && !(mac2 && (id == 71 || id == 81)))
+    item.record(gpu_format_feature.storage_atomic, id == 53 || id == 54 || (id == 103 && family >= 8))
+    item.record(gpu_format_feature.color_attachment, color)
+    item.record(gpu_format_feature.blend, color && !integer)
+    item.record(gpu_format_feature.depth_stencil_attachment, depth && id != 261 && id != 262)
+    item.record(gpu_format_feature.multisample, (color || depth) && (!float32 || msaa32))
+    item.record(gpu_format_feature.resolve, (depth && id != 261 && id != 262) || (color && !integer && (!float32 || (filter32 && msaa32))))
+    item.record(gpu_format_feature.sparse, sparse)
+    val texel = match (id) {
+        1, 10, 12, 13, 14, 20, 22, 23, 24, 25, 30, 32, 33, 34, 53, 54, 55, 60, 62, 63, 64, 65 -> true
+        70, 72, 73, 74, 80, 90, 91, 92, 103, 104, 105, 110, 112, 113, 114, 115, 123, 124, 125 -> true
+        else -> false
+    }
+    item.record(gpu_format_feature.texel_buffer, texel)
+    item.record(gpu_format_feature.storage_texel_buffer, texel && id != 80)
+    item.record(gpu_format_feature.storage_texel_buffer_atomic, id == 53 || id == 54)
+    report.add_format(item)
+}
+
+fun collect_metal_features(report: mut gpu_report, device: void*, send: metal_messages) {
+    metal_queries(report, device, send)
+    metal_property(report, device, send, gpu_feature.metal_low_power, c"isLowPower")
+    metal_property(report, device, send, gpu_feature.metal_headless, c"isHeadless")
+    metal_property(report, device, send, gpu_feature.metal_removable, c"isRemovable")
+    metal_property(report, device, send, gpu_feature.metal_unified_memory, c"hasUnifiedMemory")
+    metal_property(report, device, send, gpu_feature.metal_depth24_stencil8, c"isDepth24Stencil8PixelFormatSupported")
+    metal_property(report, device, send, gpu_feature.metal_raster_order_groups, c"areRasterOrderGroupsSupported")
+    metal_property(report, device, send, gpu_feature.metal_float32_filtering, c"supports32BitFloatFiltering")
+    metal_property(report, device, send, gpu_feature.metal_float32_msaa, c"supports32BitMSAA")
+    metal_property(report, device, send, gpu_feature.metal_query_texture_lod, c"supportsQueryTextureLOD")
+    metal_property(report, device, send, gpu_feature.metal_bc_texture_compression, c"supportsBCTextureCompression")
+    metal_property(report, device, send, gpu_feature.metal_pull_model_interpolation, c"supportsPullModelInterpolation")
+    metal_property(report, device, send, gpu_feature.metal_barycentric_coordinates, c"areBarycentricCoordsSupported")
+    metal_property(report, device, send, gpu_feature.metal_shader_barycentric_coordinates, c"supportsShaderBarycentricCoordinates")
+    metal_property(report, device, send, gpu_feature.metal_programmable_sample_positions, c"areProgrammableSamplePositionsSupported")
+    metal_property(report, device, send, gpu_feature.metal_dynamic_libraries, c"supportsDynamicLibraries")
+    metal_property(report, device, send, gpu_feature.metal_render_dynamic_libraries, c"supportsRenderDynamicLibraries")
+    metal_property(report, device, send, gpu_feature.metal_placement_sparse, c"supportsPlacementSparse")
+    metal_property(report, device, send, gpu_feature.metal_ray_tracing, c"supportsRaytracing")
+    metal_property(report, device, send, gpu_feature.metal_function_pointers, c"supportsFunctionPointers")
+    metal_property(report, device, send, gpu_feature.metal_function_pointers_from_render, c"supportsFunctionPointersFromRender")
+    metal_property(report, device, send, gpu_feature.metal_ray_tracing_from_render, c"supportsRaytracingFromRender")
+    metal_property(report, device, send, gpu_feature.metal_primitive_motion_blur, c"supportsPrimitiveMotionBlur")
+    if (val value = metal_number(device, send, c"maxThreadgroupMemoryLength")) report.add_limit("maxThreadgroupMemoryLength", value)
+    if (val value = metal_number(device, send, c"maxArgumentBufferSamplerCount")) report.add_limit("maxArgumentBufferSamplerCount", value)
+    if (val value = metal_number(device, send, c"sparseTileSizeInBytes")) report.add_limit("sparseTileSizeInBytes", value)
+    if (val value = metal_number(device, send, c"maxBufferLength")) report.add_limit("maxBufferLength", value)
+    if (val value = metal_number(device, send, c"maxTransferRate")) report.add_limit("maxTransferRate", value)
+    if (val value = metal_number(device, send, c"maximumConcurrentCompilationTaskCount")) report.add_limit("maximumConcurrentCompilationTaskCount", value)
+    if (val value = metal_number(device, send, c"recommendedMaxWorkingSetSize")) report.add_limit("recommendedMaxWorkingSetSize", value)
+    if (val value = metal_number(device, send, c"peerGroupID")) report.add_limit("peerGroupID", value)
+    if (val value = metal_number(device, send, c"peerIndex")) report.add_limit("peerIndex", value)
+    if (val value = metal_number(device, send, c"peerCount")) report.add_limit("peerCount", value)
+    if (val tier = metal_number(device, send, c"readWriteTextureSupport")) {
+        report.add_limit("readWriteTextureSupport", tier)
+        report.record(gpu_feature.metal_read_write_texture_tier1, tier >= 1)
+        report.record(gpu_feature.metal_read_write_texture_tier2, tier >= 2)
+    }
+    if (val tier = metal_number(device, send, c"argumentBuffersSupport")) {
+        // MTLArgumentBuffersTier1 has ordinal zero.
+        report.add_limit("argumentBuffersSupport", tier)
+        report.record(gpu_feature.metal_argument_buffers_tier1, true)
+        report.record(gpu_feature.metal_argument_buffers_tier2, tier >= 1)
+    }
+
+    if (report.support(gpu_feature.metal_apple2) ?: false) apple_features(report)
+    else mac_features(report)
+    if (report.include_formats) collect_metal_formats(report, metal_family(report))
+    report.record(gpu_feature.graphics_pipeline, true)
+    report.record(gpu_feature.compute_shader, true)
+    report.record(gpu_feature.shader_float16, true)
+    report.record(gpu_feature.shader_int16, true)
+    report.record(gpu_feature.shader_int8, true)
+    report.copy_feature(gpu_feature.low_power, gpu_feature.metal_low_power)
+    report.copy_feature(gpu_feature.headless, gpu_feature.metal_headless)
+    report.copy_feature(gpu_feature.removable, gpu_feature.metal_removable)
+    report.copy_feature(gpu_feature.unified_memory, gpu_feature.metal_unified_memory)
+    report.copy_feature(gpu_feature.fragment_shader_interlock, gpu_feature.metal_raster_order_groups)
+    report.copy_feature(gpu_feature.fragment_shader_barycentric, gpu_feature.metal_shader_barycentric_coordinates)
+    report.copy_feature(gpu_feature.fragment_shader_barycentric, gpu_feature.metal_barycentric_coordinates)
+    report.copy_feature(gpu_feature.programmable_sample_positions, gpu_feature.metal_programmable_sample_positions)
+    report.copy_feature(gpu_feature.ray_tracing, gpu_feature.metal_ray_tracing)
+    report.copy_feature(gpu_feature.ray_query, gpu_feature.metal_ray_tracing)
+    report.copy_feature(gpu_feature.acceleration_structure, gpu_feature.metal_ray_tracing)
+    report.copy_feature(gpu_feature.ray_tracing_motion_blur, gpu_feature.metal_primitive_motion_blur)
+    report.copy_feature(gpu_feature.texture_compression_bc, gpu_feature.metal_bc_texture_compression)
+    report.copy_feature(gpu_feature.texture_compression_etc2, gpu_feature.metal_etc2)
+    report.copy_feature(gpu_feature.texture_compression_astc, gpu_feature.metal_astc)
+    report.copy_feature(gpu_feature.variable_rate_shading, gpu_feature.metal_rasterization_rate_layers_1)
+    report.copy_feature(gpu_feature.tessellation, gpu_feature.metal_tessellation)
+    report.copy_feature(gpu_feature.mesh_shader, gpu_feature.metal_mesh_shading)
+    report.copy_feature(gpu_feature.task_shader, gpu_feature.metal_mesh_shading)
+    report.copy_feature(gpu_feature.sparse_resources, gpu_feature.metal_sparse_color_textures)
+    report.copy_feature(gpu_feature.sparse_textures, gpu_feature.metal_sparse_color_textures)
+    report.copy_feature(gpu_feature.indirect_draw, gpu_feature.metal_indirect_draw)
+    report.copy_feature(gpu_feature.sampler_anisotropy, gpu_feature.metal_sampler_anisotropy)
+    report.copy_feature(gpu_feature.shader_int64, gpu_feature.metal_shader_int64)
+    report.copy_feature(gpu_feature.subgroup_operations, gpu_feature.metal_simd_permute)
+    report.copy_feature(gpu_feature.subgroup_matrix, gpu_feature.metal_simd_matrix_multiply)
+    report.copy_feature(gpu_feature.texture_atomics, gpu_feature.metal_texture_atomics)
+    report.copy_feature(gpu_feature.buffer_int64_atomics, gpu_feature.metal_int64_atomics)
+    report.copy_feature(gpu_feature.depth_bounds, gpu_feature.metal_depth_bounds)
+    report.copy_feature(gpu_feature.dual_source_blend, gpu_feature.metal_dual_source_blend)
+    report.copy_feature(gpu_feature.msaa_2x, gpu_feature.metal_sample_count_2)
+    report.copy_feature(gpu_feature.msaa_4x, gpu_feature.metal_sample_count_4)
+    report.copy_feature(gpu_feature.msaa_8x, gpu_feature.metal_sample_count_8)
+    report.copy_feature(gpu_feature.msaa_16x, gpu_feature.metal_sample_count_16)
+    report.copy_feature(gpu_feature.msaa_32x, gpu_feature.metal_sample_count_32)
+    report.copy_feature(gpu_feature.msaa_64x, gpu_feature.metal_sample_count_64)
+}
+#endif

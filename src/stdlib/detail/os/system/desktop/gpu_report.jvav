@@ -1,0 +1,112 @@
+#if target.desktop
+namespace std.detail.os.system.graphics
+
+import std.collections
+import std.memory
+import std.runtime
+import std.system.graphics
+
+// The driver can expose the same operation through multiple revisions. A positive
+// result from any applicable path is enough. Absent queries leave both bits clear.
+class gpu_report(val backend: graphics_backend, val name: string, val vendor_id: uint32? = null, val device_id: uint32? = null, val api_version: uint32? = null, val driver_version: uint32? = null, val include_formats: bool = false) {
+    val queues = vector<vulkan_queue_family>()
+    val types = vector<vulkan_memory_type>()
+    val heaps = vector<vulkan_memory_heap>()
+    private val known = bit_set(gpu_feature_count)
+    private val present = bit_set(gpu_feature_count)
+    private val versions = hash_map<string, uint32>()
+    private val numbers = hash_map<string, uint64>()
+    private val bounds = hash_map<string, double>()
+    private val formats_by_name = hash_map<string, gpu_format_info>()
+
+    fun record(feature: gpu_feature, enabled: bool) {
+        val index = bit_cast<int>(feature) as usize
+        this.known.set(index)
+        if (enabled) this.present.set(index)
+    }
+
+    fun support(feature: gpu_feature): bool? {
+        val index = bit_cast<int>(feature) as usize
+        if (!this.known.test(index)) return null
+        return this.present.test(index)
+    }
+
+    fun copy_feature(feature: gpu_feature, source: gpu_feature) {
+        if (val enabled = this.support(source)) this.record(feature, enabled)
+    }
+
+    fun features(): vector<gpu_feature> {
+        val result = vector<gpu_feature>()
+        result.reserve(this.present.count())
+        for (var i: usize = 0; i < gpu_feature_count; i += 1) {
+            // The generator emits one bit for each contiguous enum ordinal.
+            if (this.present.test(i)) result.push_back(unsafe bit_cast_unchecked<gpu_feature>(i as int))
+        }
+        return result
+    }
+
+    fun add_extension(name: string, version: uint32) { discard this.versions.put(name, version) }
+    fun extension_version(name: string_view): uint32? = this.versions.get(string(name))
+    fun advertised(name: string): bool = this.versions.contains(name)
+    fun extensions(): vector<string> {
+        val result = vector<string>()
+        for (entry in this.versions) result.push_back(entry.first)
+        return result
+    }
+
+    fun add_limit(name: string, value: uint64) { discard this.numbers.put(name, value) }
+    fun limit(name: string_view): uint64? = this.numbers.get(string(name))
+    fun limits(): vector<string> {
+        val result = vector<string>()
+        for (entry in this.numbers) result.push_back(entry.first)
+        return result
+    }
+    fun add_bound(name: string, value: double) { discard this.bounds.put(name, value) }
+    fun bound(name: string_view): double? = this.bounds.get(string(name))
+    fun bound_names(): vector<string> {
+        val result = vector<string>()
+        for (entry in this.bounds) result.push_back(entry.first)
+        return result
+    }
+    fun add_format(format: gpu_format_report) { discard this.formats_by_name.put(format.name, gpu_format_info(format)) }
+    fun format_info(name: string_view): gpu_format_info? = this.formats_by_name.get(string(name))
+    fun formats(): vector<gpu_format_info> {
+        val result = vector<gpu_format_info>()
+        result.reserve(this.formats_by_name.size())
+        for (entry in this.formats_by_name) result.push_back(entry.second)
+        return result
+    }
+}
+
+// The two masks avoid allocating a pair of bit sets per format. The raw native
+// words also retain extension bits introduced after this library was built.
+class gpu_format_report(val backend: graphics_backend, val name: string, val native_id: uint32, val linear: uint64? = null, val optimal: uint64? = null, val buffer: uint64? = null, val support1: uint32? = null, val support2: uint32? = null) {
+    private mut var known: uint64[2] = {}
+    private mut var present: uint64[2] = {}
+
+    fun record(feature: gpu_format_feature, enabled: bool) {
+        val index = bit_cast<int>(feature)
+        val word = (index >> 6) as usize
+        val mask = (1 as uint64) << (index & 63)
+        if (word >= 2) fastfail()
+        this.known[word] = this.known[word] | mask
+        if (enabled) this.present[word] = this.present[word] | mask
+    }
+    fun support(feature: gpu_format_feature): bool? {
+        val index = bit_cast<int>(feature)
+        val word = (index >> 6) as usize
+        val mask = (1 as uint64) << (index & 63)
+        if (word >= 2) return null
+        if ((this.known[word] & mask) == 0) return null
+        return (this.present[word] & mask) != 0
+    }
+    fun features(): vector<gpu_format_feature> {
+        val result = vector<gpu_format_feature>()
+        for (var i = 0; i <= bit_cast<int>(gpu_format_feature.texture_buffer_only); i += 1) {
+            val feature = unsafe bit_cast_unchecked<gpu_format_feature>(i)
+            if (this.support(feature) ?: false) result.push_back(feature)
+        }
+        return result
+    }
+}
+#endif

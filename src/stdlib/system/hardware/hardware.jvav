@@ -1,20 +1,1705 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.system.hardware
 
 import std.collections
+import std.memory
 import std.system.hardware.detail
 
 enum hardware_error { unavailable, query_failed, invalid_sample }
-enum cpu_feature { sse2, avx, avx2, neon, aes, crc32 }
+
+/**
+ * Processor capabilities reported at run time. Use `cpu.supports(.avx2)` to check one
+ * capability or `cpu.features()` to list them. `crc32` denotes the Arm CRC extension.
+ * `crc32c` also covers x86 SSE4.2. `sha2` denotes SHA-256 instructions.
+ */
+enum cpu_feature {
+    // Preserve the original six ordinals.
+    /** CPUID(0x1, 0) EDX[26]. */
+    sse2,
+    /** CPUID(0x1, 0) ECX[28] and enabled XMM/YMM state. */
+    avx,
+    /** CPUID(0x7, 0) EBX[5] and enabled XMM/YMM state. */
+    avx2,
+    /** Linux arm64 AT_HWCAP[1]. Darwin hw.optional.arm.AdvSIMD or hw.optional.neon. Windows arm64 IsProcessorFeaturePresent(19). */
+    neon,
+    /** CPUID(0x1, 0) ECX[25]. Linux arm64 AT_HWCAP[3]. Darwin hw.optional.arm.FEAT_AES or hw.optional.aes. Windows arm64 IsProcessorFeaturePresent(30). */
+    aes,
+    /** Linux arm64 AT_HWCAP[7]. Darwin hw.optional.arm.FEAT_CRC32 or hw.optional.armv8_crc32. Windows arm64 IsProcessorFeaturePresent(31). */
+    crc32,
+
+    // Scalar arithmetic, bit manipulation and cache operations on x86-64.
+    /** CPUID(0x1, 0) EDX[0]. */
+    fpu,
+    /** CPUID(0x1, 0) EDX[15]. */
+    cmov,
+    /** CPUID(0x1, 0) EDX[8]. */
+    cx8,
+    /** CPUID(0x1, 0) ECX[13]. */
+    cx16,
+    /** CPUID(0x80000001, 0) ECX[0]. */
+    lahf_lm,
+    /** CPUID(0x1, 0) EDX[23]. */
+    mmx,
+    /** CPUID(0x80000001, 0) EDX[22]. */
+    mmxext,
+    /** CPUID(0x80000001, 0) EDX[31]. */
+    amd_3dnow,
+    /** CPUID(0x80000001, 0) EDX[30]. */
+    amd_3dnowext,
+    /** CPUID(0x1, 0) EDX[24]. */
+    fxsr,
+    /** CPUID(0x1, 0) EDX[25]. */
+    sse,
+    /** CPUID(0x1, 0) ECX[0]. */
+    sse3,
+    /** CPUID(0x1, 0) ECX[9]. */
+    ssse3,
+    /** CPUID(0x1, 0) ECX[19]. */
+    sse4_1,
+    /** CPUID(0x1, 0) ECX[20]. */
+    sse4_2,
+    /** CPUID(0x80000001, 0) ECX[6]. */
+    sse4a,
+    /** CPUID(0x1, 0) ECX[23]. */
+    popcnt,
+    /** CPUID(0x80000001, 0) ECX[5]. */
+    lzcnt,
+    /** CPUID(0x7, 0) EBX[3]. */
+    bmi,
+    /** CPUID(0x7, 0) EBX[8]. */
+    bmi2,
+    /** CPUID(0x7, 0) EBX[19]. */
+    adx,
+    /** CPUID(0x80000001, 0) ECX[21]. */
+    tbm,
+    /** CPUID(0x1, 0) ECX[22]. */
+    movbe,
+    /** CPUID(0x1, 0) ECX[29] and enabled XMM/YMM state. */
+    f16c,
+    /** CPUID(0x1, 0) ECX[12] and enabled XMM/YMM state. */
+    fma,
+    /** CPUID(0x80000001, 0) ECX[16] and enabled XMM/YMM state. */
+    fma4,
+    /** CPUID(0x80000001, 0) ECX[11] and enabled XMM/YMM state. */
+    xop,
+    /** CPUID(0x7, 0) EBX[9]. */
+    erms,
+    /** CPUID(0x7, 0) EDX[4]. */
+    fsrm,
+    /** CPUID(0x7, 1) EAX[10]. */
+    fzrm,
+    /** CPUID(0x7, 1) EAX[11] or CPUID(0x80000021, 0) EAX[10]. */
+    fsrs,
+    /** CPUID(0x7, 1) EAX[12] or CPUID(0x80000021, 0) EAX[11]. */
+    fsrc,
+    /** CPUID(0x7, 1) EAX[7]. */
+    cmpccxadd,
+    /** CPUID(0x7, 1) EAX[3]. */
+    raoint,
+    /** CPUID(0x1, 0) EDX[19]. */
+    clflush,
+    /** CPUID(0x7, 0) EBX[23]. */
+    clflushopt,
+    /** CPUID(0x7, 0) EBX[24]. */
+    clwb,
+    /** CPUID(0x80000008, 0) EBX[0]. */
+    clzero,
+    /** CPUID(0x7, 0) ECX[25]. */
+    cldemote,
+    /** CPUID(0x80000001, 0) ECX[8]. */
+    prefetchw,
+    /** CPUID(0x7, 0) ECX[0]. */
+    prefetchwt1,
+    /** CPUID(0x7, 1) EDX[14] or CPUID(0x80000021, 0) EAX[20]. */
+    prefetchi,
+    /** CPUID(0x7, 0) ECX[27]. */
+    movdiri,
+    /** CPUID(0x7, 0) ECX[28]. */
+    movdir64b,
+    /** CPUID(0x7, 1) EAX[31]. */
+    movrs,
+    /** CPUID(0x80000008, 0) EBX[9]. */
+    wbnoinvd,
+    /** CPUID(0x80000008, 0) EBX[4]. */
+    rdpru,
+
+    // Vector, matrix and cryptographic extensions on x86-64.
+    /** CPUID(0x1, 0) ECX[1]. */
+    pclmulqdq,
+    /** CPUID(0x7, 0) EBX[29]. */
+    sha,
+    /** CPUID(0x7, 0) ECX[8]. */
+    gfni,
+    /** CPUID(0x7, 0) ECX[9] and enabled XMM/YMM state. */
+    vaes,
+    /** CPUID(0x7, 0) ECX[10] and enabled XMM/YMM state. */
+    vpclmulqdq,
+    /** CPUID(0x1, 0) ECX[30]. */
+    rdrand,
+    /** CPUID(0x7, 0) EBX[18]. */
+    rdseed,
+    /** CPUID(0x7, 1) EAX[4] and enabled XMM/YMM state. */
+    avx_vnni,
+    /** CPUID(0x7, 1) EAX[23] and enabled XMM/YMM state. */
+    avx_ifma,
+    /** CPUID(0x7, 1) EDX[4] and enabled XMM/YMM state. */
+    avx_vnni_int8,
+    /** CPUID(0x7, 1) EDX[10] and enabled XMM/YMM state. */
+    avx_vnni_int16,
+    /** CPUID(0x7, 1) EDX[5] and enabled XMM/YMM state. */
+    avx_ne_convert,
+    /** CPUID(0x7, 0) EBX[16] and enabled ZMM state. */
+    avx512f,
+    /** CPUID(0x7, 0) EBX[17] and enabled ZMM state. */
+    avx512dq,
+    /** CPUID(0x7, 0) EBX[21] and enabled ZMM state. */
+    avx512ifma,
+    /** CPUID(0x7, 0) EBX[26] and enabled ZMM state. */
+    avx512pf,
+    /** CPUID(0x7, 0) EBX[27] and enabled ZMM state. */
+    avx512er,
+    /** CPUID(0x7, 0) EBX[28] and enabled ZMM state. */
+    avx512cd,
+    /** CPUID(0x7, 0) EBX[30] and enabled ZMM state. */
+    avx512bw,
+    /** CPUID(0x7, 0) EBX[31] and enabled ZMM state. */
+    avx512vl,
+    /** CPUID(0x7, 0) ECX[1] and enabled ZMM state. */
+    avx512vbmi,
+    /** CPUID(0x7, 0) ECX[6] and enabled ZMM state. */
+    avx512vbmi2,
+    /** CPUID(0x7, 0) ECX[11] and enabled ZMM state. */
+    avx512vnni,
+    /** CPUID(0x7, 0) ECX[12] and enabled ZMM state. */
+    avx512bitalg,
+    /** CPUID(0x7, 0) ECX[14] and enabled ZMM state. */
+    avx512vpopcntdq,
+    /** CPUID(0x7, 0) EDX[2] and enabled ZMM state. */
+    avx512_4vnniw,
+    /** CPUID(0x7, 0) EDX[3] and enabled ZMM state. */
+    avx512_4fmaps,
+    /** CPUID(0x7, 0) EDX[8] and enabled ZMM state. */
+    avx512vp2intersect,
+    /** CPUID(0x7, 1) EAX[5] and enabled ZMM state. */
+    avx512bf16,
+    /** CPUID(0x7, 0) EDX[23] and enabled ZMM state. */
+    avx512fp16,
+    /** CPUID(0x80000021, 0) EAX[23] and enabled ZMM state. */
+    avx512bmm,
+    /** CPUID(0x24, 0) EBX[7:0] >= 1 and enabled ZMM state. */
+    avx10_1,
+    /** CPUID(0x24, 0) EBX[7:0] >= 2 and enabled ZMM state. */
+    avx10_2,
+    /** CPUID(0x24, 0) EBX[7:0] >= 3 and enabled ZMM state. */
+    avx10_3,
+    /** CPUID(0x7, 0) EDX[24] and enabled tile state. */
+    amx_tile,
+    /** CPUID(0x7, 0) EDX[25] and enabled tile state. */
+    amx_int8,
+    /** CPUID(0x7, 0) EDX[22] and enabled tile state. */
+    amx_bf16,
+    /** CPUID(0x7, 1) EAX[21] and enabled tile state. */
+    amx_fp16,
+    /** CPUID(0x7, 1) EDX[8] and enabled tile state. */
+    amx_complex,
+    /** CPUID(0x1e, 1) EAX[4] and enabled tile state. */
+    amx_fp8,
+    /** CPUID(0x1e, 1) EAX[7] and enabled tile state and enabled ZMM state. */
+    amx_avx512,
+    /** CPUID(0x1e, 1) EAX[8] and enabled tile state. */
+    amx_movrs,
+    /** CPUID(0x7, 1) EDX[21] and enabled APX state. */
+    apx_f,
+
+    // Execution state, addressing, synchronization and virtualization on x86-64.
+    /** CPUID(0x1, 0) ECX[26]. */
+    xsave,
+    /** CPUID(0x1, 0) ECX[27]. */
+    osxsave,
+    /** CPUID(0xd, 1) EAX[0]. */
+    xsaveopt,
+    /** CPUID(0xd, 1) EAX[1]. */
+    xsavec,
+    /** CPUID(0xd, 1) EAX[2]. */
+    xgetbv1,
+    /** CPUID(0xd, 1) EAX[3]. */
+    xsaves,
+    /** CPUID(0xd, 1) EAX[4]. */
+    xfd,
+    /** CPUID(0x7, 0) EBX[0]. */
+    fsgsbase,
+    /** CPUID(0x1, 0) EDX[4]. */
+    tsc,
+    /** CPUID(0x80000001, 0) EDX[27]. */
+    rdtscp,
+    /** CPUID(0x80000007, 0) EDX[8]. */
+    invariant_tsc,
+    /** CPUID(0x1, 0) ECX[24]. */
+    tsc_deadline,
+    /** CPUID(0x7, 0) ECX[22]. */
+    rdpid,
+    /** CPUID(0x1, 0) ECX[3]. */
+    monitor,
+    /** CPUID(0x80000001, 0) ECX[29]. */
+    monitorx,
+    /** CPUID(0x7, 0) ECX[5]. */
+    waitpkg,
+    /** CPUID(0x7, 0) EDX[14]. */
+    serialize,
+    /** CPUID(0x8000000a, 0) EDX[10]. */
+    pause_filter,
+    /** CPUID(0x7, 0) EBX[4]. */
+    hle,
+    /** CPUID(0x7, 0) EBX[11]. */
+    rtm,
+    /** CPUID(0x7, 0) EDX[16]. */
+    tsxldtrk,
+    /** CPUID(0x80000001, 0) EDX[11]. */
+    syscall,
+    /** CPUID(0x1, 0) EDX[11]. */
+    sysenter,
+    /** CPUID(0x80000001, 0) EDX[20]. */
+    nx,
+    /** CPUID(0x80000001, 0) EDX[26]. */
+    page1gb,
+    /** CPUID(0x1, 0) EDX[3]. */
+    pse,
+    /** CPUID(0x1, 0) EDX[6]. */
+    pae,
+    /** CPUID(0x1, 0) EDX[13]. */
+    pge,
+    /** CPUID(0x1, 0) EDX[16]. */
+    pat,
+    /** CPUID(0x1, 0) ECX[17]. */
+    pcid,
+    /** CPUID(0x7, 0) EBX[10]. */
+    invpcid,
+    /** CPUID(0x7, 0) ECX[16]. */
+    la57,
+    /** CPUID(0x7, 0) ECX[3]. */
+    pku,
+    /** CPUID(0x7, 0) ECX[4]. */
+    ospke,
+    /** CPUID(0x7, 0) EBX[7]. */
+    smep,
+    /** CPUID(0x7, 0) EBX[20]. */
+    smap,
+    /** CPUID(0x7, 0) ECX[2]. */
+    umip,
+    /** CPUID(0x7, 0) ECX[7]. */
+    shstk,
+    /** CPUID(0x7, 0) EDX[20]. */
+    ibt,
+    /** CPUID(0x7, 0) EBX[2]. */
+    sgx,
+    /** CPUID(0x12, 0) EAX[0]. */
+    sgx1,
+    /** CPUID(0x12, 0) EAX[1]. */
+    sgx2,
+    /** CPUID(0x1, 0) ECX[6]. */
+    smx,
+    /** CPUID(0x7, 0) EDX[18]. */
+    pconfig,
+    /** CPUID(0x7, 0) ECX[29]. */
+    enqcmd,
+    /** CPUID(0x7, 0) EDX[5]. */
+    uintr,
+    /** CPUID(0x7, 1) EAX[22]. */
+    hreset,
+    /** CPUID(0x14, 0) EBX[4]. */
+    ptwrite,
+    /** CPUID(0x7, 0) EBX[25]. */
+    intel_pt,
+    /** CPUID(0x1, 0) EDX[9]. */
+    apic,
+    /** CPUID(0x1, 0) ECX[21]. */
+    x2apic,
+    /** CPUID(0x1, 0) EDX[28]. */
+    htt,
+    /** CPUID(0x1, 0) ECX[31]. */
+    hypervisor,
+    /** CPUID(0x1, 0) ECX[5]. */
+    vmx,
+    /** CPUID(0x80000001, 0) ECX[2]. */
+    svm,
+    /** CPUID(0x8000000a, 0) EDX[0]. */
+    npt,
+    /** CPUID(0x8000000a, 0) EDX[13]. */
+    avic,
+
+    // Shared capabilities.
+    /** x86 user-mode CPUID access. Linux arm64 AT_HWCAP[11]. */
+    cpuid,
+    /** CPUID(0x1, 0) ECX[20]. Linux arm64 AT_HWCAP[7]. Darwin hw.optional.arm.FEAT_CRC32 or hw.optional.armv8_crc32. Windows arm64 IsProcessorFeaturePresent(31). */
+    crc32c,
+    /** CPUID(0x7, 0) EBX[29]. Linux arm64 AT_HWCAP[5]. Darwin hw.optional.arm.FEAT_SHA1. Windows arm64 IsProcessorFeaturePresent(30). */
+    sha1,
+    /** CPUID(0x7, 0) EBX[29]. Linux arm64 AT_HWCAP[6]. Darwin hw.optional.arm.FEAT_SHA256. Windows arm64 IsProcessorFeaturePresent(30). */
+    sha2,
+    /** CPUID(0x7, 1) EAX[0] and enabled XMM/YMM state. Linux arm64 AT_HWCAP[21]. Darwin hw.optional.arm.FEAT_SHA512 or hw.optional.armv8_2_sha512. Windows arm64 IsProcessorFeaturePresent(65). */
+    sha512,
+    /** CPUID(0x7, 1) EAX[1] and enabled XMM/YMM state. Linux arm64 AT_HWCAP[18]. */
+    sm3,
+    /** CPUID(0x7, 1) EAX[2] and enabled XMM/YMM state. Linux arm64 AT_HWCAP[19]. */
+    sm4,
+
+    // AArch64 scalar, SIMD, memory and system extensions.
+    /** Linux arm64 AT_HWCAP[0]. Darwin arm64 baseline. Windows arm64 IsProcessorFeaturePresent(29). */
+    fp,
+    /** Linux arm64 AT_HWCAP mask 0x600. Darwin hw.optional.arm.FEAT_FP16 or hw.optional.neon_fp16. Windows arm64 IsProcessorFeaturePresent(67). */
+    fp16,
+    /** Linux arm64 AT_HWCAP mask 3. Darwin hw.optional.arm.AdvSIMD_HPFPCvt or hw.optional.neon_hpfp. Windows arm64 IsProcessorFeaturePresent(29). */
+    fp16_convert,
+    /** Linux arm64 AT_HWCAP2[14]. Darwin hw.optional.arm.FEAT_BF16. Windows arm64 IsProcessorFeaturePresent(68). */
+    bf16,
+    /** Linux arm64 AT_HWCAP2[32]. Darwin hw.optional.arm.FEAT_EBF16. Windows arm64 IsProcessorFeaturePresent(69). */
+    ebf16,
+    /** Linux arm64 AT_HWCAP[23]. Darwin hw.optional.arm.FEAT_FHM or hw.optional.armv8_2_fhm. */
+    fhm,
+    /** Linux arm64 AT_HWCAP[12]. Darwin hw.optional.arm.FEAT_RDM. */
+    rdm,
+    /** Linux arm64 AT_HWCAP[20]. Darwin hw.optional.arm.FEAT_DotProd. Windows arm64 IsProcessorFeaturePresent(43). */
+    dot_product,
+    /** Linux arm64 AT_HWCAP2[13]. Darwin hw.optional.arm.FEAT_I8MM. Windows arm64 IsProcessorFeaturePresent(66). */
+    i8mm,
+    /** Linux arm64 AT_HWCAP[14]. Darwin hw.optional.arm.FEAT_FCMA or hw.optional.armv8_3_compnum. */
+    fcma,
+    /** Linux arm64 AT_HWCAP[13]. Darwin hw.optional.arm.FEAT_JSCVT. Windows arm64 IsProcessorFeaturePresent(44). */
+    jscvt,
+    /** Linux arm64 AT_HWCAP2[8]. Darwin hw.optional.arm.FEAT_FRINTTS. */
+    frintts,
+    /** Linux arm64 AT_HWCAP2[20]. Darwin hw.optional.arm.FEAT_AFP. */
+    afp,
+    /** Linux arm64 AT_HWCAP2[21]. Darwin hw.optional.arm.FEAT_RPRES. */
+    rpres,
+    /** Darwin hw.optional.arm.FP_SyncExceptions. */
+    fp_sync_exceptions,
+    /** Linux arm64 AT_HWCAP[4]. Darwin hw.optional.arm.FEAT_PMULL. Windows arm64 IsProcessorFeaturePresent(30). */
+    pmull,
+    /** Linux arm64 AT_HWCAP[17]. Darwin hw.optional.arm.FEAT_SHA3 or hw.optional.armv8_2_sha3. Windows arm64 IsProcessorFeaturePresent(64). */
+    sha3,
+    /** Linux arm64 AT_HWCAP2[16]. */
+    rng,
+    /** Linux arm64 AT_HWCAP[8]. Darwin hw.optional.arm.FEAT_LSE or hw.optional.armv8_1_atomics. Windows arm64 IsProcessorFeaturePresent(34). */
+    lse,
+    /** Linux arm64 AT_HWCAP[25]. Darwin hw.optional.arm.FEAT_LSE2. Windows arm64 IsProcessorFeaturePresent(62). */
+    lse2,
+    /** Linux arm64 AT_HWCAP2[47]. */
+    lse128,
+    /** Linux arm64 AT_HWCAP[15]. Darwin hw.optional.arm.FEAT_LRCPC. Windows arm64 IsProcessorFeaturePresent(45). */
+    lrcpc,
+    /** Linux arm64 AT_HWCAP[26]. Darwin hw.optional.arm.FEAT_LRCPC2. */
+    lrcpc2,
+    /** Linux arm64 AT_HWCAP2[46]. */
+    lrcpc3,
+    /** Linux arm64 AT_HWCAP3[3]. */
+    ls64,
+    /** Linux arm64 AT_HWCAP3[2]. */
+    lsfe,
+    /** Linux arm64 AT_HWCAP[16]. Darwin hw.optional.arm.FEAT_DPB. */
+    dpb,
+    /** Linux arm64 AT_HWCAP2[0]. Darwin hw.optional.arm.FEAT_DPB2. */
+    dpb2,
+    /** Linux arm64 AT_HWCAP2[15]. */
+    dgh,
+    /** Linux arm64 AT_HWCAP2[43]. */
+    mops,
+    /** Linux arm64 AT_HWCAP2[35]. */
+    rprfm,
+    /** Linux arm64 AT_HWCAP2[34]. Darwin hw.optional.arm.FEAT_CSSC. */
+    cssc,
+    /** Linux arm64 AT_HWCAP[27]. Darwin hw.optional.arm.FEAT_FlagM. */
+    flagm,
+    /** Linux arm64 AT_HWCAP2[7]. Darwin hw.optional.arm.FEAT_FlagM2. */
+    flagm2,
+    /** Linux arm64 AT_HWCAP2[44]. Darwin hw.optional.arm.FEAT_HBC. */
+    hbc,
+    /** Linux arm64 AT_HWCAP2[19]. Darwin hw.optional.arm.FEAT_ECV. Windows arm64 IsProcessorFeaturePresent(91). */
+    ecv,
+    /** Windows arm64 IsProcessorFeaturePresent(92). */
+    ecv_poff,
+    /** Linux arm64 AT_HWCAP2[31]. Darwin hw.optional.arm.FEAT_WFxT. */
+    wfxt,
+    /** Linux arm64 AT_HWCAP[24]. Darwin hw.optional.arm.FEAT_DIT. */
+    dit,
+    /** Linux arm64 AT_HWCAP[28]. Darwin hw.optional.arm.FEAT_SSBS. */
+    ssbs,
+    /** Linux arm64 AT_HWCAP[29]. Darwin hw.optional.arm.FEAT_SB. */
+    sb,
+    /** Darwin hw.optional.arm.FEAT_SPECRES. */
+    specres,
+    /** Darwin hw.optional.arm.FEAT_SPECRES2. */
+    specres2,
+    /** Darwin hw.optional.arm.FEAT_CSV2. */
+    csv2,
+    /** Darwin hw.optional.arm.FEAT_CSV3. */
+    csv3,
+    /** Linux arm64 AT_HWCAP mask 0xc0000000. Darwin hw.optional.arm.FEAT_PAuth. */
+    pauth,
+    /** Darwin hw.optional.arm.FEAT_PAuth2. */
+    pauth2,
+    /** Linux arm64 AT_HWCAP[30]. */
+    paca,
+    /** Linux arm64 AT_HWCAP[31]. */
+    pacg,
+    /** Darwin hw.optional.arm.FEAT_PACIMP or hw.optional.armv8_gpi. */
+    pacimp,
+    /** Darwin hw.optional.arm.FEAT_FPAC. */
+    fpac,
+    /** Darwin hw.optional.arm.FEAT_FPACCOMBINE. */
+    fpaccombine,
+    /** Linux arm64 AT_HWCAP2[17]. Darwin hw.optional.arm.FEAT_BTI. */
+    bti,
+    /** Linux arm64 AT_HWCAP2[18]. Darwin hw.optional.arm.FEAT_MTE. */
+    mte,
+    /** Linux arm64 AT_HWCAP2[22]. Darwin hw.optional.arm.FEAT_MTE3. */
+    mte3,
+    /** Linux arm64 AT_HWCAP3[0]. */
+    mte_far,
+    /** Linux arm64 AT_HWCAP3[1]. Darwin hw.optional.arm.FEAT_MTE_STORE_ONLY. */
+    mte_store_only,
+    /** Linux arm64 AT_HWCAP[32]. */
+    gcs,
+    /** Linux arm64 AT_HWCAP2[63]. */
+    poe,
+    /** Linux arm64 AT_HWCAP[2]. */
+    evtstrm,
+
+    // AArch64 scalable vectors and streaming matrix extensions.
+    /** Linux arm64 AT_HWCAP[22]. Windows arm64 IsProcessorFeaturePresent(46). */
+    sve,
+    /** Linux arm64 AT_HWCAP2[1]. Windows arm64 IsProcessorFeaturePresent(47). */
+    sve2,
+    /** Linux arm64 AT_HWCAP2[36]. Windows arm64 IsProcessorFeaturePresent(48). */
+    sve2_1,
+    /** Linux arm64 AT_HWCAP[41]. */
+    sve2_2,
+    /** Linux arm64 AT_HWCAP3[5]. */
+    sve2_3,
+    /** Linux arm64 AT_HWCAP2[2]. Windows arm64 IsProcessorFeaturePresent(49). */
+    sve_aes,
+    /** Linux arm64 AT_HWCAP[39]. */
+    sve_aes2,
+    /** Linux arm64 AT_HWCAP2[3]. Windows arm64 IsProcessorFeaturePresent(50). */
+    sve_pmull,
+    /** Linux arm64 AT_HWCAP2[4]. Windows arm64 IsProcessorFeaturePresent(51). */
+    sve_bitperm,
+    /** Linux arm64 AT_HWCAP2[5]. Windows arm64 IsProcessorFeaturePresent(55). */
+    sve_sha3,
+    /** Linux arm64 AT_HWCAP2[6]. Windows arm64 IsProcessorFeaturePresent(56). */
+    sve_sm4,
+    /** Linux arm64 AT_HWCAP2[9]. Windows arm64 IsProcessorFeaturePresent(57). */
+    sve_i8mm,
+    /** Linux arm64 AT_HWCAP2[10]. Windows arm64 IsProcessorFeaturePresent(58). */
+    sve_f32mm,
+    /** Linux arm64 AT_HWCAP2[11]. Windows arm64 IsProcessorFeaturePresent(59). */
+    sve_f64mm,
+    /** Linux arm64 AT_HWCAP2[12]. Windows arm64 IsProcessorFeaturePresent(52). */
+    sve_bf16,
+    /** Linux arm64 AT_HWCAP2[33]. Windows arm64 IsProcessorFeaturePresent(53). */
+    sve_ebf16,
+    /** Linux arm64 AT_HWCAP2[45]. Darwin hw.optional.arm.FEAT_SVE_B16B16. Windows arm64 IsProcessorFeaturePresent(54). */
+    sve_b16b16,
+    /** Linux arm64 AT_HWCAP[37]. */
+    sve_f16mm,
+    /** Linux arm64 AT_HWCAP3[4]. */
+    sve_b16mm,
+    /** Linux arm64 AT_HWCAP[38]. */
+    sve_eltperm,
+    /** Linux arm64 AT_HWCAP[40]. */
+    sve_bfscale,
+    /** Linux arm64 AT_HWCAP3[11]. */
+    sve_lut6,
+    /** Linux arm64 AT_HWCAP2[23]. Darwin hw.optional.arm.FEAT_SME. Windows arm64 IsProcessorFeaturePresent(70). */
+    sme,
+    /** Linux arm64 AT_HWCAP2[37]. Darwin hw.optional.arm.FEAT_SME2. Windows arm64 IsProcessorFeaturePresent(71). */
+    sme2,
+    /** Linux arm64 AT_HWCAP2[38]. Darwin hw.optional.arm.FEAT_SME2p1. Windows arm64 IsProcessorFeaturePresent(72). */
+    sme2_1,
+    /** Linux arm64 AT_HWCAP[42]. Windows arm64 IsProcessorFeaturePresent(73). */
+    sme2_2,
+    /** Linux arm64 AT_HWCAP3[7]. */
+    sme2_3,
+    /** Linux arm64 AT_HWCAP2[24]. Darwin hw.optional.arm.FEAT_SME_I16I64. Windows arm64 IsProcessorFeaturePresent(86). */
+    sme_i16i64,
+    /** Linux arm64 AT_HWCAP2[25]. Darwin hw.optional.arm.FEAT_SME_F64F64. Windows arm64 IsProcessorFeaturePresent(85). */
+    sme_f64f64,
+    /** Linux arm64 AT_HWCAP2[26]. Darwin hw.optional.arm.SME_I8I32. */
+    sme_i8i32,
+    /** Linux arm64 AT_HWCAP2[27]. Darwin hw.optional.arm.SME_F16F32. */
+    sme_f16f32,
+    /** Linux arm64 AT_HWCAP2[28]. Darwin hw.optional.arm.SME_B16F32. */
+    sme_b16f32,
+    /** Linux arm64 AT_HWCAP2[29]. Darwin hw.optional.arm.SME_F32F32. */
+    sme_f32f32,
+    /** Linux arm64 AT_HWCAP2[30]. Windows arm64 IsProcessorFeaturePresent(88). */
+    sme_fa64,
+    /** Linux arm64 AT_HWCAP2[39]. Darwin hw.optional.arm.SME_I16I32. */
+    sme_i16i32,
+    /** Linux arm64 AT_HWCAP2[40]. Darwin hw.optional.arm.SME_BI32I32. */
+    sme_bi32i32,
+    /** Linux arm64 AT_HWCAP2[41]. Darwin hw.optional.arm.FEAT_SME_B16B16. Windows arm64 IsProcessorFeaturePresent(84). */
+    sme_b16b16,
+    /** Linux arm64 AT_HWCAP2[42]. Darwin hw.optional.arm.FEAT_SME_F16F16. Windows arm64 IsProcessorFeaturePresent(83). */
+    sme_f16f16,
+    /** Linux arm64 AT_HWCAP2[57]. Darwin hw.optional.arm.FEAT_SME_LUTv2. Windows arm64 IsProcessorFeaturePresent(87). */
+    sme_lutv2,
+    /** Linux arm64 AT_HWCAP3[6]. */
+    sme_lut6,
+    /** Linux arm64 AT_HWCAP2[58]. Darwin hw.optional.arm.FEAT_SME_F8F16. Windows arm64 IsProcessorFeaturePresent(82). */
+    sme_f8f16,
+    /** Linux arm64 AT_HWCAP2[59]. Darwin hw.optional.arm.FEAT_SME_F8F32. Windows arm64 IsProcessorFeaturePresent(81). */
+    sme_f8f32,
+    /** Linux arm64 AT_HWCAP2[60]. Windows arm64 IsProcessorFeaturePresent(80). */
+    sme_sf8fma,
+    /** Linux arm64 AT_HWCAP2[61]. Windows arm64 IsProcessorFeaturePresent(79). */
+    sme_sf8dp4,
+    /** Linux arm64 AT_HWCAP2[62]. Windows arm64 IsProcessorFeaturePresent(78). */
+    sme_sf8dp2,
+    /** Linux arm64 AT_HWCAP[43]. Windows arm64 IsProcessorFeaturePresent(75). */
+    sme_sbitperm,
+    /** Linux arm64 AT_HWCAP[44]. Windows arm64 IsProcessorFeaturePresent(74). */
+    sme_aes,
+    /** Linux arm64 AT_HWCAP[45]. */
+    sme_sfexpa,
+    /** Linux arm64 AT_HWCAP[46]. */
+    sme_stmop,
+    /** Linux arm64 AT_HWCAP[47]. */
+    sme_smop4,
+    /** Windows arm64 IsProcessorFeaturePresent(76). */
+    sme_sf8mm4,
+    /** Windows arm64 IsProcessorFeaturePresent(77). */
+    sme_sf8mm8,
+
+    // AArch64 low-precision arithmetic and conversion extensions.
+    /** Linux arm64 AT_HWCAP2[48]. Darwin hw.optional.arm.FEAT_FPMR. */
+    fpmr,
+    /** Linux arm64 AT_HWCAP2[49]. Darwin hw.optional.arm.FEAT_LUT. */
+    lut,
+    /** Linux arm64 AT_HWCAP2[50]. Darwin hw.optional.arm.FEAT_FAMINMAX. */
+    faminmax,
+    /** Linux arm64 AT_HWCAP2[51]. */
+    f8cvt,
+    /** Linux arm64 AT_HWCAP2[52]. */
+    f8fma,
+    /** Linux arm64 AT_HWCAP2[53]. */
+    f8dp4,
+    /** Linux arm64 AT_HWCAP2[54]. */
+    f8dp2,
+    /** Linux arm64 AT_HWCAP2[55]. */
+    f8e4m3,
+    /** Linux arm64 AT_HWCAP2[56]. */
+    f8e5m2,
+    /** Linux arm64 AT_HWCAP[35]. */
+    f8mm8,
+    /** Linux arm64 AT_HWCAP[36]. */
+    f8mm4,
+    /** Linux arm64 AT_HWCAP3[8]. */
+    f16mm,
+    /** Linux arm64 AT_HWCAP3[9]. */
+    f16f32dot,
+    /** Linux arm64 AT_HWCAP3[10]. */
+    f16f32mm,
+    /** Linux arm64 AT_HWCAP[33]. */
+    cmpbr,
+    /** Linux arm64 AT_HWCAP[34]. */
+    fprcvt,
+
+    // CPUID.1H
+    /** CPUID(0x1, 0) ECX[2]. */
+    dtes64,
+    /** CPUID(0x1, 0) ECX[4]. */
+    ds_cpl,
+    /** CPUID(0x1, 0) ECX[7]. */
+    eist,
+    /** CPUID(0x1, 0) ECX[8]. */
+    tm2,
+    /** CPUID(0x1, 0) ECX[10]. */
+    context_id,
+    /** CPUID(0x1, 0) ECX[11]. */
+    sdbg,
+    /** CPUID(0x1, 0) ECX[14]. */
+    xtpr,
+    /** CPUID(0x1, 0) ECX[15]. */
+    pdcm,
+    /** CPUID(0x1, 0) ECX[18]. */
+    dca,
+    /** CPUID(0x1, 0) EDX[1]. */
+    vme,
+    /** CPUID(0x1, 0) EDX[2]. */
+    debug_extensions,
+    /** CPUID(0x1, 0) EDX[5]. */
+    msr,
+    /** CPUID(0x1, 0) EDX[7]. */
+    mce,
+    /** CPUID(0x1, 0) EDX[12]. */
+    mtrr,
+    /** CPUID(0x1, 0) EDX[14]. */
+    mca,
+    /** CPUID(0x1, 0) EDX[17]. */
+    pse36,
+    /** CPUID(0x1, 0) EDX[18]. */
+    psn,
+    /** CPUID(0x1, 0) EDX[21]. */
+    debug_store,
+    /** CPUID(0x1, 0) EDX[22]. */
+    acpi,
+    /** CPUID(0x1, 0) EDX[27]. */
+    self_snoop,
+    /** CPUID(0x1, 0) EDX[29]. */
+    tm,
+    /** CPUID(0x1, 0) EDX[31]. */
+    pbe,
+
+    // CPUID.5H
+    /** CPUID(0x5, 0) ECX[0]. */
+    mwait_ext,
+    /** CPUID(0x5, 0) ECX[1]. */
+    mwait_irq_break,
+
+    // CPUID.6H
+    /** CPUID(0x6, 0) EAX[0]. */
+    digital_temp,
+    /** CPUID(0x6, 0) EAX[1]. */
+    turbo_boost,
+    /** CPUID(0x6, 0) EAX[2]. */
+    arat,
+    /** CPUID(0x6, 0) EAX[4]. */
+    power_limit_event,
+    /** CPUID(0x6, 0) EAX[5]. */
+    ecmd,
+    /** CPUID(0x6, 0) EAX[6]. */
+    package_thermal,
+    /** CPUID(0x6, 0) EAX[7]. */
+    hwp,
+    /** CPUID(0x6, 0) EAX[8]. */
+    hwp_notify,
+    /** CPUID(0x6, 0) EAX[9]. */
+    hwp_activity_window,
+    /** CPUID(0x6, 0) EAX[10]. */
+    hwp_epp,
+    /** CPUID(0x6, 0) EAX[11]. */
+    hwp_package_req,
+    /** CPUID(0x6, 0) EAX[13]. */
+    hdc,
+    /** CPUID(0x6, 0) EAX[14]. */
+    turbo_boost_max_3,
+    /** CPUID(0x6, 0) EAX[15]. */
+    hwp_capabilities,
+    /** CPUID(0x6, 0) EAX[16]. */
+    hwp_peci_override,
+    /** CPUID(0x6, 0) EAX[17]. */
+    hwp_flexible,
+    /** CPUID(0x6, 0) EAX[18]. */
+    hwp_fast,
+    /** CPUID(0x6, 0) EAX[19]. */
+    hfi,
+    /** CPUID(0x6, 0) EAX[20]. */
+    hwp_ignore_idle,
+    /** CPUID(0x6, 0) EAX[22]. */
+    hwp_ctl,
+    /** CPUID(0x6, 0) EAX[23]. */
+    thread_director,
+    /** CPUID(0x6, 0) EAX[24]. */
+    therm_interrupt_25,
+    /** CPUID(0x6, 0) ECX[0]. */
+    aperf_mperf,
+    /** CPUID(0x6, 0) ECX[3]. */
+    energy_perf_bias,
+    /** CPUID(0x6, 0) EDX[0]. */
+    perfcap_reporting,
+    /** CPUID(0x6, 0) EDX[1]. */
+    encap_reporting,
+
+    // CPUID.7H
+    /** CPUID(0x7, 0) EBX[1]. */
+    tsc_adjust,
+    /** CPUID(0x7, 0) EBX[6]. */
+    fdp_excptn_only,
+    /** CPUID(0x7, 0) EBX[12]. */
+    pqm,
+    /** CPUID(0x7, 0) EBX[13]. */
+    zero_fcs_fds,
+    /** CPUID(0x7, 0) EBX[14]. */
+    mpx,
+    /** CPUID(0x7, 0) EBX[15]. */
+    rdt_a,
+    /** CPUID(0x7, 0) ECX[13]. */
+    tme,
+    /** CPUID(0x7, 0) ECX[23]. */
+    kl,
+    /** CPUID(0x7, 0) ECX[24]. */
+    bus_lock_detect,
+    /** CPUID(0x7, 0) ECX[30]. */
+    sgx_lc,
+    /** CPUID(0x7, 0) ECX[31]. */
+    pks,
+    /** CPUID(0x7, 0) EDX[1]. */
+    sgx_keys,
+    /** CPUID(0x7, 0) EDX[9]. */
+    srbds_ctrl,
+    /** CPUID(0x7, 0) EDX[10]. */
+    md_clear,
+    /** CPUID(0x7, 0) EDX[11]. */
+    rtm_always_abort,
+    /** CPUID(0x7, 0) EDX[13]. */
+    tsx_force_abort,
+    /** CPUID(0x7, 0) EDX[15]. */
+    hybrid_cpu,
+    /** CPUID(0x7, 0) EDX[19]. */
+    arch_lbr,
+    /** CPUID(0x7, 0) EDX[26]. */
+    spec_ctrl,
+    /** CPUID(0x7, 0) EDX[27]. */
+    intel_stibp,
+    /** CPUID(0x7, 0) EDX[28]. */
+    flush_l1d,
+    /** CPUID(0x7, 0) EDX[29]. */
+    arch_capabilities,
+    /** CPUID(0x7, 0) EDX[30]. */
+    core_capabilities,
+    /** CPUID(0x7, 0) EDX[31]. */
+    ssbd,
+
+    // CPUID.7H, subleaf 1
+    /** CPUID(0x7, 1) EAX[6]. */
+    lass,
+    /** CPUID(0x7, 1) EAX[8]. */
+    arch_perfmon_ext,
+    /** CPUID(0x7, 1) EAX[17]. */
+    fred,
+    /** CPUID(0x7, 1) EAX[18]. */
+    lkgs,
+    /** CPUID(0x7, 1) EAX[19]. */
+    wrmsrns,
+    /** CPUID(0x7, 1) EAX[20]. */
+    nmi_src,
+    /** CPUID(0x7, 1) EAX[26]. */
+    lam,
+    /** CPUID(0x7, 1) EAX[27]. */
+    rd_wr_msrlist,
+    /** CPUID(0x7, 1) EBX[0]. */
+    intel_ppin,
+    /** CPUID(0x7, 1) ECX[5]. */
+    msr_imm,
+    /** CPUID(0x7, 1) EDX[15]. */
+    usermsr,
+    /** CPUID(0x7, 1) EDX[18]. */
+    cet_sss,
+    /** CPUID(0x7, 1) EDX[21] and enabled APX state. */
+    egpr,
+    /** CPUID(0x7, 1) EDX[21] and enabled APX state. */
+    push2pop2,
+    /** CPUID(0x7, 1) EDX[21] and enabled APX state. */
+    ppx,
+    /** CPUID(0x7, 1) EDX[21] and enabled APX state. */
+    ndd,
+    /** CPUID(0x7, 1) EDX[21] and enabled APX state. */
+    ccmp,
+    /** CPUID(0x7, 1) EDX[21] and enabled APX state. */
+    nf,
+    /** CPUID(0x7, 1) EDX[21] and enabled APX state. */
+    cf,
+    /** CPUID(0x7, 1) EDX[21] and enabled APX state. */
+    zu,
+    /** CPUID(0x7, 1) EDX[21] and enabled APX state. */
+    jmpabs,
+
+    // CPUID.7H, subleaf 2
+    /** CPUID(0x7, 2) EDX[0]. */
+    intel_psfd,
+    /** CPUID(0x7, 2) EDX[1]. */
+    ipred_ctrl,
+    /** CPUID(0x7, 2) EDX[2]. */
+    rrsba_ctrl,
+    /** CPUID(0x7, 2) EDX[3]. */
+    ddp_ctrl,
+    /** CPUID(0x7, 2) EDX[4]. */
+    bhi_ctrl,
+    /** CPUID(0x7, 2) EDX[5]. */
+    mcdt_no,
+    /** CPUID(0x7, 2) EDX[6]. */
+    uclock_disable,
+
+    // CPUID.AH
+    /** CPUID(0xa, 0) EDX[15]. */
+    anythread_deprecation,
+    /** CPUID(0xa, 0) EAX[7:0] != 0. */
+    arch_perfmon,
+
+    // CPUID.DH
+    /** CPUID(0xd, 0) EAX[0]. */
+    xcr0_x87,
+    /** CPUID(0xd, 0) EAX[1]. */
+    xcr0_sse,
+    /** CPUID(0xd, 0) EAX[2]. */
+    xcr0_avx,
+    /** CPUID(0xd, 0) EAX[3]. */
+    xcr0_mpx_bndregs,
+    /** CPUID(0xd, 0) EAX[4]. */
+    xcr0_mpx_bndcsr,
+    /** CPUID(0xd, 0) EAX[5]. */
+    xcr0_avx512_opmask,
+    /** CPUID(0xd, 0) EAX[6]. */
+    xcr0_avx512_zmm_hi256,
+    /** CPUID(0xd, 0) EAX[7]. */
+    xcr0_avx512_hi16_zmm,
+    /** CPUID(0xd, 0) EAX[9]. */
+    xcr0_pkru,
+    /** CPUID(0xd, 0) EAX[11]. */
+    xcr0_cet_u,
+    /** CPUID(0xd, 0) EAX[12]. */
+    xcr0_cet_s,
+    /** CPUID(0xd, 0) EAX[17]. */
+    xcr0_tileconfig,
+    /** CPUID(0xd, 0) EAX[18]. */
+    xcr0_tiledata,
+    /** CPUID(0xd, 0) EAX[19]. */
+    xcr0_apx,
+    /** CPUID(0xd, 0) EDX[30]. */
+    xcr0_lwp,
+
+    // CPUID.DH, subleaf 1
+    /** CPUID(0xd, 1) ECX[8]. */
+    xss_pt,
+    /** CPUID(0xd, 1) ECX[10]. */
+    xss_pasid,
+    /** CPUID(0xd, 1) ECX[11]. */
+    xss_cet_u,
+    /** CPUID(0xd, 1) ECX[12]. */
+    xss_cet_s,
+    /** CPUID(0xd, 1) ECX[13]. */
+    xss_hdc,
+    /** CPUID(0xd, 1) ECX[14]. */
+    xss_uintr,
+    /** CPUID(0xd, 1) ECX[15]. */
+    xss_lbr,
+    /** CPUID(0xd, 1) ECX[16]. */
+    xss_hwp,
+
+    // CPUID.FH
+    /** CPUID(0xf, 0) EDX[1]. */
+    llc_qos_mon,
+
+    // CPUID.FH, subleaf 1
+    /** CPUID(0xf, 1) EAX[8]. */
+    l3c_qm_overflow_bit,
+    /** CPUID(0xf, 1) EAX[9]. */
+    io_rdt_cmt,
+    /** CPUID(0xf, 1) EAX[10]. */
+    io_rdt_mbm,
+    /** CPUID(0xf, 1) EDX[0]. */
+    l3c_qm_occupancy,
+    /** CPUID(0xf, 1) EDX[1]. */
+    l3c_qm_mbm_total,
+    /** CPUID(0xf, 1) EDX[2]. */
+    l3c_qm_mbm_local,
+
+    // CPUID.10H
+    /** CPUID(0x10, 0) EBX[1]. */
+    cat_l3,
+    /** CPUID(0x10, 0) EBX[2]. */
+    cat_l2,
+    /** CPUID(0x10, 0) EBX[3]. */
+    mba,
+
+    // CPUID.10H, subleaf 1
+    /** CPUID(0x10, 1) ECX[1]. */
+    cat_l3_infrequent_updates,
+    /** CPUID(0x10, 1) ECX[2]. */
+    cdp_l3,
+    /** CPUID(0x10, 1) ECX[3]. */
+    cat_l3_sparse,
+
+    // CPUID.10H, subleaf 2
+    /** CPUID(0x10, 2) ECX[2]. */
+    cdp_l2,
+    /** CPUID(0x10, 2) ECX[3]. */
+    cat_l2_sparse,
+
+    // CPUID.10H, subleaf 3
+    /** CPUID(0x10, 3) ECX[0]. */
+    mba_per_thread,
+    /** CPUID(0x10, 3) ECX[2]. */
+    mba_delay_linear,
+
+    // CPUID.12H
+    /** CPUID(0x12, 0) EAX[5]. */
+    enclv_leaves,
+    /** CPUID(0x12, 0) EAX[6]. */
+    encls_leaves,
+    /** CPUID(0x12, 0) EAX[7]. */
+    enclu_everifyreport2,
+    /** CPUID(0x12, 0) EAX[10]. */
+    encls_eupdatesvn,
+    /** CPUID(0x12, 0) EAX[11]. */
+    enclu_edeccssa,
+    /** CPUID(0x12, 0) EBX[0]. */
+    miscselect_exinfo,
+    /** CPUID(0x12, 0) EBX[1]. */
+    miscselect_cpinfo,
+
+    // CPUID.12H, subleaf 1
+    /** CPUID(0x12, 1) EAX[0]. */
+    sgx_secs_attr_init,
+    /** CPUID(0x12, 1) EAX[1]. */
+    sgx_secs_attr_debug,
+    /** CPUID(0x12, 1) EAX[2]. */
+    sgx_secs_attr_mode64bit,
+    /** CPUID(0x12, 1) EAX[4]. */
+    sgx_secs_attr_provisionkey,
+    /** CPUID(0x12, 1) EAX[5]. */
+    sgx_secs_attr_einittoken_key,
+    /** CPUID(0x12, 1) EAX[6]. */
+    sgx_secs_attr_cet,
+    /** CPUID(0x12, 1) EAX[7]. */
+    sgx_secs_attr_kss,
+    /** CPUID(0x12, 1) EAX[10]. */
+    sgx_secs_attr_aexnotify,
+    /** CPUID(0x12, 1) ECX[0]. */
+    sgx_xfrm_x87,
+    /** CPUID(0x12, 1) ECX[1]. */
+    sgx_xfrm_sse,
+    /** CPUID(0x12, 1) ECX[2]. */
+    sgx_xfrm_avx,
+    /** CPUID(0x12, 1) ECX[3]. */
+    sgx_xfrm_mpx_bndregs,
+    /** CPUID(0x12, 1) ECX[4]. */
+    sgx_xfrm_mpx_bndcsr,
+    /** CPUID(0x12, 1) ECX[5]. */
+    sgx_xfrm_avx512_opmask,
+    /** CPUID(0x12, 1) ECX[6]. */
+    sgx_xfrm_avx512_zmm_hi256,
+    /** CPUID(0x12, 1) ECX[7]. */
+    sgx_xfrm_avx512_hi16_zmm,
+    /** CPUID(0x12, 1) ECX[9]. */
+    sgx_xfrm_pkru,
+    /** CPUID(0x12, 1) ECX[17]. */
+    sgx_xfrm_tileconfig,
+    /** CPUID(0x12, 1) ECX[18]. */
+    sgx_xfrm_tiledata,
+
+    // CPUID.14H
+    /** CPUID(0x14, 0) EBX[0]. */
+    pt_cr3_filtering,
+    /** CPUID(0x14, 0) EBX[1]. */
+    pt_psb_cyc,
+    /** CPUID(0x14, 0) EBX[2]. */
+    pt_ip_filtering,
+    /** CPUID(0x14, 0) EBX[3]. */
+    pt_mtc_timing,
+    /** CPUID(0x14, 0) EBX[5]. */
+    pt_power_event_trace,
+    /** CPUID(0x14, 0) EBX[6]. */
+    pt_psb_pmi_preserve,
+    /** CPUID(0x14, 0) EBX[7]. */
+    pt_event_trace,
+    /** CPUID(0x14, 0) EBX[8]. */
+    pt_tnt_disable,
+    /** CPUID(0x14, 0) ECX[0]. */
+    pt_topa_output,
+    /** CPUID(0x14, 0) ECX[1]. */
+    pt_topa_multiple_entries,
+    /** CPUID(0x14, 0) ECX[2]. */
+    pt_single_range_output,
+    /** CPUID(0x14, 0) ECX[3]. */
+    pt_trace_transport_output,
+    /** CPUID(0x14, 0) ECX[31]. */
+    pt_ip_payloads_lip,
+
+    // CPUID.19H
+    /** CPUID(0x19, 0) EAX[0]. */
+    kl_cpl0_only,
+    /** CPUID(0x19, 0) EAX[1]. */
+    kl_no_encrypt,
+    /** CPUID(0x19, 0) EAX[2]. */
+    kl_no_decrypt,
+    /** CPUID(0x19, 0) EBX[0]. */
+    aes_keylocker,
+    /** CPUID(0x19, 0) EBX[2]. */
+    widekl,
+    /** CPUID(0x19, 0) EBX[4]. */
+    kl_msr_iwkey,
+    /** CPUID(0x19, 0) ECX[0]. */
+    loadiwkey_no_backup,
+    /** CPUID(0x19, 0) ECX[1]. */
+    iwkey_rand,
+
+    // CPUID.1CH
+    /** CPUID(0x1c, 0) EAX[30]. */
+    lbr_deep_c_reset,
+    /** CPUID(0x1c, 0) EAX[31]. */
+    lbr_ip_is_lip,
+    /** CPUID(0x1c, 0) EBX[0]. */
+    lbr_cpl,
+    /** CPUID(0x1c, 0) EBX[1]. */
+    lbr_branch_filter,
+    /** CPUID(0x1c, 0) EBX[2]. */
+    lbr_call_stack,
+    /** CPUID(0x1c, 0) ECX[0]. */
+    lbr_mispredict,
+    /** CPUID(0x1c, 0) ECX[1]. */
+    lbr_timed_lbr,
+    /** CPUID(0x1c, 0) ECX[2]. */
+    lbr_branch_type,
+
+    // CPUID.20H
+    /** CPUID(0x20, 0) EBX[0]. */
+    hreset_thread_director,
+
+    // CPUID.23H
+    /** CPUID(0x23, 0) EBX[0]. */
+    pmu_unitmask2,
+    /** CPUID(0x23, 0) EBX[1]. */
+    pmu_eq,
+    /** CPUID(0x23, 0) EBX[2]. */
+    rdpmc_user_disable,
+
+    // CPUID.23H, subleaf 3
+    /** CPUID(0x23, 3) EAX[0]. */
+    pmu_core_cycles_evt,
+    /** CPUID(0x23, 3) EAX[1]. */
+    pmu_insn_retired_evt,
+    /** CPUID(0x23, 3) EAX[2]. */
+    pmu_ref_cycles_evt,
+    /** CPUID(0x23, 3) EAX[3]. */
+    pmu_llc_refs_evt,
+    /** CPUID(0x23, 3) EAX[4]. */
+    pmu_llc_misses_evt,
+    /** CPUID(0x23, 3) EAX[5]. */
+    pmu_br_insn_ret_evt,
+    /** CPUID(0x23, 3) EAX[6]. */
+    pmu_br_mispr_evt,
+    /** CPUID(0x23, 3) EAX[7]. */
+    pmu_td_slots_evt,
+    /** CPUID(0x23, 3) EAX[8]. */
+    pmu_td_backend_bound_evt,
+    /** CPUID(0x23, 3) EAX[9]. */
+    pmu_td_bad_spec_evt,
+    /** CPUID(0x23, 3) EAX[10]. */
+    pmu_td_frontend_bound_evt,
+    /** CPUID(0x23, 3) EAX[11]. */
+    pmu_td_retiring_evt,
+
+    // CPUID.23H, subleaf 4
+    /** CPUID(0x23, 4) EBX[3]. */
+    pebs_allow_in_record,
+    /** CPUID(0x23, 4) EBX[4]. */
+    pebs_counters_gp,
+    /** CPUID(0x23, 4) EBX[5]. */
+    pebs_counters_fixed,
+    /** CPUID(0x23, 4) EBX[6]. */
+    pebs_counters_metrics,
+    /** CPUID(0x23, 4) EBX[29]. */
+    pebs_gpr,
+    /** CPUID(0x23, 4) EBX[30]. */
+    pebs_aux,
+
+    // CPUID.24H
+    /** CPUID(0x24, 0) EBX[7:0] >= 1 and CPUID(0x24, 0) EBX[18] and enabled ZMM state. */
+    avx10_1_512,
+    /** CPUID(0x24, 0) EBX[7:0] >= 2 and CPUID(0x24, 0) EBX[18] and enabled ZMM state. */
+    avx10_2_512,
+
+    // CPUID.24H, subleaf 1
+    /** CPUID(0x24, 1) ECX[2] and enabled ZMM state. */
+    avx10_v1_aux,
+    /** CPUID(0x24, 1) ECX[3] and enabled ZMM state. */
+    avx10_v2_aux,
+    /** CPUID(0x24, 1) ECX[7] and enabled ZMM state. */
+    avx10_vpmldsabflydq,
+
+    // CPUID.80000001H
+    /** CPUID(0x80000001, 0) ECX[1]. */
+    cmp_legacy,
+    /** CPUID(0x80000001, 0) ECX[3]. */
+    extapic,
+    /** CPUID(0x80000001, 0) ECX[4]. */
+    cr8_legacy,
+    /** CPUID(0x80000001, 0) ECX[7]. */
+    misaligned_sse,
+    /** CPUID(0x80000001, 0) ECX[9]. */
+    osvw,
+    /** CPUID(0x80000001, 0) ECX[10]. */
+    ibs,
+    /** CPUID(0x80000001, 0) ECX[12]. */
+    skinit,
+    /** CPUID(0x80000001, 0) ECX[13]. */
+    wdt,
+    /** CPUID(0x80000001, 0) ECX[15]. */
+    lwp,
+    /** CPUID(0x80000001, 0) ECX[17]. */
+    tce,
+    /** CPUID(0x80000001, 0) ECX[19]. */
+    nodeid_msr,
+    /** CPUID(0x80000001, 0) ECX[22]. */
+    topoext,
+    /** CPUID(0x80000001, 0) ECX[23]. */
+    perfctr_core,
+    /** CPUID(0x80000001, 0) ECX[24]. */
+    perfctr_nb,
+    /** CPUID(0x80000001, 0) ECX[26]. */
+    data_bp_ext,
+    /** CPUID(0x80000001, 0) ECX[27]. */
+    perf_tsc,
+    /** CPUID(0x80000001, 0) ECX[28]. */
+    perfctr_llc,
+    /** CPUID(0x80000001, 0) ECX[30]. */
+    addr_mask_ext,
+    /** CPUID(0x80000001, 0) EDX[19]. */
+    mp,
+    /** CPUID(0x80000001, 0) EDX[25]. */
+    fxsr_opt,
+    /** CPUID(0x80000001, 0) EDX[29]. */
+    long_mode,
+
+    // CPUID.80000007H
+    /** CPUID(0x80000007, 0) EBX[0]. */
+    mca_overflow_recovery,
+    /** CPUID(0x80000007, 0) EBX[1]. */
+    succor,
+    /** CPUID(0x80000007, 0) EBX[2]. */
+    hw_assert,
+    /** CPUID(0x80000007, 0) EBX[3]. */
+    scalable_mca,
+    /** CPUID(0x80000007, 0) EDX[0]. */
+    amd_digital_temp,
+    /** CPUID(0x80000007, 0) EDX[1]. */
+    powernow_freq_id,
+    /** CPUID(0x80000007, 0) EDX[2]. */
+    powernow_volt_id,
+    /** CPUID(0x80000007, 0) EDX[3]. */
+    thermal_trip,
+    /** CPUID(0x80000007, 0) EDX[4]. */
+    hw_thermal_control,
+    /** CPUID(0x80000007, 0) EDX[5]. */
+    sw_thermal_control,
+    /** CPUID(0x80000007, 0) EDX[6]. */
+    powernow_100mhz_steps,
+    /** CPUID(0x80000007, 0) EDX[7]. */
+    hw_pstate,
+    /** CPUID(0x80000007, 0) EDX[9]. */
+    core_perf_boost,
+    /** CPUID(0x80000007, 0) EDX[10]. */
+    eff_freq_ro,
+    /** CPUID(0x80000007, 0) EDX[11]. */
+    proc_feedback,
+    /** CPUID(0x80000007, 0) EDX[12]. */
+    proc_power_reporting,
+    /** CPUID(0x80000007, 0) EDX[13]. */
+    connected_standby,
+    /** CPUID(0x80000007, 0) EDX[14]. */
+    rapl_interface,
+    /** CPUID(0x80000007, 0) EDX[15]. */
+    amd_fast_cppc,
+    /** CPUID(0x80000007, 0) EDX[16]. */
+    cppc_perf_prio,
+
+    // CPUID.80000008H
+    /** CPUID(0x80000008, 0) EBX[1]. */
+    insn_retired_perf,
+    /** CPUID(0x80000008, 0) EBX[2]. */
+    xsave_err_ptr,
+    /** CPUID(0x80000008, 0) EBX[3]. */
+    invlpgb,
+    /** CPUID(0x80000008, 0) EBX[6] or CPUID(0x80000020, 0) EBX[1]. */
+    amd_mba,
+    /** CPUID(0x80000008, 0) EBX[8]. */
+    mcommit,
+    /** CPUID(0x80000008, 0) EBX[12]. */
+    ibpb,
+    /** CPUID(0x80000008, 0) EBX[13]. */
+    wbinvd_int,
+    /** CPUID(0x80000008, 0) EBX[14]. */
+    ibrs,
+    /** CPUID(0x80000008, 0) EBX[15]. */
+    stibp,
+    /** CPUID(0x80000008, 0) EBX[16]. */
+    ibrs_always_on,
+    /** CPUID(0x80000008, 0) EBX[17]. */
+    stibp_always_on,
+    /** CPUID(0x80000008, 0) EBX[18]. */
+    ibrs_fast,
+    /** CPUID(0x80000008, 0) EBX[19]. */
+    ibrs_same_mode,
+    /** CPUID(0x80000008, 0) EBX[20]. */
+    no_efer_lmsle,
+    /** CPUID(0x80000008, 0) EBX[21]. */
+    tlb_flush_nested,
+    /** CPUID(0x80000008, 0) EBX[23]. */
+    amd_ppin,
+    /** CPUID(0x80000008, 0) EBX[24]. */
+    amd_ssbd,
+    /** CPUID(0x80000008, 0) EBX[25]. */
+    virt_ssbd,
+    /** CPUID(0x80000008, 0) EBX[26]. */
+    amd_ssb_no,
+    /** CPUID(0x80000008, 0) EBX[27]. */
+    cppc,
+    /** CPUID(0x80000008, 0) EBX[28]. */
+    amd_psfd,
+    /** CPUID(0x80000008, 0) EBX[29]. */
+    btc_no,
+    /** CPUID(0x80000008, 0) EBX[30]. */
+    ibpb_ret,
+    /** CPUID(0x80000008, 0) EBX[31]. */
+    branch_sampling,
+
+    // CPUID.8000000AH
+    /** CPUID(0x8000000a, 0) ECX[4]. */
+    pml,
+    /** CPUID(0x8000000a, 0) ECX[6]. */
+    x2avic_ext,
+    /** CPUID(0x8000000a, 0) EDX[1]. */
+    lbr_virt,
+    /** CPUID(0x8000000a, 0) EDX[2]. */
+    svm_lock,
+    /** CPUID(0x8000000a, 0) EDX[3]. */
+    nrip_save,
+    /** CPUID(0x8000000a, 0) EDX[4]. */
+    tsc_rate_msr,
+    /** CPUID(0x8000000a, 0) EDX[5]. */
+    vmcb_clean,
+    /** CPUID(0x8000000a, 0) EDX[6]. */
+    flush_by_asid,
+    /** CPUID(0x8000000a, 0) EDX[7]. */
+    decode_assists,
+    /** CPUID(0x8000000a, 0) EDX[12]. */
+    pf_threshold,
+    /** CPUID(0x8000000a, 0) EDX[15]. */
+    v_vmsave_vmload,
+    /** CPUID(0x8000000a, 0) EDX[16]. */
+    v_gif,
+    /** CPUID(0x8000000a, 0) EDX[17]. */
+    gmet,
+    /** CPUID(0x8000000a, 0) EDX[18]. */
+    x2avic,
+    /** CPUID(0x8000000a, 0) EDX[19]. */
+    sss_check,
+    /** CPUID(0x8000000a, 0) EDX[20]. */
+    v_spec_ctrl,
+    /** CPUID(0x8000000a, 0) EDX[21]. */
+    ro_gpt,
+    /** CPUID(0x8000000a, 0) EDX[23]. */
+    h_mce_override,
+    /** CPUID(0x8000000a, 0) EDX[24]. */
+    tlbsync_int,
+    /** CPUID(0x8000000a, 0) EDX[25]. */
+    nmi_virt,
+    /** CPUID(0x8000000a, 0) EDX[26]. */
+    ibs_virt,
+    /** CPUID(0x8000000a, 0) EDX[27]. */
+    ext_lvt_off_chg,
+    /** CPUID(0x8000000a, 0) EDX[28]. */
+    svme_addr_chk,
+    /** CPUID(0x8000000a, 0) EDX[29]. */
+    bus_lock_threshold,
+    /** CPUID(0x8000000a, 0) EDX[30]. */
+    idle_hlt,
+
+    // CPUID.8000001AH
+    /** CPUID(0x8000001a, 0) EAX[0]. */
+    fp_128,
+    /** CPUID(0x8000001a, 0) EAX[1]. */
+    movu_preferred,
+    /** CPUID(0x8000001a, 0) EAX[2]. */
+    fp_256,
+
+    // CPUID.8000001BH
+    /** CPUID(0x8000001b, 0) EAX[0]. */
+    ibs_flags,
+    /** CPUID(0x8000001b, 0) EAX[1]. */
+    ibs_fetch_sampling,
+    /** CPUID(0x8000001b, 0) EAX[2]. */
+    ibs_op_sampling,
+    /** CPUID(0x8000001b, 0) EAX[3]. */
+    ibs_rdwr_op_counter,
+    /** CPUID(0x8000001b, 0) EAX[4]. */
+    ibs_op_count,
+    /** CPUID(0x8000001b, 0) EAX[5]. */
+    ibs_branch_target,
+    /** CPUID(0x8000001b, 0) EAX[6]. */
+    ibs_op_counters_ext,
+    /** CPUID(0x8000001b, 0) EAX[7]. */
+    ibs_rip_invalid_chk,
+    /** CPUID(0x8000001b, 0) EAX[8]. */
+    ibs_op_branch_fuse,
+    /** CPUID(0x8000001b, 0) EAX[9]. */
+    ibs_fetch_ctl_ext,
+    /** CPUID(0x8000001b, 0) EAX[10]. */
+    ibs_op_data_4,
+    /** CPUID(0x8000001b, 0) EAX[11]. */
+    ibs_l3_miss_filter,
+
+    // CPUID.8000001CH
+    /** CPUID(0x8000001c, 0) EAX[0]. */
+    os_lwp_avail,
+    /** CPUID(0x8000001c, 0) EAX[1]. */
+    os_lwpval,
+    /** CPUID(0x8000001c, 0) EAX[2]. */
+    os_lwp_ire,
+    /** CPUID(0x8000001c, 0) EAX[3]. */
+    os_lwp_bre,
+    /** CPUID(0x8000001c, 0) EAX[4]. */
+    os_lwp_dme,
+    /** CPUID(0x8000001c, 0) EAX[5]. */
+    os_lwp_cnh,
+    /** CPUID(0x8000001c, 0) EAX[6]. */
+    os_lwp_rnh,
+    /** CPUID(0x8000001c, 0) EAX[29]. */
+    os_lwp_cont,
+    /** CPUID(0x8000001c, 0) EAX[30]. */
+    os_lwp_ptsc,
+    /** CPUID(0x8000001c, 0) EAX[31]. */
+    os_lwp_int,
+    /** CPUID(0x8000001c, 0) ECX[5]. */
+    lwp_data_addr,
+    /** CPUID(0x8000001c, 0) ECX[28]. */
+    lwp_branch_predict,
+    /** CPUID(0x8000001c, 0) ECX[29]. */
+    lwp_ip_filtering,
+    /** CPUID(0x8000001c, 0) ECX[30]. */
+    lwp_cache_levels,
+    /** CPUID(0x8000001c, 0) ECX[31]. */
+    lwp_cache_latency,
+    /** CPUID(0x8000001c, 0) EDX[0]. */
+    hw_lwp_avail,
+    /** CPUID(0x8000001c, 0) EDX[1]. */
+    hw_lwpval,
+    /** CPUID(0x8000001c, 0) EDX[2]. */
+    hw_lwp_ire,
+    /** CPUID(0x8000001c, 0) EDX[3]. */
+    hw_lwp_bre,
+    /** CPUID(0x8000001c, 0) EDX[4]. */
+    hw_lwp_dme,
+    /** CPUID(0x8000001c, 0) EDX[5]. */
+    hw_lwp_cnh,
+    /** CPUID(0x8000001c, 0) EDX[6]. */
+    hw_lwp_rnh,
+    /** CPUID(0x8000001c, 0) EDX[29]. */
+    hw_lwp_cont,
+    /** CPUID(0x8000001c, 0) EDX[30]. */
+    hw_lwp_ptsc,
+    /** CPUID(0x8000001c, 0) EDX[31]. */
+    hw_lwp_int,
+
+    // CPUID.8000001FH
+    /** CPUID(0x8000001f, 0) EAX[0]. */
+    amd_sme,
+    /** CPUID(0x8000001f, 0) EAX[1]. */
+    sev,
+    /** CPUID(0x8000001f, 0) EAX[2]. */
+    vm_page_flush,
+    /** CPUID(0x8000001f, 0) EAX[3]. */
+    sev_es,
+    /** CPUID(0x8000001f, 0) EAX[4]. */
+    sev_snp,
+    /** CPUID(0x8000001f, 0) EAX[5]. */
+    vmpl,
+    /** CPUID(0x8000001f, 0) EAX[6]. */
+    rmpquery,
+    /** CPUID(0x8000001f, 0) EAX[7]. */
+    vmpl_sss,
+    /** CPUID(0x8000001f, 0) EAX[8]. */
+    secure_tsc,
+    /** CPUID(0x8000001f, 0) EAX[9]. */
+    virt_tsc_aux,
+    /** CPUID(0x8000001f, 0) EAX[10]. */
+    amd_sme_coherent,
+    /** CPUID(0x8000001f, 0) EAX[11]. */
+    req_64bit_hypervisor,
+    /** CPUID(0x8000001f, 0) EAX[12]. */
+    restricted_injection,
+    /** CPUID(0x8000001f, 0) EAX[13]. */
+    alternate_injection,
+    /** CPUID(0x8000001f, 0) EAX[14]. */
+    debug_swap,
+    /** CPUID(0x8000001f, 0) EAX[15]. */
+    disallow_host_ibs,
+    /** CPUID(0x8000001f, 0) EAX[16]. */
+    virt_transparent_enc,
+    /** CPUID(0x8000001f, 0) EAX[17]. */
+    vmgexit_parameter,
+    /** CPUID(0x8000001f, 0) EAX[18]. */
+    virt_tom_msr,
+    /** CPUID(0x8000001f, 0) EAX[19]. */
+    virt_ibs,
+    /** CPUID(0x8000001f, 0) EAX[21]. */
+    rmpread,
+    /** CPUID(0x8000001f, 0) EAX[23]. */
+    segmented_rmp,
+    /** CPUID(0x8000001f, 0) EAX[24]. */
+    vmsa_reg_protection,
+    /** CPUID(0x8000001f, 0) EAX[25]. */
+    smt_protection,
+    /** CPUID(0x8000001f, 0) EAX[27]. */
+    allowed_sev_features,
+    /** CPUID(0x8000001f, 0) EAX[28]. */
+    svsm_page_msr,
+    /** CPUID(0x8000001f, 0) EAX[29]. */
+    nested_virt_snp_msr,
+    /** CPUID(0x8000001f, 0) EAX[30]. */
+    hv_inuse_wr_allowed,
+    /** CPUID(0x8000001f, 0) EBX[31]. */
+    coherency_sfw_no,
+
+    // CPUID.80000020H
+    /** CPUID(0x80000020, 0) EBX[2]. */
+    smba,
+    /** CPUID(0x80000020, 0) EBX[3]. */
+    bmec,
+    /** CPUID(0x80000020, 0) EBX[4]. */
+    l3rr,
+    /** CPUID(0x80000020, 0) EBX[5]. */
+    abmc,
+    /** CPUID(0x80000020, 0) EBX[6]. */
+    sdciae,
+
+    // CPUID.80000020H, subleaf 3
+    /** CPUID(0x80000020, 3) ECX[0]. */
+    bmec_local_reads,
+    /** CPUID(0x80000020, 3) ECX[1]. */
+    bmec_remote_reads,
+    /** CPUID(0x80000020, 3) ECX[2]. */
+    bmec_local_nontemp_wr,
+    /** CPUID(0x80000020, 3) ECX[3]. */
+    bmec_remote_nontemp_wr,
+    /** CPUID(0x80000020, 3) ECX[4]. */
+    bmec_local_slow_mem_rd,
+    /** CPUID(0x80000020, 3) ECX[5]. */
+    bmec_remote_slow_mem_rd,
+    /** CPUID(0x80000020, 3) ECX[6]. */
+    bmec_all_dirty_victims,
+
+    // CPUID.80000021H
+    /** CPUID(0x80000021, 0) EAX[0]. */
+    no_nested_data_bp,
+    /** CPUID(0x80000021, 0) EAX[1]. */
+    fsgs_non_serializing,
+    /** CPUID(0x80000021, 0) EAX[2]. */
+    lfence_serializing,
+    /** CPUID(0x80000021, 0) EAX[3]. */
+    smm_page_cfg_lock,
+    /** CPUID(0x80000021, 0) EAX[4]. */
+    tlbsync_sfw_no,
+    /** CPUID(0x80000021, 0) EAX[5]. */
+    verw_clear,
+    /** CPUID(0x80000021, 0) EAX[6]. */
+    null_sel_clr_base,
+    /** CPUID(0x80000021, 0) EAX[7]. */
+    upper_addr_ignore,
+    /** CPUID(0x80000021, 0) EAX[8]. */
+    auto_ibrs,
+    /** CPUID(0x80000021, 0) EAX[9]. */
+    no_smm_ctl_msr,
+    /** CPUID(0x80000021, 0) EAX[13]. */
+    prefetch_ctl_msr,
+    /** CPUID(0x80000021, 0) EAX[14]. */
+    l2_tlb_size_x32,
+    /** CPUID(0x80000021, 0) EAX[16]. */
+    opcode_reclaim,
+    /** CPUID(0x80000021, 0) EAX[17]. */
+    user_cpuid_disable,
+    /** CPUID(0x80000021, 0) EAX[18]. */
+    epsf,
+    /** CPUID(0x80000021, 0) EAX[22]. */
+    wl_feedback,
+    /** CPUID(0x80000021, 0) EAX[24]. */
+    eraps,
+    /** CPUID(0x80000021, 0) EAX[27]. */
+    sbpb,
+    /** CPUID(0x80000021, 0) EAX[28]. */
+    ibpb_brtype,
+    /** CPUID(0x80000021, 0) EAX[29]. */
+    srso_no,
+    /** CPUID(0x80000021, 0) EAX[30]. */
+    srso_uk_no,
+    /** CPUID(0x80000021, 0) EAX[31]. */
+    srso_msr_fix,
+    /** CPUID(0x80000021, 0) ECX[1]. */
+    tsa_sq_no,
+    /** CPUID(0x80000021, 0) ECX[2]. */
+    tsa_l1_no,
+    /** CPUID(0x80000021, 0) ECX[7]. */
+    tsa_fill_no,
+    /** CPUID(0x80000021, 0) ECX[8]. */
+    btb_ctx_isolation,
+
+    // CPUID.80000022H
+    /** CPUID(0x80000022, 0) EAX[0]. */
+    perfmon_v2,
+    /** CPUID(0x80000022, 0) EAX[1]. */
+    lbr_v2,
+    /** CPUID(0x80000022, 0) EAX[2]. */
+    lbr_pmc_freeze,
+
+    // CPUID.80000023H
+    /** CPUID(0x80000023, 0) EAX[0]. */
+    mem_hmk_mode,
+
+    // CPUID.80000025H
+    /** CPUID(0x80000025, 0) EDX[0]. */
+    rmpopt,
+
+    // CPUID.80000026H
+    /** CPUID(0x80000026, 0) EAX[29]. */
+    core_has_pwreff_ranking,
+    /** CPUID(0x80000026, 0) EAX[30]. */
+    domain_has_hybrid_cores,
+    /** CPUID(0x80000026, 0) EAX[31]. */
+    domain_core_count_asymm,
+
+    // CPUID.C0000001H
+    /** CPUID(0xc0000001, 0) EDX[0]. */
+    via_ccs_sm2,
+    /** CPUID(0xc0000001, 0) EDX[1]. */
+    via_ccs_sm2_en,
+    /** CPUID(0xc0000001, 0) EDX[2]. */
+    via_rng,
+    /** CPUID(0xc0000001, 0) EDX[3]. */
+    via_rng_en,
+    /** CPUID(0xc0000001, 0) EDX[4]. */
+    via_ccs_sm3_sm4,
+    /** CPUID(0xc0000001, 0) EDX[5]. */
+    via_ccs_sm3_sm4_en,
+    /** CPUID(0xc0000001, 0) EDX[6]. */
+    via_ace,
+    /** CPUID(0xc0000001, 0) EDX[7]. */
+    via_ace_en,
+    /** CPUID(0xc0000001, 0) EDX[8]. */
+    via_ace2,
+    /** CPUID(0xc0000001, 0) EDX[9]. */
+    via_ace2_en,
+    /** CPUID(0xc0000001, 0) EDX[10]. */
+    via_phe,
+    /** CPUID(0xc0000001, 0) EDX[11]. */
+    via_phe_en,
+    /** CPUID(0xc0000001, 0) EDX[12]. */
+    via_pmm,
+    /** CPUID(0xc0000001, 0) EDX[13]. */
+    via_pmm_en,
+    /** CPUID(0xc0000001, 0) EDX[16]. */
+    via_parallax,
+    /** CPUID(0xc0000001, 0) EDX[17]. */
+    via_parallax_en,
+    /** CPUID(0xc0000001, 0) EDX[20]. */
+    via_tm3,
+    /** CPUID(0xc0000001, 0) EDX[21]. */
+    via_tm3_en,
+    /** CPUID(0xc0000001, 0) EDX[25]. */
+    via_phe2,
+    /** CPUID(0xc0000001, 0) EDX[26]. */
+    via_phe2_en,
+    /** CPUID(0xc0000001, 0) EDX[27]. */
+    via_rsa,
+    /** CPUID(0xc0000001, 0) EDX[28]. */
+    via_rsa_en,
+
+    // AArch64 floating-point, arithmetic and cache capabilities.
+    /** Linux arm64 AT_HWCAP[9]. Darwin hw.optional.arm.FEAT_FP16 or hw.optional.neon_fp16. Windows arm64 IsProcessorFeaturePresent(67). */
+    fphp,
+    /** Linux arm64 AT_HWCAP[10]. Darwin hw.optional.arm.FEAT_FP16 or hw.optional.neon_fp16. Windows arm64 IsProcessorFeaturePresent(67). */
+    asimdhp,
+    /** Windows arm64 IsProcessorFeaturePresent(18). */
+    vfp_32_registers,
+    /** Windows arm64 IsProcessorFeaturePresent(24). */
+    arm_divide,
+    /** Windows arm64 IsProcessorFeaturePresent(25). */
+    arm_atomic64,
+    /** Windows arm64 IsProcessorFeaturePresent(26). */
+    external_cache,
+    /** Windows arm64 IsProcessorFeaturePresent(27). */
+    arm_fmac,
+    /** Linux arm64 AT_HWCAP mask 0x78. Darwin AES, PMULL, SHA1 and SHA256 together. Windows arm64 IsProcessorFeaturePresent(30). */
+    arm_crypto,
+    /** Linux arm64 AT_HWCAP2 mask 0x188000000000000. Darwin hw.optional.arm.FEAT_FP8. */
+    fp8,
+
+    // x86-64 psABI microarchitecture levels
+    /** x86-64 psABI baseline, with OSFXSR required by the running desktop ABI. */
+    x86_64_baseline,
+    /** x86-64-v2 including the baseline, CMPXCHG16B, LAHF-SAHF, POPCNT, SSE3, SSSE3 and SSE4.1/4.2. */
+    x86_64_v2,
+    /** x86-64-v3 including v2, AVX, AVX2, BMI1/2, F16C, FMA, LZCNT, MOVBE and OS-enabled vector state. */
+    x86_64_v3,
+    /** x86-64-v4 including v3, AVX-512 F, BW, CD, DQ, VL and OS-enabled ZMM state. */
+    x86_64_v4,
+
+    // Additional Darwin capability keys
+    /** Darwin hw.optional.arm.FEAT_PAuth_LR. */
+    pauth_lr,
+    /** Darwin hw.optional.arm.FEAT_CPA. */
+    cpa,
+    /** Darwin hw.optional.arm.FEAT_CPA2. */
+    cpa2,
+    /** Darwin hw.optional.arm.FEAT_MTE2. */
+    mte2,
+    /** Darwin hw.optional.arm.FEAT_MTE4. */
+    mte4,
+    /** Darwin hw.optional.arm.FEAT_MTE_ASYNC. */
+    mte_async,
+    /** Darwin hw.optional.arm.FEAT_MTE_CANONICAL_TAGS. */
+    mte_canonical_tags,
+    /** Darwin hw.optional.arm.FEAT_MTE_NO_ADDRESS_TAGS. */
+    mte_no_address_tags,
+    /** Darwin hw.optional.ucnormal_mem. */
+    ucnormal_mem
+}
+constexpr val cpu_feature_count: usize = 763
+
 enum core_kind { general, performance, efficiency }
 enum cache_kind { data, instruction, unified, other }
-struct cpu_core(val kind: core_kind, val logical_processors: uint32)
-struct cpu_cache(val level: int, val kind: cache_kind, val size: uint64, val line_size: uint32)
-struct memory_statistics(val total: uint64, val available: uint64)
 
-/** Accumulated system-wide ticks. Only ratios of differences have portable units. */
-struct cpu_statistics(val busy: uint64, val idle: uint64) {
+/** Group-relative index on Windows, OS processor number in group zero elsewhere. */
+struct logical_processor(val index: uint32, val group: uint16 = 0)
+
+/** One physical core. Empty processors means the OS supplies counts without CPU identities.
+ * Package, die, cluster and core identifiers are native topology labels within their parent.
+ * performance_level is the Darwin hw.perflevel index, with zero the fastest level. */
+struct cpu_core(val kind: core_kind, val logical_processors: uint32, val processors: vector<logical_processor> = vector<logical_processor>(), val core_id: uint32? = null, val package_id: uint32? = null, val die_id: uint32? = null, val cluster_id: uint32? = null, val numa_node_id: uint32? = null, val performance_level: uint32? = null, val efficiency_class: uint32? = null, val capacity: uint32? = null)
+
+/** One physical CPU package in a topology snapshot. The ID matches cpu_core.package_id
+ * and may be sparse. Counts describe the visible cores in this snapshot. */
+struct cpu_package(val id: uint32, val cores: vector<cpu_core>) {
+    val physical_cores: usize get() = this.cores.size()
+    val logical_cores: uint32 get() {
+        var count: uint32 = 0
+        for (var i: usize = 0; i < this.cores.size(); i += 1) count += this.cores[i].logical_processors
+        return count
+    }
+}
+
+enum cache_write_policy { write_back, write_through, other }
+enum cache_allocation { read, write, read_write, other }
+
+/** Size and line_size are bytes. Each shared cache appears once when the OS identifies it.
+ * Darwin reports cache sizes per performance level. An empty shared_by leaves CPU IDs unknown. */
+struct cpu_cache(val level: int, val kind: cache_kind, val size: uint64, val line_size: uint32, val shared_by: vector<logical_processor> = vector<logical_processor>(), val id: uint32? = null, val ways: uint32? = null, val sets: uint64? = null, val partitions: uint32? = null, val fully_associative: bool? = null, val write_policy: cache_write_policy? = null, val allocation: cache_allocation? = null, val performance_level: uint32? = null, val shared_count: uint32? = null)
+
+/** Byte counts. Available includes reclaimable memory when the host reports it.
+ * Cached, active, wired and compressed categories may overlap. Commit and swap are separate. */
+struct memory_statistics(val total: uint64, val available: uint64, val free: uint64? = null, val cached: uint64? = null, val buffers: uint64? = null, val active: uint64? = null, val inactive: uint64? = null, val wired: uint64? = null, val compressed: uint64? = null, val swap_total: uint64? = null, val swap_free: uint64? = null, val committed: uint64? = null, val commit_limit: uint64? = null, val page_size: uint64? = null, val shared: uint64? = null, val reclaimable: uint64? = null, val kernel: uint64? = null, val dirty: uint64? = null, val writeback: uint64? = null, val estimated_available: bool = false) {
+    val used: uint64 get() = this.total - this.available
+    val swap_used: uint64? get() {
+        val total = this.swap_total ?: return null
+        val free = this.swap_free ?: return null
+        if (free > total) return null
+        return total - free
+    }
+}
+
+enum pressure_level { normal, warning, critical }
+/** Native pressure level where available. Linux PSI counters are cumulative microseconds
+ * with at least one runnable task stalled or with all non-idle tasks stalled. */
+struct memory_pressure(val level: pressure_level? = null, val some_stall_us: uint64? = null, val full_stall_us: uint64? = null)
+
+/** Accumulated ticks. Only ratios of differences have portable units.
+ * processor is null for the aggregate. Interrupt time may be part of kernel time.
+ * On Linux idle includes I/O wait and guest time is already counted in user or nice. */
+struct cpu_statistics(val busy: uint64, val idle: uint64, val processor: logical_processor? = null, val user: uint64? = null, val kernel: uint64? = null, val nice: uint64? = null, val io_wait: uint64? = null, val interrupt: uint64? = null, val soft_interrupt: uint64? = null, val steal: uint64? = null, val guest: uint64? = null, val guest_nice: uint64? = null, val deferred: uint64? = null, val interrupt_count: uint64? = null) {
     fun utilization_since(previous: cpu_statistics): double {
+        if ((this.processor == null) != (previous.processor == null)) throw hardware_error.invalid_sample
+        if (this.processor != null && (this.processor!!.index != previous.processor!!.index || this.processor!!.group != previous.processor!!.group)) throw hardware_error.invalid_sample
         if (this.busy < previous.busy || this.idle < previous.idle) throw hardware_error.invalid_sample
         val work = (this.busy - previous.busy) as double
         val total = work + (this.idle - previous.idle) as double
@@ -23,7 +1708,14 @@ struct cpu_statistics(val busy: uint64, val idle: uint64) {
     }
 }
 
-struct numa_node(val index: uint32) {
+/** Node-local bytes. Free and available have different host definitions. */
+struct numa_memory(val total: uint64? = null, val free: uint64? = null, val available: uint64? = null)
+
+struct numa_node(val index: uint32, val processors: vector<logical_processor> = vector<logical_processor>()) {
+    fun memory(): numa_memory = node_memory(this.index)
+    /** Native relative NUMA distance, null if the OS does not publish a distance matrix. */
+    fun distance_to(other: numa_node): uint32? = node_distance(this.index, other.index)
+
     /** Empty when the OS exposes no NUMA nodes. */
     static fun nodes(): vector<numa_node> = native_nodes()
 }
@@ -34,12 +1726,70 @@ val processor_info.name: string = cpu_name()
 val processor_info.logical_cores: uint32 = logical_count()
 val processor_info.physical_cores: usize = native_cores().size()
 val processor_info.cache_line_size: uint32 = line_size()
-fun processor_info.supports(feature: cpu_feature): bool = feature_available(feature)
+
+/**
+ * Checks the running host. Returns false when the capability cannot be established.
+ * A hardware flag such as VMX does not grant permission to run privileged instructions.
+ */
+fun processor_info.supports(feature: cpu_feature): bool = this.support(feature) ?: false
+
+/** True or false for a reported capability, null when this host has no applicable probe. */
+fun processor_info.support(feature: cpu_feature): bool? = probe_cpu_feature(feature)
+
+/** A reusable CPU feature snapshot. The native probes run during construction.
+ * A missing bit of information remains distinct from a known false result. */
+class processor_capabilities {
+    private val known: bit_set
+    private val present: bit_set
+
+    processor_capabilities() {
+        val length = cpu_feature_count
+        this.known = bit_set(length)
+        this.present = bit_set(length)
+        val snapshot = read_cpu_features()
+        for (var i: usize = 0; i < length; i += 1) {
+            val feature = unsafe bit_cast_unchecked<cpu_feature>(i as int)
+            val enabled = snapshot.support(feature) ?: continue
+            this.known.set(i)
+            if (enabled) this.present.set(i)
+        }
+    }
+
+    fun support(feature: cpu_feature): bool? {
+        val index = bit_cast<int>(feature) as usize
+        if (!this.known.test(index)) return null
+        return this.present.test(index)
+    }
+
+    fun supports(feature: cpu_feature): bool = this.support(feature) ?: false
+
+    /** Each supported capability once, in declaration order. */
+    fun features(): vector<cpu_feature> {
+        val result = vector<cpu_feature>()
+        result.reserve(this.present.count())
+        for (var i: usize = 0; i < this.present.size(); i += 1) {
+            if (this.present.test(i)) result.push_back(unsafe bit_cast_unchecked<cpu_feature>(i as int))
+        }
+        return result
+    }
+}
+
+fun processor_info.capabilities(): processor_capabilities = processor_capabilities()
+/** Returns a new snapshot of the supported capabilities, once each in declaration order. */
+fun processor_info.features(): vector<cpu_feature> = this.capabilities().features()
+
 fun processor_info.cores(): vector<cpu_core> = native_cores()
+/** One entry per physical package, in order of first occurrence in the core snapshot.
+ * Empty when the OS cannot associate every visible core with a package. */
+fun processor_info.packages(): vector<cpu_package> = group_cpu_packages(this.cores())
 fun processor_info.caches(): vector<cpu_cache> = native_caches()
 fun processor_info.statistics(): cpu_statistics = cpu_sample()
+/** Per-logical-processor counters from one host sample. */
+fun processor_info.processor_statistics(): vector<cpu_statistics> = processor_samples()
 
 struct system_memory {
     /** Physical bytes. Available memory is the host's estimate of reusable memory. */
     static fun statistics(): memory_statistics = memory_sample()
+    static fun pressure(): memory_pressure = memory_pressure_sample()
 }
+#endif

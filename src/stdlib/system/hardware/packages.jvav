@@ -1,0 +1,19 @@
+#if target.desktop
+namespace std.system.hardware.detail
+
+import std.collections
+import std.system.hardware
+
+fun group_cpu_packages(cores: vector<cpu_core>): vector<cpu_package> {
+    val groups = hash_map<uint32, vector<cpu_core>>()
+    val result = vector<cpu_package>()
+    for (core in cores) {
+        // A partial map would undercount packages or their cores.
+        val id = core.package_id ?: return vector<cpu_package>()
+        val members = groups.get_or_put(id) { vector<cpu_core>() }
+        if (members.empty()) result.push_back(cpu_package(id, members))
+        members.push_back(core)
+    }
+    return result
+}
+#endif

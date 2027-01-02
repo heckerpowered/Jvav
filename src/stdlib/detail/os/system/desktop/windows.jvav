@@ -1,5 +1,5 @@
-// jvav:target windows
-namespace std.system.desktop.detail
+#if target.windows
+namespace std.detail.os.system.desktop
 
 import std.collections
 import std.system.desktop
@@ -25,7 +25,7 @@ fun screens(): vector<display> {
             if ((device.StateFlags & 1) == 0) continue
             val name = &device.DeviceName[0]
             var n: usize = 0
-            while (n < 32 && name[n] != 0) n += 1
+            while (n < 32 && name[n] != '\0') n += 1
             val id = decode_utf16(span<view byte>(name as void* as byte*, n * 2))
             // DEVMODEW, dmSize at byte 68, dmPelsWidth at 172.
             var mode: uint32[55] = {}
@@ -42,14 +42,55 @@ fun screens(): vector<display> {
     return result
 }
 
+fun native_modes(screen: display): vector<display_mode> {
+    val result = vector<display_mode>()
+    val encoded = encode_utf16(screen.id + "\0")
+    unsafe {
+        val name = encoded.bytes.data as view void* as view char16*
+        var current: uint32[55] = {}
+        current[17] = 220
+        val known = EnumDisplaySettingsW(name, 0xffffffff, &current[0] as void*) != 0
+        for (var i: uint32 = 0; true; i += 1) {
+            var mode: uint32[55] = {}
+            mode[17] = 220
+            if (EnumDisplaySettingsW(name, i, &mode[0] as void*) == 0) break
+            val pixels = resolution(mode[43], mode[44])
+            val hz: double? = mode[46] > 1 ? mode[46] as double : null
+            var active: bool? = null
+            if (known) active = mode[42] == current[42] && mode[43] == current[43] && mode[44] == current[44] && mode[45] == current[45] && mode[46] == current[46]
+            result.push_back(display_mode(pixels, hz, active, null, (mode[45] & 2) != 0, mode[42]))
+        }
+    }
+    if (result.empty()) throw desktop_error.unavailable
+    return result
+}
+
 fun supply(): power_status {
     var status = SYSTEM_POWER_STATUS(0, 0, 0, 0, 0, 0)
     unsafe { if (GetSystemPowerStatus(&status) == 0) throw desktop_error.query_failed }
     var connected: bool? = null
     var percent: int? = null
     if (status.ACLineStatus <= 1) connected = status.ACLineStatus == 1
-    if (status.BatteryLifePercent <= 100 && (status.BatteryFlag & 128) == 0) percent = status.BatteryLifePercent as int
-    return power_status(connected, percent)
+    var present: bool? = null
+    if (status.BatteryFlag != 255) present = (status.BatteryFlag & 128) == 0
+    if (status.BatteryLifePercent <= 100 && (present ?: true)) {
+        percent = status.BatteryLifePercent as int
+        present = true
+    }
+    var remaining: duration? = null
+    var lifetime: duration? = null
+    if (status.BatteryLifeTime != 0xffffffff) remaining = seconds(status.BatteryLifeTime as int64)
+    if (status.BatteryFullLifeTime != 0xffffffff) lifetime = seconds(status.BatteryFullLifeTime as int64)
+    val batteries = vector<battery_info>()
+    if (present ?: false) {
+        var state = battery_state.unknown
+        if (status.BatteryFlag != 255 && (status.BatteryFlag & 8) != 0) state = battery_state.charging
+        else if (connected != null && !connected!!) state = battery_state.discharging
+        else if (percent != null && percent!! == 100) state = battery_state.full
+        else if (status.BatteryFlag != 255 && (connected ?: false)) state = battery_state.idle
+        batteries.push_back(battery_info(null, percent, state, remaining, combined: true))
+    }
+    return power_status(connected, percent, batteries, present, status.SystemStatusFlag == 1, remaining, lifetime)
 }
 fun inhibit(reason: string_view): uintptr {
     val text = encode_utf16(string(reason) + "\0")
@@ -83,3 +124,4 @@ fun sample_clocks(): clock_sample {
         return clock_sample(timestamp.now(), milliseconds(GetTickCount64() as int64), nanoseconds(awake as int64 * 100), -60 * (info.Bias + extra))
     }
 }
+#endif

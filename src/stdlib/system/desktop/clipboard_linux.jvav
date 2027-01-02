@@ -1,8 +1,0 @@
-// jvav:target linux
-namespace std.system.clipboard.detail
-
-import std.system.desktop
-
-// Clipboard ownership is tied to a display server session.
-fun read_clipboard(): string? { throw desktop_error.unavailable }
-fun write_clipboard(text: string_view) { throw desktop_error.unavailable }

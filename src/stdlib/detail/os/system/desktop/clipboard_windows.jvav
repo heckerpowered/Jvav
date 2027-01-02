@@ -1,5 +1,5 @@
-// jvav:target windows
-namespace std.system.clipboard.detail
+#if target.windows
+namespace std.detail.os.system.clipboard
 
 import std.system.desktop
 import std.system.windows.winbase
@@ -32,7 +32,7 @@ fun read_clipboard(): string? {
         val size = GlobalSize(handle) / 2
         val data = lock.data as char16*
         var count: usize = 0
-        while (count < size && data[count] != 0) count += 1
+        while (count < size && data[count] != '\0') count += 1
         if (count == size) throw desktop_error.query_failed
         return decode_utf16(span<view byte>(lock.data as byte*, count * 2))
     }
@@ -56,3 +56,4 @@ fun write_clipboard(text: string_view) {
         }
     }
 }
+#endif

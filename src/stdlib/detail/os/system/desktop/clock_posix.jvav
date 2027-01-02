@@ -1,5 +1,5 @@
-// jvav:target desktop_posix
-namespace std.system.desktop.detail
+#if target.desktop && target.posix
+namespace std.detail.os.system.desktop
 
 import std.system.desktop
 import std.time
@@ -18,3 +18,4 @@ fun sample_clocks(): clock_sample {
     unsafe { if (localtime_r(&t, &local[0] as void*) == null) throw desktop_error.query_failed }
     return clock_sample(wall, clock_read(continuous_clock), clock_read(awake_clock), local[5] as int)
 }
+#endif

@@ -1,27 +1,201 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.system.graphics
 
+import std.time
+import std.detail.os.time.clock
 import std.collections
 import std.system.desktop
-import std.system.graphics.detail
+import std.detail.os.system.graphics
 
 /** One native graphics adapter. All memory figures are bytes. A working
  * set recommendation is a budget, independent of dedicated video memory.
  * A null field means that the host did not publish that measurement. */
-struct graphics_adapter(val name: string, val dedicated_memory: uint64?, val shared_memory: uint64?, val unified: bool?, val recommended_working_set: uint64?) {
+struct graphics_adapter(val name: string, val dedicated_memory: uint64?, val shared_memory: uint64?, val unified: bool?, val recommended_working_set: uint64?, private val adapter_id: uint64? = null) {
     static fun adapters(): vector<graphics_adapter> = gpu.adapters()
+    /** Refresh counters by native identity. Names need not be unique. */
+    fun statistics(): gpu_statistics = adapter_statistics(this.adapter_id ?: throw desktop_error.unavailable)
+
+    /** Query this adapter once. The returned snapshot owns no native device or loader handles.
+     * Throws desktop_error.unavailable when no backend can identify this adapter. */
+    fun capabilities(include_formats: bool = false): gpu_capabilities = gpu_capabilities(adapter_capabilities(this.adapter_id ?: throw desktop_error.unavailable, include_formats))
+    /** Request per-format information from the native backend. */
+    fun formats(): vector<gpu_format_info> = this.capabilities(true).formats()
+    /** Null if the backend or the individual query is unavailable. */
+    fun support(feature: gpu_feature): bool? {
+        try { return this.capabilities().support(feature) }
+        catch (desktop_error.unavailable) { return null }
+    }
+    fun supports(feature: gpu_feature): bool = this.support(feature) ?: false
+    /** New list for this adapter. Use capabilities() to share a query between operations. */
+    fun features(): vector<gpu_feature> {
+        try { return this.capabilities().features() }
+        catch (desktop_error.unavailable) { return vector<gpu_feature>() }
+    }
+}
+
+/** Bytes unless indicated. VRAM fields cover the adapter. Process usage and
+ * budget refer to the local memory segment. Missing counters are null. */
+struct gpu_statistics(val busy_percent: uint32?, val vram_used: uint64?, val vram_total: uint64?, val process_memory: uint64?, val memory_budget: uint64?)
+
+enum graphics_backend { metal, direct3d12, vulkan }
+
+/** Driver-advertised features for one adapter on one backend. A positive result does not
+ * enable the feature for an application or guarantee support for every resource format.
+ * Feature and extension lists are independent copies. */
+class gpu_capabilities(private val data: gpu_report) {
+    val name: string get() = this.data.name
+    val backend: graphics_backend get() = this.data.backend
+    val vendor_id: uint32? get() = this.data.vendor_id
+    val device_id: uint32? get() = this.data.device_id
+    /** Vulkan packed API version when available. */
+    val api_version: uint32? get() = this.data.api_version
+    /** Vendor-defined Vulkan driver version, retained without reinterpretation. */
+    val driver_version: uint32? get() = this.data.driver_version
+    /** Null indicates no applicable or successful query. */
+    fun support(feature: gpu_feature): bool? = this.data.support(feature)
+    fun supports(feature: gpu_feature): bool = this.support(feature) ?: false
+    fun features(): vector<gpu_feature> = this.data.features()
+    /** Exact Vulkan device extension names, including names newer than this library. */
+    fun extensions(): vector<string> = this.data.extensions()
+    fun extension_version(name: string_view): uint32? = this.data.extension_version(name)
+    fun supports_extension(name: string_view): bool = this.extension_version(name) != null
+    /** Unsigned native field, using the spelling from the backend API. */
+    fun limit(name: string_view): uint64? = this.data.limit(name)
+    fun limits(): vector<string> = this.data.limits()
+    /** Native signed or floating-point limits, such as minTexelOffset or maxSamplerAnisotropy.
+     * Array members include an index, for example viewportBoundsRange[0]. */
+    fun bound(name: string_view): double? = this.data.bound(name)
+    fun bounds(): vector<string> = this.data.bound_names()
+    /** Vulkan queue families in native order. Empty on other backends. */
+    fun queue_families(): vector<vulkan_queue_family> = this.data.queues.to_vector()
+    /** Vulkan memory types in native order. Test the required properties on one type. */
+    fun memory_types(): vector<vulkan_memory_type> = this.data.types.to_vector()
+    /** Vulkan heaps in native order. Several memory types can share the same heap. */
+    fun memory_heaps(): vector<vulkan_memory_heap> = this.data.heaps.to_vector()
+    val includes_formats: bool get() = this.data.include_formats
+    /** Request include_formats when collecting the snapshot. Entries can have different
+     * capabilities for different uses. The list omits unavailable and unknown formats. */
+    fun formats(): vector<gpu_format_info> = this.data.formats()
+    /** Lookup by exact native name, including MTLPixelFormat, DXGI_FORMAT_ or VK_FORMAT_. */
+    fun format_info(name: string_view): gpu_format_info? = this.data.format_info(name)
+}
+
+/** One Vulkan memory type. Its heap_index selects the corresponding heap in this snapshot. */
+struct vulkan_memory_type(val index: uint32, val heap_index: uint32, val property_flags: uint32) {
+    val device_local: bool get() = (this.property_flags & 1) != 0
+    val host_visible: bool get() = (this.property_flags & 2) != 0
+    val host_coherent: bool get() = (this.property_flags & 4) != 0
+    val host_cached: bool get() = (this.property_flags & 8) != 0
+    val lazily_allocated: bool get() = (this.property_flags & 16) != 0
+    val protected_memory: bool get() = (this.property_flags & 32) != 0
+    val device_coherent_amd: bool get() = (this.property_flags & 64) != 0
+    val device_uncached_amd: bool get() = (this.property_flags & 128) != 0
+    val rdma_capable_nv: bool get() = (this.property_flags & 256) != 0
+}
+
+/** Heap size, estimated process budget and estimated process usage in bytes.
+ * Budget and usage are snapshots from VK_EXT_memory_budget when available. */
+struct vulkan_memory_heap(val index: uint32, val size: uint64, val flags: uint32, val budget: uint64?, val usage: uint64?) {
+    val device_local: bool get() = (this.flags & 1) != 0
+    val multi_instance: bool get() = (this.flags & 2) != 0
+    val tile_memory_qcom: bool get() = (this.flags & 8) != 0
+}
+
+struct vulkan_extent(val width: uint32, val height: uint32, val depth: uint32)
+struct vulkan_queue_priorities(val low: bool, val medium: bool, val high: bool, val realtime: bool)
+
+/** One Vulkan queue family. Graphics and compute queues also support transfers
+ * even when queue_flags omits the transfer bit. Codec bits describe operations,
+ * not individual profiles. Unqueried extension properties remain null. */
+struct vulkan_queue_family(val index: uint32, val queue_count: uint32, val queue_flags: uint32, val timestamp_valid_bits: uint32, val minimum_image_transfer_granularity: vulkan_extent, val video_codec_operations: uint32? = null, val query_result_status_support: bool? = null, val global_priorities: vulkan_queue_priorities? = null, val optimal_image_transfer_to_queue_families: uint32? = null, val optimal_image_transfer_granularity: vulkan_extent? = null, val checkpoint_execution_stage_mask: uint64? = null) {
+    val graphics: bool get() = (this.queue_flags & 1) != 0
+    val compute: bool get() = (this.queue_flags & 2) != 0
+    val transfer: bool get() = (this.queue_flags & 7) != 0
+    val sparse_binding: bool get() = (this.queue_flags & 8) != 0
+    val protected_queue: bool get() = (this.queue_flags & 16) != 0
+    val video_decode: bool get() = (this.queue_flags & 32) != 0
+    val video_encode: bool get() = (this.queue_flags & 64) != 0
+    val optical_flow_nv: bool get() = (this.queue_flags & 256) != 0
+    val data_graph_arm: bool get() = (this.queue_flags & 1024) != 0
+}
+
+/** Per-format capabilities, independent of device-wide shader features. Vulkan
+ * image flags describe optimal tiling. The unmodified linear and buffer masks
+ * are available separately. */
+enum gpu_format_feature {
+    sampled, linear_filter, color_attachment, blend, depth_stencil_attachment, storage, storage_atomic,
+    multisample, resolve, sparse, vertex_buffer, index_buffer, texel_buffer, storage_texel_buffer,
+    storage_texel_buffer_atomic, blit_source, blit_destination, transfer_source, transfer_destination,
+    texture_1d, texture_2d, texture_3d, texture_cube, shader_load, comparison_sample, mipmaps,
+    display, video_decode_output, video_encode_input, video_processor_input, video_processor_output,
+    acceleration_structure_vertex_buffer, acceleration_structure_radius_buffer, fragment_shading_rate_attachment, fragment_density_map,
+    storage_read_without_format, storage_write_without_format, sampled_depth_comparison, cubic_filter,
+    minmax_filter, ycbcr_conversion_linear_filter, disjoint_planes,
+    midpoint_chroma_samples, cosited_chroma_samples, ycbcr_separate_reconstruction_filter,
+    ycbcr_explicit_reconstruction, ycbcr_forceable_reconstruction, host_image_transfer,
+    video_decode_dpb, video_encode_dpb, video_encode_quantization_delta_map, video_encode_emphasis_map,
+    linear_color_attachment, weight_image, weight_sampled_image, block_matching, block_matching_sxd,
+    box_filter_sampled, tensor_shader, tensor_image_aliasing, tensor_data_graph, optical_flow_image,
+    optical_flow_vector, optical_flow_cost, copy_image_indirect_destination, sampled_image_filter_linear_2d,
+    depth_copy_on_compute_queue, depth_copy_on_transfer_queue, stencil_copy_on_compute_queue, stencil_copy_on_transfer_queue,
+    data_graph_optical_flow_image, data_graph_optical_flow_vector, data_graph_optical_flow_cost,
+    buffer, stream_output, mono_text, cast_within_layout, multisample_load, shader_gather, back_buffer_cast,
+    shader_gather_comparison, atomic_add, atomic_bitwise, atomic_compare_exchange, atomic_exchange,
+    atomic_signed_min_max, atomic_unsigned_min_max, typed_load, typed_store, logic_op, multiplane_overlay,
+    sampler_feedback, texture_buffer_only
+}
+
+class gpu_format_info(private val data: gpu_format_report) {
+    val backend: graphics_backend get() = this.data.backend
+    val name: string get() = this.data.name
+    val native_id: uint32 get() = this.data.native_id
+    /** Null for an operation not covered by the native format query. */
+    fun support(feature: gpu_format_feature): bool? = this.data.support(feature)
+    fun supports(feature: gpu_format_feature): bool = this.support(feature) ?: false
+    fun features(): vector<gpu_format_feature> = this.data.features()
+    val linear_tiling_features: uint64? get() = this.data.linear
+    val optimal_tiling_features: uint64? get() = this.data.optimal
+    val buffer_features: uint64? get() = this.data.buffer
+    val d3d12_support1: uint32? get() = this.data.support1
+    val d3d12_support2: uint32? get() = this.data.support2
 }
 
 struct gpu {
     static fun adapters(): vector<graphics_adapter> = adapters_snapshot()
+    /** Vulkan physical devices, including compute-only devices without a desktop output.
+     * Requires an installed loader. Device ordering is independent of adapters(). */
+    static fun vulkan_devices(include_formats: bool = false): vector<gpu_capabilities> = vulkan_devices_snapshot(include_formats)
 }
 
-/** Horizontal pixels per physical inch and the current extended range state.
- * The host may supply either value independently. Query on the UI thread. */
-struct display_info(val dpi: double?, val hdr: bool?)
+/** Horizontal pixels per physical inch, current HDR/EDR state, capabilities and UI scale.
+ * Luminance values are in cd/m². Brightness is a normalized backlight setting in 0..1.
+ * A null value means that the host did not provide the measurement. Query on the UI thread. */
+struct display_info(val dpi: double?, val hdr: bool?, val hdr_supported: bool? = null, val scale: double? = null, val wide_color_supported: bool? = null, val bits_per_channel: uint32? = null, val minimum_luminance: double? = null, val maximum_luminance: double? = null, val maximum_full_frame_luminance: double? = null, val brightness: double? = null, val maximum_bits_per_channel: uint32? = null, val edr_headroom: double? = null, val maximum_edr_headroom: double? = null)
 val display.dpi: double? = output_info(this).dpi
 val display.hdr: bool? = output_info(this).hdr
-/** Read both fields in a single host query. */
+val display.hdr_supported: bool? = output_info(this).hdr_supported
+val display.scale: double? = output_info(this).scale
+/** Read the fields in a single host query. */
 fun display.info(): display_info = output_info(this)
 /** Block for the next output blanking interval when supported by the driver. */
-fun display.wait_vsync() { wait_output(this.id) }
+fun display.wait_vsync() { refresh_source(this.id).wait() }
+
+class refresh_frame(val timestamp: duration)
+
+/** Each dispatch waits for one host refresh and calls the action on its caller.
+ * The timestamp is monotonic observation time. No background thread runs user code. */
+class refresh_link {
+    private val source: refresh_source
+    private val action: object
+    refresh_link(screen: display, action: (refresh_frame) -> void) {
+        this.source = refresh_source(screen.id)
+        this.action = action
+    }
+    fun dispatch() {
+        this.source.wait()
+        val invoke = this.action as (refresh_frame) -> void
+        invoke(refresh_frame(nanoseconds(monotonic_nanoseconds())))
+    }
+}
+fun display.on_refresh(action: (refresh_frame) -> void): refresh_link = refresh_link(this, action)
+#endif

@@ -1,0 +1,174 @@
+#if target.linux
+namespace std.detail.os.system.graphics
+
+import std.system.graphics
+import std.system.desktop
+import std.detail.os.system.desktop
+import std.detail.os.system.proc
+import std.io.filesystem
+import std.device
+import std.device.gpu
+import std.format
+import std.text
+import std.memory
+import std.memory.buffer
+import std.collections
+
+fun vulkan_loader_name(): string = "libvulkan.so.1"
+
+private fun drm_node(path: string): drm_identity? {
+    val value = record(path + "/dev")
+    val split = value.find(":")
+    if (split == 0 || split + 1 >= value.size()) return null
+    for (var i: usize = 0; i < value.size(); i += 1) {
+        if (i != split && (value[i] < '0' || value[i] > '9')) return null
+    }
+    return drm_identity(digits(value.slice(0, split)), digits(value.slice(split + 1, value.size())))
+}
+
+private fun render_node(path: string): drm_identity? {
+    if (!directory.exists(path)) return null
+    for (entry in directory.enumerate(path)) {
+        if (entry.name.starts_with("renderD")) return drm_node(entry.location.text)
+    }
+    return null
+}
+
+private fun pci_slot(value: string_view): uint64? {
+    // sysfs PCI_SLOT_NAME is dddd:bb:ss.f. Keep domain, bus, slot and function separate.
+    if (value.size() != 12 || value[4] != ':' || value[7] != ':' || value[10] != '.') return null
+    var result: uint64 = 0
+    for (var i: usize = 0; i < value.size(); i += 1) {
+        if (i == 4 || i == 7) continue
+        if (i == 10) {
+            result = result << 4
+            continue
+        }
+        val ch = value[i]
+        result = result << 4
+        if (ch >= '0' && ch <= '9') result += (ch - '0') as uint64
+        else if (ch >= 'a' && ch <= 'f') result += (ch - 'a' + 10) as uint64
+        else if (ch >= 'A' && ch <= 'F') result += (ch - 'A' + 10) as uint64
+        else return null
+    }
+    return result
+}
+
+fun adapter_capabilities(id: uint64, include_formats: bool): gpu_report {
+    val root = "/sys/class/drm/card" + decimal(id as int64)
+    // A DRM class entry is normally a symlink. Read its attributes through the link.
+    val primary = drm_node(root)
+    val render = render_node(root + "/device/drm")
+    val pci = pci_slot(field(record(root + "/device/uevent"), "PCI_SLOT_NAME="))
+    if (primary == null && render == null && pci == null) throw desktop_error.unavailable
+    return vulkan_adapter(vulkan_target(primary, render, pci), include_formats)
+}
+
+fun adapters_snapshot(): vector<graphics_adapter> {
+    val result = vector<graphics_adapter>()
+    val root = "/sys/class/drm"
+    if (!directory.exists(root)) return result
+    for (entry in directory.enumerate(root)) {
+        if (!entry.name.starts_with("card") || entry.name.contains("-")) continue
+        val path = entry.location.text + "/device/"
+        val driver = field(record(path + "uevent"), "DRIVER=")
+        val label = driver.empty() ? entry.name : entry.name + " (" + driver + ")"
+        val bytes = record(path + "mem_info_vram_total")
+        var memory: uint64? = null
+        if (!bytes.empty()) memory = digits(bytes)
+        result.push_back(graphics_adapter(label, memory, null, null, null, digits(entry.name.slice(4, entry.name.size()))))
+    }
+    return result
+}
+
+private fun valid_edid_block(data: span<view byte>, start: usize): bool {
+    if (start > data.length || data.length - start < 128) return false
+    var sum: uint32 = 0
+    for (var i: usize = 0; i < 128; i += 1) sum += data[start + i] as uint32
+    return (sum & 255) == 0
+}
+
+private fun panel_info(data: span<view byte>, dpi: double?, brightness: double?): display_info {
+    val fallback = display_info(dpi, null, brightness: brightness)
+    if (!valid_edid_block(data, 0) || data[0] != 0 || data[7] != 0) return fallback
+    for (var i: usize = 1; i < 7; i += 1) if (data[i] != 255) return fallback
+    var depth: uint32? = null
+    if (data[18] == 1 && data[19] >= 4 && (data[20] & 128) != 0) {
+        val code = (data[20] as uint32 >> 4) & 7
+        if (code > 0 && code < 7) depth = 4 + 2 * code
+    }
+    var hdr: bool? = null
+    var wide: bool? = null
+    // CTA-861 extended data blocks describe the sink, never the active output mode.
+    for (var index: usize = 1; index <= data[126] as usize; index += 1) {
+        val start = index * 128
+        if (!valid_edid_block(data, start) || data[start] != 2 || data[start + 1] < 3) continue
+        val end = data[start + 2] as usize
+        if (end < 4 || end > 127) continue
+        var offset: usize = 4
+        while (offset < end) {
+            val tag = data[start + offset] as uint32
+            val length = (tag & 31) as usize
+            offset += 1
+            if (length > end - offset) break
+            if ((tag >> 5) == 7 && length >= 3) {
+                val ext = data[start + offset]
+                val flags = data[start + offset + 1]
+                if (ext == 6 && (flags & 12) != 0) hdr = true
+                if (ext == 5 && ((flags & 224) != 0 || (data[start + offset + 2] & 128) != 0)) wide = true
+            }
+            offset += length
+        }
+    }
+    return display_info(dpi, null, hdr, wide_color_supported: wide, brightness: brightness, maximum_bits_per_channel: depth)
+}
+
+private fun panel_brightness(): double? {
+    val root = "/sys/class/backlight"
+    if (!directory.exists(root)) return null
+    var brightness: double? = null
+    for (entry in directory.enumerate(root)) {
+        val path = entry.location.text
+        val maximum = digits(record(path + "/max_brightness"))
+        val value = record(path + "/actual_brightness")
+        if (maximum == 0 || value.empty() || digits(value) > maximum) continue
+        if (brightness != null) return null
+        brightness = digits(value) as double / maximum as double
+    }
+    return brightness
+}
+
+fun output_info(screen: display): display_info {
+    var dpi: double? = null
+    try {
+        for (item in x_screens()) if (item.screen.id == screen.id) dpi = item.dpi
+    } catch (desktop_error.unavailable) {}
+    val root = "/sys/class/drm"
+    if (!directory.exists(root)) return display_info(dpi, null)
+    var selected: string? = null
+    var internal = false
+    var panels = 0
+    for (entry in directory.enumerate(root)) {
+        val dash = entry.name.find("-")
+        if (dash == entry.name.size() || record(entry.location.text + "/status") != "connected") continue
+        val port = entry.name.slice(dash + 1, entry.name.size())
+        val panel = port.starts_with("eDP-") || port.starts_with("LVDS-") || port.starts_with("DSI-")
+        if (panel) panels += 1
+        if (entry.name != screen.id && port != screen.id) continue
+        if (selected != null) return display_info(dpi, null)
+        selected = entry.location.text
+        internal = panel
+    }
+    if (selected == null) return display_info(dpi, null)
+    var brightness: double? = null
+    if (internal && panels == 1) brightness = try? panel_brightness()
+    val edid = (try? file.read_bytes(selected!! + "/edid")) ?: return display_info(dpi, null, brightness: brightness)
+    return panel_info(edid.bytes, dpi, brightness)
+}
+fun adapter_statistics(id: uint64): gpu_statistics {
+    val card = "card" + decimal(id as int64)
+    if (drm_node("/sys/class/drm/" + card) == null) throw desktop_error.unavailable
+    val usage = system_device(device_kind.gpu, card, card, null).usage()
+    return gpu_statistics(usage.busy_percent, usage.vram_used, usage.vram_total, null, null)
+}
+#endif

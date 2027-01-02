@@ -1,0 +1,184 @@
+#if target.darwin
+namespace std.system.hardware.detail
+
+import std.collections
+import std.system.hardware
+import std.system.darwin.mach.mach_host
+import std.system.posix.unistd
+import std.memory
+import std.memory.buffer
+import std.format
+import std.text.encoding
+
+// The caller keeps the NUL-terminated key alive until sysctlbyname returns.
+private unsafe fun optional_number(name: view char*): uint64? {
+    var value: uint64 = 0
+    var size: usize = 8
+    unsafe { if (sysctlbyname(name, &value as void*, &size, null, 0) != 0 || size == 0 || size > 8) return null }
+    return value
+}
+
+private fun number(name: view char*): uint64 = (unsafe optional_number(name)) ?: 0
+
+fun optional_hardware_flag(name: view char*): bool? {
+    val value = (unsafe optional_number(name)) ?: return null
+    return value != 0
+}
+
+fun cpu_name(): string {
+    var data: byte[256] = {}
+    var size: usize = data.length
+    unsafe {
+        if (sysctlbyname(c"machdep.cpu.brand_string", &data[0] as void*, &size, null, 0) != 0 || size < 2 || size > data.length) throw hardware_error.query_failed
+        return decode_utf8(span<view byte>(&data[0], size - 1))
+    }
+}
+fun logical_count(): uint32 = number(c"hw.logicalcpu") as uint32
+fun line_size(): uint32 {
+    val n = number(c"hw.cachelinesize")
+    if (n == 0) throw hardware_error.unavailable
+    return n as uint32
+}
+fun hardware_flag(name: view char*): bool = number(name) != 0
+fun native_nodes(): vector<numa_node> = vector<numa_node>()
+fun node_memory(id: uint32): numa_memory = numa_memory()
+fun node_distance(source: uint32, destination: uint32): uint32? = null
+
+private fun level_value(level: uint32, key: string): uint64? {
+    val text = ("hw.perflevel" + decimal(level as int64) + "." + key + "\0").to_utf8()
+    return unsafe optional_number(text.bytes.data as view void* as view char*)
+}
+
+fun native_cores(): vector<cpu_core> {
+    val result = vector<cpu_core>()
+    val count = number(c"hw.physicalcpu") as uint32
+    if (count == 0) throw hardware_error.query_failed
+    // Performance levels do not identify packages. Only a single package has an unambiguous mapping.
+    val package_id: uint32? = number(c"hw.packages") == 1 ? 0 : null
+    val levels = number(c"hw.nperflevels") as uint32
+    for (var level: uint32 = 0; level < levels; level += 1) {
+        val physical = (level_value(level, "physicalcpu") ?: 0) as uint32
+        val logical = (level_value(level, "logicalcpu") ?: 0) as uint32
+        if (physical == 0 || logical < physical || logical % physical != 0) continue
+        var kind = core_kind.general
+        if (levels > 1 && level == 0) kind = core_kind.performance
+        if (levels > 1 && level == levels - 1) kind = core_kind.efficiency
+        for (var i: uint32 = 0; i < physical; i += 1) result.push_back(cpu_core(kind, logical / physical, package_id: package_id, performance_level: level))
+    }
+    if (result.size() == count as usize) return result
+    // The level counts do not map Mach processor indices to cores.
+    result.clear()
+    val logical = logical_count()
+    if (logical < count || logical % count != 0) throw hardware_error.query_failed
+    for (var i: uint32 = 0; i < count; i += 1) result.push_back(cpu_core(core_kind.general, logical / count, package_id: package_id))
+    return result
+}
+
+private fun add_cache(result: mut vector<cpu_cache>, level: int, kind: cache_kind, size: uint64, line: uint32, performance: uint32? = null, sharing: uint64? = null) {
+    if (size == 0) return
+    var count: uint32? = null
+    if (sharing != null && sharing!! > 0 && sharing!! <= uint32.max_value as uint64) count = sharing!! as uint32
+    result.push_back(cpu_cache(level, kind, size, line, performance_level: performance, shared_count: count))
+}
+
+fun native_caches(): vector<cpu_cache> {
+    val result = vector<cpu_cache>()
+    val line = line_size()
+    val levels = number(c"hw.nperflevels") as uint32
+    var l1d = false
+    var l1i = false
+    var l2 = false
+    var l3 = false
+    for (var level: uint32 = 0; level < levels; level += 1) {
+        val data = level_value(level, "l1dcachesize") ?: 0
+        val code = level_value(level, "l1icachesize") ?: 0
+        val second = level_value(level, "l2cachesize") ?: 0
+        val third = level_value(level, "l3cachesize") ?: 0
+        add_cache(result, 1, cache_kind.data, data, line, level)
+        add_cache(result, 1, cache_kind.instruction, code, line, level)
+        add_cache(result, 2, cache_kind.unified, second, line, level, level_value(level, "cpusperl2"))
+        add_cache(result, 3, cache_kind.unified, third, line, level, level_value(level, "cpusperl3"))
+        l1d = l1d || data != 0
+        l1i = l1i || code != 0
+        l2 = l2 || second != 0
+        l3 = l3 || third != 0
+    }
+    if (!l1d) add_cache(result, 1, cache_kind.data, number(c"hw.l1dcachesize"), line)
+    if (!l1i) add_cache(result, 1, cache_kind.instruction, number(c"hw.l1icachesize"), line)
+    if (!l2) add_cache(result, 2, cache_kind.unified, number(c"hw.l2cachesize"), line)
+    if (!l3) add_cache(result, 3, cache_kind.unified, number(c"hw.l3cachesize"), line)
+    return result
+}
+
+// A single send right shared for the lifetime of this process.
+private val host_port = unsafe mach_host_self()
+private fun ticks(user: uint32, kernel: uint32, idle: uint32, nice: uint32, processor: logical_processor? = null): cpu_statistics {
+    return cpu_statistics(user as uint64 + kernel as uint64 + nice as uint64, idle as uint64, processor, user as uint64, kernel as uint64, nice as uint64)
+}
+
+fun cpu_sample(): cpu_statistics {
+    var values: uint32[4] = {}
+    var n: uint32 = 4
+    unsafe {
+        if (host_statistics(host_port, 3, &values[0] as void* as int*, &n) != 0 || n < 4) throw hardware_error.query_failed
+    }
+    return ticks(values[0], values[1], values[2], values[3])
+}
+
+struct processor_buffer(val address: int*, val count: uint32) {
+    ~processor_buffer() {
+        unsafe { discard mach_vm_deallocate(mach_task_self(), this.address as uintptr as uint64, this.count as uint64 * 4) }
+    }
+}
+
+fun processor_samples(): vector<cpu_statistics> {
+    val result = vector<cpu_statistics>()
+    var count: uint32 = 0
+    var length: uint32 = 0
+    var info: int* = null
+    unsafe {
+        if (host_processor_info(host_port, 2, &count, &info, &length) != 0 || info == null) throw hardware_error.query_failed
+        val storage = processor_buffer(info, length)
+        if (count == 0 || count > length / 4) throw hardware_error.query_failed
+        val data = storage.address as void* as uint32*
+        for (var i: uint32 = 0; i < count; i += 1) {
+            val pos = i as usize * 4
+            result.push_back(ticks(data[pos], data[pos + 1], data[pos + 2], data[pos + 3], logical_processor(i)))
+        }
+    }
+    return result
+}
+
+fun memory_sample(): memory_statistics {
+    var stats: uint64[32] = {}
+    var count: uint32 = 64
+    val total = number(c"hw.memsize")
+    var swap: uint64[4] = {}
+    var size: usize = 32
+    var swap_total: uint64? = null
+    var swap_free: uint64? = null
+    unsafe {
+        if (total == 0 || host_statistics64(host_port, 4, &stats[0] as void* as int*, &count) != 0 || count < 4) throw hardware_error.query_failed
+        if (sysctlbyname(c"vm.swapusage", &swap[0] as void*, &size, null, 0) == 0 && size >= 24) {
+            swap_total = swap[0]
+            swap_free = swap[1]
+        }
+        // vm_statistics64 has 32-bit page counts interleaved with 64-bit counters.
+        val page = getpagesize() as uint64
+        val pages = &stats[0] as void* as uint32*
+        val free = pages[0] as uint64 * page
+        val inactive = pages[2] as uint64 * page
+        val compressed: uint64? = count > 32 ? pages[32] as uint64 * page : null
+        val purgeable: uint64? = count > 22 ? pages[22] as uint64 * page : null
+        return memory_statistics(total, free + inactive, free, active: pages[1] as uint64 * page, inactive: inactive, wired: pages[3] as uint64 * page, compressed: compressed, swap_total: swap_total, swap_free: swap_free, page_size: page, reclaimable: purgeable, estimated_available: true)
+    }
+}
+
+fun memory_pressure_sample(): memory_pressure {
+    val value = (unsafe optional_number(c"kern.memorystatus_vm_pressure_level")) ?: return memory_pressure()
+    if (value == 1) return memory_pressure(pressure_level.normal)
+    if (value == 2) return memory_pressure(pressure_level.warning)
+    if (value == 4) return memory_pressure(pressure_level.critical)
+    return memory_pressure()
+}
+#endif

@@ -1,0 +1,115 @@
+#if target.darwin && target.aarch64
+namespace std.system.hardware.detail
+
+import std.system.hardware
+
+// XNU exports individual hw.optional.arm keys and some older hw.optional aliases.
+private fun flag(name: view char*): bool? = optional_hardware_flag(name)
+private fun legacy_flag(name: view char*, legacy: view char*): bool? {
+    val primary = flag(name)
+    if (primary != null) return primary
+    return flag(legacy)
+}
+
+private fun arm_crypto(): bool? {
+    val aes = legacy_flag(c"hw.optional.arm.FEAT_AES", c"hw.optional.aes")
+    val pmull = flag(c"hw.optional.arm.FEAT_PMULL")
+    val sha1 = flag(c"hw.optional.arm.FEAT_SHA1")
+    val sha2 = flag(c"hw.optional.arm.FEAT_SHA256")
+    if (aes == null || pmull == null || sha1 == null || sha2 == null) return null
+    return aes!! && pmull!! && sha1!! && sha2!!
+}
+
+fun read_cpu_features(): cpu_capabilities = cpu_capabilities(legacy_flag(c"hw.optional.arm.FEAT_CRC32", c"hw.optional.armv8_crc32"))
+
+fun probe_cpu_feature(feature: cpu_feature): bool? = read_cpu_features().support(feature)
+
+struct cpu_capabilities(val crc32: bool?) {
+    fun support(feature: cpu_feature): bool? = match (feature) {
+        cpu_feature.fp -> true
+        cpu_feature.arm_crypto -> arm_crypto()
+        cpu_feature.crc32, cpu_feature.crc32c -> this.crc32
+        cpu_feature.flagm -> flag(c"hw.optional.arm.FEAT_FlagM")
+        cpu_feature.flagm2 -> flag(c"hw.optional.arm.FEAT_FlagM2")
+        cpu_feature.fhm -> legacy_flag(c"hw.optional.arm.FEAT_FHM", c"hw.optional.armv8_2_fhm")
+        cpu_feature.dot_product -> flag(c"hw.optional.arm.FEAT_DotProd")
+        cpu_feature.sha3 -> legacy_flag(c"hw.optional.arm.FEAT_SHA3", c"hw.optional.armv8_2_sha3")
+        cpu_feature.rdm -> flag(c"hw.optional.arm.FEAT_RDM")
+        cpu_feature.lse -> legacy_flag(c"hw.optional.arm.FEAT_LSE", c"hw.optional.armv8_1_atomics")
+        cpu_feature.sha2 -> flag(c"hw.optional.arm.FEAT_SHA256")
+        cpu_feature.sha512 -> legacy_flag(c"hw.optional.arm.FEAT_SHA512", c"hw.optional.armv8_2_sha512")
+        cpu_feature.sha1 -> flag(c"hw.optional.arm.FEAT_SHA1")
+        cpu_feature.aes -> legacy_flag(c"hw.optional.arm.FEAT_AES", c"hw.optional.aes")
+        cpu_feature.pmull -> flag(c"hw.optional.arm.FEAT_PMULL")
+        cpu_feature.specres -> flag(c"hw.optional.arm.FEAT_SPECRES")
+        cpu_feature.specres2 -> flag(c"hw.optional.arm.FEAT_SPECRES2")
+        cpu_feature.sb -> flag(c"hw.optional.arm.FEAT_SB")
+        cpu_feature.frintts -> flag(c"hw.optional.arm.FEAT_FRINTTS")
+        cpu_feature.pacimp -> legacy_flag(c"hw.optional.arm.FEAT_PACIMP", c"hw.optional.armv8_gpi")
+        cpu_feature.lrcpc -> flag(c"hw.optional.arm.FEAT_LRCPC")
+        cpu_feature.lrcpc2 -> flag(c"hw.optional.arm.FEAT_LRCPC2")
+        cpu_feature.fcma -> legacy_flag(c"hw.optional.arm.FEAT_FCMA", c"hw.optional.armv8_3_compnum")
+        cpu_feature.jscvt -> flag(c"hw.optional.arm.FEAT_JSCVT")
+        cpu_feature.pauth -> flag(c"hw.optional.arm.FEAT_PAuth")
+        cpu_feature.pauth2 -> flag(c"hw.optional.arm.FEAT_PAuth2")
+        cpu_feature.fpac -> flag(c"hw.optional.arm.FEAT_FPAC")
+        cpu_feature.fpaccombine -> flag(c"hw.optional.arm.FEAT_FPACCOMBINE")
+        cpu_feature.dpb -> flag(c"hw.optional.arm.FEAT_DPB")
+        cpu_feature.dpb2 -> flag(c"hw.optional.arm.FEAT_DPB2")
+        cpu_feature.bf16 -> flag(c"hw.optional.arm.FEAT_BF16")
+        cpu_feature.ebf16 -> flag(c"hw.optional.arm.FEAT_EBF16")
+        cpu_feature.i8mm -> flag(c"hw.optional.arm.FEAT_I8MM")
+        cpu_feature.wfxt -> flag(c"hw.optional.arm.FEAT_WFxT")
+        cpu_feature.rpres -> flag(c"hw.optional.arm.FEAT_RPRES")
+        cpu_feature.cssc -> flag(c"hw.optional.arm.FEAT_CSSC")
+        cpu_feature.hbc -> flag(c"hw.optional.arm.FEAT_HBC")
+        cpu_feature.ecv -> flag(c"hw.optional.arm.FEAT_ECV")
+        cpu_feature.afp -> flag(c"hw.optional.arm.FEAT_AFP")
+        cpu_feature.lse2 -> flag(c"hw.optional.arm.FEAT_LSE2")
+        cpu_feature.csv2 -> flag(c"hw.optional.arm.FEAT_CSV2")
+        cpu_feature.csv3 -> flag(c"hw.optional.arm.FEAT_CSV3")
+        cpu_feature.dit -> flag(c"hw.optional.arm.FEAT_DIT")
+        cpu_feature.neon -> legacy_flag(c"hw.optional.arm.AdvSIMD", c"hw.optional.neon")
+        cpu_feature.fp16_convert -> legacy_flag(c"hw.optional.arm.AdvSIMD_HPFPCvt", c"hw.optional.neon_hpfp")
+        cpu_feature.fp16, cpu_feature.fphp, cpu_feature.asimdhp -> legacy_flag(c"hw.optional.arm.FEAT_FP16", c"hw.optional.neon_fp16")
+        cpu_feature.ssbs -> flag(c"hw.optional.arm.FEAT_SSBS")
+        cpu_feature.bti -> flag(c"hw.optional.arm.FEAT_BTI")
+        cpu_feature.sme -> flag(c"hw.optional.arm.FEAT_SME")
+        cpu_feature.sme2 -> flag(c"hw.optional.arm.FEAT_SME2")
+        cpu_feature.sme_f32f32 -> flag(c"hw.optional.arm.SME_F32F32")
+        cpu_feature.sme_bi32i32 -> flag(c"hw.optional.arm.SME_BI32I32")
+        cpu_feature.sme_b16f32 -> flag(c"hw.optional.arm.SME_B16F32")
+        cpu_feature.sme_f16f32 -> flag(c"hw.optional.arm.SME_F16F32")
+        cpu_feature.sme_i8i32 -> flag(c"hw.optional.arm.SME_I8I32")
+        cpu_feature.sme_i16i32 -> flag(c"hw.optional.arm.SME_I16I32")
+        cpu_feature.sme_f64f64 -> flag(c"hw.optional.arm.FEAT_SME_F64F64")
+        cpu_feature.sme_i16i64 -> flag(c"hw.optional.arm.FEAT_SME_I16I64")
+        cpu_feature.fp_sync_exceptions -> flag(c"hw.optional.arm.FP_SyncExceptions")
+
+        cpu_feature.fp8 -> flag(c"hw.optional.arm.FEAT_FP8")
+        cpu_feature.pauth_lr -> flag(c"hw.optional.arm.FEAT_PAuth_LR")
+        cpu_feature.lut -> flag(c"hw.optional.arm.FEAT_LUT")
+        cpu_feature.faminmax -> flag(c"hw.optional.arm.FEAT_FAMINMAX")
+        cpu_feature.cpa -> flag(c"hw.optional.arm.FEAT_CPA")
+        cpu_feature.cpa2 -> flag(c"hw.optional.arm.FEAT_CPA2")
+        cpu_feature.sme2_1 -> flag(c"hw.optional.arm.FEAT_SME2p1")
+        cpu_feature.mte -> flag(c"hw.optional.arm.FEAT_MTE")
+        cpu_feature.mte2 -> flag(c"hw.optional.arm.FEAT_MTE2")
+        cpu_feature.mte3 -> flag(c"hw.optional.arm.FEAT_MTE3")
+        cpu_feature.mte4 -> flag(c"hw.optional.arm.FEAT_MTE4")
+        cpu_feature.mte_async -> flag(c"hw.optional.arm.FEAT_MTE_ASYNC")
+        cpu_feature.mte_store_only -> flag(c"hw.optional.arm.FEAT_MTE_STORE_ONLY")
+        cpu_feature.fpmr -> flag(c"hw.optional.arm.FEAT_FPMR")
+        cpu_feature.sme_f16f16 -> flag(c"hw.optional.arm.FEAT_SME_F16F16")
+        cpu_feature.sme_b16b16 -> flag(c"hw.optional.arm.FEAT_SME_B16B16")
+        cpu_feature.sme_lutv2 -> flag(c"hw.optional.arm.FEAT_SME_LUTv2")
+        cpu_feature.sme_f8f16 -> flag(c"hw.optional.arm.FEAT_SME_F8F16")
+        cpu_feature.sme_f8f32 -> flag(c"hw.optional.arm.FEAT_SME_F8F32")
+        cpu_feature.sve_b16b16 -> flag(c"hw.optional.arm.FEAT_SVE_B16B16")
+        cpu_feature.mte_canonical_tags -> flag(c"hw.optional.arm.FEAT_MTE_CANONICAL_TAGS")
+        cpu_feature.mte_no_address_tags -> flag(c"hw.optional.arm.FEAT_MTE_NO_ADDRESS_TAGS")
+        cpu_feature.ucnormal_mem -> flag(c"hw.optional.ucnormal_mem")
+        else -> null
+    }
+}
+#endif

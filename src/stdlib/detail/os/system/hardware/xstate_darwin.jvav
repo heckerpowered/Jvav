@@ -1,0 +1,11 @@
+#if target.darwin && target.x86_64
+namespace std.system.hardware.detail
+
+fun cpuid_available(): bool = true
+
+// Darwin can enable ZMM state lazily. Use the OS capability even before first use.
+fun enabled_xstate(): uint64 {
+    if (!hardware_flag(c"hw.optional.avx1_0")) return 0
+    return hardware_flag(c"hw.optional.avx512f") ? 0xe6 : 0x06
+}
+#endif

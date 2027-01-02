@@ -1,0 +1,594 @@
+#if target.desktop
+namespace std.detail.os.system.graphics
+
+import std.collections
+import std.memory
+import std.system.desktop
+import std.system.dynamic_library
+import std.system.graphics
+import std.text.encoding
+
+// The optional loader is the only dependency. No window, queue, logical device
+// or device extension is created or enabled when taking a snapshot.
+using vk_get_address = extern "system" (void*, view char*) -> void*
+using vk_version = extern "system" (uint32*) -> int
+using vk_create = extern "system" (void*, void*, void**) -> int
+using vk_destroy = extern "system" (void*, void*) -> void
+using vk_instance_extensions = extern "system" (view char*, uint32*, void*) -> int
+using vk_device_extensions = extern "system" (void*, view char*, uint32*, void*) -> int
+using vk_devices = extern "system" (void*, uint32*, void*) -> int
+using vk_get_info = extern "system" (void*, void*) -> void
+using vk_get_queues = extern "system" (void*, uint32*, void*) -> void
+
+class vk_loader(val symbol: library_symbol) {
+    fun address(instance: void*, name: view char*): void* {
+        unsafe {
+            val address = this.symbol.address()
+            val get = *(&address as view void* as view vk_get_address*)
+            return get(instance, name)
+        }
+    }
+
+    unsafe fun bind<T>(instance: void*, name: view char*): T {
+        constexpr { assert(sizeof(T) == sizeof(uintptr)) }
+        unsafe {
+            var p = this.address(instance, name)
+            if (p == null) throw desktop_error.unavailable
+            return *(&p as void* as T*)
+        }
+    }
+
+    fun version(): uint32 {
+        unsafe {
+            val address = this.address(null, c"vkEnumerateInstanceVersion")
+            if (address == null) return 0x400000
+            val read = *(&address as view void* as view vk_version*)
+            var version: uint32 = 0
+            if (read(&version) != 0) throw desktop_error.query_failed
+            // Never ask a loader for a core version newer than this registry.
+            return version > 0x404000 ? 0x404000 : version
+        }
+    }
+}
+
+class vk_session(val loader: vk_loader, val handle: void*, val api: uint32, val khr_properties: bool, private val release: vk_destroy) {
+    ~vk_session() {
+        val destroy = this.release
+        unsafe { destroy(this.handle, null) }
+    }
+
+    unsafe fun bind<T>(name: view char*): T = unsafe this.loader.bind<T>(this.handle, name)
+}
+
+private unsafe fun vk_text(start: byte*): string {
+    unsafe {
+        var n: usize = 0
+        while (n < 256 && start[n] != 0) n += 1
+        if (n == 256) throw desktop_error.query_failed
+        return decode_utf8(span<view byte>(start, n))
+    }
+}
+
+// VkExtensionProperties is char[256] followed by specVersion. Retry from the
+// count if a layer or device appeared between calls. Do not publish partial data.
+private fun instance_extensions(loader: vk_loader): hash_set<string> {
+    val result = hash_set<string>()
+    unsafe {
+        val list = loader.bind<vk_instance_extensions>(null, c"vkEnumerateInstanceExtensionProperties")
+        for (var attempt = 0; attempt < 4; attempt += 1) {
+            var count: uint32 = 0
+            val status = list(null, &count, null)
+            if (status == 5) continue
+            if (status != 0) throw desktop_error.query_failed
+            if (count == 0) return result
+            val capacity = count as usize
+            val data = uint32[](capacity * 65)
+            val words = span<uint32>(data)
+            val filled = list(null, &count, words.data as void*)
+            if (filled == 5) continue
+            if (filled != 0 || count as usize > capacity) throw desktop_error.query_failed
+            for (var i: usize = 0; i < count as usize; i += 1)
+                discard result.insert(vk_text((words.data + i * 65) as void* as byte*))
+            return result
+        }
+    }
+    throw desktop_error.query_failed
+}
+
+private fun open_vulkan(): vk_session {
+    val library = (try? dynamic_library.open(vulkan_loader_name())) ?: throw desktop_error.unavailable
+    val symbol = (try? library.symbol("vkGetInstanceProcAddr")) ?: throw desktop_error.unavailable
+    val release = (try? library.symbol("vkDestroyInstance")) ?: throw desktop_error.unavailable
+    val loader = vk_loader(symbol)
+    val version = loader.version()
+    val available = instance_extensions(loader)
+    val portability = available.contains("VK_KHR_portability_enumeration")
+    val properties = version < 0x401000 && available.contains("VK_KHR_get_physical_device_properties2")
+
+    // On the supported 64-bit desktop ABIs the last two VkApplicationInfo
+    // fields share one word. VkInstanceCreateInfo has eight aligned words.
+    var application: uint64[6] = {}
+    var create_info: uint64[8] = {}
+    var names: uintptr[2] = {}
+    var count: usize = 0
+    unsafe {
+        application[5] = (version as uint64) << 32
+        create_info[0] = 1
+        create_info[3] = &application[0] as uintptr as uint64
+        if (portability) {
+            create_info[2] = 1
+            val extension: view char* = c"VK_KHR_portability_enumeration"
+            names[count] = extension as uintptr
+            count += 1
+        }
+        if (properties) {
+            val extension: view char* = c"VK_KHR_get_physical_device_properties2"
+            names[count] = extension as uintptr
+            count += 1
+        }
+        if (count != 0) {
+            create_info[6] = count as uint64
+            create_info[7] = &names[0] as uintptr as uint64
+        }
+        val address = release.address()
+        val destroy = *(&address as view void* as view vk_destroy*)
+        val create = loader.bind<vk_create>(null, c"vkCreateInstance")
+        var instance: void* = null
+        val status = create(&create_info[0] as void*, null, &instance)
+        if (status == -9) throw desktop_error.unavailable
+        if (status != 0 || instance == null) throw desktop_error.query_failed
+        return vk_session(loader, instance, version, properties, destroy)
+    }
+}
+
+private fun device_extensions(session: vk_session, device: void*, report: mut gpu_report) {
+    unsafe {
+        val list = session.bind<vk_device_extensions>(c"vkEnumerateDeviceExtensionProperties")
+        for (var attempt = 0; attempt < 4; attempt += 1) {
+            var count: uint32 = 0
+            val status = list(device, null, &count, null)
+            if (status == 5) continue
+            if (status != 0) throw desktop_error.query_failed
+            if (count == 0) return
+            val capacity = count as usize
+            val data = uint32[](capacity * 65)
+            val words = span<uint32>(data)
+            val filled = list(device, null, &count, words.data as void*)
+            if (filled == 5) continue
+            if (filled != 0 || count as usize > capacity) throw desktop_error.query_failed
+            for (var i: usize = 0; i < count as usize; i += 1) {
+                val name = vk_text((words.data + i * 65) as void* as byte*)
+                report.add_extension(name, words[i * 65 + 64])
+            }
+            return
+        }
+    }
+    throw desktop_error.query_failed
+}
+
+unsafe fun attach_vulkan_features(data: uint64*, offset: usize, tag: uint32) {
+    unsafe {
+        data[offset] = tag as uint64
+        data[offset + 1] = data[1]
+        data[1] = (data + offset) as uintptr as uint64
+    }
+}
+
+private fun vulkan_memory(session: vk_session, device: void*, report: mut gpu_report) {
+    // VkPhysicalDeviceMemoryProperties2 contains 32 type slots and 16 heap
+    // slots. The optional budget output follows the complete fixed-size array.
+    var data: uint64[101] = {}
+    val budget = (session.api >= 0x401000 || session.khr_properties) && report.advertised("VK_EXT_memory_budget")
+    unsafe {
+        if (budget) {
+            val query = session.khr_properties ? session.bind<vk_get_info>(c"vkGetPhysicalDeviceMemoryProperties2KHR") : session.bind<vk_get_info>(c"vkGetPhysicalDeviceMemoryProperties2")
+            data[0] = 1000059006
+            attach_vulkan_features(&data[0], 67, 1000237000)
+            query(device, &data[0] as void*)
+        } else {
+            val query = session.bind<vk_get_info>(c"vkGetPhysicalDeviceMemoryProperties")
+            query(device, &data[2] as void*)
+        }
+        val wide = &data[2]
+        val words = wide as void* as uint32*
+        val types = words[0]
+        val heaps = words[65]
+        if (types > 32 || heaps > 16) throw desktop_error.query_failed
+        report.add_limit("memoryTypeCount", types as uint64)
+        report.add_limit("memoryHeapCount", heaps as uint64)
+        for (var i: usize = 0; i < heaps as usize; i += 1) {
+            var allowance: uint64? = null
+            var usage: uint64? = null
+            if (budget) {
+                allowance = wide[67 + i]
+                usage = wide[83 + i]
+            }
+            val heap = vulkan_memory_heap(i as uint32, wide[33 + 2 * i], words[68 + 4 * i], allowance, usage)
+            report.heaps.push_back(heap)
+            report.record(gpu_feature.vk_memory_heap_device_local, heap.device_local)
+            report.record(gpu_feature.vk_memory_heap_multi_instance, heap.multi_instance)
+            report.record(gpu_feature.vk_memory_heap_tile_memory_qcom, heap.tile_memory_qcom)
+        }
+        for (var i: usize = 0; i < types as usize; i += 1) {
+            val item = vulkan_memory_type(i as uint32, words[2 + 2 * i], words[1 + 2 * i])
+            if (item.heap_index >= heaps) throw desktop_error.query_failed
+            report.types.push_back(item)
+            report.record(gpu_feature.vk_memory_property_device_local, item.device_local)
+            report.record(gpu_feature.vk_memory_property_host_visible, item.host_visible)
+            report.record(gpu_feature.vk_memory_property_host_coherent, item.host_coherent)
+            report.record(gpu_feature.vk_memory_property_host_cached, item.host_cached)
+            report.record(gpu_feature.vk_memory_property_lazily_allocated, item.lazily_allocated)
+            report.record(gpu_feature.vk_memory_property_protected, item.protected_memory)
+            report.record(gpu_feature.vk_memory_property_device_coherent_amd, item.device_coherent_amd)
+            report.record(gpu_feature.vk_memory_property_device_uncached_amd, item.device_uncached_amd)
+            report.record(gpu_feature.vk_memory_property_rdma_capable_nv, item.rdma_capable_nv)
+        }
+    }
+}
+
+// Keep the array of VkQueueFamilyProperties2 contiguous. The pNext records
+// for each family live after it in separate 27-word slices of the same buffer.
+private unsafe fun prepare_queue_family(report: gpu_report, api: uint32, head: uint64*, offset: usize) {
+    unsafe {
+        head[0] = 1000059005
+        head[1] = 0
+        if (report.advertised("VK_KHR_video_queue")) {
+            attach_vulkan_features(head, offset, 1000023012)
+            attach_vulkan_features(head, offset + 3, 1000023016)
+        }
+        if (api >= 0x404000 || report.advertised("VK_KHR_global_priority") || report.advertised("VK_EXT_global_priority_query"))
+            attach_vulkan_features(head, offset + 6, 1000388001)
+        if (report.advertised("VK_KHR_maintenance9")) attach_vulkan_features(head, offset + 17, 1000584002)
+        if (report.advertised("VK_KHR_maintenance11")) attach_vulkan_features(head, offset + 20, 1000657001)
+        if (report.advertised("VK_NV_device_diagnostic_checkpoints")) {
+            val wide = api >= 0x403000 || report.advertised("VK_KHR_synchronization2")
+            attach_vulkan_features(head, offset + 24, wide ? 1000314008 as uint32 : 1000206001 as uint32)
+        }
+    }
+}
+
+private unsafe fun queue_priorities(words: uint32*): vulkan_queue_priorities {
+    var low = false
+    var medium = false
+    var high = false
+    var realtime = false
+    unsafe {
+        if (words[0] > 16) throw desktop_error.query_failed
+        for (var i: usize = 0; i < words[0] as usize; i += 1) {
+            val priority = words[1 + i]
+            if (priority == 128) low = true
+            else if (priority == 256) medium = true
+            else if (priority == 512) high = true
+            else if (priority == 1024) realtime = true
+        }
+    }
+    return vulkan_queue_priorities(low, medium, high, realtime)
+}
+
+private unsafe fun read_queue_family(index: uint32, words: uint32*, extra: uint64*): vulkan_queue_family {
+    var codecs: uint32? = null
+    var status: bool? = null
+    var priorities: vulkan_queue_priorities? = null
+    var destinations: uint32? = null
+    var optimal: vulkan_extent? = null
+    var mask: uint64? = null
+    unsafe {
+        if (extra != null) {
+            val fields = extra as void* as uint32*
+            if (extra[0] != 0) codecs = fields[4]
+            if (extra[3] != 0) status = fields[10] != 0
+            if (extra[6] != 0) priorities = queue_priorities(fields + 16)
+            if (extra[17] != 0) destinations = fields[38]
+            if (extra[20] != 0) optimal = vulkan_extent(fields[44], fields[45], fields[46])
+            if (extra[24] == 1000314008) mask = extra[26]
+            else if (extra[24] == 1000206001) mask = fields[52] as uint64
+        }
+        val minimum = vulkan_extent(words[3], words[4], words[5])
+        return vulkan_queue_family(index, words[1], words[0], words[2], minimum, codecs, status, priorities, destinations, optimal, mask)
+    }
+}
+
+private fun record_queue(report: mut gpu_report, family: vulkan_queue_family) {
+    report.queues.push_back(family)
+    report.record(gpu_feature.vk_queue_graphics, family.graphics)
+    report.record(gpu_feature.vk_queue_compute, family.compute)
+    report.record(gpu_feature.vk_queue_transfer, family.transfer)
+    report.record(gpu_feature.vk_queue_sparse_binding, family.sparse_binding)
+    report.record(gpu_feature.vk_queue_protected, family.protected_queue)
+    report.record(gpu_feature.vk_queue_video_decode, family.video_decode)
+    report.record(gpu_feature.vk_queue_video_encode, family.video_encode)
+    report.record(gpu_feature.vk_queue_optical_flow, family.optical_flow_nv)
+    report.record(gpu_feature.vk_queue_data_graph, family.data_graph_arm)
+    if (val bits = family.video_codec_operations) {
+        report.record(gpu_feature.vk_queue_video_decode_h264, (bits & 1) != 0)
+        report.record(gpu_feature.vk_queue_video_decode_h265, (bits & 2) != 0)
+        report.record(gpu_feature.vk_queue_video_decode_av1, (bits & 4) != 0)
+        report.record(gpu_feature.vk_queue_video_decode_vp9, (bits & 8) != 0)
+        report.record(gpu_feature.vk_queue_video_encode_h264, (bits & 0x10000) != 0)
+        report.record(gpu_feature.vk_queue_video_encode_h265, (bits & 0x20000) != 0)
+        report.record(gpu_feature.vk_queue_video_encode_av1, (bits & 0x40000) != 0)
+    }
+    if (val status = family.query_result_status_support) report.record(gpu_feature.vk_queue_query_result_status, status)
+    if (val priorities = family.global_priorities) {
+        report.record(gpu_feature.vk_queue_global_priority_low, priorities.low)
+        report.record(gpu_feature.vk_queue_global_priority_medium, priorities.medium)
+        report.record(gpu_feature.vk_queue_global_priority_high, priorities.high)
+        report.record(gpu_feature.vk_queue_global_priority_realtime, priorities.realtime)
+    }
+}
+
+private fun vulkan_queues(session: vk_session, device: void*, report: mut gpu_report, api: uint32) {
+    unsafe {
+        val extended = session.api >= 0x401000 || session.khr_properties
+        var query = session.bind<vk_get_queues>(c"vkGetPhysicalDeviceQueueFamilyProperties")
+        if (extended) query = session.khr_properties ? session.bind<vk_get_queues>(c"vkGetPhysicalDeviceQueueFamilyProperties2KHR") : session.bind<vk_get_queues>(c"vkGetPhysicalDeviceQueueFamilyProperties2")
+        var count: uint32 = 0
+        query(device, &count, null)
+        if (count == 0) throw desktop_error.query_failed
+        val capacity = count as usize
+        val data = uint64[](capacity * (extended ? 32 as usize : 3 as usize))
+        val storage = span<uint64>(data)
+        val base = storage.data
+        if (extended) {
+            for (var i: usize = 0; i < capacity; i += 1) prepare_queue_family(report, api, base + i * 5, capacity * 5 + i * 22)
+        }
+        query(device, &count, base as void*)
+        if (count as usize != capacity) throw desktop_error.query_failed
+        var flags: uint32 = 0
+        var total: uint64 = 0
+        for (var i: usize = 0; i < capacity; i += 1) {
+            var fields = base + i * 3
+            var extra: uint64* = null
+            if (extended) {
+                fields = base + i * 5 + 2
+                extra = base + capacity * 5 + i * 27
+            }
+            val family = read_queue_family(i as uint32, fields as void* as uint32*, extra)
+            flags = flags | family.queue_flags
+            total += family.queue_count as uint64
+            record_queue(report, family)
+        }
+        report.add_limit("queueFamilyCount", count as uint64)
+        report.add_limit("queueCount", total)
+        report.add_limit("queueFlags", flags as uint64)
+        report.record(gpu_feature.graphics_pipeline, (flags & 1) != 0)
+        report.record(gpu_feature.indirect_draw, (flags & 1) != 0)
+        report.record(gpu_feature.compute_shader, (flags & 2) != 0)
+    }
+}
+
+using vk_get_format = extern "system" (void*, int, void*) -> void
+
+struct vulkan_format_reader(val device: void*, val query: vk_get_format, val wide: bool, val explicit_transfer: bool) {
+    fun read(report: mut gpu_report, id: uint32, name: string) {
+        val load = this.query
+        var linear: uint64 = 0
+        var optimal: uint64 = 0
+        var buffer: uint64 = 0
+        unsafe {
+            if (this.wide) {
+                // VkFormatProperties2 followed by its VkFormatProperties3 output.
+                var data: uint64[9] = {}
+                data[0] = 1000059002
+                data[1] = &data[4] as uintptr as uint64
+                data[4] = 1000360000
+                load(this.device, id as int, &data[0] as void*)
+                linear = data[6]
+                optimal = data[7]
+                buffer = data[8]
+            } else {
+                var data: uint32[3] = {}
+                load(this.device, id as int, &data[0] as void*)
+                linear = data[0] as uint64
+                optimal = data[1] as uint64
+                buffer = data[2] as uint64
+            }
+        }
+        if ((linear | optimal | buffer) == 0) return
+        val item = gpu_format_report(graphics_backend.vulkan, name, id, linear, optimal, buffer)
+        record_vulkan_format_bits(item, optimal, linear, buffer, this.wide, this.explicit_transfer)
+        report.add_format(item)
+    }
+}
+
+private fun vulkan_formats(session: vk_session, device: void*, report: mut gpu_report, api: uint32) {
+    val wide = (session.api >= 0x401000 || session.khr_properties) && (api >= 0x403000 || report.advertised("VK_KHR_format_feature_flags2"))
+    val transfer = api >= 0x401000 || report.advertised("VK_KHR_maintenance1")
+    unsafe {
+        var query = session.bind<vk_get_format>(c"vkGetPhysicalDeviceFormatProperties")
+        if (wide) query = session.khr_properties ? session.bind<vk_get_format>(c"vkGetPhysicalDeviceFormatProperties2KHR") : session.bind<vk_get_format>(c"vkGetPhysicalDeviceFormatProperties2")
+        collect_vulkan_formats(report, api, vulkan_format_reader(device, query, wide, transfer))
+    }
+}
+
+private fun vulkan_resources(session: vk_session, device: void*, report: mut gpu_report) {
+    if (val samples = report.limit("framebufferColorSampleCounts")) {
+        report.record(gpu_feature.msaa_2x, (samples & 2) != 0)
+        report.record(gpu_feature.msaa_4x, (samples & 4) != 0)
+        report.record(gpu_feature.msaa_8x, (samples & 8) != 0)
+        report.record(gpu_feature.msaa_16x, (samples & 16) != 0)
+        report.record(gpu_feature.msaa_32x, (samples & 32) != 0)
+        report.record(gpu_feature.msaa_64x, (samples & 64) != 0)
+    }
+    if (val ops = report.limit("subgroupSupportedOperations")) {
+        report.record(gpu_feature.subgroup_operations, ops != 0)
+        report.record(gpu_feature.vk_subgroup_op_basic, (ops & 1) != 0)
+        report.record(gpu_feature.vk_subgroup_op_vote, (ops & 2) != 0)
+        report.record(gpu_feature.vk_subgroup_op_arithmetic, (ops & 4) != 0)
+        report.record(gpu_feature.vk_subgroup_op_ballot, (ops & 8) != 0)
+        report.record(gpu_feature.vk_subgroup_op_shuffle, (ops & 16) != 0)
+        report.record(gpu_feature.vk_subgroup_op_shuffle_relative, (ops & 32) != 0)
+        report.record(gpu_feature.vk_subgroup_op_clustered, (ops & 64) != 0)
+        report.record(gpu_feature.vk_subgroup_op_quad, (ops & 128) != 0)
+        report.record(gpu_feature.vk_subgroup_op_partitioned, (ops & 256) != 0)
+        report.record(gpu_feature.vk_subgroup_op_rotate, (ops & 512) != 0)
+        report.record(gpu_feature.vk_subgroup_op_rotate_clustered, (ops & 1024) != 0)
+    }
+    // R32_UINT, optimal tiling, STORAGE_IMAGE_ATOMIC.
+    unsafe {
+        val query = session.bind<vk_get_format>(c"vkGetPhysicalDeviceFormatProperties")
+        var data: uint32[3] = {}
+        query(device, 98, &data[0] as void*)
+        report.record(gpu_feature.texture_atomics, (data[1] & 4) != 0)
+    }
+}
+
+private fun vulkan_common(report: mut gpu_report, api: uint32) {
+    // Before Vulkan 1.2 a few features were represented only by extension names.
+    if (api < 0x402000) {
+        report.record(gpu_feature.vk_draw_indirect_count, report.advertised("VK_KHR_draw_indirect_count") || report.advertised("VK_AMD_draw_indirect_count"))
+        report.record(gpu_feature.vk_sampler_mirror_clamp_to_edge, report.advertised("VK_KHR_sampler_mirror_clamp_to_edge"))
+        report.record(gpu_feature.vk_sampler_filter_minmax, report.advertised("VK_EXT_sampler_filter_minmax"))
+        report.record(gpu_feature.vk_descriptor_indexing, report.advertised("VK_EXT_descriptor_indexing"))
+        report.record(gpu_feature.vk_shader_output_viewport_index, report.advertised("VK_EXT_shader_viewport_index_layer"))
+        report.record(gpu_feature.vk_shader_output_layer, report.advertised("VK_EXT_shader_viewport_index_layer"))
+    }
+    report.copy_feature(gpu_feature.geometry_shader, gpu_feature.vk_geometry_shader)
+    report.copy_feature(gpu_feature.tessellation, gpu_feature.vk_tessellation_shader)
+    report.copy_feature(gpu_feature.mesh_shader, gpu_feature.vk_mesh_shader_ext)
+    report.copy_feature(gpu_feature.mesh_shader, gpu_feature.vk_mesh_shader_nv)
+    report.copy_feature(gpu_feature.task_shader, gpu_feature.vk_task_shader_ext)
+    report.copy_feature(gpu_feature.task_shader, gpu_feature.vk_task_shader_nv)
+    report.copy_feature(gpu_feature.ray_tracing, gpu_feature.vk_ray_tracing_pipeline)
+    report.copy_feature(gpu_feature.ray_tracing, gpu_feature.vk_ray_query)
+    report.copy_feature(gpu_feature.ray_tracing, gpu_feature.vk_nv_ray_tracing)
+    report.copy_feature(gpu_feature.ray_query, gpu_feature.vk_ray_query)
+    report.copy_feature(gpu_feature.ray_tracing_pipeline, gpu_feature.vk_ray_tracing_pipeline)
+    report.copy_feature(gpu_feature.ray_tracing_pipeline, gpu_feature.vk_nv_ray_tracing)
+    report.copy_feature(gpu_feature.acceleration_structure, gpu_feature.vk_acceleration_structure)
+    report.copy_feature(gpu_feature.acceleration_structure, gpu_feature.vk_nv_ray_tracing)
+    report.copy_feature(gpu_feature.ray_tracing_motion_blur, gpu_feature.vk_ray_tracing_motion_blur)
+    report.copy_feature(gpu_feature.variable_rate_shading, gpu_feature.vk_pipeline_fragment_shading_rate)
+    report.copy_feature(gpu_feature.variable_rate_shading, gpu_feature.vk_primitive_fragment_shading_rate)
+    report.copy_feature(gpu_feature.variable_rate_shading, gpu_feature.vk_attachment_fragment_shading_rate)
+    report.copy_feature(gpu_feature.variable_rate_shading, gpu_feature.vk_shading_rate_image)
+    report.copy_feature(gpu_feature.fragment_shader_interlock, gpu_feature.vk_fragment_shader_sample_interlock)
+    report.copy_feature(gpu_feature.fragment_shader_interlock, gpu_feature.vk_fragment_shader_pixel_interlock)
+    report.copy_feature(gpu_feature.fragment_shader_interlock, gpu_feature.vk_fragment_shader_shading_rate_interlock)
+    report.copy_feature(gpu_feature.fragment_shader_barycentric, gpu_feature.vk_fragment_shader_barycentric)
+    report.copy_feature(gpu_feature.conservative_rasterization, gpu_feature.vk_ext_conservative_rasterization)
+    report.copy_feature(gpu_feature.programmable_sample_positions, gpu_feature.vk_ext_sample_locations)
+    report.copy_feature(gpu_feature.multiview, gpu_feature.vk_multiview)
+    report.copy_feature(gpu_feature.sparse_resources, gpu_feature.vk_sparse_binding)
+    report.copy_feature(gpu_feature.sparse_textures, gpu_feature.vk_sparse_residency_image2_d)
+    report.copy_feature(gpu_feature.sparse_textures, gpu_feature.vk_sparse_residency_image3_d)
+    report.copy_feature(gpu_feature.indirect_draw_count, gpu_feature.vk_draw_indirect_count)
+    report.copy_feature(gpu_feature.sampler_anisotropy, gpu_feature.vk_sampler_anisotropy)
+    report.copy_feature(gpu_feature.texture_compression_bc, gpu_feature.vk_texture_compression_bc)
+    report.copy_feature(gpu_feature.texture_compression_etc2, gpu_feature.vk_texture_compression_etc2)
+    report.copy_feature(gpu_feature.texture_compression_astc, gpu_feature.vk_texture_compression_astc_ldr)
+    report.copy_feature(gpu_feature.texture_compression_astc, gpu_feature.vk_texture_compression_astc_hdr)
+    report.copy_feature(gpu_feature.shader_float16, gpu_feature.vk_shader_float16)
+    report.copy_feature(gpu_feature.shader_float64, gpu_feature.vk_shader_float64)
+    report.copy_feature(gpu_feature.shader_int8, gpu_feature.vk_shader_int8)
+    report.copy_feature(gpu_feature.shader_int16, gpu_feature.vk_shader_int16)
+    report.copy_feature(gpu_feature.shader_int64, gpu_feature.vk_shader_int64)
+    report.copy_feature(gpu_feature.subgroup_matrix, gpu_feature.vk_cooperative_matrix_khr)
+    report.copy_feature(gpu_feature.subgroup_matrix, gpu_feature.vk_cooperative_matrix_nv)
+    report.copy_feature(gpu_feature.buffer_int64_atomics, gpu_feature.vk_shader_buffer_int64_atomics)
+    report.copy_feature(gpu_feature.depth_bounds, gpu_feature.vk_depth_bounds)
+    report.copy_feature(gpu_feature.depth_clamp, gpu_feature.vk_depth_clamp)
+    report.copy_feature(gpu_feature.dual_source_blend, gpu_feature.vk_dual_src_blend)
+    report.copy_feature(gpu_feature.independent_blend, gpu_feature.vk_independent_blend)
+    report.copy_feature(gpu_feature.logic_op, gpu_feature.vk_logic_op)
+}
+
+// A Linux DRM identity can have both primary and render nodes. A matching
+// PCI address is a fallback only if the driver published no comparable node.
+struct drm_identity(val major: uint64, val minor: uint64)
+struct vulkan_target(val primary: drm_identity?, val render: drm_identity?, val pci: uint64?) {
+    fun matches(report: gpu_report): bool {
+        if (this.primary != null && (report.support(gpu_feature.vk_property_has_primary) ?: false)) {
+            val major = report.limit("primaryMajor") ?: return false
+            val minor = report.limit("primaryMinor") ?: return false
+            return major == this.primary!!.major && minor == this.primary!!.minor
+        }
+        if (this.render != null && (report.support(gpu_feature.vk_property_has_render) ?: false)) {
+            val major = report.limit("renderMajor") ?: return false
+            val minor = report.limit("renderMinor") ?: return false
+            return major == this.render!!.major && minor == this.render!!.minor
+        }
+        val expected = this.pci ?: return false
+        val domain = report.limit("pciDomain") ?: return false
+        val bus = report.limit("pciBus") ?: return false
+        val slot = report.limit("pciDevice") ?: return false
+        val function_number = report.limit("pciFunction") ?: return false
+        return expected == ((domain << 24) | (bus << 16) | (slot << 8) | function_number)
+    }
+}
+
+private fun describe_vulkan(session: vk_session, device: void*, wanted: vulkan_target?, include_formats: bool): gpu_report? {
+    unsafe {
+        val properties = session.bind<vk_get_info>(c"vkGetPhysicalDeviceProperties")
+        var data: uint64[128] = {}
+        properties(device, &data[0] as void*)
+        val words = &data[0] as void* as uint32*
+        val api = words[0] < session.api ? words[0] : session.api
+        val name = vk_text(&words[5] as void* as byte*)
+        val report = gpu_report(graphics_backend.vulkan, name, words[2], words[3], words[0], words[1], include_formats)
+        report.add_limit("deviceType", words[4] as uint64)
+        device_extensions(session, device, report)
+        if (session.api >= 0x401000 || session.khr_properties) {
+            val get_properties = session.khr_properties ? session.bind<vk_get_info>(c"vkGetPhysicalDeviceProperties2KHR") : session.bind<vk_get_info>(c"vkGetPhysicalDeviceProperties2")
+            query_vulkan_properties(report, api, device, get_properties)
+        }
+        if (wanted != null && !wanted!!.matches(report)) return null
+        record_vulkan_limits(report, &data[0])
+        record_vulkan_property_masks(report)
+        record_vulkan_extensions(report)
+        if (session.api >= 0x401000 || session.khr_properties) {
+            val features = session.khr_properties ? session.bind<vk_get_info>(c"vkGetPhysicalDeviceFeatures2KHR") : session.bind<vk_get_info>(c"vkGetPhysicalDeviceFeatures2")
+            query_vulkan_features(report, api, device, features)
+        } else {
+            val features = session.bind<vk_get_info>(c"vkGetPhysicalDeviceFeatures")
+            var flags: uint32[55] = {}
+            features(device, &flags[0] as void*)
+            record_vulkan_core(report, &flags[0])
+        }
+        vulkan_memory(session, device, report)
+        vulkan_queues(session, device, report, api)
+        vulkan_resources(session, device, report)
+        vulkan_common(report, api)
+        if (include_formats) vulkan_formats(session, device, report, api)
+        return report
+    }
+}
+
+private fun vulkan_reports(wanted: vulkan_target?, include_formats: bool): vector<gpu_report> {
+    val session = open_vulkan()
+    val result = vector<gpu_report>()
+    unsafe {
+        val list = session.bind<vk_devices>(c"vkEnumeratePhysicalDevices")
+        for (var attempt = 0; attempt < 4; attempt += 1) {
+            var count: uint32 = 0
+            val status = list(session.handle, &count, null)
+            if (status == 5) continue
+            if (status != 0) throw desktop_error.query_failed
+            if (count == 0) return result
+            val capacity = count as usize
+            val storage = uintptr[](capacity)
+            val handles = span<uintptr>(storage)
+            val filled = list(session.handle, &count, handles.data as void*)
+            if (filled == 5) continue
+            if (filled != 0 || count as usize > capacity) throw desktop_error.query_failed
+            for (var i: usize = 0; i < count as usize; i += 1) {
+                if (val report = describe_vulkan(session, handles[i] as void*, wanted, include_formats)) result.push_back(report)
+            }
+            return result
+        }
+    }
+    throw desktop_error.query_failed
+}
+
+fun vulkan_adapter(wanted: vulkan_target, include_formats: bool): gpu_report {
+    val reports = vulkan_reports(wanted, include_formats)
+    if (reports.size() != 1) throw desktop_error.unavailable
+    return reports[0]
+}
+
+fun vulkan_devices_snapshot(include_formats: bool): vector<gpu_capabilities> {
+    val devices = vector<gpu_capabilities>()
+    for (report in vulkan_reports(null, include_formats)) devices.push_back(gpu_capabilities(report))
+    return devices
+}
+#endif

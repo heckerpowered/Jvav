@@ -1,8 +1,8 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.system.clipboard
 
 import std.system.desktop
-import std.system.clipboard.detail
+import std.detail.os.system.clipboard
 
 /** Use on the UI thread. Reading returns null when there is no plain text.
  * Replacing the clipboard may clear its old contents even if publication fails.
@@ -18,9 +18,10 @@ struct clipboard {
 
     static fun read_text(): string? = read_clipboard()
     static fun write_text(text: string_view) {
-        for (var i: usize = 0; i < text.size(); i += 1) if (text[i] == 0) throw desktop_error.invalid_argument
+        for (var i: usize = 0; i < text.size(); i += 1) if (text[i] == '\0') throw desktop_error.invalid_argument
         write_clipboard(text)
     }
 }
 
 constexpr val clipboard = clipboard()
+#endif

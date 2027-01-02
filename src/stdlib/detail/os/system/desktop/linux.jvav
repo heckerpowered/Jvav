@@ -1,0 +1,190 @@
+#if target.linux
+namespace std.detail.os.system.desktop
+
+import std.system.desktop
+import std.detail.os.system.proc
+import std.io.filesystem
+import std.collections
+import std.text
+import std.text.encoding
+import std.time
+import std.memory.buffer
+import std.system.posix.dlfcn
+import std.system.posix.fcntl
+import std.system.posix.unistd
+
+constexpr val continuous_clock = 7
+constexpr val awake_clock = 1
+
+fun screens(): vector<display> {
+    val result = vector<display>()
+    try {
+        for (item in x_screens()) result.push_back(item.screen)
+        if (!result.empty()) return result
+    } catch (desktop_error.unavailable) {}
+    val root = "/sys/class/drm"
+    if (!directory.exists(root)) throw desktop_error.unavailable
+    for (entry in directory.enumerate(root)) {
+        val path = entry.location.text
+        if (record(path + "/status") != "connected") continue
+        val modes = record(path + "/modes")
+        val separator = modes.find("x")
+        var preferred: resolution? = null
+        if (separator < modes.size()) {
+            val width = digits(modes)
+            val height = digits(modes.slice(separator + 1, modes.size()))
+            if (width > 0 && height > 0) preferred = resolution(width as uint32, height as uint32)
+        }
+        result.push_back(display(entry.name, null, null, preferred, null))
+    }
+    return result
+}
+
+fun native_modes(screen: display): vector<display_mode> {
+    try {
+        for (item in x_screens(true)) if (item.screen.id == screen.id) return item.modes
+    } catch (desktop_error.unavailable) {}
+    val root = "/sys/class/drm"
+    if (!directory.exists(root)) throw desktop_error.unavailable
+    for (entry in directory.enumerate(root)) {
+        if (entry.name != screen.id) continue
+        val modes = vector<display_mode>()
+        for (text in record(entry.location.text + "/modes").split("\n")) {
+            val x = text.find("x")
+            if (x == text.size()) continue
+            val width = digits(text)
+            val height = digits(text.slice(x + 1, text.size()))
+            if (width == 0 || height == 0) continue
+            modes.push_back(display_mode(resolution(width as uint32, height as uint32), null))
+        }
+        return modes
+    }
+    throw desktop_error.unavailable
+}
+
+private fun battery_count(path: string, name: string): uint64? {
+    val value = record(path + "/" + name)
+    if (value.empty()) return null
+    for (var i: usize = 0; i < value.size(); i += 1) if (value[i] < '0' || value[i] > '9') return null
+    return digits(value)
+}
+
+private fun signed_reading(path: string, name: string): int64? {
+    val value = record(path + "/" + name)
+    val negative = value.starts_with("-")
+    val offset: usize = negative ? 1 : 0
+    if (value.size() <= offset) return null
+    for (var i = offset; i < value.size(); i += 1) if (value[i] < '0' || value[i] > '9') return null
+    val n = digits(value.slice(offset, value.size()))
+    if (n > int64.max_value as uint64) return null
+    return negative ? -(n as int64) : n as int64
+}
+
+private fun battery_text(path: string, name: string): string? {
+    val value = record(path + "/" + name)
+    if (value.empty()) return null
+    return value
+}
+
+private fun battery_time(path: string, name: string): duration? {
+    var value = battery_count(path, name + "_now")
+    if (value == null) value = battery_count(path, name + "_avg")
+    if (value == null || value!! > 9223372036) return null
+    return seconds(value!! as int64)
+}
+
+private fun read_battery(path: string, name: string): battery_info {
+    val energy = battery_count(path, "energy_now")
+    val full_energy = battery_count(path, "energy_full")
+    val charge = battery_count(path, "charge_now")
+    val full_charge = battery_count(path, "charge_full")
+    val capacity = battery_count(path, "capacity")
+    var percent: int? = null
+    if (capacity != null && capacity!! <= 100) percent = capacity!! as int
+    if (percent == null) percent = battery_percentage(energy, full_energy)
+    if (percent == null) percent = battery_percentage(charge, full_charge)
+    val state_text = record(path + "/status")
+    var state = battery_state.unknown
+    if (state_text == "Charging") state = battery_state.charging
+    else if (state_text == "Discharging") state = battery_state.discharging
+    else if (state_text == "Not charging") state = battery_state.idle
+    else if (state_text == "Full") state = battery_state.full
+    var temperature: double? = null
+    if (val value = signed_reading(path, "temp")) temperature = value as double / 10.0
+    val voltage = battery_count(path, "voltage_now")
+    val current = signed_reading(path, "current_now")
+    val watts = battery_count(path, "power_now")
+    return battery_info(name, percent, state, battery_time(path, "time_to_empty"), battery_time(path, "time_to_full"), voltage, current, watts, energy, full_energy, battery_count(path, "energy_full_design"), charge, full_charge, battery_count(path, "charge_full_design"), battery_count(path, "cycle_count"), temperature, battery_text(path, "health"), battery_text(path, "technology"), battery_text(path, "manufacturer"))
+}
+
+fun supply(): power_status {
+    val root = "/sys/class/power_supply"
+    if (!directory.exists(root)) throw desktop_error.unavailable
+    var connected: bool? = null
+    val batteries = vector<battery_info>()
+    for (entry in directory.enumerate(root)) {
+        val path = entry.location.text
+        if (record(path + "/scope") == "Device") continue
+        if (record(path + "/type") == "Battery") {
+            if (record(path + "/present") != "0") batteries.push_back(read_battery(path, entry.name))
+        } else {
+            val online = record(path + "/online")
+            if (online == "1") connected = true
+            if (online == "0" && connected == null) connected = false
+        }
+    }
+    return system_batteries(connected, batteries)
+}
+
+// Optional session services are resolved only when used. A headless host
+// can still query sysfs and use the rest of the desktop module.
+class desktop_library {
+    val handle: void*
+    desktop_library(name: view char*) {
+        val handle = unsafe dlopen(name, 2)
+        if (handle == null) throw desktop_error.unavailable
+        this.handle = handle
+    }
+    ~desktop_library() { unsafe { discard dlclose(this.handle) } }
+
+    unsafe fun bind<T>(name: view char*): T {
+        constexpr { assert(sizeof(T) == sizeof(uintptr)) }
+        unsafe {
+            var p = dlsym(this.handle, name)
+            if (p == null) throw desktop_error.unavailable
+            return *(&p as void* as T*)
+        }
+    }
+}
+
+using bus_open = extern "C" (void**) -> int
+using bus_unref = extern "C" (void*) -> void*
+using bus_call = extern "C" (void*, view char*, view char*, view char*, view char*, void*, void**, view char*, view char*, view char*, view char*, view char*) -> int
+using bus_read = extern "C" (void*, byte, void*) -> int
+
+// logind's idle lock keeps the system from acting on idle state. The returned
+// fd belongs to the reply; only the CLOEXEC duplicate outlives this call.
+fun inhibit(reason: string_view): uintptr {
+    val why = (string(reason) + "\0").to_utf8()
+    unsafe {
+        val library = desktop_library(c"libsystemd.so.0")
+        val open_bus = library.bind<bus_open>(c"sd_bus_open_system")
+        val call = library.bind<bus_call>(c"sd_bus_call_method")
+        val read_fd = library.bind<bus_read>(c"sd_bus_message_read_basic")
+        val drop_bus = library.bind<bus_unref>(c"sd_bus_unref")
+        val drop_reply = library.bind<bus_unref>(c"sd_bus_message_unref")
+        var bus: void* = null
+        var reply: void* = null
+        if (open_bus(&bus) < 0) throw desktop_error.unavailable
+        val status = call(bus, c"org.freedesktop.login1", c"/org/freedesktop/login1", c"org.freedesktop.login1.Manager", c"Inhibit", null, &reply, c"ssss", c"idle", c"Jvav", why.bytes.data as view void* as view char*, c"block")
+        var fd = -1
+        var owned = -1
+        if (status >= 0 && read_fd(reply, 104, &fd as void*) > 0) owned = fcntl(fd, 1030, 0)
+        discard drop_reply(reply)
+        discard drop_bus(bus)
+        if (owned < 0) throw desktop_error.unavailable
+        return owned as uintptr
+    }
+}
+fun release_request(request: uintptr) { unsafe { discard close(request as int) } }
+#endif

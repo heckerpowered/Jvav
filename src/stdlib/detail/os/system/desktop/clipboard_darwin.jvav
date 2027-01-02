@@ -1,8 +1,8 @@
-// jvav:target darwin
-namespace std.system.clipboard.detail
+#if target.darwin
+namespace std.detail.os.system.clipboard
 
 import std.system.desktop
-import std.system.desktop.detail
+import std.detail.os.system.desktop
 import std.system.darwin.objc
 import std.memory
 import std.text.encoding
@@ -56,3 +56,4 @@ fun write_clipboard(text: string_view) {
         if (!write(board, sel_registerName(c"setString:forType:"), value.ref, kind.ref)) throw desktop_error.query_failed
     }
 }
+#endif

@@ -1,0 +1,175 @@
+#if target.linux && target.aarch64
+namespace std.system.hardware.detail
+
+import std.system.hardware
+
+extern "C" import "libc.so.6!getauxval" fun getauxval(tag: usize): uint64
+
+extern "C" import "libc.so.6!__errno_location" fun feature_errno(): int*
+
+// An older kernel can omit AT_HWCAP2/3. Preserve errno and distinguish
+// a missing auxiliary vector entry from a capability word with no bits set.
+private fun auxiliary_word(tag: usize): uint64? {
+    unsafe {
+        val error = feature_errno()
+        val saved = *error
+        *error = 0
+        val bits = getauxval(tag)
+        val absent = bits == 0 && *error != 0
+        *error = saved
+        if (absent) return null
+        return bits
+    }
+}
+
+fun read_cpu_features(): cpu_capabilities = cpu_capabilities(auxiliary_word(16), auxiliary_word(26), auxiliary_word(29))
+
+private inline fun has_all(word: uint64?, mask: uint64): bool? {
+    if (word == null) return null
+    return (word!! & mask) == mask
+}
+
+private inline fun has(word: uint64?, bit: int): bool? = has_all(word, (1 as uint64) << bit)
+
+fun probe_cpu_feature(feature: cpu_feature): bool? = read_cpu_features().support(feature)
+
+struct cpu_capabilities(val hwcap: uint64?, val hwcap2: uint64?, val hwcap3: uint64?) {
+    fun support(feature: cpu_feature): bool? = match (feature) {
+        // AT_HWCAP
+        cpu_feature.fp -> has(this.hwcap, 0)
+        cpu_feature.neon -> has(this.hwcap, 1)
+        cpu_feature.fp16_convert -> has_all(this.hwcap, 3)
+        cpu_feature.evtstrm -> has(this.hwcap, 2)
+        cpu_feature.aes -> has(this.hwcap, 3)
+        cpu_feature.pmull -> has(this.hwcap, 4)
+        cpu_feature.sha1 -> has(this.hwcap, 5)
+        cpu_feature.sha2 -> has(this.hwcap, 6)
+        cpu_feature.crc32, cpu_feature.crc32c -> has(this.hwcap, 7)
+        cpu_feature.lse -> has(this.hwcap, 8)
+        cpu_feature.fphp -> has(this.hwcap, 9)
+        cpu_feature.asimdhp -> has(this.hwcap, 10)
+        cpu_feature.arm_crypto -> has_all(this.hwcap, 0x78)
+        cpu_feature.fp16 -> has_all(this.hwcap, 0x600)
+        cpu_feature.cpuid -> has(this.hwcap, 11)
+        cpu_feature.rdm -> has(this.hwcap, 12)
+        cpu_feature.jscvt -> has(this.hwcap, 13)
+        cpu_feature.fcma -> has(this.hwcap, 14)
+        cpu_feature.lrcpc -> has(this.hwcap, 15)
+        cpu_feature.dpb -> has(this.hwcap, 16)
+        cpu_feature.sha3 -> has(this.hwcap, 17)
+        cpu_feature.sm3 -> has(this.hwcap, 18)
+        cpu_feature.sm4 -> has(this.hwcap, 19)
+        cpu_feature.dot_product -> has(this.hwcap, 20)
+        cpu_feature.sha512 -> has(this.hwcap, 21)
+        cpu_feature.sve -> has(this.hwcap, 22)
+        cpu_feature.fhm -> has(this.hwcap, 23)
+        cpu_feature.dit -> has(this.hwcap, 24)
+        cpu_feature.lse2 -> has(this.hwcap, 25)
+        cpu_feature.lrcpc2 -> has(this.hwcap, 26)
+        cpu_feature.flagm -> has(this.hwcap, 27)
+        cpu_feature.ssbs -> has(this.hwcap, 28)
+        cpu_feature.sb -> has(this.hwcap, 29)
+        cpu_feature.paca -> has(this.hwcap, 30)
+        cpu_feature.pauth -> has_all(this.hwcap, 0xc0000000)
+        cpu_feature.pacg -> has(this.hwcap, 31)
+        cpu_feature.gcs -> has(this.hwcap, 32)
+        cpu_feature.cmpbr -> has(this.hwcap, 33)
+        cpu_feature.fprcvt -> has(this.hwcap, 34)
+        cpu_feature.f8mm8 -> has(this.hwcap, 35)
+        cpu_feature.f8mm4 -> has(this.hwcap, 36)
+        cpu_feature.sve_f16mm -> has(this.hwcap, 37)
+        cpu_feature.sve_eltperm -> has(this.hwcap, 38)
+        cpu_feature.sve_aes2 -> has(this.hwcap, 39)
+        cpu_feature.sve_bfscale -> has(this.hwcap, 40)
+        cpu_feature.sve2_2 -> has(this.hwcap, 41)
+        cpu_feature.sme2_2 -> has(this.hwcap, 42)
+        cpu_feature.sme_sbitperm -> has(this.hwcap, 43)
+        cpu_feature.sme_aes -> has(this.hwcap, 44)
+        cpu_feature.sme_sfexpa -> has(this.hwcap, 45)
+        cpu_feature.sme_stmop -> has(this.hwcap, 46)
+        cpu_feature.sme_smop4 -> has(this.hwcap, 47)
+
+        // AT_HWCAP2
+        cpu_feature.dpb2 -> has(this.hwcap2, 0)
+        cpu_feature.sve2 -> has(this.hwcap2, 1)
+        cpu_feature.sve_aes -> has(this.hwcap2, 2)
+        cpu_feature.sve_pmull -> has(this.hwcap2, 3)
+        cpu_feature.sve_bitperm -> has(this.hwcap2, 4)
+        cpu_feature.sve_sha3 -> has(this.hwcap2, 5)
+        cpu_feature.sve_sm4 -> has(this.hwcap2, 6)
+        cpu_feature.flagm2 -> has(this.hwcap2, 7)
+        cpu_feature.frintts -> has(this.hwcap2, 8)
+        cpu_feature.sve_i8mm -> has(this.hwcap2, 9)
+        cpu_feature.sve_f32mm -> has(this.hwcap2, 10)
+        cpu_feature.sve_f64mm -> has(this.hwcap2, 11)
+        cpu_feature.sve_bf16 -> has(this.hwcap2, 12)
+        cpu_feature.i8mm -> has(this.hwcap2, 13)
+        cpu_feature.bf16 -> has(this.hwcap2, 14)
+        cpu_feature.dgh -> has(this.hwcap2, 15)
+        cpu_feature.rng -> has(this.hwcap2, 16)
+        cpu_feature.bti -> has(this.hwcap2, 17)
+        cpu_feature.mte -> has(this.hwcap2, 18)
+        cpu_feature.ecv -> has(this.hwcap2, 19)
+        cpu_feature.afp -> has(this.hwcap2, 20)
+        cpu_feature.rpres -> has(this.hwcap2, 21)
+        cpu_feature.mte3 -> has(this.hwcap2, 22)
+        cpu_feature.sme -> has(this.hwcap2, 23)
+        cpu_feature.sme_i16i64 -> has(this.hwcap2, 24)
+        cpu_feature.sme_f64f64 -> has(this.hwcap2, 25)
+        cpu_feature.sme_i8i32 -> has(this.hwcap2, 26)
+        cpu_feature.sme_f16f32 -> has(this.hwcap2, 27)
+        cpu_feature.sme_b16f32 -> has(this.hwcap2, 28)
+        cpu_feature.sme_f32f32 -> has(this.hwcap2, 29)
+        cpu_feature.sme_fa64 -> has(this.hwcap2, 30)
+        cpu_feature.wfxt -> has(this.hwcap2, 31)
+        cpu_feature.ebf16 -> has(this.hwcap2, 32)
+        cpu_feature.sve_ebf16 -> has(this.hwcap2, 33)
+        cpu_feature.cssc -> has(this.hwcap2, 34)
+        cpu_feature.rprfm -> has(this.hwcap2, 35)
+        cpu_feature.sve2_1 -> has(this.hwcap2, 36)
+        cpu_feature.sme2 -> has(this.hwcap2, 37)
+        cpu_feature.sme2_1 -> has(this.hwcap2, 38)
+        cpu_feature.sme_i16i32 -> has(this.hwcap2, 39)
+        cpu_feature.sme_bi32i32 -> has(this.hwcap2, 40)
+        cpu_feature.sme_b16b16 -> has(this.hwcap2, 41)
+        cpu_feature.sme_f16f16 -> has(this.hwcap2, 42)
+        cpu_feature.mops -> has(this.hwcap2, 43)
+        cpu_feature.hbc -> has(this.hwcap2, 44)
+        cpu_feature.sve_b16b16 -> has(this.hwcap2, 45)
+        cpu_feature.lrcpc3 -> has(this.hwcap2, 46)
+        cpu_feature.lse128 -> has(this.hwcap2, 47)
+        cpu_feature.fpmr -> has(this.hwcap2, 48)
+        cpu_feature.lut -> has(this.hwcap2, 49)
+        cpu_feature.faminmax -> has(this.hwcap2, 50)
+        cpu_feature.fp8 -> has_all(this.hwcap2, 0x188000000000000)
+        cpu_feature.f8cvt -> has(this.hwcap2, 51)
+        cpu_feature.f8fma -> has(this.hwcap2, 52)
+        cpu_feature.f8dp4 -> has(this.hwcap2, 53)
+        cpu_feature.f8dp2 -> has(this.hwcap2, 54)
+        cpu_feature.f8e4m3 -> has(this.hwcap2, 55)
+        cpu_feature.f8e5m2 -> has(this.hwcap2, 56)
+        cpu_feature.sme_lutv2 -> has(this.hwcap2, 57)
+        cpu_feature.sme_f8f16 -> has(this.hwcap2, 58)
+        cpu_feature.sme_f8f32 -> has(this.hwcap2, 59)
+        cpu_feature.sme_sf8fma -> has(this.hwcap2, 60)
+        cpu_feature.sme_sf8dp4 -> has(this.hwcap2, 61)
+        cpu_feature.sme_sf8dp2 -> has(this.hwcap2, 62)
+        cpu_feature.poe -> has(this.hwcap2, 63)
+
+        // AT_HWCAP3
+        cpu_feature.mte_far -> has(this.hwcap3, 0)
+        cpu_feature.mte_store_only -> has(this.hwcap3, 1)
+        cpu_feature.lsfe -> has(this.hwcap3, 2)
+        cpu_feature.ls64 -> has(this.hwcap3, 3)
+        cpu_feature.sve_b16mm -> has(this.hwcap3, 4)
+        cpu_feature.sve2_3 -> has(this.hwcap3, 5)
+        cpu_feature.sme_lut6 -> has(this.hwcap3, 6)
+        cpu_feature.sme2_3 -> has(this.hwcap3, 7)
+        cpu_feature.f16mm -> has(this.hwcap3, 8)
+        cpu_feature.f16f32dot -> has(this.hwcap3, 9)
+        cpu_feature.f16f32mm -> has(this.hwcap3, 10)
+        cpu_feature.sve_lut6 -> has(this.hwcap3, 11)
+        else -> null
+    }
+}
+#endif

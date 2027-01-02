@@ -1,0 +1,95 @@
+#if target.linux
+namespace std.detail.os.system.graphics
+
+import std.system.desktop
+import std.detail.os.system.desktop
+import std.detail.os.system.proc
+import std.system.posix.fcntl
+import std.system.posix.unistd
+import std.io.filesystem
+import std.memory.buffer
+import std.text
+import std.text.encoding
+import std.collections
+
+using drm_resources = extern "C" (int) -> void*
+using drm_lookup = extern "C" (int, uint32) -> void*
+using drm_free = extern "C" (void*) -> void
+using drm_wait = extern "C" (int, void*) -> int
+struct drm_item(val data: void*, val release: drm_free) {
+    ~drm_item() {
+        unsafe {
+            val drop = this.release
+            drop(this.data)
+        }
+    }
+}
+struct drm_card(val fd: int) {
+    ~drm_card() { unsafe { discard close(this.fd) } }
+}
+struct drm_output(val card: string, val connector: uint32)
+private fun resolve_output(id: string_view): drm_output {
+    var match: drm_output? = null
+    if (!directory.exists("/sys/class/drm")) throw desktop_error.unavailable
+    for (entry in directory.enumerate("/sys/class/drm")) {
+        val name = entry.name
+        val dash = name.find("-")
+        if (!name.starts_with("card") || dash >= name.size()) continue
+        val port = name.slice(dash + 1, name.size())
+        if (name != id && port != id && port.replace("HDMI-A-", "HDMI-") != id) continue
+        if (record(entry.location.text + "/status") != "connected") continue
+        val number = digits(record(entry.location.text + "/connector_id"))
+        if (number == 0 || number > uint32.max_value as uint64) continue
+        if (match != null) throw desktop_error.unavailable
+        match = drm_output(string(name.slice(0, dash)), number as uint32)
+    }
+    return match ?: throw desktop_error.unavailable
+}
+
+private fun crtc_index(lib: desktop_library, fd: int, id: uint32): uint32 {
+    unsafe {
+        val lookup = lib.bind<drm_lookup>(c"drmModeGetConnectorCurrent")
+        val encoder = lib.bind<drm_lookup>(c"drmModeGetEncoder")
+        val resources = lib.bind<drm_resources>(c"drmModeGetResources")
+        val free_output = lib.bind<drm_free>(c"drmModeFreeConnector")
+        val free_encoder = lib.bind<drm_free>(c"drmModeFreeEncoder")
+        val free_list = lib.bind<drm_free>(c"drmModeFreeResources")
+        val port = drm_item(lookup(fd, id) ?: throw desktop_error.unavailable, free_output)
+        val active = drm_item(encoder(fd, (port.data as uint32*)[1]) ?: throw desktop_error.unavailable, free_encoder)
+        val crtc = (active.data as uint32*)[2]
+        val list = drm_item(resources(fd) ?: throw desktop_error.unavailable, free_list)
+        // drmModeRes starts with framebuffer count/pointer, then CRTC count/pointer.
+        val count = (list.data as int*)[4]
+        val ids = (list.data as uint32**)[3]
+        for (var i = 0; i < count; i += 1) if (ids[i] == crtc && i <= 31) return i as uint32
+    }
+    throw desktop_error.unavailable
+}
+
+class refresh_source {
+    private val library: desktop_library
+    private val card: drm_card
+    private val request: uint32
+    private val next: drm_wait
+    refresh_source(id: string_view) {
+        val output = resolve_output(id)
+        val path = ("/dev/dri/" + output.card + "\0").to_utf8()
+        unsafe {
+            this.library = desktop_library(c"libdrm.so.2")
+            this.next = this.library.bind<drm_wait>(c"drmWaitVBlank")
+            val fd = open(path.bytes.data as view void* as view char*, O_CLOEXEC)
+            if (fd < 0) throw desktop_error.unavailable
+            this.card = drm_card(fd)
+            this.request = 1 | (crtc_index(this.library, fd, output.connector) << 1)
+        }
+    }
+    fun wait() {
+        var event: uint64[3] = {}
+        event[0] = (1 as uint64 << 32) | this.request as uint64
+        unsafe {
+            val wait_blank = this.next
+            if (wait_blank(this.card.fd, &event[0] as void*) != 0) throw desktop_error.unavailable
+        }
+    }
+}
+#endif

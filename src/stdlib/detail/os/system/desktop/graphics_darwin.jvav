@@ -1,0 +1,166 @@
+#if target.darwin
+namespace std.detail.os.system.graphics
+
+import std.system.graphics
+import std.system.desktop
+import std.detail.os.system.desktop
+import std.format
+import std.system.darwin.objc
+import std.collections
+import std.text.encoding
+import std.memory
+
+link "Metal.framework"
+link "AppKit.framework"
+link "CoreGraphics.framework"
+link "Foundation.framework"
+extern "C" {
+    fun MTLCopyAllDevices(): void*
+    fun CGDisplayScreenSize(id: uint32): screen_size
+}
+
+union metal_messages {
+    var get: extern "C" (void*, void*) -> void*
+    var lookup: extern "C" (void*, void*, void*) -> void*
+    var scalar: extern "C" (void*, void*) -> double
+    var index: extern "C" (void*, void*, usize) -> void*
+    var count: extern "C" (void*, void*) -> usize
+    var flag: extern "C" (void*, void*) -> bool
+    var responds: extern "C" (void*, void*, void*) -> bool
+    var supports: extern "C" (void*, void*, usize) -> bool
+    var release: extern "C" (void*, void*) -> void
+}
+class metal_devices(val pool: void*, val list: void*) {
+    fun find(id: uint64, send: metal_messages): void* {
+        unsafe {
+            val at = send.index
+            val count = send.count
+            val n = count(this.list, sel_registerName(c"count"))
+            for (var i: usize = 0; i < n; i += 1) {
+                val device = at(this.list, sel_registerName(c"objectAtIndex:"), i)
+                if (count(device, sel_registerName(c"registryID")) == id) return device
+            }
+        }
+        throw desktop_error.unavailable
+    }
+
+    ~metal_devices() {
+        unsafe {
+            val address = __link_address("objc_msgSend") as uintptr as void*
+            val send = *(&address as view void* as view metal_messages*)
+            val release = send.release
+            release(this.list, sel_registerName(c"release"))
+            objc_autoreleasePoolPop(this.pool)
+        }
+    }
+}
+private fun metal_name(device: void*, send: metal_messages): string {
+    unsafe {
+        val get = send.get
+        val text = get(device, sel_registerName(c"name"))
+        val name = get(text, sel_registerName(c"UTF8String")) as byte*
+        if (name == null) throw desktop_error.query_failed
+        var length: usize = 0
+        while (name[length] != 0) length += 1
+        return decode_utf8(span<view byte>(name, length))
+    }
+}
+
+fun adapters_snapshot(): vector<graphics_adapter> {
+    val result = vector<graphics_adapter>()
+    unsafe {
+        val pool = objc_autoreleasePoolPush()
+        val owner = metal_devices(pool, MTLCopyAllDevices())
+        val address = __link_address("objc_msgSend") as uintptr as void*
+        val send = *(&address as view void* as view metal_messages*)
+        val at = send.index
+        val count = send.count
+        val n = count(owner.list, sel_registerName(c"count"))
+        for (var i: usize = 0; i < n; i += 1) {
+            val device = at(owner.list, sel_registerName(c"objectAtIndex:"), i)
+            val label = metal_name(device, send)
+            val unified = metal_flag(device, send, c"hasUnifiedMemory")
+            val budget = count(device, sel_registerName(c"recommendedMaxWorkingSetSize"))
+            result.push_back(graphics_adapter(label, null, null, unified, budget as uint64, count(device, sel_registerName(c"registryID")) as uint64))
+        }
+    }
+    return result
+}
+
+struct screen_size(val width: double, val height: double)
+class screen_pool {
+    val handle: void*
+    screen_pool() { unsafe { this.handle = objc_autoreleasePoolPush() } }
+    ~screen_pool() { unsafe { objc_autoreleasePoolPop(this.handle) } }
+}
+
+fun output_info(screen: display): display_info {
+    val pool = screen_pool()
+    val key = cf_string("NSScreenNumber")
+    unsafe {
+        val address = __link_address("objc_msgSend") as uintptr as void*
+        val send = *(&address as view void* as view metal_messages*)
+        val get = send.get
+        val at = send.index
+        val count = send.count
+        val lookup = send.lookup
+        val scalar = send.scalar
+        val screens = get(objc_getClass(c"NSScreen"), sel_registerName(c"screens"))
+        val n = count(screens, sel_registerName(c"count"))
+        for (var i: usize = 0; i < n; i += 1) {
+            val item = at(screens, sel_registerName(c"objectAtIndex:"), i)
+            val info = get(item, sel_registerName(c"deviceDescription"))
+            val number = lookup(info, sel_registerName(c"objectForKey:"), key.ref)
+            val id = count(number, sel_registerName(c"unsignedIntegerValue"))
+            if (decimal(id as int64) != screen.id) continue
+            val width = CGDisplayScreenSize(id as uint32).width
+            var dpi: double? = null
+            if (screen.pixels != null && width > 0.0) dpi = screen.pixels!!.width as double * 25.4 / width
+            val range = scalar(item, sel_registerName(c"maximumExtendedDynamicRangeColorComponentValue"))
+            val scale = scalar(item, sel_registerName(c"backingScaleFactor"))
+            val responds = send.responds
+            val supports = send.supports
+            val test = sel_registerName(c"respondsToSelector:")
+            val potential = sel_registerName(c"maximumPotentialExtendedDynamicRangeColorComponentValue")
+            val gamut = sel_registerName(c"canRepresentDisplayGamut:")
+            var maximum: double? = null
+            var hdr: bool? = null
+            var wide: bool? = null
+            if (responds(item, test, potential)) {
+                maximum = scalar(item, potential)
+                hdr = maximum!! > 1.0
+            }
+            if (responds(item, test, gamut)) wide = supports(item, gamut, 2)
+            return display_info(dpi, range > 1.0, hdr, scale, wide, edr_headroom: range, maximum_edr_headroom: maximum)
+        }
+    }
+    return display_info(null, null)
+}
+
+fun adapter_capabilities(id: uint64, include_formats: bool): gpu_report {
+    unsafe {
+        val owner = metal_devices(objc_autoreleasePoolPush(), MTLCopyAllDevices())
+        val address = __link_address("objc_msgSend") as uintptr as void*
+        val send = *(&address as view void* as view metal_messages*)
+        val device = owner.find(id, send)
+        val report = gpu_report(graphics_backend.metal, metal_name(device, send), include_formats: include_formats)
+        collect_metal_features(report, device, send)
+        return report
+    }
+}
+
+fun vulkan_loader_name(): string = "libvulkan.1.dylib"
+
+fun adapter_statistics(id: uint64): gpu_statistics {
+    unsafe {
+        val owner = metal_devices(objc_autoreleasePoolPush(), MTLCopyAllDevices())
+        val address = __link_address("objc_msgSend") as uintptr as void*
+        val send = *(&address as view void* as view metal_messages*)
+        val device = owner.find(id, send)
+        val count = send.count
+        val used = count(device, sel_registerName(c"currentAllocatedSize"))
+        val budget = count(device, sel_registerName(c"recommendedMaxWorkingSetSize"))
+        return gpu_statistics(null, null, null, used as uint64, budget as uint64)
+    }
+}
+#endif

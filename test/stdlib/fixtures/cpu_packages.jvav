@@ -1,0 +1,19 @@
+import std.collections
+import std.system.hardware
+import std.system.hardware.detail
+
+fun main(): int {
+    val cores = vector<cpu_core>()
+    if (!group_cpu_packages(cores).empty()) return 1
+    cores.push_back(cpu_core(.performance, 2, core_id: 0, package_id: 9))
+    cores.push_back(cpu_core(.general, 2, core_id: 0, package_id: 3))
+    cores.push_back(cpu_core(.efficiency, 1, core_id: 1, package_id: 9))
+    val chips = group_cpu_packages(cores)
+    if (chips.size() != 2 || chips[0].id != 9 || chips[1].id != 3) return 2
+    if (chips[0].physical_cores != 2 || chips[0].logical_cores != 3) return 3
+    if (chips[1].physical_cores != 1 || chips[1].logical_cores != 2) return 4
+    if (chips[0].cores[1].kind != .efficiency) return 5
+    cores.push_back(cpu_core(.general, 1))
+    if (!group_cpu_packages(cores).empty()) return 6
+    return 0
+}

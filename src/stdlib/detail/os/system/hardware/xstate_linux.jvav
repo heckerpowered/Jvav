@@ -1,0 +1,25 @@
+#if target.linux && target.x86_64
+namespace std.system.hardware.detail
+
+import std.detail.os.system.proc
+import std.text
+
+fun cpuid_available(): bool {
+    // ARCH_GET_CPUID returns zero when this thread disabled CPUID. Older
+    // kernels lack the switch and return EINVAL for the unknown operation.
+    val status = unsafe __syscall3(158, 0x1011, 0, 0)
+    return status == 1 || status == -22
+}
+
+fun enabled_xstate(): uint64 {
+    // arch_prctl(ARCH_GET_XCOMP_PERM) includes only already permitted components.
+    // In particular, enumerating features must never request AMX tile data.
+    var state: uint64 = 0
+    unsafe { if (__syscall3(158, 0x1022, &state as uintptr, 0) == 0) return state }
+
+    // Older kernels expose the enabled vector extensions in procfs.
+    val flags = " " + field(record("/proc/cpuinfo"), "flags") + " "
+    if (!flags.contains(" avx ")) return 0
+    return flags.contains(" avx512f ") ? 0xe6 : 0x06
+}
+#endif

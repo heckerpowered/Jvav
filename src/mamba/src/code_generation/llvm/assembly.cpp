@@ -1,8 +1,10 @@
+#include "fault_access.h"
 #include <code_generation/llvm/assembly.h>
 #include <code_generation/llvm/emitter.h>
 #include <code_generation/llvm/x86.h>
 #include <code_generation/source_error.h>
 #include <code_analysis/assembly.h>
+#include <code_analysis/binding/operations.h>
 #include <messages.h>
 
 #include <llvm/ADT/FloatingPointMode.h>
@@ -38,21 +40,13 @@
 
 namespace mamba::codegen {
     namespace {
+#include "target_feature_names.inc"
+
         // The target feature spelling is independent of Jvav's enum spelling.
         std::string feature_name(std::string_view name, bool arm) {
-            if (arm) {
-                if (name == "crc32") return "crc";
-                if (name == "dot_product") return "dotprod";
-                if (name == "fp16") return "fullfp16";
-            } else {
-                if (name == "sse4_1") return "sse4.1";
-                if (name == "sse4_2") return "sse4.2";
-                if (name == "avx10_1") return "avx10.1";
-                if (name == "avx10_2") return "avx10.2";
-                if (name == "avx10_1_512") return "avx10.1-512";
-                if (name == "avx10_2_512") return "avx10.2-512";
-                if (name == "rdrand") return "rdrnd";
-            }
+            using aliases = std::span<const std::pair<std::string_view, std::string_view>>;
+            for (const auto& [spelling, key] : arm ? aliases(aarch64_feature_names) : aliases(x86_64_feature_names))
+                if (name == spelling) return std::string(key);
             std::string result(name);
             std::ranges::replace(result, '_', '-');
             return result;
@@ -177,6 +171,7 @@ namespace mamba::codegen {
             bool mixed;
             bool intel = false;
             bool calls = false;
+            bool stack_neutral = true;
             std::string text;
             std::vector<const assembly_instruction*> lines;
             std::set<std::string> written;
@@ -357,6 +352,14 @@ namespace mamba::codegen {
             void record_writes(const llvm::MCInst& instruction, const llvm::Triple& triple) const {
                 const auto& desc = instructions.get(instruction.getOpcode());
                 const bool arm = triple.isAArch64();
+                auto check_stack = [&](llvm::MCRegister reg) {
+                    if (!reg) return;
+                    const auto name = llvm::StringRef(registers.getName(reg));
+                    if (name == "RSP" || name == "ESP" || name == "SP" || name == "WSP") source.stack_neutral = false;
+                };
+                for (const auto& operand : instruction) if (operand.isReg()) check_stack(operand.getReg());
+                for (auto reg : desc.implicit_defs()) check_stack(reg);
+                if (desc.isBranch() || desc.isCall() || desc.isReturn()) source.stack_neutral = false;
                 const auto definitions = std::min<unsigned>(desc.getNumDefs(), instruction.getNumOperands());
                 for (unsigned i = 0; i < definitions; ++i) {
                     const auto& operand = instruction.getOperand(i);
@@ -414,7 +417,8 @@ namespace mamba::codegen {
                     const auto line = loc.isValid() ? manager.FindLineNumber(loc) : 1;
                     const auto& operation = source.operation(line);
                     check_features(instruction, operation, target);
-                    if (!source.error && source.mixed) record_writes(instruction, target.getTargetTriple());
+                    if (!source.error && (source.mixed || (uses_kernel_faults(target.getTargetTriple()) && &operation != source.lines.back())))
+                        record_writes(instruction, target.getTargetTriple());
                 }
                 encoder->encodeInstruction(instruction, bytes, fixups, target);
             }
@@ -422,13 +426,23 @@ namespace mamba::codegen {
 
         // Assemble the entire sequence so the target can check addressing,
         // labels and fixups before either an IR file or an object is published.
-        void check_encoding(assembly_source& source, const llvm::TargetMachine& machine) {
+        void check_encoding(assembly_source& source, const llvm::TargetMachine& machine, const std::string& features) {
             const auto& target = machine.getTarget();
             const auto& triple = machine.getTargetTriple();
             const auto& registers = mc_table(machine.getMCRegisterInfo());
             const auto& info = mc_table(machine.getMCAsmInfo());
             const auto& instructions = mc_table(machine.getMCInstrInfo());
-            const auto& processor = mc_table(machine.getMCSubtargetInfo());
+            std::unique_ptr<llvm::MCSubtargetInfo> variant;
+            if (!features.empty()) {
+#if LLVM_VERSION_MAJOR >= 22
+                const auto& architecture = triple;
+#else
+                const auto& architecture = triple.str();
+#endif
+                variant.reset(target.createMCSubtargetInfo(architecture, machine.getTargetCPU(), features));
+                if (!variant) throw std::runtime_error(source.language(msg::llvm_unavailable));
+            }
+            const auto& processor = variant ? *variant : mc_table(machine.getMCSubtargetInfo());
             const auto& options = machine.Options.MCOptions;
             llvm::SourceMgr manager;
             manager.AddNewSourceBuffer(llvm::MemoryBuffer::getMemBuffer(source.text), llvm::SMLoc{});
@@ -482,13 +496,20 @@ namespace mamba::codegen {
 
         const bool arm = triple.getArch() == llvm::Triple::aarch64;
         std::string flags;
-        for (const auto feature : features) {
-            if (!arm && (feature == "vmx" || feature == "svm")) continue;
-            const auto name = feature_name(feature, arm);
+        auto enable = [&](std::string_view name, std::string_view feature) {
             if (name.ends_with("-mode") || name.starts_with("reserve-") || name == "x32" || !processor_feature(*processor, name).has_value())
                 throw std::invalid_argument(language(msg::llvm_assembly_feature, feature));
             if (!flags.empty()) flags += ',';
-            flags += '+' + name;
+            flags += '+';
+            flags += name;
+        };
+        for (const auto feature : features) {
+            if (!arm && (feature == "vmx" || feature == "svm")) continue;
+            const auto name = feature_name(feature, arm);
+            // LLVM models the individual APX Foundation instruction groups.
+            if (!arm && name == "apxf" && !processor_feature(*processor, name).has_value()) {
+                for (const auto key : {"egpr", "push2pop2", "ppx", "ndd", "ccmp", "nf", "cf", "zu", "jmpabs"}) enable(key, feature);
+            } else enable(name, feature);
         }
         return flags;
     }
@@ -519,13 +540,31 @@ namespace mamba::codegen {
                         assembly_source source{ index, language, !complete };
                         const auto prefix = (triple.isOSDarwin() ? "Ljvav_asm_" : ".Ljvav_asm_") + std::to_string(sequences.size()) + "_";
                         source.render(*code, features, prefix);
-                        check_encoding(source, target);
                         auto& sequence = sequences[code];
+                        // An optional ISA is scoped to a complete library instruction
+                        // body. Never enable it on the caller performing the CPU check.
+                        if (complete) {
+                            const auto extra = detail::operation(compilation, *function, "native_features");
+                            if (!extra.empty()) {
+                                if (!feature_flags.empty()) sequence.features = feature_flags + ",";
+                                sequence.features += extra;
+                            }
+                        }
+                        check_encoding(source, target, sequence.features);
                         sequence.intel = source.intel;
                         sequence.calls = source.calls;
+                        // A bare recovery jumps straight to the epilogue. It
+                        // cannot repair an interrupted stack adjustment.
+                        sequence.recoverable = !uses_kernel_faults(triple) || source.stack_neutral;
                         sequence.constraints = "~{memory}";
-                        if (!complete) source.written.insert(arm ? "cc" : "flags");
-                        for (const auto& name : source.written) sequence.constraints += ",~{" + name + "}";
+                        if (!complete) {
+                            source.written.insert(arm ? "cc" : "flags");
+                            for (const auto& name : source.written) sequence.constraints += ",~{" + name + "}";
+                        } else if (uses_kernel_faults(triple) && source.stack_neutral && sequence.features.empty() &&
+                                   source.text.ends_with("\nret\n") && source.callback_names.empty()) {
+                            sequence.leaf_clobbers = arm ? "~{memory},~{cc}" : "~{memory},~{flags}";
+                            for (const auto& name : source.written) sequence.leaf_clobbers += ",~{" + name + "}";
+                        }
                         for (const auto* line : source.lines) {
                             locations.push_back({ index, line->span });
                             sequence.lines.push_back(static_cast<unsigned>(locations.size()));
@@ -660,13 +699,16 @@ namespace mamba::codegen {
         }
     }
 
-    void native_assembly::emit(llvm::IRBuilder<>& builder, const assembly_expression& expression) const {
-        emit_sequence(builder, sequences.at(&expression), {});
+    bool native_assembly::emit(llvm::IRBuilder<>& builder, const assembly_expression& expression) const {
+        const auto& code = sequences.at(&expression);
+        emit_sequence(builder, code, {});
+        return code.recoverable;
     }
 
     void native_assembly::emit_sequence(llvm::IRBuilder<>& builder, const sequence& code, std::span<const symbol_id> targets) const {
         auto& function = *builder.GetInsertBlock()->getParent();
-        if (!feature_flags.empty()) function.addFnAttr("target-features", feature_flags);
+        const auto& flags = code.features.empty() ? feature_flags : code.features;
+        if (!flags.empty()) function.addFnAttr("target-features", flags);
         llvm::SmallVector<llvm::Value*, 4> arguments;
         llvm::SmallVector<llvm::Type*, 4> types;
         for (auto index : code.callback_indices) {
@@ -684,6 +726,40 @@ namespace mamba::codegen {
         if (dialect == llvm::InlineAsm::AD_Intel) lines.push_back(llvm::ConstantAsMetadata::get(builder.getInt32(code.lines.front())));
         for (const auto cookie : code.lines) lines.push_back(llvm::ConstantAsMetadata::get(builder.getInt32(cookie)));
         call->setMetadata("srcloc", llvm::MDNode::get(builder.getContext(), lines));
+    }
+
+    // Put a stack-neutral leaf in the protected island itself. A table
+    // entry at the call instruction could never match a fault in the callee.
+    bool native_assembly::inline_fault_leaf(llvm::CallInst& call, const assembly_expression& expression) const {
+        const auto& code = sequences.at(&expression);
+        if (code.leaf_clobbers.empty()) return false;
+        const bool arm = expression.target == instruction_set::aarch64;
+        constexpr const char* sysv[] = {"rdi", "rsi", "rdx", "rcx", "r8", "r9"};
+        constexpr const char* uefi[] = {"rcx", "rdx", "r8", "r9"};
+        const bool firmware = call.getModule()->getTargetTriple().isUEFI();
+        auto scalar = [](llvm::Type* t) { return t->isPointerTy() || (t->isIntegerTy() && t->getIntegerBitWidth() <= 64); };
+        if (call.arg_size() > (arm ? 8 : firmware ? std::size(uefi) : std::size(sysv))) return false;
+        std::string constraints;
+        auto clobbers = code.leaf_clobbers;
+        auto use = [&](const std::string& name) {
+            const auto reg = "{" + name + "}";
+            if (auto i = clobbers.find(",~" + reg); i != std::string::npos) clobbers.erase(i, reg.size() + 2);
+            constraints += reg + ",";
+        };
+        if (!call.getType()->isVoidTy()) {
+            if (!scalar(call.getType())) return false;
+            constraints = "=";
+            use(arm ? "x0" : "rax");
+        }
+        for (unsigned i = 0; i < call.arg_size(); ++i) {
+            if (!scalar(call.getArgOperand(i)->getType())) return false;
+            use(arm ? "x" + std::to_string(i) : firmware ? uefi[i] : sysv[i]);
+        }
+        auto dialect = code.intel ? llvm::InlineAsm::AD_Intel : llvm::InlineAsm::AD_ATT;
+        auto* op = llvm::InlineAsm::get(call.getFunctionType(), llvm::StringRef(code.text).drop_back(4), constraints + clobbers, true, false, dialect);
+        call.setCalledOperand(op);
+        call.setAttributes({});
+        return true;
     }
 
     const native_assembly::location* native_assembly::locate(std::uint64_t cookie) const {

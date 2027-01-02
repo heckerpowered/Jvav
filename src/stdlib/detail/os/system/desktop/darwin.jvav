@@ -1,0 +1,207 @@
+#if target.darwin
+namespace std.detail.os.system.desktop
+
+import std.collections
+import std.system.desktop
+import std.format
+import std.memory
+import std.memory.buffer
+import std.text.encoding
+import std.time
+
+link "CoreGraphics.framework"
+link "CoreFoundation.framework"
+link "IOKit.framework"
+
+constexpr val continuous_clock: uint32 = 6
+constexpr val awake_clock: uint32 = 8
+
+extern "C" {
+    fun CGGetActiveDisplayList(limit: uint32, ids: uint32*, count: uint32*): int
+    fun CGMainDisplayID(): uint32
+    fun CGDisplayCopyDisplayMode(id: uint32): void*
+    fun CGDisplayCopyAllDisplayModes(id: uint32, options: void*): void*
+    fun CGDisplayModeGetIODisplayModeID(mode: void*): int
+    fun CGDisplayModeGetIOFlags(mode: void*): uint32
+    fun CGDisplayModeGetWidth(mode: void*): usize
+    fun CGDisplayModeGetHeight(mode: void*): usize
+    fun CGDisplayModeGetPixelWidth(mode: void*): usize
+    fun CGDisplayModeGetPixelHeight(mode: void*): usize
+    fun CGDisplayModeGetRefreshRate(mode: void*): double
+    fun CFRelease(ref: void*)
+    fun CFStringCreateWithBytes(allocator: void*, data: view byte*, length: isize, encoding: uint32, external: bool): void*
+    fun CFEqual(a: void*, b: void*): bool
+    fun CFArrayGetCount(values: void*): isize
+    fun CFArrayGetValueAtIndex(values: void*, index: isize): void*
+    fun CFDictionaryGetValue(values: void*, key: void*): void*
+    fun CFBooleanGetValue(value: void*): bool
+    fun CFStringGetCString(value: void*, data: byte*, size: isize, encoding: uint32): bool
+    fun CFNumberGetValue(number: void*, kind: isize, target: void*): bool
+    fun IOPSCopyPowerSourcesInfo(): void*
+    fun IOPSCopyPowerSourcesList(info: void*): void*
+    fun IOPSGetPowerSourceDescription(info: void*, source: void*): void*
+    fun IOPSGetProvidingPowerSourceType(info: void*): void*
+    fun IOPMAssertionCreateWithName(kind: void*, level: uint32, reason: void*, request: uint32*): int
+    fun IOPMAssertionRelease(request: uint32): int
+}
+
+class cf_owner {
+    val ref: void*
+    cf_owner(ref: void*) {
+        if (ref == null) throw desktop_error.query_failed
+        this.ref = ref
+    }
+    ~cf_owner() { unsafe { CFRelease(this.ref) } }
+}
+fun cf_string(text: string_view): cf_owner {
+    unsafe { return cf_owner(CFStringCreateWithBytes(null, text.as_bytes().data, text.size() as isize, 0x08000100, false)) }
+}
+fun screens(): vector<display> {
+    val result = vector<display>()
+    var count: uint32 = 0
+    unsafe {
+        if (CGGetActiveDisplayList(0, null, &count) != 0) throw desktop_error.query_failed
+        if (count == 0) return result
+        val storage = byte[](count as usize * 4)
+        val ids = storage.writable.data as void* as uint32*
+        if (CGGetActiveDisplayList(count, ids, &count) != 0) throw desktop_error.query_failed
+        val main = CGMainDisplayID()
+        for (var i: uint32 = 0; i < count; i += 1) {
+            val id = ids[i]
+            var current: resolution? = null
+            var rate: double? = null
+            val handle = CGDisplayCopyDisplayMode(id)
+            if (handle != null) {
+                val mode = cf_owner(handle)
+                current = resolution(CGDisplayModeGetPixelWidth(mode.ref) as uint32, CGDisplayModeGetPixelHeight(mode.ref) as uint32)
+                val hz = CGDisplayModeGetRefreshRate(mode.ref)
+                if (hz > 0.0) rate = hz
+            }
+            result.push_back(display(decimal(id as int64), id == main, current, null, rate))
+        }
+    }
+    return result
+}
+
+fun native_modes(screen: display): vector<display_mode> {
+    val result = vector<display_mode>()
+    unsafe {
+        var count: uint32 = 0
+        if (CGGetActiveDisplayList(0, null, &count) != 0 || count == 0) throw desktop_error.unavailable
+        val storage = uint32[](count as usize)
+        val ids = span<uint32>(storage)
+        if (CGGetActiveDisplayList(count, ids.data, &count) != 0) throw desktop_error.query_failed
+        for (var i: usize = 0; i < count as usize; i += 1) {
+            val id = ids[i]
+            if (decimal(id as int64) != screen.id) continue
+            var current: int? = null
+            val handle = CGDisplayCopyDisplayMode(id)
+            if (handle != null) {
+                val mode = cf_owner(handle)
+                current = CGDisplayModeGetIODisplayModeID(mode.ref)
+            }
+            val modes = cf_owner(CGDisplayCopyAllDisplayModes(id, null))
+            val n = CFArrayGetCount(modes.ref)
+            for (var j: isize = 0; j < n; j += 1) {
+                val mode = CFArrayGetValueAtIndex(modes.ref, j)
+                if (mode == null) continue
+                val flags = CGDisplayModeGetIOFlags(mode)
+                val pixels = resolution(CGDisplayModeGetPixelWidth(mode) as uint32, CGDisplayModeGetPixelHeight(mode) as uint32)
+                val logical = resolution(CGDisplayModeGetWidth(mode) as uint32, CGDisplayModeGetHeight(mode) as uint32)
+                val rate = CGDisplayModeGetRefreshRate(mode)
+                val active: bool? = current != null ? current!! == CGDisplayModeGetIODisplayModeID(mode) : null
+                result.push_back(display_mode(pixels, rate > 0.0 ? rate : null, active, (flags & 4) != 0, (flags & 64) != 0, logical: logical))
+            }
+            return result
+        }
+    }
+    throw desktop_error.unavailable
+}
+
+private fun field_value(dict: void*, key: string_view): void* {
+    val name = cf_string(key)
+    unsafe { return CFDictionaryGetValue(dict, name.ref) }
+}
+private fun battery_number(dict: void*, key: string_view): int? {
+    val number = field_value(dict, key)
+    var value = 0
+    unsafe { if (number == null || !CFNumberGetValue(number, 3, &value as void*)) return null }
+    return value
+}
+
+private fun battery_flag(dict: void*, key: string_view): bool? {
+    val value = field_value(dict, key)
+    if (value == null) return null
+    return unsafe CFBooleanGetValue(value)
+}
+
+private fun battery_text(dict: void*, key: string_view): string? {
+    val text = field_value(dict, key)
+    if (text == null) return null
+    var data: byte[1024] = {}
+    unsafe {
+        if (!CFStringGetCString(text, &data[0], 1024, 0x08000100)) return null
+        var length: usize = 0
+        while (length < data.length && data[length] != '\0') length += 1
+        return decode_utf8(span<view byte>(&data[0], length))
+    }
+}
+
+private fun battery_minutes(item: void*, key: string_view): duration? {
+    val value = battery_number(item, key) ?: return null
+    if (value < 0 || value > 153722867) return null
+    return minutes(value as int64)
+}
+
+fun supply(): power_status {
+    var connected: bool? = null
+    val batteries = vector<battery_info>()
+    unsafe {
+        val info = cf_owner(IOPSCopyPowerSourcesInfo())
+        val source = IOPSGetProvidingPowerSourceType(info.ref)
+        val ac = cf_string("AC Power")
+        if (source != null) connected = CFEqual(source, ac.ref)
+        val list = cf_owner(IOPSCopyPowerSourcesList(info.ref))
+        val battery = cf_string("InternalBattery")
+        val n = CFArrayGetCount(list.ref)
+        for (var i: isize = 0; i < n; i += 1) {
+            val item = IOPSGetPowerSourceDescription(info.ref, CFArrayGetValueAtIndex(list.ref, i))
+            if (item == null) continue
+            val kind = field_value(item, "Type")
+            if (kind == null || !CFEqual(kind, battery.ref) || !(battery_flag(item, "Is Present") ?: true)) continue
+            val current = battery_number(item, "Current Capacity") ?: -1
+            val limit = battery_number(item, "Max Capacity") ?: -1
+            var percent: int? = null
+            if (limit > 0 && current >= 0 && current <= limit) percent = battery_percentage(current as uint64, limit as uint64)
+            var state = battery_state.unknown
+            val charging = battery_flag(item, "Is Charging")
+            if (charging ?: false) state = battery_state.charging
+            else if (battery_flag(item, "Is Charged") ?: false) state = battery_state.full
+            else if (val supply_type = battery_text(item, "Power Source State")) {
+                if (supply_type == "Battery Power") state = battery_state.discharging
+                else if (charging != null) state = battery_state.idle
+            }
+            var empty: duration? = null
+            var full: duration? = null
+            if (state == battery_state.discharging) empty = battery_minutes(item, "Time to Empty")
+            if (state == battery_state.charging) full = battery_minutes(item, "Time to Full Charge")
+            var voltage: uint64? = null
+            var amperage: int64? = null
+            if (val mv = battery_number(item, "Voltage")) {
+                if (mv >= 0) voltage = mv as uint64 * 1000
+            }
+            if (val ma = battery_number(item, "Current")) amperage = ma as int64 * 1000
+            batteries.push_back(battery_info(battery_text(item, "Name"), percent, state, empty, full, voltage, amperage, health: battery_text(item, "BatteryHealth")))
+        }
+    }
+    return system_batteries(connected, batteries)
+}
+fun inhibit(reason: string_view): uintptr {
+    val name = cf_string(reason)
+    val kind = cf_string("PreventUserIdleSystemSleep")
+    var request: uint32 = 0
+    unsafe { if (IOPMAssertionCreateWithName(kind.ref, 255, name.ref, &request) != 0) throw desktop_error.unavailable }
+    return request as uintptr
+}
+fun release_request(request: uintptr) { unsafe { discard IOPMAssertionRelease(request as uint32) } }
+#endif

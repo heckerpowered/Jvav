@@ -1,0 +1,24 @@
+#if target.windows && target.x86_64
+namespace std.system.hardware.detail
+
+import std.intrinsic.x86_64
+
+extern "system" import "kernel32.dll!GetEnabledXStateFeatures" fun GetEnabledXStateFeatures(): uint64
+
+fun cpuid_available(): bool = true
+fun enabled_xstate(): uint64 = unsafe GetEnabledXStateFeatures()
+
+// Win64 passes the output pointer in R8. RBX is callee-saved.
+unsafe naked fun read_cpuid(leaf: uint32, subleaf: uint32, result: cpuid_words*) {
+    mov(r9, rbx)
+    mov(eax, ecx)
+    mov(ecx, edx)
+    cpuid()
+    mov(dword([r8]), eax)
+    mov(dword([r8 + 4]), ebx)
+    mov(dword([r8 + 8]), ecx)
+    mov(dword([r8 + 12]), edx)
+    mov(rbx, r9)
+    ret()
+}
+#endif

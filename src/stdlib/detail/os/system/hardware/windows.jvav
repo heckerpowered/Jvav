@@ -1,0 +1,252 @@
+#if target.windows
+namespace std.system.hardware.detail
+
+import std.collections
+import std.system.hardware
+import std.system.windows
+import std.system.windows.sysinfoapi
+import std.system.windows.psapi
+import std.system.windows.memoryapi
+import std.system.windows.handleapi
+import std.system.windows.winternl
+import std.system.dynamic_library
+import std.system.windows.winbase
+import std.system.windows.winreg
+import std.memory
+import std.memory.buffer
+import std.text.encoding
+
+fun cpu_name(): string {
+    val path = encode_utf16("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0\0")
+    val key = encode_utf16("ProcessorNameString\0")
+    val data = byte[](1024)
+    var size: uint32 = 1024
+    unsafe {
+        if (RegGetValueW(0xffffffff80000002, path.bytes.data as view void* as view char16*, key.bytes.data as view void* as view char16*, 2, null, data.writable.data as void*, &size) != 0 || size < 2) throw hardware_error.query_failed
+    }
+    return decode_utf16(data.bytes.subspan(0, size as usize - 2))
+}
+
+fun logical_count(): uint32 = unsafe GetActiveProcessorCount(0xffff)
+
+// RelationAll returns variable-length records. Capture every relationship in
+// one buffer so the group, package and node masks refer to the same sample.
+private fun topology_buffer(): byte[] {
+    var size: uint32 = 0
+    unsafe {
+        discard GetLogicalProcessorInformationEx(0xffff, null, &size)
+        for (var attempt = 0; attempt < 4; attempt += 1) {
+            if (size == 0) throw hardware_error.query_failed
+            val capacity = size
+            val data = byte[](size as usize)
+            if (GetLogicalProcessorInformationEx(0xffff, data.writable.data as void*, &size) != 0) {
+                if (size > capacity) throw hardware_error.query_failed
+                if (size == capacity) return data
+                return copy_of(data.bytes.subspan(0, size as usize))
+            }
+            if (size <= capacity) throw hardware_error.query_failed
+        }
+    }
+    throw hardware_error.query_failed
+}
+
+private unsafe fun mask_members(p: view byte*, length: usize, offset: usize): vector<logical_processor> {
+    if (length < offset + 16) throw hardware_error.query_failed
+    val result = vector<logical_processor>()
+    unsafe {
+        var count = read_unaligned<uint16>(p + offset - 2) as usize
+        // GroupCount was reserved on older versions with exactly one mask.
+        if (count == 0) count = 1
+        if (count > (length - offset) / 16) throw hardware_error.query_failed
+        for (var i: usize = 0; i < count; i += 1) {
+            val mask = p + offset + i * 16
+            val bits = read_unaligned<uint64>(mask)
+            val group = read_unaligned<uint16>(mask + 8)
+            for (var bit = 0; bit < 64; bit += 1) {
+                if (((bits >> bit) & 1) != 0) result.push_back(logical_processor(bit as uint32, group))
+            }
+        }
+    }
+    return result
+}
+
+private fun processor_key(id: logical_processor): uint32 = (id.group as uint32 << 16) | id.index
+
+struct core_record(val members: vector<logical_processor>, val rank: uint32)
+class topology {
+    val cores = vector<cpu_core>()
+    val caches = vector<cpu_cache>()
+    val nodes = vector<numa_node>()
+
+    topology() {
+        val data = topology_buffer()
+        val physical = vector<core_record>()
+        val packages = hash_map<uint32, uint32>()
+        val dies = hash_map<uint32, uint32>()
+        val node_ids = hash_map<uint32, uint32>()
+        val seen_nodes = hash_set<uint32>()
+        var package_number: uint32 = 0
+        var die_number: uint32 = 0
+        var lowest = uint32.max_value
+        var highest: uint32 = 0
+        unsafe {
+            var i: usize = 0
+            while (i < data.size()) {
+                val p = data.bytes.data + i
+                if (data.size() - i < 12) throw hardware_error.query_failed
+                val relation = read_unaligned<uint32>(p)
+                val length = read_unaligned<uint32>(p + 4) as usize
+                if (length < 12 || length > data.size() - i) throw hardware_error.query_failed
+                if (relation == 0) {
+                    val members = mask_members(p, length, 32)
+                    val rank = p[9] as uint32
+                    if (rank > highest) highest = rank
+                    if (rank < lowest) lowest = rank
+                    physical.push_back(core_record(members, rank))
+                } else if (relation == 1 || relation == 6) {
+                    val id = read_unaligned<uint32>(p + 8)
+                    val members = mask_members(p, length, 32)
+                    for (member in members) node_ids[processor_key(member)] = id
+                    if (seen_nodes.insert(id)) this.nodes.push_back(numa_node(id, members))
+                } else if (relation == 2) {
+                    val members = mask_members(p, length, 40)
+                    val t = read_unaligned<uint32>(p + 16)
+                    val kind = t == 0 ? cache_kind.unified : (t == 1 ? cache_kind.instruction : (t == 2 ? cache_kind.data : cache_kind.other))
+                    val size = read_unaligned<uint32>(p + 12) as uint64
+                    val line = read_unaligned<uint16>(p + 10) as uint32
+                    val ways: uint32? = p[9] == 0xff || p[9] == 0 ? null : p[9] as uint32
+                    val full: bool? = p[9] == 0 ? null : p[9] == 0xff
+                    this.caches.push_back(cpu_cache(p[8] as int, kind, size, line, members, ways: ways, fully_associative: full, shared_count: members.size() as uint32))
+                } else if (relation == 3) {
+                    for (member in mask_members(p, length, 32)) packages[processor_key(member)] = package_number
+                    package_number += 1
+                } else if (relation == 5) {
+                    for (member in mask_members(p, length, 32)) dies[processor_key(member)] = die_number
+                    die_number += 1
+                }
+                i += length
+            }
+        }
+
+        for (core in physical) {
+            if (core.members.empty()) throw hardware_error.query_failed
+            val key = processor_key(core.members[0])
+            var kind = core_kind.general
+            if (lowest != highest && core.rank == lowest) kind = core_kind.efficiency
+            else if (lowest != highest && core.rank == highest) kind = core_kind.performance
+            this.cores.push_back(cpu_core(kind, core.members.size() as uint32, core.members, package_id: packages.get(key), die_id: dies.get(key), numa_node_id: node_ids.get(key), efficiency_class: core.rank))
+        }
+    }
+}
+
+fun native_nodes(): vector<numa_node> = topology().nodes
+fun native_cores(): vector<cpu_core> = topology().cores
+fun native_caches(): vector<cpu_cache> = topology().caches
+
+fun node_memory(id: uint32): numa_memory {
+    var available: uint64 = 0
+    if (id > 65535) return numa_memory()
+    unsafe { if (GetNumaAvailableMemoryNodeEx(id as uint16, &available) == 0) return numa_memory() }
+    return numa_memory(available: available)
+}
+fun node_distance(source: uint32, destination: uint32): uint32? = null
+fun line_size(): uint32 {
+    val caches = native_caches()
+    if (caches.empty()) throw hardware_error.unavailable
+    return caches[0].line_size
+}
+
+using query_processor_group = extern "system" (uint32, void*, uint32, void*, uint32, uint32*) -> int
+
+private fun group_samples(result: mut vector<cpu_statistics>, group: uint16, symbol: library_symbol?) {
+    // SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION, 5 LARGE_INTEGERs and one ULONG.
+    var words: uint64[384] = {}
+    var length: uint32 = 0
+    unsafe {
+        var status: int = 0
+        if (symbol != null) {
+            val address = symbol!!.address()
+            val query = *(&address as view void* as view query_processor_group*)
+            var index = group
+            status = query(8, &index as void*, 2, &words[0] as void*, 3072, &length)
+        } else status = NtQuerySystemInformation(8, &words[0] as void*, 3072, &length)
+        if (status < 0 || length == 0 || length > 3072 || length % 48 != 0) throw hardware_error.query_failed
+        if (length / 48 != GetActiveProcessorCount(group)) throw hardware_error.invalid_sample
+    }
+    for (var i: uint32 = 0; i < length / 48; i += 1) {
+        val base = i as usize * 6
+        if (base > words.length - 6) throw hardware_error.query_failed
+        val idle = words[base]
+        if (words[base + 1] < idle) throw hardware_error.invalid_sample
+        val kernel = words[base + 1] - idle
+        val user = words[base + 2]
+        result.push_back(cpu_statistics(kernel + user, idle, logical_processor(i, group), user, kernel, interrupt: words[base + 4], deferred: words[base + 3], interrupt_count: words[base + 5] & 0xffffffff))
+    }
+}
+
+fun processor_samples(): vector<cpu_statistics> {
+    val result = vector<cpu_statistics>()
+    val groups = unsafe GetActiveProcessorGroupCount()
+    if (groups == 0) throw hardware_error.query_failed
+    if (groups == 1) group_samples(result, 0, null)
+    else {
+        val library = (try? dynamic_library.open("ntdll.dll")) ?: throw hardware_error.unavailable
+        val symbol = (try? library.symbol("NtQuerySystemInformationEx")) ?: throw hardware_error.unavailable
+        for (var i: uint16 = 0; i < groups; i += 1) group_samples(result, i, symbol)
+    }
+    return result
+}
+
+private fun ticks(t: FILETIME): uint64 = (t.dwHighDateTime as uint64 << 32) | t.dwLowDateTime as uint64
+fun cpu_sample(): cpu_statistics {
+    // GetSystemTimes covers only the calling thread's group on large systems.
+    val groups = unsafe GetActiveProcessorGroupCount()
+    if (groups > 1) {
+        var aggregate_idle: uint64 = 0
+        var aggregate_kernel: uint64 = 0
+        var aggregate_user: uint64 = 0
+        var interrupt: uint64 = 0
+        var deferred: uint64 = 0
+        var count: uint64 = 0
+        for (sample in processor_samples()) {
+            aggregate_idle += sample.idle
+            aggregate_kernel += sample.kernel!!
+            aggregate_user += sample.user!!
+            interrupt += sample.interrupt!!
+            deferred += sample.deferred!!
+            count += sample.interrupt_count!!
+        }
+        return cpu_statistics(aggregate_kernel + aggregate_user, aggregate_idle, user: aggregate_user, kernel: aggregate_kernel, interrupt: interrupt, deferred: deferred, interrupt_count: count)
+    }
+    var idle = FILETIME(0, 0)
+    var kernel = FILETIME(0, 0)
+    var user = FILETIME(0, 0)
+    unsafe { if (GetSystemTimes(&idle, &kernel, &user) == 0) throw hardware_error.query_failed }
+    if (ticks(kernel) < ticks(idle)) throw hardware_error.invalid_sample
+    return cpu_statistics(ticks(kernel) - ticks(idle) + ticks(user), ticks(idle), user: ticks(user), kernel: ticks(kernel) - ticks(idle))
+}
+
+fun memory_sample(): memory_statistics {
+    var data = MEMORYSTATUSEX(64, 0, 0, 0, 0, 0, 0, 0, 0)
+    unsafe {
+        if (GlobalMemoryStatusEx(&data) == 0) throw hardware_error.query_failed
+        var info: PERFORMANCE_INFORMATION[1] = {}
+        if (K32GetPerformanceInfo(&info[0], sizeof(PERFORMANCE_INFORMATION) as uint32) == 0) return memory_statistics(data.ullTotalPhys, data.ullAvailPhys)
+        val page = info[0].PageSize as uint64
+        // CommitLimit includes RAM. Do not present it as the size of the page file.
+        return memory_statistics(data.ullTotalPhys, data.ullAvailPhys, cached: info[0].SystemCache as uint64 * page, committed: info[0].CommitTotal as uint64 * page, commit_limit: info[0].CommitLimit as uint64 * page, page_size: page, kernel: info[0].KernelTotal as uint64 * page)
+    }
+}
+
+fun memory_pressure_sample(): memory_pressure {
+    unsafe {
+        val low = CreateMemoryResourceNotification(0)
+        if (low == 0) return memory_pressure()
+        var state = 0
+        val ok = QueryMemoryResourceNotification(low, &state)
+        discard CloseHandle(low)
+        if (ok == 0) return memory_pressure()
+        return memory_pressure(state != 0 ? pressure_level.warning : pressure_level.normal)
+    }
+}
+#endif

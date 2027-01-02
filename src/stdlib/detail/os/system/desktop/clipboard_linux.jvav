@@ -1,0 +1,260 @@
+#if target.linux
+namespace std.detail.os.system.clipboard
+
+import std.system.desktop
+import std.detail.os.system.desktop
+import std.system.posix.dlfcn
+import std.system.posix.pthread
+import std.system.posix.poll
+import std.system.posix.types
+import std.system.posix.stdlib
+import std.system.posix.string
+import std.memory
+import std.memory.buffer
+import std.collections
+import std.text.encoding
+
+// XCB cookies are single 32-bit sequence numbers on the hosted Linux ABIs.
+using xcb_connect_fn = extern "C" (view char*, int*) -> void*
+using xcb_disconnect_fn = extern "C" (void*) -> void
+using xcb_pointer = extern "C" (void*) -> void*
+using xcb_integer = extern "C" (void*) -> int
+using xcb_id = extern "C" (void*) -> uint32
+using xcb_window = extern "C" (void*, byte, uint32, uint32, int16, int16, uint16, uint16, uint16, uint16, uint32, uint32, void*) -> uint32
+using xcb_atom = extern "C" (void*, byte, uint16, view char*) -> uint32
+using xcb_reply = extern "C" (void*, uint32, void**) -> void*
+using xcb_owner = extern "C" (void*, uint32) -> uint32
+using xcb_claim = extern "C" (void*, uint32, uint32, uint32) -> uint32
+using xcb_convert = extern "C" (void*, uint32, uint32, uint32, uint32, uint32) -> uint32
+using xcb_read = extern "C" (void*, byte, uint32, uint32, uint32, uint32, uint32) -> uint32
+using xcb_change = extern "C" (void*, byte, uint32, uint32, uint32, byte, uint32, view void*) -> uint32
+using xcb_send = extern "C" (void*, byte, uint32, uint32, void*) -> uint32
+
+struct x_reply(val data: void*) {
+    ~x_reply() { unsafe { free(this.data) } }
+}
+
+class selection {
+    val library: desktop_library
+    private var connection: void*
+    val window: uint32
+    val clipboard_atom: uint32
+    val utf8: uint32
+    val disconnect: xcb_disconnect_fn
+    val flush: xcb_integer
+
+    selection() {
+        unsafe {
+            this.library = desktop_library(c"libxcb.so.1")
+            val connect = this.library.bind<xcb_connect_fn>(c"xcb_connect")
+            this.disconnect = this.library.bind<xcb_disconnect_fn>(c"xcb_disconnect")
+            this.flush = this.library.bind<xcb_integer>(c"xcb_flush")
+            val error = this.library.bind<xcb_integer>(c"xcb_connection_has_error")
+            val setup = this.library.bind<xcb_pointer>(c"xcb_get_setup")
+            val generate = this.library.bind<xcb_id>(c"xcb_generate_id")
+            val create = this.library.bind<xcb_window>(c"xcb_create_window")
+            val c = connect(null, null)
+            if (c == null) throw desktop_error.unavailable
+            this.connection = c
+            try {
+                if (error(c) != 0) throw desktop_error.unavailable
+                // The first screen follows the 40-byte setup, padded vendor and pixmap formats.
+                val header = setup(c) as byte*
+                if (header == null || header[28] == 0) throw desktop_error.unavailable
+                val vendor = (header as void* as uint16*)[12] as usize
+                val offset = 40 + ((vendor + 3) / 4) * 4 + header[29] as usize * 8
+                val root = *((header + offset) as void* as uint32*)
+                this.window = generate(c)
+                var events: uint32 = 0x400000 // PropertyChangeMask for INCR transfers
+                discard create(c, 0, this.window, root, 0, 0, 1, 1, 0, 2, 0, 0x800, &events as void*)
+                this.clipboard_atom = this.atom(c"CLIPBOARD", 9)
+                this.utf8 = this.atom(c"UTF8_STRING", 11)
+            } catch {
+                this.close()
+                throw desktop_error.unavailable
+            }
+        }
+    }
+    private fun close() {
+        if (this.connection == null) return
+        val release = this.disconnect
+        unsafe { release(this.connection) }
+        this.connection = null
+    }
+    ~selection() { this.close() }
+    fun handle(): void* = this.connection
+    fun transfer() { this.connection = null }
+
+    unsafe fun atom(name: view char*, length: uint16): uint32 {
+        unsafe {
+            val intern = this.library.bind<xcb_atom>(c"xcb_intern_atom")
+            val reply = this.library.bind<xcb_reply>(c"xcb_intern_atom_reply")
+            val p = reply(this.connection, intern(this.connection, 0, length, name), null)
+            if (p == null) throw desktop_error.query_failed
+            val data = x_reply(p)
+            return (data.data as uint32*)[2]
+        }
+    }
+
+    fun owner(): uint32 {
+        unsafe {
+            val get = this.library.bind<xcb_owner>(c"xcb_get_selection_owner")
+            val reply = this.library.bind<xcb_reply>(c"xcb_get_selection_owner_reply")
+            val p = reply(this.connection, get(this.connection, this.clipboard_atom), null)
+            if (p == null) throw desktop_error.query_failed
+            val data = x_reply(p)
+            return (data.data as uint32*)[2]
+        }
+    }
+
+    fun await_property(incremental: bool): bool {
+        unsafe {
+            val next = this.library.bind<xcb_pointer>(c"xcb_poll_for_event")
+            val descriptor = this.library.bind<xcb_integer>(c"xcb_get_file_descriptor")
+            var fd = pollfd(descriptor(this.connection), POLLIN as int16, 0)
+            while (true) {
+                val p = next(this.connection)
+                if (p == null) {
+                    if (poll(&fd, 1, 5000) <= 0 || (fd.revents & 1) == 0) throw desktop_error.query_failed
+                    continue
+                }
+                val event = x_reply(p)
+                val bytes = event.data as byte*
+                val words = event.data as uint32*
+                val kind = bytes[0] & 127
+                if (kind == 0) throw desktop_error.query_failed
+                if (!incremental && kind == 31 && words[2] == this.window && words[3] == this.clipboard_atom && words[4] == this.utf8) return words[5] == this.clipboard_atom
+                if (incremental && kind == 28 && words[1] == this.window && words[2] == this.clipboard_atom && bytes[16] == 0) return true
+            }
+        }
+    }
+}
+
+fun read_clipboard(): string? {
+    val x = selection()
+    if (x.owner() == 0) return null
+    unsafe {
+        val c = x.handle()
+        val convert = x.library.bind<xcb_convert>(c"xcb_convert_selection")
+        val get = x.library.bind<xcb_read>(c"xcb_get_property")
+        val reply = x.library.bind<xcb_reply>(c"xcb_get_property_reply")
+        val flush = x.flush
+        val incr = x.atom(c"INCR", 4)
+        discard convert(c, x.window, x.clipboard_atom, x.utf8, x.clipboard_atom, 0)
+        if (flush(c) <= 0) throw desktop_error.query_failed
+        if (!x.await_property(false)) return null
+        val parts = vector<byte[]>()
+        var total: usize = 0
+        var incremental = false
+        while (true) {
+            // Deleting the property acknowledges each chunk to an INCR owner.
+            val p = reply(c, get(c, 1, x.window, x.clipboard_atom, 0, 0, 0x1fffffff), null)
+            if (p == null) throw desktop_error.query_failed
+            val property = x_reply(p)
+            val words = property.data as uint32*
+            if (!incremental && words[2] == incr) incremental = true
+            else {
+                if (words[2] != x.utf8 || (p as byte*)[1] != 8 || words[3] != 0) throw desktop_error.query_failed
+                val n = words[4] as usize
+                if (n > words[1] as usize * 4) throw desktop_error.query_failed
+                val bytes = span<view byte>((p as byte*) + 32, n)
+                if (!incremental) return decode_utf8(bytes)
+                if (n == 0) break
+                parts.push_back(copy_of(bytes))
+                total += n
+            }
+            discard x.await_property(true)
+        }
+        val data = byte[](total)
+        var offset: usize = 0
+        for (part in parts) {
+            data.put(offset, part.bytes)
+            offset += part.size()
+        }
+        return decode_utf8(data.bytes)
+    }
+}
+
+// The X selection belongs to the connection. Only plain native data crosses
+// to the owner thread. SelectionClear or disconnect ends its lifetime.
+struct selection_owner(val library: void*, val connection: void*, val utf8: uint32, val targets: uint32, val size: uint32, val next: xcb_pointer, val change: xcb_change, val send: xcb_send, val flush: xcb_integer, val disconnect: xcb_disconnect_fn)
+
+private noexcept fun serve_selection(context: void*): void* {
+    unsafe {
+        val state = context as selection_owner*
+        val c = state.connection
+        val next = state.next
+        val change = state.change
+        val send = state.send
+        val flush = state.flush
+        val disconnect = state.disconnect
+        val data = (context as byte*) + sizeof(selection_owner)
+        while (true) {
+            val p = next(c)
+            if (p == null) break
+            val kind = (p as byte*)[0] & 127
+            if (kind == 30) {
+                val request = p as uint32*
+                val target = request[5]
+                val property = request[6] == 0 ? target : request[6]
+                var reply: uint32[8] = { 31, request[1], request[3], request[4], target, 0, 0, 0 }
+                if (target == state.targets) {
+                    var types: uint32[2] = { state.targets, state.utf8 }
+                    discard change(c, 0, request[3], property, 4, 32, 2, &types[0] as void*)
+                    reply[5] = property
+                } else if (target == state.utf8) {
+                    var offset: uint32 = 0
+                    while (true) {
+                        val left = state.size - offset
+                        val n: uint32 = left > 60000 ? 60000 as uint32 : left
+                        val mode: byte = offset == 0 ? 0 as byte : 2 as byte
+                        discard change(c, mode, request[3], property, target, 8, n, (data + offset as usize) as void*)
+                        offset += n
+                        if (offset == state.size) break
+                    }
+                    reply[5] = property
+                }
+                discard send(c, 0, request[3], 0, &reply[0] as void*)
+                discard flush(c)
+            }
+            free(p)
+            if (kind == 29) break
+        }
+        disconnect(c)
+        discard dlclose(state.library)
+        free(context)
+        return null
+    }
+}
+
+fun write_clipboard(text: string_view) {
+    if (text.size() > uint32.max_value as usize) throw desktop_error.invalid_argument
+    val x = selection()
+    unsafe {
+        val lib = x.library
+        val claim = lib.bind<xcb_claim>(c"xcb_set_selection_owner")
+        val next = lib.bind<xcb_pointer>(c"xcb_wait_for_event")
+        val change = lib.bind<xcb_change>(c"xcb_change_property")
+        val send = lib.bind<xcb_send>(c"xcb_send_event")
+        val targets = x.atom(c"TARGETS", 7)
+        discard claim(x.handle(), x.window, x.clipboard_atom, 0)
+        if (x.owner() != x.window) throw desktop_error.query_failed
+        val module = dlopen(c"libxcb.so.1", 2)
+        if (module == null) throw desktop_error.unavailable
+        val p = malloc(sizeof(selection_owner) + text.size())
+        if (p != null) {
+            *(p as selection_owner*) = selection_owner(module, x.handle(), x.utf8, targets, text.size() as uint32, next, change, send, x.flush, x.disconnect)
+            if (!text.empty()) discard memcpy(((p as byte*) + sizeof(selection_owner)) as void*, text.as_bytes().data as view void*, text.size())
+            var thread: uint64 = 0
+            if (pthread_create(&thread, null, serve_selection, p) == 0) {
+                x.transfer()
+                discard pthread_detach(thread)
+                return
+            }
+            free(p)
+        }
+        discard dlclose(module)
+        throw desktop_error.unavailable
+    }
+}
+#endif

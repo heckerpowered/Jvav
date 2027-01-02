@@ -1,0 +1,39 @@
+#if target.desktop
+namespace std.detail.os.system.desktop
+
+import std.collections
+import std.system.desktop
+import std.time
+
+fun battery_percentage(current: uint64?, full: uint64?): int? {
+    if (current == null || full == null || full!! == 0 || current!! > full!!) return null
+    return (current!! as ubitint(128) * 100 / full!! as ubitint(128)) as int
+}
+
+fun system_batteries(connected: bool?, batteries: vector<battery_info>): power_status {
+    var energy: ubitint(128) = 0
+    var capacity: ubitint(128) = 0
+    var sum: uint64 = 0
+    var count: uint64 = 0
+    var weighted = true
+    for (battery in batteries) {
+        if (val percent = battery.percent) {
+            sum += percent as uint64
+            count += 1
+        }
+        val current = battery.energy_uwh
+        val full = battery.full_energy_uwh
+        if (current == null || full == null || current!! > full!! || full!! == 0) weighted = false
+        else {
+            energy += current!! as ubitint(128)
+            capacity += full!! as ubitint(128)
+        }
+    }
+    var level: int? = null
+    if (weighted && capacity > 0) level = (energy * 100 / capacity) as int
+    else if (count > 0) level = (sum / count) as int
+    var remaining: duration? = null
+    if (batteries.size() == 1) remaining = batteries[0].time_to_empty
+    return power_status(connected, level, batteries, !batteries.empty(), time_remaining: remaining)
+}
+#endif

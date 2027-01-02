@@ -1,0 +1,62 @@
+#if target.darwin
+namespace std.detail.os.system.graphics
+
+import std.system.desktop
+import std.detail.os.concurrency.sync
+import std.format
+import std.detail.os.device.transport
+
+link "CoreVideo.framework"
+
+using display_callback = extern "C" (void*, void*, void*, uint64, uint64*, void*) -> int
+extern "C" {
+    fun CVDisplayLinkCreateWithCGDisplay(display: uint32, link: void**): int
+    fun CVDisplayLinkSetOutputCallback(link: void*, callback: display_callback, context: void*): int
+    fun CVDisplayLinkStart(link: void*): int
+    fun CVDisplayLinkStop(link: void*): int
+    fun CVDisplayLinkRelease(link: void*)
+    fun CGDisplayIsActive(id: uint32): uint32
+}
+
+private noexcept fun refresh_tick(link: void*, now: void*, output: void*, flags: uint64, result: uint64*, context: void*): int {
+    unsafe { discard dispatch_semaphore_signal(context as uintptr) }
+    return 0
+}
+
+class refresh_source {
+    private val link: void*
+    private val id: uint32
+    private val signal: uintptr
+    refresh_source(id: string_view) {
+        this.id = device_number(id)
+        var link: void* = null
+        unsafe {
+            if (CVDisplayLinkCreateWithCGDisplay(this.id, &link) != 0) throw desktop_error.unavailable
+            val signal = dispatch_semaphore_create(0)
+            if (signal == 0 || CVDisplayLinkSetOutputCallback(link, refresh_tick, signal as void*) != 0 || CVDisplayLinkStart(link) != 0) {
+                CVDisplayLinkRelease(link)
+                if (signal != 0) dispatch_release(signal)
+                throw desktop_error.unavailable
+            }
+            this.link = link
+            this.signal = signal
+        }
+    }
+    ~refresh_source() {
+        unsafe {
+            discard CVDisplayLinkStop(this.link)
+            CVDisplayLinkRelease(this.link)
+            dispatch_release(this.signal)
+        }
+    }
+    fun wait() {
+        unsafe {
+            // A slow client skips old ticks.
+            while (dispatch_semaphore_wait(this.signal, 0) == 0) {}
+            while (dispatch_semaphore_wait(this.signal, dispatch_time(0, 1000000000)) != 0) {
+                if (CGDisplayIsActive(this.id) == 0) throw desktop_error.unavailable
+            }
+        }
+    }
+}
+#endif

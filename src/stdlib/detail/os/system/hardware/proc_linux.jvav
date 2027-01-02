@@ -1,5 +1,5 @@
-// jvav:target linux
-namespace std.system.proc.detail
+#if target.linux
+namespace std.detail.os.system.proc
 
 import std.memory
 import std.memory.buffer
@@ -35,17 +35,18 @@ fun field(text: string_view, label: string_view): string {
     val index = text.find(label)
     if (index == text.size()) return ""
     var start = index + label.size()
-    while (start < text.size() && (text[start] == 32 || text[start] == 9 || text[start] == 58)) start += 1
+    while (start < text.size() && (text[start] == ' ' || text[start] == '\t' || text[start] == ':')) start += 1
     var end = start
-    while (end < text.size() && text[end] != 10) end += 1
+    while (end < text.size() && text[end] != '\n') end += 1
     return string(text.slice(start, end))
 }
 fun digits(text: string_view): uint64 {
     var n: uint64 = 0
     for (var i: usize = 0; i < text.size(); i += 1) {
-        if (text[i] < 48 || text[i] > 57) break
+        if (text[i] < '0' || text[i] > '9') break
         if (n > (uint64.max_value - 9) / 10) return 0
-        n = n * 10 + (text[i] - 48) as uint64
+        n = n * 10 + (text[i] - '0') as uint64
     }
     return n
 }
+#endif

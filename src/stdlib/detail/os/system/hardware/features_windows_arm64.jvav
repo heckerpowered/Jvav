@@ -1,0 +1,74 @@
+#if target.windows && target.aarch64
+namespace std.system.hardware.detail
+
+import std.system.hardware
+import std.system.windows.processthreadsapi
+
+// PF_ARM_* IDs from winnt.h. Windows groups the Armv8 crypto instructions under one flag.
+private fun present(flag: uint32): bool = unsafe IsProcessorFeaturePresent(flag) != 0
+fun read_cpu_features(): cpu_capabilities = cpu_capabilities(present(29), present(30), present(31))
+
+fun probe_cpu_feature(feature: cpu_feature): bool? = read_cpu_features().support(feature)
+
+struct cpu_capabilities(val armv8: bool, val crypto: bool, val crc32: bool) {
+    fun support(feature: cpu_feature): bool? = match (feature) {
+        cpu_feature.aes, cpu_feature.pmull, cpu_feature.sha1, cpu_feature.sha2 -> this.crypto
+        cpu_feature.crc32, cpu_feature.crc32c -> this.crc32
+        cpu_feature.vfp_32_registers -> present(18)
+        cpu_feature.neon -> present(19)
+        cpu_feature.arm_divide -> present(24)
+        cpu_feature.arm_atomic64 -> present(25)
+        cpu_feature.external_cache -> present(26)
+        cpu_feature.arm_fmac -> present(27)
+        cpu_feature.arm_crypto -> this.crypto
+        cpu_feature.fp, cpu_feature.fp16_convert -> this.armv8
+        cpu_feature.lse -> present(34)
+        cpu_feature.dot_product -> present(43)
+        cpu_feature.jscvt -> present(44)
+        cpu_feature.lrcpc -> present(45)
+        cpu_feature.sve -> present(46)
+        cpu_feature.sve2 -> present(47)
+        cpu_feature.sve2_1 -> present(48)
+        cpu_feature.sve_aes -> present(49)
+        cpu_feature.sve_pmull -> present(50)
+        cpu_feature.sve_bitperm -> present(51)
+        cpu_feature.sve_bf16 -> present(52)
+        cpu_feature.sve_ebf16 -> present(53)
+        cpu_feature.sve_b16b16 -> present(54)
+        cpu_feature.sve_sha3 -> present(55)
+        cpu_feature.sve_sm4 -> present(56)
+        cpu_feature.sve_i8mm -> present(57)
+        cpu_feature.sve_f32mm -> present(58)
+        cpu_feature.sve_f64mm -> present(59)
+        cpu_feature.lse2 -> present(62)
+        cpu_feature.sha3 -> present(64)
+        cpu_feature.sha512 -> present(65)
+        cpu_feature.i8mm -> present(66)
+        cpu_feature.fp16, cpu_feature.fphp, cpu_feature.asimdhp -> present(67)
+        cpu_feature.bf16 -> present(68)
+        cpu_feature.ebf16 -> present(69)
+        cpu_feature.sme -> present(70)
+        cpu_feature.sme2 -> present(71)
+        cpu_feature.sme2_1 -> present(72)
+        cpu_feature.sme2_2 -> present(73)
+        cpu_feature.sme_aes -> present(74)
+        cpu_feature.sme_sbitperm -> present(75)
+        cpu_feature.sme_sf8mm4 -> present(76)
+        cpu_feature.sme_sf8mm8 -> present(77)
+        cpu_feature.sme_sf8dp2 -> present(78)
+        cpu_feature.sme_sf8dp4 -> present(79)
+        cpu_feature.sme_sf8fma -> present(80)
+        cpu_feature.sme_f8f32 -> present(81)
+        cpu_feature.sme_f8f16 -> present(82)
+        cpu_feature.sme_f16f16 -> present(83)
+        cpu_feature.sme_b16b16 -> present(84)
+        cpu_feature.sme_f64f64 -> present(85)
+        cpu_feature.sme_i16i64 -> present(86)
+        cpu_feature.sme_lutv2 -> present(87)
+        cpu_feature.sme_fa64 -> present(88)
+        cpu_feature.ecv -> present(91)
+        cpu_feature.ecv_poff -> present(92)
+        else -> null
+    }
+}
+#endif

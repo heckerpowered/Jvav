@@ -1,17 +1,22 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.system.desktop
 
 import std.collections
-import std.system.desktop.detail
+import std.detail.os.system.desktop
 import std.system.hardware
 import std.time
 
 enum desktop_error { unavailable, query_failed, invalid_argument }
 struct resolution(val width: uint32, val height: uint32)
 
+/** One mode offered by the host. Pixel sizes, logical sizes and refresh rates in Hz
+ * are independent. Unknown active, preferred or interlace flags remain null. */
+struct display_mode(val pixels: resolution, val refresh_rate: double?, val active: bool? = null, val preferred: bool? = null, val interlaced: bool? = null, val bits_per_pixel: uint32? = null, val logical: resolution? = null)
+
 /** Pixel dimensions and refresh rate in Hz. A null value means unknown.
  * A connector without a current mode may still report a preferred mode. */
 struct display(val id: string, val primary: bool?, val pixels: resolution?, val preferred: resolution?, val refresh_rate: double?) {
+    fun modes(): vector<display_mode> = native_modes(this)
     static fun displays(): vector<display> = screens()
     static fun watch(): display_watch = display_watch()
 }
@@ -43,13 +48,32 @@ class display_watch {
     }
 }
 
-/** External power and charge percentage in 0..100. Desktop computers
- * and hosts without a readable battery return a null percentage. */
-struct power_status(val connected: bool?, val battery_percent: int?)
+enum battery_state { unknown, charging, discharging, full, idle }
+
+/** One system battery or an explicitly combined OS reading. Electrical units are
+ * microvolts, microamps, microwatts, microwatt-hours and microamp-hours.
+ * A signed current retains the sign reported by the driver. */
+struct battery_info(val name: string?, val percent: int?, val state: battery_state, val time_to_empty: duration? = null, val time_to_full: duration? = null, val voltage_uv: uint64? = null, val current_ua: int64? = null, val power_uw: uint64? = null, val energy_uwh: uint64? = null, val full_energy_uwh: uint64? = null, val design_energy_uwh: uint64? = null, val charge_uah: uint64? = null, val full_charge_uah: uint64? = null, val design_charge_uah: uint64? = null, val cycle_count: uint64? = null, val temperature_celsius: double? = null, val health: string? = null, val technology: string? = null, val manufacturer: string? = null, val combined: bool = false)
+
+/** External power and charge in 0..100. Prefer the OS aggregate, then total energy.
+ * With only percentages, use the mean of the readable batteries. Unknown values stay null. */
+struct power_status(val connected: bool?, val battery_percent: int?, val batteries: vector<battery_info> = vector<battery_info>(), val battery_present: bool? = null, val battery_saver: bool? = null, val time_remaining: duration? = null, val full_lifetime: duration? = null) {
+    val charging: bool? get() {
+        var known = !this.batteries.empty()
+        for (var i: usize = 0; i < this.batteries.size(); i += 1) {
+            val state = this.batteries[i].state
+            if (state == battery_state.charging) return true
+            if (state == battery_state.unknown) known = false
+        }
+        if (known) return false
+        return null
+    }
+}
 enum power_source { host }
 constexpr val power = power_source.host
 fun power_source.status(): power_status = supply()
 val power_source.connected: bool? = supply().connected
+fun power_source.batteries(): vector<battery_info> = supply().batteries
 fun power_source.inhibit_sleep(reason: string_view): sleep_inhibitor = sleep_inhibitor(reason)
 
 /** Prevent idle system sleep while retained. Manual sleep remains possible. */
@@ -57,7 +81,7 @@ class sleep_inhibitor {
     private val request: uintptr
     sleep_inhibitor(reason: string_view) {
         if (reason.empty()) throw desktop_error.invalid_argument
-        for (var i: usize = 0; i < reason.size(); i += 1) if (reason[i] == 0) throw desktop_error.invalid_argument
+        for (var i: usize = 0; i < reason.size(); i += 1) if (reason[i] == '\0') throw desktop_error.invalid_argument
         this.request = inhibit(reason)
     }
     ~sleep_inhibitor() { release_request(this.request) }
@@ -97,3 +121,4 @@ class memory_watch {
         return next
     }
 }
+#endif

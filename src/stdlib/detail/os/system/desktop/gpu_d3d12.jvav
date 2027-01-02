@@ -1,0 +1,652 @@
+#if target.windows
+namespace std.detail.os.system.graphics
+
+import std.system.desktop
+import std.system.graphics
+import std.system.dynamic_library
+
+using d3d_create = extern "system" (void*, uint32, void*, void**) -> int
+using d3d_check = extern "system" (void*, uint32, void*, uint32) -> int
+using d3d_nodes = extern "system" (void*) -> uint32
+
+struct d3d_queries(val handle: void*, val check: d3d_check) {
+    // Zero input fields (including NodeIndex) before each independent query.
+    // An unrecognized structure returns E_INVALIDARG on older runtimes.
+    unsafe fun read(kind: uint32, words: uint32*, count: uint32): bool {
+        unsafe {
+            for (var i: uint32 = 0; i < count; i += 1) words[i] = 0
+            val query = this.check
+            return query(this.handle, kind, words as void*, count * 4) >= 0
+        }
+    }
+
+    fun highest(kind: uint32, first: uint32, last: uint32): uint32? {
+        val query = this.check
+        unsafe {
+            for (var test = last; test >= first; test -= 1) {
+                var data = test
+                if (query(this.handle, kind, &data as void*, 4) >= 0) return data
+            }
+        }
+        return null
+    }
+}
+
+// D3D12_FEATURE_DATA_* layouts from DirectX-Headers. Every field of these
+// particular structures occupies a single 32-bit word, including BOOL and tiers.
+private fun d3d_general(report: mut gpu_report, device: d3d_queries) {
+    var data: uint32[15] = {}
+    unsafe {
+        // D3D12_FEATURE_ARCHITECTURE1
+        if (device.read(16, &data[0], 5)) {
+            report.record(gpu_feature.d3d12_tile_based_renderer, data[1] != 0)
+            report.record(gpu_feature.d3d12_uma, data[2] != 0)
+            report.record(gpu_feature.d3d12_cache_coherent_uma, data[3] != 0)
+            report.record(gpu_feature.d3d12_isolated_mmu, data[4] != 0)
+        }
+        // D3D12_FEATURE_ARCHITECTURE
+        if (device.read(1, &data[0], 4)) {
+            report.record(gpu_feature.d3d12_tile_based_renderer, data[1] != 0)
+            report.record(gpu_feature.d3d12_uma, data[2] != 0)
+            report.record(gpu_feature.d3d12_cache_coherent_uma, data[3] != 0)
+        }
+        // D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT
+        if (device.read(6, &data[0], 2)) {
+            report.add_limit("MaxGPUVirtualAddressBitsPerResource", data[0] as uint64)
+            report.add_limit("MaxGPUVirtualAddressBitsPerProcess", data[1] as uint64)
+        }
+        // D3D12_FEATURE_PROTECTED_RESOURCE_SESSION_SUPPORT
+        if (device.read(10, &data[0], 2)) {
+            report.record(gpu_feature.d3d12_protected_resource_session, data[1] != 0)
+        }
+        // D3D12_FEATURE_SHADER_CACHE
+        if (device.read(19, &data[0], 1)) {
+            report.add_limit("ShaderCacheSupportFlags", data[0] as uint64)
+            report.record(gpu_feature.d3d12_shader_cache_single_pso, (data[0] & 1) != 0)
+            report.record(gpu_feature.d3d12_shader_cache_library, (data[0] & 2) != 0)
+            report.record(gpu_feature.d3d12_shader_cache_in_process, (data[0] & 4) != 0)
+            report.record(gpu_feature.d3d12_shader_cache_disk, (data[0] & 8) != 0)
+            report.record(gpu_feature.d3d12_shader_cache_driver_managed, (data[0] & 16) != 0)
+            report.record(gpu_feature.d3d12_shader_cache_clear, (data[0] & 32) != 0)
+            report.record(gpu_feature.d3d12_shader_cache_session_delete, (data[0] & 64) != 0)
+        }
+        // D3D12_FEATURE_EXISTING_HEAPS
+        if (device.read(22, &data[0], 1)) {
+            report.record(gpu_feature.d3d12_existing_heaps, data[0] != 0)
+        }
+        // D3D12_FEATURE_SERIALIZATION
+        if (device.read(24, &data[0], 2)) {
+            report.add_limit("HeapSerializationTier", data[1] as uint64)
+            report.record(gpu_feature.d3d12_heap_serialization_tier10, data[1] >= 10)
+        }
+        // D3D12_FEATURE_CROSS_NODE
+        if (device.read(25, &data[0], 2)) {
+            report.add_limit("CrossNodeSharingTier", data[0] as uint64)
+            report.record(gpu_feature.d3d12_cross_node_sharing_tier1, data[0] >= 2)
+            report.record(gpu_feature.d3d12_cross_node_sharing_tier2, data[0] >= 3)
+            report.record(gpu_feature.d3d12_cross_node_sharing_tier3, data[0] >= 4)
+            report.record(gpu_feature.d3d12_cross_node_sharing_tier1_emulated, data[0] >= 1)
+            report.record(gpu_feature.d3d12_atomic_shader_instructions, data[1] != 0)
+        }
+        // D3D12_FEATURE_DISPLAYABLE
+        if (device.read(28, &data[0], 2)) {
+            report.record(gpu_feature.d3d12_displayable_texture, data[0] != 0)
+            report.add_limit("SharedResourceCompatibilityTier", data[1] as uint64)
+            report.record(gpu_feature.d3d12_shared_resource_compatibility_tier0, true)
+            report.record(gpu_feature.d3d12_shared_resource_compatibility_tier1, data[1] >= 1)
+            report.record(gpu_feature.d3d12_shared_resource_compatibility_tier2, data[1] >= 2)
+        }
+        // D3D12_FEATURE_PROTECTED_RESOURCE_SESSION_TYPE_COUNT
+        if (device.read(33, &data[0], 2)) {
+            report.add_limit("ProtectedResourceSessionTypeCount", data[1] as uint64)
+        }
+        // D3D12_FEATURE_PREDICATION
+        if (device.read(50, &data[0], 1)) {
+            report.record(gpu_feature.d3d12_predication, data[0] != 0)
+        }
+        // D3D12_FEATURE_HARDWARE_COPY
+        if (device.read(52, &data[0], 1)) {
+            report.record(gpu_feature.d3d12_hardware_copy, data[0] != 0)
+        }
+        // D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT
+        if (device.read(54, &data[0], 1)) {
+            report.add_limit("TightAlignmentTier", data[0] as uint64)
+            report.record(gpu_feature.d3d12_tight_alignment_tier1, data[0] >= 1)
+        }
+        // D3D12_FEATURE_APPLICATION_SPECIFIC_DRIVER_STATE
+        if (device.read(56, &data[0], 1)) {
+            report.record(gpu_feature.d3d12_application_specific_driver_state, data[0] != 0)
+        }
+        // D3D12_FEATURE_BYTECODE_BYPASS_HASH_SUPPORTED
+        if (device.read(57, &data[0], 1)) {
+            report.record(gpu_feature.d3d12_bytecode_bypass_hash, data[0] != 0)
+        }
+        // D3D12_FEATURE_HARDWARE_SCHEDULING_QUEUE_GROUPINGS
+        if (device.read(60, &data[0], 1)) {
+            report.add_limit("ComputeQueuesPer3DQueue", data[0] as uint64)
+            report.record(gpu_feature.d3d12_hardware_scheduling_queue_groupings, data[0] != 0)
+        }
+        // D3D12_FEATURE_ASYNC_COMMANDS
+        if (device.read(63, &data[0], 1)) {
+            report.add_limit("AsyncCommandsImpl", data[0] as uint64)
+            report.record(gpu_feature.d3d12_async_commands, data[0] != 0)
+            report.record(gpu_feature.d3d12_async_commands_native, data[0] == 2)
+        }
+        // D3D12_FEATURE_PARTIAL_GRAPHICS_PROGRAMS
+        if (device.read(67, &data[0], 1)) {
+            report.add_limit("PartialGraphicsProgramsTier", data[0] as uint64)
+            report.record(gpu_feature.d3d12_partial_graphics_programs_tier1_0, data[0] >= 10)
+        }
+        // D3D12_FEATURE_MLIR_COMPUTE_GRAPH_SUPPORT
+        if (device.read(68, &data[0], 2)) {
+            report.record(gpu_feature.d3d12_mlir_multisubgraph_partitions, data[0] != 0)
+            report.record(gpu_feature.d3d12_mlir_cpu_binding, data[1] != 0)
+        }
+        // D3D12_FEATURE_DUMP_FILE
+        if (device.read(71, &data[0], 3)) {
+            report.record(gpu_feature.d3d12_dump_file_os, data[0] != 0)
+            report.add_limit("DumpFileDriverTier", data[1] as uint64)
+            report.record(gpu_feature.d3d12_dump_file_driver_tier1, data[1] >= 1)
+            report.record(gpu_feature.d3d12_dump_file_driver_tier2, data[1] >= 2)
+            report.add_limit("DumpFileDriverOptionsMask", data[2] as uint64)
+        }
+        // D3D12_FEATURE_VARIABLE_GROUPSHARED_LIMITS
+        if (device.read(72, &data[0], 3)) {
+            report.add_limit("MaxGroupSharedMemoryPerGroupCS", data[0] as uint64)
+            report.add_limit("MaxGroupSharedMemoryPerGroupAS", data[1] as uint64)
+            report.add_limit("MaxGroupSharedMemoryPerGroupMS", data[2] as uint64)
+        }
+        // D3D12_FEATURE_USER_DEFINED_ANNOTATION
+        if (device.read(73, &data[0], 1)) {
+            report.record(gpu_feature.d3d12_user_defined_annotation, data[0] != 0)
+        }
+        // D3D12_FEATURE_DEBUG_BREAK
+        if (device.read(74, &data[0], 3)) {
+            report.record(gpu_feature.d3d12_debug_break_halt, data[0] != 0)
+            report.record(gpu_feature.d3d12_debug_break_live_debugging, data[1] != 0)
+            report.record(gpu_feature.d3d12_debug_break_cpu, data[2] != 0)
+        }
+        // D3D12_FEATURE_LINEAR_ALGEBRA_SUPPORT
+        if (device.read(77, &data[0], 1)) {
+            report.add_limit("LinearAlgebraTier", data[0] as uint64)
+            report.record(gpu_feature.d3d12_linear_algebra_tier1_0, data[0] >= 16)
+        }
+        // D3D12_FEATURE_EXPLICIT_PSDBS
+        if (device.read(79, &data[0], 1)) {
+            report.record(gpu_feature.d3d12_explicit_psdbs, data[0] != 0)
+        }
+        // D3D12_FEATURE_UAV_OF_DEPTH_STENCIL
+        if (device.read(81, &data[0], 2)) {
+            report.record(gpu_feature.d3d12_uav_of_depth_stencil, data[0] != 0)
+            report.record(gpu_feature.d3d12_d32s8_interleaved, data[1] != 0)
+        }
+    }
+}
+
+private fun d3d_options_0_to_7(report: mut gpu_report, device: d3d_queries) {
+    var data: uint32[15] = {}
+    unsafe {
+        // D3D12_OPTIONS
+        if (device.read(0, &data[0], 15)) {
+            report.record(gpu_feature.d3d12_double_precision_float_shader_ops, data[0] != 0)
+            report.record(gpu_feature.d3d12_output_merger_logic_op, data[1] != 0)
+            report.add_limit("MinPrecisionSupport", data[2] as uint64)
+            report.record(gpu_feature.d3d12_min_precision_10bit, (data[2] & 1) != 0)
+            report.record(gpu_feature.d3d12_min_precision_16bit, (data[2] & 2) != 0)
+            report.add_limit("TiledResourcesTier", data[3] as uint64)
+            report.record(gpu_feature.d3d12_tiled_resources_tier1, data[3] >= 1)
+            report.record(gpu_feature.d3d12_tiled_resources_tier2, data[3] >= 2)
+            report.record(gpu_feature.d3d12_tiled_resources_tier3, data[3] >= 3)
+            report.add_limit("ResourceBindingTier", data[4] as uint64)
+            report.record(gpu_feature.d3d12_resource_binding_tier1, data[4] >= 1)
+            report.record(gpu_feature.d3d12_resource_binding_tier2, data[4] >= 2)
+            report.record(gpu_feature.d3d12_resource_binding_tier3, data[4] >= 3)
+            report.record(gpu_feature.d3d12_pixel_shader_stencil_reference, data[5] != 0)
+            report.record(gpu_feature.d3d12_typed_uav_load_additional_formats, data[6] != 0)
+            report.record(gpu_feature.d3d12_rasterizer_ordered_views, data[7] != 0)
+            report.add_limit("ConservativeRasterizationTier", data[8] as uint64)
+            report.record(gpu_feature.d3d12_conservative_rasterization_tier1, data[8] >= 1)
+            report.record(gpu_feature.d3d12_conservative_rasterization_tier2, data[8] >= 2)
+            report.record(gpu_feature.d3d12_conservative_rasterization_tier3, data[8] >= 3)
+            report.add_limit("MaxGPUVirtualAddressBitsPerResource", data[9] as uint64)
+            report.record(gpu_feature.d3d12_standard_swizzle_64kb, data[10] != 0)
+            report.add_limit("CrossNodeSharingTier", data[11] as uint64)
+            report.record(gpu_feature.d3d12_cross_node_sharing_tier1, data[11] >= 2)
+            report.record(gpu_feature.d3d12_cross_node_sharing_tier2, data[11] >= 3)
+            report.record(gpu_feature.d3d12_cross_node_sharing_tier3, data[11] >= 4)
+            report.record(gpu_feature.d3d12_cross_node_sharing_tier1_emulated, data[11] >= 1)
+            report.record(gpu_feature.d3d12_cross_adapter_row_major_texture, data[12] != 0)
+            report.record(gpu_feature.d3d12_viewport_and_render_target_index_without_geometry_shader, data[13] != 0)
+            report.add_limit("ResourceHeapTier", data[14] as uint64)
+            report.record(gpu_feature.d3d12_resource_heap_tier1, data[14] >= 1)
+            report.record(gpu_feature.d3d12_resource_heap_tier2, data[14] >= 2)
+        }
+        // D3D12_OPTIONS1
+        if (device.read(8, &data[0], 6)) {
+            report.record(gpu_feature.d3d12_wave_ops, data[0] != 0)
+            report.add_limit("WaveLaneCountMin", data[1] as uint64)
+            report.add_limit("WaveLaneCountMax", data[2] as uint64)
+            report.add_limit("TotalLaneCount", data[3] as uint64)
+            report.record(gpu_feature.d3d12_expanded_compute_resource_states, data[4] != 0)
+            report.record(gpu_feature.d3d12_int64_shader_ops, data[5] != 0)
+        }
+        // D3D12_OPTIONS2
+        if (device.read(18, &data[0], 2)) {
+            report.record(gpu_feature.d3d12_depth_bounds_test, data[0] != 0)
+            report.add_limit("ProgrammableSamplePositionsTier", data[1] as uint64)
+            report.record(gpu_feature.d3d12_programmable_sample_positions_tier1, data[1] >= 1)
+            report.record(gpu_feature.d3d12_programmable_sample_positions_tier2, data[1] >= 2)
+        }
+        // D3D12_OPTIONS3
+        if (device.read(21, &data[0], 5)) {
+            report.record(gpu_feature.d3d12_copy_queue_timestamp_queries, data[0] != 0)
+            report.record(gpu_feature.d3d12_casting_fully_typed_format, data[1] != 0)
+            report.add_limit("WriteBufferImmediateSupportFlags", data[2] as uint64)
+            report.record(gpu_feature.d3d12_write_buffer_immediate_direct, (data[2] & 1) != 0)
+            report.record(gpu_feature.d3d12_write_buffer_immediate_bundle, (data[2] & 2) != 0)
+            report.record(gpu_feature.d3d12_write_buffer_immediate_compute, (data[2] & 4) != 0)
+            report.record(gpu_feature.d3d12_write_buffer_immediate_copy, (data[2] & 8) != 0)
+            report.record(gpu_feature.d3d12_write_buffer_immediate_video_decode, (data[2] & 16) != 0)
+            report.record(gpu_feature.d3d12_write_buffer_immediate_video_process, (data[2] & 32) != 0)
+            report.record(gpu_feature.d3d12_write_buffer_immediate_video_encode, (data[2] & 64) != 0)
+            report.add_limit("ViewInstancingTier", data[3] as uint64)
+            report.record(gpu_feature.d3d12_view_instancing_tier1, data[3] >= 1)
+            report.record(gpu_feature.d3d12_view_instancing_tier2, data[3] >= 2)
+            report.record(gpu_feature.d3d12_view_instancing_tier3, data[3] >= 3)
+            report.record(gpu_feature.d3d12_barycentrics, data[4] != 0)
+        }
+        // D3D12_OPTIONS4
+        if (device.read(23, &data[0], 3)) {
+            report.record(gpu_feature.d3d12_msaa_64kb_aligned_texture, data[0] != 0)
+            report.add_limit("SharedResourceCompatibilityTier", data[1] as uint64)
+            report.record(gpu_feature.d3d12_shared_resource_compatibility_tier0, true)
+            report.record(gpu_feature.d3d12_shared_resource_compatibility_tier1, data[1] >= 1)
+            report.record(gpu_feature.d3d12_shared_resource_compatibility_tier2, data[1] >= 2)
+            report.record(gpu_feature.d3d12_native_16bit_shader_ops, data[2] != 0)
+        }
+        // D3D12_OPTIONS5
+        if (device.read(27, &data[0], 3)) {
+            report.record(gpu_feature.d3d12_srv_only_tiled_resources_tier3, data[0] != 0)
+            report.add_limit("RenderPassesTier", data[1] as uint64)
+            report.record(gpu_feature.d3d12_render_pass_tier0, true)
+            report.record(gpu_feature.d3d12_render_pass_tier1, data[1] >= 1)
+            report.record(gpu_feature.d3d12_render_pass_tier2, data[1] >= 2)
+            report.add_limit("RaytracingTier", data[2] as uint64)
+            report.record(gpu_feature.d3d12_ray_tracing_tier1_0, data[2] >= 10)
+            report.record(gpu_feature.d3d12_ray_tracing_tier1_1, data[2] >= 11)
+        }
+        // D3D12_OPTIONS6
+        if (device.read(30, &data[0], 5)) {
+            report.record(gpu_feature.d3d12_additional_shading_rates, data[0] != 0)
+            report.record(gpu_feature.d3d12_per_primitive_shading_rate_supported_with_viewport_indexing, data[1] != 0)
+            report.add_limit("VariableShadingRateTier", data[2] as uint64)
+            report.record(gpu_feature.d3d12_variable_shading_rate_tier1, data[2] >= 1)
+            report.record(gpu_feature.d3d12_variable_shading_rate_tier2, data[2] >= 2)
+            report.add_limit("ShadingRateImageTileSize", data[3] as uint64)
+            report.record(gpu_feature.d3d12_background_processing, data[4] != 0)
+        }
+        // D3D12_OPTIONS7
+        if (device.read(32, &data[0], 2)) {
+            report.add_limit("MeshShaderTier", data[0] as uint64)
+            report.record(gpu_feature.d3d12_mesh_shader_tier1, data[0] >= 10)
+            report.add_limit("SamplerFeedbackTier", data[1] as uint64)
+            report.record(gpu_feature.d3d12_sampler_feedback_tier0_9, data[1] >= 90)
+            report.record(gpu_feature.d3d12_sampler_feedback_tier1_0, data[1] >= 100)
+        }
+    }
+}
+
+private fun d3d_options_8_to_15(report: mut gpu_report, device: d3d_queries) {
+    var data: uint32[15] = {}
+    unsafe {
+        // D3D12_OPTIONS8
+        if (device.read(36, &data[0], 1)) {
+            report.record(gpu_feature.d3d12_unaligned_block_textures, data[0] != 0)
+        }
+        // D3D12_OPTIONS9
+        if (device.read(37, &data[0], 6)) {
+            report.record(gpu_feature.d3d12_mesh_shader_pipeline_stats, data[0] != 0)
+            report.record(gpu_feature.d3d12_mesh_shader_supports_full_range_render_target_array_index, data[1] != 0)
+            report.record(gpu_feature.d3d12_atomic_int64_typed_resource, data[2] != 0)
+            report.record(gpu_feature.d3d12_atomic_int64_group_shared, data[3] != 0)
+            report.record(gpu_feature.d3d12_derivatives_in_mesh_and_amplification_shaders, data[4] != 0)
+            report.add_limit("WaveMMATier", data[5] as uint64)
+            report.record(gpu_feature.d3d12_wave_mma_tier1_0, data[5] >= 10)
+        }
+        // D3D12_OPTIONS10
+        if (device.read(39, &data[0], 2)) {
+            report.record(gpu_feature.d3d12_variable_rate_shading_sum_combiner, data[0] != 0)
+            report.record(gpu_feature.d3d12_mesh_shader_per_primitive_shading_rate, data[1] != 0)
+        }
+        // D3D12_OPTIONS11
+        if (device.read(40, &data[0], 1)) {
+            report.record(gpu_feature.d3d12_atomic_int64_descriptor_heap_resource, data[0] != 0)
+        }
+        // D3D12_OPTIONS12
+        if (device.read(41, &data[0], 3)) {
+            if (data[0] != 0xffffffff) report.record(gpu_feature.d3d12_mesh_statistics_include_culled_primitives, data[0] == 1)
+            report.record(gpu_feature.d3d12_enhanced_barriers, data[1] != 0)
+            report.record(gpu_feature.d3d12_relaxed_format_casting, data[2] != 0)
+        }
+        // D3D12_OPTIONS13
+        if (device.read(42, &data[0], 6)) {
+            report.record(gpu_feature.d3d12_unrestricted_buffer_texture_copy_pitch, data[0] != 0)
+            report.record(gpu_feature.d3d12_unrestricted_vertex_element_alignment, data[1] != 0)
+            report.record(gpu_feature.d3d12_inverted_viewport_height_flips_y, data[2] != 0)
+            report.record(gpu_feature.d3d12_inverted_viewport_depth_flips_z, data[3] != 0)
+            report.record(gpu_feature.d3d12_texture_copy_between_dimensions, data[4] != 0)
+            report.record(gpu_feature.d3d12_alpha_blend_factor, data[5] != 0)
+        }
+        // D3D12_OPTIONS14
+        if (device.read(43, &data[0], 3)) {
+            report.record(gpu_feature.d3d12_advanced_texture_ops, data[0] != 0)
+            report.record(gpu_feature.d3d12_writable_msaa_textures, data[1] != 0)
+            report.record(gpu_feature.d3d12_independent_front_and_back_stencil_ref_mask, data[2] != 0)
+        }
+        // D3D12_OPTIONS15
+        if (device.read(44, &data[0], 2)) {
+            report.record(gpu_feature.d3d12_triangle_fan, data[0] != 0)
+            report.record(gpu_feature.d3d12_dynamic_index_buffer_strip_cut, data[1] != 0)
+        }
+    }
+}
+
+private fun d3d_options_16_to_22(report: mut gpu_report, device: d3d_queries) {
+    var data: uint32[15] = {}
+    unsafe {
+        // D3D12_OPTIONS16
+        if (device.read(45, &data[0], 2)) {
+            report.record(gpu_feature.d3d12_dynamic_depth_bias, data[0] != 0)
+            report.record(gpu_feature.d3d12_gpu_upload_heap, data[1] != 0)
+        }
+        // D3D12_OPTIONS17
+        if (device.read(46, &data[0], 2)) {
+            report.record(gpu_feature.d3d12_non_normalized_coordinate_samplers, data[0] != 0)
+            report.record(gpu_feature.d3d12_manual_write_tracking_resource, data[1] != 0)
+        }
+        // D3D12_OPTIONS18
+        if (device.read(47, &data[0], 1)) {
+            report.record(gpu_feature.d3d12_render_passes_valid, data[0] != 0)
+        }
+        // D3D12_OPTIONS19
+        if (device.read(48, &data[0], 10)) {
+            report.record(gpu_feature.d3d12_mismatching_output_dimensions, data[0] != 0)
+            report.add_limit("SupportedSampleCountsWithNoOutputs", data[1] as uint64)
+            report.record(gpu_feature.d3d12_point_sampling_addresses_never_round_up, data[2] != 0)
+            report.record(gpu_feature.d3d12_rasterizer_desc2, data[3] != 0)
+            report.record(gpu_feature.d3d12_narrow_quadrilateral_lines, data[4] != 0)
+            report.record(gpu_feature.d3d12_aniso_filter_with_point_mip, data[5] != 0)
+            report.add_limit("MaxSamplerDescriptorHeapSize", data[6] as uint64)
+            report.add_limit("MaxSamplerDescriptorHeapSizeWithStaticSamplers", data[7] as uint64)
+            report.add_limit("MaxViewDescriptorHeapSize", data[8] as uint64)
+            report.record(gpu_feature.d3d12_compute_only_custom_heap, data[9] != 0)
+        }
+        // D3D12_OPTIONS20
+        if (device.read(49, &data[0], 2)) {
+            report.record(gpu_feature.d3d12_compute_only_write_watch, data[0] != 0)
+            report.add_limit("RecreateAtTier", data[1] as uint64)
+            report.record(gpu_feature.d3d12_recreate_at_tier1, data[1] >= 1)
+        }
+        // D3D12_OPTIONS21
+        if (device.read(53, &data[0], 4)) {
+            report.add_limit("WorkGraphsTier", data[0] as uint64)
+            report.record(gpu_feature.d3d12_work_graphs_tier1_0, data[0] >= 10)
+            report.add_limit("ExecuteIndirectTier", data[1] as uint64)
+            report.record(gpu_feature.d3d12_execute_indirect_tier1_0, data[1] >= 10)
+            report.record(gpu_feature.d3d12_execute_indirect_tier1_1, data[1] >= 11)
+            report.record(gpu_feature.d3d12_sample_cmp_gradient_and_bias, data[2] != 0)
+            report.record(gpu_feature.d3d12_extended_command_info, data[3] != 0)
+        }
+        // D3D12_OPTIONS22
+        if (device.read(65, &data[0], 4)) {
+            report.record(gpu_feature.d3d12_shader_execution_reordering_actually_reorders, data[0] != 0)
+            report.record(gpu_feature.d3d12_create_byte_offset_views, data[1] != 0)
+            report.add_limit("Max1DDispatchSize", data[2] as uint64)
+            report.add_limit("Max1DDispatchMeshSize", data[3] as uint64)
+        }
+    }
+}
+
+private fun d3d_versions(report: mut gpu_report, device: d3d_queries) {
+    // Newer runtimes clamp the requested model. Older ones reject unknown inputs.
+    if (val model = device.highest(7, 0x60, 0x6a)) {
+        report.add_limit("HighestShaderModel", model as uint64)
+        report.record(gpu_feature.d3d12_shader_model_5_1, model >= 0x51)
+        report.record(gpu_feature.d3d12_shader_model_6_0, model >= 0x60)
+        report.record(gpu_feature.d3d12_shader_model_6_1, model >= 0x61)
+        report.record(gpu_feature.d3d12_shader_model_6_2, model >= 0x62)
+        report.record(gpu_feature.d3d12_shader_model_6_3, model >= 0x63)
+        report.record(gpu_feature.d3d12_shader_model_6_4, model >= 0x64)
+        report.record(gpu_feature.d3d12_shader_model_6_5, model >= 0x65)
+        report.record(gpu_feature.d3d12_shader_model_6_6, model >= 0x66)
+        report.record(gpu_feature.d3d12_shader_model_6_7, model >= 0x67)
+        report.record(gpu_feature.d3d12_shader_model_6_8, model >= 0x68)
+        report.record(gpu_feature.d3d12_shader_model_6_9, model >= 0x69)
+        report.record(gpu_feature.d3d12_shader_model_6_10, model >= 0x6a)
+    } else if (val model = device.highest(7, 0x51, 0x51)) {
+        report.add_limit("HighestShaderModel", model as uint64)
+        report.record(gpu_feature.d3d12_shader_model_5_1, model >= 0x51)
+    }
+    if (val version = device.highest(12, 1, 3)) {
+        report.add_limit("RootSignatureVersion", version as uint64)
+        report.record(gpu_feature.d3d12_root_signature_1_0, version >= 1)
+        report.record(gpu_feature.d3d12_root_signature_1_1, version >= 2)
+        report.record(gpu_feature.d3d12_root_signature_1_2, version >= 3)
+    }
+    val query = device.check
+    unsafe {
+        var levels: uint32[5] = {0xc200, 0xc100, 0xc000, 0xb100, 0xb000}
+        var data: uint64[3] = {}
+        for (var start: usize = 0; start < levels.length; start += 1) {
+            data[0] = (levels.length - start) as uint64
+            data[1] = &levels[start] as uintptr as uint64
+            if (query(device.handle, 2, &data[0] as void*, 24) < 0) continue
+            val level = data[2] as uint32
+            report.add_limit("MaxSupportedFeatureLevel", level as uint64)
+            report.record(gpu_feature.d3d12_feature_level_11_0, level >= 0xb000)
+            report.record(gpu_feature.d3d12_feature_level_11_1, level >= 0xb100)
+            report.record(gpu_feature.d3d12_feature_level_12_0, level >= 0xc000)
+            report.record(gpu_feature.d3d12_feature_level_12_1, level >= 0xc100)
+            report.record(gpu_feature.d3d12_feature_level_12_2, level >= 0xc200)
+            break
+        }
+        var abi: uint64[36] = {}
+        if (query(device.handle, 61, &abi[0] as void*, 288) >= 0) {
+            report.add_limit("MinimumABISupportVersion", abi[32])
+            report.add_limit("MaximumABISupportVersion", abi[33])
+            report.add_limit("CompilerVersion", abi[34])
+            report.add_limit("ApplicationProfileVersion", abi[35])
+            report.record(gpu_feature.d3d12_shader_cache_abi, abi[33] != 0)
+        }
+        var mlir: uint64 = uint64.max_value
+        if (query(device.handle, 70, &mlir as void*, 8) >= 0) {
+            report.add_limit("MLIRComputeGraphVersion", mlir)
+            report.record(gpu_feature.d3d12_mlir_compute_graph, mlir != 0)
+        }
+    }
+}
+
+// D3D12_FEATURE_DATA_FORMAT_SUPPORT. The SDK defines the two masks
+// independently. A driver can reject newer DXGI formats on an older runtime.
+fun d3d_format(report: mut gpu_report, device: d3d_queries, id: uint32, name: string) {
+    val query = device.check
+    var data: uint32[3] = {id, 0, 0}
+    unsafe { if (query(device.handle, 3, &data[0] as void*, 12) < 0) return }
+    val flags1 = data[1]
+    val flags2 = data[2]
+    if ((flags1 | flags2) == 0) return
+    val item = gpu_format_report(graphics_backend.direct3d12, name, id, support1: flags1, support2: flags2)
+    item.record(gpu_format_feature.buffer, (flags1 & 0x1) != 0)
+    item.record(gpu_format_feature.vertex_buffer, (flags1 & 0x2) != 0)
+    item.record(gpu_format_feature.index_buffer, (flags1 & 0x4) != 0)
+    item.record(gpu_format_feature.stream_output, (flags1 & 0x8) != 0)
+    item.record(gpu_format_feature.texture_1d, (flags1 & 0x10) != 0)
+    item.record(gpu_format_feature.texture_2d, (flags1 & 0x20) != 0)
+    item.record(gpu_format_feature.texture_3d, (flags1 & 0x40) != 0)
+    item.record(gpu_format_feature.texture_cube, (flags1 & 0x80) != 0)
+    item.record(gpu_format_feature.shader_load, (flags1 & 0x100) != 0)
+    item.record(gpu_format_feature.sampled, (flags1 & 0x200) != 0)
+    item.record(gpu_format_feature.comparison_sample, (flags1 & 0x400) != 0)
+    item.record(gpu_format_feature.mono_text, (flags1 & 0x800) != 0)
+    item.record(gpu_format_feature.mipmaps, (flags1 & 0x1000) != 0)
+    item.record(gpu_format_feature.color_attachment, (flags1 & 0x4000) != 0)
+    item.record(gpu_format_feature.blend, (flags1 & 0x8000) != 0)
+    item.record(gpu_format_feature.depth_stencil_attachment, (flags1 & 0x10000) != 0)
+    item.record(gpu_format_feature.resolve, (flags1 & 0x40000) != 0)
+    item.record(gpu_format_feature.display, (flags1 & 0x80000) != 0)
+    item.record(gpu_format_feature.cast_within_layout, (flags1 & 0x100000) != 0)
+    item.record(gpu_format_feature.multisample, (flags1 & 0x200000) != 0)
+    item.record(gpu_format_feature.multisample_load, (flags1 & 0x400000) != 0)
+    item.record(gpu_format_feature.shader_gather, (flags1 & 0x800000) != 0)
+    item.record(gpu_format_feature.back_buffer_cast, (flags1 & 0x1000000) != 0)
+    item.record(gpu_format_feature.storage, (flags1 & 0x2000000) != 0)
+    item.record(gpu_format_feature.shader_gather_comparison, (flags1 & 0x4000000) != 0)
+    item.record(gpu_format_feature.video_decode_output, (flags1 & 0x8000000) != 0)
+    item.record(gpu_format_feature.video_processor_output, (flags1 & 0x10000000) != 0)
+    item.record(gpu_format_feature.video_processor_input, (flags1 & 0x20000000) != 0)
+    item.record(gpu_format_feature.video_encode_input, (flags1 & 0x40000000) != 0)
+    item.record(gpu_format_feature.storage_atomic, (flags2 & 0x3f) != 0)
+    item.record(gpu_format_feature.atomic_add, (flags2 & 0x1) != 0)
+    item.record(gpu_format_feature.atomic_bitwise, (flags2 & 0x2) != 0)
+    item.record(gpu_format_feature.atomic_compare_exchange, (flags2 & 0x4) != 0)
+    item.record(gpu_format_feature.atomic_exchange, (flags2 & 0x8) != 0)
+    item.record(gpu_format_feature.atomic_signed_min_max, (flags2 & 0x10) != 0)
+    item.record(gpu_format_feature.atomic_unsigned_min_max, (flags2 & 0x20) != 0)
+    item.record(gpu_format_feature.typed_load, (flags2 & 0x40) != 0)
+    item.record(gpu_format_feature.typed_store, (flags2 & 0x80) != 0)
+    item.record(gpu_format_feature.logic_op, (flags2 & 0x100) != 0)
+    item.record(gpu_format_feature.sparse, (flags2 & 0x200) != 0)
+    item.record(gpu_format_feature.multiplane_overlay, (flags2 & 0x4000) != 0)
+    item.record(gpu_format_feature.sampler_feedback, (flags2 & 0x8000) != 0)
+    report.add_format(item)
+}
+
+private fun d3d_samples(report: mut gpu_report, device: d3d_queries, feature: gpu_feature, count: uint32) {
+    // Multisample support is format-dependent. Use DXGI_FORMAT_R8G8B8A8_UNORM.
+    var data: uint32[4] = {28, count, 0, 0}
+    val query = device.check
+    unsafe { if (query(device.handle, 4, &data[0] as void*, 16) >= 0) report.record(feature, data[3] != 0) }
+}
+
+private fun d3d_texture(report: mut gpu_report, device: d3d_queries, feature: gpu_feature, format_code: uint32) {
+    var data: uint32[3] = {format_code, 0, 0}
+    val query = device.check
+    unsafe { if (query(device.handle, 3, &data[0] as void*, 12) >= 0) report.record(feature, (data[1] & 0x220) == 0x220) }
+}
+
+private fun d3d_queues(report: mut gpu_report, device: d3d_queries, kind: uint32, high: gpu_feature, realtime: gpu_feature, signal_flag: gpu_feature, wait_flag: gpu_feature, shared_flag: gpu_feature) {
+    val query = device.check
+    unsafe {
+        var priority: uint32[3] = {kind, 100, 0}
+        if (query(device.handle, 20, &priority[0] as void*, 12) >= 0) report.record(high, priority[2] != 0)
+        priority[1] = 10000
+        if (query(device.handle, 20, &priority[0] as void*, 12) >= 0) report.record(realtime, priority[2] != 0)
+        var barriers: uint32[4] = {0, kind, 0, 0}
+        if (query(device.handle, 59, &barriers[0] as void*, 16) >= 0) {
+            report.record(signal_flag, barriers[2] >= 1)
+            report.record(wait_flag, barriers[2] >= 2)
+            report.record(shared_flag, (barriers[3] & 1) != 0)
+        }
+    }
+}
+
+private fun d3d_resources(report: mut gpu_report, device: d3d_queries) {
+    d3d_samples(report, device, gpu_feature.msaa_2x, 2)
+    d3d_samples(report, device, gpu_feature.msaa_4x, 4)
+    d3d_samples(report, device, gpu_feature.msaa_8x, 8)
+    d3d_samples(report, device, gpu_feature.msaa_16x, 16)
+    d3d_samples(report, device, gpu_feature.msaa_32x, 32)
+    d3d_texture(report, device, gpu_feature.d3d12_bc1, 71)
+    d3d_texture(report, device, gpu_feature.d3d12_bc2, 74)
+    d3d_texture(report, device, gpu_feature.d3d12_bc3, 77)
+    d3d_texture(report, device, gpu_feature.d3d12_bc4, 80)
+    d3d_texture(report, device, gpu_feature.d3d12_bc5, 83)
+    d3d_texture(report, device, gpu_feature.d3d12_bc6, 95)
+    d3d_texture(report, device, gpu_feature.d3d12_bc7, 98)
+    d3d_queues(report, device, 0, gpu_feature.d3d12_direct_high_priority, gpu_feature.d3d12_direct_realtime_priority, gpu_feature.d3d12_direct_signal_barrier, gpu_feature.d3d12_direct_wait_barrier, gpu_feature.d3d12_direct_shared_fence_barrier)
+    d3d_queues(report, device, 2, gpu_feature.d3d12_compute_high_priority, gpu_feature.d3d12_compute_realtime_priority, gpu_feature.d3d12_compute_signal_barrier, gpu_feature.d3d12_compute_wait_barrier, gpu_feature.d3d12_compute_shared_fence_barrier)
+    d3d_queues(report, device, 3, gpu_feature.d3d12_copy_high_priority, gpu_feature.d3d12_copy_realtime_priority, gpu_feature.d3d12_copy_signal_barrier, gpu_feature.d3d12_copy_wait_barrier, gpu_feature.d3d12_copy_shared_fence_barrier)
+    d3d_queues(report, device, 4, gpu_feature.d3d12_video_decode_high_priority, gpu_feature.d3d12_video_decode_realtime_priority, gpu_feature.d3d12_video_decode_signal_barrier, gpu_feature.d3d12_video_decode_wait_barrier, gpu_feature.d3d12_video_decode_shared_fence_barrier)
+    d3d_queues(report, device, 5, gpu_feature.d3d12_video_process_high_priority, gpu_feature.d3d12_video_process_realtime_priority, gpu_feature.d3d12_video_process_signal_barrier, gpu_feature.d3d12_video_process_wait_barrier, gpu_feature.d3d12_video_process_shared_fence_barrier)
+    d3d_queues(report, device, 6, gpu_feature.d3d12_video_encode_high_priority, gpu_feature.d3d12_video_encode_realtime_priority, gpu_feature.d3d12_video_encode_signal_barrier, gpu_feature.d3d12_video_encode_wait_barrier, gpu_feature.d3d12_video_encode_shared_fence_barrier)
+    var format_data: uint32[3] = {42, 0, 0}
+    val query = device.check
+    unsafe {
+        // DXGI_FORMAT_R32_UINT, UAV atomic add.
+        if (query(device.handle, 3, &format_data[0] as void*, 12) >= 0) report.record(gpu_feature.texture_atomics, (format_data[1] & 0x20) != 0 && (format_data[2] & 1) != 0)
+    }
+}
+
+private fun d3d_common(report: mut gpu_report, graphics: bool) {
+    report.record(gpu_feature.compute_shader, true)
+    report.record(gpu_feature.graphics_pipeline, graphics)
+    report.record(gpu_feature.geometry_shader, graphics)
+    report.record(gpu_feature.tessellation, graphics)
+    report.record(gpu_feature.indirect_draw, graphics)
+    report.record(gpu_feature.indirect_draw_count, graphics)
+    report.record(gpu_feature.sampler_anisotropy, graphics)
+    report.record(gpu_feature.dual_source_blend, graphics)
+    report.record(gpu_feature.independent_blend, graphics)
+    report.record(gpu_feature.depth_clamp, graphics)
+    report.copy_feature(gpu_feature.unified_memory, gpu_feature.d3d12_uma)
+    report.copy_feature(gpu_feature.cache_coherent_uma, gpu_feature.d3d12_cache_coherent_uma)
+    report.copy_feature(gpu_feature.shader_float64, gpu_feature.d3d12_double_precision_float_shader_ops)
+    report.copy_feature(gpu_feature.shader_float16, gpu_feature.d3d12_native_16bit_shader_ops)
+    report.copy_feature(gpu_feature.shader_int16, gpu_feature.d3d12_native_16bit_shader_ops)
+    report.copy_feature(gpu_feature.shader_int64, gpu_feature.d3d12_int64_shader_ops)
+    report.copy_feature(gpu_feature.ray_tracing, gpu_feature.d3d12_ray_tracing_tier1_0)
+    report.copy_feature(gpu_feature.ray_query, gpu_feature.d3d12_ray_tracing_tier1_1)
+    report.copy_feature(gpu_feature.acceleration_structure, gpu_feature.d3d12_ray_tracing_tier1_0)
+    report.copy_feature(gpu_feature.ray_tracing_pipeline, gpu_feature.d3d12_ray_tracing_tier1_0)
+    report.copy_feature(gpu_feature.mesh_shader, gpu_feature.d3d12_mesh_shader_tier1)
+    report.copy_feature(gpu_feature.task_shader, gpu_feature.d3d12_mesh_shader_tier1)
+    report.copy_feature(gpu_feature.variable_rate_shading, gpu_feature.d3d12_variable_shading_rate_tier1)
+    report.copy_feature(gpu_feature.sparse_resources, gpu_feature.d3d12_tiled_resources_tier1)
+    report.copy_feature(gpu_feature.sparse_textures, gpu_feature.d3d12_tiled_resources_tier1)
+    report.copy_feature(gpu_feature.conservative_rasterization, gpu_feature.d3d12_conservative_rasterization_tier1)
+    report.copy_feature(gpu_feature.fragment_shader_interlock, gpu_feature.d3d12_rasterizer_ordered_views)
+    report.copy_feature(gpu_feature.fragment_shader_barycentric, gpu_feature.d3d12_barycentrics)
+    report.copy_feature(gpu_feature.programmable_sample_positions, gpu_feature.d3d12_programmable_sample_positions_tier1)
+    report.copy_feature(gpu_feature.multiview, gpu_feature.d3d12_view_instancing_tier1)
+    report.copy_feature(gpu_feature.subgroup_operations, gpu_feature.d3d12_wave_ops)
+    report.copy_feature(gpu_feature.subgroup_matrix, gpu_feature.d3d12_wave_mma_tier1_0)
+    report.copy_feature(gpu_feature.depth_bounds, gpu_feature.d3d12_depth_bounds_test)
+    report.copy_feature(gpu_feature.logic_op, gpu_feature.d3d12_output_merger_logic_op)
+    report.copy_feature(gpu_feature.texture_compression_bc, gpu_feature.d3d12_bc1)
+    report.copy_feature(gpu_feature.buffer_int64_atomics, gpu_feature.d3d12_shader_model_6_6)
+}
+
+private fun query_d3d_device(report: mut gpu_report, adapter: void*, create: d3d_create) {
+    unsafe {
+        // IID_ID3D12Device. Compute-only adapters may only accept CORE.
+        var iid: uint32[4] = {0x189819f1, 0x4b571db6, 0x211854be, 0xf7859b33}
+        var raw: void* = null
+        val graphics = create(adapter, 0xb000, &iid[0] as void*, &raw) >= 0
+        if (!graphics && create(adapter, 0x1000, &iid[0] as void*, &raw) < 0) throw desktop_error.unavailable
+        if (raw == null) throw desktop_error.query_failed
+        val owner = dxgi_owner(raw)
+        val nodes = (*(owner.handle as d3d_nodes**))[7]
+        report.add_limit("NodeCount", nodes(owner.handle) as uint64)
+        val device = d3d_queries(owner.handle, (*(owner.handle as d3d_check**))[13])
+        d3d_general(report, device)
+        d3d_options_0_to_7(report, device)
+        d3d_options_8_to_15(report, device)
+        d3d_options_16_to_22(report, device)
+        d3d_versions(report, device)
+        d3d_resources(report, device)
+        if (report.include_formats) collect_d3d12_formats(report, device)
+        d3d_common(report, graphics)
+    }
+}
+
+fun collect_d3d_features(report: mut gpu_report, adapter: void*) {
+    // Loading D3D12 is optional. Retain the export through the final COM Release.
+    val module = (try? dynamic_library.open("d3d12.dll")) ?: throw desktop_error.unavailable
+    val symbol = (try? module.symbol("D3D12CreateDevice")) ?: throw desktop_error.unavailable
+    unsafe {
+        val address = symbol.address()
+        val create = *(&address as view void* as view d3d_create*)
+        query_d3d_device(report, adapter, create)
+    }
+}
+#endif

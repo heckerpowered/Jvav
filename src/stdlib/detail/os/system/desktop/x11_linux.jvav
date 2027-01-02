@@ -1,0 +1,138 @@
+#if target.linux
+namespace std.detail.os.system.desktop
+
+import std.collections
+import std.memory
+import std.system.desktop
+import std.text.encoding
+
+using x_init = extern "C" () -> int
+using x_open = extern "C" (view char*) -> void*
+using x_close = extern "C" (void*) -> int
+using x_root = extern "C" (void*) -> uint64
+
+class x_connection {
+    val library: desktop_library
+    val handle: void*
+    val root: uint64
+    private val close_display: x_close
+
+    x_connection() {
+        unsafe {
+            this.library = desktop_library(c"libX11.so.6")
+            val init = this.library.bind<x_init>(c"XInitThreads")
+            val open = this.library.bind<x_open>(c"XOpenDisplay")
+            val root_window = this.library.bind<x_root>(c"XDefaultRootWindow")
+            this.close_display = this.library.bind<x_close>(c"XCloseDisplay")
+            if (init() == 0) throw desktop_error.unavailable
+            val d = open(null)
+            if (d == null) throw desktop_error.unavailable
+            this.handle = d
+            this.root = root_window(d)
+        }
+    }
+    ~x_connection() {
+        unsafe {
+            val close = this.close_display
+            discard close(this.handle)
+        }
+    }
+}
+
+// XRandR uses unsigned long for XIDs, timestamps, clocks and physical dimensions.
+struct rr_mode(val id: uint64, val width: uint32, val height: uint32, val clock: uint64, val h_start: uint32, val h_end: uint32, val h_total: uint32, val skew: uint32, val v_start: uint32, val v_end: uint32, val v_total: uint32, val name: byte*, val length: uint32, val flags: uint64)
+struct rr_resources(val time: uint64, val config: uint64, val controllers: int, val crtcs: uint64*, val count: int, val outputs: uint64*, val mode_count: int, val modes: rr_mode*)
+struct rr_output(val time: uint64, val crtc: uint64, val name: byte*, val length: int, val mm_width: uint64, val mm_height: uint64, val connection: uint16, val subpixel: uint16, val count: int, val crtcs: uint64*, val clones: int, val clone_ids: uint64*, val mode_count: int, val preferred: int, val modes: uint64*)
+struct rr_crtc(val time: uint64, val x: int, val y: int, val width: uint32, val height: uint32, val mode: uint64, val rotation: uint16)
+using rr_version = extern "C" (void*, int*, int*) -> int
+using rr_primary = extern "C" (void*, uint64) -> uint64
+using rr_query = extern "C" (void*, uint64) -> void*
+using rr_info = extern "C" (void*, void*, uint64) -> void*
+using rr_free = extern "C" (void*) -> void
+struct rr_owned(val handle: void*, val cleanup: rr_free) {
+    ~rr_owned() {
+        unsafe {
+            val release = this.cleanup
+            release(this.handle)
+        }
+    }
+}
+struct x_screen(val screen: display, val dpi: double?, val modes: vector<display_mode>)
+
+private fun refresh(mode: rr_mode): double? {
+    if (mode.clock == 0 || mode.h_total == 0 || mode.v_total == 0) return null
+    var hz = mode.clock as double / mode.h_total as double / mode.v_total as double
+    if ((mode.flags & 16) != 0) hz *= 2.0
+    if ((mode.flags & 32) != 0) hz /= 2.0
+    return hz
+}
+
+fun x_screens(include_modes: bool = false): vector<x_screen> {
+    val result = vector<x_screen>()
+    unsafe {
+        // XCloseDisplay can call extension teardown hooks registered by libXrandr.
+        val rr = desktop_library(c"libXrandr.so.2")
+        val x = x_connection()
+        val version = rr.bind<rr_version>(c"XRRQueryVersion")
+        val primary = rr.bind<rr_primary>(c"XRRGetOutputPrimary")
+        val resources = rr.bind<rr_query>(c"XRRGetScreenResourcesCurrent")
+        val output = rr.bind<rr_info>(c"XRRGetOutputInfo")
+        val crtc = rr.bind<rr_info>(c"XRRGetCrtcInfo")
+        val free_resources = rr.bind<rr_free>(c"XRRFreeScreenResources")
+        val free_output = rr.bind<rr_free>(c"XRRFreeOutputInfo")
+        val free_crtc = rr.bind<rr_free>(c"XRRFreeCrtcInfo")
+        var major = 0
+        var minor = 0
+        if (version(x.handle, &major, &minor) == 0 || major < 1 || (major == 1 && minor < 3)) throw desktop_error.unavailable
+        val main_id = primary(x.handle, x.root)
+        val p = resources(x.handle, x.root)
+        if (p == null) throw desktop_error.unavailable
+        val owner = rr_owned(p, free_resources)
+        val list = owner.handle as rr_resources*
+        for (var i = 0; i < list.count; i += 1) {
+            val id = list.outputs[i]
+            val ptr = output(x.handle, p, id)
+            if (ptr == null) continue
+            val entry = rr_owned(ptr, free_output)
+            val info = entry.handle as rr_output*
+            if (info.connection != 0 || info.length <= 0) continue
+            val name = decode_utf8(span<view byte>(info.name, info.length as usize))
+            val modes = vector<display_mode>()
+            var pixels: resolution? = null
+            var preferred: resolution? = null
+            var dpi: double? = null
+            var hz: double? = null
+            var current: uint64 = 0
+            if (info.crtc != 0) {
+                val c = crtc(x.handle, p, info.crtc)
+                if (c != null) {
+                    val controller = rr_owned(c, free_crtc)
+                    val active = controller.handle as rr_crtc*
+                    current = active.mode
+                    if (current != 0) {
+                        pixels = resolution(active.width, active.height)
+                        val mm = (active.rotation & 10) != 0 ? info.mm_height : info.mm_width
+                        if (mm != 0) dpi = active.width as double * 25.4 / mm as double
+                    }
+                }
+            }
+            for (var j = 0; j < list.mode_count; j += 1) {
+                val mode = list.modes[j]
+                if (mode.id == current) hz = refresh(mode)
+                if (include_modes) {
+                    for (var k = 0; k < info.mode_count; k += 1) {
+                        if (mode.id != info.modes[k]) continue
+                        modes.push_back(display_mode(resolution(mode.width, mode.height), refresh(mode), mode.id == current, k < info.preferred, (mode.flags & 16) != 0))
+                        break
+                    }
+                }
+                if (info.preferred > 0 && info.mode_count > 0 && mode.id == info.modes[0]) preferred = resolution(mode.width, mode.height)
+            }
+            var is_primary: bool? = null
+            if (main_id != 0) is_primary = id == main_id
+            result.push_back(x_screen(display(name, is_primary, pixels, preferred, hz), dpi, modes))
+        }
+    }
+    return result
+}
+#endif

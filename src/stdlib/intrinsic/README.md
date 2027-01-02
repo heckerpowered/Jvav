@@ -51,12 +51,12 @@ fun sum(a: int, b: int): int {
 
 | File | Command |
 | --- | --- |
-| `Aarch64Sum.jvav` | `build/project -c --target aarch64_darwin Aarch64Sum.jvav -o sum.o` |
-| `X64Sum.jvav` | `build/project -c --target x86_64_linux X64Sum.jvav -o sum.o` |
-| `JvmSum.jvav` | `build/project --emit-jvm JvmSum.jvav -o JvmSum.class` |
-| `IlSum.jvav` | `build/project --emit-msil IlSum.jvav -o IlSum.dll` |
+| `Aarch64Sum.jvav` | `build/mamba -c --target aarch64_darwin Aarch64Sum.jvav -o sum.o` |
+| `X64Sum.jvav` | `build/mamba -c --target x86_64_linux X64Sum.jvav -o sum.o` |
+| `JvmSum.jvav` | `build/mamba --emit-jvm JvmSum.jvav -o JvmSum.class` |
+| `IlSum.jvav` | `build/mamba --emit-msil IlSum.jvav -o IlSum.dll` |
 
-For native objects, [the LLVM backend](../../../docs/llvm.md) checks encodings for the selected architecture. Pass `--cpu-feature` once per extension, for example `--cpu-feature sve`. The [Jvav AArch64 encoder](aarch64/) supports a smaller set of forms defined in the library. To use it without LLVM, run `build/project --emit-machine-object aarch64_darwin --entry sum Aarch64Sum.jvav -o sum.o`.
+For native objects, [the LLVM backend](../../../docs/llvm.md) checks encodings for the selected architecture. Pass `--cpu-feature` once per extension, for example `--cpu-feature sve`. The [Jvav AArch64 encoder](aarch64/) supports a smaller set of forms defined in the library. To use it without LLVM, run `build/mamba --emit-machine-object aarch64_darwin --entry sum Aarch64Sum.jvav -o sum.o`.
 
 ### Operands and control flow
 
@@ -71,7 +71,7 @@ For native objects, [the LLVM backend](../../../docs/llvm.md) checks encodings f
 
 Declare a complete, hand-written native body with `unsafe naked fun`. It must implement the ABI itself, including the final control transfer. Raw native sequences require an `unsafe` block or the complete body of an `unsafe` function. Mamba still accepts `--strict-asm` in existing build scripts. The compiler cannot validate hardware state or catch processor faults.
 
-For ordinary functions on the LLVM backend, use `register_of(name)` to request a register for a local integer or a by-value parameter. The compiler selects a register for this instruction and writes the result back to a writable local. The selected register can differ from the one used to pass the argument at function entry. This keeps `add(a, b)` available for ordinary function calls.
+For ordinary functions on the LLVM backend, use `register_of(name)` to request a register for a scalar local or a by-value parameter. The compiler selects a register for this instruction and writes the result back to a writable local. For scalar square roots, AArch64 `fsqrt` accepts two `float` operands or two `double` operands. On x86-64 use `sqrtss` for `float` and `sqrtsd` for `double`. See the [integer square root implementation](../detail/variants/root64.jvav) for an example. The selected register can differ from the one used to pass the argument at function entry. This keeps `add(a, b)` available for ordinary function calls.
 
 ```jvav
 import std.intrinsic.x86_64
@@ -92,7 +92,9 @@ The [direct encoding checks](../../mamba/tests/machine/direct.py) also run witho
 
 ## Standalone interrupt entries
 
-Build for `x86_64_freestanding` or `aarch64_freestanding` with `--no-simd --no-red-zone`. In `build.jvav`, set `simd = false` and `red_zone = false`. Use the same restrictions for separately compiled code that runs in a handler or can be interrupted on the same stack. The entries save integer state only.
+Build for `x86_64_freestanding`, `aarch64_freestanding`, `x86_64_uefi` or `aarch64_uefi` with `--no-simd --no-red-zone`. In `build.jvav`, set `simd = false` and `red_zone = false`. Use the same restrictions for separately compiled code that runs in a handler or can be interrupted on the same stack. The entries save integer state only.
+
+For UEFI, wait for `ExitBootServices` to succeed and mask interrupts before installing the kernel entries. Use ring zero on x86-64 or EL1 on AArch64. The firmware loader relocates the recovery table along with the code. Keep the image mapped when changing page tables. A single EFI application can contain the loader, interrupt entries and protected code.
 
 ### x86-64 IDT
 
@@ -115,9 +117,9 @@ fun initialize() {
 
 This example assumes a software interrupt in a kernel using selector 8 for 64-bit code. The local view may go out of scope after loading. The CPU continues reading the gates from the global `storage` object. Configure every vector that may arrive before loading the table. Leave interrupts masked until the table, stacks and interrupt controller are ready. A device handler must acknowledge the device and controller as required. Loading the table only changes the current CPU's IDTR.
 
-Use `install_gate(vector, handler, selector, ist)` to change the selector or select a configured IST stack. The default is a ring-zero interrupt gate with IST zero. Keep the table at a fixed address. Coordinate updates before any CPU can use the affected descriptor. The library provides kernel-mode entries and does not switch user address spaces or GS bases.
+Use `install_gate(vector, handler, selector, ist)` to change the selector or select a configured IST stack. The default gate uses IST zero and selector 8 on standalone ELF or the current CS on UEFI. Keep the table at a fixed address. Coordinate updates before any CPU can use the affected descriptor. The library provides kernel-mode entries and does not switch user address spaces or GS bases.
 
-The vector is a compile-time value. For exceptions with an error code, supply a handler of type `(interrupt_frame*, uint64) -> void`. For all other vectors, supply `(interrupt_frame*) -> void`. The entry normalizes the error slot, saves integer registers, clears the direction flag and aligns the stack for the System V call. It restores the saved state and executes `iretq`. A software INT does not synthesize a hardware exception error code.
+The vector is a compile-time value. For exceptions with an error code, supply a handler of type `(interrupt_frame*, uint64) -> void`. For all other vectors, supply `(interrupt_frame*) -> void`. The entry normalizes the error slot, saves integer registers, clears the direction flag and aligns the stack for the handler. UEFI x64 passes the frame in RCX and any error code in RDX, with 32 bytes of home space. System V uses RDI and RSI. It restores the saved state and executes `iretq`. A software INT does not synthesize a hardware exception error code.
 
 ### AArch64 EL1
 
@@ -136,6 +138,22 @@ fun initialize() {
 Pass the synchronous, IRQ, FIQ and SError handlers in that order. The example stops on any exception. Provide an aligned exception stack before loading VBAR_EL1. Each of the 16 slots enters a common prologue. The frame records x0 through x30, the slot number, ELR_EL1, SPSR_EL1, ESR_EL1 and FAR_EL1. Only interpret syndrome and fault registers for exceptions that define them. Returning restores the integer registers and exception return state before `eret`. Use `vector_address` to obtain the table address without loading it.
 
 Both modules accept named functions and noncapturing closures known at compile time. The frame belongs to the interrupted stack. Do not retain a frame pointer after returning. Handlers must be nonthrowing and allocation-free. The kernel remains responsible for preventing blocking, synchronizing shared state and providing enough stack space.
+### Recovering synchronous faults
+
+Import `std.system.fault` for the common `system_fault` enumeration. Keep your own IDT or EL1 vectors. Call the architecture module's `dispatch_fault` only after deciding that the current instruction cannot be retried and can safely be abandoned. For example, an x86-64 kernel could use the following page fault handler after ruling out demand paging.
+
+```jvav
+import std.runtime
+import std.system.x86_64.interrupt
+
+noalloc noexcept fun page_fault(frame: interrupt_frame*, error: uint64) {
+    if (unsafe dispatch_fault(frame, 14)) return
+    fastfail()
+}
+```
+
+For AArch64 pass `frame` alone from the synchronous EL1 handler. A successful dispatch modifies the saved PC and the result register. Return immediately to the interrupt entry. A failed dispatch leaves the frame unchanged. Continue your kernel's normal fault policy in that case. Keep the exception stack, handler code and [recovery table](../../../docs/llvm.md#standalone-elf-and-uefi-faults) mapped on every participating CPU.
+
 
 ### Direct calls from naked functions
 
@@ -170,7 +188,7 @@ fun main(): int {
 On an Arm Mac, compile, link and run the example from a source checkout. The exit status is 47.
 
 ```sh
-build/project --emit-machine-object aarch64_darwin main.jvav -o main.o
+build/mamba --emit-machine-object aarch64_darwin main.jvav -o main.o
 cc main.o -o example
 ./example
 echo $?
@@ -189,7 +207,7 @@ The [calling convention](aarch64/abi.jvav) supports fixed argument lists of `int
 The compiler includes the [AArch64 sources](aarch64/). To try a modified target without rebuilding Mamba, pass all the `.jvav` files from your copy of the target namespace. The explicit namespace replaces the bundled one.
 
 ```sh
-build/project --emit-machine-object aarch64_darwin main.jvav src/stdlib/intrinsic/aarch64/*.jvav -o main.o
+build/mamba --emit-machine-object aarch64_darwin main.jvav src/stdlib/intrinsic/aarch64/*.jvav -o main.o
 ```
 
 For example, the [selection rule for addition](aarch64/aarch64.jvav) recognizes the shift in `mix` and requests a shifted-register `add`. Removing this case lets the shift and addition select separate instructions. The [integer instruction bodies](aarch64/integer.jvav) encode the assigned registers in each word.
@@ -210,8 +228,8 @@ fun calculate(a: int, b: int, c: int): int {
 From a source checkout with a build in `build`, run
 
 ```sh
-build/project --emit-machine tiny8 --entry calculate app.jvav src/stdlib/intrinsic/architecture.jvav src/stdlib/intrinsic/tiny8/tiny8.jvav -o calculate.bin
-build/project --emit-machine stack32 --entry calculate app.jvav src/stdlib/intrinsic/architecture.jvav src/stdlib/intrinsic/stack32/stack32.jvav -o stack.bin
+build/mamba --emit-machine tiny8 --entry calculate app.jvav src/stdlib/intrinsic/architecture.jvav src/stdlib/intrinsic/tiny8/tiny8.jvav -o calculate.bin
+build/mamba --emit-machine stack32 --entry calculate app.jvav src/stdlib/intrinsic/architecture.jvav src/stdlib/intrinsic/stack32/stack32.jvav -o stack.bin
 ```
 
 The image contains the selected entry point as little-endian words, padded to whole bytes. The loader supplies the frame and starts at the first word. There is no header or relocation table.
@@ -229,7 +247,7 @@ fun calculate(a: uint64, b: uint64): uint64 = a + (b << 3)
 ```
 
 ```sh
-build/project --emit-machine aarch64 --entry calculate app64.jvav -o calculate64.bin
+build/mamba --emit-machine aarch64 --entry calculate app64.jvav -o calculate64.bin
 ```
 
 The caller passes a pointer to the 256-slot frame in `x16` and a return address in `x30`. In this example the two inputs occupy slots 0 and 1 and the result goes in slot 2. Reserve `x0` through `x15`, `x17` and the condition flags as scratch state. Floating-point and vector code also requires the corresponding scratch registers and execution state.
@@ -244,11 +262,13 @@ List only alternatives that work for the current operands and CPU features. The 
 
 An architecture member or instruction can query `target.supports(cpu_feature.sve)`. Pass `--cpu-feature sve` to enable that feature. Repeat the option for each feature. The initial set is empty and independent of the host CPU. Feature names come from the target's own enumeration, such as [AArch64](aarch64/cpu_feature.jvav) or [x86-64](x86_64/cpu_feature.jvav). An enum entry alone provides no instruction encoding.
 
+Target feature names and their LLVM spellings are generated together by [target_features.py](../../../tools/native_instructions/target_features.py). These architecture-specific choices control compilation. For the current host use `std.system.hardware` and `cpu.support(feature)`. A target may enable instructions absent on the host or omit instructions present on it.
+
 The [instruction checks](../../mamba/tests/machine/instructions.py) compile the examples and check diagnostics. On an AArch64 Mac or Linux host with a C compiler, they also link and run the scalar, atomic and NEON cases. Pass `--lse` only on a CPU with LSE. The optional SVE and SME checks use Clang, `ld.lld` and an AArch64 system emulator with those features.
 
 ```sh
-python3 src/mamba/tests/machine/instructions.py build/project
-python3 src/mamba/tests/machine/instructions.py build/project --lse --emulator /path/to/qemu-system-aarch64
+python3 src/mamba/tests/machine/instructions.py build/mamba
+python3 src/mamba/tests/machine/instructions.py build/mamba --lse --emulator /path/to/qemu-system-aarch64
 ```
 
 ## Reference catalogs
@@ -260,7 +280,13 @@ python3 src/mamba/tests/machine/instructions.py build/project --lse --emulator /
 | JVM | [Instructions](jvm/instructions.tsv) · [Reading the table](jvm/README.md) | Encodings, operands, variable lengths and stack transitions |
 | MSIL | [Instructions](msil/instructions.tsv) · [Reading the table](msil/README.md) | Encodings, operands, flow control and evaluation stack behavior |
 
-Mamba reserves names beginning with `__`. The language server provides signatures and documentation for `__assume` and its memory predicates, the compatibility form `__assume_bounds`, `__exchange_acquire`, `__fastfail`, `__fence`, `__store_release`, `__syscall3` and `__syscall6`.
+Mamba reserves names beginning with `__`. The unqualified call `trustme(condition)` is an alias for `__assume(condition)`. Both forms require a side-effect-free condition and perform no runtime check. Use `unsafe` only when you can guarantee a condition that the compiler cannot prove.
+
+The contextual predicate `dibs(h)` is equivalent to `__exclusive(h)` in contracts and assumptions. An exclusive access assumption stands alone, as in `trustme(dibs(h))`.
+
+Use `sayswho(condition)` to ask for an explanation and `proveit(condition, "message")` to require a proof. The message is optional. A successful proof is silent. Neither statement executes its operand or introduces a new assumption.
+
+The language server provides signatures and documentation for `__assume` and its memory predicates, the compatibility form `__assume_bounds`, `__exchange_acquire`, `__fastfail`, `__fence`, `__store_release`, `__syscall3` and `__syscall6`.
 
 The language server indexes the tables at build time. A completion marked “reference only” has no callable declaration. Searching `__vmenter` finds [Intel VMX](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html) `vmlaunch` and `vmresume`, and [AMD SVM](https://www.amd.com/en/search/documentation/hub.html) `vmrun`. The search term has no encoding of its own. The index includes privileged instructions regardless of the machine running the editor.
 
