@@ -3171,7 +3171,8 @@ namespace mamba {
             if (it == context.declarations.types.end() || !is_enum_type(it->second))
                 throw std::invalid_argument(language(msg::native_setting, library_roles::allocation_error));
             const auto& members = context.declarations.definition(it->second).members;
-            if (!std::ranges::starts_with(members, library_roles::allocation_statuses))
+            const auto& statuses = library_roles::allocation_statuses;
+            if (members.size() < std::size(statuses) || !std::equal(std::begin(statuses), std::end(statuses), members.begin()))
                 throw std::invalid_argument(language(msg::native_setting, library_roles::allocation_error));
             context.allocation_error = it->second;
         }

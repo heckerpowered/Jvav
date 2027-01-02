@@ -1218,7 +1218,7 @@ namespace mamba {
             if (!pinned) return true;
             if (after.size() < pinned || after.size() > pinned + 1) return false;
             const auto prefix = std::span(before).first(pinned);
-            if (!std::ranges::starts_with(after, prefix)) return false;
+            if (!std::equal(prefix.begin(), prefix.end(), after.begin())) return false;
             if (before.size() > pinned && std::ranges::contains(prefix, before.back())) return false;
             if (after.size() > pinned && std::ranges::contains(prefix, after.back())) return false;
             if (append && !idle) {
