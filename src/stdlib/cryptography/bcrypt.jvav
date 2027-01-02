@@ -1,0 +1,124 @@
+#if target.hosted
+namespace std.cryptography
+
+import std.cryptography.primitives
+import std.cryptography.primitives.bcrypt
+import std.memory
+import std.text.encoding
+
+// bcrypt uses its own alphabet. The salt and checksum are encoded separately,
+// with no '=' padding and zero unused bits in each final digit.
+private val bcrypt_alphabet: string_view = "./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+private fun bcrypt_encode(dst: span<byte>, data: span<view byte>) {
+    var value: uint32 = 0
+    var bits = 0
+    var offset: usize = 0
+    for (var i: usize = 0; i < data.length; i += 1) {
+        value = (value << 8) | data[i] as uint32
+        bits += 8
+        while (bits >= 6) {
+            bits -= 6
+            dst[offset] = bcrypt_alphabet[((value >> bits) & 63) as usize] as byte
+            offset += 1
+        }
+    }
+    if (bits != 0) dst[offset] = bcrypt_alphabet[((value << (6 - bits)) & 63) as usize] as byte
+}
+
+private fun bcrypt_decode(dst: span<byte>, data: span<view byte>): bool {
+    var value: uint32 = 0
+    var bits = 0
+    var offset: usize = 0
+    for (var i: usize = 0; i < data.length; i += 1) {
+        var digit: usize = 0
+        while (digit < 64 && bcrypt_alphabet[digit] as byte != data[i]) digit += 1
+        if (digit == 64) return false
+        value = (value << 6) | digit as uint32
+        bits += 6
+        if (bits >= 8) {
+            bits -= 8
+            dst[offset] = (value >> bits) as byte
+            offset += 1
+        }
+    }
+    return offset == dst.length && (value & ((1 as uint32 << bits) - 1)) == 0
+}
+
+// Return zero for malformed records, including any noncanonical padding bits.
+private fun bcrypt_parse(encoded: string_view, salt: span<byte>, checksum: span<byte>): uint32 {
+    val data = encoded.as_bytes()
+    if (data.length != 60 || data[0] != '$' || data[1] != '2' || data[3] != '$' || data[6] != '$') return 0
+    if (data[2] != 'b' && data[2] != 'a' && data[2] != 'y') return 0
+    if (data[4] < '0' || data[4] > '9' || data[5] < '0' || data[5] > '9') return 0
+    val cost = (data[4] as uint32 - '0') * 10 + (data[5] as uint32 - '0')
+    if (cost < 4 || cost > 16) return 0
+    if (!bcrypt_decode(salt, data.subspan(7, 22)) || !bcrypt_decode(checksum, data.subspan(29, 31))) return 0
+    return cost
+}
+
+private fun bcrypt_record(password: span<view byte>, cost: uint32): string {
+    if (cost < 4 || cost > 16) throw crypto_error.invalid_argument
+    if (password.length > 72) throw crypto_error.invalid_length
+    var salt: byte[16] = {}
+    var checksum: byte[23] = {}
+    try random_number_generator.fill(span<byte>(salt))
+    if (!bcrypt_hash(span<byte>(checksum), password, span<view byte>(salt), cost)) throw crypto_error.invalid_key
+    var record: byte[60] = {}
+    record[0] = '$'
+    record[1] = '2'
+    record[2] = 'b'
+    record[3] = '$'
+    record[4] = ('0' + cost / 10) as byte
+    record[5] = ('0' + cost % 10) as byte
+    record[6] = '$'
+    bcrypt_encode(span<byte>(record).subspan(7, 22), span<view byte>(salt))
+    bcrypt_encode(span<byte>(record).subspan(29, 31), span<view byte>(checksum))
+    secure_zero(span<byte>(checksum))
+    return try decode_utf8(span<view byte>(record))
+}
+
+private fun bcrypt_check(password: span<view byte>, encoded: string_view, max_cost: uint32): bool {
+    var salt: byte[16] = {}
+    var expected: byte[23] = {}
+    val cost = bcrypt_parse(encoded, span<byte>(salt), span<byte>(expected))
+    if (cost == 0 || cost > max_cost) return false
+    var actual: byte[23] = {}
+    if (!bcrypt_hash(span<byte>(actual), password, span<view byte>(salt), cost)) return false
+    val matches = constant_time_equal(span<view byte>(actual), span<view byte>(expected))
+    secure_zero(span<byte>(actual))
+    return matches
+}
+
+/** Password hashing for interoperability with existing bcrypt records. Prefer Argon2id for new systems. */
+class bcrypt {
+    /**
+     * Returns a 60-character $2b$ record with a fresh 16-byte system salt.
+     * The logarithmic cost must be 4–16 (invalid_argument). Passwords over 72
+     * bytes (invalid_length), containing NUL or previously cleared (invalid_key) are rejected.
+     * Text uses its UTF-8 byte length. Entropy failure throws random_failed.
+     */
+    nodiscard static fun hash(password: secret_bytes, cost: uint32 = 12): string {
+        if (password.was_cleared) throw crypto_error.invalid_key
+        return try bcrypt_record(password.bytes, cost)
+    }
+    nodiscard static fun hash(password: string_view, cost: uint32 = 12): string = try bcrypt_record(password.as_bytes(), cost)
+
+    /**
+     * Accepts canonical $2b$, $2y$ and corrected $2a$ records. Returns false for
+     * invalid inputs, mismatches and costs above max_cost or the hard limit of 16.
+     */
+    nodiscard static fun verify(password: secret_bytes, encoded: string_view, max_cost: uint32 = 14): bool =
+        !password.was_cleared && bcrypt_check(password.bytes, encoded, max_cost)
+    nodiscard static fun verify(password: string_view, encoded: string_view, max_cost: uint32 = 14): bool = bcrypt_check(password.as_bytes(), encoded, max_cost)
+
+    /** Inspect only after verification. Flags malformed records, older prefixes and costs below the requested minimum. */
+    nodiscard static fun needs_rehash(encoded: string_view, cost: uint32 = 12): bool {
+        if (encoded.size() != 60 || encoded[2] != 'b') return true
+        var salt: byte[16] = {}
+        var checksum: byte[23] = {}
+        val current = bcrypt_parse(encoded, span<byte>(salt), span<byte>(checksum))
+        return current == 0 || current < cost
+    }
+}
+#endif

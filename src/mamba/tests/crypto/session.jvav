@@ -1,0 +1,145 @@
+// Fixed keys and an entropy fixture are used only for protocol transcripts.
+import std.cryptography
+import std.cryptography.primitives.random.device
+import std.memory
+import std.memory.buffer
+
+private fun identity(start: int): x25519 {
+    val raw = secret_bytes.create(32)
+    for (var i = 0; i < 32; i += 1) raw.writable[i as usize] = (start + i) as byte
+    return try x25519.from_private_key(raw)
+}
+
+private fun ephemeral(start: int) {
+    val raw = byte[](32)
+    for (var i = 0; i < 32; i += 1) raw[i] = (start + i) as byte
+    supply(raw.bytes)
+}
+
+private fun closed(session: secure_session): bool {
+    try { discard session.encrypt("closed") }
+    catch (crypto_error.invalid_key) { return true }
+    catch { return false }
+    return false
+}
+
+private fun exchange(): byte[] {
+    val a = try identity(0)
+    val b = try identity(32)
+    val pa = try a.public_key()
+    val pb = try b.public_key()
+    val context = "v1/聊天".to_utf8()
+    ephemeral(64)
+    val hello = try secure_session.connect(a, pb, context)
+    a.clear()
+    ephemeral(96)
+    val response = try secure_session.accept(b, pa, hello.request, context)
+    b.clear()
+    val client = try hello.finish(response.reply)
+    if ((try? hello.finish(response.reply)) != null) throw crypto_error.invalid_key
+    val server = response.session
+    if (!client.handshake_hash.fixed_time_equals(server.handshake_hash)) throw crypto_error.invalid_key
+    val result = byte[](160)
+    result.put(0, hello.request.bytes)
+    result.put(48, response.reply.bytes)
+    result.put(96, client.handshake_hash.bytes)
+    var digest = sha256.create()
+    val alias = client
+    val payload = "你好，Jvav".to_utf8()
+    for (var i = 0; i < 258; i += 1) {
+        val message = i == 0 ? byte[](0) : payload
+        val from_client = try (i == 1 ? alias : client).encrypt(message)
+        val from_server = try server.encrypt(message)
+        if (from_client.fixed_time_equals(from_server)) throw crypto_error.invalid_key
+        digest.append_data(from_client)
+        digest.append_data(from_server)
+        if (!(try server.decrypt(from_client)).fixed_time_equals(secret_bytes.copy_from(message.bytes))) throw crypto_error.invalid_key
+        if (!(try alias.decrypt(from_server)).fixed_time_equals(secret_bytes.copy_from(message.bytes))) throw crypto_error.invalid_key
+    }
+    result.put(128, digest.get_hash_and_reset().bytes)
+    client.clear()
+    if (!closed(alias)) throw crypto_error.invalid_key
+    return result
+}
+
+unsafe fun run_session_wire(output: byte*, length: usize): int {
+    if (length != 160) return 1
+    try {
+        val result = exchange()
+        unsafe { copy_bytes(output, result.bytes.data, length) }
+        return 0
+    } catch { return 2 }
+}
+
+fun run_session_handshake(): int {
+    try {
+        val a = identity(0)
+        val b = identity(32)
+        val pa = a.public_key()
+        val pb = b.public_key()
+        val context = "context".to_utf8()
+        supply(byte[](0).bytes)
+        try {
+            discard secure_session.connect(a, pb)
+            return 1
+        } catch (crypto_error.random_failed) {}
+        if ((try? secure_session.connect(a, pa)) != null) return 2
+        ephemeral(64)
+        val pending = secure_session.connect(a, pb, context)
+        if ((try? secure_session.accept(b, pa, pending.request)) != null) return 3
+        if ((try? secure_session.accept(b, pa, byte[](47), context)) != null) return 4
+        if ((try? secure_session.accept(b, identity(192).public_key(), pending.request, context)) != null) return 5
+        ephemeral(96)
+        val response = secure_session.accept(b, pa, pending.request, context)
+        val alias = pending
+        response.reply.writable.subspan(47, 1)[0] ^= 1
+        if ((try? pending.finish(response.reply)) != null) return 6
+        response.reply.writable.subspan(47, 1)[0] ^= 1
+        if ((try? alias.finish(response.reply)) != null) return 7
+        ephemeral(128)
+        val cancelled = secure_session.connect(a, pb)
+        cancelled.clear()
+        if ((try? cancelled.finish(response.reply)) != null) return 8
+        if (!a.public_key().fixed_time_equals(pa) || !b.public_key().fixed_time_equals(pb)) return 9
+        return 0
+    } catch { return 99 }
+}
+
+fun run_session_transport(): int {
+    try {
+        val a = identity(0)
+        val b = identity(32)
+        val pa = a.public_key()
+        val pb = b.public_key()
+        for (var i = 0; i < 5; i += 1) {
+            ephemeral(64 + i)
+            val pending = secure_session.connect(a, pb)
+            ephemeral(96 + i)
+            val response = secure_session.accept(b, pa, pending.request)
+            val client = pending.finish(response.reply)
+            val peer = response.session
+            if ((try? client.encrypt(byte[](65520))) != null) return 1
+            val packet = client.encrypt(byte[](65519))
+            if (packet.size() != 65535) return 2
+            if (i == 0) {
+                if (peer.decrypt(packet).size() != 65519) return 3
+                if (peer.try_decrypt(packet) != null) return 4
+            } else if (i == 1) {
+                if (peer.try_decrypt(client.encrypt("second")) != null) return 5
+            } else if (i == 2) {
+                packet[10] ^= 128
+                if (peer.try_decrypt(packet) != null) return 6
+            } else if (i == 3) {
+                if (peer.try_decrypt(byte[](15)) != null) return 7
+            } else {
+                ephemeral(160)
+                val replay = secure_session.accept(b, pa, pending.request)
+                if (replay.reply.fixed_time_equals(response.reply)) return 8
+                if (replay.session.try_decrypt(packet) != null) return 9
+                if (peer.try_decrypt(byte[](65536)) != null) return 10
+            }
+            if (!closed(peer)) return 11
+        }
+        return 0
+    } catch { return 99 }
+}

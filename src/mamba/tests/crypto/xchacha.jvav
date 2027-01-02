@@ -1,0 +1,18 @@
+import std.cryptography.primitives.chacha20
+import std.cryptography.primitives.xchacha20_poly1305
+import std.memory
+
+// Keep the primitive fixture independent of the hosted allocator for --no-simd.
+unsafe fun run_aead(dst: byte*, size: usize, key: view byte*, nk: usize, nonce: view byte*, nn: usize, aad: view byte*, na: usize, src: view byte*, n: usize, op: int): int {
+    unsafe {
+        val out = span<byte>(dst, size)
+        val k = span<view byte>(key, nk)
+        val iv = span<view byte>(nonce, nn)
+        val header = span<view byte>(aad, na)
+        val input = span<view byte>(src, n)
+        if (op == 0) return xchacha20_poly1305_seal(out, k, iv, header, input) as int
+        if (op == 1) return xchacha20_poly1305_open(out, k, iv, header, input) as int
+        if (op == 2) return hchacha20(out, k, iv) as int
+        return 0
+    }
+}

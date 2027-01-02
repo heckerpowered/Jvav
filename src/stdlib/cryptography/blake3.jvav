@@ -1,0 +1,118 @@
+namespace std.cryptography
+
+import std.memory
+import std.memory.buffer
+import std.cryptography.primitives.blake3
+
+/** An independent snapshot of BLAKE3 output. Copies resume at the same byte and seek independently. */
+struct blake3_reader(private var output: blake3_output) {
+    blake3_reader(view source: blake3_reader) = default
+    ~blake3_reader() { this.output.clear() }
+
+    /** Gets the zero-based byte offset of the next read. */
+    view fun position(): uint64 = this.output.position()
+
+    /** Moves to an absolute byte offset in constant time. */
+    mut fun seek(offset: uint64) { this.output.seek(offset) }
+
+    /** Returns the next length bytes. Crossing the 2^64 − 1 byte output limit throws invalid_length. */
+    nodiscard mut fun read(length: usize): byte[] {
+        if (length as uint64 > ~this.output.position()) throw crypto_error.invalid_length
+        val result = byte[](length)
+        this.output.read(result.writable)
+        return result
+    }
+
+    /** Fills the destination. An invalid_length error leaves the position and destination unchanged. */
+    mut fun read(destination: span<byte>) {
+        if (destination.length as uint64 > ~this.output.position()) throw crypto_error.invalid_length
+        this.output.read(destination)
+    }
+}
+
+/** A BLAKE3 transcript. Copies continue independently and wipe their private state on destruction. */
+struct incremental_blake3 {
+    private var state: blake3_state
+
+    friend(blake3) private incremental_blake3(source: mut blake3_state) {
+        this.state = source
+        source.clear()
+    }
+
+    incremental_blake3(view source: incremental_blake3) = default
+    ~incremental_blake3() { this.state.clear() }
+
+    /** Appends UTF-8 text, bytes or plain data. Existing output snapshots remain independent. */
+    mut fun append_data<T>(data: T) {
+        val message = __hash_input(data)
+        this.state.update(as_byte_span(message))
+    }
+
+    /** Starts a seekable reader at the first output byte of the current transcript. */
+    nodiscard view fun reader(): blake3_reader = blake3_reader(this.state.reader())
+
+    /** Returns the first length output bytes without consuming the message. */
+    nodiscard view fun get_current_hash(length: usize = 32): byte[] {
+        val result = byte[](length)
+        this.state.digest(result.writable)
+        return result
+    }
+
+    /** Returns the first length output bytes and starts a new message with the same key, if any. */
+    nodiscard mut fun get_hash_and_reset(length: usize = 32): byte[] {
+        val result = this.get_current_hash(length)
+        this.reset()
+        return result
+    }
+
+    /** Wipes the message and retains the key, if any, for another message. */
+    mut fun reset() { this.state.reset() }
+}
+
+/** BLAKE3 hashing, message authentication and key derivation with extendable output. */
+class blake3 {
+    /** Returns the first length bytes of the BLAKE3 hash of UTF-8 text, bytes or plain data. */
+    nodiscard static fun hash_data<T>(data: T, length: usize = 32): byte[] {
+        val message = __hash_input(data)
+        val result = byte[](length)
+        ::std.cryptography.primitives.blake3.blake3(result.writable, as_byte_span(message))
+        return result
+    }
+
+    /** Returns the first length bytes of keyed BLAKE3. A key length other than 32 throws invalid_key. */
+    nodiscard static fun keyed_hash<T>(key: secret_bytes, data: T, length: usize = 32): byte[] {
+        if (key.was_cleared || key.size() != 32) throw crypto_error.invalid_key
+        val message = __hash_input(data)
+        val result = byte[](length)
+        if (!blake3_keyed(result.writable, key.bytes, as_byte_span(message))) throw crypto_error.invalid_key
+        return result
+    }
+
+    /** Checks the complete tag against a protocol-defined length. An empty expected tag throws invalid_length. */
+    nodiscard static fun verify_data<T>(key: secret_bytes, data: T, tag: view byte[], length: usize = 32): bool {
+        if (length == 0) throw crypto_error.invalid_length
+        if (tag.size() != length) return false
+        val expected = try keyed_hash(key, data, length)
+        return expected.fixed_time_equals(tag)
+    }
+
+    /** Derives length secret bytes. Give each purpose a unique public context and use high-entropy key material. */
+    nodiscard static fun derive_key(context: string_view, material: secret_bytes, length: usize = 32): secret_bytes {
+        val result = secret_bytes.create(length)
+        blake3_derive_key(result.writable, context.as_bytes(), material.bytes)
+        return result
+    }
+
+    /** Starts an incremental hash. */
+    nodiscard static fun create(): incremental_blake3 {
+        var state = blake3_init()
+        return incremental_blake3(state)
+    }
+
+    /** Captures an independent copy of the key. A key length other than 32 throws invalid_key. */
+    nodiscard static fun create_keyed(key: secret_bytes): incremental_blake3 {
+        if (key.was_cleared || key.size() != 32) throw crypto_error.invalid_key
+        var state = blake3_keyed_init(key.bytes)
+        return incremental_blake3(state)
+    }
+}

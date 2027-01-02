@@ -1,8 +1,18 @@
-# TLS 1.3 cryptographic primitives
+# Cryptographic primitives
 
-For application code, [`std.cryptography`](../README.md) accepts text and binary inputs, allocates results and provides a single import. Use the span APIs below for TLS wire formats and caller-provided buffers.
+For application code, [`std.cryptography`](../README.md) accepts text and binary inputs, allocates results and provides a single import. Use the span APIs below for protocol formats and caller-provided buffers.
 
-These native Jvav modules implement the building blocks for HTTPS over [TLS 1.3](https://www.rfc-editor.org/rfc/rfc9846.html). For handshake messages, record state and certificate processing see [`std.network.tls`](../../network/tls/README.md). The implementations are experimental. They have functional tests and selected `constant_time` checks. They have no end-to-end timing proof, independent security audit or certification.
+These native Jvav modules include the building blocks for HTTPS over [TLS 1.3](https://www.rfc-editor.org/rfc/rfc9846.html). For handshake messages, record state and certificate processing see [`std.network.tls`](../../network/tls/README.md). The implementations are experimental. They have functional tests and selected `constant_time` checks. They have no end-to-end timing proof, independent security audit or certification.
+
+Additional primitives for other protocols include the following.
+
+| Application | Modules |
+| --- | --- |
+| Password-based key derivation and compatibility | [PBKDF2](pbkdf2.jvav), [Argon2id](argon2.jvav), [bcrypt](bcrypt.jvav), [SHA-1 and HMAC-SHA-1](legacy.jvav) |
+| Hashing and authentication | [BLAKE2](blake2.jvav), [BLAKE3](blake3.jvav), [SM3](sm3.jvav) |
+| Authenticated encryption | [AES-GCM-SIV](aes_gcm_siv.jvav), [XChaCha20-Poly1305](xchacha20_poly1305.jvav), [SM4-GCM and SM4-CCM](sm4.jvav) |
+| Key wrapping, storage and format compatibility | [AES-KW and AES-KWP](aes_kw.jvav), [AES-XTS](aes_xts.jvav), [AES-CBC](aes_cbc.jvav) |
+| Public-key encryption and signing | [RSA](rsa_private.jvav), [NIST curves](nist.jvav), [SM2](sm2.jvav), [SLH-DSA](slhdsa.jvav), [X-Wing](xwing.jvav) |
 
 Import `std.memory` to construct spans. All sizes below are in bytes. Use `span<byte>` for destinations and `span<view byte>` for inputs. Supply separate, live buffers. Check every boolean or status before consuming an output. Use `std.cryptography.primitives.secure_zero` on sensitive buffers once their contents are no longer needed. Copies in registers or other storage can survive.
 
@@ -142,28 +152,37 @@ Use [`std.cryptography.primitives.x509`](x509/path.jvav) with an ordered, leaf-f
 
 ## Native acceleration
 
-Hosted LLVM builds with SIMD enabled select CPU-specific implementations of private operations in the bundled library. No application changes are required. The [LLVM backend](../../../mamba/src/code_generation/llvm/crypto.cpp) checks optional CPU features on first use and caches the result for each operation. Missing features or a failed platform query leave the portable operation in use.
+Hosted LLVM builds with SIMD enabled select CPU-specific implementations of private operations in the bundled library. No application changes are required. The [standard library dispatcher](../../detail/kernels/crypto.cpp) checks optional CPU features on first use and caches the result for each operation. Missing features or a failed platform query leave the portable operation in use.
 
 | Operation | AArch64 | x86-64 |
 | --- | --- | --- |
 | AES key schedule and blocks | AES | AES-NI |
 | GHASH | PMULL | PCLMULQDQ |
+| SHA-1 for compatibility | SHA1 | Portable |
 | SHA-224 and SHA-256 | SHA256 | SHA extensions |
 | SHA-384 and SHA-512 variants | SHA512 on Apple and Linux targets | Portable |
 | Keccak-f for SHA-3, SHAKE, ML-KEM and ML-DSA | SHA3 on Apple and Linux targets | Portable |
 | ChaCha20 | Scalar rounds and NEON groups | SSE2 |
 | Poly1305 and combined ChaCha20-Poly1305 encryption | Integer multiplication and NEON with DIT | Portable |
+| ML-KEM forward and inverse NTT and product accumulation | NEON with DIT | Portable |
+| SM4 key expansion and block transforms | NEON register tables with DIT, plus EOR3 when SHA3 is available | Portable |
 | X25519 and Ed25519 | Integer multiplication with DIT | Portable |
-| ECDH on P-256, P-384 and P-521 | Integer multiplication with DIT | Portable |
+| ECDH and ECDSA private operations on P-256, P-384 and P-521, SM2 | Integer multiplication with DIT | Portable |
 | ECDSA verification on P-256, P-384 and P-521 | MUL, UMULH, ADDS, ADC | MUL, ADD, ADC |
 
-For AES-GCM, [the native path](../../../mamba/src/code_generation/llvm/crypto.cpp) uses separate checks for counter encryption and GHASH. AArch64 processes eight blocks per group and can interleave encryption and authentication when AES, PMULL and SHA3 are all available. The x86-64 kernels process four blocks at a time. AAD and ciphertext are padded independently. Both AES-GCM and ChaCha20-Poly1305 authenticate the entire ciphertext before writing plaintext.
+For ML-KEM, the public matrix sampler uses two independent SHAKE128 streams. [`keccak_f1600_x2`](sha3.jvav) permutes two adjacent 25-word states in place. On AArch64 with SHA3 it processes the corresponding lanes together. The portable code applies the same permutation to each state separately. Each stream stops after 256 accepted coefficients. The number of blocks depends only on the public seed and matrix indices.
 
-The [ECDSA verification kernels](../../../mamba/src/code_generation/llvm/big_integer.cpp) use 64-bit integer instructions. The public curve selects the field representation. P-256 and P-384 use Montgomery multiplication. P-521 uses ordinary residues and folds high bits at bit 521. Private scalar operations do not call these kernels.
+For AES-GCM, [the native path](../../detail/kernels/crypto.cpp) uses separate checks for counter encryption and GHASH. AArch64 processes eight blocks per group and can interleave encryption and authentication when AES, PMULL and SHA3 are all available. The x86-64 kernels process four blocks at a time. AAD and ciphertext are padded independently. Both AES-GCM and ChaCha20-Poly1305 authenticate the entire ciphertext before writing plaintext.
 
-For ECDH on P-256, P-384 and P-521, the [field product](../../../mamba/src/code_generation/llvm/big_integer.cpp) uses the same fixed radix as the [Jvav implementation](nist.jvav). Scalar validation, peer point validation, reduction and point operations stay in Jvav. The ECDSA verification kernels operate on public inputs only.
+AES-128-CCM and CCM_8 interleave CBC-MAC with counter encryption on complete blocks. Opening recovers each block in private scratch to compute the MAC. Only after the full negotiated tag matches does a second pass write plaintext, processing four counters together on supported CPUs. A failed check leaves the destination unchanged.
 
-On little-endian AArch64 Apple and Linux targets, the ECDH field product, [25519](../../../mamba/src/code_generation/llvm/curve25519.cpp) and [integer MAC and scalar kernels](../../../mamba/src/code_generation/llvm/crypto_integer.cpp) require data-independent timing (DIT). When the OS reports support, the dispatcher saves the caller's DIT state, enables DIT with barriers and restores the saved state on return. See [Apple's DIT guidance](https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms#Enable-DIT-for-constant-time-cryptographic-operations). Fixed-base multiplication scans every candidate in each public row of the [generated table](../../../mamba/tools/curve25519_table.py). The compiler applies its IR and machine-instruction checks to these guarded kernels. Other native specializations, including AES and SHA, are separate from the functions marked `constant_time`.
+The [ECDSA verification kernels](../../detail/kernels/big_integer.cpp) use 64-bit integer instructions. The public curve selects the field representation. P-256 and P-384 use Montgomery multiplication. P-521 uses ordinary residues and folds high bits at bit 521. Private scalar operations do not call these kernels.
+
+For NIST private-key operations the [field kernels](../../detail/kernels/big_integer.cpp) use the same fixed Montgomery radices as [Jvav](nist.jvav), with 256, 384 and 544 bits respectively. The dispatcher selects a kernel from the bound public curve parameters. The kernels cover products, inverses and scalar multiplication, including the [generated fixed-base table](../../../mamba/tools/nist_tables.py). Scalar and peer point validation stay in Jvav. SM2 uses its own 256-bit field and group order.
+
+P-256 uses five rows of nine signed groups, each covering six bits per row. Each selection scans all 32 affine points in its group. The coordinate table occupies 18 KiB. P-384, P-521 and SM2 keep four groups of 16 points. Recheck the generated constants with `python3 src/mamba/tools/nist_tables.py --check` after changing a layout.
+
+On little-endian AArch64 Apple and Linux targets, the private NIST and SM2 kernels, [25519](../../detail/kernels/curve25519.cpp) and [integer MAC and scalar kernels](../../detail/kernels/crypto_integer.cpp) require data-independent timing (DIT). When the OS reports support, the dispatcher saves the caller's DIT state, enables DIT with barriers and restores the saved state on return. See [Apple's DIT guidance](https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms#Enable-DIT-for-constant-time-cryptographic-operations). Fixed-base multiplication scans every candidate in each public row of the [generated table](../../../mamba/tools/curve25519_table.py). The compiler applies its IR and machine-instruction checks to these guarded kernels. Other native specializations, including AES and SHA, are separate from the functions marked `constant_time`.
 
 Use `--no-simd` to compile without these specializations. Freestanding builds also use the portable code. Public APIs perform length checks before entering the kernels.
 
@@ -172,12 +191,14 @@ Use `--no-simd` to compile without these specializations. Freestanding builds al
 Run from the repository root with an LLVM-enabled Mamba build, a host C linker and Python 3 on macOS or Linux. The checked-in fixtures run offline. Use `-O0` as well to check the unoptimized build.
 
 ```sh
-python3 src/mamba/tests/crypto/verify.py build/project -O2
-python3 src/mamba/tests/crypto/verify_acceleration.py build/project -O2
-python3 src/mamba/tests/crypto/verify_https.py build/project -O2
-python3 src/mamba/tests/crypto/verify_cryptography.py build/project -O2
-python3 src/mamba/tests/tls/verify.py build/project -O2 --vectors-only
+python3 src/mamba/tests/crypto/verify.py build/mamba -O2
+python3 src/mamba/tests/crypto/verify_acceleration.py build/mamba -O2
+python3 src/mamba/tests/crypto/verify_https.py build/mamba -O2
+python3 src/mamba/tests/crypto/verify_cryptography.py build/mamba -O2
+python3 src/mamba/tests/tls/verify.py build/mamba -O2 --vectors-only
 ```
+
+With the Z3 command-line solver installed, run `python3 -B src/mamba/tests/crypto/verify_equivalence.py build/mamba -O2`. The [checker](../../../mamba/tests/crypto/verify_equivalence.py) reads optimized LLVM IR and accepts a limited set of straight-line instructions. It checks selection and both writes of a conditional swap for every signed and unsigned input at 8, 16, 32 and 64 bits. The swap model uses two distinct writable locations. It checks the scalar ML-KEM reduction and quotient functions for inputs below 2²⁵ and the final single subtraction for inputs below 6658. Arithmetic with LLVM no-wrap flags must satisfy the corresponding bounds. The check assumes stable input values and treats the empty tied-register barrier as an identity. It does not prove timing behavior or whole-algorithm security.
 
 The [RFC 8448 §3 example](../../../mamba/tests/crypto/rfc8448.json) exercises X25519, transcript hashing, secret derivation, both Finished values and seven encrypted records. It uses published test keys and fixed offsets. It does not parse or validate certificates.
 

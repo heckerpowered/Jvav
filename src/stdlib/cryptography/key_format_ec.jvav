@@ -1,0 +1,161 @@
+#if target.hosted
+namespace std.cryptography
+
+import std.memory
+import std.memory.buffer
+import std.network.wire
+import std.cryptography.primitives.der
+
+fun __key_curve(algorithm: key_algorithm): named_curve {
+    if (algorithm == key_algorithm.p256) return named_curve.p256
+    if (algorithm == key_algorithm.p384) return named_curve.p384
+    if (algorithm == key_algorithm.p521) return named_curve.p521
+    throw crypto_error.invalid_key
+}
+
+private fun ec_algorithm(curve: named_curve): key_algorithm {
+    if (curve == named_curve.p256) return key_algorithm.p256
+    if (curve == named_curve.p384) return key_algorithm.p384
+    if (curve == named_curve.p521) return key_algorithm.p521
+    throw crypto_error.invalid_key
+}
+
+private fun ec_point_algorithm(point: view byte[]): key_algorithm {
+    if (point.size() == 65) return key_algorithm.p256
+    if (point.size() == 97) return key_algorithm.p384
+    if (point.size() == 133) return key_algorithm.p521
+    throw crypto_error.invalid_key
+}
+
+// Skip the outer SEQUENCE header and id-ecPublicKey to obtain the complete namedCurve OID.
+private fun ec_curve_oid(algorithm: key_algorithm): span<view byte> {
+    if (algorithm != key_algorithm.sm2) discard try __key_curve(algorithm)
+    val id = try __key_identifier(algorithm)
+    return id.subspan(11, id.length - 11)
+}
+
+private fun ec_read_curve(oid: span<view byte>): key_algorithm {
+    if (wire_equal(oid, try ec_curve_oid(key_algorithm.p256))) return key_algorithm.p256
+    if (wire_equal(oid, try ec_curve_oid(key_algorithm.p384))) return key_algorithm.p384
+    if (wire_equal(oid, try ec_curve_oid(key_algorithm.p521))) return key_algorithm.p521
+    if (wire_equal(oid, try ec_curve_oid(key_algorithm.sm2))) return key_algorithm.sm2
+    throw crypto_error.invalid_key
+}
+
+// RFC 5915. Standalone SEC 1 requires namedCurve. In PKCS #8 the outer
+// AlgorithmIdentifier supplies it, and any repeated parameters must agree.
+fun __read_sec1(data: span<view byte>, algorithm: key_algorithm? = null): __key_envelope {
+    var input = try __key_sequence(data)
+    if (der_number(input) != 1) throw crypto_error.invalid_key
+    val scalar = der_expect(input, 4)
+    var curve = algorithm
+    if (input.remaining() != 0 && data[input.pos] == 160) {
+        val params = der_expect(input, 160)
+        val inner = try ec_read_curve(data.subspan(params.start, params.length))
+        if (curve != null && curve!! != inner) throw crypto_error.invalid_key
+        curve = inner
+    }
+    if (curve == null) throw crypto_error.invalid_key
+    if (curve!! != key_algorithm.sm2) discard try __key_curve(curve!!)
+    var point = data.subspan(0, 0)
+    if (input.remaining() != 0) {
+        val field = der_expect(input, 161)
+        var pub = wire_reader(data, field.start, field.end(), input.ok)
+        val bits = der_bits(pub)
+        if (!pub.done() || bits.length == 0) throw crypto_error.invalid_key
+        point = data.subspan(bits.start, bits.length)
+    }
+    if (!input.done() || scalar.length == 0) throw crypto_error.invalid_key
+    return __key_envelope(curve!!, data.subspan(scalar.start, scalar.length), point)
+}
+
+fun __ecdh_from_sec1(key: __key_envelope): ecdh {
+    val pair = try ecdh.from_private_key(secret_bytes.copy_from(key.payload), try __key_curve(key.algorithm))
+    try __require_public_match(key.public_key, pair.public_key)
+    return pair
+}
+
+fun __ecdsa_from_sec1(key: __key_envelope): ecdsa {
+    val pair = try ecdsa.from_private_key(secret_bytes.copy_from(key.payload), try __key_curve(key.algorithm))
+    try __require_public_match(key.public_key, pair.public_key.point)
+    return pair
+}
+
+fun __sm2_from_sec1(key: __key_envelope): sm2 {
+    if (key.algorithm != key_algorithm.sm2) throw crypto_error.invalid_key
+    val pair = try sm2.from_private_key(secret_bytes.copy_from(key.payload))
+    try __require_public_match(key.public_key, pair.public_key.point)
+    return pair
+}
+
+private fun ec_validate_pair(private_key: secret_bytes, point: view byte[], algorithm: key_algorithm) {
+    if (algorithm == key_algorithm.sm2) {
+        val pair = try sm2.from_private_key(private_key)
+        if (!pair.public_key.point.fixed_time_equals(point)) throw crypto_error.invalid_key
+        return
+    }
+    val pair = try ecdh.from_private_key(private_key, try __key_curve(algorithm))
+    if (!pair.public_key.fixed_time_equals(point)) throw crypto_error.invalid_key
+}
+
+private fun ec_private_key(private_key: secret_bytes, point: view byte[], algorithm: key_algorithm, standalone: bool): secret_bytes {
+    try ec_validate_pair(private_key, point, algorithm)
+    val oid = try ec_curve_oid(algorithm)
+    val params: usize = standalone ? der_encoding.size(oid.length) : 0
+    val bits = der_encoding.size(point.size() + 1)
+    val size = 3 + der_encoding.size(private_key.size()) + params + der_encoding.size(bits)
+    val result = secret_bytes.create(der_encoding.size(size))
+    var out = wire_writer(result.writable, 0, true)
+    der_encoding.header(out, 48, size)
+    out.u24(0x020101)
+    der_encoding.write(out, 4, private_key.bytes)
+    if (standalone) der_encoding.write(out, 160, oid)
+    der_encoding.header(out, 161, bits)
+    der_encoding.header(out, 3, point.size() + 1)
+    out.u8(0)
+    out.bytes(point.bytes)
+    if (!out.ok || out.pos != result.size()) throw crypto_error.invalid_length
+    if (standalone) return result
+    return try __write_pkcs8(algorithm, result.bytes)
+}
+
+/** A DER ECPrivateKey including namedCurve and the uncompressed public point. */
+nodiscard fun ecdh.export_sec1(): secret_bytes = try ec_private_key(this.private_key, this.public_key, try ec_point_algorithm(this.public_key), true)
+nodiscard fun ecdsa.export_sec1(): secret_bytes = try ec_private_key(this.private_key, this.public_key.point, try ec_algorithm(this.public_key.curve), true)
+nodiscard fun sm2.export_sec1(): secret_bytes = try ec_private_key(this.private_key, this.public_key.point, key_algorithm.sm2, true)
+
+nodiscard fun ecdh.export_pkcs8(): secret_bytes = try ec_private_key(this.private_key, this.public_key, try ec_point_algorithm(this.public_key), false)
+nodiscard fun ecdsa.export_pkcs8(): secret_bytes = try ec_private_key(this.private_key, this.public_key.point, try ec_algorithm(this.public_key.curve), false)
+nodiscard fun sm2.export_pkcs8(): secret_bytes = try ec_private_key(this.private_key, this.public_key.point, key_algorithm.sm2, false)
+
+nodiscard fun ecdh.export_raw_private_key(): secret_bytes {
+    try ec_validate_pair(this.private_key, this.public_key, try ec_point_algorithm(this.public_key))
+    return secret_bytes.copy_from(this.private_key.bytes)
+}
+
+nodiscard fun ecdsa.export_raw_private_key(): secret_bytes {
+    try ec_validate_pair(this.private_key, this.public_key.point, try ec_algorithm(this.public_key.curve))
+    return secret_bytes.copy_from(this.private_key.bytes)
+}
+
+nodiscard fun sm2.export_raw_private_key(): secret_bytes {
+    try ec_validate_pair(this.private_key, this.public_key.point, key_algorithm.sm2)
+    return secret_bytes.copy_from(this.private_key.bytes)
+}
+
+nodiscard fun ecdh.export_raw_public_key(): byte[] {
+    if (!ecdh.is_valid_public_key(this.public_key)) throw crypto_error.invalid_key
+    return copy_of(this.public_key.bytes)
+}
+
+nodiscard fun ecdsa_public_key.export_raw_public_key(): byte[] = (try ecdsa_public_key.from_point(this.point, this.curve)).point
+nodiscard fun ecdsa.export_raw_public_key(): byte[] = try this.public_key.export_raw_public_key()
+nodiscard fun sm2_public_key.export_raw_public_key(): byte[] = try key_format.import_raw_public_key(key_algorithm.sm2, this.point)
+nodiscard fun sm2.export_raw_public_key(): byte[] = try this.public_key.export_raw_public_key()
+
+nodiscard fun ecdh.export_spki(): byte[] = try key_format.export_spki(try ec_point_algorithm(this.public_key), this.public_key)
+nodiscard fun ecdsa_public_key.export_spki(): byte[] = try key_format.export_spki(try ec_algorithm(this.curve), this.point)
+nodiscard fun ecdsa.export_spki(): byte[] = try this.public_key.export_spki()
+nodiscard fun sm2_public_key.export_spki(): byte[] = try key_format.export_spki(key_algorithm.sm2, this.point)
+nodiscard fun sm2.export_spki(): byte[] = try this.public_key.export_spki()
+#endif

@@ -1,0 +1,148 @@
+// Test-only boundary. All private inputs and outputs are published examples
+// or disposable keys generated for this test process.
+import std.cryptography
+import std.cryptography.primitives.random.device
+import std.memory
+import std.memory.buffer
+
+private fun sm2_operation(material: span<view byte>, data: byte[], signature: byte[], op: int): secret_bytes {
+    if (op == 1) {
+        val verifier = try sm2_public_key.from_point(copy_of(material))
+        if (!verifier.verify(data, signature)) throw crypto_error.authentication_failed
+        return secret_bytes.create(1)
+    }
+    if (op == 2) return secret_bytes.from_array(try (try sm2_public_key.from_point(copy_of(material))).encrypt(data))
+    if (op == 4) return secret_bytes.from_array(try (try key_format.sm2_from_spki(copy_of(material))).export_raw_public_key())
+    if (op == 5) return try (try key_format.sm2_from_pkcs8(secret_bytes.copy_from(material))).export_raw_private_key()
+    if (op == 6) return try (try key_format.sm2_from_sec1(secret_bytes.copy_from(material))).export_pkcs8()
+    if (op == 7) return secret_bytes.from_array(try key_format.public_key_info_from_pkcs8(secret_bytes.copy_from(material)))
+    val key = try sm2.from_private_key(secret_bytes.copy_from(material))
+    if (op == 0) return secret_bytes.from_array(try key.sign_data(data))
+    if (op == 3) return try key.decrypt(data)
+    if (op == 8) return secret_bytes.from_array(try key.export_spki())
+    if (op == 9) return try key.export_pkcs8()
+    if (op == 10) return try key.export_sec1()
+    throw crypto_error.invalid_argument
+}
+
+unsafe fun run_sm2_api(dst: byte*, capacity: usize, key: view byte*, nk: usize, src: view byte*, n: usize, signature: view byte*, ns: usize, op: int): usize {
+    try {
+        unsafe {
+            val result = sm2_operation(span<view byte>(key, nk), copy_of(span<view byte>(src, n)), copy_of(span<view byte>(signature, ns)), op)
+            if (result.size() > capacity) return 0
+            copy_bytes(dst, result.bytes.data, result.size())
+            return result.size()
+        }
+    } catch { return 0 }
+}
+
+unsafe fun run_sm4_api(dst: byte*, capacity: usize, key: view byte*, nk: usize, nonce: view byte*, nn: usize, aad: view byte*, na: usize, src: view byte*, n: usize, op: int): usize {
+    try {
+        unsafe {
+            val secret = secret_bytes.copy_from(span<view byte>(key, nk))
+            val iv = copy_of(span<view byte>(nonce, nn))
+            val header = copy_of(span<view byte>(aad, na))
+            val input = copy_of(span<view byte>(src, n))
+            var result = byte[](0)
+            if (op == 0) result = sm4_gcm(secret).encrypt_with_nonce(iv, input, header)
+            else if (op == 1) result = sm4_gcm(secret).encrypt(input, header)
+            else if (op == 2) result = sm4_ccm(secret).encrypt_with_nonce(iv, input, header)
+            else if (op == 3) result = sm4_ccm(secret).encrypt(input, header)
+            else if (op == 4) result = copy_of(sm4_gcm(secret).decrypt(input, header).bytes)
+            else result = copy_of(sm4_ccm(secret).decrypt(input, header).bytes)
+            if (result.size() > capacity) return 0
+            copy_bytes(dst, result.bytes.data, result.size())
+            return result.size()
+        }
+    } catch { return 0 }
+}
+
+fun run_sm_lifecycle(): int {
+    try {
+        val digest = sm3.hash_data("abc")
+        var hash = sm3.create()
+        hash.append_data("ab")
+        if (!hash.get_current_hash().fixed_time_equals(sm3.hash_data("ab"))) return 1
+        hash.append_data("c")
+        if (!digest.fixed_time_equals(hash.get_hash_and_reset())) return 2
+        if (!hash.get_current_hash().fixed_time_equals(sm3.hash_data(""))) return 3
+        val shared = secret_bytes.from_utf8("0123456789abcdef")
+        val tag = hmac_sm3.hash_data(shared, "abc")
+        if (!hmac_sm3.verify_data(shared, "abc", tag) || hmac_sm3.verify_data(shared, "abd", tag)) return 4
+        var keyed = hmac_sm3.create(shared)
+        keyed.append_data("a")
+        var branch = keyed
+        branch.append_data("bd")
+        if (branch.verify_and_reset(tag)) return 24
+        if (!branch.get_hash_and_reset().fixed_time_equals(hmac_sm3.hash_data(shared, ""))) return 25
+        branch.clear()
+        try {
+            branch.reset()
+            return 26
+        } catch (crypto_error.invalid_key) {}
+        val gcm = sm4_gcm(shared)
+        val ccm = sm4_ccm(shared)
+        val packet = gcm.encrypt_with_nonce(byte[](12), "")
+        if (gcm.try_decrypt(packet) == null) return 5
+        if (ccm.try_decrypt(packet) != null) return 6
+        ccm.clear()
+        keyed.append_data("bc")
+        if (!keyed.get_current_hash().fixed_time_equals(tag) || !keyed.verify_and_reset(tag)) return 27
+        if (!gcm.was_cleared || gcm.try_decrypt(packet) != null) return 7
+        try {
+            discard hmac_sm3.hash_data(shared, "")
+            return 8
+        } catch (crypto_error.invalid_key) {}
+        supply(string_view("").as_bytes())
+        try {
+            discard sm2.create()
+            return 9
+        } catch (crypto_error.random_failed) {}
+        val fixture = secret_bytes.from_utf8("0123456789abcdef0123456789abcdef")
+        supply(fixture.bytes)
+        val pair = sm2.create()
+        val password = secret_bytes.from_utf8("test")
+        val saved = pair.export_pkcs8_pem()
+        val imported = key_format.sm2_from_pkcs8_pem(saved)
+        saved.clear()
+        if (!imported.export_raw_private_key().fixed_time_equals(pair.private_key)) return 10
+        val public_key = key_format.sm2_from_spki_pem(imported.public_key.export_spki_pem())
+        if (!public_key.point.fixed_time_equals(pair.export_raw_public_key())) return 11
+        supply(fixture.bytes)
+        val encrypted = pair.export_encrypted_pkcs8_pem(password, 5)
+        if (!key_format.sm2_from_encrypted_pkcs8_pem(encrypted, password).private_key.fixed_time_equals(pair.private_key)) return 12
+        try {
+            discard key_format.sm2_from_encrypted_pkcs8_pem(encrypted, fixture)
+            return 13
+        } catch (crypto_error.authentication_failed) {}
+        try {
+            discard key_format.ecdsa_from_spki(pair.export_spki())
+            return 14
+        } catch (crypto_error.invalid_key) {}
+        try {
+            discard key_format.ecdh_from_sec1(pair.export_sec1())
+            return 15
+        } catch (crypto_error.invalid_key) {}
+        try {
+            discard pair.sign("message")
+            return 16
+        } catch (crypto_error.random_failed) {}
+        supply(string_view("unique test ephemeral value 1234").as_bytes())
+        val sig = pair.sign("abc", "user")
+        if (!pair.verify("abc", sig, "user") || !pair.verifier().verify("abc", sig, "user")) return 30
+        if (!public_key.verify("abc", sig, "user") || public_key.verify("abc", sig)) return 17
+        supply(string_view("unique test ephemeral value 5678").as_bytes())
+        val raw = pair.encrypt("abc", sm2_ciphertext_format.c1_c3_c2)
+        if (pair.decrypt(raw, sm2_ciphertext_format.c1_c3_c2).to_utf8() != "abc") return 18
+        if (pair.try_decrypt(raw) != null) return 19
+        val alias = sm2.from_private_key(pair.private_key)
+        alias.clear()
+        if (!pair.was_cleared || pair.try_decrypt(raw, sm2_ciphertext_format.c1_c3_c2) != null) return 20
+        try {
+            discard pair.export_pkcs8()
+            return 21
+        } catch (crypto_error.invalid_key) {}
+        if (!public_key.verify_data("abc", sig, "user")) return 22
+        return 0
+    } catch { return 23 }
+}

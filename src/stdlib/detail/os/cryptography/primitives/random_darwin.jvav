@@ -1,4 +1,4 @@
-// jvav:target darwin
+#if target.darwin
 [primitive]
 namespace std.cryptography.primitives.random.device
 
@@ -10,3 +10,4 @@ unsafe fun random_range(dst: byte*, length: usize): bool {
     unsafe { return CCRandomGenerateBytes(dst, length) == 0 }
 }
 
+#endif

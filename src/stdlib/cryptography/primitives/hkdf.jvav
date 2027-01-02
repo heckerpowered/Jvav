@@ -23,9 +23,18 @@ fun hkdf_extract_sha384(prk: span<byte>, salt: span<view byte>, ikm: span<view b
     hmac_sha384(prk, salt, ikm)
 }
 
+/**
+ * Extracts a 64-byte pseudorandom key from `ikm` and `salt` using HKDF with SHA-512.
+ *
+ * Reserve at least 64 bytes in `prk`. An empty salt is equivalent to 64 zero bytes.
+ */
+fun hkdf_extract_sha512(prk: span<byte>, salt: span<view byte>, ikm: span<view byte>) {
+    hmac_sha512(prk, salt, ikm)
+}
+
 private fun expand<T>(dst: span<byte>, keyed: mut hmac_state<T>, info: span<view byte>) {
     val size = keyed.inner.digest_size
-    var tag: byte[48] = {}
+    var tag: byte[64] = {}
     var counter: byte[1] = {1}
     var offset: usize = 0
     while (offset < dst.length) {
@@ -39,7 +48,7 @@ private fun expand<T>(dst: span<byte>, keyed: mut hmac_state<T>, info: span<view
         if (n > size) n = size
         for (var i: usize = 0; i < n; i += 1) dst[offset + i] = span<view byte>(tag)[i]
         offset += n
-        counter[0] += 1
+        if (offset < dst.length) counter[0] += 1
     }
     secure_zero(span<byte>(tag))
     keyed.clear()
@@ -67,6 +76,19 @@ nodiscard fun hkdf_expand_sha256(dst: span<byte>, prk: span<view byte>, info: sp
 nodiscard fun hkdf_expand_sha384(dst: span<byte>, prk: span<view byte>, info: span<view byte>): bool {
     if (prk.length < 48 || dst.length > 255 * 48) return false
     var keyed = hmac_sha384_init(prk)
+    expand<uint64>(dst, keyed, info)
+    return true
+}
+
+/**
+ * Derives `dst.length` bytes from `prk` and `info` using HKDF with SHA-512. Use separate buffers.
+ *
+ * **Returns** `false` without writing if `prk` is shorter than 64 bytes or the requested output
+ * exceeds 16320 bytes. Otherwise returns `true`.
+ */
+nodiscard fun hkdf_expand_sha512(dst: span<byte>, prk: span<view byte>, info: span<view byte>): bool {
+    if (prk.length < 64 || dst.length > 255 * 64) return false
+    var keyed = hmac_sha512_init(prk)
     expand<uint64>(dst, keyed, info)
     return true
 }

@@ -1,0 +1,288 @@
+// RFC 9180 Appendix A and draft-connolly-cfrg-xwing-kem-11 Appendix C.
+// Supply deterministic randomness only through the test device.
+import std.cryptography
+import std.cryptography.primitives.random.device
+import std.format
+import std.memory
+import std.memory.buffer
+
+private fun put(dst: span<byte>, offset: usize, data: span<view byte>) {
+    val target = dst.subspan(offset, data.length)
+    unsafe { copy_bytes(target.data, data.data, data.length) }
+}
+
+private fun vector_options(mode: int, kdf_id: int, aead_id: int): hpke_options {
+    var kdf = hpke_kdf.hkdf_sha256
+    if (kdf_id == 2) kdf = hpke_kdf.hkdf_sha384
+    if (kdf_id == 3) kdf = hpke_kdf.hkdf_sha512
+    var aead = hpke_aead.aes_128_gcm
+    if (aead_id == 2) aead = hpke_aead.aes_256_gcm
+    if (aead_id == 3) aead = hpke_aead.chacha20_poly1305
+    if (aead_id == 65535) aead = hpke_aead.export_only
+    val info = as_bytes("Ode on a Grecian Urn")
+    if ((mode & 1) == 0) return hpke_options(info, aead, kdf)
+    val key = try secret_bytes.from_hex("0247fd33b913760fa1fa51e1892d9f307fbe65eb171e8132c2af18555a738b82")
+    return hpke_options(info, aead, kdf, hpke_psk(key, as_bytes("Ennyn Durin aran Moria")))
+}
+
+private fun check_stream(dst: span<byte>, sender: hpke_sender, recipient: hpke_recipient, count: int): int {
+    val offset = 2 * sender.enc.size()
+    put(dst, sender.enc.size(), sender.enc.bytes)
+    for (var i = 0; i < 3; i += 1) {
+        var context = byte[](i)
+        if (i == 2) context = as_bytes("TestContext")
+        val value = try sender.export_secret(context, 32)
+        if (!value.fixed_time_equals(try recipient.export_secret(context, 32))) return 1
+        put(dst, offset + 32 * i as usize, value.bytes)
+    }
+    if (count == 0) {
+        try {
+            discard sender.seal("disabled")
+            return 2
+        } catch (crypto_error.invalid_argument) {}
+        try {
+            discard recipient.open(byte[](16))
+            return 3
+        } catch (crypto_error.invalid_argument) {}
+        return 0
+    }
+    val plaintext = "Beauty is truth, truth beauty"
+    val alias = sender
+    for (var i = 0; i < count; i += 1) {
+        val aad = as_bytes("Count-" + decimal(i))
+        val ct = i % 2 == 0 ? try sender.seal(plaintext, aad) : try alias.seal(plaintext, aad)
+        if (ct.size() != 45) return 4
+        put(dst, offset + 96 + 45 * i as usize, ct.bytes)
+        val opened = try recipient.open(ct, aad)
+        if ((try opened.to_utf8()) != plaintext) return 5
+    }
+    return 0
+}
+
+unsafe fun run_hpke_vector(output: byte*, kem_id: int, mode: int, kdf: int, aead: int, ikm_r: view byte*, ikm_e: view byte*, ikm_s: view byte*): int {
+    try {
+        unsafe {
+            var kem = hpke_kem.x25519
+            var size: usize = 32
+            if (kem_id == 16) kem = hpke_kem.p256
+            else if (kem_id == 17) { kem = hpke_kem.p384; size = 48 }
+            else if (kem_id == 18) { kem = hpke_kem.p521; size = 66 }
+            else if (kem_id != 32) return 7
+            val count = aead == 65535 ? 0 : 257
+            val recipient = hpke.derive_key_pair(secret_bytes.copy_from(span<view byte>(ikm_r, size)), kem)
+            val ephemeral = hpke.derive_key_pair(secret_bytes.copy_from(span<view byte>(ikm_e, size)), kem)
+            val options = vector_options(mode, kdf, aead)
+            val target = hpke_public_key.from_bytes(recipient.public_key.encoded, kem)
+            val dst = span<byte>(output, 2 * target.encoded.size() + 96 + 45 * count as usize)
+            put(dst, 0, target.encoded.bytes)
+            supply(ephemeral.private_key.bytes)
+            if (mode < 2) {
+                val sender = target.setup_sender(options)
+                return check_stream(dst, sender, recipient.setup_recipient(sender.enc, options), count)
+            }
+            val auth = hpke.derive_key_pair(secret_bytes.copy_from(span<view byte>(ikm_s, size)), kem)
+            val sender = target.setup_auth_sender(auth, options)
+            return check_stream(dst, sender, recipient.setup_auth_recipient(sender.enc, auth.public_key.encoded, options), count)
+        }
+    } catch { return 6 }
+}
+
+unsafe fun run_xwing_vector(output: byte*, seed: view byte*, coins: view byte*): int {
+    try {
+        unsafe {
+            val dst = span<byte>(output, 2496)
+            val randomness = span<view byte>(coins, 64)
+            supply(span<view byte>(seed, 32))
+            val pair = x_wing.create()
+            val pk = x_wing_public_key.from_bytes(pair.public_key().encoded)
+            supply(randomness)
+            val sent = pk.encapsulate()
+            if (!pair.decapsulate(sent.ciphertext).fixed_time_equals(sent.shared_secret)) return 1
+            put(dst, 0, pk.encoded.bytes)
+            put(dst, 1216, sent.ciphertext.bytes)
+            put(dst, 2336, sent.shared_secret.bytes)
+            val target = hpke.from_private_key(pair.private_key, hpke_kem.x_wing)
+            val derived = hpke.derive_key_pair(pair.private_key, hpke_kem.x_wing)
+            put(dst, 2368, derived.private_key.bytes)
+            pair.clear()
+            if (!target.public_key.encoded.fixed_time_equals(pk.encoded)) return 2
+            supply(randomness)
+            val sender = target.public_key.setup_sender()
+            if (!sender.enc.fixed_time_equals(sent.ciphertext)) return 3
+            val recipient = target.setup_recipient(sender.enc)
+            val context = as_bytes("hybrid exporter")
+            val exported = sender.export_secret(context, 96)
+            if (!recipient.export_secret(context, 96).fixed_time_equals(exported)) return 4
+            put(dst, 2400, exported.bytes)
+            val ct = sender.seal("X-Wing")
+            if (recipient.open(ct).to_utf8() != "X-Wing") return 5
+            sender.enc.writable[0] ^= 1
+            try {
+                discard target.setup_recipient(sender.enc).open(ct)
+                return 6
+            } catch (crypto_error.authentication_failed) {}
+            return 0
+        }
+    } catch { return 7 }
+}
+
+private fun test_random(value: byte, length: usize = 32) {
+    val data = byte[](length)
+    data.writable[0] = value
+    supply(data.bytes)
+}
+
+fun run_hpke_failures(): int {
+    try {
+        supply(byte[](0).bytes)
+        try { discard hpke.create(); return 1 } catch (crypto_error.random_failed) {}
+        test_random(8)
+        val recipient = hpke.create()
+        val target = recipient.public_key
+        try { discard target.setup_sender(); return 2 } catch (crypto_error.random_failed) {}
+        try { discard hpke_public_key.from_bytes(byte[](32)); return 3 } catch (crypto_error.invalid_key) {}
+        try { discard hpke.from_private_key(secret_bytes.create(31)); return 4 } catch (crypto_error.invalid_key) {}
+        try { discard hpke.derive_key_pair(secret_bytes.create(31)); return 5 } catch (crypto_error.invalid_key) {}
+        try { discard recipient.setup_recipient(byte[](31)); return 6 } catch (crypto_error.invalid_length) {}
+        try { discard recipient.setup_recipient(byte[](32)); return 7 } catch (crypto_error.invalid_key) {}
+        test_random(16)
+        try { discard hpke_public_key(byte[](32)).setup_sender(); return 8 } catch (crypto_error.invalid_key) {}
+        test_random(24)
+        val sender = x25519.create()
+        val sender_public = sender.public_key()
+        test_random(32)
+        val message = target.seal_auth(sender, "message")
+        if (recipient.open_auth(sender_public, message).to_utf8() != "message") return 9
+        try { discard recipient.open(message); return 10 } catch (crypto_error.authentication_failed) {}
+        try { discard recipient.open_auth(target.encoded, message); return 11 } catch (crypto_error.authentication_failed) {}
+        try { discard recipient.open_auth(byte[](32), message); return 12 } catch (crypto_error.invalid_key) {}
+        sender.clear()
+        try { discard target.setup_auth_sender(sender); return 13 } catch (crypto_error.invalid_key) {}
+        val key = secret_bytes.create(32)
+        val id = as_bytes("psk id")
+        val options = hpke_options(as_bytes("app"), hpke_aead.chacha20_poly1305, hpke_kdf.hkdf_sha384, hpke_psk(key, id))
+        test_random(40)
+        val aad = as_bytes("record")
+        val sealed = target.seal("psk", options, aad)
+        if (recipient.open(sealed, options, aad).to_utf8() != "psk") return 14
+        val other = hpke_options(as_bytes("other"), options.aead, options.kdf, options.psk)
+        try { discard recipient.open(sealed, other, aad); return 15 } catch (crypto_error.authentication_failed) {}
+        val no_id = hpke_options(psk: hpke_psk(key, byte[](0)))
+        try { discard recipient.open(sealed, no_id); return 16 } catch (crypto_error.invalid_key) {}
+        val short_key = hpke_options(psk: hpke_psk(secret_bytes.create(31), id))
+        try { discard recipient.open(sealed, short_key); return 17 } catch (crypto_error.invalid_key) {}
+        key.clear()
+        try { discard recipient.open(sealed, options, aad); return 18 } catch (crypto_error.invalid_key) {}
+        try { discard hpke.from_private_key(key); return 19 } catch (crypto_error.invalid_key) {}
+        try { discard hpke.derive_key_pair(key); return 20 } catch (crypto_error.invalid_key) {}
+        return 0
+    } catch { return 21 }
+}
+
+fun run_hpke_lifetime(): int {
+    try {
+        test_random(48)
+        val recipient = hpke.create()
+        test_random(56)
+        val sender = recipient.public_key.setup_sender()
+        val receiver = recipient.setup_recipient(sender.enc)
+        val tx = sender
+        val rx = receiver
+        recipient.clear()
+        try { discard recipient.setup_recipient(sender.enc); return 1 } catch (crypto_error.invalid_key) {}
+        val context = as_bytes("test")
+        val exported = tx.export_secret(context, 8160)
+        if (!exported.fixed_time_equals(rx.export_secret(context, 8160))) return 2
+        if (sender.export_secret(context, 0).size() != 0) return 3
+        try { discard receiver.export_secret(context, 8161); return 4 } catch (crypto_error.invalid_length) {}
+        val aad = as_bytes("record")
+        val first = tx.seal(byte[](0), aad)
+        val second = sender.seal("second")
+        try { discard rx.open(second); return 5 } catch (crypto_error.authentication_failed) {}
+        try { discard receiver.open(first); return 6 } catch (crypto_error.authentication_failed) {}
+        try { discard rx.open(byte[](15)); return 7 } catch (crypto_error.invalid_length) {}
+        first.writable[15] ^= 1
+        try { discard receiver.open(first, aad); return 8 } catch (crypto_error.authentication_failed) {}
+        first.writable[15] ^= 1
+        if (rx.open(first, aad).size() != 0) return 9
+        try { discard rx.open(first, aad); return 10 } catch (crypto_error.authentication_failed) {}
+        if (receiver.open(second).to_utf8() != "second") return 11
+        if (!exported.fixed_time_equals(receiver.export_secret(context, 8160))) return 12
+        tx.clear()
+        rx.clear()
+        try { discard sender.seal("third"); return 13 } catch (crypto_error.invalid_key) {}
+        try { discard receiver.open(second); return 14 } catch (crypto_error.invalid_key) {}
+        try { discard sender.export_secret(context, 16); return 15 } catch (crypto_error.invalid_key) {}
+        try { discard receiver.export_secret(context, 16); return 16 } catch (crypto_error.invalid_key) {}
+        return 0
+    } catch { return 17 }
+}
+
+fun run_xwing_failures(): int {
+    try {
+        test_random(64)
+        val recipient = hpke.create(hpke_kem.x_wing)
+        val pair = x_wing.from_private_key(recipient.private_key)
+        val target = hpke_public_key.from_bytes(recipient.public_key.encoded, hpke_kem.x_wing)
+        val sender = x25519(secret_bytes.create(32))
+        try { discard target.setup_auth_sender(sender); return 1 } catch (crypto_error.invalid_argument) {}
+        try { discard recipient.setup_auth_recipient(byte[](1120), sender.public_key()); return 2 } catch (crypto_error.invalid_argument) {}
+        try { discard target.setup_sender(); return 3 } catch (crypto_error.random_failed) {}
+        try { discard recipient.setup_recipient(byte[](1119)); return 4 } catch (crypto_error.invalid_length) {}
+        try { discard x_wing_public_key(byte[](1215)).encapsulate(); return 5 } catch (crypto_error.invalid_key) {}
+        val options = hpke_options(psk: hpke_psk(secret_bytes.create(32), as_bytes("X-Wing PSK")))
+        test_random(72, 64)
+        val message = target.seal("hybrid", options)
+        if (recipient.open(message, options).to_utf8() != "hybrid") return 6
+        try { discard recipient.open(message); return 7 } catch (crypto_error.authentication_failed) {}
+        message.enc.writable[1119] ^= 128
+        try { discard recipient.open(message, options); return 8 } catch (crypto_error.authentication_failed) {}
+        val malformed = target.encoded
+        malformed.writable[0] = 255
+        malformed.writable[1] = 255
+        test_random(80, 64)
+        try { discard target.setup_sender(); return 9 } catch (crypto_error.invalid_key) {}
+        try { discard x_wing_public_key.from_bytes(malformed); return 10 } catch (crypto_error.invalid_key) {}
+        pair.clear()
+        try { discard pair.public_key(); return 11 } catch (crypto_error.invalid_key) {}
+        try { discard pair.decapsulate(message.enc); return 12 } catch (crypto_error.invalid_key) {}
+        try { discard x_wing.from_private_key(pair.private_key); return 13 } catch (crypto_error.invalid_key) {}
+        recipient.clear()
+        try { discard recipient.setup_recipient(message.enc); return 14 } catch (crypto_error.invalid_key) {}
+        return 0
+    } catch { return 15 }
+}
+
+fun run_hpke_nist(): int {
+    try {
+        val scalar = secret_bytes.create(48)
+        scalar.writable[47] = 7
+        val recipient = hpke.from_private_key(scalar, hpke_kem.p384)
+        scalar.clear()
+        val target = recipient.public_key
+        try { discard hpke_public_key.from_bytes(target.encoded, hpke_kem.p256); return 1 } catch (crypto_error.invalid_key) {}
+        try { discard hpke.from_private_key(secret_bytes.create(32), hpke_kem.p256); return 2 } catch (crypto_error.invalid_key) {}
+        try { discard hpke.derive_key_pair(secret_bytes.create(65), hpke_kem.p521); return 3 } catch (crypto_error.invalid_key) {}
+        val point = byte[](97)
+        point[0] = 4
+        try { discard hpke_public_key.from_bytes(point, hpke_kem.p384); return 4 } catch (crypto_error.invalid_key) {}
+        try { discard recipient.setup_recipient(point); return 5 } catch (crypto_error.invalid_key) {}
+        test_random(88)
+        val wrong = hpke.create(hpke_kem.p256)
+        try { discard target.setup_auth_sender(wrong); return 6 } catch (crypto_error.invalid_argument) {}
+        test_random(96, 48)
+        val sender = hpke.create(hpke_kem.p384)
+        test_random(104, 48)
+        val options = hpke_options(kdf: hpke_kdf.hkdf_sha384)
+        val message = target.seal_auth(sender, "P-384", options)
+        if (recipient.open_auth(sender.public_key.encoded, message, options).to_utf8() != "P-384") return 7
+        try { discard recipient.open_auth(point, message, options); return 8 } catch (crypto_error.invalid_key) {}
+        test_random(112, 48)
+        val tx = target.setup_sender(options)
+        val rx = recipient.setup_recipient(tx.enc, options)
+        val label = as_bytes("P-384 exporter")
+        try { discard tx.export_secret(label, 12241); return 9 } catch (crypto_error.invalid_length) {}
+        if (!rx.export_secret(label, 12240).fixed_time_equals(tx.export_secret(label, 12240))) return 10
+        return 0
+    } catch { return 11 }
+}

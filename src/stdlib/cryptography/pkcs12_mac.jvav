@@ -1,0 +1,71 @@
+#if target.hosted
+namespace std.cryptography.keystore.detail
+
+import std.cryptography
+import std.cryptography.primitives.sha2
+import std.memory
+import std.network.wire
+import std.text.utf8
+
+// PKCS #12 uses a terminated big-endian password for MacData. PBES2 uses
+// the original UTF-8 bytes. Avoid creating a second immutable password string.
+private fun mac_password(password: secret_bytes): secret_bytes {
+    val data = password.bytes
+    if (data.length > 65535) throw crypto_error.invalid_length
+    if (!is_valid_utf8(data)) throw crypto_error.invalid_utf8
+    unsafe {
+        val text = string_view(data.data as view void* as view char8*, data.length)
+        var units = code_point_count(text) + 1
+        for (var i: usize = 0; i < data.length; i += 1) {
+            if (data[i] >= 0xf0) units += 1
+        }
+        val result = secret_bytes.create(2 * units)
+        var out = wire_writer(result.writable, 0, true)
+        for (var i: usize = 0; i < data.length; i += 1) {
+            if ((data[i] & 0xc0) == 0x80) continue
+            val scalar = code_point_at(text, i)!! as usize
+            if (scalar < 0x10000) out.u16(scalar)
+            else {
+                out.u16(0xd800 + ((scalar - 0x10000) >> 10))
+                out.u16(0xdc00 + (scalar & 1023))
+            }
+        }
+        out.u16(0)
+        if (!out.ok || out.pos != result.size()) throw crypto_error.invalid_length
+        return result
+    }
+}
+
+private fun mac_hash(output: span<byte>, data: span<view byte>) {
+    if (output.length == 32) sha2.sha256(output, data)
+    else if (output.length == 48) sha2.sha384(output, data)
+    else sha2.sha512(output, data)
+}
+
+// RFC 7292 Appendix B. Integrity uses ID=3 and exactly one digest of
+// output, so no further expansion or adjustment of the input is needed.
+fun pfx_mac(data: span<view byte>, password: secret_bytes, salt: span<view byte>, iterations: usize, digest_size: usize): byte[] {
+    if (digest_size != 32 && digest_size != 48 && digest_size != 64) throw crypto_error.invalid_length
+    if (iterations == 0 || iterations > 10000000 || salt.length > 65535) throw crypto_error.invalid_length
+    val encoded = try mac_password(password)
+    val block: usize = digest_size == 32 ? 64 : 128
+    val salt_size = (salt.length + block - 1) / block * block
+    val password_size = (encoded.size() + block - 1) / block * block
+    val initial = secret_bytes.create(block + salt_size + password_size)
+    val input = initial.writable
+    for (var i: usize = 0; i < block; i += 1) input[i] = 3
+    for (var i: usize = 0; i < salt_size; i += 1) input[block + i] = salt[i % salt.length]
+    for (var i: usize = 0; i < password_size; i += 1) input[block + salt_size + i] = encoded.bytes[i % encoded.size()]
+    val key = secret_bytes.create(digest_size)
+    val scratch = secret_bytes.create(digest_size)
+    mac_hash(key.writable, initial.bytes)
+    for (var i: usize = 1; i < iterations; i += 1) {
+        if ((i & 1) == 1) mac_hash(scratch.writable, key.bytes)
+        else mac_hash(key.writable, scratch.bytes)
+    }
+    val result = (iterations & 1) == 1 ? key : scratch
+    if (digest_size == 32) return hmac_sha256.hash_data(result, data)
+    if (digest_size == 48) return hmac_sha384.hash_data(result, data)
+    return hmac_sha512.hash_data(result, data)
+}
+#endif

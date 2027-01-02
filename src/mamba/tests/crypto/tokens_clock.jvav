@@ -1,0 +1,13 @@
+namespace std.time.clock
+
+import std.time
+
+private var seconds: int64 = 0
+
+fun set_clock(value: int64) { seconds = value }
+fun monotonic_nanoseconds(): int64 = 0
+
+fun wall_time(): timestamp {
+    if (seconds < 0) throw time_error.clock_unavailable
+    return timestamp.from_unix_seconds(seconds)
+}

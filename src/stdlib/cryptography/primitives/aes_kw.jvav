@@ -1,0 +1,150 @@
+[primitive]
+namespace std.cryptography.primitives.aes_kw
+
+import std.memory
+import std.runtime
+import std.cryptography.primitives
+import std.cryptography.primitives.aes
+
+// SP 800-38F section 5.3.1. KW counts 64-bit semiblocks, KWP counts bytes.
+private fun valid_key(key: span<view byte>): bool =
+    key.length == 16 || key.length == 24 || key.length == 32
+
+/** Returns the RFC 3394 ciphertext size or zero for an invalid or unrepresentable size. */
+nodiscard fun aes_kw_wrapped_size(length: usize): usize {
+    if (length < 16 || length % 8 != 0 || length as uint64 >= (1 as uint64 << 57)) return 0
+    if (length > ~(0 as usize) - 8) return 0
+    return length + 8
+}
+
+/** Returns the RFC 5649 ciphertext size or zero for an invalid or unrepresentable size. */
+nodiscard fun aes_kwp_wrapped_size(length: usize): usize {
+    if (length == 0 || length as uint64 > 0xffffffff) return 0
+    if (length > ~(0 as usize) - 15) return 0
+    return (length + 15) & ~(7 as usize)
+}
+
+private fun xor_counter(block: span<byte>, counter: uint64) {
+    for (var i: usize = 0; i < 8; i += 1) block[7 - i] ^= (counter >> (8 * i)) as byte
+}
+
+// RFC 3394 section 2.2, indexed formulation. Keep A in the first half of the
+// AES block and update one R[i] in place at a time. For KWP with n = 1,
+// RFC 5649 replaces all six rounds by a single AES block without a counter.
+private fun transform(block: span<byte>, data: span<byte>, key: span<view byte>, unwrap: bool) {
+    var expanded: byte[240] = {}
+    val size = 16 * (key.length / 4 + 7)
+    val schedule = span<byte>(expanded).subspan(0, size)
+    if (!aes_expand_key(schedule, key)) fastfail()
+    val keys = span<view byte>(expanded).subspan(0, size)
+    val n = data.length / 8
+    var rounds: usize = 6
+    if (n == 1) rounds = 1
+    for (var j: usize = 0; j < rounds; j += 1) {
+        for (var i: usize = 0; i < n; i += 1) {
+            var index = i
+            var round = j
+            if (unwrap) {
+                index = n - i - 1
+                round = rounds - j - 1
+            }
+            val counter = (round * n + index + 1) as uint64
+            val part = data.subspan(8 * index, 8)
+            for (var k: usize = 0; k < 8; k += 1) block[8 + k] = part[k]
+            unsafe {
+                val input = span<view byte>(block.data, block.length)
+                if (unwrap) {
+                    if (n != 1) xor_counter(block, counter)
+                    if (!aes_decrypt_expanded(block, keys, input)) fastfail()
+                } else {
+                    if (!aes_encrypt_expanded(block, keys, input)) fastfail()
+                    if (n != 1) xor_counter(block, counter)
+                }
+            }
+            for (var k: usize = 0; k < 8; k += 1) part[k] = block[8 + k]
+        }
+    }
+    secure_zero(schedule)
+}
+
+private fun wrap(dst: span<byte>, key: span<view byte>, data: span<view byte>, padded: bool): bool {
+    if (!valid_key(key) || dst.length == 0) return false
+    var initial: uint64 = 0xa6a6a6a6a6a6a6a6
+    if (padded) {
+        if (dst.length != aes_kwp_wrapped_size(data.length)) return false
+        initial = 0xa65959a600000000 | data.length as uint64
+    } else if (dst.length != aes_kw_wrapped_size(data.length)) return false
+    var block: byte[16] = {}
+    for (var i: usize = 0; i < 8; i += 1) block[i] = (initial >> (56 - 8 * i)) as byte
+    val body = dst.subspan(8, dst.length - 8)
+    for (var i: usize = 0; i < data.length; i += 1) body[i] = data[i]
+    for (var i = data.length; i < body.length; i += 1) body[i] = 0
+    transform(span<byte>(block), body, key, false)
+    for (var i: usize = 0; i < 8; i += 1) dst[i] = block[i]
+    secure_zero(span<byte>(block))
+    return true
+}
+
+// RFC 5649 section 3. Check the prefix, length and zero padding together.
+// Only the final semiblock can contain padding. Always inspect all eight bytes.
+private fun unpadded_length(initial: uint64, data: span<byte>): usize {
+    val length = (initial & 0xffffffff) as usize
+    var difference = (initial >> 32) ^ 0xa65959a6
+    difference |= constant_time_select<uint64>(data.length - length < 8, 0, 1)
+    for (var i = data.length - 8; i < data.length; i += 1) {
+        difference |= constant_time_select<uint64>(i >= length, data[i] as uint64, 0)
+    }
+    return constant_time_select<usize>(difference == 0, length, 0)
+}
+
+private fun unwrap(dst: span<byte>, key: span<view byte>, wrapped: span<view byte>, padded: bool): usize {
+    if (!valid_key(key) || wrapped.length < 16 || wrapped.length % 8 != 0 || dst.length != wrapped.length - 8) return 0
+    if (padded) {
+        if (dst.length as uint64 > (1 as uint64 << 32)) return 0
+    } else if (wrapped.length != aes_kw_wrapped_size(dst.length)) return 0
+    var block: byte[16] = {}
+    for (var i: usize = 0; i < 8; i += 1) block[i] = wrapped[i]
+    for (var i: usize = 0; i < dst.length; i += 1) dst[i] = wrapped[8 + i]
+    transform(span<byte>(block), dst, key, true)
+    var initial: uint64 = 0
+    for (var i: usize = 0; i < 8; i += 1) initial = (initial << 8) | block[i] as uint64
+    secure_zero(span<byte>(block))
+    var length = dst.length
+    if (padded) length = unpadded_length(initial, dst)
+    else if (initial != 0xa6a6a6a6a6a6a6a6) length = 0
+    if (length == 0) secure_zero(dst)
+    return length
+}
+
+/**
+ * Wraps a multiple of eight bytes of key data, at least 16 bytes, with RFC 3394 AES-KW.
+ * Use a separate 16-, 24- or 32-byte wrapping key and exactly `data.length + 8` bytes
+ * of output. Invalid sizes return `false` without writing.
+ */
+nodiscard fun aes_kw_wrap(dst: span<byte>, key: span<view byte>, data: span<view byte>): bool =
+    wrap(dst, key, data, false)
+
+/**
+ * Verifies and unwraps RFC 3394 AES-KW. Use separate buffers, a 16-, 24- or 32-byte key and
+ * exactly `wrapped.length - 8` bytes of private output. Invalid sizes return `false` without
+ * writing. On an integrity failure, wipes the working output and returns `false`.
+ */
+nodiscard fun aes_kw_unwrap(dst: span<byte>, key: span<view byte>, wrapped: span<view byte>): bool =
+    unwrap(dst, key, wrapped, false) != 0
+
+/**
+ * Wraps 1 to 2^32 - 1 bytes of key data with RFC 5649 AES-KWP. Supply separate buffers, a
+ * 16-, 24- or 32-byte key and exactly `aes_kwp_wrapped_size(data.length)` bytes of output.
+ * Invalid sizes return `false` without writing.
+ */
+nodiscard fun aes_kwp_wrap(dst: span<byte>, key: span<view byte>, data: span<view byte>): bool =
+    wrap(dst, key, data, true)
+
+/**
+ * Verifies and unwraps RFC 5649 AES-KWP. Use separate buffers, a 16-, 24- or 32-byte key and
+ * exactly `wrapped.length - 8` bytes of private output. Returns the unpadded length on success.
+ * Invalid sizes return zero without writing. On an integrity failure, wipes the working output
+ * and returns zero.
+ */
+nodiscard fun aes_kwp_unwrap(dst: span<byte>, key: span<view byte>, wrapped: span<view byte>): usize =
+    unwrap(dst, key, wrapped, true)

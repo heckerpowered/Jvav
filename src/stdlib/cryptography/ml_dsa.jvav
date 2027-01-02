@@ -1,4 +1,4 @@
-// jvav:target hosted
+#if target.hosted
 namespace std.cryptography
 
 import std.memory.buffer
@@ -10,9 +10,47 @@ enum ml_dsa_algorithm {
     ml_dsa_87
 }
 
-/** A signing key pair. The expanded private key is sensitive and should be cleared on retirement. */
+private fun ml_dsa_public_size(algorithm: ml_dsa_algorithm): usize {
+    if (algorithm == ml_dsa_algorithm.ml_dsa_44) return 1312
+    if (algorithm == ml_dsa_algorithm.ml_dsa_65) return 1952
+    if (algorithm == ml_dsa_algorithm.ml_dsa_87) return 2592
+    return 0
+}
+
+private fun ml_dsa_private_size(algorithm: ml_dsa_algorithm): usize {
+    if (algorithm == ml_dsa_algorithm.ml_dsa_44) return 2560
+    if (algorithm == ml_dsa_algorithm.ml_dsa_65) return 4032
+    if (algorithm == ml_dsa_algorithm.ml_dsa_87) return 4896
+    throw crypto_error.invalid_key
+}
+
+private fun ml_dsa_for_private_size(size: usize): ml_dsa_algorithm {
+    if (size == 2560) return ml_dsa_algorithm.ml_dsa_44
+    if (size == 4032) return ml_dsa_algorithm.ml_dsa_65
+    if (size == 4896) return ml_dsa_algorithm.ml_dsa_87
+    throw crypto_error.invalid_key
+}
+
+/** A public-only ML-DSA verifier. Keep the encoded key unchanged. */
+class ml_dsa_verifier {
+    val encoded: byte[]
+
+    /** Copies a raw FIPS 204 public key. Its length identifies the parameter set. */
+    nodiscard static fun from_bytes(encoded: view byte[]): ml_dsa_verifier {
+        if (!ml_dsa.is_valid_public_key(encoded)) throw crypto_error.invalid_key
+        return ml_dsa_verifier(copy_of(encoded.bytes))
+    }
+
+    /** Verifies the message and the exact UTF-8 context, returning false for a mismatch. */
+    nodiscard fun verify<T>(data: T, signature: view byte[], context: string_view = ""): bool =
+        ml_dsa.verify_data(this.encoded, data, signature, context)
+}
+
+/** A signing key pair. Use from_private_key to validate an imported expanded key. */
 class ml_dsa {
+    /** The raw FIPS 204 public key. Keep both keys unchanged while the pair is in use. */
     val public_key: byte[]
+    /** Expanded signing key. Clearing it also wipes any retained seed. */
     val private_key: secret_bytes
 
     /** Creates a fresh signing key. ML-DSA-65 is the default. */
@@ -21,29 +59,66 @@ class ml_dsa {
         return try from_seed(seed, algorithm)
     }
 
-    /** Regenerates a key from a secret 32-byte seed and its original parameter set. */
+    /** Regenerates a key from a 32-byte seed and retains an independent copy for export. */
     nodiscard static fun from_seed(seed: secret_bytes, algorithm: ml_dsa_algorithm = ml_dsa_algorithm.ml_dsa_65): ml_dsa {
         if (seed.size() != 32) throw crypto_error.invalid_length
-        var pk: usize = 1952
-        var sk: usize = 4032
-        if (algorithm == ml_dsa_algorithm.ml_dsa_44) {
-            pk = 1312
-            sk = 2560
-        } else if (algorithm == ml_dsa_algorithm.ml_dsa_87) {
-            pk = 2592
-            sk = 4896
-        }
-        val pub = byte[](pk)
-        val secret = secret_bytes.create(sk)
+        val pub = byte[](ml_dsa_public_size(algorithm))
+        val secret = try secret_bytes.expanded_key(try ml_dsa_private_size(algorithm), seed)
         if (!mldsa_keygen(pub.writable, secret.writable, seed.bytes)) throw crypto_error.invalid_key
         return ml_dsa(pub, secret)
     }
+
+    /** Copies an expanded private key, recomputes its public key and checks the stored low bits and digest. */
+    nodiscard static fun from_private_key(private_key: secret_bytes, algorithm: ml_dsa_algorithm): ml_dsa {
+        if (private_key.was_cleared || private_key.size() != (try ml_dsa_private_size(algorithm))) throw crypto_error.invalid_key
+        val secret = secret_bytes.copy_from(private_key.bytes)
+        val pub = byte[](ml_dsa_public_size(algorithm))
+        if (!mldsa_public_key(pub.writable, secret.bytes)) throw crypto_error.invalid_key
+        return ml_dsa(pub, secret)
+    }
+
+    /** Infers the parameter set from the expanded private key's exact size. */
+    nodiscard static fun from_private_key(private_key: secret_bytes): ml_dsa =
+        try from_private_key(private_key, try ml_dsa_for_private_size(private_key.size()))
+
+    /** Imports an expanded key only when it matches the supplied public key. */
+    nodiscard static fun from_private_key(private_key: secret_bytes, public_key: view byte[]): ml_dsa {
+        val pair = try from_private_key(private_key)
+        if (!pair.public_key.fixed_time_equals(public_key)) throw crypto_error.invalid_key
+        return pair
+    }
+
+    /** All 10-bit public coefficients are encodable, so the exact size selects the parameter set. */
+    nodiscard static fun is_valid_public_key(public_key: view byte[]): bool =
+        public_key.size() == 1312 || public_key.size() == 1952 || public_key.size() == 2592
+
+    nodiscard static fun is_valid_public_key(public_key: view byte[], algorithm: ml_dsa_algorithm): bool =
+        public_key.size() != 0 && public_key.size() == ml_dsa_public_size(algorithm)
+
+    /** Only create and from_seed retain the original seed. */
+    val has_seed: bool get() = !this.private_key.was_cleared && this.private_key.seed_size == 32
+
+    /** Returns an independent seed copy. Missing, cleared or inconsistent key material throws invalid_key. */
+    nodiscard fun export_seed(): secret_bytes {
+        if (!this.has_seed) throw crypto_error.invalid_key
+        val seed = try this.private_key.copy_seed()
+        val pair = try from_seed(seed, try ml_dsa_for_private_size(this.private_key.size()))
+        if (!pair.private_key.fixed_time_equals(this.private_key) || !pair.public_key.fixed_time_equals(this.public_key)) throw crypto_error.invalid_key
+        return seed
+    }
+
+    /** Copies the public key into a verifier independent of this signing key. */
+    nodiscard fun verifier(): ml_dsa_verifier = try ml_dsa_verifier.from_bytes(this.public_key)
+
+    /** Signs the same UTF-8 text or bytes as sign_data, with the optional context. */
+    nodiscard fun sign<T>(data: T, context: string_view = ""): byte[] = try this.sign_data(data, context)
 
     /** Signs text or bytes with fresh randomness. The optional UTF-8 context may occupy up to 255 bytes. */
     nodiscard fun sign_data<T>(data: T, context: string_view = ""): byte[] {
         val input = as_byte_span(data)
         val ctx = context.as_bytes()
         if (ctx.size() > 255) throw crypto_error.invalid_length
+        if (this.private_key.was_cleared) throw crypto_error.invalid_key
         var n: usize = 3309
         if (this.public_key.size() == 1312) n = 2420
         else if (this.public_key.size() == 2592) n = 4627
@@ -54,10 +129,18 @@ class ml_dsa {
         return signature
     }
 
+    /** Verifies with this pair's public key, which remains available after clear. */
+    nodiscard fun verify<T>(data: T, signature: view byte[], context: string_view = ""): bool =
+        verify_data(this.public_key, data, signature, context)
+
     /** Verifies with only the raw public key. Invalid encodings or a different context return false. */
     nodiscard static fun verify_data<T>(public_key: view byte[], data: T, signature: view byte[], context: string_view = ""): bool {
         val input = as_byte_span(data)
         val ctx = context.as_bytes()
         return mldsa_verify(signature.bytes, public_key.bytes, input, ctx)
     }
+
+    /** Wipes the expanded private key and retained seed for all aliases. */
+    fun clear() { this.private_key.clear() }
 }
+#endif

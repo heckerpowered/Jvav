@@ -1,0 +1,17 @@
+import std.cryptography
+import std.memory
+import std.memory.buffer
+
+unsafe fun run_scrypt(dst: byte*, length: usize, password: view byte*, password_length: usize, salt: view byte*, salt_length: usize, n: uint32, r: uint32, p: uint32, memory: usize): int {
+    try {
+        unsafe {
+            val secret = secret_bytes.copy_from(span<view byte>(password, password_length))
+            val public_salt = copy_of(span<view byte>(salt, salt_length))
+            val key = scrypt.derive_key(secret, public_salt, n, r, p, length, memory)
+            if (key.size() != length) return -1
+            copy_bytes(dst, key.bytes.data, length)
+            return 1
+        }
+    } catch (crypto_error.invalid_length) { return 0 }
+    catch { return -1 }
+}

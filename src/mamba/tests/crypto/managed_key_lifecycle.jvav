@@ -1,0 +1,121 @@
+import std.cryptography
+import std.cryptography.primitives.random.device
+import std.memory.buffer
+import std.memory.resource
+
+fun run_managed_import(): int {
+    try {
+        try {
+            discard managed_aead_key.from_key(secret_bytes.create(16))
+            return 1
+        } catch (crypto_error.invalid_key) {}
+        val source = secret_bytes.from_utf8("0123456789abcdef0123456789abcdef")
+        val key = managed_aead_key.from_key(source, exportable: true)
+        val original = key.export_key()
+        source.clear()
+        source.writable[0] = 1
+        try {
+            discard managed_aead_key.from_key(source)
+            return 2
+        } catch (crypto_error.invalid_key) {}
+        if (!key.export_key().fixed_time_equals(original)) return 3
+        val copy = key.export_key()
+        copy.clear()
+        if (!key.export_key().fixed_time_equals(original)) return 4
+        val restricted = managed_aead_key.from_key(original)
+        if (restricted.exportable || restricted.lock_memory || restricted.is_destroyed()) return 5
+        try {
+            discard restricted.export_key()
+            return 6
+        } catch (key_error.export_denied) {}
+        val packet = restricted.encrypt_with_nonce(byte[](12), "managed")
+        if (key.decrypt(packet).to_utf8() != "managed") return 7
+        val alias = key
+        val before = released()
+        alias.destroy()
+        if (released() != before + 1 || !key.is_destroyed()) return 8
+        key.destroy()
+        if (released() != before + 1 || alias.try_decrypt(packet) != null) return 9
+        try { discard alias.export_key(); return 10 } catch (key_error.destroyed) {}
+        try { discard key.encrypt("x"); return 11 } catch (key_error.destroyed) {}
+        try { discard alias.encrypt_with_nonce(byte[](12), "x"); return 12 } catch (key_error.destroyed) {}
+        try { discard key.decrypt(packet); return 13 } catch (key_error.destroyed) {}
+        try { alias.rotate(); return 14 } catch (key_error.destroyed) {}
+        if (aes_gcm(original).decrypt(packet).to_utf8() != "managed") return 15
+        return 0
+    } catch { return 16 }
+}
+
+private fun exercise_rotation(algorithm: aead_algorithm, lock_memory: bool): int {
+    val first = secret_bytes.from_utf8("0123456789abcdef0123456789abcdef")
+    val second = secret_bytes.from_utf8("fedcba9876543210fedcba9876543210")
+    val before = secret_bytes.from_utf8("before")
+    val after = secret_bytes.from_utf8("after")
+    val aad = "context".to_utf8()
+    supply(first.bytes)
+    val key = try managed_aead_key.create(algorithm, exportable: true, lock_memory: lock_memory)
+    val alias = key
+    if (key.algorithm != algorithm || key.lock_memory != lock_memory) return 1
+    if (!(try alias.export_key()).fixed_time_equals(first)) return 2
+    try { discard key.encrypt("x"); return 3 } catch (crypto_error.random_failed) {}
+    val old_packet = try key.encrypt_with_nonce(byte[](12), before, aad)
+    try { discard alias.encrypt("x"); return 4 } catch (key_error.nonce_mode_mismatch) {}
+    try { alias.rotate(); return 5 } catch (crypto_error.random_failed) {}
+    if (!(try key.export_key()).fixed_time_equals(first)) return 6
+    if (!(try key.decrypt(old_packet, aad)).fixed_time_equals(before)) return 7
+    try { discard alias.encrypt("x"); return 8 } catch (key_error.nonce_mode_mismatch) {}
+    supply(second.bytes)
+    try alias.rotate()
+    if (!(try key.export_key()).fixed_time_equals(second)) return 9
+    try { discard alias.decrypt(old_packet, aad); return 10 } catch (crypto_error.authentication_failed) {}
+    try { discard key.encrypt_with_nonce(byte[](11), "x"); return 11 } catch (crypto_error.invalid_length) {}
+    supply(byte[](24).bytes)
+    val packet = try key.encrypt(after, aad)
+    if (alias.try_decrypt(packet) != null) return 12
+    if (!(try alias.decrypt(packet, aad)).fixed_time_equals(after)) return 13
+    try { discard alias.encrypt_with_nonce(byte[](12), "x"); return 14 } catch (key_error.nonce_mode_mismatch) {}
+    if (algorithm == aead_algorithm.aes_256_gcm) {
+        if (!(try aes_gcm(second).decrypt(packet, aad)).fixed_time_equals(after)) return 15
+    } else {
+        if (!(try chacha20_poly1305(second).decrypt(packet, aad)).fixed_time_equals(after)) return 16
+    }
+    try alias.destroy()
+    if (!(try key.is_destroyed())) return 17
+    return 0
+}
+
+fun run_managed_rotate(): int {
+    try {
+        supply(byte[](0).bytes)
+        try { discard managed_aead_key.create(); return 1 } catch (crypto_error.random_failed) {}
+        val aes = exercise_rotation(aead_algorithm.aes_256_gcm, false)
+        if (aes != 0) return 10 + aes
+        val chacha = exercise_rotation(aead_algorithm.chacha20_poly1305, false)
+        if (chacha != 0) return 30 + chacha
+        return 0
+    } catch { return 50 }
+}
+
+fun run_managed_vectors(): int {
+    try {
+        // Node/OpenSSL, all-zero 256-bit key and 96-bit nonce, empty input and AAD.
+        val zero = secret_bytes.create(32)
+        val aes = managed_aead_key.from_key(zero)
+        val chacha = managed_aead_key.from_key(zero, aead_algorithm.chacha20_poly1305)
+        val packet = aes.encrypt_with_nonce(byte[](12), "")
+        if (packet.to_hex() != "000000000000000000000000530f8afbc74536b9a963b4f1c4cb738b") return 1
+        val other = chacha.encrypt_with_nonce(byte[](12), "")
+        if (other.to_hex() != "0000000000000000000000004eb972c9a8fb3a1b382bb4d36f5ffad1") return 2
+        val empty = chacha.try_decrypt(other) ?: return 3
+        if (empty.size() != 0 || aes.try_decrypt(other) != null) return 4
+        packet.writable[27] ^= 1
+        if (aes.try_decrypt(packet) != null) return 5
+        return 0
+    } catch { return 6 }
+}
+
+fun run_managed_native_lock(): int {
+    try { return exercise_rotation(aead_algorithm.aes_256_gcm, true) }
+    catch (key_error.lock_failed) { return 77 }
+    catch { return 78 }
+}

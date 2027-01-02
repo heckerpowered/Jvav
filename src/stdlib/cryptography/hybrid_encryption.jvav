@@ -1,0 +1,194 @@
+#if target.hosted
+namespace std.cryptography
+
+import std.memory
+import std.memory.buffer
+import std.cryptography.primitives.aes_gcm
+import std.cryptography.primitives.chacha20_poly1305
+
+/** Authenticated ciphers supported by the Jvav hybrid packet format. */
+enum aead_algorithm {
+    aes_256_gcm,
+    chacha20_poly1305
+}
+
+// Wire identifiers are independent of declaration order. Never negotiate from a packet.
+private fun hybrid_kem_id(kem: ml_kem_algorithm): byte {
+    if (kem == ml_kem_algorithm.ml_kem_512) return 1
+    if (kem == ml_kem_algorithm.ml_kem_768) return 2
+    if (kem == ml_kem_algorithm.ml_kem_1024) return 3
+    throw crypto_error.invalid_key
+}
+
+private fun hybrid_cipher_id(cipher: aead_algorithm): byte {
+    if (cipher == aead_algorithm.aes_256_gcm) return 1
+    if (cipher == aead_algorithm.chacha20_poly1305) return 2
+    throw crypto_error.invalid_key
+}
+
+constexpr val hybrid_header_size: usize = 3
+
+// Bind the suite, encapsulation and recipient while keeping HKDF info fixed at 32 bytes.
+private fun hybrid_message_key(secret: secret_bytes, prefix: span<view byte>, public_key: view byte[]): secret_bytes {
+    var context = sha256.create()
+    context.append_data("Jvav hybrid_encryption")
+    context.append_data(prefix)
+    context.append_data(public_key.bytes)
+    return try hkdf_sha256.derive_key(secret, 32, info: context.get_hash_and_reset())
+}
+
+/** A sender needs only the authenticated recipient public key and agreed algorithms. */
+class hybrid_public_key {
+    /** Raw ML-KEM encapsulation key. Keep these shared bytes unchanged. */
+    val encoded: byte[]
+    val kem: ml_kem_algorithm
+    val cipher: aead_algorithm
+
+    /** Imports the public key. Encryption checks its encoding before use. */
+    hybrid_public_key(encoded: byte[], kem: ml_kem_algorithm = ml_kem_algorithm.ml_kem_768, cipher: aead_algorithm = aead_algorithm.aes_256_gcm) {
+        this.encoded = encoded
+        this.kem = kem
+        this.cipher = cipher
+    }
+
+    /** Imports DER SubjectPublicKeyInfo. The sender and recipient choose the AEAD separately. */
+    nodiscard static fun import_public_key(data: view byte[], cipher: aead_algorithm = aead_algorithm.aes_256_gcm): hybrid_public_key = try key_format.hybrid_from_spki(data, cipher)
+
+    /** Returns null for an invalid or incompatible public key. */
+    nodiscard static fun try_import_public_key(data: view byte[], cipher: aead_algorithm = aead_algorithm.aes_256_gcm): hybrid_public_key? {
+        try { return import_public_key(data, cipher) }
+        catch (crypto_error.invalid_key) { return null }
+        catch (crypto_error.invalid_length) { return null }
+    }
+
+    /** Validates the suite and copies the raw ML-KEM public key. Invalid encodings throw invalid_key. */
+    nodiscard static fun from_bytes(encoded: view byte[], kem: ml_kem_algorithm = ml_kem_algorithm.ml_kem_768, cipher: aead_algorithm = aead_algorithm.aes_256_gcm): hybrid_public_key {
+        discard try hybrid_cipher_id(cipher)
+        val key = try ml_kem_public_key.from_bytes(encoded, kem)
+        return hybrid_public_key(key.encoded, kem, cipher)
+    }
+
+    /**
+     * Encrypts UTF-8 text or bytes with a fresh encapsulation and random nonce.
+     * Send the returned packet as a whole. Supply the same optional aad separately.
+     * Anyone with the public key can create a packet.
+     */
+    nodiscard fun encrypt<T>(plaintext: T, aad: byte[] = byte[](0)): byte[] {
+        val input = as_byte_span(plaintext)
+        val recipient = ml_kem_public_key(this.kem, this.encoded)
+        val prefix_size = hybrid_header_size + recipient.ciphertext_size()
+        if (input.size() > 0x7fffffff - prefix_size - overhead) throw crypto_error.invalid_length
+        val kem_id = try hybrid_kem_id(this.kem)
+        val cipher_id = try hybrid_cipher_id(this.cipher)
+        val sent = try recipient.encapsulate()
+        val packet = byte[](prefix_size + overhead + input.size())
+        val header = packet.writable.subspan(0, hybrid_header_size)
+        header[0] = 1
+        header[1] = kem_id
+        header[2] = cipher_id
+        packet.put(hybrid_header_size, sent.ciphertext.bytes)
+        val key = try hybrid_message_key(sent.shared_secret, packet.bytes.subspan(0, prefix_size), this.encoded)
+        try random_number_generator.fill(packet.writable.subspan(prefix_size, nonce_size))
+        val nonce = packet.bytes.subspan(prefix_size, nonce_size)
+        val sealed = packet.writable.subspan(prefix_size + nonce_size, input.size() + tag_size)
+        var ok = false
+        if (this.cipher == aead_algorithm.aes_256_gcm) {
+            ok = aes_gcm_seal(sealed, key.bytes, nonce, aad.bytes, input)
+        } else {
+            ok = chacha20_poly1305_seal(sealed, key.bytes, nonce, aad.bytes, input)
+        }
+        if (!ok) throw crypto_error.invalid_length
+        return packet
+    }
+}
+
+/** Recipient of one-shot public-key messages. Authenticate the public key before sharing it. */
+class hybrid_encryption {
+    val public_key: hybrid_public_key
+    /** Keep this ML-KEM decapsulation key private and unchanged. */
+    val private_key: secret_bytes
+
+    /** Generates a new recipient. Defaults to ML-KEM-768, HKDF-SHA256 and AES-256-GCM. */
+    nodiscard static fun create(kem: ml_kem_algorithm = ml_kem_algorithm.ml_kem_768, cipher: aead_algorithm = aead_algorithm.aes_256_gcm): hybrid_encryption {
+        return try from_pair(try ml_kem.create(kem), cipher)
+    }
+
+    /** Imports a DER EncryptedPrivateKeyInfo. Supply the same AEAD used by the sender. */
+    nodiscard static fun import_encrypted_private_key(data: view byte[], password: secret_bytes, cipher: aead_algorithm = aead_algorithm.aes_256_gcm): hybrid_encryption = try key_format.hybrid_from_encrypted_pkcs8(data, password, cipher)
+
+    /** Returns null for invalid encrypted PKCS #8, a wrong password or an incompatible key. */
+    nodiscard static fun try_import_encrypted_private_key(data: view byte[], password: secret_bytes, cipher: aead_algorithm = aead_algorithm.aes_256_gcm): hybrid_encryption? {
+        try { return import_encrypted_private_key(data, password, cipher) }
+        catch (crypto_error.invalid_key) { return null }
+        catch (crypto_error.invalid_length) { return null }
+        catch (crypto_error.authentication_failed) { return null }
+    }
+
+    /** Regenerates a recipient from a 64-byte ML-KEM seed and its original suite. */
+    nodiscard static fun from_seed(seed: secret_bytes, kem: ml_kem_algorithm = ml_kem_algorithm.ml_kem_768, cipher: aead_algorithm = aead_algorithm.aes_256_gcm): hybrid_encryption {
+        return try from_pair(try ml_kem.from_seed(seed, kem), cipher)
+    }
+
+    /** Validates and copies a raw expanded ML-KEM key. The consistency check requires fresh randomness. */
+    nodiscard static fun from_private_key(private_key: secret_bytes, kem: ml_kem_algorithm = ml_kem_algorithm.ml_kem_768, cipher: aead_algorithm = aead_algorithm.aes_256_gcm): hybrid_encryption {
+        return try from_pair(try ml_kem.from_private_key(private_key, kem), cipher)
+    }
+
+    /** Also checks the supplied recipient key against the expanded private key before accepting it. */
+    nodiscard static fun from_private_key(private_key: secret_bytes, public_key: hybrid_public_key): hybrid_encryption {
+        val pair = try from_private_key(private_key, public_key.kem, public_key.cipher)
+        if (!pair.public_key.encoded.fixed_time_equals(public_key.encoded)) throw crypto_error.invalid_key
+        return pair
+    }
+
+    private static fun from_pair(pair: ml_kem, cipher: aead_algorithm): hybrid_encryption {
+        discard try hybrid_cipher_id(cipher)
+        return hybrid_encryption(hybrid_public_key(pair.public_key.encoded, pair.public_key.algorithm, cipher), pair.private_key)
+    }
+
+    /** Encrypts text or bytes with this recipient's public key. Supply the same optional aad when decrypting. */
+    nodiscard fun encrypt<T>(plaintext: T, aad: byte[] = byte[](0)): byte[] =
+        try this.public_key.encrypt(plaintext, aad)
+
+    /**
+     * Returns plaintext only after authenticating the packet and optional aad.
+     * A short packet throws invalid_length. A mismatched header, wrong recipient
+     * or failed tag check throws authentication_failed.
+     */
+    nodiscard fun decrypt(packet: view byte[], aad: byte[] = byte[](0)): secret_bytes {
+        val recipient = ml_kem_public_key(this.public_key.kem, this.public_key.encoded)
+        val prefix_size = hybrid_header_size + recipient.ciphertext_size()
+        if (packet.size() < prefix_size + overhead) throw crypto_error.invalid_length
+        val kem_id = try hybrid_kem_id(this.public_key.kem)
+        val cipher_id = try hybrid_cipher_id(this.public_key.cipher)
+        val header = packet.bytes.subspan(0, hybrid_header_size)
+        if (header[0] != 1 || header[1] != kem_id || header[2] != cipher_id) throw crypto_error.authentication_failed
+        val ciphertext = copy_of(packet.bytes.subspan(hybrid_header_size, recipient.ciphertext_size()))
+        val pair = ml_kem(recipient, this.private_key)
+        val secret = try pair.decapsulate(ciphertext)
+        val key = try hybrid_message_key(secret, packet.bytes.subspan(0, prefix_size), this.public_key.encoded)
+        val nonce = packet.bytes.subspan(prefix_size, nonce_size)
+        val length = packet.size() - prefix_size - overhead
+        val sealed = packet.bytes.subspan(prefix_size + nonce_size, length + tag_size)
+        val result = secret_bytes.create(length)
+        var ok = false
+        if (this.public_key.cipher == aead_algorithm.aes_256_gcm) {
+            ok = aes_gcm_open(result.writable, key.bytes, nonce, aad.bytes, sealed)
+        } else {
+            ok = chacha20_poly1305_open(result.writable, key.bytes, nonce, aad.bytes, sealed)
+        }
+        if (!ok) throw crypto_error.authentication_failed
+        return result
+    }
+
+    /** A short or unauthenticated packet returns null. A retired private key still throws. */
+    nodiscard fun try_decrypt(packet: view byte[], aad: byte[] = byte[](0)): secret_bytes? {
+        try { return this.decrypt(packet, aad) }
+        catch (crypto_error.invalid_length) { return null }
+        catch (crypto_error.authentication_failed) { return null }
+    }
+
+    /** Retires decryption for all aliases. The public key can still encrypt messages. */
+    fun clear() { this.private_key.clear() }
+}
+#endif

@@ -11,14 +11,14 @@ def check_group(lib, name):
 
 
 def check_examples(lib):
-    for name in ("bytes", "incremental", "mac", "packets", "keys", "ml_kem"):
+    for name in ("bytes", "hash_inputs", "incremental", "mac", "packets", "keys", "ml_kem", "hybrid_encryption"):
         check_group(lib, name)
 
 
 def check_vectors(lib):
     heap = "std.memory.resource."
     live = lib[heap + "remaining"]()
-    for name in ("borrowed_input", "lifetime", "entropy_failure", "interop"):
+    for name in ("borrowed_input", "lifetime", "entropy_failure", "hybrid_vector", "interop"):
         check_group(lib, name)
         assert lib[heap + "remaining"]() == live, name
         assert lib[heap + "dirty_bytes"]() == 0, name

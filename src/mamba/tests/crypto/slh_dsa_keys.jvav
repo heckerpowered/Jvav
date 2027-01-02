@@ -1,0 +1,100 @@
+import std.cryptography
+import std.cryptography.primitives.random.device
+import std.memory
+import std.memory.buffer
+
+// The test random source has no bytes available until supply is called.
+fun run_slhdsa_keys(): int {
+    try {
+        try {
+            discard slh_dsa.create()
+            return 1
+        } catch (crypto_error.random_failed) {}
+        val seed = byte[](48)
+        for (var i = 0; i < seed.length; i += 1) seed[i] = (i + 1) as byte
+        supply(seed.bytes)
+        val pair = slh_dsa.create()
+        if (pair.algorithm != slh_dsa_algorithm.sha2_128f || pair.public_key.size() != 32 || pair.private_key.size() != 64) return 2
+        val saved = pair.export_seed()
+        if (!saved.fixed_time_equals(secret_bytes.from_array(seed))) return 3
+        val restored = slh_dsa.from_seed(saved, pair.algorithm)
+        if (!restored.private_key.fixed_time_equals(pair.private_key)) return 4
+        saved.clear()
+        try {
+            discard slh_dsa.from_seed(saved)
+            return 5
+        } catch (crypto_error.invalid_key) {}
+        try {
+            discard slh_dsa.from_seed(secret_bytes.create(47))
+            return 6
+        } catch (crypto_error.invalid_length) {}
+        try {
+            discard pair.sign_data("message")
+            return 7
+        } catch (crypto_error.random_failed) {}
+        val deterministic = restored.sign_deterministic("消息", "域")
+        if (deterministic.size() != 17088 || !pair.sign_deterministic("消息", "域").fixed_time_equals(deterministic)) return 8
+        if (!slh_dsa.verify_data(pair.public_key, "消息", deterministic, pair.algorithm, "域")) return 9
+        if (pair.verify("消息", deterministic, "") || pair.verify("消息", deterministic, "域", slh_dsa_prehash.sha256)) return 10
+        val verifier = pair.verifier()
+        val imported = slh_dsa.from_private_key(pair.private_key, pair.public_key, pair.algorithm)
+        supply(seed.bytes.subspan(0, 16))
+        val hedged = imported.sign("消息", "域")
+        if (hedged.fixed_time_equals(deterministic) || !verifier.verify("消息", hedged, "域")) return 11
+        val empty = byte[](0)
+        val prehashed = pair.sign_deterministic(empty, "", slh_dsa_prehash.shake256)
+        if (!imported.verify("", prehashed, "", slh_dsa_prehash.shake256) || pair.verify(empty, prehashed)) return 12
+        try {
+            discard slh_dsa_verifier.from_bytes(byte[](31))
+            return 13
+        } catch (crypto_error.invalid_key) {}
+        try {
+            discard slh_dsa.from_private_key(pair.private_key, byte[](32), pair.algorithm)
+            return 14
+        } catch (crypto_error.invalid_key) {}
+        val copied_key = imported.private_key
+        val bytes = copied_key.writable
+        bytes[63] ^= 1
+        try {
+            discard slh_dsa.from_private_key(imported.private_key, imported.algorithm)
+            return 15
+        } catch (crypto_error.invalid_key) {}
+        try {
+            discard imported.sign_deterministic("")
+            return 16
+        } catch (crypto_error.invalid_key) {}
+        val alias = pair.private_key
+        alias.clear()
+        if (!pair.private_key.was_cleared || !pair.private_key.fixed_time_equals(secret_bytes.create(64))) return 17
+        try {
+            discard pair.export_seed()
+            return 18
+        } catch (crypto_error.invalid_key) {}
+        try {
+            discard pair.sign("message")
+            return 19
+        } catch (crypto_error.invalid_key) {}
+        restored.clear()
+        if (!pair.verify("消息", hedged, "域") || !restored.verify("消息", hedged, "域")) return 20
+        val public_key = pair.public_key
+        val public_bytes = public_key.writable
+        public_bytes[0] ^= 1
+        if (pair.verify("消息", hedged, "域") || !verifier.verify("消息", hedged, "域")) return 21
+
+        val larger = slh_dsa.from_seed(secret_bytes.create(96), slh_dsa_algorithm.shake_256f)
+        if (larger.public_key.size() != 64 || larger.private_key.size() != 128) return 22
+        val long_context = secret_bytes.create(256).to_utf8()
+        try {
+            discard larger.sign_data("", long_context)
+            return 23
+        } catch (crypto_error.invalid_length) {}
+        val signature = larger.sign_deterministic("data", "protocol", slh_dsa_prehash.sha512)
+        if (signature.size() != 49856 || !larger.verify("data", signature, "protocol", slh_dsa_prehash.sha512)) return 24
+        if (larger.verify("data", signature, long_context, slh_dsa_prehash.sha512)) return 25
+        try {
+            discard slh_dsa.from_private_key(larger.private_key, slh_dsa_algorithm.sha2_256f)
+            return 26
+        } catch (crypto_error.invalid_key) {}
+        return 0
+    } catch { return 27 }
+}

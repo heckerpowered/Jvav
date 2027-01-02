@@ -1,6 +1,7 @@
 [primitive]
 namespace std.cryptography.primitives.field25519
 
+import std.detail.optimization
 import std.memory
 
 /**
@@ -84,7 +85,7 @@ constant_time noalloc fun sub(left: field_element, right: field_element): field_
 // plus the previous carry is at most (2^51 - 1) * 2^13 - 1.
 // Emit the low 13 bits at each step, then split the last 63 bits
 // at bit 12 to recover two base-2^51 digits of the exact product.
-private constant_time noalloc fun accumulate<Shift: int>(lo: mut uint64, x: uint64, y: uint64): uint64 {
+private constant_time noalloc fun accumulate<val Shift: int>(lo: mut uint64, x: uint64, y: uint64): uint64 {
     val mask: uint64 = 0x1fff
     val a = x * (y & 0x1fff)
     val b = x * ((y >> 13) & 0x1fff) + (a >> 13)
@@ -97,14 +98,14 @@ private constant_time noalloc fun accumulate<Shift: int>(lo: mut uint64, x: uint
 
 // The off-diagonal terms of a square occur twice. All offsets and
 // shifts come from the fixed row number and public loop counter.
-private constant_time noalloc fun square_row<I: int>(c: mut uint64[10], x: view uint64[5]) {
+private constant_time noalloc fun square_row<val I: int>(c: mut uint64[10], x: view uint64[5]) {
     c[I + I + 1] += accumulate<0>(c[I + I], x[I], x[I])
     for (var j: usize = (I + 1) as usize; j < 5; j += 1) {
         c[I as usize + j + 1] += accumulate<1>(c[I as usize + j], x[I], x[j])
     }
 }
 
-private constant_time noalloc fun convolution<Square: bool>(a: field_element, b: field_element): field_element {
+private constant_time noalloc fun convolution<val Square: bool>(a: field_element, b: field_element): field_element {
     val x: uint64[5] = {a.limb0, a.limb1, a.limb2, a.limb3, a.limb4}
     var c: uint64[10] = {}
     if constexpr (Square) {
@@ -127,9 +128,11 @@ private constant_time noalloc fun convolution<Square: bool>(a: field_element, b:
                                 c[2] + times_19(c[7]), c[3] + times_19(c[8]), c[4] + times_19(c[9])))
 }
 
+[native_kernel("field25519.multiply_reduced")]
 private constant_time noalloc fun multiply_reduced(a: field_element, b: field_element): field_element =
     convolution<false>(a, b)
 
+[native_kernel("field25519.square_reduced")]
 private constant_time noalloc fun square_reduced(x: field_element): field_element =
     convolution<true>(x, x)
 
@@ -141,7 +144,7 @@ constant_time noalloc fun mul(left: field_element, right: field_element): field_
 constant_time noalloc fun square(value: field_element): field_element = square_reduced(reduce(value))
 
 // The exponentiation chain supplies the repetition count at instantiation.
-private constant_time noalloc fun square_n<N: int>(x: field_element): field_element {
+private constant_time noalloc fun square_n<val N: int>(x: field_element): field_element {
     var result = x
     for (var i = 0; i < N; i += 1) {
         result = square_reduced(result)
@@ -155,6 +158,7 @@ private constant_time noalloc fun square_n<N: int>(x: field_element): field_elem
  */
 constant_time noalloc fun invert(value: field_element): field_element = invert_reduced(reduce(value))
 
+[native_kernel("field25519.invert_reduced")]
 private constant_time noalloc fun invert_reduced(x: field_element): field_element {
     val x2 = square_reduced(x)
     val x9 = multiply_reduced(square_n<2>(x2), x)

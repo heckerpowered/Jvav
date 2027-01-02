@@ -1,0 +1,618 @@
+[primitive]
+namespace std.cryptography.primitives.slhdsa
+
+import std.memory
+import std.math.bit
+import std.cryptography.primitives
+import std.cryptography.primitives.hmac
+import std.cryptography.primitives.sha2
+import std.cryptography.primitives.sha3
+
+/** FIPS 205 Table 2. The s variants minimize signature size and the f variants favor signing speed. */
+enum slhdsa_algorithm {
+    sha2_128s, sha2_128f, sha2_192s, sha2_192f, sha2_256s, sha2_256f,
+    shake_128s, shake_128f, shake_192s, shake_192f, shake_256s, shake_256f
+}
+
+/** HashSLH-DSA hashes the original message once. Select none for ordinary SLH-DSA. */
+enum slhdsa_prehash {
+    none, sha256, sha384, sha512, sha224, sha512_224, sha512_256,
+    sha3_224, sha3_256, sha3_384, sha3_512, shake128, shake256
+}
+
+/** FIPS 205 parameters. Heights count edges and all encoded sizes are in bytes. */
+struct slhdsa_parameters {
+    val n: usize
+    val layers: usize
+    val xmss_height: usize
+    val fors_height: usize
+    val fors_trees: usize
+    val shake: bool
+
+    view fun seed_size(): usize = 3 * this.n
+    view fun public_key_size(): usize = 2 * this.n
+    view fun private_key_size(): usize = 4 * this.n
+    view fun wots_size(): usize = (2 * this.n + 3) * this.n
+    view fun xmss_size(): usize = this.wots_size() + this.xmss_height * this.n
+    view fun fors_size(): usize = this.fors_trees * (this.fors_height + 1) * this.n
+    view fun signature_size(): usize = this.n + this.fors_size() + this.layers * this.xmss_size()
+
+    view fun tree_bits(): usize = this.layers == 0 ? 0 : (this.layers - 1) * this.xmss_height
+    view fun fors_digest_size(): usize = (this.fors_height * this.fors_trees + 7) / 8
+    view fun digest_size(): usize = this.fors_digest_size() + (this.tree_bits() + 7) / 8 + (this.xmss_height + 7) / 8
+}
+
+/** Returns the exact lengths needed by key generation, signing and verification. */
+fun slhdsa_parameters_for(algorithm: slhdsa_algorithm): slhdsa_parameters {
+    if (algorithm == .sha2_128s || algorithm == .shake_128s) return slhdsa_parameters(16, 7, 9, 12, 14, algorithm == .shake_128s)
+    if (algorithm == .sha2_128f || algorithm == .shake_128f) return slhdsa_parameters(16, 22, 3, 6, 33, algorithm == .shake_128f)
+    if (algorithm == .sha2_192s || algorithm == .shake_192s) return slhdsa_parameters(24, 7, 9, 14, 17, algorithm == .shake_192s)
+    if (algorithm == .sha2_192f || algorithm == .shake_192f) return slhdsa_parameters(24, 22, 3, 8, 33, algorithm == .shake_192f)
+    if (algorithm == .sha2_256s || algorithm == .shake_256s) return slhdsa_parameters(32, 8, 8, 14, 22, algorithm == .shake_256s)
+    if (algorithm == .sha2_256f || algorithm == .shake_256f) return slhdsa_parameters(32, 17, 4, 9, 35, algorithm == .shake_256f)
+    return slhdsa_parameters(0, 0, 0, 0, 0, false)
+}
+
+private inline fun read_bytes(data: span<byte>): span<view byte> {
+    unsafe { return span<view byte>(data.data, data.length) }
+}
+
+private inline fun copy(dst: span<byte>, src: span<view byte>) {
+    for (var i: usize = 0; i < src.length; i += 1) dst[i] = src[i]
+}
+
+// FIPS 205 §4.3. Set all three type-specific words afresh on every hash.
+private val wots_hash: byte = 0
+private val wots_pk: byte = 1
+private val tree: byte = 2
+private val fors_tree: byte = 3
+private val fors_roots: byte = 4
+private val wots_prf: byte = 5
+private val fors_prf: byte = 6
+
+/** Identifies a WOTS+ key and, at layer zero, its associated FORS key. */
+struct __slhdsa_address(val layer: usize, val tree_index: uint64, val leaf: usize) {
+    view fun parent(height: usize): __slhdsa_address {
+        val index = this.tree_index as usize & ((1 as usize << height) - 1)
+        return __slhdsa_address(this.layer + 1, this.tree_index >> height, index)
+    }
+}
+
+// Cached prefixes contain only PK.seed. Each SHA-2 prefix fills a whole
+// compression block. SHAKE uses the unpadded seed as little-endian lanes.
+struct __slhdsa_hashes(val p: slhdsa_parameters, val short_hash: sha2_state<uint32>, val long_hash: sha2_state<uint64>, val seed_lanes: uint64[4])
+
+private fun prefixes(p: view slhdsa_parameters, public_seed: span<view byte>): __slhdsa_hashes {
+    var short_hash = sha256_init()
+    var long_hash = sha512_init()
+    var lanes: uint64[4] = {}
+    if (p.shake) {
+        for (var i: usize = 0; i < public_seed.length; i += 1) {
+            span<uint64>(lanes)[i >> 3] |= public_seed[i] as uint64 << (8 * (i & 7))
+        }
+    } else {
+        val zeros: byte[128] = {}
+        short_hash.update(public_seed)
+        short_hash.update(span<view byte>(zeros).subspan(0, 64 - p.n))
+        if (p.n > 16) {
+            long_hash.update(public_seed)
+            long_hash.update(span<view byte>(zeros).subspan(0, 128 - p.n))
+        }
+    }
+    return __slhdsa_hashes(p, short_hash, long_hash, {lanes[0], lanes[1], lanes[2], lanes[3]})
+}
+
+private fun wipe<T>(words: span<T>) {
+    for (var i: usize = 0; i < words.length; i += 1) {
+        unsafe {
+            val word = &words[i] as volatile T*
+            *word = 0 as T
+        }
+    }
+}
+
+private fun truncated_hash<T>(dst: span<byte>, prefix: view sha2_state<T>, address: span<view byte>, input: span<view byte>) {
+    var hash = prefix
+    hash.update(address)
+    hash.update(input)
+    var digest: byte[64] = {}
+    hash.digest(span<byte>(digest))
+    hash.clear()
+    copy(dst, span<view byte>(digest).subspan(0, dst.length))
+    secure_zero(span<byte>(digest).subspan(0, prefix.digest_size))
+}
+
+// F, PRF and category 1 H need one more SHA-256 compression. ADRS_c
+// occupies 22 bytes, so the first two payload bytes share word five
+// with the low half of the index. The payload length is 16, 24 or 32.
+private fun sha256_node(dst: span<byte>, prefix: view sha2_state<uint32>, block: mut uint32[16], input: span<view byte>) {
+    var state: uint32[8] = {}
+    for (var i: usize = 0; i < 8; i += 1) state[i] = prefix.h[i]
+    val words = span<uint32>(block)
+    var high = block[5]
+    var pos: usize = 5
+    for (var i: usize = 0; i < input.length; i += 4) {
+        words[pos] = high | (input[i] as uint32 << 8) | input[i + 1] as uint32
+        high = (input[i + 2] as uint32 << 24) | (input[i + 3] as uint32 << 16)
+        pos += 1
+    }
+    words[pos] = high | 0x8000
+    words[15] = ((64 + 22 + input.length) * 8) as uint32
+    sha2_compress(state, block)
+    val digest = span<uint32>(state)
+    for (var i: usize = 0; i < dst.length; i += 4) {
+        val word = digest[i >> 2]
+        dst[i] = (word >> 24) as byte
+        dst[i + 1] = (word >> 16) as byte
+        dst[i + 2] = (word >> 8) as byte
+        dst[i + 3] = word as byte
+    }
+    wipe<uint32>(words)
+    wipe<uint32>(digest)
+}
+
+// All SHAKE node inputs contain whole lanes. Encode each big-endian
+// ADRS field into little-endian Keccak lanes and absorb 17 lanes per
+// rate block. Only the WOTS+ and FORS root compressions span blocks.
+private fun shake_node(dst: span<byte>, hashes: view __slhdsa_hashes, location: view __slhdsa_address, kind: byte, leaf: usize, height: usize, index: usize, input: span<view byte>) {
+    var state: uint64[25] = {}
+    val lanes = span<uint64>(state)
+    val skip = hashes.p.n >> 3
+    for (var i: usize = 0; i < skip; i += 1) lanes[i] = span<view uint64>(hashes.seed_lanes)[i]
+    lanes[skip] = location.layer as uint64 << 24
+    lanes[skip + 1] = byteswap(location.tree_index)
+    lanes[skip + 2] = (kind as uint64 << 24) | (byteswap(leaf as uint32) as uint64 << 32)
+    lanes[skip + 3] = (height as uint64 << 24) | (byteswap(index as uint32) as uint64 << 32)
+    var pos = skip + 4
+    for (var i: usize = 0; i < input.length; i += 8) {
+        var lane: uint64 = 0
+        for (var j: usize = 0; j < 8; j += 1) lane |= input[i + j] as uint64 << (8 * j)
+        lanes[pos] ^= lane
+        pos += 1
+        if (pos == 17) {
+            keccak_f1600(lanes)
+            pos = 0
+        }
+    }
+    lanes[pos] ^= 31
+    lanes[16] ^= 1 as uint64 << 63
+    keccak_f1600(lanes)
+    for (var i: usize = 0; i < dst.length; i += 8) {
+        val lane = lanes[i >> 3]
+        for (var j: usize = 0; j < 8; j += 1) dst[i + j] = (lane >> (8 * j)) as byte
+    }
+    wipe<uint64>(lanes)
+}
+
+// PRF, F, H and T share their framing. TREE has a zero key-pair word.
+private fun node_hash(dst: span<byte>, hashes: view __slhdsa_hashes, location: view __slhdsa_address, kind: byte, height: usize, index: usize, input: span<view byte>) {
+    val leaf: usize = kind == tree ? 0 : location.leaf
+    if (hashes.p.shake) {
+        shake_node(dst, hashes, location, kind, leaf, height, index, input)
+        return
+    }
+
+    // FIPS 205 Table 3, compressed address packed into big-endian words.
+    var block: uint32[16] = {}
+    val address = location.tree_index
+    block[0] = (location.layer as uint32 << 24) | (address >> 40) as uint32
+    block[1] = (address >> 8) as uint32
+    block[2] = (address as uint32 << 24) | (kind as uint32 << 16)
+    block[3] = leaf as uint32 << 16
+    block[4] = (height as uint32 << 16) | (index as uint32 >> 16)
+    block[5] = index as uint32 << 16
+    if (input.length <= 32) {
+        sha256_node(dst, hashes.short_hash, block, input)
+        return
+    }
+    var bytes: byte[22] = {}
+    for (var i: usize = 0; i < 22; i += 1) {
+        bytes[i] = (span<uint32>(block)[i >> 2] >> (24 - 8 * (i & 3))) as byte
+    }
+    if (hashes.p.n == 16) truncated_hash<uint32>(dst, hashes.short_hash, span<view byte>(bytes), input)
+    else truncated_hash<uint64>(dst, hashes.long_hash, span<view byte>(bytes), input)
+}
+
+// Base 16, high nibble first. The complement checksum always has three
+// digits, including leading zeros (FIPS 205 Algorithms 7 and 8).
+private fun wots_digits(digits: span<byte>, message: span<view byte>) {
+    var checksum: usize = 0
+    for (var i: usize = 0; i < message.length; i += 1) {
+        val high = message[i] >> 4
+        val low = message[i] & 15
+        digits[2 * i] = high
+        digits[2 * i + 1] = low
+        checksum += 30 - high as usize - low as usize
+    }
+    val offset = 2 * message.length
+    digits[offset] = (checksum >> 8) as byte
+    digits[offset + 1] = ((checksum >> 4) & 15) as byte
+    digits[offset + 2] = (checksum & 15) as byte
+}
+
+private fun chain(node: span<byte>, hashes: view __slhdsa_hashes, location: view __slhdsa_address, number: usize, start: usize, end: usize) {
+    for (var step = start; step < end; step += 1) {
+        node_hash(node, hashes, location, wots_hash, number, step, read_bytes(node))
+    }
+}
+
+// An empty digit sequence asks for complete chains during key generation.
+private fun wots_generate(dst: span<byte>, hashes: view __slhdsa_hashes, location: view __slhdsa_address, secret_seed: span<view byte>, digits: span<view byte>) {
+    val n = hashes.p.n
+    for (var i: usize = 0; i < 2 * n + 3; i += 1) {
+        val node = dst.subspan(i * n, n)
+        node_hash(node, hashes, location, wots_prf, i, 0, secret_seed)
+        var end: usize = 15
+        if (!digits.empty()) end = digits[i] as usize
+        chain(node, hashes, location, i, 0, end)
+    }
+}
+
+private fun wots_leaf(dst: span<byte>, hashes: view __slhdsa_hashes, location: view __slhdsa_address, secret_seed: span<view byte>) {
+    var endpoints: byte[2144] = {}
+    val keys = span<byte>(endpoints).subspan(0, hashes.p.wots_size())
+    wots_generate(keys, hashes, location, secret_seed, span<view byte>(null, 0))
+    node_hash(dst, hashes, location, wots_pk, 0, 0, read_bytes(keys))
+    secure_zero(keys)
+}
+
+private fun wots_recover(dst: span<byte>, hashes: view __slhdsa_hashes, location: view __slhdsa_address, signature: span<view byte>, message: span<view byte>) {
+    val n = hashes.p.n
+    var digits: byte[67] = {}
+    wots_digits(span<byte>(digits), message)
+    var endpoints: byte[2144] = {}
+    val keys = span<byte>(endpoints).subspan(0, hashes.p.wots_size())
+    copy(keys, signature)
+    for (var i: usize = 0; i < 2 * n + 3; i += 1) {
+        chain(keys.subspan(i * n, n), hashes, location, i, span<view byte>(digits)[i] as usize, 15)
+    }
+    node_hash(dst, hashes, location, wots_pk, 0, 0, read_bytes(keys))
+}
+
+// XMSS and FORS use the same tree traversal with different leaf functions.
+// Recursion is bounded by the parameter set (at most 14 edges). The FORS
+// index includes the tree number and is shifted along with the leaf index.
+private fun subtree(dst: span<byte>, hashes: view __slhdsa_hashes, location: view __slhdsa_address, secret_seed: span<view byte>, kind: byte, index: usize, height: usize) {
+    if (height == 0) {
+        if (kind == tree) {
+            val leaf = __slhdsa_address(location.layer, location.tree_index, index)
+            wots_leaf(dst, hashes, leaf, secret_seed)
+        } else {
+            node_hash(dst, hashes, location, fors_prf, 0, index, secret_seed)
+            node_hash(dst, hashes, location, fors_tree, 0, index, read_bytes(dst))
+        }
+        return
+    }
+    val n = hashes.p.n
+    var pair: byte[64] = {}
+    val children = span<byte>(pair).subspan(0, 2 * n)
+    subtree(children.subspan(0, n), hashes, location, secret_seed, kind, 2 * index, height - 1)
+    subtree(children.subspan(n, n), hashes, location, secret_seed, kind, 2 * index + 1, height - 1)
+    node_hash(dst, hashes, location, kind, height, index, read_bytes(children))
+}
+
+private fun authentication_path(path: span<byte>, hashes: view __slhdsa_hashes, location: view __slhdsa_address, secret_seed: span<view byte>, kind: byte, index: usize) {
+    val n = hashes.p.n
+    for (var height: usize = 0; height < path.length / n; height += 1) {
+        val sibling = (index >> height) ^ 1
+        subtree(path.subspan(height * n, n), hashes, location, secret_seed, kind, sibling, height)
+    }
+}
+
+private fun recover_root(node: span<byte>, path: span<view byte>, hashes: view __slhdsa_hashes, location: view __slhdsa_address, kind: byte, index: usize) {
+    val n = hashes.p.n
+    var pair: byte[64] = {}
+    val children = span<byte>(pair).subspan(0, 2 * n)
+    for (var height: usize = 0; height < path.length / n; height += 1) {
+        val here = index >> height
+        val offset = (here & 1) * n
+        copy(children.subspan(offset, n), read_bytes(node))
+        copy(children.subspan(n - offset, n), path.subspan(height * n, n))
+        node_hash(node, hashes, location, kind, height + 1, here >> 1, read_bytes(children))
+    }
+}
+
+private fun xmss_sign(signature: span<byte>, hashes: view __slhdsa_hashes, location: view __slhdsa_address, secret_seed: span<view byte>, message: span<view byte>) {
+    val p = hashes.p
+    var digits: byte[67] = {}
+    wots_digits(span<byte>(digits), message)
+    wots_generate(signature.subspan(0, p.wots_size()), hashes, location, secret_seed, span<view byte>(digits))
+    authentication_path(signature.subspan(p.wots_size(), p.xmss_height * p.n), hashes, location, secret_seed, tree, location.leaf)
+}
+
+private fun xmss_recover(root: span<byte>, hashes: view __slhdsa_hashes, location: view __slhdsa_address, signature: span<view byte>) {
+    val p = hashes.p
+    wots_recover(root, hashes, location, signature.subspan(0, p.wots_size()), read_bytes(root))
+    recover_root(root, signature.subspan(p.wots_size(), p.xmss_height * p.n), hashes, location, tree, location.leaf)
+}
+
+private fun fors_index(digest: span<view byte>, height: usize, number: usize): usize {
+    var index = number
+    for (var i = number * height; i < (number + 1) * height; i += 1) {
+        index = (index << 1) | ((digest[i >> 3] as usize >> (7 - (i & 7))) & 1)
+    }
+    return index
+}
+
+private fun fors_sign(signature: span<byte>, hashes: view __slhdsa_hashes, location: view __slhdsa_address, secret_seed: span<view byte>, digest: span<view byte>) {
+    val p = hashes.p
+    val step = (p.fors_height + 1) * p.n
+    for (var i: usize = 0; i < p.fors_trees; i += 1) {
+        val index = fors_index(digest, p.fors_height, i)
+        node_hash(signature.subspan(i * step, p.n), hashes, location, fors_prf, 0, index, secret_seed)
+        authentication_path(signature.subspan(i * step + p.n, step - p.n), hashes, location, secret_seed, fors_tree, index)
+    }
+}
+
+private fun fors_recover(root: span<byte>, hashes: view __slhdsa_hashes, location: view __slhdsa_address, signature: span<view byte>, digest: span<view byte>) {
+    val p = hashes.p
+    val step = (p.fors_height + 1) * p.n
+    var roots: byte[1120] = {}
+    for (var i: usize = 0; i < p.fors_trees; i += 1) {
+        val index = fors_index(digest, p.fors_height, i)
+        val node = span<byte>(roots).subspan(i * p.n, p.n)
+        node_hash(node, hashes, location, fors_tree, 0, index, signature.subspan(i * step, p.n))
+        recover_root(node, signature.subspan(i * step + p.n, step - p.n), hashes, location, fors_tree, index)
+    }
+    node_hash(root, hashes, location, fors_roots, 0, 0, span<view byte>(roots).subspan(0, p.fors_trees * p.n))
+}
+
+/**
+ * Derives keys from SK.seed || SK.prf || PK.seed. Each component must be n independent random
+ * bytes. Supply separate buffers of 2n, 4n and 3n bytes. A size error leaves both outputs intact.
+ */
+nodiscard fun slhdsa_keygen(pk: span<byte>, sk: span<byte>, seed: span<view byte>, algorithm: slhdsa_algorithm): bool {
+    val p = slhdsa_parameters_for(algorithm)
+    if (p.n == 0 || pk.length != p.public_key_size() || sk.length != p.private_key_size() || seed.length != p.seed_size()) return false
+    val public_seed = seed.subspan(2 * p.n, p.n)
+    val hashes = prefixes(p, public_seed)
+    val top = __slhdsa_address(p.layers - 1, 0, 0)
+    copy(pk, public_seed)
+    subtree(pk.subspan(p.n, p.n), hashes, top, seed.subspan(0, p.n), tree, 0, p.xmss_height)
+    copy(sk, seed)
+    copy(sk.subspan(3 * p.n, p.n), read_bytes(pk).subspan(p.n, p.n))
+    return true
+}
+
+// Each supported prehash has an OID under 2.16.840.1.101.3.4.2. Keep
+// the final OID octet and the output length with the corresponding hash.
+private fun prehash_message(oid: span<byte>, digest: span<byte>, message: span<view byte>, mode: slhdsa_prehash): usize {
+    val prefix: byte[10] = {6, 9, 0x60, 0x86, 0x48, 1, 0x65, 3, 4, 2}
+    copy(oid, span<view byte>(prefix))
+    if (mode == .sha256) {
+        oid[10] = 1
+        sha256(digest, message)
+        return 32
+    }
+    if (mode == .sha384) {
+        oid[10] = 2
+        sha384(digest, message)
+        return 48
+    }
+    if (mode == .sha512) {
+        oid[10] = 3
+        sha512(digest, message)
+        return 64
+    }
+    if (mode == .sha224) {
+        oid[10] = 4
+        sha224(digest, message)
+        return 28
+    }
+    if (mode == .sha512_224) {
+        oid[10] = 5
+        sha512_224(digest, message)
+        return 28
+    }
+    if (mode == .sha512_256) {
+        oid[10] = 6
+        sha512_256(digest, message)
+        return 32
+    }
+    if (mode == .sha3_224) {
+        oid[10] = 7
+        sha3_224(digest, message)
+        return 28
+    }
+    if (mode == .sha3_256) {
+        oid[10] = 8
+        sha3_256(digest, message)
+        return 32
+    }
+    if (mode == .sha3_384) {
+        oid[10] = 9
+        sha3_384(digest, message)
+        return 48
+    }
+    if (mode == .sha3_512) {
+        oid[10] = 10
+        sha3_512(digest, message)
+        return 64
+    }
+    if (mode == .shake128) {
+        oid[10] = 11
+        shake128(digest.subspan(0, 32), message)
+        return 32
+    }
+    if (mode == .shake256) {
+        oid[10] = 12
+        shake256(digest.subspan(0, 64), message)
+        return 64
+    }
+    return 0
+}
+
+// FIPS 205 Algorithms 22–25. Read the original message in place in pure mode.
+// The largest header with a prehash is 2 + 255 + 11 + 64 bytes.
+struct __slhdsa_message(val prefix: span<view byte>, val payload: span<view byte>)
+
+private fun encode_message(buffer: span<byte>, message: span<view byte>, context: span<view byte>, mode: slhdsa_prehash): __slhdsa_message {
+    buffer[0] = (mode != .none) as byte
+    buffer[1] = context.length as byte
+    copy(buffer.subspan(2, context.length), context)
+    val n = 2 + context.length
+    val encoded = read_bytes(buffer)
+    if (mode == .none) return __slhdsa_message(encoded.subspan(0, n), message)
+    val count = prehash_message(buffer.subspan(n, 11), buffer.subspan(n + 11, 64), message, mode)
+    if (count == 0) return __slhdsa_message(encoded.subspan(0, 0), message)
+    return __slhdsa_message(encoded.subspan(0, n + 11), encoded.subspan(n + 11, count))
+}
+
+private fun randomizer_hmac<T>(dst: span<byte>, mac: mut hmac_state<T>, random: span<view byte>, message: view __slhdsa_message) {
+    mac.update(random)
+    mac.update(message.prefix)
+    mac.update(message.payload)
+    var tag: byte[64] = {}
+    mac.digest(span<byte>(tag))
+    mac.clear()
+    copy(dst, span<view byte>(tag).subspan(0, dst.length))
+    secure_zero(span<byte>(tag))
+}
+
+private fun message_randomizer(dst: span<byte>, p: view slhdsa_parameters, key: span<view byte>, random: span<view byte>, message: view __slhdsa_message) {
+    if (p.shake) {
+        var xof = shake256_init()
+        xof.update(key)
+        xof.update(random)
+        xof.update(message.prefix)
+        xof.update(message.payload)
+        xof.digest(dst)
+        xof.clear()
+    } else if (p.n == 16) {
+        var mac = hmac_sha256_init(key)
+        randomizer_hmac<uint32>(dst, mac, random, message)
+    } else {
+        var mac = hmac_sha512_init(key)
+        randomizer_hmac<uint64>(dst, mac, random, message)
+    }
+}
+
+private fun sha2_message_digest<T>(dst: span<byte>, initial: sha2_state<T>, randomizer: span<view byte>, pk: span<view byte>, message: view __slhdsa_message) {
+    var hash = initial
+    hash.update(randomizer)
+    hash.update(pk)
+    hash.update(message.prefix)
+    hash.update(message.payload)
+    var digest: byte[64] = {}
+    hash.digest(span<byte>(digest))
+    hash.clear()
+
+    // MGF1 expands R || PK.seed || Hash(R || PK || M'). Only SHA2-128f
+    // needs a second block for the last two bytes of its 34-byte digest.
+    var seed = initial
+    seed.update(randomizer)
+    seed.update(pk.subspan(0, randomizer.length))
+    seed.update(span<view byte>(digest).subspan(0, initial.digest_size))
+    var counter: byte[4] = {}
+    for (var offset: usize = 0; offset < dst.length; offset += initial.digest_size) {
+        var block = seed
+        block.update(span<view byte>(counter))
+        block.digest(span<byte>(digest))
+        block.clear()
+        var count = dst.length - offset
+        if (count > initial.digest_size) count = initial.digest_size
+        copy(dst.subspan(offset, count), span<view byte>(digest).subspan(0, count))
+        counter[3] += 1
+    }
+    seed.clear()
+    secure_zero(span<byte>(digest))
+}
+
+private fun message_digest(dst: span<byte>, p: view slhdsa_parameters, randomizer: span<view byte>, pk: span<view byte>, message: view __slhdsa_message) {
+    if (p.shake) {
+        var xof = shake256_init()
+        xof.update(randomizer)
+        xof.update(pk)
+        xof.update(message.prefix)
+        xof.update(message.payload)
+        xof.digest(dst)
+        xof.clear()
+    } else if (p.n == 16) sha2_message_digest<uint32>(dst, sha256_init(), randomizer, pk, message)
+    else sha2_message_digest<uint64>(dst, sha512_init(), randomizer, pk, message)
+}
+
+private fun first_address(p: view slhdsa_parameters, digest: span<view byte>): __slhdsa_address {
+    val start = p.fors_digest_size()
+    val end = start + (p.tree_bits() + 7) / 8
+    var tree_index: uint64 = 0
+    for (var i = start; i < end; i += 1) tree_index = (tree_index << 8) | digest[i] as uint64
+    // SHA2-256f and SHAKE-256f use all 64 bits of the tree address.
+    tree_index &= uint64.max_value >> (64 - p.tree_bits())
+    var leaf: usize = 0
+    for (var i = end; i < digest.length; i += 1) leaf = (leaf << 8) | digest[i] as usize
+    return __slhdsa_address(0, tree_index, leaf & ((1 as usize << p.xmss_height) - 1))
+}
+
+/**
+ * Signs the original message. Use a trusted 4n-byte private key, a separate signature buffer
+ * of the selected size and a context of at most 255 bytes. Supply n fresh random bytes for
+ * the hedged variant or an empty span for deterministic signing. HashSLH-DSA takes the full
+ * message too. Invalid lengths leave the output untouched. A root mismatch wipes the output.
+ */
+nodiscard fun slhdsa_sign(signature: span<byte>, sk: span<view byte>, message: span<view byte>, context: span<view byte>, randomness: span<view byte>, algorithm: slhdsa_algorithm, prehash: slhdsa_prehash = slhdsa_prehash.none): bool {
+    val p = slhdsa_parameters_for(algorithm)
+    if (p.n == 0 || signature.length != p.signature_size() || sk.length != p.private_key_size() || context.length > 255) return false
+    if (!randomness.empty() && randomness.length != p.n) return false
+    val secret_seed = sk.subspan(0, p.n)
+    val pk = sk.subspan(2 * p.n, 2 * p.n)
+    val public_seed = pk.subspan(0, p.n)
+    var random = randomness
+    if (random.empty()) random = public_seed
+    var header: byte[332] = {}
+    val input = encode_message(span<byte>(header), message, context, prehash)
+    if (input.prefix.empty()) return false
+    val randomizer = signature.subspan(0, p.n)
+    message_randomizer(randomizer, p, sk.subspan(p.n, p.n), random, input)
+    var digest: byte[49] = {}
+    val md = span<byte>(digest).subspan(0, p.digest_size())
+    message_digest(md, p, read_bytes(randomizer), pk, input)
+    secure_zero(span<byte>(header))
+
+    val hashes = prefixes(p, public_seed)
+    var location = first_address(p, read_bytes(md))
+    var node: byte[32] = {}
+    val root = span<byte>(node).subspan(0, p.n)
+    val fors = signature.subspan(p.n, p.fors_size())
+    fors_sign(fors, hashes, location, secret_seed, read_bytes(md))
+    fors_recover(root, hashes, location, read_bytes(fors), read_bytes(md))
+    var offset = p.n + p.fors_size()
+    for (var layer: usize = 0; layer < p.layers; layer += 1) {
+        val xmss = signature.subspan(offset, p.xmss_size())
+        xmss_sign(xmss, hashes, location, secret_seed, read_bytes(root))
+        xmss_recover(root, hashes, location, read_bytes(xmss))
+        location = location.parent(p.xmss_height)
+        offset += p.xmss_size()
+    }
+    if (constant_time_equal(read_bytes(root), pk.subspan(p.n, p.n))) return true
+    secure_zero(signature)
+    return false
+}
+
+/**
+ * Verifies a signature against the exact algorithm, original message, context and prehash mode.
+ * Supply a raw PK.seed || PK.root public key. A mismatch or invalid length returns false.
+ */
+nodiscard fun slhdsa_verify(signature: span<view byte>, pk: span<view byte>, message: span<view byte>, context: span<view byte>, algorithm: slhdsa_algorithm, prehash: slhdsa_prehash = slhdsa_prehash.none): bool {
+    val p = slhdsa_parameters_for(algorithm)
+    if (p.n == 0 || signature.length != p.signature_size() || pk.length != p.public_key_size() || context.length > 255) return false
+    var header: byte[332] = {}
+    val input = encode_message(span<byte>(header), message, context, prehash)
+    if (input.prefix.empty()) return false
+    var digest: byte[49] = {}
+    val md = span<byte>(digest).subspan(0, p.digest_size())
+    message_digest(md, p, signature.subspan(0, p.n), pk, input)
+    secure_zero(span<byte>(header))
+
+    val hashes = prefixes(p, pk.subspan(0, p.n))
+    var location = first_address(p, read_bytes(md))
+    var node: byte[32] = {}
+    val root = span<byte>(node).subspan(0, p.n)
+    fors_recover(root, hashes, location, signature.subspan(p.n, p.fors_size()), read_bytes(md))
+    var offset = p.n + p.fors_size()
+    for (var layer: usize = 0; layer < p.layers; layer += 1) {
+        xmss_recover(root, hashes, location, signature.subspan(offset, p.xmss_size()))
+        location = location.parent(p.xmss_height)
+        offset += p.xmss_size()
+    }
+    return constant_time_equal(read_bytes(root), pk.subspan(p.n, p.n))
+}

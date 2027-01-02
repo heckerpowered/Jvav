@@ -1,0 +1,94 @@
+// Synthetic key material crosses the C boundary only in these vector tests.
+import std.cryptography
+import std.cryptography.jwk
+import std.memory
+import std.memory.buffer
+
+private fun roundtrip(data: secret_bytes, op: int): secret_bytes {
+    if (op == 0) return secret_bytes.from_utf8(try json_web_key.thumbprint(data))
+    if (op == 1) return try json_web_key.export_symmetric(try json_web_key.import_symmetric(data))
+    if (op == 2) return try json_web_key.export_private(try json_web_key.import_ed25519(data))
+    if (op == 3) return secret_bytes.from_utf8(try json_web_key.export_ed25519_public(try json_web_key.import_ed25519_public(data)))
+    if (op == 4) return try json_web_key.export_private(try json_web_key.import_x25519(data))
+    if (op == 5) return secret_bytes.from_utf8(try json_web_key.export_x25519_public(try json_web_key.import_x25519_public(data)))
+    if (op == 6) return try json_web_key.export_private(try json_web_key.import_ecdsa(data))
+    if (op == 7) return secret_bytes.from_utf8(try json_web_key.export_public(try json_web_key.import_ecdsa_public(data)))
+    if (op == 8) return try json_web_key.export_private(try json_web_key.import_ecdh(data))
+    if (op == 9) return secret_bytes.from_utf8(try json_web_key.export_ecdh_public(try json_web_key.import_ecdh_public(data)))
+    if (op == 10) return try json_web_key.export_private(try json_web_key.import_rsa(data))
+    if (op == 11) return secret_bytes.from_utf8(try json_web_key.export_public(try json_web_key.import_rsa_public(data)))
+    if (op == 12) return try json_web_key.export_private(try json_web_key.import_ml_dsa(data))
+    if (op == 13) return secret_bytes.from_utf8(try json_web_key.export_ml_dsa_public(try json_web_key.import_ml_dsa_public(data)))
+    if (op == 14) return secret_bytes.from_utf8((try json_web_key_set.parse(data)).to_string())
+    if (op == 15) return secret_bytes.from_utf8((try json_web_key_set.parse(data)).find("selected") ?: throw crypto_error.invalid_key)
+    if (op >= 16 && op <= 18) {
+        val algorithm = op == 16 ? ml_dsa_algorithm.ml_dsa_44 : (op == 17 ? ml_dsa_algorithm.ml_dsa_65 : ml_dsa_algorithm.ml_dsa_87)
+        return try json_web_key.export_private(try ml_dsa.from_seed(data, algorithm))
+    }
+    if (op == 19) {
+        val set = json_web_key_set()
+        try set.add(data, "extra")
+        return secret_bytes.from_utf8(set.to_string())
+    }
+    throw crypto_error.invalid_argument
+}
+
+unsafe fun run_jwk(dst: byte*, capacity: usize, src: view byte*, length: usize, op: int): usize {
+    try {
+        unsafe {
+            val result = roundtrip(secret_bytes.copy_from(span<view byte>(src, length)), op)
+            if (result.size() > capacity) return capacity + 1
+            copy_bytes(dst, result.bytes.data, result.size())
+            return result.size()
+        }
+    } catch (crypto_error.invalid_key) { return 0 }
+    catch { return capacity + 1 }
+}
+
+fun run_jwk_api(): int {
+    try {
+        val seed = secret_bytes.create(32)
+        val key = ed25519.from_seed(seed)
+        val encoded = json_web_key.export_private(key)
+        val restored = json_web_key.import_ed25519(encoded)
+        val public_text = json_web_key.export_public(key.verifier())
+        encoded.clear()
+        key.clear()
+        if (!restored.verify("hello", restored.sign("hello"))) return 1
+        try { discard json_web_key.export_private(key); return 2 }
+        catch (crypto_error.invalid_key) {}
+        val set = json_web_key_set()
+        set.add(public_text, "k\"id中文")
+        val parsed = json_web_key_set.parse(set.to_string())
+        val selected = parsed.find("k\"id中文") ?: return 3
+        if (parsed.size != 1 || parsed.at(0) != selected || parsed.find("k\"id") != null) return 4
+        if (!json_web_key.import_ed25519_public(selected).fixed_time_equals(restored.public_key())) return 5
+        try { parsed.add(public_text, "k\"id中文"); return 6 }
+        catch (crypto_error.invalid_key) {}
+        try { discard parsed.at(1); return 7 }
+        catch (crypto_error.invalid_key) {}
+        if (parsed.size != 1 || parsed.to_string() != set.to_string()) return 8
+
+        val agreement = x25519.from_private_key(seed)
+        agreement.clear()
+        try { discard json_web_key.export_private(agreement); return 9 }
+        catch (crypto_error.invalid_key) {}
+        val signing = ml_dsa.from_seed(seed)
+        val expanded = ml_dsa.from_private_key(signing.private_key)
+        if (json_web_key.export_public(signing.verifier()) != json_web_key.export_public(expanded)) return 10
+        try { discard json_web_key.export_private(expanded); return 11 }
+        catch (crypto_error.invalid_key) {}
+        signing.clear()
+        try { discard json_web_key.export_private(signing); return 12 }
+        catch (crypto_error.invalid_key) {}
+        seed.clear()
+        try { discard json_web_key.export_symmetric(seed); return 13 }
+        catch (crypto_error.invalid_key) {}
+        val backup = json_web_key.export_private(restored)
+        val dst = encoded.writable
+        for (var i: usize = 0; i < dst.length; i += 1) dst[i] = backup.bytes[i]
+        try { discard json_web_key.import_ed25519(encoded); return 14 }
+        catch (crypto_error.invalid_key) {}
+        return 0
+    } catch { return 15 }
+}

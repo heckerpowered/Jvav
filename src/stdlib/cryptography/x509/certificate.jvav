@@ -1,0 +1,235 @@
+#if target.hosted
+namespace std.cryptography.x509
+
+import std.collections
+import std.cryptography
+import std.cryptography.primitives.der
+import std.cryptography.primitives.x509
+import std.cryptography.x509.detail
+import std.memory
+import std.memory.buffer
+import std.network.wire
+import std.text.encoding
+import std.time
+
+enum certificate_purpose { server, client, code_signing, authority }
+
+/**
+ * Inclusive UTC validity in Unix seconds, from 1950 through 9999. path_length applies
+ * only to a CA and counts subordinate CAs. Omit it for no local limit. Omit the serial
+ * for a fresh random value per certificate. An explicit serial must be minimal unsigned
+ * big endian, positive, unique for this issuer and fit 20 octets including the sign.
+ */
+class certificate_options(val not_before: int64, val not_after: int64, val purpose: certificate_purpose = certificate_purpose.server, val path_length: uint32? = null, val serial_number: byte[] = byte[](0))
+
+private fun positive_integer(magnitude: span<view byte>): byte[] {
+    val result = byte[](der_encoding.integer_size(magnitude))
+    var writer = wire_writer(result.writable, 0, true)
+    der_encoding.integer(writer, magnitude)
+    if (!writer.ok || writer.pos != result.size()) throw crypto_error.invalid_length
+    return result
+}
+
+private fun certificate_serial(options: certificate_options): byte[] {
+    val serial = options.serial_number.bytes
+    if (serial.length == 0) {
+        val generated = try random_number_generator.get_bytes(20)
+        // Keep the sign bit clear and the first byte nonzero.
+        generated.writable[0] = ((generated.bytes[0] & 63) | 64) as byte
+        return positive_integer(generated.bytes)
+    }
+    if (serial.length > 20 || serial[0] == 0 || (serial.length == 20 && serial[0] >= 128)) throw certificate_error.invalid_serial
+    return positive_integer(serial)
+}
+
+private fun two_digits(out: mut wire_writer, n: int) {
+    out.u8((48 + n / 10) as usize)
+    out.u8((48 + n % 10) as usize)
+}
+
+// RFC 5280 section 4.1.2.5 switches from UTCTime to GeneralizedTime in 2050.
+private fun certificate_time(seconds: int64): byte[] {
+    if (seconds < -631152000 || seconds > 253402300799) throw certificate_error.invalid_validity
+    val local = offset_date_time.from_timestamp(timestamp.from_unix_seconds(seconds), utc_offset(0)).local
+    val year = local.date.year
+    val value = byte[](year >= 2050 ? 15 : 13)
+    var out = wire_writer(value.writable, 0, true)
+    if (year >= 2050) two_digits(out, year / 100)
+    two_digits(out, year % 100)
+    two_digits(out, local.date.month)
+    two_digits(out, local.date.day)
+    two_digits(out, local.time.hour)
+    two_digits(out, local.time.minute)
+    two_digits(out, local.time.second)
+    out.u8(90)
+    if (!out.ok || out.pos != value.size()) throw certificate_error.invalid_validity
+    return tagged(year >= 2050 ? 24 : 23, value)
+}
+
+private fun basic_constraints(path_length: uint32?): byte[] {
+    val ca: byte[] = {1, 1, 255}
+    if (path_length == null) return sequence(ca)
+    val n = path_length!!
+    val magnitude: byte[4] = {(n >> 24) as byte, (n >> 16) as byte, (n >> 8) as byte, n as byte}
+    return sequence(ca, positive_integer(span<view byte>(magnitude)))
+}
+
+private fun certificate_extensions(subject: certificate_subject, spki: byte[], authority_id: byte[], options: certificate_options): byte[] {
+    val names = try subject.export_subject_alt_name()
+    val purpose = options.purpose
+    if (purpose == certificate_purpose.server && names.size() == 0) throw certificate_error.invalid_name
+    var basic = hex_encoding.decode("3000")
+    var usage = hex_encoding.decode("03020780") // digitalSignature
+    var extended = byte[](0)
+    if (purpose == certificate_purpose.authority) {
+        basic = basic_constraints(options.path_length)
+        usage = hex_encoding.decode("03020106") // keyCertSign and cRLSign
+    } else {
+        if (options.path_length != null) throw certificate_error.invalid_usage
+        var kind: byte = 1
+        if (purpose == certificate_purpose.client) kind = 2
+        else if (purpose == certificate_purpose.code_signing) kind = 3
+        else if (purpose != certificate_purpose.server) throw certificate_error.invalid_usage
+        val oid: byte[] = {6, 8, 43, 6, 1, 5, 5, 7, 3, kind}
+        extended = encoded_extension(37, false, sequence(oid))
+    }
+    // RFC 7093 method 4 hashes the complete SubjectPublicKeyInfo.
+    val ski = encoded_extension(14, false, tagged(4, sha256.hash_data(spki)))
+    var aki = byte[](0)
+    if (authority_id.size() != 0) aki = encoded_extension(35, false, sequence(tagged(128, authority_id)))
+    return tagged(163, sequence(encoded_extension(19, true, basic), encoded_extension(15, true, usage), extended, names, ski, aki))
+}
+
+private fun certificate_body(subject: certificate_subject, name: byte[], spki: byte[], issuer: byte[], authority_id: byte[], algorithm: byte[], options: certificate_options): byte[] {
+    if (options.not_before > options.not_after) throw certificate_error.invalid_validity
+    val version: byte[] = {160, 3, 2, 1, 2}
+    val validity = sequence(certificate_time(options.not_before), certificate_time(options.not_after))
+    val extensions = certificate_extensions(subject, spki, authority_id, options)
+    return sequence(version, certificate_serial(options), algorithm, issuer, validity, name, spki, extensions)
+}
+
+// x509_read already validated the extension envelopes and rejected duplicates.
+// Preserve an existing issuer identifier even if another hash produced it.
+private fun read_key_identifier(data: span<view byte>, fields: view x509_certificate): wire_range {
+    var tail = wire_reader(data, fields.spki.end(), fields.tbs.end(), true)
+    if (tail.remaining() == 0) return wire_range(0, 0)
+    val wrapper = der_expect(tail, 163)
+    var extensions = wire_reader(data, wrapper.start, wrapper.end(), true)
+    val seq = der_expect(extensions, 48)
+    var items = wire_reader(data, seq.start, seq.end(), true)
+    while (items.remaining() != 0) {
+        val item = der_expect(items, 48)
+        var ext = wire_reader(data, item.start, item.end(), true)
+        val oid = der_oid(ext)
+        if (oid.length != 3 || data[oid.start] != 85 || data[oid.start + 1] != 29 || data[oid.start + 2] != 14) continue
+        val value = der_expect(ext, 4)
+        var inner = wire_reader(data, value.start, value.end(), true)
+        val key_id = der_expect(inner, 4)
+        if (!ext.done() || !inner.done() || key_id.length == 0) throw certificate_error.invalid_certificate
+        return key_id
+    }
+    return wire_range(0, 0)
+}
+
+/**
+ * One X.509 v3 certificate in the library's supported parsing profile.
+ * Imports retain an independent snapshot. Parsing, matching a name and verifying a
+ * single signature never establish trust. Use certificate_bundle for TLS validation.
+ */
+class certificate {
+    friend(certificate_bundle) private val encoded: byte[]
+    private val fields: x509_certificate
+    private val key_identifier: wire_range
+
+    friend(certificate_bundle) private certificate(data: byte[]) {
+        val parsed = x509_read(data.bytes, 0)
+        if (!parsed.valid || parsed.encoded.end() != data.size() || !valid_key_info(data.bytes, parsed.spki)) throw certificate_error.invalid_certificate
+        this.encoded = data
+        this.fields = parsed
+        this.key_identifier = read_key_identifier(data.bytes, parsed)
+    }
+
+    /** Creates a self-signed certificate using Ed25519, ECDSA, RSA-PSS or ML-DSA. */
+    nodiscard static fun create_self_signed<T>(subject: certificate_subject, key: T, options: certificate_options): certificate {
+        val name = subject.export_subject_name()
+        val spki = try key.export_spki()
+        val algorithm = signature_algorithm(key)
+        val body = certificate_body(subject, name, spki, name, byte[](0), algorithm, options)
+        return certificate(sign_document(key, spki, algorithm, body))
+    }
+
+    /**
+     * Verifies the CSR and certifies only its public key. Supply the authorized subject
+     * and policy explicitly. No requested name or extension is automatically granted.
+     * The signer must match this CA. The validity must lie within the CA's interval.
+     * This checks the direct issuer, leaving trust in its whole path to the caller.
+     */
+    nodiscard fun issue<T>(request: certificate_request, approved_subject: certificate_subject, key: T, options: certificate_options): certificate {
+        if (!this.fields.ca || !this.fields.cert_sign) throw certificate_error.invalid_issuer
+        if (options.not_before < this.not_before || options.not_after > this.not_after) throw certificate_error.invalid_validity
+        if (options.purpose == certificate_purpose.server && !this.fields.server_auth) throw certificate_error.invalid_usage
+        if (options.purpose == certificate_purpose.authority && this.fields.path_length != 0xffffffff) {
+            if (this.fields.path_length == 0 || (options.path_length != null && options.path_length!! as usize >= this.fields.path_length)) throw certificate_error.invalid_usage
+        }
+        if (!request.verify()) throw certificate_error.invalid_signature
+        val signer = try key.export_spki()
+        if (!wire_equal(signer.bytes, this.encoded.bytes.subspan(this.fields.spki.start, this.fields.spki.length))) throw certificate_error.invalid_issuer
+        var authority_id = this.subject_key_identifier()
+        if (authority_id.size() == 0) authority_id = sha256.hash_data(signer)
+        val name = approved_subject.export_subject_name()
+        val algorithm = signature_algorithm(key)
+        val body = certificate_body(approved_subject, name, request.export_public_key_info(), this.export_subject_name(), authority_id, algorithm, options)
+        val signed = sign_document(key, signer, algorithm, body)
+        if (!x509_constraints_allow(signed.bytes, this.encoded.bytes, this.fields)) throw certificate_error.invalid_name
+        return certificate(signed)
+    }
+
+    nodiscard static fun from_der(data: view byte[]): certificate = certificate(copy_of(data.bytes))
+    nodiscard static fun from_pem<T>(data: T): certificate = certificate(try pem_encoding.decode("CERTIFICATE", data))
+
+    /** Unix seconds, both endpoints inclusive. */
+    val not_before: int64 get() = this.fields.not_before
+    val not_after: int64 get() = this.fields.not_after
+    val is_ca: bool get() = this.fields.ca
+
+    nodiscard fun valid_at(unix_seconds: int64): bool = unix_seconds >= this.not_before && unix_seconds <= this.not_after
+    nodiscard fun matches_dns_name(name: string_view): bool = x509_matches(this.encoded.bytes, this.fields, name.as_bytes(), false)
+    nodiscard fun matches_ip_address(address: view byte[]): bool = x509_matches(this.encoded.bytes, this.fields, address.bytes, true)
+
+    /** Checks the issuer name and the signature alone. Pass this certificate to check a self-signature. */
+    nodiscard fun verify_signature(issuer: certificate): bool {
+        val source = issuer.encoded.bytes
+        val parent = issuer.fields
+        val data = this.encoded.bytes
+        val child = this.fields
+        if (!wire_equal(data.subspan(child.issuer.start, child.issuer.length), source.subspan(parent.subject.start, parent.subject.length))) return false
+        return x509_verify_signature(source.subspan(parent.spki.start, parent.spki.length), child.scheme, data.subspan(child.signature.start, child.signature.length), data.subspan(child.tbs.start, child.tbs.length), false)
+    }
+
+    nodiscard fun export_der(): byte[] = copy_of(this.encoded.bytes)
+    nodiscard fun export_pem(): string = try pem_encoding.encode("CERTIFICATE", this.encoded)
+    nodiscard fun export_public_key_info(): byte[] = copy_field(this.encoded, this.fields.spki)
+    nodiscard fun export_subject_name(): byte[] = sequence(copy_field(this.encoded, this.fields.subject))
+    nodiscard fun export_issuer_name(): byte[] = sequence(copy_field(this.encoded, this.fields.issuer))
+
+    /** SHA-256 digest of the complete DER certificate. */
+    nodiscard fun fingerprint(): byte[] = sha256.hash_data(this.encoded)
+    /** The subject key identifier, or an empty array if no extension is present. */
+    nodiscard fun subject_key_identifier(): byte[] = copy_field(this.encoded, this.key_identifier)
+    /** Minimal unsigned big-endian serial number, without the DER sign octet. */
+    nodiscard fun serial_number(): byte[] {
+        val data = this.encoded.bytes
+        var input = wire_reader(data, this.fields.tbs.start, this.fields.tbs.end(), true)
+        val seq = der_expect(input, 48)
+        var body = wire_reader(data, seq.start, seq.end(), true)
+        discard der_expect(body, 160)
+        return copy_field(this.encoded, der_unsigned(body))
+    }
+
+    /** Returns the sole UTF8String or PrintableString common name, otherwise null. */
+    nodiscard fun common_name(): string? = common_name_in(this.encoded.bytes, this.fields.subject)
+    nodiscard fun issuer_common_name(): string? = common_name_in(this.encoded.bytes, this.fields.issuer)
+    nodiscard fun dns_names(): vector<string> = dns_names_in(this.encoded.bytes, this.fields.names)
+    nodiscard fun ip_addresses(): vector<byte[]> = ip_addresses_in(this.encoded.bytes, this.fields.names)
+}
+#endif

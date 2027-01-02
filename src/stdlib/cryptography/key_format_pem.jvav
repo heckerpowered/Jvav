@@ -1,0 +1,155 @@
+#if target.hosted
+namespace std.cryptography
+
+import std.memory
+import std.memory.buffer
+import std.network.wire
+
+private fun pem_check_label(label: string_view) {
+    if (label.size() == 0 || label.size() > 128) throw crypto_error.invalid_key
+    var separator = true
+    for (var i: usize = 0; i < label.size(); i += 1) {
+        val c = label[i]
+        val next = c == ' ' || c == '-'
+        if (c < ' ' || c > '~' || (next && separator)) throw crypto_error.invalid_key
+        separator = next
+    }
+    if (separator) throw crypto_error.invalid_key
+}
+
+// Keep Base64 for unencrypted private keys in wipe-on-release storage throughout.
+private fun pem_character(value: usize): usize {
+    if (value < 26) return 'A' + value
+    if (value < 52) return 'a' + (value - 26)
+    if (value < 62) return '0' + (value - 52)
+    return value == 62 ? '+' : '/'
+}
+
+private fun pem_value(c: byte): usize {
+    if (c >= 'A' && c <= 'Z') return c as usize - 'A'
+    if (c >= 'a' && c <= 'z') return c as usize - 'a' + 26
+    if (c >= '0' && c <= '9') return c as usize - '0' + 52
+    if (c == '+') return 62
+    if (c == '/') return 63
+    return 64
+}
+
+private fun pem_encode(label: string_view, data: span<view byte>): secret_bytes {
+    try pem_check_label(label)
+    if (data.length == 0 || data.length > 16777216) throw crypto_error.invalid_length
+    val chars = (data.length + 2) / 3 * 4
+    val result = secret_bytes.create(32 + 2 * label.size() + chars + (chars + 63) / 64)
+    var out = wire_writer(result.writable, 0, true)
+    out.bytes(as_byte_span("-----BEGIN "))
+    out.bytes(label.as_bytes())
+    out.bytes(as_byte_span("-----\n"))
+    for (var i: usize = 0; i < data.length; i += 3) {
+        val a = data[i] as usize
+        val b: usize = i + 1 < data.length ? data[i + 1] as usize : 0
+        val c: usize = i + 2 < data.length ? data[i + 2] as usize : 0
+        out.u8(pem_character(a >> 2))
+        out.u8(pem_character(((a & 3) << 4) | (b >> 4)))
+        out.u8(i + 1 < data.length ? pem_character(((b & 15) << 2) | (c >> 6)) : '=')
+        out.u8(i + 2 < data.length ? pem_character(c & 63) : '=')
+        if (i % 48 == 45 || i + 3 >= data.length) out.u8('\n')
+    }
+    out.bytes(as_byte_span("-----END "))
+    out.bytes(label.as_bytes())
+    out.bytes(as_byte_span("-----\n"))
+    if (!out.ok || out.pos != result.size()) throw crypto_error.invalid_length
+    return result
+}
+
+private fun pem_read_line(input: mut wire_reader): span<view byte> {
+    var start = input.pos
+    val data = input.data
+    while (input.pos < input.limit && data[input.pos] != '\n' && data[input.pos] != '\r') input.pos += 1
+    var end = input.pos
+    if (input.pos < input.limit && data[input.pos] == '\r') input.pos += 1
+    if (input.pos < input.limit && data[input.pos] == '\n') input.pos += 1
+    while (start < end && (data[start] == '\t' || data[start] == ' ')) start += 1
+    while (start < end && (data[end - 1] == '\t' || data[end - 1] == ' ')) end -= 1
+    return data.subspan(start, end - start)
+}
+
+private fun pem_matches(line: span<view byte>, prefix: string_view, label: string_view): bool {
+    if (line.length != prefix.size() + label.size() + 5) return false
+    return wire_equal(line.subspan(0, prefix.size()), prefix.as_bytes()) &&
+        wire_equal(line.subspan(prefix.size(), label.size()), label.as_bytes()) &&
+        wire_equal(line.subspan(line.length - 5, 5), as_byte_span("-----"))
+}
+
+private fun pem_decode(label: string_view, pem: span<view byte>): secret_bytes {
+    try pem_check_label(label)
+    if (pem.length > 25165824) throw crypto_error.invalid_length
+    var input = wire_reader(pem, 0, pem.length, true)
+    var begun = false
+    while (input.remaining() > 0) {
+        val line = pem_read_line(input)
+        if (line.length == 0) continue
+        if (!pem_matches(line, "-----BEGIN ", label)) throw crypto_error.invalid_key
+        begun = true
+        break
+    }
+    if (!begun) throw crypto_error.invalid_key
+    val storage = secret_bytes.create(input.remaining() / 4 * 3)
+    var out = wire_writer(storage.writable, 0, true)
+    var bits: usize = 0
+    var count: usize = 0
+    var padding: usize = 0
+    while (input.remaining() > 0) {
+        val line = pem_read_line(input)
+        if (pem_matches(line, "-----END ", label)) {
+            if (out.pos == 0 || out.pos > 16777216 || bits != 0 || padding * 2 != count) throw crypto_error.invalid_key
+            while (input.remaining() > 0) {
+                if (pem_read_line(input).length != 0) throw crypto_error.invalid_key
+            }
+            return secret_bytes.copy_from(storage.bytes.subspan(0, out.pos))
+        }
+        for (var i: usize = 0; i < line.length; i += 1) {
+            if (line[i] == '=') {
+                padding += 1
+                if (padding > 2) throw crypto_error.invalid_key
+                continue
+            }
+            val digit = pem_value(line[i])
+            if (digit >= 64 || padding != 0) throw crypto_error.invalid_key
+            bits = (bits << 6) | digit
+            count += 6
+            if (count >= 8) {
+                count -= 8
+                out.u8(bits >> count)
+                if (!out.ok) throw crypto_error.invalid_length
+                bits &= (1 as usize << count) - 1
+            }
+        }
+    }
+    throw crypto_error.invalid_key
+}
+
+/**
+ * One RFC 7468 block with a matching, nonempty label of up to 128 ASCII characters.
+ * Accepts LF, CRLF and CR, blank lines and horizontal space around lines. Rejects
+ * additional blocks, invalid padding and nonzero pad bits. Up to 16 MiB of content
+ * and 24 MiB of text. These operations do not validate the contents of the block.
+ */
+class pem_encoding {
+    /** Emits 64 Base64 characters per full line and a final LF. Use encode_secret for private keys. */
+    nodiscard static fun encode(label: string_view, data: view byte[]): string {
+        val result = try pem_encode(label, data.bytes)
+        return try result.to_utf8()
+    }
+
+    /** Returns public binary data. Use decode_secret for private keys. */
+    nodiscard static fun decode<T>(label: string_view, data: T): byte[] {
+        val result = try pem_decode(label, as_byte_span(data))
+        return copy_of(result.bytes)
+    }
+
+    /** Produces PEM text in wipe-on-release storage, without an immutable string copy. */
+    nodiscard static fun encode_secret(label: string_view, data: secret_bytes): secret_bytes = try pem_encode(label, data.bytes)
+
+    /** Decodes a single PEM block into independent wipe-on-release storage. */
+    nodiscard static fun decode_secret<T>(label: string_view, data: T): secret_bytes = try pem_decode(label, as_byte_span(data))
+}
+#endif

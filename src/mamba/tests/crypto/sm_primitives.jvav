@@ -1,0 +1,67 @@
+// The native benchmark uses the same one-shot calls as the vector runner.
+// Only the vector runner substitutes the test random source.
+import std.memory
+import std.cryptography.primitives.sm2
+import std.cryptography.primitives.sm3
+import std.cryptography.primitives.sm4
+
+unsafe fun run_sm3(dst: byte*, key: view byte*, nk: usize, src: view byte*, n: usize, op: int) {
+    unsafe {
+        val out = span<byte>(dst, 32)
+        val data = span<view byte>(src, n)
+        val secret = span<view byte>(key, nk)
+        if (op == 0) sm3(out, data)
+        else if (op == 1) hmac_sm3(out, secret, data)
+        else if (op == 2) {
+            var h = sm3_init()
+            h.update(data.subspan(0, n / 3))
+            h.update(data.subspan(n / 3, n - n / 3))
+            h.digest(out)
+            h.clear()
+        } else {
+            var h = hmac_sm3_init(secret)
+            h.update(data.subspan(0, n / 3))
+            h.update(data.subspan(n / 3, n - n / 3))
+            h.digest(out)
+            h.clear()
+        }
+    }
+}
+
+unsafe fun run_sm4(dst: byte*, size: usize, key: view byte*, nk: usize, nonce: view byte*, nn: usize, aad: view byte*, na: usize, src: view byte*, n: usize, op: int): int {
+    unsafe {
+        val out = span<byte>(dst, size)
+        val secret = span<view byte>(key, nk)
+        val iv = span<view byte>(nonce, nn)
+        val header = span<view byte>(aad, na)
+        val data = span<view byte>(src, n)
+        if (op == 0) return sm4_gcm_seal(out, secret, iv, header, data) as int
+        if (op == 1) return sm4_gcm_open(out, secret, iv, header, data) as int
+        if (op == 2) return sm4_ccm_seal(out, secret, iv, header, data) as int
+        if (op == 3) return sm4_ccm_open(out, secret, iv, header, data) as int
+        if (op == 4) return sm4_encrypt_block(out, secret, data) as int
+        if (op == 5) return sm4_decrypt_block(out, secret, data) as int
+        var schedule: byte[128] = {}
+        if (!sm4_expand_key(span<byte>(schedule), secret)) return 0
+        if (op == 6) return sm4_encrypt_expanded(out, span<view byte>(schedule), data) as int
+        return sm4_decrypt_expanded(out, span<view byte>(schedule), data) as int
+    }
+}
+
+unsafe fun run_sm2(dst: byte*, size: usize, key: view byte*, nk: usize, src: view byte*, n: usize, identity: view byte*, ni: usize, op: int): int {
+    unsafe {
+        val out = span<byte>(dst, size)
+        val material = span<view byte>(key, nk)
+        val data = span<view byte>(src, n)
+        if (op == 0) return sm2_public_key(out, material) as int
+        if (op == 1) return (sm2_sign(out, material, data, span<view byte>(identity, ni)) == sm2_status.success) as int
+        if (op == 2) return (sm2_encrypt(out, material, data) == sm2_status.success) as int
+        return (sm2_decrypt(out, material, data) == sm2_status.success) as int
+    }
+}
+
+unsafe fun run_sm2_verify(sig: view byte*, size: usize, pk: view byte*, nk: usize, src: view byte*, n: usize, identity: view byte*, ni: usize): int {
+    unsafe {
+        return sm2_verify(span<view byte>(sig, size), span<view byte>(pk, nk), span<view byte>(src, n), span<view byte>(identity, ni)) as int
+    }
+}

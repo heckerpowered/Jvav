@@ -1,0 +1,232 @@
+#if target.hosted
+namespace std.cryptography.messages
+
+import std.collections
+import std.cryptography
+import std.cryptography.primitives.aes_gcm
+import std.memory
+import std.memory.buffer
+import std.network.wire
+
+private val domain: string_view = "Jvav signed message"
+private val signature_size: usize = 64
+private val fingerprint_size: usize = 32
+
+// The two fixed-width fields make the external context unambiguous. Including
+// the sender here binds its identity inside the encryption as well as outside.
+private fun message_context(sender: byte[], stream: byte[], aad: view byte[]): byte[] {
+    var hash = sha256.create()
+    hash.append_data("Jvav message context")
+    hash.append_data(sender)
+    hash.append_data(stream)
+    hash.append_data(aad.bytes)
+    return hash.get_hash_and_reset()
+}
+
+private fun unique_recipients(ids: span<view byte>): bool {
+    for (var i: usize = 0; i < ids.length; i += fingerprint_size) {
+        val current = ids.subspan(i, fingerprint_size)
+        for (var j: usize = 0; j < i; j += fingerprint_size) {
+            if (wire_equal(current, ids.subspan(j, fingerprint_size))) return false
+        }
+    }
+    return true
+}
+
+private fun packet_size(recipients: vector<hybrid_public_key>, length: usize): usize {
+    if (recipients.size() == 0 || recipients.size() > 255) throw crypto_error.invalid_length
+    // Domain, version, context, sequence, count, key directory, body and signature.
+    var size = domain.size() + 1 + 32 + 8 + 1 + overhead + signature_size
+    for (recipient in recipients) {
+        val key = ml_kem_public_key(recipient.kem, recipient.encoded)
+        size += fingerprint_size + 2 + hybrid_header_size + key.ciphertext_size() + overhead + 32
+    }
+    if (length > 0x7fffffff - size) throw crypto_error.invalid_length
+    return size + length
+}
+
+/**
+ * Signs encrypted application messages with Ed25519. Share one sender per stream.
+ * Authenticate every recipient key and suite separately. Keep the signing seed unchanged.
+ * Overlapping encryptions on one sender throw invalid_argument.
+ */
+class message_sender {
+    private val signer: ed25519
+    private val public_key: byte[]
+    private val stream: byte[]
+    private mut var gate = __crypto_gate()
+    private mut var last_sequence: uint64 = 0
+
+    private message_sender(signer: ed25519, public_key: byte[], stream: byte[]) {
+        this.signer = signer
+        this.public_key = public_key
+        this.stream = stream
+    }
+
+    /** Starts a new stream with an independent random 32-byte identifier. */
+    nodiscard static fun create(signer: ed25519): message_sender =
+        message_sender(signer, try signer.public_key(), try random_number_generator.get_bytes(32))
+
+    /** Returns a copy of the public stream identifier. Distribute it with authenticated freshness. */
+    nodiscard fun stream_id(): byte[] = copy_of(this.stream.bytes)
+
+    // Reserve before encryption. A failure can leave a gap, never a reused sequence.
+    private fun reserve_sequence(): uint64 {
+        if (this.last_sequence == uint64.max_value) throw crypto_error.invalid_length
+        this.last_sequence += 1
+        return this.last_sequence
+    }
+
+    /** Encrypts text or bytes for one recipient. Supply the same optional aad when decrypting. */
+    nodiscard fun encrypt<T>(recipient: hybrid_public_key, plaintext: T, aad: byte[] = byte[](0)): byte[] {
+        val recipients = vector<hybrid_public_key>()
+        recipients.push_back(recipient)
+        return try this.encrypt_message(recipients, as_byte_span(plaintext), aad)
+    }
+
+    /**
+     * Encrypts one body for 1–255 distinct recipients. Each gets a separate encrypted
+     * copy of the same fresh key. The ordered public key fingerprints are visible.
+     */
+    nodiscard fun encrypt<T>(recipients: vector<hybrid_public_key>, plaintext: T, aad: byte[] = byte[](0)): byte[] =
+        try this.encrypt_message(recipients, as_byte_span(plaintext), aad)
+
+    private fun encrypt_message(recipients: vector<hybrid_public_key>, input: span<view byte>, aad: view byte[]): byte[] {
+        val guard = this.gate.try_lock() ?: throw crypto_error.invalid_argument
+        if (this.signer.seed.was_cleared) throw crypto_error.invalid_key
+        val packet = byte[](try packet_size(recipients, input.length))
+        val context = message_context(this.public_key, this.stream, aad)
+        var writer = wire_writer(packet.writable, 0, true)
+        writer.bytes(domain.as_bytes())
+        writer.u8(1)
+        writer.bytes(context.bytes)
+        val sequence = try this.reserve_sequence()
+        writer.u32((sequence >> 32) as usize)
+        writer.u32((sequence & 0xffffffff) as usize)
+        writer.u8(recipients.size())
+        val start = writer.pos
+        for (recipient in recipients) {
+            val id = sha256.hash_data(recipient.encoded)
+            writer.bytes(id.bytes)
+        }
+        if (!writer.ok) throw crypto_error.invalid_length
+        if (!unique_recipients(packet.bytes.subspan(start, writer.pos - start))) throw crypto_error.invalid_key
+
+        val key = try random_number_generator.get_secret_bytes(32)
+        val header_hash = sha256.hash_data(packet.bytes.subspan(0, writer.pos))
+        for (recipient in recipients) {
+            val wrapped = try recipient.encrypt(key, header_hash)
+            writer.vector(wrapped.bytes, 2)
+        }
+        if (!writer.ok || packet.size() - writer.pos != overhead + input.length + signature_size) throw crypto_error.invalid_length
+
+        // Cover every wrapped key in the body tag, and sign the whole envelope.
+        val body_aad = packet.bytes.subspan(0, writer.pos)
+        try random_number_generator.fill(packet.writable.subspan(writer.pos, nonce_size))
+        val nonce = packet.bytes.subspan(writer.pos, nonce_size)
+        val output = packet.writable.subspan(writer.pos + nonce_size, input.length + tag_size)
+        if (!aes_gcm_seal(output, key.bytes, nonce, body_aad, input)) throw crypto_error.invalid_length
+        val signed_length = packet.size() - signature_size
+        val signature = try this.signer.sign_data(packet.bytes.subspan(0, signed_length))
+        packet.put(signed_length, signature.bytes)
+        return packet
+    }
+}
+
+/**
+ * Receives one stream from one independently authenticated Ed25519 public key.
+ * Copies share a 64-sequence replay window. A new receiver starts with no history.
+ * Never recreate one for a previously used stream after losing that history.
+ * Overlapping decryptions on one receiver throw invalid_argument.
+ */
+class message_receiver {
+    private val recipient: hybrid_encryption
+    private val fingerprint: byte[]
+    private val sender: byte[]
+    private val stream: byte[]
+    private mut var gate = __crypto_gate()
+    private mut var highest: uint64 = 0
+    private mut var seen: uint64 = 0
+
+    private message_receiver(recipient: hybrid_encryption, sender: byte[], stream: byte[]) {
+        this.recipient = recipient
+        this.fingerprint = sha256.hash_data(recipient.public_key.encoded)
+        this.sender = sender
+        this.stream = stream
+    }
+
+    /**
+     * Pins copies of the 32-byte sender public key and 32-byte fresh stream identifier.
+     * Keep the recipient key pair unchanged. Obtain both pins outside the packet.
+     */
+    nodiscard static fun create(recipient: hybrid_encryption, sender_public_key: view byte[], stream_id: view byte[]): message_receiver {
+        if (recipient.private_key.was_cleared || !ed25519.is_valid_public_key(sender_public_key)) throw crypto_error.invalid_key
+        if (stream_id.size() != 32) throw crypto_error.invalid_length
+        return message_receiver(recipient, copy_of(sender_public_key.bytes), copy_of(stream_id.bytes))
+    }
+
+    private fun accepts(sequence: uint64): bool {
+        if (sequence == 0) return false
+        if (sequence > this.highest) return true
+        val distance = this.highest - sequence
+        return distance < 64 && (this.seen & ((1 as uint64) << distance)) == 0
+    }
+
+    // Only commit after the signature and both AEAD tags have succeeded.
+    private fun record_sequence(sequence: uint64) {
+        if (sequence > this.highest) {
+            val advance = sequence - this.highest
+            this.seen = advance >= 64 ? 1 : (this.seen << advance) | 1
+            this.highest = sequence
+            return
+        }
+        this.seen |= (1 as uint64) << (this.highest - sequence)
+    }
+
+    /**
+     * Returns authenticated bytes once per sequence, accepting out-of-order packets
+     * up to 63 positions behind the highest accepted sequence. Malformed, replayed
+     * or unauthenticated messages throw authentication_failed without advancing state.
+     */
+    nodiscard fun decrypt(packet: view byte[], aad: byte[] = byte[](0)): secret_bytes {
+        val guard = this.gate.try_lock() ?: throw crypto_error.invalid_argument
+        if (this.recipient.private_key.was_cleared) throw crypto_error.invalid_key
+        if (packet.size() < signature_size) throw crypto_error.authentication_failed
+        val data = packet.bytes.subspan(0, packet.size() - signature_size)
+        var reader = wire_reader(data, 0, data.length, true)
+        val label = reader.take(domain.size())
+        if (!wire_equal(data.subspan(label.start, label.length), domain.as_bytes()) || reader.u8() != 1) throw crypto_error.authentication_failed
+        val context = message_context(this.sender, this.stream, aad)
+        val binding = reader.take(32)
+        if (!wire_equal(data.subspan(binding.start, binding.length), context.bytes)) throw crypto_error.authentication_failed
+        val high = reader.u32()
+        val sequence = (high as uint64 << 32) | reader.u32() as uint64
+        val count = reader.u8()
+        val directory = reader.take(count * fingerprint_size)
+        if (!reader.ok || !this.accepts(sequence) || count == 0) throw crypto_error.authentication_failed
+        val signature = copy_of(packet.bytes.subspan(data.length, signature_size))
+        if (!ed25519.verify_data(this.sender, data, signature)) throw crypto_error.authentication_failed
+
+        val ids = data.subspan(directory.start, directory.length)
+        if (!unique_recipients(ids)) throw crypto_error.authentication_failed
+        val header_hash = sha256.hash_data(data.subspan(0, reader.pos))
+        var selected = wire_range(0, 0)
+        for (var i: usize = 0; i < count; i += 1) {
+            val wrapped = reader.vector(2)
+            if (!reader.ok || wrapped.length == 0) throw crypto_error.authentication_failed
+            if (wire_equal(ids.subspan(i * fingerprint_size, fingerprint_size), this.fingerprint.bytes)) selected = wrapped
+        }
+        val public_key = this.recipient.public_key
+        val recipient_key = ml_kem_public_key(public_key.kem, public_key.encoded)
+        if (selected.length != hybrid_header_size + recipient_key.ciphertext_size() + overhead + 32 || reader.remaining() < overhead) throw crypto_error.authentication_failed
+        val wrapped_key = copy_of(data.subspan(selected.start, selected.length))
+        val key = try this.recipient.decrypt(wrapped_key, header_hash)
+        val nonce = data.subspan(reader.pos, nonce_size)
+        val sealed = data.subspan(reader.pos + nonce_size, reader.remaining() - nonce_size)
+        val result = secret_bytes.create(reader.remaining() - overhead)
+        if (!aes_gcm_open(result.writable, key.bytes, nonce, data.subspan(0, reader.pos), sealed)) throw crypto_error.authentication_failed
+        this.record_sequence(sequence)
+        return result
+    }
+}
+#endif

@@ -1,0 +1,62 @@
+#if target.hosted
+namespace std.cryptography
+
+import std.memory
+import std.memory.buffer
+import std.cryptography.primitives
+import std.cryptography.primitives.aes_cbc
+
+// RFC 5652 section 6.3. Check every byte of the final block before reporting failure.
+private fun pkcs7_padding(block: span<view byte>): usize {
+    val count = block[15] as usize
+    var difference = constant_time_select<byte>(count - 1 < 16, 0, 1)
+    for (var i: usize = 0; i < 16; i += 1) {
+        val mismatch = block[15 - i] ^ count as byte
+        difference |= constant_time_select<byte>(i < count, mismatch, 0)
+    }
+    return constant_time_select<usize>(difference == 0, count, 0)
+}
+
+/**
+ * AES-CBC for formats such as PBES2 that require PKCS #7 padding. CBC provides no
+ * authentication. Authenticate untrusted ciphertext separately before decrypting.
+ */
+class aes_cbc {
+    /** Holds the shared 16-, 24- or 32-byte key. Keep it secret and unchanged while in use. */
+    val key: secret_bytes
+
+    private fun check_key() {
+        if (this.key.was_cleared || (this.key.size() != 16 && this.key.size() != 24 && this.key.size() != 32)) throw crypto_error.invalid_key
+    }
+
+    /** Uses a fresh unpredictable 16-byte IV supplied by the caller. The result excludes the IV. */
+    nodiscard fun encrypt_pkcs7<T>(iv: view byte[], plaintext: T): byte[] {
+        val input = as_byte_span(plaintext)
+        val count = 16 - input.length % 16
+        try this.check_key()
+        if (iv.size() != 16 || input.length > 0x7fffffff - count) throw crypto_error.invalid_length
+        val padded = secret_bytes.create(input.length + count)
+        val dst = padded.writable
+        for (var i: usize = 0; i < input.length; i += 1) dst[i] = input[i]
+        for (var i = input.length; i < dst.length; i += 1) dst[i] = count as byte
+        val result = byte[](dst.length)
+        if (!aes_cbc_encrypt(result.writable, this.key.bytes, iv.bytes, padded.bytes)) throw crypto_error.invalid_length
+        return result
+    }
+
+    /**
+     * Decrypts with the original 16-byte IV. Invalid padding throws authentication_failed.
+     * Valid padding alone cannot establish that the key or plaintext is correct.
+     */
+    nodiscard fun decrypt_pkcs7(iv: view byte[], ciphertext: view byte[]): secret_bytes {
+        val length = ciphertext.size()
+        try this.check_key()
+        if (iv.size() != 16 || length == 0 || length % 16 != 0) throw crypto_error.invalid_length
+        val padded = secret_bytes.create(length)
+        if (!aes_cbc_decrypt(padded.writable, this.key.bytes, iv.bytes, ciphertext.bytes)) throw crypto_error.invalid_length
+        val count = pkcs7_padding(padded.bytes.subspan(length - 16, 16))
+        if (count == 0) throw crypto_error.authentication_failed
+        return secret_bytes.copy_from(padded.bytes.subspan(0, length - count))
+    }
+}
+#endif

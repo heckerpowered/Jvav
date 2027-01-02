@@ -1,0 +1,6 @@
+import std.memory
+import std.cryptography.primitives.random.device
+
+unsafe fun supply_sm(data: view byte*, length: usize) {
+    unsafe { supply(span<view byte>(data, length)) }
+}

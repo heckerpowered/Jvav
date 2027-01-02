@@ -1,0 +1,42 @@
+import std.memory
+import std.cryptography.primitives.rsa
+import std.cryptography.primitives.rsa_arithmetic
+import std.cryptography.primitives.rsa_private
+
+fun rsa_prepared_size(): usize = sizeof(rsa_public_context)
+
+unsafe fun rsa_prepare_key(ctx: mut rsa_public_context, storage: view byte*, size: usize): int {
+    unsafe {
+        ctx = rsa_public_context()
+        return ctx.prepare(span<view byte>(storage, size), 65537) as int
+    }
+}
+
+// The benchmark passes the same already validated two-prime key to both implementations.
+unsafe fun run_rsa_benchmark(op: int, storage: byte*, size: usize, input: view byte*, digest: view byte*, out: byte*): int {
+    unsafe {
+        if (size != 256 && size != 384 && size != 512) return 0
+        val half = size / 2
+        val data = span<byte>(storage, 2 * size + 5 * half)
+        val crt = data.subspan(2 * size, 5 * half)
+        val key = rsa_components(data.subspan(0, size), 65537, data.subspan(size, size), crt.subspan(0, half), crt.subspan(half, half), crt.subspan(2 * half, half), crt.subspan(3 * half, half), crt.subspan(4 * half, half))
+        val n = span<view byte>(storage, size)
+        val label = span<view byte>(digest, 0)
+        val hash = span<view byte>(digest, 32)
+        if (op == 0) return (rsa_generate_parameters(key, size * 8) == rsa_status.success) as int
+        if (op == 1) return (rsa_sign_digest(span<byte>(out, size), key, hash, true) == rsa_status.success) as int
+        if (op == 2) return rsa_pss_verify_digest(span<view byte>(input, size), n, 65537, hash) as int
+        if (op == 3) return (rsa_encrypt_oaep(span<byte>(out, size), n, 65537, hash, label, 32) == rsa_status.success) as int
+        var written: usize = 0
+        val status = rsa_decrypt_oaep(span<byte>(out, size), written, key, span<view byte>(input, size), label, 32)
+        return (status == rsa_status.success && written == 32) as int
+    }
+}
+
+unsafe fun run_rsa_prepared(op: int, prepared: view rsa_public_context, input: view byte*, digest: view byte*, out: byte*): int {
+    unsafe {
+        val hash = span<view byte>(digest, 32)
+        if (op == 2) return rsa_pss_verify_digest(span<view byte>(input, prepared.size), prepared, hash) as int
+        return (rsa_encrypt_oaep(span<byte>(out, prepared.size), prepared, hash, span<view byte>(null, 0), 32) == rsa_status.success) as int
+    }
+}

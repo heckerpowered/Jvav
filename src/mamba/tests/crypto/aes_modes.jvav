@@ -1,0 +1,33 @@
+import std.memory
+import std.cryptography.primitives.aes_cbc
+import std.cryptography.primitives.aes_kw
+import std.cryptography.primitives.aes_xts
+import std.cryptography.primitives.aes_gcm_siv
+
+// The C benchmark and Python vectors use even operations for encryption and odd
+// operations for decryption. Only KWP unwrap returns a length on success.
+unsafe fun run_aes_mode(dst: byte*, size: usize, key: view byte*, nk: usize, iv: view byte*, ni: usize, aad: view byte*, na: usize, src: view byte*, n: usize, op: int): usize {
+    unsafe {
+        val output = span<byte>(dst, size)
+        val k = span<view byte>(key, nk)
+        val nonce = span<view byte>(iv, ni)
+        val header = span<view byte>(aad, na)
+        val input = span<view byte>(src, n)
+        if (op == 0) return aes_cbc_encrypt(output, k, nonce, input) as usize
+        if (op == 1) return aes_cbc_decrypt(output, k, nonce, input) as usize
+        if (op == 2) return aes_kw_wrap(output, k, input) as usize
+        if (op == 3) return aes_kw_unwrap(output, k, input) as usize
+        if (op == 4) return aes_kwp_wrap(output, k, input) as usize
+        if (op == 5) return aes_kwp_unwrap(output, k, input)
+        if (op == 6) return aes_xts_encrypt(output, k, nonce, input) as usize
+        if (op == 7) return aes_xts_decrypt(output, k, nonce, input) as usize
+        if (op == 8) return aes_gcm_siv_seal(output, k, nonce, header, input) as usize
+        if (op == 9) return aes_gcm_siv_open(output, k, nonce, header, input) as usize
+        return 0
+    }
+}
+
+fun run_wrapped_size(n: usize, padded: int): usize {
+    if (padded == 0) return aes_kw_wrapped_size(n)
+    return aes_kwp_wrapped_size(n)
+}

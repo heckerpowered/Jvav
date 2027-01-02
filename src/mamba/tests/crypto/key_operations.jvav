@@ -1,0 +1,322 @@
+import std.cryptography
+import std.cryptography.primitives.random.device
+import std.memory
+import std.memory.buffer
+
+private fun supply_test_bytes() {
+    val input = byte[](64)
+    for (var i = 0; i < input.length; i += 1) input[i] = i as byte
+    supply(input.bytes)
+}
+
+fun run_ed_signer(): int {
+    try {
+        // RFC 8032 section 7.1, first vector.
+        val seed = secret_bytes.from_hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+        val signer = ed25519.from_seed(seed)
+        seed.clear()
+        val signature = signer.sign("")
+        if (signature.to_hex() != "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b") return 1
+        if (!signer.verify(byte[](0), signature) || signer.verify("x", signature)) return 2
+        val verifier = signer.verifier()
+        val encoded = signer.public_key()
+        val imported = ed25519_verifier.from_bytes(encoded)
+        val writable = encoded.writable
+        writable[0] ^= 1
+        val alias = signer
+        alias.clear()
+        if (!signer.seed.was_cleared || !signer.seed.fixed_time_equals(secret_bytes.create(32))) return 3
+        if (signer.verify("", signature) || !verifier.verify("", signature) || !imported.verify("", signature)) return 4
+        try {
+            discard signer.sign("")
+            return 5
+        } catch (crypto_error.invalid_key) {}
+        val identity = byte[](32)
+        identity[0] = 1
+        if (ed25519.is_valid_public_key(identity)) return 6
+        try {
+            discard ed25519_verifier.from_bytes(byte[](31))
+            return 7
+        } catch (crypto_error.invalid_key) {}
+        val zero = ed25519.from_seed(secret_bytes.create(32))
+        if (!zero.verify("fresh", zero.sign("fresh"))) return 8
+        return 0
+    } catch { return 9 }
+}
+
+private fun test_ml_dsa(algorithm: ml_dsa_algorithm, digest: string_view): int {
+    try {
+        val seed = secret_bytes.create(32)
+        val signer = ml_dsa.from_seed(seed, algorithm)
+        seed.clear()
+        if (!signer.has_seed || !signer.export_seed().fixed_time_equals(secret_bytes.create(32))) return 1
+        if (sha256.hash_data(signer.public_key).to_hex() != digest) return 2
+        val restored = ml_dsa.from_private_key(signer.private_key, signer.public_key)
+        if (restored.has_seed || !restored.public_key.fixed_time_equals(signer.public_key)) return 3
+        try {
+            discard restored.export_seed()
+            return 4
+        } catch (crypto_error.invalid_key) {}
+        val altered = copy_of(signer.public_key.bytes)
+        val altered_bytes = altered.writable
+        altered_bytes[0] ^= 1
+        try {
+            discard ml_dsa.from_private_key(signer.private_key, altered)
+            return 5
+        } catch (crypto_error.invalid_key) {}
+        val corrupted = secret_bytes.copy_from(signer.private_key.bytes)
+        val bytes = corrupted.writable
+        bytes[64] ^= 1
+        try {
+            discard ml_dsa.from_private_key(corrupted)
+            return 6
+        } catch (crypto_error.invalid_key) {}
+        bytes[64] ^= 1
+        bytes[bytes.length - 1] ^= 1
+        try {
+            discard ml_dsa.from_private_key(corrupted)
+            return 7
+        } catch (crypto_error.invalid_key) {}
+        bytes[bytes.length - 1] ^= 1
+        bytes[128] = 255
+        try {
+            discard ml_dsa.from_private_key(corrupted)
+            return 8
+        } catch (crypto_error.invalid_key) {}
+        val expanded = signer.private_key
+        val original = expanded.writable
+        original[32] ^= 1
+        try {
+            discard signer.export_seed()
+            return 9
+        } catch (crypto_error.invalid_key) {}
+        original[32] ^= 1
+        val verifier = signer.verifier()
+        signer.private_key.clear()
+        if (signer.has_seed) return 10
+        try {
+            discard signer.export_seed()
+            return 11
+        } catch (crypto_error.invalid_key) {}
+        try {
+            discard signer.sign("")
+            return 12
+        } catch (crypto_error.invalid_key) {}
+        supply_test_bytes()
+        val signature = restored.sign("message", "领域")
+        if (!restored.verify("message", signature, "领域") || restored.verify("message", signature, "other")) return 13
+        restored.clear()
+        if (!verifier.verify("message", signature, "领域") || verifier.verify("", signature, "领域")) return 14
+        return 0
+    } catch { return 15 }
+}
+
+fun run_ml_signers(): int {
+    // SHA-256 of the raw public key expanded by OpenSSL from a zero RFC 9881 seed.
+    val first = test_ml_dsa(ml_dsa_algorithm.ml_dsa_44, "eb4e7302842153b0fa19e8620739ad258af4929c26dd89079a7ec7d4282208e1")
+    if (first != 0) return first
+    val second = test_ml_dsa(ml_dsa_algorithm.ml_dsa_65, "085ba380ff386dd52e42349c6eb88489d6058ea541a4e3fb0dce9a3fd1f7a911")
+    if (second != 0) return 100 + second
+    val third = test_ml_dsa(ml_dsa_algorithm.ml_dsa_87, "1d4a461707fc50a7ec93a9c02454778a8b82321ca460eea345e7bbfaff38a3aa")
+    if (third != 0) return 200 + third
+    return 0
+}
+
+private fun curve_for_suite(suite: int): named_curve {
+    if (suite == 2) return named_curve.p256
+    if (suite == 3) return named_curve.p384
+    return named_curve.p521
+}
+
+unsafe fun run_agreement(dst: byte*, suite: int, key: view byte*, size: usize, peer: view byte*, n: usize, context: view byte*, length: usize): int {
+    try {
+        unsafe {
+            val private_key = secret_bytes.copy_from(span<view byte>(key, size))
+            val public_key = copy_of(span<view byte>(peer, n))
+            val info = copy_of(span<view byte>(context, length))
+            if (suite == 1) {
+                if (!x25519.is_valid_public_key(public_key) || x25519.is_valid_public_key(byte[](32))) return 1
+                val pair = x25519.from_private_key(private_key)
+                private_key.clear()
+                val result = pair.derive_key(public_key, info)
+                copy_bytes(dst, result.bytes.data, 32)
+                pair.clear()
+                try {
+                    discard pair.derive_key(public_key, info)
+                    return 2
+                } catch (crypto_error.invalid_key) {}
+            } else {
+                val curve = curve_for_suite(suite)
+                if (!ecdh.is_valid_public_key(public_key, curve) || ecdh.is_valid_public_key(byte[](n))) return 3
+                val pair = ecdh.from_private_key(private_key, curve)
+                val result = pair.derive_key(public_key, info)
+                copy_bytes(dst, result.bytes.data, 32)
+                pair.clear()
+                if (!private_key.was_cleared) return 4
+                try {
+                    discard pair.derive_key(public_key, info)
+                    return 5
+                } catch (crypto_error.invalid_key) {}
+            }
+            return 0
+        }
+    } catch { return 6 }
+}
+
+fun run_agreement_contexts(): int {
+    try {
+        supply_test_bytes()
+        val alice = x25519.create()
+        val bob = x25519.create()
+        val key = alice.derive_key(bob.public_key(), "client ⟶ server")
+        if (!key.fixed_time_equals(bob.derive_key(alice.public_key(), "client ⟶ server"))) return 1
+        if (key.fixed_time_equals(alice.derive_key(bob.public_key(), "server ⟶ client"))) return 2
+        try {
+            discard alice.derive_key(byte[](32), "")
+            return 3
+        } catch (crypto_error.invalid_key) {}
+        supply_test_bytes()
+        val first = ecdh.create()
+        val second = ecdh.create()
+        val local = first.derive_key(second.public_key, "channel")
+        if (!local.fixed_time_equals(second.derive_key(first.public_key, "channel"))) return 4
+        try {
+            discard first.derive_key(byte[](65), "")
+            return 5
+        } catch (crypto_error.invalid_key) {}
+        return 0
+    } catch { return 6 }
+}
+
+private fun kem_algorithm(rank: int): ml_kem_algorithm {
+    if (rank == 2) return ml_kem_algorithm.ml_kem_512
+    if (rank == 3) return ml_kem_algorithm.ml_kem_768
+    return ml_kem_algorithm.ml_kem_1024
+}
+
+unsafe fun run_kem_key_import(rank: int, input: view byte*, public_hash: view byte*, private_hash: view byte*): int {
+    try {
+        unsafe {
+            val algorithm = kem_algorithm(rank)
+            val seed = secret_bytes.copy_from(span<view byte>(input, 64))
+            val pair = ml_kem.from_seed(seed, algorithm)
+            if (!pair.has_seed || !pair.export_seed().fixed_time_equals(seed)) return 1
+            seed.clear()
+            if (!sha256.hash_data(pair.public_key.encoded).fixed_time_equals(copy_of(span<view byte>(public_hash, 32)))) return 2
+            if (!sha256.hash_data(pair.private_key).fixed_time_equals(copy_of(span<view byte>(private_hash, 32)))) return 3
+            val public_key = ml_kem_public_key.from_bytes(pair.public_key.encoded, algorithm)
+            val empty = byte[](0)
+            supply(empty.bytes)
+            try {
+                discard ml_kem.from_private_key(pair.private_key)
+                return 4
+            } catch (crypto_error.random_failed) {}
+            supply_test_bytes()
+            val restored = ml_kem.from_private_key(pair.private_key, public_key.encoded)
+            if (restored.has_seed) return 5
+            try {
+                discard restored.export_seed()
+                return 6
+            } catch (crypto_error.invalid_key) {}
+            val sent = public_key.encapsulate()
+            if (!restored.decapsulate(sent.ciphertext).fixed_time_equals(sent.shared_secret)) return 7
+            val wrong = copy_of(public_key.encoded.bytes)
+            val wrong_bytes = wrong.writable
+            wrong_bytes[0] ^= 1
+            supply_test_bytes()
+            try {
+                discard ml_kem.from_private_key(pair.private_key, wrong)
+                return 8
+            } catch (crypto_error.invalid_key) {}
+            wrong_bytes[0] = 255
+            wrong_bytes[1] = 255
+            try {
+                discard ml_kem_public_key.from_bytes(wrong, algorithm)
+                return 9
+            } catch (crypto_error.invalid_key) {}
+            val corrupted = secret_bytes.copy_from(pair.private_key.bytes)
+            val bytes = corrupted.writable
+            bytes[bytes.length - 64] ^= 1
+            try {
+                discard ml_kem.from_private_key(corrupted)
+                return 10
+            } catch (crypto_error.invalid_key) {}
+            bytes[bytes.length - 64] ^= 1
+            bytes[0] ^= 1
+            try {
+                discard ml_kem.from_private_key(corrupted)
+                return 11
+            } catch (crypto_error.invalid_key) {}
+            val expanded = pair.private_key
+            val original = expanded.writable
+            original[original.length - 1] ^= 1
+            try {
+                discard pair.export_seed()
+                return 12
+            } catch (crypto_error.invalid_key) {}
+            pair.clear()
+            if (pair.has_seed || !pair.private_key.fixed_time_equals(secret_bytes.create(pair.private_key.size()))) return 13
+            try {
+                discard pair.decapsulate(sent.ciphertext)
+                return 14
+            } catch (crypto_error.invalid_key) {}
+            if (!restored.decapsulate(sent.ciphertext).fixed_time_equals(sent.shared_secret)) return 15
+            return 0
+        }
+    } catch { return 16 }
+}
+
+fun run_hybrid_import(): int {
+    try {
+        val seed = secret_bytes.create(64)
+        val recipient = hybrid_encryption.from_seed(seed)
+        val encoded = copy_of(recipient.public_key.encoded.bytes)
+        val sender = hybrid_public_key.from_bytes(encoded)
+        val writable = encoded.writable
+        writable[0] = 255
+        writable[1] = 255
+        try {
+            discard hybrid_public_key.from_bytes(encoded)
+            return 1
+        } catch (crypto_error.invalid_key) {}
+        try {
+            discard hybrid_public_key.from_bytes(sender.encoded, ml_kem_algorithm.ml_kem_512)
+            return 2
+        } catch (crypto_error.invalid_key) {}
+        supply_test_bytes()
+        val recipient_packet = recipient.encrypt("你好，Jvav")
+        if (recipient.decrypt(recipient_packet).to_utf8() != "你好，Jvav") return 3
+        supply_test_bytes()
+        val restored = hybrid_encryption.from_private_key(recipient.private_key, sender)
+        val second_seed = secret_bytes.create(64)
+        val second_bytes = second_seed.writable
+        second_bytes[0] = 1
+        val alternate = hybrid_encryption.from_seed(second_seed)
+        try {
+            discard hybrid_encryption.from_private_key(recipient.private_key, alternate.public_key)
+            return 4
+        } catch (crypto_error.invalid_key) {}
+        val aad = byte[](5)
+        aad[0] = 254
+        supply_test_bytes()
+        val packet = sender.encrypt("independent", aad)
+        recipient.clear()
+        try {
+            discard recipient.decrypt(packet, aad)
+            return 5
+        } catch (crypto_error.invalid_key) {}
+        if (restored.decrypt(packet, aad).to_utf8() != "independent") return 6
+        aad[0] ^= 1
+        try {
+            discard restored.decrypt(packet, aad)
+            return 7
+        } catch (crypto_error.authentication_failed) {}
+        supply_test_bytes()
+        val other = hybrid_encryption.create(ml_kem_algorithm.ml_kem_1024, aead_algorithm.chacha20_poly1305)
+        supply_test_bytes()
+        val imported = hybrid_encryption.from_private_key(other.private_key, other.public_key.kem, other.public_key.cipher)
+        supply_test_bytes()
+        if (imported.decrypt(other.encrypt(byte[](0), aad), aad).size() != 0) return 8
+        return 0
+    } catch { return 9 }
+}

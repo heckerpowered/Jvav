@@ -1,6 +1,7 @@
 [primitive]
 namespace std.cryptography.primitives.ed25519
 
+import std.detail.optimization
 import std.memory
 import std.cryptography.primitives
 import std.cryptography.primitives.field25519
@@ -46,6 +47,7 @@ private constant_time fun plus_point(p: edwards_point, q: edwards_point): edward
 
 // The decoded key and the fixed base are affine (Z = 1). All
 // scalars supplied here have bit 255 clear, including the order L.
+[native_kernel("ed25519.scale_point")]
 private constant_time fun scale_point(scalar: span<view byte>, p: edwards_point): edwards_point {
     var q = neutral()
     for (var i = 255; i >= 0; i -= 1) {
@@ -62,6 +64,7 @@ private constant_time fun scale_point(scalar: span<view byte>, p: edwards_point)
 }
 
 // Callers supply a clamped expanded key or a canonical scalar below L.
+[native_kernel("ed25519.scale_base")]
 private constant_time fun scale_base(scalar: span<view byte>): edwards_point =
     scale_point(scalar, base_point())
 
@@ -81,6 +84,7 @@ private fun is_zero(x: field_element): bool =
 private fun is_neutral(p: edwards_point): bool = is_zero(p.x) && is_zero(sub(p.y, p.z))
 
 // x^((p-5)/8) = x^(2^252 - 3). Build x^(2^250 - 1) first.
+[native_kernel("ed25519.root_power")]
 private constant_time fun root_power(x: field_element): field_element {
     var y = x
     for (var i = 1; i < 250; i += 1) y = mul(square(y), x)
@@ -114,6 +118,7 @@ private fun decode_key(pk: span<view byte>): edwards_point {
 
 // At each bit the previous residue is below L. Doubling and inserting
 // the new bit needs at most one conditional subtraction of L.
+[native_kernel("ed25519.reduce_scalar")]
 private constant_time fun reduce_scalar(dst: span<byte>, src: span<view byte>, order: span<view byte>) {
     var r: byte[32] = {}
     var trial: byte[32] = {}
@@ -135,6 +140,7 @@ private constant_time fun reduce_scalar(dst: span<byte>, src: span<view byte>, o
     for (var i: usize = 0; i < 32; i += 1) dst[i] = r[i]
 }
 
+[native_kernel("ed25519.multiply_add")]
 private constant_time fun multiply_add(dst: span<byte>, k: span<view byte>,
     a: span<view byte>, r: span<view byte>) {
     var columns: uint32[64] = {}
@@ -218,6 +224,17 @@ private fun canonical_scalar(s: span<view byte>, order: span<view byte>): bool {
     return false
 }
 
+private fun valid_public_point(point: edwards_point, order: span<view byte>): bool =
+    !is_neutral(point) && is_neutral(scale_point(order, point))
+
+/** Checks for a canonical, nonidentity point in the same subgroup accepted by ed25519_verify. */
+nodiscard fun ed25519_valid_public_key(pk: span<view byte>): bool {
+    if (pk.length != 32) return false
+    var order: byte[32] = {}
+    group_order(span<byte>(order))
+    return valid_public_point(decode_key(pk), span<view byte>(order))
+}
+
 /**
  * Returns `true` if the 64-byte Ed25519 signature is valid for the original message and 32-byte
  * public key.
@@ -231,7 +248,7 @@ nodiscard fun ed25519_verify(signature: span<view byte>, pk: span<view byte>, me
     val s = signature.subspan(32, 32)
     if (!canonical_scalar(s, span<view byte>(order))) return false
     val a = decode_key(pk)
-    if (is_neutral(a) || !is_neutral(scale_point(span<view byte>(order), a))) return false
+    if (!valid_public_point(a, span<view byte>(order))) return false
 
     var digest: byte[64] = {}
     var prefix: byte[64] = {}

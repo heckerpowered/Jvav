@@ -1,0 +1,114 @@
+import std.cryptography
+import std.cryptography.primitives.random.device
+import std.memory
+import std.memory.buffer
+
+// Report a separate status for a successful operation of unexpected size. This should
+// fail both success and rejection checks in the caller.
+private fun write_result<T>(out: span<byte>, result: T): int {
+    if (result.size() != out.length) return 2
+    if (out.length != 0) unsafe { copy_bytes(out.data, result.bytes.data, out.length) }
+    return 1
+}
+
+private fun packet_operation<Cipher>(out: span<byte>, cipher: Cipher, iv: span<view byte>, aad: byte[], input: span<view byte>, mode: int): int {
+    if (mode == 0) {
+        supply(iv)
+        return write_result(out, try cipher.encrypt(input, aad))
+    }
+    if (mode == 1) return write_result(out, try cipher.encrypt_with_nonce(copy_of(iv), input, aad))
+    val plaintext = cipher.try_decrypt(copy_of(input), aad) ?: return 0
+    return write_result(out, plaintext)
+}
+
+// Match verify_https.aead_function's ABI and sentinel checks. The test device supplies iv
+// as the random input in automatic mode. The packet APIs own their output allocations.
+unsafe fun run_aead(dst: byte*, size: usize, key: view byte*, nk: usize, nonce: view byte*, nn: usize, aad: view byte*, na: usize, src: view byte*, n: usize, op: int): int {
+    unsafe {
+        val out = span<byte>(dst, size)
+        val k = span<view byte>(key, nk)
+        val iv = span<view byte>(nonce, nn)
+        val header = span<view byte>(aad, na)
+        val input = span<view byte>(src, n)
+        try {
+            val secret = secret_bytes.copy_from(k)
+            if (op / 10 == 1) return packet_operation(out, aes_ccm(secret), iv, copy_of(header), input, op % 10)
+            if (op / 10 == 2) return packet_operation(out, chacha20_poly1305(secret), iv, copy_of(header), input, op % 10)
+            if (op / 10 == 3) return packet_operation(out, aes_gcm(secret), iv, copy_of(header), input, op % 10)
+            if (op / 10 == 4) return packet_operation(out, xchacha20_poly1305(secret), iv, copy_of(header), input, op % 10)
+        } catch { return 0 }
+        return 0
+    }
+}
+
+private fun check_packet_errors<Cipher>(cipher: Cipher, nonce_length: usize): bool {
+    try {
+        val packet = cipher.encrypt("Hello")
+        if (cipher.decrypt(packet).to_utf8() != "Hello") return false
+        val bytes = packet.writable
+        bytes[bytes.length - 1] ^= 1
+        if (cipher.try_decrypt(packet) != null) return false
+        try {
+            val rejected = cipher.decrypt(packet)
+            return false
+        } catch (crypto_error.authentication_failed) {}
+        try {
+            val bad = cipher.encrypt_with_nonce(byte[](11), "Hello")
+            return false
+        } catch (crypto_error.invalid_length) {}
+        try {
+            val bad = cipher.encrypt("Hello")
+            return false
+        } catch (crypto_error.random_failed) {}
+        bytes[bytes.length - 1] ^= 1
+        val alias = cipher.key
+        if (alias.was_cleared || cipher.was_cleared) return false
+        cipher.clear()
+        cipher.clear()
+        if (!alias.was_cleared || !cipher.was_cleared || !alias.fixed_time_equals(secret_bytes.create(alias.size()))) return false
+        // A writable alias can restore the original bytes, but cannot revive the key.
+        val raw = alias.writable
+        for (var i: usize = 0; i < raw.length; i += 1) raw[i] = i as byte
+        if (cipher.try_decrypt(packet) != null) return false
+        try {
+            val bad = cipher.decrypt(packet)
+            return false
+        } catch (crypto_error.invalid_key) {}
+        try {
+            val bad = cipher.encrypt("Hello")
+            return false
+        } catch (crypto_error.invalid_key) {}
+        try {
+            val bad = cipher.encrypt_with_nonce(byte[](nonce_length), "Hello")
+            return false
+        } catch (crypto_error.invalid_key) {}
+        alias.clear()
+        return true
+    } catch { return false }
+}
+
+fun run_packet_errors(): int {
+    try {
+        val coins = byte[](56)
+        for (var i = 0; i < coins.length; i += 1) coins[i] = i as byte
+        supply(coins.bytes)
+        if (!check_packet_errors(chacha20_poly1305.create(), 12)) return 1
+        supply(coins.bytes.subspan(0, 40))
+        if (!check_packet_errors(aes_ccm.create(), 12)) return 2
+        supply(coins.bytes)
+        if (!check_packet_errors(xchacha20_poly1305.create(), 24)) return 3
+        supply(coins.bytes.subspan(0, 44))
+        if (!check_packet_errors(aes_gcm.create(), 12)) return 4
+        supply(coins.bytes.subspan(0, 44))
+        if (!check_packet_errors(aes_gcm_siv.create(), 12)) return 8
+        try {
+            val large = aes_ccm(secret_bytes.create(16)).encrypt(byte[](0x1000000))
+            return 5
+        } catch (crypto_error.invalid_length) {}
+        try {
+            val bad = xchacha20_poly1305(secret_bytes.create(31)).encrypt("Hello")
+            return 6
+        } catch (crypto_error.invalid_key) {}
+        return 0
+    } catch { return 7 }
+}

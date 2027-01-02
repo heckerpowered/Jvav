@@ -1,0 +1,24 @@
+#if target.windows
+namespace std.cryptography.key_memory
+
+import std.memory.pages
+import std.system.windows.memoryapi
+
+/** Returns an exclusive, locked mapping or null. Pass the same size to release_locked_key. */
+unsafe noexcept fun allocate_locked_key(size: usize): byte* {
+    unsafe {
+        val address = try_map_pages(size) ?: return null
+        if (VirtualLock(address, size) != 0) return address as byte*
+        unmap_pages(address, size)
+        return null
+    }
+}
+
+/** Unlocks and releases a wiped region. */
+unsafe noexcept fun release_locked_key(address: byte*, size: usize) {
+    unsafe {
+        discard VirtualUnlock(address as void*, size)
+        unmap_pages(address as void*, size)
+    }
+}
+#endif

@@ -1,6 +1,7 @@
 [primitive]
 namespace std.cryptography.primitives.legacy
 
+import std.detail.optimization
 import std.memory
 import std.math.bit
 import std.cryptography.primitives
@@ -12,43 +13,8 @@ struct legacy_sha1 {
     private var length: uint64 = 0
 
     mut fun block(data: span<view byte>) {
-        val hash = span<uint32>(this.state)
-        var words: uint32[80] = {}
-        val w = span<uint32>(words)
-        for (var i: usize = 0; i < 16; i += 1) {
-            for (var j: usize = 0; j < 4; j += 1) w[i] = (w[i] << 8) | data[i * 4 + j] as uint32
-        }
-        for (var i: usize = 16; i < 80; i += 1) w[i] = rotate_left(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1)
-        var a = hash[0]
-        var b = hash[1]
-        var c = hash[2]
-        var d = hash[3]
-        var e = hash[4]
-        for (var i: usize = 0; i < 80; i += 1) {
-            var f = b ^ c ^ d
-            var k: uint32 = 0xca62c1d6
-            if (i < 20) {
-                f = (b & c) | (~b & d)
-                k = 0x5a827999
-            } else if (i < 40) k = 0x6ed9eba1
-            else if (i < 60) {
-                f = (b & c) | (b & d) | (c & d)
-                k = 0x8f1bbcdc
-            }
-            val next = rotate_left(a, 5) + f + e + k + w[i]
-            e = d
-            d = c
-            c = rotate_left(b, 30)
-            b = a
-            a = next
-        }
-        hash[0] += a
-        hash[1] += b
-        hash[2] += c
-        hash[3] += d
-        hash[4] += e
+        compress_sha1(span<uint32>(this.state), data.subspan(0, 64))
         this.length += 64
-        unsafe { secure_zero(span<byte>(w.data as void* as byte*, 320)) }
     }
 
     /** Finalize after any complete prefix blocks and clear this state. */
@@ -80,5 +46,86 @@ struct legacy_sha1 {
         val words = span<uint32>(this.state)
         unsafe { secure_zero(span<byte>(words.data as void* as byte*, 20)) }
         this.length = 0
+    }
+}
+
+// The caller supplies exactly five chaining words and one 64-byte block.
+// Keep padding and the byte count in the shared path on all targets.
+[native_kernel("legacy.compress_sha1")]
+private fun compress_sha1(hash: span<uint32>, data: span<view byte>) {
+    var words: uint32[80] = {}
+    val w = span<uint32>(words)
+    for (var i: usize = 0; i < 16; i += 1) {
+        for (var j: usize = 0; j < 4; j += 1) w[i] = (w[i] << 8) | data[i * 4 + j] as uint32
+    }
+    for (var i: usize = 16; i < 80; i += 1) w[i] = rotate_left(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1)
+    var a = hash[0]
+    var b = hash[1]
+    var c = hash[2]
+    var d = hash[3]
+    var e = hash[4]
+    for (var i: usize = 0; i < 80; i += 1) {
+        var f = b ^ c ^ d
+        var k: uint32 = 0xca62c1d6
+        if (i < 20) {
+            f = (b & c) | (~b & d)
+            k = 0x5a827999
+        } else if (i < 40) k = 0x6ed9eba1
+        else if (i < 60) {
+            f = (b & c) | (b & d) | (c & d)
+            k = 0x8f1bbcdc
+        }
+        val next = rotate_left(a, 5) + f + e + k + w[i]
+        e = d
+        d = c
+        c = rotate_left(b, 30)
+        b = a
+        a = next
+    }
+    hash[0] += a
+    hash[1] += b
+    hash[2] += c
+    hash[3] += d
+    hash[4] += e
+    unsafe { secure_zero(span<byte>(w.data as void* as byte*, 320)) }
+}
+
+/** Compatibility HMAC for protocols that specify SHA-1. Clear the keyed state after use. */
+struct legacy_hmac_sha1 {
+    private var inner: legacy_sha1
+    private var outer: legacy_sha1
+
+    legacy_hmac_sha1(key: span<view byte>) {
+        this.inner = legacy_sha1()
+        this.outer = legacy_sha1()
+        var pad: byte[64] = {}
+        val bytes = span<byte>(pad)
+        if (key.length > 64) {
+            var hash = legacy_sha1()
+            hash.finish(bytes, key)
+        } else {
+            for (var i: usize = 0; i < key.length; i += 1) bytes[i] = key[i]
+        }
+        for (var i: usize = 0; i < 64; i += 1) bytes[i] ^= 0x36
+        this.inner.block(span<view byte>(pad))
+        for (var i: usize = 0; i < 64; i += 1) bytes[i] ^= 0x36 ^ 0x5c
+        this.outer.block(span<view byte>(pad))
+        secure_zero(bytes)
+    }
+
+    view fun digest(dst: span<byte>, data: span<view byte>) {
+        var tag: byte[20] = {}
+        var first = this.inner
+        var last = this.outer
+        first.finish(span<byte>(tag), data)
+        last.finish(dst, span<view byte>(tag))
+        secure_zero(span<byte>(tag))
+    }
+
+    mut fun block(data: span<view byte>) { this.inner.block(data) }
+
+    mut fun clear() {
+        this.inner.clear()
+        this.outer.clear()
     }
 }

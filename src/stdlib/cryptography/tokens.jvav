@@ -1,0 +1,149 @@
+namespace std.cryptography
+
+import std.cryptography.primitives
+import std.cryptography.primitives.hmac
+import std.cryptography.primitives.legacy
+import std.detail.string_storage
+import std.memory
+import std.time
+
+/** HMAC function agreed at provisioning. SHA-1 is the RFC 4226 compatibility default. */
+enum otp_hash { sha1, sha256, sha512 }
+
+private fun check_otp(key: secret_bytes, digits: usize, hash: otp_hash) {
+    if (key.was_cleared || key.size() < 16) throw crypto_error.invalid_key
+    if (digits < 6 || digits > 8) throw crypto_error.invalid_length
+    if (hash != otp_hash.sha1 && hash != otp_hash.sha256 && hash != otp_hash.sha512) throw crypto_error.invalid_argument
+}
+
+// RFC 4226 section 5.3. Scan all offsets so the HMAC does not select a memory address.
+private fun truncate_otp(tag: span<view byte>): uint32 {
+    val offset = (tag[tag.length - 1] & 15) as usize
+    var word: uint32 = 0
+    var selected: uint32 = 0
+    for (var i: usize = 0; i < 19; i += 1) {
+        word = (word << 8) | tag[i] as uint32
+        selected = constant_time_select<uint32>(i == offset + 3, word, selected)
+    }
+    return selected & 0x7fffffff
+}
+
+private fun write_otp(out: span<byte>, key: span<view byte>, counter: uint64, hash: otp_hash) {
+    var message: byte[8] = {}
+    for (var i = 0; i < 8; i += 1) message[7 - i] = (counter >> (8 * i)) as byte
+    val input = span<view byte>(message)
+    var tag: byte[64] = {}
+    val dst = span<byte>(tag)
+    var length: usize = 64
+    if (hash == otp_hash.sha1) {
+        var mac = legacy_hmac_sha1(key)
+        mac.digest(dst, input)
+        mac.clear()
+        length = 20
+    } else if (hash == otp_hash.sha256) {
+        hmac.hmac_sha256(dst, key, input)
+        length = 32
+    } else hmac.hmac_sha512(dst, key, input)
+    var value = truncate_otp(span<view byte>(tag).subspan(0, length))
+    secure_zero(dst)
+    // Taking exactly the low decimal digits includes any leading zeros.
+    for (var i = out.length; i > 0; i -= 1) {
+        out[i - 1] = (48 + value % 10) as byte
+        value /= 10
+    }
+}
+
+private fun match_otp(key: secret_bytes, first: uint64, last: uint64, code: string_view, digits: usize, hash: otp_hash): uint64? {
+    try check_otp(key, digits, hash)
+    if (code.size() != digits) return null
+    val supplied = code.as_bytes()
+    var expected: byte[8] = {}
+    val out = span<byte>(expected).subspan(0, digits)
+    var matched: uint64 = 0
+    var found: uint32 = 0
+    var counter = first
+    while (true) {
+        write_otp(out, key.bytes, counter, hash)
+        val equal = constant_time_equal(span<view byte>(expected).subspan(0, digits), supplied)
+        matched = constant_time_select<uint64>(equal, counter, matched)
+        found |= equal as uint32
+        if (counter == last) break
+        counter += 1
+    }
+    secure_zero(out)
+    if (found == 0) return null
+    return matched
+}
+
+/**
+ * RFC 4226 counter-based passwords. Use a unique random key of at least 16 bytes.
+ * An undersized key throws invalid_key. Only 6, 7 or 8 digits are accepted (invalid_length).
+ */
+class hotp {
+    /** Returns a fixed-width ASCII string including leading zeros. */
+    nodiscard static fun generate(key: secret_bytes, counter: uint64, digits: usize = 6, hash: otp_hash = otp_hash.sha1): string {
+        try check_otp(key, digits, hash)
+        var result = ""
+        unsafe {
+            val out = span<byte>(allocate_string_storage(digits, &result), digits)
+            write_otp(out, key.bytes, counter, hash)
+        }
+        return result
+    }
+
+    /** Checks the exact counter. Rate-limit attempts and advance the stored counter atomically on success. */
+    nodiscard static fun verify(key: secret_bytes, counter: uint64, code: string_view, digits: usize = 6, hash: otp_hash = otp_hash.sha1): bool {
+        val matched = try match_otp(key, counter, counter, code, digits, hash)
+        return matched != null
+    }
+}
+
+private fun otp_step(unix_seconds: int64, step_seconds: int): uint64 {
+    if (unix_seconds < 0 || step_seconds <= 0) throw crypto_error.invalid_argument
+    return (unix_seconds / step_seconds) as uint64
+}
+
+/**
+ * RFC 6238 passwords with the same key and digit requirements as hotp. Count whole steps
+ * since the Unix epoch. Negative times and nonpositive step lengths throw invalid_argument.
+ */
+class totp {
+    /** Generates a code for the supplied Unix time in seconds. */
+    nodiscard static fun generate(key: secret_bytes, unix_seconds: int64, digits: usize = 6, step_seconds: int = 30, hash: otp_hash = otp_hash.sha1): string {
+        val step = try otp_step(unix_seconds, step_seconds)
+        return try hotp.generate(key, step, digits, hash)
+    }
+
+    /** Checks the current step and up to window steps on either side. Stateless. See match_step for replay control. */
+    nodiscard static fun verify(key: secret_bytes, unix_seconds: int64, code: string_view, digits: usize = 6, step_seconds: int = 30, hash: otp_hash = otp_hash.sha1, window: int = 0): bool {
+        val matched = try match_step(key, unix_seconds, code, digits, step_seconds, hash, window)
+        return matched != null
+    }
+
+    /**
+     * Returns the latest matching step, or null. Checks the entire window. A window outside
+     * 0..2 throws invalid_argument. Rate-limit attempts and accept a match only if you can
+     * atomically record a step newer than the last one accepted for this key.
+     */
+    nodiscard static fun match_step(key: secret_bytes, unix_seconds: int64, code: string_view, digits: usize = 6, step_seconds: int = 30, hash: otp_hash = otp_hash.sha1, window: int = 0): uint64? {
+        if (window < 0 || window > 2) throw crypto_error.invalid_argument
+        val step = try otp_step(unix_seconds, step_seconds)
+        val radius = window as uint64
+        val first = step < radius ? 0 as uint64 : step - radius
+        val limit = (int64.max_value / step_seconds) as uint64
+        val last = step + radius > limit ? limit : step + radius
+        return try match_otp(key, first, last, code, digits, hash)
+    }
+
+    /** Uses the system clock, a 30-second step and six digits with HMAC-SHA-1. */
+    nodiscard static fun generate(key: secret_bytes): string {
+        val now = try timestamp.now()
+        return try generate(key, now.unix_seconds)
+    }
+
+    /** Checks the system clock with the default settings. Clock errors propagate. */
+    nodiscard static fun verify(key: secret_bytes, code: string_view, window: int = 0): bool {
+        val now = try timestamp.now()
+        return try verify(key, now.unix_seconds, code, window: window)
+    }
+}

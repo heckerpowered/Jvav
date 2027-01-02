@@ -1,6 +1,7 @@
 [primitive]
 namespace std.cryptography.primitives.aes
 
+import std.detail.optimization
 import std.memory
 import std.cryptography.primitives
 
@@ -64,6 +65,7 @@ private constant_time fun undo_substitute(x: uint64): uint64 {
 
 private fun sub_word(word: uint32): uint32 = substitute(word as uint64) as uint32
 
+[native_kernel("aes.expand")]
 private fun expand(keys: span<byte>, key: span<view byte>) {
     val n = key.length
     for (var i: usize = 0; i < n; i += 1) keys[i] = key[i]
@@ -104,6 +106,7 @@ private fun mix(s: span<byte>, decrypt: bool) {
 
 // The schedule is shared across all blocks of a record. Keep the raw
 // block operation private so both entry points check sizes before writing.
+[native_kernel("aes.transform")]
 private fun transform(dst: span<byte>, keys: span<view byte>, src: span<view byte>, decrypt: bool) {
     val rounds = keys.length / 16 - 1
     var state: byte[16] = {}
@@ -172,6 +175,19 @@ nodiscard fun aes_encrypt_expanded(dst: span<byte>, schedule: span<view byte>, s
     if (schedule.length != 176 && schedule.length != 208 && schedule.length != 240) return false
     if (dst.length < 16 || src.length != 16) return false
     transform(dst, schedule, src, false)
+    return true
+}
+
+/**
+ * Decrypts one 16-byte AES block with the same schedule returned by `aes_expand_key`.
+ *
+ * Input and output may share a 16-byte buffer. Store the schedule separately. Invalid lengths
+ * return `false` without writing.
+ */
+nodiscard fun aes_decrypt_expanded(dst: span<byte>, schedule: span<view byte>, src: span<view byte>): bool {
+    if (schedule.length != 176 && schedule.length != 208 && schedule.length != 240) return false
+    if (dst.length < 16 || src.length != 16) return false
+    transform(dst, schedule, src, true)
     return true
 }
 

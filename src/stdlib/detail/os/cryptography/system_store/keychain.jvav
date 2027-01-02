@@ -1,0 +1,120 @@
+#if target.darwin || target.ios
+namespace std.detail.os.cryptography.system_store
+
+import std.cryptography
+import std.cryptography.system_store
+import std.memory
+
+link "Security.framework"
+link "CoreFoundation.framework"
+
+extern "C" {
+    fun SecItemAdd(attributes: void*, result: void**): int
+    fun SecItemUpdate(query: void*, values: void*): int
+    fun SecItemCopyMatching(query: void*, result: void**): int
+    fun SecItemDelete(query: void*): int
+    fun CFDictionaryCreateMutable(allocator: void*, capacity: isize, key_callbacks: void*, value_callbacks: void*): void*
+    fun CFDictionarySetValue(dictionary: void*, key: void*, value: void*)
+    fun CFStringCreateWithBytes(allocator: void*, bytes: view byte*, length: isize, encoding: uint32, external: bool): void*
+    fun CFDataCreateWithBytesNoCopy(allocator: void*, bytes: view byte*, length: isize, deallocator: void*): void*
+    fun CFDataGetLength(data: void*): isize
+    fun CFDataGetBytePtr(data: void*): view byte*
+    fun CFGetTypeID(value: void*): usize
+    fun CFDataGetTypeID(): usize
+    fun CFRelease(value: void*)
+}
+
+constexpr val err_sec_item_not_found: int = -25300
+
+private fun check_status(status: int, failure: store_error) {
+    if (status == 0) return
+    if (status == -25308) throw store_error.locked
+    if (status == -25291 || status == -34018) throw store_error.unavailable
+    throw failure
+}
+
+private inline fun cf_constant(constexpr name: string): void* {
+    unsafe { return *(__link_address(name) as uintptr as void**) }
+}
+
+class cf_owned(val handle: void*) {
+    ~cf_owned() { unsafe { CFRelease(this.handle) } }
+}
+
+private fun dictionary(): cf_owned {
+    unsafe {
+        val keys = __link_address("kCFTypeDictionaryKeyCallBacks") as uintptr as void*
+        val values = __link_address("kCFTypeDictionaryValueCallBacks") as uintptr as void*
+        return cf_owned(CFDictionaryCreateMutable(null, 0, keys, values) ?: throw store_error.unavailable)
+    }
+}
+
+private fun set_text(query: void*, key: void*, value: string_view) {
+    unsafe {
+        val text = cf_owned(CFStringCreateWithBytes(null, value.as_bytes().data, value.size() as isize, 0x08000100, false) ?: throw store_error.unavailable)
+        CFDictionarySetValue(query, key, text.handle)
+    }
+}
+
+private fun keychain_query(id: string_view): cf_owned {
+    val query = dictionary()
+    unsafe {
+        CFDictionarySetValue(query.handle, cf_constant("kSecClass"), cf_constant("kSecClassGenericPassword"))
+        CFDictionarySetValue(query.handle, cf_constant("kSecUseDataProtectionKeychain"), cf_constant("kCFBooleanTrue"))
+        CFDictionarySetValue(query.handle, cf_constant("kSecUseAuthenticationUI"), cf_constant("kSecUseAuthenticationUIFail"))
+        set_text(query.handle, cf_constant("kSecAttrService"), "org.jvav.system_store.v1")
+        set_text(query.handle, cf_constant("kSecAttrAccount"), id)
+    }
+    return query
+}
+
+private fun set_value(query: void*, data: void*) {
+    unsafe {
+        CFDictionarySetValue(query, cf_constant("kSecValueData"), data)
+        CFDictionarySetValue(query, cf_constant("kSecAttrAccessible"), cf_constant("kSecAttrAccessibleWhenUnlockedThisDeviceOnly"))
+    }
+}
+
+fun save_secret(id: string_view, value: secret_bytes) {
+    unsafe {
+        // The no-copy CFData uses value only during these synchronous calls.
+        var empty: byte = 0
+        val bytes: view byte* = value.size() == 0 ? &empty : value.bytes.data
+        val data = cf_owned(CFDataCreateWithBytesNoCopy(null, bytes, value.size() as isize, cf_constant("kCFAllocatorNull")) ?: throw store_error.write_failed)
+        val query = keychain_query(id)
+        val update = dictionary()
+        set_value(update.handle, data.handle)
+        val status = SecItemUpdate(query.handle, update.handle)
+        if (status == err_sec_item_not_found) {
+            set_value(query.handle, data.handle)
+            check_status(SecItemAdd(query.handle, null), store_error.write_failed)
+        } else check_status(status, store_error.write_failed)
+    }
+}
+
+fun load_secret(id: string_view): secret_bytes? {
+    val query = keychain_query(id)
+    unsafe {
+        CFDictionarySetValue(query.handle, cf_constant("kSecReturnData"), cf_constant("kCFBooleanTrue"))
+        var result: void* = null
+        val status = SecItemCopyMatching(query.handle, &result)
+        if (status == err_sec_item_not_found) return null
+        check_status(status, store_error.read_failed)
+        val data = cf_owned(result ?: throw store_error.invalid_data)
+        if (CFGetTypeID(data.handle) != CFDataGetTypeID()) throw store_error.invalid_data
+        val length = CFDataGetLength(data.handle)
+        if (length < 0 || length as usize > max_secret_bytes) throw store_error.invalid_data
+        val bytes = CFDataGetBytePtr(data.handle)
+        if (bytes == null && length != 0) throw store_error.invalid_data
+        return secret_bytes.copy_from(span<view byte>(bytes, length as usize))
+    }
+}
+
+fun remove_secret(id: string_view): bool {
+    val query = keychain_query(id)
+    val status = unsafe SecItemDelete(query.handle)
+    if (status == err_sec_item_not_found) return false
+    check_status(status, store_error.remove_failed)
+    return true
+}
+#endif

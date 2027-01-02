@@ -105,6 +105,14 @@ fun run_entropy_failure(): int {
             return 9
         } catch (crypto_error.random_failed) {}
         try {
+            val bad = ecdsa.create()
+            return 20
+        } catch (crypto_error.random_failed) {}
+        try {
+            val bad = rsa.create()
+            return 21
+        } catch (crypto_error.random_failed) {}
+        try {
             val bad = ml_kem.create()
             return 10
         } catch (crypto_error.random_failed) {}
@@ -135,6 +143,37 @@ fun run_entropy_failure(): int {
         if (!secret.fixed_time_equals(secret_bytes.create(257))) return 18
         return 0
     } catch { return 19 }
+}
+
+fun run_hybrid_vector(): int {
+    try {
+        val seed = byte[](64)
+        val random = byte[](44)
+        val aad = encode_utf8("record 1")
+        supply(seed.bytes)
+        val recipient = hybrid_encryption.create()
+        try {
+            val failed = recipient.public_key.encrypt("message", aad)
+            return 1
+        } catch (crypto_error.random_failed) {}
+        supply(random.bytes.subspan(0, 32))
+        try {
+            val failed = recipient.public_key.encrypt("message", aad)
+            return 2
+        } catch (crypto_error.random_failed) {}
+        supply(random.bytes)
+        val packet = recipient.public_key.encrypt("message", aad)
+        // Version 1, zero seed, coins and nonce. Cross-checked with Node's ML-KEM, HKDF and AES-GCM.
+        if (sha256.hash_data(packet).to_hex() != "4f2b92c489e8dd2647b39a417308a43fd528be87b0ec6e8a859b0ae43f55769a") return 3
+        if (recipient.decrypt(packet, aad).to_utf8() != "message") return 4
+        val bytes = packet.writable
+        bytes[3] ^= 1
+        try {
+            val failed = recipient.decrypt(packet, aad)
+            return 5
+        } catch (crypto_error.authentication_failed) {}
+        return 0
+    } catch { return 6 }
 }
 
 // Exercise both imports in the same caller and consume the packet through the span API.

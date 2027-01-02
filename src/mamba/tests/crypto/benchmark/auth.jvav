@@ -1,0 +1,75 @@
+import std.memory
+import std.cryptography.primitives
+import std.cryptography.primitives.sha2
+import std.cryptography.primitives.sha3
+import std.cryptography.primitives.hmac
+import std.cryptography.primitives.hkdf
+
+private fun feed<T>(state: mut T, message: span<view byte>) {
+    for (var offset: usize = 0; offset < message.length; offset += 1024) {
+        state.update(message.subspan(offset, 1024))
+    }
+}
+
+private fun finish_hash<T>(state: T, out: span<byte>, message: span<view byte>): int {
+    var ctx = state
+    feed(ctx, message)
+    ctx.digest(out)
+    ctx.clear()
+    return 1
+}
+
+private fun finish_xof(state: shake_state, out: span<byte>, message: span<view byte>): int {
+    var ctx = state
+    feed(ctx, message)
+    var reader = ctx.reader()
+    reader.read(out.subspan(0, 137))
+    reader.read(out.subspan(137, out.length - 137))
+    reader.clear()
+    ctx.clear()
+    return 1
+}
+
+unsafe noexcept fun run_hash_chunks(dst: byte*, size: usize, input: view byte*, length: usize, raw_key: view byte*, op: int): int {
+    if (length % 1024 != 0) return 0
+    unsafe {
+        val out = span<byte>(dst, size)
+        val message = span<view byte>(input, length)
+        val key = span<view byte>(raw_key, 32)
+        if (op == 0) return finish_hash(sha256_init(), out, message)
+        if (op == 1) return finish_hash(sha512_init(), out, message)
+        if (op == 2) return finish_hash(sha3_224_init(), out, message)
+        if (op == 3) return finish_hash(sha3_256_init(), out, message)
+        if (op == 4) return finish_hash(sha3_384_init(), out, message)
+        if (op == 5) return finish_hash(sha3_512_init(), out, message)
+        if (op == 6) return finish_xof(shake128_init(), out, message)
+        if (op == 7) return finish_xof(shake256_init(), out, message)
+        if (op == 8) return finish_hash(hmac_sha256_init(key), out, message)
+        if (op == 9) return finish_hash(hmac_sha384_init(key), out, message)
+        if (op == 10) return finish_hash(hmac_sha512_init(key), out, message)
+        return 0
+    }
+}
+
+unsafe noexcept fun run_hkdf(dst: byte*, size: usize, ikm: view byte*, salt: view byte*, info: view byte*, op: int): int {
+    var prk: byte[64] = {}
+    var ok = false
+    unsafe {
+        val key = span<view byte>(ikm, 32)
+        val extract_salt = span<view byte>(salt, 16)
+        val context = span<view byte>(info, 24)
+        val out = span<byte>(dst, size)
+        if (op == 0) {
+            hkdf_extract_sha256(span<byte>(prk), extract_salt, key)
+            ok = hkdf_expand_sha256(out, span<view byte>(prk).subspan(0, 32), context)
+        } else if (op == 1) {
+            hkdf_extract_sha384(span<byte>(prk), extract_salt, key)
+            ok = hkdf_expand_sha384(out, span<view byte>(prk).subspan(0, 48), context)
+        } else if (op == 2) {
+            hkdf_extract_sha512(span<byte>(prk), extract_salt, key)
+            ok = hkdf_expand_sha512(out, span<view byte>(prk), context)
+        }
+    }
+    secure_zero(span<byte>(prk))
+    return ok as int
+}

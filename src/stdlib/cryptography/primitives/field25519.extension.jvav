@@ -21,7 +21,7 @@ constant_time noalloc fun constant_time_select<field_element>(condition: bool, w
  * read and written on every call.
  */
 constant_time noalloc fun constant_time_swap<field_element>(condition: bool, left: mut field_element, right: mut field_element) {
-    // Binding a borrowed field element to a local keeps the borrow. Compute both
+    // A local bound to a field element still depends on that field. Compute both
     // value results before changing either input.
     val next_left = constant_time_select(condition, right, left)
     val next_right = constant_time_select(condition, left, right)

@@ -1,0 +1,81 @@
+// Replace only the mapping boundary. No system limits or real keys participate.
+namespace std.cryptography.key_memory
+
+import std.cryptography
+import std.cryptography.primitives.random.device
+import std.memory
+import std.memory.buffer
+import std.runtime
+
+private var storage: byte[64] = {}
+private var deny = true
+private var allocated = false
+private var releases = 0
+private var dirty = false
+private var reenter: managed_aead_key? = null
+private var busy = false
+
+unsafe noexcept fun allocate_locked_key(size: usize): byte* {
+    if (deny) return null
+    if (allocated || size != storage.length) fastfail()
+    allocated = true
+    unsafe { return &storage[0] }
+}
+
+unsafe noexcept fun release_locked_key(address: byte*, size: usize) {
+    if (!allocated || size != storage.length) fastfail()
+    unsafe { if (address != &storage[0]) fastfail() }
+    // An alias must not be allowed to rotate while destroy is releasing the mapping.
+    if (val alias = reenter) {
+        try { alias.rotate() }
+        catch (key_error.busy) { busy = true }
+        catch { fastfail() }
+    }
+    for (var i: usize = 0; i < storage.length; i += 1) {
+        if (storage[i] != 0) dirty = true
+    }
+    allocated = false
+    releases += 1
+}
+
+private fun drop_last_owner(source: secret_bytes) {
+    val key = try managed_aead_key.from_key(source, lock_memory: true)
+    val alias = key
+    if (try alias.is_destroyed()) fastfail()
+}
+
+fun run_lock_policy(): int {
+    try {
+        val source = secret_bytes.from_utf8("0123456789abcdef0123456789abcdef")
+        deny = true
+        supply(source.bytes)
+        try { discard managed_aead_key.create(lock_memory: true); return 1 } catch (key_error.lock_failed) {}
+        try { discard managed_aead_key.from_key(source, lock_memory: true); return 2 } catch (key_error.lock_failed) {}
+        if (allocated || releases != 0) return 3
+        // Denial happens before consuming the supplied bytes.
+        deny = false
+        val key = managed_aead_key.create(lock_memory: true)
+        if (!allocated || storage[0] != 48 || storage[31] != 102) return 4
+        try { key.rotate(); return 5 } catch (crypto_error.random_failed) {}
+        for (var i: usize = 0; i < 32; i += 1) {
+            if (storage[i] != source.bytes[i] || storage[32 + i] != 0) return 6
+        }
+        val replacement = secret_bytes.from_utf8("fedcba9876543210fedcba9876543210")
+        supply(replacement.bytes)
+        key.rotate()
+        for (var i: usize = 0; i < 32; i += 1) {
+            if (storage[i] != replacement.bytes[i] || storage[32 + i] != 0) return 7
+        }
+        try { discard key.export_key(); return 8 } catch (key_error.export_denied) {}
+        reenter = key
+        key.destroy()
+        reenter = null
+        if (!busy || allocated || releases != 1 || dirty) return 9
+        drop_last_owner(source)
+        if (allocated || releases != 2 || dirty) return 10
+        supply(byte[](0).bytes)
+        try { discard managed_aead_key.create(lock_memory: true); return 11 } catch (crypto_error.random_failed) {}
+        if (allocated || releases != 3 || dirty) return 12
+        return 0
+    } catch { return 13 }
+}

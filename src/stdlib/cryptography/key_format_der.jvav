@@ -1,0 +1,72 @@
+#if target.hosted
+namespace std.cryptography
+
+import std.memory
+import std.network.wire
+
+// The DER reader supports single-octet identifiers and at most four length octets.
+private fun der_length_width(length: usize): usize {
+    if (length < 128) return 0
+    if (length <= 0xff) return 1
+    if (length <= 0xffff) return 2
+    if (length <= 0xffffff) return 3
+    return 4
+}
+
+private fun der_magnitude(data: span<view byte>): span<view byte> {
+    var start: usize = 0
+    while (start < data.length && data[start] == 0) start += 1
+    return data.subspan(start, data.length - start)
+}
+
+/** Definite-length DER for bounded wire writers. Discard output if the writer fails. */
+class der_encoding {
+    /** Total encoded size, including a one-byte tag. Zero means the length is unsupported. */
+    nodiscard static fun size(length: usize): usize {
+        val overhead = 2 + der_length_width(length)
+        if (length > 0x7fffffff - overhead) return 0
+        return overhead + length
+    }
+
+    /** Starts a value with exactly length content bytes, excluding the header. */
+    static fun header(writer: mut wire_writer, tag: usize, length: usize) {
+        if (tag == 0 || tag > 255 || (tag & 31) == 31 || size(length) == 0) {
+            writer.ok = false
+            return
+        }
+        writer.u8(tag)
+        val width = der_length_width(length)
+        if (width == 0) writer.u8(length)
+        else {
+            writer.u8(128 + width)
+            writer.put_uint(length, width)
+        }
+    }
+
+    /** Writes a complete value. The input must be disjoint from the destination. */
+    static fun write(writer: mut wire_writer, tag: usize, data: span<view byte>) {
+        header(writer, tag, data.length)
+        writer.bytes(data)
+    }
+
+    /** Encoded size of the nonnegative big-endian INTEGER, including tag and length. */
+    nodiscard static fun integer_size(data: span<view byte>): usize {
+        val value = der_magnitude(data)
+        if (value.length == usize.max_value) return 0
+        return size(value.length + (value.length == 0 || value[0] >= 128 ? 1 : 0))
+    }
+
+    /** Writes the minimal nonnegative INTEGER for an unsigned big-endian magnitude. */
+    static fun integer(writer: mut wire_writer, data: span<view byte>) {
+        val value = der_magnitude(data)
+        if (value.length == usize.max_value) {
+            writer.ok = false
+            return
+        }
+        val sign = value.length == 0 || value[0] >= 128
+        header(writer, 2, value.length + (sign ? 1 : 0))
+        if (sign) writer.u8(0)
+        writer.bytes(value)
+    }
+}
+#endif

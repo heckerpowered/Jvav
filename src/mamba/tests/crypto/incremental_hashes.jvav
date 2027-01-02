@@ -1,0 +1,127 @@
+// Export the prefix, full message and reset digest together for comparison with an independent oracle.
+import std.cryptography
+import std.cryptography.primitives.hkdf
+import std.memory
+import std.memory.buffer
+
+private fun put_digest(out: span<byte>, data: span<view byte>) {
+    if (data.length != 0) unsafe { copy_bytes(out.subspan(0, data.length).data, data.data, data.length) }
+}
+
+private fun export_hashes(out: span<byte>, prefix: view byte[], whole: view byte[], empty: view byte[]): int {
+    val size = out.length / 3
+    if (prefix.size() != size || whole.size() != size || empty.size() != size) return 1
+    put_digest(out.subspan(0, size), prefix.bytes)
+    put_digest(out.subspan(size, size), whole.bytes)
+    put_digest(out.subspan(2 * size, size), empty.bytes)
+    return 0
+}
+
+private fun fixed_digest<State>(initial: State, out: span<byte>, first: span<view byte>, last: span<view byte>): int {
+    var state = initial
+    state.append_data(first)
+    val prefix = state.get_current_hash()
+    var branch = state
+    state.append_data(last)
+    val whole = state.get_hash_and_reset()
+    val empty = state.get_current_hash()
+    if (!branch.get_current_hash().fixed_time_equals(prefix)) return 2
+    branch.reset()
+    if (!branch.get_current_hash().fixed_time_equals(empty)) return 3
+    return export_hashes(out, prefix, whole, empty)
+}
+
+private fun shake_digest(initial: incremental_shake, out: span<byte>, first: span<view byte>, last: span<view byte>, cut: usize): int {
+    val size = out.length / 3
+    var state = initial
+    state.append_data(first)
+    var early = state.reader()
+    val prefix = state.get_current_hash(size)
+    state.append_data(last)
+    var reader = state.reader()
+    val whole = state.get_hash_and_reset(size)
+    if (!early.read(size).fixed_time_equals(prefix)) return 4
+    val pieces = byte[](size)
+    val start = reader.read(cut)
+    pieces.put(0, start.bytes)
+    if (reader.read(0).size() != 0) return 5
+    var resumed = reader
+    reader.read(pieces.writable.subspan(cut, size - cut))
+    if (!pieces.fixed_time_equals(whole)) return 6
+    if (!resumed.read(size - cut).fixed_time_equals(copy_of(whole.bytes.subspan(cut, size - cut)))) return 7
+    return export_hashes(out, prefix, whole, state.get_current_hash(size))
+}
+
+private fun mac_digest<Word>(initial: incremental_hmac<Word>, key: secret_bytes, out: span<byte>, first: span<view byte>, last: span<view byte>): int {
+    key.clear()
+    var state = initial
+    state.append_data(first)
+    val tag = state.get_current_hash()
+    if (!state.verify_and_reset(tag)) return 8
+    val empty = state.get_current_hash()
+    state.append_data(first)
+    if (tag.size() == 0) return 14
+    tag[0] ^= 1
+    if (state.verify_and_reset(tag) || !state.get_current_hash().fixed_time_equals(empty)) return 9
+    state.append_data(first)
+    if (state.verify_and_reset(byte[](tag.size() - 1)) || !state.get_current_hash().fixed_time_equals(empty)) return 10
+    state.clear()
+    state.clear()
+    try {
+        state.append_data(last)
+        return 11
+    } catch (crypto_error.invalid_key) {}
+    try {
+        discard state.get_current_hash()
+        return 12
+    } catch (crypto_error.invalid_key) {}
+    try {
+        state.reset()
+        return 13
+    } catch (crypto_error.invalid_key) {}
+    return fixed_digest(initial, out, first, last)
+}
+
+unsafe fun run_incremental_hash(dst: byte*, size: usize, data: view byte*, length: usize, cut: usize, output_cut: usize, raw_key: view byte*, key_size: usize, op: int): int {
+    try {
+        unsafe {
+            val out = span<byte>(dst, size * 3)
+            val input = span<view byte>(data, length)
+            val first = input.subspan(0, cut)
+            val last = input.subspan(cut, length - cut)
+            if (op == 0) return fixed_digest(sha3_224.create(), out, first, last)
+            if (op == 1) return fixed_digest(sha3_256.create(), out, first, last)
+            if (op == 2) return fixed_digest(sha3_384.create(), out, first, last)
+            if (op == 3) return fixed_digest(sha3_512.create(), out, first, last)
+            if (op == 4) return shake_digest(shake128.create(), out, first, last, output_cut)
+            if (op == 5) return shake_digest(shake256.create(), out, first, last, output_cut)
+            val key = secret_bytes.copy_from(span<view byte>(raw_key, key_size))
+            if (op == 6) return mac_digest(hmac_sha256.create(key), key, out, first, last)
+            if (op == 7) return mac_digest(hmac_sha384.create(key), key, out, first, last)
+            if (op == 8) return mac_digest(hmac_sha512.create(key), key, out, first, last)
+            return 14
+        }
+    } catch { return 15 }
+}
+
+unsafe fun run_hkdf512(dst: byte*, size: usize, raw_key: view byte*, nk: usize, raw_salt: view byte*, ns: usize, raw_info: view byte*, ni: usize, op: int): int {
+    try {
+        unsafe {
+            val out = span<byte>(dst, size)
+            val key = span<view byte>(raw_key, nk)
+            val salt = span<view byte>(raw_salt, ns)
+            val info = span<view byte>(raw_info, ni)
+            if (op == 0) hkdf_extract_sha512(out, salt, key)
+            if (op == 1) return hkdf_expand_sha512(out, key, info) as int
+            if (op == 2) {
+                val ikm = secret_bytes.copy_from(key)
+                val result = hkdf_sha512.derive_key(ikm, size, copy_of(salt), copy_of(info))
+                if (result.size() != size) return -1
+                if (ns == 0 && ni == 0 && !result.fixed_time_equals(hkdf_sha512.derive_key(ikm, size))) return -2
+                put_digest(out, result.bytes)
+            }
+            return 1
+        }
+    } catch (crypto_error.invalid_length) { return 0 }
+    catch { return -3 }
+}

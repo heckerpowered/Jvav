@@ -1,0 +1,30 @@
+#if target.android
+namespace std.cryptography.system_store
+
+import std.cryptography
+import std.detail.os.cryptography.system_store
+
+/**
+ * Synchronously stores small binary secrets under a public service and name.
+ * Use a stable application identifier for service. Both names must be nonempty
+ * and contain no NUL. Run on a worker thread. There is no file fallback.
+ */
+class system_store {
+    /** Uses this thread's JNIEnv* and a live application Context for this call. */
+    static unsafe fun save(env: void*, context: void*, service: string_view, name: string_view, value: secret_bytes) {
+        if (value.was_cleared) throw store_error.cleared_secret
+        if (value.size() > max_secret_bytes) throw store_error.invalid_length
+        unsafe { try save_secret(env, context, try __store_entry_id(service, name), value) }
+    }
+
+    /** Returns an independent copy or null if absent. Requires the same JNI inputs as save. */
+    nodiscard static unsafe fun load(env: void*, context: void*, service: string_view, name: string_view): secret_bytes? {
+        unsafe { return try load_secret(env, context, try __store_entry_id(service, name)) }
+    }
+
+    /** Returns false if absent. Requires the same JNI inputs as save. */
+    static unsafe fun remove(env: void*, context: void*, service: string_view, name: string_view): bool {
+        unsafe { return try remove_secret(env, context, try __store_entry_id(service, name)) }
+    }
+}
+#endif

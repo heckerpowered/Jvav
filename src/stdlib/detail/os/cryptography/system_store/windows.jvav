@@ -1,0 +1,95 @@
+#if target.windows
+namespace std.detail.os.cryptography.system_store
+
+import std.cryptography
+import std.cryptography.primitives
+import std.cryptography.system_store
+import std.memory
+import std.memory.buffer
+import std.system.windows.kernel32
+import std.system.windows.winreg
+import std.text.encoding
+
+extern "system" import "ncrypt.dll" {
+    fun NCryptCreateProtectionDescriptor(rule: view char16*, flags: uint32, handle: void**): int
+    fun NCryptCloseProtectionDescriptor(handle: void*): int
+    fun NCryptProtectSecret(handle: void*, flags: uint32, data: view byte*, size: uint32, allocator: void*, window: void*, result: byte**, length: uint32*): int
+    fun NCryptUnprotectSecret(handle: void**, flags: uint32, data: view byte*, size: uint32, allocator: void*, window: void*, result: byte**, length: uint32*): int
+}
+
+// HKEY_CURRENT_USER is a sign-extended LONG, even on 64-bit Windows.
+constexpr val current_user: uintptr = ~(0x7ffffffe as uintptr)
+constexpr val NCRYPT_SILENT_FLAG: uint32 = 0x40
+constexpr val reg_binary: uint32 = 3
+constexpr val max_blob_bytes: uint32 = 131072
+
+private fun store_path(): view char16* = cu"Software\\Jvav\\SystemStore\\v1"
+
+struct protected_buffer(val data: byte*, val size: uint32) {
+    ~protected_buffer() {
+        unsafe {
+            secure_zero(span<byte>(this.data, this.size as usize))
+            discard LocalFree(this.data as void*)
+        }
+    }
+}
+
+private fun is_missing(code: int): bool = code == 2 || code == 3
+
+fun save_secret(id: string, value: secret_bytes) {
+    // Protect the entry name too. Moving one opaque value to another slot
+    // must not cause the caller to receive the wrong key.
+    val plain = secret_bytes.create(id.size() + value.size())
+    val name = encode_utf16(id + "\0")
+    unsafe {
+        copy_bytes(plain.writable.data, id.as_bytes().data, id.size())
+        if (value.size() != 0) copy_bytes(plain.writable.data + id.size(), value.bytes.data, value.size())
+        var descriptor: void* = null
+        if (NCryptCreateProtectionDescriptor(cu"LOCAL=user", 0, &descriptor) != 0 || descriptor == null) throw store_error.unavailable
+        var data: byte* = null
+        var size: uint32 = 0
+        val status = NCryptProtectSecret(descriptor, NCRYPT_SILENT_FLAG, plain.bytes.data, plain.size() as uint32, null, null, &data, &size)
+        discard NCryptCloseProtectionDescriptor(descriptor)
+        plain.clear()
+        if (status != 0 || data == null) throw store_error.write_failed
+        val blob = protected_buffer(data, size)
+        if (blob.size == 0 || blob.size > max_blob_bytes) throw store_error.invalid_length
+        val code = RegSetKeyValueW(current_user, store_path(), name.bytes.data as view void* as view char16*, reg_binary, blob.data as view void*, blob.size)
+        if (code != 0) throw __system_error(store_error.write_failed, code as uintptr)
+    }
+}
+
+fun load_secret(id: string): secret_bytes? {
+    val name = encode_utf16(id + "\0")
+    unsafe {
+        val key = name.bytes.data as view void* as view char16*
+        var length: uint32 = 0
+        val query = RegGetValueW(current_user, store_path(), key, RRF_RT_REG_BINARY, null, null, &length)
+        if (is_missing(query)) return null
+        if (query != 0) throw __system_error(store_error.read_failed, query as uintptr)
+        if (length == 0 || length > max_blob_bytes) throw store_error.invalid_data
+        val blob = byte[](length as usize)
+        val code = RegGetValueW(current_user, store_path(), key, RRF_RT_REG_BINARY, null, blob.writable.data as void*, &length)
+        if (is_missing(code)) return null
+        if (code != 0) throw __system_error(store_error.read_failed, code as uintptr)
+        if (length == 0 || length as usize > blob.size()) throw store_error.invalid_data
+        var data: byte* = null
+        var size: uint32 = 0
+        val status = NCryptUnprotectSecret(null, NCRYPT_SILENT_FLAG, blob.bytes.data, length, null, null, &data, &size)
+        if (status != 0 || data == null) throw store_error.read_failed
+        val plain = protected_buffer(data, size)
+        val n = plain.size as usize
+        if (n < id.size() || n - id.size() > max_secret_bytes) throw store_error.invalid_data
+        if (compare_bytes(plain.data, id.as_bytes().data, id.size()) != 0) throw store_error.invalid_data
+        return secret_bytes.copy_from(span<view byte>(plain.data + id.size(), n - id.size()))
+    }
+}
+
+fun remove_secret(id: string): bool {
+    val name = encode_utf16(id + "\0")
+    val code = unsafe RegDeleteKeyValueW(current_user, store_path(), name.bytes.data as view void* as view char16*)
+    if (is_missing(code)) return false
+    if (code != 0) throw __system_error(store_error.remove_failed, code as uintptr)
+    return true
+}
+#endif

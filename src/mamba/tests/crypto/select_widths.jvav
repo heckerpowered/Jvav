@@ -1,0 +1,20 @@
+// Instantiate selection and swap at every supported signedness and width.
+import std.cryptography.primitives
+
+fun select_i8(c: bool, x: int8, y: int8): int8 = constant_time_select(c, x, y)
+fun select_u8(c: bool, x: uint8, y: uint8): uint8 = constant_time_select(c, x, y)
+fun select_i16(c: bool, x: int16, y: int16): int16 = constant_time_select(c, x, y)
+fun select_u16(c: bool, x: uint16, y: uint16): uint16 = constant_time_select(c, x, y)
+fun select_i32(c: bool, x: int32, y: int32): int32 = constant_time_select(c, x, y)
+fun select_u32(c: bool, x: uint32, y: uint32): uint32 = constant_time_select(c, x, y)
+fun select_i64(c: bool, x: int64, y: int64): int64 = constant_time_select(c, x, y)
+fun select_u64(c: bool, x: uint64, y: uint64): uint64 = constant_time_select(c, x, y)
+
+fun swap_i8(c: bool, x: mut int8, y: mut int8) = constant_time_swap(c, x, y)
+fun swap_u8(c: bool, x: mut uint8, y: mut uint8) = constant_time_swap(c, x, y)
+fun swap_i16(c: bool, x: mut int16, y: mut int16) = constant_time_swap(c, x, y)
+fun swap_u16(c: bool, x: mut uint16, y: mut uint16) = constant_time_swap(c, x, y)
+fun swap_i32(c: bool, x: mut int32, y: mut int32) = constant_time_swap(c, x, y)
+fun swap_u32(c: bool, x: mut uint32, y: mut uint32) = constant_time_swap(c, x, y)
+fun swap_i64(c: bool, x: mut int64, y: mut int64) = constant_time_swap(c, x, y)
+fun swap_u64(c: bool, x: mut uint64, y: mut uint64) = constant_time_swap(c, x, y)

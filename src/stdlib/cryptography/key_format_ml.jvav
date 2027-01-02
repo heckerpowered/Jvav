@@ -1,0 +1,156 @@
+#if target.hosted
+namespace std.cryptography
+
+import std.memory
+import std.memory.buffer
+import std.network.wire
+import std.cryptography.primitives
+import std.cryptography.primitives.der
+
+/**
+ * RFC 9881 and RFC 9935 private-key choices. Automatic prefers the retained
+ * generation seed and otherwise exports the validated expanded key. The seed
+ * and both choices throw invalid_key when the key was imported without a seed.
+ */
+enum ml_private_key_format { automatic, seed, expanded, both }
+
+fun __key_ml_kem(algorithm: key_algorithm): ml_kem_algorithm {
+    if (algorithm == key_algorithm.ml_kem_512) return ml_kem_algorithm.ml_kem_512
+    if (algorithm == key_algorithm.ml_kem_768) return ml_kem_algorithm.ml_kem_768
+    if (algorithm == key_algorithm.ml_kem_1024) return ml_kem_algorithm.ml_kem_1024
+    throw crypto_error.invalid_key
+}
+
+fun __key_ml_dsa(algorithm: key_algorithm): ml_dsa_algorithm {
+    if (algorithm == key_algorithm.ml_dsa_44) return ml_dsa_algorithm.ml_dsa_44
+    if (algorithm == key_algorithm.ml_dsa_65) return ml_dsa_algorithm.ml_dsa_65
+    if (algorithm == key_algorithm.ml_dsa_87) return ml_dsa_algorithm.ml_dsa_87
+    throw crypto_error.invalid_key
+}
+
+private fun kem_identifier(algorithm: ml_kem_algorithm): key_algorithm {
+    if (algorithm == ml_kem_algorithm.ml_kem_512) return key_algorithm.ml_kem_512
+    if (algorithm == ml_kem_algorithm.ml_kem_768) return key_algorithm.ml_kem_768
+    if (algorithm == ml_kem_algorithm.ml_kem_1024) return key_algorithm.ml_kem_1024
+    throw crypto_error.invalid_key
+}
+
+private fun dsa_identifier(public_key: view byte[]): key_algorithm {
+    if (public_key.size() == 1312) return key_algorithm.ml_dsa_44
+    if (public_key.size() == 1952) return key_algorithm.ml_dsa_65
+    if (public_key.size() == 2592) return key_algorithm.ml_dsa_87
+    throw crypto_error.invalid_key
+}
+
+struct __ml_key_parts(val seed: span<view byte>, val expanded: span<view byte>)
+
+// The tag selects the CHOICE. Accepting an untagged value based on length alone
+// would conflate legacy private formats and the standardized encoding.
+private fun ml_key_parts(data: span<view byte>, seed_size: usize): __ml_key_parts {
+    var input = wire_reader(data, 0, data.length, true)
+    val item = der_next(input)
+    if (!input.done() || item.content.length == 0) throw crypto_error.invalid_key
+    val body = data.subspan(item.content.start, item.content.length)
+    val empty = data.subspan(0, 0)
+    if (item.tag == 4) return __ml_key_parts(empty, body)
+    if (item.tag == 128 && body.length == seed_size) return __ml_key_parts(body, empty)
+    if (item.tag != 48) throw crypto_error.invalid_key
+    var pair = wire_reader(body, 0, body.length, true)
+    val seed = der_expect(pair, 4)
+    val expanded = der_expect(pair, 4)
+    if (!pair.done() || seed.length != seed_size || expanded.length == 0) throw crypto_error.invalid_key
+    return __ml_key_parts(body.subspan(seed.start, seed.length), body.subspan(expanded.start, expanded.length))
+}
+
+fun __read_ml_kem(key: __key_envelope): ml_kem {
+    val algorithm = try __key_ml_kem(key.algorithm)
+    val parts = try ml_key_parts(key.payload, 64)
+    val pair = parts.seed.length != 0 ? try ml_kem.from_seed(secret_bytes.copy_from(parts.seed), algorithm) : try ml_kem.from_private_key(secret_bytes.copy_from(parts.expanded), algorithm)
+    if (parts.expanded.length != 0 && !constant_time_equal(pair.private_key.bytes, parts.expanded)) throw crypto_error.invalid_key
+    try __require_public_match(key.public_key, pair.public_key.encoded)
+    return pair
+}
+
+fun __read_ml_dsa(key: __key_envelope): ml_dsa {
+    val algorithm = try __key_ml_dsa(key.algorithm)
+    val parts = try ml_key_parts(key.payload, 32)
+    val pair = parts.seed.length != 0 ? try ml_dsa.from_seed(secret_bytes.copy_from(parts.seed), algorithm) : try ml_dsa.from_private_key(secret_bytes.copy_from(parts.expanded), algorithm)
+    if (parts.expanded.length != 0 && !constant_time_equal(pair.private_key.bytes, parts.expanded)) throw crypto_error.invalid_key
+    try __require_public_match(key.public_key, pair.public_key)
+    return pair
+}
+
+private fun ml_write_pkcs8<T>(key: T, algorithm: key_algorithm, format: ml_private_key_format): secret_bytes {
+    if (format == ml_private_key_format.expanded || (format == ml_private_key_format.automatic && !key.has_seed)) {
+        return try __write_nested_private(algorithm, 4, try key.export_raw_private_key())
+    }
+    val seed = try key.export_seed()
+    if (format == ml_private_key_format.seed || format == ml_private_key_format.automatic) return try __write_nested_private(algorithm, 128, seed)
+    if (format != ml_private_key_format.both) throw crypto_error.invalid_key
+    val expanded = key.private_key
+    val length = der_encoding.size(seed.size()) + der_encoding.size(expanded.size())
+    val result = secret_bytes.create(der_encoding.size(length))
+    var out = wire_writer(result.writable, 0, true)
+    der_encoding.header(out, 48, length)
+    der_encoding.write(out, 4, seed.bytes)
+    der_encoding.write(out, 4, expanded.bytes)
+    if (!out.ok || out.pos != result.size()) throw crypto_error.invalid_length
+    return try __write_pkcs8(algorithm, result.bytes)
+}
+
+private fun hybrid_kem_pair(key: hybrid_encryption): ml_kem {
+    val pub = key.public_key
+    if (pub.cipher != aead_algorithm.aes_256_gcm && pub.cipher != aead_algorithm.chacha20_poly1305) throw crypto_error.invalid_key
+    return ml_kem(ml_kem_public_key(pub.kem, pub.encoded), key.private_key)
+}
+
+nodiscard fun ml_kem.export_raw_private_key(): secret_bytes {
+    val checked = try ml_kem.from_private_key(this.private_key, this.public_key.algorithm)
+    if (!checked.public_key.encoded.fixed_time_equals(this.public_key.encoded)) throw crypto_error.invalid_key
+    return checked.private_key
+}
+
+nodiscard fun ml_dsa.export_raw_private_key(): secret_bytes {
+    val checked = try ml_dsa.from_private_key(this.private_key, this.public_key)
+    return checked.private_key
+}
+
+nodiscard fun hybrid_encryption.export_raw_private_key(): secret_bytes = try (try hybrid_kem_pair(this)).export_raw_private_key()
+
+nodiscard fun ml_kem_public_key.export_raw_public_key(): byte[] = (try ml_kem_public_key.from_bytes(this.encoded, this.algorithm)).encoded
+nodiscard fun ml_kem.export_raw_public_key(): byte[] = try this.public_key.export_raw_public_key()
+nodiscard fun ml_dsa_verifier.export_raw_public_key(): byte[] = (try ml_dsa_verifier.from_bytes(this.encoded)).encoded
+nodiscard fun ml_dsa.export_raw_public_key(): byte[] = (try this.verifier()).encoded
+nodiscard fun hybrid_public_key.export_raw_public_key(): byte[] = (try hybrid_public_key.from_bytes(this.encoded, this.kem, this.cipher)).encoded
+nodiscard fun hybrid_encryption.export_raw_public_key(): byte[] = try this.public_key.export_raw_public_key()
+
+nodiscard fun ml_kem_public_key.export_spki(): byte[] = try key_format.export_spki(try kem_identifier(this.algorithm), this.encoded)
+nodiscard fun ml_kem.export_spki(): byte[] = try this.public_key.export_spki()
+nodiscard fun ml_dsa_verifier.export_spki(): byte[] = try key_format.export_spki(try dsa_identifier(this.encoded), this.encoded)
+nodiscard fun ml_dsa.export_spki(): byte[] = try key_format.export_spki(try dsa_identifier(this.public_key), this.public_key)
+nodiscard fun hybrid_public_key.export_spki(): byte[] = try key_format.export_spki(try kem_identifier(this.kem), this.encoded)
+nodiscard fun hybrid_encryption.export_spki(): byte[] = try this.public_key.export_spki()
+
+nodiscard fun ml_kem.export_pkcs8(format: ml_private_key_format = ml_private_key_format.automatic): secret_bytes = try ml_write_pkcs8(this, try kem_identifier(this.public_key.algorithm), format)
+nodiscard fun ml_dsa.export_pkcs8(format: ml_private_key_format = ml_private_key_format.automatic): secret_bytes = try ml_write_pkcs8(this, try dsa_identifier(this.public_key), format)
+nodiscard fun hybrid_encryption.export_pkcs8(format: ml_private_key_format = ml_private_key_format.automatic): secret_bytes = try (try hybrid_kem_pair(this)).export_pkcs8(format)
+
+/** Returns an independent copy of the validated raw SLH-DSA signing key. */
+nodiscard fun slh_dsa.export_raw_private_key(): secret_bytes {
+    val checked = try slh_dsa.from_private_key(this.private_key, this.public_key, this.algorithm)
+    return checked.private_key
+}
+
+nodiscard fun slh_dsa.export_raw_public_key(): byte[] = (try this.verifier()).encoded
+nodiscard fun slh_dsa_verifier.export_raw_public_key(): byte[] = (try slh_dsa_verifier.from_bytes(this.encoded, this.algorithm)).encoded
+
+/** Encodes the exact pure SLH-DSA parameter set and the public bytes as RFC 9909 SubjectPublicKeyInfo. */
+nodiscard fun slh_dsa_verifier.export_spki(): byte[] = try key_format.export_spki(try __slh_key_algorithm(this.algorithm), this.encoded)
+nodiscard fun slh_dsa.export_spki(): byte[] = try key_format.export_spki(try __slh_key_algorithm(this.algorithm), this.public_key)
+
+/** Encodes the complete 4n-byte key in the PrivateKeyInfo OCTET STRING. */
+nodiscard fun slh_dsa.export_pkcs8(): secret_bytes {
+    val raw = try this.export_raw_private_key()
+    return try __write_pkcs8(try __slh_key_algorithm(this.algorithm), raw.bytes)
+}
+#endif

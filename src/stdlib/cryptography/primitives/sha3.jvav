@@ -1,7 +1,9 @@
 [primitive]
 namespace std.cryptography.primitives.sha3
 
+import std.detail.optimization
 import std.memory
+import std.runtime
 
 // FIPS 202. Lanes are indexed by x + 5*y, least significant byte first.
 private val round_constants: uint64[24] = {
@@ -27,8 +29,23 @@ fun keccak_f1600(a: span<uint64>) {
     else portable_permutation(a, constants)
 }
 
+/**
+ * Permutes two independent Keccak-f[1600] states in place. Supply 50 words
+ * with the first state in lanes 0 through 24 and the second in 25 through 49.
+ */
+fun keccak_f1600_x2(states: span<uint64>) {
+    permute_pair(states.subspan(0, 50), span<view uint64>(round_constants))
+}
+
+[native_kernel("sha3.permute_pair")]
+private fun permute_pair(states: span<uint64>, rc: span<view uint64>) {
+    portable_permutation(states.subspan(0, 25), rc)
+    portable_permutation(states.subspan(25, 25), rc)
+}
+
 // With no input, perform one permutation. Otherwise the caller supplies
 // a nonempty sequence of complete blocks at one of the five FIPS 202 rates.
+[native_kernel("sha3.permute")]
 private fun permute(a: span<uint64>, rc: span<view uint64>, data: span<view byte>, rate: usize) {
     if (data.empty()) {
         portable_permutation(a, rc)
@@ -81,45 +98,190 @@ private fun portable_permutation(a: span<uint64>, rc: span<view uint64>) {
     }
 }
 
-private fun sponge<Rate: int>(dst: span<byte>, data: span<view byte>, suffix: byte) {
+// The partial input block lives in the lanes. When an update starts
+// mid-block, finish that block before dispatching the complete ones.
+private fun absorb(a: span<uint64>, rate: usize, position: usize, data: span<view byte>): usize {
+    var pos = position
+    var offset: usize = 0
+    while (offset < data.length) {
+        if (pos == 0 && data.length - offset >= rate) {
+            val n = (data.length - offset) / rate * rate
+            permute(a, span<view uint64>(round_constants), data.subspan(offset, n), rate)
+            offset += n
+            continue
+        }
+        if ((pos & 7) == 0 && data.length - offset >= 8) {
+            var lane: uint64 = 0
+            for (var t: usize = 0; t < 8; t += 1) lane |= data[offset + t] as uint64 << (8 * t)
+            a[pos >> 3] ^= lane
+            pos += 8
+            offset += 8
+        } else {
+            a[pos >> 3] ^= data[offset] as uint64 << ((pos & 7) * 8)
+            pos += 1
+            offset += 1
+        }
+        if (pos == rate) {
+            keccak_f1600(a)
+            pos = 0
+        }
+    }
+    return pos
+}
+
+private fun pad(a: span<uint64>, rate: usize, pos: usize, suffix: byte) {
+    a[pos >> 3] ^= suffix as uint64 << ((pos & 7) * 8)
+    a[(rate >> 3) - 1] ^= 1 as uint64 << 63
+}
+
+// Position equal to the rate defers the next permutation until a byte
+// is requested. This also handles the initial permutation after padding.
+private fun squeeze(a: span<uint64>, rate: usize, position: usize, dst: span<byte>): usize {
+    var pos = position
+    var written: usize = 0
+    while (written < dst.length) {
+        if (pos == rate) {
+            keccak_f1600(a)
+            pos = 0
+        }
+        if ((pos & 7) == 0 && dst.length - written >= 8) {
+            val lane = a[pos >> 3]
+            for (var t: usize = 0; t < 8; t += 1) dst[written + t] = (lane >> (8 * t)) as byte
+            pos += 8
+            written += 8
+        } else {
+            dst[written] = (a[pos >> 3] >> ((pos & 7) * 8)) as byte
+            pos += 1
+            written += 1
+        }
+    }
+    return pos
+}
+
+private fun clear_lanes(a: span<uint64>) {
+    for (var i: usize = 0; i < a.length; i += 1) {
+        unsafe {
+            val word = &a[i] as volatile uint64*
+            *word = 0
+        }
+    }
+}
+
+/** Accumulates a SHA-3 digest. Copy the state to continue with different suffixes. */
+struct sha3_state {
+    private var lanes: uint64[25] = {}
+    private var position: usize = 0
+    /** Gets the output size of the selected digest in bytes. */
+    val digest_size: usize
+
+    friend(sha3_224_init, sha3_256_init, sha3_384_init, sha3_512_init) private sha3_state(size: usize) {
+        this.digest_size = size
+    }
+
+    /** Appends bytes to the current message. */
+    mut fun update(data: span<view byte>) {
+        this.position = absorb(span<uint64>(this.lanes), 200 - 2 * this.digest_size, this.position, data)
+    }
+
+    /** Writes the current digest to the first digest_size bytes without consuming the message. */
+    view fun digest(dst: span<byte>) {
+        val output = dst.subspan(0, this.digest_size)
+        val rate = 200 - 2 * this.digest_size
+        var copy = this
+        val a = span<uint64>(copy.lanes)
+        pad(a, rate, this.position, 6)
+        discard squeeze(a, rate, rate, output)
+        copy.clear()
+    }
+
+    /** Wipes all lanes and starts an empty message with the same algorithm. */
+    mut fun clear() {
+        clear_lanes(span<uint64>(this.lanes))
+        this.position = 0
+    }
+}
+
+/** Reads consecutive bytes from a snapshot of a SHAKE transcript. Copies have independent cursors. */
+struct shake_output {
+    private var lanes: uint64[25] = {}
+    private var rate: usize
+    private var position: usize
+
+    friend(shake_state) private shake_output(lanes: view uint64[25], rate: usize, pos: usize) {
+        this.rate = rate
+        this.position = rate
+        for (var i: usize = 0; i < 25; i += 1) this.lanes[i] = lanes[i]
+        pad(span<uint64>(this.lanes), rate, pos, 31)
+    }
+
+    /** Fills dst and advances by its length in bytes. Reading after clear traps. */
+    mut fun read(dst: span<byte>) {
+        if (this.rate == 0) fastfail()
+        this.position = squeeze(span<uint64>(this.lanes), this.rate, this.position, dst)
+    }
+
+    /** Wipes the output state. Discard this cursor after clearing it. */
+    mut fun clear() {
+        clear_lanes(span<uint64>(this.lanes))
+        this.rate = 0
+        this.position = 0
+    }
+}
+
+/** Accumulates a SHAKE message. Start a reader to consume an arbitrary number of output bytes. */
+struct shake_state {
+    private var lanes: uint64[25] = {}
+    private var position: usize = 0
+    private val rate: usize
+
+    friend(shake128_init, shake256_init) private shake_state(rate: usize) {
+        this.rate = rate
+    }
+
+    /** Appends bytes to the current message. Existing output cursors are independent. */
+    mut fun update(data: span<view byte>) {
+        this.position = absorb(span<uint64>(this.lanes), this.rate, this.position, data)
+    }
+
+    /** Returns a cursor at the first output byte without consuming this message. */
+    nodiscard view fun reader(): shake_output = shake_output(this.lanes, this.rate, this.position)
+
+    /** Fills dst with the prefix of the current output without consuming the message. */
+    view fun digest(dst: span<byte>) {
+        var output = this.reader()
+        output.read(dst)
+        output.clear()
+    }
+
+    /** Wipes all lanes and starts an empty message with the same algorithm. */
+    mut fun clear() {
+        clear_lanes(span<uint64>(this.lanes))
+        this.position = 0
+    }
+}
+
+/** Starts a SHA3-224 message for a 28-byte digest. */
+fun sha3_224_init(): sha3_state = sha3_state(28)
+/** Starts a SHA3-256 message for a 32-byte digest. */
+fun sha3_256_init(): sha3_state = sha3_state(32)
+/** Starts a SHA3-384 message for a 48-byte digest. */
+fun sha3_384_init(): sha3_state = sha3_state(48)
+/** Starts a SHA3-512 message for a 64-byte digest. */
+fun sha3_512_init(): sha3_state = sha3_state(64)
+
+/** Starts a SHAKE128 message for variable-length output. */
+fun shake128_init(): shake_state = shake_state(168)
+/** Starts a SHAKE256 message for variable-length output. */
+fun shake256_init(): shake_state = shake_state(136)
+
+private fun sponge<val Rate: int>(dst: span<byte>, data: span<view byte>, suffix: byte) {
     val rate = Rate as usize
     var lanes: uint64[25] = {}
     val a = span<uint64>(lanes)
-    val offset = data.length - data.length % rate
-    if (offset != 0) permute(a, span<view uint64>(round_constants), data.subspan(0, offset), rate)
-    var pos: usize = 0
-    while (data.length - offset - pos >= 8) {
-        var lane: uint64 = 0
-        for (var t: usize = 0; t < 8; t += 1) lane |= data[offset + pos + t] as uint64 << (8 * t)
-        a[pos >> 3] ^= lane
-        pos += 8
-    }
-    while (pos < data.length - offset) {
-        a[pos >> 3] ^= data[offset + pos] as uint64 << ((pos & 7) * 8)
-        pos += 1
-    }
-    a[pos >> 3] ^= suffix as uint64 << ((pos & 7) * 8)
-    a[(rate >> 3) - 1] ^= 1 as uint64 << 63
-
-    // Every rate is a whole number of lanes. Only the end of
-    // the requested output can require a partial lane.
-    var written: usize = 0
-    while (written < dst.length) {
-        keccak_f1600(a)
-        var n = dst.length - written
-        if (n > rate) n = rate
-        pos = 0
-        while (n - pos >= 8) {
-            val lane = a[pos >> 3]
-            for (var t: usize = 0; t < 8; t += 1) dst[written + pos + t] = (lane >> (8 * t)) as byte
-            pos += 8
-        }
-        while (pos < n) {
-            dst[written + pos] = (a[pos >> 3] >> ((pos & 7) * 8)) as byte
-            pos += 1
-        }
-        written += n
-    }
+    val pos = absorb(a, rate, 0, data)
+    pad(a, rate, pos, suffix)
+    discard squeeze(a, rate, rate, dst)
+    clear_lanes(a)
 }
 
 // Fixed digests write the indicated prefix. SHAKE fills the entire destination.

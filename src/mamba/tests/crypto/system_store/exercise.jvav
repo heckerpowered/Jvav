@@ -1,0 +1,89 @@
+// verify_system_store.py substitutes isolated provider namespaces and
+// entry points here. Never link this fixture to a system credential store.
+import std.cryptography
+import fixture.system_store
+
+private fun save(env: void*, context: void*, service: string, name: string, value: secret_bytes) {
+    unsafe { try system_store.save(service, name, value) }
+}
+
+private fun load(env: void*, context: void*, service: string, name: string): secret_bytes? {
+    unsafe { return try system_store.load(service, name) }
+}
+
+private fun remove(env: void*, context: void*, service: string, name: string): bool {
+    unsafe { return try system_store.remove(service, name) }
+}
+
+private fun invalid_inputs(env: void*, context: void*): int {
+    try {
+        discard load(env, context, "", "key")
+        return 101
+    } catch (store_error.invalid_name) {}
+    try {
+        discard remove(env, context, "org.example", "bad\0name")
+        return 102
+    } catch (store_error.invalid_name) {}
+    try {
+        save(env, context, "org.example", "key", secret_bytes.create(65537))
+        return 103
+    } catch (store_error.invalid_length) {}
+    val cleared = secret_bytes.create(3)
+    val alias = cleared
+    alias.clear()
+    try {
+        save(env, context, "org.example", "key", cleared)
+        return 104
+    } catch (store_error.cleared_secret) {}
+    return 0
+}
+
+fun run_store_fixture(env: void*, receiver: void*, context: void*, operation: int): int {
+    val service = "org.example"
+    val name = "Key-🌏"
+    try {
+        if (operation == 0) return invalid_inputs(env, context)
+        val binary = secret_bytes.from_hex("00ff80810022")
+        if (operation == 1) {
+            if (load(env, context, service, name) != null) return 1
+            if (remove(env, context, service, name)) return 2
+            save(env, context, service, name, binary)
+            if (binary.to_hex() != "00ff80810022") return 3
+            val copy = load(env, context, service, name) ?: return 4
+            if (!copy.fixed_time_equals(binary)) return 5
+            copy.clear()
+            if (load(env, context, service, "key-🌏") != null) return 6
+            if (load(env, context, "org.exampleK", "ey-🌏") != null) return 7
+            if (remove(env, context, "org.exampleK", "ey-🌏")) return 8
+            val unchanged = load(env, context, service, name) ?: return 9
+            if (!unchanged.fixed_time_equals(binary)) return 10
+            save(env, context, service, name, secret_bytes.create(0))
+            val empty = load(env, context, service, name) ?: return 11
+            if (empty.size() != 0) return 12
+            if (!remove(env, context, service, name)) return 13
+            if (load(env, context, service, name) != null) return 14
+            save(env, context, service, name, binary)
+        } else if (operation == 2) {
+            val copy = load(env, context, service, name) ?: return 15
+            if (!copy.fixed_time_equals(binary)) return 16
+        } else if (operation == 3) {
+            save(env, context, service, name, secret_bytes.from_hex("abcd"))
+        } else if (operation == 4) {
+            if (!remove(env, context, service, name)) return 17
+        } else if (operation == 5) {
+            val largest = secret_bytes.create(65536)
+            largest.writable[0] = 0x88
+            largest.writable[65535] = 0xfe
+            save(env, context, service, name, largest)
+            val actual = load(env, context, service, name) ?: return 18
+            if (!actual.fixed_time_equals(largest)) return 19
+        } else return 20
+    } catch (store_error.unavailable) { return -1 }
+      catch (store_error.locked) { return -2 }
+      catch (store_error.invalid_data) { return -3 }
+      catch (store_error.read_failed) { return -4 }
+      catch (store_error.write_failed) { return -5 }
+      catch (store_error.remove_failed) { return -6 }
+      catch { return -99 }
+    return 0
+}

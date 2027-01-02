@@ -1,0 +1,452 @@
+#if target.hosted
+namespace std.cryptography
+
+import std.memory
+import std.memory.buffer
+import std.cryptography.primitives
+import std.cryptography.primitives.aes_gcm
+import std.cryptography.primitives.chacha20_poly1305
+import std.cryptography.primitives.hkdf
+import std.cryptography.primitives.hmac
+import std.cryptography.primitives.sha3
+
+/** Select the recipient key format out of band. X-Wing supports only Base and PSK modes. */
+enum hpke_kem {
+    x25519,
+    x_wing,
+    p256,
+    p384,
+    p521
+}
+
+/** RFC 9180 key schedule KDF. Each DHKEM uses its own internal KDF independently. */
+enum hpke_kdf {
+    hkdf_sha256,
+    hkdf_sha384,
+    hkdf_sha512
+}
+
+/** RFC 9180 AEAD identifiers. The export-only choice disables seal and open. */
+enum hpke_aead {
+    aes_128_gcm,
+    aes_256_gcm,
+    chacha20_poly1305,
+    export_only
+}
+
+/** Supply at least 32 bytes of entropy and a nonempty identifier agreed by both parties. */
+class hpke_psk(val key: secret_bytes, val id: byte[])
+
+/**
+ * Supply the same suite, application context and optional PSK to both endpoints.
+ * Adding a PSK selects PSK or AuthPSK mode. Reserve aad for per-message data.
+ */
+class hpke_options(val info: byte[] = byte[](0), val aead: hpke_aead = hpke_aead.aes_128_gcm, val kdf: hpke_kdf = hpke_kdf.hkdf_sha256, val psk: hpke_psk? = null)
+
+/** RFC 9180 single-shot outputs. The application transports these two fields separately. */
+class hpke_message(val enc: byte[], val ciphertext: byte[])
+
+// RFC 9180 §§4.1 and 5.1. KEM operations use a different suite identifier from the key schedule.
+struct __hpke_dhkem(val id: byte, val kdf: hpke_kdf, val private_size: usize, val curve: named_curve?) {
+    view fun public_size(): usize = this.curve == null ? 32 : 1 + 2 * this.private_size
+
+    view fun suite_id(): byte[] {
+        val suite = byte[](5)
+        suite.put(0, "KEM".as_bytes())
+        suite[4] = this.id
+        return suite
+    }
+}
+
+private fun dhkem_parameters(kem: hpke_kem): __hpke_dhkem {
+    if (kem == hpke_kem.x25519) return __hpke_dhkem(0x20, hpke_kdf.hkdf_sha256, 32, null)
+    if (kem == hpke_kem.p256) return __hpke_dhkem(0x10, hpke_kdf.hkdf_sha256, 32, named_curve.p256)
+    if (kem == hpke_kem.p384) return __hpke_dhkem(0x11, hpke_kdf.hkdf_sha384, 48, named_curve.p384)
+    if (kem == hpke_kem.p521) return __hpke_dhkem(0x12, hpke_kdf.hkdf_sha512, 66, named_curve.p521)
+    throw crypto_error.invalid_argument
+}
+
+private fun hpke_suite_id(kem: hpke_kem, kdf: hpke_kdf, aead: hpke_aead): byte[] {
+    val suite = byte[](10)
+    suite.put(0, "HPKE".as_bytes())
+    if (kem == hpke_kem.x_wing) {
+        suite[4] = 0x64
+        suite[5] = 0x7a
+    } else {
+        val params = try dhkem_parameters(kem)
+        suite[5] = params.id
+    }
+    if (kdf == hpke_kdf.hkdf_sha256) suite[7] = 1
+    else if (kdf == hpke_kdf.hkdf_sha384) suite[7] = 2
+    else if (kdf == hpke_kdf.hkdf_sha512) suite[7] = 3
+    else throw crypto_error.invalid_argument
+    if (aead == hpke_aead.aes_128_gcm) suite[9] = 1
+    else if (aead == hpke_aead.aes_256_gcm) suite[9] = 2
+    else if (aead == hpke_aead.chacha20_poly1305) suite[9] = 3
+    else if (aead == hpke_aead.export_only) {
+        suite[8] = 255
+        suite[9] = 255
+    } else throw crypto_error.invalid_argument
+    return suite
+}
+
+// Stream the labeled IKM directly into HMAC. In Auth modes the second DH output
+// follows the first without a delimiter or an extra copy of either secret.
+private fun hpke_labeled_mac<T>(mac: mut hmac_state<T>, suite: byte[], label: string_view, ikm: span<view byte>, suffix: span<view byte>, dst: span<byte>) {
+    mac.update("HPKE-v1".as_bytes())
+    mac.update(suite.bytes)
+    mac.update(label.as_bytes())
+    mac.update(ikm)
+    mac.update(suffix)
+    mac.digest(dst)
+    mac.clear()
+}
+
+private fun hpke_extract(suite: byte[], salt: span<view byte>, label: string_view, ikm: span<view byte>, kdf: hpke_kdf = hpke_kdf.hkdf_sha256, suffix: span<view byte> = "".as_bytes()): secret_bytes {
+    if (kdf == hpke_kdf.hkdf_sha256) {
+        val result = secret_bytes.create(32)
+        var mac = hmac_sha256_init(salt)
+        hpke_labeled_mac<uint32>(mac, suite, label, ikm, suffix, result.writable)
+        return result
+    }
+    val size: usize = kdf == hpke_kdf.hkdf_sha384 ? 48 : 64
+    val result = secret_bytes.create(size)
+    var mac = kdf == hpke_kdf.hkdf_sha384 ? hmac_sha384_init(salt) : hmac_sha512_init(salt)
+    hpke_labeled_mac<uint64>(mac, suite, label, ikm, suffix, result.writable)
+    return result
+}
+
+private fun hpke_expand(suite: byte[], prk: secret_bytes, label: string_view, context: span<view byte>, length: usize): secret_bytes {
+    val prefix = 9 + suite.size() + label.size()
+    if (length > 255 * prk.size() || context.length > 0x7fffffff - prefix) throw crypto_error.invalid_length
+    val info = byte[](prefix + context.length)
+    info.writable[0] = (length >> 8) as byte
+    info.writable[1] = length as byte
+    info.put(2, "HPKE-v1".as_bytes())
+    info.put(9, suite.bytes)
+    info.put(9 + suite.size(), label.as_bytes())
+    info.put(prefix, context)
+    val result = secret_bytes.create(length)
+    var ok = false
+    if (prk.size() == 32) ok = hkdf_expand_sha256(result.writable, prk.bytes, info.bytes)
+    else if (prk.size() == 48) ok = hkdf_expand_sha384(result.writable, prk.bytes, info.bytes)
+    else ok = hkdf_expand_sha512(result.writable, prk.bytes, info.bytes)
+    if (!ok) throw crypto_error.invalid_length
+    return result
+}
+
+private fun dhkem_context(kem: hpke_kem, options: hpke_options, dh: secret_bytes, enc: view byte[], recipient: view byte[], auth_dh: span<view byte> = "".as_bytes(), sender: span<view byte> = "".as_bytes()): __hpke_context {
+    val params = try dhkem_parameters(kem)
+    val suite = params.suite_id()
+    val prk = hpke_extract(suite, "".as_bytes(), "eae_prk", dh.bytes, params.kdf, auth_dh)
+    val context = byte[](enc.size() + recipient.size() + sender.length)
+    context.put(0, enc.bytes)
+    context.put(enc.size(), recipient.bytes)
+    context.put(enc.size() + recipient.size(), sender)
+    val shared = try hpke_expand(suite, prk, "shared_secret", context.bytes, prk.size())
+    return try hpke_schedule(kem, shared, options, sender.length != 0)
+}
+
+class __hpke_context(private val suite: byte[], private val aead: hpke_aead, private val key: secret_bytes, private val base_nonce: secret_bytes, private val exporter_secret: secret_bytes) {
+    private mut var gate = __crypto_gate()
+    // Class aliases must share this sequence. Keep it in network order at the full nonce width.
+    private val sequence = byte[](12)
+
+    private fun compute_nonce(dst: span<byte>) {
+        val seq = this.sequence.bytes
+        var full: byte = 255
+        for (var i: usize = 0; i < 12; i += 1) full &= seq[i]
+        if (full == 255) throw crypto_error.invalid_length
+        for (var i: usize = 0; i < 12; i += 1) dst[i] = this.base_nonce.bytes[i] ^ seq[i]
+    }
+
+    private fun advance() {
+        val seq = this.sequence.writable
+        for (var i: usize = 12; i > 0; i -= 1) {
+            if (seq[i - 1] < 255) {
+                seq[i - 1] += 1
+                return
+            }
+            seq[i - 1] = 0
+        }
+    }
+
+    // Keep nonce selection, AEAD and the successful increment in the same critical section.
+    fun process(dst: span<byte>, input: span<view byte>, aad: span<view byte>, opening: bool) {
+        val guard = this.gate.try_lock() ?: throw crypto_error.invalid_argument
+        if (this.key.was_cleared) throw crypto_error.invalid_key
+        if (this.aead == hpke_aead.export_only) throw crypto_error.invalid_argument
+        var nonce: byte[12] = {}
+        try this.compute_nonce(span<byte>(nonce))
+        val iv = span<view byte>(nonce)
+        var ok = false
+        if (this.aead == hpke_aead.chacha20_poly1305) {
+            if (opening) ok = chacha20_poly1305_open(dst, this.key.bytes, iv, aad, input)
+            else ok = chacha20_poly1305_seal(dst, this.key.bytes, iv, aad, input)
+        } else {
+            if (opening) ok = aes_gcm_open(dst, this.key.bytes, iv, aad, input)
+            else ok = aes_gcm_seal(dst, this.key.bytes, iv, aad, input)
+        }
+        secure_zero(span<byte>(nonce))
+        if (!ok && opening) throw crypto_error.authentication_failed
+        if (!ok) throw crypto_error.invalid_length
+        this.advance()
+    }
+
+    fun export_secret(context: view byte[], length: usize): secret_bytes {
+        val guard = this.gate.try_lock() ?: throw crypto_error.invalid_argument
+        if (this.exporter_secret.was_cleared) throw crypto_error.invalid_key
+        return try hpke_expand(this.suite, this.exporter_secret, "sec", context.bytes, length)
+    }
+
+    fun clear() {
+        val guard = this.gate.try_lock() ?: throw crypto_error.invalid_argument
+        this.key.clear()
+        this.base_nonce.clear()
+        this.exporter_secret.clear()
+    }
+}
+
+private fun hpke_schedule(kem: hpke_kem, shared: secret_bytes, options: hpke_options, auth: bool): __hpke_context {
+    val mode: byte = auth ? 2 : 0
+    val psk = options.psk
+    if (psk == null) return try hpke_keys(kem, shared, options, mode, "".as_bytes(), "".as_bytes())
+    if (psk!!.key.was_cleared || psk!!.key.size() < 32 || psk!!.id.size() == 0) throw crypto_error.invalid_key
+    if (options.kdf == hpke_kdf.hkdf_sha256 && psk!!.key.size() as uint64 > (1 as uint64 << 61) - 88) throw crypto_error.invalid_length
+    return try hpke_keys(kem, shared, options, mode + 1, psk!!.key.bytes, psk!!.id.bytes)
+}
+
+private fun hpke_keys(kem: hpke_kem, shared: secret_bytes, options: hpke_options, mode: byte, key: span<view byte>, id: span<view byte>): __hpke_context {
+    val aead = options.aead
+    val kdf = options.kdf
+    val suite = try hpke_suite_id(kem, kdf, aead)
+    val id_hash = hpke_extract(suite, "".as_bytes(), "psk_id_hash", id, kdf)
+    val info_hash = hpke_extract(suite, "".as_bytes(), "info_hash", options.info.bytes, kdf)
+    val size = id_hash.size()
+    val context = byte[](1 + 2 * size)
+    context.writable[0] = mode
+    context.put(1, id_hash.bytes)
+    context.put(1 + size, info_hash.bytes)
+    val secret = hpke_extract(suite, shared.bytes, "secret", key, kdf)
+    val exporter = try hpke_expand(suite, secret, "exp", context.bytes, size)
+    if (aead == hpke_aead.export_only) return __hpke_context(suite, aead, secret_bytes.create(0), secret_bytes.create(0), exporter)
+    val key_size: usize = aead == hpke_aead.aes_128_gcm ? 16 : 32
+    val message_key = try hpke_expand(suite, secret, "key", context.bytes, key_size)
+    val base_nonce = try hpke_expand(suite, secret, "base_nonce", context.bytes, 12)
+    return __hpke_context(suite, aead, message_key, base_nonce, exporter)
+}
+
+/** One ordered stream of outgoing HPKE messages. Serialize calls, including through aliases. */
+class hpke_sender {
+    /** Send this encapsulated key once, before the ciphertexts in order. */
+    val enc: byte[]
+    private val state: __hpke_context
+
+    friend(hpke_public_key) private hpke_sender(enc: byte[], state: __hpke_context) {
+        this.enc = enc
+        this.state = state
+    }
+
+    /** Returns ciphertext followed by the 16-byte tag. The nonce is implicit. */
+    nodiscard fun seal<T>(plaintext: T, aad: byte[] = byte[](0)): byte[] {
+        val input = as_byte_span(plaintext)
+        if (input.size() > 0x7fffffff - 16) throw crypto_error.invalid_length
+        val result = byte[](input.size() + 16)
+        try this.state.process(result.writable, input, aad.bytes, false)
+        return result
+    }
+
+    /** Derives up to 255 KDF hash blocks without consuming a message number. Use a distinct context for each purpose. */
+    nodiscard fun export_secret(context: view byte[], length: usize): secret_bytes = try this.state.export_secret(context, length)
+
+    /** Wipes the traffic key, base nonce and exporter for every alias of this context. */
+    fun clear() { try this.state.clear() }
+}
+
+/** One ordered stream of incoming HPKE messages. Serialize calls, including through aliases. */
+class hpke_recipient {
+    private val state: __hpke_context
+
+    friend(hpke) private hpke_recipient(state: __hpke_context) { this.state = state }
+
+    /** A failed tag throws authentication_failed and leaves the current sequence number available for retry. */
+    nodiscard fun open(ciphertext: view byte[], aad: byte[] = byte[](0)): secret_bytes {
+        if (ciphertext.size() < 16) throw crypto_error.invalid_length
+        val result = secret_bytes.create(ciphertext.size() - 16)
+        try this.state.process(result.writable, ciphertext.bytes, aad.bytes, true)
+        return result
+    }
+
+    /** Derives up to 255 KDF hash blocks without consuming a message number. Use the sender's context and length. */
+    nodiscard fun export_secret(context: view byte[], length: usize): secret_bytes = try this.state.export_secret(context, length)
+
+    /** Wipes the traffic key, base nonce and exporter for every alias of this context. */
+    fun clear() { try this.state.clear() }
+}
+
+/** An HPKE recipient's public key. Authenticate both the KEM and the key bytes before use. */
+class hpke_public_key(val encoded: byte[], val kem: hpke_kem = hpke_kem.x25519) {
+    /** Validates and copies a raw public key. The constructor instead shares its input. */
+    nodiscard static fun from_bytes(encoded: view byte[], kem: hpke_kem = hpke_kem.x25519): hpke_public_key {
+        if (kem == hpke_kem.x25519) {
+            if (!x25519.is_valid_public_key(encoded)) throw crypto_error.invalid_key
+        } else if (kem == hpke_kem.x_wing) {
+            if (!x_wing.is_valid_public_key(encoded)) throw crypto_error.invalid_key
+        } else {
+            val params = try dhkem_parameters(kem)
+            if (!ecdh.is_valid_public_key(encoded, params.curve!!)) throw crypto_error.invalid_key
+        }
+        return hpke_public_key(copy_of(encoded.bytes), kem)
+    }
+
+    /** Starts Base or PSK mode with a fresh ephemeral key. Transmit the returned sender's enc once. */
+    nodiscard fun setup_sender(options: hpke_options = hpke_options()): hpke_sender {
+        if (this.kem == hpke_kem.x_wing) {
+            val sent = try x_wing_public_key(this.encoded).encapsulate()
+            return hpke_sender(sent.ciphertext, try hpke_schedule(this.kem, sent.shared_secret, options, false))
+        }
+        val params = try dhkem_parameters(this.kem)
+        if (this.encoded.size() != params.public_size()) throw crypto_error.invalid_key
+        val ephemeral = try hpke.create(this.kem)
+        val dh = try ephemeral.agree(this.encoded)
+        val enc = ephemeral.public_key.encoded
+        return hpke_sender(enc, try dhkem_context(this.kem, options, dh, enc, this.encoded))
+    }
+
+    /** Starts Auth or AuthPSK mode. Use a separate static sender key of the same DHKEM. */
+    nodiscard fun setup_auth_sender(sender: hpke, options: hpke_options = hpke_options()): hpke_sender {
+        if (this.kem == hpke_kem.x_wing || this.kem != sender.public_key.kem) throw crypto_error.invalid_argument
+        val auth_dh = try sender.agree(this.encoded)
+        val ephemeral = try hpke.create(this.kem)
+        val dh = try ephemeral.agree(this.encoded)
+        val enc = ephemeral.public_key.encoded
+        return hpke_sender(enc, try dhkem_context(this.kem, options, dh, enc, this.encoded, auth_dh.bytes, sender.public_key.encoded.bytes))
+    }
+
+    /** Accepts a static X25519 key directly for DHKEM(X25519). */
+    nodiscard fun setup_auth_sender(sender: x25519, options: hpke_options = hpke_options()): hpke_sender {
+        if (this.kem != hpke_kem.x25519) throw crypto_error.invalid_argument
+        return try this.setup_auth_sender(try hpke.from_private_key(sender.private_key), options)
+    }
+
+    /** Encrypts one message in Base or PSK mode. Provide the same options and aad when opening. */
+    nodiscard fun seal<T>(plaintext: T, options: hpke_options = hpke_options(), aad: byte[] = byte[](0)): hpke_message {
+        val context = try this.setup_sender(options)
+        return hpke_message(context.enc, try context.seal(plaintext, aad))
+    }
+
+    /** Encrypts one message in Auth or AuthPSK mode with the sender's static private key. */
+    nodiscard fun seal_auth<Key, T>(sender: Key, plaintext: T, options: hpke_options = hpke_options(), aad: byte[] = byte[](0)): hpke_message {
+        val context = try this.setup_auth_sender(sender, options)
+        return hpke_message(context.enc, try context.seal(plaintext, aad))
+    }
+}
+
+/** HPKE recipient key pair. Keep both fields unchanged and the private key secret. */
+class hpke {
+    val public_key: hpke_public_key
+    val private_key: secret_bytes
+
+    private hpke(public_key: hpke_public_key, private_key: secret_bytes) {
+        this.public_key = public_key
+        this.private_key = private_key
+    }
+
+    private static fun from_owned_key(key: secret_bytes, kem: hpke_kem): hpke {
+        if (kem == hpke_kem.x25519) return hpke(hpke_public_key(try x25519(key).public_key(), kem), key)
+        if (kem == hpke_kem.x_wing) {
+            val public_key = try x_wing(key).public_key()
+            return hpke(hpke_public_key(public_key.encoded, kem), key)
+        }
+        val params = try dhkem_parameters(kem)
+        val pair = try ecdh.from_private_key(key, params.curve!!)
+        return hpke(hpke_public_key(pair.public_key, kem), key)
+    }
+
+    friend(hpke_public_key) private fun agree(peer: view byte[]): secret_bytes {
+        if (this.public_key.kem == hpke_kem.x25519) return try x25519(this.private_key).derive_raw_secret(peer)
+        return try ecdh(this.public_key.encoded, this.private_key).derive_raw_secret(peer)
+    }
+
+    /** Generates a fresh recipient key. Defaults to RFC 9180 DHKEM(X25519, HKDF-SHA256). */
+    nodiscard static fun create(kem: hpke_kem = hpke_kem.x25519): hpke {
+        if (kem == hpke_kem.x25519 || kem == hpke_kem.x_wing) return try from_owned_key(try random_number_generator.get_secret_bytes(32), kem)
+        val params = try dhkem_parameters(kem)
+        val pair = try ecdh.create(params.curve!!)
+        return hpke(hpke_public_key(pair.public_key, kem), pair.private_key)
+    }
+
+    /** Copies the serialized private key and derives its public key. NIST scalars use fixed-width big endian. */
+    nodiscard static fun from_private_key(private_key: secret_bytes, kem: hpke_kem = hpke_kem.x25519): hpke {
+        var size: usize = 32
+        if (kem != hpke_kem.x_wing) {
+            val params = try dhkem_parameters(kem)
+            size = params.private_size
+        }
+        if (private_key.was_cleared || private_key.size() != size) throw crypto_error.invalid_key
+        return try from_owned_key(secret_bytes.copy_from(private_key.bytes), kem)
+    }
+
+    /** Implements DeriveKeyPair. Supply at least the private key width in fresh random bytes dedicated to this KEM. */
+    nodiscard static fun derive_key_pair(ikm: secret_bytes, kem: hpke_kem = hpke_kem.x25519): hpke {
+        if (ikm.was_cleared || ikm.size() < 32) throw crypto_error.invalid_key
+        if (kem == hpke_kem.x_wing) {
+            val seed = secret_bytes.create(32)
+            sha3.shake256(seed.writable, ikm.bytes)
+            return try from_owned_key(seed, kem)
+        }
+        val params = try dhkem_parameters(kem)
+        if (ikm.size() < params.private_size) throw crypto_error.invalid_key
+        if (params.kdf == hpke_kdf.hkdf_sha256 && ikm.size() as uint64 > (1 as uint64 << 61) - 84) throw crypto_error.invalid_length
+        val suite = params.suite_id()
+        val prk = hpke_extract(suite, "".as_bytes(), "dkp_prk", ikm.bytes, params.kdf)
+        if (kem == hpke_kem.x25519) return try from_owned_key(try hpke_expand(suite, prk, "sk", "".as_bytes(), 32), kem)
+        // RFC 9180 §7.1.3. The ECDH import checks 1 <= candidate < order.
+        var counter: byte[1] = {}
+        for (var i = 0; i < 256; i += 1) {
+            counter[0] = i as byte
+            val candidate = try hpke_expand(suite, prk, "candidate", span<view byte>(counter), params.private_size)
+            if (kem == hpke_kem.p521) candidate.writable[0] &= 1
+            try { return from_owned_key(candidate, kem) }
+            catch (crypto_error.invalid_key) {}
+        }
+        throw crypto_error.invalid_key
+    }
+
+    /** Starts Base or PSK mode for the received encapsulation. Verify each message with open. */
+    nodiscard fun setup_recipient(enc: view byte[], options: hpke_options = hpke_options()): hpke_recipient {
+        val kem = this.public_key.kem
+        if (kem == hpke_kem.x_wing) {
+            val shared = try x_wing(this.private_key).decapsulate(enc)
+            return hpke_recipient(try hpke_schedule(kem, shared, options, false))
+        }
+        if (enc.size() != this.public_key.encoded.size()) throw crypto_error.invalid_length
+        val dh = try this.agree(enc)
+        return hpke_recipient(try dhkem_context(kem, options, dh, enc, this.public_key.encoded))
+    }
+
+    /** Starts Auth or AuthPSK mode. Obtain the expected sender public key through a trusted channel. */
+    nodiscard fun setup_auth_recipient(enc: view byte[], sender_public_key: view byte[], options: hpke_options = hpke_options()): hpke_recipient {
+        if (this.public_key.kem == hpke_kem.x_wing) throw crypto_error.invalid_argument
+        if (enc.size() != this.public_key.encoded.size()) throw crypto_error.invalid_length
+        val dh = try this.agree(enc)
+        val auth_dh = try this.agree(sender_public_key)
+        return hpke_recipient(try dhkem_context(this.public_key.kem, options, dh, enc, this.public_key.encoded, auth_dh.bytes, sender_public_key.bytes))
+    }
+
+    /** Opens one Base or PSK message. A failed tag throws authentication_failed. */
+    nodiscard fun open(message: hpke_message, options: hpke_options = hpke_options(), aad: byte[] = byte[](0)): secret_bytes {
+        val context = try this.setup_recipient(message.enc, options)
+        return try context.open(message.ciphertext, aad)
+    }
+
+    /** Opens one Auth or AuthPSK message from the expected sender. */
+    nodiscard fun open_auth(sender_public_key: view byte[], message: hpke_message, options: hpke_options = hpke_options(), aad: byte[] = byte[](0)): secret_bytes {
+        val context = try this.setup_auth_recipient(message.enc, sender_public_key, options)
+        return try context.open(message.ciphertext, aad)
+    }
+
+    /** Disables future recipient setup. Previously created contexts own separate traffic keys. */
+    fun clear() { this.private_key.clear() }
+}
+#endif

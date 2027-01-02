@@ -1,9 +1,11 @@
-// jvav:target hosted
+#if target.hosted
 namespace std.cryptography
 
 import std.memory.buffer
 import std.cryptography.primitives.random
 import std.memory
+import std.math.random.system
+import std.text.encoding
 
 /** Supplies fresh bytes from the operating system. */
 class random_number_generator {
@@ -28,3 +30,29 @@ class random_number_generator {
         if (!secure_random(destination)) throw crypto_error.random_failed
     }
 }
+
+/** Fresh operating system randomness. Source failures throw crypto_error.random_failed. */
+class secure_random {
+    /** Returns exactly length bytes. Use random_number_generator.get_secret_bytes for key material. */
+    nodiscard static fun bytes(length: usize): byte[] = try random_number_generator.get_bytes(length)
+
+    /** Uniform in [0, max_exclusive). */
+    nodiscard static fun next_int(max_exclusive: int): int = try next_int(0, max_exclusive)
+
+    /** Uniform in [min_inclusive, max_exclusive). An empty range throws invalid_argument. */
+    nodiscard static fun next_int(min_inclusive: int, max_exclusive: int): int {
+        if (min_inclusive >= max_exclusive) throw crypto_error.invalid_argument
+        var source = system_random()
+        try {
+            return source.next_int(min_inclusive, max_exclusive)
+        } catch (random_error.unavailable) { throw crypto_error.random_failed }
+    }
+
+    /** Encodes length random bytes as unpadded Base64url. The returned string is not wiped. */
+    nodiscard static fun token(length: usize = 32): string {
+        if (length > (0x7fffffff as usize) / 4 * 3) throw crypto_error.invalid_length
+        val random = try random_number_generator.get_secret_bytes(length)
+        return base64url.encode(random.bytes)
+    }
+}
+#endif

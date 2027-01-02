@@ -1,4 +1,4 @@
-// jvav:target windows
+#if target.windows
 [primitive]
 namespace std.cryptography.primitives.random.device
 
@@ -28,3 +28,4 @@ unsafe fun random_range(dst: byte*, length: usize): bool {
     return true
 }
 
+#endif

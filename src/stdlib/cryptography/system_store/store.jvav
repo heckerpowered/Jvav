@@ -1,0 +1,41 @@
+#if target.desktop || target.mobile
+namespace std.cryptography.system_store
+
+import std.cryptography
+
+/** Absence is reported by load and remove. An inaccessible store is an error. */
+enum store_error {
+    invalid_name,
+    invalid_length,
+    cleared_secret,
+    unavailable,
+    locked,
+    invalid_data,
+    read_failed,
+    write_failed,
+    remove_failed
+}
+
+/** Upper bound in bytes. Individual providers can impose smaller limits. */
+constexpr val max_secret_bytes: usize = 65536
+
+private fun check_name(text: string_view) {
+    if (text.empty()) throw store_error.invalid_name
+    for (var i: usize = 0; i < text.size(); i += 1) {
+        if (text[i] == 0) throw store_error.invalid_name
+    }
+}
+
+// The separator is forbidden in both components. Lowercase hex keeps the
+// lookup byte-exact even in stores with case-insensitive or normalized names.
+fun __store_entry_id(service: string_view, name: string_view): string {
+    try check_name(service)
+    try check_name(name)
+    var hash = sha256.create()
+    hash.append_data(service.as_bytes())
+    hash.append_data("\0")
+    hash.append_data(name.as_bytes())
+    return "org.jvav.system_store.v1." + hash.get_hash_and_reset().to_hex()
+}
+
+#endif

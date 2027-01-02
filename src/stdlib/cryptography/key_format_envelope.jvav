@@ -1,0 +1,237 @@
+#if target.hosted
+namespace std.cryptography
+
+import std.memory
+import std.memory.buffer
+import std.network.wire
+import std.cryptography.primitives.der
+
+/** Algorithm and parameter set recorded in SubjectPublicKeyInfo and PrivateKeyInfo. */
+enum key_algorithm {
+    ed25519, x25519,
+    p256, p384, p521,
+    rsa,
+    ml_kem_512, ml_kem_768, ml_kem_1024,
+    ml_dsa_44, ml_dsa_65, ml_dsa_87,
+    sm2,
+    slh_dsa_sha2_128s, slh_dsa_sha2_128f, slh_dsa_sha2_192s,
+    slh_dsa_sha2_192f, slh_dsa_sha2_256s, slh_dsa_sha2_256f,
+    slh_dsa_shake_128s, slh_dsa_shake_128f, slh_dsa_shake_192s,
+    slh_dsa_shake_192f, slh_dsa_shake_256s, slh_dsa_shake_256f
+}
+
+// Complete DER AlgorithmIdentifier values, including required or absent parameters.
+// The EC identifier is id-ecPublicKey with a named curve, shared by ECDH and ECDSA.
+private val key_ed25519: byte[7] = {48, 5, 6, 3, 43, 101, 112}
+private val key_x25519: byte[7] = {48, 5, 6, 3, 43, 101, 110}
+private val key_p256: byte[21] = {48, 19, 6, 7, 42, 134, 72, 206, 61, 2, 1, 6, 8, 42, 134, 72, 206, 61, 3, 1, 7}
+private val key_p384: byte[18] = {48, 16, 6, 7, 42, 134, 72, 206, 61, 2, 1, 6, 5, 43, 129, 4, 0, 34}
+private val key_p521: byte[18] = {48, 16, 6, 7, 42, 134, 72, 206, 61, 2, 1, 6, 5, 43, 129, 4, 0, 35}
+// id-ecPublicKey with curveSM2 (1.2.156.10197.1.301).
+private val key_sm2: byte[21] = {48, 19, 6, 7, 42, 134, 72, 206, 61, 2, 1, 6, 8, 42, 129, 28, 207, 85, 1, 130, 45}
+private val key_rsa: byte[15] = {48, 13, 6, 9, 42, 134, 72, 134, 247, 13, 1, 1, 1, 5, 0}
+private val key_ml_kem_512: byte[13] = {48, 11, 6, 9, 96, 134, 72, 1, 101, 3, 4, 4, 1}
+private val key_ml_kem_768: byte[13] = {48, 11, 6, 9, 96, 134, 72, 1, 101, 3, 4, 4, 2}
+private val key_ml_kem_1024: byte[13] = {48, 11, 6, 9, 96, 134, 72, 1, 101, 3, 4, 4, 3}
+private val key_ml_dsa_44: byte[13] = {48, 11, 6, 9, 96, 134, 72, 1, 101, 3, 4, 3, 17}
+private val key_ml_dsa_65: byte[13] = {48, 11, 6, 9, 96, 134, 72, 1, 101, 3, 4, 3, 18}
+private val key_ml_dsa_87: byte[13] = {48, 11, 6, 9, 96, 134, 72, 1, 101, 3, 4, 3, 19}
+
+// RFC 9909. Parameters are absent. The parameter set cannot be
+// reconstructed from a key's length, so keep it attached to the key.
+struct __slh_identifier(val algorithm: key_algorithm, val profile: slh_dsa_algorithm, val encoded: byte[13])
+
+private val slh_identifiers: __slh_identifier[12] = {
+    __slh_identifier(key_algorithm.slh_dsa_sha2_128s, slh_dsa_algorithm.sha2_128s, {48, 11, 6, 9, 96, 134, 72, 1, 101, 3, 4, 3, 20}),
+    __slh_identifier(key_algorithm.slh_dsa_sha2_128f, slh_dsa_algorithm.sha2_128f, {48, 11, 6, 9, 96, 134, 72, 1, 101, 3, 4, 3, 21}),
+    __slh_identifier(key_algorithm.slh_dsa_sha2_192s, slh_dsa_algorithm.sha2_192s, {48, 11, 6, 9, 96, 134, 72, 1, 101, 3, 4, 3, 22}),
+    __slh_identifier(key_algorithm.slh_dsa_sha2_192f, slh_dsa_algorithm.sha2_192f, {48, 11, 6, 9, 96, 134, 72, 1, 101, 3, 4, 3, 23}),
+    __slh_identifier(key_algorithm.slh_dsa_sha2_256s, slh_dsa_algorithm.sha2_256s, {48, 11, 6, 9, 96, 134, 72, 1, 101, 3, 4, 3, 24}),
+    __slh_identifier(key_algorithm.slh_dsa_sha2_256f, slh_dsa_algorithm.sha2_256f, {48, 11, 6, 9, 96, 134, 72, 1, 101, 3, 4, 3, 25}),
+    __slh_identifier(key_algorithm.slh_dsa_shake_128s, slh_dsa_algorithm.shake_128s, {48, 11, 6, 9, 96, 134, 72, 1, 101, 3, 4, 3, 26}),
+    __slh_identifier(key_algorithm.slh_dsa_shake_128f, slh_dsa_algorithm.shake_128f, {48, 11, 6, 9, 96, 134, 72, 1, 101, 3, 4, 3, 27}),
+    __slh_identifier(key_algorithm.slh_dsa_shake_192s, slh_dsa_algorithm.shake_192s, {48, 11, 6, 9, 96, 134, 72, 1, 101, 3, 4, 3, 28}),
+    __slh_identifier(key_algorithm.slh_dsa_shake_192f, slh_dsa_algorithm.shake_192f, {48, 11, 6, 9, 96, 134, 72, 1, 101, 3, 4, 3, 29}),
+    __slh_identifier(key_algorithm.slh_dsa_shake_256s, slh_dsa_algorithm.shake_256s, {48, 11, 6, 9, 96, 134, 72, 1, 101, 3, 4, 3, 30}),
+    __slh_identifier(key_algorithm.slh_dsa_shake_256f, slh_dsa_algorithm.shake_256f, {48, 11, 6, 9, 96, 134, 72, 1, 101, 3, 4, 3, 31})
+}
+
+fun __slh_profile(algorithm: key_algorithm): slh_dsa_algorithm? {
+    for (var i: usize = 0; i < 12; i += 1) {
+        if (slh_identifiers[i].algorithm == algorithm) return slh_identifiers[i].profile
+    }
+    return null
+}
+
+fun __slh_key_algorithm(profile: slh_dsa_algorithm): key_algorithm {
+    for (var i: usize = 0; i < 12; i += 1) {
+        if (slh_identifiers[i].profile == profile) return slh_identifiers[i].algorithm
+    }
+    throw crypto_error.invalid_key
+}
+
+fun __key_identifier(algorithm: key_algorithm): span<view byte> {
+    if (algorithm == key_algorithm.ed25519) return span<view byte>(key_ed25519)
+    if (algorithm == key_algorithm.x25519) return span<view byte>(key_x25519)
+    if (algorithm == key_algorithm.p256) return span<view byte>(key_p256)
+    if (algorithm == key_algorithm.p384) return span<view byte>(key_p384)
+    if (algorithm == key_algorithm.p521) return span<view byte>(key_p521)
+    if (algorithm == key_algorithm.sm2) return span<view byte>(key_sm2)
+    if (algorithm == key_algorithm.rsa) return span<view byte>(key_rsa)
+    if (algorithm == key_algorithm.ml_kem_512) return span<view byte>(key_ml_kem_512)
+    if (algorithm == key_algorithm.ml_kem_768) return span<view byte>(key_ml_kem_768)
+    if (algorithm == key_algorithm.ml_kem_1024) return span<view byte>(key_ml_kem_1024)
+    if (algorithm == key_algorithm.ml_dsa_44) return span<view byte>(key_ml_dsa_44)
+    if (algorithm == key_algorithm.ml_dsa_65) return span<view byte>(key_ml_dsa_65)
+    if (algorithm == key_algorithm.ml_dsa_87) return span<view byte>(key_ml_dsa_87)
+    for (var i: usize = 0; i < 12; i += 1) {
+        if (slh_identifiers[i].algorithm == algorithm) return span<view byte>(slh_identifiers[i].encoded)
+    }
+    throw crypto_error.invalid_key
+}
+
+private fun read_key_identifier(input: mut wire_reader): key_algorithm {
+    val item = der_next(input)
+    if (item.tag != 48) throw crypto_error.invalid_key
+    val id = input.data.subspan(item.encoded.start, item.encoded.length)
+    if (wire_equal(id, span<view byte>(key_ed25519))) return key_algorithm.ed25519
+    if (wire_equal(id, span<view byte>(key_x25519))) return key_algorithm.x25519
+    if (wire_equal(id, span<view byte>(key_p256))) return key_algorithm.p256
+    if (wire_equal(id, span<view byte>(key_p384))) return key_algorithm.p384
+    if (wire_equal(id, span<view byte>(key_p521))) return key_algorithm.p521
+    if (wire_equal(id, span<view byte>(key_sm2))) return key_algorithm.sm2
+    if (wire_equal(id, span<view byte>(key_rsa))) return key_algorithm.rsa
+    if (wire_equal(id, span<view byte>(key_ml_kem_512))) return key_algorithm.ml_kem_512
+    if (wire_equal(id, span<view byte>(key_ml_kem_768))) return key_algorithm.ml_kem_768
+    if (wire_equal(id, span<view byte>(key_ml_kem_1024))) return key_algorithm.ml_kem_1024
+    if (wire_equal(id, span<view byte>(key_ml_dsa_44))) return key_algorithm.ml_dsa_44
+    if (wire_equal(id, span<view byte>(key_ml_dsa_65))) return key_algorithm.ml_dsa_65
+    if (wire_equal(id, span<view byte>(key_ml_dsa_87))) return key_algorithm.ml_dsa_87
+    for (var i: usize = 0; i < 12; i += 1) {
+        if (wire_equal(id, span<view byte>(slh_identifiers[i].encoded))) return slh_identifiers[i].algorithm
+    }
+    throw crypto_error.invalid_key
+}
+
+fun __key_sequence(data: span<view byte>): wire_reader {
+    if (data.length > 65536) throw crypto_error.invalid_length
+    var input = wire_reader(data, 0, data.length, true)
+    val body = der_expect(input, 48)
+    if (!input.done()) throw crypto_error.invalid_key
+    return wire_reader(data, body.start, body.end(), true)
+}
+
+fun __write_spki(algorithm: key_algorithm, raw: span<view byte>): byte[] {
+    if (raw.length > 65500) throw crypto_error.invalid_length
+    val id = try __key_identifier(algorithm)
+    val size = id.length + der_encoding.size(1 + raw.length)
+    val result = byte[](der_encoding.size(size))
+    var out = wire_writer(result.writable, 0, true)
+    der_encoding.header(out, 48, size)
+    out.bytes(id)
+    der_encoding.header(out, 3, 1 + raw.length)
+    out.u8(0)
+    out.bytes(raw)
+    if (!out.ok || out.pos != result.size()) throw crypto_error.invalid_length
+    return result
+}
+
+fun __write_pkcs8(algorithm: key_algorithm, payload: span<view byte>): secret_bytes {
+    if (payload.length > 65500) throw crypto_error.invalid_length
+    val id = try __key_identifier(algorithm)
+    val size = 3 + id.length + der_encoding.size(payload.length)
+    val result = secret_bytes.create(der_encoding.size(size))
+    var out = wire_writer(result.writable, 0, true)
+    der_encoding.header(out, 48, size)
+    out.u24(0x020100)
+    out.bytes(id)
+    der_encoding.write(out, 4, payload)
+    if (!out.ok || out.pos != result.size()) throw crypto_error.invalid_length
+    return result
+}
+
+fun __write_nested_private(algorithm: key_algorithm, tag: usize, raw: secret_bytes): secret_bytes {
+    if (raw.was_cleared || raw.size() > 65500) throw crypto_error.invalid_key
+    val payload = secret_bytes.create(der_encoding.size(raw.size()))
+    var out = wire_writer(payload.writable, 0, true)
+    der_encoding.write(out, tag, raw.bytes)
+    if (!out.ok || out.pos != payload.size()) throw crypto_error.invalid_length
+    return try __write_pkcs8(algorithm, payload.bytes)
+}
+
+// The ranges below refer to their caller's input. For PKCS #8, public_key is empty
+// unless the optional IMPLICIT [1] BIT STRING was present in OneAsymmetricKey.
+struct __key_envelope(val algorithm: key_algorithm, val payload: span<view byte>, val public_key: span<view byte>)
+
+fun __read_spki(data: view byte[]): __key_envelope {
+    val bytes = data.bytes
+    var body = try __key_sequence(bytes)
+    val algorithm = try read_key_identifier(body)
+    val bits = der_bits(body)
+    if (!body.done() || bits.length == 0) throw crypto_error.invalid_key
+    return __key_envelope(algorithm, bytes.subspan(bits.start, bits.length), bytes.subspan(0, 0))
+}
+
+private fun key_der_ordered(data: span<view byte>, a: wire_range, b: wire_range): bool {
+    for (var i: usize = 0; i < a.length && i < b.length; i += 1) {
+        if (data[a.start + i] != data[b.start + i]) return data[a.start + i] < data[b.start + i]
+    }
+    return a.length <= b.length
+}
+
+// Ignore attribute semantics, while requiring a properly ordered SET OF Attribute
+// and at least one well-framed opaque value in each attribute's SET.
+private fun skip_key_attributes(input: mut wire_reader) {
+    val field = der_expect(input, 160)
+    val data = input.data
+    var attributes = wire_reader(data, field.start, field.end(), input.ok)
+    var previous = wire_range(0, 0)
+    while (attributes.remaining() != 0) {
+        val item = der_next(attributes)
+        if (item.tag != 48 || !key_der_ordered(data, previous, item.encoded)) throw crypto_error.invalid_key
+        previous = item.encoded
+        var attr = wire_reader(data, item.content.start, item.content.end(), true)
+        val oid = der_oid(attr)
+        val set = der_expect(attr, 49)
+        if (!attr.done() || oid.length == 0 || set.length == 0) throw crypto_error.invalid_key
+        var values = wire_reader(data, set.start, set.end(), true)
+        var prev = wire_range(0, 0)
+        while (values.remaining() != 0) {
+            val value = der_next(values)
+            if (!values.ok || !key_der_ordered(data, prev, value.encoded)) throw crypto_error.invalid_key
+            prev = value.encoded
+        }
+    }
+    if (!attributes.done()) throw crypto_error.invalid_key
+}
+
+fun __read_pkcs8(data: secret_bytes): __key_envelope {
+    val bytes = data.bytes
+    var body = try __key_sequence(bytes)
+    val version = der_number(body)
+    val algorithm = try read_key_identifier(body)
+    val payload = der_expect(body, 4)
+    if (!body.ok || payload.length == 0 || version > 1) throw crypto_error.invalid_key
+    if (body.remaining() != 0 && bytes[body.pos] == 160) try skip_key_attributes(body)
+    var public_key = bytes.subspan(0, 0)
+    if (version == 1) {
+        val field = der_expect(body, 129)
+        if (field.length < 2 || bytes[field.start] != 0) throw crypto_error.invalid_key
+        public_key = bytes.subspan(field.start + 1, field.length - 1)
+    }
+    if (!body.done()) throw crypto_error.invalid_key
+    return __key_envelope(algorithm, bytes.subspan(payload.start, payload.length), public_key)
+}
+
+fun __require_public_match(expected: span<view byte>, actual: view byte[]) {
+    if (expected.length != 0 && !wire_equal(expected, actual.bytes)) throw crypto_error.invalid_key
+}
+
+fun __read_25519_private(key: __key_envelope, expected: key_algorithm): secret_bytes {
+    if (key.algorithm != expected) throw crypto_error.invalid_key
+    var input = wire_reader(key.payload, 0, key.payload.length, true)
+    val raw = der_expect(input, 4)
+    if (!input.done() || raw.length != 32) throw crypto_error.invalid_key
+    return secret_bytes.copy_from(key.payload.subspan(raw.start, raw.length))
+}
+#endif

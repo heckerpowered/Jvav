@@ -1,0 +1,154 @@
+// Only the test library's C boundary copies test keys out of secret storage.
+import std.cryptography
+import std.memory
+import std.memory.buffer
+import std.type_traits
+
+private fun roundtrip_spki(data: byte[]): byte[] {
+    val algorithm = try key_format.public_algorithm(data)
+    if (algorithm == key_algorithm.ed25519) return try key_format.export_spki(algorithm, try key_format.ed25519_from_spki(data))
+    if (algorithm == key_algorithm.x25519) return try key_format.export_spki(algorithm, try key_format.x25519_from_spki(data))
+    if (algorithm == key_algorithm.rsa) return try (try key_format.rsa_from_spki(data)).export_spki()
+    if (algorithm == key_algorithm.sm2) return try (try key_format.sm2_from_spki(data)).export_spki()
+    if (algorithm == key_algorithm.p256 || algorithm == key_algorithm.p384 || algorithm == key_algorithm.p521) {
+        val signing = try key_format.ecdsa_from_spki(data)
+        val agreement = try key_format.ecdh_from_spki(data)
+        if (!signing.point.fixed_time_equals(agreement)) throw crypto_error.invalid_key
+        return try signing.export_spki()
+    }
+    if (algorithm == key_algorithm.ml_kem_512 || algorithm == key_algorithm.ml_kem_768 || algorithm == key_algorithm.ml_kem_1024) {
+        return try (try key_format.ml_kem_from_spki(data)).export_spki()
+    }
+    if (algorithm == key_algorithm.ml_dsa_44 || algorithm == key_algorithm.ml_dsa_65 || algorithm == key_algorithm.ml_dsa_87) {
+        return try key_format.export_spki(algorithm, try key_format.ml_dsa_from_spki(data))
+    }
+    return try (try key_format.slh_dsa_from_spki(data)).export_spki()
+}
+
+private fun roundtrip_pkcs8(data: secret_bytes, format: ml_private_key_format): secret_bytes {
+    val algorithm = try key_format.private_algorithm(data)
+    if (algorithm == key_algorithm.ed25519) return try (try key_format.ed25519_from_pkcs8(data)).export_pkcs8()
+    if (algorithm == key_algorithm.x25519) return try (try key_format.x25519_from_pkcs8(data)).export_pkcs8()
+    if (algorithm == key_algorithm.rsa) return try (try key_format.rsa_from_pkcs8(data)).export_pkcs8()
+    if (algorithm == key_algorithm.sm2) return try (try key_format.sm2_from_pkcs8(data)).export_pkcs8()
+    if (algorithm == key_algorithm.p256 || algorithm == key_algorithm.p384 || algorithm == key_algorithm.p521) {
+        val signing = try key_format.ecdsa_from_pkcs8(data)
+        val agreement = try key_format.ecdh_from_pkcs8(data)
+        if (!signing.public_key.point.fixed_time_equals(agreement.public_key)) throw crypto_error.invalid_key
+        return try signing.export_pkcs8()
+    }
+    if (algorithm == key_algorithm.ml_kem_512 || algorithm == key_algorithm.ml_kem_768 || algorithm == key_algorithm.ml_kem_1024) {
+        return try (try key_format.ml_kem_from_pkcs8(data)).export_pkcs8(format)
+    }
+    if (algorithm == key_algorithm.ml_dsa_44 || algorithm == key_algorithm.ml_dsa_65 || algorithm == key_algorithm.ml_dsa_87) {
+        return try (try key_format.ml_dsa_from_pkcs8(data)).export_pkcs8(format)
+    }
+    return try (try key_format.slh_dsa_from_pkcs8(data)).export_pkcs8()
+}
+
+private fun key_conversion(data: secret_bytes, op: int): secret_bytes {
+    val password = secret_bytes.from_utf8("jvav test password")
+    if (op == 0) return secret_bytes.from_array(try key_format.public_key_info_from_pkcs8(data))
+    if (op == 1) return try roundtrip_pkcs8(data, ml_private_key_format.automatic)
+    if (op == 2) return secret_bytes.from_array(try roundtrip_spki(copy_of(data.bytes)))
+    if (op == 3) return secret_bytes.from_array(try key_format.encrypt_pkcs8(data, password, 2048))
+    if (op == 4) return try key_format.decrypt_pkcs8(copy_of(data.bytes), password)
+    if (op == 5) return try key_format.private_from_pem(data)
+    if (op == 6) return secret_bytes.from_array(try key_format.public_from_pem(data))
+    if (op == 7) return try pem_encoding.encode_secret("PRIVATE KEY", data)
+    if (op == 8) return try roundtrip_pkcs8(data, ml_private_key_format.both)
+    if (op == 9) return try roundtrip_pkcs8(data, ml_private_key_format.expanded)
+    if (op == 10) return try roundtrip_pkcs8(data, ml_private_key_format.seed)
+    if (op == 11) return try (try key_format.rsa_from_pkcs8(data)).export_pkcs1()
+    if (op == 12) return try (try key_format.rsa_from_pkcs1(data)).export_pkcs8()
+    if (op == 13) return try (try key_format.ecdh_from_pkcs8(data)).export_sec1()
+    if (op == 14) return try (try key_format.ecdsa_from_sec1(data)).export_pkcs8()
+    if (op == 15) return secret_bytes.from_array(try (try key_format.rsa_from_spki(copy_of(data.bytes))).export_pkcs1())
+    if (op == 16) return secret_bytes.from_array(try (try key_format.rsa_public_from_pkcs1(copy_of(data.bytes))).export_spki())
+    throw crypto_error.invalid_argument
+}
+
+unsafe fun run_key_format(dst: byte*, capacity: usize, source: view byte*, size: usize, op: int): usize {
+    try {
+        unsafe {
+            val result = key_conversion(secret_bytes.copy_from(span<view byte>(source, size)), op)
+            if (result.size() > capacity) return 0
+            copy_bytes(dst, result.bytes.data, result.size())
+            return result.size()
+        }
+    } catch { return 0 }
+}
+
+private fun check_encrypted<T>(key: T, password: secret_bytes): bool where pkcs8_key<T> {
+    val pem = try key.export_encrypted_pkcs8_pem(password, 3)
+    val public_key = try key.export_spki()
+    val plain = (try key_format.try_import<T>(try key.export_pkcs8())) ?: return false
+    val unlocked = (try key_format.try_import<T>(try key_format.encrypted_private_from_pem(pem), password)) ?: return false
+    if (!public_key.fixed_time_equals(try plain.export_spki()) || !public_key.fixed_time_equals(try unlocked.export_spki())) return false
+    if constexpr (is_same<T, ed25519>()) return public_key.fixed_time_equals(try (try key_format.ed25519_from_encrypted_pkcs8_pem(pem, password)).export_spki())
+    else if constexpr (is_same<T, x25519>()) return public_key.fixed_time_equals(try (try key_format.x25519_from_encrypted_pkcs8_pem(pem, password)).export_spki())
+    else if constexpr (is_same<T, ecdsa>()) return public_key.fixed_time_equals(try (try key_format.ecdsa_from_encrypted_pkcs8_pem(pem, password)).export_spki())
+    else if constexpr (is_same<T, ecdh>()) return public_key.fixed_time_equals(try (try key_format.ecdh_from_encrypted_pkcs8_pem(pem, password)).export_spki())
+    else if constexpr (is_same<T, ml_dsa>()) return public_key.fixed_time_equals(try (try key_format.ml_dsa_from_encrypted_pkcs8_pem(pem, password)).export_spki())
+    else if constexpr (is_same<T, slh_dsa>()) return public_key.fixed_time_equals(try (try key_format.slh_dsa_from_encrypted_pkcs8_pem(pem, password)).export_spki())
+    else return public_key.fixed_time_equals(try (try key_format.ml_kem_from_encrypted_pkcs8_pem(pem, password)).export_spki())
+}
+
+fun run_key_format_api(): int {
+    try {
+        val password = secret_bytes.from_hex("0061006200ff")
+        val key = ed25519.create()
+        val encoded = key.export_pkcs8_pem()
+        val clone = key_format.ed25519_from_pkcs8_pem(encoded)
+        encoded.clear()
+        if (!clone.seed.fixed_time_equals(key.seed)) return 1
+        if (!key_format.ed25519_from_spki_pem(key.export_spki_pem()).fixed_time_equals(key.public_key())) return 2
+        if (!check_encrypted(key, password) || !check_encrypted(x25519.create(), password)) return 3
+        if (!check_encrypted(ecdh.create(), password) || !check_encrypted(ecdsa.create(), password)) return 4
+        if (!check_encrypted(ml_kem.create(), password) || !check_encrypted(ml_dsa.create(), password)) return 5
+        if (!check_encrypted(slh_dsa.create(), password)) return 20
+        val cipher = aead_algorithm.chacha20_poly1305
+        val recipient = hybrid_encryption.create(ml_kem_algorithm.ml_kem_512, cipher)
+        val sender = hybrid_public_key.import_public_key(recipient.export_public_key(), cipher)
+        val saved = recipient.export_encrypted_private_key(password, 7)
+        val restored = hybrid_encryption.import_encrypted_private_key(saved, password, cipher)
+        if (restored.decrypt(sender.encrypt("hello")).to_utf8() != "hello") return 6
+        if (!restored.export_raw_private_key().fixed_time_equals(recipient.private_key)) return 7
+        val verifier = key_format.try_import<ed25519_verifier>(key.export_spki()) ?: return 21
+        if (!verifier.verify("example", key.sign("example"))) return 22
+        if (key_format.try_import<rsa_public_key>(key.export_spki()) != null) return 23
+        if (key_format.try_import<x25519>(key.export_pkcs8()) != null) return 24
+        if (key_format.try_import<ed25519>(saved, password) != null) return 25
+        if (key_format.try_import<ml_kem>(saved, secret_bytes.from_utf8("wrong")) != null) return 26
+        val raw = key_format.try_import(key_algorithm.ed25519, key.export_spki()) ?: return 27
+        if (!raw.fixed_time_equals(key.public_key()) || key_format.try_import(key_algorithm.x25519, key.export_spki()) != null) return 28
+        val optional_sender = hybrid_public_key.try_import_public_key(recipient.export_public_key(), cipher) ?: return 29
+        val private_key = hybrid_encryption.try_import_encrypted_private_key(saved, password, cipher) ?: return 30
+        val empty = private_key.try_decrypt(optional_sender.encrypt("")) ?: return 31
+        if (empty.size() != 0 || private_key.try_decrypt(byte[](0)) != null) return 32
+        if (private_key.try_decrypt(optional_sender.encrypt("data"), byte[](1)) != null) return 33
+        if (hybrid_public_key.try_import_public_key(byte[](1)) != null) return 34
+        if (hybrid_encryption.try_import_encrypted_private_key(saved, secret_bytes.from_utf8("wrong")) != null) return 35
+        val curve = ecdsa.create()
+        val signature = curve.sign("test")
+        if (!curve.verify("test", signature) || !curve.verifier().verify("test", signature)) return 36
+        try {
+            discard hybrid_encryption.import_encrypted_private_key(saved, secret_bytes.from_utf8("wrong"), cipher)
+            return 8
+        } catch (crypto_error.authentication_failed) {}
+        try {
+            discard key_format.x25519_from_pkcs8(key.export_pkcs8())
+            return 9
+        } catch (crypto_error.invalid_key) {}
+        try {
+            discard key_format.x25519_from_spki(key.export_spki())
+            return 10
+        } catch (crypto_error.invalid_key) {}
+        key.clear()
+        try {
+            discard key.export_pkcs8()
+            return 11
+        } catch (crypto_error.invalid_key) {}
+        return 0
+    } catch { return 12 }
+}

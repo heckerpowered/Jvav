@@ -1,5 +1,6 @@
 namespace std.cryptography
 
+import std.memory
 import std.memory.buffer
 import std.cryptography.primitives.nist
 import std.cryptography.primitives.rsa
@@ -11,8 +12,107 @@ enum named_curve {
     p521
 }
 
-/** Verifies DER-encoded ECDSA signatures with uncompressed NIST public keys. */
+private fun ecdsa_point_size(curve: named_curve): usize {
+    if (curve == named_curve.p256) return 65
+    if (curve == named_curve.p384) return 97
+    if (curve == named_curve.p521) return 133
+    return 0
+}
+
+/** An uncompressed NIST point and the curve required by the application. */
+class ecdsa_public_key {
+    /** Big-endian coordinates prefixed by 04. Keep this encoding unchanged while in use. */
+    val point: byte[]
+    /** Determines the hash used for original messages. */
+    val curve: named_curve
+
+    /** Validates and copies a finite point on the specified curve. Throws invalid_key on failure. */
+    nodiscard static fun from_point(point: view byte[], curve: named_curve = named_curve.p256): ecdsa_public_key {
+        var valid = false
+        if (curve == named_curve.p256) valid = p256_valid_public_key(point.bytes)
+        else if (curve == named_curve.p384) valid = p384_valid_public_key(point.bytes)
+        else if (curve == named_curve.p521) valid = p521_valid_public_key(point.bytes)
+        if (!valid) throw crypto_error.invalid_key
+        return ecdsa_public_key(copy_of(point.bytes), curve)
+    }
+
+    /** Checks a DER signature over the original message. */
+    nodiscard fun verify<T>(data: T, signature: view byte[]): bool = this.verify_data(data, signature)
+
+    /** Hashes UTF-8 text or bytes once. A malformed point or signature returns false. */
+    nodiscard fun verify_data<T>(data: T, signature: view byte[]): bool = ecdsa.verify_data(this.point, data, signature, this.curve)
+
+    /** Checks an existing SHA-256, SHA-384 or SHA-512 digest on the declared curve. */
+    nodiscard fun verify_hash(digest: view byte[], signature: view byte[]): bool {
+        if (this.point.size() != ecdsa_point_size(this.curve)) return false
+        return ecdsa.verify_hash(this.point, digest, signature)
+    }
+}
+
+/** Deterministic ECDSA signing and verification using DER signatures and uncompressed NIST points. */
 class ecdsa {
+    /** Verification requires only this public key. */
+    val public_key: ecdsa_public_key
+    /** Shared big-endian signing scalar. Keep it secret and unchanged while in use. */
+    val private_key: secret_bytes
+
+    private ecdsa(public_key: ecdsa_public_key, private_key: secret_bytes) {
+        this.public_key = public_key
+        this.private_key = private_key
+    }
+
+    /** Generates a fresh signing key. Missing system randomness or sampling failure throws random_failed. */
+    nodiscard static fun create(curve: named_curve = named_curve.p256): ecdsa {
+        val length = ecdsa_point_size(curve)
+        if (length == 0) throw crypto_error.invalid_key
+        val pk = byte[](length)
+        val sk = secret_bytes.create(length / 2)
+        if constexpr (requires { __generate_nist_key_pair(pk, sk, curve) }) {
+            if (!__generate_nist_key_pair(pk, sk, curve)) throw crypto_error.random_failed
+            return ecdsa(ecdsa_public_key(pk, curve), sk)
+        } else throw crypto_error.random_failed
+    }
+
+    /** Imports a fixed-width scalar in [1, order) or throws invalid_key. Use a dedicated signing key. */
+    nodiscard static fun from_private_key(private_key: secret_bytes, curve: named_curve = named_curve.p256): ecdsa {
+        if (private_key.was_cleared) throw crypto_error.invalid_key
+        val point = byte[](ecdsa_point_size(curve))
+        var valid = false
+        if (curve == named_curve.p256) valid = p256_public_key(point.writable, private_key.bytes)
+        else if (curve == named_curve.p384) valid = p384_public_key(point.writable, private_key.bytes)
+        else if (curve == named_curve.p521) valid = p521_public_key(point.writable, private_key.bytes)
+        if (!valid) throw crypto_error.invalid_key
+        return ecdsa(ecdsa_public_key(point, curve), private_key)
+    }
+
+    /** Signs the original message and returns a DER signature. */
+    nodiscard fun sign<T>(data: T): byte[] = try this.sign_data(data)
+
+    /** Shares the public verification object, which remains usable after clear. */
+    nodiscard fun verifier(): ecdsa_public_key = this.public_key
+    nodiscard fun verify<T>(data: T, signature: view byte[]): bool = this.public_key.verify(data, signature)
+
+    /** Signs UTF-8 text or bytes with SHA-256 on P-256, SHA-384 on P-384 or SHA-512 on P-521. */
+    nodiscard fun sign_data<T>(data: T): byte[] {
+        val input = as_byte_span(data)
+        if (this.public_key.curve == named_curve.p256) return try this.sign_hash(sha256.hash_data(input))
+        if (this.public_key.curve == named_curve.p384) return try this.sign_hash(sha384.hash_data(input))
+        return try this.sign_hash(sha512.hash_data(input))
+    }
+
+    /** Signs a SHA-256, SHA-384 or SHA-512 digest with RFC 6979. Other lengths throw invalid_length. */
+    nodiscard fun sign_hash(digest: view byte[]): byte[] {
+        if (this.private_key.was_cleared) throw crypto_error.invalid_key
+        if (digest.size() != 32 && digest.size() != 48 && digest.size() != 64) throw crypto_error.invalid_length
+        var signature: byte[139] = {}
+        val length = ecdsa_sign_digest(span<byte>(signature), this.private_key.bytes, digest.bytes)
+        if (length == 0) throw crypto_error.invalid_key
+        return copy_of(span<view byte>(signature).subspan(0, length))
+    }
+
+    /** Wipes the signing scalar, including through aliases. The public key remains usable. */
+    fun clear() { this.private_key.clear() }
+
     /** Verifies the original message using P-256/SHA-256, P-384/SHA-384 or P-521/SHA-512. */
     nodiscard static fun verify_data<T>(public_key: view byte[], data: T, signature: view byte[], curve: named_curve = named_curve.p256): bool {
         val input = as_byte_span(data)
@@ -41,6 +141,10 @@ enum rsa_signature_padding {
 
 /** RSA signature verification using a minimally encoded unsigned modulus and public exponent. */
 class rsa_public_key {
+    /** Verifies an original message with SHA-256 and PSS by default. */
+    nodiscard fun verify<T>(data: T, signature: view byte[], hash: rsa_hash = rsa_hash.sha256, padding: rsa_signature_padding = rsa_signature_padding.pss): bool =
+        this.verify_data(data, signature, hash, padding)
+
     /** Big-endian modulus, 2048 to 8192 bits. */
     val modulus: byte[]
     /** Odd public exponent. */

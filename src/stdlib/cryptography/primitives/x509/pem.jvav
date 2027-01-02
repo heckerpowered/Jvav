@@ -7,12 +7,12 @@ import std.cryptography.primitives.der
 
 private fun pem_line(r: mut wire_reader): wire_range {
     var start = r.pos
-    while (r.pos < r.limit && r.data[r.pos] != 10 && r.data[r.pos] != 13) r.pos += 1
+    while (r.pos < r.limit && r.data[r.pos] != '\n' && r.data[r.pos] != '\r') r.pos += 1
     var end = r.pos
-    if (r.pos < r.limit && r.data[r.pos] == 13) r.pos += 1
-    if (r.pos < r.limit && r.data[r.pos] == 10) r.pos += 1
-    while (start < end && (r.data[start] == 32 || r.data[start] == 9)) start += 1
-    while (end > start && (r.data[end - 1] == 32 || r.data[end - 1] == 9)) end -= 1
+    if (r.pos < r.limit && r.data[r.pos] == '\r') r.pos += 1
+    if (r.pos < r.limit && r.data[r.pos] == '\n') r.pos += 1
+    while (start < end && (r.data[start] == ' ' || r.data[start] == '\t')) start += 1
+    while (end > start && (r.data[end - 1] == ' ' || r.data[end - 1] == '\t')) end -= 1
     return wire_range(start, end - start)
 }
 
@@ -25,11 +25,11 @@ private fun boundary(line: span<view byte>, label: string_view): bool {
 }
 
 private fun base64_digit(c: byte): usize {
-    if (c >= 65 && c <= 90) return c as usize - 65
-    if (c >= 97 && c <= 122) return c as usize - 97 + 26
-    if (c >= 48 && c <= 57) return c as usize - 48 + 52
-    if (c == 43) return 62
-    if (c == 47) return 63
+    if (c >= 'A' && c <= 'Z') return c as usize - 'A'
+    if (c >= 'a' && c <= 'z') return c as usize - 'a' + 26
+    if (c >= '0' && c <= '9') return c as usize - '0' + 52
+    if (c == '+') return 62
+    if (c == '/') return 63
     return 64
 }
 
@@ -53,7 +53,7 @@ private fun read_certificate_block(r: mut wire_reader, out: mut wire_writer): bo
         }
         for (var i: usize = 0; i < line.length; i += 1) {
             val c = line[i]
-            if (c == 61) {
+            if (c == '=') {
                 padding += 1
                 if (padding > 2) return false
                 continue

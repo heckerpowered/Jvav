@@ -1,0 +1,237 @@
+#if target.android
+namespace std.detail.os.cryptography.system_store
+
+import std.cryptography.system_store
+import std.memory
+import std.memory.buffer
+import std.text.encoding
+
+// JNIEnv function table slots are fixed by the JNI specification. The A
+// variants take jvalue arrays. Android x86-64 and ARM64 use 8-byte cells,
+// with a jint in the low 32 bits. No Java references outlive this frame.
+using jni_check = extern "C" (void*) -> byte
+using jni_clear = extern "C" (void*) -> void
+using jni_push = extern "C" (void*, int) -> int
+using jni_object = extern "C" (void*, void*) -> void*
+using jni_lookup = extern "C" (void*, view char*) -> void*
+using jni_method = extern "C" (void*, void*, view char*, view char*) -> void*
+using jni_call = extern "C" (void*, void*, void*, view uintptr*) -> void*
+using jni_action = extern "C" (void*, void*, void*, view uintptr*) -> void
+using jni_boolean = extern "C" (void*, void*, void*, view uintptr*) -> byte
+using jni_length = extern "C" (void*, void*) -> int
+using jni_new_bytes = extern "C" (void*, int) -> void*
+using jni_new_objects = extern "C" (void*, int, void*, void*) -> void*
+using jni_write = extern "C" (void*, void*, int, int, view byte*) -> void
+using jni_read = extern "C" (void*, void*, int, int, byte*) -> void
+
+class jni_frame {
+    val env: void*
+
+    jni_frame(env: void*, context: void*) {
+        if (env == null || context == null) throw store_error.unavailable
+        this.env = env
+        unsafe {
+            val pending = (*(env as jni_check**))[228] // ExceptionCheck
+            if (pending(env) != 0) throw store_error.unavailable
+            val push = (*(env as jni_push**))[19] // PushLocalFrame
+            if (push(env, 96) < 0) {
+                this.check()
+                throw store_error.unavailable
+            }
+        }
+    }
+
+    ~jni_frame() {
+        unsafe {
+            val pop = (*(this.env as jni_object**))[20] // PopLocalFrame
+            discard pop(this.env, null)
+        }
+    }
+
+    // Translate only exceptions raised by our own calls. Never log messages
+    // or perform another JNI operation with a pending Java exception.
+    fun check(failure: store_error = store_error.unavailable) {
+        unsafe {
+            val pending = (*(this.env as jni_check**))[228]
+            if (pending(this.env) == 0) return
+            val clear = (*(this.env as jni_clear**))[17] // ExceptionClear
+            clear(this.env)
+        }
+        throw failure
+    }
+
+    private fun required(value: void*): void* {
+        this.check()
+        return value ?: throw store_error.unavailable
+    }
+
+    private fun find(path: view char*): void* {
+        unsafe {
+            val find_class = (*(this.env as jni_lookup**))[6] // FindClass
+            return this.required(find_class(this.env, path))
+        }
+    }
+
+    private fun method(receiver: void*, name: view char*, signature: view char*): void* {
+        unsafe {
+            val get_class = (*(this.env as jni_object**))[31] // GetObjectClass
+            val cls = this.required(get_class(this.env, receiver))
+            val lookup = (*(this.env as jni_method**))[33] // GetMethodID
+            return this.required(lookup(this.env, cls, name, signature))
+        }
+    }
+
+    fun construct(path: view char*, signature: view char*, first: uintptr, second: uintptr): void* {
+        val cls = this.find(path)
+        val args: uintptr[2] = {first, second}
+        unsafe {
+            val lookup = (*(this.env as jni_method**))[33]
+            val id = this.required(lookup(this.env, cls, c"<init>", signature))
+            val create = (*(this.env as jni_call**))[30] // NewObjectA
+            return this.required(create(this.env, cls, id, &args[0]))
+        }
+    }
+
+    fun get_instance(path: view char*, signature: view char*, first: void*, second: void* = null): void* {
+        val cls = this.find(path)
+        unsafe {
+            val lookup = (*(this.env as jni_method**))[113] // GetStaticMethodID
+            val id = this.required(lookup(this.env, cls, c"getInstance", signature))
+            val call = (*(this.env as jni_call**))[116] // CallStaticObjectMethodA
+            val args: uintptr[2] = {first as uintptr, second as uintptr}
+            return this.required(call(this.env, cls, id, &args[0]))
+        }
+    }
+
+    fun maybe(receiver: void*, name: view char*, signature: view char*, first: uintptr = 0, second: uintptr = 0): void* {
+        val id = this.method(receiver, name, signature)
+        unsafe {
+            val call = (*(this.env as jni_call**))[36] // CallObjectMethodA
+            val args: uintptr[2] = {first, second}
+            val result = call(this.env, receiver, id, &args[0])
+            this.check()
+            return result
+        }
+    }
+
+    fun object(receiver: void*, name: view char*, signature: view char*, first: uintptr = 0, second: uintptr = 0): void* =
+        this.maybe(receiver, name, signature, first, second) ?: throw store_error.unavailable
+
+    fun action(receiver: void*, name: view char*, signature: view char*, first: uintptr = 0, second: uintptr = 0, third: uintptr = 0) {
+        val id = this.method(receiver, name, signature)
+        val args: uintptr[3] = {first, second, third}
+        unsafe {
+            val call = (*(this.env as jni_action**))[63] // CallVoidMethodA
+            call(this.env, receiver, id, &args[0])
+        }
+        this.check()
+    }
+
+    fun flag(receiver: void*, name: view char*, failure: store_error): bool {
+        val id = this.method(receiver, name, c"()Z")
+        unsafe {
+            val call = (*(this.env as jni_boolean**))[39] // CallBooleanMethodA
+            val result = call(this.env, receiver, id, null)
+            this.check(failure)
+            return result != 0
+        }
+    }
+
+    // Only fixed ASCII, lowercase entry identifiers and Base64 cross this
+    // modified UTF-8 boundary. Plaintext always crosses as a byte array.
+    fun text(ascii: string): void* {
+        val terminated = encode_utf8(ascii + "\0")
+        unsafe {
+            val create = (*(this.env as jni_lookup**))[167] // NewStringUTF
+            return this.required(create(this.env, terminated.bytes.data as view void* as view char*))
+        }
+    }
+
+    fun strings(value: string): void* {
+        val cls = this.find(c"java/lang/String")
+        val item = this.text(value)
+        unsafe {
+            val create = (*(this.env as jni_new_objects**))[172] // NewObjectArray
+            return this.required(create(this.env, 1, cls, item))
+        }
+    }
+
+    fun read_packet(value: void*): byte[] {
+        unsafe {
+            val string_length = (*(this.env as jni_length**))[164] // GetStringLength
+            val count = string_length(this.env, value)
+            this.check(store_error.read_failed)
+            if (count < 40 || count as usize > (max_secret_bytes + 30) / 3 * 4) throw store_error.invalid_data
+            // Modified UTF-8 needs at most three bytes per UTF-16 unit.
+            val data = byte[](count as usize * 3 + 1)
+            val read = (*(this.env as jni_read**))[221] // GetStringUTFRegion
+            read(this.env, value, 0, count, data.writable.data)
+            this.check(store_error.read_failed)
+            val input = data.bytes.subspan(0, count as usize)
+            for (var i: usize = 0; i < input.length; i += 1) {
+                if (input[i] > '\x7F') throw store_error.invalid_data
+            }
+            try { return base64.decode(string_view(input.data as view void* as view char8*, input.length)) }
+            catch (encoding_error.invalid_base64) { throw store_error.invalid_data }
+        }
+    }
+
+    fun bytes(length: usize): void* {
+        unsafe {
+            val create = (*(this.env as jni_new_bytes**))[176] // NewByteArray
+            return this.required(create(this.env, length as int))
+        }
+    }
+
+    fun bytes(input: span<view byte>): void* {
+        val result = this.bytes(input.length)
+        this.write(result, input)
+        return result
+    }
+
+    fun write(array: void*, input: span<view byte>) {
+        if (input.length == 0) return
+        unsafe {
+            val put = (*(this.env as jni_write**))[208] // SetByteArrayRegion
+            put(this.env, array, 0, input.length as int, input.data)
+        }
+        this.check(store_error.write_failed)
+    }
+
+    fun length(array: void*): usize {
+        unsafe {
+            val count = (*(this.env as jni_length**))[171] // GetArrayLength
+            val n = count(this.env, array)
+            this.check(store_error.read_failed)
+            if (n < 0) throw store_error.invalid_data
+            return n as usize
+        }
+    }
+
+    fun copy(array: void*, destination: span<byte>) {
+        if (this.length(array) != destination.length) throw store_error.invalid_data
+        if (destination.length == 0) return
+        unsafe {
+            val read = (*(this.env as jni_read**))[200] // GetByteArrayRegion
+            read(this.env, array, 0, destination.length as int, destination.data)
+        }
+        this.check(store_error.read_failed)
+    }
+}
+
+// Cover exceptional exits from Cipher.doFinal and native allocation as well.
+struct java_plaintext(val env: void*, val array: void*, val size: usize) {
+    ~java_plaintext() {
+        unsafe {
+            val put = (*(this.env as jni_write**))[208]
+            val zero: byte[256] = {}
+            var offset: usize = 0
+            while (offset < this.size) {
+                val n = this.size - offset < zero.length ? this.size - offset : zero.length
+                put(this.env, this.array, offset as int, n as int, &zero[0])
+                offset += n
+            }
+        }
+    }
+}
+#endif

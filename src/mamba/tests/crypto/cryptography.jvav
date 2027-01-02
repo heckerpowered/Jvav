@@ -82,6 +82,36 @@ fun run_bytes(): int {
     } catch { return 20 }
 }
 
+struct hash_fields(val tag: byte, val count: int)
+struct hash_record(val fields: hash_fields, val active: bool, val code: uint16)
+
+noexcept fun run_hash_inputs(): int {
+    if (sha3_512.hash_data(114514).fixed_time_equals(sha3_512.hash_data("114514"))) return 1
+    // Repeated octets keep the expected bytes independent of native endianness.
+    val number: byte[] = {2, 2, 2, 2}
+    if (!sha3_512.hash_data(0x02020202).fixed_time_equals(sha3_512.hash_data(number))) return 2
+    val record = hash_record(hash_fields(1, 0x02020202), true, 0x0303)
+    val packed: byte[] = {1, 2, 2, 2, 2, 1, 3, 3}
+    constexpr { assert(sizeof(hash_record) > 8) }
+    val digest = sha256.hash_data(packed)
+    if (!sha256.hash_data(record).fixed_time_equals(digest)) return 3
+    var state = sha256.create()
+    state.append_data(record.fields)
+    state.append_data(record.active)
+    state.append_data(record.code)
+    if (!state.get_hash_and_reset().fixed_time_equals(digest)) return 4
+    val words: uint16[2] = {0x0101, 0x0303}
+    val octets: byte[] = {1, 1, 3, 3}
+    if (!shake128.hash_data(words, 19).fixed_time_equals(shake128.hash_data(octets, 19))) return 5
+    val key = secret_bytes.create(32)
+    try {
+        val tag = hmac_sha256.hash_data(key, packed)
+        if (!hmac_sha256.verify_data(key, record, tag)) return 6
+        if (hmac_sha256.verify_data(key, hash_record(record.fields, false, record.code), tag)) return 7
+        return 0
+    } catch { return 8 }
+}
+
 private fun incremental<State>(state: State, first: byte[], whole: byte[], empty: byte[]): bool {
     var transcript = state
     transcript.append_data("a")
@@ -140,6 +170,13 @@ fun run_mac(): int {
             val too_large = hkdf_sha384.derive_key(ikm, 12241)
             return 12
         } catch (crypto_error.invalid_length) {}
+        key.clear()
+        try { val bad = hmac_sha256.create(key); return 14 } catch (crypto_error.invalid_key) {}
+        try { val bad = hmac_sha384.hash_data(key, "m"); return 15 } catch (crypto_error.invalid_key) {}
+        try { val bad = hmac_sha512.verify_data(key, "m", tag512); return 16 } catch (crypto_error.invalid_key) {}
+        try { val bad = hkdf_sha256.derive_key(key, 16); return 17 } catch (crypto_error.invalid_key) {}
+        try { val bad = hkdf_sha384.derive_key(key, 16); return 18 } catch (crypto_error.invalid_key) {}
+        try { val bad = hkdf_sha512.derive_key(key, 16); return 19 } catch (crypto_error.invalid_key) {}
         return 0
     } catch { return 13 }
 }
@@ -285,4 +322,65 @@ fun run_ml_kem(): int {
         } catch (crypto_error.invalid_key) {}
         return 0
     } catch { return 5 }
+}
+
+private fun hybrid_round_trip(kem: ml_kem_algorithm, cipher: aead_algorithm, kem_size: usize): bool {
+    try {
+        val recipient = hybrid_encryption.create(kem: kem, cipher: cipher)
+        val sender = hybrid_public_key(copy_of(recipient.public_key.encoded.bytes), kem, cipher)
+        val message = byte[](1051)
+        message[0] = 255
+        message[1050] = 128
+        val aad = encode_utf8("record 1")
+        val packet = sender.encrypt(message, aad)
+        if (packet.size() != 3 + kem_size + 28 + message.size()) return false
+        val restored = hybrid_encryption(sender, secret_bytes.copy_from(recipient.private_key.bytes))
+        if (!restored.decrypt(packet, aad).fixed_time_equals(secret_bytes.from_array(message))) return false
+        if (!rejects(recipient, packet, byte[](0), crypto_error.authentication_failed)) return false
+        val empty = sender.encrypt(byte[](0))
+        return recipient.decrypt(empty).size() == 0
+    } catch { return false }
+}
+
+fun run_hybrid_encryption(): int {
+    try {
+        val recipient = hybrid_encryption.create()
+        val packet = recipient.public_key.encrypt("你好，Jvav")
+        if (recipient.decrypt(packet).to_utf8() != "你好，Jvav") return 1
+        val bytes = packet.writable
+        if (bytes[0] != 1 || bytes[1] != 2 || bytes[2] != 1) return 2
+        val sender = hybrid_public_key(recipient.public_key.encoded)
+        val second = sender.encrypt("你好，Jvav")
+        val encapsulation = copy_of(packet.bytes.subspan(3, 1088))
+        if (encapsulation.fixed_time_equals(copy_of(second.bytes.subspan(3, 1088)))) return 3
+        if (recipient.decrypt(second).to_utf8() != "你好，Jvav") return 4
+        val empty = byte[](0)
+        if (!rejects(hybrid_encryption.create(), packet, empty, crypto_error.authentication_failed)) return 5
+        if (!rejects(recipient, empty, empty, crypto_error.invalid_length)) return 6
+        if (!rejects(recipient, byte[](3 + 1088 + 27), empty, crypto_error.invalid_length)) return 7
+        val truncated = copy_of(packet.bytes.subspan(0, packet.size() - 1))
+        if (!rejects(recipient, truncated, empty, crypto_error.authentication_failed)) return 8
+
+        // Version, KEM, cipher, encapsulation, nonce, message and tag.
+        val offsets: usize[7] = {0, 1, 2, 3, 1091, 1103, packet.size() - 1}
+        for (var i: usize = 0; i < 7; i += 1) {
+            val pos = offsets[i]
+            bytes[pos] ^= 1
+            if (!rejects(recipient, packet, empty, crypto_error.authentication_failed)) return 9
+            bytes[pos] ^= 1
+        }
+        try {
+            val bad = hybrid_public_key(byte[](800)).encrypt("hello")
+            return 10
+        } catch (crypto_error.invalid_key) {}
+        if (!hybrid_round_trip(ml_kem_algorithm.ml_kem_512, aead_algorithm.aes_256_gcm, 768)) return 11
+        if (!hybrid_round_trip(ml_kem_algorithm.ml_kem_768, aead_algorithm.aes_256_gcm, 1088)) return 12
+        if (!hybrid_round_trip(ml_kem_algorithm.ml_kem_1024, aead_algorithm.aes_256_gcm, 1568)) return 13
+        if (!hybrid_round_trip(ml_kem_algorithm.ml_kem_512, aead_algorithm.chacha20_poly1305, 768)) return 14
+        if (!hybrid_round_trip(ml_kem_algorithm.ml_kem_768, aead_algorithm.chacha20_poly1305, 1088)) return 15
+        if (!hybrid_round_trip(ml_kem_algorithm.ml_kem_1024, aead_algorithm.chacha20_poly1305, 1568)) return 16
+        val alternate = hybrid_public_key(sender.encoded, cipher: aead_algorithm.chacha20_poly1305)
+        if (!rejects(recipient, alternate.encrypt("message"), empty, crypto_error.authentication_failed)) return 17
+        return 0
+    } catch { return 18 }
 }

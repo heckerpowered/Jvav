@@ -1,0 +1,37 @@
+namespace std.cryptography
+
+import std.memory
+import std.memory.buffer
+import std.cryptography.primitives.pbkdf2
+
+/** The HMAC digest used by PBKDF2. Reserve SHA-1 for existing formats. */
+enum pbkdf2_hash { sha1, sha256, sha384, sha512 }
+
+/** RFC 8018 password-based key derivation. Use the exact salt and iteration count required by the format. */
+class pbkdf2 {
+    /** Derives length bytes. Iterations and length must be positive. Bound untrusted parameters before calling. */
+    nodiscard static fun derive_key(password: secret_bytes, salt: view byte[], iterations: uint32, length: usize, hash: pbkdf2_hash = pbkdf2_hash.sha256): secret_bytes =
+        try derive_key(password, salt.bytes, iterations, length, hash)
+
+    /** Refers to a binary salt without copying it to ordinary storage. */
+    nodiscard static fun derive_key(password: secret_bytes, salt: span<view byte>, iterations: uint32, length: usize, hash: pbkdf2_hash = pbkdf2_hash.sha256): secret_bytes {
+        if (password.was_cleared) throw crypto_error.invalid_key
+        if (length == 0 || length > 0x7fffffff || iterations == 0) throw crypto_error.invalid_length
+        val key = secret_bytes.create(length)
+        var ok = false
+        if (hash == pbkdf2_hash.sha256) ok = pbkdf2_hmac_sha256(key.writable, password.bytes, salt, iterations)
+        else if (hash == pbkdf2_hash.sha384) ok = pbkdf2_hmac_sha384(key.writable, password.bytes, salt, iterations)
+        else if (hash == pbkdf2_hash.sha512) ok = pbkdf2_hmac_sha512(key.writable, password.bytes, salt, iterations)
+        else if (hash == pbkdf2_hash.sha1) ok = pbkdf2_hmac_sha1(key.writable, password.bytes, salt, iterations)
+        else throw crypto_error.invalid_argument
+        if (!ok) throw crypto_error.invalid_length
+        return key
+    }
+
+    /** Uses the UTF-8 bytes of the password as supplied, preserving embedded zeros. */
+    nodiscard static fun derive_key(password: string_view, salt: view byte[], iterations: uint32, length: usize, hash: pbkdf2_hash = pbkdf2_hash.sha256): secret_bytes =
+        try derive_key(secret_bytes.from_utf8(password), salt.bytes, iterations, length, hash)
+
+    nodiscard static fun derive_key(password: string_view, salt: span<view byte>, iterations: uint32, length: usize, hash: pbkdf2_hash = pbkdf2_hash.sha256): secret_bytes =
+        try derive_key(secret_bytes.from_utf8(password), salt, iterations, length, hash)
+}

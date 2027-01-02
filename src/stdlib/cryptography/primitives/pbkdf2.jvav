@@ -1,0 +1,138 @@
+[primitive]
+namespace std.cryptography.primitives.pbkdf2
+
+import std.cryptography.primitives
+import std.cryptography.primitives.hmac
+import std.cryptography.primitives.sha2
+import std.cryptography.primitives.legacy
+import std.memory
+import std.type_traits
+
+// RFC 8018 §5.2. Each block index is a nonzero 32-bit big-endian integer.
+// Leave room for the HMAC pad and index in SHA-1/SHA-256's 64-bit bit count.
+private fun valid_request(length: usize, password: usize, salt: usize, iterations: uint32, width: usize): bool {
+    if (iterations == 0 || length == 0 || (length - 1) / width >= 0xffffffff) return false
+    if (width <= 32 && (password as uint64 >= (1 as uint64 << 61) || salt as uint64 >= (1 as uint64 << 61) - 68)) return false
+    return true
+}
+
+// After U1 every HMAC input is one digest. The inner and outer suffix
+// have the same padding and bit length. Keep the state as words until
+// all rounds have been XORed, including the six-word SHA-384 truncation.
+private fun repeat_sha2<T>(keyed: view hmac_state<T>, first: span<view byte>, output: span<byte>, iterations: uint32) {
+    val size = sizeof(T) as usize
+    val count = first.length / size
+    var block: T[16] = {}
+    var state: T[8] = {}
+    var result: T[8] = {}
+    val words = span<T>(block)
+    val sum = span<T>(result)
+    for (var i: usize = 0; i < count; i += 1) {
+        var word = 0 as T
+        for (var j: usize = 0; j < size; j += 1) word = (word << 8) | first[i * size + j] as T
+        words[i] = word
+        sum[i] = word
+    }
+    words[count] = (1 as T) << (8 * size - 1)
+    words[15] = (8 * (16 * size + first.length)) as T
+    for (var round: uint32 = 1; round < iterations; round += 1) {
+        for (var i: usize = 0; i < 8; i += 1) state[i] = keyed.inner.h[i]
+        sha2_compress(state, block)
+        for (var i: usize = 0; i < count; i += 1) words[i] = span<T>(state)[i]
+        for (var i: usize = 0; i < 8; i += 1) state[i] = keyed.outer.h[i]
+        sha2_compress(state, block)
+        for (var i: usize = 0; i < count; i += 1) {
+            words[i] = span<T>(state)[i]
+            sum[i] ^= words[i]
+        }
+    }
+    for (var i: usize = 0; i < output.length; i += 1) output[i] = (sum[i / size] >> (8 * (size - 1 - i % size))) as byte
+    unsafe {
+        secure_zero(span<byte>(words.data as void* as byte*, 16 * size))
+        secure_zero(span<byte>(span<T>(state).data as void* as byte*, 8 * size))
+        secure_zero(span<byte>(sum.data as void* as byte*, 8 * size))
+    }
+}
+
+private fun derive<Mac>(dst: span<byte>, keyed: mut Mac, salt: span<view byte>, iterations: uint32, width: usize) {
+    // Cache the salt prefix for long salts and multiple output blocks.
+    var prefix = keyed
+    var suffix: byte[68] = {}
+    val tail = span<byte>(suffix)
+    var used: usize = 0
+    if constexpr (is_same<Mac, legacy_hmac_sha1>()) {
+        var pos: usize = 0
+        while (salt.length - pos >= 64) {
+            prefix.block(salt.subspan(pos, 64))
+            pos += 64
+        }
+        used = salt.length - pos
+        for (var i: usize = 0; i < used; i += 1) tail[i] = salt[pos + i]
+    } else {
+        prefix.update(salt)
+    }
+
+    var block: byte[64] = {}
+    val u = span<byte>(block).subspan(0, width)
+    val previous = span<view byte>(block).subspan(0, width)
+    var offset: usize = 0
+    var index: uint32 = 0
+    while (offset < dst.length) {
+        index += 1
+        for (var i: usize = 0; i < 4; i += 1) tail[used + i] = (index >> (24 - 8 * i)) as byte
+        val last = span<view byte>(suffix).subspan(0, used + 4)
+        if constexpr (is_same<Mac, legacy_hmac_sha1>()) prefix.digest(u, last)
+        else {
+            var first = prefix
+            first.update(last)
+            first.digest(u)
+            first.clear()
+        }
+        val count = dst.length - offset < width ? dst.length - offset : width
+        val output = dst.subspan(offset, count)
+        if constexpr (is_same<Mac, legacy_hmac_sha1>()) {
+            for (var i: usize = 0; i < count; i += 1) output[i] = u[i]
+            for (var round: uint32 = 1; round < iterations; round += 1) {
+                keyed.digest(u, previous)
+                for (var i: usize = 0; i < count; i += 1) output[i] ^= u[i]
+            }
+        } else repeat_sha2(keyed, previous, output, iterations)
+        offset += count
+    }
+    secure_zero(u)
+    secure_zero(tail)
+    prefix.clear()
+    keyed.clear()
+}
+
+/** Legacy PBKDF2 for formats such as WinZip AES. Invalid lengths or zero iterations leave dst unchanged. Use separate buffers. */
+nodiscard fun pbkdf2_hmac_sha1(dst: span<byte>, password: span<view byte>, salt: span<view byte>, iterations: uint32): bool {
+    if (!valid_request(dst.length, password.length, salt.length, iterations, 20)) return false
+    var keyed = legacy_hmac_sha1(password)
+    derive(dst, keyed, salt, iterations, 20)
+    return true
+}
+
+/** Fills a nonempty, separate destination with PBKDF2-HMAC-SHA256. Invalid lengths or zero iterations leave dst unchanged. */
+nodiscard fun pbkdf2_hmac_sha256(dst: span<byte>, password: span<view byte>, salt: span<view byte>, iterations: uint32): bool {
+    if (!valid_request(dst.length, password.length, salt.length, iterations, 32)) return false
+    var keyed = hmac_sha256_init(password)
+    derive(dst, keyed, salt, iterations, 32)
+    return true
+}
+
+/** Fills a nonempty, separate destination with PBKDF2-HMAC-SHA384. Invalid lengths or zero iterations leave dst unchanged. */
+nodiscard fun pbkdf2_hmac_sha384(dst: span<byte>, password: span<view byte>, salt: span<view byte>, iterations: uint32): bool {
+    if (!valid_request(dst.length, password.length, salt.length, iterations, 48)) return false
+    var keyed = hmac_sha384_init(password)
+    derive(dst, keyed, salt, iterations, 48)
+    return true
+}
+
+/** Fills a nonempty, separate destination with PBKDF2-HMAC-SHA512. Invalid lengths or zero iterations leave dst unchanged. */
+nodiscard fun pbkdf2_hmac_sha512(dst: span<byte>, password: span<view byte>, salt: span<view byte>, iterations: uint32): bool {
+    if (!valid_request(dst.length, password.length, salt.length, iterations, 64)) return false
+    var keyed = hmac_sha512_init(password)
+    derive(dst, keyed, salt, iterations, 64)
+    return true
+}

@@ -1,0 +1,888 @@
+#if target.hosted
+[primitive]
+namespace std.cryptography.primitives.rsa_private
+
+import std.memory
+import std.cryptography.primitives
+import std.cryptography.primitives.rsa_arithmetic
+import std.cryptography.primitives.random
+import std.cryptography.primitives.rsa_encoding
+
+/** Status of a hosted RSA operation. Consume output only on success. */
+enum rsa_status {
+    success,
+    invalid_key,
+    invalid_length,
+    random_failed,
+    authentication_failed
+}
+
+/**
+ * Two-prime RSA integers in separate big-endian buffers. The private exponent has the
+ * modulus byte length. The remaining five private values use half that length, rounded up.
+ * Only generation writes these buffers. Keep their owners alive and the contents unchanged.
+ */
+struct rsa_components {
+    val modulus: span<byte>
+    val exponent: uint64
+    val private_exponent: span<byte>
+    val p: span<byte>
+    val q: span<byte>
+    val dp: span<byte>
+    val dq: span<byte>
+    val inverse_q: span<byte>
+}
+
+private fun read_bytes(data: span<byte>): span<view byte> {
+    unsafe { return span<view byte>(data.data, data.length) }
+}
+
+private fun valid_sizes(key: view rsa_components): bool {
+    val n = key.modulus.length
+    val h = (n + 1) / 2
+    return n >= 256 && n <= 1024 && key.private_exponent.length == n &&
+           key.p.length == h && key.q.length == h && key.dp.length == h &&
+           key.dq.length == h && key.inverse_q.length == h
+}
+
+private fun equal_words(a: span<uint64>, b: span<uint64>): bool {
+    var difference: uint64 = 0
+    for (var i: usize = 0; i < a.length; i += 1) difference |= a[i] ^ b[i]
+    return difference == 0
+}
+
+private fun is_small(a: span<uint64>, value: uint64): bool {
+    var difference = a[0] ^ value
+    for (var i: usize = 1; i < a.length; i += 1) difference |= a[i]
+    return difference == 0
+}
+
+private fun shift_right(a: span<uint64>) {
+    var carry: uint64 = 0
+    var i = a.length
+    while (i != 0) {
+        i -= 1
+        val word = a[i]
+        a[i] = (word >> 1) | carry
+        carry = word << 63
+    }
+}
+
+private fun swap_words(x: span<uint64>, y: span<uint64>, mask: uint64) {
+    for (var i: usize = 0; i < x.length; i += 1) {
+        val exchange = (x[i] ^ y[i]) & mask
+        x[i] ^= exchange
+        y[i] ^= exchange
+    }
+}
+
+private fun remainder(dst: span<uint64>, x: span<uint64>, n: span<uint64>) {
+    rsa_fill_zero(dst)
+    var i = x.length * 64
+    while (i != 0) {
+        i -= 1
+        rsa_shift_left(dst, (x[i >> 6] >> (i & 63)) & 1)
+        discard rsa_reduce_once(dst, n)
+    }
+}
+
+// Computes a*b + dst. Only the low b.length-1 words of dst can be nonzero on entry.
+private fun multiply_add(dst: span<uint64>, a: span<uint64>, b: span<uint64>) {
+    for (var i: usize = 0; i + 1 < a.length; i += 1) {
+        var carry: ubitint(128) = 0
+        for (var j: usize = 0; j + 1 < b.length; j += 1) {
+            val value = a[i] as ubitint(128) * b[j] as ubitint(128) + dst[i + j] as ubitint(128) + carry
+            dst[i + j] = value as uint64
+            carry = value >> 64
+        }
+        dst[i + b.length - 1] = carry as uint64
+    }
+}
+
+// The prime width includes a spare word. Choose the window and stack
+// capacity from that public width, including during primality testing.
+private fun private_power(dst: span<uint64>, input: span<uint64>, exponent: span<uint64>, m: view rsa_modulus) {
+    val width = m.n.length
+    if (width <= 17) window_power<4, 289>(dst, input, exponent, m)
+    else if (width <= 33) window_power<5, 1089>(dst, input, exponent, m)
+    else window_power<5, 2145>(dst, input, exponent, m)
+}
+
+private forceinline fun select_word(a: uint64, b: uint64, mask: uint64): uint64 = a ^ ((a ^ b) & mask)
+
+// Read every row. The low three bits select within a group of eight,
+// and the upper bits mask the group contribution. The spare high word
+// is zero in every reduced residue and stays zero in the destination.
+private fun select_power(selected: span<uint64>, table: span<uint64>, digit: uint64) {
+    val width = selected.length
+    val m0 = rsa_mask((digit & 1) != 0)
+    val m1 = rsa_mask((digit & 2) != 0)
+    val m2 = rsa_mask((digit & 4) != 0)
+    rsa_fill_zero(selected)
+    var index: uint64 = 0
+    for (var i: usize = 0; i < table.length; i += 8 * width) {
+        val group = rsa_mask((digit >> 3) == index)
+        index += 1
+        val row0 = table.subspan(i, width)
+        val row1 = table.subspan(i + width, width)
+        val row2 = table.subspan(i + 2 * width, width)
+        val row3 = table.subspan(i + 3 * width, width)
+        val row4 = table.subspan(i + 4 * width, width)
+        val row5 = table.subspan(i + 5 * width, width)
+        val row6 = table.subspan(i + 6 * width, width)
+        val row7 = table.subspan(i + 7 * width, width)
+        for (var j: usize = 0; j < width - 1; j += 1) {
+            val a = select_word(row0[j], row1[j], m0)
+            val b = select_word(row2[j], row3[j], m0)
+            val c = select_word(row4[j], row5[j], m0)
+            val d = select_word(row6[j], row7[j], m0)
+            val low = select_word(a, b, m1)
+            val high = select_word(c, d, m1)
+            selected[j] |= select_word(low, high, m2) & group
+        }
+    }
+}
+
+// Capacity covers (2^Window + 1) residues, including the selection buffer.
+private fun window_power<val Window: int, val Capacity: int>(dst: span<uint64>, input: span<uint64>, exponent: span<uint64>, m: view rsa_modulus) {
+    var words: uint64[Capacity] = {}
+    var workspace = rsa_workspace(span<uint64>(words))
+    val width = m.n.length
+    val rows = (1 as usize) << Window
+    val table = workspace.take(rows * width)
+    val selected = workspace.take(width)
+    val base = table.subspan(width, width)
+    rsa_copy_words(table.subspan(0, width), m.one)
+    rsa_product(base, input, m.square, m)
+    for (var i: usize = 2; i < rows; i += 1) rsa_product(table.subspan(i * width, width), table.subspan((i - 1) * width, width), base, m)
+
+    // Process a public number of bits. The spare zero word pads the top
+    // window and permits a two-word read across a limb boundary.
+    val bits = (exponent.length - 1) * 64
+    val top = ((bits - 1) / Window) * Window
+    var bit = top
+    while (true) {
+        val word = bit >> 6
+        val shift = bit & 63
+        var digit = exponent[word] >> shift
+        if (shift > 64 - Window) digit |= exponent[word + 1] << (64 - shift)
+        digit &= (rows - 1) as uint64
+        select_power(selected, table, digit)
+        if (bit == top) rsa_copy_words(dst, selected)
+        else {
+            for (var j = 0; j < Window; j += 1) rsa_square(dst, m)
+            rsa_product(dst, dst, selected, m)
+        }
+        if (bit == 0) break
+        bit -= Window
+    }
+}
+
+// Batched binary GCD as described in BearSSL's Big Integer Design
+// (https://www.bearssl.org/bigint.html#modular-division).
+// A row (p,q) maps (u,v) to (p*u+q*v)/2^32.
+// Coefficients are signed and their absolute row sums are at most 2^32.
+struct __rsa_divsteps {
+    val p: int64
+    val q: int64
+    val r: int64
+    val s: int64
+}
+
+private constant_time fun inverse_steps(first: uint64, second: uint64, first_high: uint64, second_high: uint64): __rsa_divsteps {
+    var u = first
+    var v = second
+    var u_high = first_high
+    var v_high = second_high
+    var p: uint64 = 1
+    var q: uint64 = 0
+    var r: uint64 = 0
+    var s: uint64 = 1
+    for (var step = 0; step < 32; step += 1) {
+        // Keep v odd. For two odd operands subtract the smaller from
+        // the larger. Deferring division doubles the unshifted row.
+        val odd = -(u & 1)
+        val less = ((u_high < v_high) as uint64) | (((u_high == v_high) as uint64) & ((u < v) as uint64))
+        val exchange = odd & -less
+        val uv = (u ^ v) & exchange
+        val upper = (u_high ^ v_high) & exchange
+        v_high ^= upper
+        val pr = (p ^ r) & exchange
+        val qs = (q ^ s) & exchange
+        v ^= uv
+        r ^= pr
+        s ^= qs
+        val left = u ^ uv
+        val right = v & odd
+        val high = (u_high ^ upper) - (v_high & odd) - ((left < right) as uint64)
+        u = ((left - right) >> 1) | (high << 63)
+        u_high = high >> 1
+        p = (p ^ pr) - (r & odd)
+        q = (q ^ qs) - (s & odd)
+        r <<= 1
+        s <<= 1
+    }
+    return __rsa_divsteps(p as int64, q as int64, r as int64, s as int64)
+}
+
+// Keep the low digit and the top two base-2^32 digits at the same
+// positions for both operands. The scan length depends only on the key size.
+private fun inverse_rows(u: span<uint64>, v: span<uint64>): __rsa_divsteps {
+    // Three 32-bit digits fit in two 64-bit words. The unused
+    // high word stays zero for shorter inputs, including one-limb moduli.
+    val low_a = u[0] & 0xffffffff
+    val low_b = v[0] & 0xffffffff
+    var prev_a = u[1] & 0xffffffff
+    var prev_b = v[1] & 0xffffffff
+    var high_a = (prev_a << 32) | (u[0] >> 32)
+    var high_b = (prev_b << 32) | (v[0] >> 32)
+    for (var i: usize = 3; i < (u.length - 1) * 2; i += 1) {
+        val shift = (i & 1) * 32
+        val x = (u[i >> 1] >> shift) & 0xffffffff
+        val y = (v[i >> 1] >> shift) & 0xffffffff
+        val use = rsa_mask((x | y) != 0)
+        high_a ^= (high_a ^ ((x << 32) | prev_a)) & use
+        high_b ^= (high_b ^ ((y << 32) | prev_b)) & use
+        prev_a = x
+        prev_b = y
+    }
+    return inverse_steps((high_a << 32) | low_a, (high_b << 32) | low_b, high_a >> 32, high_b >> 32)
+}
+
+// Form a signed linear combination, discard the exact low 32 zero bits
+// and use the spare high word for the sign. For a modular row the factor
+// cancels the low bits with a multiple of n, as in Montgomery reduction.
+private fun inverse_row(out: span<uint64>, u: span<uint64>, v: span<uint64>, p: int64, q: int64, n: span<uint64>, factor: uint64) {
+    val k = ((u[0] * p as uint64 + v[0] * q as uint64) * factor) & 0xffffffff
+    var carry: bitint(128) = 0
+    var previous: uint64 = 0
+    for (var i: usize = 0; i < n.length; i += 1) {
+        val value = carry + u[i] as bitint(128) * p as bitint(128) + v[i] as bitint(128) * q as bitint(128) + n[i] as bitint(128) * k as bitint(128)
+        if (i != 0) out[i - 1] = (previous >> 32) | (value as uint64 << 32)
+        carry = value >> 64
+        previous = value as uint64
+    }
+    out[n.length - 1] = (previous as int64 >> 32) as uint64
+}
+
+// The high-digit approximation can reverse the order of close operands.
+// Take the magnitude and propagate the sign to the corresponding coefficient.
+private fun inverse_magnitude(x: span<uint64>): int64 {
+    val sign = x[x.length - 1] >> 63
+    var carry = sign as ubitint(128)
+    for (var i: usize = 0; i < x.length; i += 1) {
+        val value = (x[i] ^ -sign) as ubitint(128) + carry
+        x[i] = value as uint64
+        carry = value >> 64
+    }
+    return 1 - (sign as int64 << 1)
+}
+
+private fun inverse_step(next: span<uint64>, coefficient: span<uint64>, u: span<uint64>, v: span<uint64>, a: span<uint64>, b: span<uint64>, p: int64, q: int64, n: span<uint64>, factor: uint64) {
+    inverse_row(next, u, v, p, q, n, 0)
+    val sign = inverse_magnitude(next)
+    inverse_row(coefficient, a, b, sign * p, sign * q, n, factor)
+    // The modular coefficient lies in (-n,2*n).
+    rsa_add_words(coefficient, n, -(coefficient[n.length - 1] >> 63))
+    discard rsa_reduce_once(coefficient, n)
+}
+
+private fun inverse_mod(dst: span<uint64>, x: span<uint64>, n: span<uint64>): bool {
+    // Seven half-modulus buffers, each with one spare high word.
+    var words: uint64[455] = {}
+    var workspace = rsa_workspace(span<uint64>(words))
+    val u = workspace.take(n.length)
+    val v = workspace.take(n.length)
+    val a = workspace.take(n.length)
+    val b = dst
+    val left = workspace.take(n.length)
+    val right = workspace.take(n.length)
+    val first = workspace.take(n.length)
+    val second = workspace.take(n.length)
+    rsa_copy_words(u, x)
+    rsa_copy_words(v, n)
+    a[0] = 1
+    rsa_fill_zero(b)
+    var inverse: uint64 = 1
+    for (var i = 0; i < 5; i += 1) inverse *= 2 - n[0] * inverse
+    // Keep u = a*x and v = b*x modulo n. Each 32-step batch reduces
+    // the combined bit length by at least 31 until u is zero.
+    for (var step: usize = 0; step < (n.length - 1) * 128; step += 31) {
+        val rows = inverse_rows(u, v)
+        inverse_step(left, first, u, v, a, b, rows.p, rows.q, n, -inverse)
+        inverse_step(right, second, u, v, a, b, rows.r, rows.s, n, -inverse)
+        rsa_copy_words(u, left)
+        rsa_copy_words(v, right)
+        rsa_copy_words(a, first)
+        rsa_copy_words(b, second)
+    }
+    return is_small(v, 1)
+}
+
+// The word order of fresh uniform random bits is immaterial. Zero the
+// public padding above the requested bit count, including any spare words.
+private fun random_bits(out: span<uint64>, bits: usize): bool {
+    val count = (bits + 63) >> 6
+    for (var i = count; i < out.length; i += 1) out[i] = 0
+    unsafe {
+        if (!secure_random(span<byte>(out.data as void* as byte*, count * 8))) return false
+    }
+    out[count - 1] &= uint64.max_value >> ((64 - (bits & 63)) & 63)
+    return true
+}
+
+// Sample in [2,n-2]. Rejection depends on fresh randomness and the upper
+// bound. Bound retries in case the system source stops producing valid samples.
+private fun random_base(out: span<uint64>, n: span<uint64>, bits: usize): bool {
+    var words: uint64[129] = {}
+    var workspace = rsa_workspace(span<uint64>(words))
+    val upper = workspace.take(n.length)
+    rsa_copy_words(upper, n)
+    upper[0] -= 1
+    for (var attempt = 0; attempt < 128; attempt += 1) {
+        if (!random_bits(out, bits)) return false
+        if (rsa_less(out, upper) && !is_small(out, 0) && !is_small(out, 1)) return true
+    }
+    return false
+}
+
+// The following variable-time operations are confined to key generation
+// and import. No private transform depends on prime search or division.
+private fun bit_length(x: span<uint64>): usize {
+    var i = x.length
+    while (i != 0 && x[i - 1] == 0) i -= 1
+    if (i == 0) return 0
+    var top = x[i - 1]
+    var bits = (i - 1) * 64
+    while (top != 0) {
+        bits += 1
+        top >>= 1
+    }
+    return bits
+}
+
+private fun greater_than_power(x: span<uint64>, bit: usize): bool {
+    var words: uint64[129] = {}
+    val limit = span<uint64>(words).subspan(0, x.length)
+    limit[bit >> 6] = (1 as uint64) << (bit & 63)
+    return rsa_less(limit, x)
+}
+
+private fun separated(p: span<uint64>, q: span<uint64>, bits: usize): bool {
+    var words: uint64[65] = {}
+    var workspace = rsa_workspace(span<uint64>(words))
+    val difference = workspace.take(p.length)
+    if (rsa_less(p, q)) {
+        rsa_copy_words(difference, q)
+        discard rsa_subtract_words(difference, p, uint64.max_value)
+    } else {
+        rsa_copy_words(difference, p)
+        discard rsa_subtract_words(difference, q, uint64.max_value)
+    }
+    return greater_than_power(difference, bits - 100)
+}
+
+// FIPS 186-5 B.3.1. Use a fresh uniformly sampled base for every round.
+private fun probable_prime(n: span<uint64>, bits: usize, rounds: int): rsa_status {
+    // Seven half-modulus buffers, each with one spare high word.
+    var words: uint64[455] = {}
+    var workspace = rsa_workspace(span<uint64>(words))
+    val d = workspace.take(n.length)
+    rsa_copy_words(d, n)
+    d[0] -= 1
+    var twos = 0
+    while ((d[0] & 1) == 0) {
+        shift_right(d)
+        twos += 1
+    }
+    val m = rsa_montgomery(n, bits, workspace)
+    val minus_one = workspace.take(n.length)
+    val base = workspace.take(n.length)
+    val x = workspace.take(n.length)
+    rsa_copy_words(minus_one, n)
+    discard rsa_subtract_words(minus_one, m.one, uint64.max_value)
+    for (var round = 0; round < rounds; round += 1) {
+        if (!random_base(base, n, bits)) return rsa_status.random_failed
+        private_power(x, base, d, m)
+        if (equal_words(x, m.one) || equal_words(x, minus_one)) continue
+        var passed = false
+        for (var j = 1; j < twos; j += 1) {
+            rsa_square(x, m)
+            if (equal_words(x, minus_one)) {
+                passed = true
+                break
+            }
+            if (equal_words(x, m.one)) break
+        }
+        if (!passed) return rsa_status.invalid_key
+    }
+    return rsa_status.success
+}
+
+private fun remainder_small(x: span<uint64>, divisor: uint64): uint64 {
+    var r: uint64 = 0
+    var i = x.length
+    while (i != 0) {
+        i -= 1
+        r = ((r << 32) | (x[i] >> 32)) % divisor
+        r = ((r << 32) | (x[i] & 0xffffffff)) % divisor
+    }
+    return r
+}
+
+private fun has_small_factor(x: span<uint64>, composite: span<byte>): bool {
+    for (var i: usize = 3; i < composite.length; i += 2) {
+        if (composite[i] == 0 && remainder_small(x, i as uint64) == 0) return true
+    }
+    return false
+}
+
+private fun generate_prime(out: span<uint64>, other: span<uint64>, bits: usize, composite: span<byte>): bool {
+    // Setting both high bits satisfies the lower bound in FIPS 186-5 A.1.3
+    // and gives a product with exactly twice the requested prime bit length.
+    for (var attempt: usize = 0; attempt < 10 * bits; attempt += 1) {
+        if (!random_bits(out, bits)) return false
+        out[(bits - 1) >> 6] |= (1 as uint64) << ((bits - 1) & 63)
+        out[(bits - 2) >> 6] |= (1 as uint64) << ((bits - 2) & 63)
+        out[0] |= 1
+        if (has_small_factor(out, composite) || remainder_small(out, 65537) == 1) continue
+        if (!separated(out, other, bits)) continue
+        val status = probable_prime(out, bits, 8)
+        if (status == rsa_status.random_failed) return false
+        if (status == rsa_status.success) return true
+    }
+    return false
+}
+
+// Binary GCD of the two even group orders, followed by exact division.
+private fun lcm(dst: span<uint64>, a: span<uint64>, b: span<uint64>) {
+    var words: uint64[195] = {}
+    var workspace = rsa_workspace(span<uint64>(words))
+    val u = workspace.take(a.length)
+    val v = workspace.take(a.length)
+    val quotient = workspace.take(a.length)
+    rsa_copy_words(u, a)
+    rsa_copy_words(v, b)
+    var common = 0
+    while (((u[0] | v[0]) & 1) == 0) {
+        shift_right(u)
+        shift_right(v)
+        common += 1
+    }
+    while ((v[0] & 1) == 0) shift_right(v)
+    while (!is_small(u, 0)) {
+        while ((u[0] & 1) == 0) shift_right(u)
+        if (rsa_less(u, v)) swap_words(u, v, uint64.max_value)
+        discard rsa_subtract_words(u, v, uint64.max_value)
+    }
+    for (var j = 0; j < common; j += 1) rsa_shift_left(v, 0)
+    var i = (a.length - 1) * 64
+    while (i != 0) {
+        i -= 1
+        rsa_shift_left(u, (a[i >> 6] >> (i & 63)) & 1)
+        quotient[i >> 6] |= rsa_reduce_once(u, v) << (i & 63)
+    }
+    multiply_add(dst, quotient, b)
+}
+
+// For e = 65537 prime, choose k = -order^(-1) mod e. Then
+// (1 + k*order)/e is the least positive inverse of e modulo order.
+private fun derive_exponent(dst: span<uint64>, order: span<uint64>): bool {
+    val residue = remainder_small(order, 65537)
+    if (residue == 0) return false
+    var inverse: uint64 = 1
+    for (var i = 0; i < 16; i += 1) inverse = (inverse * inverse * residue) % 65537
+    val k = 65537 - inverse
+    var carry: ubitint(128) = 1
+    for (var i: usize = 0; i < order.length; i += 1) {
+        val word = k as ubitint(128) * order[i] as ubitint(128) + carry
+        dst[i] = word as uint64
+        carry = word >> 64
+    }
+    var rest: uint64 = 0
+    var i = order.length
+    while (i != 0) {
+        i -= 1
+        val high = (rest << 32) | (dst[i] >> 32)
+        val low = ((high % 65537) << 32) | (dst[i] & 0xffffffff)
+        dst[i] = ((high / 65537) << 32) | (low / 65537)
+        rest = low % 65537
+    }
+    return rest == 0
+}
+
+/**
+ * Generates balanced, independently sampled probable primes for an even 2048–8192-bit
+ * modulus and exponent 65537. The buffers in key are written only on success.
+ */
+nodiscard fun rsa_generate_parameters(key: view rsa_components, bits: usize): rsa_status {
+    if (bits < 2048 || bits > 8192 || (bits & 1) != 0) return rsa_status.invalid_length
+    if (!valid_sizes(key) || key.modulus.length != (bits + 7) / 8) return rsa_status.invalid_length
+    if (key.exponent != 65537) return rsa_status.invalid_key
+    var sieve: byte[4096] = {}
+    val composite = span<byte>(sieve)
+    for (var i: usize = 3; i * i < composite.length; i += 2) {
+        if (composite[i] != 0) continue
+        for (var j = i * i; j < composite.length; j += 2 * i) composite[j] = 1
+    }
+    var words: uint64[907] = {}
+    var workspace = rsa_workspace(span<uint64>(words))
+    val width = (key.p.length + 7) / 8 + 1
+    val p = workspace.take(width)
+    val q = workspace.take(width)
+    if (!generate_prime(p, q, bits / 2, composite)) return rsa_status.random_failed
+    if (!generate_prime(q, p, bits / 2, composite)) return rsa_status.random_failed
+    val n = workspace.take(2 * width - 1)
+    val order = workspace.take(n.length)
+    val d = workspace.take(n.length)
+    val p_order = workspace.take(width)
+    val q_order = workspace.take(width)
+    val dp = workspace.take(width)
+    val dq = workspace.take(width)
+    val reduced = workspace.take(width)
+    val inverse_q = workspace.take(width)
+    multiply_add(n, p, q)
+    rsa_copy_words(p_order, p)
+    rsa_copy_words(q_order, q)
+    p_order[0] -= 1
+    q_order[0] -= 1
+    lcm(order, p_order, q_order)
+    if (!derive_exponent(d, order) || !greater_than_power(d, bits / 2)) return rsa_status.random_failed
+    if (!derive_exponent(dp, p_order) || !derive_exponent(dq, q_order)) return rsa_status.random_failed
+    remainder(reduced, q, p)
+    if (!inverse_mod(inverse_q, reduced, p)) return rsa_status.random_failed
+    rsa_store_words(key.modulus, n)
+    rsa_store_words(key.private_exponent, d)
+    rsa_store_words(key.p, p)
+    rsa_store_words(key.q, q)
+    rsa_store_words(key.dp, dp)
+    rsa_store_words(key.dq, dq)
+    rsa_store_words(key.inverse_q, inverse_q)
+    return rsa_status.success
+}
+
+private fun valid_exponent(prime: span<uint64>, d: span<uint64>, e: uint64, component: span<view byte>): bool {
+    var words: uint64[263] = {}
+    var workspace = rsa_workspace(span<uint64>(words))
+    val order = workspace.take(prime.length)
+    val value = workspace.take(prime.length)
+    val expected = workspace.take(prime.length)
+    val product = workspace.take(prime.length + 1)
+    val multiplier = workspace.take(2)
+    rsa_copy_words(order, prime)
+    order[0] -= 1
+    rsa_load_words(value, component)
+    remainder(expected, d, order)
+    if (!equal_words(value, expected)) return false
+    multiplier[0] = e
+    multiply_add(product, multiplier, value)
+    remainder(expected, product, order)
+    return is_small(expected, 1)
+}
+
+/**
+ * Validates a two-prime private key before first use. Verifies all CRT relations
+ * and uses 64 independently randomized Miller-Rabin rounds per supplied prime.
+ * Validation takes a variable time and may report random_failed.
+ */
+nodiscard fun rsa_validate_parameters(key: view rsa_components): rsa_status {
+    if (!usable_key(key)) return rsa_status.invalid_key
+    var words: uint64[647] = {}
+    var workspace = rsa_workspace(span<uint64>(words))
+    val bits = rsa_modulus_bits(read_bytes(key.modulus))
+    val width = (key.p.length + 7) / 8 + 1
+    val p = workspace.take(width)
+    val q = workspace.take(width)
+    val inverse_q = workspace.take(width)
+    val reduced = workspace.take(width)
+    val n = workspace.take(2 * width - 1)
+    val d = workspace.take(n.length)
+    val product = workspace.take(n.length)
+    rsa_load_words(n, read_bytes(key.modulus))
+    rsa_load_words(d, read_bytes(key.private_exponent))
+    rsa_load_words(p, read_bytes(key.p))
+    rsa_load_words(q, read_bytes(key.q))
+    rsa_load_words(inverse_q, read_bytes(key.inverse_q))
+    val p_bits = bit_length(p)
+    val q_bits = bit_length(q)
+    if (p_bits < bits / 2 || p_bits > (bits + 1) / 2) return rsa_status.invalid_key
+    if (q_bits < bits / 2 || q_bits > (bits + 1) / 2) return rsa_status.invalid_key
+    if (!separated(p, q, bits / 2) || !greater_than_power(d, bits / 2) || !rsa_less(d, n)) return rsa_status.invalid_key
+    multiply_add(product, p, q)
+    if (!equal_words(product, n) || !rsa_less(inverse_q, p)) return rsa_status.invalid_key
+    rsa_fill_zero(product)
+    multiply_add(product, q, inverse_q)
+    remainder(reduced, product, p)
+    if (!is_small(reduced, 1)) return rsa_status.invalid_key
+    if (!valid_exponent(p, d, key.exponent, read_bytes(key.dp))) return rsa_status.invalid_key
+    if (!valid_exponent(q, d, key.exponent, read_bytes(key.dq))) return rsa_status.invalid_key
+    val status = probable_prime(p, p_bits, 64)
+    if (status != rsa_status.success) return status
+    return probable_prime(q, q_bits, 64)
+}
+
+// Split a full-width value at the prime's Montgomery radix. Both halves
+// are below R. Reduce lo and hi*R separately, then add them modulo the prime.
+private fun reduce_wide(out: span<uint64>, input: span<uint64>, high: span<uint64>, m: view rsa_modulus) {
+    val width = m.n.length - 1
+    rsa_copy_words(out, input.subspan(0, width))
+    rsa_product(out, out, m.one, m)
+    rsa_product(high, input.subspan(width, width + 1), m.square, m)
+    rsa_add_words(out, high, uint64.max_value)
+    discard rsa_reduce_once(out, m.n)
+}
+
+private fun crt_power(result: span<uint64>, input: span<uint64>, blinder: span<uint64>, exponent: span<view byte>, m: view rsa_modulus): bool {
+    var words: uint64[265] = {}
+    var workspace = rsa_workspace(span<uint64>(words))
+    val width = m.n.length
+    val base = workspace.take(width)
+    val order = workspace.take(width)
+    val inverse = workspace.take(width)
+    val blinded = workspace.take(width + 2)
+    val random = workspace.take(3)
+    if (!random_bits(random, 128)) return false
+    random[1] |= (1 as uint64) << 63
+    // The input was blinded modulo n before either CRT operation. Invert
+    // the same random factor at half width and unblind before recombining.
+    reduce_wide(base, blinder, order, m)
+    if (!inverse_mod(inverse, base, m.n)) return false
+    reduce_wide(base, input, order, m)
+    rsa_copy_words(order, m.n)
+    order[0] -= 1
+    rsa_load_words(blinded, exponent)
+    multiply_add(blinded, random, order)
+    private_power(result, base, blinded, m)
+    rsa_product(result, result, inverse, m)
+    return true
+}
+
+private fun usable_key(key: view rsa_components): bool {
+    if (!valid_sizes(key) || !rsa_valid_public_key(read_bytes(key.modulus), key.exponent)) return false
+    val end = key.p.length - 1
+    return (key.p[end] & key.q[end] & 1) != 0
+}
+
+// Layout in words: modulus block, p block, q block, scaled inverse_q.
+// An empty cache requests the original one-shot path.
+private fun prime_block(cache: span<uint64>, width: usize, index: usize): span<uint64> {
+    if (cache.length == 0) return cache
+    val full = 3 * (2 * width - 1) + 1
+    val length = 3 * width + 1
+    return cache.subspan(full + index * length, length)
+}
+
+private fun scaled_inverse(cache: span<uint64>, width: usize): span<uint64> =
+    cache.subspan(cache.length - width, width)
+
+// Each cached modulus stores n, R, R^2 and the low-word factor. Only
+// scratch belongs to the current operation, even for variable widths.
+private fun cached_modulus(data: span<uint64>, width: usize, workspace: mut rsa_workspace): rsa_modulus {
+    return rsa_modulus(data.subspan(0, width), data[3 * width], data.subspan(width, width), data.subspan(2 * width, width), workspace.take(width))
+}
+
+private fun prepare_modulus(data: span<uint64>, width: usize, encoded: span<byte>, bits: usize) {
+    var words: uint64[387] = {}
+    var workspace = rsa_workspace(span<uint64>(words))
+    val n = data.subspan(0, width)
+    rsa_load_words(n, read_bytes(encoded))
+    val m = rsa_montgomery(n, bits, workspace)
+    rsa_copy_words(data.subspan(width, width), m.one)
+    rsa_copy_words(data.subspan(2 * width, width), m.square)
+    data[3 * width] = m.factor
+}
+
+/** Number of uint64 words for a private context, or zero for unsupported modulus byte lengths. */
+fun rsa_private_word_count(size: usize): usize {
+    if (size < 256 || size > 1024) return 0
+    // With prime width w, the full width is 2w-1. Three modulus
+    // blocks and the scaled inverse occupy 3*(4w-1) + 3 + w words.
+    return 13 * (((size + 1) / 2 + 7) / 8 + 1)
+}
+
+/**
+ * Precomputes Montgomery constants for a generated or validated key.
+ * Supply a disjoint buffer of exactly rsa_private_word_count words. Keep
+ * its contents secret and unchanged until wiping it along with the key.
+ */
+nodiscard fun rsa_prepare_private(storage: span<uint64>, key: view rsa_components): bool {
+    if (!usable_key(key) || storage.length != rsa_private_word_count(key.modulus.length)) return false
+    val w = (key.p.length + 7) / 8 + 1
+    val bits = rsa_modulus_bits(read_bytes(key.modulus))
+    val p = prime_block(storage, w, 0)
+    prepare_modulus(storage, 2 * w - 1, key.modulus, bits)
+    prepare_modulus(p, w, key.p, bits / 2)
+    prepare_modulus(prime_block(storage, w, 1), w, key.q, bits / 2)
+    var temp: uint64[65] = {}
+    var workspace = rsa_workspace(span<uint64>(temp))
+    val mp = cached_modulus(p, w, workspace)
+    val inverse = scaled_inverse(storage, w)
+    rsa_load_words(inverse, read_bytes(key.inverse_q))
+    rsa_product(inverse, inverse, mp.square, mp)
+    return true
+}
+
+private fun operation_modulus(encoded: span<byte>, width: usize, bits: usize, cache: span<uint64>, workspace: mut rsa_workspace): rsa_modulus {
+    if (cache.length != 0) return cached_modulus(cache, width, workspace)
+    val n = workspace.take(width)
+    rsa_load_words(n, read_bytes(encoded))
+    return rsa_montgomery(n, bits, workspace)
+}
+
+// RFC 8017 5.1.2. Blind dP and dQ independently and recombine the
+// unblinded residues as m2 + q * ((m1 - m2) * qInv mod p).
+private fun crt(dst: span<uint64>, input: span<uint64>, blinder: span<uint64>, key: view rsa_components, cache: span<uint64>): bool {
+    var words: uint64[780] = {}
+    var workspace = rsa_workspace(span<uint64>(words))
+    val width = (key.p.length + 7) / 8 + 1
+    val m1 = workspace.take(width)
+    val m2 = workspace.take(width)
+    val reduced = workspace.take(width)
+    val bits = rsa_modulus_bits(read_bytes(key.modulus)) / 2
+    val mp = operation_modulus(key.p, width, bits, prime_block(cache, width, 0), workspace)
+    val mq = operation_modulus(key.q, width, bits, prime_block(cache, width, 1), workspace)
+    if (!crt_power(m1, input, blinder, read_bytes(key.dp), mp)) return false
+    if (!crt_power(m2, input, blinder, read_bytes(key.dq), mq)) return false
+    rsa_product(reduced, m2, mp.one, mp)
+    val borrow = rsa_subtract_words(m1, reduced, uint64.max_value)
+    rsa_add_words(m1, mp.n, rsa_mask(borrow != 0))
+    if (cache.length == 0) {
+        val inverse_q = workspace.take(width)
+        rsa_load_words(inverse_q, read_bytes(key.inverse_q))
+        rsa_product(m1, m1, mp.square, mp)
+        rsa_product(m1, m1, inverse_q, mp)
+    } else rsa_product(m1, m1, scaled_inverse(cache, width), mp)
+    rsa_copy_words(dst, m2)
+    multiply_add(dst, mq.n, m1)
+    return true
+}
+
+private fun private_transform(dst: span<byte>, input: span<view byte>, key: view rsa_components, cache: span<uint64>): rsa_status {
+    var words: uint64[1032] = {}
+    var workspace = rsa_workspace(span<uint64>(words))
+    val width = 2 * ((key.p.length + 7) / 8) + 1
+    val original = workspace.take(width)
+    val random = workspace.take(width)
+    val blinded = workspace.take(width)
+    val result = workspace.take(width)
+    rsa_load_words(original, input)
+    val bits = rsa_modulus_bits(read_bytes(key.modulus))
+    val m = operation_modulus(key.modulus, width, bits, cache, workspace)
+    if (!rsa_less(original, m.n)) return rsa_status.authentication_failed
+    if (!random_base(random, m.n, bits)) return rsa_status.random_failed
+    rsa_public_power(blinded, random, key.exponent, m)
+    rsa_product(blinded, blinded, m.square, m)
+    rsa_product(blinded, blinded, original, m)
+    if (!crt(result, blinded, random, key, cache)) return rsa_status.random_failed
+
+    // Verify the complete unblinded result before releasing any bytes.
+    rsa_public_power(blinded, result, key.exponent, m)
+    if (!equal_words(blinded, original)) return rsa_status.invalid_key
+    rsa_store_words(dst, result)
+    return rsa_status.success
+}
+
+/**
+ * Signs a 32-, 48- or 64-byte SHA-2 digest with a generated or validated private key.
+ * Supply a modulus-sized output. PSS uses MGF1 and fresh digest-length salt. Both
+ * encodings require fresh randomness for blinding and leave dst unchanged on failure.
+ */
+nodiscard fun rsa_sign_digest(dst: span<byte>, key: view rsa_components, digest: span<view byte>, pss: bool): rsa_status {
+    return sign_digest_core(dst, key, digest, pss, span<uint64>(null, 0))
+}
+
+/**
+ * Same contract as rsa_sign_digest. The caller must supply an
+ * unmodified cache prepared for this exact key, disjoint from writable outputs.
+ */
+nodiscard unsafe fun rsa_sign_digest_prepared(dst: span<byte>, key: view rsa_components, digest: span<view byte>, pss: bool, cache: span<uint64>): rsa_status {
+    if (cache.length != rsa_private_word_count(key.modulus.length) || cache.length == 0) return rsa_status.invalid_key
+    return sign_digest_core(dst, key, digest, pss, cache)
+}
+
+private fun sign_digest_core(dst: span<byte>, key: view rsa_components, digest: span<view byte>, pss: bool, cache: span<uint64>): rsa_status {
+    if (!usable_key(key)) return rsa_status.invalid_key
+    if (dst.length != key.modulus.length || (digest.length != 32 && digest.length != 48 && digest.length != 64)) return rsa_status.invalid_length
+    var data: byte[1024] = {}
+    val encoded = span<byte>(data).subspan(0, dst.length)
+    var ok = false
+    if (pss) {
+        var salt: byte[64] = {}
+        val bytes = span<byte>(salt).subspan(0, digest.length)
+        if (!secure_random(bytes)) return rsa_status.random_failed
+        ok = rsa_pss_encode(encoded, rsa_modulus_bits(read_bytes(key.modulus)), digest, read_bytes(bytes))
+        secure_zero(bytes)
+    } else ok = rsa_pkcs1_encode(encoded, digest)
+    var status = rsa_status.invalid_length
+    if (ok) status = private_transform(dst, read_bytes(encoded), key, cache)
+    secure_zero(encoded)
+    return status
+}
+
+/** Encrypts to a modulus-sized buffer with OAEP and matching SHA-2 and MGF1 digest sizes. */
+nodiscard fun rsa_encrypt_oaep(dst: span<byte>, modulus: span<view byte>, exponent: uint64, message: span<view byte>, label: span<view byte>, hash_size: usize): rsa_status {
+    if (!rsa_valid_public_key(modulus, exponent)) return rsa_status.invalid_key
+    if (hash_size != 32 && hash_size != 48 && hash_size != 64) return rsa_status.invalid_length
+    if (dst.length != modulus.length || message.length > dst.length - 2 * hash_size - 2) return rsa_status.invalid_length
+    var key = rsa_public_context()
+    if (!key.prepare(modulus, exponent)) return rsa_status.invalid_key
+    return rsa_encrypt_oaep(dst, key, message, label, hash_size)
+}
+
+/** Encrypts one OAEP message with a reusable public key and a fresh random seed. */
+nodiscard fun rsa_encrypt_oaep(dst: span<byte>, key: view rsa_public_context, message: span<view byte>, label: span<view byte>, hash_size: usize): rsa_status {
+    if (key.size == 0) return rsa_status.invalid_key
+    if (hash_size != 32 && hash_size != 48 && hash_size != 64) return rsa_status.invalid_length
+    if (dst.length != key.size || message.length > dst.length - 2 * hash_size - 2) return rsa_status.invalid_length
+    var random: byte[64] = {}
+    var data: byte[1024] = {}
+    val seed = span<byte>(random).subspan(0, hash_size)
+    val encoded = span<byte>(data).subspan(0, dst.length)
+    if (!secure_random(seed)) return rsa_status.random_failed
+    val ok = rsa_oaep_encode(encoded, message, label, read_bytes(seed))
+    secure_zero(seed)
+    if (!ok) return rsa_status.invalid_length
+    val transformed = key.transform(dst, read_bytes(encoded))
+    secure_zero(encoded)
+    if (!transformed) return rsa_status.invalid_key
+    return rsa_status.success
+}
+
+/**
+ * Decrypts with a generated or validated key. Provide space for the maximum plaintext,
+ * modulus.length - 2 * hash_size - 2 bytes. Ciphertext and decoding errors all report
+ * authentication_failed. On failure dst and written are unchanged.
+ */
+nodiscard fun rsa_decrypt_oaep(dst: span<byte>, written: mut usize, key: view rsa_components, ciphertext: span<view byte>, label: span<view byte>, hash_size: usize): rsa_status {
+    return decrypt_oaep_core(dst, written, key, ciphertext, label, hash_size, span<uint64>(null, 0))
+}
+
+/**
+ * Same contract as rsa_decrypt_oaep. The caller must supply an
+ * unmodified cache prepared for this exact key, disjoint from writable outputs.
+ */
+nodiscard unsafe fun rsa_decrypt_oaep_prepared(dst: span<byte>, written: mut usize, key: view rsa_components, ciphertext: span<view byte>, label: span<view byte>, hash_size: usize, cache: span<uint64>): rsa_status {
+    if (cache.length != rsa_private_word_count(key.modulus.length) || cache.length == 0) return rsa_status.invalid_key
+    return decrypt_oaep_core(dst, written, key, ciphertext, label, hash_size, cache)
+}
+
+private fun decrypt_oaep_core(dst: span<byte>, written: mut usize, key: view rsa_components, ciphertext: span<view byte>, label: span<view byte>, hash_size: usize, cache: span<uint64>): rsa_status {
+    if (!usable_key(key)) return rsa_status.invalid_key
+    if (hash_size != 32 && hash_size != 48 && hash_size != 64) return rsa_status.invalid_length
+    if (dst.length < key.modulus.length - 2 * hash_size - 2) return rsa_status.invalid_length
+    if (ciphertext.length != key.modulus.length) return rsa_status.authentication_failed
+    var data: byte[1024] = {}
+    val encoded = span<byte>(data).subspan(0, ciphertext.length)
+    var status = private_transform(encoded, ciphertext, key, cache)
+    if (status == rsa_status.success) {
+        val start = rsa_oaep_decode(encoded, label, hash_size)
+        if (start == 0) status = rsa_status.authentication_failed
+        else {
+            written = encoded.length - start
+            for (var i: usize = 0; i < written; i += 1) dst[i] = encoded[start + i]
+        }
+    }
+    secure_zero(encoded)
+    return status
+}
+#endif

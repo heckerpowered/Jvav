@@ -1,0 +1,129 @@
+#if target.hosted
+namespace std.cryptography.x509.detail
+
+import std.collections
+import std.cryptography
+import std.cryptography.primitives.der
+import std.cryptography.primitives.x509
+import std.memory
+import std.memory.buffer
+import std.network.wire
+import std.text.encoding
+import std.type_traits
+
+// Compose a constructed value from the complete encodings of its children.
+// Allow room for the largest DER header before allocating a Jvav byte array.
+fun tagged<T...>(tag: usize, parts: view T...): byte[] {
+    var length: usize = 0
+    for (part in parts) {
+        if (part.size() > 2147483641 - length) throw crypto_error.invalid_length
+        length += part.size()
+    }
+    val result = byte[](der_encoding.size(length))
+    var writer = wire_writer(result.writable, 0, true)
+    der_encoding.header(writer, tag, length)
+    for (part in parts) writer.bytes(part.bytes)
+    if (!writer.ok || writer.pos != result.size()) throw crypto_error.invalid_length
+    return result
+}
+
+fun sequence<T...>(parts: view T...): byte[] = tagged(48, parts...)
+
+fun encoded_extension(kind: byte, critical: bool, value: byte[]): byte[] {
+    val oid: byte[] = {6, 3, 85, 29, kind}
+    val flag: byte[] = {1, 1, 255}
+    if (critical) return sequence(oid, flag, tagged(4, value))
+    return sequence(oid, tagged(4, value))
+}
+
+fun copy_field(input: view byte[], field: wire_range): byte[] = copy_of(input.bytes.subspan(field.start, field.length))
+
+// Structural check only. The signature verifier checks algorithm parameters and key material.
+fun valid_key_info(data: span<view byte>, spki: wire_range): bool {
+    var encoded = wire_reader(data, spki.start, spki.end(), true)
+    val seq = der_expect(encoded, 48)
+    if (!encoded.done()) return false
+    var fields = wire_reader(data, seq.start, seq.end(), true)
+    val algorithm = der_expect(fields, 48)
+    if (der_bits(fields).length == 0 || !fields.done()) return false
+    var identifier = wire_reader(data, algorithm.start, algorithm.end(), true)
+    discard der_oid(identifier)
+    if (identifier.remaining() != 0) discard der_next(identifier)
+    return identifier.done()
+}
+
+fun signature_algorithm<T>(key: T): byte[] {
+    if constexpr (is_same<T, ed25519>()) return hex_encoding.decode("300506032b6570")
+    else if constexpr (is_same<T, ecdsa>()) {
+        if (key.public_key.curve == named_curve.p256) return hex_encoding.decode("300a06082a8648ce3d040302")
+        if (key.public_key.curve == named_curve.p384) return hex_encoding.decode("300a06082a8648ce3d040303")
+        return hex_encoding.decode("300a06082a8648ce3d040304")
+    } else if constexpr (is_same<T, ml_dsa>()) {
+        if (key.public_key.size() == 1312) return hex_encoding.decode("300b0609608648016503040311")
+        if (key.public_key.size() == 1952) return hex_encoding.decode("300b0609608648016503040312")
+        if (key.public_key.size() == 2592) return hex_encoding.decode("300b0609608648016503040313")
+        throw crypto_error.invalid_key
+    } else {
+        constexpr { assert(is_same<T, rsa>(), "Expected an Ed25519, ECDSA, ML-DSA or RSA key.") }
+        // RSASSA-PSS with SHA-256, MGF1(SHA-256), a 32-byte salt and default trailer.
+        val hash = hex_encoding.decode("300d06096086480165030402010500")
+        val mgf = sequence(hex_encoding.decode("06092a864886f70d010108"), hash)
+        val params = sequence(tagged(160, hash), tagged(161, mgf), hex_encoding.decode("a203020120"))
+        return sequence(hex_encoding.decode("06092a864886f70d01010a"), params)
+    }
+}
+
+fun sign_document<T>(key: T, spki: byte[], algorithm: byte[], body: byte[]): byte[] {
+    val signature = try key.sign_data(body)
+    val scheme = x509_signature_scheme(algorithm.bytes)
+    // Reject a mismatched pair before returning a certificate or proof of possession.
+    if (!x509_verify_signature(spki.bytes, scheme, signature.bytes, body.bytes, false)) throw crypto_error.invalid_key
+    val unused: byte[] = {0}
+    return sequence(body, algorithm, tagged(3, unused, signature))
+}
+
+// Names from other implementations may consist of several attributes per RDN.
+// Return null for an absent, ambiguous or unsupported common name.
+fun common_name_in(data: span<view byte>, name: wire_range): string? {
+    var sets = wire_reader(data, name.start, name.end(), true)
+    var result: string? = null
+    while (sets.remaining() != 0) {
+        val set = der_expect(sets, 49)
+        var attrs = wire_reader(data, set.start, set.end(), true)
+        while (attrs.remaining() != 0) {
+            val field = der_expect(attrs, 48)
+            var pair = wire_reader(data, field.start, field.end(), true)
+            val oid = der_oid(pair)
+            val value = der_next(pair)
+            if (!pair.done()) return null
+            if (oid.length != 3 || data[oid.start] != 85 || data[oid.start + 1] != 4 || data[oid.start + 2] != 3) continue
+            if (result != null || (value.tag != 12 && value.tag != 19)) return null
+            result = try? decode_utf8(data.subspan(value.content.start, value.content.length))
+            if (result == null) return null
+        }
+        if (!attrs.done()) return null
+    }
+    if (!sets.done()) return null
+    return result
+}
+
+fun dns_names_in(data: span<view byte>, names: wire_range): vector<string> {
+    val result = vector<string>()
+    var entries = wire_reader(data, names.start, names.end(), true)
+    while (entries.remaining() != 0) {
+        val entry = der_next(entries)
+        if (entry.tag == 130) result.push_back(decode_utf8(data.subspan(entry.content.start, entry.content.length)))
+    }
+    return result
+}
+
+fun ip_addresses_in(data: span<view byte>, names: wire_range): vector<byte[]> {
+    val result = vector<byte[]>()
+    var entries = wire_reader(data, names.start, names.end(), true)
+    while (entries.remaining() != 0) {
+        val entry = der_next(entries)
+        if (entry.tag == 135) result.push_back(copy_of(data.subspan(entry.content.start, entry.content.length)))
+    }
+    return result
+}
+#endif

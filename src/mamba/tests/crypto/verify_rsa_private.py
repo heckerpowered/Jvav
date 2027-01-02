@@ -1,0 +1,376 @@
+"""Offline RSA encoding vectors, private-key checks and optional OpenSSL interoperability."""
+
+import ctypes as c
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+from verify import HERE, I, N, P, run_checks
+
+
+MESSAGE = bytes([0, 255, 65, 0, 128, 7])
+LABEL = bytes([0, 7, 255])
+HASHES = ("sha256", "sha384", "sha512")
+OPENSSL = shutil.which(os.environ.get("OPENSSL", "openssl"))
+if OPENSSL:
+    version = subprocess.check_output([OPENSSL, "version"], text=True)
+    match = re.match(r"OpenSSL (\d+)\.", version)
+    if not match or int(match[1]) < 3:
+        OPENSSL = None
+TEST_BITS = [2048]
+
+
+def xor_mgf(data, seed, algorithm):
+    size = hashlib.new(algorithm).digest_size
+    mask = b"".join(hashlib.new(algorithm, seed + i.to_bytes(4, "big")).digest()
+                    for i in range((len(data) + size - 1) // size))
+    return bytes(x ^ y for x, y in zip(data, mask))
+
+
+def check_encodings(lib):
+    run = lib.run_rsa_encoding
+    run.argtypes = [P, N, P, N, P, N, I]
+    run.restype = I
+    # Reuse the published CAVP and ACVP examples from verify_https.py.
+    for vector in json.loads((HERE / "rsa.json").read_text()):
+        n = int(vector["n"], 16)
+        k = (n.bit_length() + 7) // 8
+        em = pow(int(vector["sig"], 16), vector["e"], n).to_bytes(k, "big")
+        digest = hashlib.new(vector["hash"], bytes.fromhex(vector["msg"])).digest()
+        size = len(digest)
+        pss = vector["scheme"] == "PSS"
+        salt = bytes(size)
+        if pss:
+            salt = xor_mgf(em[:-size - 1], em[-size - 1:-1], vector["hash"])[-size:]
+        dst = c.create_string_buffer(k)
+        assert run(dst, n.bit_length(), digest, size, salt, size, 0 if pss else 1) == 1
+        assert dst.raw == em, (vector["scheme"], vector["hash"])
+    for algorithm in HASHES:
+        h = hashlib.new(algorithm, LABEL).digest()
+        size = len(h)
+        seed = bytes(range(size))
+        for bits in (2048, 2049, 2050, 3072, 8192):
+            k = (bits + 7) // 8
+            dst = c.create_string_buffer(k)
+            # RFC 8017 9.1.1, including the case emLen == k - 1.
+            digest = hashlib.new(algorithm, MESSAGE).digest()
+            hashed = hashlib.new(algorithm, bytes(8) + digest + seed).digest()
+            length = (bits + 6) // 8
+            db = bytes(length - 2 * size - 2) + b"\x01" + seed
+            masked = bytearray(xor_mgf(db, hashed, algorithm))
+            masked[0] &= 255 >> (8 * length - bits + 1)
+            assert run(dst, bits, digest, size, seed, size, 0)
+            assert dst.raw == bytes(k - length) + masked + hashed + b"\xbc"
+            assert not run(dst, bits, digest, size, seed, size - 1, 0)
+
+            def oaep(block):
+                masked_db = xor_mgf(block, seed, algorithm)
+                return b"\x00" + xor_mgf(seed, masked_db, algorithm) + masked_db
+
+            for message in (b"", MESSAGE, bytes(k - 2 * size - 2)):
+                pad = bytes(k - 2 * size - 2 - len(message))
+                em = oaep(h + pad + b"\x01" + message)
+                assert run(dst, bits, message, len(message), seed, size, 2)
+                assert dst.raw == em
+                start = run(dst, bits, message, len(message), seed, size, 3)
+                assert start == k - len(message) and dst.raw[start:] == message
+            pad = bytes(k - 2 * size - 2)
+            for bad in (b"\x01" + em[1:], oaep(bytes(size) + pad + b"\x01"),
+                        oaep(h + pad + b"\x02"), oaep(h + pad + b"\x00")):
+                dst.raw = bad
+                assert run(dst, bits, MESSAGE, len(MESSAGE), seed, size, 3) == 0
+    print("RSA encoding vectors and OAEP padding checks passed")
+
+
+def widths(bits):
+    size = (bits + 7) // 8
+    return [size, size] + [(size + 1) // 2] * 5
+
+
+def components(raw, bits):
+    values = []
+    for width in widths(bits):
+        values.append(int.from_bytes(raw[:width], "big"))
+        raw = raw[width:]
+    assert not raw
+    return values
+
+
+def der_key(raw, bits, exponent):
+    def tlv(tag, value):
+        length = len(value)
+        prefix = bytes([length]) if length < 128 else bytes([129, length]) if length < 256 else b"\x82" + length.to_bytes(2, "big")
+        return bytes([tag]) + prefix + value
+
+    n, d, p, q, dp, dq, inverse_q = components(raw, bits)
+    fields = (0, n, exponent, d, p, q, dp, dq, inverse_q)
+    return tlv(48, b"".join(tlv(2, x.to_bytes(x.bit_length() // 8 + 1, "big")) for x in fields))
+
+
+def openssl(*args, data=None):
+    result = subprocess.run([OPENSSL, *args], input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if result.returncode:
+        raise AssertionError((args, result.stderr.decode(errors="replace")))
+    return result.stdout
+
+
+def openssl_key(key, bits):
+    # Decode only the test key just generated by the local OpenSSL process.
+    openssl("genpkey", "-algorithm", "RSA", "-pkeyopt", f"rsa_keygen_bits:{bits}", "-out", key)
+    encoded = openssl("rsa", "-in", key, "-outform", "DER", "-traditional")
+
+    def read(offset, tag):
+        assert encoded[offset] == tag
+        length = encoded[offset + 1]
+        offset += 2
+        if length >= 128:
+            count = length - 128
+            length = int.from_bytes(encoded[offset:offset + count], "big")
+            offset += count
+        return offset, offset + length
+
+    offset, end = read(0, 48)
+    fields = []
+    while offset < end:
+        start, offset = read(offset, 2)
+        fields.append(int.from_bytes(encoded[start:offset], "big"))
+    assert len(fields) == 9 and fields[0] == 0 and fields[2] == 65537
+    return b"".join(x.to_bytes(width, "big") for x, width in zip([fields[1], *fields[3:]], widths(bits)))
+
+
+def order(p, q):
+    return (p - 1) * (q - 1) // math.gcd(p - 1, q - 1)
+
+
+def check_private_cache(lib, raw, size, exponent):
+    call = lib.run_rsa_cached
+    call.argtypes = [P, N, c.c_uint64, P, N, P, P, I]
+    call.restype = I
+    key = c.create_string_buffer(raw)
+    digest = hashlib.sha256(MESSAGE).digest()
+    count = call(key, size, exponent, None, 0, None, None, 0)
+    words = (c.c_uint64 * count)()
+    output = c.create_string_buffer(size)
+    try:
+        assert not call(key, size, exponent, words, count - 1, None, None, 1)
+        assert not any(words)
+        assert call(key, size, exponent, words, count, None, None, 1)
+        snapshot = bytes(words)
+        assert call(key, size, exponent, words, count, digest, output, 2)
+        expected = output.raw
+        for _ in range(2):
+            c.memset(output, 0, size)
+            assert call(key, size, exponent, words, count, digest, output, 3)
+            assert output.raw == expected and bytes(words) == snapshot
+        assert key.raw[:len(raw)] == raw
+    finally:
+        c.memset(words, 0, c.sizeof(words))
+        c.memset(key, 0, c.sizeof(key))
+
+
+def check_key(lib, raw, bits, directory, exponent=65537):
+    check_private_cache(lib, raw, (bits + 7) // 8, exponent)
+    size = widths(bits)[0]
+    n, d, p, q, dp, dq, inverse_q = components(raw, bits)
+    assert n == p * q and n.bit_length() == bits
+    assert abs(p - q) > 1 << (bits // 2 - 100)
+    assert d * exponent % order(p, q) == 1
+    assert dp == d % (p - 1) and dq == d % (q - 1) and inverse_q == pow(q, -1, p)
+    private_key = directory / "test.pem"
+    public_key = directory / "public.pem"
+    signature = directory / "test.sig"
+    incoming = bytearray()
+    if OPENSSL:
+        openssl("pkey", "-inform", "DER", "-out", private_key, data=der_key(raw, bits, exponent))
+        openssl("pkey", "-in", private_key, "-check", "-noout")
+        openssl("pkey", "-in", private_key, "-pubout", "-out", public_key)
+        for algorithm in HASHES:
+            pss = ["-sigopt", "rsa_padding_mode:pss", "-sigopt", "rsa_pss_saltlen:digest",
+                   "-sigopt", "rsa_mgf1_md:" + algorithm]
+            incoming.extend(openssl("dgst", "-" + algorithm, "-sign", private_key, *pss, data=MESSAGE))
+            incoming.extend(openssl("dgst", "-" + algorithm, "-sign", private_key, data=MESSAGE))
+            incoming.extend(openssl("pkeyutl", "-encrypt", "-pubin", "-inkey", public_key, *oaep_options(algorithm), data=MESSAGE))
+        assert len(incoming) == 9 * size
+    else:
+        incoming.extend(bytes(9 * size))
+    output = c.create_string_buffer(9 * size)
+    run = lib.run_rsa_private
+    run.argtypes = [P, N, c.c_uint64, P, P, I]
+    run.restype = I
+    result = run(raw, size, exponent, bytes(incoming), output, bool(OPENSSL))
+    assert result == 0, (bits, result)
+    if OPENSSL:
+        for i, algorithm in enumerate(HASHES):
+            offset = 3 * i * size
+            signature.write_bytes(output.raw[offset:offset + size])
+            openssl("dgst", "-" + algorithm, "-verify", public_key, "-signature", signature,
+                    "-sigopt", "rsa_padding_mode:pss", "-sigopt", "rsa_pss_saltlen:digest",
+                    "-sigopt", "rsa_mgf1_md:" + algorithm, data=MESSAGE)
+            signature.write_bytes(output.raw[offset + size:offset + 2 * size])
+            openssl("dgst", "-" + algorithm, "-verify", public_key, "-signature", signature, data=MESSAGE)
+            encrypted = output.raw[offset + 2 * size:offset + 3 * size]
+            assert openssl("pkeyutl", "-decrypt", "-inkey", private_key, *oaep_options(algorithm), data=encrypted) == MESSAGE
+    print(f"RSA-{bits} PSS, PKCS#1 v1.5 and OAEP passed" + (" with OpenSSL" if OPENSSL else " locally"))
+
+
+def oaep_options(algorithm):
+    return ["-pkeyopt", "rsa_padding_mode:oaep", "-pkeyopt", "rsa_oaep_md:" + algorithm,
+            "-pkeyopt", "rsa_mgf1_md:" + algorithm, "-pkeyopt", "rsa_oaep_label:" + LABEL.hex()]
+
+
+def check_odd_width(lib, short, long, directory):
+    # Combine independent test primes of 1024 and 1025 bits. This forces
+    # emLen == k - 1 in PSS and exercises a public exponent wider than 32 bits.
+    p = components(short, 2048)[2]
+    q = components(long, 2050)[3]
+    exponent = (1 << 32) + 1
+    while math.gcd(exponent, order(p, q)) != 1:
+        exponent += 2
+    d = pow(exponent, -1, order(p, q))
+    fields = p * q, d, p, q, d % (p - 1), d % (q - 1), pow(q, -1, p)
+    raw = b"".join(x.to_bytes(width, "big") for x, width in zip(fields, widths(2049)))
+    check_key(lib, raw, 2049, directory, exponent)
+
+
+def check_public_powers(lib):
+    run = lib.run_rsa_public_power
+    run.argtypes = [P, P, P, N]
+    run.restype = I
+    for size in (256, 384, 512):
+        radix = 1 << (8 * size)
+        # Normalization boundaries, long strings of equal limbs and
+        # nonuniform public divisors. These need only be odd for this API.
+        moduli = [radix // 2 + 1, radix - 1, radix - (1 << 64) + 1, (radix >> 64) * ((1 << 63) + 1) - 1]
+        if size > 256:
+            moduli.append(radix // 2 - 1)
+        for i in range(32):
+            data = hashlib.shake_256(bytes([i])).digest(size)
+            moduli.append(int.from_bytes(data, "big") | (radix >> 1) | 1)
+        for n in moduli:
+            modulus = n.to_bytes(size, "big")
+            value = int.from_bytes(hashlib.shake_256(modulus).digest(size), "big") % n
+            out = c.create_string_buffer(size)
+            assert run(out, value.to_bytes(size, "big"), modulus, size)
+            assert int.from_bytes(out, "big") == pow(value, 65537, n)
+            assert not run(out, modulus, modulus, size)
+    print("RSA public exponentiation and modulus normalization passed")
+
+
+def check_products(lib):
+    start = lib.run_rsa_radix
+    start.argtypes = [P, P, P, N, N]
+    start.restype = None
+    repeat = lib.run_rsa_squares
+    repeat.argtypes = [P, P, N, N]
+    repeat.restype = None
+    run = lib.run_rsa_product
+    run.argtypes = [P, P, P, P, N, N]
+    run.restype = I
+    for bits in (1019, 1024, 1025, 1536, 2047, 2048, 2049, 3072, 4096, 8192):
+        width = (bits + 63) // 64
+        radix = 1 << (64 * width)
+        words = c.c_uint64 * (width + 1)
+
+        def limbs(value):
+            return words.from_buffer_copy(value.to_bytes(c.sizeof(words), "little"))
+
+        sample = int.from_bytes(hashlib.shake_256(str(bits).encode()).digest(width * 8), "little")
+        for n in ((1 << bits) - 1, (1 << (bits - 1)) | 1, (sample | 1) % (1 << bits) | (1 << (bits - 1))):
+            for lower_bound in (bits, bits - 1, bits - 65):
+                one, square = words(), words()
+                start(one, square, limbs(n), width + 1, lower_bound)
+                assert int.from_bytes(one, "little") == radix % n, (bits, lower_bound)
+                assert int.from_bytes(square, "little") == radix * radix % n, (bits, lower_bound)
+            inverse = pow(radix, -1, n)
+            for value in (0, 1, n - 1, sample % n):
+                x = limbs(value)
+                assert run(x, x, x, limbs(n), width + 1, bits) == 1
+                assert int.from_bytes(x, "little") == value * value * inverse % n, bits
+                x = limbs(value)
+                repeat(x, limbs(n), width + 1, bits)
+                expected = value
+                for _ in range(5):
+                    expected = expected * expected * inverse % n
+                assert int.from_bytes(x, "little") == expected, (bits, "five squares")
+            for a, b in ((0, n - 1), (1, radix - 1), (n - 1, n - 1), (n - 1, radix - 1), (sample, sample % n)):
+                expected = a * b * inverse % n
+                for left, right in ((a, b), (b, a)):
+                    for alias in range(3):
+                        x, y = limbs(left), limbs(right)
+                        out = (limbs(0), x, y)[alias]
+                        assert run(out, x, y, limbs(n), width + 1, bits) == 1
+                        assert int.from_bytes(out, "little") == expected, (bits, alias)
+    print("RSA fixed and variable products, in-place squares, aliasing and scratch cleanup passed")
+
+
+def check_private(lib, fixture):
+    live = lib["std.memory.resource.remaining"]
+    before = live()
+    check_public_powers(lib)
+    check_products(lib)
+    check_encodings(lib)
+    generate = lib.run_rsa_generate
+    generate.argtypes = [P, N]
+    generate.restype = I
+    reject = lib.run_rsa_reject
+    reject.argtypes = [P, N, c.c_uint64]
+    reject.restype = I
+    for bits in (1024, 2049, 8194):
+        assert generate(None, bits) == 5
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        for bits in TEST_BITS:
+            raw = c.create_string_buffer(sum(widths(bits)))
+            result = generate(raw, bits)
+            assert result == 0, ("generate", bits, result)
+            if bits == 2048:
+                fixture.raw = raw.raw
+            n, d, p, q, *_ = components(raw.raw, bits)
+            assert d == pow(65537, -1, order(p, q))
+            assert p.bit_length() == q.bit_length() == bits // 2
+            assert n.bit_length() == bits
+            check_key(lib, raw.raw, bits, directory)
+            if bits == 2050:
+                check_odd_width(lib, fixture.raw, raw.raw, directory)
+            size = widths(bits)[0]
+            for e in (0, 1, 2, 65536, 65539):
+                assert reject(raw, size, e) == 1
+            end = 0
+            for width in widths(bits):
+                end += width
+                bad = bytearray(raw.raw)
+                bad[end - 1] ^= 2
+                assert reject(bytes(bad), size, 65537) == 1, (bits, end)
+        if OPENSSL:
+            generated = openssl_key(directory / "openssl.pem", 2048)
+            check_key(lib, generated, 2048, directory)
+        else:
+            print("OpenSSL 3+ CLI unavailable, external interoperability skipped")
+    assert live() == before and lib["std.memory.resource.dirty_bytes"]() == 0
+    print("RSA key generation, invalid parameter rejection and secret cleanup passed")
+
+
+def check_entropy(lib, fixture):
+    run = lib.run_rsa_entropy
+    run.argtypes = [P]
+    run.restype = I
+    before = fixture.raw
+    result = run(fixture)
+    assert result == 0 and fixture.raw == before, result
+    print("RSA entropy failure and untouched outputs passed")
+
+
+if __name__ == "__main__":
+    if "--extended" in sys.argv:
+        sys.argv.remove("--extended")
+        TEST_BITS += [2050, 3072, 4096, 8192]
+    fixture = c.create_string_buffer(sum(widths(2048)))
+    run_checks([(("rsa_private_api", "cryptography_heap"), lambda lib: check_private(lib, fixture)),
+                (("rsa_entropy", "cryptography_random"), lambda lib: check_entropy(lib, fixture))])

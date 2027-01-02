@@ -1,0 +1,79 @@
+// Only the native test boundary turns pointers into non-owning spans.
+import std.cryptography
+import std.memory
+import std.memory.buffer
+
+private fun curve_for(index: int): named_curve {
+    if (index == 0) return named_curve.p256
+    if (index == 1) return named_curve.p384
+    return named_curve.p521
+}
+
+private fun export_bytes(dst: span<byte>, data: view byte[]): usize {
+    if (data.size() > dst.length) return 0
+    for (var i: usize = 0; i < data.size(); i += 1) dst[i] = data.bytes[i]
+    return data.size()
+}
+
+unsafe fun run_ecdsa_sign(dst: byte*, capacity: usize, key: view byte*, size: usize, src: view byte*, length: usize, index: int, op: int): usize {
+    try {
+        unsafe {
+            val out = span<byte>(dst, capacity)
+            val scalar = span<view byte>(key, size)
+            val input = span<view byte>(src, length)
+            val signer = ecdsa.from_private_key(secret_bytes.copy_from(scalar), curve_for(index))
+            if (op == 1) return export_bytes(out, signer.public_key.point)
+            if (op == 2) return export_bytes(out, signer.sign_data(input))
+            return export_bytes(out, signer.sign_hash(copy_of(input)))
+        }
+    } catch (crypto_error.invalid_length) { return 0 }
+    catch (crypto_error.invalid_key) { return 0 }
+    catch { return 255 }
+}
+
+unsafe fun run_ecdsa_public(key: view byte*, size: usize, src: view byte*, length: usize, sig: view byte*, n: usize, index: int, prehashed: int): int {
+    try {
+        unsafe {
+            val point = copy_of(span<view byte>(key, size))
+            val verifier = ecdsa_public_key.from_point(point, curve_for(index))
+            point.clear()
+            val signature = copy_of(span<view byte>(sig, n))
+            val input = span<view byte>(src, length)
+            if (prehashed != 0) return verifier.verify_hash(copy_of(input), signature) as int
+            return verifier.verify_data(input, signature) as int
+        }
+    } catch (crypto_error.invalid_key) { return -1 }
+    catch { return -2 }
+}
+
+unsafe fun run_ecdsa_generate(pk: byte*, size: usize, dst: byte*, capacity: usize, index: int): usize {
+    try {
+        val signer = ecdsa.create(curve_for(index))
+        val signature = signer.sign("sample")
+        val verifier = signer.public_key
+        if (!signature.fixed_time_equals(signer.sign_data("sample"))) return 0
+        if (!ecdsa.verify_data(verifier.point, "sample", signature, verifier.curve)) return 0
+        try {
+            discard signer.sign_hash(byte[](33))
+            return 0
+        } catch (crypto_error.invalid_length) {}
+        val alias = signer.private_key
+        signer.clear()
+        // A writable alias cannot restore a retired key by repopulating the scalar.
+        val scalar = alias.writable
+        scalar[scalar.length - 1] = 1
+        try {
+            discard signer.sign("sample")
+            return 0
+        } catch (crypto_error.invalid_key) {}
+        try {
+            discard ecdsa.from_private_key(alias, verifier.curve)
+            return 0
+        } catch (crypto_error.invalid_key) {}
+        if (!verifier.verify("sample", signature) || verifier.verify("other", signature)) return 0
+        unsafe {
+            if (export_bytes(span<byte>(pk, size), verifier.point) != size) return 0
+            return export_bytes(span<byte>(dst, capacity), signature)
+        }
+    } catch { return 0 }
+}

@@ -1,0 +1,137 @@
+namespace std.cryptography
+
+import std.memory.buffer
+import std.cryptography.primitives.blake2
+
+/**
+ * Accumulates a BLAKE2 hash or keyed tag. Copies can continue independently. A keyed state
+ * keeps its own key snapshot for resets. Each copy wipes its message and key on destruction.
+ */
+struct incremental_blake2<Word> {
+    private var initial: blake2_state<Word>
+    private var state: blake2_state<Word>
+
+    friend(blake2b, blake2s) private incremental_blake2(source: mut blake2_state<Word>) {
+        this.initial = source
+        this.state = source
+        source.clear()
+    }
+
+    incremental_blake2(view source: incremental_blake2<Word>) = default
+    ~incremental_blake2() {
+        this.initial.clear()
+        this.state.clear()
+    }
+
+    /** Appends UTF-8 text, bytes or plain data in order. */
+    mut fun append_data<T>(data: T) {
+        val message = __hash_input(data)
+        this.state.update(as_byte_span(message))
+    }
+
+    /** Returns a digest of the configured length, preserving the current transcript. */
+    nodiscard view fun get_current_hash(): byte[] {
+        val result = byte[](this.initial.digest_size)
+        this.state.digest(result.writable)
+        return result
+    }
+
+    /** Returns the current digest and starts another message with the same parameters. */
+    nodiscard mut fun get_hash_and_reset(): byte[] {
+        val result = this.get_current_hash()
+        this.reset()
+        return result
+    }
+
+    /** Wipes pending input and restores the initial settings, including any key. */
+    mut fun reset() {
+        this.state.clear()
+        this.state = this.initial
+    }
+}
+
+/** RFC 7693 BLAKE2b. Each output length selects a distinct hash. */
+class blake2b {
+    /** Hashes UTF-8 text, bytes or plain data. Lengths outside 1–64 bytes throw invalid_length. */
+    nodiscard static fun hash_data<T>(data: T, length: usize = 64): byte[] {
+        if (length == 0 || length > 64) throw crypto_error.invalid_length
+        val message = __hash_input(data)
+        val result = byte[](length)
+        if (!blake2.blake2b(result.writable, as_byte_span(message))) throw crypto_error.invalid_length
+        return result
+    }
+
+    /** Computes a MAC. Keys outside 1–64 bytes throw invalid_key. Tag lengths outside 1–64 throw invalid_length. */
+    nodiscard static fun keyed_hash<T>(key: secret_bytes, data: T, length: usize = 64): byte[] {
+        if (key.was_cleared) throw crypto_error.invalid_key
+        if (length == 0 || length > 64) throw crypto_error.invalid_length
+        val message = __hash_input(data)
+        val result = byte[](length)
+        if (!blake2b_keyed(result.writable, key.bytes, as_byte_span(message))) throw crypto_error.invalid_key
+        return result
+    }
+
+    /** Checks the complete tag against the protocol's expected length, independent of the supplied tag. */
+    nodiscard static fun verify_data<T>(key: secret_bytes, data: T, tag: view byte[], length: usize = 64): bool {
+        val expected = try keyed_hash(key, data, length)
+        return expected.fixed_time_equals(tag)
+    }
+
+    /** Starts a hash. Lengths outside 1–64 bytes throw invalid_length. */
+    nodiscard static fun create(length: usize = 64): incremental_blake2<uint64> {
+        if (length == 0 || length > 64) throw crypto_error.invalid_length
+        var state = blake2b_init(length)
+        return incremental_blake2<uint64>(state)
+    }
+
+    /** Starts a MAC. Keys outside 1–64 bytes throw invalid_key. Tag lengths outside 1–64 throw invalid_length. */
+    nodiscard static fun create_keyed(key: secret_bytes, length: usize = 64): incremental_blake2<uint64> {
+        if (length == 0 || length > 64) throw crypto_error.invalid_length
+        if (key.was_cleared || key.size() == 0 || key.size() > 64) throw crypto_error.invalid_key
+        var state = blake2b_keyed_init(key.bytes, length)
+        return incremental_blake2<uint64>(state)
+    }
+}
+
+/** RFC 7693 BLAKE2s. Each output length selects a distinct hash. */
+class blake2s {
+    /** Hashes UTF-8 text, bytes or plain data. Lengths outside 1–32 bytes throw invalid_length. */
+    nodiscard static fun hash_data<T>(data: T, length: usize = 32): byte[] {
+        if (length == 0 || length > 32) throw crypto_error.invalid_length
+        val message = __hash_input(data)
+        val result = byte[](length)
+        if (!blake2.blake2s(result.writable, as_byte_span(message))) throw crypto_error.invalid_length
+        return result
+    }
+
+    /** Computes a MAC. Keys outside 1–32 bytes throw invalid_key. Tag lengths outside 1–32 throw invalid_length. */
+    nodiscard static fun keyed_hash<T>(key: secret_bytes, data: T, length: usize = 32): byte[] {
+        if (key.was_cleared) throw crypto_error.invalid_key
+        if (length == 0 || length > 32) throw crypto_error.invalid_length
+        val message = __hash_input(data)
+        val result = byte[](length)
+        if (!blake2s_keyed(result.writable, key.bytes, as_byte_span(message))) throw crypto_error.invalid_key
+        return result
+    }
+
+    /** Checks the complete tag against the protocol's expected length, independent of the supplied tag. */
+    nodiscard static fun verify_data<T>(key: secret_bytes, data: T, tag: view byte[], length: usize = 32): bool {
+        val expected = try keyed_hash(key, data, length)
+        return expected.fixed_time_equals(tag)
+    }
+
+    /** Starts a hash. Lengths outside 1–32 bytes throw invalid_length. */
+    nodiscard static fun create(length: usize = 32): incremental_blake2<uint32> {
+        if (length == 0 || length > 32) throw crypto_error.invalid_length
+        var state = blake2s_init(length)
+        return incremental_blake2<uint32>(state)
+    }
+
+    /** Starts a MAC. Keys outside 1–32 bytes throw invalid_key. Tag lengths outside 1–32 throw invalid_length. */
+    nodiscard static fun create_keyed(key: secret_bytes, length: usize = 32): incremental_blake2<uint32> {
+        if (length == 0 || length > 32) throw crypto_error.invalid_length
+        if (key.was_cleared || key.size() == 0 || key.size() > 32) throw crypto_error.invalid_key
+        var state = blake2s_keyed_init(key.bytes, length)
+        return incremental_blake2<uint32>(state)
+    }
+}

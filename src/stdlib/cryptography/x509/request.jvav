@@ -1,0 +1,201 @@
+#if target.hosted
+namespace std.cryptography.x509
+
+import std.collections
+import std.cryptography
+import std.cryptography.primitives.der
+import std.cryptography.primitives.x509
+import std.cryptography.x509.detail
+import std.memory
+import std.memory.buffer
+import std.network.wire
+
+struct __request_fields(val info: wire_range, val subject: wire_range, val spki: wire_range, val extensions: wire_range, val names: wire_range, val scheme: uint16, val signature: wire_range)
+
+// DER SET OF entries are ordered by their complete encodings.
+private fun ordered(data: span<view byte>, previous: wire_range, next: wire_range): bool {
+    for (var i: usize = 0; i < previous.length && i < next.length; i += 1) {
+        val a = data[previous.start + i]
+        val b = data[next.start + i]
+        if (a != b) return a < b
+    }
+    return previous.length <= next.length
+}
+
+private fun read_request_name(input: mut wire_reader): wire_range {
+    val name = der_expect(input, 48)
+    var sets = wire_reader(input.data, name.start, name.end(), true)
+    while (sets.remaining() != 0) {
+        val set = der_expect(sets, 49)
+        if (set.length == 0) throw certificate_error.invalid_request
+        var pairs = wire_reader(input.data, set.start, set.end(), true)
+        var previous = wire_range(0, 0)
+        while (pairs.remaining() != 0) {
+            val field = der_next(pairs)
+            if (field.tag != 48 || !ordered(input.data, previous, field.encoded)) throw certificate_error.invalid_request
+            previous = field.encoded
+            var pair = wire_reader(input.data, field.content.start, field.content.end(), true)
+            discard der_oid(pair)
+            if (der_next(pair).content.length == 0 || !pair.done()) throw certificate_error.invalid_request
+        }
+        if (!pairs.done()) throw certificate_error.invalid_request
+    }
+    if (!sets.done()) throw certificate_error.invalid_request
+    return name
+}
+
+private fun read_request_names(data: span<view byte>, value: wire_range): wire_range {
+    var wrapper = wire_reader(data, value.start, value.end(), true)
+    val names = der_expect(wrapper, 48)
+    if (!wrapper.done() || names.length == 0) throw certificate_error.invalid_request
+    var items = wire_reader(data, names.start, names.end(), true)
+    while (items.remaining() != 0) {
+        val item = der_next(items)
+        val field = item.content
+        if (field.length == 0) throw certificate_error.invalid_request
+        if (item.tag == 130 || item.tag == 129 || item.tag == 134) {
+            for (var i = field.start; i < field.end(); i += 1) {
+                if (data[i] == '\0' || data[i] > '\x7F') throw certificate_error.invalid_request
+            }
+        } else if (item.tag == 135) {
+            if (field.length != 4 && field.length != 16) throw certificate_error.invalid_request
+        } else if (item.tag != 160 && item.tag != 163 && item.tag != 164 && item.tag != 165 && item.tag != 136) throw certificate_error.invalid_request
+    }
+    if (!items.done()) throw certificate_error.invalid_request
+    return names
+}
+
+// Check extension framing and uniqueness even though issuance never copies requested privileges.
+private fun requested_names(data: span<view byte>, extensions: wire_range): wire_range {
+    var names = wire_range(0, 0)
+    if (extensions.length == 0) return names
+    var wrapper = wire_reader(data, extensions.start, extensions.end(), true)
+    val list = der_expect(wrapper, 48)
+    if (!wrapper.done() || list.length == 0) throw certificate_error.invalid_request
+    var input = wire_reader(data, list.start, list.end(), true)
+    val seen = vector<wire_range>()
+    while (input.remaining() != 0) {
+        if (seen.size() >= 64) throw certificate_error.invalid_request
+        val ext = der_expect(input, 48)
+        var fields = wire_reader(data, ext.start, ext.end(), true)
+        val oid = der_oid(fields)
+        for (prior in seen) if (der_equal(data, oid, prior)) throw certificate_error.invalid_request
+        seen.push_back(oid)
+        if (fields.remaining() != 0 && data[fields.pos] == 1) {
+            val flag = der_expect(fields, 1)
+            if (flag.length != 1 || data[flag.start] != 255) throw certificate_error.invalid_request
+        }
+        val value = der_expect(fields, 4)
+        if (!fields.done() || value.length == 0) throw certificate_error.invalid_request
+        if (oid.length == 3 && data[oid.start] == 85 && data[oid.start + 1] == 29 && data[oid.start + 2] == 17) names = read_request_names(data, value)
+    }
+    if (!input.done()) throw certificate_error.invalid_request
+    return names
+}
+
+private fun read_request_attributes(input: mut wire_reader): wire_range {
+    val attributes = der_expect(input, 160)
+    var list = wire_reader(input.data, attributes.start, attributes.end(), true)
+    val extension_request: byte[9] = {42, 134, 72, 134, 247, 13, 1, 9, 14}
+    var extensions = wire_range(0, 0)
+    var previous = wire_range(0, 0)
+    while (list.remaining() != 0) {
+        val attr = der_next(list)
+        if (attr.tag != 48 || !ordered(input.data, previous, attr.encoded)) throw certificate_error.invalid_request
+        previous = attr.encoded
+        var pair = wire_reader(input.data, attr.content.start, attr.content.end(), true)
+        val oid = der_oid(pair)
+        val values = der_expect(pair, 49)
+        if (!pair.done() || values.length == 0) throw certificate_error.invalid_request
+        if (wire_equal(input.data.subspan(oid.start, oid.length), span<view byte>(extension_request))) {
+            if (extensions.length != 0) throw certificate_error.invalid_request
+            extensions = values
+        } else {
+            var entries = wire_reader(input.data, values.start, values.end(), true)
+            var prior = wire_range(0, 0)
+            while (entries.remaining() != 0) {
+                val value = der_next(entries)
+                if (!ordered(input.data, prior, value.encoded)) throw certificate_error.invalid_request
+                prior = value.encoded
+            }
+            if (!entries.done()) throw certificate_error.invalid_request
+        }
+    }
+    if (!list.done()) throw certificate_error.invalid_request
+    return extensions
+}
+
+private fun read_request(data: span<view byte>): __request_fields {
+    var input = wire_reader(data, 0, data.length, true)
+    val sequence = der_expect(input, 48)
+    if (!input.done()) throw certificate_error.invalid_request
+    var outer = wire_reader(data, sequence.start, sequence.end(), true)
+    val info = der_next(outer)
+    val algorithm = der_next(outer)
+    val signature = der_bits(outer)
+    if (!outer.done() || info.tag != 48 || algorithm.tag != 48 || signature.length == 0) throw certificate_error.invalid_request
+    val scheme = x509_signature_scheme(data.subspan(algorithm.encoded.start, algorithm.encoded.length))
+    if (scheme == 0) throw certificate_error.invalid_request
+    var fields = wire_reader(data, info.content.start, info.content.end(), true)
+    if (der_number(fields) != 0) throw certificate_error.invalid_request
+    val name = read_request_name(fields)
+    val spki = der_next(fields)
+    val extensions = read_request_attributes(fields)
+    if (!fields.done() || !valid_key_info(data, spki.encoded)) throw certificate_error.invalid_request
+    val names = requested_names(data, extensions)
+    return __request_fields(info.encoded, name, spki.encoded, extensions, names, scheme, signature)
+}
+
+/**
+ * A PKCS #10 request with independent storage. Parsing checks structure. Call verify()
+ * for proof of possession, and independently authorize the identity before issuance.
+ */
+class certificate_request {
+    private val encoded: byte[]
+    private val fields: __request_fields
+
+    private certificate_request(data: byte[]) {
+        this.encoded = data
+        this.fields = read_request(data.bytes)
+    }
+
+    /** Signs a request with Ed25519, ECDSA, RSA-PSS or ML-DSA. Only SANs are requested. */
+    nodiscard static fun create<T>(subject: certificate_subject, key: T): certificate_request {
+        val name = subject.export_subject_name()
+        val spki = try key.export_spki()
+        val names = subject.export_subject_alt_name()
+        var attributes: byte[] = {160, 0}
+        if (names.size() != 0) {
+            val oid: byte[] = {6, 9, 42, 134, 72, 134, 247, 13, 1, 9, 14}
+            attributes = tagged(160, sequence(oid, tagged(49, sequence(names))))
+        }
+        val version: byte[] = {2, 1, 0}
+        val info = sequence(version, name, spki, attributes)
+        return certificate_request(sign_document(key, spki, signature_algorithm(key), info))
+    }
+
+    nodiscard static fun from_der(data: view byte[]): certificate_request = certificate_request(copy_of(data.bytes))
+    nodiscard static fun from_pem<T>(data: T): certificate_request = certificate_request(try pem_encoding.decode("CERTIFICATE REQUEST", data))
+
+    /** Verifies the signature over the exact DER CertificationRequestInfo using its embedded key. */
+    nodiscard fun verify(): bool {
+        val data = this.encoded.bytes
+        val key = this.fields.spki
+        val info = this.fields.info
+        val sig = this.fields.signature
+        return x509_verify_signature(data.subspan(key.start, key.length), this.fields.scheme, data.subspan(sig.start, sig.length), data.subspan(info.start, info.length), false)
+    }
+
+    nodiscard fun export_der(): byte[] = copy_of(this.encoded.bytes)
+    nodiscard fun export_pem(): string = try pem_encoding.encode("CERTIFICATE REQUEST", this.encoded)
+    nodiscard fun export_public_key_info(): byte[] = copy_field(this.encoded, this.fields.spki)
+    nodiscard fun export_subject_name(): byte[] = sequence(copy_field(this.encoded, this.fields.subject))
+    /** DER Extensions from extensionRequest, or an empty array if absent. */
+    nodiscard fun export_requested_extensions(): byte[] = copy_field(this.encoded, this.fields.extensions)
+
+    /** Returns the sole UTF8String or PrintableString common name, otherwise null. */
+    nodiscard fun common_name(): string? = common_name_in(this.encoded.bytes, this.fields.subject)
+    nodiscard fun dns_names(): vector<string> = dns_names_in(this.encoded.bytes, this.fields.names)
+    nodiscard fun ip_addresses(): vector<byte[]> = ip_addresses_in(this.encoded.bytes, this.fields.names)
+}
+#endif

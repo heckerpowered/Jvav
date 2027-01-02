@@ -1,0 +1,44 @@
+#if target.desktop
+namespace std.cryptography.streams
+
+import std.cryptography
+import std.io
+import std.io.filesystem
+import std.io.filesystem.device
+import std.memory
+
+// Keep the descriptor alive through the read loop, including on exceptions.
+// A sequential read avoids mapping the entire file into the address space.
+class __hash_file_input {
+    private val source: fs_descriptor
+
+    __hash_file_input(path: string_view) {
+        this.source = try fs_descriptor(working_directory, path, fs_access.read)
+        val info = try descriptor_info(try this.source.borrow())
+        if (!info.is_file()) throw file_error.not_regular
+    }
+
+    fun read_some(dst: span<byte>): io_result = io_result(try native_read(try this.source.borrow(), dst), 0)
+    fun close() { try this.source.close() }
+}
+
+/**
+ * Hashes an entire regular file. Keep the file unchanged until this call returns.
+ * SHAKE requires length in bytes. BLAKE2 and BLAKE3 have default digest sizes.
+ */
+nodiscard fun hash_file<Hash>(path: string_view, length: usize? = null): byte[] {
+    val source = try __hash_file_input(path)
+    val result = try hash_data<Hash>(source, length)
+    try source.close()
+    return result
+}
+
+/** Returns the full HMAC of a regular file. Keep the file unchanged during the call. */
+nodiscard fun hmac_file<Hash>(key: secret_bytes, path: string_view): byte[] {
+    if (key.was_cleared) throw crypto_error.invalid_key
+    val source = try __hash_file_input(path)
+    val result = try hmac_data<Hash>(key, source)
+    try source.close()
+    return result
+}
+#endif

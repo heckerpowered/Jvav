@@ -1,0 +1,73 @@
+#if target.hosted
+namespace std.cryptography
+
+import std.memory.buffer
+import std.cryptography.primitives.aes_kw
+
+private fun check_wrapping_key(key: secret_bytes) {
+    if (key.was_cleared || (key.size() != 16 && key.size() != 24 && key.size() != 32)) throw crypto_error.invalid_key
+}
+
+/** Deterministic AES key wrap with integrity protection, as specified in RFC 3394. */
+class aes_kw {
+    /** Holds a shared 16-, 24- or 32-byte wrapping key. Reserve it for wrapping keys. */
+    val key: secret_bytes
+
+    /** Creates a fresh 32-byte wrapping key from the operating system. */
+    nodiscard static fun create(): aes_kw = aes_kw(try random_number_generator.get_secret_bytes(32))
+
+    /** Wraps a multiple of eight bytes of key data, at least 16 bytes. Adds eight bytes. */
+    nodiscard fun wrap(data: secret_bytes): byte[] {
+        try check_wrapping_key(this.key)
+        if (data.was_cleared) throw crypto_error.invalid_key
+        val size = aes_kw_wrapped_size(data.size())
+        if (size == 0 || size > 0x7fffffff) throw crypto_error.invalid_length
+        val result = byte[](size)
+        if (!aes_kw_wrap(result.writable, this.key.bytes, data.bytes)) throw crypto_error.invalid_length
+        return result
+    }
+
+    /** Returns verified key data. An integrity failure throws authentication_failed. */
+    nodiscard fun unwrap(wrapped: view byte[]): secret_bytes {
+        try check_wrapping_key(this.key)
+        if (wrapped.size() < 24 || aes_kw_wrapped_size(wrapped.size() - 8) != wrapped.size()) throw crypto_error.invalid_length
+        val result = secret_bytes.create(wrapped.size() - 8)
+        if (!aes_kw_unwrap(result.writable, this.key.bytes, wrapped.bytes)) throw crypto_error.authentication_failed
+        return result
+    }
+}
+
+/** Deterministic AES key wrap with padding and integrity protection, as specified in RFC 5649. */
+class aes_kwp {
+    /** Holds a shared 16-, 24- or 32-byte wrapping key. Reserve it for wrapping keys. */
+    val key: secret_bytes
+
+    /** Creates a fresh 32-byte wrapping key from the operating system. */
+    nodiscard static fun create(): aes_kwp = aes_kwp(try random_number_generator.get_secret_bytes(32))
+
+    /**
+     * Wraps nonempty key data. Rounds the length up to eight bytes, then adds eight.
+     * Throws invalid_length if the result cannot fit in a managed byte array.
+     */
+    nodiscard fun wrap(data: secret_bytes): byte[] {
+        try check_wrapping_key(this.key)
+        if (data.was_cleared) throw crypto_error.invalid_key
+        val size = aes_kwp_wrapped_size(data.size())
+        if (size == 0 || size > 0x7fffffff) throw crypto_error.invalid_length
+        val result = byte[](size)
+        if (!aes_kwp_wrap(result.writable, this.key.bytes, data.bytes)) throw crypto_error.invalid_length
+        return result
+    }
+
+    /** Returns verified, unpadded key data. An integrity failure throws authentication_failed. */
+    nodiscard fun unwrap(wrapped: view byte[]): secret_bytes {
+        try check_wrapping_key(this.key)
+        if (wrapped.size() < 16 || wrapped.size() % 8 != 0) throw crypto_error.invalid_length
+        val padded = secret_bytes.create(wrapped.size() - 8)
+        val length = aes_kwp_unwrap(padded.writable, this.key.bytes, wrapped.bytes)
+        if (length == 0) throw crypto_error.authentication_failed
+        if (length == padded.size()) return padded
+        return secret_bytes.copy_from(padded.bytes.subspan(0, length))
+    }
+}
+#endif

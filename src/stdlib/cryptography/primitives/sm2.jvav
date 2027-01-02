@@ -1,0 +1,770 @@
+#if target.hosted
+[primitive]
+namespace std.cryptography.primitives.sm2
+
+import std.detail.optimization
+import std.cryptography.primitives
+import std.cryptography.primitives.random
+import std.cryptography.primitives.sm3
+import std.memory
+
+/** Status of an SM2 operation. Consume the output only on success. */
+enum sm2_status {
+    success,
+    invalid_key,
+    invalid_length,
+    random_failed,
+    authentication_failed
+}
+
+// GB/T 32918.5-2017 curveSM2, also specified in RFC 8998 section 3.2.1.
+// Both prime moduli are 256 bits. External numbers use 32 big-endian
+// bytes, and internal limbs run least significant first.
+struct __sm2_integer {
+    var words: uint32[8]
+}
+
+struct __sm2_modulus(val n: __sm2_integer, val one: __sm2_integer, val square: __sm2_integer)
+struct __sm2_point {
+    val x: __sm2_integer
+    val y: __sm2_integer
+    val z: __sm2_integer
+}
+struct __sm2_curve(val field: __sm2_modulus, val order: __sm2_modulus, val b: __sm2_integer, val generator: __sm2_point)
+
+private constexpr fun prime(): ubitint(256) = 0xfffffffeffffffffffffffffffffffffffffffff00000000ffffffffffffffff
+private constexpr fun order(): ubitint(256) = 0xfffffffeffffffffffffffffffffffff7203df6b21c6052b53bbf40939d54123
+private constexpr fun coefficient(): ubitint(256) = 0x28e9fa9e9d9f5e344d5a9e4bcf6509a7f39789f515ab8f92ddbcbd414d940e93
+private constexpr fun base_x(): ubitint(256) = 0x32c4ae2c1f1981195f9904466a39c9948fe30bbff2660be1715a4589334c74c7
+private constexpr fun base_y(): ubitint(256) = 0xbc3736a2f4f6779c59bdcee36b692153d0a9877cc62a474002df32e52139f0a0
+
+private fun integer(value: ubitint(256)): __sm2_integer {
+    var result = __sm2_integer({})
+    var x = value
+    for (var i: usize = 0; i < 8; i += 1) {
+        result.words[i] = x as uint32
+        x >>= 32
+    }
+    return result
+}
+
+private fun modulus<val Order: bool>(): __sm2_modulus {
+    constexpr val n = Order ? order() : prime()
+    constexpr val r = (1 as ubitint(513)) << 256
+    constexpr val one = (r % (n as ubitint(513))) as ubitint(256)
+    constexpr val square = (r * r % (n as ubitint(513))) as ubitint(256)
+    return __sm2_modulus(integer(n), integer(one), integer(square))
+}
+
+private constant_time fun small(x: uint32): __sm2_integer {
+    var result = __sm2_integer({})
+    result.words[0] = x
+    return result
+}
+
+private constant_time fun is_zero(a: view __sm2_integer): bool {
+    var bits: uint32 = 0
+    for (var i: usize = 0; i < 8; i += 1) bits |= a.words[i]
+    return bits == 0
+}
+
+private constant_time fun choose(bit: bool, a: view __sm2_integer, b: view __sm2_integer): __sm2_integer {
+    var result = __sm2_integer({})
+    for (var i: usize = 0; i < 8; i += 1) result.words[i] = constant_time_select(bit, a.words[i], b.words[i])
+    return result
+}
+
+private constant_time fun less(a: view __sm2_integer, b: view __sm2_integer): bool {
+    var borrow: uint64 = 0
+    for (var i: usize = 0; i < 8; i += 1) borrow = (a.words[i] as uint64 - b.words[i] as uint64 - borrow) >> 63
+    return borrow != 0
+}
+
+// x + high * R is below 2m. Keep the 257th bit when subtracting m.
+private constant_time fun reduce(x: view __sm2_integer, high: uint64, m: view __sm2_integer): __sm2_integer {
+    var result = __sm2_integer({})
+    var borrow: uint64 = 0
+    for (var i: usize = 0; i < 8; i += 1) {
+        val word = x.words[i] as uint64 - m.words[i] as uint64 - borrow
+        result.words[i] = word as uint32
+        borrow = word >> 63
+    }
+    return choose(high < borrow, x, result)
+}
+
+private constant_time fun add(a: view __sm2_integer, b: view __sm2_integer, m: view __sm2_integer): __sm2_integer {
+    var result = __sm2_integer({})
+    var carry: uint64 = 0
+    for (var i: usize = 0; i < 8; i += 1) {
+        val word = a.words[i] as uint64 + b.words[i] as uint64 + carry
+        result.words[i] = word as uint32
+        carry = word >> 32
+    }
+    return reduce(result, carry, m)
+}
+
+private constant_time fun subtract(a: view __sm2_integer, b: view __sm2_integer, m: view __sm2_integer): __sm2_integer {
+    var result = __sm2_integer({})
+    var borrow: uint64 = 0
+    for (var i: usize = 0; i < 8; i += 1) {
+        val word = a.words[i] as uint64 - b.words[i] as uint64 - borrow
+        result.words[i] = word as uint32
+        borrow = word >> 63
+    }
+    val mask = -(borrow as uint32)
+    var carry: uint64 = 0
+    for (var i: usize = 0; i < 8; i += 1) {
+        val word = result.words[i] as uint64 + (mask & m.words[i]) as uint64 + carry
+        result.words[i] = word as uint32
+        carry = word >> 32
+    }
+    return result
+}
+
+// Montgomery multiplication with R = 2^256. Each row adds a*b[i],
+// cancels its low limb with q*m, then divides by 2^32. Independent
+// carries keep both products within 64 bits. The final t is below 2m.
+private constant_time fun montgomery<val Order: bool>(out: mut __sm2_integer, a: view __sm2_integer, b: view __sm2_integer, m: view __sm2_integer) {
+    var t = __sm2_integer({})
+    var high: uint64 = 0
+    for (var i: usize = 0; i < 8; i += 1) {
+        val first = a.words[0] as uint64 * b.words[i] as uint64 + t.words[0] as uint64
+        var q = first as uint32
+        // -1/m mod 2^32 is 1 for the coordinate prime.
+        if constexpr (Order) q *= 0x72350975
+        var carry = first >> 32
+        var correction = (q as uint64 * m.words[0] as uint64 + first as uint32 as uint64) >> 32
+        for (var j: usize = 1; j < 8; j += 1) {
+            val word = a.words[j] as uint64 * b.words[i] as uint64 + t.words[j] as uint64 + carry
+            val sum = q as uint64 * m.words[j] as uint64 + word as uint32 as uint64 + correction
+            t.words[j - 1] = sum as uint32
+            carry = word >> 32
+            correction = sum >> 32
+        }
+        val top = high + carry + correction
+        t.words[7] = top as uint32
+        high = top >> 32
+    }
+    out = reduce(t, high, m)
+}
+
+// Keep the two checked kernels distinct. Each writes a fully reduced
+// result a*b/R mod m, where m is the fixed coordinate prime or order.
+[native_kernel("sm2.field_product_words")]
+private constant_time fun field_product_words(out: mut __sm2_integer, a: view __sm2_integer, b: view __sm2_integer, m: view __sm2_integer) {
+    montgomery<false>(out, a, b, m)
+}
+
+[native_kernel("sm2.order_product_words")]
+private constant_time fun order_product_words(out: mut __sm2_integer, a: view __sm2_integer, b: view __sm2_integer, m: view __sm2_integer) {
+    montgomery<true>(out, a, b, m)
+}
+
+private constant_time fun multiply<val Order: bool>(a: view __sm2_integer, b: view __sm2_integer, m: view __sm2_integer): __sm2_integer {
+    var result = __sm2_integer({})
+    if constexpr (Order) order_product_words(result, a, b, m)
+    else field_product_words(result, a, b, m)
+    return result
+}
+
+private constant_time fun encode(x: view __sm2_integer, m: view __sm2_modulus): __sm2_integer = multiply<false>(x, m.square, m.n)
+private constant_time fun decode(x: view __sm2_integer, m: view __sm2_modulus): __sm2_integer = multiply<false>(x, small(1), m.n)
+
+private constant_time fun inverse_power<val Order: bool>(x: view __sm2_integer, m: view __sm2_modulus): __sm2_integer {
+    val exponent = subtract(m.n, small(2), m.n)
+    var result = m.one
+    for (var i: usize = 0; i < 8; i += 1) {
+        val word = exponent.words[7 - i]
+        for (var j: usize = 0; j < 32; j += 1) {
+            val square = multiply<Order>(result, result, m.n)
+            val bit = ((word >> (31 - j)) & 1) != 0
+            result = choose(bit, multiply<Order>(square, x, m.n), square)
+        }
+    }
+    return result
+}
+
+[native_kernel("sm2.inverse_coordinate_words")]
+private constant_time fun inverse_coordinate_words(out: mut __sm2_integer, x: view __sm2_integer, m: view __sm2_modulus) {
+    out = inverse_power<false>(x, m)
+}
+
+[native_kernel("sm2.inverse_order_words")]
+private constant_time fun inverse_order_words(out: mut __sm2_integer, x: view __sm2_integer, m: view __sm2_modulus) {
+    out = inverse_power<true>(x, m)
+}
+
+private constant_time fun inverse<val Order: bool>(x: view __sm2_integer, m: view __sm2_modulus): __sm2_integer {
+    var result = __sm2_integer({})
+    if constexpr (Order) inverse_order_words(result, x, m)
+    else inverse_coordinate_words(result, x, m)
+    return result
+}
+
+private fun curve(): __sm2_curve {
+    val field = modulus<false>()
+    val generator = __sm2_point(encode(integer(base_x()), field), encode(integer(base_y()), field), field.one)
+    return __sm2_curve(field, modulus<true>(), encode(integer(coefficient()), field), generator)
+}
+
+private constant_time fun triple(x: view __sm2_integer, p: view __sm2_integer): __sm2_integer = add(add(x, x, p), x, p)
+
+// Complete addition on y^2 = x^3 - 3x + b, in homogeneous coordinates
+// (X/Z,Y/Z). Renes, Costello and Batina, Algorithm 4, also handles
+// doubling, opposite points and the identity (0:1:0).
+[native_kernel("sm2.add_points")]
+private constant_time fun add_points(out: mut __sm2_point, a: view __sm2_point, b: view __sm2_point, modulus: view __sm2_integer, coefficient: view __sm2_integer) {
+    val xx = multiply<false>(a.x, b.x, modulus)
+    val yy = multiply<false>(a.y, b.y, modulus)
+    val zz = multiply<false>(a.z, b.z, modulus)
+    val xy = subtract(multiply<false>(add(a.x, a.y, modulus), add(b.x, b.y, modulus), modulus), add(xx, yy, modulus), modulus)
+    val yz = subtract(multiply<false>(add(a.y, a.z, modulus), add(b.y, b.z, modulus), modulus), add(yy, zz, modulus), modulus)
+    val xz = subtract(multiply<false>(add(a.x, a.z, modulus), add(b.x, b.z, modulus), modulus), add(xx, zz, modulus), modulus)
+    val c = triple(subtract(xz, multiply<false>(coefficient, zz, modulus), modulus), modulus)
+    val sum = add(yy, c, modulus)
+    val diff = subtract(yy, c, modulus)
+    val d = triple(subtract(subtract(multiply<false>(coefficient, xz, modulus), triple(zz, modulus), modulus), xx, modulus), modulus)
+    val e = triple(subtract(xx, zz, modulus), modulus)
+    val x = subtract(multiply<false>(xy, sum, modulus), multiply<false>(yz, d, modulus), modulus)
+    val y = add(multiply<false>(sum, diff, modulus), multiply<false>(d, e, modulus), modulus)
+    val z = add(multiply<false>(yz, diff, modulus), multiply<false>(xy, e, modulus), modulus)
+    out = __sm2_point(x, y, z)
+}
+
+private constant_time fun plus(a: view __sm2_point, b: view __sm2_point, p: view __sm2_integer, coefficient: view __sm2_integer): __sm2_point {
+    var result = __sm2_point(small(0), small(0), small(0))
+    add_points(result, a, b, p, coefficient)
+    return result
+}
+
+private constant_time fun select_point(bit: bool, a: view __sm2_point, b: view __sm2_point): __sm2_point =
+    __sm2_point(choose(bit, a.x, b.x), choose(bit, a.y, b.y), choose(bit, a.z, b.z))
+
+// All 64 windows scan the same table in order, including the zero digit.
+[native_kernel("sm2.scale_point")]
+private constant_time fun scale_point(out: mut __sm2_point, scalar: view __sm2_integer, group: view __sm2_curve, coefficient: view __sm2_integer, point: view __sm2_point) {
+    val infinity = __sm2_point(small(0), group.field.one, small(0))
+    // The checked backend can address 32-byte limbs with a shift;
+    // indexing a 96-byte point directly would require a multiply.
+    var x: __sm2_integer[16] = {}
+    var y: __sm2_integer[16] = {}
+    var z: __sm2_integer[16] = {}
+    var entry = point
+    for (var i: usize = 1; i < 16; i += 1) {
+        x[i] = entry.x
+        y[i] = entry.y
+        z[i] = entry.z
+        entry = plus(entry, point, group.field.n, coefficient)
+    }
+    var result = infinity
+    for (var i: usize = 0; i < 64; i += 1) {
+        val digit = (scalar.words[7 - (i >> 3)] >> ((7 - (i & 7)) << 2)) & 15
+        var selected = infinity
+        for (var j: usize = 1; j < 16; j += 1) selected = select_point(digit == j as uint32, __sm2_point(x[j], y[j], z[j]), selected)
+        for (var j = 0; j < 4; j += 1) result = plus(result, result, group.field.n, coefficient)
+        result = plus(result, selected, group.field.n, coefficient)
+    }
+    out = result
+}
+
+private constant_time fun scale(point: view __sm2_point, scalar: view __sm2_integer, group: view __sm2_curve): __sm2_point {
+    var result = __sm2_point(small(0), group.field.one, small(0))
+    scale_point(result, scalar, group, group.b, point)
+    return result
+}
+
+struct __sm2_comb_table(val offset: __sm2_integer, val limbs: uint32[1024])
+
+// Generated by src/mamba/tools/nist_tables.py --sm2.
+private fun comb256(): __sm2_comb_table = __sm2_comb_table(integer(0x8000000780000000000000000000000428e2f45c82b2d93b0bfe59bace409779), {
+    0xd2ea325b, 0x83fcfc23, 0xf9b3a448, 0x4c0ade4d, 0xe878a7e0, 0xe26ac0bc, 0xbd109197, 0xbc3543e5,
+    0xd0d180e3, 0xa8ae95c2, 0xc63d0c79, 0x6668cc82, 0x947fa3f, 0x693aaaf1, 0x80823d6b, 0x31bfd75b,
+    0x82c319e9, 0xf9e8fcf1, 0xeae328f6, 0x9e55048a, 0x8b8421bd, 0xc20e1b81, 0xeb6fcc71, 0x6187efba,
+    0x38f2d53f, 0x9064b3f4, 0x6c64eddc, 0x74795fcf, 0xd6d63c72, 0x4f0cfece, 0x4f22cf18, 0x7f23ac61,
+    0xe96b8f25, 0x2fab9d44, 0x1354e117, 0xdffde733, 0x8e48a927, 0x3d47dc20, 0x1e47d7eb, 0x5da8faa,
+    0x5b900fe7, 0xa2bb9c08, 0x233e83b3, 0x815b9e96, 0xa8f0d53d, 0x3932a421, 0xc5250960, 0xcf4eb256,
+    0x368048b0, 0xb00a716b, 0xc2a3c0fa, 0x236d40ff, 0xca08efbd, 0x9e49003b, 0x4861128a, 0x755cb85d,
+    0x98d682f1, 0xb2a9742, 0x96c72316, 0xeedb95f8, 0x94c7f1d, 0x38c069ff, 0x8c6c05d6, 0x3ec72538,
+    0x4bc20863, 0x37b14d93, 0x98292711, 0x31cf62d1, 0x8504c215, 0x38a8e53d, 0x3ffacb68, 0x64e35354,
+    0x538db9d1, 0x56ccde9d, 0xf6493e12, 0xa4c05de0, 0xe39cb480, 0xe8aa412, 0xc54e3a6, 0x165e23d9,
+    0xb790b920, 0xd7cdfdfb, 0x6249c75c, 0x19190745, 0xa235ae3f, 0x66cf4745, 0xd1e7aa82, 0xb89ca442,
+    0x288ff90e, 0xdf5608, 0x2fe42bb6, 0xbb6d2a5d, 0xe9e60a5e, 0xdc51d44f, 0x1b569020, 0x5f31b1c6,
+    0xbb6d3e36, 0x86ed90f7, 0xeba49f5, 0x2cbede6d, 0x41edb23b, 0x87c0c33c, 0x8174e461, 0xb5aa8d82,
+    0xeaa4989c, 0x5b2142c3, 0xb590f72, 0xe41a04d4, 0x8dd19c11, 0xb17e26d3, 0xb69bca25, 0xf2cc9c85,
+    0x4f343655, 0xff123c3a, 0x1e356982, 0xb0c04e30, 0x85841ba7, 0x861c4151, 0xef1ff419, 0x35d1cb5d,
+    0x85b889d4, 0xe8402f9e, 0xe5404830, 0xbaa39847, 0x832ec2f2, 0x87b11e12, 0x31170453, 0xd0c29fcc,
+    0x776abedb, 0xfd4412e5, 0x9e7bd786, 0x6bc32682, 0x440f0c41, 0xf0646cad, 0x8206f200, 0x483c0d5b,
+    0x7c023a1a, 0xc6162d9, 0xa0569033, 0x8aeadbda, 0xf6af57c3, 0x6de64bfa, 0xd18fef83, 0x471c072f,
+    0xc72d5e09, 0xb39bf4af, 0xc6b0cf4, 0x1acc8d70, 0x6c35a4da, 0x4d64f68, 0xe80bb9a, 0xefee3590,
+    0xc46855c5, 0x46f3f1af, 0x360cfcd4, 0x1394b8a8, 0x44508ca5, 0xb53057e0, 0xa6a5af4d, 0xf226ef11,
+    0xd41d3450, 0xfc3e55ca, 0xab7281d9, 0x6095cd44, 0x87f67183, 0xd79bfc9, 0xdf5bc0ef, 0xd00bfc41,
+    0xd71c01fc, 0xc850cfe7, 0xe8fca52e, 0x804058c7, 0x3f3a2886, 0x81c4d918, 0x1e0a5e87, 0x1f0a4441,
+    0x3fcbb057, 0x163b203, 0xb1bb5e36, 0x2285965f, 0xa30a7d20, 0x437b8d99, 0x60f5ef84, 0x66fbf4b1,
+    0x9e59b1da, 0x40abc8a4, 0x9d78f124, 0x79d1312f, 0x4ccb92fc, 0xb9e58df9, 0x54fc7faa, 0x68181b92,
+    0x50846aa6, 0x467ab7b7, 0x75467f6, 0x86c8d755, 0xe74331f3, 0x6cabeca1, 0xc8588873, 0xe23ba1e7,
+    0x65d8ebd0, 0xd4b796c1, 0x97f9d49a, 0xf529cb69, 0x6ef3c207, 0x4cd91af5, 0xf895a5ee, 0xe033843c,
+    0x9276d412, 0x103c7ac6, 0x3227c79c, 0xf46657aa, 0x60bc674e, 0x8d32ff58, 0xdedac3a0, 0xae43819,
+    0x2f5d1475, 0x71a09c96, 0xfc781f97, 0xf3f5d018, 0x2b2871ff, 0x8e111956, 0x5a504eac, 0xcfa5db46,
+    0x6f64c81b, 0xf5e8fae9, 0x7e33901a, 0x6f16c955, 0x8c6c5b41, 0x7e8806e0, 0x2f61193e, 0x45aaeb12,
+    0xa94da388, 0xc933f663, 0xc4b73c, 0xa299051e, 0x14a662a5, 0x7e382ba9, 0x326a117f, 0x918cb799,
+    0x27d8c039, 0xaf42d5a6, 0x77769f51, 0xf6a793f7, 0x302f8f44, 0x102ce7d3, 0x8e43386c, 0xf394a370,
+    0x2126eeb1, 0x66ccf7ad, 0xe734cab5, 0x50b1e62f, 0x48a31de4, 0x233f8fb2, 0x83e2d567, 0xd77b8cda,
+    0x5c67c53f, 0xa42ed57a, 0xdd6011b7, 0xc3848ff, 0x3603c3c1, 0x6522fba, 0xa2fcd36c, 0x6f2702ee,
+    0xd89aa9e8, 0x5a9bd3b3, 0x424351b8, 0x61ae97e7, 0x123227fa, 0xa48b2b07, 0x3618db1a, 0x32311e5f,
+    0x4954d1e7, 0x2b039849, 0x9b91e0bc, 0xc25e0a95, 0x90c4a49, 0xb3532768, 0xd67ced19, 0x72a68d78,
+    0x6cb5dae3, 0xd896bb8f, 0x996f0b11, 0x2863ee7a, 0x67fbcca7, 0x6e640c29, 0x50a56016, 0x3c023081,
+    0xe200d340, 0xd50e65e2, 0x45987e8d, 0x1bec1bbe, 0x320c9d21, 0x99eb6b4, 0x1dce3559, 0x2a4c1d44,
+    0xc680c011, 0x702c9107, 0x24d95cfe, 0x8d7e538a, 0x1bd696f, 0x449f6eac, 0x2c282151, 0xad06a516,
+    0xe17b727e, 0x41bfc47f, 0x65e6b40f, 0xe20cc547, 0xb52bd0df, 0xffc78b4e, 0x25f4b272, 0xe1cc4ae4,
+    0x81c22aea, 0x84b85615, 0x90cd1e14, 0x8dd2e8a5, 0xce352b22, 0x8bda22e7, 0x108da593, 0x9aceb9df,
+    0x1f6d5bdf, 0x40a5025a, 0x85827a2b, 0xce6c90b3, 0x6207854f, 0x5b842d2, 0xdbf64473, 0x74d177ca,
+    0xdae3626b, 0xd8e5f149, 0x7c18f9c9, 0x99922ce9, 0x8ddc4b58, 0xe5020219, 0x848882e2, 0xa18df0fa,
+    0xac54b985, 0x8030fd3e, 0xc48b52c4, 0xaeed6ef6, 0xe13f675d, 0x9a3dff47, 0xccdadd71, 0xf281bbe1,
+    0xda86f442, 0x8f8a2561, 0xe40af679, 0xb923ab10, 0x5d77e356, 0xacce587c, 0x7d61f158, 0x50c749f4,
+    0x41d8a021, 0x7ba567d9, 0x69347509, 0xeb909b69, 0xb02f625c, 0x2111e7e7, 0x9f092db, 0x88285a82,
+    0x8148e00f, 0x69238a11, 0xa80096ab, 0x19c26ed8, 0x44ce56ca, 0x850e044a, 0xa4788b4b, 0xa30d8238,
+    0x33e1ac28, 0x66447be4, 0xba70bb4, 0xc9d98f12, 0xfc1c87c3, 0x605f112a, 0xd8459c4c, 0x9e50ff7f,
+    0xb1a25854, 0xf1f45121, 0x5b673fe7, 0xee6eac0d, 0x990fa304, 0xc6b0c38e, 0xf6c50f7e, 0xf95ee302,
+    0x8c09e603, 0x59e54f03, 0xa211a7a3, 0xbda5ab00, 0xb85f2ccd, 0xb4154cb9, 0x17779e22, 0xeefdc34,
+    0x226bf9f2, 0xacf6275f, 0xbc0b1bba, 0x698227d2, 0x91293bdd, 0xa898bbdf, 0xf96bbbd4, 0x306cb674,
+    0xf2b20d28, 0x71ed52aa, 0x904953ea, 0x8965dd77, 0x3236b20c, 0x21d4e531, 0xbcdafd, 0x45df6078,
+    0x705a931b, 0x9072c6cd, 0x39b24d83, 0xd3aed84f, 0x5497ede0, 0x2e75a325, 0x97ca045c, 0xe6c5ef00,
+    0xcc5262e8, 0xbb9fc4d8, 0xe784ef23, 0x31207ddf, 0xfc7ee9bc, 0xc4b75156, 0x2c35bc88, 0xf7cc6b34,
+    0x6b3c7892, 0x23235e94, 0x1d4321b0, 0x4def6dde, 0x8e0733d2, 0xaa48f4aa, 0xdef8d19e, 0xce08426f,
+    0x1b865b27, 0x7fdd9ef, 0x4f767e1e, 0x41d175ad, 0x1d96a8c8, 0x3c0b6e20, 0xd1d78f00, 0xd823aa80,
+    0x923ec08e, 0x5df3ea6c, 0x10c52ce2, 0x49be11d9, 0xafd762a9, 0xff082b51, 0xa0cc7ac7, 0xbdc795b9,
+    0x3ef88c04, 0x95a0a5ad, 0x2c1481c5, 0x16fae623, 0x5a6a4803, 0x1ea97878, 0xbd4df6aa, 0x62bc83d1,
+    0x3225434f, 0xe59dbb1f, 0x5be9a243, 0xaa2411df, 0xb09e31bd, 0xc4188159, 0x26e7b79d, 0x19b2dbe6,
+    0xc999f51d, 0xc2cc8588, 0xc1e5e5a9, 0xc147ce92, 0xca894ab6, 0x4415be34, 0xadf12d25, 0xe4208744,
+    0x9ef36677, 0x4bb7c65b, 0x330bf722, 0xb1481a71, 0x502076b4, 0x8c8186c9, 0xa639496a, 0x4b89103c,
+    0xa596a3, 0x6210ffe5, 0xff22323b, 0x86ba10d2, 0x85a5bc11, 0x8f893e29, 0x26183693, 0x86667556,
+    0xe059e964, 0xdbe70c26, 0x6482a7ae, 0xb5d4d8e2, 0x5fbe6f1a, 0x600c26fa, 0x5087b36b, 0x9b6f312a,
+    0x55bcd49e, 0x8cfcaa31, 0xae8d34dd, 0x701550b6, 0x65a18555, 0x3c1df335, 0xbdefcf3f, 0x683f75d3,
+    0xc07d11ff, 0x55505c36, 0x59502917, 0x39a04ddc, 0xee1ce1a2, 0x2c6ac577, 0x27d98883, 0x2bf3295b,
+    0xf01ee886, 0xaa464525, 0xe929e123, 0xbeae847f, 0x2e1350ac, 0x7162abaa, 0xdd50da30, 0x586bf4aa,
+    0xc7408a90, 0x3548f6bb, 0x9fb36c4b, 0x4814fbd9, 0xa9aac8bf, 0xbb78482f, 0xa4edb0d7, 0x73a2954d,
+    0xa6c948a7, 0xc23f9f59, 0x1cdc9a48, 0x6dd3c6af, 0xcfdda4e2, 0x8086b806, 0xea6d661c, 0xf785fc88,
+    0x4a19f33a, 0x5c07e52d, 0x29076da, 0x80d7c1f1, 0xb83c1996, 0xadac88ea, 0xee4ce4fa, 0x4d05f9a4,
+    0x6910a8af, 0x3ed90ad9, 0x2496d253, 0xa7ea88d0, 0x82d9e83d, 0xdc44e4dd, 0xcd48260f, 0x1e4e1874,
+    0x69e443a5, 0x123247b5, 0x6281e8c1, 0x467344b4, 0x1a742f90, 0x9c65fc2d, 0xa3217637, 0xa0bdbe10,
+    0x1c8fd5c7, 0x6543b295, 0xeeb158ca, 0x600d8038, 0xd9f09e, 0x1527145, 0xa605a5cc, 0xf855acc3,
+    0xdb83dd42, 0x97fb3de0, 0xecfee50c, 0x29d1b3bb, 0xd203f431, 0xcab9bdcf, 0x92dee483, 0x734c01b3,
+    0x94e564ad, 0xb15dcc01, 0x1e8b2ee8, 0x902eb872, 0xbe404c07, 0xd6a55366, 0xa6d73046, 0x3aab77f2,
+    0x48c77b55, 0xecd902f4, 0x44da1afa, 0x703e23be, 0x78dbe535, 0x77035a99, 0x34d9a4ef, 0x7c8abc3b,
+    0xc23ed0a2, 0x851e546d, 0xa305a39e, 0x24197f5, 0x27e51b8e, 0xf78bf6ab, 0x8914f024, 0xc704851b,
+    0x3e4ee452, 0xb2c3370c, 0xeb00ab11, 0x91a53992, 0xdd586f4e, 0xd6972161, 0x19623f69, 0x6c84d557,
+    0x715c31af, 0xe8803257, 0xf40d3ea0, 0xf2123008, 0xc62f7ba1, 0xe5e78e42, 0xff5c32a4, 0x783f3050,
+    0xf12993a6, 0x3b986372, 0xcfe1874b, 0x6f06681b, 0xb08a7a48, 0x88bfbddf, 0x4c12b838, 0x9550d622,
+    0xa737b748, 0xaa9435d4, 0x357fc256, 0xb10ea3ba, 0x5a9e09b6, 0x5c3ad217, 0xcd20df64, 0x10661ceb,
+    0xc2e27dd4, 0x24f29f34, 0x7490be27, 0xfa76256b, 0xb0424df8, 0xa18130f1, 0x988eb077, 0x41874372,
+    0x4a8a6ae9, 0x9e8b2ee2, 0x8c9d1508, 0x128683a0, 0x781e7037, 0x65d883c, 0x1ec1365, 0xc49bbb01,
+    0x3db5aa57, 0x144b5549, 0x296a1567, 0x3f4d83a7, 0x93e587ed, 0xde18f019, 0xbbdbb04b, 0x9f6eaf44,
+    0x452e0795, 0x13b078be, 0xdbfd890d, 0x742be, 0x2d65a255, 0x3dfc1de5, 0x63eaf5eb, 0x26170f2b,
+    0xb501de6e, 0x560c5a70, 0xbc5a085f, 0x1516751e, 0xee53cd52, 0x1e8d5071, 0x2b8d6808, 0x8326ab12,
+    0x96970ab, 0xc24ce101, 0x493b700f, 0x90068a16, 0x627d1720, 0xd7f7a002, 0xbe78dafe, 0x29499e51,
+    0x928f23d0, 0x28ccd5bf, 0x75ebeebe, 0x4700ef31, 0xc6d28a07, 0x7060321c, 0xc1bebe67, 0x4eef4498,
+    0x1a16b9d9, 0x57429f93, 0xa1be23be, 0xbdd7567, 0xdcdb2322, 0x56f3788c, 0xcdad31ce, 0xeabb64e2,
+    0xe57ef5b2, 0x4191a2c7, 0x45016df8, 0xf51ba337, 0xd8b4e5d4, 0x3d1ea0e, 0x7dc6ca65, 0x972d995b,
+    0x5b06273, 0x27255095, 0x89bd2883, 0x29ca33ad, 0x19fd9b9, 0x8d34aa9f, 0xb7135b30, 0x84b9bf9b,
+    0x1c9be56d, 0xf454ef31, 0xa4240def, 0x71ca4005, 0x5a0e7b44, 0x4666e522, 0x29c78e85, 0xf3a86a48,
+    0xe29be866, 0x4b3a2bc3, 0xd522b4f8, 0xfa137c22, 0x5d0bad60, 0xc03677ad, 0xe582224a, 0x163166b7,
+    0xa4d55d1, 0x46a9fa9b, 0xed93493d, 0xc63b081e, 0x5067749f, 0xa6862cc3, 0x409cb4b0, 0x935e4a7e,
+    0x1932e2a1, 0x36fac19b, 0x8c4d0605, 0x1eee72, 0x5954005b, 0x26559bda, 0xcfdb5d3d, 0xe469baca,
+    0xb97221e, 0xbd132ce0, 0xeeae6baa, 0x1d05356e, 0xbf94e9f, 0xbc53934, 0xcf10e35a, 0x4ddb7e2d,
+    0x42f3b724, 0x2eaa6809, 0x6b9bab74, 0xfc52c345, 0x96e5f0e6, 0x287fb1a6, 0xa27dba4, 0xa3c768a0,
+    0x2dcc403d, 0x9d17486c, 0x99d5db39, 0xb63e080e, 0xa38885d4, 0x6504acf5, 0x37882fb6, 0xc1262566,
+    0xda4eea11, 0xa6231cbe, 0x16fdffb5, 0x30180196, 0x2a2b90e6, 0xb8e6c2b2, 0x769b23b9, 0x743f6e8,
+    0x5c12e2b0, 0xe32a1fb4, 0x7eecba66, 0xe1c83180, 0x8d8f21a5, 0xa46c7859, 0x8f388452, 0x7fc7a5e7,
+    0x77518925, 0xa276387, 0xc32a29a7, 0xa9879f63, 0x61b353ee, 0x2b049764, 0x19655b77, 0xd8abd8f0,
+    0x412d13ef, 0xbd797bee, 0xf485a595, 0xa3b7846b, 0x41ea385e, 0xc4ee462b, 0xea0388be, 0x2c71b550,
+    0xbf72dfd7, 0x8dcd9344, 0xf1ca03b, 0x59a52a62, 0x4fc6d27e, 0xc573fdce, 0x669f6970, 0x9c64ded4,
+    0xdafaf50c, 0xea7b0164, 0xe9ad8e2b, 0x71748490, 0xb4453f8c, 0xa1e62199, 0x938e27c4, 0x69f157a1,
+    0xfd4fb110, 0xed42e321, 0x70db5836, 0x7611ed7, 0xe90d97ec, 0xe2e61a4f, 0x3783f37b, 0x9b181594,
+    0x52bbb729, 0xde617ddb, 0x27d0564d, 0x2cf93314, 0xf759365, 0xce6a2e14, 0xdb9b036f, 0x5e07002,
+    0xd5d27eb6, 0x1ec4a834, 0xccad4b4, 0x6a49cc59, 0xbfee1309, 0x9cbd7e7b, 0xa7a3acc, 0xa9e52c2a,
+    0x885647a2, 0x5eb38e8d, 0x62a60bd, 0x73c6d6b9, 0xe46c8c76, 0xc20ff55d, 0xaecac2cb, 0x3d17af81,
+    0x7f6d8259, 0x3ac7369f, 0xe1f6af32, 0xe91f0b6, 0xbc181be3, 0xd5306d3a, 0x547a3782, 0xef4e98aa,
+    0x958d8402, 0xdb9385e, 0xa9f21f85, 0xa7441843, 0x565c9e00, 0xd3553701, 0xbc38638c, 0xafd9ce05,
+    0x5029aada, 0x82234f52, 0x1154a205, 0x16a84991, 0x63402b72, 0x69c31a02, 0xf30a2a62, 0x40e84b96,
+    0xabb664be, 0xceb64d61, 0x95011f4d, 0xb0cb8b59, 0x276deb97, 0x7e6e0f85, 0xe07f66d5, 0x1897ebee,
+    0x4160b714, 0x12ba0aeb, 0xc7b41472, 0x615755f, 0x901a895e, 0x21e8fc15, 0xbdd84bb6, 0x666292aa,
+    0x24c9cb61, 0xa13f9967, 0xe07ea6e8, 0xbc780227, 0x9c00aabd, 0xe3045e6d, 0x5e6ac2ca, 0x8f38d6e0,
+    0x85b61ca1, 0xb6f61519, 0x29d50c20, 0x282760b6, 0x2834f4c4, 0x8f165732, 0xc908287a, 0xee3381e8,
+    0xba894744, 0xc21d7e74, 0x8ca5c594, 0x86a360c6, 0xb2e6b4c8, 0x802319d5, 0xbd36a90c, 0x8416f2c0,
+    0x8374817f, 0x159eb80c, 0x4c2ea377, 0xc801d2b6, 0xd8d7809e, 0x2842e2e8, 0x2e2f9afb, 0x82196ed7,
+    0x4b0e111b, 0xbdfb81c9, 0x554515c2, 0x98cb9606, 0xa015d6b6, 0x4b960119, 0xe3038a0, 0x86227b9a,
+    0x4e6f739a, 0x6d06cdda, 0x42e8aeb4, 0x940f5762, 0x5745fe26, 0x495360a6, 0xe6b7be7e, 0xf25e8f60,
+    0x54198704, 0x1a6907ad, 0xfbf41062, 0xecac5fbf, 0x3b85fb7c, 0x440292cd, 0x74f34788, 0x2ac64448,
+    0xf257bfc5, 0x30376f78, 0x2abf323a, 0x40e4adc7, 0xe3c824ff, 0x193de21a, 0x40e044b0, 0x4d3e49f4,
+    0xa4a105d3, 0x5c164ca5, 0xe16ee784, 0xa02b6020, 0x77f700ca, 0xe00d4a, 0x472c26d0, 0xacf5f505,
+    0xb895d784, 0x5debac38, 0x6477fadd, 0xc62083d7, 0xee97d8dc, 0x34182ba5, 0x25e79e85, 0xdbc64b59,
+    0x3ae93ef5, 0xdc1e079c, 0x6f027cd2, 0x8e9ce59, 0x4f85b5b8, 0xd20da5b9, 0x82c5a148, 0x98fd4d5e,
+    0x7e73fdde, 0x123b31a3, 0x56d40d2b, 0x7a8aa53e, 0xf6b42f95, 0xa6ecdc03, 0x6e827683, 0x343a602f,
+    0x2bf0f23c, 0x7978de31, 0x1f1ef1ed, 0x9a31170c, 0x68e554be, 0x34913c8a, 0x3611d936, 0x6f2ee587,
+    0x6a6191c4, 0x9c0d6d61, 0x32249f1e, 0x8774d101, 0xee9c6be, 0x7845aec7, 0xe0ca8d16, 0x6d074876,
+    0x2aeccc49, 0xec4d023e, 0x68a516cf, 0x74f45eef, 0xc952660e, 0xcdda58d4, 0xe3e54e32, 0xc9aaf3bd,
+    0xe4926946, 0xed421402, 0x62626a76, 0x4e4ba0e, 0xa38c0067, 0x7d06878a, 0x956d4a2e, 0x4294cd6b,
+    0x6094d05b, 0x1475ee0f, 0x339d649c, 0x8680af4d, 0x1235eabc, 0xa8db30fd, 0x5bbf20a9, 0xb380a2d
+})
+
+// The signed comb uses four groups of five bits per row. Complementing
+// the five bits negates a point. Scan all 16 entries for either sign.
+private constant_time fun comb_add<val Group: int>(acc: view __sm2_point, row: uint32, field: view __sm2_modulus, coefficient: view __sm2_integer, table: view __sm2_comb_table): __sm2_point {
+    val bits = (row >> (Group * 5)) & 31
+    val negative = bits < 16
+    val digit = (bits ^ -(negative as uint32)) & 15
+    var x = small(0)
+    var y = small(0)
+    for (var i: usize = 0; i < 16; i += 1) {
+        val mask = -((digit == i as uint32) as uint32)
+        val offset = (Group * 256) as usize + i * 16
+        for (var j: usize = 0; j < 8; j += 1) {
+            x.words[j] |= table.limbs[offset + j] & mask
+            y.words[j] |= table.limbs[offset + 8 + j] & mask
+        }
+    }
+    val signed_y = choose(negative, subtract(small(0), y, field.n), y)
+    return plus(acc, __sm2_point(x, signed_y, field.one), field.n, coefficient)
+}
+
+[native_kernel("sm2.comb_scale_words")]
+private constant_time fun comb_scale_words(out: mut __sm2_point, scalar: view __sm2_integer, field: view __sm2_modulus, coefficient: view __sm2_integer, table: view __sm2_comb_table, order: view __sm2_integer) {
+    val digits = add(scalar, table.offset, order)
+    // The 20 columns cover 260 bits. Pad the four high bits with zeros.
+    var padded: uint32[9] = {}
+    for (var j: usize = 0; j < 8; j += 1) padded[j] = digits.words[j]
+    var result = __sm2_point(small(0), field.one, small(0))
+    for (var i: usize = 0; i < 13; i += 1) {
+        var row: uint32 = 0
+        for (var j: usize = 0; j < 20; j += 1) {
+            val bit = j * 13 + 12 - i
+            row |= ((padded[bit >> 5] >> (bit & 31)) & 1) << j
+        }
+        result = plus(result, result, field.n, coefficient)
+        result = comb_add<0>(result, row, field, coefficient, table)
+        result = comb_add<1>(result, row, field, coefficient, table)
+        result = comb_add<2>(result, row, field, coefficient, table)
+        result = comb_add<3>(result, row, field, coefficient, table)
+    }
+    out = result
+}
+
+private fun scale_generator(scalar: view __sm2_integer, group: view __sm2_curve): __sm2_point {
+    val table = comb256()
+    var out = __sm2_point(small(0), group.field.one, small(0))
+    comb_scale_words(out, scalar, group.field, group.b, table, group.order.n)
+    return out
+}
+
+private fun read_integer(src: span<view byte>): __sm2_integer {
+    var x = __sm2_integer({})
+    for (var i: usize = 0; i < 32; i += 1) x.words[i >> 2] |= src[31 - i] as uint32 << (8 * (i & 3))
+    return x
+}
+
+private fun write_integer(dst: span<byte>, x: view __sm2_integer) {
+    for (var i: usize = 0; i < 32; i += 1) dst[31 - i] = (x.words[i >> 2] >> (8 * (i & 3))) as byte
+}
+
+private fun read_point(src: span<view byte>, group: view __sm2_curve): __sm2_point {
+    val m = group.field
+    val infinity = __sm2_point(small(0), m.one, small(0))
+    if (src.length != 65 || src[0] != 4) return infinity
+    val u = read_integer(src.subspan(1, 32))
+    val v = read_integer(src.subspan(33, 32))
+    if (!less(u, m.n) || !less(v, m.n)) return infinity
+    val x = encode(u, m)
+    val y = encode(v, m)
+    val cube = multiply<false>(multiply<false>(x, x, m.n), x, m.n)
+    val rhs = add(subtract(cube, triple(x, m.n), m.n), group.b, m.n)
+    if (!is_zero(subtract(multiply<false>(y, y, m.n), rhs, m.n))) return infinity
+    return __sm2_point(x, y, m.one)
+}
+
+private fun write_coordinates(dst: span<byte>, point: view __sm2_point, field: view __sm2_modulus) {
+    val inv = inverse<false>(point.z, field)
+    write_integer(dst.subspan(0, 32), decode(multiply<false>(point.x, inv, field.n), field))
+    write_integer(dst.subspan(32, 32), decode(multiply<false>(point.y, inv, field.n), field))
+}
+
+private constant_time fun valid_scalar(x: view __sm2_integer, n: view __sm2_integer): bool = (!is_zero(x)) & less(x, n)
+
+// GB/T 32918.2 excludes n-1 because signing must invert 1+d.
+private constant_time fun valid_private(x: view __sm2_integer, n: view __sm2_integer): bool =
+    valid_scalar(x, subtract(n, small(1), n))
+
+/** Accepts only 65-byte uncompressed, finite curveSM2 points with canonical coordinates. */
+nodiscard fun sm2_valid_public_key(pk: span<view byte>): bool = !is_zero(read_point(pk, curve()).z)
+
+/** Derives an uncompressed point from a 32-byte scalar in [1,n-2]. Invalid inputs leave dst unchanged. */
+nodiscard fun sm2_public_key(dst: span<byte>, private_key: span<view byte>): bool {
+    if (dst.length != 65 || private_key.length != 32) return false
+    val group = curve()
+    val d = read_integer(private_key)
+    if (!valid_private(d, group.order.n)) return false
+    val point = scale_generator(d, group)
+    dst[0] = 4
+    write_coordinates(dst.subspan(1, 64), point, group.field)
+    return true
+}
+
+// Rejection sampling produces a uniform value in [1, limit). Bound the
+// number of attempts in case a platform repeatedly returns bad samples.
+private fun random_scalar(out: mut __sm2_integer, limit: view __sm2_integer): bool {
+    var bytes: byte[32] = {}
+    for (var attempt = 0; attempt < 16; attempt += 1) {
+        if (!secure_random(span<byte>(bytes))) return false
+        val value = read_integer(span<view byte>(bytes))
+        if (valid_scalar(value, limit)) {
+            out = value
+            secure_zero(span<byte>(bytes))
+            return true
+        }
+    }
+    secure_zero(span<byte>(bytes))
+    return false
+}
+
+/** Writes a 65-byte public point and 32-byte private scalar into separate buffers. Failure leaves both unchanged. */
+nodiscard fun sm2_keygen(pk: span<byte>, private_key: span<byte>): sm2_status {
+    if (pk.length != 65 || private_key.length != 32) return sm2_status.invalid_length
+    val group = curve()
+    var d = small(0)
+    if (!random_scalar(d, subtract(group.order.n, small(1), group.order.n))) return sm2_status.random_failed
+    val point = scale_generator(d, group)
+    pk[0] = 4
+    write_coordinates(pk.subspan(1, 64), point, group.field)
+    write_integer(private_key, d)
+    return sm2_status.success
+}
+
+// Z binds a bit-counted identity, curve parameters and uncompressed
+// coordinates, omitting the point prefix. Each field element is 32 bytes.
+private fun identity_digest(dst: span<byte>, identity: span<view byte>, pk: span<view byte>) {
+    var data: byte[128] = {}
+    val parameters = span<byte>(data)
+    parameters[0] = (identity.length >> 5) as byte
+    parameters[1] = (identity.length << 3) as byte
+    var h = sm3_init()
+    h.update(span<view byte>(data).subspan(0, 2))
+    h.update(identity)
+    write_integer(parameters.subspan(0, 32), integer(prime() - 3))
+    write_integer(parameters.subspan(32, 32), integer(coefficient()))
+    write_integer(parameters.subspan(64, 32), integer(base_x()))
+    write_integer(parameters.subspan(96, 32), integer(base_y()))
+    h.update(span<view byte>(data))
+    h.update(pk.subspan(1, 64))
+    h.digest(dst)
+    h.clear()
+}
+
+private fun message_digest(message: span<view byte>, identity: span<view byte>, pk: span<view byte>, n: view __sm2_integer): __sm2_integer {
+    var digest: byte[32] = {}
+    identity_digest(span<byte>(digest), identity, pk)
+    var h = sm3_init()
+    h.update(span<view byte>(digest))
+    h.update(message)
+    h.digest(span<byte>(digest))
+    h.clear()
+    val value = reduce(read_integer(span<view byte>(digest)), 0, n)
+    secure_zero(span<byte>(digest))
+    return value
+}
+
+private fun signature_lengths(message: span<view byte>, identity: span<view byte>): bool =
+    identity.length <= 8191 && message.length as uint64 < (1 as uint64 << 61) - 32
+
+private constant_time fun affine_x(point: view __sm2_point, field: view __sm2_modulus): __sm2_integer =
+    decode(multiply<false>(point.x, inverse<false>(point.z, field), field.n), field)
+
+/**
+ * Signs the original message using SM2 with SM3 (GB/T 32918.2). Supply a 32-byte private
+ * scalar and the exact identity bytes, at most 8191. The signature is 64 bytes, r || s.
+ * Fresh randomness comes from the OS. Failure leaves the destination unchanged.
+ */
+nodiscard fun sm2_sign(signature: span<byte>, private_key: span<view byte>, message: span<view byte>, identity: span<view byte>): sm2_status {
+    if (signature.length != 64 || !signature_lengths(message, identity)) return sm2_status.invalid_length
+    if (private_key.length != 32) return sm2_status.invalid_key
+    val group = curve()
+    val n = group.order.n
+    val d = read_integer(private_key)
+    if (!valid_private(d, n)) return sm2_status.invalid_key
+    var pk: byte[65] = {}
+    pk[0] = 4
+    write_coordinates(span<byte>(pk).subspan(1, 64), scale_generator(d, group), group.field)
+    val e = message_digest(message, identity, span<view byte>(pk), n)
+
+    // d and 1/(1+d) are in Montgomery form. The order products with
+    // ordinary r and k-r*d therefore yield ordinary residues.
+    val encoded = multiply<true>(d, group.order.square, n)
+    val reciprocal = inverse<true>(add(encoded, group.order.one, n), group.order)
+    for (var attempt = 0; attempt < 16; attempt += 1) {
+        var k = small(0)
+        if (!random_scalar(k, n)) return sm2_status.random_failed
+        val point = scale_generator(k, group)
+        val x = affine_x(point, group.field)
+        val r = add(e, reduce(x, 0, n), n)
+        val s = multiply<true>(subtract(k, multiply<true>(r, encoded, n), n), reciprocal, n)
+        if (is_zero(r) | is_zero(add(r, k, n)) | is_zero(s)) continue
+        write_integer(signature.subspan(0, 32), r)
+        write_integer(signature.subspan(32, 32), s)
+        return sm2_status.success
+    }
+    return sm2_status.random_failed
+}
+
+// Verification combines two public scalars with one doubling per bit.
+// Branches depend only on the signature, never on a signing scalar.
+private fun joint(s: view __sm2_integer, t: view __sm2_integer, pk: view __sm2_point, group: view __sm2_curve): __sm2_point {
+    val p = group.field.n
+    val both = plus(group.generator, pk, p, group.b)
+    var result = __sm2_point(small(0), group.field.one, small(0))
+    for (var i: usize = 0; i < 8; i += 1) {
+        val a = s.words[7 - i]
+        val b = t.words[7 - i]
+        for (var j: usize = 0; j < 32; j += 1) {
+            result = plus(result, result, p, group.b)
+            val digit = (((a >> (31 - j)) & 1) << 1) | ((b >> (31 - j)) & 1)
+            if (digit == 3) result = plus(result, both, p, group.b)
+            else if (digit == 2) result = plus(result, group.generator, p, group.b)
+            else if (digit == 1) result = plus(result, pk, p, group.b)
+        }
+    }
+    return result
+}
+
+/** Checks a 64-byte r || s signature using the same identity, message and 65-byte public point. */
+nodiscard fun sm2_verify(signature: span<view byte>, pk: span<view byte>, message: span<view byte>, identity: span<view byte>): bool {
+    if (signature.length != 64 || !signature_lengths(message, identity)) return false
+    val group = curve()
+    val n = group.order.n
+    val r = read_integer(signature.subspan(0, 32))
+    val s = read_integer(signature.subspan(32, 32))
+    if (!valid_scalar(r, n) || !valid_scalar(s, n)) return false
+    val t = add(r, s, n)
+    if (is_zero(t)) return false
+    val public_point = read_point(pk, group)
+    if (is_zero(public_point.z)) return false
+    val e = message_digest(message, identity, pk, n)
+    val point = joint(s, t, public_point, group)
+    if (is_zero(point.z)) return false
+    val x = reduce(affine_x(point, group.field), 0, n)
+    return is_zero(subtract(add(e, x, n), r, n))
+}
+
+// GB/T 32918.4 uses SM3(x || y || counter) starting at counter 1.
+// Copying a state after the full x || y block avoids rehashing the point.
+private fun mask_block(dst: span<byte>, prefix: view sm3_state, index: uint32) {
+    var counter: byte[4] = {}
+    for (var i: usize = 0; i < 4; i += 1) counter[i] = (index >> (24 - i * 8)) as byte
+    var hash = prefix
+    hash.update(span<view byte>(counter))
+    hash.digest(dst)
+    hash.clear()
+}
+
+// On decryption, feed recovered blocks into SM3 without exposing them to
+// the caller. On encryption, reject an all-zero mask before writing C2.
+private fun authenticate(tag: span<byte>, prefix: view sm3_state, shared: span<view byte>, input: span<view byte>, opening: bool): bool {
+    var checksum = sm3_init()
+    checksum.update(shared.subspan(0, 32))
+    var block: byte[32] = {}
+    var aggregate: byte = 0
+    var offset: usize = 0
+    while (offset < input.length) {
+        mask_block(span<byte>(block), prefix, (offset / 32) as uint32 + 1)
+        var count = input.length - offset
+        if (count > 32) count = 32
+        for (var i: usize = 0; i < count; i += 1) aggregate |= block[i]
+        if (opening) {
+            for (var i: usize = 0; i < count; i += 1) block[i] ^= input[offset + i]
+            checksum.update(span<view byte>(block).subspan(0, count))
+        }
+        offset += count
+    }
+    secure_zero(span<byte>(block))
+    if (!opening) checksum.update(input)
+    checksum.update(shared.subspan(32, 32))
+    checksum.digest(tag)
+    checksum.clear()
+    return aggregate != 0
+}
+
+private fun crypt(dst: span<byte>, input: span<view byte>, prefix: view sm3_state) {
+    var block: byte[32] = {}
+    var offset: usize = 0
+    while (offset < input.length) {
+        mask_block(span<byte>(block), prefix, (offset / 32) as uint32 + 1)
+        var count = input.length - offset
+        if (count > 32) count = 32
+        for (var i: usize = 0; i < count; i += 1) dst[offset + i] = input[offset + i] ^ block[i]
+        offset += count
+    }
+    secure_zero(span<byte>(block))
+}
+
+private fun valid_payload(length: usize): bool = length != 0 && length as uint64 < 0xffffffff as uint64 * 32
+
+/**
+ * Encrypts a nonempty message for a 65-byte SM2 public point using fresh OS randomness.
+ * The separate destination must be exactly 97 bytes longer than the message and receives
+ * C1 || C3 || C2 with an uncompressed C1 and full SM3 checksum. Failure leaves dst unchanged.
+ */
+nodiscard fun sm2_encrypt(dst: span<byte>, pk: span<view byte>, plaintext: span<view byte>): sm2_status {
+    if (!valid_payload(plaintext.length) || dst.length < 97 || dst.length - 97 != plaintext.length) return sm2_status.invalid_length
+    val group = curve()
+    val recipient = read_point(pk, group)
+    if (is_zero(recipient.z)) return sm2_status.invalid_key
+    for (var attempt = 0; attempt < 16; attempt += 1) {
+        var k = small(0)
+        if (!random_scalar(k, group.order.n)) return sm2_status.random_failed
+        var shared: byte[64] = {}
+        var tag: byte[32] = {}
+        write_coordinates(span<byte>(shared), scale(recipient, k, group), group.field)
+        var prefix = sm3_init()
+        prefix.update(span<view byte>(shared))
+        val valid = authenticate(span<byte>(tag), prefix, span<view byte>(shared), plaintext, false)
+        secure_zero(span<byte>(shared))
+        if (valid) {
+            dst[0] = 4
+            write_coordinates(dst.subspan(1, 64), scale_generator(k, group), group.field)
+            for (var i: usize = 0; i < 32; i += 1) dst[65 + i] = tag[i]
+            crypt(dst.subspan(97, plaintext.length), plaintext, prefix)
+        }
+        prefix.clear()
+        secure_zero(span<byte>(tag))
+        if (valid) return sm2_status.success
+    }
+    return sm2_status.random_failed
+}
+
+/**
+ * Decrypts C1 || C3 || C2 using a 32-byte private scalar. Provide a separate destination
+ * exactly 97 bytes shorter than the ciphertext. Invalid points, all-zero masks and
+ * checksum failures return authentication_failed without exposing plaintext.
+ */
+nodiscard fun sm2_decrypt(dst: span<byte>, private_key: span<view byte>, ciphertext: span<view byte>): sm2_status {
+    if (!valid_payload(dst.length) || ciphertext.length < 97 || ciphertext.length - 97 != dst.length) return sm2_status.invalid_length
+    if (private_key.length != 32) return sm2_status.invalid_key
+    val group = curve()
+    val d = read_integer(private_key)
+    if (!valid_private(d, group.order.n)) return sm2_status.invalid_key
+    // The group has cofactor 1, so a finite point on this curve has full order.
+    val point = read_point(ciphertext.subspan(0, 65), group)
+    if (is_zero(point.z)) return sm2_status.authentication_failed
+    var shared: byte[64] = {}
+    var tag: byte[32] = {}
+    write_coordinates(span<byte>(shared), scale(point, d, group), group.field)
+    var prefix = sm3_init()
+    prefix.update(span<view byte>(shared))
+    val input = ciphertext.subspan(97, dst.length)
+    val valid = authenticate(span<byte>(tag), prefix, span<view byte>(shared), input, true)
+    val accepted = valid & constant_time_equal(span<view byte>(tag), ciphertext.subspan(65, 32))
+    secure_zero(span<byte>(shared))
+    secure_zero(span<byte>(tag))
+    if (accepted) crypt(dst, input, prefix)
+    prefix.clear()
+    if (!accepted) return sm2_status.authentication_failed
+    return sm2_status.success
+}
+#endif

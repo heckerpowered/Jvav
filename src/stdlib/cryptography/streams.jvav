@@ -1,0 +1,283 @@
+#if target.hosted
+namespace std.cryptography.streams
+
+import std.cryptography
+import std.cryptography.primitives.aes_gcm
+import std.cryptography.primitives.chacha20_poly1305
+import std.io
+import std.io.buffer
+import std.memory
+import std.memory.buffer
+
+private fun create_hash<Hash>(length: usize?) {
+    if constexpr (typeof(Hash) == typeof(blake2b)) return try blake2b.create(length ?: 64)
+    else if constexpr (typeof(Hash) == typeof(blake2s)) return try blake2s.create(length ?: 32)
+    else if constexpr (typeof(Hash) == typeof(blake3)) return blake3.create()
+    else if constexpr (typeof(Hash) == typeof(shake128) || typeof(Hash) == typeof(shake256)) {
+        if (length == null) throw crypto_error.invalid_length
+        if constexpr (typeof(Hash) == typeof(shake128)) return shake128.create()
+        else return shake256.create()
+    } else {
+        if (length != null) throw crypto_error.invalid_length
+        if constexpr (typeof(Hash) == typeof(sm3)) return sm3.create()
+        else if constexpr (typeof(Hash) == typeof(sha224)) return sha224.create()
+        else if constexpr (typeof(Hash) == typeof(sha256)) return sha256.create()
+        else if constexpr (typeof(Hash) == typeof(sha384)) return sha384.create()
+        else if constexpr (typeof(Hash) == typeof(sha512)) return sha512.create()
+        else if constexpr (typeof(Hash) == typeof(sha512_224)) return sha512_224.create()
+        else if constexpr (typeof(Hash) == typeof(sha512_256)) return sha512_256.create()
+        else if constexpr (typeof(Hash) == typeof(sha3_224)) return sha3_224.create()
+        else if constexpr (typeof(Hash) == typeof(sha3_256)) return sha3_256.create()
+        else if constexpr (typeof(Hash) == typeof(sha3_384)) return sha3_384.create()
+        else {
+            constexpr { assert(typeof(Hash) == typeof(sha3_512), "Expected a fixed-length hash.", zh: "需要固定输出长度的哈希算法。") }
+            return sha3_512.create()
+        }
+    }
+}
+
+private fun create_hmac<Hash>(key: secret_bytes) {
+    if constexpr (typeof(Hash) == typeof(hmac_sha256)) return try hmac_sha256.create(key)
+    else if constexpr (typeof(Hash) == typeof(hmac_sha384)) return try hmac_sha384.create(key)
+    else {
+        constexpr { assert(typeof(Hash) == typeof(hmac_sha512), "Expected an HMAC algorithm.", zh: "需要 HMAC 算法。") }
+        return try hmac_sha512.create(key)
+    }
+}
+
+private fun append_stream<State, Input>(state: mut State, input: Input) {
+    val buffer = secret_bytes.create(65536)
+    while (true) {
+        val count = try read(input, buffer.writable)
+        if (count == 0) return
+        state.append_data(buffer.bytes.subspan(0, count))
+    }
+}
+
+/**
+ * Hashes from the current position to EOF. SHAKE requires an output length in bytes.
+ * BLAKE2 and BLAKE3 use their default digest sizes when length is omitted.
+ * A fixed-length hash rejects an explicit length. Leaves the input open.
+ */
+nodiscard fun hash_data<Hash, Input>(input: Input, length: usize? = null): byte[] {
+    if ((length ?: 0) > 0x7fffffff) throw crypto_error.invalid_length
+    var hash = try create_hash<Hash>(length)
+    try append_stream(hash, input)
+    if constexpr (typeof(Hash) == typeof(shake128) || typeof(Hash) == typeof(shake256)) return hash.get_hash_and_reset(length!!)
+    else if constexpr (typeof(Hash) == typeof(blake3)) return hash.get_hash_and_reset(length ?: 32)
+    else return hash.get_hash_and_reset()
+}
+
+/** Reads to EOF and returns the full HMAC. Leaves the input open. */
+nodiscard fun hmac_data<Hash, Input>(key: secret_bytes, input: Input): byte[] {
+    var hash = try create_hmac<Hash>(key)
+    try append_stream(hash, input)
+    return try hash.get_hash_and_reset()
+}
+
+// Tink uses a seven-byte prefix. The corresponding bytes in an age counter
+// stay zero because both profiles stop after 2^32 segments here.
+private fun process_segment<Cipher>(cipher: Cipher, nonce: byte[], dst: span<byte>, src: span<view byte>, index: uint32, last: bool, opening: bool) {
+    val iv = nonce.writable
+    for (var i: usize = 0; i < 4; i += 1) iv[7 + i] = (index >> (24 - 8 * i)) as byte
+    iv[11] = (last ? 1 : 0) as byte
+    val empty = nonce.bytes.subspan(0, 0)
+    var ok = false
+    if constexpr (typeof(Cipher) == typeof(aes_gcm)) {
+        if (opening) ok = aes_gcm_open(dst, cipher.key.bytes, nonce.bytes, empty, src)
+        else ok = aes_gcm_seal(dst, cipher.key.bytes, nonce.bytes, empty, src)
+    } else {
+        if (opening) ok = chacha20_poly1305_open(dst, cipher.key.bytes, nonce.bytes, empty, src)
+        else ok = chacha20_poly1305_seal(dst, cipher.key.bytes, nonce.bytes, empty, src)
+    }
+    if (ok) return
+    if (opening) throw crypto_error.authentication_failed
+    throw crypto_error.invalid_length
+}
+
+private fun header_size(cipher: aes_gcm): usize {
+    if (cipher.key.size() != 16 && cipher.key.size() != 32) throw crypto_error.invalid_key
+    return cipher.key.size() + 8
+}
+
+private fun header_size(cipher: chacha20_poly1305): usize {
+    if (cipher.key.size() != 32) throw crypto_error.invalid_key
+    return 32
+}
+
+// Tink AES-GCM-HKDF Streaming, RAW, SHA-256, 4 KiB ciphertext segments.
+// The first segment includes the header in its 4096-byte budget.
+private fun prepare_stream(cipher: aes_gcm, header: byte[], aad: byte[]): aes_gcm {
+    if (header.bytes[0] as usize != header.size()) throw crypto_error.authentication_failed
+    val size = cipher.key.size()
+    val salt = copy_of(header.bytes.subspan(1, size))
+    val key = try hkdf_sha256.derive_key(cipher.key, size, salt, aad)
+    return aes_gcm(key)
+}
+
+// A Jvav symmetric-key envelope around the age v1 binary payload. The first
+// 16 bytes derive a fresh file key and the next 16 are the age payload nonce.
+private fun prepare_stream(cipher: chacha20_poly1305, header: byte[], aad: byte[]): chacha20_poly1305 {
+    var context = sha256.create()
+    context.append_data("Jvav ChaCha20-Poly1305 stream v1")
+    context.append_data(aad.bytes)
+    val salt = copy_of(header.bytes.subspan(0, 16))
+    val file_key = try hkdf_sha256.derive_key(cipher.key, 16, salt, context.get_hash_and_reset())
+    val payload_nonce = copy_of(header.bytes.subspan(16, 16))
+    val key = try hkdf_sha256.derive_key(file_key, 32, payload_nonce, as_bytes("payload"))
+    return chacha20_poly1305(key)
+}
+
+private fun read_header<Input>(input: Input, header: byte[]) {
+    try { read_exactly(input, header.writable) }
+    catch (stream_error.truncated) { throw crypto_error.authentication_failed }
+}
+
+// Read one extra byte to determine the final flag even at an exact segment
+// boundary. Only a zero-byte read means EOF. Keep the extra byte for the next call.
+private fun read_segment<Input>(input: Input, dst: span<byte>, pending: usize): usize {
+    var used = pending
+    while (used < dst.length) {
+        val count = try read(input, dst.subspan(used, dst.length - used))
+        if (count == 0) break
+        used += count
+    }
+    return used
+}
+
+private fun transfer_segments<Cipher, Input, Output>(cipher: Cipher, header: byte[], input: Input, output: Output, opening: bool) {
+    val nonce = byte[](nonce_size)
+    var capacity: usize = 65536
+    var offset: usize = 0
+    if constexpr (typeof(Cipher) == typeof(aes_gcm)) {
+        capacity = 4096 - tag_size
+        offset = header.size()
+        nonce.put(0, header.bytes.subspan(offset - 7, 7))
+    }
+    val input_tag: usize = opening ? tag_size : 0
+    val output_tag: usize = opening ? 0 : tag_size
+    val source = secret_bytes.create(capacity + input_tag + 1)
+    val target = secret_bytes.create(capacity + output_tag)
+    var limit = capacity - offset + input_tag
+    var index: uint32 = 0
+    var pending: usize = 0
+    while (true) {
+        val count = try read_segment(input, source.writable.subspan(0, limit + 1), pending)
+        val last = count <= limit
+        if (!last && index == uint32.max_value) throw crypto_error.invalid_length
+        val length = last ? count : limit
+        if (opening && (length < tag_size || (index != 0 && length == tag_size))) throw crypto_error.authentication_failed
+        val written = length - input_tag + output_tag
+        try process_segment(cipher, nonce, target.writable.subspan(0, written), source.bytes.subspan(0, length), index, last, opening)
+        if (written != 0) try write(output, target.bytes.subspan(0, written))
+        if (last) return
+        source.writable[0] = source.bytes[limit]
+        pending = 1
+        limit = capacity + input_tag
+        index += 1
+    }
+}
+
+// Appending ciphertext to the same growable buffer would feed it back into
+// the reader indefinitely. Other devices must also provide independent streams.
+private fun check_buffers<Input, Output>(input: Input, output: Output) {
+    if constexpr (typeof(Input) == typeof(byte_buffer) && typeof(Output) == typeof(byte_buffer)) {
+        if (input == output) throw crypto_error.invalid_argument
+    } else if constexpr (typeof(Input) == typeof(byte_buffer_view) && typeof(Output) == typeof(byte_buffer_view)) {
+        if (input.bytes.data == output.bytes.data) throw crypto_error.invalid_argument
+    }
+}
+
+private fun process_stream<Cipher, Input, Output>(cipher: Cipher, input: Input, output: Output, aad: byte[], opening: bool, encapsulation: byte[]? = null) {
+    if (cipher.key.was_cleared) throw crypto_error.invalid_key
+    try check_buffers(input, output)
+    val header = byte[](try header_size(cipher))
+    if (opening) try read_header(input, header)
+    else {
+        try random_number_generator.fill(header)
+        if constexpr (typeof(Cipher) == typeof(aes_gcm)) header.writable[0] = header.size() as byte
+    }
+    val stream = try prepare_stream(cipher, header, aad)
+    if (!opening) {
+        if (encapsulation != null) try write(output, encapsulation!!)
+        try write(output, header)
+    }
+    try transfer_segments(stream, header, input, output, opening)
+}
+
+/**
+ * Writes a Tink AES-GCM-HKDF-SHA256 4 KiB stream through EOF. Use distinct
+ * streams and a dedicated key. Neither stream is closed or flushed.
+ */
+fun aes_gcm.encrypt_stream<Input, Output>(input: Input, output: Output, aad: byte[] = byte[](0)) =
+    try process_stream(this, input, output, aad, false)
+
+/**
+ * Authenticates each segment before writing it. Only success authenticates EOF.
+ * Discard all output on error. Neither stream is closed or flushed.
+ */
+fun aes_gcm.decrypt_stream<Input, Output>(input: Input, output: Output, aad: byte[] = byte[](0)) =
+    try process_stream(this, input, output, aad, true)
+
+/**
+ * Writes the Jvav ChaCha20-Poly1305 stream format with 64 KiB plaintext segments.
+ * Use distinct streams and a dedicated key. Neither stream is closed or flushed.
+ */
+fun chacha20_poly1305.encrypt_stream<Input, Output>(input: Input, output: Output, aad: byte[] = byte[](0)) =
+    try process_stream(this, input, output, aad, false)
+
+/**
+ * Authenticates each segment before writing it. Only success authenticates EOF.
+ * Discard all output on error. Neither stream is closed or flushed.
+ */
+fun chacha20_poly1305.decrypt_stream<Input, Output>(input: Input, output: Output, aad: byte[] = byte[](0)) =
+    try process_stream(this, input, output, aad, true)
+
+// Both parties select the suite in advance. Bind it, the encapsulation and
+// the recipient to a KDF context distinct from one-shot hybrid packets.
+private fun hybrid_stream_key(recipient: hybrid_public_key, ciphertext: byte[], secret: secret_bytes): secret_bytes {
+    var context = sha256.create()
+    context.append_data("Jvav hybrid stream v1")
+    if (recipient.kem == ml_kem_algorithm.ml_kem_512) context.append_data("ML-KEM-512")
+    else if (recipient.kem == ml_kem_algorithm.ml_kem_768) context.append_data("ML-KEM-768")
+    else if (recipient.kem == ml_kem_algorithm.ml_kem_1024) context.append_data("ML-KEM-1024")
+    else throw crypto_error.invalid_key
+    if (recipient.cipher == aead_algorithm.aes_256_gcm) context.append_data("AES-256-GCM")
+    else if (recipient.cipher == aead_algorithm.chacha20_poly1305) context.append_data("ChaCha20-Poly1305")
+    else throw crypto_error.invalid_key
+    context.append_data(ciphertext.bytes)
+    context.append_data(recipient.encoded.bytes)
+    return try hkdf_sha256.derive_key(secret, 32, info: context.get_hash_and_reset())
+}
+
+/**
+ * Encapsulates once and streams the authenticated payload. Anyone with this
+ * public key can create a stream. Neither stream is closed or flushed.
+ */
+fun hybrid_public_key.encrypt_stream<Input, Output>(input: Input, output: Output, aad: byte[] = byte[](0)) {
+    val sent = try ml_kem_public_key(this.kem, this.encoded).encapsulate()
+    val key = try hybrid_stream_key(this, sent.ciphertext, sent.shared_secret)
+    if (this.cipher == aead_algorithm.aes_256_gcm) try process_stream(aes_gcm(key), input, output, aad, false, sent.ciphertext)
+    else try process_stream(chacha20_poly1305(key), input, output, aad, false, sent.ciphertext)
+}
+
+/** Encrypts through EOF using this recipient's public key. Leaves both streams open. */
+fun hybrid_encryption.encrypt_stream<Input, Output>(input: Input, output: Output, aad: byte[] = byte[](0)) =
+    try this.public_key.encrypt_stream(input, output, aad)
+
+/**
+ * Authenticates each segment before writing it. Only success authenticates EOF.
+ * Discard all output on error. Neither stream is closed or flushed.
+ */
+fun hybrid_encryption.decrypt_stream<Input, Output>(input: Input, output: Output, aad: byte[] = byte[](0)) {
+    if (this.private_key.was_cleared) throw crypto_error.invalid_key
+    try check_buffers(input, output)
+    val recipient = ml_kem_public_key(this.public_key.kem, this.public_key.encoded)
+    val ciphertext = byte[](recipient.ciphertext_size())
+    try read_header(input, ciphertext)
+    val secret = try ml_kem(recipient, this.private_key).decapsulate(ciphertext)
+    val key = try hybrid_stream_key(this.public_key, ciphertext, secret)
+    if (this.public_key.cipher == aead_algorithm.aes_256_gcm) try aes_gcm(key).decrypt_stream(input, output, aad)
+    else try chacha20_poly1305(key).decrypt_stream(input, output, aad)
+}
+#endif

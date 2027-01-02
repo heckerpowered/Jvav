@@ -1,6 +1,7 @@
 [primitive]
 namespace std.cryptography.primitives
 
+import std.detail.optimization
 import std.memory
 
 /**
@@ -35,6 +36,7 @@ constant_time noalloc fun constant_time_swap<T>(condition: bool, left: mut T, ri
  * Lengths are public. For equal lengths the comparison reads every byte, even after finding a
  * difference.
  */
+[native_kernel("public_length.equal")]
 noalloc fun constant_time_equal(left: span<view byte>, right: span<view byte>): bool {
     if (left.length != right.length) return false
     var difference: byte = 0
@@ -48,6 +50,7 @@ noalloc fun constant_time_equal(left: span<view byte>, right: span<view byte>): 
     return difference == 0
 }
 
+[native_kernel("public_length.clear_blocks")]
 private noalloc fun clear_blocks(data: span<byte>) {
     for (var i: usize = 0; i < data.length; i += 1) {
         unsafe {
@@ -63,6 +66,7 @@ private noalloc fun clear_blocks(data: span<byte>) {
  * This clears only the supplied range. Copies in registers, stack slots or other buffers may
  * remain.
  */
+[native_kernel("public_length.zero")]
 noalloc fun secure_zero(data: span<byte>) {
     val n = data.length - data.length % 16
     if (n != 0) clear_blocks(data.subspan(0, n))

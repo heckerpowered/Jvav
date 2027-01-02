@@ -1,0 +1,171 @@
+import std.cryptography
+import std.cryptography.primitives.random
+import std.cryptography.primitives.random.device
+import std.math.random.system
+import std.memory
+import std.memory.buffer
+import std.text.encoding
+import std.time
+import std.time.clock
+
+fun run_tokens_random(): int {
+    try {
+        val input = hex_encoding.decode("fbff0001")
+        supply(input.bytes)
+        if (!secure_random.bytes(4).fixed_time_equals(input)) return 1
+        supply(input.bytes)
+        if (secure_random.token(4) != "-_8AAQ") return 2
+        if (secure_random.token(0) != "" || secure_random.bytes(0).size() != 0) return 3
+
+        // For bound 10, exactly 2^64 mod 10 = 6 low values must be rejected.
+        val words = hex_encoding.decode("000000000000000500000000000000060000000000000009")
+        supply(words.bytes)
+        if (secure_random.next_int(-5, 5) != 1) return 4
+        if (secure_random.next_int(-5, 5) != 4) return 5
+        val extremes = hex_encoding.decode("00000000ffffffff00000000fffffffe")
+        supply(extremes.bytes)
+        if (secure_random.next_int(int.min_value, int.max_value) != int.min_value) return 6
+        if (secure_random.next_int(int.min_value, int.max_value) != int.max_value - 1) return 7
+
+        // Both existing APIs must remain callable alongside the new class.
+        supply(words.bytes)
+        var source = system_random()
+        if (source.next_int(0, 10) != 6) return 8
+        var raw: byte[8] = {}
+        if (!secure_random(span<byte>(raw)) || raw[7] != 9) return 9
+        return 0
+    } catch { return 10 }
+}
+
+fun run_tokens_failures(): int {
+    try {
+        supply(byte[](0).bytes)
+        try {
+            val bad = secure_random.bytes(257)
+            return 1
+        } catch (crypto_error.random_failed) {}
+        try {
+            val bad = secure_random.token(257)
+            return 2
+        } catch (crypto_error.random_failed) {}
+        try {
+            val bad = secure_random.next_int(0, 10)
+            return 3
+        } catch (crypto_error.random_failed) {}
+        try {
+            val bad = secure_random.next_int(7, 7)
+            return 4
+        } catch (crypto_error.invalid_argument) {}
+        try {
+            val bad = secure_random.next_int(8, 7)
+            return 5
+        } catch (crypto_error.invalid_argument) {}
+        try {
+            val bad = secure_random.token(usize.max_value)
+            return 6
+        } catch (crypto_error.invalid_length) {}
+        val key = secret_bytes.from_utf8("12345678901234567890")
+        try {
+            val bad = hotp.generate(secret_bytes.create(15), 0)
+            return 7
+        } catch (crypto_error.invalid_key) {}
+        try {
+            val bad = hotp.verify(key, 0, "55224", digits: 5)
+            return 8
+        } catch (crypto_error.invalid_length) {}
+        try {
+            val bad = totp.generate(key, 59, digits: 9)
+            return 9
+        } catch (crypto_error.invalid_length) {}
+        try {
+            val bad = totp.generate(key, -1)
+            return 10
+        } catch (crypto_error.invalid_argument) {}
+        try {
+            val bad = totp.verify(key, 59, "287082", step_seconds: 0)
+            return 11
+        } catch (crypto_error.invalid_argument) {}
+        try {
+            val bad = totp.verify(key, 59, "287082", window: -1)
+            return 12
+        } catch (crypto_error.invalid_argument) {}
+        try {
+            val bad = totp.verify(key, 59, "287082", window: 3)
+            return 13
+        } catch (crypto_error.invalid_argument) {}
+        key.clear()
+        try {
+            val bad = hotp.generate(key, 0)
+            return 15
+        } catch (crypto_error.invalid_key) {}
+        return 0
+    } catch { return 14 }
+}
+
+fun run_tokens_window(): int {
+    try {
+        val key = secret_bytes.from_utf8("12345678901234567890")
+        if (hotp.verify(key, 0, "287082") || hotp.verify(key, 1, "0287082")) return 1
+        if (hotp.verify(key, 1, "28708x") || hotp.verify(key, 1, "28708")) return 2
+        if (totp.generate(key, 29) != "755224" || totp.generate(key, 30) != "287082") return 3
+        if (totp.verify(key, 59, "755224") || totp.verify(key, 59, "359152")) return 4
+        if (!totp.verify(key, 59, "755224", window: 1) || !totp.verify(key, 59, "359152", window: 1)) return 5
+        if (totp.verify(key, 59, "969429", window: 1) || !totp.verify(key, 59, "969429", window: 2)) return 6
+        val first = totp.match_step(key, 0, "755224", window: 2)
+        if (first == null || first != 0) return 7
+        val future = totp.match_step(key, 59, "359152", window: 1)
+        if (future == null || future != 2) return 8
+        if (totp.match_step(key, 59, "287083", window: 1) != null) return 9
+        if (totp.generate(key, 59, step_seconds: 60) != "755224") return 10
+        if (totp.generate(key, 1111111109, digits: 8) != "07081804") return 11
+        if (totp.verify(key, 1111111109, "7081804", digits: 8)) return 12
+        if (totp.verify(key, 0, hotp.generate(key, uint64.max_value), window: 2)) return 13
+        val last = hotp.generate(key, int64.max_value as uint64)
+        if (!totp.verify(key, int64.max_value, last, step_seconds: 1, window: 2)) return 14
+        val beyond = hotp.generate(key, (int64.max_value as uint64) + 1)
+        if (totp.verify(key, int64.max_value, beyond, step_seconds: 1, window: 2)) return 15
+        return 0
+    } catch { return 16 }
+}
+
+fun run_tokens_clock(): int {
+    try {
+        val key = secret_bytes.from_utf8("12345678901234567890")
+        set_clock(59)
+        val code = totp.generate(key)
+        if (code != "287082" || !totp.verify(key, code)) return 1
+        set_clock(60)
+        if (totp.verify(key, code) || !totp.verify(key, code, window: 1)) return 2
+        set_clock(-1)
+        try {
+            val bad = totp.generate(key)
+            return 3
+        } catch (time_error.clock_unavailable) {}
+        try {
+            val bad = totp.verify(key, code)
+            return 4
+        } catch (time_error.clock_unavailable) {}
+        return 0
+    } catch { return 5 }
+}
+
+// The Python driver passes only public test vectors and decimal ASCII.
+unsafe fun run_tokens_vector(data: view byte*, size: usize, factor: uint64, expected: view char8*, digits: usize, algorithm: int, timed: int): int {
+    try {
+        unsafe {
+            val key = secret_bytes.copy_from(span<view byte>(data, size))
+            val code = string_view(expected, digits)
+            var hash = otp_hash.sha1
+            if (algorithm == 1) hash = otp_hash.sha256
+            if (algorithm == 2) hash = otp_hash.sha512
+            if (timed != 0) {
+                if (totp.generate(key, factor as int64, digits, hash: hash) != code) return 1
+                if (!totp.verify(key, factor as int64, code, digits, hash: hash)) return 2
+            } else {
+                if (hotp.generate(key, factor, digits, hash) != code) return 3
+                if (!hotp.verify(key, factor, code, digits, hash)) return 4
+            }
+            return 0
+        }
+    } catch { return 5 }
+}

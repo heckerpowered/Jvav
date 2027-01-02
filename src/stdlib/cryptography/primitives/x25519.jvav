@@ -1,6 +1,7 @@
 [primitive]
 namespace std.cryptography.primitives.x25519
 
+import std.detail.optimization
 import std.cryptography.primitives
 import std.cryptography.primitives.field25519
 import std.memory
@@ -24,6 +25,7 @@ private constant_time noalloc fun scale_a24(x: field_element): field_element {
 
 // RFC 7748 §5. The two projective points differ by the input point.
 // A change in the scalar bit exchanges their roles for the next step.
+[native_kernel("x25519.ladder")]
 private constant_time noalloc fun ladder(scalar: span<view byte>, u: field_element): field_element {
     var x2 = one()
     var z2 = zero()
@@ -60,6 +62,7 @@ private constant_time noalloc fun ladder(scalar: span<view byte>, u: field_eleme
     return mul(x2, invert(z2))
 }
 
+[native_kernel("x25519.base_ladder")]
 private constant_time noalloc fun base_ladder(scalar: span<view byte>): field_element =
     ladder(scalar, field_element(9, 0, 0, 0, 0))
 

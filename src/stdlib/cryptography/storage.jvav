@@ -1,8 +1,10 @@
 namespace std.cryptography.storage
 
 import std.memory.allocator
+import std.detail.optimization
 
 /** Keeps an owned byte allocation alive and wipes it on the last release. */
+[managed_storage("owner")]
 class crypto_storage
 
 /** Allocates zero-filled bytes owned by the returned handle. */

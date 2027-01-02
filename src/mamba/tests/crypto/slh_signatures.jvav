@@ -1,0 +1,14 @@
+import std.cryptography.primitives.slhdsa
+import std.memory
+
+unsafe fun run_slhdsa_keygen(pk: byte*, pn: usize, sk: byte*, sn: usize, seed: view byte*, n: usize, algorithm: slhdsa_algorithm): int {
+    unsafe { return slhdsa_keygen(span<byte>(pk, pn), span<byte>(sk, sn), span<view byte>(seed, n), algorithm) as int }
+}
+
+unsafe fun run_slhdsa_sign(sig: byte*, size: usize, sk: view byte*, sn: usize, data: view byte*, n: usize, ctx: view byte*, cn: usize, random: view byte*, rn: usize, algorithm: slhdsa_algorithm, prehash: slhdsa_prehash): int {
+    unsafe { return slhdsa_sign(span<byte>(sig, size), span<view byte>(sk, sn), span<view byte>(data, n), span<view byte>(ctx, cn), span<view byte>(random, rn), algorithm, prehash) as int }
+}
+
+unsafe fun run_slhdsa_verify(sig: view byte*, size: usize, pk: view byte*, pn: usize, data: view byte*, n: usize, ctx: view byte*, cn: usize, algorithm: slhdsa_algorithm, prehash: slhdsa_prehash): int {
+    unsafe { return slhdsa_verify(span<view byte>(sig, size), span<view byte>(pk, pn), span<view byte>(data, n), span<view byte>(ctx, cn), algorithm, prehash) as int }
+}

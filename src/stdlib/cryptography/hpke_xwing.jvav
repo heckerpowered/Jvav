@@ -1,0 +1,68 @@
+#if target.hosted
+namespace std.cryptography
+
+import std.memory.buffer
+import std.cryptography.primitives.mlkem
+import std.cryptography.primitives.xwing
+
+/** Send only the 1120-byte ciphertext. Keep the 32-byte shared secret private. */
+class x_wing_encapsulation(val ciphertext: byte[], val shared_secret: secret_bytes)
+
+/** Raw 1216-byte X-Wing public key. Authenticate it before use. */
+class x_wing_public_key(val encoded: byte[]) {
+    /** Checks the wire length and ML-KEM encoding, then copies the key. */
+    nodiscard static fun from_bytes(encoded: view byte[]): x_wing_public_key {
+        if (!x_wing.is_valid_public_key(encoded)) throw crypto_error.invalid_key
+        return x_wing_public_key(copy_of(encoded.bytes))
+    }
+
+    /** Generates a fresh encapsulation. A malformed key throws invalid_key. */
+    nodiscard fun encapsulate(): x_wing_encapsulation {
+        if (this.encoded.size() != 1216) throw crypto_error.invalid_key
+        val coins = try random_number_generator.get_secret_bytes(64)
+        val ciphertext = byte[](1120)
+        val secret = secret_bytes.create(32)
+        if (!xwing_encapsulate(ciphertext.writable, secret.writable, this.encoded.bytes, coins.bytes)) throw crypto_error.invalid_key
+        return x_wing_encapsulation(ciphertext, secret)
+    }
+}
+
+/**
+ * X-Wing (draft-connolly-cfrg-xwing-kem-11). Keep the shared 32-byte private
+ * seed secret and unchanged. Use hpke for authenticated encryption of messages.
+ */
+class x_wing(val private_key: secret_bytes) {
+    /** Generates a fresh private seed using the operating system random source. */
+    nodiscard static fun create(): x_wing = x_wing(try random_number_generator.get_secret_bytes(32))
+
+    /** Copies the 32-byte private seed into independent storage. */
+    nodiscard static fun from_private_key(private_key: secret_bytes): x_wing {
+        if (private_key.was_cleared || private_key.size() != 32) throw crypto_error.invalid_key
+        return x_wing(secret_bytes.copy_from(private_key.bytes))
+    }
+
+    /** The draft accepts every 32-byte X25519 encoding and checks ML-KEM coefficients. */
+    nodiscard static fun is_valid_public_key(encoded: view byte[]): bool =
+        encoded.size() == 1216 && mlkem_valid_public_key(encoded.bytes.subspan(0, 1184))
+
+    /** Derives both public components. A wrong seed length throws invalid_key. */
+    nodiscard fun public_key(): x_wing_public_key {
+        if (this.private_key.was_cleared) throw crypto_error.invalid_key
+        val encoded = byte[](1216)
+        if (!xwing_public_key(encoded.writable, this.private_key.bytes)) throw crypto_error.invalid_key
+        return x_wing_public_key(encoded)
+    }
+
+    /** Every 1120-byte ciphertext yields a secret. Authenticate the exchange in the protocol. */
+    nodiscard fun decapsulate(ciphertext: view byte[]): secret_bytes {
+        if (this.private_key.was_cleared) throw crypto_error.invalid_key
+        if (ciphertext.size() != 1120) throw crypto_error.invalid_length
+        val secret = secret_bytes.create(32)
+        if (!xwing_decapsulate(secret.writable, this.private_key.bytes, ciphertext.bytes)) throw crypto_error.invalid_key
+        return secret
+    }
+
+    /** Wipes the shared seed and disables all aliases of this key. */
+    fun clear() { this.private_key.clear() }
+}
+#endif

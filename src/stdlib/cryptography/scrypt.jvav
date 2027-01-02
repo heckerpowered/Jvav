@@ -1,0 +1,121 @@
+namespace std.cryptography
+
+import std.math.bit
+import std.memory
+
+// RFC 7914 §§3–5. Each quarter-round updates four distinct words modulo 2^32.
+private inline fun salsa_quarter(a: mut uint32, b: mut uint32, c: mut uint32, d: mut uint32) {
+    b ^= rotate_left(a + d, 7)
+    c ^= rotate_left(b + a, 9)
+    d ^= rotate_left(c + b, 13)
+    a ^= rotate_left(d + c, 18)
+}
+
+private fun salsa8(x: mut uint32[16]) {
+    for (var i = 0; i < 4; i += 1) {
+        salsa_quarter(x[0], x[4], x[8], x[12])
+        salsa_quarter(x[5], x[9], x[13], x[1])
+        salsa_quarter(x[10], x[14], x[2], x[6])
+        salsa_quarter(x[15], x[3], x[7], x[11])
+        salsa_quarter(x[0], x[1], x[2], x[3])
+        salsa_quarter(x[5], x[6], x[7], x[4])
+        salsa_quarter(x[10], x[11], x[8], x[9])
+        salsa_quarter(x[15], x[12], x[13], x[14])
+    }
+}
+
+// Keep the feed-forward addend in its final slot. Even chunks precede odd chunks.
+private fun scrypt_block_mix(dst: span<uint32>, src: span<uint32>, x: mut uint32[16]) {
+    for (var j: usize = 0; j < 16; j += 1) x[j] = src[src.length - 16 + j]
+    for (var i: usize = 0; i < src.length; i += 16) {
+        val offset = (i / 32) * 16 + ((i & 16) == 0 ? 0 : src.length / 2)
+        for (var j: usize = 0; j < 16; j += 1) {
+            x[j] ^= src[i + j]
+            dst[offset + j] = x[j]
+        }
+        salsa8(x)
+        for (var j: usize = 0; j < 16; j += 1) {
+            x[j] += dst[offset + j]
+            dst[offset + j] = x[j]
+        }
+    }
+}
+
+private fun scrypt_mix_selected(dst: span<uint32>, src: span<uint32>, table: span<uint32>, n: usize, x: mut uint32[16]) {
+    // Integerify uses the last 64-byte chunk in little-endian order. Since n is
+    // a power of two below 2^32, its low word alone determines the table index.
+    val index = src[src.length - 16] as usize & (n - 1)
+    val offset = index * src.length
+    for (var j: usize = 0; j < src.length; j += 1) src[j] ^= table[offset + j]
+    scrypt_block_mix(dst, src, x)
+}
+
+private fun scrypt_wipe(words: span<uint32>) {
+    for (var i: usize = 0; i < words.length; i += 1) {
+        unsafe {
+            val word = &words[i] as volatile uint32*
+            *word = 0
+        }
+    }
+}
+
+private fun scrypt_romix(lanes: span<byte>, n: usize, words: usize) {
+    // All lanes reuse one table and two rows. Storing the first n results
+    // consecutively builds V without copying each row into a separate table.
+    val storage = uint32[]((n + 2) * words)
+    val table = span<uint32>(storage)
+    val current = table.subspan(n * words, words)
+    val next = table.subspan((n + 1) * words, words)
+    var x: uint32[16] = {}
+    for (var base: usize = 0; base < lanes.length; base += words * 4) {
+        for (var j: usize = 0; j < words; j += 1) {
+            val i = base + j * 4
+            table[j] = lanes[i] as uint32 | (lanes[i + 1] as uint32 << 8) | (lanes[i + 2] as uint32 << 16) | (lanes[i + 3] as uint32 << 24)
+        }
+        for (var i: usize = 0; i < n; i += 1) {
+            scrypt_block_mix(table.subspan((i + 1) * words, words), table.subspan(i * words, words), x)
+        }
+        // n is even, so each pair of mixes leaves the result in current.
+        for (var i: usize = 0; i < n; i += 2) {
+            scrypt_mix_selected(next, current, table, n, x)
+            scrypt_mix_selected(current, next, table, n, x)
+        }
+        for (var j: usize = 0; j < words; j += 1) {
+            for (var k: usize = 0; k < 4; k += 1) lanes[base + j * 4 + k] = (current[j] >> (k * 8)) as byte
+        }
+    }
+    scrypt_wipe(span<uint32>(x))
+    scrypt_wipe(table)
+}
+
+/** RFC 7914 password-based key derivation. Use a unique random salt for each new key. */
+class scrypt {
+    /** Derives length bytes with n = 131072, r = 8 and p = 1, using just over 128 MiB. */
+    nodiscard static fun derive_key(password: secret_bytes, salt: view byte[], length: usize): secret_bytes =
+        try derive_key(password, salt, 131072, 8, 1, length)
+    nodiscard static fun derive_key(password: string_view, salt: view byte[], length: usize): secret_bytes =
+        try derive_key(secret_bytes.from_utf8(password), salt, length)
+
+    /**
+     * Derives 1–1048576 bytes. n must be a power of two greater than 1 and below 2^(16*r).
+     * Both r and p must be positive. n*r*p is limited to 2^24. The mixing buffers require
+     * 128*r*(n+p+2) bytes, limited to max_memory_bytes and 2147483647 bytes. Invalid
+     * parameters throw invalid_length before mixing. Lanes are processed sequentially.
+     */
+    nodiscard static fun derive_key(password: secret_bytes, salt: view byte[], n: uint32, r: uint32, p: uint32, length: usize, max_memory_bytes: usize = 268435456): secret_bytes {
+        if (n < 2 || (n & (n - 1)) != 0 || r == 0 || p == 0 || (r == 1 && n >= 65536)) throw crypto_error.invalid_length
+        if (length == 0 || length > 1048576) throw crypto_error.invalid_length
+        // Bound work before multiplying three inputs. This also bounds 4*r*p
+        // well below the PBKDF2 block counter limit and makes the sum below safe.
+        if (n as uint64 * r as uint64 > 16777216 as uint64 / p as uint64) throw crypto_error.invalid_length
+        val memory = 128 * r as uint64 * (n as uint64 + p as uint64 + 2)
+        if (memory > max_memory_bytes as uint64 || memory > 2147483647) throw crypto_error.invalid_length
+        val lanes = try pbkdf2.derive_key(password, salt, 1, 128 * r as usize * p as usize)
+        scrypt_romix(lanes.writable, n as usize, 32 * r as usize)
+        return try pbkdf2.derive_key(password, lanes.bytes, 1, length)
+    }
+
+    /** Uses the UTF-8 bytes of password, preserving embedded zeros. */
+    nodiscard static fun derive_key(password: string_view, salt: view byte[], n: uint32, r: uint32, p: uint32, length: usize, max_memory_bytes: usize = 268435456): secret_bytes =
+        try derive_key(secret_bytes.from_utf8(password), salt, n, r, p, length, max_memory_bytes)
+}

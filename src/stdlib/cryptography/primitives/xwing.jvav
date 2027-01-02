@@ -1,0 +1,85 @@
+[primitive]
+namespace std.cryptography.primitives.xwing
+
+import std.memory
+import std.cryptography.primitives
+import std.cryptography.primitives.mlkem
+import std.cryptography.primitives.sha3
+import std.cryptography.primitives.x25519
+
+// draft-connolly-cfrg-xwing-kem-11 §5. Only the seed is a serialized private key.
+private fun expand_key(pk: span<byte>, dk: span<byte>, expanded: span<byte>, seed: span<view byte>): bool {
+    shake256(expanded, seed)
+    if (!mlkem_keygen(pk.subspan(0, 1184), dk, expanded.subspan(0, 64))) return false
+    x25519_public_key(pk.subspan(1184, 32), expanded.subspan(64, 32))
+    return true
+}
+
+/** Derives the 1216-byte X-Wing public key from a fresh, secret 32-byte seed.
+ * Use disjoint buffers. Incorrect lengths return false without writing. */
+nodiscard fun xwing_public_key(pk: span<byte>, seed: span<view byte>): bool {
+    if (pk.length != 1216 || seed.length != 32) return false
+    var dk: byte[2400] = {}
+    var expanded: byte[96] = {}
+    val ok = expand_key(pk, span<byte>(dk), span<byte>(expanded), seed)
+    secure_zero(span<byte>(expanded))
+    secure_zero(span<byte>(dk))
+    return ok
+}
+
+// input starts with ss_M || ss_X. Bind both X25519 encodings exactly as received.
+private fun combine(secret: span<byte>, input: span<byte>, ct_x: span<view byte>, pk_x: span<view byte>) {
+    val label: byte[6] = {0x5c, 0x2e, 0x2f, 0x2f, 0x5e, 0x5c}
+    for (var i: usize = 0; i < 32; i += 1) {
+        input[64 + i] = ct_x[i]
+        input[96 + i] = pk_x[i]
+    }
+    for (var i: usize = 0; i < 6; i += 1) input[128 + i] = label[i]
+    sha3_256(secret, input)
+}
+
+/**
+ * Writes the 1120-byte encapsulation and 32-byte X-Wing shared secret.
+ * Use disjoint buffers, an authenticated 1216-byte public key and 64 fresh random
+ * bytes. Incorrect lengths or a noncanonical ML-KEM key return false without writing.
+ */
+nodiscard fun xwing_encapsulate(ct: span<byte>, secret: span<byte>, pk: span<view byte>, coins: span<view byte>): bool {
+    if (ct.length != 1120 || secret.length != 32 || pk.length != 1216 || coins.length != 64) return false
+    var buffer: byte[134] = {}
+    val input = span<byte>(buffer)
+    if (!mlkem_encapsulate(ct.subspan(0, 1088), input.subspan(0, 32), pk.subspan(0, 1184), coins.subspan(0, 32))) return false
+    val ephemeral = coins.subspan(32, 32)
+    val pk_x = pk.subspan(1184, 32)
+    val ct_x = ct.subspan(1088, 32)
+    x25519_public_key(ct_x, ephemeral)
+    // X-Wing uses the raw RFC 7748 function inside its combiner, including for zero outputs.
+    x25519(input.subspan(32, 32), ephemeral, pk_x)
+    combine(secret, input, ct_x, pk_x)
+    secure_zero(input)
+    return true
+}
+
+/**
+ * Derives a 32-byte X-Wing shared secret from a 32-byte seed and 1120-byte ciphertext.
+ * Use disjoint buffers. Incorrect lengths return false without writing. All correctly
+ * sized ciphertexts yield a secret. Authenticate the exchange before using the result.
+ */
+nodiscard fun xwing_decapsulate(secret: span<byte>, seed: span<view byte>, ct: span<view byte>): bool {
+    if (secret.length != 32 || seed.length != 32 || ct.length != 1120) return false
+    var pk: byte[1216] = {}
+    var dk: byte[2400] = {}
+    var expanded: byte[96] = {}
+    var buffer: byte[134] = {}
+    val input = span<byte>(buffer)
+    val ok = expand_key(span<byte>(pk), span<byte>(dk), span<byte>(expanded), seed) &&
+        mlkem_decapsulate(input.subspan(0, 32), span<view byte>(dk), ct.subspan(0, 1088))
+    if (ok) {
+        val ct_x = ct.subspan(1088, 32)
+        x25519(input.subspan(32, 32), span<view byte>(expanded).subspan(64, 32), ct_x)
+        combine(secret, input, ct_x, span<view byte>(pk).subspan(1184, 32))
+    }
+    secure_zero(input)
+    secure_zero(span<byte>(expanded))
+    secure_zero(span<byte>(dk))
+    return ok
+}

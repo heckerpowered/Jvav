@@ -1,0 +1,139 @@
+#if target.hosted
+namespace std.cryptography
+
+import std.memory
+import std.memory.buffer
+import std.network.wire
+import std.cryptography.primitives.der
+
+// RFC 8018, Appendix A. The PRF and cipher identifiers include the final arc.
+private val pbes2_oid: byte[9] = {42, 134, 72, 134, 247, 13, 1, 5, 13}
+private val pbkdf2_oid: byte[9] = {42, 134, 72, 134, 247, 13, 1, 5, 12}
+private val hmac_sha256_oid: byte[8] = {42, 134, 72, 134, 247, 13, 2, 9}
+private val aes256_cbc_oid: byte[9] = {96, 134, 72, 1, 101, 3, 4, 1, 42}
+
+private fun pbes2_sequence(input: mut wire_reader): wire_reader {
+    val seq = der_expect(input, 48)
+    return wire_reader(input.data, seq.start, seq.end(), input.ok)
+}
+
+private fun pbes2_read_oid(input: mut wire_reader): span<view byte> {
+    val value = der_oid(input)
+    return input.data.subspan(value.start, value.length)
+}
+
+private fun pbes2_hash(input: mut wire_reader): pbkdf2_hash {
+    if (input.remaining() == 0) return pbkdf2_hash.sha1
+    var prf = pbes2_sequence(input)
+    val oid = pbes2_read_oid(prf)
+    if (prf.remaining() != 0 && der_expect(prf, 5).length != 0) throw crypto_error.invalid_key
+    if (!prf.done() || oid.length != 8 || !wire_equal(oid.subspan(0, 7), span<view byte>(hmac_sha256_oid).subspan(0, 7))) throw crypto_error.invalid_key
+    if (oid[7] == 7) return pbkdf2_hash.sha1
+    if (oid[7] == 9) return pbkdf2_hash.sha256
+    if (oid[7] == 10) return pbkdf2_hash.sha384
+    if (oid[7] == 11) return pbkdf2_hash.sha512
+    throw crypto_error.invalid_key
+}
+
+private fun pbes2_key_size(oid: span<view byte>): usize {
+    if (oid.length != 9 || !wire_equal(oid.subspan(0, 8), span<view byte>(aes256_cbc_oid).subspan(0, 8))) throw crypto_error.invalid_key
+    if (oid[8] == 2) return 16
+    if (oid[8] == 22) return 24
+    if (oid[8] == 42) return 32
+    throw crypto_error.invalid_key
+}
+
+// Build AlgorithmIdentifier from the innermost lengths outwards. Both the random
+// salt and IV are 16 bytes, and the exported PRF is HMAC-SHA256 with NULL parameters.
+private fun pbes2_identifier(salt: view byte[], iv: view byte[], iterations: uint32): byte[] {
+    val count: byte[4] = {(iterations >> 24) as byte, (iterations >> 16) as byte, (iterations >> 8) as byte, iterations as byte}
+    val prf = der_encoding.size(8) + der_encoding.size(0)
+    val params = der_encoding.size(salt.size()) + der_encoding.integer_size(span<view byte>(count)) + der_encoding.size(prf)
+    val kdf = der_encoding.size(9) + der_encoding.size(params)
+    val cipher = der_encoding.size(9) + der_encoding.size(iv.size())
+    val schemes = der_encoding.size(kdf) + der_encoding.size(cipher)
+    val algorithm = der_encoding.size(9) + der_encoding.size(schemes)
+    val result = byte[](der_encoding.size(algorithm))
+    var out = wire_writer(result.writable, 0, true)
+    der_encoding.header(out, 48, algorithm)
+    der_encoding.write(out, 6, span<view byte>(pbes2_oid))
+    der_encoding.header(out, 48, schemes)
+    der_encoding.header(out, 48, kdf)
+    der_encoding.write(out, 6, span<view byte>(pbkdf2_oid))
+    der_encoding.header(out, 48, params)
+    der_encoding.write(out, 4, salt.bytes)
+    der_encoding.integer(out, span<view byte>(count))
+    der_encoding.header(out, 48, prf)
+    der_encoding.write(out, 6, span<view byte>(hmac_sha256_oid))
+    der_encoding.header(out, 5, 0)
+    der_encoding.header(out, 48, cipher)
+    der_encoding.write(out, 6, span<view byte>(aes256_cbc_oid))
+    der_encoding.write(out, 4, iv.bytes)
+    if (!out.ok || out.pos != result.size()) throw crypto_error.invalid_length
+    return result
+}
+
+/**
+ * RFC 8018 PBES2 for PKCS #8 and PKCS #12. The password is an exact byte string.
+ * CBC does not authenticate the file. Protect its integrity separately and avoid
+ * exposing decryption errors to remote senders. Inputs are limited to 16 MiB of
+ * plaintext, 8–1024 salt bytes and 1–10000000 PBKDF2 iterations.
+ */
+class pbes2 {
+    /** Wraps arbitrary bytes as EncryptedPrivateKeyInfo with fresh salt and IV, PBKDF2-HMAC-SHA256 and AES-256-CBC. */
+    nodiscard static fun encrypt(data: secret_bytes, password: secret_bytes, iterations: uint32 = 600000): byte[] {
+        if (iterations == 0 || iterations > 10000000 || data.size() > 16777216) throw crypto_error.invalid_length
+        val salt = try random_number_generator.get_bytes(16)
+        val iv = try random_number_generator.get_bytes(16)
+        val key = try pbkdf2.derive_key(password, salt, iterations, 32)
+        val ciphertext = try aes_cbc(key).encrypt_pkcs7(iv, data)
+        val algorithm = try pbes2_identifier(salt, iv, iterations)
+        val size = algorithm.size() + der_encoding.size(ciphertext.size())
+        val result = byte[](der_encoding.size(size))
+        var out = wire_writer(result.writable, 0, true)
+        der_encoding.header(out, 48, size)
+        out.bytes(algorithm.bytes)
+        der_encoding.write(out, 4, ciphertext.bytes)
+        if (!out.ok || out.pos != result.size()) throw crypto_error.invalid_length
+        return result
+    }
+
+    /** Takes a complete DER AlgorithmIdentifier and raw ciphertext. Accepts HMAC-SHA1/256/384/512 and AES-128/192/256-CBC. */
+    nodiscard static fun decrypt(algorithm: span<view byte>, ciphertext: span<view byte>, password: secret_bytes): secret_bytes {
+        if (algorithm.length > 2048 || ciphertext.length == 0 || ciphertext.length > 16777232 || ciphertext.length % 16 != 0) throw crypto_error.invalid_length
+        var input = wire_reader(algorithm, 0, algorithm.length, true)
+        var id = pbes2_sequence(input)
+        if (!input.done() || !wire_equal(pbes2_read_oid(id), span<view byte>(pbes2_oid))) throw crypto_error.invalid_key
+        var schemes = pbes2_sequence(id)
+        var kdf = pbes2_sequence(schemes)
+        var cipher = pbes2_sequence(schemes)
+        if (!id.done() || !schemes.done() || !wire_equal(pbes2_read_oid(kdf), span<view byte>(pbkdf2_oid))) throw crypto_error.invalid_key
+        var params = pbes2_sequence(kdf)
+        val key_size = try pbes2_key_size(pbes2_read_oid(cipher))
+        val iv = der_expect(cipher, 4)
+        if (!kdf.done() || !cipher.done() || iv.length != 16) throw crypto_error.invalid_key
+        val salt = der_expect(params, 4)
+        val iterations = der_number(params)
+        if (!params.ok || salt.length < 8 || salt.length > 1024 || iterations == 0 || iterations > 10000000) throw crypto_error.invalid_key
+        if (params.remaining() != 0 && algorithm[params.pos] == 2 && der_number(params) != key_size) throw crypto_error.invalid_key
+        val hash = try pbes2_hash(params)
+        if (!params.done()) throw crypto_error.invalid_key
+        val key = try pbkdf2.derive_key(password, algorithm.subspan(salt.start, salt.length), iterations as uint32, key_size, hash)
+        val result = try aes_cbc(key).decrypt_pkcs7(copy_of(algorithm.subspan(iv.start, iv.length)), copy_of(ciphertext))
+        if (result.size() > 16777216) throw crypto_error.invalid_length
+        return result
+    }
+
+    /** Decrypts an EncryptedPrivateKeyInfo wrapper. The caller must validate the returned contents. */
+    nodiscard static fun decrypt(data: view byte[], password: secret_bytes): secret_bytes {
+        if (data.size() > 16779296) throw crypto_error.invalid_length
+        val bytes = data.bytes
+        var input = wire_reader(bytes, 0, bytes.length, true)
+        var envelope = pbes2_sequence(input)
+        val algorithm = der_next(envelope)
+        val ciphertext = der_expect(envelope, 4)
+        if (!input.done() || !envelope.done() || algorithm.tag != 48) throw crypto_error.invalid_key
+        return try decrypt(bytes.subspan(algorithm.encoded.start, algorithm.encoded.length), bytes.subspan(ciphertext.start, ciphertext.length), password)
+    }
+}
+#endif

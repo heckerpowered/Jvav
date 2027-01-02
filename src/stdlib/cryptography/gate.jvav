@@ -1,0 +1,29 @@
+#if target.hosted
+namespace std.cryptography
+
+import std.concurrency.atomic
+
+// Never spin while another caller processes an unbounded message. Crypto contexts
+// reject overlapping operations and end access on every exit, including errors.
+struct __crypto_gate {
+    private var busy: uint32 = 0
+
+    __crypto_gate() {}
+    __crypto_gate(view other: __crypto_gate) = delete
+    __crypto_gate(move other: __crypto_gate) = delete
+
+    nodiscard mut fun try_lock(): __crypto_guard? {
+        unsafe {
+            if (__atomic_exchange(&this.busy, 1 as uint32, memory_order.acquire) != 0) return null
+        }
+        return __crypto_guard(ref this.busy)
+    }
+}
+
+struct __crypto_guard {
+    private mut ref busy: uint32
+    friend(__crypto_gate) private __crypto_guard(mut ref busy: uint32) { this.busy = ref busy }
+    __crypto_guard(view other: __crypto_guard) = delete
+    ~__crypto_guard() { unsafe { __atomic_store(&this.busy, 0 as uint32, memory_order.release) } }
+}
+#endif

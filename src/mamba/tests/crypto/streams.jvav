@@ -1,0 +1,208 @@
+import std.cryptography
+import std.cryptography.streams
+import std.io
+import std.io.buffer
+import std.io.file
+import std.memory
+import std.memory.buffer
+
+// Return successful short reads and writes, including in headers and tags.
+class fragmented(val buffer: byte_buffer) {
+    fun read_some(dst: span<byte>): io_result = this.buffer.read_some(dst.subspan(0, dst.length < 37 ? dst.length : 37))
+    fun write_some(src: span<view byte>): io_result = this.buffer.write_some(src.subspan(0, src.length < 61 ? src.length : 61))
+}
+
+private fun digest(input: fragmented, op: int, length: usize): byte[] {
+    if (op == 0) return hash_data<sha224>(input)
+    if (op == 1) return hash_data<sha256>(input)
+    if (op == 2) return hash_data<sha384>(input)
+    if (op == 3) return hash_data<sha512>(input)
+    if (op == 4) return hash_data<sha512_224>(input)
+    if (op == 5) return hash_data<sha512_256>(input)
+    if (op == 6) return hash_data<sha3_224>(input)
+    if (op == 7) return hash_data<sha3_256>(input)
+    if (op == 8) return hash_data<sha3_384>(input)
+    if (op == 9) return hash_data<sha3_512>(input)
+    if (op == 10) return hash_data<shake128>(input, length)
+    if (op == 11) return hash_data<shake256>(input, length)
+    if (op == 15) return hash_data<blake2b>(input, length)
+    if (op == 16) return hash_data<blake2s>(input, length)
+    if (op == 17) return hash_data<blake3>(input, length)
+    if (op == 18) return hash_data<sm3>(input)
+    val key = secret_bytes.from_utf8("stream test")
+    if (op == 12) return hmac_data<hmac_sha256>(key, input)
+    if (op == 13) return hmac_data<hmac_sha384>(key, input)
+    return hmac_data<hmac_sha512>(key, input)
+}
+
+private fun file_digest(path: string_view, op: int, length: usize): byte[] {
+    if (op == 1) return hash_file<sha256>(path)
+    if (op == 7) return hash_file<sha3_256>(path)
+    if (op == 11) return hash_file<shake256>(path, length)
+    if (op == 15) return hash_file<blake2b>(path)
+    if (op == 16) return hash_file<blake2s>(path)
+    if (op == 17) return hash_file<blake3>(path, length)
+    return hmac_file<hmac_sha256>(secret_bytes.from_utf8("stream test"), path)
+}
+
+unsafe fun run_stream_hash(dst: byte*, size: usize, data: view byte*, length: usize, op: int, from_file: int): int {
+    try {
+        unsafe {
+            var result = byte[](0)
+            if (from_file != 0) result = file_digest(string_view(data as view void* as view char8*, length), op, size)
+            else {
+                val buffer = memory_buffer(length + 1)
+                write(buffer, "x")
+                write(buffer, span<view byte>(data, length))
+                buffer.cursor = 1
+                result = digest(fragmented(buffer), op, size)
+                if (buffer.cursor != buffer.size) return 2
+            }
+            if (result.size() != size) return 3
+            if (size != 0) copy_bytes(dst, result.bytes.data, size)
+            return 0
+        }
+    } catch (file_error.not_found) { return 4 }
+    catch { return 5 }
+}
+
+unsafe fun run_file_stream(path: view char8*, length: usize): int {
+    try {
+        unsafe {
+            val name = string(string_view(path, length))
+            val cipher = aes_gcm.create()
+            val encrypted = file.create(name + ".sealed")
+            cipher.encrypt_stream(reader(file.open(name)), encrypted)
+            if (encrypted.close() != 0) return 1
+            val decrypted = file.create(name + ".recovered")
+            cipher.decrypt_stream(reader(file.open(name + ".sealed")), decrypted)
+            if (decrypted.close() != 0) return 2
+            return 0
+        }
+    } catch { return 3 }
+}
+
+unsafe fun run_stream(dst: byte*, capacity: usize, written: usize*, data: view byte*, length: usize, key: view byte*, key_size: usize, context: view byte*, context_size: usize, op: int): int {
+    val input = memory_buffer(length)
+    val output = memory_buffer(capacity)
+    var status = 0
+    try {
+        unsafe {
+            write(input, span<view byte>(data, length))
+            val secret = secret_bytes.copy_from(span<view byte>(key, key_size))
+            val aad = copy_of(span<view byte>(context, context_size))
+            val source = fragmented(input)
+            val target = fragmented(output)
+            if (op == 0) aes_gcm(secret).encrypt_stream(source, target, aad)
+            else if (op == 1) aes_gcm(secret).decrypt_stream(source, target, aad)
+            else if (op == 2) chacha20_poly1305(secret).encrypt_stream(source, target, aad)
+            else chacha20_poly1305(secret).decrypt_stream(source, target, aad)
+            if (input.cursor != input.size) status = 1
+        }
+    } catch (crypto_error.authentication_failed) { status = 2 }
+    catch (crypto_error.invalid_key) { status = 3 }
+    catch (stream_error.write_failed) { status = 4 }
+    catch { status = 5 }
+    if (output.size > capacity) return 6
+    unsafe {
+        *written = output.size
+        if (output.size != 0) copy_bytes(dst, output.bytes.data, output.size)
+    }
+    return status
+}
+
+class failed_input {
+    fun read_some(dst: span<byte>): io_result = io_result(1, -1)
+}
+
+class stalled_output {
+    fun write_some(src: span<view byte>): io_result = io_result(0, 0)
+}
+
+fun run_stream_errors(): int {
+    try {
+        val sink = memory_buffer(4096)
+        val cipher = aes_gcm.create()
+        try { discard hash_data<sha256>(failed_input()); return 1 }
+        catch (stream_error.read_failed) {}
+        try { cipher.encrypt_stream(failed_input(), sink); return 2 }
+        catch (stream_error.read_failed) {}
+        sink.clear()
+        try { cipher.decrypt_stream(failed_input(), sink); return 3 }
+        catch (stream_error.read_failed) {}
+        if (sink.size != 0) return 4
+        try { cipher.encrypt_stream(sink, stalled_output()); return 5 }
+        catch (stream_error.write_failed) {}
+        try { discard hash_data<shake128>(failed_input()); return 6 }
+        catch (crypto_error.invalid_length) {}
+        try { discard hash_data<sha256>(failed_input(), 32); return 7 }
+        catch (crypto_error.invalid_length) {}
+        try { discard hash_data<blake2b>(failed_input(), 65); return 8 }
+        catch (crypto_error.invalid_length) {}
+        try { discard hash_data<blake3>(failed_input(), usize.max_value); return 17 }
+        catch (crypto_error.invalid_length) {}
+        try { cipher.encrypt_stream(sink, sink); return 14 }
+        catch (crypto_error.invalid_argument) {}
+        val fixed = memory_buffer(byte[](80))
+        try { cipher.encrypt_stream(fixed, fixed); return 15 }
+        catch (crypto_error.invalid_argument) {}
+        if (fixed.size != 0) return 16
+        val other = chacha20_poly1305(cipher.key)
+        cipher.clear()
+        try { cipher.encrypt_stream(failed_input(), sink); return 9 }
+        catch (crypto_error.invalid_key) {}
+        try { other.decrypt_stream(failed_input(), sink); return 10 }
+        catch (crypto_error.invalid_key) {}
+        try { discard hmac_data<hmac_sha256>(cipher.key, failed_input()); return 11 }
+        catch (crypto_error.invalid_key) {}
+        if (sink.size != 0) return 12
+        return 0
+    } catch { return 13 }
+}
+
+unsafe fun run_hybrid_stream(kem: int, algorithm: int, dst: byte*, size: usize): int {
+    try {
+        var suite = ml_kem_algorithm.ml_kem_768
+        if (kem == 512) suite = ml_kem_algorithm.ml_kem_512
+        if (kem == 1024) suite = ml_kem_algorithm.ml_kem_1024
+        val cipher = algorithm == 0 ? aead_algorithm.aes_256_gcm : aead_algorithm.chacha20_poly1305
+        val recipient = hybrid_encryption.from_seed(secret_bytes.create(64), suite, cipher)
+        val data = byte[](65537)
+        data[65536] = 1
+        val input = memory_buffer(data.size())
+        val packet = memory_buffer(data.size() + 4096)
+        val output = memory_buffer(data.size())
+        val aad = as_bytes("document")
+        write(input, data)
+        recipient.public_key.encrypt_stream(input, packet, aad)
+        if (packet.size != size) return 11
+        unsafe { copy_bytes(dst, packet.bytes.data, size) }
+        recipient.decrypt_stream(packet, output, aad)
+        if (!data.fixed_time_equals(read_to_end(output))) return 1
+        output.clear()
+        packet.rewind()
+        try { recipient.decrypt_stream(packet, output); return 2 }
+        catch (crypto_error.authentication_failed) {}
+        if (output.size != 0) return 3
+        packet.rewind()
+        val bytes = packet.bytes
+        bytes[0] ^= 1
+        try { recipient.decrypt_stream(packet, output, aad); return 4 }
+        catch (crypto_error.authentication_failed) {}
+        if (output.size != 0) return 5
+        packet.clear()
+        recipient.encrypt_stream(input, packet)
+        val other = hybrid_encryption.create(suite, cipher)
+        try { other.decrypt_stream(packet, output); return 6 }
+        catch (crypto_error.authentication_failed) {}
+        packet.rewind()
+        recipient.decrypt_stream(packet, output)
+        if (output.size != 0) return 7
+        recipient.clear()
+        packet.rewind()
+        try { recipient.decrypt_stream(packet, output); return 8 }
+        catch (crypto_error.invalid_key) {}
+        if (packet.cursor != 0) return 9
+        return 0
+    } catch { return 10 }
+}

@@ -1,5 +1,3 @@
-// Secret payloads use a separate byte-aligned allocation. Ordinary arrays include
-// an aligned object header and are only counted for the leak check.
 namespace std.memory.resource
 
 import std.memory
@@ -12,6 +10,29 @@ var releases: int = 0
 var dirty: int = 0
 var live: int = 0
 var large_allocations: int = 0
+
+// Match extended_header in stdlib/detail/object.jvav. Only secret_bytes uses
+// finalizable arrays in these fixtures. Exclude the padding and finalizer itself.
+struct array_header {
+    var state: uint32
+    var bytes: usize
+    var length: usize
+    var child_stride: usize
+}
+
+private unsafe noexcept fun check_secret(address: void*, bytes: usize, alignment: usize) {
+    if (alignment != alignof(array_header) || bytes < sizeof(array_header)) return
+    unsafe {
+        val header = address as array_header*
+        if (header.state != 1 || header.bytes != bytes || header.child_stride != usize.max_value - 2) return
+        if (header.length > bytes - sizeof(array_header)) fastfail()
+        val data = span<view uint8>((address as view uint8*) + sizeof(array_header), header.length)
+        for (var i: usize = 0; i < data.length; i += 1) {
+            if (data[i] != 0) dirty += 1
+        }
+        releases += 1
+    }
+}
 
 struct heap {
     static unsafe noexcept fun allocate(bytes: usize, alignment: usize): void* {
@@ -28,13 +49,7 @@ struct heap {
     static unsafe noexcept fun deallocate(address: void*, bytes: usize, alignment: usize) {
         if (address == null) return
         unsafe {
-            if (alignment == 1) {
-                val data = span<view uint8>(address as view uint8*, bytes)
-                for (var i: usize = 0; i < bytes; i += 1) {
-                    if (data[i] != 0) dirty += 1
-                }
-                releases += 1
-            }
+            check_secret(address, bytes, alignment)
             live -= 1
             free(address)
         }

@@ -1,6 +1,7 @@
 [primitive]
 namespace std.cryptography.primitives.sha2
 
+import std.detail.optimization
 import std.type_traits
 import std.memory
 import std.runtime
@@ -32,28 +33,42 @@ private val round_constants: uint64[80] = {
     0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817
 }
 
-private fun compress<T>(s: span<T>, block: span<T>) {
+private fun compress<T>(s: span<T>, block: span<view T>) {
     val k = span<view uint64>(round_constants)
     if constexpr (is_same<T, uint32>()) compress256(s, block, k)
     else compress512(s, block, k)
 }
 
+/** Applies one SHA-256 compression to eight chaining words. Supply 16 big-endian words, with any padding already included. */
+inline fun sha2_compress(state: mut uint32[8], block: view uint32[16]) {
+    compress256(span<uint32>(state), span<view uint32>(block), span<view uint64>(round_constants))
+}
+
+/** Applies one SHA-384 or SHA-512 compression. The caller controls the IV, padding and truncation. */
+inline fun sha2_compress(state: mut uint64[8], block: view uint64[16]) {
+    compress512(span<uint64>(state), span<view uint64>(block), span<view uint64>(round_constants))
+}
+
 // Native backends can specialize these two word layouts independently.
 // The IV, padding and truncation stay shared with the portable code.
-private fun compress256(s: span<uint32>, block: span<uint32>, k: span<view uint64>) {
+[native_kernel("sha2.compress256")]
+private fun compress256(s: span<uint32>, block: span<view uint32>, k: span<view uint64>) {
     compress_words<uint32>(s, block, k)
 }
 
-private fun compress512(s: span<uint64>, block: span<uint64>, k: span<view uint64>) {
+[native_kernel("sha2.compress512")]
+private fun compress512(s: span<uint64>, block: span<view uint64>, k: span<view uint64>) {
     compress_words<uint64>(s, block, k)
 }
 
 // The input is a nonempty sequence of complete big-endian blocks.
 // Keep the last block in the public state just as a bytewise update does.
+[native_kernel("sha2.blocks256")]
 private fun blocks256(s: span<uint32>, data: span<view byte>, k: span<view uint64>, block: span<uint32>) {
     blocks<uint32>(s, data, k, block)
 }
 
+[native_kernel("sha2.blocks512")]
 private fun blocks512(s: span<uint64>, data: span<view byte>, k: span<view uint64>, block: span<uint64>) {
     blocks<uint64>(s, data, k, block)
 }
@@ -66,11 +81,11 @@ private fun blocks<T>(s: span<T>, data: span<view byte>, k: span<view uint64>, b
             for (var t: usize = 0; t < size; t += 1) word = (word << 8) | data[i + j * size + t] as T
             block[j] = word
         }
-        compress_words<T>(s, block, k)
+        unsafe { compress_words<T>(s, span<view T>(block.data, block.length), k) }
     }
 }
 
-private fun compress_words<T>(s: span<T>, block: span<T>, k: span<view uint64>) {
+private fun compress_words<T>(s: span<T>, block: span<view T>, k: span<view uint64>) {
     var schedule: T[80] = {}
     val w = span<T>(schedule)
     val size = sizeof(T) as usize
@@ -192,7 +207,7 @@ struct sha2_state<T> {
                 i += 1
             }
             if (pos == rate) {
-                compress<T>(state, words)
+                compress<T>(state, span<view T>(this.block))
                 pos = 0
             }
         }
@@ -245,7 +260,7 @@ private fun pad<T>(ctx: mut sha2_state<T>) {
     var next = index + 1
     if (index >= 14) {
         if (index == 14) words[15] = 0 as T
-        compress<T>(state, words)
+        compress<T>(state, span<view T>(ctx.block))
         next = 0
     }
     while (next < 14) {
@@ -255,13 +270,17 @@ private fun pad<T>(ctx: mut sha2_state<T>) {
     if constexpr (is_same<T, uint64>()) words[14] = (ctx.high << 3) | (ctx.length >> 61)
     else words[14] = (ctx.length >> 29) as T
     words[15] = (ctx.length << 3) as T
-    compress<T>(state, words)
+    compress<T>(state, span<view T>(ctx.block))
 }
 
 // One-shot hashes know their output length before the first update.
 // Keep the fixed-size word stores visible to the optimizer.
 private inline fun finish<T>(ctx: mut sha2_state<T>, dst: span<byte>) {
     pad<T>(ctx)
+    write_digest<T>(ctx, dst)
+}
+
+private inline fun write_digest<T>(ctx: mut sha2_state<T>, dst: span<byte>) {
     val size = sizeof(T) as usize
     val state = span<T>(ctx.h)
     var i: usize = 0
@@ -278,9 +297,28 @@ private inline fun finish<T>(ctx: mut sha2_state<T>, dst: span<byte>) {
 }
 
 private inline fun hash<T>(ctx: mut sha2_state<T>, dst: span<byte>, data: span<view byte>) {
-    val size = ctx.digest_size
-    ctx.update(data)
-    finish<T>(ctx, dst.subspan(0, size))
+    val size = sizeof(T) as usize
+    // A fresh one-shot state has a zeroed block. If the padding fits,
+    // consume each whole word once and append the bit length directly.
+    if (data.length < 14 * size) {
+        val words = span<T>(ctx.block)
+        var offset: usize = 0
+        while (data.length - offset >= size) {
+            var word = 0 as T
+            for (var j: usize = 0; j < size; j += 1) word = (word << 8) | data[offset + j] as T
+            words[offset / size] = word
+            offset += size
+        }
+        var last = 0 as T
+        for (var j = offset; j < data.length; j += 1) last = (last << 8) | data[j] as T
+        words[offset / size] = ((last << 8) | (128 as T)) << (8 * (size - 1 - (data.length - offset)))
+        words[15] = (data.length << 3) as T
+        compress<T>(span<T>(ctx.h), span<view T>(ctx.block))
+    } else {
+        ctx.update(data)
+        pad<T>(ctx)
+    }
+    write_digest<T>(ctx, dst.subspan(0, ctx.digest_size))
     ctx.clear()
 }
 

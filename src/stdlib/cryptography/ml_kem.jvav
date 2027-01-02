@@ -1,4 +1,4 @@
-// jvav:target hosted
+#if target.hosted
 namespace std.cryptography
 
 import std.memory.buffer
@@ -9,6 +9,20 @@ enum ml_kem_algorithm {
     ml_kem_512,
     ml_kem_768,
     ml_kem_1024
+}
+
+private fun ml_kem_rank(algorithm: ml_kem_algorithm): usize {
+    if (algorithm == ml_kem_algorithm.ml_kem_512) return 2
+    if (algorithm == ml_kem_algorithm.ml_kem_768) return 3
+    if (algorithm == ml_kem_algorithm.ml_kem_1024) return 4
+    return 0
+}
+
+private fun ml_kem_for_private_size(size: usize): ml_kem_algorithm {
+    if (size == 1632) return ml_kem_algorithm.ml_kem_512
+    if (size == 2400) return ml_kem_algorithm.ml_kem_768
+    if (size == 3168) return ml_kem_algorithm.ml_kem_1024
+    throw crypto_error.invalid_key
 }
 
 /** The sender transmits only the ciphertext and keeps the 32-byte shared secret private. */
@@ -25,6 +39,12 @@ class ml_kem_public_key {
     val algorithm: ml_kem_algorithm
     /** The recipient's encoded, authenticated encapsulation key. */
     val encoded: byte[]
+
+    /** Validates and copies a raw encapsulation key for the expected parameter set. */
+    nodiscard static fun from_bytes(encoded: view byte[], algorithm: ml_kem_algorithm = ml_kem_algorithm.ml_kem_768): ml_kem_public_key {
+        if (!ml_kem.is_valid_public_key(encoded, algorithm)) throw crypto_error.invalid_key
+        return ml_kem_public_key(algorithm, copy_of(encoded.bytes))
+    }
 
     /** Returns the required ciphertext length in bytes. */
     fun ciphertext_size(): usize {
@@ -47,19 +67,71 @@ class ml_kem_public_key {
 class ml_kem {
     /** Share the public key with senders through an authenticated mechanism. */
     val public_key: ml_kem_public_key
-    /** Keep this encoded decapsulation key secret. */
+    /** Keep this encoded decapsulation key secret. Clearing it also wipes any retained seed. */
     val private_key: secret_bytes
 
     /** Generates a fresh key pair. The default parameter set is ML-KEM-768. */
     nodiscard static fun create(algorithm: ml_kem_algorithm = ml_kem_algorithm.ml_kem_768): ml_kem {
         val seed = try random_number_generator.get_secret_bytes(64)
-        var k: usize = 3
-        if (algorithm == ml_kem_algorithm.ml_kem_512) k = 2
-        if (algorithm == ml_kem_algorithm.ml_kem_1024) k = 4
+        return try from_seed(seed, algorithm)
+    }
+
+    /** Regenerates the pair and retains an independent copy of the 64-byte seed (d followed by z). */
+    nodiscard static fun from_seed(seed: secret_bytes, algorithm: ml_kem_algorithm = ml_kem_algorithm.ml_kem_768): ml_kem {
+        if (seed.size() != 64) throw crypto_error.invalid_length
+        val k = ml_kem_rank(algorithm)
+        if (k == 0) throw crypto_error.invalid_key
         val ek = byte[](384 * k + 32)
-        val dk = secret_bytes.create(768 * k + 96)
+        val dk = try secret_bytes.expanded_key(768 * k + 96, seed)
         if (!mlkem_keygen(ek.writable, dk.writable, seed.bytes)) throw crypto_error.invalid_length
         return ml_kem(ml_kem_public_key(algorithm, ek), dk)
+    }
+
+    /**
+     * Copies an expanded decapsulation key. Checks both encodings and the embedded key digest,
+     * then uses fresh randomness for the FIPS 203 section 7.1 pairwise consistency check.
+     * Throws invalid_key for a mismatch or random_failed when the random source fails.
+     */
+    nodiscard static fun from_private_key(private_key: secret_bytes, algorithm: ml_kem_algorithm): ml_kem {
+        val k = ml_kem_rank(algorithm)
+        if (k == 0 || private_key.was_cleared || private_key.size() != 768 * k + 96) throw crypto_error.invalid_key
+        val dk = secret_bytes.copy_from(private_key.bytes)
+        val ek = byte[](384 * k + 32)
+        if (!mlkem_public_key(ek.writable, dk.bytes)) throw crypto_error.invalid_key
+        val pair = ml_kem(ml_kem_public_key(algorithm, ek), dk)
+        val sent = try pair.public_key.encapsulate()
+        val received = try pair.decapsulate(sent.ciphertext)
+        if (!received.fixed_time_equals(sent.shared_secret)) throw crypto_error.invalid_key
+        return pair
+    }
+
+    /** Infers the parameter set from the expanded decapsulation key's exact size. */
+    nodiscard static fun from_private_key(private_key: secret_bytes): ml_kem =
+        try from_private_key(private_key, try ml_kem_for_private_size(private_key.size()))
+
+    /** Accepts an expanded decapsulation key only when it matches the supplied public key. */
+    nodiscard static fun from_private_key(private_key: secret_bytes, public_key: view byte[]): ml_kem {
+        val pair = try from_private_key(private_key)
+        if (!pair.public_key.encoded.fixed_time_equals(public_key)) throw crypto_error.invalid_key
+        return pair
+    }
+
+    /** Checks the length and modulus of the encapsulation key. */
+    nodiscard static fun is_valid_public_key(public_key: view byte[]): bool = mlkem_valid_public_key(public_key.bytes)
+
+    nodiscard static fun is_valid_public_key(public_key: view byte[], algorithm: ml_kem_algorithm): bool =
+        public_key.size() == 384 * ml_kem_rank(algorithm) + 32 && is_valid_public_key(public_key)
+
+    /** Only create and from_seed retain the original seed. */
+    val has_seed: bool get() = !this.private_key.was_cleared && this.private_key.seed_size == 64
+
+    /** Returns an independent seed copy. Missing, cleared or inconsistent key material throws invalid_key. */
+    nodiscard fun export_seed(): secret_bytes {
+        if (!this.has_seed) throw crypto_error.invalid_key
+        val seed = try this.private_key.copy_seed()
+        val pair = try from_seed(seed, this.public_key.algorithm)
+        if (!pair.private_key.fixed_time_equals(this.private_key) || !pair.public_key.encoded.fixed_time_equals(this.public_key.encoded)) throw crypto_error.invalid_key
+        return seed
     }
 
     /**
@@ -68,8 +140,13 @@ class ml_kem {
      */
     nodiscard fun decapsulate(ciphertext: view byte[]): secret_bytes {
         if (ciphertext.size() != this.public_key.ciphertext_size()) throw crypto_error.invalid_length
+        if (this.private_key.was_cleared) throw crypto_error.invalid_key
         val secret = secret_bytes.create(32)
         if (!mlkem_decapsulate(secret.writable, this.private_key.bytes, ciphertext.bytes)) throw crypto_error.invalid_key
         return secret
     }
+
+    /** Wipes the expanded private key and retained seed for all aliases. */
+    fun clear() { this.private_key.clear() }
 }
+#endif

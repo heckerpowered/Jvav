@@ -1,0 +1,174 @@
+import std.memory
+import std.memory.buffer
+import std.cryptography
+import std.cryptography.primitives.aes
+import std.cryptography.primitives.aes_cbc
+import std.cryptography.primitives.aes_gcm
+
+fun run_mode_helpers(): int {
+    try {
+        val key = secret_bytes.from_hex("000102030405060708090a0b0c0d0e0f")
+        val schedule = secret_bytes.create(176)
+        val block = secret_bytes.from_hex("69c4e0d86a7b0430d8cdb78070b4c55a")
+        if (!aes_expand_key(schedule.writable, key.bytes)) return 1
+        if (aes_decrypt_expanded(block.writable, schedule.bytes.subspan(0, 175), block.bytes)) return 2
+        if (aes_decrypt_expanded(block.writable.subspan(0, 15), schedule.bytes, block.bytes)) return 3
+        if (aes_decrypt_expanded(block.writable, schedule.bytes, block.bytes.subspan(0, 15))) return 4
+        if (!aes_decrypt_expanded(block.writable, schedule.bytes, block.bytes)) return 5
+        if (block.to_hex() != "00112233445566778899aabbccddeeff") return 6
+
+        // RFC 8452 Appendix A, GHASH(H, X1, X2).
+        val h = ghash_block(0x2562934758924276, 0x1d31f826ba4b757b)
+        val x1 = ghash_block(0x4f4f95668c83dfb6, 0x401762bb2d01a262)
+        val x2 = secret_bytes.from_hex("d1a24ddd2721d006bbe45f20d3c9f362")
+        val state = ghash_multiply(x1, h)
+        val result = ghash_absorb(state, h, x2.bytes)
+        if (result.hi != 0xbd9b3997046731fb || result.lo != 0x96251b91f9c99d7a) return 7
+        val partial = ghash_absorb(state, h, x2.bytes.subspan(0, 7))
+        val padded = byte[](16)
+        padded.put(0, x2.bytes.subspan(0, 7))
+        val full = ghash_absorb(state, h, padded.bytes)
+        if (partial.hi != full.hi || partial.lo != full.lo) return 8
+        return 0
+    } catch { return 9 }
+}
+
+fun run_cbc_padding(): int {
+    try {
+        val key = secret_bytes.from_hex("000102030405060708090a0b0c0d0e0f")
+        val iv = copy_of(key.bytes)
+        val cbc = aes_cbc(key)
+        // OpenSSL EVP AES-128-CBC with PKCS #7 padding and a complete input block.
+        if (cbc.encrypt_pkcs7(iv, iv).to_hex() != "c6a13b37878f5b826f4f8162a1c8d879b1a29273be2c4207a5ace393398cb6fb") return 1
+        if (cbc.encrypt_pkcs7(iv, "").to_hex() != "07feef74e1d5036e900eee118e949293") return 2
+        for (var i: usize = 0; i <= 48; i += 1) {
+            val data = secret_bytes.create(i)
+            val ct = cbc.encrypt_pkcs7(iv, data)
+            if (ct.size() != (i / 16 + 1) * 16 || !cbc.decrypt_pkcs7(iv, ct).fixed_time_equals(data)) return 3
+        }
+        // Feed the decoder known invalid padding including a mismatch at every position.
+        val block = byte[](16)
+        val encrypted = byte[](16)
+        for (var i: usize = 0; i < 18; i += 1) {
+            for (var j: usize = 0; j < 16; j += 1) block.writable[j] = 16
+            if (i < 16) block.writable[i] = 0
+            else block.writable[15] = (i + 1) as byte
+            if (!aes_cbc_encrypt(encrypted.writable, key.bytes, iv.bytes, block.bytes)) return 4
+            try {
+                val bad = cbc.decrypt_pkcs7(iv, encrypted)
+                return 5
+            } catch (crypto_error.authentication_failed) {}
+        }
+        try {
+            val bad = cbc.decrypt_pkcs7(iv, byte[](0))
+            return 6
+        } catch (crypto_error.invalid_length) {}
+        try {
+            val bad = cbc.encrypt_pkcs7(byte[](15), "")
+            return 7
+        } catch (crypto_error.invalid_length) {}
+        key.clear()
+        try {
+            val bad = cbc.encrypt_pkcs7(iv, "message")
+            return 8
+        } catch (crypto_error.invalid_key) {}
+        return 0
+    } catch { return 9 }
+}
+
+fun run_key_wrap(): int {
+    try {
+        val key = secret_bytes.from_hex("000102030405060708090a0b0c0d0e0f")
+        val data = secret_bytes.from_hex("00112233445566778899aabbccddeeff")
+        val kw = aes_kw(key)
+        val wrapped = kw.wrap(data)
+        if (wrapped.to_hex() != "1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5") return 1
+        if (!kw.unwrap(wrapped).fixed_time_equals(data)) return 2
+        val kwp = aes_kwp(key)
+        try {
+            val bad = kwp.unwrap(wrapped)
+            return 3
+        } catch (crypto_error.authentication_failed) {}
+        try {
+            val bad = kw.unwrap(kwp.wrap(data))
+            return 4
+        } catch (crypto_error.authentication_failed) {}
+        try {
+            val bad = kw.wrap(secret_bytes.create(8))
+            return 5
+        } catch (crypto_error.invalid_length) {}
+        try {
+            val bad = kwp.wrap(secret_bytes.create(0))
+            return 6
+        } catch (crypto_error.invalid_length) {}
+        for (var i: usize = 1; i <= 24; i += 1) {
+            val value = secret_bytes.create(i)
+            val ciphertext = kwp.wrap(value)
+            if (!kwp.unwrap(ciphertext).fixed_time_equals(value)) return 7
+        }
+        key.clear()
+        try {
+            val bad = kw.unwrap(wrapped)
+            return 8
+        } catch (crypto_error.invalid_key) {}
+        return 0
+    } catch { return 9 }
+}
+
+fun run_xts_unit(): int {
+    try {
+        val xts = aes_xts.create()
+        val input = secret_bytes.from_utf8("partial last block")
+        val tweak = byte[](16)
+        if (xts.key.size() != 64) return 1
+        val ciphertext = xts.encrypt(tweak, input)
+        if (ciphertext.size() != input.size() || !xts.decrypt(tweak, ciphertext).fixed_time_equals(input)) return 2
+        try {
+            val bad = aes_xts(secret_bytes.create(32)).encrypt(tweak, input)
+            return 3
+        } catch (crypto_error.invalid_key) {}
+        try {
+            val bad = xts.decrypt(tweak, byte[](15))
+            return 4
+        } catch (crypto_error.invalid_length) {}
+        xts.key.clear()
+        try {
+            val bad = xts.encrypt(tweak, input)
+            return 5
+        } catch (crypto_error.invalid_key) {}
+        return 0
+    } catch { return 6 }
+}
+
+fun run_gcm_siv_packet(): int {
+    try {
+        val key = secret_bytes.from_hex("01000000000000000000000000000000")
+        val nonce = byte[](12)
+        nonce.writable[0] = 3
+        val cipher = aes_gcm_siv(key)
+        val packet = cipher.encrypt_with_nonce(nonce, "")
+        if (packet.to_hex() != "030000000000000000000000dc20e2d83f25705bb49e439eca56de25") return 1
+        val empty = cipher.try_decrypt(packet) ?: return 2
+        if (empty.size() != 0) return 3
+        val other = aes_gcm_siv.create()
+        val aad = "header".to_utf8()
+        val message = other.encrypt("message", aad)
+        if (other.key.size() != 32 || message.size() != 35 || other.decrypt(message, aad).to_utf8() != "message") return 4
+        if (other.try_decrypt(message) != null || cipher.try_decrypt(byte[](27)) != null) return 5
+        packet.writable[27] ^= 1
+        try {
+            val bad = cipher.decrypt(packet)
+            return 6
+        } catch (crypto_error.authentication_failed) {}
+        try {
+            val bad = aes_gcm_siv(secret_bytes.create(24)).encrypt("")
+            return 7
+        } catch (crypto_error.invalid_key) {}
+        key.clear()
+        try {
+            val bad = cipher.encrypt_with_nonce(nonce, "")
+            return 8
+        } catch (crypto_error.invalid_key) {}
+        return 0
+    } catch { return 9 }
+}

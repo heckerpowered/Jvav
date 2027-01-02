@@ -1,0 +1,129 @@
+#if target.hosted
+namespace std.cryptography
+
+import std.cryptography.primitives
+import std.cryptography.primitives.slhdsa
+import std.memory
+import std.memory.buffer
+
+/** Select the same FIPS 205 parameter set on both sides. Raw keys do not identify the set. */
+using slh_dsa_algorithm = slhdsa_algorithm
+
+/** Select none for pure SLH-DSA. All other options hash the original message for HashSLH-DSA. */
+using slh_dsa_prehash = slhdsa_prehash
+
+/** A public-only SLH-DSA verifier bound to one parameter set. */
+class slh_dsa_verifier {
+    val encoded: byte[]
+    val algorithm: slh_dsa_algorithm
+
+    /** Copies a raw PK.seed || PK.root public key of the expected length. */
+    nodiscard static fun from_bytes(encoded: view byte[], algorithm: slh_dsa_algorithm = slh_dsa_algorithm.sha2_128f): slh_dsa_verifier {
+        if (!slh_dsa.is_valid_public_key(encoded, algorithm)) throw crypto_error.invalid_key
+        return slh_dsa_verifier(copy_of(encoded.bytes), algorithm)
+    }
+
+    /** Checks the original message, exact UTF-8 context and optional prehash mode. */
+    nodiscard fun verify<T>(data: T, signature: view byte[], context: string_view = "", prehash: slh_dsa_prehash = slh_dsa_prehash.none): bool =
+        slh_dsa.verify_data(this.encoded, data, signature, this.algorithm, context, prehash)
+}
+
+/** Stateless hash-based signing keys. Keep both encoded keys unchanged while using this pair. */
+class slh_dsa {
+    val public_key: byte[]
+    val private_key: secret_bytes
+    val algorithm: slh_dsa_algorithm
+
+    private slh_dsa(public_key: byte[], private_key: secret_bytes, algorithm: slh_dsa_algorithm) {
+        this.public_key = public_key
+        this.private_key = private_key
+        this.algorithm = algorithm
+    }
+
+    /** Generates a fresh key pair. Defaults to SLH-DSA-SHA2-128f. */
+    nodiscard static fun create(algorithm: slh_dsa_algorithm = slh_dsa_algorithm.sha2_128f): slh_dsa {
+        val p = slhdsa_parameters_for(algorithm)
+        if (p.n == 0) throw crypto_error.invalid_key
+        val seed = try random_number_generator.get_secret_bytes(p.seed_size())
+        return try from_seed(seed, algorithm)
+    }
+
+    /**
+     * Restores a key from SK.seed || SK.prf || PK.seed, respectively 48, 72 or 96 bytes
+     * in total for the 128, 192 and 256 sets. Never reuse the seed for another parameter set.
+     */
+    nodiscard static fun from_seed(seed: secret_bytes, algorithm: slh_dsa_algorithm = slh_dsa_algorithm.sha2_128f): slh_dsa {
+        val p = slhdsa_parameters_for(algorithm)
+        if (p.n == 0 || seed.was_cleared) throw crypto_error.invalid_key
+        if (seed.size() != p.seed_size()) throw crypto_error.invalid_length
+        val pk = byte[](p.public_key_size())
+        val sk = secret_bytes.create(p.private_key_size())
+        if (!slhdsa_keygen(pk.writable, sk.writable, seed.bytes, algorithm)) throw crypto_error.invalid_key
+        return slh_dsa(pk, sk, algorithm)
+    }
+
+    /** Imports a raw private key and checks its embedded root by regenerating the top XMSS tree. */
+    nodiscard static fun from_private_key(private_key: secret_bytes, algorithm: slh_dsa_algorithm): slh_dsa {
+        val p = slhdsa_parameters_for(algorithm)
+        if (p.n == 0 || private_key.was_cleared || private_key.size() != p.private_key_size()) throw crypto_error.invalid_key
+        val seed = secret_bytes.copy_from(private_key.bytes.subspan(0, p.seed_size()))
+        val pair = try from_seed(seed, algorithm)
+        if (!pair.private_key.fixed_time_equals(private_key)) throw crypto_error.invalid_key
+        return pair
+    }
+
+    /** Requires the separately supplied public key to match the regenerated key as well. */
+    nodiscard static fun from_private_key(private_key: secret_bytes, public_key: view byte[], algorithm: slh_dsa_algorithm): slh_dsa {
+        val pair = try from_private_key(private_key, algorithm)
+        if (!pair.public_key.fixed_time_equals(public_key)) throw crypto_error.invalid_key
+        return pair
+    }
+
+    /** Any two n-byte strings have a valid public-key encoding. Authenticate the key separately. */
+    nodiscard static fun is_valid_public_key(public_key: view byte[], algorithm: slh_dsa_algorithm): bool =
+        public_key.size() != 0 && public_key.size() == slhdsa_parameters_for(algorithm).public_key_size()
+
+    /** Exports an independent seed after checking the pair. A cleared or inconsistent key throws invalid_key. */
+    nodiscard fun export_seed(): secret_bytes {
+        val pair = try from_private_key(this.private_key, this.public_key, this.algorithm)
+        val p = slhdsa_parameters_for(this.algorithm)
+        return secret_bytes.copy_from(pair.private_key.bytes.subspan(0, p.seed_size()))
+    }
+
+    /** A verifier retains its own copy of the public key and remains usable after clear. */
+    nodiscard fun verifier(): slh_dsa_verifier = try slh_dsa_verifier.from_bytes(this.public_key, this.algorithm)
+
+    /** Signs the original message using fresh randomness and up to 255 bytes of UTF-8 context. */
+    nodiscard fun sign_data<T>(data: T, context: string_view = "", prehash: slh_dsa_prehash = slh_dsa_prehash.none): byte[] =
+        try this.sign_message(as_byte_span(data), context.as_bytes(), prehash, false)
+
+    nodiscard fun sign<T>(data: T, context: string_view = "", prehash: slh_dsa_prehash = slh_dsa_prehash.none): byte[] =
+        try this.sign_data(data, context, prehash)
+
+    /** Selects the deterministic FIPS 205 variant explicitly. Prefer sign_data when randomness is available. */
+    nodiscard fun sign_deterministic<T>(data: T, context: string_view = "", prehash: slh_dsa_prehash = slh_dsa_prehash.none): byte[] =
+        try this.sign_message(as_byte_span(data), context.as_bytes(), prehash, true)
+
+    private fun sign_message(input: span<view byte>, context: span<view byte>, prehash: slh_dsa_prehash, deterministic: bool): byte[] {
+        if (context.length > 255) throw crypto_error.invalid_length
+        val p = slhdsa_parameters_for(this.algorithm)
+        if (this.private_key.was_cleared || this.private_key.size() != p.private_key_size()) throw crypto_error.invalid_key
+        if (!constant_time_equal(this.public_key.bytes, this.private_key.bytes.subspan(2 * p.n, 2 * p.n))) throw crypto_error.invalid_key
+        val random = try random_number_generator.get_secret_bytes(deterministic ? 0 : p.n)
+        val signature = byte[](p.signature_size())
+        if (!slhdsa_sign(signature.writable, this.private_key.bytes, input, context, random.bytes, this.algorithm, prehash)) throw crypto_error.invalid_key
+        return signature
+    }
+
+    /** Verifies with this pair's public key, including after clear. */
+    nodiscard fun verify<T>(data: T, signature: view byte[], context: string_view = "", prehash: slh_dsa_prehash = slh_dsa_prehash.none): bool =
+        verify_data(this.public_key, data, signature, this.algorithm, context, prehash)
+
+    /** Returns false for invalid lengths, a different parameter set, message, context or prehash mode. */
+    nodiscard static fun verify_data<T>(public_key: view byte[], data: T, signature: view byte[], algorithm: slh_dsa_algorithm = slh_dsa_algorithm.sha2_128f, context: string_view = "", prehash: slh_dsa_prehash = slh_dsa_prehash.none): bool =
+        slhdsa_verify(signature.bytes, public_key.bytes, as_byte_span(data), context.as_bytes(), algorithm, prehash)
+
+    /** Wipes the private key, including the seed, through all aliases. */
+    fun clear() { this.private_key.clear() }
+}
+#endif

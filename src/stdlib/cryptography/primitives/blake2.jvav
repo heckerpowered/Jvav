@@ -1,0 +1,236 @@
+[primitive]
+namespace std.cryptography.primitives.blake2
+
+import std.cryptography.primitives
+import std.memory
+import std.runtime
+import std.type_traits
+
+// RFC 7693 §3.1. Both variants use the same additions with different rotations.
+private inline fun rotate<T>(x: T, n: int): T = (x >> n) | (x << -n)
+
+private inline fun mix<T>(a: mut T, b: mut T, c: mut T, d: mut T, x: T, y: T) {
+    a += b + x
+    if constexpr (is_same<T, uint64>()) d = rotate(d ^ a, 32)
+    else d = rotate(d ^ a, 16)
+    c += d
+    if constexpr (is_same<T, uint64>()) b = rotate(b ^ c, 24)
+    else b = rotate(b ^ c, 12)
+    a += b + y
+    if constexpr (is_same<T, uint64>()) d = rotate(d ^ a, 16)
+    else d = rotate(d ^ a, 8)
+    c += d
+    if constexpr (is_same<T, uint64>()) b = rotate(b ^ c, 63)
+    else b = rotate(b ^ c, 7)
+}
+
+/**
+ * Applies one column and diagonal round to 16 working words. BLAKE2s and BLAKE3 use uint32,
+ * BLAKE2b uses uint64. Supply 16 message words and a public permutation of 0 through 15.
+ */
+inline fun blake2_round<T>(v: mut T[16], words: view T[16], sigma: view byte[16]) where is_one_of<T, uint32, uint64>() {
+    val m = span<view T>(words)
+    val x0 = m[sigma[0]]
+    val x1 = m[sigma[1]]
+    val x2 = m[sigma[2]]
+    val x3 = m[sigma[3]]
+    val x4 = m[sigma[4]]
+    val x5 = m[sigma[5]]
+    val x6 = m[sigma[6]]
+    val x7 = m[sigma[7]]
+    val x8 = m[sigma[8]]
+    val x9 = m[sigma[9]]
+    val x10 = m[sigma[10]]
+    val x11 = m[sigma[11]]
+    val x12 = m[sigma[12]]
+    val x13 = m[sigma[13]]
+    val x14 = m[sigma[14]]
+    val x15 = m[sigma[15]]
+    mix(v[0], v[4], v[8], v[12], x0, x1)
+    mix(v[1], v[5], v[9], v[13], x2, x3)
+    mix(v[2], v[6], v[10], v[14], x4, x5)
+    mix(v[3], v[7], v[11], v[15], x6, x7)
+    mix(v[0], v[5], v[10], v[15], x8, x9)
+    mix(v[1], v[6], v[11], v[12], x10, x11)
+    mix(v[2], v[7], v[8], v[13], x12, x13)
+    mix(v[3], v[4], v[9], v[14], x14, x15)
+}
+
+// BLAKE2s uses the upper half of each BLAKE2b initialization word.
+private val iv_words: uint64[8] = {
+    0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+    0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179
+}
+
+private inline fun iv<T>(index: usize): T {
+    val value = span<view uint64>(iv_words)[index]
+    if constexpr (is_same<T, uint64>()) return value as T
+    else return (value >> 32) as T
+}
+
+// The SIGMA rows are fixed at the call sites so the message words can stay in registers.
+private fun compress<T>(h: mut T[8], block: span<view byte>, low: uint64, high: uint64, last: bool) {
+    var m: T[16] = {}
+    val size = sizeof(T) as usize
+    for (var i: usize = 0; i < 16; i += 1) {
+        var word = 0 as T
+        for (var j: usize = 0; j < size; j += 1) word |= block[i * size + j] as T << (8 * j)
+        m[i] = word
+    }
+    var v: T[16] = {
+        h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7],
+        iv<T>(0), iv<T>(1), iv<T>(2), iv<T>(3), iv<T>(4), iv<T>(5), iv<T>(6), iv<T>(7)
+    }
+    v[12] ^= low as T
+    if constexpr (is_same<T, uint64>()) v[13] ^= high as T
+    else v[13] ^= (low >> 32) as T
+    if (last) v[14] = ~v[14]
+
+    blake2_round<T>(v, m, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15})
+    blake2_round<T>(v, m, {14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3})
+    blake2_round<T>(v, m, {11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4})
+    blake2_round<T>(v, m, {7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8})
+    blake2_round<T>(v, m, {9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13})
+    blake2_round<T>(v, m, {2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9})
+    blake2_round<T>(v, m, {12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11})
+    blake2_round<T>(v, m, {13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10})
+    blake2_round<T>(v, m, {6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5})
+    blake2_round<T>(v, m, {10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0})
+    if constexpr (is_same<T, uint64>()) {
+        blake2_round<T>(v, m, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15})
+        blake2_round<T>(v, m, {14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3})
+    }
+    for (var i: usize = 0; i < 8; i += 1) h[i] ^= v[i] ^ v[i + 8]
+}
+
+/**
+ * Incremental RFC 7693 state. Start with blake2b_init or blake2s_init. A copy can continue
+ * independently. Keep every copy of a keyed state private and clear each one after use.
+ */
+struct blake2_state<T> {
+    private var h: T[8] = {}
+    private var block: byte[128] = {}
+    // Counts include the padded key block and any pending input.
+    private var low: uint64 = 0
+    private var high: uint64 = 0
+    /** Number of output bytes chosen at initialization. */
+    val digest_size: usize
+
+    friend(blake2b_init, blake2s_init, blake2b_keyed_init, blake2s_keyed_init, hash) private blake2_state(size: usize, key: span<view byte>) {
+        val limit = 8 * sizeof(T) as usize
+        if (size == 0 || size > limit || key.length > limit) fastfail()
+        this.digest_size = size
+        for (var i: usize = 0; i < 8; i += 1) this.h[i] = iv<T>(i)
+        this.h[0] ^= (0x01010000 as T) | (key.length as T << 8) | size as T
+        if (!key.empty()) {
+            val block = span<byte>(this.block)
+            for (var i: usize = 0; i < key.length; i += 1) block[i] = key[i]
+            this.low = (2 * limit) as uint64
+        }
+    }
+
+    // A full final block needs the last-block flag, even if split across two updates.
+    private view fun buffered(): usize {
+        if (this.low == 0 && this.high == 0) return 0
+        return (this.low - 1) as usize % (16 * sizeof(T) as usize) + 1
+    }
+
+    /**
+     * Appends bytes in order. Counting the padded key block, the total must remain below 2^128
+     * bytes for BLAKE2b or 2^64 bytes for BLAKE2s. A counter overflow traps before the update.
+     */
+    mut fun update(data: span<view byte>) {
+        if (data.empty()) return
+        val total = this.low + data.length as uint64
+        val high = this.high + (total < this.low) as uint64
+        if (high < this.high) fastfail()
+        if constexpr (is_same<T, uint32>()) {
+            if (high != 0) fastfail()
+        }
+        val size = 16 * sizeof(T) as usize
+        val pending = span<byte>(this.block).subspan(0, size)
+        var used = this.buffered()
+        var offset: usize = 0
+        if (used != 0 && data.length > size - used) {
+            offset = size - used
+            for (var i: usize = 0; i < offset; i += 1) pending[used + i] = data[i]
+            val end = this.low + offset as uint64
+            compress<T>(this.h, span<view byte>(this.block).subspan(0, size), end, this.high + (end < this.low) as uint64, false)
+            used = 0
+        }
+        while (data.length - offset > size) {
+            val block = data.subspan(offset, size)
+            offset += size
+            val end = this.low + offset as uint64
+            compress<T>(this.h, block, end, this.high + (end < this.low) as uint64, false)
+        }
+        for (var i: usize = 0; i < data.length - offset; i += 1) pending[used + i] = data[offset + i]
+        this.low = total
+        this.high = high
+    }
+
+    /** Writes the first digest_size bytes of dst, preserving the state. A shorter dst traps. */
+    view fun digest(dst: span<byte>) {
+        var copy = this
+        copy.finish(dst.subspan(0, this.digest_size))
+        copy.clear()
+    }
+
+    friend(hash) private mut fun finish(dst: span<byte>) {
+        val size = sizeof(T) as usize
+        val pending = span<byte>(this.block)
+        for (var i = this.buffered(); i < 16 * size; i += 1) pending[i] = 0
+        compress<T>(this.h, span<view byte>(this.block).subspan(0, 16 * size), this.low, this.high, true)
+        val h = span<view T>(this.h)
+        for (var i: usize = 0; i < dst.length; i += 1) dst[i] = (h[i / size] >> (8 * (i % size))) as byte
+    }
+
+    /** Wipes pending input and chaining words. Discard the cleared state. */
+    mut fun clear() {
+        for (var i: usize = 0; i < 8; i += 1) {
+            unsafe {
+                val word = &this.h[i] as volatile T*
+                *word = 0 as T
+            }
+        }
+        secure_zero(span<byte>(this.block))
+        this.low = 0
+        this.high = 0
+    }
+}
+
+/** Starts BLAKE2b with a 1–64 byte digest. Invalid lengths trap. */
+fun blake2b_init(digest_size: usize = 64): blake2_state<uint64> = blake2_state<uint64>(digest_size, span<view byte>(null, 0))
+/** Starts BLAKE2s with a 1–32 byte digest. Invalid lengths trap. */
+fun blake2s_init(digest_size: usize = 32): blake2_state<uint32> = blake2_state<uint32>(digest_size, span<view byte>(null, 0))
+
+/** Starts keyed BLAKE2b. The key and digest must each have 1–64 bytes or the call traps. */
+fun blake2b_keyed_init(key: span<view byte>, digest_size: usize = 64): blake2_state<uint64> {
+    if (key.empty()) fastfail()
+    return blake2_state<uint64>(digest_size, key)
+}
+/** Starts keyed BLAKE2s. The key and digest must each have 1–32 bytes or the call traps. */
+fun blake2s_keyed_init(key: span<view byte>, digest_size: usize = 32): blake2_state<uint32> {
+    if (key.empty()) fastfail()
+    return blake2_state<uint32>(digest_size, key)
+}
+
+private fun hash<T>(dst: span<byte>, key: span<view byte>, data: span<view byte>): bool {
+    val limit = 8 * sizeof(T) as usize
+    if (dst.empty() || dst.length > limit || key.length > limit) return false
+    var state = blake2_state<T>(dst.length, key)
+    state.update(data)
+    state.finish(dst)
+    state.clear()
+    return true
+}
+
+/** Computes BLAKE2b with the requested output length. Returns false without writing unless dst has 1–64 bytes. */
+nodiscard fun blake2b(dst: span<byte>, data: span<view byte>): bool = hash<uint64>(dst, span<view byte>(null, 0), data)
+/** Computes BLAKE2s with the requested output length. Returns false without writing unless dst has 1–32 bytes. */
+nodiscard fun blake2s(dst: span<byte>, data: span<view byte>): bool = hash<uint32>(dst, span<view byte>(null, 0), data)
+
+/** Computes a BLAKE2b MAC. Returns false without writing unless key and dst each have 1–64 bytes. */
+nodiscard fun blake2b_keyed(dst: span<byte>, key: span<view byte>, data: span<view byte>): bool = !key.empty() && hash<uint64>(dst, key, data)
+/** Computes a BLAKE2s MAC. Returns false without writing unless key and dst each have 1–32 bytes. */
+nodiscard fun blake2s_keyed(dst: span<byte>, key: span<view byte>, data: span<view byte>): bool = !key.empty() && hash<uint32>(dst, key, data)

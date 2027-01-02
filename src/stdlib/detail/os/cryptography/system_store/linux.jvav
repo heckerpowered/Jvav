@@ -1,0 +1,130 @@
+#if target.linux
+namespace std.detail.os.cryptography.system_store
+
+import std.cryptography
+import std.cryptography.system_store
+import std.memory
+import std.memory.buffer
+import std.text.encoding
+
+using glib_release = extern "C" (void*) -> void
+struct item_list(val item: void*, val next: void*, val previous: void*)
+
+extern "C" import "libsecret-1.so.0" {
+    fun secret_service_get_sync(flags: int, cancellable: void*, error: void**): void*
+    fun secret_service_get_session_algorithms(service: void*): view char*
+    fun secret_collection_for_alias_sync(service: void*, alias: view char*, flags: int, cancellable: void*, error: void**): void*
+    fun secret_collection_get_locked(collection: void*): int
+    fun secret_collection_search_sync(collection: void*, schema: void*, attributes: void*, flags: int, cancellable: void*, error: void**): item_list*
+    fun secret_schema_new(name: view char*, flags: int, ...): void*
+    fun secret_schema_unref(schema: void*)
+    fun secret_attributes_build(schema: void*, ...): void*
+    fun secret_value_new(data: view byte*, length: isize, content_type: view char*): void*
+    fun secret_value_get(value: void*, length: usize*): view byte*
+    fun secret_value_unref(value: void*)
+    fun secret_item_create_sync(collection: void*, schema: void*, attributes: void*, label: view char*, secret: void*, flags: int, cancellable: void*, error: void**): void*
+    fun secret_item_get_locked(item: void*): int
+    fun secret_item_load_secret_sync(item: void*, cancellable: void*, error: void**): int
+    fun secret_item_get_secret(item: void*): void*
+    fun secret_item_delete_sync(item: void*, cancellable: void*, error: void**): int
+}
+
+extern "C" import "libgobject-2.0.so.0" {
+    fun g_object_unref(value: void*)
+}
+extern "C" import "libglib-2.0.so.0" {
+    fun g_error_free(error: void*)
+    fun g_hash_table_unref(table: void*)
+    fun g_list_free_full(items: item_list*, release: glib_release)
+    fun g_str_equal(first: view char*, second: view char*): int
+}
+
+constexpr val secret_service_open_session: int = 2
+constexpr val secret_search_all: int = 2
+constexpr val secret_item_create_replace: int = 2
+
+class glib_owner(val handle: void*, private val release: glib_release) {
+    ~glib_owner() {
+        val drop = this.release
+        unsafe { drop(this.handle) }
+    }
+}
+
+class matching_items(val head: item_list*) {
+    ~matching_items() { unsafe { g_list_free_full(this.head, g_object_unref) } }
+}
+
+class secret_query {
+    private val service: glib_owner
+    val collection: glib_owner
+    val schema: glib_owner
+    val attributes: glib_owner
+
+    secret_query(id: string) {
+        val text = encode_utf8(id + "\0")
+        unsafe {
+            this.service = glib_owner(secret_service_get_sync(secret_service_open_session, null, null) ?: throw store_error.unavailable, g_object_unref)
+            val algorithm = secret_service_get_session_algorithms(this.service.handle)
+            if (algorithm == null || algorithm[0] == 0 || g_str_equal(algorithm, c"plain") != 0) throw store_error.unavailable
+            this.collection = glib_owner(secret_collection_for_alias_sync(this.service.handle, c"default", 0, null, null) ?: throw store_error.unavailable, g_object_unref)
+            if (secret_collection_get_locked(this.collection.handle) != 0) throw store_error.locked
+            val schema = secret_schema_new(c"org.jvav.system_store.v1", 0, c"id", 0, null) ?: throw store_error.unavailable
+            this.schema = glib_owner(schema, secret_schema_unref)
+            val attributes = secret_attributes_build(schema, c"id", text.bytes.data as view void* as view char*, null) ?: throw store_error.unavailable
+            this.attributes = glib_owner(attributes, g_hash_table_unref)
+        }
+    }
+
+    // Do not request SECRET_SEARCH_UNLOCK or silently pick a duplicate.
+    fun find(): matching_items? {
+        var error: void* = null
+        unsafe {
+            val list = secret_collection_search_sync(this.collection.handle, this.schema.handle, this.attributes.handle, secret_search_all, null, &error)
+            if (error != null) {
+                g_error_free(error)
+                throw store_error.read_failed
+            }
+            if (list == null) return null
+            val result = matching_items(list)
+            if (list.next != null || list.item == null) throw store_error.invalid_data
+            if (secret_item_get_locked(list.item) != 0) throw store_error.locked
+            return result
+        }
+    }
+}
+
+fun save_secret(id: string, value: secret_bytes) {
+    val query = secret_query(id)
+    // Apply the same locked-item and duplicate checks before replacement.
+    discard query.find()
+    unsafe {
+        var empty: byte = 0
+        val bytes: view byte* = value.size() == 0 ? &empty : value.bytes.data
+        val secret = glib_owner(secret_value_new(bytes, value.size() as isize, c"application/octet-stream") ?: throw store_error.write_failed, secret_value_unref)
+        val item = secret_item_create_sync(query.collection.handle, query.schema.handle, query.attributes.handle, c"Jvav application secret", secret.handle, secret_item_create_replace, null, null)
+        if (item == null) throw store_error.write_failed
+        g_object_unref(item)
+    }
+}
+
+fun load_secret(id: string): secret_bytes? {
+    val query = secret_query(id)
+    val items = query.find() ?: return null
+    unsafe {
+        val item = items.head.item
+        if (secret_item_load_secret_sync(item, null, null) == 0) throw store_error.read_failed
+        val secret = glib_owner(secret_item_get_secret(item) ?: throw store_error.read_failed, secret_value_unref)
+        var length: usize = 0
+        val data = secret_value_get(secret.handle, &length)
+        if (length > max_secret_bytes || (data == null && length != 0)) throw store_error.invalid_data
+        return secret_bytes.copy_from(span<view byte>(data, length))
+    }
+}
+
+fun remove_secret(id: string): bool {
+    val query = secret_query(id)
+    val items = query.find() ?: return false
+    unsafe { if (secret_item_delete_sync(items.head.item, null, null) == 0) throw store_error.remove_failed }
+    return true
+}
+#endif

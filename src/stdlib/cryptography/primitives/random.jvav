@@ -1,4 +1,4 @@
-// jvav:target hosted
+#if target.hosted
 [primitive]
 namespace std.cryptography.primitives.random
 
@@ -32,3 +32,4 @@ nodiscard fun secure_random(dst: span<byte>): bool {
     secure_zero(dst)
     return false
 }
+#endif

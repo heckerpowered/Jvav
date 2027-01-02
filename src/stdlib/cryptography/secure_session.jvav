@@ -1,0 +1,215 @@
+#if target.hosted
+namespace std.cryptography
+
+import std.memory
+import std.memory.buffer
+import std.cryptography.primitives.chacha20_poly1305
+import std.cryptography.primitives.hkdf
+
+// Noise revision 34, KK with empty handshake payloads. Both static keys
+// are pre-messages in initiator, responder order, regardless of our role.
+private fun session_hash(previous: view byte[], message: span<view byte>): byte[] {
+    var hash = sha256.create()
+    hash.append_data(previous)
+    hash.append_data(message)
+    return hash.get_hash_and_reset()
+}
+
+private fun session_kdf(chain: secret_bytes, input: span<view byte>): secret_bytes {
+    val prk = secret_bytes.create(32)
+    hkdf_extract_sha256(prk.writable, chain.bytes, input)
+    val pair = secret_bytes.create(64)
+    if (!hkdf_expand_sha256(pair.writable, prk.bytes, "".as_bytes())) throw crypto_error.invalid_length
+    return pair
+}
+
+struct __session_transcript(var chain: secret_bytes, var hash: byte[]) {
+    mut fun mix(data: span<view byte>) { this.hash = session_hash(this.hash, data) }
+
+    // Each pair of DH tokens replaces the cipher key twice before
+    // encrypting the empty payload. Only the second key is consumed.
+    mut fun mix_keys(first: secret_bytes, second: secret_bytes): secret_bytes {
+        val step = try session_kdf(this.chain, first.bytes)
+        val next = try session_kdf(secret_bytes.copy_from(step.bytes.subspan(0, 32)), second.bytes)
+        this.chain = secret_bytes.copy_from(next.bytes.subspan(0, 32))
+        return secret_bytes.copy_from(next.bytes.subspan(32, 32))
+    }
+
+    mut fun write(ephemeral: view byte[], first: secret_bytes, second: secret_bytes): byte[] {
+        this.mix(ephemeral.bytes)
+        val key = try this.mix_keys(first, second)
+        val message = byte[](48)
+        message.put(0, ephemeral.bytes)
+        val iv: byte[12] = {}
+        if (!chacha20_poly1305_seal(message.writable.subspan(32, 16), key.bytes, span<view byte>(iv), this.hash.bytes, "".as_bytes())) throw crypto_error.invalid_length
+        this.mix(message.bytes.subspan(32, 16))
+        return message
+    }
+
+    mut fun read(message: view byte[], first: secret_bytes, second: secret_bytes) {
+        this.mix(message.bytes.subspan(0, 32))
+        val key = try this.mix_keys(first, second)
+        val iv: byte[12] = {}
+        val tag = message.bytes.subspan(32, 16)
+        if (!chacha20_poly1305_open(byte[](0).writable, key.bytes, span<view byte>(iv), this.hash.bytes, tag)) throw crypto_error.authentication_failed
+        this.mix(tag)
+    }
+}
+
+private fun session_start(initiator: view byte[], responder: view byte[], context: view byte[]): __session_transcript {
+    if (initiator.size() != 32 || responder.size() != 32 || initiator.fixed_time_equals(responder)) throw crypto_error.invalid_key
+    // This protocol name is exactly HASHLEN bytes.
+    val name = "Noise_KK_25519_ChaChaPoly_SHA256".to_utf8()
+    var transcript = __session_transcript(secret_bytes.copy_from(name.bytes), name)
+    transcript.mix(context.bytes)
+    transcript.mix(initiator.bytes)
+    transcript.mix(responder.bytes)
+    return transcript
+}
+
+private fun session_ephemeral(message: view byte[]): byte[] {
+    if (message.size() != 48) throw crypto_error.invalid_length
+    return copy_of(message.bytes.subspan(0, 32))
+}
+
+class __session_pending(val identity: x25519, val ephemeral: x25519, val transcript: __session_transcript)
+
+/** Send request once. Complete or clear this pending handshake through any alias. */
+class session_handshake {
+    val request: byte[]
+    private mut var pending: __session_pending?
+    private mut var gate = __crypto_gate()
+
+    friend(secure_session) private session_handshake(request: byte[], pending: __session_pending) {
+        this.request = request
+        this.pending = pending
+    }
+
+    /** Consumes this request, even on a malformed or unauthenticated reply. */
+    nodiscard fun finish(reply: view byte[]): secure_session {
+        val guard = this.gate.try_lock() ?: throw crypto_error.invalid_argument
+        val state = this.pending ?: throw crypto_error.invalid_key
+        this.pending = null
+        val peer = try session_ephemeral(reply)
+        var transcript = state.transcript
+        // <- e, ee, se
+        try transcript.read(reply, try state.ephemeral.derive_raw_secret(peer), try state.identity.derive_raw_secret(peer))
+        return try secure_session.split(transcript, true)
+    }
+
+    /** Releases the transient state without modifying the caller's identity. */
+    fun clear() {
+        val guard = this.gate.try_lock() ?: throw crypto_error.invalid_argument
+        this.pending = null
+    }
+}
+
+/** Send reply before using session. The first authenticated transport message confirms the initiator is live. */
+class session_response(val reply: byte[], val session: secure_session)
+
+/**
+ * Ordered Noise_KK_25519_ChaChaPoly_SHA256 transport. Both parties must already
+ * trust the other's static X25519 public key. Agree on the same context bytes.
+ * Preserve message boundaries and order in both directions. No socket I/O is performed.
+ * Aliases share the counters. Serialize calls, including clear, through all aliases.
+ */
+class secure_session {
+    private val outgoing: secret_bytes
+    private val incoming: secret_bytes
+    private mut var sent: uint64 = 0
+    private mut var received: uint64 = 0
+    private mut var gate = __crypto_gate()
+    /** Public Noise handshake hash for channel binding. Changing it cannot change the transport keys. */
+    val handshake_hash: byte[]
+
+    private secure_session(outgoing: secret_bytes, incoming: secret_bytes, digest: byte[]) {
+        this.outgoing = outgoing
+        this.incoming = incoming
+        this.handshake_hash = digest
+    }
+
+    friend(session_handshake) private static fun split(transcript: __session_transcript, initiator: bool): secure_session {
+        val keys = try session_kdf(transcript.chain, "".as_bytes())
+        val first = secret_bytes.copy_from(keys.bytes.subspan(0, 32))
+        val second = secret_bytes.copy_from(keys.bytes.subspan(32, 32))
+        if (initiator) return secure_session(first, second, transcript.hash)
+        return secure_session(second, first, transcript.hash)
+    }
+
+    /** Starts an exchange. Send the 48-byte request and pass the peer's 48-byte reply to finish. */
+    nodiscard static fun connect(identity: x25519, peer_public_key: view byte[], context: byte[] = byte[](0)): session_handshake {
+        val local = try x25519.from_private_key(identity.private_key)
+        var transcript = try session_start(try local.public_key(), peer_public_key, context)
+        val ephemeral = try x25519.create()
+        // -> e, es, ss
+        val request = try transcript.write(try ephemeral.public_key(), try ephemeral.derive_raw_secret(peer_public_key), try local.derive_raw_secret(peer_public_key))
+        return session_handshake(request, __session_pending(local, ephemeral, transcript))
+    }
+
+    /** Checks the request and generates a fresh reply. A replayed request alone cannot confirm liveness. */
+    nodiscard static fun accept(identity: x25519, peer_public_key: view byte[], request: view byte[], context: byte[] = byte[](0)): session_response {
+        val peer = try session_ephemeral(request)
+        var transcript = try session_start(peer_public_key, try identity.public_key(), context)
+        try transcript.read(request, try identity.derive_raw_secret(peer), try identity.derive_raw_secret(peer_public_key))
+        val ephemeral = try x25519.create()
+        val reply = try transcript.write(try ephemeral.public_key(), try ephemeral.derive_raw_secret(peer), try ephemeral.derive_raw_secret(peer_public_key))
+        return session_response(reply, try split(transcript, false))
+    }
+
+    private fun nonce(dst: span<byte>, count: uint64) {
+        if (count == uint64.max_value) throw crypto_error.invalid_length
+        for (var i: usize = 0; i < 8; i += 1) dst[4 + i] = (count >> (8 * i)) as byte
+    }
+
+    /** Encrypts at most 65,519 bytes and appends a 16-byte tag. Deliver every result exactly once, in order. */
+    nodiscard fun encrypt<T>(plaintext: T): byte[] {
+        val guard = this.gate.try_lock() ?: throw crypto_error.invalid_argument
+        if (this.outgoing.was_cleared) throw crypto_error.invalid_key
+        val input = as_byte_span(plaintext)
+        if (input.length > 65519) throw crypto_error.invalid_length
+        val result = byte[](input.length + 16)
+        var nonce: byte[12] = {}
+        try this.nonce(span<byte>(nonce), this.sent)
+        if (!chacha20_poly1305_seal(result.writable, this.outgoing.bytes, span<view byte>(nonce), "".as_bytes(), input)) throw crypto_error.invalid_length
+        this.sent += 1
+        return result
+    }
+
+    /** Checks the next ordered message. A malformed packet or failed tag closes both directions. */
+    nodiscard fun decrypt(packet: view byte[]): secret_bytes {
+        val guard = this.gate.try_lock() ?: throw crypto_error.invalid_argument
+        if (this.incoming.was_cleared) throw crypto_error.invalid_key
+        if (packet.size() < 16 || packet.size() > 65535) {
+            this.retire()
+            throw crypto_error.invalid_length
+        }
+        var nonce: byte[12] = {}
+        try this.nonce(span<byte>(nonce), this.received)
+        val output = secret_bytes.create(packet.size() - 16)
+        if (!chacha20_poly1305_open(output.writable, this.incoming.bytes, span<view byte>(nonce), "".as_bytes(), packet.bytes)) {
+            this.retire()
+            throw crypto_error.authentication_failed
+        }
+        this.received += 1
+        return output
+    }
+
+    /** Returns null and closes on a rejected packet. Closed and busy sessions still throw. */
+    nodiscard fun try_decrypt(packet: view byte[]): secret_bytes? {
+        try { return this.decrypt(packet) }
+        catch (crypto_error.invalid_length) { return null }
+        catch (crypto_error.authentication_failed) { return null }
+    }
+
+    private fun retire() {
+        this.outgoing.clear()
+        this.incoming.clear()
+    }
+
+    /** Wipes both transport keys and closes all aliases. */
+    fun clear() {
+        val guard = this.gate.try_lock() ?: throw crypto_error.invalid_argument
+        this.retire()
+    }
+}
+#endif

@@ -1,0 +1,28 @@
+#if target.desktop
+namespace std.cryptography.x509.files
+
+import std.cryptography.x509
+import std.io.filesystem
+import std.memory.buffer
+
+/** Reads one DER or PEM certificate. File errors propagate unchanged. */
+nodiscard fun load_certificate(path: string_view): certificate {
+    val data = try file.read_bytes(path)
+    if (data.size() != 0 && data.bytes[0] == 48) return try certificate.from_der(data)
+    return try certificate.from_pem(data)
+}
+
+/** Reads one PKCS #10 request, encoded as DER or PEM. Call verify() before use. */
+nodiscard fun load_certificate_request(path: string_view): certificate_request {
+    val data = try file.read_bytes(path)
+    if (data.size() != 0 && data.bytes[0] == 48) return try certificate_request.from_der(data)
+    return try certificate_request.from_pem(data)
+}
+
+/** Reads a nonempty DER or PEM certificate bundle in file order. */
+nodiscard fun load_certificate_bundle(path: string_view): certificate_bundle {
+    val data = try file.read_bytes(path)
+    if (data.size() != 0 && data.bytes[0] == 48) return try certificate_bundle.from_der(data)
+    return try certificate_bundle.from_pem(data)
+}
+#endif

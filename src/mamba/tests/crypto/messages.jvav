@@ -1,0 +1,187 @@
+import std.collections
+import std.cryptography
+import std.cryptography.messages
+import std.memory
+import std.memory.buffer
+
+private fun rejected(receiver: message_receiver, packet: byte[], aad: byte[] = byte[](0)): bool {
+    try { discard receiver.decrypt(packet, aad) }
+    catch (crypto_error.authentication_failed) { return true }
+    catch { return false }
+    return false
+}
+
+fun run_message_identities(): int {
+    try {
+        val signer = ed25519.create()
+        val sender = message_sender.create(signer)
+        val recipient = hybrid_encryption.create()
+        val public_key = signer.public_key()
+        val stream_id = sender.stream_id()
+        val receiver = message_receiver.create(recipient, public_key, stream_id)
+        val aad = "recipient inbox".to_utf8()
+        val packet = sender.encrypt(recipient.public_key, "你好，Jvav", aad)
+        if (!rejected(receiver, packet)) return 1
+        if (!rejected(message_receiver.create(recipient, ed25519.create().public_key(), stream_id), packet, aad)) return 2
+        if (!rejected(message_receiver.create(recipient, public_key, message_sender.create(signer).stream_id()), packet, aad)) return 3
+        if (!rejected(message_receiver.create(hybrid_encryption.create(), public_key, stream_id), packet, aad)) return 4
+        if (!rejected(receiver, recipient.encrypt("unsigned", aad), aad)) return 5
+        public_key.clear()
+        stream_id.clear()
+        if (receiver.decrypt(packet, aad).to_utf8() != "你好，Jvav") return 6
+        val alias = receiver
+        if (!rejected(alias, packet, aad)) return 7
+        val empty = sender.encrypt(recipient.public_key, byte[](0))
+        if (receiver.decrypt(empty).size() != 0) return 8
+        try { discard message_receiver.create(recipient, byte[](31), sender.stream_id()); return 9 }
+        catch (crypto_error.invalid_key) {}
+        try { discard message_receiver.create(recipient, signer.public_key(), byte[](31)); return 10 }
+        catch (crypto_error.invalid_length) {}
+        try { discard message_receiver.create(recipient, byte[](32), sender.stream_id()); return 11 }
+        catch (crypto_error.invalid_key) {}
+        val pinned = signer.public_key()
+        val before_clear = sender.encrypt(recipient.public_key, "sent")
+        signer.clear()
+        try { discard sender.encrypt(recipient.public_key, "retired"); return 12 }
+        catch (crypto_error.invalid_key) {}
+        if (receiver.decrypt(before_clear).to_utf8() != "sent") return 13
+        recipient.clear()
+        try { discard receiver.decrypt(packet, aad); return 14 }
+        catch (crypto_error.invalid_key) {}
+        try { discard message_receiver.create(recipient, pinned, sender.stream_id()); return 15 }
+        catch (crypto_error.invalid_key) {}
+        return 0
+    } catch { return 16 }
+}
+
+fun run_message_recipients(): int {
+    try {
+        val signer = ed25519.create()
+        val sender = message_sender.create(signer)
+        val first = hybrid_encryption.create(ml_kem_algorithm.ml_kem_512, aead_algorithm.chacha20_poly1305)
+        val second = hybrid_encryption.create(ml_kem_algorithm.ml_kem_1024)
+        val recipients = vector<hybrid_public_key>()
+        try { discard sender.encrypt(recipients, "empty"); return 1 }
+        catch (crypto_error.invalid_length) {}
+        recipients.push_back(first.public_key)
+        recipients.push_back(second.public_key)
+        val data = secret_bytes.from_hex("0041ff0002")
+        val packet = sender.encrypt(recipients, data)
+        val a = message_receiver.create(first, signer.public_key(), sender.stream_id())
+        val b = message_receiver.create(second, signer.public_key(), sender.stream_id())
+        if (!a.decrypt(packet).fixed_time_equals(data)) return 2
+        if (!b.decrypt(packet).fixed_time_equals(data)) return 3
+        if (!rejected(a, packet) || !rejected(b, packet)) return 4
+
+        recipients.push_back(hybrid_public_key(copy_of(first.public_key.encoded.bytes), ml_kem_algorithm.ml_kem_512))
+        try { discard sender.encrypt(recipients, data); return 5 }
+        catch (crypto_error.invalid_key) {}
+        while (recipients.size() < 256) recipients.push_back(first.public_key)
+        try { discard sender.encrypt(recipients, data); return 6 }
+        catch (crypto_error.invalid_length) {}
+        return 0
+    } catch { return 7 }
+}
+
+fun run_message_window(): int {
+    try {
+        val signer = ed25519.create()
+        val sender = message_sender.create(signer)
+        val recipient = hybrid_encryption.create()
+        val receiver = message_receiver.create(recipient, signer.public_key(), sender.stream_id())
+        val first = sender.encrypt(recipient.public_key, "1")
+        val next = sender.encrypt(recipient.public_key, "2")
+        val third = sender.encrypt(recipient.public_key, "3")
+        for (var i = 4; i < 65; i += 1) discard sender.encrypt(recipient.public_key, "")
+        val latest = sender.encrypt(recipient.public_key, "65")
+        if (receiver.decrypt(latest).to_utf8() != "65") return 1
+        if (!rejected(receiver, first)) return 2
+        if (receiver.decrypt(next).to_utf8() != "2") return 3
+        if (!rejected(receiver, next)) return 4
+        if (receiver.decrypt(third).to_utf8() != "3") return 5
+        if (receiver.decrypt(sender.encrypt(recipient.public_key, "66")).to_utf8() != "66") return 6
+        if (!rejected(receiver, third) || !rejected(receiver, latest)) return 7
+        return 0
+    } catch { return 8 }
+}
+
+private fun resign(signer: ed25519, packet: byte[]) {
+    val end = packet.size() - 64
+    val signature = try signer.sign_data(packet.bytes.subspan(0, end))
+    packet.put(end, signature.bytes)
+}
+
+fun run_message_authentication(): int {
+    try {
+        val signer = ed25519.create()
+        val sender = message_sender.create(signer)
+        val recipient = hybrid_encryption.create()
+        val receiver = message_receiver.create(recipient, signer.public_key(), sender.stream_id())
+        val recipients = vector<hybrid_public_key>()
+        recipients.push_back(recipient.public_key)
+        recipients.push_back(hybrid_encryption.create().public_key)
+        val packet = sender.encrypt(recipients, "signed")
+        val bytes = packet.writable
+        // Domain, version, context, sequence, count, both fingerprints and key packets,
+        // nonce, ciphertext, GCM tag and signature.
+        val offsets: usize[13] = {0, 19, 20, 52, 60, 61, 93, 127, 1280, packet.size() - 98, packet.size() - 81, packet.size() - 65, packet.size() - 1}
+        for (var i: usize = 0; i < offsets.length; i += 1) {
+            bytes[offsets[i]] ^= 1
+            if (!rejected(receiver, packet)) return 1
+            bytes[offsets[i]] ^= 1
+        }
+        if (!rejected(receiver, byte[](0))) return 2
+        if (!rejected(receiver, copy_of(packet.bytes.subspan(0, packet.size() - 1)))) return 3
+        // A valid outer signature does not replace either authentication tag.
+        // Changing the other recipient's key must invalidate our body as well.
+        val signed_offsets: usize[5] = {52, 125, 135, 1290, packet.size() - 65}
+        for (var i: usize = 0; i < signed_offsets.length; i += 1) {
+            val altered = copy_of(packet.bytes)
+            altered.writable[signed_offsets[i]] ^= 1
+            resign(signer, altered)
+            if (!rejected(receiver, altered)) return 4
+        }
+        if (receiver.decrypt(packet).to_utf8() != "signed") return 5
+        return 0
+    } catch { return 6 }
+}
+
+// Use fixed public test seeds so that the local Node/OpenSSL implementation can
+// import the same keys. Exchange stream_id || packet in both directions.
+unsafe fun run_message_wire(address: byte*, length: usize, opening: int): int {
+    if (length < 32) return 1
+    try {
+        val signer = ed25519.from_seed(secret_bytes.create(32))
+        val first = hybrid_encryption.from_seed(secret_bytes.create(64), ml_kem_algorithm.ml_kem_512, aead_algorithm.chacha20_poly1305)
+        val second = hybrid_encryption.from_seed(secret_bytes.create(64))
+        val third = hybrid_encryption.from_seed(secret_bytes.create(64), ml_kem_algorithm.ml_kem_1024)
+        val aad = "app\0context".to_utf8()
+        val data = secret_bytes.from_hex("00ff10cafe01")
+        if (opening == 0) {
+            val sender = message_sender.create(signer)
+            val keys = vector<hybrid_public_key>()
+            keys.push_back(first.public_key)
+            keys.push_back(second.public_key)
+            keys.push_back(third.public_key)
+            val packet = sender.encrypt(keys, data, aad)
+            if (packet.size() != length - 32) return 2
+            val stream = sender.stream_id()
+            unsafe {
+                copy_bytes(address, stream.bytes.data, 32)
+                copy_bytes(address + 32, packet.bytes.data, packet.size())
+            }
+            return 0
+        }
+        unsafe {
+            val bytes = span<view byte>(address, length)
+            val stream = copy_of(bytes.subspan(0, 32))
+            val packet = copy_of(bytes.subspan(32, length - 32))
+            val pinned = signer.public_key()
+            val receiver = message_receiver.create(first, pinned, stream)
+            if (!receiver.decrypt(packet, aad).fixed_time_equals(data) || !rejected(receiver, packet, aad)) return 3
+            if (!message_receiver.create(second, pinned, stream).decrypt(packet, aad).fixed_time_equals(data)) return 4
+            if (!message_receiver.create(third, pinned, stream).decrypt(packet, aad).fixed_time_equals(data)) return 5
+        }
+        return 0
+    } catch { return 6 }
+}

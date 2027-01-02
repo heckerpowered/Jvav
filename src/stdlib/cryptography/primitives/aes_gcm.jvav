@@ -1,6 +1,7 @@
 [primitive]
 namespace std.cryptography.primitives.aes_gcm
 
+import std.detail.optimization
 import std.memory
 import std.runtime
 import std.cryptography.primitives
@@ -36,7 +37,14 @@ private constant_time fun multiply_portable(x: ghash_block, h: ghash_block): gha
     return ghash_block(hi, lo)
 }
 
+[native_kernel("aes_gcm.multiply")]
 private fun multiply(x: ghash_block, h: ghash_block): ghash_block = multiply_portable(x, h)
+
+/**
+ * Multiplies two GHASH field elements in SP 800-38D bit order.
+ * The most significant bit of `hi` is the constant coefficient.
+ */
+nodiscard fun ghash_multiply(x: ghash_block, h: ghash_block): ghash_block = multiply(x, h)
 
 private fun load_block(data: span<view byte>): ghash_block {
     var hi: uint64 = 0
@@ -63,6 +71,7 @@ private fun absorb_blocks(start: ghash_block, h: ghash_block, data: span<view by
 
 // The native path processes groups of eight complete blocks. Keep
 // padding local to the tail of each independent AAD or ciphertext span.
+[native_kernel("aes_gcm.absorb_groups")]
 private fun absorb_groups(start: ghash_block, h: ghash_block, data: span<view byte>): ghash_block =
     absorb_blocks(start, h, data)
 
@@ -72,6 +81,13 @@ private fun absorb(start: ghash_block, h: ghash_block, data: span<view byte>): g
     val y = absorb_groups(start, h, data.subspan(0, bytes))
     return absorb_blocks(y, h, data.subspan(bytes, data.length - bytes))
 }
+
+/**
+ * Updates a GHASH accumulator with `data`, zero-padding the last partial block of this call.
+ * Use complete blocks between calls within the same field. Supply the final length block separately.
+ */
+nodiscard fun ghash_absorb(start: ghash_block, h: ghash_block, data: span<view byte>): ghash_block =
+    absorb(start, h, data)
 
 private fun set_counter(block: span<byte>, nonce: span<view byte>, counter: uint32) {
     for (var i: usize = 0; i < 12; i += 1) block[i] = nonce[i]
@@ -119,11 +135,13 @@ private fun crypt_blocks(dst: span<byte>, keys: span<view byte>, nonce: span<vie
     secure_zero(span<byte>(stream))
 }
 
+[native_kernel("aes_gcm.crypt_groups")]
 private fun crypt_groups(dst: span<byte>, keys: span<view byte>, nonce: span<view byte>,
                          src: span<view byte>) = crypt_blocks(dst, keys, nonce, src, 2)
 
 // The combined path is only used for sealing. Opening authenticates the
 // entire ciphertext before decrypting even the first block.
+[native_kernel("aes_gcm.seal_groups")]
 private fun seal_groups(dst: span<byte>, keys: span<view byte>, nonce: span<view byte>,
                         src: span<view byte>, start: ghash_block, h: ghash_block): ghash_block {
     crypt_groups(dst, keys, nonce, src)

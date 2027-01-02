@@ -1,0 +1,92 @@
+#if target.hosted
+namespace std.cryptography.x509
+
+import std.collections
+import std.cryptography
+import std.cryptography.x509.detail
+import std.memory
+import std.memory.buffer
+import std.network.hostname
+import std.network.wire
+import std.text.encoding
+import std.text.utf8
+
+enum certificate_error {
+    invalid_certificate,
+    invalid_request,
+    invalid_name,
+    invalid_validity,
+    invalid_serial,
+    invalid_issuer,
+    invalid_usage,
+    invalid_signature
+}
+
+private fun directory_attribute(kind: byte, text: string_view): byte[] {
+    if (text.empty()) return byte[](0)
+    val bytes = text.as_bytes()
+    if (bytes.length > 256 || !is_valid_utf8(bytes)) throw certificate_error.invalid_name
+    var count = 0
+    for (var i: usize = 0; i < bytes.length; i += 1) {
+        if (bytes[i] < ' ' || bytes[i] == '\x7F') throw certificate_error.invalid_name
+        if ((bytes[i] & 192) != 128) count += 1
+    }
+    if (count > 64) throw certificate_error.invalid_name
+    val oid: byte[] = {6, 3, 85, 4, kind}
+    // countryName is PrintableString. The other fields use UTF8String.
+    if (kind == 6) {
+        if (bytes.length != 2 || bytes[0] < 65 || bytes[0] > 90 || bytes[1] < 65 || bytes[1] > 90) throw certificate_error.invalid_name
+        return tagged(49, sequence(oid, tagged(19, copy_of(bytes))))
+    }
+    return tagged(49, sequence(oid, tagged(12, copy_of(bytes))))
+}
+
+private fun valid_dns_id(name: span<view byte>): bool {
+    if (tls_dns_name(name)) return true
+    if (name.length < 3 || name.length > 253 || name[0] != 42 || name[1] != 46) return false
+    val suffix = name.subspan(2, name.length - 2)
+    if (!tls_dns_name(suffix)) return false
+    for (var i: usize = 0; i < suffix.length; i += 1) if (suffix[i] == 46) return true
+    return false
+}
+
+/**
+ * Subject for a request or an approved identity for issuance. Provide a nonempty common
+ * name and optional organization, organizational unit and uppercase two-letter country.
+ * Each non-country field accepts up to 64 Unicode characters. No name is added to the
+ * subjectAltName extension implicitly. Alternative names retain insertion order.
+ */
+class certificate_subject(val common_name: string, val organization: string = "", val organizational_unit: string = "", val country: string = "") {
+    private val alternatives = vector<byte[]>()
+
+    /** Adds an ASCII DNS name or one initial wildcard label above at least two fixed labels. */
+    fun add_dns_name(name: string_view) {
+        if (this.alternatives.size() >= 256 || !valid_dns_id(name.as_bytes())) throw certificate_error.invalid_name
+        this.alternatives.push_back(tagged(130, copy_of(name.as_bytes())))
+    }
+
+    /** Copies a 4- or 16-byte IP address in network byte order. */
+    fun add_ip_address(address: view byte[]) {
+        if (this.alternatives.size() >= 256 || (address.size() != 4 && address.size() != 16)) throw certificate_error.invalid_name
+        this.alternatives.push_back(tagged(135, copy_of(address.bytes)))
+    }
+
+    /** Returns a fresh DER Name. */
+    nodiscard fun export_subject_name(): byte[] {
+        if (this.common_name.empty()) throw certificate_error.invalid_name
+        return sequence(directory_attribute(6, this.country), directory_attribute(10, this.organization), directory_attribute(11, this.organizational_unit), directory_attribute(3, this.common_name))
+    }
+
+    /** Returns the complete DER subjectAltName Extension, or an empty array for none. */
+    nodiscard fun export_subject_alt_name(): byte[] {
+        if (this.alternatives.empty()) return byte[](0)
+        var length: usize = 0
+        for (item in this.alternatives) length += item.size()
+        val content = byte[](length)
+        var writer = wire_writer(content.writable, 0, true)
+        for (item in this.alternatives) writer.bytes(item.bytes)
+        if (!writer.ok || writer.pos != length) throw crypto_error.invalid_length
+        return encoded_extension(17, false, sequence(content))
+    }
+}
+#endif

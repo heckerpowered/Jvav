@@ -37,11 +37,11 @@ private fun decimal(r: mut wire_reader, count: usize): int64 {
     var x: int64 = 0
     for (var i: usize = 0; i < count; i += 1) {
         val b = r.u8()
-        if (b < 48 || b > 57) {
+        if (b < '0' || b > '9') {
             r.ok = false
             return 0
         }
-        x = x * 10 + b as int64 - 48
+        x = x * 10 + b as int64 - '0'
     }
     return x
 }
@@ -78,7 +78,7 @@ private fun read_time(r: mut wire_reader): int64 {
     val hour = decimal(body, 2)
     val minute = decimal(body, 2)
     val second = decimal(body, 2)
-    if (body.u8() != 90 || !body.done() || month < 1 || month > 12 || day < 1 || day > month_days(y, month) || hour > 23 || minute > 59 || second > 59) {
+    if (body.u8() != 'Z' || !body.done() || month < 1 || month > 12 || day < 1 || day > month_days(y, month) || hour > 23 || minute > 59 || second > 59) {
         r.ok = false
         return 0
     }
@@ -165,7 +165,7 @@ private fun alternative_names(cert: mut x509_certificate, value: mut wire_reader
         if (entry.length == 0) return false
         if (item.tag == 130 || item.tag == 129 || item.tag == 134) {
             for (var i = entry.start; i < entry.end(); i += 1) {
-                if (value.data[i] == 0 || value.data[i] > 127) return false
+                if (value.data[i] == '\0' || value.data[i] > '\x7F') return false
             }
         } else if (item.tag == 135) {
             if (entry.length != 4 && entry.length != 16) return false

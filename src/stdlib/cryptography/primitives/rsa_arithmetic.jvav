@@ -1,0 +1,459 @@
+[primitive]
+namespace std.cryptography.primitives.rsa_arithmetic
+
+import std.memory
+import std.cryptography.primitives
+
+// RSA internals shared by verification, encryption, signing and decryption.
+// Each little-endian word span has one spare high word. The public modulus
+// length determines every private-operation width, including leading zeroes
+// in the CRT components. Keep scratch and operands disjoint.
+
+/** Scratch limbs occupy part of a zeroed array and wiped when this scope ends. */
+struct rsa_workspace(val words: span<uint64>, var used: usize = 0) {
+    mut fun take(length: usize): span<uint64> {
+        val result = this.words.subspan(this.used, length)
+        this.used += length
+        return result
+    }
+
+    ~rsa_workspace() {
+        for (var i: usize = 0; i < this.used; i += 1) {
+            unsafe {
+                val word = &this.words[i] as volatile uint64*
+                *word = 0
+            }
+        }
+    }
+}
+
+/** Montgomery constants and a product buffer. Use within one exponentiation at a time. */
+struct rsa_modulus {
+    val n: span<uint64>
+    val factor: uint64
+    val one: span<uint64>
+    val square: span<uint64>
+    val scratch: span<uint64>
+}
+
+/** Checks the unsigned public integer encodings used by RSA verification and OAEP. */
+nodiscard fun rsa_valid_public_key(modulus: span<view byte>, exponent: uint64): bool {
+    val size = modulus.length
+    if (size < 256 || size > 1024 || modulus[0] == 0 || (size == 256 && modulus[0] < 128)) return false
+    return (modulus[size - 1] & 1) != 0 && exponent >= 3 && (exponent & 1) != 0
+}
+
+/** Counts the bits in a nonempty minimal big-endian modulus. */
+fun rsa_modulus_bits(modulus: span<view byte>): usize {
+    var top = modulus[0]
+    var count = 8 * (modulus.length - 1)
+    while (top != 0) {
+        count += 1
+        top >>= 1
+    }
+    return count
+}
+
+/** Sets every word of the destination to zero. */
+fun rsa_fill_zero(x: span<uint64>) {
+    for (var i: usize = 0; i < x.length; i += 1) x[i] = 0
+}
+
+/** Copies the source, zero-extending into an equal or wider destination. */
+fun rsa_copy_words(dst: span<uint64>, src: span<uint64>) {
+    for (var i: usize = 0; i < src.length; i += 1) dst[i] = src[i]
+    for (var i = src.length; i < dst.length; i += 1) dst[i] = 0
+}
+
+/** Loads an unsigned big-endian integer into a sufficiently large word buffer. */
+fun rsa_load_words(dst: span<uint64>, src: span<view byte>) {
+    rsa_fill_zero(dst)
+    for (var i: usize = 0; i < src.length; i += 1) {
+        dst[i >> 3] |= src[src.length - 1 - i] as uint64 << (8 * (i & 7))
+    }
+}
+
+/** Writes the requested low bytes in big-endian order. */
+fun rsa_store_words(dst: span<byte>, src: span<uint64>) {
+    for (var i: usize = 0; i < dst.length; i += 1) dst[dst.length - 1 - i] = (src[i >> 3] >> (8 * (i & 7))) as byte
+}
+
+/** Returns all ones for true and zero for false using the compiler's checked selection barrier. */
+constant_time fun rsa_mask(condition: bool): uint64 = -(condition as uint64)
+
+/** Compares two equal-width little-endian word sequences. */
+fun rsa_less(a: span<uint64>, b: span<uint64>): bool {
+    var borrow: ubitint(128) = 0
+    for (var i: usize = 0; i < a.length; i += 1) borrow = (a[i] as ubitint(128) - b[i] as ubitint(128) - borrow) >> 127
+    return borrow != 0
+}
+
+/** Subtracts b from a when mask is all ones and returns the borrow bit. */
+fun rsa_subtract_words(a: span<uint64>, b: span<uint64>, mask: uint64): uint64 {
+    var borrow: ubitint(128) = 0
+    for (var i: usize = 0; i < a.length; i += 1) {
+        val value = a[i] as ubitint(128) - (b[i] & mask) as ubitint(128) - borrow
+        a[i] = value as uint64
+        borrow = value >> 127
+    }
+    return borrow as uint64
+}
+
+/** Adds b to a at equal width when mask is all ones, discarding the final carry. */
+fun rsa_add_words(a: span<uint64>, b: span<uint64>, mask: uint64) {
+    var carry: ubitint(128) = 0
+    for (var i: usize = 0; i < a.length; i += 1) {
+        val value = a[i] as ubitint(128) + (b[i] & mask) as ubitint(128) + carry
+        a[i] = value as uint64
+        carry = value >> 64
+    }
+}
+
+/** Shifts a left one bit and inserts bit at the low end. */
+fun rsa_shift_left(a: span<uint64>, bit: uint64) {
+    var carry = bit
+    for (var i: usize = 0; i < a.length; i += 1) {
+        val word = a[i]
+        a[i] = (word << 1) | carry
+        carry = word >> 63
+    }
+}
+
+/** Given x below 2*n, reduces it modulo n and returns the quotient bit. */
+fun rsa_reduce_once(x: span<uint64>, n: span<uint64>): uint64 {
+    val borrow = rsa_subtract_words(x, n, uint64.max_value)
+    rsa_add_words(x, n, rsa_mask(borrow != 0))
+    return borrow ^ 1
+}
+
+// Integrated Montgomery multiplication with radix R = 2^(64*width). The two
+// independent carry chains share each load of t[j]. One operand may be any
+// value below R when the other is reduced, so the product is still below n*R.
+private forceinline fun product_word(x: uint64, n: uint64, t: uint64, word: ubitint(128), q: ubitint(128), carry: mut ubitint(128), reduction: mut ubitint(128)): uint64 {
+    val product = x as ubitint(128) * word + t as ubitint(128) + carry
+    val sum = q * n as ubitint(128) + product as uint64 as ubitint(128) + reduction
+    carry = product >> 64
+    reduction = sum >> 64
+    return sum as uint64
+}
+
+// Both Montgomery operations leave a value below twice the modulus.
+private forceinline fun store_reduced<val W: int, val N: int>(out: span<uint64>, t: ubitint(N), modulus: ubitint(N)) {
+    val difference = t - modulus
+    val restore = rsa_mask((difference >> (N - 1)) != 0)
+    for constexpr (i in 0..<W) {
+        val d = (difference >> (64 * i)) as uint64
+        out[i] = d ^ (restore & (d ^ ((t >> (64 * i)) as uint64)))
+    }
+    out[W] = 0
+}
+
+// N = 64 * (W + 2) leaves room for both products and the carry.
+// Read both operands before writing the result so either can alias dst.
+private fun product_fixed<val W: int, val N: int>(dst: span<uint64>, a: span<uint64>, b: span<uint64>, m: view rsa_modulus) {
+    val n = m.n.subspan(0, W + 1)
+    val x = a.subspan(0, W)
+    val y = b.subspan(0, W)
+    val out = dst.subspan(0, W + 1)
+    var left: ubitint(N) = 0
+    var modulus: ubitint(N) = 0
+    for constexpr (j in 0..<W) {
+        left |= (x[j] as ubitint(N)) << (64 * j)
+        modulus |= (n[j] as ubitint(N)) << (64 * j)
+    }
+    var t: ubitint(N) = 0
+    for (var i: usize = 0; i < W; i += 1) {
+        val word = y[i]
+        val q = (t as uint64 + x[0] * word) * m.factor
+        val product = left * (word as ubitint(N))
+        val correction = modulus * (q as ubitint(N))
+        t = (t + product + correction) >> 64
+    }
+    store_reduced<W, N>(out, t, modulus)
+}
+
+// Reduce the low half first, then add the high half after W shifts.
+// With R = 2^(64 * W), each step starts with t < R and q < 2^64.
+// Thus t + q * modulus fits in W + 1 words before shifting.
+private fun square_fixed<val W: int, val N: int>(dst: span<uint64>, m: view rsa_modulus) {
+    val n = m.n.subspan(0, W + 1)
+    val out = dst.subspan(0, W + 1)
+    var x: ubitint(W * 64) = 0
+    var modulus: ubitint(N) = 0
+    for constexpr (j in 0..<W) {
+        x |= (out[j] as ubitint(W * 64)) << (64 * j)
+        modulus |= (n[j] as ubitint(N)) << (64 * j)
+    }
+    val wide = x as ubitint(W * 128)
+    val square = wide * wide
+    var t = square as ubitint(W * 64) as ubitint(N)
+    for (var i: usize = 0; i < W; i += 1) {
+        val q = t as uint64 * m.factor
+        t = (t + modulus * (q as ubitint(N))) >> 64
+    }
+    t += (square >> (W * 64)) as ubitint(N)
+    store_reduced<W, N>(out, t, modulus)
+}
+
+/**
+ * Computes x*x/R modulo n in place. As with rsa_product, x must include
+ * the spare high word. The input must be below n.
+ */
+fun rsa_square(x: span<uint64>, m: view rsa_modulus) {
+    if (m.n.length == 17) square_fixed<16, 1088>(x, m)
+    else if (m.n.length == 25) square_fixed<24, 1600>(x, m)
+    else if (m.n.length == 33) square_fixed<32, 2112>(x, m)
+    else if (m.n.length == 49) square_fixed<48, 3136>(x, m)
+    else if (m.n.length == 65) square_fixed<64, 4160>(x, m)
+    else rsa_product(x, x, x, m)
+}
+
+private fun product_variable(dst: span<uint64>, a: span<uint64>, b: span<uint64>, m: view rsa_modulus) {
+    val width = m.n.length - 1
+    val t = m.scratch.subspan(0, width + 1)
+    val n = m.n.subspan(0, width + 1)
+    val x = a.subspan(0, width)
+    val y = b.subspan(0, width)
+    val out = dst.subspan(0, width + 1)
+    rsa_fill_zero(t)
+    for (var i: usize = 0; i < width; i += 1) {
+        val word = y[i] as ubitint(128)
+        val first = x[0] as ubitint(128) * word + t[0] as ubitint(128)
+        val q = (first as uint64 * m.factor) as ubitint(128)
+        var carry = first >> 64
+        var reduction = (q * n[0] as ubitint(128) + first as uint64 as ubitint(128)) >> 64
+        for (var j: usize = 1; j < width; j += 1) t[j - 1] = product_word(x[j], n[j], t[j], word, q, carry, reduction)
+        val top = t[width] as ubitint(128) + carry + reduction
+        t[width - 1] = top as uint64
+        t[width] = (top >> 64) as uint64
+    }
+    var borrow: ubitint(128) = 0
+    for (var i: usize = 0; i < n.length; i += 1) {
+        val difference = t[i] as ubitint(128) - n[i] as ubitint(128) - borrow
+        out[i] = difference as uint64
+        borrow = difference >> 127
+    }
+    val restore = rsa_mask(borrow != 0)
+    for (var i: usize = 0; i < n.length; i += 1) out[i] ^= restore & (t[i] ^ out[i])
+}
+
+/**
+ * Computes a*b/R modulo n with R = 2^(64*(n.length-1)). Either operand may
+ * alias dst. One must be reduced and the other below R. The destination and
+ * scratch require n.length words including one spare high word.
+ */
+fun rsa_product(dst: span<uint64>, a: span<uint64>, b: span<uint64>, m: view rsa_modulus) {
+    if (m.n.length == 17) product_fixed<16, 1152>(dst, a, b, m)
+    else if (m.n.length == 25) product_fixed<24, 1664>(dst, a, b, m)
+    else if (m.n.length == 33) product_fixed<32, 2176>(dst, a, b, m)
+    else if (m.n.length == 49) product_fixed<48, 3200>(dst, a, b, m)
+    else if (m.n.length == 65) product_fixed<64, 4224>(dst, a, b, m)
+    else product_variable(dst, a, b, m)
+}
+
+// Keep the two runs of modular doubling in a fixed-width value. The first
+// runs up to R, the second to R * 2^W. N includes a spare limb, so the
+// top bit after subtracting n is the borrow even for a full-width n.
+private fun start_fixed<val W: int, val N: int>(one: span<uint64>, square: span<uint64>, n: span<uint64>, steps: usize) {
+    var modulus: ubitint(N) = 0
+    var value: ubitint(N) = 0
+    for constexpr (j in 0..<W) {
+        modulus |= n[j] as ubitint(N) << (64 * j)
+        value |= one[j] as ubitint(N) << (64 * j)
+    }
+    for (var round = 0; round < 2; round += 1) {
+        val count = round == 0 ? steps : W as usize
+        for (var i: usize = 0; i < count; i += 1) {
+            val doubled = value << 1
+            val delta = doubled - modulus
+            val bit = delta >> (N - 1)
+            val mask = (rsa_mask(bit != 0) as int64 as bitint(N)) as ubitint(N)
+            value = delta + (mask & modulus)
+        }
+        val result = round == 0 ? one : square
+        for constexpr (j in 0..<W) result[j] = (value >> (64 * j)) as uint64
+    }
+}
+
+private fun montgomery_factor(low: uint64): uint64 {
+    var inverse: uint64 = 1
+    for (var i = 0; i < 6; i += 1) inverse *= 2 - low * inverse
+    return -inverse
+}
+
+/** Prepares an odd modulus with at least min_bits bits. Uses three modulus widths of zeroed workspace. */
+fun rsa_montgomery(n: span<uint64>, min_bits: usize, workspace: mut rsa_workspace): rsa_modulus {
+    val width = n.length
+    val one = workspace.take(width)
+    val square = workspace.take(width)
+    val scratch = workspace.take(width)
+    val m = rsa_modulus(n, montgomery_factor(n[0]), one, square, scratch)
+    // Build R from a public lower bound, then square R*2^(width-1)
+    // six times in Montgomery form to obtain R^2.
+    one[(min_bits - 1) >> 6] = (1 as uint64) << ((min_bits - 1) & 63)
+    val steps = 64 * (width - 1) - (min_bits - 1)
+    if (width == 17) start_fixed<16, 1088>(one, square, n, steps)
+    else if (width == 25) start_fixed<24, 1600>(one, square, n, steps)
+    else if (width == 33) start_fixed<32, 2112>(one, square, n, steps)
+    else if (width == 49) start_fixed<48, 3136>(one, square, n, steps)
+    else if (width == 65) start_fixed<64, 4160>(one, square, n, steps)
+    else {
+        for (var i = min_bits - 1; i < 64 * (width - 1); i += 1) {
+            rsa_shift_left(one, 0)
+            discard rsa_reduce_once(one, n)
+        }
+        rsa_copy_words(square, one)
+        for (var i: usize = 1; i < width; i += 1) {
+            rsa_shift_left(square, 0)
+            discard rsa_reduce_once(square, n)
+        }
+    }
+    for (var i = 0; i < 6; i += 1) rsa_square(square, m)
+    return m
+}
+
+/** Raises a reduced input to a public exponent modulo n. The input and destination may alias. */
+fun rsa_public_power(dst: span<uint64>, input: span<uint64>, exponent: uint64, m: view rsa_modulus) {
+    var words: uint64[129] = {}
+    var workspace = rsa_workspace(span<uint64>(words))
+    val base = workspace.take(m.n.length)
+    rsa_product(base, input, m.square, m)
+    // Accumulate in ordinary form. An odd public exponent already needs the
+    // unscaled input, which saves one Montgomery multiplication by unity.
+    if ((exponent & 1) != 0) rsa_copy_words(dst, input)
+    else {
+        rsa_fill_zero(dst)
+        dst[0] = 1
+    }
+    var e = exponent >> 1
+    while (e != 0) {
+        rsa_square(base, m)
+        if ((e & 1) != 0) rsa_product(dst, dst, base, m)
+        e >>= 1
+    }
+}
+
+// Divide a two-word public numerator by a normalized word in two
+// half-word steps. Saturate if the quotient needs a second word.
+private fun public_quotient(leading: ubitint(128), top: uint64): uint64 {
+    var r = (leading >> 64) as uint64
+    if (r >= top) return uint64.max_value
+    val half = top >> 32
+    var q: uint64 = 0
+    for constexpr (j in 0..<2) {
+        val estimate = r / half
+        val digit = estimate > uint32.max_value as uint64 ? uint32.max_value as uint64 : estimate
+        val next = (leading >> (32 - j * 32)) as uint32
+        var delta = ((r as ubitint(128) << 32) | next as ubitint(128)) - digit as ubitint(128) * top as ubitint(128)
+        q = (q << 32) | digit
+        if ((delta >> 127) != 0) {
+            q -= 1
+            delta += top as ubitint(128)
+            if ((delta >> 127) != 0) {
+                q -= 1
+                delta += top as ubitint(128)
+            }
+        }
+        r = delta as uint64
+    }
+    return q
+}
+
+// Only for public moduli with the high bit set. Divide R^2 by n one
+// word at a time (Knuth, Algorithm D). The initial remainder is R-n.
+// Never use the variable-time quotient estimate on the CRT factors.
+private fun public_radix_square<val W: int, val N: int>(dst: span<uint64>, n: span<uint64>) {
+    val top = n[W - 1]
+    var modulus: ubitint(N) = 0
+    for constexpr (j in 0..<W) modulus |= n[j] as ubitint(N) << (64 * j)
+    var r = ((1 as ubitint(N)) << (64 * W)) - modulus
+    for (var i: usize = 0; i < W; i += 1) {
+        val leading = (r >> (64 * (W - 2))) as ubitint(128)
+        val q = public_quotient(leading, top) as ubitint(128)
+        var even: ubitint(N) = 0
+        var odd: ubitint(N) = 0
+        for constexpr (k in 0..<W) {
+            val product = (q * n[k] as ubitint(128)) as ubitint(N) << (64 * k)
+            if constexpr ((k & 1) == 0) even |= product
+            else odd |= product
+        }
+        r = (r << 64) - (even + odd)
+        // A normalized divisor bounds the overestimate by two.
+        if ((r >> (N - 1)) != 0) r += modulus
+        if ((r >> (N - 1)) != 0) r += modulus
+    }
+    for constexpr (j in 0..<W) dst[j] = (r >> (64 * j)) as uint64
+    dst[W] = 0
+}
+
+/**
+ * An owned snapshot of an RSA public key and its Montgomery constants.
+ * Initialize once with prepare, then pass by view to PSS, PKCS #1 or OAEP.
+ * Each operation uses separate scratch storage.
+ */
+struct rsa_public_context {
+    private var words: uint64[129] = {}
+    private var rr: uint64[129] = {}
+    private var factor: uint64 = 0
+    private var exponent: uint64 = 0
+    private var length: usize = 0
+    private var top: byte = 0
+
+    /** Modulus length in bytes, or zero before successful initialization. */
+    val size: usize get() = this.length
+    val first_byte: byte get() = this.top
+
+    /**
+     * Validates the public integer encodings and snapshots the key. A failed
+     * initialization invalidates the previous key. Authenticate it separately.
+     */
+    nodiscard mut fun prepare(modulus: span<view byte>, exponent: uint64): bool {
+        this.length = 0
+        this.top = 0
+        if (!rsa_valid_public_key(modulus, exponent)) return false
+        val width = (modulus.length + 7) / 8 + 1
+        val n = span<uint64>(this.words).subspan(0, width)
+        rsa_load_words(n, modulus)
+        val square = span<uint64>(this.rr).subspan(0, width)
+        if ((n[width - 2] >> 63) != 0 && (width == 33 || width == 49 || width == 65)) {
+            if (width == 33) public_radix_square<32, 2112>(square, n)
+            else if (width == 49) public_radix_square<48, 3136>(square, n)
+            else public_radix_square<64, 4160>(square, n)
+            this.factor = montgomery_factor(n[0])
+        } else {
+            var memory: uint64[387] = {}
+            var workspace = rsa_workspace(span<uint64>(memory))
+            val m = rsa_montgomery(n, rsa_modulus_bits(modulus), workspace)
+            rsa_copy_words(square, m.square)
+            this.factor = m.factor
+        }
+        this.exponent = exponent
+        this.top = modulus[0]
+        this.length = modulus.length
+        return true
+    }
+
+    /** Internal public exponentiation for already encoded inputs. Reject out-of-range representatives. */
+    nodiscard view fun transform(dst: span<byte>, input: span<view byte>): bool {
+        if (this.length == 0 || input.length != this.length || dst.length < this.length) return false
+        var memory: uint64[516] = {}
+        var workspace = rsa_workspace(span<uint64>(memory))
+        val width = (this.length + 7) / 8 + 1
+        val n = workspace.take(width)
+        val square = workspace.take(width)
+        val x = workspace.take(width)
+        val modulus = span<view uint64>(this.words).subspan(0, width)
+        val precomputed = span<view uint64>(this.rr).subspan(0, width)
+        for (var i: usize = 0; i < width; i += 1) {
+            n[i] = modulus[i]
+            square[i] = precomputed[i]
+        }
+        rsa_load_words(x, input)
+        if (!rsa_less(x, n)) return false
+        // Public exponentiation accumulates in ordinary form and needs only R^2.
+        val m = rsa_modulus(n, this.factor, span<uint64>(null, 0), square, workspace.take(width))
+        rsa_public_power(x, x, this.exponent, m)
+        rsa_store_words(dst.subspan(0, this.length), x)
+        return true
+    }
+}

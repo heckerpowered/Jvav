@@ -1,0 +1,105 @@
+[primitive]
+namespace std.cryptography.primitives.aes_xts
+
+import std.detail.optimization
+import std.memory
+import std.runtime
+import std.cryptography.primitives
+import std.cryptography.primitives.aes
+
+// IEEE 1619 uses little-endian coefficients with x^128 = x^7 + x^2 + x + 1.
+private fun advance(tweak: span<byte>) {
+    var carry: byte = 0
+    for (var i: usize = 0; i < 16; i += 1) {
+        val current = tweak[i]
+        tweak[i] = (current << 1) | carry
+        carry = current >> 7
+    }
+    tweak[0] ^= (0 as byte - carry) & 0x87
+}
+
+private fun xex(dst: span<byte>, keys: span<view byte>, tweak: span<view byte>, src: span<view byte>, decrypt: bool) {
+    for (var i: usize = 0; i < 16; i += 1) dst[i] = src[i] ^ tweak[i]
+    unsafe {
+        val block = span<view byte>(dst.data, 16)
+        if (decrypt) {
+            if (!aes_decrypt_expanded(dst, keys, block)) fastfail()
+        } else if (!aes_encrypt_expanded(dst, keys, block)) fastfail()
+    }
+    for (var i: usize = 0; i < 16; i += 1) dst[i] ^= tweak[i]
+}
+
+// Both directions take a forward AES key schedule. Advance the encrypted
+// tweak past every complete block so the caller can finish a partial tail.
+[native_kernel("aes_xts.crypt_blocks")]
+private fun crypt_blocks(dst: span<byte>, keys: span<view byte>, tweak: span<byte>, src: span<view byte>, decrypt: bool) {
+    for (var offset: usize = 0; offset < src.length; offset += 16) {
+        unsafe {
+            xex(dst.subspan(offset, 16), keys, span<view byte>(tweak.data, 16), src.subspan(offset, 16), decrypt)
+        }
+        advance(tweak)
+    }
+}
+
+// For a partial final block, exchange its bytes with the start of the
+// transformed penultimate block. Decryption visits the two tweaks in reverse.
+private fun steal(dst: span<byte>, keys: span<view byte>, tweak: span<view byte>, src: span<view byte>, decrypt: bool) {
+    var next: byte[16] = {}
+    for (var i: usize = 0; i < 16; i += 1) next[i] = tweak[i]
+    advance(span<byte>(next))
+    var block: byte[16] = {}
+    val temp = span<byte>(block)
+    if (decrypt) xex(temp, keys, span<view byte>(next), src.subspan(0, 16), true)
+    else xex(temp, keys, tweak, src.subspan(0, 16), false)
+    for (var i: usize = 0; i < src.length - 16; i += 1) {
+        val tail = src[16 + i]
+        dst[16 + i] = temp[i]
+        temp[i] = tail
+    }
+    if (decrypt) xex(dst.subspan(0, 16), keys, tweak, span<view byte>(block), true)
+    else xex(dst.subspan(0, 16), keys, span<view byte>(next), span<view byte>(block), false)
+    secure_zero(temp)
+    secure_zero(span<byte>(next))
+}
+
+private fun process(dst: span<byte>, key: span<view byte>, tweak: span<view byte>, src: span<view byte>, decrypt: bool): bool {
+    if (key.length != 32 && key.length != 64) return false
+    if (tweak.length != 16 || src.length < 16 || src.length > 0x1000000 || dst.length != src.length) return false
+    val half = key.length / 2
+    val data_key = key.subspan(0, half)
+    val tweak_key = key.subspan(half, half)
+    if (constant_time_equal(data_key, tweak_key)) return false
+
+    var mask: byte[16] = {}
+    if (!aes_encrypt_block(span<byte>(mask), tweak_key, tweak)) return false
+    var expanded: byte[240] = {}
+    val size = 16 * (half / 4 + 7)
+    val schedule = span<byte>(expanded).subspan(0, size)
+    if (!aes_expand_key(schedule, data_key)) fastfail()
+    val keys = span<view byte>(expanded).subspan(0, size)
+    var complete = src.length
+    if (src.length % 16 != 0) complete -= 16 + src.length % 16
+    if (complete != 0) crypt_blocks(dst.subspan(0, complete), keys, span<byte>(mask), src.subspan(0, complete), decrypt)
+    val remaining = src.length - complete
+    if (remaining != 0) steal(dst.subspan(complete, remaining), keys, span<view byte>(mask), src.subspan(complete, remaining), decrypt)
+    secure_zero(span<byte>(mask))
+    secure_zero(schedule)
+    return true
+}
+
+/**
+ * Encrypts one storage data unit of 16 to 2^24 bytes inclusive, with ciphertext stealing.
+ * Use two independent 16- or 32-byte AES keys concatenated in data-key then tweak-key order.
+ * Supply a 16-byte little-endian data unit number as the tweak. Use equal-sized buffers,
+ * separate or identical. Invalid sizes or identical key halves return `false` without writing.
+ * XTS does not authenticate data.
+ */
+nodiscard fun aes_xts_encrypt(dst: span<byte>, key: span<view byte>, tweak: span<view byte>, plaintext: span<view byte>): bool =
+    process(dst, key, tweak, plaintext, false)
+
+/**
+ * Decrypts one storage data unit with the original key pair and tweak, without authentication.
+ * Size, key and buffer requirements match `aes_xts_encrypt`. Rejection leaves `dst` unchanged.
+ */
+nodiscard fun aes_xts_decrypt(dst: span<byte>, key: span<view byte>, tweak: span<view byte>, ciphertext: span<view byte>): bool =
+    process(dst, key, tweak, ciphertext, true)

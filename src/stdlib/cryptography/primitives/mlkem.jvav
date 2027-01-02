@@ -1,17 +1,21 @@
 [primitive]
 namespace std.cryptography.primitives.mlkem
 
+import std.detail.optimization
 import std.memory
 import std.cryptography.primitives
 import std.cryptography.primitives.sha3
 
-// FIPS 203. Keep coefficients in [0,3329) and use ordinary residues,
-// including for the roots in the NTT. The largest intermediate below
-// is a sum of two products of residues and one reduced accumulator.
-// Barrett reduction with floor(2^32 / 3329). For any uint32 input the
-// estimate is exact or one low. The unsigned residual is below 2q.
-private constant_time fun estimate(value: uint32): uint32 =
-    ((value as uint64 * 1290167) >> 32) as uint32
+// FIPS 203. Coefficients and NTT roots are ordinary residues in [0,3329).
+// Even the largest product sum, 2 * 3328^2 + 3328, fits in 25 bits.
+// Barrett reduction with floor(2^25 / 3329) gives the exact quotient
+// or one less. Write 10079 as 5 * (2^11 - 2^5) - 1 to keep the
+// checked shift-and-add sequence short.
+private constant_time fun estimate(value: uint32): uint32 {
+    val x = value as uint64
+    val five = x + (x << 2)
+    return (((five << 11) - (five << 5) - x) >> 25) as uint32
+}
 
 private constant_time fun reduce_once(value: uint32): uint32 {
     val t = value - 3329
@@ -23,6 +27,15 @@ private constant_time fun reduce_q(value: uint32): uint32 = reduce_once(value - 
 private constant_time fun divide_q(value: uint32): uint32 {
     val q = estimate(value)
     return q + (1 - ((value - q * 3329 - 3329) >> 31))
+}
+
+private fun wipe_polynomials(words: span<uint32>) {
+    for (var i: usize = 0; i < words.length; i += 1) {
+        unsafe {
+            val word = &words[i] as volatile uint32*
+            *word = 0
+        }
+    }
 }
 
 private fun roots(dst: span<uint32>) {
@@ -40,6 +53,15 @@ private fun roots(dst: span<uint32>) {
     for (var i: usize = 0; i < 128; i += 1) dst[i] = z[i]
 }
 
+// Return both coefficients from one checked operation. In the inverse
+// transform the first argument already contains the unreduced sum.
+private constant_time fun butterfly<val Inverse: bool>(left: uint32, product: uint32): uint64 {
+    val t = reduce_once(product - estimate(product) * 3329)
+    if constexpr (Inverse) return reduce_once(left) as uint64 | (t as uint64 << 32)
+    else return reduce_once(left + t) as uint64 | (reduce_once(left + 3329 - t) as uint64 << 32)
+}
+
+[native_kernel("mlkem.ntt")]
 private fun ntt(a: span<uint32>, z: span<uint32>) {
     var i: usize = 1
     for (var step: usize = 128; step >= 2; step >>= 1) {
@@ -47,14 +69,15 @@ private fun ntt(a: span<uint32>, z: span<uint32>) {
             val root = z[i]
             i += 1
             for (var j = start; j < start + step; j += 1) {
-                val t = reduce_q(root * a[j + step])
-                a[j + step] = reduce_once(a[j] + 3329 - t)
-                a[j] = reduce_once(a[j] + t)
+                val pair = butterfly<false>(a[j], root * a[j + step])
+                a[j] = pair as uint32
+                a[j + step] = (pair >> 32) as uint32
             }
         }
     }
 }
 
+[native_kernel("mlkem.inverse_ntt")]
 private fun inverse_ntt(a: span<uint32>, z: span<uint32>) {
     var i: usize = 127
     for (var step: usize = 2; step <= 128; step <<= 1) {
@@ -62,9 +85,11 @@ private fun inverse_ntt(a: span<uint32>, z: span<uint32>) {
             val root = z[i]
             i -= 1
             for (var j = start; j < start + step; j += 1) {
-                val t = a[j]
-                a[j] = reduce_once(t + a[j + step])
-                a[j + step] = reduce_q(root * (3329 + a[j + step] - t))
+                val left = a[j]
+                val right = a[j + step]
+                val pair = butterfly<true>(left + right, root * (3329 + right - left))
+                a[j] = pair as uint32
+                a[j + step] = (pair >> 32) as uint32
             }
         }
     }
@@ -72,6 +97,7 @@ private fun inverse_ntt(a: span<uint32>, z: span<uint32>) {
 }
 
 // Accumulate a product in the 128 quadratic factors of the NTT domain.
+[native_kernel("mlkem.accumulate")]
 private fun accumulate(acc: span<uint32>, a: span<uint32>, b: span<uint32>, z: span<uint32>) {
     for (var i: usize = 0; i < 256; i += 2) {
         var gamma = z[64 + (i >> 2)]
@@ -82,36 +108,46 @@ private fun accumulate(acc: span<uint32>, a: span<uint32>, b: span<uint32>, z: s
     }
 }
 
-// SHAKE128(rho || column || row). Only the public matrix seed determines
+// SHAKE128(rho || column || row). Only public matrix data decides
 // how many 168-byte blocks the rejection sampler consumes.
-private fun sample_matrix(a: span<uint32>, rho: span<view byte>, column: usize, row: usize) {
-    var state: uint64[25] = {}
-    val lanes = span<uint64>(state)
-    for (var i: usize = 0; i < 32; i += 1) {
-        lanes[i >> 3] |= rho[i] as uint64 << (8 * (i & 7))
+private fun start_matrix(state: span<uint64>, rho: span<view byte>, row: usize, column: usize, transpose: bool) {
+    for (var i: usize = 0; i < 4; i += 1) {
+        var word: uint64 = 0
+        for (var j: usize = 0; j < 8; j += 1) word |= rho[8 * i + j] as uint64 << (8 * j)
+        state[i] = word
     }
-    lanes[4] = column as uint64 | (row as uint64 << 8) | (31 as uint64 << 16)
-    lanes[20] = 1 as uint64 << 63
-    var count: usize = 0
+    val x = transpose ? row : column
+    val y = transpose ? column : row
+    state[4] = x as uint64 | (y as uint64 << 8) | (31 as uint64 << 16)
+    for (var i: usize = 5; i < 25; i += 1) state[i] = 0
+    state[20] = 1 as uint64 << 63
+}
+
+// A block contains exactly 56 pairs of 12-bit candidates. Only
+// accepted values advance the output position. Stop at 256 coefficients.
+private fun matrix_candidates(a: span<uint32>, state: span<uint64>, start: usize): usize {
+    var count = start
+    for (var j: usize = 0; j < 168; j += 3) {
+        val shift = 8 * (j & 7)
+        var bits = state[j >> 3] >> shift
+        if (shift > 40) bits |= state[(j >> 3) + 1] << (64 - shift)
+        val first = bits as uint32 & 4095
+        val second = (bits >> 12) as uint32 & 4095
+        a[count] = first
+        count += (first < 3329) as usize
+        if (count == 256) break
+        a[count] = second
+        count += (second < 3329) as usize
+        if (count == 256) break
+    }
+    return count
+}
+
+private fun finish_matrix(a: span<uint32>, state: span<uint64>, start: usize) {
+    var count = start
     while (count < 256) {
-        keccak_f1600(lanes)
-        var bits: uint64 = 0
-        var available = 0
-        for (var j: usize = 0; j < 168; j += 1) {
-            val octet = (lanes[j >> 3] >> (8 * (j & 7))) & 255
-            bits |= octet << available
-            available += 8
-            if (available >= 12) {
-                val value = (bits & 4095) as uint32
-                bits >>= 12
-                available -= 12
-                if (value < 3329) {
-                    a[count] = value
-                    count += 1
-                    if (count == 256) return
-                }
-            }
-        }
+        keccak_f1600(state)
+        count = matrix_candidates(a, state, count)
     }
 }
 
@@ -123,15 +159,24 @@ private fun sample_noise(a: span<uint32>, seed: span<view byte>, nonce: usize, e
     input[32] = nonce as byte
     shake256(span<byte>(buffer).subspan(0, 64 * eta), span<view byte>(input))
     val bytes = span<view byte>(buffer)
-    for (var i: usize = 0; i < 256; i += 1) {
-        var diff: uint32 = 3329
-        for (var j: usize = 0; j < eta; j += 1) {
-            val x = 2 * eta * i + j
-            val y = x + eta
-            diff += ((bytes[x >> 3] >> (x & 7)) & 1) as uint32
-            diff -= ((bytes[y >> 3] >> (y & 7)) & 1) as uint32
+    // Add corresponding bits of each group in parallel. Each population
+    // count fits in its own two- or three-bit field, with no carry across.
+    if (eta == 2) {
+        for (var i: usize = 0; i < 128; i += 1) {
+            val x = bytes[i] as uint32
+            val counts = (x & 0x55) + ((x >> 1) & 0x55)
+            a[2 * i] = reduce_once(3329 + (counts & 3) - ((counts >> 2) & 3))
+            a[2 * i + 1] = reduce_once(3329 + ((counts >> 4) & 3) - (counts >> 6))
         }
-        a[i] = reduce_once(diff)
+    } else {
+        for (var i: usize = 0; i < 64; i += 1) {
+            val x = bytes[3 * i] as uint32 | (bytes[3 * i + 1] as uint32 << 8) | (bytes[3 * i + 2] as uint32 << 16)
+            val counts = (x & 0x249249) + ((x >> 1) & 0x249249) + ((x >> 2) & 0x249249)
+            for (var j: usize = 0; j < 4; j += 1) {
+                val pair = counts >> (6 * j)
+                a[4 * i + j] = reduce_once(3329 + (pair & 7) - ((pair >> 3) & 7))
+            }
+        }
     }
     secure_zero(span<byte>(input))
     secure_zero(span<byte>(buffer))
@@ -170,7 +215,7 @@ private fun unpack_poly(a: span<uint32>, src: span<view byte>, width: usize) {
         val v = bits & ((1 as uint32 << width) - 1)
         bits >>= width
         available -= width
-        if (width == 12) a[i] = reduce_q(v)
+        if (width == 12) a[i] = reduce_once(v)
         else a[i] = (v * 3329 + (1 as uint32 << (width - 1))) >> width
     }
 }
@@ -208,22 +253,69 @@ private fun rank(ek_size: usize): usize {
     return 0
 }
 
-private fun canonical_key(ek: span<view byte>, k: usize): bool {
+private fun canonical_key(encoded: span<view byte>, k: usize): bool {
+    var invalid: uint32 = 0
     for (var i: usize = 0; i < 384 * k; i += 3) {
-        val pair = ek[i] as uint32 | (ek[i + 1] as uint32 << 8) | (ek[i + 2] as uint32 << 16)
-        if ((pair & 4095) >= 3329 || (pair >> 12) >= 3329) return false
+        val pair = encoded[i] as uint32 | (encoded[i + 1] as uint32 << 8) | (encoded[i + 2] as uint32 << 16)
+        invalid |= ((pair & 4095) >= 3329) as uint32
+        invalid |= ((pair >> 12) >= 3329) as uint32
     }
+    return invalid == 0
+}
+
+/** Checks the length and modulus of an encoded FIPS 203 encapsulation key. */
+nodiscard fun mlkem_valid_public_key(ek: span<view byte>): bool {
+    val k = rank(ek.length)
+    return k != 0 && canonical_key(ek, k)
+}
+
+private fun valid_key_hash(ek: span<view byte>, h: span<view byte>): bool {
+    var hash: byte[32] = {}
+    sha3_256(span<byte>(hash), ek)
+    return constant_time_equal(h, span<view byte>(hash))
+}
+
+/**
+ * Extracts the encapsulation key from an expanded decapsulation key. Requires exact sizes,
+ * canonical encodings and a matching public key hash. Use distinct buffers. A separate
+ * encapsulation and decapsulation check is needed to confirm the keys work together.
+ */
+nodiscard fun mlkem_public_key(ek: span<byte>, dk: span<view byte>): bool {
+    val k = rank(ek.length)
+    if (k == 0 || dk.length != 768 * k + 96) return false
+    val embedded = dk.subspan(384 * k, ek.length)
+    if (!canonical_key(dk, k) || !canonical_key(embedded, k)) return false
+    if (!valid_key_hash(embedded, dk.subspan(768 * k + 32, 32))) return false
+    for (var i: usize = 0; i < ek.length; i += 1) ek[i] = embedded[i]
     return true
 }
 
-// Compute one row of A*v or A^T*v, adding into the supplied accumulator.
-private fun matrix_row(acc: span<uint32>, rho: span<view byte>, v: span<uint32>,
-                       z: span<uint32>, k: usize, row: usize, transpose: bool) {
-    var poly: uint32[256] = {}
-    val a = span<uint32>(poly)
-    for (var j: usize = 0; j < k; j += 1) {
-        if (transpose) sample_matrix(a, rho, row, j)
-        else sample_matrix(a, rho, j, row)
+// Each pair of public matrix entries uses two independent SHAKE streams.
+// Continue a longer stream separately, including the unpaired column of k=3.
+private fun matrix_row(acc: span<uint32>, rho: span<view byte>, v: span<uint32>, z: span<uint32>, k: usize, row: usize, transpose: bool) {
+    var states: uint64[50] = {}
+    var left: uint32[256] = {}
+    var right: uint32[256] = {}
+    val pair = span<uint64>(states)
+    val x = pair.subspan(0, 25)
+    val y = pair.subspan(25, 25)
+    val a = span<uint32>(left)
+    val b = span<uint32>(right)
+    for (var j: usize = 0; j < k; j += 2) {
+        start_matrix(x, rho, row, j, transpose)
+        var first: usize = 0
+        if (j + 1 < k) {
+            start_matrix(y, rho, row, j + 1, transpose)
+            var second: usize = 0
+            while (first < 256 && second < 256) {
+                keccak_f1600_x2(pair)
+                first = matrix_candidates(a, x, first)
+                second = matrix_candidates(b, y, second)
+            }
+            finish_matrix(b, y, second)
+            accumulate(acc, b, v.subspan(256 * (j + 1), 256), z)
+        }
+        finish_matrix(a, x, first)
         accumulate(acc, a, v.subspan(256 * j, 256), z)
     }
 }
@@ -271,6 +363,7 @@ nodiscard fun mlkem_keygen(ek: span<byte>, dk: span<byte>, seed: span<view byte>
     }
     sha3_256(dk.subspan(768 * k + 32, 32), span<view byte>(encoded).subspan(0, ek.length))
     for (var i: usize = 0; i < 32; i += 1) dk[768 * k + 64 + i] = seed[32 + i]
+    wipe_polynomials(s)
     secure_zero(span<byte>(input))
     secure_zero(span<byte>(expanded))
     return true
@@ -314,6 +407,9 @@ private fun encrypt(ct: span<byte>, ek: span<view byte>, m: span<view byte>,
     unpack_poly(tmp, m, 1)
     add_poly(acc, tmp)
     pack_poly(ct.subspan(32 * du * k, 32 * dv), acc, dv)
+    wipe_polynomials(y)
+    wipe_polynomials(tmp)
+    wipe_polynomials(acc)
 }
 
 private fun decrypt(m: span<byte>, dk: span<view byte>, ct: span<view byte>, k: usize) {
@@ -338,6 +434,8 @@ private fun decrypt(m: span<byte>, dk: span<view byte>, ct: span<view byte>, k: 
     unpack_poly(u, ct.subspan(32 * du * k, 32 * dv), dv)
     for (var i: usize = 0; i < 256; i += 1) acc[i] = reduce_once(u[i] + 3329 - acc[i])
     pack_poly(m, acc, 1)
+    wipe_polynomials(s)
+    wipe_polynomials(acc)
 }
 
 
@@ -388,9 +486,7 @@ nodiscard fun mlkem_decapsulate(secret: span<byte>, dk: span<view byte>, ct: spa
 
     val ek = dk.subspan(384 * k, 384 * k + 32)
     val h = dk.subspan(768 * k + 32, 32)
-    var hash: byte[32] = {}
-    sha3_256(span<byte>(hash), ek)
-    if (!constant_time_equal(h, span<view byte>(hash))) return false
+    if (!valid_key_hash(ek, h)) return false
 
     var input: byte[64] = {}
     var expanded: byte[64] = {}
@@ -410,6 +506,7 @@ nodiscard fun mlkem_decapsulate(secret: span<byte>, dk: span<view byte>, ct: spa
     shake256(span<byte>(fallback), span<view byte>(rejection).subspan(0, 32 + ct.length))
     val valid = constant_time_equal(ct, span<view byte>(expected).subspan(0, ct.length))
     select_secret(secret, span<view byte>(expanded), span<view byte>(fallback), valid)
+    secure_zero(span<byte>(expected))
     secure_zero(span<byte>(input))
     secure_zero(span<byte>(expanded))
     secure_zero(span<byte>(rejection))

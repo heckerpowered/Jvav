@@ -1,0 +1,144 @@
+namespace std.cryptography
+
+import std.cryptography.primitives
+import std.cryptography.primitives.sm3
+import std.memory
+import std.memory.buffer
+
+/** Accumulates an SM3 digest. Copy the state to continue with a different suffix. */
+struct incremental_sm3 {
+    /** Current transcript. Prefer append_data and get_hash_and_reset. */
+    var state: sm3_state
+
+    /** Appends UTF-8 text, bytes or plain data in order. */
+    mut fun append_data<T>(data: T) {
+        val message = __hash_input(data)
+        this.state.update(as_byte_span(message))
+    }
+
+    /** Returns the 32-byte digest so far without consuming this state. */
+    nodiscard view fun get_current_hash(): byte[] {
+        val result = byte[](32)
+        this.state.digest(result.writable)
+        return result
+    }
+
+    /** Returns the digest and wipes the pending transcript before starting a new one. */
+    nodiscard mut fun get_hash_and_reset(): byte[] {
+        val result = this.get_current_hash()
+        this.reset()
+        return result
+    }
+
+    /** Wipes buffered input and starts a new transcript. */
+    mut fun reset() {
+        this.state.clear()
+        this.state = sm3_init()
+    }
+}
+
+/** SM3 hashing (GB/T 32905-2016). */
+class sm3 {
+    /** Returns the 32-byte digest of UTF-8 text, bytes or plain data. */
+    nodiscard static fun hash_data<T>(data: T): byte[] {
+        val message = __hash_input(data)
+        val result = byte[](32)
+        sm3.sm3(result.writable, as_byte_span(message))
+        return result
+    }
+
+    /** Starts an incremental SM3 hash. */
+    nodiscard static fun create(): incremental_sm3 = incremental_sm3(sm3_init())
+}
+
+/**
+ * Accumulates HMAC-SM3 with an independent key snapshot. Copies can authenticate
+ * different suffixes. Each copy wipes its own state on destruction or clear().
+ */
+struct incremental_hmac_sm3 {
+    private var initial: sm3_state
+    private var state: hmac_sm3_state
+    private var cleared: bool
+
+    friend(hmac_sm3) private incremental_hmac_sm3(keyed: mut hmac_sm3_state) {
+        this.initial = keyed.inner
+        this.state = keyed
+        this.cleared = false
+        keyed.clear()
+    }
+
+    incremental_hmac_sm3(view source: incremental_hmac_sm3) = default
+    ~incremental_hmac_sm3() { this.clear() }
+
+    /** Appends UTF-8 text, bytes or plain data. A cleared transcript throws invalid_key. */
+    mut fun append_data<T>(data: T) {
+        if (this.cleared) throw crypto_error.invalid_key
+        val message = __hash_input(data)
+        this.state.update(as_byte_span(message))
+    }
+
+    /** Returns the current 32-byte tag without consuming this transcript. */
+    nodiscard view fun get_current_hash(): byte[] {
+        if (this.cleared) throw crypto_error.invalid_key
+        val result = byte[](32)
+        this.state.digest(result.writable)
+        return result
+    }
+
+    /** Returns the full tag and starts another message with the same key. */
+    nodiscard mut fun get_hash_and_reset(): byte[] {
+        val result = this.get_current_hash()
+        this.reset()
+        return result
+    }
+
+    /** Checks the full tag and resets for a new message even on mismatch. */
+    nodiscard mut fun verify_and_reset(tag: view byte[]): bool {
+        if (this.cleared) throw crypto_error.invalid_key
+        var expected: byte[32] = {}
+        this.state.digest(span<byte>(expected))
+        val valid = constant_time_equal(span<view byte>(expected), tag.bytes)
+        secure_zero(span<byte>(expected))
+        this.reset()
+        return valid
+    }
+
+    /** Wipes the pending message and retains the key. */
+    mut fun reset() {
+        if (this.cleared) throw crypto_error.invalid_key
+        this.state.inner.clear()
+        this.state.inner = this.initial
+    }
+
+    /** Wipes this message and key. All further operations except clear throw invalid_key. */
+    mut fun clear() {
+        this.state.clear()
+        this.initial.clear()
+        this.cleared = true
+    }
+}
+
+/** HMAC-SM3 with a full 32-byte tag. */
+class hmac_sm3 {
+    /** Starts a separate transcript that retains its key after the original key is cleared. */
+    nodiscard static fun create(key: secret_bytes): incremental_hmac_sm3 {
+        if (key.was_cleared) throw crypto_error.invalid_key
+        var keyed = hmac_sm3_init(key.bytes)
+        return incremental_hmac_sm3(keyed)
+    }
+
+    /** Authenticates UTF-8 text, bytes or plain data with a secret key. */
+    nodiscard static fun hash_data<T>(key: secret_bytes, data: T): byte[] {
+        if (key.was_cleared) throw crypto_error.invalid_key
+        val message = __hash_input(data)
+        val result = byte[](32)
+        sm3.hmac_sm3(result.writable, key.bytes, as_byte_span(message))
+        return result
+    }
+
+    /** Checks the entire tag without stopping at the first differing byte. */
+    nodiscard static fun verify_data<T>(key: secret_bytes, data: T, tag: view byte[]): bool {
+        val expected = hash_data(key, data)
+        return expected.fixed_time_equals(tag)
+    }
+}

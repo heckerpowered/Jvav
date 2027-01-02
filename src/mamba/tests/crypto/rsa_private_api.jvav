@@ -1,0 +1,257 @@
+import std.memory
+import std.memory.buffer
+import std.cryptography
+import std.cryptography.primitives
+import std.cryptography.primitives.rsa_arithmetic
+import std.cryptography.primitives.rsa_encoding
+import std.cryptography.primitives.rsa_private
+
+unsafe noexcept fun run_rsa_radix(one: uint64*, square: uint64*, n: uint64*, count: usize, min_bits: usize) {
+    var storage: uint64[387] = {}
+    var workspace = rsa_workspace(span<uint64>(storage))
+    unsafe {
+        val modulus = rsa_montgomery(span<uint64>(n, count), min_bits, workspace)
+        rsa_copy_words(span<uint64>(one, count), modulus.one)
+        rsa_copy_words(span<uint64>(square, count), modulus.square)
+    }
+}
+
+unsafe fun run_rsa_squares(out: uint64*, n: uint64*, count: usize, bits: usize) {
+    var storage: uint64[387] = {}
+    var workspace = rsa_workspace(span<uint64>(storage))
+    unsafe {
+        val modulus = rsa_montgomery(span<uint64>(n, count), bits, workspace)
+        val x = span<uint64>(out, count)
+        for (var i = 0; i < 5; i += 1) rsa_square(x, modulus)
+    }
+}
+
+// Exercise public-key preparation independently of PSS and OAEP encoding.
+unsafe fun run_rsa_public_power(out: byte*, input: view byte*, modulus: view byte*, size: usize): int {
+    var key = rsa_public_context()
+    unsafe {
+        if (!key.prepare(span<view byte>(modulus, size), 65537)) return 0
+        return key.transform(span<byte>(out, size), span<view byte>(input, size)) as int
+    }
+}
+
+// Exercise both alias contracts and the caller-owned scratch lifetime.
+unsafe fun run_rsa_product(out: uint64*, a: uint64*, b: uint64*, n: uint64*, count: usize, bits: usize): int {
+    unsafe {
+        var storage: uint64[387] = {}
+        {
+            var workspace = rsa_workspace(span<uint64>(storage))
+            val modulus = rsa_montgomery(span<uint64>(n, count), bits, workspace)
+            if (out == a && a == b) rsa_square(span<uint64>(out, count), modulus)
+            else rsa_product(span<uint64>(out, count), span<uint64>(a, count), span<uint64>(b, count), modulus)
+        }
+        var used: uint64 = 0
+        for (var i: usize = 0; i < 387; i += 1) used |= storage[i]
+        return (used == 0) as int
+    }
+}
+
+// Public test keys only. The harness transfers n, d and the five fixed-width
+// CRT fields as one buffer. Keep DER conversion in the independent test runner.
+private fun parameters(data: span<view byte>, size: usize, exponent: uint64): rsa_parameters {
+    val half = (size + 1) / 2
+    val crt = data.subspan(2 * size, 5 * half)
+    val n = copy_of(data.subspan(0, size))
+    val d = secret_bytes.copy_from(data.subspan(size, size))
+    val p = secret_bytes.copy_from(crt.subspan(0, half))
+    val q = secret_bytes.copy_from(crt.subspan(half, half))
+    val dp = secret_bytes.copy_from(crt.subspan(2 * half, half))
+    val dq = secret_bytes.copy_from(crt.subspan(3 * half, half))
+    val inverse_q = secret_bytes.copy_from(crt.subspan(4 * half, half))
+    return rsa_parameters(n, exponent, d, p, q, dp, dq, inverse_q)
+}
+
+private fun write(dst: span<byte>, offset: usize, data: span<view byte>) {
+    for (var i: usize = 0; i < data.length; i += 1) dst[offset + i] = data[i]
+}
+
+unsafe fun run_rsa_generate(dst: byte*, bits: usize): int {
+    try {
+        val key = rsa.create(bits)
+        val values = key.export_parameters()
+        val size = (bits + 7) / 8
+        val half = (size + 1) / 2
+        if (values.exponent != 65537 || values.modulus.size() != size || values.private_exponent.size() != size) return 1
+        if (values.p.size() != half || values.q.size() != half || values.dp.size() != half || values.dq.size() != half || values.inverse_q.size() != half) return 2
+        unsafe {
+            val out = span<byte>(dst, 2 * size + 5 * half)
+            write(out, 0, values.modulus.bytes)
+            write(out, size, values.private_exponent.bytes)
+            write(out, 2 * size, values.p.bytes)
+            write(out, 2 * size + half, values.q.bytes)
+            write(out, 2 * size + 2 * half, values.dp.bytes)
+            write(out, 2 * size + 3 * half, values.dq.bytes)
+            write(out, 2 * size + 4 * half, values.inverse_q.bytes)
+        }
+        values.modulus.clear()
+        values.p.clear()
+        values.dp.clear()
+        val pub = key.public_key()
+        if (!pub.is_valid() || !pub.verify_data("generated", key.sign_data("generated"))) return 3
+        if (key.decrypt_oaep(pub.encrypt_oaep("test")).to_utf8() != "test") return 4
+        val signature = key.sign("short")
+        if (!key.verify("short", signature) || !key.verifier().verify("short", signature)) return 7
+        val ciphertext = pub.encrypt_oaep("")
+        val reusable = pub.prepare()
+        var context = rsa_public_context()
+        if (!context.prepare(pub.modulus.bytes, pub.exponent)) return 14
+        pub.modulus.clear()
+        if (!reusable.verify("short", signature) || reusable.verify("different", signature)) return 15
+        if (!reusable.verify_hash(sha256.hash_data("short"), signature) || reusable.verify_hash(byte[](31), signature)) return 16
+        if (context.prepare(pub.modulus.bytes, pub.exponent) || context.size != 0) return 17
+        try {
+            discard pub.prepare()
+            return 18
+        } catch (crypto_error.invalid_key) {}
+        val empty = key.try_decrypt_oaep(ciphertext) ?: return 8
+        if (empty.size() != 0 || key.try_decrypt_oaep(ciphertext, label: byte[](1)) != null) return 9
+        val alias = key
+        alias.clear()
+        if (!key.was_cleared || !key.verify("short", signature)) return 10
+        try {
+            discard key.sign("retired")
+            return 11
+        } catch (crypto_error.invalid_key) {}
+        try {
+            discard key.try_decrypt_oaep(ciphertext)
+            return 12
+        } catch (crypto_error.invalid_key) {}
+        try {
+            discard key.export_parameters()
+            return 13
+        } catch (crypto_error.invalid_key) {}
+        return 0
+    } catch (crypto_error.invalid_length) { return 5 }
+    catch (crypto_error.random_failed) { return 6 }
+    catch { return 7 }
+}
+
+// The Python driver owns the test key and checks the cache after each call.
+unsafe fun run_rsa_cached(data: byte*, size: usize, exponent: uint64, words: uint64*, count: usize, digest: view byte*, signature: byte*, op: int): int {
+    unsafe {
+        val half = (size + 1) / 2
+        val key = rsa_components(span<byte>(data, size), exponent, span<byte>(data + size, size), span<byte>(data + 2 * size, half), span<byte>(data + 2 * size + half, half), span<byte>(data + 2 * size + 2 * half, half), span<byte>(data + 2 * size + 3 * half, half), span<byte>(data + 2 * size + 4 * half, half))
+        val cache = span<uint64>(words, count)
+        if (op == 0) return rsa_private_word_count(size) as int
+        if (op == 1) return rsa_prepare_private(cache, key) as int
+        val dst = span<byte>(signature, size)
+        val hash = span<view byte>(digest, 32)
+        if (op == 2) return (rsa_sign_digest(dst, key, hash, false) == rsa_status.success) as int
+        return (rsa_sign_digest_prepared(dst, key, hash, false, cache) == rsa_status.success) as int
+    }
+}
+
+unsafe fun run_rsa_reject(data: view byte*, size: usize, exponent: uint64): int {
+    unsafe {
+        val values = parameters(span<view byte>(data, 2 * size + 5 * ((size + 1) / 2)), size, exponent)
+        try { val bad = rsa.from_parameters(values) }
+        catch (crypto_error.invalid_key) { return 1 }
+        catch { return 2 }
+        return 0
+    }
+}
+
+private fun rejected(key: rsa, ciphertext: byte[], hash: rsa_hash, label: byte[]): bool {
+    try { val bad = key.decrypt_oaep(ciphertext, hash, label) }
+    catch (crypto_error.authentication_failed) { return true }
+    catch { return false }
+    return false
+}
+
+private fun roundtrip(key: rsa, hash: rsa_hash, incoming: span<view byte>, outgoing: span<byte>, interop: bool): int {
+    val pub = key.public_key()
+    val size = pub.modulus.size()
+    val data: byte[] = {0, 255, 65, 0, 128, 7}
+    val label: byte[] = {0, 7, 255}
+    val pss = try key.sign_data(data, hash)
+    val pkcs1 = try key.sign_data(data, hash, rsa_signature_padding.pkcs1)
+    val encrypted = try pub.encrypt_oaep(data, hash, label)
+    val prepared = try pub.prepare()
+    if (!prepared.verify(data, pss, hash) || prepared.verify(data, pkcs1, hash)) return 31
+    if (!prepared.verify_data(data, pkcs1, hash, rsa_signature_padding.pkcs1)) return 32
+    val second = try prepared.encrypt_oaep(data, hash, label)
+    if (encrypted.fixed_time_equals(second) || second.fixed_time_equals(try prepared.encrypt_oaep(data, hash, label))) return 33
+    if (!(try key.decrypt_oaep(second, hash, label)).fixed_time_equals(secret_bytes.from_array(data))) return 34
+    if (!pub.verify_data(data, pss, hash) || pub.verify_data(data, pkcs1, hash)) return 1
+    if (!pub.verify_data(data, pkcs1, hash, rsa_signature_padding.pkcs1)) return 2
+    if (!(try key.decrypt_oaep(encrypted, hash, label)).fixed_time_equals(secret_bytes.from_array(data))) return 3
+    if (pss.fixed_time_equals(try key.sign_data(data, hash))) return 4
+    if (encrypted.fixed_time_equals(try pub.encrypt_oaep(data, hash, label))) return 5
+    if (!rejected(key, encrypted, hash, byte[](0))) return 6
+    val limit = size - 2 * hash.digest_size() - 2
+    val maximum = secret_bytes.create(limit)
+    maximum.writable[0] = 1
+    val full = try pub.encrypt_oaep(maximum, hash)
+    if (!(try key.decrypt_oaep(full, hash)).fixed_time_equals(maximum)) return 7
+    val empty = try pub.encrypt_oaep("", hash)
+    if ((try key.decrypt_oaep(empty, hash)).size() != 0) return 8
+    try {
+        val bad = pub.encrypt_oaep(byte[](limit + 1), hash)
+        return 9
+    } catch (crypto_error.invalid_length) {}
+    catch { return 10 }
+    if (interop) {
+        if (!pub.verify_data(data, copy_of(incoming.subspan(0, size)), hash)) return 11
+        if (!pkcs1.fixed_time_equals(copy_of(incoming.subspan(size, size)))) return 12
+        val message = try key.decrypt_oaep(copy_of(incoming.subspan(2 * size, size)), hash, label)
+        if (!message.fixed_time_equals(secret_bytes.from_array(data))) return 13
+        write(outgoing, 0, pss.bytes)
+        write(outgoing, size, pkcs1.bytes)
+        write(outgoing, 2 * size, encrypted.bytes)
+    }
+    return 0
+}
+
+unsafe fun run_rsa_private(data: view byte*, size: usize, exponent: uint64, incoming: view byte*, outgoing: byte*, interop: int): int {
+    try {
+        unsafe {
+            val values = parameters(span<view byte>(data, 2 * size + 5 * ((size + 1) / 2)), size, exponent)
+            val key = rsa.from_parameters(values)
+            values.modulus.clear()
+            values.q.clear()
+            values.inverse_q.clear()
+            val pub = key.public_key()
+            if (!pub.is_valid()) return 1
+            val digest = sha256.hash_data("abc")
+            val signature = key.sign_hash(digest)
+            if (!pub.verify_hash(digest, signature) || !pub.verify_data("abc", signature)) return 2
+            if (!rejected(key, byte[](size - 1), rsa_hash.sha256, byte[](0))) return 3
+            if (!rejected(key, pub.modulus, rsa_hash.sha256, byte[](0))) return 4
+            if (!rejected(key, byte[](size), rsa_hash.sha256, byte[](0))) return 5
+            try {
+                val bad = key.sign_hash(byte[](31))
+                return 6
+            } catch (crypto_error.invalid_length) {}
+            catch { return 7 }
+            for (var i: usize = 0; i < 3; i += 1) {
+                val src = span<view byte>(incoming, 9 * size).subspan(i * 3 * size, 3 * size)
+                val dst = span<byte>(outgoing, 9 * size).subspan(i * 3 * size, 3 * size)
+                val hash = i == 0 ? rsa_hash.sha256 : (i == 1 ? rsa_hash.sha384 : rsa_hash.sha512)
+                val status = roundtrip(key, hash, src, dst, interop != 0)
+                if (status != 0) return (i as int + 1) * 100 + status
+            }
+            return 0
+        }
+    } catch (crypto_error.invalid_key) { return 8 }
+    catch (crypto_error.authentication_failed) { return 9 }
+    catch (crypto_error.random_failed) { return 10 }
+    catch { return 11 }
+}
+
+unsafe fun run_rsa_encoding(dst: byte*, bits: usize, input: view byte*, length: usize, random: view byte*, hash_size: usize, op: int): int {
+    unsafe {
+        val encoded = span<byte>(dst, (bits + 7) / 8)
+        val message = span<view byte>(input, length)
+        val seed = span<view byte>(random, hash_size)
+        val label: byte[3] = {0, 7, 255}
+        if (op == 0) return rsa_pss_encode(encoded, bits, message, seed) as int
+        if (op == 1) return rsa_pkcs1_encode(encoded, message) as int
+        if (op == 2) return rsa_oaep_encode(encoded, message, span<view byte>(label), seed) as int
+        return rsa_oaep_decode(encoded, span<view byte>(label), hash_size) as int
+    }
+}

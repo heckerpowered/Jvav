@@ -1,14 +1,96 @@
 namespace std.cryptography
 
+import std.memory
 import std.memory.buffer
+import std.cryptography.primitives
+import std.cryptography.primitives.sha2
 import std.cryptography.primitives.hmac
 import std.cryptography.primitives.hkdf
 
-/** HMAC-SHA-256 over UTF-8 text or bytes. Keep the key secret. */
+/**
+ * Accumulates HMAC with a private snapshot of the key. Copies can authenticate different
+ * suffixes independently. Each copy wipes its own keyed state on destruction or `clear()`.
+ * Using a cleared copy throws `crypto_error.invalid_key`.
+ */
+struct incremental_hmac<Word> {
+    private var initial: sha2_state<Word>
+    private var state: hmac_state<Word>
+
+    friend(hmac_sha256, hmac_sha384, hmac_sha512) private incremental_hmac(keyed: mut hmac_state<Word>) {
+        this.initial = keyed.inner
+        this.state = keyed
+        keyed.clear()
+    }
+
+    incremental_hmac(view source: incremental_hmac<Word>) = default
+    ~incremental_hmac() { this.clear() }
+
+    private view fun require_key() {
+        // A live inner hash always includes the complete HMAC key block.
+        if (this.initial.length == 0) throw crypto_error.invalid_key
+    }
+
+    /** Appends UTF-8 text, bytes or plain data in order. */
+    mut fun append_data<T>(data: T) {
+        this.require_key()
+        val message = __hash_input(data)
+        this.state.update(as_byte_span(message))
+    }
+
+    /** Returns the full tag while preserving the current transcript. */
+    nodiscard view fun get_current_hash(): byte[] {
+        this.require_key()
+        val result = byte[](this.initial.digest_size)
+        this.state.digest(result.writable)
+        return result
+    }
+
+    /** Returns the full tag and starts a new message with the same key. */
+    nodiscard mut fun get_hash_and_reset(): byte[] {
+        val tag = this.get_current_hash()
+        this.reset()
+        return tag
+    }
+
+    /** Checks the full tag and starts a new message with the same key even on mismatch. */
+    nodiscard mut fun verify_and_reset(tag: view byte[]): bool {
+        this.require_key()
+        var expected: byte[64] = {}
+        this.state.digest(span<byte>(expected))
+        val valid = constant_time_equal(span<view byte>(expected).subspan(0, this.initial.digest_size), tag.bytes)
+        secure_zero(span<byte>(expected))
+        this.reset()
+        return valid
+    }
+
+    /** Wipes the pending message and retains the key for a new message. */
+    mut fun reset() {
+        this.require_key()
+        this.state.inner.clear()
+        this.state.inner = this.initial
+    }
+
+    /** Wipes this message and its key. Calling clear again is safe. */
+    mut fun clear() {
+        this.state.clear()
+        this.initial.clear()
+    }
+}
+
+/** HMAC-SHA-256 over UTF-8 text, bytes or plain data. Keep the key secret. */
 class hmac_sha256 {
+    /** Starts an independent HMAC-SHA-256 transcript with the supplied key. */
+    nodiscard static fun create(key: secret_bytes): incremental_hmac<uint32> {
+        if (key.was_cleared) throw crypto_error.invalid_key
+        var keyed = hmac_sha256_init(key.bytes)
+        return incremental_hmac<uint32>(keyed)
+    }
+
     /** Returns the complete 32-byte tag. */
     nodiscard static fun hash_data<T>(key: secret_bytes, data: T): byte[] {
-        val input = as_byte_span(data)
+        if (key.was_cleared) throw crypto_error.invalid_key
+        val message = __hash_input(data)
+        val input = as_byte_span(message)
         val result = byte[](32)
         hmac.hmac_sha256(result.writable, key.bytes, input)
         return result
@@ -21,11 +103,20 @@ class hmac_sha256 {
     }
 }
 
-/** HMAC-SHA-384 over UTF-8 text or bytes. Keep the key secret. */
+/** HMAC-SHA-384 over UTF-8 text, bytes or plain data. Keep the key secret. */
 class hmac_sha384 {
+    /** Starts an independent HMAC-SHA-384 transcript with the supplied key. */
+    nodiscard static fun create(key: secret_bytes): incremental_hmac<uint64> {
+        if (key.was_cleared) throw crypto_error.invalid_key
+        var keyed = hmac_sha384_init(key.bytes)
+        return incremental_hmac<uint64>(keyed)
+    }
+
     /** Returns the complete 48-byte tag. */
     nodiscard static fun hash_data<T>(key: secret_bytes, data: T): byte[] {
-        val input = as_byte_span(data)
+        if (key.was_cleared) throw crypto_error.invalid_key
+        val message = __hash_input(data)
+        val input = as_byte_span(message)
         val result = byte[](48)
         hmac.hmac_sha384(result.writable, key.bytes, input)
         return result
@@ -38,11 +129,20 @@ class hmac_sha384 {
     }
 }
 
-/** HMAC-SHA-512 over UTF-8 text or bytes. Keep the key secret. */
+/** HMAC-SHA-512 over UTF-8 text, bytes or plain data. Keep the key secret. */
 class hmac_sha512 {
+    /** Starts an independent HMAC-SHA-512 transcript with the supplied key. */
+    nodiscard static fun create(key: secret_bytes): incremental_hmac<uint64> {
+        if (key.was_cleared) throw crypto_error.invalid_key
+        var keyed = hmac_sha512_init(key.bytes)
+        return incremental_hmac<uint64>(keyed)
+    }
+
     /** Returns the complete 64-byte tag. */
     nodiscard static fun hash_data<T>(key: secret_bytes, data: T): byte[] {
-        val input = as_byte_span(data)
+        if (key.was_cleared) throw crypto_error.invalid_key
+        val message = __hash_input(data)
+        val input = as_byte_span(message)
         val result = byte[](64)
         hmac.hmac_sha512(result.writable, key.bytes, input)
         return result
@@ -59,6 +159,7 @@ class hmac_sha512 {
 class hkdf_sha256 {
     /** Derives up to 8160 bytes. Throws invalid_length for larger requests. */
     nodiscard static fun derive_key(ikm: secret_bytes, length: usize, salt: byte[] = byte[](0), info: byte[] = byte[](0)): secret_bytes {
+        if (ikm.was_cleared) throw crypto_error.invalid_key
         if (length > 255 * 32) throw crypto_error.invalid_length
         val prk = secret_bytes.create(32)
         val result = secret_bytes.create(length)
@@ -72,11 +173,26 @@ class hkdf_sha256 {
 class hkdf_sha384 {
     /** Derives up to 12240 bytes. Throws invalid_length for larger requests. */
     nodiscard static fun derive_key(ikm: secret_bytes, length: usize, salt: byte[] = byte[](0), info: byte[] = byte[](0)): secret_bytes {
+        if (ikm.was_cleared) throw crypto_error.invalid_key
         if (length > 255 * 48) throw crypto_error.invalid_length
         val prk = secret_bytes.create(48)
         val result = secret_bytes.create(length)
         hkdf_extract_sha384(prk.writable, salt.bytes, ikm.bytes)
         if (!hkdf_expand_sha384(result.writable, prk.bytes, info.bytes)) throw crypto_error.invalid_length
+        return result
+    }
+}
+
+/** RFC 5869 Extract and Expand with SHA-512. Use high-entropy input key material. */
+class hkdf_sha512 {
+    /** Derives up to 16320 bytes. Throws invalid_length for larger requests. */
+    nodiscard static fun derive_key(ikm: secret_bytes, length: usize, salt: byte[] = byte[](0), info: byte[] = byte[](0)): secret_bytes {
+        if (ikm.was_cleared) throw crypto_error.invalid_key
+        if (length > 255 * 64) throw crypto_error.invalid_length
+        val prk = secret_bytes.create(64)
+        val result = secret_bytes.create(length)
+        hkdf_extract_sha512(prk.writable, salt.bytes, ikm.bytes)
+        if (!hkdf_expand_sha512(result.writable, prk.bytes, info.bytes)) throw crypto_error.invalid_length
         return result
     }
 }

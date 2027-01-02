@@ -1,6 +1,7 @@
 [primitive]
 namespace std.cryptography.primitives.poly1305
 
+import std.detail.optimization
 import std.memory
 import std.cryptography.primitives
 
@@ -119,6 +120,7 @@ private fun absorb_bytes(start: poly1305_number, r: poly1305_number, src: span<v
 
 // A complete block always includes the extra bit at position 128.
 // The last partial block depends on the protocol and stays in absorb_bytes.
+[native_kernel("poly1305.full_blocks")]
 private fun full_blocks(start: poly1305_number, r: poly1305_number, src: span<view byte>): poly1305_number =
     absorb_bytes(start, r, src, true)
 
@@ -145,6 +147,7 @@ nodiscard fun poly1305(tag: span<byte>, key: span<view byte>, message: span<view
 
 // The caller has checked the key and tag sizes. Keep both padded
 // inputs and the final length block in a single accumulator.
+[native_kernel("poly1305.aead_blocks")]
 private fun aead_blocks(tag: span<byte>, key: span<view byte>, aad: span<view byte>, ciphertext: span<view byte>) {
     val r = clamped(key)
     val a = absorb(poly1305_number(0, 0, 0, 0, 0), r, aad, true)

@@ -1,0 +1,59 @@
+[primitive]
+namespace std.cryptography.primitives.aes_cbc
+
+import std.detail.optimization
+import std.memory
+import std.runtime
+import std.cryptography.primitives
+import std.cryptography.primitives.aes
+
+// SP 800-38A, section 6.2. Both directions take a forward AES key schedule.
+[native_kernel("aes_cbc.crypt_blocks")]
+private fun crypt_blocks(dst: span<byte>, keys: span<view byte>, iv: span<view byte>, src: span<view byte>, decrypt: bool) {
+    var chain: byte[16] = {}
+    for (var i: usize = 0; i < 16; i += 1) chain[i] = iv[i]
+    for (var offset: usize = 0; offset < src.length; offset += 16) {
+        val input = src.subspan(offset, 16)
+        val output = dst.subspan(offset, 16)
+        if (decrypt) {
+            if (!aes_decrypt_expanded(output, keys, input)) fastfail()
+            for (var i: usize = 0; i < 16; i += 1) {
+                output[i] ^= chain[i]
+                chain[i] = input[i]
+            }
+        } else {
+            for (var i: usize = 0; i < 16; i += 1) chain[i] ^= input[i]
+            if (!aes_encrypt_expanded(output, keys, span<view byte>(chain))) fastfail()
+            for (var i: usize = 0; i < 16; i += 1) chain[i] = output[i]
+        }
+    }
+    secure_zero(span<byte>(chain))
+}
+
+private fun process(dst: span<byte>, key: span<view byte>, iv: span<view byte>, src: span<view byte>, decrypt: bool): bool {
+    if (key.length != 16 && key.length != 24 && key.length != 32) return false
+    if (iv.length != 16 || src.length == 0 || src.length % 16 != 0 || dst.length != src.length) return false
+    var expanded: byte[240] = {}
+    val size = 16 * (key.length / 4 + 7)
+    val schedule = span<byte>(expanded).subspan(0, size)
+    if (!aes_expand_key(schedule, key)) return false
+    crypt_blocks(dst, span<view byte>(expanded).subspan(0, size), iv, src, decrypt)
+    secure_zero(schedule)
+    return true
+}
+
+/**
+ * Encrypts one or more complete 16-byte blocks without padding or authentication.
+ * Use separate equal-sized buffers, a 16-, 24- or 32-byte key and a fresh unpredictable
+ * 16-byte IV. Invalid sizes return `false` without writing.
+ */
+nodiscard fun aes_cbc_encrypt(dst: span<byte>, key: span<view byte>, iv: span<view byte>, plaintext: span<view byte>): bool =
+    process(dst, key, iv, plaintext, false)
+
+/**
+ * Decrypts one or more complete 16-byte blocks without removing padding or authenticating.
+ * Use separate equal-sized buffers, a 16-, 24- or 32-byte key and the original 16-byte IV.
+ * Invalid sizes return `false` without writing.
+ */
+nodiscard fun aes_cbc_decrypt(dst: span<byte>, key: span<view byte>, iv: span<view byte>, ciphertext: span<view byte>): bool =
+    process(dst, key, iv, ciphertext, true)

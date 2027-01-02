@@ -1,0 +1,364 @@
+#if target.hosted
+namespace std.cryptography.keystore.detail
+
+import std.collections
+import std.cryptography
+import std.cryptography.primitives.der
+import std.cryptography.x509
+import std.cryptography.x509.detail
+import std.format
+import std.memory
+import std.memory.buffer
+import std.network.wire
+import std.text.encoding
+import std.text.utf8
+
+// RFC 7292, using definite-length encodings and password integrity.
+constexpr val pfx_size_limit: usize = 16777216
+constexpr val pfx_entry_limit: usize = 4096
+private val data_oid: byte[9] = {42, 134, 72, 134, 247, 13, 1, 7, 1}
+private val encrypted_data_oid: byte[9] = {42, 134, 72, 134, 247, 13, 1, 7, 6}
+private val key_bag_oid: byte[11] = {42, 134, 72, 134, 247, 13, 1, 12, 10, 1, 1}
+private val shrouded_key_oid: byte[11] = {42, 134, 72, 134, 247, 13, 1, 12, 10, 1, 2}
+private val certificate_bag_oid: byte[11] = {42, 134, 72, 134, 247, 13, 1, 12, 10, 1, 3}
+private val x509_oid: byte[10] = {42, 134, 72, 134, 247, 13, 1, 9, 22, 1}
+private val friendly_name_oid: byte[9] = {42, 134, 72, 134, 247, 13, 1, 9, 20}
+private val local_key_id_oid: byte[9] = {42, 134, 72, 134, 247, 13, 1, 9, 21}
+private val sha256_oid: byte[9] = {96, 134, 72, 1, 101, 3, 4, 2, 1}
+private val sha384_oid: byte[9] = {96, 134, 72, 1, 101, 3, 4, 2, 2}
+private val sha512_oid: byte[9] = {96, 134, 72, 1, 101, 3, 4, 2, 3}
+
+// The ML-KEM PrivateKeyInfo has no field for the hybrid packet cipher.
+// Jvav adds an optional bag attribute (UUID OID 2.25.126257953714820816715014353091148846322)
+// for ChaCha20-Poly1305. Its INTEGER is the cipher's packet identifier.
+private val hybrid_cipher_oid: byte[20] = {105, 129, 189, 252, 178, 238, 209, 168, 234, 178, 179, 134, 155, 230, 240, 169, 205, 156, 169, 114}
+
+class pfx_entry(val name: string, val key: secret_bytes?, val leaf: byte[]?, val id: byte[], val cipher: aead_algorithm)
+
+private fun pfx_value(input: mut wire_reader, tag: usize): span<view byte> {
+    val body = der_expect(input, tag)
+    if (!input.ok) throw crypto_error.invalid_key
+    return input.data.subspan(body.start, body.length)
+}
+
+private fun pfx_reader(input: mut wire_reader, tag: usize): wire_reader {
+    val body = try pfx_value(input, tag)
+    return wire_reader(body, 0, body.length, true)
+}
+
+private fun pfx_sequence(data: span<view byte>): wire_reader {
+    var input = wire_reader(data, 0, data.length, true)
+    val result = try pfx_reader(input, 48)
+    if (!input.done()) throw crypto_error.invalid_key
+    return result
+}
+
+private fun read_oid(input: mut wire_reader): span<view byte> {
+    val body = der_oid(input)
+    if (!input.ok) throw crypto_error.invalid_key
+    return input.data.subspan(body.start, body.length)
+}
+
+private fun read_octets(input: mut wire_reader): span<view byte> {
+    var explicit = try pfx_reader(input, 160)
+    val data = try pfx_value(explicit, 4)
+    if (!explicit.done() || !input.done()) throw crypto_error.invalid_key
+    return data
+}
+
+// Read only the outer ContentInfo and MacData before authenticating. The
+// encoded AuthenticatedSafe itself is the MAC input, without its OCTET STRING tag.
+private fun authenticated_safe(data: span<view byte>, password: secret_bytes): span<view byte> {
+    if (data.length > pfx_size_limit) throw crypto_error.invalid_length
+    var pfx = try pfx_sequence(data)
+    if (der_number(pfx) != 3) throw crypto_error.invalid_key
+    var content = try pfx_reader(pfx, 48)
+    if (!wire_equal(try read_oid(content), span<view byte>(data_oid))) throw crypto_error.invalid_key
+    val safe = try read_octets(content)
+    if (pfx.done()) throw crypto_error.authentication_failed
+    var mac = try pfx_reader(pfx, 48)
+    var digest = try pfx_reader(mac, 48)
+    var algorithm = try pfx_reader(digest, 48)
+    val oid = try read_oid(algorithm)
+    var size: usize = 0
+    if (wire_equal(oid, span<view byte>(sha256_oid))) size = 32
+    if (wire_equal(oid, span<view byte>(sha384_oid))) size = 48
+    if (wire_equal(oid, span<view byte>(sha512_oid))) size = 64
+    if (size == 0) throw crypto_error.invalid_key
+    if (!algorithm.done() && der_expect(algorithm, 5).length != 0) throw crypto_error.invalid_key
+    val tag = try pfx_value(digest, 4)
+    val salt = try pfx_value(mac, 4)
+    val iterations: usize = mac.done() ? 1 : der_number(mac)
+    if (!algorithm.done() || !digest.done() || !mac.done() || !pfx.done()) throw crypto_error.invalid_key
+    if (tag.length != size) throw crypto_error.authentication_failed
+    val expected = try pfx_mac(safe, password, salt, iterations, size)
+    if (!expected.fixed_time_equals(copy_of(tag))) throw crypto_error.authentication_failed
+    return safe
+}
+
+private fun decrypt_value(info: mut wire_reader, tag: usize, password: secret_bytes): secret_bytes {
+    val algorithm = der_next(info)
+    val data = try pfx_value(info, tag)
+    if (algorithm.tag != 48 || !info.done()) throw crypto_error.invalid_key
+    return try pbes2.decrypt(info.data.subspan(algorithm.encoded.start, algorithm.encoded.length), data, password)
+}
+
+private fun decrypt_safe(content: mut wire_reader, password: secret_bytes): secret_bytes {
+    var encrypted = try pfx_sequence(try pfx_value(content, 160))
+    if (der_number(encrypted) != 0) throw crypto_error.invalid_key
+    var info = try pfx_reader(encrypted, 48)
+    if (!wire_equal(try read_oid(info), span<view byte>(data_oid))) throw crypto_error.invalid_key
+    if (!encrypted.done() || !content.done()) throw crypto_error.invalid_key
+    return try decrypt_value(info, 128, password)
+}
+
+fun check_alias(name: string_view) {
+    if (name.empty() || name.size() > 3072) throw crypto_error.invalid_key
+    for (var i: usize = 0; i < name.size(); i += 1) {
+        if (name[i] == 0 || name[i] >= 0xf0) throw crypto_error.invalid_key
+    }
+}
+
+private fun read_bag(bags: mut wire_reader, password: secret_bytes, encrypted: bool): pfx_entry {
+    var bag = try pfx_reader(bags, 48)
+    val kind = try read_oid(bag)
+    val value = try pfx_value(bag, 160)
+    var name = ""
+    var id = byte[](0)
+    var cipher = aead_algorithm.aes_256_gcm
+    if (!bag.done()) {
+        var attributes = try pfx_reader(bag, 49)
+        while (!attributes.done()) {
+            var attribute = try pfx_reader(attributes, 48)
+            val oid = try read_oid(attribute)
+            var values = try pfx_reader(attribute, 49)
+            if (!attribute.done() || values.done()) throw crypto_error.invalid_key
+            if (wire_equal(oid, span<view byte>(friendly_name_oid))) {
+                val text = try pfx_value(values, 30)
+                if (!name.empty() || text.length > 6144) throw crypto_error.invalid_key
+                try { name = decode_utf16(text, big_endian: true) }
+                catch (encoding_error.invalid_unicode) { throw crypto_error.invalid_key }
+                try check_alias(name)
+            } else if (wire_equal(oid, span<view byte>(local_key_id_oid))) {
+                val bytes = try pfx_value(values, 4)
+                if (id.size() != 0 || bytes.length == 0 || bytes.length > 1024) throw crypto_error.invalid_key
+                id = copy_of(bytes)
+            } else if (wire_equal(oid, span<view byte>(hybrid_cipher_oid))) {
+                if (cipher != aead_algorithm.aes_256_gcm || der_number(values) != 2) throw crypto_error.invalid_key
+                cipher = aead_algorithm.chacha20_poly1305
+            } else {
+                // Ignore vendor attributes, but never skip malformed value framing.
+                while (values.remaining() != 0) discard der_next(values)
+            }
+            if (!values.done()) throw crypto_error.invalid_key
+        }
+    }
+    if (!bag.done()) throw crypto_error.invalid_key
+    if (wire_equal(kind, span<view byte>(certificate_bag_oid))) {
+        if (cipher != aead_algorithm.aes_256_gcm) throw crypto_error.invalid_key
+        var cert = try pfx_sequence(value)
+        if (!wire_equal(try read_oid(cert), span<view byte>(x509_oid))) throw crypto_error.invalid_key
+        val leaf = copy_of(try read_octets(cert))
+        return pfx_entry(name, null, leaf, id, cipher)
+    }
+    if (wire_equal(kind, span<view byte>(shrouded_key_oid))) {
+        var key = try pfx_sequence(value)
+        return pfx_entry(name, try decrypt_value(key, 4, password), null, id, cipher)
+    }
+    // A KeyBag is only safe inside an EncryptedData container.
+    if (encrypted && wire_equal(kind, span<view byte>(key_bag_oid))) {
+        return pfx_entry(name, secret_bytes.copy_from(value), null, id, cipher)
+    }
+    throw crypto_error.invalid_key
+}
+
+// Group bags by localKeyId or friendlyName, independent of their order.
+// Contradictory identifiers and duplicate private keys or certificates are ambiguous.
+private fun add_bag(entries: mut vector<pfx_entry>, bag: pfx_entry) {
+    var index = entries.size()
+    for (var i: usize = 0; i < entries.size(); i += 1) {
+        val other = entries[i]
+        val same_id = bag.id.size() != 0 && wire_equal(bag.id.bytes, other.id.bytes)
+        val same_name = !bag.name.empty() && bag.name == other.name
+        if (!same_id && !same_name) continue
+        if (index != entries.size()) throw crypto_error.invalid_key
+        if (!same_name && !bag.name.empty() && !other.name.empty()) throw crypto_error.invalid_key
+        if (!same_id && bag.id.size() != 0 && other.id.size() != 0) throw crypto_error.invalid_key
+        if (bag.key != null && other.key != null) throw crypto_error.invalid_key
+        if (bag.leaf != null && other.leaf != null) throw crypto_error.invalid_key
+        index = i
+    }
+    if (index == entries.size()) {
+        if (index >= pfx_entry_limit) throw crypto_error.invalid_length
+        entries.push_back(bag)
+        return
+    }
+    val other = entries[index]
+    val name = bag.name.empty() ? other.name : bag.name
+    val id = bag.id.size() == 0 ? other.id : bag.id
+    val key_bag = bag.key != null ? bag : other
+    val cert_bag = bag.leaf != null ? bag : other
+    entries[index] = pfx_entry(name, key_bag.key, cert_bag.leaf, id, key_bag.cipher)
+}
+
+private fun read_contents(entries: mut vector<pfx_entry>, data: span<view byte>, password: secret_bytes, encrypted: bool) {
+    var bags = try pfx_sequence(data)
+    while (!bags.done()) try add_bag(entries, try read_bag(bags, password, encrypted))
+}
+
+fun validate_entry(entry: pfx_entry) {
+    if (entry.key == null) {
+        if (entry.leaf == null) throw crypto_error.invalid_key
+        discard try certificate.from_der(entry.leaf!!)
+        return
+    }
+    val spki = try key_format.public_key_info_from_pkcs8(entry.key!!)
+    if (entry.cipher == aead_algorithm.chacha20_poly1305) {
+        val algorithm = try key_format.private_algorithm(entry.key!!)
+        if (algorithm != key_algorithm.ml_kem_512 && algorithm != key_algorithm.ml_kem_768 && algorithm != key_algorithm.ml_kem_1024) throw crypto_error.invalid_key
+    }
+    if (entry.leaf != null) {
+        val cert = try certificate.from_der(entry.leaf!!)
+        if (!spki.fixed_time_equals(cert.export_public_key_info())) throw crypto_error.invalid_key
+    }
+}
+
+fun read_pfx(data: span<view byte>, password: secret_bytes): vector<pfx_entry> {
+    if (password.was_cleared) throw crypto_error.invalid_key
+    val safe = try authenticated_safe(data, password)
+    var contents = try pfx_sequence(safe)
+    var entries = vector<pfx_entry>()
+    while (!contents.done()) {
+        var content = try pfx_reader(contents, 48)
+        val kind = try read_oid(content)
+        if (wire_equal(kind, span<view byte>(data_oid))) {
+            try read_contents(entries, try read_octets(content), password, false)
+        } else if (wire_equal(kind, span<view byte>(encrypted_data_oid))) {
+            val decrypted = try decrypt_safe(content, password)
+            try read_contents(entries, decrypted.bytes, password, true)
+        } else throw crypto_error.invalid_key
+    }
+    for (var i: usize = 0; i < entries.size(); i += 1) {
+        val entry = entries[i]
+        try validate_entry(entry)
+        if (!entry.name.empty()) continue
+        val name = entry.id.size() != 0 ? entry.id.to_hex() : "entry-" + decimal(i as int64 + 1)
+        for (other in entries) {
+            if (other.name == name) throw crypto_error.invalid_key
+        }
+        entries[i] = pfx_entry(name, entry.key, entry.leaf, entry.id, entry.cipher)
+    }
+    return entries
+}
+
+private fun oid_encoding<T>(value: view T): byte[] {
+    val bytes = span<view byte>(value)
+    val result = byte[](der_encoding.size(bytes.length))
+    var writer = wire_writer(result.writable, 0, true)
+    der_encoding.write(writer, 6, bytes)
+    if (!writer.ok || writer.pos != result.size()) throw crypto_error.invalid_length
+    return result
+}
+
+private fun encoded_number(value: uint32): byte[] {
+    val bytes: byte[4] = {(value >> 24) as byte, (value >> 16) as byte, (value >> 8) as byte, value as byte}
+    val magnitude = span<view byte>(bytes)
+    val result = byte[](der_encoding.integer_size(magnitude))
+    var writer = wire_writer(result.writable, 0, true)
+    der_encoding.integer(writer, magnitude)
+    if (!writer.ok || writer.pos != result.size()) throw crypto_error.invalid_length
+    return result
+}
+
+private fun encoded_list(tag: usize, parts: vector<byte[]>): byte[] {
+    var size: usize = 0
+    for (part in parts) {
+        if (part.size() > pfx_size_limit - size) throw crypto_error.invalid_length
+        size += part.size()
+    }
+    val result = byte[](der_encoding.size(size))
+    var writer = wire_writer(result.writable, 0, true)
+    der_encoding.header(writer, tag, size)
+    for (part in parts) writer.bytes(part.bytes)
+    if (!writer.ok || writer.pos != result.size()) throw crypto_error.invalid_length
+    return result
+}
+
+private fun attributes(entry: pfx_entry, for_key: bool): byte[] {
+    val values = vector<byte[]>()
+    val name = encode_utf16(entry.name, big_endian: true)
+    values.push_back(sequence(oid_encoding(friendly_name_oid), tagged(49, tagged(30, name))))
+    if (entry.id.size() != 0) values.push_back(sequence(oid_encoding(local_key_id_oid), tagged(49, tagged(4, entry.id))))
+    if (for_key && entry.cipher == aead_algorithm.chacha20_poly1305) {
+        values.push_back(sequence(oid_encoding(hybrid_cipher_oid), tagged(49, encoded_number(2))))
+    }
+    // DER SET OF uses lexicographic order of the complete encodings.
+    for (var i: usize = 1; i < values.size(); i += 1) {
+        for (var j = i; j > 0; j -= 1) {
+            val a = values[j - 1].bytes
+            val b = values[j].bytes
+            val n = a.length < b.length ? a.length : b.length
+            if (unsafe compare_bytes(a.data, b.data, n) <= 0) break
+            values.swap_at(j - 1, j)
+        }
+    }
+    return encoded_list(49, values)
+}
+
+private fun data_content(data: byte[]): byte[] = sequence(oid_encoding(data_oid), tagged(160, tagged(4, data)))
+
+private fun encrypted_content(data: byte[], password: secret_bytes, iterations: uint32): byte[] {
+    val envelope = try pbes2.encrypt(secret_bytes.from_array(data), password, iterations)
+    // EncryptedPrivateKeyInfo and EncryptedContentInfo share their algorithm
+    // and ciphertext fields. The latter uses [0] IMPLICIT for the ciphertext.
+    var info = try pfx_sequence(envelope.bytes)
+    val algorithm = der_next(info)
+    val ciphertext = der_next(info)
+    if (algorithm.tag != 48 || ciphertext.tag != 4 || !info.done()) throw crypto_error.invalid_key
+    val fields = copy_of(info.data)
+    fields.writable[ciphertext.encoded.start] = 128
+    val encrypted = sequence(encoded_number(0), sequence(oid_encoding(data_oid), fields))
+    return sequence(oid_encoding(encrypted_data_oid), tagged(160, encrypted))
+}
+
+private fun mac_data(safe: byte[], password: secret_bytes, iterations: uint32): byte[] {
+    val salt = try random_number_generator.get_bytes(16)
+    val tag = try pfx_mac(safe.bytes, password, salt.bytes, iterations as usize, 32)
+    val algorithm = sequence(oid_encoding(sha256_oid), tagged(5, byte[](0)))
+    val info = sequence(algorithm, tagged(4, tag))
+    if (iterations == 1) return sequence(info, tagged(4, salt))
+    return sequence(info, tagged(4, salt), encoded_number(iterations))
+}
+
+fun write_pfx(entries: vector<pfx_entry>, password: secret_bytes, iterations: uint32): byte[] {
+    if (password.was_cleared) throw crypto_error.invalid_key
+    if (iterations == 0 || iterations > 10000000 || password.size() > 65535) throw crypto_error.invalid_length
+    if (!is_valid_utf8(password.bytes)) throw crypto_error.invalid_utf8
+    val keys = vector<byte[]>()
+    val certificates = vector<byte[]>()
+    var remaining = pfx_size_limit
+    for (entry in entries) {
+        if (entry.key != null) {
+            val encrypted = try pbes2.encrypt(entry.key!!, password, iterations)
+            val bag = sequence(oid_encoding(shrouded_key_oid), tagged(160, encrypted), attributes(entry, true))
+            if (bag.size() > remaining) throw crypto_error.invalid_length
+            remaining -= bag.size()
+            keys.push_back(bag)
+        }
+        if (entry.leaf != null) {
+            val value = sequence(oid_encoding(x509_oid), tagged(160, tagged(4, entry.leaf!!)))
+            val bag = sequence(oid_encoding(certificate_bag_oid), tagged(160, value), attributes(entry, false))
+            if (bag.size() > remaining) throw crypto_error.invalid_length
+            remaining -= bag.size()
+            certificates.push_back(bag)
+        }
+    }
+    val contents = vector<byte[]>()
+    if (certificates.size() != 0) contents.push_back(encrypted_content(encoded_list(48, certificates), password, iterations))
+    if (keys.size() != 0 || contents.size() == 0) contents.push_back(data_content(encoded_list(48, keys)))
+    val safe = encoded_list(48, contents)
+    val result = sequence(encoded_number(3), data_content(safe), mac_data(safe, password, iterations))
+    if (result.size() > pfx_size_limit) throw crypto_error.invalid_length
+    return result
+}
+#endif

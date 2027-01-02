@@ -1,0 +1,38 @@
+import std.cryptography.primitives.blake2
+import std.memory
+
+private fun update_in_parts<T>(state: mut T, dst: span<byte>, data: span<view byte>, step: usize) {
+    var offset: usize = 0
+    while (offset < data.length) {
+        var count = data.length - offset
+        if (count > step) count = step
+        state.update(data.subspan(offset, count))
+        offset += count
+        if (offset == count) state.digest(dst)
+    }
+    state.update(data.subspan(offset, 0))
+    state.digest(dst)
+    state.clear()
+}
+
+unsafe fun run_blake2(dst: byte*, length: usize, src: view byte*, n: usize, key: view byte*, nk: usize, step: usize, variant: int): int {
+    unsafe {
+        val out = span<byte>(dst, length)
+        val data = span<view byte>(src, n)
+        val k = span<view byte>(key, nk)
+        if (step == 0) {
+            if (variant == 0) return blake2b(out, data) as int
+            if (variant == 1) return blake2s(out, data) as int
+            if (variant == 2) return blake2b_keyed(out, k, data) as int
+            return blake2s_keyed(out, k, data) as int
+        }
+        if (variant == 0 || variant == 2) {
+            var state = variant == 0 ? blake2b_init(length) : blake2b_keyed_init(k, length)
+            update_in_parts(state, out, data, step)
+        } else {
+            var state = variant == 1 ? blake2s_init(length) : blake2s_keyed_init(k, length)
+            update_in_parts(state, out, data, step)
+        }
+        return 1
+    }
+}

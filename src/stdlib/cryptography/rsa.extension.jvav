@@ -1,0 +1,68 @@
+#if target.hosted
+namespace std.cryptography
+
+import std.memory.buffer
+import std.cryptography.primitives.rsa
+import std.cryptography.primitives.rsa_arithmetic
+import std.cryptography.primitives.rsa_private
+
+/** Checks modulus encoding, length and parity and the public exponent. Authenticate the key separately. */
+nodiscard fun rsa_public_key.is_valid(): bool = rsa_valid_public_key(this.modulus.bytes, this.exponent)
+
+private fun oaep_result(status: rsa_status, result: byte[]): byte[] {
+    if (status == rsa_status.invalid_length) throw crypto_error.invalid_length
+    if (status == rsa_status.random_failed) throw crypto_error.random_failed
+    if (status != rsa_status.success) throw crypto_error.invalid_key
+    return result
+}
+
+/**
+ * Encrypts a short message using OAEP with the same SHA-2 variant for MGF1.
+ * The plaintext limit in bytes is modulus.size() - 2 * hash.digest_size() - 2.
+ * Supply the same optional label for decryption. An oversized input throws invalid_length.
+ */
+nodiscard fun rsa_public_key.encrypt_oaep<T>(data: T, hash: rsa_hash = rsa_hash.sha256, label: byte[] = byte[](0)): byte[] {
+    if (!this.is_valid()) throw crypto_error.invalid_key
+    val message = as_byte_span(data)
+    val result = byte[](this.modulus.size())
+    val status = rsa_encrypt_oaep(result.writable, this.modulus.bytes, this.exponent, message, label.bytes, hash.digest_size())
+    return try oaep_result(status, result)
+}
+
+/** Copies the key for repeated verification or OAEP encryption. Throws invalid_key on malformed inputs. */
+nodiscard fun rsa_public_key.prepare(): prepared_rsa_public_key = try prepared_rsa_public_key(this)
+
+/** A reusable public key independent of the original modulus buffer. Use separate keys for signing and encryption. */
+class prepared_rsa_public_key {
+    private val context: rsa_public_context
+
+    prepared_rsa_public_key(key: rsa_public_key) {
+        var context = rsa_public_context()
+        if (!context.prepare(key.modulus.bytes, key.exponent)) throw crypto_error.invalid_key
+        this.context = context
+    }
+
+    /** Hashes the original message once. Defaults to PSS with SHA-256. */
+    nodiscard fun verify<T>(data: T, signature: view byte[], hash: rsa_hash = rsa_hash.sha256, padding: rsa_signature_padding = rsa_signature_padding.pss): bool =
+        this.verify_data(data, signature, hash, padding)
+
+    nodiscard fun verify_data<T>(data: T, signature: view byte[], hash: rsa_hash = rsa_hash.sha256, padding: rsa_signature_padding = rsa_signature_padding.pss): bool {
+        if (hash == rsa_hash.sha256) return this.verify_hash(sha256.hash_data(data), signature, padding)
+        if (hash == rsa_hash.sha384) return this.verify_hash(sha384.hash_data(data), signature, padding)
+        return this.verify_hash(sha512.hash_data(data), signature, padding)
+    }
+
+    /** Verifies an existing SHA-256, SHA-384 or SHA-512 digest. Invalid signatures return false. */
+    nodiscard fun verify_hash(digest: view byte[], signature: view byte[], padding: rsa_signature_padding = rsa_signature_padding.pss): bool {
+        if (padding == rsa_signature_padding.pss) return rsa_pss_verify_digest(signature.bytes, this.context, digest.bytes)
+        return rsa_pkcs1_verify_digest(signature.bytes, this.context, digest.bytes)
+    }
+
+    /** Uses a fresh random seed for every message. The receiving key needs the same hash and label. */
+    nodiscard fun encrypt_oaep<T>(data: T, hash: rsa_hash = rsa_hash.sha256, label: byte[] = byte[](0)): byte[] {
+        val result = byte[](this.context.size)
+        val status = rsa_encrypt_oaep(result.writable, this.context, as_byte_span(data), label.bytes, hash.digest_size())
+        return try oaep_result(status, result)
+    }
+}
+#endif

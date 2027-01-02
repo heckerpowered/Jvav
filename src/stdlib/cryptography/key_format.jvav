@@ -1,0 +1,342 @@
+#if target.hosted
+namespace std.cryptography
+
+import std.memory
+import std.memory.buffer
+
+private fun check_raw_public(algorithm: key_algorithm, data: view byte[]) {
+    var valid = false
+    if (algorithm == key_algorithm.ed25519) valid = ed25519.is_valid_public_key(data)
+    else if (algorithm == key_algorithm.x25519) valid = x25519.is_valid_public_key(data)
+    else if (algorithm == key_algorithm.sm2) valid = sm2.is_valid_public_key(data)
+    else if (algorithm == key_algorithm.p256 || algorithm == key_algorithm.p384 || algorithm == key_algorithm.p521) valid = ecdh.is_valid_public_key(data, try __key_curve(algorithm))
+    else if (algorithm == key_algorithm.rsa) {
+        discard try __read_rsa_public(data.bytes)
+        return
+    } else if (algorithm == key_algorithm.ml_kem_512 || algorithm == key_algorithm.ml_kem_768 || algorithm == key_algorithm.ml_kem_1024) {
+        valid = ml_kem.is_valid_public_key(data, try __key_ml_kem(algorithm))
+    } else {
+        val profile = __slh_profile(algorithm)
+        if (profile != null) valid = slh_dsa.is_valid_public_key(data, profile)
+        else valid = ml_dsa.is_valid_public_key(data, try __key_ml_dsa(algorithm))
+    }
+    if (!valid) throw crypto_error.invalid_key
+}
+
+private fun read_25519_public(data: view byte[], algorithm: key_algorithm): byte[] {
+    val key = try __read_spki(data)
+    if (key.algorithm != algorithm) throw crypto_error.invalid_key
+    val public_key = copy_of(key.payload)
+    try check_raw_public(algorithm, public_key)
+    return public_key
+}
+
+private fun check_key_pem(data: span<view byte>) {
+    if (data.length > 131072) throw crypto_error.invalid_length
+}
+
+private fun import_private_key<T>(data: secret_bytes, cipher: aead_algorithm): T where pkcs8_key<T> {
+    if constexpr (typeof(T) == typeof(ed25519)) return try key_format.ed25519_from_pkcs8(data)
+    else if constexpr (typeof(T) == typeof(x25519)) return try key_format.x25519_from_pkcs8(data)
+    else if constexpr (typeof(T) == typeof(ecdh)) return try key_format.ecdh_from_pkcs8(data)
+    else if constexpr (typeof(T) == typeof(ecdsa)) return try key_format.ecdsa_from_pkcs8(data)
+    else if constexpr (typeof(T) == typeof(sm2)) return try key_format.sm2_from_pkcs8(data)
+    else if constexpr (typeof(T) == typeof(rsa)) return try key_format.rsa_from_pkcs8(data)
+    else if constexpr (typeof(T) == typeof(ml_kem)) return try key_format.ml_kem_from_pkcs8(data)
+    else if constexpr (typeof(T) == typeof(ml_dsa)) return try key_format.ml_dsa_from_pkcs8(data)
+    else if constexpr (typeof(T) == typeof(slh_dsa)) return try key_format.slh_dsa_from_pkcs8(data)
+    else return try key_format.hybrid_from_pkcs8(data, cipher)
+}
+
+private fun decrypt_private_key<T>(data: view byte[], password: secret_bytes, cipher: aead_algorithm = aead_algorithm.aes_256_gcm): T {
+    if (data.size() > 67616) throw crypto_error.invalid_length
+    val plaintext = try pbes2.decrypt(data, password)
+    // Do not distinguish a padding failure from an invalid decrypted key.
+    try {
+        if constexpr (typeof(T) == typeof(secret_bytes)) {
+            discard key_format.public_key_info_from_pkcs8(plaintext)
+            return plaintext
+        } else return import_private_key<T>(plaintext, cipher)
+    } catch (crypto_error.invalid_length) { throw crypto_error.authentication_failed }
+    catch (crypto_error.invalid_key) { throw crypto_error.authentication_failed }
+}
+
+/**
+ * Import DER SubjectPublicKeyInfo and PKCS #8 or their single-block PEM forms.
+ * Typed imports check the algorithm, key material and any embedded public key.
+ * DER keys are limited to 64 KiB and PEM input to 128 KiB. Attributes are ignored
+ * after checking their framing. Private imports return independent key storage.
+ * Public-key import does not establish trust or permission to use the key.
+ */
+class key_format {
+    /** Validates unencrypted PKCS #8 DER. Returns null for malformed or incompatible keys. */
+    nodiscard static fun try_import<T>(data: secret_bytes): T? where pkcs8_key<T> {
+        try { return import_private_key<T>(data, aead_algorithm.aes_256_gcm) }
+        catch (crypto_error.invalid_length) { return null }
+        catch (crypto_error.invalid_key) { return null }
+    }
+
+    /** Validates encrypted PKCS #8 DER. A wrong password or rejected encoding returns null. */
+    nodiscard static fun try_import<T>(data: view byte[], password: secret_bytes): T? where pkcs8_key<T> {
+        try { return decrypt_private_key<T>(data, password) }
+        catch (crypto_error.invalid_length) { return null }
+        catch (crypto_error.invalid_key) { return null }
+        catch (crypto_error.authentication_failed) { return null }
+    }
+
+    /** Imports a DER SubjectPublicKeyInfo as a verifier or encryption key. Does not establish trust. */
+    nodiscard static fun try_import<T>(data: view byte[]): T? where public_key_object<T> {
+        try {
+            if constexpr (typeof(T) == typeof(ed25519_verifier)) return ed25519_verifier.from_bytes(ed25519_from_spki(data))
+            else if constexpr (typeof(T) == typeof(ecdsa_public_key)) return ecdsa_from_spki(data)
+            else if constexpr (typeof(T) == typeof(sm2_public_key)) return sm2_from_spki(data)
+            else if constexpr (typeof(T) == typeof(rsa_public_key)) return rsa_from_spki(data)
+            else if constexpr (typeof(T) == typeof(ml_kem_public_key)) return ml_kem_from_spki(data)
+            else if constexpr (typeof(T) == typeof(ml_dsa_verifier)) return ml_dsa_verifier.from_bytes(ml_dsa_from_spki(data))
+            else if constexpr (typeof(T) == typeof(slh_dsa_verifier)) return slh_dsa_from_spki(data)
+            else return hybrid_from_spki(data)
+        } catch (crypto_error.invalid_length) { return null }
+        catch (crypto_error.invalid_key) { return null }
+    }
+
+    /** Imports a validated SPKI with exactly the requested algorithm, returning its raw public bytes. */
+    nodiscard static fun try_import(algorithm: key_algorithm, data: view byte[]): byte[]? {
+        try {
+            val key = __read_spki(data)
+            if (key.algorithm != algorithm) return null
+            val raw = copy_of(key.payload)
+            check_raw_public(algorithm, raw)
+            return raw
+        } catch (crypto_error.invalid_length) { return null }
+        catch (crypto_error.invalid_key) { return null }
+    }
+
+    /** Reads the algorithm of a well-framed SubjectPublicKeyInfo without validating the key material. */
+    nodiscard static fun public_algorithm(data: view byte[]): key_algorithm = (try __read_spki(data)).algorithm
+
+    /** Reads the algorithm of an unencrypted PKCS #8 envelope without deriving a public key. */
+    nodiscard static fun private_algorithm(data: secret_bytes): key_algorithm = (try __read_pkcs8(data)).algorithm
+
+    /** Validates and copies the raw public key. For RSA the raw form is a DER RSAPublicKey. */
+    nodiscard static fun import_raw_public_key(algorithm: key_algorithm, data: view byte[]): byte[] {
+        try check_raw_public(algorithm, data)
+        return copy_of(data.bytes)
+    }
+
+    /** Validates the exact parameter set and wraps a raw public key as SubjectPublicKeyInfo. */
+    nodiscard static fun export_spki(algorithm: key_algorithm, public_key: view byte[]): byte[] {
+        try check_raw_public(algorithm, public_key)
+        return try __write_spki(algorithm, public_key.bytes)
+    }
+
+    /** Validates the private key and derives the corresponding DER SubjectPublicKeyInfo. */
+    nodiscard static fun public_key_info_from_pkcs8(data: secret_bytes): byte[] {
+        val algorithm = try private_algorithm(data)
+        if (algorithm == key_algorithm.ed25519) return try (try ed25519_from_pkcs8(data)).export_spki()
+        if (algorithm == key_algorithm.x25519) return try (try x25519_from_pkcs8(data)).export_spki()
+        if (algorithm == key_algorithm.sm2) return try (try sm2_from_pkcs8(data)).export_spki()
+        if (algorithm == key_algorithm.rsa) return try (try rsa_from_pkcs8(data)).export_spki()
+        if (algorithm == key_algorithm.p256 || algorithm == key_algorithm.p384 || algorithm == key_algorithm.p521) return try (try ecdh_from_pkcs8(data)).export_spki()
+        if (algorithm == key_algorithm.ml_kem_512 || algorithm == key_algorithm.ml_kem_768 || algorithm == key_algorithm.ml_kem_1024) return try (try ml_kem_from_pkcs8(data)).export_spki()
+        if (__slh_profile(algorithm) != null) return try (try slh_dsa_from_pkcs8(data)).export_spki()
+        return try (try ml_dsa_from_pkcs8(data)).export_spki()
+    }
+
+    /** Protects validated PKCS #8 with PBES2. AES-CBC does not authenticate the file. */
+    nodiscard static fun encrypt_pkcs8(data: secret_bytes, password: secret_bytes, iterations: uint32 = 600000): byte[] {
+        discard try public_key_info_from_pkcs8(data)
+        return try pbes2.encrypt(data, password, iterations)
+    }
+
+    /** Decrypts and validates a supported private key. Incorrect passwords or invalid plaintext throw authentication_failed. */
+    nodiscard static fun decrypt_pkcs8(data: view byte[], password: secret_bytes): secret_bytes = try decrypt_private_key<secret_bytes>(data, password)
+
+    /** Removes the PUBLIC KEY boundaries and Base64 encoding. Typed import checks the contents. */
+    nodiscard static fun public_from_pem<T>(data: T): byte[] {
+        try check_key_pem(as_byte_span(data))
+        return try pem_encoding.decode("PUBLIC KEY", data)
+    }
+
+    /** Removes PRIVATE KEY boundaries and Base64 into wipe-on-release storage. */
+    nodiscard static fun private_from_pem<T>(data: T): secret_bytes {
+        try check_key_pem(as_byte_span(data))
+        return try pem_encoding.decode_secret("PRIVATE KEY", data)
+    }
+
+    /** Removes ENCRYPTED PRIVATE KEY boundaries and Base64 without decrypting the contents. */
+    nodiscard static fun encrypted_private_from_pem<T>(data: T): byte[] {
+        try check_key_pem(as_byte_span(data))
+        return try pem_encoding.decode("ENCRYPTED PRIVATE KEY", data)
+    }
+
+    /** Standalone DER RSAPublicKey and two-prime RSAPrivateKey. */
+    nodiscard static fun rsa_public_from_pkcs1(data: view byte[]): rsa_public_key = try __read_rsa_public(data.bytes)
+    nodiscard static fun rsa_from_pkcs1(data: secret_bytes): rsa = try __read_rsa_private(data.bytes)
+
+    /** Standalone DER ECPrivateKey. Requires a supported named curve. */
+    nodiscard static fun ecdh_from_sec1(data: secret_bytes): ecdh = try __ecdh_from_sec1(try __read_sec1(data.bytes))
+    nodiscard static fun ecdsa_from_sec1(data: secret_bytes): ecdsa = try __ecdsa_from_sec1(try __read_sec1(data.bytes))
+    nodiscard static fun sm2_from_sec1(data: secret_bytes): sm2 = try __sm2_from_sec1(try __read_sec1(data.bytes))
+
+    nodiscard static fun ed25519_from_spki(data: view byte[]): byte[] = try read_25519_public(data, key_algorithm.ed25519)
+    nodiscard static fun x25519_from_spki(data: view byte[]): byte[] = try read_25519_public(data, key_algorithm.x25519)
+
+    nodiscard static fun ecdh_from_spki(data: view byte[]): byte[] {
+        val key = try __read_spki(data)
+        val point = copy_of(key.payload)
+        if (!ecdh.is_valid_public_key(point, try __key_curve(key.algorithm))) throw crypto_error.invalid_key
+        return point
+    }
+
+    nodiscard static fun ecdsa_from_spki(data: view byte[]): ecdsa_public_key {
+        val key = try __read_spki(data)
+        return try ecdsa_public_key.from_point(copy_of(key.payload), try __key_curve(key.algorithm))
+    }
+
+    nodiscard static fun sm2_from_spki(data: view byte[]): sm2_public_key {
+        val key = try __read_spki(data)
+        if (key.algorithm != key_algorithm.sm2) throw crypto_error.invalid_key
+        return try sm2_public_key.from_point(copy_of(key.payload))
+    }
+
+    nodiscard static fun rsa_from_spki(data: view byte[]): rsa_public_key {
+        val key = try __read_spki(data)
+        if (key.algorithm != key_algorithm.rsa) throw crypto_error.invalid_key
+        return try __read_rsa_public(key.payload)
+    }
+
+    /** Returns a verifier bound to the pure SLH-DSA profile encoded in SubjectPublicKeyInfo. */
+    nodiscard static fun slh_dsa_from_spki(data: view byte[]): slh_dsa_verifier {
+        val key = try __read_spki(data)
+        val profile = __slh_profile(key.algorithm)
+        if (profile == null) throw crypto_error.invalid_key
+        return try slh_dsa_verifier.from_bytes(copy_of(key.payload), profile)
+    }
+
+    nodiscard static fun ml_dsa_from_spki(data: view byte[]): byte[] {
+        val key = try __read_spki(data)
+        val public_key = copy_of(key.payload)
+        if (!ml_dsa.is_valid_public_key(public_key, try __key_ml_dsa(key.algorithm))) throw crypto_error.invalid_key
+        return public_key
+    }
+
+    nodiscard static fun ml_kem_from_spki(data: view byte[]): ml_kem_public_key {
+        val key = try __read_spki(data)
+        return try ml_kem_public_key.from_bytes(copy_of(key.payload), try __key_ml_kem(key.algorithm))
+    }
+
+    /** The DER identifies the ML-KEM parameter set. Agree on the hybrid cipher separately. */
+    nodiscard static fun hybrid_from_spki(data: view byte[], cipher: aead_algorithm = aead_algorithm.aes_256_gcm): hybrid_public_key {
+        val key = try __read_spki(data)
+        return try hybrid_public_key.from_bytes(copy_of(key.payload), try __key_ml_kem(key.algorithm), cipher)
+    }
+
+    nodiscard static fun ed25519_from_pkcs8(data: secret_bytes): ed25519 {
+        val key = try __read_pkcs8(data)
+        val pair = ed25519(try __read_25519_private(key, key_algorithm.ed25519))
+        if (key.public_key.length != 0) try __require_public_match(key.public_key, try pair.public_key())
+        return pair
+    }
+
+    nodiscard static fun x25519_from_pkcs8(data: secret_bytes): x25519 {
+        val key = try __read_pkcs8(data)
+        val pair = x25519(try __read_25519_private(key, key_algorithm.x25519))
+        if (key.public_key.length != 0) try __require_public_match(key.public_key, try pair.public_key())
+        return pair
+    }
+
+    nodiscard static fun ecdh_from_pkcs8(data: secret_bytes): ecdh {
+        val key = try __read_pkcs8(data)
+        val pair = try __ecdh_from_sec1(try __read_sec1(key.payload, key.algorithm))
+        try __require_public_match(key.public_key, pair.public_key)
+        return pair
+    }
+
+    nodiscard static fun ecdsa_from_pkcs8(data: secret_bytes): ecdsa {
+        val key = try __read_pkcs8(data)
+        val pair = try __ecdsa_from_sec1(try __read_sec1(key.payload, key.algorithm))
+        try __require_public_match(key.public_key, pair.public_key.point)
+        return pair
+    }
+
+    nodiscard static fun sm2_from_pkcs8(data: secret_bytes): sm2 {
+        val key = try __read_pkcs8(data)
+        if (key.algorithm != key_algorithm.sm2) throw crypto_error.invalid_key
+        val pair = try __sm2_from_sec1(try __read_sec1(key.payload, key.algorithm))
+        try __require_public_match(key.public_key, pair.public_key.point)
+        return pair
+    }
+
+    nodiscard static fun rsa_from_pkcs8(data: secret_bytes): rsa {
+        val key = try __read_pkcs8(data)
+        if (key.algorithm != key_algorithm.rsa) throw crypto_error.invalid_key
+        val pair = try __read_rsa_private(key.payload)
+        if (key.public_key.length != 0) try __require_public_match(key.public_key, try pair.export_raw_public_key())
+        return pair
+    }
+
+    nodiscard static fun ml_kem_from_pkcs8(data: secret_bytes): ml_kem = try __read_ml_kem(try __read_pkcs8(data))
+    /** Recomputes the root and checks the optional OneAsymmetricKey public field. */
+    nodiscard static fun slh_dsa_from_pkcs8(data: secret_bytes): slh_dsa {
+        val key = try __read_pkcs8(data)
+        val profile = __slh_profile(key.algorithm)
+        if (profile == null) throw crypto_error.invalid_key
+        val pair = try slh_dsa.from_private_key(secret_bytes.copy_from(key.payload), profile)
+        try __require_public_match(key.public_key, pair.public_key)
+        return pair
+    }
+
+    nodiscard static fun ml_dsa_from_pkcs8(data: secret_bytes): ml_dsa = try __read_ml_dsa(try __read_pkcs8(data))
+
+    /** Imports the standardized ML-KEM key and binds the application-selected hybrid cipher. */
+    nodiscard static fun hybrid_from_pkcs8(data: secret_bytes, cipher: aead_algorithm = aead_algorithm.aes_256_gcm): hybrid_encryption {
+        val key = try ml_kem_from_pkcs8(data)
+        val pub = try hybrid_public_key.from_bytes(key.public_key.encoded, key.public_key.algorithm, cipher)
+        return hybrid_encryption(pub, key.private_key)
+    }
+
+    nodiscard static fun ed25519_from_spki_pem<T>(data: T): byte[] = try ed25519_from_spki(try public_from_pem(data))
+    nodiscard static fun x25519_from_spki_pem<T>(data: T): byte[] = try x25519_from_spki(try public_from_pem(data))
+    nodiscard static fun ecdh_from_spki_pem<T>(data: T): byte[] = try ecdh_from_spki(try public_from_pem(data))
+    nodiscard static fun ecdsa_from_spki_pem<T>(data: T): ecdsa_public_key = try ecdsa_from_spki(try public_from_pem(data))
+    nodiscard static fun sm2_from_spki_pem<T>(data: T): sm2_public_key = try sm2_from_spki(try public_from_pem(data))
+    nodiscard static fun rsa_from_spki_pem<T>(data: T): rsa_public_key = try rsa_from_spki(try public_from_pem(data))
+    nodiscard static fun ml_kem_from_spki_pem<T>(data: T): ml_kem_public_key = try ml_kem_from_spki(try public_from_pem(data))
+    nodiscard static fun ml_dsa_from_spki_pem<T>(data: T): byte[] = try ml_dsa_from_spki(try public_from_pem(data))
+    nodiscard static fun slh_dsa_from_spki_pem<T>(data: T): slh_dsa_verifier = try slh_dsa_from_spki(try public_from_pem(data))
+    nodiscard static fun hybrid_from_spki_pem<T>(data: T, cipher: aead_algorithm = aead_algorithm.aes_256_gcm): hybrid_public_key = try hybrid_from_spki(try public_from_pem(data), cipher)
+
+    nodiscard static fun ed25519_from_pkcs8_pem<T>(data: T): ed25519 = try ed25519_from_pkcs8(try private_from_pem(data))
+    nodiscard static fun x25519_from_pkcs8_pem<T>(data: T): x25519 = try x25519_from_pkcs8(try private_from_pem(data))
+    nodiscard static fun ecdh_from_pkcs8_pem<T>(data: T): ecdh = try ecdh_from_pkcs8(try private_from_pem(data))
+    nodiscard static fun ecdsa_from_pkcs8_pem<T>(data: T): ecdsa = try ecdsa_from_pkcs8(try private_from_pem(data))
+    nodiscard static fun sm2_from_pkcs8_pem<T>(data: T): sm2 = try sm2_from_pkcs8(try private_from_pem(data))
+    nodiscard static fun rsa_from_pkcs8_pem<T>(data: T): rsa = try rsa_from_pkcs8(try private_from_pem(data))
+    nodiscard static fun ml_kem_from_pkcs8_pem<T>(data: T): ml_kem = try ml_kem_from_pkcs8(try private_from_pem(data))
+    nodiscard static fun ml_dsa_from_pkcs8_pem<T>(data: T): ml_dsa = try ml_dsa_from_pkcs8(try private_from_pem(data))
+    nodiscard static fun slh_dsa_from_pkcs8_pem<T>(data: T): slh_dsa = try slh_dsa_from_pkcs8(try private_from_pem(data))
+    nodiscard static fun hybrid_from_pkcs8_pem<T>(data: T, cipher: aead_algorithm = aead_algorithm.aes_256_gcm): hybrid_encryption = try hybrid_from_pkcs8(try private_from_pem(data), cipher)
+
+    nodiscard static fun ed25519_from_encrypted_pkcs8(data: view byte[], password: secret_bytes): ed25519 = try decrypt_private_key<ed25519>(data, password)
+    nodiscard static fun x25519_from_encrypted_pkcs8(data: view byte[], password: secret_bytes): x25519 = try decrypt_private_key<x25519>(data, password)
+    nodiscard static fun ecdh_from_encrypted_pkcs8(data: view byte[], password: secret_bytes): ecdh = try decrypt_private_key<ecdh>(data, password)
+    nodiscard static fun ecdsa_from_encrypted_pkcs8(data: view byte[], password: secret_bytes): ecdsa = try decrypt_private_key<ecdsa>(data, password)
+    nodiscard static fun sm2_from_encrypted_pkcs8(data: view byte[], password: secret_bytes): sm2 = try decrypt_private_key<sm2>(data, password)
+    nodiscard static fun rsa_from_encrypted_pkcs8(data: view byte[], password: secret_bytes): rsa = try decrypt_private_key<rsa>(data, password)
+    nodiscard static fun ml_kem_from_encrypted_pkcs8(data: view byte[], password: secret_bytes): ml_kem = try decrypt_private_key<ml_kem>(data, password)
+    nodiscard static fun ml_dsa_from_encrypted_pkcs8(data: view byte[], password: secret_bytes): ml_dsa = try decrypt_private_key<ml_dsa>(data, password)
+    nodiscard static fun slh_dsa_from_encrypted_pkcs8(data: view byte[], password: secret_bytes): slh_dsa = try decrypt_private_key<slh_dsa>(data, password)
+    nodiscard static fun hybrid_from_encrypted_pkcs8(data: view byte[], password: secret_bytes, cipher: aead_algorithm = aead_algorithm.aes_256_gcm): hybrid_encryption = try decrypt_private_key<hybrid_encryption>(data, password, cipher)
+
+    nodiscard static fun ed25519_from_encrypted_pkcs8_pem<T>(data: T, password: secret_bytes): ed25519 = try ed25519_from_encrypted_pkcs8(try encrypted_private_from_pem(data), password)
+    nodiscard static fun x25519_from_encrypted_pkcs8_pem<T>(data: T, password: secret_bytes): x25519 = try x25519_from_encrypted_pkcs8(try encrypted_private_from_pem(data), password)
+    nodiscard static fun ecdh_from_encrypted_pkcs8_pem<T>(data: T, password: secret_bytes): ecdh = try ecdh_from_encrypted_pkcs8(try encrypted_private_from_pem(data), password)
+    nodiscard static fun ecdsa_from_encrypted_pkcs8_pem<T>(data: T, password: secret_bytes): ecdsa = try ecdsa_from_encrypted_pkcs8(try encrypted_private_from_pem(data), password)
+    nodiscard static fun sm2_from_encrypted_pkcs8_pem<T>(data: T, password: secret_bytes): sm2 = try sm2_from_encrypted_pkcs8(try encrypted_private_from_pem(data), password)
+    nodiscard static fun rsa_from_encrypted_pkcs8_pem<T>(data: T, password: secret_bytes): rsa = try rsa_from_encrypted_pkcs8(try encrypted_private_from_pem(data), password)
+    nodiscard static fun ml_kem_from_encrypted_pkcs8_pem<T>(data: T, password: secret_bytes): ml_kem = try ml_kem_from_encrypted_pkcs8(try encrypted_private_from_pem(data), password)
+    nodiscard static fun ml_dsa_from_encrypted_pkcs8_pem<T>(data: T, password: secret_bytes): ml_dsa = try ml_dsa_from_encrypted_pkcs8(try encrypted_private_from_pem(data), password)
+    nodiscard static fun slh_dsa_from_encrypted_pkcs8_pem<T>(data: T, password: secret_bytes): slh_dsa = try slh_dsa_from_encrypted_pkcs8(try encrypted_private_from_pem(data), password)
+    nodiscard static fun hybrid_from_encrypted_pkcs8_pem<T>(data: T, password: secret_bytes, cipher: aead_algorithm = aead_algorithm.aes_256_gcm): hybrid_encryption = try hybrid_from_encrypted_pkcs8(try encrypted_private_from_pem(data), password, cipher)
+}
+#endif

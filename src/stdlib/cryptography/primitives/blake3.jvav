@@ -1,0 +1,297 @@
+[primitive]
+namespace std.cryptography.primitives.blake3
+
+import std.cryptography.primitives
+import std.cryptography.primitives.blake2
+import std.memory
+import std.runtime
+
+// BLAKE3 specification §2. Domain separation applies to every node in the tree.
+private val chunk_start: uint32 = 1
+private val chunk_end: uint32 = 2
+private val parent: uint32 = 4
+private val root: uint32 = 8
+private val keyed_hash: uint32 = 16
+private val derive_key_context: uint32 = 32
+private val derive_key_material: uint32 = 64
+
+private fun clear_words(words: span<uint32>) {
+    for (var i: usize = 0; i < words.length; i += 1) {
+        unsafe {
+            val word = &words[i] as volatile uint32*
+            *word = 0
+        }
+    }
+}
+
+private inline fun load_word(bytes: span<view byte>, i: usize): uint32 =
+    bytes[i] as uint32 | (bytes[i + 1] as uint32 << 8) | (bytes[i + 2] as uint32 << 16) | (bytes[i + 3] as uint32 << 24)
+
+// A chaining value uses eight words. A root output block uses all sixteen.
+// The destination can replace h after its last use.
+private fun compress(dst: span<uint32>, h: view uint32[8], m: view uint32[16], counter: uint64, length: uint32, flags: uint32) {
+    var v: uint32[16] = {
+        h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7],
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        counter as uint32, (counter >> 32) as uint32, length, flags
+    }
+    // Powers of the BLAKE3 message permutation, starting with the identity.
+    blake2_round<uint32>(v, m, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15})
+    blake2_round<uint32>(v, m, {2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8})
+    blake2_round<uint32>(v, m, {3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1})
+    blake2_round<uint32>(v, m, {10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6})
+    blake2_round<uint32>(v, m, {12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4})
+    blake2_round<uint32>(v, m, {9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7})
+    blake2_round<uint32>(v, m, {11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13})
+    if (dst.length == 16) {
+        for (var i: usize = 0; i < 8; i += 1) dst[i + 8] = v[i + 8] ^ h[i]
+    }
+    for (var i: usize = 0; i < 8; i += 1) dst[i] = v[i] ^ v[i + 8]
+}
+
+/**
+ * Seekable XOF snapshot of a BLAKE3 transcript. The root compression input is retained so
+ * each output block can be generated independently. Keep keyed snapshots private.
+ */
+struct blake3_output {
+    private var h: uint32[8] = {}
+    private var block: uint32[16] = {}
+    private var length: uint32
+    private var flags: uint32
+    private var offset: uint64 = 0
+
+    friend(blake3_state) private blake3_output(cv: view uint32[8], tail: span<view byte>, flags: uint32) {
+        this.flags = flags
+        this.length = tail.length as uint32
+        for (var i: usize = 0; i < 8; i += 1) this.h[i] = cv[i]
+        val words = span<uint32>(this.block)
+        for (var i: usize = 0; i < tail.length; i += 1) words[i >> 2] |= tail[i] as uint32 << (8 * (i & 3))
+    }
+
+    // Replace this right subtree by its parent, retaining the last compression for the root.
+    friend(blake3_state) private mut fun merge(left: span<view uint32>, key: view uint32[8], counter: uint64, mode: uint32) {
+        compress(span<uint32>(this.h), this.h, this.block, counter, this.length, this.flags)
+        for (var i: usize = 0; i < 8; i += 1) {
+            this.block[i] = left[i]
+            this.block[i + 8] = this.h[i]
+            this.h[i] = key[i]
+        }
+        this.length = 64
+        this.flags = mode | parent
+    }
+
+    /** Gets the zero-based byte offset of the next read. */
+    view fun position(): uint64 = this.offset
+
+    /** Moves to an absolute byte offset without generating intervening blocks. */
+    mut fun seek(offset: uint64) { this.offset = offset }
+
+    /** Fills dst and advances the cursor. A read crossing the 2^64 − 1 byte limit traps before writing. */
+    mut fun read(dst: span<byte>) {
+        val end = this.offset + dst.length as uint64
+        if (end < this.offset || this.flags == 0) fastfail()
+        var output: uint32[16] = {}
+        val words = span<uint32>(output)
+        var written: usize = 0
+        while (written < dst.length) {
+            compress(words, this.h, this.block, this.offset >> 6, this.length, this.flags | root)
+            val start = (this.offset & 63) as usize
+            var count = 64 - start
+            if (count > dst.length - written) count = dst.length - written
+            for (var i: usize = 0; i < count; i += 1) {
+                val j = start + i
+                dst[written + i] = (words[j >> 2] >> (8 * (j & 3))) as byte
+            }
+            written += count
+            this.offset += count as uint64
+        }
+        clear_words(words)
+    }
+
+    /** Wipes the root compression input. Discard this cursor after clearing it. */
+    mut fun clear() {
+        clear_words(span<uint32>(this.h))
+        clear_words(span<uint32>(this.block))
+        this.offset = 0
+        this.length = 0
+        this.flags = 0
+    }
+}
+
+/**
+ * Incremental BLAKE3 tree. Initialize with blake3_init, blake3_keyed_init or blake3_derive_key_init.
+ * Copies continue independently. Clear every copy when its key and message are no longer needed.
+ */
+struct blake3_state {
+    private var key: uint32[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19}
+    private var h: uint32[8] = {}
+    private var block: byte[64] = {}
+    // One chaining value per tree level. A 64-bit byte count covers at most 2^54 chunks.
+    private var stack: uint32[432] = {}
+    private var length: uint64 = 0
+    private val mode: uint32
+
+    friend(blake3_init, blake3_keyed_init, blake3_derive_key_init) private blake3_state(mode: uint32, key: span<view byte>) {
+        this.mode = mode
+        if (!key.empty()) {
+            for (var i: usize = 0; i < 8; i += 1) this.key[i] = load_word(key, 4 * i)
+        }
+        for (var i: usize = 0; i < 8; i += 1) this.h[i] = this.key[i]
+    }
+
+    private view fun buffered(): usize = this.length == 0 ? 0 : ((this.length - 1) & 63) as usize + 1
+
+    // A set bit of the completed chunk count means that level holds a left sibling.
+    // Adding a chunk merges siblings just as incrementing an integer carries through ones.
+    private mut fun push_chunk(index: uint64, words: mut uint32[16]) {
+        val stack = span<uint32>(this.stack)
+        var level: usize = 0
+        var count = index
+        while ((count & 1) != 0) {
+            for (var i: usize = 0; i < 8; i += 1) {
+                words[i] = stack[level + i]
+                words[i + 8] = this.h[i]
+            }
+            compress(span<uint32>(this.h), this.key, words, 0, 64, this.mode | parent)
+            count >>= 1
+            level += 8
+        }
+        for (var i: usize = 0; i < 8; i += 1) {
+            stack[level + i] = this.h[i]
+            this.h[i] = this.key[i]
+        }
+    }
+
+    /** Appends bytes in order. A total message length reaching 2^64 bytes traps before the update. */
+    mut fun update(data: span<view byte>) {
+        if (data.length as uint64 + this.length < this.length) fastfail()
+        val buffered = span<byte>(this.block)
+        var used = this.buffered()
+        var offset: usize = 0
+        // A complete last block must wait for more input or the final CHUNK_END and ROOT flags.
+        if (data.length > 64 - used) {
+            var words: uint32[16] = {}
+            while (data.length - offset > 64 - used) {
+                var block = span<view byte>(this.block)
+                if (used != 0) {
+                    for (var i: usize = 0; i < 64 - used; i += 1) buffered[used + i] = data[offset + i]
+                } else block = data.subspan(offset, 64)
+                for (var i: usize = 0; i < 16; i += 1) words[i] = load_word(block, 4 * i)
+                offset += 64 - used
+                this.length += (64 - used) as uint64
+                used = 0
+                val chunk = (this.length - 1) >> 10
+                var flags = this.mode
+                if ((this.length & 1023) == 64) flags |= chunk_start
+                if ((this.length & 1023) == 0) flags |= chunk_end
+                compress(span<uint32>(this.h), this.h, words, chunk, 64, flags)
+                if ((flags & chunk_end) != 0) this.push_chunk(chunk, words)
+            }
+            clear_words(span<uint32>(words))
+        }
+        for (var i: usize = 0; i < data.length - offset; i += 1) buffered[used + i] = data[offset + i]
+        this.length += (data.length - offset) as uint64
+    }
+
+    /** Captures a new cursor at byte zero. Existing readers keep their snapshots across updates and resets. */
+    view fun reader(): blake3_output {
+        val used = this.buffered()
+        val before = this.length - used as uint64
+        var flags = this.mode | chunk_end
+        if ((before & 1023) == 0) flags |= chunk_start
+        var result = blake3_output(this.h, span<view byte>(this.block).subspan(0, used), flags)
+        val stack = span<view uint32>(this.stack)
+        var count = before >> 10
+        var counter = count
+        var level: usize = 0
+        while (count != 0) {
+            if ((count & 1) != 0) {
+                result.merge(stack.subspan(level, 8), this.key, counter, this.mode)
+                counter = 0
+            }
+            count >>= 1
+            level += 8
+        }
+        return result
+    }
+
+    /** Writes the first dst.length output bytes without consuming the transcript. */
+    view fun digest(dst: span<byte>) {
+        var snapshot = this.reader()
+        snapshot.read(dst)
+        snapshot.clear()
+    }
+
+    /** Wipes the current message and starts an empty transcript with the same mode and key. */
+    mut fun reset() {
+        this.clear_message()
+        for (var i: usize = 0; i < 8; i += 1) this.h[i] = this.key[i]
+    }
+
+    private mut fun clear_message() {
+        // Wipe every level ever written, including stale children of merged subtrees.
+        var count = this.length >> 10
+        var words: usize = 0
+        while (count != 0) {
+            words += 8
+            count >>= 1
+        }
+        clear_words(span<uint32>(this.stack).subspan(0, words))
+        clear_words(span<uint32>(this.h))
+        secure_zero(span<byte>(this.block))
+        this.length = 0
+    }
+
+    /** Wipes the message and key. Discard the cleared state. */
+    mut fun clear() {
+        this.clear_message()
+        clear_words(span<uint32>(this.key))
+    }
+}
+
+/** Starts a BLAKE3 hash. */
+fun blake3_init(): blake3_state = blake3_state(0, span<view byte>(null, 0))
+
+/** Starts a BLAKE3 MAC. A key length other than 32 bytes traps. */
+fun blake3_keyed_init(key: span<view byte>): blake3_state {
+    if (key.length != 32) fastfail()
+    return blake3_state(keyed_hash, key)
+}
+
+/** Starts BLAKE3 key derivation. Use a unique public context for each purpose, then update with high-entropy key material. */
+fun blake3_derive_key_init(context: span<view byte>): blake3_state {
+    var hash = blake3_state(derive_key_context, span<view byte>(null, 0))
+    hash.update(context)
+    var key: byte[32] = {}
+    hash.digest(span<byte>(key))
+    hash.clear()
+    val state = blake3_state(derive_key_material, span<view byte>(key))
+    secure_zero(span<byte>(key))
+    return state
+}
+
+/** Writes dst.length output bytes of BLAKE3. Use 32 bytes for the default digest. */
+fun blake3(dst: span<byte>, data: span<view byte>) {
+    var state = blake3_init()
+    state.update(data)
+    state.digest(dst)
+    state.clear()
+}
+
+/** Writes dst.length bytes of keyed BLAKE3. An invalid key length returns false without writing. */
+nodiscard fun blake3_keyed(dst: span<byte>, key: span<view byte>, data: span<view byte>): bool {
+    if (key.length != 32) return false
+    var state = blake3_keyed_init(key)
+    state.update(data)
+    state.digest(dst)
+    state.clear()
+    return true
+}
+
+/** Derives dst.length bytes from high-entropy key material and a unique public context. */
+fun blake3_derive_key(dst: span<byte>, context: span<view byte>, material: span<view byte>) {
+    var state = blake3_derive_key_init(context)
+    state.update(material)
+    state.digest(dst)
+    state.clear()
+}

@@ -1,25 +1,38 @@
-// jvav:target hosted
+#if target.hosted
 namespace std.cryptography
 
 import std.memory
 import std.memory.buffer
+import std.cryptography.primitives
 import std.cryptography.primitives.aes_ccm
 import std.cryptography.primitives.aes_gcm
+import std.cryptography.primitives.aes_gcm_siv
 import std.cryptography.primitives.chacha20_poly1305
+import std.cryptography.primitives.hkdf
+import std.cryptography.primitives.sm4
+import std.cryptography.primitives.xchacha20_poly1305
 import std.type_traits
 
-// The packet layout is nonce || ciphertext || full authentication tag.
+// The original packet layout is nonce || ciphertext || full authentication tag.
 constexpr val nonce_size: usize = 12
 constexpr val tag_size: usize = 16
 constexpr val overhead: usize = nonce_size + tag_size
 
-private fun check_message_size<Cipher>(cipher: Cipher, length: usize, aad_length: usize) {
-    val key_size = cipher.key.size()
-    if (length > ~(0 as usize) - overhead) throw crypto_error.invalid_length
-    if constexpr (is_same<Cipher, aes_gcm>()) {
-        if (key_size != 16 && key_size != 32) throw crypto_error.invalid_key
+private consteval fun aead_nonce_size<Cipher>(): usize {
+    if constexpr (is_same<Cipher, xchacha20_poly1305>()) return 24
+    else return nonce_size
+}
+
+private fun check_message_size<Cipher>(key_size: usize, prefix_size: usize, length: usize, aad_length: usize) {
+    // Managed byte arrays have a signed 32-bit length even on 64-bit targets.
+    if (length > 0x7fffffff - prefix_size - tag_size) throw crypto_error.invalid_length
+    if constexpr (is_one_of<Cipher, aes_gcm, sm4_gcm>()) {
+        if (key_size != 16 && (key_size != 32 || is_same<Cipher, sm4_gcm>())) throw crypto_error.invalid_key
         if (length as uint64 > 0xfffffffe0 || aad_length as uint64 >= (1 as uint64 << 61)) throw crypto_error.invalid_length
-    } else if constexpr (is_same<Cipher, aes_ccm>()) {
+    } else if constexpr (is_same<Cipher, aes_gcm_siv>()) {
+        if (key_size != 16 && key_size != 32) throw crypto_error.invalid_key
+        if (aad_length as uint64 > (1 as uint64 << 36)) throw crypto_error.invalid_length
+    } else if constexpr (is_one_of<Cipher, aes_ccm, sm4_ccm>()) {
         if (key_size != 16) throw crypto_error.invalid_key
         if (length > 0xffffff) throw crypto_error.invalid_length
     } else {
@@ -28,47 +41,126 @@ private fun check_message_size<Cipher>(cipher: Cipher, length: usize, aad_length
     }
 }
 
-private fun encrypt_packet<Cipher>(cipher: Cipher, nonce: view byte[], input: span<view byte>, aad: byte[]): byte[] {
-    if (nonce.size() != nonce_size) throw crypto_error.invalid_length
-    try check_message_size(cipher, input.size(), aad.size())
-    val result = byte[](input.size() + overhead)
-    val dst = result.writable
-    val iv = nonce.bytes
-    for (var i: usize = 0; i < nonce_size; i += 1) dst[i] = iv[i]
-    return try seal_packet(cipher, result, input, aad)
+private fun process_aead<Cipher>(dst: span<byte>, key: span<view byte>, nonce: span<view byte>, aad: span<view byte>, input: span<view byte>, opening: bool): bool {
+    if constexpr (is_same<Cipher, aes_gcm>()) {
+        if (opening) return aes_gcm_open(dst, key, nonce, aad, input)
+        return aes_gcm_seal(dst, key, nonce, aad, input)
+    } else if constexpr (is_same<Cipher, aes_gcm_siv>()) {
+        if (opening) return aes_gcm_siv_open(dst, key, nonce, aad, input)
+        return aes_gcm_siv_seal(dst, key, nonce, aad, input)
+    } else if constexpr (is_same<Cipher, aes_ccm>()) {
+        if (opening) return aes_ccm_open(dst, key, nonce, aad, input)
+        return aes_ccm_seal(dst, key, nonce, aad, input)
+    } else if constexpr (is_same<Cipher, sm4_gcm>()) {
+        if (opening) return sm4_gcm_open(dst, key, nonce, aad, input)
+        return sm4_gcm_seal(dst, key, nonce, aad, input)
+    } else if constexpr (is_same<Cipher, sm4_ccm>()) {
+        if (opening) return sm4_ccm_open(dst, key, nonce, aad, input)
+        return sm4_ccm_seal(dst, key, nonce, aad, input)
+    } else if constexpr (is_same<Cipher, chacha20_poly1305>()) {
+        if (opening) return chacha20_poly1305_open(dst, key, nonce, aad, input)
+        return chacha20_poly1305_seal(dst, key, nonce, aad, input)
+    } else {
+        constexpr { assert(is_same<Cipher, xchacha20_poly1305>(), "Unsupported AEAD cipher.") }
+        if (opening) return xchacha20_poly1305_open(dst, key, nonce, aad, input)
+        return xchacha20_poly1305_seal(dst, key, nonce, aad, input)
+    }
 }
 
-private fun seal_packet<Cipher>(cipher: Cipher, result: byte[], input: span<view byte>, aad: byte[]): byte[] {
-    val iv = result.bytes.subspan(0, nonce_size)
-    val sealed = result.writable.subspan(nonce_size, input.size() + tag_size)
-    var ok = false
-    if constexpr (is_same<Cipher, aes_gcm>()) {
-        ok = aes_gcm_seal(sealed, cipher.key.bytes, iv, aad.bytes, input)
-    } else if constexpr (is_same<Cipher, aes_ccm>()) {
-        ok = aes_ccm_seal(sealed, cipher.key.bytes, iv, aad.bytes, input)
-    } else {
-        ok = chacha20_poly1305_seal(sealed, cipher.key.bytes, iv, aad.bytes, input)
+// A random 96-bit nonce under a long-lived key is unsuitable for these suites. Derive a
+// one-message key and nonce together so that writers need no persistent shared counter.
+// The 8-byte HKDF info binds the format, version and algorithm. The next 24 bytes are salt.
+private consteval fun uses_aead_salt<Cipher>(): bool = is_one_of<Cipher, aes_ccm, chacha20_poly1305, sm4_ccm>()
+constexpr val __aead_marker_size: usize = 8
+constexpr val __aead_salt_size: usize = 24
+constexpr val __aead_header_size: usize = __aead_marker_size + __aead_salt_size
+
+private fun aead_marker<Cipher>(): string_view {
+    if constexpr (is_same<Cipher, aes_ccm>()) return "JvavAE\u0001\u0001"
+    else if constexpr (is_same<Cipher, sm4_ccm>()) return "JvavAE\u0001\u0003"
+    else return "JvavAE\u0001\u0002"
+}
+
+private fun process_salted_aead<Cipher>(dst: span<byte>, key: span<view byte>, header: span<view byte>, aad: span<view byte>, input: span<view byte>, opening: bool): bool {
+    var prk: byte[32] = {}
+    var material: byte[44] = {}
+    val salt = header.subspan(__aead_marker_size, __aead_salt_size)
+    hkdf_extract_sha256(span<byte>(prk), salt, key)
+    var ok = hkdf_expand_sha256(span<byte>(material).subspan(0, key.length + nonce_size), span<view byte>(prk), header.subspan(0, __aead_marker_size))
+    secure_zero(span<byte>(prk))
+    if (ok) {
+        val derived = span<view byte>(material)
+        ok = process_aead<Cipher>(dst, derived.subspan(0, key.length), derived.subspan(key.length, nonce_size), aad, input, opening)
     }
-    if (!ok) throw crypto_error.invalid_length
+    secure_zero(span<byte>(material))
+    return ok
+}
+
+// Check the shared owner before accessing its bytes. A span alone cannot distinguish a
+// cleared key from a valid key whose encoded bytes happen to be zero.
+private fun borrow_aead_key(key: view secret_bytes): span<view byte> {
+    if (key.was_cleared) throw crypto_error.invalid_key
+    return key.bytes
+}
+
+private fun seal_nonce_packet<Cipher>(result: byte[], key: span<view byte>, input: span<view byte>, aad: view byte[]): byte[] {
+    constexpr val size = aead_nonce_size<Cipher>()
+    val sealed = result.writable.subspan(size, input.size() + tag_size)
+    if (!process_aead<Cipher>(sealed, key, result.bytes.subspan(0, size), aad.bytes, input, false)) throw crypto_error.invalid_length
     return result
 }
 
-private fun decrypt_packet<Cipher>(cipher: Cipher, packet: view byte[], aad: byte[]): secret_bytes {
-    if (packet.size() < overhead) throw crypto_error.invalid_length
-    val length = packet.size() - overhead
-    try check_message_size(cipher, length, aad.size())
-    val iv = packet.bytes.subspan(0, nonce_size)
-    val sealed = packet.bytes.subspan(nonce_size, length + tag_size)
-    val result = secret_bytes.create(length)
-    var ok = false
-    if constexpr (is_same<Cipher, aes_gcm>()) {
-        ok = aes_gcm_open(result.writable, cipher.key.bytes, iv, aad.bytes, sealed)
-    } else if constexpr (is_same<Cipher, aes_ccm>()) {
-        ok = aes_ccm_open(result.writable, cipher.key.bytes, iv, aad.bytes, sealed)
+// Use the existing key for the synchronous operation. Managed key stores can use the same packet
+// handling as the public cipher classes without copying their master key into a byte array.
+nodiscard fun __encrypt_aead_with_nonce<Cipher>(key: span<view byte>, nonce: view byte[], input: span<view byte>, aad: byte[]): byte[] {
+    constexpr val size = aead_nonce_size<Cipher>()
+    if (nonce.size() != size) throw crypto_error.invalid_length
+    try check_message_size<Cipher>(key.length, size, input.size(), aad.size())
+    val result = byte[](size + input.size() + tag_size)
+    result.put(0, nonce.bytes)
+    return try seal_nonce_packet<Cipher>(result, key, input, aad)
+}
+
+nodiscard fun __encrypt_aead<Cipher>(key: span<view byte>, input: span<view byte>, aad: byte[]): byte[] {
+    if constexpr (uses_aead_salt<Cipher>()) {
+        try check_message_size<Cipher>(key.length, __aead_header_size, input.size(), aad.size())
+        val result = byte[](__aead_header_size + input.size() + tag_size)
+        result.put(0, aead_marker<Cipher>().as_bytes())
+        try random_number_generator.fill(result.writable.subspan(__aead_marker_size, __aead_salt_size))
+        val sealed = result.writable.subspan(__aead_header_size, input.size() + tag_size)
+        if (!process_salted_aead<Cipher>(sealed, key, result.bytes.subspan(0, __aead_header_size), aad.bytes, input, false)) throw crypto_error.invalid_length
+        return result
     } else {
-        ok = chacha20_poly1305_open(result.writable, cipher.key.bytes, iv, aad.bytes, sealed)
+        constexpr val size = aead_nonce_size<Cipher>()
+        try check_message_size<Cipher>(key.length, size, input.size(), aad.size())
+        val result = byte[](size + input.size() + tag_size)
+        try random_number_generator.fill(result.writable.subspan(0, size))
+        return try seal_nonce_packet<Cipher>(result, key, input, aad)
     }
-    if (!ok) throw crypto_error.authentication_failed
+}
+
+nodiscard fun __decrypt_aead<Cipher>(key: span<view byte>, packet: view byte[], aad: byte[]): secret_bytes {
+    constexpr val size = aead_nonce_size<Cipher>()
+    if (packet.size() < size + tag_size) throw crypto_error.invalid_length
+    if constexpr (uses_aead_salt<Cipher>()) {
+        if (packet.size() >= __aead_header_size + tag_size && constant_time_equal(packet.bytes.subspan(0, __aead_marker_size), aead_marker<Cipher>().as_bytes())) {
+            val payload_length = packet.size() - __aead_header_size - tag_size
+            try check_message_size<Cipher>(key.length, __aead_header_size, payload_length, aad.size())
+            val plaintext = secret_bytes.create(payload_length)
+            val body = packet.bytes.subspan(__aead_header_size, payload_length + tag_size)
+            if (process_salted_aead<Cipher>(plaintext.writable, key, packet.bytes.subspan(0, __aead_header_size), aad.bytes, body, true)) return plaintext
+            // The original format accepts every 12-byte nonce, including one beginning with
+            // the marker. Only a valid, full legacy tag can authenticate that interpretation.
+            if constexpr (is_one_of<Cipher, aes_ccm, sm4_ccm>()) {
+                if (packet.size() - overhead > 0xffffff) throw crypto_error.authentication_failed
+            }
+        }
+    }
+    val length = packet.size() - size - tag_size
+    try check_message_size<Cipher>(key.length, size, length, aad.size())
+    val result = secret_bytes.create(length)
+    val sealed = packet.bytes.subspan(size, length + tag_size)
+    if (!process_aead<Cipher>(result.writable, key, packet.bytes.subspan(0, size), aad.bytes, sealed, true)) throw crypto_error.authentication_failed
     return result
 }
 
@@ -85,24 +177,63 @@ class aes_gcm {
      * Use at most 2^32 encryptions per key across all writers. Reserve a separate key for
      * explicit nonces. Supply the same optional associated data when decrypting.
      */
-    nodiscard fun encrypt<T>(plaintext: T, aad: byte[] = byte[](0)): byte[] {
-        val input = as_byte_span(plaintext)
-        try check_message_size(this, input.size(), aad.size())
-        val result = byte[](input.size() + overhead)
-        try random_number_generator.fill(result.writable.subspan(0, nonce_size))
-        return try seal_packet(this, result, input, aad)
-    }
+    nodiscard fun encrypt<T>(plaintext: T, aad: byte[] = byte[](0)): byte[] =
+        try __encrypt_aead<aes_gcm>(try borrow_aead_key(this.key), as_byte_span(plaintext), aad)
 
     /**
      * Encrypts UTF-8 text or bytes with a caller-managed 12-byte nonce unique to this key.
      * Returns nonce || ciphertext || tag. Supply the same optional associated data when decrypting.
      */
     nodiscard fun encrypt_with_nonce<T>(nonce: view byte[], plaintext: T, aad: byte[] = byte[](0)): byte[] =
-        try encrypt_packet(this, nonce, as_byte_span(plaintext), aad)
+        try __encrypt_aead_with_nonce<aes_gcm>(try borrow_aead_key(this.key), nonce, as_byte_span(plaintext), aad)
 
     /** Returns authenticated plaintext bytes or throws authentication_failed on a tag mismatch. */
     nodiscard fun decrypt(packet: view byte[], aad: byte[] = byte[](0)): secret_bytes =
-        try decrypt_packet(this, packet, aad)
+        try __decrypt_aead<aes_gcm>(try borrow_aead_key(this.key), packet, aad)
+
+    /** Returns null on failure. An authenticated empty message returns a present, zero-length secret. */
+    nodiscard fun try_decrypt(packet: view byte[], aad: byte[] = byte[](0)): secret_bytes? =
+        try? this.decrypt(packet, aad)
+
+    /** True after any owner of the shared key calls clear. */
+    val was_cleared: bool get() = this.key.was_cleared
+
+    /** Wipes and invalidates the shared key for all aliases. Further use throws invalid_key. */
+    fun clear() { this.key.clear() }
+}
+
+/**
+ * RFC 8452 AES-GCM-SIV authenticated encryption with a full 16-byte tag. Use fresh nonces
+ * even with this misuse-resistant mode. Repetition can reveal equal messages.
+ */
+class aes_gcm_siv {
+    /** Holds the shared 16- or 32-byte key. Keep it secret and unchanged while in use. */
+    val key: secret_bytes
+
+    /** Creates an instance with a fresh 32-byte key from the operating system. */
+    nodiscard static fun create(): aes_gcm_siv = aes_gcm_siv(try random_number_generator.get_secret_bytes(32))
+
+    /** Encrypts UTF-8 text or bytes with a fresh random nonce. Returns nonce || ciphertext || tag. */
+    nodiscard fun encrypt<T>(plaintext: T, aad: byte[] = byte[](0)): byte[] =
+        try __encrypt_aead<aes_gcm_siv>(try borrow_aead_key(this.key), as_byte_span(plaintext), aad)
+
+    /** Encrypts with a caller-managed 12-byte nonce. Returns nonce || ciphertext || tag. */
+    nodiscard fun encrypt_with_nonce<T>(nonce: view byte[], plaintext: T, aad: byte[] = byte[](0)): byte[] =
+        try __encrypt_aead_with_nonce<aes_gcm_siv>(try borrow_aead_key(this.key), nonce, as_byte_span(plaintext), aad)
+
+    /** Supply the same optional associated data. A tag mismatch throws authentication_failed. */
+    nodiscard fun decrypt(packet: view byte[], aad: byte[] = byte[](0)): secret_bytes =
+        try __decrypt_aead<aes_gcm_siv>(try borrow_aead_key(this.key), packet, aad)
+
+    /** Returns null on failure. An authenticated empty message returns a present, zero-length secret. */
+    nodiscard fun try_decrypt(packet: view byte[], aad: byte[] = byte[](0)): secret_bytes? =
+        try? this.decrypt(packet, aad)
+
+    /** True after any owner of the shared key calls clear. */
+    val was_cleared: bool get() = this.key.was_cleared
+
+    /** Wipes and invalidates the shared key for all aliases. Further use throws invalid_key. */
+    fun clear() { this.key.clear() }
 }
 
 /** Authenticated encryption with AES-CCM and a full 16-byte tag. */
@@ -114,15 +245,33 @@ class aes_ccm {
     nodiscard static fun create(): aes_ccm = aes_ccm(try random_number_generator.get_secret_bytes(16))
 
     /**
+     * Encrypts UTF-8 text or bytes with a one-message key and nonce derived from a fresh salt.
+     * Returns the Jvav packet with an 8-byte marker, 24-byte salt, ciphertext and 16-byte tag.
+     * Supply the same optional associated data when decrypting.
+     */
+    nodiscard fun encrypt<T>(plaintext: T, aad: byte[] = byte[](0)): byte[] =
+        try __encrypt_aead<aes_ccm>(try borrow_aead_key(this.key), as_byte_span(plaintext), aad)
+
+    /**
      * Encrypts UTF-8 text or bytes with a caller-managed 12-byte nonce unique to this key.
      * Returns nonce || ciphertext || tag. Supply the same optional associated data when decrypting.
      */
     nodiscard fun encrypt_with_nonce<T>(nonce: view byte[], plaintext: T, aad: byte[] = byte[](0)): byte[] =
-        try encrypt_packet(this, nonce, as_byte_span(plaintext), aad)
+        try __encrypt_aead_with_nonce<aes_ccm>(try borrow_aead_key(this.key), nonce, as_byte_span(plaintext), aad)
 
     /** Returns authenticated plaintext bytes or throws authentication_failed on a tag mismatch. */
     nodiscard fun decrypt(packet: view byte[], aad: byte[] = byte[](0)): secret_bytes =
-        try decrypt_packet(this, packet, aad)
+        try __decrypt_aead<aes_ccm>(try borrow_aead_key(this.key), packet, aad)
+
+    /** Returns null on failure. An authenticated empty message returns a present, zero-length secret. */
+    nodiscard fun try_decrypt(packet: view byte[], aad: byte[] = byte[](0)): secret_bytes? =
+        try? this.decrypt(packet, aad)
+
+    /** True after any owner of the shared key calls clear. */
+    val was_cleared: bool get() = this.key.was_cleared
+
+    /** Wipes and invalidates the shared key for all aliases. Further use throws invalid_key. */
+    fun clear() { this.key.clear() }
 }
 
 /** Authenticated encryption with ChaCha20-Poly1305 and a full 16-byte tag. */
@@ -134,13 +283,69 @@ class chacha20_poly1305 {
     nodiscard static fun create(): chacha20_poly1305 = chacha20_poly1305(try random_number_generator.get_secret_bytes(32))
 
     /**
+     * Encrypts UTF-8 text or bytes with a one-message key and nonce derived from a fresh salt.
+     * Returns the Jvav packet with an 8-byte marker, 24-byte salt, ciphertext and 16-byte tag.
+     * Supply the same optional associated data when decrypting.
+     */
+    nodiscard fun encrypt<T>(plaintext: T, aad: byte[] = byte[](0)): byte[] =
+        try __encrypt_aead<chacha20_poly1305>(try borrow_aead_key(this.key), as_byte_span(plaintext), aad)
+
+    /**
      * Encrypts UTF-8 text or bytes with a caller-managed 12-byte nonce unique to this key.
      * Returns nonce || ciphertext || tag. Supply the same optional associated data when decrypting.
      */
     nodiscard fun encrypt_with_nonce<T>(nonce: view byte[], plaintext: T, aad: byte[] = byte[](0)): byte[] =
-        try encrypt_packet(this, nonce, as_byte_span(plaintext), aad)
+        try __encrypt_aead_with_nonce<chacha20_poly1305>(try borrow_aead_key(this.key), nonce, as_byte_span(plaintext), aad)
 
     /** Returns authenticated plaintext bytes or throws authentication_failed on a tag mismatch. */
     nodiscard fun decrypt(packet: view byte[], aad: byte[] = byte[](0)): secret_bytes =
-        try decrypt_packet(this, packet, aad)
+        try __decrypt_aead<chacha20_poly1305>(try borrow_aead_key(this.key), packet, aad)
+
+    /** Returns null on failure. An authenticated empty message returns a present, zero-length secret. */
+    nodiscard fun try_decrypt(packet: view byte[], aad: byte[] = byte[](0)): secret_bytes? =
+        try? this.decrypt(packet, aad)
+
+    /** True after any owner of the shared key calls clear. */
+    val was_cleared: bool get() = this.key.was_cleared
+
+    /** Wipes and invalidates the shared key for all aliases. Further use throws invalid_key. */
+    fun clear() { this.key.clear() }
 }
+
+/** Authenticated encryption with XChaCha20-Poly1305 and a full 16-byte tag. */
+class xchacha20_poly1305 {
+    /** Holds the shared 32-byte key. Keep it secret and unchanged while in use. */
+    val key: secret_bytes
+
+    /** Creates an instance with a fresh 32-byte key from the operating system. */
+    nodiscard static fun create(): xchacha20_poly1305 = xchacha20_poly1305(try random_number_generator.get_secret_bytes(32))
+
+    /**
+     * Encrypts UTF-8 text or bytes with a fresh random 24-byte nonce. Returns nonce || ciphertext || tag.
+     * Supply the same optional associated data when decrypting.
+     */
+    nodiscard fun encrypt<T>(plaintext: T, aad: byte[] = byte[](0)): byte[] =
+        try __encrypt_aead<xchacha20_poly1305>(try borrow_aead_key(this.key), as_byte_span(plaintext), aad)
+
+    /**
+     * Encrypts UTF-8 text or bytes with a caller-managed 24-byte nonce unique to this key.
+     * Returns nonce || ciphertext || tag. Supply the same optional associated data when decrypting.
+     */
+    nodiscard fun encrypt_with_nonce<T>(nonce: view byte[], plaintext: T, aad: byte[] = byte[](0)): byte[] =
+        try __encrypt_aead_with_nonce<xchacha20_poly1305>(try borrow_aead_key(this.key), nonce, as_byte_span(plaintext), aad)
+
+    /** Returns authenticated plaintext bytes or throws authentication_failed on a tag mismatch. */
+    nodiscard fun decrypt(packet: view byte[], aad: byte[] = byte[](0)): secret_bytes =
+        try __decrypt_aead<xchacha20_poly1305>(try borrow_aead_key(this.key), packet, aad)
+
+    /** Returns null on failure. An authenticated empty message returns a present, zero-length secret. */
+    nodiscard fun try_decrypt(packet: view byte[], aad: byte[] = byte[](0)): secret_bytes? =
+        try? this.decrypt(packet, aad)
+
+    /** True after any owner of the shared key calls clear. */
+    val was_cleared: bool get() = this.key.was_cleared
+
+    /** Wipes and invalidates the shared key for all aliases. Further use throws invalid_key. */
+    fun clear() { this.key.clear() }
+}
+#endif

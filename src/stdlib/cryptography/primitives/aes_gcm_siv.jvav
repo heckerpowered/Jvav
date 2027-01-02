@@ -1,0 +1,176 @@
+[primitive]
+namespace std.cryptography.primitives.aes_gcm_siv
+
+import std.memory
+import std.runtime
+import std.cryptography.primitives
+import std.cryptography.primitives.aes
+import std.cryptography.primitives.aes_gcm
+
+// RFC 8452 Appendix A. Reading little-endian words gives the byte-reversed
+// GHASH input, including zero padding at the end of a partial POLYVAL block.
+private fun read_block(data: span<view byte>): ghash_block {
+    var hi: uint64 = 0
+    var lo: uint64 = 0
+    for (var i: usize = 0; i < data.length; i += 1) {
+        if (i < 8) lo |= data[i] as uint64 << (8 * i)
+        else hi |= data[i] as uint64 << (8 * (i - 8))
+    }
+    return ghash_block(hi, lo)
+}
+
+private fun polyval(start: ghash_block, h: ghash_block, data: span<view byte>): ghash_block {
+    var y = start
+    var offset: usize = 0
+    // Reverse complete blocks in batches for the existing parallel GHASH path.
+    if (data.length >= 256) {
+        var reversed: byte[256] = {}
+        val block = span<byte>(reversed)
+        while (data.length - offset >= 256) {
+            val chunk = data.subspan(offset, 256)
+            for (var j: usize = 0; j < 256; j += 16) {
+                for (var i: usize = 0; i < 16; i += 1) block[j + 15 - i] = chunk[j + i]
+            }
+            y = ghash_absorb(y, h, span<view byte>(reversed))
+            offset += 256
+        }
+        secure_zero(block)
+    }
+    while (offset < data.length) {
+        var n = data.length - offset
+        if (n > 16) n = 16
+        val x = read_block(data.subspan(offset, n))
+        y = ghash_multiply(ghash_block(y.hi ^ x.hi, y.lo ^ x.lo), h)
+        offset += n
+    }
+    return y
+}
+
+// Only the low counter byte changes across the four or six derivation blocks.
+// Replace the master key schedule with the per-message AES schedule.
+private fun derive_keys(schedule: span<byte>, key: span<view byte>, nonce: span<view byte>): ghash_block {
+    var block: byte[16] = {}
+    var encrypted: byte[16] = {}
+    var material: byte[48] = {}
+    val derived = span<byte>(material)
+    for (var i: usize = 0; i < 12; i += 1) block[4 + i] = nonce[i]
+    if (!aes_expand_key(schedule, key)) fastfail()
+    for (var i: usize = 0; i < 16 + key.length; i += 8) {
+        block[0] = (i / 8) as byte
+        unsafe {
+            if (!aes_encrypt_expanded(span<byte>(encrypted), span<view byte>(schedule.data, schedule.length), span<view byte>(block))) fastfail()
+        }
+        for (var j: usize = 0; j < 8; j += 1) derived[i + j] = encrypted[j]
+    }
+    val data = span<view byte>(material)
+    val h = read_block(data.subspan(0, 16))
+    if (!aes_expand_key(schedule, data.subspan(16, key.length))) fastfail()
+    secure_zero(derived)
+    secure_zero(span<byte>(encrypted))
+    // Multiply the reversed authentication key by x in the GHASH field.
+    val reduction = -(h.lo & 1) & 0xe100000000000000
+    return ghash_block((h.hi >> 1) ^ reduction, (h.lo >> 1) | (h.hi << 63))
+}
+
+private fun crypt(dst: span<byte>, keys: span<view byte>, tag: span<view byte>, src: span<view byte>, first: uint32) {
+    var counter: byte[16] = {}
+    var stream: byte[16] = {}
+    var index: uint32 = 0
+    for (var i: usize = 0; i < 4; i += 1) index |= tag[i] as uint32 << (8 * i)
+    index += first
+    for (var i: usize = 4; i < 16; i += 1) counter[i] = tag[i]
+    counter[15] |= 0x80
+    var offset: usize = 0
+    while (offset < src.length) {
+        for (var i: usize = 0; i < 4; i += 1) counter[i] = (index >> (8 * i)) as byte
+        if (!aes_encrypt_expanded(span<byte>(stream), keys, span<view byte>(counter))) fastfail()
+        var n = src.length - offset
+        if (n > 16) n = 16
+        val mask = span<view byte>(stream)
+        for (var i: usize = 0; i < n; i += 1) dst[offset + i] = src[offset + i] ^ mask[i]
+        offset += n
+        index += 1
+    }
+    secure_zero(span<byte>(stream))
+}
+
+// Authenticate the recovered plaintext in bounded private scratch space.
+// Each chunk except the last is block aligned so only the final one is padded.
+private fun authenticate_ciphertext(start: ghash_block, h: ghash_block, keys: span<view byte>, tag: span<view byte>, ciphertext: span<view byte>): ghash_block {
+    var chunk: byte[256] = {}
+    var y = start
+    var offset: usize = 0
+    while (offset < ciphertext.length) {
+        var n = ciphertext.length - offset
+        if (n > 256) n = 256
+        crypt(span<byte>(chunk).subspan(0, n), keys, tag, ciphertext.subspan(offset, n), (offset / 16) as uint32)
+        y = polyval(y, h, span<view byte>(chunk).subspan(0, n))
+        offset += n
+    }
+    secure_zero(span<byte>(chunk))
+    return y
+}
+
+private fun finish_tag(tag: span<byte>, keys: span<view byte>, nonce: span<view byte>, h: ghash_block, y: ghash_block, aad_length: usize, length: usize) {
+    val s = ghash_multiply(ghash_block(y.hi ^ (length as uint64 << 3), y.lo ^ (aad_length as uint64 << 3)), h)
+    var block: byte[16] = {}
+    for (var i: usize = 0; i < 8; i += 1) {
+        block[i] = (s.lo >> (8 * i)) as byte
+        block[8 + i] = (s.hi >> (8 * i)) as byte
+    }
+    for (var i: usize = 0; i < 12; i += 1) block[i] ^= nonce[i]
+    block[15] &= 0x7f
+    if (!aes_encrypt_expanded(tag, keys, span<view byte>(block))) fastfail()
+    secure_zero(span<byte>(block))
+}
+
+private fun process(dst: span<byte>, key: span<view byte>, nonce: span<view byte>, aad: span<view byte>, src: span<view byte>, opening: bool): bool {
+    if (key.length != 16 && key.length != 32) return false
+    if (nonce.length != 12 || aad.length as uint64 > (1 as uint64 << 36)) return false
+    var length = src.length
+    if (opening) {
+        length = dst.length
+        if (src.length < 16 || src.length - 16 != length) return false
+    } else if (dst.length < 16 || dst.length - 16 != length) return false
+    if (length as uint64 > (1 as uint64 << 36)) return false
+    var expanded: byte[240] = {}
+    val size = 16 * (key.length / 4 + 7)
+    val schedule = span<byte>(expanded).subspan(0, size)
+    val h = derive_keys(schedule, key, nonce)
+    val keys = span<view byte>(expanded).subspan(0, size)
+    val a = polyval(ghash_block(0, 0), h, aad)
+    val payload = src.subspan(0, length)
+    var tag: byte[16] = {}
+    var ok = true
+    if (opening) {
+        val received = src.subspan(length, 16)
+        val y = authenticate_ciphertext(a, h, keys, received, payload)
+        finish_tag(span<byte>(tag), keys, nonce, h, y, aad.length, length)
+        ok = constant_time_equal(span<view byte>(tag), received)
+    } else {
+        val y = polyval(a, h, payload)
+        finish_tag(span<byte>(tag), keys, nonce, h, y, aad.length, length)
+        for (var i: usize = 0; i < 16; i += 1) dst[length + i] = tag[i]
+    }
+    if (ok) crypt(dst.subspan(0, length), keys, span<view byte>(tag), payload, 0)
+    secure_zero(span<byte>(tag))
+    secure_zero(schedule)
+    return ok
+}
+
+/**
+ * Encrypts and authenticates with RFC 8452 AES-GCM-SIV. Supply a 16- or 32-byte key,
+ * a fresh 12-byte nonce and up to 2^36 bytes each of plaintext and associated data.
+ * Use separate buffers. Writes the ciphertext followed by a 16-byte tag to exactly
+ * `plaintext.length + 16` bytes of output. Invalid lengths return `false` without writing.
+ */
+nodiscard fun aes_gcm_siv_seal(dst: span<byte>, key: span<view byte>, nonce: span<view byte>, aad: span<view byte>, plaintext: span<view byte>): bool =
+    process(dst, key, nonce, aad, plaintext, false)
+
+/**
+ * Verifies the full RFC 8452 AES-GCM-SIV tag and associated data before writing plaintext.
+ * Use separate buffers, the original key and nonce and exactly `sealed.length - 16` bytes
+ * of output. Invalid lengths and authentication failures return `false` without writing.
+ */
+nodiscard fun aes_gcm_siv_open(dst: span<byte>, key: span<view byte>, nonce: span<view byte>, aad: span<view byte>, sealed: span<view byte>): bool =
+    process(dst, key, nonce, aad, sealed, true)

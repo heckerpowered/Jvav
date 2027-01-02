@@ -1,4 +1,4 @@
-// jvav:target hosted
+#if target.hosted
 [primitive]
 namespace std.cryptography.primitives.keygen
 
@@ -72,3 +72,4 @@ nodiscard fun p384_keygen(pk: span<byte>, private_key: span<byte>): bool = gener
  * buffer.
  */
 nodiscard fun p521_keygen(pk: span<byte>, private_key: span<byte>): bool = generate(pk, private_key, 66)
+#endif

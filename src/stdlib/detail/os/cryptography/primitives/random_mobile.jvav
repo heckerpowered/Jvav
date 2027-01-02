@@ -1,4 +1,4 @@
-// jvav:target mobile
+#if target.mobile
 [primitive]
 namespace std.cryptography.primitives.random.device
 
@@ -15,3 +15,4 @@ unsafe fun random_range(dst: byte*, length: usize): bool {
     unsafe { return random_chunk(dst, length) }
 }
 
+#endif

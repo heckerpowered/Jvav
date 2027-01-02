@@ -1,0 +1,79 @@
+#if target.hosted
+namespace std.cryptography
+
+import std.memory
+import std.memory.buffer
+
+private fun sm4_key(key: view secret_bytes): span<view byte> {
+    if (key.was_cleared) throw crypto_error.invalid_key
+    return key.bytes
+}
+
+/** SM4-GCM authenticated encryption with a 16-byte tag. */
+class sm4_gcm {
+    /** Shared 16-byte key. Keep it secret and unchanged while in use. */
+    val key: secret_bytes
+
+    /** Creates an instance with a fresh key from the operating system. */
+    nodiscard static fun create(): sm4_gcm = sm4_gcm(try random_number_generator.get_secret_bytes(16))
+
+    /**
+     * Returns a random 12-byte nonce followed by ciphertext and tag. Limit use to 2^32
+     * encryptions per key across all writers. Use a separate key for caller-managed nonces.
+     */
+    nodiscard fun encrypt<T>(plaintext: T, aad: byte[] = byte[](0)): byte[] =
+        try __encrypt_aead<sm4_gcm>(try sm4_key(this.key), as_byte_span(plaintext), aad)
+
+    /** Returns nonce || ciphertext || tag. Never repeat a 12-byte nonce under the same key. */
+    nodiscard fun encrypt_with_nonce<T>(nonce: view byte[], plaintext: T, aad: byte[] = byte[](0)): byte[] =
+        try __encrypt_aead_with_nonce<sm4_gcm>(try sm4_key(this.key), nonce, as_byte_span(plaintext), aad)
+
+    /** Supply the same associated data. A tag mismatch throws authentication_failed. */
+    nodiscard fun decrypt(packet: view byte[], aad: byte[] = byte[](0)): secret_bytes =
+        try __decrypt_aead<sm4_gcm>(try sm4_key(this.key), packet, aad)
+
+    /** Returns null on failure, including invalid keys. An authenticated empty message is present. */
+    nodiscard fun try_decrypt(packet: view byte[], aad: byte[] = byte[](0)): secret_bytes? =
+        try? this.decrypt(packet, aad)
+
+    /** True after any alias clears this key. */
+    val was_cleared: bool get() = this.key.was_cleared
+
+    /** Wipes the key and disables every cipher sharing it. */
+    fun clear() { this.key.clear() }
+}
+
+/** SM4-CCM authenticated encryption with a 16-byte tag and at most 16777215 plaintext bytes. */
+class sm4_ccm {
+    /** Shared 16-byte key. Keep it secret and unchanged while in use. */
+    val key: secret_bytes
+
+    /** Creates an instance with a fresh key from the operating system. */
+    nodiscard static fun create(): sm4_ccm = sm4_ccm(try random_number_generator.get_secret_bytes(16))
+
+    /**
+     * Derives a one-message key and nonce using HKDF-SHA256 and a fresh salt.
+     * Returns a Jvav packet with an 8-byte marker, 24-byte salt, ciphertext and tag.
+     */
+    nodiscard fun encrypt<T>(plaintext: T, aad: byte[] = byte[](0)): byte[] =
+        try __encrypt_aead<sm4_ccm>(try sm4_key(this.key), as_byte_span(plaintext), aad)
+
+    /** Returns nonce || ciphertext || tag. Never repeat a 12-byte nonce under the same key. */
+    nodiscard fun encrypt_with_nonce<T>(nonce: view byte[], plaintext: T, aad: byte[] = byte[](0)): byte[] =
+        try __encrypt_aead_with_nonce<sm4_ccm>(try sm4_key(this.key), nonce, as_byte_span(plaintext), aad)
+
+    /** Accepts either packet layout with the original associated data. A mismatch throws authentication_failed. */
+    nodiscard fun decrypt(packet: view byte[], aad: byte[] = byte[](0)): secret_bytes =
+        try __decrypt_aead<sm4_ccm>(try sm4_key(this.key), packet, aad)
+
+    /** Returns null on failure, including invalid keys. An authenticated empty message is present. */
+    nodiscard fun try_decrypt(packet: view byte[], aad: byte[] = byte[](0)): secret_bytes? =
+        try? this.decrypt(packet, aad)
+
+    /** True after any alias clears this key. */
+    val was_cleared: bool get() = this.key.was_cleared
+
+    /** Wipes the key and disables every cipher sharing it. */
+    fun clear() { this.key.clear() }
+}
+#endif

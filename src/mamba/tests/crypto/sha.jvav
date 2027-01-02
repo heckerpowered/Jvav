@@ -1,5 +1,6 @@
 import std.cryptography.primitives.sha2
 import std.cryptography.primitives.sha3
+import std.cryptography.primitives.legacy
 import std.memory
 
 unsafe fun run_sha(dst: uint8*, size: usize, src: view uint8*, length: usize, op: int) {
@@ -18,5 +19,22 @@ unsafe fun run_sha(dst: uint8*, size: usize, src: view uint8*, length: usize, op
         if (op == 9) sha3_512(out, data)
         if (op == 10) shake128(out, data)
         if (op == 11) shake256(out, data)
+    }
+}
+
+unsafe fun run_legacy_sha1(dst: byte*, src: view byte*, length: usize) {
+    var state = legacy_sha1()
+    unsafe { state.finish(span<byte>(dst, 20), span<view byte>(src, length)) }
+}
+
+unsafe fun run_keccak_pair(data: uint64*, paired: bool) {
+    unsafe {
+        val words = span<uint64>(data, 50)
+        if (paired) {
+            keccak_f1600_x2(words)
+        } else {
+            keccak_f1600(words.subspan(0, 25))
+            keccak_f1600(words.subspan(25, 25))
+        }
     }
 }

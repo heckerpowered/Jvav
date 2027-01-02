@@ -1,0 +1,83 @@
+import std.cryptography
+import std.memory.buffer
+
+private fun check_incremental<T>(initial: T, first: byte[], whole: byte[], empty: byte[]): bool {
+    var state = initial
+    state.append_data("a")
+    var copy = state
+    if (!state.get_current_hash().fixed_time_equals(first)) return false
+    state.append_data("bc")
+    if (!state.get_hash_and_reset().fixed_time_equals(whole)) return false
+    if (!state.get_current_hash().fixed_time_equals(empty)) return false
+    if (!copy.get_current_hash().fixed_time_equals(first)) return false
+    copy.reset()
+    copy.append_data("abc")
+    return copy.get_hash_and_reset().fixed_time_equals(whole)
+}
+
+fun run_blake2_api(): int {
+    try {
+        val key = secret_bytes.from_utf8("key")
+        val message: byte[] = {97, 98, 99}
+        if (blake2b.hash_data("abc").to_hex() != "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923") return 1
+        if (blake2s.hash_data(message.bytes).to_hex() != "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982") return 2
+        if (!check_incremental(blake2b.create(19), blake2b.hash_data("a", 19), blake2b.hash_data(message, 19), blake2b.hash_data("", 19))) return 3
+        if (!check_incremental(blake2s.create(), blake2s.hash_data("a"), blake2s.hash_data("abc"), blake2s.hash_data(""))) return 4
+        val b = blake2b.keyed_hash(key, message, 17)
+        val s = blake2s.keyed_hash(key, message)
+        if (!blake2b.verify_data(key, "abc", b, 17) || blake2b.verify_data(key, message, b)) return 5
+        if (!blake2s.verify_data(key, "abc", s) || blake2s.verify_data(key, "abd", s)) return 6
+        if (!check_incremental(blake2b.create_keyed(key, 17), blake2b.keyed_hash(key, "a", 17), b, blake2b.keyed_hash(key, "", 17))) return 7
+        if (!check_incremental(blake2s.create_keyed(key), blake2s.keyed_hash(key, "a"), s, blake2s.keyed_hash(key, ""))) return 8
+        var keyed = blake2s.create_keyed(key)
+        key.clear()
+        keyed.append_data("abc")
+        if (!keyed.get_hash_and_reset().fixed_time_equals(s)) return 9
+        try { val invalid = blake2b.hash_data("abc", 65); return 10 } catch (crypto_error.invalid_length) {}
+        try { val invalid = blake2s.create(0); return 11 } catch (crypto_error.invalid_length) {}
+        try { val invalid = blake2b.create_keyed(secret_bytes.create(65)); return 12 } catch (crypto_error.invalid_key) {}
+        try { val invalid = blake2s.keyed_hash(secret_bytes.create(0), "abc"); return 13 } catch (crypto_error.invalid_key) {}
+        try { val invalid = blake2b.keyed_hash(key, "abc"); return 15 } catch (crypto_error.invalid_key) {}
+        try { val invalid = blake2s.create_keyed(key); return 16 } catch (crypto_error.invalid_key) {}
+        return 0
+    } catch { return 14 }
+}
+
+fun run_blake3_api(): int {
+    try {
+        if (blake3.hash_data("").to_hex() != "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262") return 1
+        if (blake3.hash_data("abc", 0).size() != 0) return 2
+        if (!check_incremental(blake3.create(), blake3.hash_data("a"), blake3.hash_data("abc"), blake3.hash_data(""))) return 3
+        val key = secret_bytes.from_utf8("whats the Elvish word for friend")
+        val tag = blake3.keyed_hash(key, "")
+        if (tag.to_hex() != "92b2b75604ed3c761f9d6f62392c8a9227ad0ea3f09573e783f1498a4ed60d26") return 4
+        if (!blake3.verify_data(key, "", tag) || blake3.verify_data(key, "a", tag)) return 5
+        if (blake3.verify_data(key, "", blake3.keyed_hash(key, "", 1))) return 6
+        if (!check_incremental(blake3.create_keyed(key), blake3.keyed_hash(key, "a"), blake3.keyed_hash(key, "abc"), tag)) return 7
+        val derived = blake3.derive_key("BLAKE3 2019-12-27 16:29:52 test vectors context", secret_bytes.create(0))
+        if (derived.to_hex() != "2cc39783c223154fea8dfb7c1b1660f2ac2dcbd1c1de8277b0b0dd39b7e50d7d") return 8
+        var keyed = blake3.create_keyed(key)
+        key.clear()
+        var reader = keyed.reader()
+        keyed.append_data("xyz")
+        if (!reader.read(32).fixed_time_equals(tag)) return 9
+        if (reader.position() != 32 || reader.read(0).size() != 0) return 10
+        var copy = reader
+        reader.seek(0)
+        if (copy.position() != 32 || reader.position() != 0) return 11
+        val dst = byte[](32)
+        reader.read(dst.writable)
+        if (!dst.fixed_time_equals(tag)) return 12
+        reader.seek(0xfffffffffffffffe)
+        try { reader.read(dst.writable); return 13 } catch (crypto_error.invalid_length) {}
+        if (reader.position() != 0xfffffffffffffffe || !dst.fixed_time_equals(tag)) return 14
+        try { val invalid = reader.read(2); return 15 } catch (crypto_error.invalid_length) {}
+        try { val invalid = blake3.create_keyed(secret_bytes.create(31)); return 16 } catch (crypto_error.invalid_key) {}
+        try { val invalid = blake3.keyed_hash(secret_bytes.create(33), "a"); return 17 } catch (crypto_error.invalid_key) {}
+        try { val invalid = blake3.verify_data(key, "", byte[](0), 0); return 18 } catch (crypto_error.invalid_length) {}
+        key.clear()
+        try { val invalid = blake3.keyed_hash(key, "abc"); return 20 } catch (crypto_error.invalid_key) {}
+        try { val invalid = blake3.create_keyed(key); return 21 } catch (crypto_error.invalid_key) {}
+        return 0
+    } catch { return 19 }
+}

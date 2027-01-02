@@ -1,0 +1,26 @@
+#if target.desktop || target.ios
+namespace std.cryptography.system_store
+
+import std.cryptography
+import std.detail.os.cryptography.system_store
+
+/**
+ * Synchronously stores small binary secrets under a public service and name.
+ * Use a stable application identifier for service. Both names must be nonempty
+ * and contain no NUL. Run on a worker thread. There is no file fallback.
+ */
+class system_store {
+    /** Creates or replaces the entry. The caller retains the input. */
+    static fun save(service: string_view, name: string_view, value: secret_bytes) {
+        if (value.was_cleared) throw store_error.cleared_secret
+        if (value.size() > max_secret_bytes) throw store_error.invalid_length
+        try save_secret(try __store_entry_id(service, name), value)
+    }
+
+    /** Returns an independent copy or null if absent, including after removal. */
+    nodiscard static fun load(service: string_view, name: string_view): secret_bytes? = try load_secret(try __store_entry_id(service, name))
+
+    /** Removes this entry only. Returns false if absent. */
+    static fun remove(service: string_view, name: string_view): bool = try remove_secret(try __store_entry_id(service, name))
+}
+#endif

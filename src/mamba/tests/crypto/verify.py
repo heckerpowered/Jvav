@@ -15,7 +15,7 @@ N = c.c_size_t
 I = c.c_int
 
 
-def check_hashes(lib):
+def check_hashes(lib, *, extra_capacity=0):
     run = lib.run_sha
     run.argtypes = [P, N, P, N, I]
     run.restype = None
@@ -38,6 +38,16 @@ def check_hashes(lib):
             out = c.create_string_buffer(len(expected))
             run(out, len(expected), data, len(data), op)
             assert out.raw == expected, (name, len(data), out.raw.hex(), expected.hex())
+    # The application wrapper requires an exact output size. The primitive
+    # additionally accepts spare capacity. Protect both sides in either case.
+    for op, name in enumerate(names[:6]):
+        for length in range(130):
+            data = bytes((i * 157 + 177) % 256 for i in range(length))
+            expected = hashlib.new(name, data).digest()
+            source = c.create_string_buffer(b"?" + data)
+            out = c.create_string_buffer(b"!" * (len(expected) + 5), len(expected) + 5)
+            run(c.byref(out, 1), len(expected) + extra_capacity, c.byref(source, 1), length, op)
+            assert out.raw == b"!" + expected + b"!!!!", (name, length)
     print("SHA-2, SHA-3 and SHAKE passed")
 
 

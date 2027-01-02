@@ -16,7 +16,8 @@ enum crypto_error {
     invalid_length,
     invalid_key,
     random_failed,
-    authentication_failed
+    authentication_failed,
+    invalid_argument
 }
 
 /**
@@ -25,17 +26,38 @@ enum crypto_error {
  */
 class secret_bytes {
     private val storage: crypto_storage
-    /** Borrows the writable bytes. Keep an owner alive for all uses of this range. */
+    friend(ml_dsa, ml_kem) private val seed_size: byte
+    private mut var cleared = false
+    /** Returns a writable view of the bytes. Keep an owner alive for all uses of this range. */
     val writable: span<byte>
-    /** Borrows the same storage for read-only algorithms. Keep the owner alive. */
+    /** Returns a read-only view of the same storage. Keep the owner alive. */
     val bytes: span<view byte>
 
-    private secret_bytes(owner: crypto_storage, data: byte*, length: usize) {
+    private secret_bytes(owner: crypto_storage, data: byte*, length: usize, seed_size: byte = 0) {
         this.storage = owner
+        this.seed_size = seed_size
         unsafe {
             this.writable = span<byte>(data, length)
             this.bytes = span<view byte>(data, length)
         }
+    }
+
+    // Keep the optional generation seed after the expanded key in one finalizable allocation.
+    // The encoded key spans exclude it, but clearing any alias must wipe both representations.
+    friend(ml_dsa, ml_kem) private static fun expanded_key(length: usize, seed: secret_bytes): secret_bytes {
+        if (seed.was_cleared || (seed.size() != 32 && seed.size() != 64)) throw crypto_error.invalid_key
+        if (length > usize.max_value - seed.size()) throw crypto_error.invalid_length
+        var data: byte* = null
+        unsafe {
+            val owner = allocate_crypto_storage(length + seed.size(), &data)
+            copy_bytes(data + length, seed.bytes.data, seed.size())
+            return secret_bytes(owner, data, length, seed.size() as byte)
+        }
+    }
+
+    friend(ml_dsa, ml_kem) private fun copy_seed(): secret_bytes {
+        if (this.cleared || this.seed_size == 0) throw crypto_error.invalid_key
+        unsafe { return copy_from(span<view byte>(this.bytes.data + this.size(), this.seed_size as usize)) }
     }
 
     /** Allocates a zero-filled result of the requested byte length. */
@@ -71,7 +93,7 @@ class secret_bytes {
     /** Copies a fixed or dynamic byte array into independent storage. */
     nodiscard static fun from_array<T>(data: view T): secret_bytes = copy_from(span<view byte>(data))
 
-    /** Copies a borrowed byte range into independent storage. */
+    /** Copies the specified byte range into independent storage. */
     nodiscard static inline fun copy_from(data: span<view byte>): secret_bytes {
         var bytes: byte* = null
         unsafe {
@@ -97,8 +119,14 @@ class secret_bytes {
     nodiscard fun fixed_time_equals(other: secret_bytes): bool =
         constant_time_equal(this.bytes, other.bytes)
 
-    /** Wipes the shared contents, including through other references to the same bytes. */
-    fun clear() { secure_zero(this.writable) }
+    /** True after any alias calls clear, even if the writable range has since been reused. */
+    val was_cleared: bool get() = this.cleared
+
+    /** Wipes all shared contents, including a retained key generation seed. */
+    fun clear() {
+        unsafe { secure_zero(span<byte>(this.writable.data, this.size() + this.seed_size as usize)) }
+        this.cleared = true
+    }
 }
 
 /** Returns two lowercase hexadecimal digits per byte. */
@@ -107,14 +135,14 @@ nodiscard fun byte[].to_hex(): string = hex_encoding.encode(this.bytes)
 /** Compares all bytes for equal-length inputs. Lengths are public. */
 nodiscard fun byte[].fixed_time_equals(other: view byte[]): bool = constant_time_equal(this.bytes, other.bytes)
 
-/** Borrows a message for a synchronous operation. Keep the input alive while using the span. */
+/** Provides a view of the message for a synchronous operation. Keep the input alive while using the span. */
 nodiscard fun as_byte_span(data: view byte[]): span<view byte> = span<view byte>(data)
 nodiscard fun as_byte_span(data: view uint8[]): span<view byte> = span<view byte>(data)
 nodiscard fun as_byte_span(data: view secret_bytes): span<view byte> = data.bytes
 nodiscard fun as_byte_span(data: span<view byte>): span<view byte> = data
 nodiscard fun as_byte_span(data: string_view): span<view byte> = data.as_bytes()
 
-/** Shares an existing byte array or copies UTF-8 text, a legacy array or a borrowed range. */
+/** Shares an existing byte array or copies UTF-8 text, a legacy array or a range supplied as a view. */
 nodiscard fun as_bytes<T>(data: T): byte[] {
     if constexpr (is_same<T, byte[]>()) return data
     else if constexpr (is_one_of<T, string, string_view>()) return encode_utf8(data)

@@ -1,0 +1,192 @@
+[primitive]
+namespace std.cryptography.primitives.sm3
+
+import std.cryptography.primitives
+import std.math.bit
+import std.memory
+import std.runtime
+
+// GB/T 32905-2016. Derive W' from the expanded words in the round
+// that consumes it. All word loads and digest stores are big endian.
+private fun compress(state: span<uint32>, data: span<view byte>) {
+    var words: uint32[16] = {}
+    val w = span<uint32>(words)
+    for (var offset: usize = 0; offset < data.length; offset += 64) {
+        val block = data.subspan(offset, 64)
+        for (var i: usize = 0; i < 16; i += 1) {
+            val pos = i * 4
+            w[i] = (block[pos] as uint32 << 24) | (block[pos + 1] as uint32 << 16) | (block[pos + 2] as uint32 << 8) | block[pos + 3] as uint32
+        }
+        var a = state[0]
+        var b = state[1]
+        var c = state[2]
+        var d = state[3]
+        var e = state[4]
+        var f = state[5]
+        var g = state[6]
+        var h = state[7]
+        // Round i needs W[i] and W[i+4]. As each expansion overwrites
+        // W[j-16] after its last read, the schedule fits in sixteen words.
+        for constexpr (i in 0..<64) {
+            constexpr val j = i + 4
+            if constexpr (j >= 16) {
+                val x = w[j & 15] ^ w[(j - 9) & 15] ^ rotate_left(w[(j - 3) & 15], 15)
+                val p1 = x ^ rotate_left(x, 15) ^ rotate_left(x, 23)
+                w[j & 15] = p1 ^ rotate_left(w[(j - 13) & 15], 7) ^ w[(j - 6) & 15]
+            }
+            var ff = a ^ b ^ c
+            var gg = e ^ f ^ g
+            var t: uint32 = 0x79cc4519
+            if constexpr (i >= 16) {
+                ff = (a & b) | (c & (a | b))
+                gg = (e & f) | (~e & g)
+                t = 0x7a879d8a
+            }
+            val a12 = rotate_left(a, 12)
+            val ss1 = rotate_left(a12 + e + rotate_left(t, i as int), 7)
+            val tt1 = ff + d + (ss1 ^ a12) + (w[i & 15] ^ w[j & 15])
+            val tt2 = gg + h + ss1 + w[i & 15]
+            d = c
+            c = rotate_left(b, 9)
+            b = a
+            a = tt1
+            h = g
+            g = rotate_left(f, 19)
+            f = e
+            e = tt2 ^ rotate_left(tt2, 9) ^ rotate_left(tt2, 17)
+        }
+        state[0] ^= a
+        state[1] ^= b
+        state[2] ^= c
+        state[3] ^= d
+        state[4] ^= e
+        state[5] ^= f
+        state[6] ^= g
+        state[7] ^= h
+    }
+    unsafe { secure_zero(span<byte>(w.data as void* as byte*, sizeof(uint32[16]))) }
+}
+
+/** An incremental SM3 hash. Copy the state to process independent suffixes. */
+struct sm3_state {
+    private var h: uint32[8] = {0x7380166f, 0x4914b2b9, 0x172442d7, 0xda8a0600, 0xa96f30bc, 0x163138aa, 0xe38dee4d, 0xb0fb0e4e}
+    private var block: byte[64] = {}
+    private var length: uint64 = 0
+
+    /** Appends bytes. Reaching 2^61 input bytes would overflow the bit count and traps. */
+    mut fun update(data: span<view byte>) {
+        if (data.length as uint64 >= (1 as uint64 << 61) - this.length) fastfail()
+        val state = span<uint32>(this.h)
+        val pending = span<byte>(this.block)
+        var used = this.length as usize & 63
+        this.length += data.length as uint64
+        var offset: usize = 0
+        if (used != 0) {
+            while (used < 64 && offset < data.length) {
+                pending[used] = data[offset]
+                used += 1
+                offset += 1
+            }
+            if (used < 64) return
+            compress(state, span<view byte>(this.block))
+        }
+        val count = (data.length - offset) / 64 * 64
+        if (count != 0) {
+            compress(state, data.subspan(offset, count))
+            offset += count
+        }
+        for (var i: usize = 0; i < data.length - offset; i += 1) pending[i] = data[offset + i]
+    }
+
+    /** Writes a 32-byte digest without consuming this state. A shorter destination traps. */
+    view fun digest(dst: span<byte>) {
+        var copy = this
+        val state = span<uint32>(copy.h)
+        val pending = span<byte>(copy.block)
+        var used = copy.length as usize & 63
+        pending[used] = 0x80
+        used += 1
+        if (used > 56) {
+            for (var i = used; i < 64; i += 1) pending[i] = 0
+            compress(state, span<view byte>(copy.block))
+            used = 0
+        }
+        for (var i = used; i < 56; i += 1) pending[i] = 0
+        for (var i: usize = 0; i < 8; i += 1) pending[63 - i] = ((copy.length << 3) >> (8 * i)) as byte
+        compress(state, span<view byte>(copy.block))
+        val out = dst.subspan(0, 32)
+        for (var i: usize = 0; i < 32; i += 1) out[i] = (state[i / 4] >> (24 - 8 * (i & 3))) as byte
+        copy.clear()
+    }
+
+    /** Wipes buffered input and the chaining words. Discard the state after use. */
+    mut fun clear() {
+        secure_zero(span<byte>(this.block))
+        val state = span<uint32>(this.h)
+        unsafe { secure_zero(span<byte>(state.data as void* as byte*, sizeof(uint32[8]))) }
+        this.length = 0
+    }
+}
+
+/** Starts an empty SM3 transcript. */
+fun sm3_init(): sm3_state = sm3_state()
+
+/** Writes the 32-byte SM3 digest of data to the start of dst. */
+fun sm3(dst: span<byte>, data: span<view byte>) {
+    var state = sm3_init()
+    state.update(data)
+    state.digest(dst)
+    state.clear()
+}
+
+/** An HMAC-SM3 transcript. Treat both keyed states as secret. */
+struct hmac_sm3_state {
+    /** Stores the keyed inner hash and the message so far. */
+    var inner: sm3_state
+    /** Stores the keyed outer hash used to finish the tag. */
+    var outer: sm3_state
+
+    /** Appends a message fragment. */
+    mut fun update(data: span<view byte>) { this.inner.update(data) }
+
+    /** Writes a 32-byte tag without consuming this state. */
+    view fun digest(dst: span<byte>) {
+        var tag: byte[32] = {}
+        this.inner.digest(span<byte>(tag))
+        var result = this.outer
+        result.update(span<view byte>(tag))
+        result.digest(dst)
+        result.clear()
+        secure_zero(span<byte>(tag))
+    }
+
+    /** Wipes both keyed hashes. Discard the state after use. */
+    mut fun clear() {
+        this.inner.clear()
+        this.outer.clear()
+    }
+}
+
+/** Starts a keyed HMAC-SM3 transcript. */
+fun hmac_sm3_init(key: span<view byte>): hmac_sm3_state {
+    var pad: byte[64] = {}
+    val block = span<byte>(pad)
+    if (key.length > 64) sm3(block, key)
+    else for (var i: usize = 0; i < key.length; i += 1) block[i] = key[i]
+    var inner = sm3_init()
+    var outer = sm3_init()
+    for (var i: usize = 0; i < 64; i += 1) block[i] ^= 0x36
+    inner.update(span<view byte>(pad))
+    for (var i: usize = 0; i < 64; i += 1) block[i] ^= 0x36 ^ 0x5c
+    outer.update(span<view byte>(pad))
+    secure_zero(block)
+    return hmac_sm3_state(inner, outer)
+}
+
+/** Writes the complete 32-byte HMAC-SM3 tag to the start of dst. */
+fun hmac_sm3(dst: span<byte>, key: span<view byte>, data: span<view byte>) {
+    var state = hmac_sm3_init(key)
+    state.update(data)
+    state.digest(dst)
+    state.clear()
+}

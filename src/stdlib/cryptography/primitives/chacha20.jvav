@@ -1,6 +1,7 @@
 [primitive]
 namespace std.cryptography.primitives.chacha20
 
+import std.detail.optimization
 import std.cryptography.primitives
 import std.memory
 
@@ -20,18 +21,17 @@ private constant_time fun quarter(a: mut uint32, b: mut uint32, c: mut uint32, d
     b = (b << 7) | (b >> 25)
 }
 
-private constant_time fun portable_block(dst: span<byte>, key: span<view byte>, nonce: span<view byte>, counter: uint32) {
-    var state: uint32[16] = {}
+private constant_time fun initialize<val Offset: usize>(state: mut uint32[16], key: span<view byte>, nonce: span<view byte>, counter: uint32) {
     state[0] = 0x61707865
     state[1] = 0x3320646e
     state[2] = 0x79622d32
     state[3] = 0x6b206574
     for (var i: usize = 0; i < 32; i += 1) state[4 + (i >> 2)] |= key[i] as uint32 << (8 * (i & 3))
     state[12] = counter
-    for (var i: usize = 0; i < 12; i += 1) state[13 + (i >> 2)] |= nonce[i] as uint32 << (8 * (i & 3))
+    for (var i: usize = 0; i < 12; i += 1) state[13 + (i >> 2)] |= nonce[Offset + i] as uint32 << (8 * (i & 3))
+}
 
-    var x: uint32[16] = {}
-    for (var i: usize = 0; i < 16; i += 1) x[i] = state[i]
+private constant_time fun rounds(x: mut uint32[16]) {
     for (var i = 0; i < 10; i += 1) {
         quarter(x[0], x[4], x[8], x[12])
         quarter(x[1], x[5], x[9], x[13])
@@ -42,12 +42,48 @@ private constant_time fun portable_block(dst: span<byte>, key: span<view byte>, 
         quarter(x[2], x[7], x[8], x[13])
         quarter(x[3], x[4], x[9], x[14])
     }
+}
+
+private constant_time fun portable_block(dst: span<byte>, key: span<view byte>, nonce: span<view byte>, counter: uint32) {
+    var state: uint32[16] = {}
+    initialize<0>(state, key, nonce, counter)
+    var x: uint32[16] = {}
+    for (var i: usize = 0; i < 16; i += 1) x[i] = state[i]
+    rounds(x)
     for (var i: usize = 0; i < 16; i += 1) {
         val word = x[i] + state[i]
         for (var j: usize = 0; j < 4; j += 1) dst[4 * i + j] = (word >> (8 * j)) as byte
     }
 }
 
+// HChaCha20 uses the first nonce word in place of the counter and omits feed-forward.
+private constant_time fun hchacha20_block(dst: span<byte>, state: mut uint32[16], key: span<view byte>, nonce: span<view byte>) {
+    var first: uint32 = 0
+    for (var i: usize = 0; i < 4; i += 1) first |= nonce[i] as uint32 << (8 * i)
+    initialize<4>(state, key, nonce, first)
+    rounds(state)
+    for (var i: usize = 0; i < 4; i += 1) {
+        for (var j: usize = 0; j < 4; j += 1) {
+            dst[4 * i + j] = (state[i] >> (8 * j)) as byte
+            dst[16 + 4 * i + j] = (state[12 + i] >> (8 * j)) as byte
+        }
+    }
+}
+
+/**
+ * Derives the 32-byte XChaCha20 subkey from a 32-byte key and the first 16 nonce bytes.
+ * Invalid input or output lengths return `false` without writing. Wipe the subkey after use.
+ */
+nodiscard fun hchacha20(dst: span<byte>, key: span<view byte>, nonce: span<view byte>): bool {
+    if (key.length != 32 || nonce.length != 16 || dst.length != 32) return false
+    var state: uint32[16] = {}
+    hchacha20_block(dst, state, key, nonce)
+    val words = span<uint32>(state)
+    unsafe { secure_zero(span<byte>(words.data as void* as byte*, 64)) }
+    return true
+}
+
+[native_kernel("chacha20.block")]
 private fun block(dst: span<byte>, key: span<view byte>, nonce: span<view byte>, counter: uint32) {
     portable_block(dst, key, nonce, counter)
 }
@@ -80,9 +116,11 @@ private fun xor_bytes(dst: span<byte>, key: span<view byte>, nonce: span<view by
 
 // Only a backend that installs parallel XOR benefits from rounding
 // a partial group up to eight blocks in a private buffer.
+[native_kernel("chacha20.has_parallel_xor")]
 private fun has_parallel_xor(): bool = false
 
 // Eight independent blocks per group. The caller checks the entire counter range first.
+[native_kernel("chacha20.xor_groups")]
 private fun xor_groups(dst: span<byte>, key: span<view byte>, nonce: span<view byte>,
                        counter: uint32, src: span<view byte>) {
     xor_bytes(dst, key, nonce, counter, src)
@@ -90,6 +128,7 @@ private fun xor_groups(dst: span<byte>, key: span<view byte>, nonce: span<view b
 
 // Forty blocks are a multiple of both the eight-block vector group
 // and the ten-block mixed scalar/vector group used for long messages.
+[native_kernel("chacha20.xor_bulk")]
 private fun xor_bulk(dst: span<byte>, key: span<view byte>, nonce: span<view byte>,
                      counter: uint32, src: span<view byte>) {
     xor_groups(dst, key, nonce, counter, src)

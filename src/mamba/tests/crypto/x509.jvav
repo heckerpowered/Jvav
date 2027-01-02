@@ -1,0 +1,199 @@
+// All seeds below are public test values from RFC 8032 section 7.1.
+import std.cryptography
+import std.cryptography.x509
+import std.memory
+import std.memory.buffer
+import std.text.encoding
+
+private fun example_subject(): certificate_subject {
+    val name = certificate_subject("example.test")
+    name.add_dns_name("example.test")
+    val address: byte[] = {192, 0, 2, 1}
+    name.add_ip_address(address)
+    return name
+}
+
+private fun example_key(): ed25519 = try ed25519.from_seed(try secret_bytes.from_hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"))
+private fun issuer_key(): ed25519 = try ed25519.from_seed(try secret_bytes.from_hex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"))
+
+private fun example_ca<T>(key: T): certificate {
+    val name = certificate_subject("Jvav Test Authority", "Example", country: "US")
+    val serial: byte[] = {128, 1}
+    return try certificate.create_self_signed(name, key, certificate_options(-631152000, 253402300799, certificate_purpose.authority, 1, serial))
+}
+
+private fun example_leaf<T>(ca: certificate, key: T, request: certificate_request): certificate {
+    val approved = certificate_subject("Approved", "组织", "Testing", "CN")
+    approved.add_dns_name("approved.test")
+    approved.add_dns_name("*.approved.test")
+    val ipv4: byte[] = {192, 0, 2, 27}
+    approved.add_ip_address(ipv4)
+    approved.add_ip_address(hex_encoding.decode("20010db8000000000000000000000001"))
+    val serial: byte[] = {42}
+    return try ca.issue(request, approved, key, certificate_options(1609459200, 2524608000, serial_number: serial))
+}
+
+fun run_x509_api(): int {
+    try {
+        val key = example_key()
+        val signer = issuer_key()
+        val ca = example_ca(signer)
+        if (!ca.is_ca || !ca.verify_signature(ca) || ca.serial_number().to_hex() != "8001") return 1
+        if (ca.not_before != -631152000 || ca.not_after != 253402300799) return 2
+        if (!ca.subject_key_identifier().fixed_time_equals(sha256.hash_data(signer.export_spki()))) return 3
+        val request = certificate_request.create(example_subject(), key)
+        val der = request.export_der()
+        // DER produced independently by OpenSSL with the same Ed25519 seed, CN and SANs.
+        if (sha256.hash_data(der).to_hex() != "e5e0c87e327e654f2dd972caeb38f8c4bf3ce3d1eef7ceef40918cff8bf224aa") return 4
+        if (request.common_name() != "example.test" || request.dns_names()[0] != "example.test") return 5
+        if (request.ip_addresses()[0].to_hex() != "c0000201" || request.export_requested_extensions().size() == 0) return 6
+        val parsed = certificate_request.from_pem(request.export_pem())
+        if (!parsed.verify() || !parsed.export_der().fixed_time_equals(der)) return 7
+        if (!parsed.export_subject_name().fixed_time_equals(example_subject().export_subject_name())) return 8
+        val leaf = example_leaf(ca, signer, parsed)
+        if (leaf.is_ca || !leaf.verify_signature(ca) || leaf.verify_signature(leaf) || leaf.serial_number().to_hex() != "2a") return 9
+        if (leaf.common_name() != "Approved" || leaf.issuer_common_name() != ca.common_name()) return 10
+        if (!leaf.export_public_key_info().fixed_time_equals(request.export_public_key_info())) return 11
+        if (!leaf.export_issuer_name().fixed_time_equals(ca.export_subject_name())) return 12
+        if (leaf.dns_names().size() != 2 || leaf.ip_addresses().size() != 2 || leaf.matches_dns_name("example.test")) return 13
+        val ip = hex_encoding.decode("20010db8000000000000000000000001")
+        if (!leaf.matches_dns_name("ONE.approved.test") || leaf.matches_dns_name("one.two.approved.test") || !leaf.matches_ip_address(ip)) return 14
+        if (leaf.not_before != 1609459200 || leaf.not_after != 2524608000 || !leaf.valid_at(leaf.not_after) || leaf.valid_at(leaf.not_after + 1)) return 15
+        val copy = leaf.export_der()
+        val imported = certificate.from_der(copy)
+        copy.clear()
+        if (!leaf.fingerprint().fixed_time_equals(imported.fingerprint()) || !imported.verify_signature(ca)) return 16
+        val roots = certificate_bundle.from_pem(ca.export_pem())
+        val chain = certificate_bundle.from_der(imported.export_der())
+        if (chain.verify_server("approved.test", roots, leaf.not_before) != certificate_status.success) return 17
+        if (chain.verify_server_ip(ip, roots, leaf.not_after) != certificate_status.success) return 18
+        if (chain.verify_server("example.test", roots, leaf.not_before) != certificate_status.wrong_identity) return 19
+        if (chain.verify_server("approved.test", roots, leaf.not_before - 1) != certificate_status.invalid_time) return 20
+        if (chain.verify_server("approved.test", certificate_bundle(), leaf.not_before) != certificate_status.unknown_ca) return 21
+        chain.add(ca)
+        val bundle = certificate_bundle.from_pem(chain.export_pem())
+        if (bundle.size() != 2 || !bundle.export_der().fixed_time_equals(chain.export_der())) return 22
+        if (bundle.find_by_fingerprint(leaf.fingerprint()) != bundle.get(0) || bundle.find_by_fingerprint(byte[](32)) != null) return 23
+        if (bundle.remove_at(1).common_name() != ca.common_name() || bundle.size() != 1) return 24
+        val no_san = certificate_request.create(certificate_subject("Client"), key)
+        if (!no_san.verify() || no_san.export_requested_extensions().size() != 0) return 25
+        val client = ca.issue(no_san, example_subject(), signer, certificate_options(0, 10, certificate_purpose.client))
+        if (certificate_bundle.from_der(client.export_der()).verify_server("example.test", roots, 5) != certificate_status.wrong_usage) return 26
+        if (client.serial_number().size() != 20) return 27
+        val intermediate_key = ed25519.create()
+        val intermediate_name = certificate_subject("Intermediate")
+        val intermediate = ca.issue(certificate_request.create(intermediate_name, intermediate_key), intermediate_name, signer, certificate_options(0, 2524608000, certificate_purpose.authority, 0))
+        val intermediate_chain = certificate_bundle()
+        intermediate_chain.add(example_leaf(intermediate, intermediate_key, request))
+        intermediate_chain.add(intermediate)
+        if (intermediate_chain.verify_server("approved.test", roots, 1700000000) != certificate_status.success) return 28
+        return 0
+    } catch { return 99 }
+}
+
+fun run_x509_errors(): int {
+    try {
+        val signer = issuer_key()
+        val ca = example_ca(signer)
+        val key = example_key()
+        val name = example_subject()
+        val req = certificate_request.create(name, key)
+        val leaf = example_leaf(ca, signer, req)
+        val options = certificate_options(0, 10)
+        val encoded = req.export_der()
+        val snapshot = certificate_request.from_der(encoded)
+        encoded.writable[encoded.size() - 1] ^= 1
+        val changed = certificate_request.from_der(encoded)
+        if (changed.verify() || !snapshot.verify() || !req.verify()) return 1
+        try { discard ca.issue(changed, name, signer, options); return 2 } catch (certificate_error.invalid_signature) {}
+        try { discard ca.issue(req, name, key, options); return 3 } catch (certificate_error.invalid_issuer) {}
+        try { discard leaf.issue(req, name, key, options); return 4 } catch (certificate_error.invalid_issuer) {}
+        try { discard ca.issue(req, name, signer, certificate_options(10, 0)); return 5 } catch (certificate_error.invalid_validity) {}
+        try { discard ca.issue(req, certificate_subject("No SAN"), signer, options); return 6 } catch (certificate_error.invalid_name) {}
+        try { discard ca.issue(req, name, signer, certificate_options(0, 1, certificate_purpose.authority, 1)); return 7 } catch (certificate_error.invalid_usage) {}
+        try { discard certificate.create_self_signed(name, key, certificate_options(-631152001, 0)); return 8 } catch (certificate_error.invalid_validity) {}
+        try { discard certificate.create_self_signed(name, key, certificate_options(0, 253402300800)); return 9 } catch (certificate_error.invalid_validity) {}
+        try { discard certificate.create_self_signed(name, key, certificate_options(0, 1, path_length: 1)); return 10 } catch (certificate_error.invalid_usage) {}
+        try { discard certificate.create_self_signed(name, key, certificate_options(0, 1, serial_number: byte[](1))); return 11 } catch (certificate_error.invalid_serial) {}
+        val too_long = byte[](20)
+        too_long.writable[0] = 128
+        try { discard certificate.create_self_signed(name, key, certificate_options(0, 1, serial_number: too_long)); return 12 } catch (certificate_error.invalid_serial) {}
+        try { name.add_dns_name("*.test"); return 13 } catch (certificate_error.invalid_name) {}
+        try { name.add_dns_name("192.0.2.1"); return 14 } catch (certificate_error.invalid_name) {}
+        try { name.add_ip_address(byte[](15)); return 15 } catch (certificate_error.invalid_name) {}
+        try { discard certificate_subject("", country: "XX").export_subject_name(); return 16 } catch (certificate_error.invalid_name) {}
+        try { discard certificate_subject("Bad", country: "USA").export_subject_name(); return 17 } catch (certificate_error.invalid_name) {}
+        try { discard certificate.from_der(leaf.export_public_key_info()); return 18 } catch (certificate_error.invalid_certificate) {}
+        try { discard certificate.from_pem(req.export_pem()); return 19 } catch (crypto_error.invalid_key) {}
+        try { discard certificate_request.from_pem(leaf.export_pem()); return 20 } catch (crypto_error.invalid_key) {}
+        try { discard certificate_bundle.from_pem(ca.export_pem() + req.export_pem()); return 21 } catch (certificate_error.invalid_certificate) {}
+        try { discard certificate_bundle.from_der(byte[](0)); return 22 } catch (certificate_error.invalid_certificate) {}
+        val altered = leaf.export_der()
+        altered.writable[altered.size() - 1] ^= 1
+        if (certificate.from_der(altered).verify_signature(ca)) return 23
+        if (certificate_bundle.from_der(altered).verify_server("approved.test", certificate_bundle.from_der(ca.export_der()), 1700000000) != certificate_status.bad_signature) return 24
+        return 0
+    } catch { return 99 }
+}
+
+private fun make_documents<T>(key: T, op: int): byte[] {
+    if (op == 0) return try certificate_request.create(example_subject(), key).export_der()
+    val ca = try example_ca(key)
+    if (op == 1) return ca.export_der()
+    val request = try certificate_request.create(example_subject(), example_key())
+    return try example_leaf(ca, key, request).export_der()
+}
+
+private fun convert_x509(input: span<view byte>, op: int): byte[] {
+    if (op <= 2) {
+        val key = secret_bytes.copy_from(input)
+        val algorithm = try key_format.private_algorithm(key)
+        if (algorithm == key_algorithm.ed25519) return try make_documents(try key_format.ed25519_from_pkcs8(key), op)
+        if (algorithm == key_algorithm.rsa) return try make_documents(try key_format.rsa_from_pkcs8(key), op)
+        if (algorithm == key_algorithm.p256 || algorithm == key_algorithm.p384 || algorithm == key_algorithm.p521) return try make_documents(try key_format.ecdsa_from_pkcs8(key), op)
+        return try make_documents(try key_format.ml_dsa_from_pkcs8(key), op)
+    }
+    val data = copy_of(input)
+    if (op == 3) {
+        val req = try certificate_request.from_der(data)
+        if (!req.verify()) throw certificate_error.invalid_signature
+        return req.export_public_key_info()
+    }
+    if (op == 4) {
+        val cert = try certificate.from_der(data)
+        if (!cert.verify_signature(cert)) throw certificate_error.invalid_signature
+        return cert.export_public_key_info()
+    }
+    if (op == 5) return (try certificate.from_der(data).export_pem()).to_utf8()
+    if (op == 6) return (try certificate_request.from_der(data).export_pem()).to_utf8()
+    if (op == 7) return try certificate.from_pem(data).export_der()
+    if (op == 8) return try certificate_request.from_pem(data).export_der()
+    if (op == 9) {
+        val req = try certificate_request.from_der(data)
+        val signer = try issuer_key()
+        val issued = try example_leaf(try example_ca(signer), signer, req)
+        if (issued.is_ca || !issued.matches_dns_name("approved.test") || issued.matches_dns_name("example.test")) throw certificate_error.invalid_usage
+        return issued.export_der()
+    }
+    if (op == 10) {
+        val ca = try certificate.from_der(data)
+        val name = example_subject()
+        val request = try certificate_request.create(name, example_key())
+        val policy = certificate_options(ca.not_before, ca.not_after)
+        val issued = try ca.issue(request, name, issuer_key(), policy)
+        if (!issued.verify_signature(ca)) throw certificate_error.invalid_signature
+        return issued.export_der()
+    }
+    throw crypto_error.invalid_argument
+}
+
+unsafe fun run_x509(dst: byte*, capacity: usize, source: view byte*, size: usize, op: int): usize {
+    try {
+        unsafe {
+            val output = convert_x509(span<view byte>(source, size), op)
+            if (output.size() > capacity) return 0
+            copy_bytes(dst, output.bytes.data, output.size())
+            return output.size()
+        }
+    } catch { return 0 }
+}

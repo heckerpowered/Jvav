@@ -1,6 +1,7 @@
 [primitive]
 namespace std.cryptography.primitives.aes_ccm
 
+import std.detail.optimization
 import std.memory
 import std.runtime
 import std.cryptography.primitives
@@ -60,12 +61,39 @@ private fun counter(stream: span<byte>, keys: span<view byte>, nonce: span<view 
     encrypt(stream, keys)
 }
 
+// Process complete 16-byte blocks. During opening the previous counter
+// mask unmasks the current block. Keep the next mask for a possible tail.
+// Only the sealing operation has access to the caller's output here.
+[native_kernel("aes_ccm.open_blocks")]
+private fun open_blocks(mac: span<byte>, keys: span<view byte>, zero: span<view byte>, input: span<view byte>, stream: span<byte>) {
+    val nonce = zero.subspan(1, 12)
+    for (var offset: usize = 0; offset < input.length; offset += 16) {
+        for (var i: usize = 0; i < 16; i += 1) mac[i] ^= input[offset + i] ^ stream[i]
+        encrypt(mac, keys)
+        counter(stream, keys, nonce, 2 + offset / 16)
+    }
+}
+
+[native_kernel("aes_ccm.seal_blocks")]
+private fun seal_blocks(mac: span<byte>, keys: span<view byte>, zero: span<view byte>, input: span<view byte>, output: span<byte>) {
+    var mask: byte[16] = {}
+    val stream = span<byte>(mask)
+    val nonce = zero.subspan(1, 12)
+    for (var offset: usize = 0; offset < input.length; offset += 16) {
+        for (var i: usize = 0; i < 16; i += 1) mac[i] ^= input[offset + i]
+        encrypt(mac, keys)
+        counter(stream, keys, nonce, 1 + offset / 16)
+        for (var i: usize = 0; i < 16; i += 1) output[offset + i] = input[offset + i] ^ stream[i]
+    }
+    secure_zero(stream)
+}
+
 // CCM authenticates plaintext. During opening, recover each block only
 // inside the MAC computation. Run CTR into dst only after tag verification.
-private fun authenticate(tag: span<byte>, keys: span<view byte>, nonce: span<view byte>,
-                         aad: span<view byte>, payload: span<view byte>, opening: bool) {
+private fun authenticate(tag: span<byte>, keys: span<view byte>, nonce: span<view byte>, aad: span<view byte>, payload: span<view byte>, ciphertext: span<byte>, opening: bool) {
     var state: byte[16] = {}
     var mask: byte[16] = {}
+    var zero: byte[16] = {}
     val mac = span<byte>(state)
     val stream = span<byte>(mask)
     var flags = ((tag.length - 2) << 2) as byte
@@ -73,12 +101,23 @@ private fun authenticate(tag: span<byte>, keys: span<view byte>, nonce: span<vie
     format_block(mac, flags, nonce, payload.length)
     encrypt(mac, keys)
     if (aad.length != 0) absorb_aad(mac, keys, aad)
+    format_block(span<byte>(zero), 0, nonce, 0)
 
-    for (var offset: usize = 0; offset < payload.length; offset += 16) {
-        if (opening) counter(stream, keys, nonce, 1 + offset / 16)
-        var n = payload.length - offset
-        if (n > 16) n = 16
-        for (var i: usize = 0; i < n; i += 1) mac[i] ^= payload[offset + i] ^ stream[i]
+    val tail = payload.length % 16
+    val complete = payload.length - tail
+    if (opening && payload.length != 0) counter(stream, keys, nonce, 1)
+    if (complete != 0) {
+        val blocks = payload.subspan(0, complete)
+        if (opening) open_blocks(mac, keys, span<view byte>(zero), blocks, stream)
+        else seal_blocks(mac, keys, span<view byte>(zero), blocks, ciphertext)
+    }
+    if (tail != 0) {
+        if (!opening) counter(stream, keys, nonce, 1 + complete / 16)
+        for (var i: usize = 0; i < tail; i += 1) {
+            val x = payload[complete + i]
+            mac[i] ^= opening ? x ^ stream[i] : x
+            if (!opening) ciphertext[complete + i] = x ^ stream[i]
+        }
         encrypt(mac, keys)
     }
     counter(stream, keys, nonce, 0)
@@ -87,16 +126,31 @@ private fun authenticate(tag: span<byte>, keys: span<view byte>, nonce: span<vie
     secure_zero(stream)
 }
 
-private fun crypt(dst: span<byte>, keys: span<view byte>, nonce: span<view byte>, src: span<view byte>) {
+private fun crypt_from(dst: span<byte>, keys: span<view byte>, nonce: span<view byte>, src: span<view byte>, start: usize) {
     var mask: byte[16] = {}
     val stream = span<byte>(mask)
-    for (var offset: usize = 0; offset < src.length; offset += 16) {
+    for (var offset = start; offset < src.length; offset += 16) {
         counter(stream, keys, nonce, 1 + offset / 16)
         var n = src.length - offset
         if (n > 16) n = 16
         for (var i: usize = 0; i < n; i += 1) dst[offset + i] = src[offset + i] ^ stream[i]
     }
     secure_zero(stream)
+}
+
+[native_kernel("aes_ccm.crypt_groups")]
+private fun crypt_groups(dst: span<byte>, keys: span<view byte>, zero: span<view byte>, input: span<view byte>) {
+    crypt_from(dst, keys, zero.subspan(1, 12), input, 0)
+}
+
+private fun crypt(dst: span<byte>, keys: span<view byte>, nonce: span<view byte>, src: span<view byte>) {
+    val complete = src.length - src.length % 64
+    if (complete != 0) {
+        var zero: byte[16] = {}
+        format_block(span<byte>(zero), 0, nonce, 0)
+        crypt_groups(dst.subspan(0, complete), keys, span<view byte>(zero), src.subspan(0, complete))
+    }
+    if (complete != src.length) crypt_from(dst, keys, nonce, src, complete)
 }
 
 private fun process(dst: span<byte>, key: span<view byte>, nonce: span<view byte>,
@@ -116,13 +170,13 @@ private fun process(dst: span<byte>, key: span<view byte>, nonce: span<view byte
     var ok = true
     if (opening) {
         var tag: byte[16] = {}
-        authenticate(span<byte>(tag).subspan(0, size), keys, nonce, aad, payload, true)
+        authenticate(span<byte>(tag).subspan(0, size), keys, nonce, aad, payload, span<byte>(null, 0), true)
         ok = constant_time_equal(span<view byte>(tag).subspan(0, size), src.subspan(length, size))
         secure_zero(span<byte>(tag))
+        if (ok) crypt(dst, keys, nonce, payload)
     } else {
-        authenticate(dst.subspan(length, size), keys, nonce, aad, payload, false)
+        authenticate(dst.subspan(length, size), keys, nonce, aad, payload, dst.subspan(0, length), false)
     }
-    if (ok) crypt(dst.subspan(0, length), keys, nonce, payload)
     secure_zero(span<byte>(expanded))
     return ok
 }

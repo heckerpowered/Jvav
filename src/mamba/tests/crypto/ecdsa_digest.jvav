@@ -1,0 +1,8 @@
+import std.cryptography.primitives.nist
+import std.memory
+
+unsafe fun run_ecdsa_digest(dst: byte*, capacity: usize, key: view byte*, size: usize, digest: view byte*, length: usize): usize {
+    unsafe {
+        return ecdsa_sign_digest(span<byte>(dst, capacity), span<view byte>(key, size), span<view byte>(digest, length))
+    }
+}

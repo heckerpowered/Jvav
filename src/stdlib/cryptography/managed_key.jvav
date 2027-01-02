@@ -1,0 +1,172 @@
+#if target.hosted
+namespace std.cryptography
+
+import std.cryptography.key_memory
+import std.cryptography.primitives
+import std.cryptography.storage
+import std.memory
+
+/** Policy and lifetime errors specific to managed keys. */
+enum key_error { destroyed, export_denied, lock_failed, busy, nonce_mode_mismatch, rotation_required }
+
+private constexpr fun managed_key_size(): usize = 32
+
+// The second half stages rotation under the same locking policy as the live key.
+// A failed random fill wipes only the staging area.
+class __managed_key_storage {
+    private val ordinary: crypto_storage?
+    private val buffer: span<byte>
+
+    friend(managed_aead_key) private __managed_key_storage(lock_memory: bool) {
+        val size = 2 * managed_key_size()
+        var address: byte* = null
+        unsafe {
+            if (lock_memory) {
+                // A fresh mapping keeps page-granularity locks away from other heap users.
+                address = allocate_locked_key(size) ?: throw key_error.lock_failed
+                this.ordinary = null
+            } else {
+                this.ordinary = allocate_crypto_storage(size, &address)
+            }
+            this.buffer = span<byte>(address, size)
+        }
+    }
+
+    ~__managed_key_storage() {
+        // The standard crypto_storage finalizer wipes ordinary allocations.
+        if (this.ordinary == null) {
+            secure_zero(this.buffer)
+            unsafe { release_locked_key(this.buffer.data, this.buffer.length) }
+        }
+    }
+
+    friend(managed_aead_key) private fun key(): span<byte> = this.buffer.subspan(0, managed_key_size())
+
+    friend(managed_aead_key) private fun rotate() {
+        val next = this.buffer.subspan(managed_key_size(), managed_key_size())
+        try random_number_generator.fill(next)
+        secure_zero(this.key())
+        unsafe { copy_bytes(this.buffer.data, next.data, managed_key_size()) }
+        secure_zero(next)
+    }
+}
+
+/**
+ * One 32-byte AEAD key shared by all copies of this handle. Rotation and destruction
+ * affect every alias. Overlapping operations fail with key_error.busy.
+ * The default policy denies export. A memory lock covers the stored key and its
+ * rotation buffer only. Imports, exports and cipher workspaces have separate lifetimes.
+ */
+class managed_aead_key {
+    val algorithm: aead_algorithm
+    val exportable: bool
+    val lock_memory: bool
+    private mut var gate = __crypto_gate()
+    private mut var active: __managed_key_storage?
+    private mut var automatic_encryptions: uint64 = 0
+    private mut var used_explicit_nonce = false
+
+    private managed_aead_key(algorithm: aead_algorithm, exportable: bool, lock_memory: bool, source: secret_bytes?) {
+        if (algorithm != aead_algorithm.aes_256_gcm && algorithm != aead_algorithm.chacha20_poly1305) throw crypto_error.invalid_key
+        this.algorithm = algorithm
+        this.exportable = exportable
+        this.lock_memory = lock_memory
+        val storage = try __managed_key_storage(lock_memory)
+        if (val key = source) {
+            unsafe { copy_bytes(storage.key().data, key.bytes.data, managed_key_size()) }
+        } else {
+            try random_number_generator.fill(storage.key())
+        }
+        this.active = storage
+    }
+
+    /** Generates a fresh key. A requested memory lock must succeed before generation. */
+    nodiscard static fun create(algorithm: aead_algorithm = aead_algorithm.aes_256_gcm, exportable: bool = false, lock_memory: bool = false): managed_aead_key =
+        try managed_aead_key(algorithm, exportable, lock_memory, null)
+
+    /** Copies exactly 32 bytes. The caller retains the original and can clear it immediately. */
+    nodiscard static fun from_key(key: secret_bytes, algorithm: aead_algorithm = aead_algorithm.aes_256_gcm, exportable: bool = false, lock_memory: bool = false): managed_aead_key {
+        if (key.was_cleared || key.size() != managed_key_size()) throw crypto_error.invalid_key
+        return try managed_aead_key(algorithm, exportable, lock_memory, key)
+    }
+
+    /**
+     * Uses the selected cipher's automatic packet format. Each generation permits up to
+     * 2^32 automatic encryptions. For imported or exported keys count all writers together.
+     */
+    nodiscard fun encrypt<T>(plaintext: T, aad: byte[] = byte[](0)): byte[] {
+        val input = as_byte_span(plaintext)
+        val guard = this.gate.try_lock() ?: throw key_error.busy
+        val storage = this.active ?: throw key_error.destroyed
+        if (this.used_explicit_nonce) throw key_error.nonce_mode_mismatch
+        if (this.automatic_encryptions == (1 as uint64 << 32)) throw key_error.rotation_required
+        val packet = try this.encrypt_packet(storage.key(), input, aad)
+        this.automatic_encryptions += 1
+        return packet
+    }
+
+    private fun encrypt_packet(key: span<view byte>, input: span<view byte>, aad: byte[]): byte[] {
+        if (this.algorithm == aead_algorithm.aes_256_gcm) return try __encrypt_aead<aes_gcm>(key, input, aad)
+        return try __encrypt_aead<chacha20_poly1305>(key, input, aad)
+    }
+
+    /**
+     * Uses a caller-managed 12-byte nonce. Ensure uniqueness across every writer and restart.
+     * A key generation permits either automatic or explicit nonces for encryption.
+     */
+    nodiscard fun encrypt_with_nonce<T>(nonce: view byte[], plaintext: T, aad: byte[] = byte[](0)): byte[] {
+        val input = as_byte_span(plaintext)
+        val guard = this.gate.try_lock() ?: throw key_error.busy
+        val storage = this.active ?: throw key_error.destroyed
+        if (this.automatic_encryptions != 0) throw key_error.nonce_mode_mismatch
+        val packet = try this.encrypt_packet_with_nonce(storage.key(), nonce, input, aad)
+        this.used_explicit_nonce = true
+        return packet
+    }
+
+    private fun encrypt_packet_with_nonce(key: span<view byte>, nonce: view byte[], input: span<view byte>, aad: byte[]): byte[] {
+        if (this.algorithm == aead_algorithm.aes_256_gcm) return try __encrypt_aead_with_nonce<aes_gcm>(key, nonce, input, aad)
+        return try __encrypt_aead_with_nonce<chacha20_poly1305>(key, nonce, input, aad)
+    }
+
+    /** Authenticates a packet with the current generation and matching associated data. */
+    nodiscard fun decrypt(packet: view byte[], aad: byte[] = byte[](0)): secret_bytes {
+        val guard = this.gate.try_lock() ?: throw key_error.busy
+        val storage = this.active ?: throw key_error.destroyed
+        if (this.algorithm == aead_algorithm.aes_256_gcm) return try __decrypt_aead<aes_gcm>(storage.key(), packet, aad)
+        return try __decrypt_aead<chacha20_poly1305>(storage.key(), packet, aad)
+    }
+
+    /** Returns null on any failure, including a destroyed or busy key. */
+    nodiscard fun try_decrypt(packet: view byte[], aad: byte[] = byte[](0)): secret_bytes? = try? this.decrypt(packet, aad)
+
+    /** Returns an independent, unlocked copy only if export was enabled at creation. */
+    nodiscard fun export_key(): secret_bytes {
+        val guard = this.gate.try_lock() ?: throw key_error.busy
+        val storage = this.active ?: throw key_error.destroyed
+        if (!this.exportable) throw key_error.export_denied
+        return secret_bytes.copy_from(storage.key())
+    }
+
+    /** Replaces and wipes the current key. A random source failure leaves it usable. */
+    fun rotate() {
+        val guard = this.gate.try_lock() ?: throw key_error.busy
+        val storage = this.active ?: throw key_error.destroyed
+        try storage.rotate()
+        this.automatic_encryptions = 0
+        this.used_explicit_nonce = false
+    }
+
+    /** Wipes and releases key storage immediately. Repeating this operation is harmless. */
+    fun destroy() {
+        val guard = this.gate.try_lock() ?: throw key_error.busy
+        this.active = null
+    }
+
+    /** Reports whether this handle or an alias has destroyed the key. */
+    fun is_destroyed(): bool {
+        val guard = this.gate.try_lock() ?: throw key_error.busy
+        return this.active == null
+    }
+}
+#endif

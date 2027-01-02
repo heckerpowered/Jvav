@@ -1,0 +1,23 @@
+import std.cryptography
+import std.cryptography.x509.files
+import std.memory
+import std.text.encoding
+
+unsafe fun run_x509_files(source: view byte*, size: usize): int {
+    try {
+        unsafe {
+            val base = decode_utf8(span<view byte>(source, size))
+            val leaf = load_certificate(base + "/leaf.der")
+            val issuer = load_certificate(base + "/issuer.pem")
+            val req = load_certificate_request(base + "/request.der")
+            if (!req.verify() || !leaf.verify_signature(issuer)) return 1
+            if (!load_certificate_request(base + "/request.pem").export_der().fixed_time_equals(req.export_der())) return 2
+            if (!leaf.export_public_key_info().fixed_time_equals(req.export_public_key_info())) return 3
+            val der = load_certificate_bundle(base + "/chain.der")
+            val pem = load_certificate_bundle(base + "/chain.pem")
+            if (der.size() != 2 || !der.export_der().fixed_time_equals(pem.export_der())) return 4
+            if (!der.get(0).fingerprint().fixed_time_equals(leaf.fingerprint())) return 5
+            return 0
+        }
+    } catch { return 99 }
+}

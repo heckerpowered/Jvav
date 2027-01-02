@@ -1,0 +1,74 @@
+import std.cryptography
+import std.cryptography.primitives.bcrypt
+import std.cryptography.primitives.random.device
+import std.memory
+import std.memory.buffer
+
+unsafe fun run_scrypt_text(dst: byte*, defaults: int): int {
+    try {
+        unsafe {
+            val salt = "public salt".to_utf8()
+            if (defaults != 0) {
+                val key = scrypt.derive_key("口令", salt, 32)
+                copy_bytes(dst, key.bytes.data, 32)
+            } else {
+                val key = scrypt.derive_key("口令", salt, 32, 2, 3, 32)
+                copy_bytes(dst, key.bytes.data, 32)
+            }
+            return 1
+        }
+    } catch { return 0 }
+}
+
+unsafe fun run_bcrypt_hash(dst: byte*, password: view byte*, length: usize, salt: view byte*, salt_length: usize, cost: uint32): int {
+    try {
+        unsafe {
+            val secret = secret_bytes.copy_from(span<view byte>(password, length))
+            supply(span<view byte>(salt, salt_length))
+            val encoded = bcrypt.hash(secret, cost)
+            if (encoded.size() != 60) return -1
+            copy_bytes(dst, encoded.as_bytes().data, 60)
+            return 1
+        }
+    } catch (crypto_error.invalid_length) { return 2 }
+    catch (crypto_error.invalid_key) { return 3 }
+    catch (crypto_error.invalid_argument) { return 4 }
+    catch (crypto_error.random_failed) { return 5 }
+    catch { return -1 }
+}
+
+unsafe fun run_bcrypt_verify(password: view byte*, length: usize, encoded: view char8*, size: usize, max_cost: uint32): int {
+    unsafe {
+        val secret = secret_bytes.copy_from(span<view byte>(password, length))
+        return bcrypt.verify(secret, string_view(encoded, size), max_cost) as int
+    }
+}
+
+unsafe fun run_bcrypt_rehash(encoded: view char8*, size: usize, cost: uint32): int {
+    unsafe { return bcrypt.needs_rehash(string_view(encoded, size), cost) as int }
+}
+
+unsafe fun run_bcrypt_raw(dst: byte*, size: usize, password: view byte*, length: usize, salt: view byte*, salt_length: usize, cost: uint32): int {
+    unsafe { return bcrypt_hash(span<byte>(dst, size), span<view byte>(password, length), span<view byte>(salt, salt_length), cost) as int }
+}
+
+fun run_bcrypt_text(): int {
+    try {
+        val salt = byte[](16)
+        supply(salt.bytes)
+        val encoded = bcrypt.hash("口令", 4)
+        if (!bcrypt.verify("口令", encoded) || bcrypt.verify("口", encoded)) return 1
+        if (!bcrypt.verify(secret_bytes.from_utf8("口令"), encoded)) return 2
+        if (!bcrypt.needs_rehash(encoded) || bcrypt.needs_rehash(encoded, 4)) return 3
+        val secret = secret_bytes.from_utf8("口令")
+        secret.clear()
+        val original = "口令".as_bytes()
+        for (var i: usize = 0; i < original.length; i += 1) secret.writable[i] = original[i]
+        if (bcrypt.verify(secret, encoded)) return 5
+        try {
+            val ignored = bcrypt.hash(secret, 4)
+            return 6
+        } catch (crypto_error.invalid_key) {}
+        return 0
+    } catch { return 4 }
+}

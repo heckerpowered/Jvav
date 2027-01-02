@@ -1,0 +1,161 @@
+[primitive]
+namespace std.cryptography.primitives.rsa_encoding
+
+import std.memory
+import std.cryptography.primitives
+import std.cryptography.primitives.sha2
+
+private fun digest_size_ok(size: usize): bool = size == 32 || size == 48 || size == 64
+
+private fun read_bytes(data: span<byte>): span<view byte> {
+    unsafe { return span<view byte>(data.data, data.length) }
+}
+
+// RFC 8017 B.2.1. The largest permitted encoding needs at most 32 blocks.
+private fun xor_mgf1<T>(dst: span<byte>, seed: span<view byte>, initial: sha2_state<T>) {
+    var block: byte[64] = {}
+    var counter: byte[4] = {}
+    val mask = span<byte>(block)
+    var offset: usize = 0
+    while (offset < dst.length) {
+        var state = initial
+        state.update(seed)
+        state.update(span<view byte>(counter))
+        state.digest(mask)
+        state.clear()
+        var n = dst.length - offset
+        if (n > initial.digest_size) n = initial.digest_size
+        for (var i: usize = 0; i < n; i += 1) dst[offset + i] ^= mask[i]
+        offset += n
+        counter[3] += 1
+    }
+    secure_zero(mask)
+}
+
+/** Writes EMSA-PKCS1-v1_5 with the SHA-2 DigestInfo selected by digest length. */
+nodiscard fun rsa_pkcs1_encode(dst: span<byte>, digest: span<view byte>): bool {
+    val size = digest.length
+    if (!digest_size_ok(size) || dst.length < 256 || dst.length > 1024) return false
+    val algorithm = ((size - 16) >> 4) as byte
+    val prefix: byte[19] = {
+        0x30, (size + 17) as byte, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01,
+        0x65, 0x03, 0x04, 0x02, algorithm, 0x05, 0, 0x04, size as byte
+    }
+    val separator = dst.length - size - 20
+    dst[0] = 0
+    dst[1] = 1
+    for (var i: usize = 2; i < separator; i += 1) dst[i] = 0xff
+    dst[separator] = 0
+    for (var i: usize = 0; i < 19; i += 1) dst[separator + 1 + i] = prefix[i]
+    for (var i: usize = 0; i < size; i += 1) dst[dst.length - size + i] = digest[i]
+    return true
+}
+
+private fun encode_pss<T>(em: span<byte>, unused: usize, digest: span<view byte>, salt: span<view byte>, initial: sha2_state<T>) {
+    val size = digest.length
+    val db = em.subspan(0, em.length - size - 1)
+    val hash = em.subspan(db.length, size)
+    val zeros: byte[8] = {}
+    var state = initial
+    state.update(span<view byte>(zeros))
+    state.update(digest)
+    state.update(salt)
+    state.digest(hash)
+    state.clear()
+    val separator = db.length - size - 1
+    for (var i: usize = 0; i < separator; i += 1) db[i] = 0
+    db[separator] = 1
+    for (var i: usize = 0; i < size; i += 1) db[separator + 1 + i] = salt[i]
+    xor_mgf1<T>(db, read_bytes(hash), initial)
+    db[0] &= (255 >> unused) as byte
+    em[em.length - 1] = 0xbc
+}
+
+/**
+ * Writes EMSA-PSS left-padded to the modulus byte length. Supply a fresh random salt
+ * matching the 32-, 48- or 64-byte digest. MGF1 uses the same SHA-2 variant.
+ */
+nodiscard fun rsa_pss_encode(dst: span<byte>, modulus_bits: usize, digest: span<view byte>, salt: span<view byte>): bool {
+    if (modulus_bits < 2048 || modulus_bits > 8192 || dst.length != (modulus_bits + 7) / 8) return false
+    if (!digest_size_ok(digest.length) || digest.length != salt.length) return false
+    val size = (modulus_bits + 6) / 8
+    val unused = 8 * size - (modulus_bits - 1)
+    if (size != dst.length) dst[0] = 0
+    val em = dst.subspan(dst.length - size, size)
+    if (digest.length == 32) encode_pss<uint32>(em, unused, digest, salt, sha256_init())
+    else if (digest.length == 48) encode_pss<uint64>(em, unused, digest, salt, sha384_init())
+    else encode_pss<uint64>(em, unused, digest, salt, sha512_init())
+    return true
+}
+
+private fun encode_oaep<T>(em: span<byte>, message: span<view byte>, label: span<view byte>, seed: span<view byte>, initial: sha2_state<T>) {
+    val size = seed.length
+    em[0] = 0
+    val masked_seed = em.subspan(1, size)
+    val db = em.subspan(1 + size, em.length - size - 1)
+    var state = initial
+    state.update(label)
+    state.digest(db)
+    state.clear()
+    val separator = db.length - message.length - 1
+    for (var i = size; i < separator; i += 1) db[i] = 0
+    db[separator] = 1
+    for (var i: usize = 0; i < message.length; i += 1) db[separator + 1 + i] = message[i]
+    xor_mgf1<T>(db, seed, initial)
+    for (var i: usize = 0; i < size; i += 1) masked_seed[i] = seed[i]
+    xor_mgf1<T>(masked_seed, read_bytes(db), initial)
+}
+
+/**
+ * Writes EME-OAEP using a fresh random 32-, 48- or 64-byte seed to select SHA-256,
+ * SHA-384 or SHA-512. The message limit is dst.length - 2 * seed.length - 2.
+ */
+nodiscard fun rsa_oaep_encode(dst: span<byte>, message: span<view byte>, label: span<view byte>, seed: span<view byte>): bool {
+    if (dst.length < 256 || dst.length > 1024 || !digest_size_ok(seed.length)) return false
+    if (message.length > dst.length - 2 * seed.length - 2) return false
+    if (seed.length == 32) encode_oaep<uint32>(dst, message, label, seed, sha256_init())
+    else if (seed.length == 48) encode_oaep<uint64>(dst, message, label, seed, sha384_init())
+    else encode_oaep<uint64>(dst, message, label, seed, sha512_init())
+    return true
+}
+
+private fun decode_oaep<T>(em: span<byte>, label: span<view byte>, initial: sha2_state<T>): usize {
+    val size = initial.digest_size
+    val seed = em.subspan(1, size)
+    val db = em.subspan(1 + size, em.length - size - 1)
+    xor_mgf1<T>(seed, read_bytes(db), initial)
+    xor_mgf1<T>(db, read_bytes(seed), initial)
+    var expected: byte[64] = {}
+    var state = initial
+    state.update(label)
+    state.digest(span<byte>(expected))
+    state.clear()
+
+    // RFC 8017 7.1.2. Accumulate all failures before deciding whether to
+    // reveal the plaintext length. A nonzero byte in PS must be exactly 01.
+    val matches = constant_time_equal(span<view byte>(expected).subspan(0, size), read_bytes(db).subspan(0, size))
+    secure_zero(span<byte>(expected))
+    var invalid = em[0] as uint32 | (!matches) as uint32
+    var pending: uint32 = 1
+    var start = 2 * size + 2
+    for (var i = size; i < db.length; i += 1) {
+        val value = db[i] as uint32
+        invalid |= (value >> 1) & -pending
+        pending = constant_time_select(value == 0, pending, 0 as uint32)
+        start += pending as usize
+    }
+    if ((invalid | pending) != 0) return 0
+    return start
+}
+
+/**
+ * Decodes EME-OAEP in place. Returns the start of the plaintext suffix on success
+ * or zero for any error. Discard the entire buffer on failure and wipe it after use.
+ */
+nodiscard fun rsa_oaep_decode(encoded: span<byte>, label: span<view byte>, hash_size: usize): usize {
+    if (encoded.length < 256 || encoded.length > 1024) return 0
+    if (hash_size == 32) return decode_oaep<uint32>(encoded, label, sha256_init())
+    if (hash_size == 48) return decode_oaep<uint64>(encoded, label, sha384_init())
+    if (hash_size == 64) return decode_oaep<uint64>(encoded, label, sha512_init())
+    return 0
+}

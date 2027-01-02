@@ -1,0 +1,219 @@
+#if target.hosted
+namespace std.cryptography
+
+import std.cryptography.primitives.der
+import std.cryptography.primitives.sm2
+import std.memory
+import std.memory.buffer
+import std.network.wire
+
+/** Choose the SM2 wire encoding before decryption. Neither form includes a sender signature. */
+enum sm2_ciphertext_format {
+    /** GM/T 0009 DER sequence of x, y, checksum and encrypted message. */
+    der,
+    /** Uncompressed point, 32-byte checksum and encrypted message in that order. */
+    c1_c3_c2
+}
+
+private fun check_sm2(status: sm2_status) {
+    if (status == sm2_status.success) return
+    if (status == sm2_status.invalid_key) throw crypto_error.invalid_key
+    if (status == sm2_status.invalid_length) throw crypto_error.invalid_length
+    if (status == sm2_status.random_failed) throw crypto_error.random_failed
+    throw crypto_error.authentication_failed
+}
+
+private fun sm2_sequence(data: span<view byte>): wire_reader {
+    var envelope = wire_reader(data, 0, data.length, true)
+    val body = der_expect(envelope, 48)
+    return wire_reader(data, body.start, body.end(), envelope.done())
+}
+
+// Read a canonical unsigned INTEGER into a zero-filled 32-byte field.
+private fun sm2_read_integer(input: mut wire_reader, dst: span<byte>) {
+    val value = der_unsigned(input)
+    if (!input.ok || value.length > 32) {
+        input.ok = false
+        return
+    }
+    for (var i: usize = 0; i < value.length; i += 1) dst[32 - value.length + i] = input.data[value.start + i]
+}
+
+private fun sm2_signature(raw: span<view byte>): byte[] {
+    val r = raw.subspan(0, 32)
+    val s = raw.subspan(32, 32)
+    val size = der_encoding.integer_size(r) + der_encoding.integer_size(s)
+    val result = byte[](der_encoding.size(size))
+    var writer = wire_writer(result.writable, 0, true)
+    der_encoding.header(writer, 48, size)
+    der_encoding.integer(writer, r)
+    der_encoding.integer(writer, s)
+    if (!writer.ok || writer.pos != result.size()) throw crypto_error.invalid_length
+    return result
+}
+
+private fun sm2_encode_ciphertext(raw: span<view byte>): byte[] {
+    val x = raw.subspan(1, 32)
+    val y = raw.subspan(33, 32)
+    val encrypted = raw.subspan(97, raw.length - 97)
+    val size = der_encoding.integer_size(x) + der_encoding.integer_size(y) + der_encoding.size(32) + der_encoding.size(encrypted.length)
+    val length = der_encoding.size(size)
+    if (length == 0) throw crypto_error.invalid_length
+    val result = byte[](length)
+    var writer = wire_writer(result.writable, 0, true)
+    der_encoding.header(writer, 48, size)
+    der_encoding.integer(writer, x)
+    der_encoding.integer(writer, y)
+    der_encoding.write(writer, 4, raw.subspan(65, 32))
+    der_encoding.write(writer, 4, encrypted)
+    if (!writer.ok || writer.pos != result.size()) throw crypto_error.invalid_length
+    return result
+}
+
+private fun sm2_decode_ciphertext(data: span<view byte>): byte[] {
+    var input = sm2_sequence(data)
+    var coordinates: byte[64] = {}
+    sm2_read_integer(input, span<byte>(coordinates).subspan(0, 32))
+    sm2_read_integer(input, span<byte>(coordinates).subspan(32, 32))
+    val tag = der_expect(input, 4)
+    val encrypted = der_expect(input, 4)
+    if (!input.done() || tag.length != 32 || encrypted.length == 0) throw crypto_error.authentication_failed
+    if (encrypted.length > 0x7fffffff - 97) throw crypto_error.invalid_length
+    val result = byte[](97 + encrypted.length)
+    val bytes = result.writable
+    bytes[0] = 4
+    result.put(1, span<view byte>(coordinates))
+    result.put(65, data.subspan(tag.start, tag.length))
+    result.put(97, data.subspan(encrypted.start, encrypted.length))
+    return result
+}
+
+/** A public curveSM2 point. Authenticate the public key before using it. */
+class sm2_public_key {
+    /** Uncompressed 04 || X || Y. Keep this encoding unchanged. */
+    val point: byte[]
+
+    /** Validates and copies an uncompressed 65-byte point. A malformed point throws invalid_key. */
+    nodiscard static fun from_point(point: view byte[]): sm2_public_key {
+        if (!sm2_valid_public_key(point.bytes)) throw crypto_error.invalid_key
+        return ::std.cryptography.sm2_public_key(copy_of(point.bytes))
+    }
+
+    /** Checks a DER signature with SM3 and the signer's exact identity. */
+    nodiscard fun verify<T>(data: T, signature: view byte[], identity: string_view = "1234567812345678"): bool =
+        sm2.verify_data(this.point, data, signature, identity)
+
+    /** Checks a DER signature with SM3 and the signer's exact identity. */
+    nodiscard fun verify_data<T>(data: T, signature: view byte[], identity: string_view = "1234567812345678"): bool =
+        sm2.verify_data(this.point, data, signature, identity)
+
+    /**
+     * Encrypts nonempty UTF-8 text or bytes using fresh randomness. Defaults to the DER
+     * ciphertext format used by OpenSSL. Anyone with this public key can send messages.
+     */
+    nodiscard fun encrypt<T>(plaintext: T, format: sm2_ciphertext_format = sm2_ciphertext_format.der): byte[] {
+        val message = as_byte_span(plaintext)
+        if (message.length == 0 || message.length > 0x7fffffff - 97) throw crypto_error.invalid_length
+        if (format != sm2_ciphertext_format.der && format != sm2_ciphertext_format.c1_c3_c2) throw crypto_error.invalid_argument
+        val raw = byte[](97 + message.length)
+        try check_sm2(sm2_encrypt(raw.writable, this.point.bytes, message))
+        if (format == sm2_ciphertext_format.c1_c3_c2) return raw
+        return try sm2_encode_ciphertext(raw.bytes)
+    }
+}
+
+/** SM2 with SM3. Use separate key pairs for signing and public-key encryption. */
+class sm2 {
+    /** Public key for verifying signatures or encrypting messages to the holder. */
+    val public_key: sm2_public_key
+    /** Shared 32-byte big-endian scalar. Keep it secret and unchanged. */
+    val private_key: secret_bytes
+
+    private sm2(public_key: sm2_public_key, private_key: secret_bytes) {
+        this.public_key = public_key
+        this.private_key = private_key
+    }
+
+    /** Samples a private scalar using the system random source. A failed request throws random_failed. */
+    nodiscard static fun create(): sm2 {
+        val pk = byte[](65)
+        val sk = secret_bytes.create(32)
+        try check_sm2(sm2_keygen(pk.writable, sk.writable))
+        return sm2(::std.cryptography.sm2_public_key(pk), sk)
+    }
+
+    /** Shares a 32-byte big-endian scalar in [1, n-2] and derives the corresponding public key. */
+    nodiscard static fun from_private_key(private_key: secret_bytes): sm2 {
+        if (private_key.was_cleared) throw crypto_error.invalid_key
+        val pk = byte[](65)
+        if (!sm2.sm2_public_key(pk.writable, private_key.bytes)) throw crypto_error.invalid_key
+        return sm2(::std.cryptography.sm2_public_key(pk), private_key)
+    }
+
+    /** Checks a canonical 65-byte uncompressed curveSM2 point. */
+    nodiscard static fun is_valid_public_key(point: view byte[]): bool = sm2_valid_public_key(point.bytes)
+
+    /** Signs the same message as sign_data. */
+    nodiscard fun sign<T>(data: T, identity: string_view = "1234567812345678"): byte[] = try this.sign_data(data, identity)
+
+    nodiscard fun verifier(): sm2_public_key = this.public_key
+    nodiscard fun verify<T>(data: T, signature: view byte[], identity: string_view = "1234567812345678"): bool = this.public_key.verify(data, signature, identity)
+
+    /**
+     * Signs UTF-8 text or bytes with fresh randomness. Returns a DER pair of positive integers.
+     * The identity contributes at most 8191 UTF-8 bytes and must match during verification.
+     */
+    nodiscard fun sign_data<T>(data: T, identity: string_view = "1234567812345678"): byte[] {
+        if (this.private_key.was_cleared) throw crypto_error.invalid_key
+        var raw: byte[64] = {}
+        try check_sm2(sm2_sign(span<byte>(raw), this.private_key.bytes, as_byte_span(data), identity.as_bytes()))
+        return try sm2_signature(span<view byte>(raw))
+    }
+
+    /** Returns false for malformed keys, noncanonical DER, invalid signatures or identity mismatches. */
+    nodiscard static fun verify_data<T>(public_key: view byte[], data: T, signature: view byte[], identity: string_view = "1234567812345678"): bool {
+        if (signature.size() < 8 || signature.size() > 72) return false
+        var input = sm2_sequence(signature.bytes)
+        var raw: byte[64] = {}
+        sm2_read_integer(input, span<byte>(raw).subspan(0, 32))
+        sm2_read_integer(input, span<byte>(raw).subspan(32, 32))
+        if (!input.done()) return false
+        return sm2_verify(span<view byte>(raw), public_key.bytes, as_byte_span(data), identity.as_bytes())
+    }
+
+    /** Encrypts to this key's public point. Supply the same format when decrypting. */
+    nodiscard fun encrypt<T>(plaintext: T, format: sm2_ciphertext_format = sm2_ciphertext_format.der): byte[] =
+        try this.public_key.encrypt(plaintext, format)
+
+    /**
+     * Recovers a nonempty message only after validating C1 and the entire SM3 checksum.
+     * Choose the encoding used by the sender. A malformed DER packet throws authentication_failed.
+     */
+    nodiscard fun decrypt(packet: view byte[], format: sm2_ciphertext_format = sm2_ciphertext_format.der): secret_bytes {
+        if (this.private_key.was_cleared) throw crypto_error.invalid_key
+        if (format == sm2_ciphertext_format.der) {
+            val raw = try sm2_decode_ciphertext(packet.bytes)
+            return try this.decrypt_raw(raw.bytes)
+        }
+        if (format != sm2_ciphertext_format.c1_c3_c2) throw crypto_error.invalid_argument
+        return try this.decrypt_raw(packet.bytes)
+    }
+
+    private fun decrypt_raw(raw: span<view byte>): secret_bytes {
+        if (raw.length <= 97) throw crypto_error.invalid_length
+        val result = secret_bytes.create(raw.length - 97)
+        try check_sm2(sm2_decrypt(result.writable, this.private_key.bytes, raw))
+        return result
+    }
+
+    /** Returns null on a malformed packet, invalid key or authentication failure. */
+    nodiscard fun try_decrypt(packet: view byte[], format: sm2_ciphertext_format = sm2_ciphertext_format.der): secret_bytes? =
+        try? this.decrypt(packet, format)
+
+    /** True after any alias clears the private key. */
+    val was_cleared: bool get() = this.private_key.was_cleared
+
+    /** Wipes the private scalar including through aliases. The public point remains usable. */
+    fun clear() { this.private_key.clear() }
+}
+#endif

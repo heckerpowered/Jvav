@@ -1,0 +1,362 @@
+[primitive]
+namespace std.cryptography.primitives.sm4
+
+import std.detail.optimization
+import std.cryptography.primitives
+import std.cryptography.primitives.aes_gcm
+import std.math.bit
+import std.memory
+
+// GB/T 32907-2016. Compute four S-boxes in parallel, without using
+// secret data as a table index. Each byte lane is a separate element
+// of GF(2^8) modulo x^8 + x^7 + x^6 + x^5 + x^4 + x^2 + 1.
+private constant_time fun byte_masks(x: uint32): uint32 =
+    (0x80808080 as uint32 - (x & 0x01010101)) ^ 0x80808080
+
+private constant_time fun product(a: uint32, b: uint32): uint32 {
+    var x = a
+    var y = b
+    var result: uint32 = 0
+    for (var i = 0; i < 8; i += 1) {
+        result ^= x & byte_masks(y)
+        x = ((x << 1) & 0xfefefefe) ^ (byte_masks(x >> 7) & 0xf5f5f5f5)
+        y >>= 1
+    }
+    return result
+}
+
+// The four high monomials square to f5, 3e, f8 and 0a in this basis.
+private constant_time fun square(x: uint32): uint32 {
+    val low = (x & 0x01010101) ^ ((x & 0x02020202) << 1) ^ ((x & 0x04040404) << 2) ^ ((x & 0x08080808) << 3)
+    val a = (byte_masks(x >> 4) & 0xf5f5f5f5) ^ (byte_masks(x >> 5) & 0x3e3e3e3e)
+    val b = (byte_masks(x >> 6) & 0xf8f8f8f8) ^ (byte_masks(x >> 7) & 0x0a0a0a0a)
+    return low ^ a ^ b
+}
+
+// A(x) = x xor rotl(x,1) xor rotl(x,3) xor rotl(x,6) xor rotl(x,7) xor d3.
+private constant_time fun affine(x: uint32): uint32 {
+    val r1 = ((x << 1) & 0xfefefefe) | ((x >> 7) & 0x01010101)
+    val r3 = ((x << 3) & 0xf8f8f8f8) | ((x >> 5) & 0x07070707)
+    val r6 = ((x << 6) & 0xc0c0c0c0) | ((x >> 2) & 0x3f3f3f3f)
+    val r7 = ((x << 7) & 0x80808080) | ((x >> 1) & 0x7f7f7f7f)
+    return x ^ r1 ^ r3 ^ r6 ^ r7 ^ 0xd3d3d3d3
+}
+
+// S(x) = A(A(x)^254). Exponentiation also maps zero to zero.
+private constant_time fun substitute(word: uint32): uint32 {
+    val x = affine(word)
+    val x2 = square(x)
+    val x3 = product(x2, x)
+    val x12 = square(square(x3))
+    val x15 = product(x12, x3)
+    val x240 = square(square(square(square(x15))))
+    return affine(product(product(x240, x12), x2))
+}
+
+private inline fun load_word(data: span<view byte>, pos: usize): uint32 =
+    (data[pos] as uint32 << 24) | (data[pos + 1] as uint32 << 16) | (data[pos + 2] as uint32 << 8) | data[pos + 3] as uint32
+
+private inline fun store_word(data: span<byte>, pos: usize, word: uint32) {
+    data[pos] = (word >> 24) as byte
+    data[pos + 1] = (word >> 16) as byte
+    data[pos + 2] = (word >> 8) as byte
+    data[pos + 3] = word as byte
+}
+
+[native_kernel("sm4.expand")]
+private fun expand(schedule: span<byte>, key: span<view byte>) {
+    var a = load_word(key, 0) ^ 0xa3b1bac6
+    var b = load_word(key, 4) ^ 0x56aa3350
+    var c = load_word(key, 8) ^ 0x677d9197
+    var d = load_word(key, 12) ^ 0xb27022dc
+    for (var i: usize = 0; i < 32; i += 1) {
+        // Each successive byte of CK is seven more modulo 256.
+        val j = i as uint32 * 28
+        val ck = (j << 24) | (((j + 7) & 255) << 16) | (((j + 14) & 255) << 8) | ((j + 21) & 255)
+        val x = substitute(b ^ c ^ d ^ ck)
+        val next = a ^ x ^ rotate_left(x, 13) ^ rotate_left(x, 23)
+        store_word(schedule, i * 4, next)
+        a = b
+        b = c
+        c = d
+        d = next
+    }
+}
+
+private fun transform_words(dst: span<byte>, keys: span<view byte>, src: span<view byte>, decrypt: bool) {
+    var a = load_word(src, 0)
+    var b = load_word(src, 4)
+    var c = load_word(src, 8)
+    var d = load_word(src, 12)
+    for (var i: usize = 0; i < 32; i += 1) {
+        val index = decrypt ? 31 - i : i
+        val x = substitute(b ^ c ^ d ^ load_word(keys, 4 * index))
+        val next = a ^ x ^ rotate_left(x, 2) ^ rotate_left(x, 10) ^ rotate_left(x, 18) ^ rotate_left(x, 24)
+        a = b
+        b = c
+        c = d
+        d = next
+    }
+    store_word(dst, 0, d)
+    store_word(dst, 4, c)
+    store_word(dst, 8, b)
+    store_word(dst, 12, a)
+}
+
+// Separate the public direction before entering a fixed-round kernel.
+[native_kernel("sm4.encrypt_words")]
+private fun encrypt_words(dst: span<byte>, keys: span<view byte>, src: span<view byte>) = transform_words(dst, keys, src, false)
+[native_kernel("sm4.decrypt_words")]
+private fun decrypt_words(dst: span<byte>, keys: span<view byte>, src: span<view byte>) = transform_words(dst, keys, src, true)
+
+[native_kernel("sm4.encrypt_four")]
+private fun encrypt_four(dst: span<byte>, keys: span<view byte>, src: span<view byte>) {
+    for (var i: usize = 0; i < 64; i += 16) encrypt_words(dst.subspan(i, 16), keys, src.subspan(i, 16))
+}
+
+private fun block(dst: span<byte>, key: span<view byte>, src: span<view byte>, decrypt: bool): bool {
+    if (key.length != 16 || dst.length < 16 || src.length != 16) return false
+    var expanded: byte[128] = {}
+    expand(span<byte>(expanded), key)
+    if (decrypt) decrypt_words(dst, span<view byte>(expanded), src)
+    else encrypt_words(dst, span<view byte>(expanded), src)
+    secure_zero(span<byte>(expanded))
+    return true
+}
+
+/** Expands a 16-byte SM4 key into exactly 128 bytes of secret round keys. Wipe after use. */
+nodiscard fun sm4_expand_key(schedule: span<byte>, key: span<view byte>): bool {
+    if (schedule.length != 128 || key.length != 16) return false
+    expand(schedule, key)
+    return true
+}
+
+/** Encrypts one 16-byte block using a separate 128-byte schedule. Input and output may coincide. */
+nodiscard fun sm4_encrypt_expanded(dst: span<byte>, schedule: span<view byte>, src: span<view byte>): bool {
+    if (schedule.length != 128 || dst.length < 16 || src.length != 16) return false
+    encrypt_words(dst, schedule, src)
+    return true
+}
+
+/** Decrypts one 16-byte block using the same 128-byte schedule. Input and output may coincide. */
+nodiscard fun sm4_decrypt_expanded(dst: span<byte>, schedule: span<view byte>, src: span<view byte>): bool {
+    if (schedule.length != 128 || dst.length < 16 || src.length != 16) return false
+    decrypt_words(dst, schedule, src)
+    return true
+}
+
+/** Encrypts one 16-byte block without authentication. Invalid sizes leave dst unchanged. */
+nodiscard fun sm4_encrypt_block(dst: span<byte>, key: span<view byte>, src: span<view byte>): bool = block(dst, key, src, false)
+
+/** Decrypts one 16-byte block without authentication. Invalid sizes leave dst unchanged. */
+nodiscard fun sm4_decrypt_block(dst: span<byte>, key: span<view byte>, src: span<view byte>): bool = block(dst, key, src, true)
+
+// RFC 8998 uses 96-bit nonces and full tags in both modes. CCM encodes
+// the counter in three bytes after a flags byte and the nonce. GCM
+// appends a four-byte counter directly to the nonce.
+private fun write_counter(bytes: span<byte>, nonce: span<view byte>, count: uint32, ccm: bool) {
+    store_word(bytes, 12, count)
+    val start = ccm as usize
+    if (ccm) bytes[0] = 2
+    for (var i: usize = 0; i < 12; i += 1) bytes[start + i] = nonce[i]
+}
+
+private fun counter(dst: span<byte>, keys: span<view byte>, nonce: span<view byte>, count: uint32, ccm: bool) {
+    var block: byte[16] = {}
+    write_counter(span<byte>(block), nonce, count, ccm)
+    encrypt_words(dst, keys, span<view byte>(block))
+}
+
+private fun crypt(dst: span<byte>, keys: span<view byte>, nonce: span<view byte>, src: span<view byte>, ccm: bool) {
+    var stream: byte[64] = {}
+    val first = (ccm ? 1 : 2) as uint32
+    var offset: usize = 0
+    while (src.length - offset >= 64) {
+        val count = first + (offset / 16) as uint32
+        for (var j: usize = 0; j < 4; j += 1) write_counter(span<byte>(stream).subspan(16 * j, 16), nonce, count + j as uint32, ccm)
+        encrypt_four(span<byte>(stream), keys, span<view byte>(stream))
+        for (var j: usize = 0; j < 64; j += 1) dst[offset + j] = src[offset + j] ^ stream[j]
+        offset += 64
+    }
+    while (offset < src.length) {
+        counter(span<byte>(stream), keys, nonce, first + (offset / 16) as uint32, ccm)
+        var size = src.length - offset
+        if (size > 16) size = 16
+        for (var j: usize = 0; j < size; j += 1) dst[offset + j] = src[offset + j] ^ stream[j]
+        offset += size
+    }
+    secure_zero(span<byte>(stream))
+}
+
+private fun gcm_tag(dst: span<byte>, keys: span<view byte>, nonce: span<view byte>, aad: span<view byte>, ciphertext: span<view byte>) {
+    var block: byte[16] = {}
+    val data = span<view byte>(block)
+    encrypt_words(span<byte>(block), keys, data)
+    val hi = (load_word(data, 0) as uint64 << 32) | load_word(data, 4) as uint64
+    val lo = (load_word(data, 8) as uint64 << 32) | load_word(data, 12) as uint64
+    val h = ghash_block(hi, lo)
+    val a = ghash_absorb(ghash_block(0, 0), h, aad)
+    val c = ghash_absorb(a, h, ciphertext)
+    val tag = ghash_multiply(ghash_block(c.hi ^ (aad.length as uint64 << 3), c.lo ^ (ciphertext.length as uint64 << 3)), h)
+    counter(span<byte>(block), keys, nonce, 1, false)
+    for (var i: usize = 0; i < 8; i += 1) {
+        dst[i] = block[i] ^ (tag.hi >> (56 - 8 * i)) as byte
+        dst[8 + i] = block[8 + i] ^ (tag.lo >> (56 - 8 * i)) as byte
+    }
+    secure_zero(span<byte>(block))
+}
+
+private fun ccm_aad(mac: span<byte>, keys: span<view byte>, aad: span<view byte>) {
+    // SP 800-38C A.2.2 encodes the length in 2, 6 or 10 bytes.
+    var used: usize = 2
+    if (aad.length < 0xff00) {
+        mac[0] ^= (aad.length >> 8) as byte
+        mac[1] ^= aad.length as byte
+    } else {
+        mac[0] ^= 0xff
+        if (aad.length as uint64 <= 0xffffffff) {
+            mac[1] ^= 0xfe
+            used = 6
+        } else {
+            mac[1] ^= 0xff
+            used = 10
+        }
+        for (var i: usize = 2; i < used; i += 1) mac[i] ^= (aad.length as uint64 >> (8 * (used - i - 1))) as byte
+    }
+    unsafe {
+        val input = span<view byte>(mac.data, 16)
+        for (var i: usize = 0; i < aad.length; i += 1) {
+            mac[used] ^= aad[i]
+            used += 1
+            if (used == 16) {
+                encrypt_words(mac, keys, input)
+                used = 0
+            }
+        }
+        if (used != 0) encrypt_words(mac, keys, input)
+    }
+}
+
+// Both helpers receive complete blocks and the encoded counter zero.
+// Opening retains the next counter mask in private scratch space, so
+// the MAC and the next counter can run in parallel without writing dst.
+[native_kernel("sm4.ccm_open_blocks")]
+private fun ccm_open_blocks(mac: span<byte>, keys: span<view byte>, input: span<view byte>, zero: span<view byte>, stream: span<byte>) {
+    val nonce = zero.subspan(1, 12)
+    unsafe {
+        val state = span<view byte>(mac.data, 16)
+        for (var offset: usize = 0; offset < input.length; offset += 16) {
+            for (var i: usize = 0; i < 16; i += 1) mac[i] ^= input[offset + i] ^ stream[i]
+            encrypt_words(mac, keys, state)
+            counter(stream, keys, nonce, (offset / 16) as uint32 + 2, true)
+        }
+    }
+}
+
+[native_kernel("sm4.ccm_seal_blocks")]
+private fun ccm_seal_blocks(mac: span<byte>, keys: span<view byte>, input: span<view byte>, zero: span<view byte>, dst: span<byte>) {
+    val nonce = zero.subspan(1, 12)
+    unsafe {
+        val state = span<view byte>(mac.data, 16)
+        for (var offset: usize = 0; offset < input.length; offset += 16) {
+            for (var i: usize = 0; i < 16; i += 1) mac[i] ^= input[offset + i]
+            encrypt_words(mac, keys, state)
+            counter(dst.subspan(offset, 16), keys, nonce, (offset / 16) as uint32 + 1, true)
+            for (var i: usize = 0; i < 16; i += 1) dst[offset + i] ^= input[offset + i]
+        }
+    }
+}
+
+// Opening computes only the tag. CTR writes to the caller's destination
+// in process() once the entire tag has matched.
+private fun ccm_authenticate(tag: span<byte>, keys: span<view byte>, nonce: span<view byte>, aad: span<view byte>, input: span<view byte>, ciphertext: span<byte>, opening: bool) {
+    var block: byte[16] = {}
+    var stream: byte[16] = {}
+    var zero: byte[16] = {}
+    val mac = span<byte>(block)
+    store_word(mac, 12, input.length as uint32)
+    mac[0] = (aad.length == 0 ? 0x3a : 0x7a) as byte
+    for (var i: usize = 0; i < 12; i += 1) mac[i + 1] = nonce[i]
+    encrypt_words(mac, keys, span<view byte>(block))
+    if (aad.length != 0) ccm_aad(mac, keys, aad)
+    write_counter(span<byte>(zero), nonce, 0, true)
+    val tail = input.length % 16
+    val complete = input.length - tail
+    if (opening && input.length != 0) counter(span<byte>(stream), keys, nonce, 1, true)
+    if (complete != 0) {
+        val blocks = input.subspan(0, complete)
+        if (opening) ccm_open_blocks(mac, keys, blocks, span<view byte>(zero), span<byte>(stream))
+        else ccm_seal_blocks(mac, keys, blocks, span<view byte>(zero), ciphertext)
+    }
+    if (tail != 0) {
+        if (!opening) counter(span<byte>(stream), keys, nonce, (complete / 16) as uint32 + 1, true)
+        for (var i: usize = 0; i < tail; i += 1) {
+            val x = input[complete + i]
+            mac[i] ^= opening ? x ^ stream[i] : x
+            if (!opening) ciphertext[complete + i] = x ^ stream[i]
+        }
+        encrypt_words(mac, keys, span<view byte>(block))
+    }
+    encrypt_words(span<byte>(stream), keys, span<view byte>(zero))
+    for (var i: usize = 0; i < 16; i += 1) tag[i] = mac[i] ^ stream[i]
+    secure_zero(mac)
+    secure_zero(span<byte>(stream))
+}
+
+private fun process(dst: span<byte>, key: span<view byte>, nonce: span<view byte>, aad: span<view byte>, src: span<view byte>, opening: bool, ccm: bool): bool {
+    if (key.length != 16 || nonce.length != 12) return false
+    val length = opening ? dst.length : src.length
+    if (opening) {
+        if (src.length < 16 || src.length - 16 != length) return false
+    } else if (dst.length < 16 || dst.length - 16 != length) return false
+    if (ccm) {
+        if (length > 0xffffff) return false
+    } else if (length as uint64 > 0xfffffffe0 || aad.length as uint64 >= (1 as uint64 << 61)) return false
+
+    var expanded: byte[128] = {}
+    expand(span<byte>(expanded), key)
+    val keys = span<view byte>(expanded)
+    val payload = src.subspan(0, length)
+    var ok = true
+    if (opening) {
+        var tag: byte[16] = {}
+        if (ccm) ccm_authenticate(span<byte>(tag), keys, nonce, aad, payload, span<byte>(tag).subspan(0, 0), true)
+        else gcm_tag(span<byte>(tag), keys, nonce, aad, payload)
+        ok = constant_time_equal(span<view byte>(tag), src.subspan(length, 16))
+        secure_zero(span<byte>(tag))
+        if (ok) crypt(dst, keys, nonce, payload, ccm)
+    } else {
+        val tag = dst.subspan(length, 16)
+        if (ccm) ccm_authenticate(tag, keys, nonce, aad, payload, dst.subspan(0, length), false)
+        else {
+            crypt(dst.subspan(0, length), keys, nonce, payload, false)
+            unsafe { gcm_tag(tag, keys, nonce, aad, span<view byte>(dst.data, length)) }
+        }
+    }
+    secure_zero(span<byte>(expanded))
+    return ok
+}
+
+/**
+ * Writes SM4-GCM ciphertext and a full 16-byte tag. Supply a 16-byte key, a unique 12-byte
+ * nonce, and a separate destination exactly 16 bytes longer than the plaintext.
+ * Invalid lengths leave dst unchanged.
+ */
+nodiscard fun sm4_gcm_seal(dst: span<byte>, key: span<view byte>, nonce: span<view byte>, aad: span<view byte>, plaintext: span<view byte>): bool =
+    process(dst, key, nonce, aad, plaintext, false, false)
+
+/** Verifies the full SM4-GCM tag before writing exactly sealed.length - 16 bytes. Failure leaves dst unchanged. */
+nodiscard fun sm4_gcm_open(dst: span<byte>, key: span<view byte>, nonce: span<view byte>, aad: span<view byte>, sealed: span<view byte>): bool =
+    process(dst, key, nonce, aad, sealed, true, false)
+
+/**
+ * Writes SM4-CCM ciphertext and a full 16-byte tag. Supply a 16-byte key, a unique 12-byte
+ * nonce, and a separate destination exactly 16 bytes longer than the plaintext.
+ * The plaintext limit is 16777215 bytes. Invalid lengths leave dst unchanged.
+ */
+nodiscard fun sm4_ccm_seal(dst: span<byte>, key: span<view byte>, nonce: span<view byte>, aad: span<view byte>, plaintext: span<view byte>): bool =
+    process(dst, key, nonce, aad, plaintext, false, true)
+
+/** Verifies the full SM4-CCM tag before writing exactly sealed.length - 16 bytes. Failure leaves dst unchanged. */
+nodiscard fun sm4_ccm_open(dst: span<byte>, key: span<view byte>, nonce: span<view byte>, aad: span<view byte>, sealed: span<view byte>): bool =
+    process(dst, key, nonce, aad, sealed, true, true)

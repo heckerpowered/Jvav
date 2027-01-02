@@ -9,14 +9,15 @@ import subprocess
 import sys
 import tempfile
 
-from verify import HERE, I, N, P, build_library, check_aes, check_ed25519, check_hashes
+from verify import HERE, I, N, P, build_library, check_aes, check_ed25519, check_hashes, check_mlkem
 from verify_https import aead_function, check_aead, check_nist
+from verify_sm import check_sm4, sm4_function
 from x25519 import BASE, check_vectors
 
 
 def compile_primitives(compiler, directory, portable):
-    sources = [HERE / name for name in ("aes.jvav", "aead.jvav", "sha.jvav", "nist.jvav",
-                                        "x25519.jvav", "ed25519.jvav")]
+    sources = [HERE / name for name in ("aes.jvav", "aes_modes.jvav", "aead.jvav", "sha.jvav", "nist.jvav",
+                                        "ecdsa_digest.jvav", "x25519.jvav", "ed25519.jvav", "mlkem.jvav", "sm_primitives.jvav")]
     if portable:
         compiler = [*compiler, "--no-simd"]
     name = "portable" if portable else "dispatch"
@@ -27,43 +28,65 @@ def compile_primitives(compiler, directory, portable):
     assert ('.hw"' in ir) == (not portable)
     if portable:
         assert "msr DIT" not in ir and "jvav.fixed_base" not in ir
+        assert '"jvav.mlkem"' not in ir and '"jvav.sm4"' not in ir
     else:
         assert "load atomic" in ir and ".capability" in ir
         assert "nist.verify_accumulate" in ir
         assert "store volatile <16 x i8>" in ir
         kernels = [line for line in ir.splitlines() if line.startswith("define ") and '.hw"' in line]
-        for operation in ("aes.expand", "aes_gcm.crypt_groups", "aes_gcm.absorb_groups", "sha2.blocks256",
-                          "nist.verify_product", "nist.verify_square"):
+        for operation in ("aes.expand", "aes_cbc.crypt_blocks", "aes_xts.crypt_blocks", "aes_gcm.crypt_groups", "aes_gcm.absorb_groups",
+                          "aes_ccm.seal_blocks", "aes_ccm.open_blocks", "aes_ccm.crypt_groups", "sha2.blocks256", "nist.verify_product", "nist.verify_square"):
             assert any(operation in line for line in kernels), operation
         if 'target triple = "x86_64' in ir:
             assert "cpuid" in ir and "llvm.x86.aesni" in ir and "llvm.x86.sha256rnds2" in ir
             assert re.search(r"\bmul (?:nuw )?i128 ", ir)
             assert "msr DIT" not in ir
         else:
+            assert any("legacy.compress_sha1" in line for line in kernels)
+            assert "llvm.aarch64.crypto.sha1c" in ir and "llvm.aarch64.crypto.sha1su1" in ir
             assert "llvm.aarch64.crypto.aese" in ir and "sha256h2 " in ir
             assert "llvm.aarch64.crypto.sha512h" in ir and "bcax " in ir
             assert 'asm "mul ' in ir and "umulh " in ir
-            for operation in ("aes_gcm.seal_groups", "sha2.blocks512", "chacha20.xor_groups", "chacha20.xor_bulk"):
+            for operation in ("aes_gcm.seal_groups", "sha2.blocks512", "sha3.permute_pair", "chacha20.xor_groups", "chacha20.xor_bulk"):
                 assert any(operation in line for line in kernels), operation
             if re.search(r'target triple = "(?:arm64|aarch64).*(?:apple|linux)', ir):
                 assert '"jvav.dit"' in ir and '"jvav.dit.dispatch"' in ir and "jvav.fixed_base" in ir
+                # LLVM must keep promoted pointer loads out of the guarded call sequence.
+                lines = ir.splitlines()
+                calls = [i for i, line in enumerate(lines) if ' call ' in line and '.dispatch.hw"(' in line]
+                assert calls
+                for i in calls:
+                    assert 'asm sideeffect "mrs ' in lines[i - 1] and 'msr DIT' in lines[i - 1], lines[i - 1:i + 2]
+                    assert 'asm sideeffect "msr DIT' in lines[i + 1], lines[i - 1:i + 2]
                 assert ir.count("msr DIT, #1") == ir.count("msr DIT, $0") > 0
                 assert '"jvav.poly1305.batch"' in ir and "llvm.aarch64.neon.ld4" in ir
                 assert "llvm.aarch64.neon.umull" in ir
+                assert '"jvav.mlkem"' in ir and '"jvav.sm4"' in ir
+                assert "llvm.aarch64.neon.tbl4" in ir
+                assert "llvm.aarch64.crypto.eor3u" in ir
+                for operation in ("expand", "encrypt_words", "decrypt_words", "encrypt_four", "ccm_open_blocks", "ccm_seal_blocks"):
+                    variants = [line for line in kernels if "sm4." + operation + "$" in line]
+                    assert len(variants) == 2 and sum(".sha3.dispatch.hw" in line for line in variants) == 1, (operation, variants)
                 # All three public widths retain a checked software fallback.
-                products = [line for line in kernels if "nist.field_product_words" in line and ".dispatch.hw" in line]
-                assert len(products) == 3, products
+                for operation in ("field_product_words", "order_product_words", "inverse_coordinate_words", "inverse_order_words", "scale_point", "comb_scale_words"):
+                    selected = [line for line in kernels if "nist." + operation + "$" in line and ".dispatch.hw" in line]
+                    assert len(selected) == 3, (operation, selected)
                 for operation in ("x25519.ladder", "x25519.base_ladder", "ed25519.scale_base",
                                   "ed25519.scale_point", "ed25519.root_power", "poly1305.aead_blocks",
                                   "ed25519.reduce_scalar", "ed25519.multiply_add", "poly1305.full_blocks",
-                                  "chacha20_poly1305.seal_groups"):
+                                  "chacha20_poly1305.seal_groups", "mlkem.ntt", "mlkem.inverse_ntt", "mlkem.accumulate",
+                                  "sm2.add_points", "sm2.scale_point", "sm2.comb_scale_words", "sm4.expand", "sm4.encrypt_words",
+                                  "sm4.decrypt_words", "sm4.encrypt_four", "sm4.ccm_seal_blocks", "sm4.ccm_open_blocks"):
                     assert any(operation in line and ".dispatch.hw" in line for line in kernels), operation
     lib = build_library(compiler, sources, directory / (name + ".o"))
     check_aes(lib)
-    check_hashes(lib)
+    check_hashes(lib, extra_capacity=4)
+    check_legacy_sha1(lib.run_legacy_sha1)
     check_squeeze(lib.run_sha)
     check_aead(aead_function(lib))
     check_nist(lib)
+    check_mlkem(lib)
+    check_sm4(lib)
     check_ed25519(lib)
     lib.run_x25519.argtypes = [P, P, P, I]
     lib.run_x25519.restype = I
@@ -75,6 +98,18 @@ def compile_primitives(compiler, directory, portable):
         lib.run_clear(c.byref(buf, 1), n)
         assert buf.raw == b"!" + bytes(n) + b"!"
     return lib
+
+
+def check_legacy_sha1(run):
+    run.argtypes = [P, P, N]
+    run.restype = None
+    for length in (0, 1, 3, 55, 56, 57, 63, 64, 65, 119, 120, 127, 128, 129, 4096):
+        data = bytes(i % 251 for i in range(length))
+        source = c.create_string_buffer(b"!" + data)
+        output = c.create_string_buffer(b"!" * 22, 22)
+        run(c.byref(output, 1), c.byref(source, 1), length)
+        assert output.raw == b"!" + hashlib.sha1(data).digest() + b"!", length
+    print("Legacy SHA-1 padding boundaries and unaligned buffers passed")
 
 
 def check_squeeze(run):
@@ -103,7 +138,39 @@ def check_poly1305(native, scalar):
     print("Poly1305 batch boundaries and carries passed")
 
 
+def check_keccak_pair(dispatch, portable):
+    def permute(lib, words, paired):
+        run = lib.run_keccak_pair
+        run.argtypes = [P, c.c_bool]
+        run.restype = None
+        state = (c.c_uint64 * 52)(123, *words, 456)
+        run(c.byref(state, 8), paired)
+        assert (state[0], state[51]) == (123, 456)
+        return state[1:51]
+
+    rng = random.Random(202)
+    cases = [[0] * 50, list(range(25)) + [0] * 25, [0] * 25 + list(range(25))]
+    cases.extend([rng.getrandbits(64) for _ in range(50)] for _ in range(48))
+    for words in cases:
+        expected = permute(portable, words, False)
+        assert permute(portable, words, True) == expected
+        assert permute(dispatch, words, False) == expected
+        assert permute(dispatch, words, True) == expected
+    print("Paired Keccak states matched independent portable permutations")
+
+
 def compare(dispatch, portable):
+    check_keccak_pair(dispatch, portable)
+    # Exercise transitions between the four-block counter path and tails.
+    fast_sm4, slow_sm4 = sm4_function(dispatch), sm4_function(portable)
+    rng = random.Random(8998)
+    for size in (63, 64, 65, 127, 128, 129, 4097):
+        message, key, nonce, aad = rng.randbytes(size), rng.randbytes(16), rng.randbytes(12), rng.randbytes(19)
+        for mode in (0, 2):
+            packet = slow_sm4(mode, message, size + 16, key, nonce, aad)
+            assert fast_sm4(mode, message, size + 16, key, nonce, aad) == packet
+            assert fast_sm4(mode + 1, packet, size, key, nonce, aad) == message
+    print("SM4 counter groups and tails matched the portable implementation")
     for size in (16, 24, 32):
         key = bytes(range(size))
         for i in range(16):
@@ -126,26 +193,27 @@ def compare(dispatch, portable):
         if op == 2:
             lengths += (511, 512, 513, 1023, 1024, 1025, 1450, 1535, 1536, 1537,
                         2559, 2560, 2561, 3071, 3072, 3073, 5119, 5120, 5121)
-        if op == 0:
-            # A group of eight counters spans the low-byte carry at counter 256.
+        if op in (0, 7, 9):
+            # Exercise the low-byte carry at counter 256 and the partial block after it.
             lengths += (4095, 4096, 4097)
         for n in lengths:
             iv = n.to_bytes(12, "big")
             msg = (bytes(range(256)) * 64)[:n]
-            aad = bytes(range(n if op == 0 and 63 <= n <= 129 else n % 33))
+            aad = bytes(range(n if op in (0, 7, 9) and 63 <= n <= 129 else n % 33))
             if op == 2 and n == 1537:
                 aad = bytes(range(129))
             sealed = native(op, n + tag, key, iv, aad, msg)
             assert sealed == scalar(op, n + tag, key, iv, aad, msg), (op, key_size, n)
             assert native(op + 1, n, key, iv, aad, sealed) == msg
-            if (op, n) in ((0, 129), (2, 1537)):
+            check_ranges = (op in (0, 7, 9) and n == 129) or (op == 2 and n == 1537)
+            if check_ranges:
                 for call in (native, scalar):
                     for pos in (0, 63, 64, 127, 128):
                         bad_aad = aad[:pos] + bytes([aad[pos] ^ 1]) + aad[pos + 1:]
                         call(op + 1, n, key, iv, bad_aad, sealed, ok=False)
                         bad = sealed[:pos] + bytes([sealed[pos] ^ 1]) + sealed[pos + 1:]
                         call(op + 1, n, key, iv, aad, bad, ok=False)
-            if n == 17 or (op, n) in ((0, 129), (2, 1537)):
+            if n == 17 or check_ranges:
                 for i in range(n, n + tag):
                     bad = sealed[:i] + bytes([sealed[i] ^ 1]) + sealed[i + 1:]
                     for call in (native, scalar):
@@ -254,12 +322,26 @@ def check_rejections(compiler, directory):
     print("Constant-time branch, shift and indexing restrictions passed")
 
 
+def check_scalar_clock(compiler, directory):
+    # TOTP brings in the wall clock. Its unused floating-point conversions
+    # must not prevent integer clients from building without SIMD.
+    source = directory / "clock.jvav"
+    command = [*compiler, "--no-simd", "--locale", "en", "-c", source, "-o", directory / "clock.o"]
+    source.write_text("import std.time\nfun whole_seconds(n: int64): int64 = nanoseconds(n).seconds\n")
+    subprocess.run(command, check=True)
+    source.write_text("import std.time\nfun fractional_seconds(n: int64): double = nanoseconds(n).seconds_f64\n")
+    result = subprocess.run(command, capture_output=True, text=True)
+    assert result.returncode == 1 and "SIMD disabled" in result.stderr, result
+    print("Scalar clock accepted integer conversions and rejected floating-point use")
+
+
 if __name__ == "__main__":
     if len(sys.argv) < 2 or not __debug__:
         raise SystemExit(f"usage: {sys.argv[0]} path/to/mamba [-O2] with assertions enabled")
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
         check_rejections(sys.argv[1:], directory)
+        check_scalar_clock(sys.argv[1:], directory)
         # UEFI uses ARM64 SEH frame directives too. Run the machine verifier
         # on a real non-leaf, register-heavy constant_time implementation.
         subprocess.run([sys.argv[1], "-O3", "-c", "--target", "aarch64_uefi", HERE / "nist.jvav", "-o", directory / "nist-uefi.obj"], check=True)

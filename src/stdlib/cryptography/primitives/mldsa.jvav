@@ -42,6 +42,12 @@ private fun parameters(signature_bytes: usize): mldsa_parameters {
     return mldsa_parameters(8, 7, 2, 60, 120, 524288, 261888, 75, 64, 2592, 4896, 4627)
 }
 
+private fun key_parameters(public_bytes: usize): mldsa_parameters {
+    if (public_bytes == 1312) return parameters(2420)
+    if (public_bytes == 1952) return parameters(3309)
+    return parameters(4627)
+}
+
 // The samplers consume an unbounded SHAKE stream. Absorb the message
 // directly, including the domain and context, without a concatenation.
 /** SHAKE cursor for the ML-DSA samplers. Use 168 for SHAKE128, 136 for SHAKE256. */
@@ -107,8 +113,8 @@ private fun wipe(a: span<uint32>) {
     }
 }
 
-// All polynomial operations use ordinary residues in [0,q). Products
-// fit in 46 bits. Center only at packing, rounding and norm checks.
+// Polynomials store ordinary residues in [0,q). Center only at
+// packing, rounding and norm checks.
 constexpr val mldsa_q: uint32 = 8380417
 private fun add(a: uint32, b: uint32): uint32 {
     val t = a + b - mldsa_q
@@ -154,7 +160,7 @@ private fun ntt(a: span<uint32>, z: span<uint32>) {
 
 private fun inverse_ntt(a: span<uint32>, z: span<uint32>) {
     var root: usize = 256
-    for (var n: usize = 1; n < 256; n <<= 1) {
+    for (var n: usize = 1; n < 128; n <<= 1) {
         for (var base: usize = 0; base < 256; base += 2 * n) {
             root -= 1
             val factor = mldsa_q - z[root]
@@ -162,22 +168,31 @@ private fun inverse_ntt(a: span<uint32>, z: span<uint32>) {
                 val x = a[j]
                 val y = a[j + n]
                 a[j] = add(x, y)
-                a[j + n] = mul(factor, sub(x, y))
+                // x + q - y is in [1, 2q). The product fits in 47 bits,
+                // so the reduction inside mul suffices.
+                a[j + n] = mul(factor, x + mldsa_q - y)
             }
         }
     }
-    for (var i: usize = 0; i < 256; i += 1) a[i] = mul(a[i], 8347681)
+    // Fuse multiplication by 256^-1 with the last butterfly.
+    val scale: uint32 = 8347681
+    val scaled_root = mul(mldsa_q - z[1], scale)
+    for (var j: usize = 0; j < 128; j += 1) {
+        val x = a[j]
+        val y = a[j + 128]
+        a[j] = mul(scale, x + y)
+        a[j + 128] = mul(scaled_root, x + mldsa_q - y)
+    }
 }
 
-private fun matrix_row(out: span<uint32>, rho: span<view byte>, row: usize, v: span<uint32>, p: view mldsa_parameters, z: span<uint32>) {
-    for (var j: usize = 0; j < 256; j += 1) out[j] = 0
-    for (var column: usize = 0; column < p.l; column += 1) {
+private fun expand_row(out: span<uint32>, rho: span<view byte>, row: usize, columns: usize) {
+    for (var column: usize = 0; column < columns; column += 1) {
         var x = shake(168)
         x.absorb(rho)
         x.absorb_byte(column as byte)
         x.absorb_byte(row as byte)
         x.finish()
-        val a = v.subspan(256 * column, 256)
+        val a = out.subspan(256 * column, 256)
         // Each 168-byte SHAKE128 block contains 56 complete samples.
         // Rejection and the number of blocks depend only on the public matrix.
         val lanes = span<uint64>(x.lanes)
@@ -190,13 +205,34 @@ private fun matrix_row(out: span<uint32>, rho: span<view byte>, row: usize, v: s
                 if (shift > 40) r |= lanes[(i >> 3) + 1] << (64 - shift)
                 val sample = r as uint32 & 0x7fffff
                 if (sample < mldsa_q) {
-                    out[j] = add(out[j], mul(a[j], sample))
+                    a[j] = sample
                     j += 1
                 }
             }
         }
     }
-    inverse_ntt(out, z)
+}
+
+// Keep the result in NTT form so verification can subtract the other
+// product before a single inverse transform. The sum of at most seven
+// products of 23-bit residues fits in 49 bits.
+private fun row_product(out: span<uint32>, matrix: span<uint32>, v: span<uint32>, columns: usize) {
+    for (var j: usize = 0; j < 256; j += 1) {
+        var total: uint64 = 0
+        for (var column: usize = 0; column < columns; column += 1) {
+            val index = column * 256 + j
+            total += matrix[index] as uint64 * v[index] as uint64
+        }
+        out[j] = (total % 8380417) as uint32
+    }
+}
+
+// Key generation and verification visit each row exactly once.
+private fun matrix_row(out: span<uint32>, rho: span<view byte>, row: usize, v: span<uint32>, columns: usize) {
+    var buffer: uint32[1792] = {}
+    val coefficients = span<uint32>(buffer)
+    expand_row(coefficients, rho, row, columns)
+    row_product(out, coefficients, v, columns)
 }
 
 private fun sample_small(a: span<uint32>, seed: span<view byte>, nonce: usize, eta: uint32) {
@@ -205,15 +241,21 @@ private fun sample_small(a: span<uint32>, seed: span<view byte>, nonce: usize, e
     x.absorb_byte(nonce as byte)
     x.absorb_byte((nonce >> 8) as byte)
     x.finish()
+    // SHAKE256 emits 17 complete lanes. Visit their nibbles low to high,
+    // preserving the order and rejection rules of RejBoundedPoly.
+    val lanes = span<uint64>(x.lanes)
+    var limit: uint32 = 9
+    if (eta == 2) limit = 15
     var j: usize = 0
     while (j < 256) {
-        val byte = x.next_byte() as uint32
-        for (var s = 0; s < 8 && j < 256; s += 4) {
-            val t = (byte >> s) & 15
-            if (eta == 2 && t < 15) {
-                a[j] = sub(eta, t % 5)
-                j += 1
-            } else if (eta == 4 && t < 9) {
+        keccak_f1600(lanes)
+        for (var i: usize = 0; i < 17 && j < 256; i += 1) {
+            var bits = lanes[i]
+            for (var s = 0; s < 16 && j < 256; s += 1) {
+                var t = bits as uint32 & 15
+                bits >>= 4
+                if (t >= limit) continue
+                if (eta == 2) t %= 5
                 a[j] = sub(eta, t)
                 j += 1
             }
@@ -305,16 +347,29 @@ private fun message_hash(mu: span<byte>, tr: span<view byte>, message: span<view
     x.digest(mu)
 }
 
+// FIPS 204 Algorithm 6. Split one row of A*s1 + s2 into the public high bits and private low bits.
+private fun encode_key_row(high_bits: span<byte>, low_bits: span<byte>, rho: span<view byte>, row: usize, s1: span<uint32>, s2: span<uint32>, p: view mldsa_parameters, z: span<uint32>) {
+    var product: uint32[256] = {}
+    val t = span<uint32>(product)
+    matrix_row(t, rho, row, s1, p.l)
+    inverse_ntt(t, z)
+    for (var j: usize = 0; j < 256; j += 1) {
+        val value = add(t[j], s2[j])
+        t[j] = (value + 4095) >> 13
+        s2[j] = sub(value, t[j] << 13)
+    }
+    encode(high_bits, t, 10, 0)
+    encode(low_bits, s2, 13, 4096)
+    wipe(t)
+}
+
 /**
  * Derives the standard ML-DSA public and expanded private keys from a fresh, uniformly random
  * 32-byte seed. Use distinct buffers. The exact public/private sizes for ML-DSA-44, -65 and
  * -87 are 1312/2560, 1952/4032 and 2592/4896 bytes. Invalid lengths leave both outputs intact.
  */
 nodiscard fun mldsa_keygen(pk: span<byte>, sk: span<byte>, seed: span<view byte>): bool {
-    var size: usize = 4627
-    if (pk.length == 1312) size = 2420
-    if (pk.length == 1952) size = 3309
-    val p = parameters(size)
+    val p = key_parameters(pk.length)
     if (seed.length != 32 || pk.length != p.public_bytes || sk.length != p.private_bytes) return false
     var material: byte[128] = {}
     var x = shake(136)
@@ -343,28 +398,65 @@ nodiscard fun mldsa_keygen(pk: span<byte>, sk: span<byte>, seed: span<view byte>
         ntt(s, z)
     }
     var other: uint32[256] = {}
-    var product: uint32[256] = {}
     val s2 = span<uint32>(other)
-    val t = span<uint32>(product)
     val tail = 128 + (p.l + p.k) * step
     for (var i: usize = 0; i < p.k; i += 1) {
         sample_small(s2, noise, p.l + i, p.eta)
         encode(sk.subspan(128 + (p.l + i) * step, step), s2, p.eta_bits(), p.eta)
-        matrix_row(t, rho, i, s1, p, z)
-        for (var j: usize = 0; j < 256; j += 1) {
-            val value = add(t[j], s2[j])
-            t[j] = (value + 4095) >> 13
-            s2[j] = sub(value, t[j] << 13)
-        }
-        encode(pk.subspan(32 + i * 320, 320), t, 10, 0)
-        encode(sk.subspan(tail + i * 416, 416), s2, 13, 4096)
+        encode_key_row(pk.subspan(32 + i * 320, 320), sk.subspan(tail + i * 416, 416), rho, i, s1, s2, p, z)
     }
     unsafe { shake256(sk.subspan(64, 64), span<view byte>(pk.data, pk.length)) }
     secure_zero(span<byte>(material))
     wipe(s1)
     wipe(s2)
-    wipe(t)
     return true
+}
+
+/**
+ * Reconstructs an ML-DSA public key from an expanded private key with the exact matching sizes.
+ * Checks the short vectors, recomputed low bits and public key digest before writing to pk.
+ * The independent secret nonce key cannot be checked without the original key generation seed.
+ */
+nodiscard fun mldsa_public_key(pk: span<byte>, sk: span<view byte>): bool {
+    val p = key_parameters(pk.length)
+    if (pk.length != p.public_bytes || sk.length != p.private_bytes) return false
+    var table: uint32[256] = {}
+    val z = span<uint32>(table)
+    roots(z)
+    var first: uint32[1792] = {}
+    var other: uint32[256] = {}
+    val s1 = span<uint32>(first)
+    val s2 = span<uint32>(other)
+    val step = 32 * p.eta_bits()
+    var valid = true
+    for (var i: usize = 0; i < p.l; i += 1) {
+        val s = s1.subspan(256 * i, 256)
+        valid = decode(s, sk.subspan(128 + step * i, step), p.eta_bits(), p.eta) && valid
+        ntt(s, z)
+    }
+    val rho = sk.subspan(0, 32)
+    var encoded: byte[2592] = {}
+    var lower: byte[416] = {}
+    for (var i: usize = 0; i < 32; i += 1) encoded[i] = rho[i]
+    val tail = 128 + (p.l + p.k) * step
+    for (var i: usize = 0; i < p.k; i += 1) {
+        valid = decode(s2, sk.subspan(128 + (p.l + i) * step, step), p.eta_bits(), p.eta) && valid
+        encode_key_row(span<byte>(encoded).subspan(32 + i * 320, 320), span<byte>(lower), rho, i, s1, s2, p, z)
+        valid = constant_time_equal(span<view byte>(lower), sk.subspan(tail + i * 416, 416)) && valid
+    }
+    var digest: byte[64] = {}
+    val public_key = span<view byte>(encoded).subspan(0, pk.length)
+    shake256(span<byte>(digest), public_key)
+    valid = constant_time_equal(span<view byte>(digest), sk.subspan(64, 64)) && valid
+    if (valid) {
+        for (var i: usize = 0; i < pk.length; i += 1) pk[i] = public_key[i]
+    }
+    wipe(s1)
+    wipe(s2)
+    secure_zero(span<byte>(lower))
+    secure_zero(span<byte>(encoded))
+    secure_zero(span<byte>(digest))
+    return valid
 }
 
 private fun apply_hint(a: uint32, gamma: uint32): uint32 {
@@ -416,16 +508,16 @@ nodiscard fun mldsa_verify(signature: span<view byte>, pk: span<view byte>, mess
     val t = span<uint32>(scaled)
     var used: usize = 0
     for (var row: usize = 0; row < p.k; row += 1) {
-        matrix_row(w, rho, row, v, p, z)
+        matrix_row(w, rho, row, v, p.l)
         if (!decode(t, pk.subspan(32 + row * 320, 320), 10, 0)) return false
         for (var j: usize = 0; j < 256; j += 1) t[j] = (t[j] << 13) % mldsa_q
         ntt(t, z)
-        for (var j: usize = 0; j < 256; j += 1) t[j] = mul(t[j], cp[j])
-        inverse_ntt(t, z)
+        for (var j: usize = 0; j < 256; j += 1) w[j] = sub(w[j], mul(t[j], cp[j]))
+        inverse_ntt(w, z)
         val end = hints[p.omega + row] as usize
         if (end < used || end > p.omega) return false
         for (var j: usize = 0; j < 256; j += 1) {
-            val value = sub(w[j], t[j])
+            val value = w[j]
             if (used < end && hints[used] as usize == j) {
                 w[j] = apply_hint(value, p.gamma2)
                 used += 1
@@ -472,7 +564,7 @@ private fun challenge_product(out: span<uint32>, c: span<uint32>, secret: span<u
     inverse_ntt(out, z)
 }
 
-private fun sign_attempt(sig: span<byte>, mu: span<view byte>, rho: span<view byte>, mask_seed: span<view byte>, nonce: usize, p: view mldsa_parameters, s1: span<uint32>, s2: span<uint32>, t0: span<uint32>, z: span<uint32>, y: span<uint32>, v: span<uint32>, w: span<uint32>): bool {
+private fun sign_attempt(sig: span<byte>, mu: span<view byte>, matrix: span<uint32>, mask_seed: span<view byte>, nonce: usize, p: view mldsa_parameters, s1: span<uint32>, s2: span<uint32>, t0: span<uint32>, z: span<uint32>, y: span<uint32>, v: span<uint32>, w: span<uint32>): bool {
     for (var i: usize = 0; i < p.l; i += 1) {
         val a = y.subspan(256 * i, 256)
         val b = v.subspan(256 * i, 256)
@@ -487,7 +579,8 @@ private fun sign_attempt(sig: span<byte>, mu: span<view byte>, rho: span<view by
     var packed: byte[192] = {}
     for (var row: usize = 0; row < p.k; row += 1) {
         val a = w.subspan(256 * row, 256)
-        matrix_row(a, rho, row, v, p, z)
+        row_product(a, matrix.subspan(row * p.l * 256, p.l * 256), v, p.l)
+        inverse_ntt(a, z)
         for (var j: usize = 0; j < 256; j += 1) t[j] = high(a[j], p.gamma2)
         encode(span<byte>(packed), t, p.high_bits(), 0)
         x.absorb(span<view byte>(packed).subspan(0, 32 * p.high_bits()))
@@ -551,6 +644,7 @@ private fun sign_attempt(sig: span<byte>, mu: span<view byte>, rho: span<view by
  * random bytes for hedged signing. All-zero randomness selects the deterministic variant.
  * Use separate buffers of the sizes specified by mldsa_keygen and mldsa_verify. Failure does
  * not modify the signature. Only use keys generated by mldsa_keygen or a trusted key loader.
+ * The stack scratch space includes a 56 KiB buffer for the public matrix.
  */
 nodiscard fun mldsa_sign(signature: span<byte>, sk: span<view byte>, message: span<view byte>, context: span<view byte>, randomness: span<view byte>): bool {
     val p = parameters(signature.length)
@@ -585,9 +679,16 @@ nodiscard fun mldsa_sign(signature: span<byte>, sk: span<view byte>, message: sp
         x.absorb(randomness)
         x.absorb(span<view byte>(mu))
         x.digest(span<byte>(seed))
+        // ExpandA depends only on the public seed. Keep up to 8 x 7
+        // polynomials (56 KiB) for the duration of this signature.
+        var coefficients: uint32[14336] = {}
+        val matrix = span<uint32>(coefficients)
+        for (var row: usize = 0; row < p.k; row += 1) {
+            expand_row(matrix.subspan(row * p.l * 256, p.l * 256), sk.subspan(0, 32), row, p.l)
+        }
         // FIPS 204 Appendix C permits this limit. Nonces cannot wrap.
         for (var i: usize = 0; i < 814; i += 1) {
-            if (sign_attempt(sig, span<view byte>(mu), sk.subspan(0, 32), span<view byte>(seed), i * p.l, p, s1, s2, t0, z, span<uint32>(masks), span<uint32>(vector), span<uint32>(product))) {
+            if (sign_attempt(sig, span<view byte>(mu), matrix, span<view byte>(seed), i * p.l, p, s1, s2, t0, z, span<uint32>(masks), span<uint32>(vector), span<uint32>(product))) {
                 for (var j: usize = 0; j < sig.length; j += 1) signature[j] = sig[j]
                 ok = true
                 break

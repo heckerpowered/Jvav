@@ -1,0 +1,24 @@
+import std.memory
+import std.memory.buffer
+import std.cryptography
+import std.cryptography.primitives.argon2
+
+unsafe fun run_argon2id(dst: byte*, length: usize, password: view byte*, password_size: usize, salt: view byte*, salt_size: usize, memory_kib: uint32, iterations: uint32, lanes: uint32, workspace: uint64*, words: usize, secret: view byte*, secret_size: usize, associated_data: view byte*, data_size: usize): int {
+    unsafe {
+        return argon2.argon2id(span<byte>(dst, length), span<view byte>(password, password_size), span<view byte>(salt, salt_size), memory_kib, iterations, lanes, span<uint64>(workspace, words), span<view byte>(secret, secret_size), span<view byte>(associated_data, data_size)) as int
+    }
+}
+
+// The timing driver measures a complete managed derivation, including
+// allocation and clearing of the matrix. All inputs come from the fixture.
+unsafe fun run_argon2_managed(dst: byte*, password: view byte*, salt: view byte*, memory_kib: uint32, iterations: uint32, lanes: uint32): int {
+    try {
+        unsafe {
+            val input = span<view byte>(password, 32)
+            val nonce = copy_of(span<view byte>(salt, 16))
+            val result = argon2id.derive_key(input, nonce, 32, argon2_parameters(memory_kib, iterations, lanes))
+            copy_bytes(dst, result.bytes.data, 32)
+            return 1
+        }
+    } catch { return 0 }
+}

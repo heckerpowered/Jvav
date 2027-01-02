@@ -1,0 +1,58 @@
+#if target.hosted
+namespace std.cryptography
+
+import std.memory.buffer
+
+private fun export_25519_private(raw: secret_bytes): secret_bytes {
+    if (raw.was_cleared || raw.size() != 32) throw crypto_error.invalid_key
+    return secret_bytes.copy_from(raw.bytes)
+}
+
+nodiscard fun ed25519.export_raw_private_key(): secret_bytes = try export_25519_private(this.seed)
+nodiscard fun x25519.export_raw_private_key(): secret_bytes = try export_25519_private(this.private_key)
+nodiscard fun ed25519.export_raw_public_key(): byte[] = try this.public_key()
+nodiscard fun x25519.export_raw_public_key(): byte[] = try this.public_key()
+nodiscard fun ed25519_verifier.export_raw_public_key(): byte[] = (try ed25519_verifier.from_bytes(this.encoded)).encoded
+
+nodiscard fun ed25519.export_spki(): byte[] = try key_format.export_spki(key_algorithm.ed25519, try this.public_key())
+nodiscard fun ed25519_verifier.export_spki(): byte[] = try key_format.export_spki(key_algorithm.ed25519, this.encoded)
+nodiscard fun x25519.export_spki(): byte[] = try key_format.export_spki(key_algorithm.x25519, try this.public_key())
+
+nodiscard fun ed25519.export_pkcs8(): secret_bytes = try __write_nested_private(key_algorithm.ed25519, 4, try this.export_raw_private_key())
+nodiscard fun x25519.export_pkcs8(): secret_bytes = try __write_nested_private(key_algorithm.x25519, 4, try this.export_raw_private_key())
+
+// A single key type can appear in many import and export overloads.
+// Compare descriptors here without instantiating a template for every pair.
+private consteval fun matches_key_type<T, Types...>(): bool {
+    var matched = false
+    for (Key in Types) matched = matched || typeof(T) == typeof(Key)
+    return matched
+}
+
+/** Keys with a PKCS #8 representation, including the underlying ML-KEM key of a hybrid recipient. */
+concept pkcs8_key<T> = matches_key_type<T, ed25519, x25519, ml_kem, ml_dsa, slh_dsa, hybrid_encryption, ecdh, ecdsa, sm2, rsa>()
+
+/** Standalone verification and encryption objects that can be imported from SubjectPublicKeyInfo. */
+concept public_key_object<T> = matches_key_type<T, ed25519_verifier, ml_kem_public_key, ml_dsa_verifier, slh_dsa_verifier, hybrid_public_key, ecdsa_public_key, sm2_public_key, rsa_public_key>()
+
+/** Key pairs and public-only keys with a SubjectPublicKeyInfo representation. */
+concept spki_key<T> = pkcs8_key<T> || public_key_object<T>
+
+/** Returns the public key as a single PUBLIC KEY block. Authenticate it before use. */
+nodiscard fun T.export_spki_pem<T>(): string where spki_key<T> = try pem_encoding.encode("PUBLIC KEY", try this.export_spki())
+
+/** Unencrypted PRIVATE KEY text in wipe-on-release storage. */
+nodiscard fun T.export_pkcs8_pem<T>(): secret_bytes where pkcs8_key<T> = try pem_encoding.encode_secret("PRIVATE KEY", try this.export_pkcs8())
+
+/** DER EncryptedPrivateKeyInfo with fresh PBES2 salt and IV. CBC does not authenticate the result. */
+nodiscard fun T.export_encrypted_pkcs8<T>(password: secret_bytes, iterations: uint32 = 600000): byte[] where pkcs8_key<T> = try pbes2.encrypt(try this.export_pkcs8(), password, iterations)
+
+/** A single ENCRYPTED PRIVATE KEY block. The password is an exact byte string. */
+nodiscard fun T.export_encrypted_pkcs8_pem<T>(password: secret_bytes, iterations: uint32 = 600000): string where pkcs8_key<T> = try pem_encoding.encode("ENCRYPTED PRIVATE KEY", try this.export_encrypted_pkcs8(password, iterations))
+
+/** DER ML-KEM SubjectPublicKeyInfo. The AEAD is agreed separately and is absent from the key. */
+nodiscard fun hybrid_encryption.export_public_key(): byte[] = try this.export_spki()
+
+/** DER EncryptedPrivateKeyInfo for the ML-KEM key. Supply the agreed AEAD again on import. */
+nodiscard fun hybrid_encryption.export_encrypted_private_key(password: secret_bytes, iterations: uint32 = 600000): byte[] = try this.export_encrypted_pkcs8(password, iterations)
+#endif

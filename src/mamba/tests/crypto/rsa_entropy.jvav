@@ -1,0 +1,48 @@
+import std.memory
+import std.cryptography
+import std.cryptography.primitives.rsa_arithmetic
+import std.cryptography.primitives.rsa_private
+
+// Link with cryptography_random.jvav. Its default mode fails after a
+// 256-byte chunk, including when requesting a fresh CRT exponent mask.
+unsafe fun run_rsa_entropy(storage: byte*): int {
+    try {
+        val bad = rsa.create(2048)
+        return 1
+    } catch (crypto_error.random_failed) {}
+    catch { return 2 }
+    unsafe {
+        val data = span<byte>(storage, 1152)
+        val key = rsa_components(data.subspan(0, 256), 65537, data.subspan(256, 256), data.subspan(512, 128), data.subspan(640, 128), data.subspan(768, 128), data.subspan(896, 128), data.subspan(1024, 128))
+        val modulus = span<view byte>(storage, 256)
+        val digest = modulus.subspan(0, 32)
+        val label = modulus.subspan(0, 0)
+        var destination: byte[256] = {}
+        val out = span<byte>(destination)
+        for (var i: usize = 0; i < out.length; i += 1) out[i] = 0x5a
+        if (rsa_validate_parameters(key) != rsa_status.random_failed) return 3
+        if (rsa_sign_digest(out, key, digest, true) != rsa_status.random_failed) return 4
+        if (rsa_sign_digest(out, key, digest, false) != rsa_status.random_failed) return 5
+        if (rsa_encrypt_oaep(out, modulus, 65537, digest, label, 32) != rsa_status.random_failed) return 6
+        var prepared = rsa_public_context()
+        if (rsa_encrypt_oaep(out, prepared, digest, label, 32) != rsa_status.invalid_key) return 10
+        if (!prepared.prepare(modulus, 65537)) return 11
+        if (rsa_encrypt_oaep(out, prepared, digest, label, 32) != rsa_status.random_failed) return 12
+        if (prepared.prepare(modulus, 2)) return 13
+        if (rsa_encrypt_oaep(out, prepared, digest, label, 32) != rsa_status.invalid_key) return 14
+        var ciphertext: byte[256] = {}
+        var written: usize = 999
+        if (rsa_decrypt_oaep(out, written, key, span<view byte>(ciphertext), label, 32) != rsa_status.random_failed) return 7
+        var words: uint64[221] = {}
+        var workspace = rsa_workspace(span<uint64>(words))
+        val cache = workspace.take(rsa_private_word_count(256))
+        if (!rsa_prepare_private(cache, key)) return 15
+        if (rsa_sign_digest_prepared(out, key, digest, false, cache) != rsa_status.random_failed) return 16
+        if (rsa_decrypt_oaep_prepared(out, written, key, span<view byte>(ciphertext), label, 32, cache) != rsa_status.random_failed) return 17
+        if (written != 999) return 8
+        for (var i: usize = 0; i < out.length; i += 1) {
+            if (out[i] != 0x5a) return 9
+        }
+        return 0
+    }
+}

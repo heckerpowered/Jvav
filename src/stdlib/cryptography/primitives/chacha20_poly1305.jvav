@@ -1,6 +1,7 @@
 [primitive]
 namespace std.cryptography.primitives.chacha20_poly1305
 
+import std.detail.optimization
 import std.memory
 import std.cryptography.primitives
 import std.cryptography.primitives.chacha20
@@ -19,6 +20,7 @@ private fun authenticate(tag: span<byte>, key: span<view byte>, nonce: span<view
 // The first group and any partial tail have already been encrypted.
 // The native path authenticates each completed group while generating
 // the next. Both implementations cover the same AAD, ciphertext and lengths.
+[native_kernel("chacha20_poly1305.seal_groups")]
 private fun seal_groups(dst: span<byte>, key: span<view byte>, nonce: span<view byte>,
                         aad: span<view byte>, groups: span<view byte>, mac_key: span<view byte>): bool {
     if (!chacha20_xor(dst.subspan(512, groups.length), key, nonce, 9, groups)) return false

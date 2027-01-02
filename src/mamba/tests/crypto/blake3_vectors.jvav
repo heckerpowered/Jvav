@@ -1,0 +1,40 @@
+import std.memory
+import std.cryptography.primitives.blake3
+
+unsafe fun run_blake3(dst: byte*, length: usize, src: view byte*, n: usize, key: view byte*, nk: usize, mode: int, step: usize, seek: uint64): int {
+    unsafe {
+        val out = span<byte>(dst, length)
+        val data = span<view byte>(src, n)
+        val k = span<view byte>(key, nk)
+        if (step == 0) {
+            if (mode == 0) blake3(out, data)
+            else if (mode == 1) return blake3_keyed(out, k, data) as int
+            else blake3_derive_key(out, k, data)
+            return 1
+        }
+        var state = blake3_init()
+        if (mode == 1) state = blake3_keyed_init(k)
+        if (mode == 2) state = blake3_derive_key_init(k)
+        var i: usize = 0
+        while (i < n) {
+            var count = n - i
+            if (count > step) count = step
+            state.update(data.subspan(i, count))
+            i += count
+            if (i == count) state.digest(out)
+        }
+        state.update(data.subspan(n, 0))
+        var reader = state.reader()
+        state.reset()
+        state.clear()
+        reader.seek(seek)
+        for (var offset: usize = 0; offset < length; offset += 23) {
+            var count = length - offset
+            if (count > 23) count = 23
+            reader.read(out.subspan(offset, count))
+        }
+        val end = reader.position()
+        reader.clear()
+        return (end == seek + length as uint64) as int
+    }
+}

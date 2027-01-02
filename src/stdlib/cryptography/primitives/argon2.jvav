@@ -1,0 +1,259 @@
+[primitive]
+namespace std.cryptography.primitives.argon2
+
+import std.memory
+import std.cryptography.primitives
+import std.cryptography.primitives.blake2
+
+private fun wipe_words(words: span<uint64>) {
+    for (var i: usize = 0; i < words.length; i += 1) {
+        unsafe {
+            val p = &words[i] as volatile uint64*
+            *p = 0
+        }
+    }
+}
+
+private fun store32(dst: span<byte>, offset: usize, value: uint32) {
+    for (var i: usize = 0; i < 4; i += 1) dst[offset + i] = (value >> (i * 8)) as byte
+}
+
+// RFC 9106 §3.3. For a long tag, emit half of each intermediate digest
+// until the remaining 33..64 bytes fit in a final variable-length digest.
+private fun hash_long(dst: span<byte>, data: span<view byte>) {
+    var length: byte[4] = {}
+    store32(span<byte>(length), 0, dst.length as uint32)
+    var hash = blake2b_init(dst.length <= 64 ? dst.length : 64)
+    hash.update(span<view byte>(length))
+    hash.update(data)
+    if (dst.length <= 64) {
+        hash.digest(dst)
+        hash.clear()
+        return
+    }
+
+    var digest: byte[64] = {}
+    var offset: usize = 0
+    while (dst.length - offset > 64) {
+        hash.digest(span<byte>(digest))
+        hash.clear()
+        for (var i: usize = 0; i < 32; i += 1) dst[offset + i] = digest[i]
+        offset += 32
+        val remaining = dst.length - offset
+        hash = blake2b_init(remaining <= 64 ? remaining : 64)
+        hash.update(span<view byte>(digest))
+    }
+    hash.digest(dst.subspan(offset, dst.length - offset))
+    hash.clear()
+    secure_zero(span<byte>(digest))
+}
+
+private fun initial_blocks(words: span<uint64>, lanes: usize, memory_kib: uint32, iterations: uint32, length: usize, password: span<view byte>, salt: span<view byte>, secret: span<view byte>, associated_data: span<view byte>) {
+    // H0 includes the requested memory size even if the matrix rounds it down.
+    var header: byte[28] = {}
+    val fields = span<byte>(header)
+    store32(fields, 0, lanes as uint32)
+    store32(fields, 4, length as uint32)
+    store32(fields, 8, memory_kib)
+    store32(fields, 12, iterations)
+    store32(fields, 16, 0x13)
+    store32(fields, 20, 2)
+    store32(fields, 24, password.length as uint32)
+    var hash = blake2b_init(64)
+    hash.update(span<view byte>(header))
+    hash.update(password)
+    val size = span<view byte>(header).subspan(0, 4)
+    store32(fields, 0, salt.length as uint32)
+    hash.update(size)
+    hash.update(salt)
+    store32(fields, 0, secret.length as uint32)
+    hash.update(size)
+    hash.update(secret)
+    store32(fields, 0, associated_data.length as uint32)
+    hash.update(size)
+    hash.update(associated_data)
+    var seed: byte[72] = {}
+    hash.digest(span<byte>(seed).subspan(0, 64))
+    hash.clear()
+
+    var block: byte[1024] = {}
+    val lane_words = words.length / lanes
+    for (var lane: usize = 0; lane < lanes; lane += 1) {
+        store32(span<byte>(seed), 68, lane as uint32)
+        for (var j: usize = 0; j < 2; j += 1) {
+            store32(span<byte>(seed), 64, j as uint32)
+            hash_long(span<byte>(block), span<view byte>(seed))
+            val dst = words.subspan(lane * lane_words + j * 128, 128)
+            for (var i: usize = 0; i < 128; i += 1) {
+                var word: uint64 = 0
+                for (var k: usize = 0; k < 8; k += 1) word |= block[i * 8 + k] as uint64 << (k * 8)
+                dst[i] = word
+            }
+        }
+    }
+    secure_zero(span<byte>(seed))
+    secure_zero(span<byte>(block))
+}
+
+// RFC 9106 §3.6. The multiplication uses only the low halves of the operands.
+private inline fun blamka(x: uint64, y: uint64): uint64 = x + y + (((x & 0xffffffff) * (y & 0xffffffff)) << 1)
+
+private inline fun mix(v: span<uint64>, ia: usize, ib: usize, ic: usize, id: usize) {
+    var a = v[ia]
+    var b = v[ib]
+    var c = v[ic]
+    var d = v[id]
+    a = blamka(a, b)
+    d ^= a
+    d = (d >> 32) | (d << 32)
+    c = blamka(c, d)
+    b ^= c
+    b = (b >> 24) | (b << 40)
+    a = blamka(a, b)
+    d ^= a
+    d = (d >> 16) | (d << 48)
+    c = blamka(c, d)
+    b ^= c
+    b = (b >> 63) | (b << 1)
+    v[ia] = a
+    v[ib] = b
+    v[ic] = c
+    v[id] = d
+}
+
+// A line contains eight pairs of words. Adjacent pairs in a row are two
+// words apart. Pairs in a column are sixteen words apart.
+private inline fun permute(v: span<uint64>, base: usize, stride: usize) {
+    val p0 = base
+    val p1 = base + stride
+    val p2 = base + 2 * stride
+    val p3 = base + 3 * stride
+    val p4 = base + 4 * stride
+    val p5 = base + 5 * stride
+    val p6 = base + 6 * stride
+    val p7 = base + 7 * stride
+    mix(v, p0, p2, p4, p6)
+    mix(v, p0 + 1, p2 + 1, p4 + 1, p6 + 1)
+    mix(v, p1, p3, p5, p7)
+    mix(v, p1 + 1, p3 + 1, p5 + 1, p7 + 1)
+    mix(v, p0, p2 + 1, p5, p7 + 1)
+    mix(v, p0 + 1, p3, p5 + 1, p6)
+    mix(v, p1, p3 + 1, p4, p6 + 1)
+    mix(v, p1 + 1, p2, p4 + 1, p7)
+}
+
+// Recompute X xor Y from the two hot input blocks after the permutation.
+// This writes the destination once and keeps the mode branch outside both
+// vectorizable loops. The address generator can use the same span for y and dst.
+private fun compress(dst: span<uint64>, x: span<uint64>, y: span<uint64>, scratch: span<uint64>, accumulate: bool) {
+    for (var i: usize = 0; i < 128; i += 1) scratch[i] = x[i] ^ y[i]
+    for (var i: usize = 0; i < 8; i += 1) permute(scratch, i * 16, 2)
+    for (var i: usize = 0; i < 8; i += 1) permute(scratch, i * 2, 16)
+    if (accumulate) {
+        for (var i: usize = 0; i < 128; i += 1) dst[i] ^= x[i] ^ y[i] ^ scratch[i]
+    } else {
+        for (var i: usize = 0; i < 128; i += 1) dst[i] = x[i] ^ y[i] ^ scratch[i]
+    }
+}
+
+// RFC 9106 §3.4.2. The window always excludes the preceding block. Other
+// lanes contribute only finished segments, so the lane order is immaterial.
+private fun reference_block(random: uint64, lanes: usize, segment_size: usize, pass_number: uint32, slice: usize, lane: usize, index: usize): usize {
+    val lane_size = 4 * segment_size
+    var other = (random >> 32) as usize % lanes
+    if (pass_number == 0 && slice == 0) other = lane
+    var start: usize = 0
+    var window = slice * segment_size
+    if (pass_number != 0) {
+        start = ((slice + 1) % 4) * segment_size
+        window = lane_size - segment_size
+    }
+    if (other == lane) window += index
+    if (other == lane || index == 0) window -= 1
+    val j1 = random & 0xffffffff
+    val square = (j1 * j1) >> 32
+    val position = window - 1 - ((window as uint64 * square) >> 32) as usize
+    return other * lane_size + (start + position) % lane_size
+}
+
+private fun fill_segment(words: span<uint64>, scratch: span<uint64>, lanes: usize, iterations: uint32, pass_number: uint32, slice: usize, lane: usize) {
+    val lane_size = words.length / 128 / lanes
+    val segment_size = lane_size / 4
+    val independent = pass_number == 0 && slice < 2
+    var zero: uint64[128] = {}
+    var input: uint64[128] = {}
+    var addresses: uint64[128] = {}
+    if (independent) {
+        input[0] = pass_number as uint64
+        input[1] = lane as uint64
+        input[2] = slice as uint64
+        input[3] = (words.length / 128) as uint64
+        input[4] = iterations as uint64
+        input[5] = 2
+    }
+    val first: usize = pass_number == 0 && slice == 0 ? 2 : 0
+    for (var i = first; i < segment_size; i += 1) {
+        val column = slice * segment_size + i
+        val current = lane * lane_size + column
+        val previous = column == 0 ? current + lane_size - 1 : current - 1
+        val left = words.subspan(previous * 128, 128)
+        var random = left[0]
+        if (independent) {
+            // The first segment starts at index 2, including in the address stream.
+            if (i == first || i % 128 == 0) {
+                input[6] += 1
+                val address = span<uint64>(addresses)
+                compress(address, span<uint64>(zero), span<uint64>(input), scratch, false)
+                compress(address, span<uint64>(zero), address, scratch, false)
+            }
+            random = addresses[i % 128]
+        }
+        val other = reference_block(random, lanes, segment_size, pass_number, slice, lane, i)
+        compress(words.subspan(current * 128, 128), left, words.subspan(other * 128, 128), scratch, pass_number != 0)
+    }
+}
+
+private fun finish(dst: span<byte>, words: span<uint64>, lanes: usize) {
+    val lane_words = words.length / lanes
+    var block: byte[1024] = {}
+    for (var i: usize = 0; i < 128; i += 1) {
+        var word: uint64 = 0
+        for (var lane: usize = 0; lane < lanes; lane += 1) word ^= words[(lane + 1) * lane_words - 128 + i]
+        for (var j: usize = 0; j < 8; j += 1) block[8 * i + j] = (word >> (8 * j)) as byte
+    }
+    hash_long(dst, span<view byte>(block))
+    secure_zero(span<byte>(block))
+}
+
+/**
+ * Derives dst.length bytes with Argon2id version 19 (RFC 9106). Supply disjoint buffers.
+ * The output must be at least 4 bytes. Each byte length must fit in a uint32. Use a
+ * fresh 16-byte salt for passwords. Empty secret and associated data are permitted.
+ *
+ * Use 1..16777215 lanes, at least one iteration and memory_kib >= 8 * parallelism.
+ * Reserve 128 uint64 words per KiB in workspace. The used prefix is rounded down to
+ * whole groups of 4 * parallelism KiB and wiped before return. Lanes run serially.
+ * Invalid parameters or insufficient workspace return false without writing.
+ */
+nodiscard fun argon2id(dst: span<byte>, password: span<view byte>, salt: span<view byte>, memory_kib: uint32, iterations: uint32, parallelism: uint32, workspace: span<uint64>, secret: span<view byte> = span<view byte>(null, 0), associated_data: span<view byte> = span<view byte>(null, 0)): bool {
+    if (parallelism == 0 || parallelism > 0xffffff || memory_kib < 8 * parallelism || iterations == 0) return false
+    if (dst.length < 4 || dst.length > 0xffffffff || password.length > 0xffffffff || salt.length > 0xffffffff) return false
+    if (secret.length > 0xffffffff || associated_data.length > 0xffffffff) return false
+    val blocks = memory_kib - memory_kib % (4 * parallelism)
+    if (blocks as uint64 > (workspace.length / 128) as uint64) return false
+    val lanes = parallelism as usize
+    val words = workspace.subspan(0, blocks as usize * 128)
+    initial_blocks(words, lanes, memory_kib, iterations, dst.length, password, salt, secret, associated_data)
+    var scratch: uint64[128] = {}
+    for (var pass_number: uint32 = 0; pass_number < iterations; pass_number += 1) {
+        for (var slice: usize = 0; slice < 4; slice += 1) {
+            for (var lane: usize = 0; lane < lanes; lane += 1) {
+                fill_segment(words, span<uint64>(scratch), lanes, iterations, pass_number, slice, lane)
+            }
+        }
+    }
+    wipe_words(span<uint64>(scratch))
+    finish(dst, words, lanes)
+    wipe_words(words)
+    return true
+}

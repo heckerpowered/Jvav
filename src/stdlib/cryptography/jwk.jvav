@@ -1,0 +1,691 @@
+#if target.hosted
+namespace std.cryptography.jwk
+
+import std.collections
+import std.cryptography
+import std.io
+import std.memory
+import std.memory.buffer
+import std.network.wire
+import std.serialization
+import std.serialization.json
+import std.text.ascii
+import std.text.encoding
+import std.text.utf8
+
+private val document_limit: usize = 65536
+private val set_limit: usize = 1048576
+private val key_limit: usize = 128
+private val field_limit: usize = 128
+
+// The ordinary Base64url and JSON encoders return immutable strings. Keep the
+// private members, including their encoded representations, in secret storage.
+struct __jwk_private_member(val name: string, val data: secret_bytes, val first: usize = 0)
+
+private fun base64url_char(value: usize): usize {
+    if (value < 26) return 'A' + value
+    if (value < 52) return 'a' + (value - 26)
+    if (value < 62) return '0' + (value - 52)
+    return value == 62 ? '-' : '_'
+}
+
+private fun base64url_digit(code: int): usize {
+    if (code >= 'A' && code <= 'Z') return (code - 'A') as usize
+    if (code >= 'a' && code <= 'z') return (code - 'a' + 26) as usize
+    if (code >= '0' && code <= '9') return (code - '0' + 52) as usize
+    if (code == '-') return 62
+    if (code == '_') return 63
+    throw crypto_error.invalid_key
+}
+
+private fun write_secret(out: mut wire_writer, member: __jwk_private_member) {
+    out.u8('"')
+    out.bytes(member.name.as_bytes())
+    out.bytes(as_byte_span("\":\""))
+    val owner = member.data
+    val bytes = owner.bytes
+    var bits: usize = 0
+    var count: usize = 0
+    for (var i = member.first; i < bytes.length; i += 1) {
+        bits = (bits << 8) | bytes[i] as usize
+        count += 8
+        while (count >= 6) {
+            count -= 6
+            out.u8(base64url_char((bits >> count) & 63))
+        }
+        bits &= (1 as usize << count) - 1
+    }
+    if (count != 0) out.u8(base64url_char(bits << (6 - count)))
+    out.u8('"')
+    out.u8(',')
+}
+
+// Prepend private fields to the canonical public object. This also puts
+// "k" before "kty" for the RFC 7638 symmetric-key thumbprint.
+private fun private_document<T...>(public_part: string, members: T...): secret_bytes {
+    var size = public_part.size()
+    for (member in members) {
+        val n = member.data.size() - member.first
+        if (member.data.was_cleared || n == 0 || n > document_limit) throw crypto_error.invalid_key
+        size += member.name.size() + 6 + (4 * n + 2) / 3
+    }
+    if (size > document_limit) throw crypto_error.invalid_key
+    val result = secret_bytes.create(size)
+    var out = wire_writer(result.writable, 0, true)
+    out.u8('{')
+    for (member in members) write_secret(out, member)
+    out.bytes(public_part.slice(1, public_part.size()).as_bytes())
+    if (!out.ok || out.pos != size) throw crypto_error.invalid_length
+    return result
+}
+
+private fun read_secret(encoded: span<view byte>): secret_bytes {
+    val data = secret_bytes.create(encoded.length * 3 / 4)
+    var out = wire_writer(data.writable, 0, true)
+    var bits: usize = 0
+    var count: usize = 0
+    var i: usize = 0
+    while (i < encoded.length) {
+        var code = encoded[i] as int
+        i += 1
+        // A JSON escape can denote a Base64url character only via \uXXXX.
+        if (code == '\\') {
+            if (encoded.length - i < 5 || encoded[i] != 'u') throw crypto_error.invalid_key
+            i += 1
+            code = 0
+            for (var j = 0; j < 4; j += 1) {
+                val digit = hex_value(encoded[i] as int)
+                if (digit < 0) throw crypto_error.invalid_key
+                code = code * 16 + digit
+                i += 1
+            }
+        }
+        bits = (bits << 6) | (try base64url_digit(code))
+        count += 6
+        if (count >= 8) {
+            count -= 8
+            out.u8(bits >> count)
+            bits &= (1 as usize << count) - 1
+        }
+    }
+    if (!out.ok || out.pos == 0 || count == 6 || bits != 0) throw crypto_error.invalid_key
+    if (out.pos == data.size()) return data
+    return secret_bytes.copy_from(data.bytes.subspan(0, out.pos))
+}
+
+private fun skip_spaces(data: span<view byte>, start: usize): usize {
+    var i = start
+    while (i < data.length && (data[i] == 32 || data[i] == 9 || data[i] == 10 || data[i] == 13)) i += 1
+    return i
+}
+
+private fun quoted_end(data: span<view byte>, start: usize): usize {
+    if (start >= data.length || data[start] != '"') throw crypto_error.invalid_key
+    for (var i = start + 1; i < data.length; i += 1) {
+        if (data[i] == '"') return i + 1
+        if (data[i] == '\\') i += 1
+    }
+    throw crypto_error.invalid_key
+}
+
+private fun secret_name(name: string): bool =
+    name == "k" || name == "d" || name == "p" || name == "q" || name == "dp" || name == "dq" || name == "qi" || name == "priv"
+
+// Locate top-level private members before the owning JSON parser copies
+// strings. Only validated Base64url strings are replaced. The parser still
+// checks all delimiters, escaped names, duplicate members and extensions.
+private fun public_fields(data: span<view byte>, secrets: mut vector<__jwk_private_member>, limits: decode_limits, key_set: bool = false): json_value {
+    if (data.length > limits.max_bytes || !is_valid_utf8(data)) throw crypto_error.invalid_key
+    val copy = secret_bytes.copy_from(data)
+    val masked = copy.writable
+    var depth = 0
+    var i: usize = 0
+    while (i < data.length) {
+        val c = data[i]
+        if (c != '"') {
+            if (c == '{' || c == '[') depth += 1
+            if (c == '}' || c == ']') depth -= 1
+            i += 1
+            continue
+        }
+        val start = i
+        i = try quoted_end(data, start)
+        // The longest private name is "priv", at most four \uXXXX escapes.
+        if ((depth != 1 && !(key_set && depth == 3)) || i - start > 26) continue
+        val colon = skip_spaces(data, i)
+        if (colon >= data.length || data[colon] != ':') continue
+        val name = try json.decode<string>(try decode_utf8(data.subspan(start, i - start)))
+        if (name == "oth") throw crypto_error.invalid_key
+        if (!secret_name(name)) continue
+        if (key_set || secrets.size() >= 6) throw crypto_error.invalid_key
+        val begin = skip_spaces(data, colon + 1)
+        i = try quoted_end(data, begin)
+        val value = try read_secret(data.subspan(begin + 1, i - begin - 2))
+        secrets.push_back(__jwk_private_member(name, value))
+        for (var j = begin + 1; j < i - 1; j += 1) masked[j] = 'A'
+    }
+    return try json.parse(try copy.to_utf8(), limits)
+}
+
+private val sign = 1
+private val verify = 2
+private val encrypt = 4
+private val decrypt = 8
+private val wrap = 16
+private val unwrap = 32
+private val derive_key = 64
+private val derive_bits = 128
+private val signing = sign | verify
+private val encryption = encrypt | decrypt
+private val wrapping = wrap | unwrap
+private val agreement = derive_key | derive_bits
+
+private fun operation(name: string): int {
+    if (name == "sign") return sign
+    if (name == "verify") return verify
+    if (name == "encrypt") return encrypt
+    if (name == "decrypt") return decrypt
+    if (name == "wrapKey") return wrap
+    if (name == "unwrapKey") return unwrap
+    if (name == "deriveKey") return derive_key
+    if (name == "deriveBits") return derive_bits
+    throw crypto_error.invalid_key
+}
+
+private fun allowed_operations(fields: json_value, supported: int, has_private: bool): int {
+    var allowed = supported
+    if (fields.contains("use")) {
+        val purpose = try fields.get<string>("use")
+        if (purpose == "sig") allowed &= signing
+        else if (purpose == "enc") allowed &= encryption | wrapping | agreement
+        else throw crypto_error.invalid_key
+    }
+    if (allowed == 0) throw crypto_error.invalid_key
+    if (!fields.contains("key_ops")) return allowed
+    val names = try fields.array("key_ops")
+    // Web Crypto exports an empty operation list for a peer agreement key.
+    if (names.size == 0 && !has_private && (allowed & agreement) != 0) return agreement
+    var recorded = 0
+    for (var i: usize = 0; i < names.size; i += 1) {
+        val bit = try operation(try names.get<string>(i))
+        if ((bit & allowed) == 0 || (recorded & bit) != 0) throw crypto_error.invalid_key
+        recorded |= bit
+    }
+    if (recorded == 0 || ((recorded & signing) != 0 && (recorded & ~signing) != 0)) throw crypto_error.invalid_key
+    return recorded
+}
+
+private fun agreement_algorithm(name: string): bool =
+    name == "ECDH-ES" || name == "ECDH-ES+A128KW" || name == "ECDH-ES+A192KW" || name == "ECDH-ES+A256KW"
+
+private fun symmetric_operations(algorithm: string, size: usize): int {
+    if (algorithm == "") return signing | encryption | wrapping | agreement
+    if (algorithm == "dir") return encryption
+    if ((algorithm == "HS256" && size >= 32) || (algorithm == "HS384" && size >= 48) || (algorithm == "HS512" && size >= 64)) return signing
+    if ((algorithm == "A128GCM" && size == 16) || (algorithm == "A192GCM" && size == 24) || (algorithm == "A256GCM" && size == 32)) return encryption
+    if ((algorithm == "A128CBC-HS256" && size == 32) || (algorithm == "A192CBC-HS384" && size == 48) || (algorithm == "A256CBC-HS512" && size == 64)) return encryption
+    if ((algorithm == "A128KW" || algorithm == "A128GCMKW") && size == 16) return wrapping
+    if ((algorithm == "A192KW" || algorithm == "A192GCMKW") && size == 24) return wrapping
+    if ((algorithm == "A256KW" || algorithm == "A256GCMKW") && size == 32) return wrapping
+    throw crypto_error.invalid_key
+}
+
+private fun supported_operations(kind: string, curve: string, algorithm: string, secrets: vector<__jwk_private_member>): int {
+    val has_private = !secrets.empty()
+    val signature = has_private ? signing : verify
+    if (kind == "oct") {
+        if (secrets.size() != 1 || secrets[0].name != "k") throw crypto_error.invalid_key
+        return try symmetric_operations(algorithm, secrets[0].data.size())
+    }
+    if (kind == "AKP") {
+        if (has_private && (secrets.size() != 1 || secrets[0].name != "priv")) throw crypto_error.invalid_key
+        if (algorithm == "ML-DSA-44" || algorithm == "ML-DSA-65" || algorithm == "ML-DSA-87") return signature
+        throw crypto_error.invalid_key
+    }
+    if (kind == "RSA") {
+        if (has_private && secrets.size() != 6) throw crypto_error.invalid_key
+        val transport = has_private ? encryption | wrapping : encrypt | wrap
+        if (algorithm == "") return signature | transport
+        if (algorithm == "RS256" || algorithm == "RS384" || algorithm == "RS512") return signature
+        if (algorithm == "PS256" || algorithm == "PS384" || algorithm == "PS512") return signature
+        if (algorithm == "RSA-OAEP" || algorithm == "RSA-OAEP-256" || algorithm == "RSA-OAEP-384" || algorithm == "RSA-OAEP-512") return transport
+        throw crypto_error.invalid_key
+    }
+    if (has_private && (secrets.size() != 1 || secrets[0].name != "d")) throw crypto_error.invalid_key
+    if (kind == "OKP") {
+        if (curve == "Ed25519" && (algorithm == "" || algorithm == "EdDSA" || algorithm == "Ed25519")) return signature
+        if (curve == "X25519" && (algorithm == "" || agreement_algorithm(algorithm))) return agreement
+    }
+    if (kind == "EC") {
+        if (curve != "P-256" && curve != "P-384" && curve != "P-521") throw crypto_error.invalid_key
+        if (algorithm == "") return signature | agreement
+        if (agreement_algorithm(algorithm)) return agreement
+        if ((curve == "P-256" && algorithm == "ES256") || (curve == "P-384" && algorithm == "ES384") || (curve == "P-521" && algorithm == "ES512")) return signature
+    }
+    throw crypto_error.invalid_key
+}
+
+struct __jwk_parts(val fields: json_value, val secrets: vector<__jwk_private_member>, val kind: string, val curve: string, val algorithm: string, val operations: int) {
+    fun require_kind(expected: string, has_private: bool) {
+        val present = !this.secrets.empty()
+        if (this.kind != expected || has_private != present) throw crypto_error.invalid_key
+    }
+
+    fun secret(name: string): secret_bytes {
+        for (var i: usize = 0; i < this.secrets.size(); i += 1) {
+            if (this.secrets[i].name == name) return this.secrets[i].data
+        }
+        throw crypto_error.invalid_key
+    }
+
+    fun bytes(name: string): byte[] {
+        try {
+            val value = base64url.decode(this.fields.get<string>(name))
+            if (value.size() == 0) throw crypto_error.invalid_key
+            return value
+        } catch (error: json_error) { throw crypto_error.invalid_key }
+        catch (error: encoding_error) { throw crypto_error.invalid_key }
+    }
+}
+
+private fun parse_jwk(data: span<view byte>, reserve_kid: bool): __jwk_parts {
+    try {
+        var secrets = vector<__jwk_private_member>()
+        val limit = reserve_kid ? field_limit - 1 : field_limit
+        val fields = public_fields(data, secrets, decode_limits(document_limit, limit, 8))
+        val kind = fields.get<string>("kty")
+        val curve = fields.find<string>("crv") ?: ""
+        val algorithm = fields.find<string>("alg") ?: ""
+        if (algorithm == "" && fields.contains("alg")) throw crypto_error.invalid_key
+        if (fields.contains("kid")) discard fields.get<string>("kid")
+        // Certificate-bound keys need a separate chain and binding check.
+        if (fields.contains("x5c") || fields.contains("x5u") || fields.contains("x5t") || fields.contains("x5t#S256")) throw crypto_error.invalid_key
+        if (kind != "RSA" && (fields.contains("n") || fields.contains("e"))) throw crypto_error.invalid_key
+        if (kind != "EC" && fields.contains("y")) throw crypto_error.invalid_key
+        if (kind != "OKP" && kind != "EC" && (fields.contains("crv") || fields.contains("x"))) throw crypto_error.invalid_key
+        if (kind != "AKP" && fields.contains("pub")) throw crypto_error.invalid_key
+        val supported = supported_operations(kind, curve, algorithm, secrets)
+        val operations = allowed_operations(fields, supported, !secrets.empty())
+        return __jwk_parts(fields, secrets, kind, curve, algorithm, operations)
+    } catch (error: json_error) { throw crypto_error.invalid_key }
+    catch (error: encoding_error) { throw crypto_error.invalid_key }
+}
+
+private fun read_jwk<T>(data: T, reserve_kid: bool = false): __jwk_parts {
+    if constexpr (typeof(T) == typeof(secret_bytes)) {
+        if (data.was_cleared) throw crypto_error.invalid_key
+    }
+    return try parse_jwk(as_byte_span(data), reserve_kid)
+}
+
+// RFC 7638 orders required members by name. All variable string values here
+// are known curve/algorithm names or unpadded Base64url, so no JSON escaping
+// is necessary.
+private fun okp_text(curve: string, x: view byte[]): string =
+    format("{\"crv\":\"", curve, "\",\"kty\":\"OKP\",\"x\":\"", base64url.encode(x), "\"}")
+
+private fun valid_x25519_encoding(x: view byte[]): bool {
+    if (x.size() != 32) return false
+    val bytes = x.bytes
+    // Require a unique representation for the thumbprint. Raw X25519 also
+    // accepts representatives with a high bit or a value at least 2^255 - 19.
+    if (bytes[31] > 127) return false
+    if (bytes[31] == 127 && bytes[0] >= 237) {
+        var i: usize = 1
+        while (i < 31 && bytes[i] == 255) i += 1
+        if (i == 31) return false
+    }
+    return x25519.is_valid_public_key(x)
+}
+
+private fun read_okp(parts: __jwk_parts, curve: string, has_private: bool): byte[] {
+    try parts.require_kind("OKP", has_private)
+    if (parts.curve != curve) throw crypto_error.invalid_key
+    val x = try parts.bytes("x")
+    if (x.size() != 32) throw crypto_error.invalid_key
+    if (!has_private && !(curve == "Ed25519" ? ed25519.is_valid_public_key(x) : valid_x25519_encoding(x))) throw crypto_error.invalid_key
+    return x
+}
+
+private fun read_ed25519(parts: __jwk_parts): ed25519 {
+    val x = try read_okp(parts, "Ed25519", true)
+    val key = try ed25519.from_seed(try parts.secret("d"))
+    val derived = try key.public_key()
+    if (!derived.fixed_time_equals(x)) throw crypto_error.invalid_key
+    return key
+}
+
+private fun read_x25519(parts: __jwk_parts): x25519 {
+    val x = try read_okp(parts, "X25519", true)
+    val key = try x25519.from_private_key(try parts.secret("d"))
+    val derived = try key.public_key()
+    if (!derived.fixed_time_equals(x)) throw crypto_error.invalid_key
+    return key
+}
+
+private fun point_curve(size: usize): named_curve {
+    if (size == 65) return named_curve.p256
+    if (size == 97) return named_curve.p384
+    if (size == 133) return named_curve.p521
+    throw crypto_error.invalid_key
+}
+
+private fun ec_text(point: view byte[], curve: named_curve): string {
+    if (!ecdh.is_valid_public_key(point, curve)) throw crypto_error.invalid_key
+    val name = curve == named_curve.p256 ? "P-256" : (curve == named_curve.p384 ? "P-384" : "P-521")
+    val width = (point.size() - 1) / 2
+    val x = base64url.encode(point.bytes.subspan(1, width))
+    val y = base64url.encode(point.bytes.subspan(1 + width, width))
+    return format("{\"crv\":\"", name, "\",\"kty\":\"EC\",\"x\":\"", x, "\",\"y\":\"", y, "\"}")
+}
+
+private fun ec_private(point: view byte[], curve: named_curve, scalar: secret_bytes): secret_bytes {
+    val derived = try ecdh.from_private_key(scalar, curve)
+    if (!derived.public_key.fixed_time_equals(point)) throw crypto_error.invalid_key
+    return try private_document(try ec_text(point, curve), __jwk_private_member("d", scalar))
+}
+
+private fun read_point(parts: __jwk_parts, has_private: bool, usage: int): ecdsa_public_key {
+    try parts.require_kind("EC", has_private)
+    if ((parts.operations & usage) == 0) throw crypto_error.invalid_key
+    val width: usize = parts.curve == "P-256" ? 32 : (parts.curve == "P-384" ? 48 : 66)
+    val x = try parts.bytes("x")
+    val y = try parts.bytes("y")
+    if (x.size() != width || y.size() != width) throw crypto_error.invalid_key
+    val point = byte[](1 + 2 * width)
+    point[0] = 4
+    point.put(1, x.bytes)
+    point.put(1 + width, y.bytes)
+    return try ecdsa_public_key.from_point(point, try point_curve(point.size()))
+}
+
+private fun read_ecdsa(parts: __jwk_parts): ecdsa {
+    val point = try read_point(parts, true, signing)
+    val key = try ecdsa.from_private_key(try parts.secret("d"), point.curve)
+    if (!key.public_key.point.fixed_time_equals(point.point)) throw crypto_error.invalid_key
+    return key
+}
+
+private fun read_ecdh(parts: __jwk_parts): ecdh {
+    val point = try read_point(parts, true, agreement)
+    val key = try ecdh.from_private_key(try parts.secret("d"), point.curve)
+    if (!key.public_key.fixed_time_equals(point.point)) throw crypto_error.invalid_key
+    return key
+}
+
+private fun ml_dsa_text(public_key: view byte[]): string {
+    if (!ml_dsa.is_valid_public_key(public_key)) throw crypto_error.invalid_key
+    val name = public_key.size() == 1312 ? "ML-DSA-44" : (public_key.size() == 1952 ? "ML-DSA-65" : "ML-DSA-87")
+    return format("{\"alg\":\"", name, "\",\"kty\":\"AKP\",\"pub\":\"", base64url.encode(public_key), "\"}")
+}
+
+private fun parameter_set(name: string): ml_dsa_algorithm {
+    if (name == "ML-DSA-44") return ml_dsa_algorithm.ml_dsa_44
+    if (name == "ML-DSA-65") return ml_dsa_algorithm.ml_dsa_65
+    if (name == "ML-DSA-87") return ml_dsa_algorithm.ml_dsa_87
+    throw crypto_error.invalid_key
+}
+
+private fun read_ml_dsa_public(parts: __jwk_parts, has_private: bool): byte[] {
+    try parts.require_kind("AKP", has_private)
+    val pub = try parts.bytes("pub")
+    if (!ml_dsa.is_valid_public_key(pub, try parameter_set(parts.algorithm))) throw crypto_error.invalid_key
+    return pub
+}
+
+private fun read_ml_dsa(parts: __jwk_parts): ml_dsa {
+    val pub = try read_ml_dsa_public(parts, true)
+    val seed = try parts.secret("priv")
+    if (seed.size() != 32) throw crypto_error.invalid_key
+    val key = try ml_dsa.from_seed(seed, try parameter_set(parts.algorithm))
+    if (!key.public_key.fixed_time_equals(pub)) throw crypto_error.invalid_key
+    return key
+}
+
+private fun rsa_text(key: rsa_public_key): string {
+    if (!key.is_valid()) throw crypto_error.invalid_key
+    var exponent: byte[8] = {}
+    var value = key.exponent
+    var first: usize = 8
+    while (value != 0 && first > 0) {
+        first -= 1
+        span<byte>(exponent)[first] = value as byte
+        value >>= 8
+    }
+    val e = base64url.encode(span<view byte>(exponent).subspan(first, 8 - first))
+    return format("{\"e\":\"", e, "\",\"kty\":\"RSA\",\"n\":\"", base64url.encode(key.modulus), "\"}")
+}
+
+private fun rsa_member(name: string, data: secret_bytes): __jwk_private_member {
+    val bytes = data.bytes
+    var first: usize = 0
+    while (first < bytes.length && bytes[first] == 0) first += 1
+    if (first == bytes.length) throw crypto_error.invalid_key
+    return __jwk_private_member(name, data, first)
+}
+
+private fun read_rsa_public(parts: __jwk_parts, has_private: bool): rsa_public_key {
+    try parts.require_kind("RSA", has_private)
+    val modulus = try parts.bytes("n")
+    val exponent = try parts.bytes("e")
+    val digits = exponent.bytes
+    if (digits.length > 8 || modulus.bytes[0] == 0 || digits[0] == 0) throw crypto_error.invalid_key
+    var value: uint64 = 0
+    for (var i: usize = 0; i < digits.length; i += 1) value = (value << 8) | digits[i] as uint64
+    val key = rsa_public_key(modulus, value)
+    if (!key.is_valid()) throw crypto_error.invalid_key
+    return key
+}
+
+private fun rsa_integer(parts: __jwk_parts, name: string): secret_bytes {
+    val value = try parts.secret(name)
+    if (value.bytes[0] == 0) throw crypto_error.invalid_key
+    return value
+}
+
+private fun read_rsa(parts: __jwk_parts): rsa {
+    val key = try read_rsa_public(parts, true)
+    val d = try rsa_integer(parts, "d")
+    val p = try rsa_integer(parts, "p")
+    val q = try rsa_integer(parts, "q")
+    val dp = try rsa_integer(parts, "dp")
+    val dq = try rsa_integer(parts, "dq")
+    val qi = try rsa_integer(parts, "qi")
+    return try rsa.from_parameters(rsa_parameters(key.modulus, key.exponent, d, p, q, dp, dq, qi))
+}
+
+// A private JWK has the same thumbprint as its matching public key. Validate
+// the complete pair before using the claimed public parameters as an identity.
+private fun canonical_public(parts: __jwk_parts): string {
+    val has_private = !parts.secrets.empty()
+    if (parts.kind == "RSA") {
+        if (has_private) return try rsa_text((try read_rsa(parts)).public_key())
+        return try rsa_text(try read_rsa_public(parts, false))
+    }
+    if (parts.kind == "AKP") {
+        if (has_private) return try ml_dsa_text((try read_ml_dsa(parts)).public_key)
+        return try ml_dsa_text(try read_ml_dsa_public(parts, false))
+    }
+    if (parts.kind == "EC") {
+        if (has_private) {
+            if ((parts.operations & signing) != 0) return try json_web_key.export_public(try read_ecdsa(parts))
+            return try json_web_key.export_public(try read_ecdh(parts))
+        }
+        return try json_web_key.export_public(try read_point(parts, false, signing | agreement))
+    }
+    if (parts.kind != "OKP") throw crypto_error.invalid_key
+    if (!has_private) return okp_text(parts.curve, try read_okp(parts, parts.curve, false))
+    if (parts.curve == "Ed25519") return try json_web_key.export_public(try read_ed25519(parts))
+    return try json_web_key.export_public(try read_x25519(parts))
+}
+
+/**
+ * One JSON Web Key (RFCs 7517, 7518, 8037 and 9964). Input is UTF-8 text
+ * or bytes, at most 65536 bytes. Public imports reject private material.
+ * Invalid keys, mismatches and incompatible JOSE metadata throw invalid_key.
+ * Algorithms and usage restrictions are checked on input and omitted from
+ * exported key material unless required. Enforce application policy separately.
+ */
+class json_web_key {
+    /** Imports the Ed25519 seed after checking that it generates the supplied public key. */
+    nodiscard static fun import_ed25519<T>(data: T): ed25519 = try read_ed25519(try read_jwk(data))
+    /** Returns the validated 32-byte Ed25519 verification key. */
+    nodiscard static fun import_ed25519_public<T>(data: T): byte[] = try read_okp(try read_jwk(data), "Ed25519", false)
+    /** Imports the unmodified X25519 scalar and checks its public encoding. */
+    nodiscard static fun import_x25519<T>(data: T): x25519 = try read_x25519(try read_jwk(data))
+    /** Returns a canonical, non-low-order 32-byte X25519 peer key. */
+    nodiscard static fun import_x25519_public<T>(data: T): byte[] = try read_okp(try read_jwk(data), "X25519", false)
+
+    /** Imports a NIST signing key with fixed-width, big-endian x, y and d. */
+    nodiscard static fun import_ecdsa<T>(data: T): ecdsa = try read_ecdsa(try read_jwk(data))
+    nodiscard static fun import_ecdsa_public<T>(data: T): ecdsa_public_key = try read_point(try read_jwk(data), false, signing)
+    /** Imports a NIST agreement key with fixed-width, big-endian x, y and d. */
+    nodiscard static fun import_ecdh<T>(data: T): ecdh = try read_ecdh(try read_jwk(data))
+    /** Returns an uncompressed point including the 04 prefix. */
+    nodiscard static fun import_ecdh_public<T>(data: T): byte[] = (try read_point(try read_jwk(data), false, agreement)).point
+
+    /** Imports two-prime RSA including all CRT values. Primality checks can throw random_failed. */
+    nodiscard static fun import_rsa<T>(data: T): rsa = try read_rsa(try read_jwk(data))
+    nodiscard static fun import_rsa_public<T>(data: T): rsa_public_key = try read_rsa_public(try read_jwk(data), false)
+    /** Imports ML-DSA-44/65/87 from a 32-byte seed and checks the public part. */
+    nodiscard static fun import_ml_dsa<T>(data: T): ml_dsa = try read_ml_dsa(try read_jwk(data))
+    nodiscard static fun import_ml_dsa_public<T>(data: T): byte[] = try read_ml_dsa_public(try read_jwk(data), false)
+
+    /** Decodes a nonempty octet key into independent secret storage. */
+    nodiscard static fun import_symmetric<T>(data: T): secret_bytes {
+        val parts = try read_jwk(data)
+        try parts.require_kind("oct", true)
+        return try parts.secret("k")
+    }
+
+    /** Returns only the required public members in RFC 7638 order. */
+    nodiscard static fun export_public(key: ed25519): string = okp_text("Ed25519", try key.public_key())
+    nodiscard static fun export_public(key: x25519): string = okp_text("X25519", try key.public_key())
+    nodiscard static fun export_public(key: ecdsa): string = try export_public(key.public_key)
+    nodiscard static fun export_public(key: ecdsa_public_key): string = try ec_text(key.point, key.curve)
+    nodiscard static fun export_public(key: ecdh): string = try export_ecdh_public(key.public_key)
+    nodiscard static fun export_public(key: rsa): string = try rsa_text(key.public_key())
+    nodiscard static fun export_public(key: rsa_public_key): string = try rsa_text(key)
+    nodiscard static fun export_public(key: ml_dsa): string = try ml_dsa_text(key.public_key)
+    nodiscard static fun export_public(key: ml_dsa_verifier): string = try ml_dsa_text(key.encoded)
+    nodiscard static fun export_public(key: ed25519_verifier): string = try export_ed25519_public(key.encoded)
+
+    /** Use the named exporter for a raw public key. The encoding alone cannot distinguish both 25519 algorithms. */
+    nodiscard static fun export_ed25519_public(public_key: view byte[]): string {
+        if (!ed25519.is_valid_public_key(public_key)) throw crypto_error.invalid_key
+        return okp_text("Ed25519", public_key)
+    }
+    nodiscard static fun export_x25519_public(public_key: view byte[]): string {
+        if (!valid_x25519_encoding(public_key)) throw crypto_error.invalid_key
+        return okp_text("X25519", public_key)
+    }
+    nodiscard static fun export_ecdh_public(public_key: view byte[]): string = try ec_text(public_key, try point_curve(public_key.size()))
+    nodiscard static fun export_ml_dsa_public(public_key: view byte[]): string = try ml_dsa_text(public_key)
+
+    /** Returns plaintext UTF-8 in wipe-on-release storage. Keep it secret. */
+    nodiscard static fun export_symmetric(key: secret_bytes): secret_bytes = try private_document("{\"kty\":\"oct\"}", __jwk_private_member("k", key))
+    nodiscard static fun export_private(key: ed25519): secret_bytes = try private_document(try export_public(key), __jwk_private_member("d", key.seed))
+    nodiscard static fun export_private(key: x25519): secret_bytes = try private_document(try export_public(key), __jwk_private_member("d", key.private_key))
+    nodiscard static fun export_private(key: ecdsa): secret_bytes = try ec_private(key.public_key.point, key.public_key.curve, key.private_key)
+    nodiscard static fun export_private(key: ecdh): secret_bytes = try ec_private(key.public_key, try point_curve(key.public_key.size()), key.private_key)
+    /** RFC 9964 only allows the seed. An expanded-only ML-DSA key throws invalid_key. */
+    nodiscard static fun export_private(key: ml_dsa): secret_bytes = try private_document(try export_public(key), __jwk_private_member("priv", try key.export_seed()))
+    nodiscard static fun export_private(key: rsa): secret_bytes {
+        val values = try key.export_parameters()
+        val text = try rsa_text(rsa_public_key(values.modulus, values.exponent))
+        return try private_document(text, try rsa_member("d", values.private_exponent), try rsa_member("p", values.p), try rsa_member("q", values.q), try rsa_member("dp", values.dp), try rsa_member("dq", values.dq), try rsa_member("qi", values.inverse_q))
+    }
+
+    /** Returns a Base64url SHA-256 thumbprint over required members. Treat a symmetric thumbprint as sensitive. */
+    nodiscard static fun thumbprint<T>(data: T): string {
+        val parts = try read_jwk(data)
+        if (parts.kind == "oct") return base64url.encode(sha256.hash_data(try export_symmetric(try parts.secret("k"))))
+        return base64url.encode(sha256.hash_data(try canonical_public(parts)))
+    }
+}
+
+struct __jwk_entry(val text: string, val kid: string?)
+
+/**
+ * A public JWK Set in insertion order. Up to 128 validated keys and 1 MiB
+ * of UTF-8. Explicit key IDs must be unique, including the empty string.
+ * Private and symmetric keys are rejected. Authenticate the set separately.
+ */
+class json_web_key_set {
+    private val entries = vector<__jwk_entry>()
+    private mut var encoded_size: usize = 11
+
+    /** Number of public keys in the set. */
+    val size: usize get() = this.entries.size()
+
+    /** Validates each member, including duplicate JSON names and key identifiers. */
+    nodiscard static fun parse<T>(data: T): json_web_key_set {
+        try {
+            var secrets = vector<__jwk_private_member>()
+            // Count the outer member and one array item per key in addition to its fields.
+            val limits = decode_limits(set_limit, 1 + key_limit * (field_limit + 1), 10)
+            val fields = public_fields(as_byte_span(data), secrets, limits, true)
+            val keys = fields.array("keys")
+            if (keys.size > key_limit) throw crypto_error.invalid_key
+            val result = json_web_key_set()
+            for (var i: usize = 0; i < keys.size; i += 1) result.add(keys.object(i).to_string())
+            return result
+        } catch (error: json_error) { throw crypto_error.invalid_key }
+        catch (error: encoding_error) { throw crypto_error.invalid_key }
+    }
+
+    /**
+     * Appends a public JWK, retaining its metadata. Supply kid only when
+     * the key has no ID. Failure leaves the collection unchanged.
+     */
+    fun add<T>(data: T, kid: string? = null) {
+        if (this.size >= key_limit) throw crypto_error.invalid_key
+        // Leave one member in the parse budget for the optional identifier.
+        val parts = try read_jwk(data, reserve_kid: kid != null)
+        if (!parts.secrets.empty()) throw crypto_error.invalid_key
+        discard try canonical_public(parts)
+        var text = parts.fields.to_string()
+        var id: string? = null
+        try { id = parts.fields.find<string>("kid") }
+        catch (error: json_error) { throw crypto_error.invalid_key }
+        if (kid != null) {
+            if (id != null || kid!!.size() > document_limit || !is_valid_utf8(kid!!.as_bytes())) throw crypto_error.invalid_key
+            id = kid
+            text = format("{\"kid\":", json.encode(kid!!), ",", text.slice(1, text.size()))
+        }
+        if (id != null && this.find(id!!) != null) throw crypto_error.invalid_key
+        val next_size = this.encoded_size + text.size() + (this.size == 0 ? 0 : 1)
+        if (text.size() > document_limit || next_size > set_limit) throw crypto_error.invalid_key
+        this.entries.push_back(__jwk_entry(text, id))
+        this.encoded_size = next_size
+    }
+
+    /** Returns a complete public JWK, or null when no explicit ID matches exactly. */
+    nodiscard fun find(kid: string): string? {
+        for (var i: usize = 0; i < this.size; i += 1) {
+            val key = this.entries[i]
+            if (key.kid != null && key.kid!! == kid) return key.text
+        }
+        return null
+    }
+
+    /** Zero-based lookup. Throws invalid_key for an absent entry. */
+    nodiscard fun at(index: usize): string {
+        if (index >= this.size) throw crypto_error.invalid_key
+        return this.entries[index].text
+    }
+
+    /** Writes compact UTF-8 JSON with all key metadata and no set-level extensions. */
+    nodiscard fun to_string(): string {
+        val out = string_buffer()
+        out.reserve(this.encoded_size)
+        discard out.print("{\"keys\":[")
+        for (var i: usize = 0; i < this.size; i += 1) {
+            if (i != 0) discard out.print(',')
+            discard out.print(this.entries[i].text)
+        }
+        discard out.print("]}")
+        return out.take()
+    }
+}
+#endif

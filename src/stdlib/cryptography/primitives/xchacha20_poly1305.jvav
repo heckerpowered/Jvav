@@ -1,0 +1,38 @@
+[primitive]
+namespace std.cryptography.primitives.xchacha20_poly1305
+
+import std.memory
+import std.cryptography.primitives
+import std.cryptography.primitives.chacha20
+import std.cryptography.primitives.chacha20_poly1305
+
+// draft-irtf-cfrg-xchacha-03 §2. Use the IETF AEAD with a subkey and a zero-padded nonce tail.
+private fun process(dst: span<byte>, key: span<view byte>, nonce: span<view byte>, aad: span<view byte>, src: span<view byte>, opening: bool): bool {
+    if (nonce.length != 24) return false
+    var subkey: byte[32] = {}
+    if (!hchacha20(span<byte>(subkey), key, nonce.subspan(0, 16))) return false
+    var iv: byte[12] = {}
+    for (var i: usize = 0; i < 8; i += 1) iv[i + 4] = nonce[i + 16]
+    var ok = false
+    if (opening) ok = chacha20_poly1305_open(dst, span<view byte>(subkey), span<view byte>(iv), aad, src)
+    else ok = chacha20_poly1305_seal(dst, span<view byte>(subkey), span<view byte>(iv), aad, src)
+    secure_zero(span<byte>(subkey))
+    return ok
+}
+
+/**
+ * Writes ciphertext followed by a 16-byte tag. Provide a 32-byte key, a fresh 24-byte nonce
+ * and a separate destination of exactly `plaintext.length + 16` bytes. Invalid lengths return
+ * `false` without writing. The plaintext limit is (2^32 - 1) * 64 bytes.
+ */
+nodiscard fun xchacha20_poly1305_seal(dst: span<byte>, key: span<view byte>, nonce: span<view byte>, aad: span<view byte>, plaintext: span<view byte>): bool =
+    process(dst, key, nonce, aad, plaintext, false)
+
+/**
+ * Authenticates the ciphertext, 16-byte tag and associated data before writing plaintext.
+ * Provide a 32-byte key, the original 24-byte nonce and a separate destination of exactly
+ * `sealed.length - 16` bytes. Invalid lengths or authentication failure leave `dst` unchanged
+ * and return `false`.
+ */
+nodiscard fun xchacha20_poly1305_open(dst: span<byte>, key: span<view byte>, nonce: span<view byte>, aad: span<view byte>, sealed: span<view byte>): bool =
+    process(dst, key, nonce, aad, sealed, true)
