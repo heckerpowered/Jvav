@@ -1,5 +1,6 @@
 const lakers = require('./lakers');
 const { contains } = require('./build');
+const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -41,7 +42,10 @@ function completionMiddleware(getClient) {
     // Retriggers and manual requests use the same wire format as prefetch.
     // Expand before the language client converts items for VS Code.
     function sendRequest(type, params, token, next) {
-        if ((typeof type === 'string' ? type : type.method) !== 'textDocument/completion') return next(type, params, token);
+        const method = typeof type === 'string' ? type : type.method;
+        if (method === 'textDocument/hover' && vscode.workspace.getConfiguration('jvav').get('expandExceptions'))
+            return next(type, { ...params, jvavExpandExceptions: true }, token);
+        if (method !== 'textDocument/completion') return next(type, params, token);
         return next(type, { ...params, jvavSharedImports: 'pattern' }, token)
             .then(result => token?.isCancellationRequested ? null : expandImports(result));
     }
@@ -500,7 +504,10 @@ async function activate(context) {
     context.subscriptions.push(inactive,
         vscode.window.onDidChangeVisibleTextEditors(editors => editors.forEach(decorate)),
         vscode.workspace.onDidCloseTextDocument(document => regions.delete(document.uri.toString())),
-        vscode.commands.registerCommand('jvav.refreshProject', () => update()),
+        vscode.commands.registerCommand('jvav.refreshProject', () => {
+            sourceSync = {};
+            update();
+        }),
         vscode.commands.registerCommand('jvav.selectTarget', async () => {
             const config = vscode.workspace.getConfiguration('jvav.server');
             const choices = context.extension.packageJSON.contributes.configuration.properties['jvav.server.target'].enum;
@@ -537,6 +544,7 @@ async function activate(context) {
     const decoder = new TextDecoder('utf-8');
     let pending = Promise.resolve();
     let scanQueued = false;
+    let sourceSync = {};
 
     function rememberEditor(editor) {
         const doc = editor?.document;
@@ -592,6 +600,35 @@ async function activate(context) {
         }
     }
 
+    // A file watcher can request a new scan even when only one file changed.
+    // Keep one digest per saved file. Folder membership and conditional
+    // definitions belong to the full snapshot, so changes to either reset it.
+    async function publishSources(files, hashes, folders, definitions, preload) {
+        const session = sourceSync;
+        const layout = folders && JSON.stringify([folders, [...definitions], preload]);
+        const reset = folders !== undefined && session.layout !== layout;
+        let changes = files;
+        if (!reset && session.hashes) {
+            changes = files.filter(file => (!folders || hashes.has(file.uri)) && hashes.get(file.uri) !== session.hashes.get(file.uri));
+            if (folders) {
+                for (const uri of session.hashes.keys()) {
+                    if (!hashes.has(uri)) changes.push({ uri });
+                }
+            }
+            if (!changes.length) return;
+        }
+        await client.sendNotification('jvav/workspaceFiles', { reset, files: changes, folders: reset ? folders : undefined, preload });
+        if (folders) {
+            session.layout = layout;
+            session.hashes = hashes;
+        } else if (session.hashes) {
+            for (const file of changes) {
+                if (hashes.has(file.uri)) session.hashes.set(file.uri, hashes.get(file.uri));
+                else session.hashes.delete(file.uri);
+            }
+        }
+    }
+
     // Serialize reads so an earlier, slower scan cannot undo a newer save.
     function update(uri) {
         if (!uri && scanQueued) return;
@@ -619,13 +656,16 @@ async function activate(context) {
                 }
             }
             if (uri && !paths.size) return;
-            const files = await mapLimited([...paths.values()].filter(path => path.scheme === 'file'), 16, readFile);
-            for (const file of files) {
+            const hashes = new Map();
+            const files = await mapLimited([...paths.values()].filter(path => path.scheme === 'file'), 16, async path => {
+                const file = await readFile(path);
+                if (file.text !== undefined) hashes.set(file.uri, createHash('sha256').update(file.text).digest('base64'));
                 if (definitions.has(file.uri)) file.defines = definitions.get(file.uri);
-            }
+                return file;
+            });
             if (client.isRunning()) {
                 const preload = uri ? undefined : preloadSource(paths);
-                await client.sendNotification('jvav/workspaceFiles', { reset: !uri, files, folders: uri ? undefined : roots, preload });
+                await publishSources(files, hashes, uri ? undefined : roots, definitions, preload);
             }
         }).catch(error => client?.error('索引 Jvav 工作区失败', error));
     }
@@ -836,6 +876,7 @@ async function activate(context) {
                 if (editor.document.uri.toString() === snapshot.uri) decorate(editor);
         });
         stateListener = client.onDidChangeState(({ newState }) => {
+            sourceSync = {};
             if (newState === State.Running) update();
         });
         await client.start();

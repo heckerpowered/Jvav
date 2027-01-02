@@ -142,13 +142,17 @@ async function importsCpp(target) {
     return false;
 }
 
+function defaultLinker() {
+    return process.platform === 'darwin' ? '/usr/bin/clang' : process.platform === 'win32' ? 'clang.exe' : 'cc';
+}
+
 async function build(target, directory, tools, debug, output, signal, onOptimizations) {
     const windows = process.platform === 'win32';
     const mac = process.platform === 'darwin';
     const object = path.join(directory, windows ? 'main.obj' : 'main.o');
     const program = path.join(directory, windows ? 'main.exe' : 'main');
     const compiler = tools.compiler || (await isFile(tools.bundled) ? tools.bundled : 'mamba');
-    const linker = tools.linker || (mac ? '/usr/bin/clang' : windows ? 'clang.exe' : 'cc');
+    const linker = tools.linker || defaultLinker();
     const debugEnv = debug ? { MAMBA_DEBUG_EXCEPTIONS: tools.exceptionBreakpoints ?? 'uncaught' } : {};
     if (target.managed) {
         const { command, args, env } = lakers.invocation(tools.bundled, compiler, tools.linker);
@@ -212,4 +216,4 @@ async function build(target, directory, tools, debug, output, signal, onOptimiza
     return program;
 }
 
-module.exports = { selectTarget, build, contains };
+module.exports = { selectTarget, build, contains, defaultLinker };

@@ -5,10 +5,12 @@ const path = require('node:path');
 const vscode = require('vscode');
 const { selectTarget, build } = require('./build');
 const { mixedTarget } = require('./cpp');
+const { launchKey, outputStamp } = require('./launch-cache');
 
 function exceptionBreakpoint(mode) {
     switch (mode) {
         case 'none': return;
+        case 'caught': return "breakpoint set -r '^__jvav_debug_catch_' -K false";
         case 'all': return "breakpoint set -r '^__jvav_debug_(throw|check)_' -K false";
         case 'runtime': return "breakpoint set -r '^__jvav_debug_check_' -K false";
         default: return "breakpoint set -r '^__jvav_debug_uncaught_' -K false";
@@ -30,8 +32,9 @@ async function activeSource() {
 async function saveInputs(target, tools) {
     let dependencies;
     if (target.managed) {
-        const scripts = new Set(vscode.workspace.textDocuments.filter(document =>
-            document.isDirty && document.uri.scheme === 'file' && path.basename(document.fileName) === 'build.jvav'));
+        const dirty = vscode.workspace.textDocuments.filter(document => document.isDirty && document.uri.scheme === 'file');
+        const scripts = new Set(dirty.filter(document => path.basename(document.fileName) === 'build.jvav'));
+        if (!scripts.size && !dirty.some(document => document.languageId === 'jvav')) return;
         let roots = [target.cwd];
         for (;;) {
             for (const document of scripts) {
@@ -151,8 +154,9 @@ function compile(target, directory, tools, debug, output, token, controller) {
 
 function registerDebugging(context, onProjectBuilt) {
     const output = vscode.window.createOutputChannel('Jvav Build');
-    // Keep the executable, object and symbols together until the owning session exits.
+    // A running session owns its directory even if a later build replaces the cache entry.
     const programs = new Map();
+    const cached = new Map();
     let pending;
 
     async function cleanup(directory) {
@@ -163,11 +167,39 @@ function registerDebugging(context, onProjectBuilt) {
         }
     }
 
-    function release(program) {
+    async function release(program) {
         const files = programs.get(program);
         if (!files) return;
-        files.removal ??= cleanup(files.directory).finally(() => programs.delete(program));
-        return files.removal;
+        programs.delete(program);
+        if (cached.get(files.debug) !== files) await cleanup(files.directory);
+    }
+
+    async function prepareProgram(target, tools, debug, token, controller) {
+        const key = await launchKey(target, tools, debug);
+        const previous = cached.get(debug);
+        if (previous && !programs.has(previous.program) && key === previous.key &&
+            await outputStamp(previous.directory, previous.program) === previous.stamp) {
+            output.appendLine('构建输入未变，复用 ' + previous.program);
+            return previous;
+        }
+        if (token?.isCancellationRequested || controller.signal.aborted) return;
+        const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'jvav-'));
+        try {
+            const result = await compile(target, directory, tools, debug, output, token, controller);
+            if (target.managed) onProjectBuilt();
+            // Don't publish a build whose sources changed while the compiler ran.
+            if (!key || key !== await launchKey(target, tools, debug)) return { ...result, directory, debug };
+            const stamp = await outputStamp(directory, result.program);
+            const files = { ...result, directory, debug, key, stamp };
+            if (stamp) {
+                cached.set(debug, files);
+                if (previous && !programs.has(previous.program)) await cleanup(previous.directory);
+            }
+            return files;
+        } catch (error) {
+            await cleanup(directory);
+            throw error;
+        }
     }
 
     async function prepare(config, token, controller) {
@@ -186,22 +218,36 @@ function registerDebugging(context, onProjectBuilt) {
         await saveInputs(target, tools);
         if (token?.isCancellationRequested || controller.signal.aborted) return;
         output.appendLine(target.cwd);
-        const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'jvav-'));
+        const { exceptionBreakpoints = settings.get('debug.exceptionBreakpoints', 'uncaught'),
+            recoverProtectedAccess = settings.get('debug.recoverProtectedAccess', true), ...options } = config;
+        tools.exceptionBreakpoints = exceptionBreakpoints;
+        const files = await prepareProgram(target, tools, !config.noDebug, token, controller);
+        if (!files) return;
+        const { program } = files;
+        programs.set(program, files);
         try {
-            const { exceptionBreakpoints = settings.get('debug.exceptionBreakpoints', 'uncaught'), ...options } = config;
-            tools.exceptionBreakpoints = exceptionBreakpoints;
-            const { program, optimizations } = await compile(target, directory, tools, !config.noDebug, output, token, controller);
-            if (target.managed) onProjectBuilt();
+            if (token?.isCancellationRequested || controller.signal.aborted) {
+                await release(program);
+                return;
+            }
             const launch = {
                 ...options, type: 'lldb', request: 'launch', name: config.name || 'Jvav · ' + target.name,
                 program, cwd: target.cwd, args: config.args ?? [], terminal: 'integrated'
             };
-            const breakpoint = exceptionBreakpoint(exceptionBreakpoints);
-            if (!config.noDebug && breakpoint) launch.preRunCommands = [...(config.preRunCommands ?? []), breakpoint];
-            programs.set(program, { directory, optimizations });
+            if (!config.noDebug) {
+                const commands = [...(config.preRunCommands ?? [])];
+                if (recoverProtectedAccess && (process.platform === 'darwin' || process.platform === 'linux')) {
+                    // The target and its symbol table exist here, before Darwin
+                    // decides which Mach exceptions to intercept at launch.
+                    commands.push('command script import ' + JSON.stringify(context.asAbsolutePath('jvav_faults.py')));
+                }
+                const breakpoint = exceptionBreakpoint(exceptionBreakpoints);
+                if (breakpoint) commands.push(breakpoint);
+                if (commands.length) launch.preRunCommands = commands;
+            }
             return { folder, launch };
         } catch (error) {
-            await cleanup(directory);
+            await release(program);
             throw error;
         }
     }
@@ -255,7 +301,10 @@ function registerDebugging(context, onProjectBuilt) {
             pending.controller.abort();
             await Promise.allSettled([pending.ready]);
         }
-        await Promise.all(Array.from(programs.keys(), release));
+        const files = new Set([...programs.values(), ...cached.values()]);
+        cached.clear();
+        programs.clear();
+        await Promise.all(Array.from(files, item => cleanup(item.directory)));
     };
 }
 

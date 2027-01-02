@@ -18,7 +18,7 @@ Type `std.` to browse namespaces, then `std.io.` to see names in that module. Se
 
 By default, completion includes bundled system headers for all platforms. Choosing an analysis target limits the list to that platform. It matches auto-imports when you request completion or an import quick fix. Imported modules still participate in normal diagnostics. A workspace module that replaces a bundled namespace takes precedence.
 
-For a value or a call result, completion checks extension methods and functions that accept the receiver as their first argument. This includes functions from indexed Jvav modules you have yet to import. For example, `1.` offers `is_even` from `std.math` and `format_int` from `std.format`. A read-only receiver rules out calls that need a mutable borrow.
+For a value or a call result, completion checks extension methods and functions that accept the receiver as their first argument. This includes functions from indexed Jvav modules you have yet to import. For example, `1.` offers `is_even` from `std.math` and `format_int` from `std.format`. A read-only receiver rules out calls that need write access to the original storage.
 
 Mamba checks what it can determine from the receiver, including pointer depth and repeated types in callback signatures. When the receiver determines the template arguments, it can check the selected body even without a `where` clause. If the answer depends on arguments you have yet to type, the candidate stays visible.
 
@@ -102,6 +102,8 @@ fun main(): int {
 - A [build file](https://github.com/heckerpowered/Jvav/blob/main/README.md#build-a-project) owns its sibling `src/` tree. Mamba builds that project with `--project` and excludes nested projects.
 - An individual file in `jvav.projectRoots` runs independently. Outside a build project, a configured source directory groups its files for launch. Otherwise only the active file is compiled. Automatic grouping by `main` and `jvav.dependencyPaths` apply to editor analysis.
 - The extension saves modified inputs before compiling. The program needs a global entry point such as `fun main(): int`. Open **Output → Jvav Build** to see the compile and link commands and their diagnostics.
+- F5 and Ctrl+F5 each keep one successful build in the current window. After the previous session ends, launching again with the same sources, tools and build settings reuses the executable and debug symbols. You can change program arguments without rebuilding. **Jvav Build** reports when a build is reused.
+- Reuse covers standalone Jvav sources and simple `build.jvav` projects that declare one executable with an optional version. Packages, custom build steps, native imports and mixed C++ builds still go through the build tools on every launch. Reloading the window clears both cached builds.
 
 On Windows x64, Ctrl+F5 builds pure Jvav programs with Mamba's optimized console entry point and embedded LLD. Set `MAMBA_LLD_LINK` to an absolute executable path to override the linker. This mode omits the default C runtime.
 
@@ -114,11 +116,18 @@ F5 stops on uncaught Jvav exceptions by default. Set `jvav.debug.exceptionBreakp
 | Mode | When execution pauses |
 | --- | --- |
 | `uncaught` | An exception escapes the entry point. The top frame points to the original expression, including failures propagated through `await`. |
+| `caught` | At the selected `catch` keyword, after binding the exception and accepting any guard. Applies to statement, expression and function-body handlers, including catch-all handlers. |
 | `all` | At each throw or failed runtime check, even if a handler or `try?` consumes the exception. Select the caller frame to inspect live locals. |
-| `runtime` | Only on a failed check such as `value!!`, a failing cast or a missing required dynamic import. |
+| `runtime` | Only on a failed check such as `value!!`, a failing cast, a missing required dynamic import or a recovered direct memory fault. |
 | `none` | Automatic exception breakpoints are disabled. Ordinary breakpoints remain available. |
 
 The uncaught stop uses a compiler-generated frame. The throwing function may already have returned, so its locals are no longer available. Continue to print the usual error and exit. These stops require a matching Mamba build and source debug information for the failing expression.
+
+Use `"jvav.debug.exceptionBreakpoints": "caught"` to follow the handler that actually ran. A failed guard does not cause a stop. A new exception or a rethrow can reach another handler. Neither `try?` nor `try!` introduces a source `catch` breakpoint.
+
+On macOS and Linux, F5 uses an LLDB Python stop hook to pass faults at compiler-listed memory instructions to the program. The native handler checks the fault address and cause. An ordinary invalid access still pauses. On macOS, a program with protected accesses can show that pause as a BSD signal instead of `EXC_BAD_ACCESS`. Breakpoints, watchpoints, bounds traps and `fastfail()` retain their usual behavior. Windows uses the native SEH path.
+
+Keep the default signal settings. Remove any earlier launch commands that suppress all `SIGBUS` or `SIGSEGV` stops. To inspect the raw fault or use an LLDB build without Python, set `jvav.debug.recoverProtectedAccess` to `false` in Settings or `recoverProtectedAccess` to `false` in the launch configuration. This option is independent of the Jvav exception breakpoint mode.
 
 Even at `-O0`, Mamba can inline calls such as `println`. The first time the debugger stops on a line where Mamba reported an optimization, the extension shows a warning with the file and line number. Stepping may revisit that line or skip a call. The warning appears at most once per debug session. Older compilers that omit the report still work without the warning.
 
@@ -140,6 +149,7 @@ val answer = sum(10)
 
 - **Find All References** (Shift+F12) shows where a symbol is used. **Go to Symbol in Editor** lists top-level functions and variables.
 - **Signature Help** lists ordinary overloads with the selected signature first. Hover, F12 and references follow that overload. If no overload matches, you can still inspect the candidate signatures.
+- **Exception sets** in call hovers use visible error set names and group enum members. A fraction such as `file_error { 7/18 }` means seven of the eighteen members can escape. Hover over the function declaration or the error set name at its declaration to see individual members. Enable `jvav.expandExceptions` to expand call hovers too.
 - When matching `ref` and `mut ref` overloads of `*` or `[]` are available, reads use the read-only overload even on a writable variable. Writing through the result or calling a mutating method selects the writable overload. Member completion on a writable operand offers both kinds of methods.
 - **Trigger Suggest** offers keywords, types and names visible at the cursor.
 - **Go to Symbol in Workspace** searches indexed projects. **Go to Type Definition** follows a binding or a function result. **Go to Implementations** follows overrides and concrete subtypes.
@@ -151,9 +161,24 @@ val answer = sum(10)
 
 ### Editor diagnostics
 
+Mamba and the editor report `check-then-act` when a file operation depends on an `exists()` result for the same unchanged path. The warning links back to the check. Independent queries and operations on other paths are excluded. The initial rule covers `std.io.filesystem.file` calls within one function. Use `[shutup(check_then_act)]` to suppress it in a reviewed scope.
+
 Once the current file passes compiler checks, the language server checks for unused imports, variables, parameters and private functions. Public functions can be entry points for other projects. Prefix an intentionally unused local or parameter with `_` to suppress its unused warning.
 
 The editor also flags expressions with no effect and local assignments whose values go unread. A write can still call a function with side effects. Keep the call if you need its effects. Use `discard` to make an intentionally ignored result explicit.
+
+The compiler reports `base-exact-match` when a nearer method needs an implicit conversion and a base method matches every supplied argument exactly. For example, if the derived class declares `write(double)` and the base declares `write(int)`, use `w.write(42 as double)` to make the derived overload explicit. To select the base overload, call through a variable of the base type or use `super.write(42)` inside the derived class.
+
+Use `[shutup(...)]` immediately before a function, method or single statement to silence specific warnings within that source range. Replace hyphens in diagnostic codes with underscores. A leading dot is optional for each name. An empty list or unknown name is an error. The annotation cannot suppress errors or change overload selection.
+
+```jvav
+[shutup(.unused_parameter)]
+fun log(w: log_writer, context: int) {
+    [shutup(.base_exact_match, .ignored_result)]
+    w.write(42)
+    discard w.write(43)  // base-exact-match is visible here
+}
+```
 
 An information message links a shadowing variable to the earlier declaration. Hints suggest `val` for variables that never change and identify redundant imports, casts and Boolean comparisons. VS Code can fade unused names and unreachable code.
 
@@ -187,7 +212,7 @@ One diagnostic can have several fixes. For example, when a call is missing two a
 | Inheritance and construction | Add or remove `override`, implement a missing method, declare the type abstract, invoke a base constructor, or initialize a field. |
 | Effects and exceptions | Handle an exception at the call site or review a change to an explicit function guarantee such as `noexcept`, `pure` or `noalloc`. |
 | Template deduction and constraints | Supply type or constant arguments, convert conflicting inputs, retry deduction without explicit arguments, or reuse arguments from a compatible instance of the same template. |
-| Ownership and references | Borrow a local with `ref` or `mut ref`, copy or move a value, use its new owner, pass a writable local or a separate copy, or change a reference return to a value return. |
+| Ownership and references | Bind a reference to a local with `ref` or `mut ref`, copy or move a value, use its new owner, pass a writable local or a separate copy, or change a reference return to a value return. |
 | Resources | Release exclusive access with a matching function, transfer it to the caller with a postcondition, check `is_open()` before socket use, or move an operation before closing. |
 | Suspension and locks | End a lock scope before suspension, acquire the lock after resuming, supply a generator element, use a bare `yield`, remove `await`, change the function to `async`, or block the current thread with `join()`. |
 | Atomic memory ordering | Choose a valid order for a load or store. For compare-exchange, change the success order, the failure order, or both together. |
@@ -420,7 +445,7 @@ Set `jvav.server.release` for the release profile. The editor completes directiv
 
 In a trusted workspace, projects with `build.jvav` use Lakers for F5 and Ctrl+F5. The extension runs the native Lakers executable next to a configured compiler, then falls back to the bundled executable or `lakers` on PATH. Use matching versions of Lakers and Mamba. Run `heli add --path ../geometry` from the application to include a local library.
 
-Run `heli add csv` in a project terminal or add `package("csv")` inside the product block in `build.jvav` and run `heli install`. Helicopter downloads package sources from Git into the project cache. The VSIX and KDJ omit these sources. Keep the extension and terminal toolchain versions aligned. Native bindings such as `vulkan` require a separately installed runtime library.
+Run `heli add sqlite` in a project terminal or add `package("sqlite")` inside the product block in `build.jvav` and run `heli install`. Helicopter downloads package sources from Git into the project cache. The VSIX and KDJ omit these sources. Keep the extension and terminal toolchain versions aligned. Native bindings such as `vulkan` require a separately installed runtime library.
 
 Indexing and the pre-launch save step use `lakers metadata --json --sources-only` to discover files from the last locked dependency graph without running build scripts. After editing dependencies, run `heli install` or build the project to refresh the lock. Missing packages appear in the language server output. A build executes ordinary `fun build` scripts for the project and its dependencies on the host.
 
@@ -476,7 +501,7 @@ cmake -S . -B build/vsix -G Ninja -DCMAKE_BUILD_TYPE=Release -DMAMBA_LINK_LLVM_S
 cmake --build build/vsix --target mamba_llvm kdj
 cd src/vscode
 pnpm install --frozen-lockfile --ignore-scripts
-pnpm run package ../../build/vsix/lsp ../../build/vsix/project
+pnpm run package ../../build/vsix/lsp ../../build/vsix/mamba
 ```
 
 The script takes the server and compiler executable paths in that order. It bundles `lakers` and `heli` from the compiler directory. On Windows, append `.exe` to both paths. Relative paths start in `src/vscode`. The script writes a platform-specific VSIX to that directory. When packaging a release toolchain, it includes the notices from the toolchain's `licenses/` directory.

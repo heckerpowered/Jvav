@@ -21,11 +21,22 @@
         {
             "begin": "^\\s*(throws)\\s*$",
             "beginCaptures": { "1": { "name": "keyword.control.jvav" } },
-            "end": "^(?!\\s+\\w+(?:\\.\\w+)*\\s*$)",
+            "end": "^(?!\\s+\\w+(?:\\.\\w+)*(?:\\s*$|\\s*\\{|\\(|\\)|\\s+except\\b))",
             "patterns": [
+                {
+                    "match": "^\\s*(?:(\\w+(?:\\.\\w+)*)\\.)?(\\w+)\\s*\\{\\s*(\\d+)/(\\d+)\\s*\\}",
+                    "captures": {
+                        "1": { "name": "entity.name.namespace.jvav" },
+                        "2": { "name": "entity.name.type.enum.jvav" },
+                        "3": { "name": "constant.numeric.jvav" },
+                        "4": { "name": "constant.numeric.jvav" }
+                    }
+                },
+                { "name": "keyword.control.jvav", "match": "\\b(?:throws|value)(?=\\()|\\b(?:await|except)\\b" },
+                { "name": "storage.type.jvav", "match": "\\bexception\\b" },
                 { "match": "^\\s*(\\w+)\\s*$", "captures": { "1": { "name": "variable.other.enummember.jvav" } } },
                 {
-                    "match": "^\\s*(?:(\\w+(?:\\.\\w+)*)(\\.))?(\\w+)(\\.)(\\w+)\\s*$",
+                    "match": "(?:(\\w+(?:\\.\\w+)*)(\\.))?(\\w+)(\\.)(\\w+)\\b",
                     "captures": {
                         "1": { "name": "entity.name.namespace.jvav" },
                         "2": { "name": "punctuation.separator.jvav" },
@@ -213,6 +224,7 @@
         { "name": "storage.modifier.jvav", "match": "\\b(?:annotation|copy)\\b(?=\\s+struct\\b)" },
         { "name": "storage.modifier.jvav", "match": "\\b(?:constant_time|naked|async)\\b(?=\\s+(?:fun|static|noalloc|isolated|noreturn|nodiscard|unsafe|constexpr|consteval|pure|noexcept|inline|forceinline|constant_time|naked|async)\\b)" },
         { "name": "storage.modifier.jvav", "match": "\\b(?:in|out|inout|temporary)\\b(?=\\s*(?:\\([^{};]*\\)\\s*)?[A-Za-z_][A-Za-z_0-9]*\\s*:)" },
+        { "name": "storage.type.jvav", "match": "\\berror_set\\b(?=\\s+[A-Za-z_][A-Za-z_0-9]*\\s*=)" },
         { "name": "storage.type.jvav", "match": "\\b(?:fun|enum|struct|class|concept|interface|type|is|var|val)\\b" },
         { "name": "storage.modifier.jvav", "match": "\\b(?:static|mut|view|volatile|unsafe|public|private|protected|internal|abstract|virtual|explicit|pure|noalloc|isolated|noreturn|nodiscard|where|requires|ensures|noexcept|constexpr|consteval|inline|forceinline|extern|namespace|import|override|final)\\b" },
         { "name": "keyword.operator.pack.jvav", "match": "\\.\\.\\." },
@@ -233,7 +245,7 @@
         { "name": "constant.language.boolean.jvav", "match": "\\b(?:true|false)\\b" },
         { "name": "entity.name.function.call.jvav", "match": "\\b[A-Za-z_][A-Za-z_0-9]*(?=(?:<[^;{}<>\\n]+>|\\s*\\?\\.)?\\s*\\()" },
         { "name": "variable.parameter.jvav", "match": "\\b[A-Za-z_][A-Za-z_0-9]*(?=\\s*:\\s*[A-Za-z_(])" },
-        { "name": "storage.type.primitive.jvav", "match": "\\b(?:bool|byte|char(?:8|16|32)?|float|double|never|object|usize|isize|uintptr|int|u?int(?:8|16|32|64)|u?bitint|string(?:8|16|32)?(?:_view)?|void)\\b" },
+        { "name": "storage.type.primitive.jvav", "match": "\\b(?:bool|byte|char(?:8|16|32)?|float|double|never|object|usize|isize|uintptr|int|u?int(?:8|16|32|64)|u?bitint|bitfloat|string(?:8|16|32)?(?:_view)?|void)\\b" },
         { "name": "variable.other.readwrite.jvav", "match": "\\b[A-Za-z_][A-Za-z_0-9]*" },
         { "name": "constant.numeric.hex.jvav", "match": "0[xX][0-9a-fA-F]+" },
         { "name": "constant.numeric.binary.jvav", "match": "0[bB][01]+(?![0-9])" },
@@ -266,7 +278,7 @@
                 { "name": "constant.language.boolean.jvav", "match": "\\b(?:true|false)\\b" },
                 { "name": "constant.language.null.jvav", "match": "\\bnull\\b" },
                 { "name": "storage.modifier.jvav", "match": "\\b(?:view|mut|ref|volatile)\\b" },
-                { "name": "storage.type.primitive.jvav", "match": "\\b(?:bool|byte|char(?:8|16|32)?|float|double|never|object|usize|isize|uintptr|int|u?int(?:8|16|32|64)|u?bitint|string(?:8|16|32)?(?:_view)?|void)\\b" },
+                { "name": "storage.type.primitive.jvav", "match": "\\b(?:bool|byte|char(?:8|16|32)?|float|double|never|object|usize|isize|uintptr|int|u?int(?:8|16|32|64)|u?bitint|bitfloat|string(?:8|16|32)?(?:_view)?|void)\\b" },
                 { "name": "entity.name.namespace.jvav", "match": "\\b[A-Za-z_][A-Za-z_0-9]*\\b(?=\\s*\\.)" },
                 { "name": "entity.name.type.jvav", "match": "\\b[A-Za-z_][A-Za-z_0-9]*\\b" },
                 { "name": "constant.numeric.decimal.jvav", "match": "\\b[0-9]+\\b" }
