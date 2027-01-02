@@ -1,18 +1,20 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network
 
 import std.memory.buffer
 import std.text.encoding
 import std.cryptography
-import std.network.host
+import std.detail.os.network.host
 import std.network.wire
 import std.network.hostname
 import std.cryptography.primitives.der
 import std.cryptography.primitives.x509
 import std.cryptography.primitives.hybrid
 import std.network.tls
-import std.io.file
+import std.io.filesystem
 import std.memory
+
+private val der_sequence_tag: byte = 0x30
 
 fun certificate_error(status: x509_status): network_error {
     if (status == x509_status.unknown_ca) return network_error.unknown_authority
@@ -36,7 +38,7 @@ private fun system_certificates(path: string_view): byte[] {
     var used: usize = 0
     while (pos < src.length) {
         val line = pos
-        while (pos < src.length && src[pos] != 10 && src[pos] != 13) pos += 1
+        while (pos < src.length && src[pos] != '\n' && src[pos] != '\r') pos += 1
         val value = src.subspan(line, pos - line)
         if (wire_equal(value, begin.bytes)) start = line
         if (wire_equal(value, end.bytes) && start < line) {
@@ -45,7 +47,7 @@ private fun system_certificates(path: string_view): byte[] {
             used += n
             start = src.length
         }
-        while (pos < src.length && (src[pos] == 10 || src[pos] == 13)) pos += 1
+        while (pos < src.length && (src[pos] == '\n' || src[pos] == '\r')) pos += 1
     }
     if (used == 0 || start != src.length) throw network_error.invalid_certificate
     return copy_of(der.bytes.subspan(0, used))
@@ -66,7 +68,7 @@ class certificates {
     nodiscard static fun from_der(data: byte[]): certificates {
         var reader = wire_reader(data.bytes, 0, data.size(), true)
         while (reader.remaining() != 0) {
-            if (der_expect(reader, 48).length == 0) throw network_error.invalid_certificate
+            if (der_expect(reader, der_sequence_tag).length == 0) throw network_error.invalid_certificate
         }
         if (!reader.done() || data.size() == 0) throw network_error.invalid_certificate
         return certificates(copy_of(data.bytes))
@@ -76,7 +78,7 @@ class certificates {
     nodiscard static fun load(path: string_view): certificates {
         val mapped = try file.open(path)
         val data = as_bytes(mapped.bytes)
-        if (data.size() != 0 && data.bytes[0] == 48) return try from_der(data)
+        if (data.size() != 0 && data.bytes[0] == der_sequence_tag) return try from_der(data)
         return try from_pem(data)
     }
 
@@ -109,3 +111,4 @@ class tls_options {
     nodiscard static fun create(): tls_options = create(try certificates.system())
     nodiscard static fun with_ca_file(path: string_view): tls_options = create(try certificates.load(path))
 }
+#endif

@@ -1,0 +1,196 @@
+#if target.windows
+namespace std.detail.os.network.interfaces
+
+import std.network
+import std.network.tcp.device
+import std.collections
+import std.memory
+import std.memory.buffer
+import std.system.windows.iphlpapi
+import std.system.windows.iptypes
+import std.system.windows.netioapi
+import std.system.windows.kernel32
+import std.system.windows.winbase
+import std.system.windows.winsock2
+import std.system.windows.ws2ipdef
+
+private val first_prefix_bit: byte = 0x80
+
+unsafe fun adapter_text(text: char16*): string {
+    if (text == null) return ""
+    unsafe {
+        val units = lstrlenW(text)
+        if (units == 0) return ""
+        val bytes = byte[](units as usize * 3)
+        val size = WideCharToMultiByte(65001, 0, text, units, bytes.writable.data, bytes.size() as int, null, null)
+        if (size <= 0) throw network_error.interface_query_failed
+        return string(string_view(bytes.bytes.data as view void* as view char8*, size as usize))
+    }
+}
+
+private fun read_link(entry: adapter_snapshot, code: uint32, status: uint32) {
+    entry.native_type = code
+    entry.kind = iana_kind(code)
+    entry.state = match (status) {
+        1 -> link_state.up
+        2 -> link_state.down
+        3 -> link_state.testing
+        5 -> link_state.dormant
+        6 -> link_state.not_present
+        7 -> link_state.lower_layer_down
+        else -> link_state.unknown
+    }
+    // MIB_IF_ROW2 may disappear between the address and link snapshots.
+    var words: uint64[169] = {}
+    val index = entry.v4 == 0 ? entry.v6 : entry.v4
+    if (index == 0) return
+    unsafe {
+        words[1] = index as uint64
+        if (GetIfEntry2(&words[0] as void*) != 0) return
+        val row = span<view byte>(&words[0] as view void* as view byte*, 1352)
+        if (native32(row, 1128) != code) return
+        val access = native32(row, 1144)
+        if (access != 0) {
+            entry.broadcast = access == 2
+            entry.point_to_point = access == 3
+        }
+        val admin = native32(row, 1160)
+        if (admin == 1 || admin == 2) entry.administratively_up = admin == 1
+        val state = native32(row, 1164)
+        if (state == 1 || state == 2) entry.carrier = state == 1
+        if (entry.kind != interface_kind.ethernet && entry.kind != interface_kind.other) return
+        entry.kind = match (native32(row, 1140)) {
+            1, 9 -> interface_kind.wifi
+            2 -> interface_kind.cable
+            4 -> interface_kind.power_line
+            5 -> interface_kind.dsl
+            6 -> interface_kind.fibre_channel
+            7 -> interface_kind.firewire
+            8 -> interface_kind.wireless_wan
+            10 -> interface_kind.bluetooth
+            11 -> interface_kind.infiniband
+            12 -> interface_kind.wimax
+            14 -> interface_kind.ethernet
+            15 -> interface_kind.token_ring
+            16 -> interface_kind.irda
+            else -> entry.kind
+        }
+    }
+}
+
+private fun directed_broadcast(address: ip_address, prefix: int?, enabled: bool?): ip_address? {
+    val width = prefix ?: return null
+    if (!(enabled ?: false) || width > 30) return null
+    val bytes = copy_of(address.packed.bytes)
+    for (var bit = width; bit < 32; bit += 1) {
+        val pos = (bit / 8) as usize
+        bytes.writable[pos] = bytes.bytes[pos] | (first_prefix_bit >> (bit % 8))
+    }
+    return ip_address(bytes)
+}
+
+private unsafe fun read_adapter(row: IP_ADAPTER_ADDRESSES_PREFIX*): adapter_snapshot {
+    unsafe {
+        if (row.Length < sizeof(IP_ADAPTER_ADDRESSES_PREFIX) as uint32) throw network_error.interface_query_failed
+        val entry = adapter_snapshot(adapter_text(row.FriendlyName), adapter_text(row.Description), row.IfIndex, row.Ipv6IfIndex, row.OperStatus == 1, row.IfType == 24, (row.Flags & IP_ADAPTER_NO_MULTICAST as uint32) == 0, row.Mtu)
+        read_link(entry, row.IfType, row.OperStatus)
+        val width = row.PhysicalAddressLength as usize
+        if (width <= 8) entry.mac = copy_of(span<view byte>(row.PhysicalAddress).subspan(0, width))
+        var current = row.FirstUnicastAddress
+        while (current != null) {
+            if (current.Length < sizeof(IP_ADAPTER_UNICAST_ADDRESS_PREFIX) as uint32) throw network_error.interface_query_failed
+            // OnLinkPrefixLength is present in IP_ADAPTER_UNICAST_ADDRESS_LH.
+            var prefix: int? = null
+            if (current.Length > 56) {
+                val length = span<view byte>(current as view void* as view byte*, 57)[56] as int
+                if (length <= 128) prefix = length
+            }
+            val address = current.Address
+            current = current.Next
+            if (address.lpSockaddr == null || address.iSockaddrLength < 16) continue
+            val bytes = span<view byte>(address.lpSockaddr as byte*, address.iSockaddrLength as usize)
+            if (bytes[0] as int == AF_INET) {
+                if (prefix != null && prefix!! > 32) prefix = null
+                val local = ip_address(copy_of(bytes.subspan(4, 4)))
+                entry.addresses.push_back(interface_address(local, prefix, directed_broadcast(local, prefix, entry.broadcast)))
+            } else if (bytes[0] as int == AF_INET6 && bytes.length >= 28) {
+                entry.addresses.push_back(interface_address(ip_address(copy_of(bytes.subspan(8, 16)), __ipv6_scope(bytes)), prefix))
+            }
+        }
+        return entry
+    }
+}
+
+fun list_adapters(): vector<adapter_snapshot> {
+    val entries = vector<adapter_snapshot>()
+    var size: uint32 = 15360
+    for (var attempt = 0; attempt < 3; attempt += 1) {
+        val data = byte[](size as usize)
+        unsafe {
+            // Include inactive adapters. Skip anycast, multicast and DNS lists.
+            val status = GetAdaptersAddresses(0, 0x10e, null, data.writable.data as void*, &size)
+            if (status == 111) continue
+            if (status == 232) return entries
+            if (status != 0) throw __system_error(network_error.interface_query_failed, status as uintptr)
+            var row = data.writable.data as void* as IP_ADAPTER_ADDRESSES_PREFIX*
+            while (row != null) {
+                if (row.IfIndex != 0 || row.Ipv6IfIndex != 0) entries.push_back(read_adapter(row))
+                row = row.Next
+            }
+            return entries
+        }
+    }
+    throw network_error.interface_query_failed
+}
+
+// IP_UNICAST_IF selects egress only. Never bind a TCP listener to all
+// adapters when an interface was requested.
+fun listener_address(address: ip_address, via: network_interface?): ip_address {
+    if (via == null) return address
+    val ipv6 = address.is_ipv6()
+    val index = via!!.index_for(ipv6)
+    val adapters = (try? network_interface.interfaces()) ?: throw network_error.listen_failed
+    for (nic in adapters) {
+        if (nic.index_for(ipv6) != index) continue
+        if (!unspecified(address.packed.bytes)) {
+            if (!nic.has_address(address)) throw network_error.listen_failed
+            return address
+        }
+        return single_address(nic, ipv6)
+    }
+    throw network_error.listen_failed
+}
+
+private fun single_address(nic: network_interface, ipv6: bool): ip_address {
+    var selected: ip_address? = null
+    for (item in nic.addresses) {
+        if (item.is_ipv6() != ipv6) continue
+        if (selected != null) throw network_error.listen_failed
+        selected = item
+    }
+    if (selected == null) throw network_error.listen_failed
+    return selected!!
+}
+
+unsafe noexcept fun bind_interface(fd: uintptr, ipv6: bool, index: int, datagram: bool): int {
+    unsafe {
+        val level = ipv6 ? IPPROTO_IPV6 : IPPROTO_IP
+        // Only IPv4 UNICAST_IF takes the interface index in network order.
+        var outgoing = ipv6 ? index as uint32 : htonl(index as uint32)
+        if (setsockopt(fd, level, ipv6 ? IPV6_UNICAST_IF : IP_UNICAST_IF, &outgoing as void* as int*, 4) != 0) return WSAGetLastError()
+        if (!datagram) return 0
+        var enabled = 1
+        var incoming = index
+        if (setsockopt(fd, level, ipv6 ? IPV6_IFLIST : IP_IFLIST, &enabled, 4) != 0) return WSAGetLastError()
+        if (setsockopt(fd, level, ipv6 ? IPV6_ADD_IFLIST : IP_ADD_IFLIST, &incoming, 4) != 0) return WSAGetLastError()
+        return 0
+    }
+}
+
+unsafe noexcept fun bind_local_address(fd: uintptr, address: byte*, length: int): int {
+    unsafe {
+        if (bind(fd, address, length) != 0) return WSAGetLastError()
+        return 0
+    }
+}
+#endif

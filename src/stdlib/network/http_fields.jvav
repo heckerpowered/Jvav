@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network
 
 import std.collections
@@ -33,11 +33,11 @@ class message_fields {
             val name = field.name
             val value = field.value
             if (name.empty()) return false
-            if (!value.empty() && (value[0] == 32 || value[0] == 9 || value.as_bytes()[value.size() - 1] == 32 || value.as_bytes()[value.size() - 1] == 9)) return false
+            if (!value.empty() && (value[0] == ' ' || value[0] == '\t' || value.as_bytes()[value.size() - 1] == ' ' || value.as_bytes()[value.size() - 1] == '\t')) return false
             for (var i: usize = 0; i < value.size(); i += 1) {
-                if ((value[i] < 32 && value[i] != 9) || value[i] == 127) return false
+                if ((value[i] < ' ' && value[i] != '\t') || value[i] == '\x7F') return false
             }
-            if (name[0] == 58) {
+            if (name[0] == ':') {
                 if (!pseudo || value.empty()) return false
                 if (!request && name == ":status" && this.status.empty()) this.status = value
                 else if (!request) return false
@@ -75,7 +75,7 @@ class message_fields {
                 var n: usize = 0
                 for (var i: usize = 0; i < value.size(); i += 1) {
                     if (!is_digit(value[i] as int) || n > 99999999999999999) return false
-                    n = n * 10 + (value[i] as usize - 48)
+                    n = n * 10 + (value[i] as usize - '0')
                 }
                 this.length = n
             }
@@ -104,9 +104,9 @@ class message_fields {
             if (given == null || given!!.authority != host || !http_equal(origin!!.host, given!!.host) || origin!!.port != given!!.port) return false
         }
         for (var i: usize = 0; i < this.method.size(); i += 1) if (!http_token(this.method.as_bytes()[i] as int)) return false
-        if (this.method == "CONNECT") return explicit_authority && this.scheme.empty() && this.target.empty() && this.authority.as_bytes()[this.authority.size() - 1] != 93 && this.authority.index_of(":") < this.authority.size()
+        if (this.method == "CONNECT") return explicit_authority && this.scheme.empty() && this.target.empty() && this.authority.as_bytes()[this.authority.size() - 1] != ']' && this.authority.index_of(":") < this.authority.size()
         if (!http_equal(this.scheme, "http") && !http_equal(this.scheme, "https")) return false
-        return (!this.target.empty() && this.target.as_bytes()[0] == 47 && valid_request_target(this.target)) || (this.method == "OPTIONS" && this.target == "*")
+        return (!this.target.empty() && this.target.as_bytes()[0] == '/' && valid_request_target(this.target)) || (this.method == "OPTIONS" && this.target == "*")
     }
 
     // Expect is a list. Combining repeated fields does not require
@@ -115,11 +115,11 @@ class message_fields {
         var offset: usize = 0
         while (offset < value.size() && this.expectation != 417) {
             val c = value[offset]
-            if (c == 44 || c == 32 || c == 9) { offset += 1; continue }
+            if (c == ',' || c == ' ' || c == '\t') { offset += 1; continue }
             val start = offset
             var end = offset
-            while (offset < value.size() && value[offset] != 44) {
-                if (value[offset] != 32 && value[offset] != 9) end = offset + 1
+            while (offset < value.size() && value[offset] != ',') {
+                if (value[offset] != ' ' && value[offset] != '\t') end = offset + 1
                 offset += 1
             }
             this.expectation = http_equal(value.slice(start, end), "100-continue") ? 100 : 417
@@ -151,7 +151,7 @@ class message_fields {
         var n = 0
         for (var i: usize = 0; i < 3; i += 1) {
             if (!is_digit(text[i] as int)) return 0
-            n = n * 10 + (text[i] as int - 48)
+            n = n * 10 + (text[i] as int - '0')
         }
         return n
     }
@@ -185,17 +185,17 @@ fun binary_fields(head: byte[], target: http_url?, method: string): vector<http_
     }
     while (start + 2 < text.size()) {
         var end = start
-        while (end < text.size() && text[end] != 58) end += 1
+        while (end < text.size() && text[end] != ':') end += 1
         if (end >= text.size()) throw network_error.invalid_header
         val key = encode_utf8(text.slice(start, end))
         for (var i: usize = 0; i < key.size(); i += 1) key.writable[i] = to_lower(key.bytes[i] as int) as byte
         val name = key.as_string()
         start = end + 1
-        while (start < text.size() && (text[start] == 32 || text[start] == 9)) start += 1
+        while (start < text.size() && (text[start] == ' ' || text[start] == '\t')) start += 1
         end = start
-        while (end < text.size() && text[end] != 13) end += 1
+        while (end < text.size() && text[end] != '\r') end += 1
         var until = end
-        while (until > start && (text.as_bytes()[until - 1] == 32 || text.as_bytes()[until - 1] == 9)) until -= 1
+        while (until > start && (text.as_bytes()[until - 1] == ' ' || text.as_bytes()[until - 1] == '\t')) until -= 1
         if (name != "connection" && name != "host" && name != "keep-alive" && name != "proxy-connection" && name != "upgrade") {
             fields.push_back(http_field_pair(name, string(text.slice(start, until))))
         }
@@ -203,3 +203,4 @@ fun binary_fields(head: byte[], target: http_url?, method: string): vector<http_
     }
     return fields
 }
+#endif

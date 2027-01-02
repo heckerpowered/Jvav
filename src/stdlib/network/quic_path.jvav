@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network
 
 import std.collections
@@ -236,7 +236,7 @@ class quic_ids(val initial: byte[]) {
     }
 }
 
-class quic_path(val address: string, val port: int, val started_us: int64, private val client_probe: bool = false) {
+class quic_path(val address: string, val port: int, mut var endpoint: ip_endpoint, val started_us: int64, private val client_probe: bool = false) {
     mut var local: udp_socket? = null
     mut var received: usize = 0
     mut var sent: usize = 0
@@ -274,7 +274,17 @@ class quic_path(val address: string, val port: int, val started_us: int64, priva
 
     fun sent_response() { discard this.responses.remove_at(0) }
 
-    fun matches(address: string, port: int): bool = this.port == port && this.address == address
+    fun matches(address: string, port: int, local: ip_endpoint): bool {
+        if (this.port != port || this.address != address || this.endpoint.port != local.port) return false
+        val a = this.endpoint.address
+        val b = local.address
+        return a.scope_id == b.scope_id && wire_equal(a.packed.bytes, b.packed.bytes)
+    }
+    fun describe(): network_path {
+        val address = this.endpoint.address
+        val local = ip_endpoint(ip_address(copy_of(address.packed.bytes), address.scope_id), this.endpoint.port)
+        return network_path(local, ip_endpoint(ip_address.parse(this.address), this.port))
+    }
 
     fun permits(size: usize): bool = this.client_probe || this.validated || this.sent + size <= 3 * this.received
 
@@ -305,3 +315,4 @@ class quic_path(val address: string, val port: int, val started_us: int64, priva
         }
     }
 }
+#endif

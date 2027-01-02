@@ -1,0 +1,54 @@
+#if target.darwin
+namespace std.detail.os.network.interfaces
+
+import std.memory
+import std.network
+import std.memory.buffer
+import std.system.posix
+import std.system.posix.ifaddrs
+
+private val cellular_type: uint32 = 0xFF
+private val media_type_mask: uint32 = 0xE0
+private val wifi_media: uint32 = 0x80
+private val full_duplex_flag: uint32 = 0x100000
+private val half_duplex_flag: uint32 = 0x200000
+
+constexpr val link_family: int = AF_LINK
+
+// sockaddr_dl places the link address after the variable-length name.
+unsafe fun link_address(addr: byte*): byte[] {
+    unsafe {
+        val data = span<view byte>(addr, 8)
+        val offset = 8 + data[5] as usize
+        val size = data[6] as usize
+        if (offset + size > data[0] as usize) return byte[](0)
+        return copy_of(span<view byte>(addr, offset + size).subspan(offset, size))
+    }
+}
+
+unsafe fun read_link(item: adapter_snapshot, addr: byte*, fd: isize) {
+    unsafe {
+        val code = addr[4] as uint32
+        item.native_type = code
+        item.kind = code == cellular_type ? interface_kind.cellular : iana_kind(code)
+        if (fd < 0 || item.name.size() >= 16) return
+        // SIOCGIFMEDIA reads a 4-byte-packed ifmediareq without a media list.
+        var request: uint32[11] = {}
+        val bytes = &request[0] as void* as byte*
+        for (var i: usize = 0; i < item.name.size(); i += 1) bytes[i] = item.name[i] as byte
+        if (__syscall3(ioctl_number, fd as uintptr, 0xc02c6938, &request[0] as uintptr) != 0) return
+        if ((request[6] & 1) != 0) {
+            item.carrier = (request[6] & 2) != 0
+            item.state = item.up && item.carrier!! ? link_state.up : link_state.down
+        }
+        if ((request[7] & media_type_mask) == wifi_media || (request[4] & media_type_mask) == wifi_media) item.kind = interface_kind.wifi
+        if ((request[7] & full_duplex_flag) != 0) item.duplex = link_duplex.full
+        else if ((request[7] & half_duplex_flag) != 0) item.duplex = link_duplex.half
+    }
+}
+
+unsafe noexcept fun bind_interface(fd: uintptr, ipv6: bool, index: int, datagram: bool): int {
+    var value = index
+    unsafe { return -__syscall6(setsockopt_number, fd, (ipv6 ? 41 : 0) as usize, ipv6 ? IPV6_BOUND_IF : IP_BOUND_IF, &value as uintptr, 4, 0) as int }
+}
+#endif

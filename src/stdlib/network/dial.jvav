@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network
 
 import std.concurrency.async
@@ -9,8 +9,8 @@ import std.memory
 import std.memory.buffer
 import std.network.worker
 import std.network.tcp
-import std.network.tcp.events
-import std.network.interfaces.detail
+import std.detail.os.network.events
+import std.detail.os.network.interfaces
 import std.time
 
 constexpr val address_delay_ms = 50
@@ -170,7 +170,7 @@ private async fun drain_dial(task: awaitable<tcp_socket>, cancel: cancellation_s
 private async fun dial_numeric(address: ip_address, port: int, local: ip_endpoint?, via: network_interface?, stop: cancellation_token?): awaitable<tcp_socket> {
     val socket = await connect_address(address, port, connection_index(address, local, via), source_address(local), stop)
     if (stop != null) stop.throw_if_cancelled()
-    if (socket.error != 0) throw network_error.connect_failed
+    if (socket.error != 0) throw __system_error(network_error.connect_failed, socket.is_native && socket.error > 0 ? socket.error as uintptr : 0)
     return socket
 }
 
@@ -201,3 +201,4 @@ async fun connect_tcp_async(host: string, port: int, local: ip_endpoint? = null,
     val cancel = cancellation_source()
     return await finish_dial(dial_addresses(addresses, port, local, via, cancel.token), cancel, deadline, stop)
 }
+#endif

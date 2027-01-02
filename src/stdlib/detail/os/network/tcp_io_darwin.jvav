@@ -1,0 +1,35 @@
+#if target.darwin
+namespace std.detail.os.network.tcp_io
+
+import std.network.tcp
+import std.io.filesystem
+import std.io.filesystem.device
+import std.system.posix.sys.socket
+import std.concurrency.thread.device
+
+using vector_count = int
+
+fun send_path(socket: tcp_socket, path: string_view, offset: usize, count: usize): tcp_transfer {
+    val source = fs_descriptor(working_directory, path, fs_access.read)
+    val fd = source.borrow()
+    val info = descriptor_info(fd)
+    if (!info.is_file()) throw file_error.not_regular
+    if (offset > info.size as usize) return tcp_transfer(0, -1)
+    val remaining = info.size as usize - offset
+    val size = count < remaining ? count : remaining
+    var sent: usize = 0
+    while (sent < size) {
+        var length = (size - sent) as int64
+        unsafe {
+            val result = sendfile(fd as int, socket.handle as int, (offset + sent) as int64, &length, null, 0)
+            val error = result == 0 ? 0 : *thread_errno()
+            // Darwin can report both a short transfer and an error.
+            if (length < 0 || length as usize > size - sent) return tcp_transfer(sent, -1)
+            sent += length as usize
+            if (error != 0 && error != 4) return tcp_transfer(sent, error)
+            if (error == 0 && length == 0) break
+        }
+    }
+    return tcp_transfer(sent, 0)
+}
+#endif

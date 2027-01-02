@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network
 
 // RFC 9000 sections 14.3 and 14.4, RFC 8899 sections 5 and 6.3.
@@ -72,3 +72,4 @@ class quic_mtu {
         this.advance(now)
     }
 }
+#endif

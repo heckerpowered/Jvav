@@ -1,0 +1,105 @@
+#if target.desktop
+namespace std.detail.os.network.interfaces
+
+import std.network
+import std.network.tcp
+import std.network.tcp.device
+import std.collections
+import std.memory
+import std.memory.buffer
+
+class adapter_snapshot(val name: string, val description: string, val v4: uint32, val v6: uint32, val up: bool, val loopback: bool, val multicast: bool, val mtu: uint32) {
+    mut var mac = byte[](0)
+    mut var kind = interface_kind.other
+    mut var native_type: uint32? = null
+    mut var state = link_state.unknown
+    mut var duplex: link_duplex? = null
+    mut var administratively_up: bool? = null
+    mut var carrier: bool? = null
+    mut var point_to_point: bool? = null
+    mut var broadcast: bool? = null
+    mut var promiscuous: bool? = null
+    val addresses = vector<interface_address>()
+
+    fun ethernet_address(): mac_address? = mac_address.from_bytes(this.mac.bytes)
+}
+
+// Darwin and Windows both use IANA interface type numbers for these media.
+fun iana_kind(value: uint32): interface_kind = match (value) {
+    6, 62, 69, 117 -> interface_kind.ethernet
+    9 -> interface_kind.token_ring
+    15 -> interface_kind.fddi
+    23 -> interface_kind.ppp
+    24 -> interface_kind.loopback
+    28 -> interface_kind.slip
+    37 -> interface_kind.atm
+    71 -> interface_kind.wifi
+    131 -> interface_kind.tunnel
+    135 -> interface_kind.vlan
+    144 -> interface_kind.firewire
+    161 -> interface_kind.bond
+    199 -> interface_kind.infiniband
+    209 -> interface_kind.bridge
+    243, 244 -> interface_kind.cellular
+    else -> interface_kind.other
+}
+
+fun unspecified(address: span<view byte>): bool {
+    for (var i: usize = 0; i < address.length; i += 1) {
+        if (address[i] != 0) return false
+    }
+    return true
+}
+
+// Only an omitted interface may select the system route (index zero).
+fun selected_index(via: network_interface?, ipv6: bool, local: ip_address?): int {
+    if (local != null && local!!.packed.size() != (ipv6 ? 16 : 4) as usize) return -1
+    if (via == null) return 0
+    val index = via!!.index_for(ipv6)
+    if (index == 0 || index > 0x7fffffff) return -1
+    // Addresses may have changed since enumeration. Let bind validate the local address.
+    if (local != null && local!!.scope_id != 0 && (!ipv6 || local!!.scope_id != index)) return -1
+    return index as int
+}
+
+fun connection_index(address: ip_address, local: ip_endpoint?, via: network_interface?): int {
+    if (local == null) return selected_index(via, address.is_ipv6(), null)
+    return selected_index(via, address.is_ipv6(), local!!.address)
+}
+
+fun source_address(local: ip_endpoint?): byte[]? {
+    val endpoint = local ?: return null
+    val bytes = byte[](28)
+    if (__ip_endpoint(endpoint.address.packed.bytes, endpoint.port, bytes.writable, endpoint.address.scope_id) < 0) throw network_error.invalid_host
+    return bytes
+}
+
+fun connect_candidate(address: ip_address, port: int, local: ip_endpoint?, via: network_interface?): tcp_socket {
+    if (local == null && via == null && address.scope_id == 0) return tcp_connect(address.packed.bytes, port)
+    val index = connection_index(address, local, via)
+    var peer: byte[28] = {}
+    val length = __ip_endpoint(address.packed.bytes, port, span<byte>(peer), address.scope_id)
+    if (index < 0 || length < 0 || port == 0) return tcp_socket(uintptr.max_value, -1)
+    var handle = uintptr.max_value
+    val source = source_address(local)
+    unsafe {
+        val status = open_socket(&peer[0], length, &handle, null, index, source)
+        return tcp_socket(handle, status)
+    }
+}
+
+// Set the route before binding a source address. The caller still owns
+// the socket and must close it on either failure.
+unsafe noexcept fun bind_source(fd: uintptr, length: int, index: int, source: byte[]?): int {
+    if (index < 0) return -1
+    unsafe {
+        if (index != 0) {
+            val status = bind_interface(fd, length == 28, index, false)
+            if (status != 0) return status
+        }
+        val local = source ?: return 0
+        if (local.size() != 28 || (length != 16 && length != 28)) return -1
+        return bind_local_address(fd, local.writable.data, length)
+    }
+}
+#endif

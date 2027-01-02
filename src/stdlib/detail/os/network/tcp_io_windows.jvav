@@ -1,0 +1,43 @@
+#if target.windows
+namespace std.detail.os.network.tcp_io
+
+import std.memory
+import std.network.tcp
+import std.io.filesystem
+import std.system.windows.winsock2
+
+using input_vector = WSABUF
+using output_vector = WSABUF_VIEW
+
+unsafe fun input_range(dst: byte*, size: usize): input_vector {
+    unsafe { return WSABUF(size as uint32, dst as void* as char*) }
+}
+
+unsafe fun output_range(src: view byte*, size: usize): output_vector {
+    unsafe { return WSABUF_VIEW(size as uint32, src as view void* as view char*) }
+}
+
+unsafe fun receive_vectors(fd: uintptr, batch: input_vector*, count: usize): tcp_transfer {
+    var received: uint32 = 0
+    var flags: uint32 = 0
+    unsafe {
+        if (WSARecv(fd, batch, count as uint32, &received, &flags, null, null) != 0) return tcp_transfer(0, WSAGetLastError())
+    }
+    return tcp_transfer(received as usize, 0)
+}
+
+unsafe fun send_vectors(fd: uintptr, batch: output_vector*, count: usize): tcp_transfer {
+    var sent: uint32 = 0
+    unsafe {
+        constexpr { assert(sizeof(WSABUF_VIEW) == sizeof(WSABUF)) }
+        if (WSASend(fd, batch as void* as WSABUF*, count as uint32, &sent, 0, null, null) != 0) return tcp_transfer(0, WSAGetLastError())
+    }
+    if (sent == 0) return tcp_transfer(0, WSAECONNRESET)
+    return tcp_transfer(sent as usize, 0)
+}
+
+// A synchronous TransmitFile failure gives no byte count. Mapping the file
+// keeps progress observable even when a later socket write fails.
+fun send_path(socket: tcp_socket, path: string_view, offset: usize, count: usize): tcp_transfer =
+    socket.send_file(file.map(path, file_loading.on_demand), offset, count)
+#endif

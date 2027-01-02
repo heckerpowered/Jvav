@@ -1,0 +1,21 @@
+#if target.linux
+namespace std.detail.os.network.ipc
+
+import std.network
+import std.concurrency.thread.device
+import std.system.posix.sys.socket
+
+constexpr val local_path_capacity: usize = 108
+fun socket_device(first: uint64): uint64 = first
+
+fun read_credentials(handle: uintptr): local_credentials {
+    // SO_PEERCRED returns struct ucred (pid, uid, gid).
+    var info: uint32[3] = {}
+    var size: uint32 = 12
+    unsafe {
+        if (getsockopt(handle as int, SOL_SOCKET, 17, &info[0] as void*, &size) != 0) throw __system_error(network_error.socket_option_failed, (*thread_errno()) as uintptr)
+        if (size != 12) throw network_error.socket_option_failed
+    }
+    return local_credentials(info[0], info[1], info[2])
+}
+#endif

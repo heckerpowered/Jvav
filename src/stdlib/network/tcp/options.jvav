@@ -1,0 +1,136 @@
+#if target.desktop
+namespace std.network.stack.detail
+
+import std.network
+import std.network.raw
+import std.network.wire
+import std.memory
+import std.memory.buffer
+import std.collections
+
+// The transport codec supplies zero padding up to the next word. Limit the
+// entire option list here so neither header length nor path MTU can overflow.
+class tcp_option_list {
+    private val storage = byte[](40)
+    private val limit: usize
+    private mut var used: usize = 0
+    tcp_option_list(room: usize) { this.limit = room > 40 ? 40 as usize : room / 4 * 4 }
+    val remaining: usize get() = this.limit - this.used
+    val padded: usize get() = (this.used + 3) / 4 * 4
+    fun add(kind: byte, value: byte[]): bool {
+        if (value.size() + 2 > this.remaining) return false
+        this.storage.writable[this.used] = kind
+        this.storage.writable[this.used + 1] = (value.size() + 2) as byte
+        this.storage.put(this.used + 2, value.bytes)
+        this.used += value.size() + 2
+        return true
+    }
+    fun word(kind: byte, value: usize) {
+        if (this.remaining < 4) return
+        var w = wire_writer(this.storage.writable, this.used, true)
+        w.u8(kind as usize)
+        w.u8(4)
+        w.u16(value)
+        this.used += 4
+    }
+    // A PLPMTUD probe must occupy exactly the selected size even when
+    // a compressed DSS mapping uses fewer bytes than the reserved space.
+    fun pad() {
+        while (this.remaining != 0) {
+            this.storage.writable[this.used] = 1
+            this.used += 1
+        }
+    }
+    fun finish(): byte[] = copy_of(this.storage.bytes.subspan(0, this.used))
+}
+
+// Complete validation precedes listener allocation and all state changes.
+class tcp_parameters {
+    mut var eno: byte[]? = null
+    private mut var seen_eno = false
+    mut var quick_ip: qs_option? = null
+    mut var quick_reply: qs_option? = null
+    mut var mss: usize = 0
+    mut var cookie: byte[]? = null
+    mut var scale: int? = null
+    mut var sack = false
+    mut var timestamp: uint32? = null
+    mut var echoed: uint32 = 0
+    mut var timeout: int = 0
+    mut var feedback: byte[]? = null
+    mut var alternate = false
+    mut var blocks: byte[]? = null
+    mut var authentication: byte[]? = null
+    mut var auth_offset: usize = 0
+    mut var multipath: byte[]? = null
+    mut var path_signals: vector<byte[]>? = null
+    private mut var md5 = false
+
+    fun peer_mss(v6: bool): usize = this.mss != 0 ? this.mss : v6 ? 1220 as usize : 536 as usize
+    // ADD_ADDR, REMOVE_ADDR and MP_PRIO can share a segment with DSS.
+    // Keep them aside until the segment has passed TCP and mapping checks.
+    private fun record_mp(value: byte[]) {
+        val kind = value.bytes[0] >> 4
+        if (kind >= 3 && kind <= 5) {
+            if (this.path_signals == null) this.path_signals = vector<byte[]>()
+            this.path_signals!!.push_back(value)
+        } else if (this.multipath == null || kind == 2) this.multipath = value
+    }
+    private fun accept(option: tcp_option, syn: bool): bool {
+        val value = option.value
+        val n = value.size()
+        var r = wire_reader(value.bytes, 0, n, true)
+        if (syn && option.kind == 2) {
+            if (n != 2) return false
+            val size = r.u16()
+            if (size != 0 && (this.mss == 0 || size < this.mss)) this.mss = size
+        } else if (syn && option.kind == 3 && n == 1) {
+            val shift = r.u8() as int
+            this.scale = shift > 14 ? 14 : shift
+        } else if (syn && option.kind == 4 && n == 0) {
+            this.sack = true
+        } else if (!syn && option.kind == 5 && n >= 8 && n % 8 == 0) {
+            this.blocks = value
+        } else if (option.kind == 8 && n == 8) {
+            this.timestamp = r.u32() as uint32
+            this.echoed = r.u32() as uint32
+        } else if (option.kind == 69) {
+            // RFC 8547 section 4.2. Two SYN-form options cancel the offer.
+            this.eno = syn && this.seen_eno ? null : value
+            this.seen_eno = true
+        } else if (option.kind == 27 && n == 6) {
+            this.quick_reply = qs_option.decode(value, 0)
+        } else if (option.kind == 28 && n == 2) {
+            this.timeout = r.u16() as int
+        } else if (option.kind == 30 && n != 0) {
+            this.record_mp(value)
+        } else if ((option.kind == 172 || option.kind == 174) && (n == 0 || n == 3 || n == 6 || n == 9)) {
+            this.feedback = value
+            this.alternate = option.kind == 174
+        } else if (option.kind == 19) {
+            this.md5 = true
+            if (this.authentication != null) return false
+        } else if (option.kind == 29) {
+            if (this.authentication != null || this.md5 || n != 14) return false
+            this.authentication = value
+        } else if (syn && option.kind == 34) {
+            // RFC 7413 section 4.1. Ignore invalid cookie lengths.
+            if (n == 0 || (n >= 4 && n <= 16 && n % 2 == 0)) this.cookie = value
+        }
+        return true
+    }
+    static fun decode(segment: tcp_segment): tcp_parameters? {
+        val result = tcp_parameters()
+        if (segment.options.size() == 0) return result
+        try {
+            var pos: usize = 20
+            for (item in tcp_option.parse(segment.options.bytes)) {
+                if (!result.accept(item, (segment.flags & 2) != 0)) return null
+                if (item.kind == 29) result.auth_offset = pos
+                pos += item.kind < 2 ? 1 as usize : item.value.size() + 2
+            }
+        } catch (network_error.protocol_error) { return null }
+        return result
+    }
+}
+#endif

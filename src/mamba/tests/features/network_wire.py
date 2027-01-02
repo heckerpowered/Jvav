@@ -111,3 +111,37 @@ fun main(): int {
     return 0
 }
 """)
+
+    run(r"""
+import std.network
+import std.memory
+
+fun invalid_mac(text: string_view): bool {
+    try { discard mac_address.parse(text) } catch (network_error.invalid_mac_address) { return true }
+    return false
+}
+
+fun main(): int {
+    val sample = mac_address.parse("02-09-aB-CD-ef-FA")
+    if (sample.to_string() != "02:09:ab:cd:ef:fa" || sample.is_multicast() || !sample.is_locally_administered()) return 1
+    if (!invalid_mac("02:09:aB-CD:ef:FA") || !invalid_mac("02.09.ab.cd.ef.fa")) return 2
+    if (!invalid_mac("g2:09:ab:cd:ef:fa") || !invalid_mac("02:09:ab:cd:ef:f/")) return 3
+    if (!invalid_mac("02:09:ab:cd:ef:f") || !invalid_mac("02:09:ab:cd:ef:fa0")) return 4
+    val all = mac_address.broadcast()
+    if (!all.is_broadcast() || !all.is_multicast() || !all.is_locally_administered()) return 5
+    var data: byte[7] = {1, 2, 3, 4, 5, 6, 7}
+    val src = span<view byte>(data)
+    if (mac_address.from_bytes(src) != null || mac_address.from_bytes(src.subspan(0, 0)) != null) return 6
+    if (mac_address.from_bytes(src.subspan(0, 5)) != null || sample.write_to(span<byte>(data).subspan(0, 5))) return 7
+    if (data[0] != 1 || data[4] != 5 || data[5] != 6) return 8
+    for (var i = 0; i < 256; i += 1) {
+        val address = mac_address(i as byte, 255, 255, 255, 255, 255)
+        if (address.is_multicast() != ((i & 1) != 0) || address.is_locally_administered() != ((i & 2) != 0)) return 9
+        if (address.is_broadcast() != (i == 255)) return 10
+        if (!(mac_address.parse(address.to_string()) == address)) return 11
+        if (!address.write_to(span<byte>(data)) || data[6] != 7) return 12
+        if (!(mac_address.from_bytes(src.subspan(0, 6))!! == address)) return 13
+    }
+    return 0
+}
+""")

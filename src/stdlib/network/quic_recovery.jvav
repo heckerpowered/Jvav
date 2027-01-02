@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network
 
 import std.collections
@@ -478,3 +478,4 @@ class quic_recovery {
         if (this.backoff < 16) this.backoff += 1
     }
 }
+#endif

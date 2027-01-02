@@ -1,0 +1,196 @@
+#if target.desktop
+namespace std.network
+
+import std.network.raw
+import std.runtime
+import std.network.stack.detail
+import std.memory
+import std.memory.buffer
+import std.utility
+import std.time
+import std.concurrency.thread
+
+/** The common frame operations of raw_ethernet_socket and virtual_ethernet. */
+concept interface ethernet_link {
+    fun send(frame: ethernet_frame)
+    fun receive(): ethernet_frame
+}
+
+/** Snapshot of one outbound IP packet, including its IP header. The next
+ * hop can differ from the destination encoded in packet. */
+class ip_transmission(val next_hop: ip_address, val packet: byte[])
+
+/** A packet-oriented device for a user-space stack. The driver reads output
+ * with receive and submits input with send. No link header or MAC is required.
+ * The bounded output queue drops new packets when full. */
+class ip_link {
+    friend(network_stack, ethernet_adapter) private val lan: ip_runtime
+    friend(network_stack, ethernet_adapter) private val device: packet_device
+    val mtu: usize
+    /** Pass an existing user-space stack to share its scheduler for attach. */
+    ip_link(mtu: usize = 1500, queue_capacity: usize = 256, alongside: network_stack? = null) {
+        if (mtu == 0 || queue_capacity == 0) throw network_error.invalid_socket_option
+        if (val stack = alongside) {
+            val local = stack.attached() ?: throw network_error.protocol_not_supported
+            this.lan = local.lan
+        } else this.lan = ip_runtime()
+        this.device = packet_device(ip_limits(mtu, queue_capacity))
+        this.mtu = mtu
+    }
+    /** Deliver one IPv4 or IPv6 packet. Malformed packets are discarded. */
+    fun send(packet: span<view byte>) {
+        val guard = link_scope(ref this.lan.gate)
+        if (this.device.closed) throw network_error.closed
+        if (packet.length > this.mtu) throw network_error.limit_exceeded
+        val node = this.lan.bound(this.device) ?: throw network_error.invalid_host
+        this.lan.service_tcp()
+        discard node.receive(copy_of(packet))
+        this.lan.flush_tcp(node)
+        this.lan.gate.wake(true)
+    }
+    fun receive(): ip_transmission = this.take(true) ?: throw network_error.closed
+    fun try_receive(): ip_transmission? = this.take(false)
+    private fun take(blocking: bool): ip_transmission? {
+        while (true) {
+            {
+                val guard = link_scope(ref this.lan.gate)
+                if (this.device.closed) throw network_error.closed
+                this.lan.service_tcp()
+                if (!this.device.output.empty()) return this.device.output.pop_front()
+                if (!blocking) return null
+                if (!this.lan.tcp_pending()) {
+                    guard.wait()
+                    continue
+                }
+            }
+            thread.current.sleep(milliseconds(1))
+        }
+    }
+    /** Discard queued packets, detach the interface and wake all readers. */
+    fun close() {
+        val guard = link_scope(ref this.lan.gate)
+        if (this.device.closed) return
+        this.device.closed = true
+        if (val node = this.lan.bound(this.device)) this.lan.detach(node)
+        this.lan.gate.wake(true)
+    }
+    ~ip_link() { try { this.close() } catch { fastfail() } }
+}
+
+/** Drive a bound ip_link with Ethernet frames. Use a single adapter as
+ * the exclusive consumer of the link. No device I/O runs under the stack
+ * lock. The caller owns the Ethernet device and drives both directions. */
+class ethernet_adapter {
+    private val link: ip_link
+    private val node: ip_node
+    private val resolver: ethernet_resolver
+    ethernet_adapter(link: ip_link, address: mac_address) {
+        if (address.is_multicast()) throw network_error.invalid_mac_address
+        val guard = link_scope(ref link.lan.gate)
+        if (link.device.closed) throw network_error.closed
+        this.link = link
+        this.node = link.lan.bound(link.device) ?: throw network_error.invalid_host
+        this.resolver = ethernet_resolver(address, link.device.limits.capacity)
+    }
+    /** Submit a received frame. Unrelated protocols are ignored. */
+    fun input(frame: ethernet_frame) {
+        val runtime = this.link.lan
+        val guard = link_scope(ref runtime.gate)
+        if (this.node.closed) throw network_error.closed
+        runtime.service_tcp()
+        if (val reply = ethernet_input(this.node, this.resolver.mac, frame, this.resolver)) {
+            if (this.resolver.replies.size() < this.node.capacity) this.resolver.replies.push_back(reply)
+        }
+        runtime.flush_tcp(this.node)
+        runtime.gate.wake(true)
+    }
+    /** Poll for one frame, including ARP or neighbor discovery. Repeat
+     * while idle to drive resolution retries. Null means no frame is ready. */
+    fun try_output(): ethernet_frame? {
+        val runtime = this.link.lan
+        val guard = link_scope(ref runtime.gate)
+        if (this.node.closed) throw network_error.closed
+        runtime.service_tcp()
+        return this.resolver.poll(this.node, this.link.device.output)
+    }
+    /** Invalidate learned mappings when the underlying link changes. */
+    fun clear_neighbors() {
+        val guard = link_scope(ref this.link.lan.gate)
+        this.resolver.cache.clear()
+    }
+}
+
+using ethernet_pair = pair<virtual_ethernet, virtual_ethernet>
+
+/** A private Ethernet segment. Addresses are unique within a segment.
+ * Unicast follows the destination MAC. Broadcast and multicast are copied to other ports. */
+class ethernet_switch {
+    private val lan: ip_runtime
+    private val segment: virtual_segment
+    private val fabric: ethernet_fabric
+    /** Alongside shares a simulation clock with another port. Each switch
+     * still has its own broadcast domain, propagation time and MTU. */
+    ethernet_switch(mtu: usize = 65575, queue_capacity: usize = 256, latency: duration = duration(0), alongside: virtual_ethernet? = null) {
+        if (val peer = alongside) {
+            this.fabric = peer.port.fabric
+            this.lan = peer.lan
+        } else {
+            this.fabric = ethernet_fabric()
+            this.lan = ip_runtime(this.fabric)
+        }
+        this.segment = virtual_segment(mtu, queue_capacity, latency)
+    }
+    fun attach(): virtual_ethernet = virtual_ethernet(this.lan, this.fabric.attach(this.lan, this.segment, false))
+}
+
+/** An in-process Ethernet port. A pair is a private cable. A loopback returns
+ * frames to the same port. Raw sends snapshot the frame before returning.
+ * latency is the one-way propagation time per frame, in either direction. */
+class virtual_ethernet {
+    friend(network_stack, ethernet_switch, transmitted, received) private val lan: ip_runtime
+    friend(network_stack, ethernet_switch, transmitted, received) private val port: virtual_port
+    friend(ethernet_switch) private virtual_ethernet(lan: ip_runtime, port: virtual_port) {
+        this.lan = lan
+        this.port = port
+    }
+    /** Pass alongside to create a separate cable for a multihomed stack.
+     * The two cables do not forward or copy frames to each other. */
+    static fun pair(mtu: usize = 65575, queue_capacity: usize = 256, latency: duration = duration(0), alongside: virtual_ethernet? = null): pair<virtual_ethernet, virtual_ethernet> {
+        val bridge = ethernet_switch(mtu, queue_capacity, latency, alongside)
+        val a = bridge.attach()
+        return ethernet_pair(a, bridge.attach())
+    }
+    static fun loopback(mtu: usize = 65575, queue_capacity: usize = 256, latency: duration = duration(0)): virtual_ethernet {
+        val fabric = ethernet_fabric()
+        val lan = ip_runtime(fabric)
+        return virtual_ethernet(lan, fabric.attach(lan, virtual_segment(mtu, queue_capacity, latency), true))
+    }
+    val address: mac_address get() = this.port.mac
+    val latency: duration get() = this.port.segment.latency
+    val mtu: usize get() = this.port.segment.mtu
+    /** Replace the outbound loss schedule. Skip after frames, then discard count
+     * frames on this port, including acknowledgements. Zero cancels the schedule. */
+    fun drop_next(count: usize = 1, after: usize = 0) {
+        val guard = link_scope(ref this.lan.gate)
+        if (this.port.closed) throw network_error.closed
+        this.port.skip = after
+        this.port.loss = count
+    }
+    /** Mark the next count ECN-capable outgoing IP datagrams as congested.
+     * Handshake segments, retransmissions and pure TCP ACKs do not count. */
+    fun mark_next(count: usize = 1) {
+        val guard = link_scope(ref this.lan.gate)
+        if (this.port.closed) throw network_error.closed
+        this.port.marks = count
+    }
+    fun send(frame: ethernet_frame) { this.port.fabric.send(this.lan, this.port, frame) }
+    fun receive(): ethernet_frame = this.port.fabric.receive(this.lan, this.port, true) ?: throw network_error.closed
+    fun try_receive(): ethernet_frame? = this.port.fabric.receive(this.lan, this.port, false)
+    /** Close the port and wake blocked readers. All aliases observe closure. */
+    fun close() { this.port.fabric.disconnect(this.lan, this.port) }
+    ~virtual_ethernet() { try { this.close() } catch { fastfail() } }
+}
+
+val virtual_ethernet.transmitted: uint64 = this.port.fabric.sent(this.lan, this.port)
+val virtual_ethernet.received: uint64 = this.port.fabric.delivered(this.lan, this.port)
+#endif

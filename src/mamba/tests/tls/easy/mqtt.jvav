@@ -1,0 +1,20 @@
+import std.network
+import std.network.mqtt
+import std.memory
+import std.memory.buffer
+
+fun main(): int {
+    val client = mqtt_client.connect("127.0.0.1", "test", TEST_PORT, false)
+    client.subscribe("bus/+/值")
+    val topic = "bus/1/值"
+    val lengths: usize[8] = {0, 1, 116, 117, 118, 16372, 16373, 16374}
+    for (length in lengths) {
+        val payload = byte[](length)
+        val bytes = payload.writable
+        for (var i: usize = 0; i < bytes.length; i += 1) bytes[i] = (i & 255) as byte
+        client.publish(topic, payload, (length & 1) != 0)
+    }
+    try { client.publish("bus/#", byte[](0)); return 1 } catch (network_error.protocol_error) {}
+    client.disconnect()
+    return 0
+}

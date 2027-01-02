@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network
 
 import std.collections
@@ -281,6 +281,7 @@ class h3_early_request(val method: string, val limit: usize, val bytes: byte[], 
 }
 
 class quic_session {
+    mut var http: h3_application? = null
     mut var addresses: quic_retry_tokens? = null
     mut var server: quic_server_tickets? = null
     mut var client: quic_client_tickets? = null
@@ -318,7 +319,7 @@ class quic_session {
         this.previous = previous
         // Further requests may be issued at 1-RTT before the new SETTINGS
         // arrive. Keep the remembered field limit until they replace it.
-        c.field_limit = previous.fields
+        c.session.http!!.field_limit = previous.fields
         this.accepted = true
         // TLS can accept early data before congestion credit permits
         // sending any. Leave stream zero available for the normal request.
@@ -388,3 +389,4 @@ class quic_session {
         this.client!!.save(this.origin!!, c.handshake_port, ticket)
     }
 }
+#endif

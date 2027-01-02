@@ -1,4 +1,4 @@
-// jvav:target network_values
+#if target.desktop || target.freestanding || target.wasm
 namespace std.network
 
 import std.io
@@ -11,6 +11,10 @@ import std.text.ascii
 import std.network.hostname
 
 using url = http_url
+
+/** Outgoing HTTP limits in bytes. Header totals include separators for HTTP/1
+ * and also bound the uncompressed field list (including pseudo-fields) for HTTP/2 and HTTP/3. */
+struct http_limits(val max_url_bytes: usize = 8192, val max_field_bytes: usize = 8192, val max_header_bytes: usize = 65536, val max_method_bytes: usize = 64)
 
 fun format_url(base: http_url): string {
     val prefix = base.secure ? "https://" : "http://"
@@ -68,7 +72,7 @@ private inline fun copy_fragment(dst: span<byte>, text: string_view) {
 }
 
 /** Each path argument contributes one segment. Query entries preserve insertion order. */
-class url_builder {
+class url_builder(private val max_url_bytes: usize = 8192) {
     // Path and query entries may arrive in any order. Keep their initialized
     // prefixes separate until the final target size is known.
     private mut var short_path: byte[32] = {}
@@ -111,6 +115,8 @@ class url_builder {
         if (used > usize.max_value - overhead || name_size > usize.max_value - overhead - used) string_size_overflow()
         val start = used + overhead + name_size
         if (length > usize.max_value - start) string_size_overflow()
+        val other = path ? this.query_size : this.path_size
+        if (start + length > this.max_url_bytes - other) throw network_error.invalid_url
         val owner: byte[]? = start + length <= this.short_path.length ? null : this.reserve_target(path, used, start + length)
         val out = owner != null ? owner!!.writable : (path ? span<byte>(this.short_path) : span<byte>(this.short_query))
         out[used] = prefix
@@ -149,7 +155,6 @@ class url_builder {
 
     friend(make_target) private fun finish(): string {
         if (path_size == 0) this.add_segment("")
-        if (path_size > 8192 || query_size > 8192 - path_size) throw network_error.invalid_url
         var result = ""
         unsafe {
             val out = allocate_string_storage(path_size + query_size, &result)
@@ -164,14 +169,16 @@ class url_builder {
     }
 }
 
-fun make_target(build: url_builder.() -> void): string {
-    val builder = url_builder()
+fun make_target(build: url_builder.() -> void): string = make_target(http_limits(), build)
+
+fun make_target(limits: http_limits, build: url_builder.() -> void): string {
+    val builder = url_builder(limits.max_url_bytes)
     builder.build()
     return builder.finish()
 }
 
 fun url_host(host: string_view): string {
-    if (!hostname_valid(host.as_bytes())) throw network_error.invalid_host
+    if (!dns_name_valid(host.as_bytes())) throw network_error.invalid_host
     return string(host)
 }
 
@@ -199,7 +206,8 @@ fun append_segment(base: http_url, part: string_view): http_url {
     val after = target.size() - i
     val dot = part == "." || part == ".."
     val length = dot ? part.size() * 3 : escaped_size(part)
-    if (length >= 8192 || before + after > 8191 - length) throw network_error.invalid_url
+    val limit = base.limits.max_url_bytes
+    if (length >= limit || before + after > limit - 1 - length) throw network_error.invalid_url
     val size = before + 1 + length + after
     var next = ""
     unsafe {
@@ -212,5 +220,6 @@ fun append_segment(base: http_url, part: string_view): http_url {
         else write_escaped(dest, part)
         copy_fragment(out.subspan(size - after, after), target.slice(i, target.size()))
     }
-    return http_url(base.secure, base.host, base.port, base.authority, next)
+    return http_url(base.secure, base.host, base.port, base.authority, next, base.limits)
 }
+#endif

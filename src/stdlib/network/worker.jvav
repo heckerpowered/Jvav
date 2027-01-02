@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network.worker
 
 import std.concurrency.async
@@ -15,3 +15,4 @@ fun run_network_job<Job>(job: Job) {
         guard.value.run()
     })
 }
+#endif

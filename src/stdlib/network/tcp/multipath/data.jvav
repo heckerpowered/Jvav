@@ -1,0 +1,343 @@
+#if target.desktop
+namespace std.network.stack.detail
+
+import std.network
+import std.network.raw
+import std.network.wire
+import std.collections
+import std.memory
+import std.memory.buffer
+import std.cryptography
+import std.cryptography.primitives
+
+private val mp_checksum_required: byte = 0x80
+
+// A session contains no references back to subflows. The engine owns the
+// connections. The two peers never share a session, a queue or a key object.
+class mp_sent(val start: uint64, val data: byte[], val submitted: int64, mut var path: uint32, mut var retry_at: int64, val urgent: bool = false) {
+    val end: uint64 get() = this.start + this.data.size() as uint64
+    mut var cursor: usize = 0
+}
+class mp_address(val id: byte, val endpoint: ip_endpoint)
+class mp_session(val local: mp_key, mut var checksum: bool, val capacity: usize) {
+    mut var remote: mp_key? = null
+    mut var confirmed = false
+    mut var failed = false
+    mut var released = false
+    mut var closing = false
+    mut var finished = false
+    mut var serviced_at: int64 = -1
+    mut var retry_fin: int64 = 0
+    mut var fin_started: int64 = 0
+    mut var fin_path: uint32? = null
+    mut var shutdown_at: int64 = 0
+    mut var remote_fin: uint64? = null
+    mut var sent: uint64 = 0
+    // RFC 8684 Appendix B.2. SYN data precedes the data sequence
+    // space. Keep its unread bytes in the same application queue.
+    mut var prefix_sent: uint64 = 0
+    mut var prefix_received: uint64 = 0
+    mut var prefix_read: uint64 = 0
+    mut var urgent_end: uint64 = 0
+    val buffered: uint64 get() = this.prefix_received - this.prefix_read + this.received - this.read
+    val urgent_bytes: uint64 get() = this.urgent_end > this.read ? this.urgent_end - this.read + this.prefix_received - this.prefix_read : 0
+    mut var acked: uint64 = 0
+    mut var received: uint64 = 0
+    mut var read: uint64 = 0
+    // Until the first Data ACK, only the subflow has a known window.
+    mut var limit: uint64? = null
+    mut var reinjected: uint64 = 0
+    mut var cursor: uint32 = 0
+    mut var serial: uint32 = 0
+    mut var join_allowed = true
+    val pending = deque<mp_sent>()
+    val input = deque<byte[]>()
+    private val later = vector<received_range>()
+    val notices = mp_notices()
+    val peers = vector<mp_address>()
+    val addresses = vector<mp_address>()
+    val eof: bool get() = this.remote_fin != null && this.remote_fin == this.received
+    val receive_next: uint64 get() = this.remote!!.first + this.received + (this.eof ? 1 as uint64 : 0 as uint64)
+    val active: bool get() = this.remote != null && !this.failed
+
+    fun id_for(endpoint: ip_endpoint, local: bool): byte {
+        val list = local ? this.addresses : this.peers
+        for (address in list) if (same_ip(endpoint.address, address.endpoint.address)) return address.id
+        for (var id = 1; id < 256; id += 1) {
+            var free = true
+            for (address in list) if (id as byte == address.id) free = false
+            if (free) {
+                list.push_back(mp_address(id as byte, snapshot(endpoint)))
+                return id as byte
+            }
+        }
+        throw network_error.limit_exceeded
+    }
+    fun identify(id: byte, endpoint: ip_endpoint): bool {
+        for (address in this.peers) {
+            if (address.id == id) return same_ip(endpoint.address, address.endpoint.address)
+        }
+        this.peers.push_back(mp_address(id, snapshot(endpoint)))
+        return true
+    }
+    fun start(local: ip_endpoint, remote: ip_endpoint, peer: mp_key, flags: byte) {
+        this.remote = peer
+        this.checksum = this.checksum || (flags & mp_checksum_required) != 0
+        this.join_allowed = (flags & 32) == 0
+        this.addresses.push_back(mp_address(0, snapshot(local)))
+        this.peers.push_back(mp_address(0, snapshot(remote)))
+    }
+    fun track(bytes: byte[], path: uint32, now: int64, deadline: int64, urgent: bool = false): uint64 {
+        val start = this.sent
+        this.sent += bytes.size() as uint64
+        this.pending.push_back(mp_sent(start, bytes, now, path, deadline, urgent))
+        return this.local.first + start
+    }
+    fun acknowledge(value: uint64, window: uint64): bool {
+        val offset = value - this.local.first
+        if (offset as int64 < 0 || offset < this.acked) return true
+        if (offset > this.sent + (this.retry_fin != 0 || this.finished ? 1 as uint64 : 0 as uint64)) return false
+        if (offset > this.sent) {
+            this.finished = true
+            this.retry_fin = 0
+        }
+        this.acked = offset > this.sent ? this.sent : offset
+        if (this.limit == null || offset + window > this.limit!!) this.limit = offset + window
+        while (!this.pending.empty() && this.pending.front().end <= this.acked) discard this.pending.pop_front()
+        return true
+    }
+    private fun deliver(part: received_range) {
+        if (part.end <= this.received) return
+        val skip = (this.received - part.start) as usize
+        if (!this.released) this.input.push_back(skip == 0 ? part.bytes : copy_of(part.bytes.bytes.subspan(skip, part.bytes.size() - skip)))
+        this.received = part.end
+    }
+    fun accept(map: mp_mapping, bytes: byte[], buffer: int): bool {
+        val start = map.dsn - this.remote!!.first
+        if (start as int64 < 0 || start > this.read + buffer as uint64) return false
+        val end = start + bytes.size() as uint64
+        if (end > this.read + buffer as uint64) return false
+        if (this.remote_fin != null && (end > this.remote_fin!! || (map.fin && end != this.remote_fin!!))) return false
+        if (map.fin) {
+            if (end < this.received || (!this.later.empty() && this.later[this.later.size() - 1].end > end)) return false
+        }
+        // Publish DATA_FIN only after the mapping has been admitted.
+        if (end > this.received && bytes.size() != 0 && !this.queue(start, end, bytes)) return false
+        if (map.fin) this.remote_fin = end
+        return true
+    }
+    private fun queue(start: uint64, end: uint64, bytes: byte[]): bool {
+        val part = received_range(start, bytes)
+        if (start > this.received) {
+            if (this.input.size() >= this.capacity) return false
+            return part.queue(this.later, this.capacity - this.input.size() - 1)
+        }
+        if (!this.later.empty() && this.later[0].start < end) {
+            if (!part.queue(this.later, this.capacity)) return false
+        } else this.deliver(part)
+        while (!this.later.empty() && this.later[0].start <= this.received) this.deliver(this.later.remove_at(0))
+        return true
+    }
+}
+
+// Mappings may span several TCP segments. Retain the bytes until the
+// mapping is complete and its negotiated data checksum has been verified.
+class mp_assembly(val map: mp_mapping) {
+    val bytes = byte[](this.map.size)
+    val coverage = tcp_ranges()
+    fun insert(offset: usize, payload: byte[]): bool {
+        if (offset > this.map.size || payload.size() > this.map.size - offset) return false
+        for (block in this.coverage.blocks) {
+            val left = block.start as usize > offset ? block.start as usize : offset
+            val last = offset + payload.size()
+            val right = block.end as usize < last ? block.end as usize : last
+            for (var i = left; i < right; i += 1) if (this.bytes.bytes[i] != payload.bytes[i - offset]) return false
+        }
+        this.bytes.put(offset, payload.bytes)
+        discard this.coverage.add(offset as uint64, (offset + payload.size()) as uint64)
+        return true
+    }
+    val complete: bool get() = this.coverage.blocks.size() == 1 && this.coverage.blocks[0].start == 0 && this.coverage.blocks[0].end == this.map.size as uint64
+}
+
+enum mp_input { accepted, confirm, deferred, fallback, invalid }
+
+class mp_leg(val session: mp_session, val id: uint32, val join: mp_join? = null) {
+    mut var backup = false
+    mut var priority = false
+    mut var ready = false
+    mut var awaiting: int64 = 0
+    mut var retries = 0
+    mut var next_option: byte[]? = null
+    mut var sent: uint64 = 0
+    private val partial = vector<mp_assembly>()
+    mut var urgent_pointer: uint32? = null
+    private mut var reserved: usize = 0
+    mut var damaged: uint64? = null
+    mut var fail_at: int64 = 0
+    mut var fail_attempts = 0
+    private mut var data_ack_seen = false
+
+    fun syn(ack: bool): byte[] {
+        if (val j = this.join) return j.option(true, ack)
+        return mp_capable(this.session.local, null, this.session.checksum, true, ack)
+    }
+    fun third(): byte[] {
+        if (val j = this.join) return j.option(false, true)
+        return mp_capable(this.session.local, this.session.remote, this.session.checksum, false, true)
+    }
+    fun reply(option: byte[]?, local: ip_endpoint, remote: ip_endpoint, now: int64): bool {
+        val data = option ?: return false
+        if (val j = this.join) {
+            if (!j.accept(data, true, true) || !this.session.identify(j.remote_id, remote)) return false
+            this.priority = j.remote_backup
+        } else {
+            if (!mp_supported(data, 10)) return false
+            this.session.start(local, remote, mp_key(copy_of(data.bytes.subspan(2,8))), data.bytes[1])
+            this.ready = true
+        }
+        this.awaiting = now + 1000000000
+        this.next_option = this.third()
+        return true
+    }
+    fun first_mapping(mapping: mp_mapping): byte[] {
+        val bytes = byte[](this.session.checksum ? 22 as usize : 20 as usize)
+        bytes.put(0, this.third().bytes)
+        var w = wire_writer(bytes.writable, 18, true)
+        w.u16(mapping.length)
+        if (val sum = mapping.checksum) w.u16(sum as usize)
+        return bytes
+    }
+    fun complete(option: byte[]?, local: ip_endpoint, remote: ip_endpoint): bool {
+        val data = option ?: return false
+        if (val j = this.join) {
+            if (!j.accept(data, false, true) || !this.session.identify(j.remote_id, remote)) return false
+            this.priority = j.remote_backup
+        } else {
+            if (!mp_supported(data, 18) && !mp_supported(data, 20) && !mp_supported(data, 22)) return false
+            if (!constant_time_equal(this.session.local.bytes.bytes, data.bytes.subspan(10, 8))) return false
+            if (this.session.checksum && (data.bytes[1] & mp_checksum_required) == 0) return false
+            this.session.start(local, remote, mp_key(copy_of(data.bytes.subspan(2,8))), data.bytes[1])
+            // The passive end has verified both keys in the third packet.
+            // It need not wait for application data to accept a join.
+            this.session.confirmed = true
+        }
+        this.ready = true
+        return true
+    }
+    fun control(data: byte[], port: int): byte[]? {
+        val kind = data.bytes[0] >> 4
+        if (kind == 3) return this.session.notices.accept(this.session, data, port)
+        if (kind == 4) this.session.notices.remove(data)
+        if (kind == 5 && data.size() == 1) this.priority = (data.bytes[0] & 1) != 0
+        return null
+    }
+    // Never commit data from an unmapped segment that overtook the
+    // beginning of its mapping. Its retransmission can use that mapping.
+    private fun covered(seq: uint32): bool {
+        for (part in this.partial) {
+            val offset = tcp_offset(seq, part.map.seq as uint64)
+            if (offset >= 0 && offset < part.map.size as int64) return true
+        }
+        return false
+    }
+    fun receive(option: byte[]?, seq: uint32, payload: byte[], window: uint64, buffer: int, ahead: bool, advances: bool): mp_input {
+        val context = this.session
+        var map: mp_mapping? = null
+        var respond = false
+        if (option != null) {
+            val data = option!!
+            val kind = data.bytes[0] >> 4
+            if (kind == 2) {
+                val signal = mp_signal.decode(data, context.local.first + context.acked, context.receive_next, context.checksum) ?: return mp_input.invalid
+                if (val ack = signal.ack) {
+                    if (!context.acknowledge(ack, window)) return mp_input.invalid
+                    if (advances) this.data_ack_seen = true
+                }
+                context.confirmed = true
+                map = signal.mapping
+                respond = map != null && map!!.fin
+            } else if (kind == 0 && data.size() == 18 && this.join == null) {
+                // Repeat the DSS confirmation when the first copy was lost.
+                respond = constant_time_equal(context.local.bytes.bytes, data.bytes.subspan(10, 8)) && constant_time_equal(context.remote!!.bytes.bytes, data.bytes.subspan(2, 8))
+            } else if (kind == 0 && data.size() >= 20 && this.join == null) {
+                if (data.size() != (context.checksum ? 22 as usize : 20 as usize)) return mp_input.invalid
+                if (!constant_time_equal(context.local.bytes.bytes, data.bytes.subspan(10, 8)) || !constant_time_equal(context.remote!!.bytes.bytes, data.bytes.subspan(2, 8))) return mp_input.invalid
+                var r = wire_reader(data.bytes, 18, data.size(), true)
+                val length = r.u16()
+                val checksum: uint16? = context.checksum ? r.u16() as uint16 : null
+                map = mp_mapping(context.remote!!.first, 1, length, false, checksum)
+            } else if (kind == 1 && data.size() == 22 && this.join != null) {
+                respond = this.join!!.accept(data, false, true)
+            } else if (kind == 6 && data.size() == 10) {
+                val offset = mp_read64(data, 2) - context.local.first
+                if (offset < context.acked || offset > context.sent) return mp_input.accepted
+                return mp_input.fallback
+            }
+            else if (kind == 7 && data.size() == 10 && constant_time_equal(data.bytes.subspan(2, 8), context.local.bytes.bytes)) {
+                context.failed = true
+                return mp_input.invalid
+            }
+        }
+        if (map != null && map!!.length == 0) {
+            if (map!!.fin || (map!!.checksum ?: 0) != 0) return mp_input.invalid
+            return mp_input.fallback
+        }
+        // RFC 8684 section 3.7. The first acknowledgement of subflow
+        // data must demonstrate that Data ACKs survive in this direction.
+        if (advances && !this.data_ack_seen) return mp_input.fallback
+        if (ahead && map == null && payload.size() != 0 && !this.covered(seq)) return mp_input.deferred
+        if (!this.mapping(seq, map, payload, buffer)) return mp_input.invalid
+        return respond ? mp_input.confirm : mp_input.accepted
+    }
+    private fun deliver(map: mp_mapping, bytes: byte[], buffer: int): bool {
+        if (!map.valid(bytes)) {
+            this.damaged = map.dsn
+            return false
+        }
+        if (!this.session.accept(map, bytes, buffer)) return false
+        // Only publish a mark after the complete mapping has passed its
+        // checksum. The pointer never changes the mapping boundaries.
+        if (val pointer = this.urgent_pointer) {
+            val distance = tcp_offset(pointer, map.seq as uint64)
+            if (distance > 0 && distance <= bytes.size() as int64) {
+                val end = map.dsn - this.session.remote!!.first + distance as uint64
+                if (end > this.session.urgent_end) this.session.urgent_end = end
+                this.urgent_pointer = null
+            }
+        }
+        return true
+    }
+    fun mapping(seq: uint32, map: mp_mapping?, bytes: byte[], buffer: int): bool {
+        val context = this.session
+        if (map != null && map!!.length == 0) return false
+        if (map != null && bytes.size() == 0 && map!!.fin && map!!.seq == 0 && map!!.length == 1) {
+            return this.deliver(map!!, bytes, buffer)
+        }
+        if (bytes.size() == 0) return map == null
+        var i: usize = 0
+        while (i < this.partial.size()) {
+            val part = this.partial[i]
+            val delta = tcp_offset(seq, part.map.seq as uint64)
+            if (delta >= 0 && delta < part.map.size as int64) {
+                if (map != null && (map!!.dsn != part.map.dsn || map!!.seq != part.map.seq || map!!.length != part.map.length || map!!.fin != part.map.fin || map!!.checksum != part.map.checksum)) return false
+                if (!part.insert(delta as usize, bytes)) return false
+                if (!part.complete) return true
+                discard this.partial.remove_at(i)
+                this.reserved -= part.map.size
+                return this.deliver(part.map, part.bytes, buffer)
+            }
+            i += 1
+        }
+        val value = map ?: return false
+        if (value.seq == seq && value.size == bytes.size()) return this.deliver(value, bytes, buffer)
+        val offset = tcp_offset(seq, value.seq as uint64)
+        if (offset < 0 || this.partial.size() >= context.capacity || this.reserved + value.size > buffer as usize) return false
+        val assembly = mp_assembly(value)
+        if (!assembly.insert(offset as usize, bytes)) return false
+        this.reserved += value.size
+        this.partial.push_back(assembly)
+        return true
+    }
+}
+#endif

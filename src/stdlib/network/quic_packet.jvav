@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network
 
 import std.memory
@@ -14,6 +14,8 @@ import std.network.tls
 import std.cryptography.primitives.hkdf
 import std.cryptography.primitives.tls13
 import std.cryptography.primitives.random
+
+private val long_header_bit: byte = 0x80
 
 // QUIC variable-length integers use the top two bits for the encoded width.
 class quic_input(val data: byte[]) {
@@ -166,7 +168,7 @@ class quic_keys {
             if (!chacha20_block(mask.writable, this.hp.bytes, sample.subspan(4, 12), counter)) throw network_error.protocol_error
         } else if (!aes_encrypt_block(mask.writable, this.hp.bytes, sample)) throw network_error.protocol_error
         val first = packet.bytes[0] as int
-        val unmasked = first ^ (mask.bytes[0] as int & (first >= 128 ? 15 : 31))
+        val unmasked = first ^ (mask.bytes[0] as int & (first >= long_header_bit ? 15 : 31))
         packet.writable[0] = unmasked as byte
         val length = ((opening ? unmasked : first) & 3) as usize + 1
         for (var i: usize = 0; i < length; i += 1) {
@@ -223,6 +225,7 @@ class quic_keys {
         val nonce = this.nonce(number)
         if (!this.protect(data.writable, nonce.bytes, buf.bytes.subspan(0, r.offset), buf.bytes.subspan(r.offset, r.remaining), false)) throw network_error.authentication_failed
         val first = buf.bytes[0] as int
-        return quic_packet(number, data, (first & (first >= 128 ? 12 : 24)) != 0)
+        return quic_packet(number, data, (first & (first >= long_header_bit ? 12 : 24)) != 0)
     }
 }
+#endif

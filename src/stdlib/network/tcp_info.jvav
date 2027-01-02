@@ -1,28 +1,47 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network.tcp
 
 import std.time
+import std.collections
 import std.network
 import std.network.tcp.device
-import std.network.sockets.detail
+import std.detail.os.network.sockets
 import std.memory
 import std.memory.buffer
 
 /** Normalized TCP state. Future or unrecognized host values map to unknown. */
 enum tcp_state { unknown, closed, listen, syn_sent, syn_received, established, fin_wait_1, fin_wait_2, close_wait, closing, last_ack, time_wait }
 
-/** One snapshot of the kernel's TCP counters. Missing fields are null, distinct from zero.
+/** One snapshot of the selected TCP stack. The slow start threshold is in bytes. Missing fields are null, distinct from zero.
  * RTT is smoothed where available. The maximum segment size and congestion window
  * are in bytes. Retransmissions count segments, and delivery_rate is in bytes per
  * second. Pending bytes have not yet been sent. The send buffer can also contain
  * unacknowledged data. Byte counters follow the host's accounting of retransmits.
+ * On a virtual connection, fast_open_bytes counts only the SYN payload
+ * accepted during Fast Open. A later write to the stream cannot increase it.
  */
-class tcp_statistics(val state: tcp_state, val rtt: duration, val mss: uint32, val congestion_window: uint64, val bytes_received: uint64?, val bytes_sent: uint64?, val bytes_retransmitted: uint64?, val retransmissions: uint64? = null, val rtt_variation: duration? = null, val delivery_rate: uint64? = null, val pending_bytes: uint32? = null, val send_buffer_bytes: uint32? = null, val bytes_in_flight: uint32? = null)
+class tcp_statistics(val state: tcp_state, val rtt: duration, val mss: uint32, val congestion_window: uint64, val bytes_received: uint64?, val bytes_sent: uint64?, val bytes_retransmitted: uint64?, val retransmissions: uint64? = null, val rtt_variation: duration? = null, val delivery_rate: uint64? = null, val pending_bytes: uint32? = null, val send_buffer_bytes: uint32? = null, val bytes_in_flight: uint32? = null, val retransmission_timeout: duration? = null, val slow_start_threshold: uint64? = null, val fast_open: bool? = null, val extensions: tcp_extensions? = null, val multipath: tcp_multipath_info? = null, val fast_open_bytes: usize? = null)
+
+/** One local MPTCP subflow. The initial path has ID zero. IDs are local to
+ * a connection and do not identify the peer's subflow or address. A backup
+ * request affects transmissions in the other direction. */
+class tcp_path(val id: uint32, val local: ip_endpoint, val remote: ip_endpoint, val backup: bool, val peer_backup: bool, val bytes_sent: uint64, val bytes_received: uint64, val rtt: duration, val congestion_window: uint64)
+
+/** A peer endpoint learned through authenticated ADD_ADDR. Its ID is
+ * scoped to the peer and is independent of a local path ID. */
+class tcp_path_address(val id: byte, val endpoint: ip_endpoint)
+
+/** A snapshot of one negotiated MPTCP v1 byte stream. Counts are in bytes.
+ * Retransmission on another subflow increases reinjected, never sent.
+ * The path list contains authenticated, established subflows only. */
+class tcp_multipath_info(val paths: vector<tcp_path>, val checksum: bool, val sent: uint64, val acknowledged: uint64, val received: uint64, val reinjected: uint64, val peer_addresses: vector<tcp_path_address>)
 
 /** Check socket.error before using the socket. bytes reports the accepted prefix
  * of initial, even if the operation subsequently failed. It does not imply delivery.
  */
 class tcp_open_result(val socket: tcp_socket, val bytes: usize)
+
+nodiscard fun tcp_connect_fast_open(endpoint: ip_endpoint, initial: span<view byte>, stack: network_stack): tcp_open_result = stack.tcp.connect_fast_open(endpoint, initial)
 
 /** Start one blocking connection and submit a nonempty, replay-safe prefix.
  * The OS decides whether to use Fast Open. Only pass idempotent data. No
@@ -47,3 +66,4 @@ private unsafe fun connect_prefix(peer: byte*, length: int, data: view byte*, si
         return tcp_open_result(tcp_socket(handle, status), payload.sent)
     }
 }
+#endif

@@ -1,4 +1,4 @@
-// jvav:target freestanding
+#if target.freestanding || target.wasm
 namespace std.network
 
 import std.io
@@ -7,7 +7,7 @@ import std.io
 fun __named_zone(name: string_view): uint32 = 0
 
 /** URL values are available without a socket provider. */
-class http_url(val secure: bool, val host: string, val port: int, val authority: string, val target: string) {
+class http_url(val secure: bool, val host: string, val port: int, val authority: string, val target: string, val limits: http_limits = http_limits()) {
     fun to_string(): string = format_url(this)
     operator /(base: http_url, part: string_view): http_url = append_segment(base, part)
     operator /(base: http_url, part: int): http_url = append_segment(base, format(part))
@@ -15,6 +15,11 @@ class http_url(val secure: bool, val host: string, val port: int, val authority:
 
 fun https(host: string_view, port: int = 443, build: url_builder.() -> void): http_url =
     http_url(true, url_host(host), port, url_authority(string(host), port, 443), make_target(build))
+fun https(host: string_view, port: int = 443, limits: http_limits, build: url_builder.() -> void): http_url =
+    http_url(true, url_host(host), port, url_authority(string(host), port, 443), make_target(limits, build), limits)
 
 fun http(host: string_view, port: int = 80, build: url_builder.() -> void): http_url =
     http_url(false, url_host(host), port, url_authority(string(host), port, 80), make_target(build))
+fun http(host: string_view, port: int = 80, limits: http_limits, build: url_builder.() -> void): http_url =
+    http_url(false, url_host(host), port, url_authority(string(host), port, 80), make_target(limits, build), limits)
+#endif

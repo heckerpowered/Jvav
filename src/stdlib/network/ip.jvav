@@ -1,13 +1,19 @@
-// jvav:target network_values
+#if target.desktop || target.freestanding || target.wasm
 namespace std.network
 
+import std.detail.optimization
 import std.memory
 import std.memory.buffer
 import std.io
 import std.detail.string_storage
 import std.network.tcp.device
 
+private val ipv4_multicast_mask: byte = 0xF0
+private val ipv4_multicast_prefix: byte = 0xE0
+private val ipv6_multicast_prefix: byte = 0xFF
+
 /** Failures from the hosted network APIs. A failed TLS connection is never reused. */
+[status_domain("network")]
 enum network_error {
     none,
     invalid_host,
@@ -62,13 +68,13 @@ class ip_address(val packed: byte[], val scope_id: uint32 = 0) {
         var numeric = true
         for (var i: usize = 0; i < zone.size(); i += 1) {
             val c = zone[i] as int
-            if (c == 37 || c == 0) throw network_error.invalid_host
-            if (c < 48 || c > 57) numeric = false
+            if (c == '%' || c == '\0') throw network_error.invalid_host
+            if (c < '0' || c > '9') numeric = false
         }
         var index: uint32 = 0
         if (numeric) {
             for (var i: usize = 0; i < zone.size(); i += 1) {
-                val digit = zone[i] as uint32 - 48
+                val digit = zone[i] as uint32 - '0'
                 if (index > (uint32.max_value - digit) / 10) throw network_error.invalid_host
                 index = index * 10 + digit
             }
@@ -82,8 +88,8 @@ class ip_address(val packed: byte[], val scope_id: uint32 = 0) {
     /** IPv4 224.0.0.0/4 or IPv6 ff00::/8. */
     fun is_multicast(): bool {
         val bytes = this.packed.bytes
-        if (bytes.length == 4) return (bytes[0] as int & 240) == 224
-        return bytes.length == 16 && bytes[0] == 255
+        if (bytes.length == 4) return (bytes[0] as int & ipv4_multicast_mask) == ipv4_multicast_prefix
+        return bytes.length == 16 && bytes[0] == ipv6_multicast_prefix
     }
 
     /** Returns a numeric address without a port. IPv6 uses eight hexadecimal groups and a numeric zone when specified. */
@@ -99,7 +105,7 @@ class ip_address(val packed: byte[], val scope_id: uint32 = 0) {
             val digits: string_view = "0123456789abcdef"
             for (var i: usize = 0; i < 16; i += 1) {
                 val pos = 2 * i + i / 2
-                if (i != 0 && i % 2 == 0) out[pos - 1] = 58
+                if (i != 0 && i % 2 == 0) out[pos - 1] = ':'
                 out[pos] = digits[(bytes[i] >> 4) as usize] as byte
                 out[pos + 1] = digits[(bytes[i] & 15) as usize] as byte
             }
@@ -111,7 +117,7 @@ class ip_address(val packed: byte[], val scope_id: uint32 = 0) {
 
 fun __zone_separator(text: string_view): usize {
     for (var i: usize = 0; i < text.size() && i <= 45; i += 1) {
-        if (text[i] as int == 37) return i
+        if (text[i] as int == '%') return i
     }
     return text.size()
 }
@@ -121,3 +127,4 @@ fun numeric_address(name: string_view): byte[] {
     val size = parse_numeric_address(name, span<byte>(bytes))
     return copy_of(span<view byte>(bytes).subspan(0, size))
 }
+#endif

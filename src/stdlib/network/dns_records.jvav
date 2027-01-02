@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network
 
 import std.collections
@@ -10,42 +10,176 @@ import std.network.hostname
 import std.network.wire
 import std.text.encoding
 
-private fun dns_type_code(record: dns_record): uint16 {
-    if (record == dns_record.a) return 1
-    if (record == dns_record.ns) return 2
-    if (record == dns_record.cname) return 5
-    if (record == dns_record.soa) return 6
-    if (record == dns_record.ptr) return 12
-    if (record == dns_record.mx) return 15
-    if (record == dns_record.txt) return 16
-    if (record == dns_record.aaaa) return 28
-    if (record == dns_record.srv) return 33
-    if (record == dns_record.svcb) return 64
-    if (record == dns_record.https) return 65
-    if (record == dns_record.caa) return 257
-    throw network_error.dns_failed
+/** The wire type code is independent of the enumeration ordinal. */
+val dns_record.type_code: uint16 = match (this) {
+    dns_record.a -> 1
+    dns_record.ns -> 2
+    dns_record.cname -> 5
+    dns_record.soa -> 6
+    dns_record.wks -> 11
+    dns_record.ptr -> 12
+    dns_record.hinfo -> 13
+    dns_record.minfo -> 14
+    dns_record.mx -> 15
+    dns_record.txt -> 16
+    dns_record.rp -> 17
+    dns_record.afsdb -> 18
+    dns_record.x25 -> 19
+    dns_record.isdn -> 20
+    dns_record.rt -> 21
+    dns_record.nsap -> 22
+    dns_record.nsap_ptr -> 23
+    dns_record.px -> 26
+    dns_record.gpos -> 27
+    dns_record.aaaa -> 28
+    dns_record.loc -> 29
+    dns_record.eid -> 31
+    dns_record.nimloc -> 32
+    dns_record.srv -> 33
+    dns_record.atma -> 34
+    dns_record.naptr -> 35
+    dns_record.kx -> 36
+    dns_record.cert -> 37
+    dns_record.dname -> 39
+    dns_record.apl -> 42
+    dns_record.ds -> 43
+    dns_record.sshfp -> 44
+    dns_record.ipseckey -> 45
+    dns_record.rrsig -> 46
+    dns_record.nsec -> 47
+    dns_record.dnskey -> 48
+    dns_record.dhcid -> 49
+    dns_record.nsec3 -> 50
+    dns_record.nsec3param -> 51
+    dns_record.tlsa -> 52
+    dns_record.smimea -> 53
+    dns_record.hip -> 55
+    dns_record.ninfo -> 56
+    dns_record.rkey -> 57
+    dns_record.talink -> 58
+    dns_record.cds -> 59
+    dns_record.cdnskey -> 60
+    dns_record.openpgpkey -> 61
+    dns_record.csync -> 62
+    dns_record.zonemd -> 63
+    dns_record.svcb -> 64
+    dns_record.https -> 65
+    dns_record.dsync -> 66
+    dns_record.hhit -> 67
+    dns_record.brid -> 68
+    dns_record.unece -> 69
+    dns_record.iso -> 70
+    dns_record.spf -> 99
+    dns_record.uinfo -> 100
+    dns_record.uid -> 101
+    dns_record.gid -> 102
+    dns_record.unspec -> 103
+    dns_record.nid -> 104
+    dns_record.l32 -> 105
+    dns_record.l64 -> 106
+    dns_record.lp -> 107
+    dns_record.eui48 -> 108
+    dns_record.eui64 -> 109
+    dns_record.uri -> 256
+    dns_record.caa -> 257
+    dns_record.avc -> 258
+    dns_record.doa -> 259
+    dns_record.amtrelay -> 260
+    dns_record.resinfo -> 261
+    dns_record.wallet -> 262
+    dns_record.cla -> 263
+    dns_record.ipn -> 264
 }
 
-private fun dns_type(code: uint16): dns_record? {
-    if (code == 1) return dns_record.a
-    if (code == 2) return dns_record.ns
-    if (code == 5) return dns_record.cname
-    if (code == 6) return dns_record.soa
-    if (code == 12) return dns_record.ptr
-    if (code == 15) return dns_record.mx
-    if (code == 16) return dns_record.txt
-    if (code == 28) return dns_record.aaaa
-    if (code == 33) return dns_record.srv
-    if (code == 64) return dns_record.svcb
-    if (code == 65) return dns_record.https
-    if (code == 257) return dns_record.caa
-    return null
+private fun dns_type(code: uint16): dns_record? = match (code) {
+    1 -> dns_record.a
+    2 -> dns_record.ns
+    5 -> dns_record.cname
+    6 -> dns_record.soa
+    11 -> dns_record.wks
+    12 -> dns_record.ptr
+    13 -> dns_record.hinfo
+    14 -> dns_record.minfo
+    15 -> dns_record.mx
+    16 -> dns_record.txt
+    17 -> dns_record.rp
+    18 -> dns_record.afsdb
+    19 -> dns_record.x25
+    20 -> dns_record.isdn
+    21 -> dns_record.rt
+    22 -> dns_record.nsap
+    23 -> dns_record.nsap_ptr
+    26 -> dns_record.px
+    27 -> dns_record.gpos
+    28 -> dns_record.aaaa
+    29 -> dns_record.loc
+    31 -> dns_record.eid
+    32 -> dns_record.nimloc
+    33 -> dns_record.srv
+    34 -> dns_record.atma
+    35 -> dns_record.naptr
+    36 -> dns_record.kx
+    37 -> dns_record.cert
+    39 -> dns_record.dname
+    42 -> dns_record.apl
+    43 -> dns_record.ds
+    44 -> dns_record.sshfp
+    45 -> dns_record.ipseckey
+    46 -> dns_record.rrsig
+    47 -> dns_record.nsec
+    48 -> dns_record.dnskey
+    49 -> dns_record.dhcid
+    50 -> dns_record.nsec3
+    51 -> dns_record.nsec3param
+    52 -> dns_record.tlsa
+    53 -> dns_record.smimea
+    55 -> dns_record.hip
+    56 -> dns_record.ninfo
+    57 -> dns_record.rkey
+    58 -> dns_record.talink
+    59 -> dns_record.cds
+    60 -> dns_record.cdnskey
+    61 -> dns_record.openpgpkey
+    62 -> dns_record.csync
+    63 -> dns_record.zonemd
+    64 -> dns_record.svcb
+    65 -> dns_record.https
+    66 -> dns_record.dsync
+    67 -> dns_record.hhit
+    68 -> dns_record.brid
+    69 -> dns_record.unece
+    70 -> dns_record.iso
+    99 -> dns_record.spf
+    100 -> dns_record.uinfo
+    101 -> dns_record.uid
+    102 -> dns_record.gid
+    103 -> dns_record.unspec
+    104 -> dns_record.nid
+    105 -> dns_record.l32
+    106 -> dns_record.l64
+    107 -> dns_record.lp
+    108 -> dns_record.eui48
+    109 -> dns_record.eui64
+    256 -> dns_record.uri
+    257 -> dns_record.caa
+    258 -> dns_record.avc
+    259 -> dns_record.doa
+    260 -> dns_record.amtrelay
+    261 -> dns_record.resinfo
+    262 -> dns_record.wallet
+    263 -> dns_record.cla
+    264 -> dns_record.ipn
+    else -> null
 }
 
 class dns_packet_question(val name: string, val type_code: uint16, val class_code: uint16) {
     val kind: dns_record? get() = dns_type(this.type_code)
 }
 
+class dns_hinfo(val cpu: byte[], val os: byte[])
+class dns_rp(val mailbox: string, val text_domain: string)
+class dns_naptr(val order: uint16, val preference: uint16, val flags: byte[], val services: byte[], val regexp: byte[], val replacement: string)
+class dns_uri(val priority: uint16, val weight: uint16, val target: byte[])
 class dns_mx(val preference: uint16, val exchange: string)
 class dns_srv(val priority: uint16, val weight: uint16, val port: uint16, val target: string)
 class dns_soa(val primary: string, val mailbox: string, val serial: uint32, val refresh_seconds: uint32, val retry_seconds: uint32, val expire_seconds: uint32, val minimum_seconds: uint32)
@@ -55,9 +189,9 @@ class dns_service_binding(val priority: uint16, val target: string, val paramete
 
 /** An owned RR. Unknown types retain their numeric code and original RDATA, which
  * may contain offsets into the original packet. Typed fields apply to IN records.
- * target covers CNAME, PTR and NS. TXT chunks preserve binary data and boundaries.
+ * target covers CNAME, DNAME, PTR and NS. TXT chunks preserve binary data and boundaries.
  * binding covers HTTPS and SVCB. The OPT TTL field contains flags, version and RCODE. */
-class dns_resource_record(val name: string, val type_code: uint16, val class_code: uint16, val ttl_seconds: uint32, val data: byte[] = byte[](0), val address: ip_address? = null, val target: string? = null, val mx: dns_mx? = null, val txt: vector<byte[]>? = null, val srv: dns_srv? = null, val soa: dns_soa? = null, val binding: dns_service_binding? = null, val caa: dns_caa? = null) {
+class dns_resource_record(val name: string, val type_code: uint16, val class_code: uint16, val ttl_seconds: uint32, val data: byte[] = byte[](0), val address: ip_address? = null, val target: string? = null, val mx: dns_mx? = null, val txt: vector<byte[]>? = null, val srv: dns_srv? = null, val soa: dns_soa? = null, val binding: dns_service_binding? = null, val caa: dns_caa? = null, val hinfo: dns_hinfo? = null, val rp: dns_rp? = null, val naptr: dns_naptr? = null, val uri: dns_uri? = null) {
     val kind: dns_record? get() = dns_type(this.type_code)
 }
 
@@ -93,7 +227,7 @@ private fun dns_binding(r: mut wire_reader): dns_service_binding {
 private fun check_caa_tag(tag: span<view byte>) {
     if (tag.length == 0) throw network_error.dns_failed
     for (c in tag) {
-        if ((c < 48 || c > 57) && (c < 65 || c > 90) && (c < 97 || c > 122)) throw network_error.dns_failed
+        if ((c < '0' || c > '9') && (c < 'A' || c > 'Z') && (c < 'a' || c > 'z')) throw network_error.dns_failed
     }
 }
 
@@ -117,10 +251,31 @@ private fun dns_resource(r: mut wire_reader, age_seconds: uint32): dns_resource_
     var item: dns_resource_record? = null
     if (code == 2 || code == 5 || code == 12) {
         item = dns_resource_record(name, code, group, ttl, raw, target: dns_domain(field))
+    } else if (code == 39) {
+        item = dns_resource_record(name, code, group, ttl, raw, target: dns_domain(field, false))
+    } else if (code == 13) {
+        val cpu = dns_octets(field, 1)
+        item = dns_resource_record(name, code, group, ttl, raw, hinfo: dns_hinfo(cpu, dns_octets(field, 1)))
+    } else if (code == 17) {
+        val mailbox = dns_domain(field)
+        item = dns_resource_record(name, code, group, ttl, raw, rp: dns_rp(mailbox, dns_domain(field)))
+    } else if (code == 35) {
+        val order = field.u16() as uint16
+        val preference = field.u16() as uint16
+        val flags = dns_octets(field, 1)
+        val services = dns_octets(field, 1)
+        val regexp = dns_octets(field, 1)
+        item = dns_resource_record(name, code, group, ttl, raw, naptr: dns_naptr(order, preference, flags, services, regexp, dns_domain(field, false)))
+    } else if (code == 256) {
+        val priority = field.u16() as uint16
+        val weight = field.u16() as uint16
+        if (!field.ok || field.remaining() == 0) throw network_error.dns_failed
+        val value = field.take(field.remaining())
+        item = dns_resource_record(name, code, group, ttl, raw, uri: dns_uri(priority, weight, copy_of(field.data.subspan(value.start, value.length))))
     } else if (code == 15) {
         val preference = field.u16() as uint16
         item = dns_resource_record(name, code, group, ttl, raw, mx: dns_mx(preference, dns_domain(field)))
-    } else if (code == 16) {
+    } else if (code == 16 || code == 99 || code == 258 || code == 261) {
         if (field.done()) throw network_error.dns_failed
         val chunks = vector<byte[]>()
         while (field.remaining() != 0) chunks.push_back(dns_octets(field, 1))
@@ -175,11 +330,11 @@ private fun write_dns_name(w: mut wire_writer, name: string_view) {
     if (text.length == 0 || n > 253) throw network_error.invalid_host
     var start: usize = 0
     for (var i: usize = 0; n != 0 && i <= n; i += 1) {
-        if (i == n || text[i] == 46) {
+        if (i == n || text[i] == '.') {
             if (i == start || i - start > 63) throw network_error.invalid_host
             w.vector(text.subspan(start, i - start), 1)
             start = i + 1
-        } else if (text[i] == 0) throw network_error.invalid_host
+        } else if (text[i] == '\0') throw network_error.invalid_host
     }
     w.u8(0)
 }
@@ -192,14 +347,34 @@ private fun write_dns_data(w: mut wire_writer, item: dns_resource_record) {
         val address = item.address ?: throw network_error.dns_failed
         if (address.packed.size() != (code == 1 ? 4 as usize : 16 as usize)) throw network_error.dns_failed
         w.bytes(address.packed.bytes)
-    } else if (code == 2 || code == 5 || code == 12) {
+    } else if (code == 13 && item.hinfo != null) {
+        w.vector(item.hinfo!!.cpu.bytes, 1)
+        w.vector(item.hinfo!!.os.bytes, 1)
+    } else if (code == 17 && item.rp != null) {
+        write_dns_name(w, item.rp!!.mailbox)
+        write_dns_name(w, item.rp!!.text_domain)
+    } else if (code == 35 && item.naptr != null) {
+        val data = item.naptr!!
+        w.u16(data.order as usize)
+        w.u16(data.preference as usize)
+        w.vector(data.flags.bytes, 1)
+        w.vector(data.services.bytes, 1)
+        w.vector(data.regexp.bytes, 1)
+        write_dns_name(w, data.replacement)
+    } else if (code == 256 && item.uri != null) {
+        val data = item.uri!!
+        if (data.target.size() == 0) throw network_error.dns_failed
+        w.u16(data.priority as usize)
+        w.u16(data.weight as usize)
+        w.bytes(data.target.bytes)
+    } else if (code == 2 || code == 5 || code == 12 || (code == 39 && item.target != null)) {
         val target = item.target ?: throw network_error.dns_failed
         write_dns_name(w, target)
     } else if (code == 15) {
         val mx = item.mx ?: throw network_error.dns_failed
         w.u16(mx.preference as usize)
         write_dns_name(w, mx.exchange)
-    } else if (code == 16) {
+    } else if (code == 16 || ((code == 99 || code == 258 || code == 261) && item.txt != null)) {
         val chunks = item.txt ?: throw network_error.dns_failed
         if (chunks.empty()) throw network_error.dns_failed
         for (chunk in chunks) w.vector(chunk.bytes, 1)
@@ -235,7 +410,7 @@ private fun write_dns_data(w: mut wire_writer, item: dns_resource_record) {
         w.u8(caa.flags as usize)
         w.vector(caa.tag.as_bytes(), 1)
         w.bytes(caa.value.bytes)
-    }
+    } else w.bytes(item.data.bytes)
 }
 
 private fun write_dns_section(w: mut wire_writer, items: vector<dns_resource_record>) {
@@ -291,9 +466,9 @@ class dns_packet(val id: uint16, val flags: uint16, val questions: vector<dns_pa
         w.u16(0)
         w.u16(0)
         w.u16(0)
-        for (c in text) if (c < 33 || c > 126) throw network_error.invalid_host
+        for (c in text) if (c < '!' || c > '~') throw network_error.invalid_host
         write_dns_name(w, host)
-        w.u16(dns_type_code(record) as usize)
+        w.u16(record.type_code as usize)
         w.u16(1)
         if (!w.ok || w.pos != message.size()) throw network_error.dns_failed
         return message
@@ -359,10 +534,11 @@ class dns_packet(val id: uint16, val flags: uint16, val questions: vector<dns_pa
         val q = packet.questions[0]
         val expected = host.as_bytes()
         val name = q.name.as_bytes()
-        if (q.class_code != 1 || q.type_code != dns_type_code(record) || host.empty()) throw network_error.dns_failed
+        if (q.class_code != 1 || q.type_code != record.type_code || host.empty()) throw network_error.dns_failed
         if (!hostname_equal(expected.subspan(0, dns_label_length(expected)), name.subspan(0, dns_label_length(name)))) throw network_error.dns_failed
         if (packet.rcode == 3) throw network_error.name_not_found
         if (packet.rcode != 0) throw network_error.dns_failed
         return packet
     }
 }
+#endif

@@ -1,4 +1,4 @@
-// jvav:target network_values
+#if target.desktop || target.freestanding || target.wasm
 namespace std.network.ip6
 
 // RFC 3542 section 2. Fixed wire prefixes only. Multi-byte fields are
@@ -132,3 +132,4 @@ constexpr val ICMP6_RR_PCOUSE_FLAGS_DECRVLTIME: uint32 = 0x80000000
 constexpr val ICMP6_RR_PCOUSE_FLAGS_DECRPLTIME: uint32 = 0x40000000
 constexpr val ICMP6_RR_RESULT_FLAGS_OOB: uint16 = 2
 constexpr val ICMP6_RR_RESULT_FLAGS_FORBIDDEN: uint16 = 1
+#endif

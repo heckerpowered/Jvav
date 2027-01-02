@@ -1,0 +1,192 @@
+#if target.desktop
+namespace std.network.stack.detail
+
+import std.network
+
+// All timing is monotonic nanoseconds. RFC 6298 sections 2, 3 and 5.
+// A cumulative ACK covering retransmitted bytes is ambiguous (Karn).
+class retransmit_timer {
+    mut var smoothed: int64 = 0
+    mut var variation: int64 = 0
+    mut var interval: int64 = 1000000000
+    mut var deadline: int64 = 0
+
+    fun start(now: int64) { this.deadline = now + this.interval }
+    fun back_off(now: int64) {
+        this.interval = this.interval >= 30000000000 ? 60000000000 : this.interval * 2
+        this.start(now)
+    }
+    fun sample(elapsed: int64) {
+        val measured = elapsed > 0 ? elapsed : 1 as int64
+        if (this.smoothed == 0) {
+            this.smoothed = measured
+            this.variation = measured / 2
+        } else {
+            val error = measured > this.smoothed ? measured - this.smoothed : this.smoothed - measured
+            this.variation = (3 * this.variation + error) / 4
+            this.smoothed = (7 * this.smoothed + measured) / 8
+        }
+        this.update_interval()
+    }
+    fun recover_sample(measured: int64, previous: int64, variance: int64) {
+        this.smoothed = previous > measured ? previous : measured
+        this.variation = variance > measured / 2 ? variance : measured / 2
+        this.update_interval()
+    }
+    private fun update_interval() {
+        val margin = 4 * this.variation
+        val estimate = this.smoothed + (margin < 1000000 ? 1000000 as int64 : margin)
+        this.interval = estimate < 1000000000 ? 1000000000 as int64 : estimate > 60000000000 ? 60000000000 as int64 : estimate
+    }
+}
+
+// RFC 5681 byte counting and RFC 6582 NewReno. Absolute positions avoid
+// ordering comparisons between wrapping 32-bit sequence numbers.
+class congestion_control {
+    mut var mss: uint64
+    val prr = tcp_prr()
+    private val cubic: tcp_cubic?
+    private val startup: tcp_hystart?
+    mut var limited_start = false
+    mut var linked = 0.0
+    private mut var fractional = 0.0
+    mut var rested: int64 = 0
+    mut var initial: uint64
+    mut var window: uint64
+    mut var threshold: uint64 = 65535
+    private mut var credit: uint64 = 0
+    private mut var duplicates: uint64 = 0
+    private mut var recovering = false
+    val in_recovery: bool get() = this.recovering
+    private mut var recover: uint64 = 0
+
+    congestion_control(mss: usize, config: tcp_recovery = tcp_recovery()) {
+        this.cubic = config.congestion == tcp_congestion.cubic ? tcp_cubic() : null
+        this.startup = config.hystart ? tcp_hystart() : null
+        this.mss = mss as uint64
+        this.initial = this.start_window(config.iw10)
+        this.window = this.initial
+    }
+    private fun start_window(iw10: bool): uint64 {
+        val mss = this.mss
+        val segments: uint64 = mss > 2190 ? 2 : mss > 1095 ? 3 : 4
+        val limit: uint64 = 2 * this.mss > 14600 ? 2 * this.mss : 14600
+        return iw10 ? (10 * this.mss < limit ? 10 * this.mss : limit) : segments * this.mss
+    }
+    fun raise_mss(size: usize, iw10: bool) {
+        // Congestion state is in bytes. Never multiply cwnd on an MTU increase.
+        this.mss = size as uint64
+        this.initial = this.start_window(iw10)
+    }
+
+    fun sent(next: uint64, bytes: uint64, now: int64) {
+        if (val startup = this.startup) startup.sent(next)
+        if (this.rested != 0 && this.cubic != null) this.cubic!!.idle(now - this.rested)
+        this.rested = 0
+        this.prr.transmit(bytes)
+    }
+    fun available(flight: uint64): usize {
+        if (this.prr.active) return this.prr.allowance as usize
+        // Limited Transmit (RFC 3042) leaves cwnd itself unchanged.
+        var limit = this.window
+        if (!this.recovering && this.duplicates <= 2) limit += this.duplicates * this.mss
+        if (limit > 1073725440) limit = 1073725440
+        return flight >= limit ? 0 as usize : (limit - flight) as usize
+    }
+    private fun reduce(flight: uint64, timeout: bool = false) {
+        if (val startup = this.startup) startup.done = true
+        if (val cubic = this.cubic) cubic.decrease(this.window, this.mss, timeout)
+        val reduced = this.cubic == null || this.linked > 0.0 ? flight / 2 : flight * 7 / 10
+        this.threshold = reduced > 2 * this.mss ? reduced : 2 * this.mss
+        this.fractional = 0.0
+        this.credit = 0
+    }
+    fun congestion(flight: uint64) {
+        if (this.recovering) return
+        this.reduce(flight)
+        this.window = this.threshold
+    }
+    fun timeout(flight: uint64, next: uint64, repeated: bool) {
+        this.prr.finish()
+        if (!repeated) this.reduce(flight, true)
+        this.window = this.mss
+        this.duplicates = 0
+        this.recover = next
+        this.recovering = false
+    }
+    fun undo_timeout(flight: uint64, bytes: uint64, previous: uint64) {
+        this.threshold = previous
+        this.window = flight + (bytes < this.initial ? bytes : this.initial)
+        this.duplicates = 0
+        this.recover = 0
+        this.recovering = false
+        this.prr.finish()
+        this.credit = 0
+        this.fractional = 0.0
+        if (val cubic = this.cubic) cubic.reset()
+    }
+    // An isolated failed PLPMTUD probe consumes the duplicate ACKs,
+    // without carrying them over as evidence against the next segment.
+    fun repair_probe() { this.duplicates = 0 }
+    fun restart() {
+        if (this.window > this.initial) {
+            this.window = this.initial
+            if (val cubic = this.cubic) cubic.reset()
+        }
+        this.credit = 0
+    }
+    // Return true only when the oldest unacknowledged segment needs repair.
+    fun duplicate(acked: uint64, next: uint64, limited: uint64, lost: bool = false): bool {
+        this.duplicates += 1
+        if (this.recovering) {
+            if (!this.prr.active) this.window += this.mss
+            return false
+        }
+        if ((!lost && this.duplicates != 3) || acked < this.recover) return false
+        this.reduce(next - acked - limited)
+        this.window = this.threshold + 3 * this.mss
+        this.recover = next
+        this.recovering = true
+        return true
+    }
+    fun advance(bytes: uint64, acked: uint64, next: uint64 = 0, now: int64 = 0, rtt: int64 = 0, sample: int64 = 0): bool {
+        this.duplicates = 0
+        if (this.recovering) {
+            if (acked < this.recover) {
+                this.window = this.window > bytes ? this.window - bytes : 0 as uint64
+                if (bytes >= this.mss) this.window += this.mss
+                return true
+            }
+            this.recovering = false
+            this.prr.finish()
+            this.window = this.threshold
+        } else if (this.window < this.threshold) {
+            var increment = bytes < this.mss ? bytes : this.mss
+            // RFC 3742. With Quick-Start, limit growth beyond 100 MSS.
+            if (this.limited_start && this.window > 100 * this.mss) {
+                val limit = this.mss / (this.window / (50 * this.mss))
+                if (increment > limit) increment = limit
+            }
+            if (this.startup != null && !this.startup!!.done) {
+                this.window += this.startup!!.increment(increment, acked, next, sample)
+                if (this.startup!!.done) this.threshold = this.window
+            } else this.window += increment
+        } else if (this.linked > 0.0) {
+            val bound = 1.0 / this.window as double
+            this.fractional += bytes as double * this.mss as double * (this.linked < bound ? this.linked : bound)
+            val delta = this.fractional as uint64
+            this.fractional -= delta as double
+            this.window += delta
+        } else if (val cubic = this.cubic) {
+            this.window = cubic.grow(this.window, this.mss, bytes, now, rtt)
+        } else {
+            this.credit += bytes
+            if (this.credit >= this.window) {
+                this.credit -= this.window
+                this.window += this.mss
+            }
+        }
+        return false
+    }
+}
+#endif

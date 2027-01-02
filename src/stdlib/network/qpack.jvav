@@ -1,9 +1,21 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network
 
 import std.collections
 import std.memory
 import std.memory.buffer
+
+private val insert_count_mask: int = 0xFF
+private val negative_delta: int = 0x80
+private val delta_mask: int = 0x7F
+private val indexed_static: int = 0xC0
+private val indexed_dynamic: int = 0x80
+private val index_mask: int = 0x3F
+private val insert_with_reference: int = 0x80
+private val insert_with_static_reference: int = 0xC0
+private val section_ack: int = 0x80
+private val section_id_mask: int = 0x7F
+private val string_length_mask: int = 0x7F
 
 // RFC 9204 Appendix A. The QPACK static table is indexed from zero.
 private fun qpack_static(index: usize): http_field_pair {
@@ -190,7 +202,7 @@ class qpack_section(val block: byte[]) {
         if (this.required != usize.max_value) return
         val input = this.reader
         input.pos = 0
-        val encoded = input.integer(input.next(), 255)
+        val encoded = input.integer(input.next(), insert_count_mask)
         var required: usize = 0
         if (encoded != 0) {
             val entries = table.maximum / 32
@@ -205,9 +217,9 @@ class qpack_section(val block: byte[]) {
             if (required == 0 || required > 4611686018427387903) throw network_error.protocol_error
         }
         val sign = input.next()
-        val delta = input.integer(sign, 127)
-        if (sign >= 128 && delta >= required) throw network_error.protocol_error
-        this.base = sign >= 128 ? required - delta - 1 : required + delta
+        val delta = input.integer(sign, delta_mask)
+        if (sign >= negative_delta && delta >= required) throw network_error.protocol_error
+        this.base = sign >= negative_delta ? required - delta - 1 : required + delta
         this.start = input.pos
         this.required = required
     }
@@ -229,8 +241,8 @@ class qpack_section(val block: byte[]) {
         var used: usize = 0
         while (input.pos < this.block.size()) {
             val first = input.next()
-            if (first >= 192) fields.push_back(qpack_static(input.integer(first, 63)))
-            else if (first >= 128) fields.push_back(this.dynamic(table, input.integer(first, 63), false))
+            if (first >= indexed_static) fields.push_back(qpack_static(input.integer(first, index_mask)))
+            else if (first >= indexed_dynamic) fields.push_back(this.dynamic(table, input.integer(first, index_mask), false))
             else if (first >= 64) {
                 val index = input.integer(first, 15)
                 val ref = (first & 16) != 0 ? qpack_static(index) : this.dynamic(table, index, false)
@@ -256,9 +268,9 @@ class qpack_decoder(val maximum: usize) {
 
     private fun instruction(input: field_reader) {
         val first = input.next()
-        if (first >= 128) {
-            val index = input.integer(first, 63)
-            val ref = first >= 192 ? qpack_static(index) : this.table.relative(this.table.count, index).field
+        if (first >= insert_with_reference) {
+            val index = input.integer(first, index_mask)
+            val ref = first >= insert_with_static_reference ? qpack_static(index) : this.table.relative(this.table.count, index).field
             discard this.table.insert(http_field_pair(ref.name_bytes, input.text()))
         } else if (first >= 64) {
             val name = input.literal(first, 31)
@@ -328,19 +340,19 @@ class qpack_encoder(val maximum: usize, val blocked: usize) {
             if (this.outstanding[i].stream != value) { i += 1; continue }
             val section = this.outstanding.remove_at(i)
             section.release()
-            if (first >= 128) {
+            if (first >= section_ack) {
                 if (section.required > this.received) this.received = section.required
                 return
             }
         }
-        if (first >= 128) throw network_error.protocol_error
+        if (first >= section_ack) throw network_error.protocol_error
     }
 
     fun receive(input: field_reader) {
         while (input.pos < input.data.size()) {
             val start = input.pos
             val first = input.next()
-            try { this.feedback(first, input.integer(first, first >= 128 ? 127 : 63)) }
+            try { this.feedback(first, input.integer(first, first >= section_ack ? section_id_mask : 63)) }
             catch (network_error.unexpected_eof) {
                 input.pos = start
                 return
@@ -380,13 +392,13 @@ class qpack_encoder(val maximum: usize, val blocked: usize) {
         }
         if (!this.table.fits(field.cost, this.received)) return null
         instructions.literal(64, 31, field.name_bytes)
-        instructions.literal(0, 127, field.value_bytes)
+        instructions.literal(0, string_length_mask, field.value_bytes)
         return this.table.insert(field)
     }
 
-    fun encode(id: usize, fields: vector<http_field_pair>, instruction_credit: usize = usize.max_value): qpack_encoded {
-        val instructions = field_writer()
-        val lines = field_writer()
+    fun encode(id: usize, fields: vector<http_field_pair>, instruction_credit: usize = usize.max_value, section_size: usize = 0): qpack_encoded {
+        val instructions = field_writer(section_size)
+        val lines = field_writer(section_size)
         val base = this.table.count
         val refs = qpack_references(id)
         val allow = this.may_block(id)
@@ -395,22 +407,22 @@ class qpack_encoder(val maximum: usize, val blocked: usize) {
             if (entry != null && (allow || entry!!.index < this.received)) {
                 val item = entry!!
                 refs.add(item)
-                if (item.index < base) lines.integer(128, 63, base - item.index - 1)
+                if (item.index < base) lines.integer(indexed_dynamic, index_mask, base - item.index - 1)
                 else lines.integer(16, 15, item.index - base)
             } else {
                 lines.literal(field.sensitive ? 48 : 32, 7, field.name_bytes)
-                lines.literal(0, 127, field.value_bytes)
+                lines.literal(0, string_length_mask, field.value_bytes)
             }
         }
-        val output = field_writer()
+        val output = field_writer(section_size)
         if (refs.required == 0) {
             output.octet(0)
             output.octet(0)
         } else {
             this.outstanding.push_back(refs)
-            output.integer(0, 255, refs.required % (2 * (this.maximum / 32)) + 1)
-            if (base >= refs.required) output.integer(0, 127, base - refs.required)
-            else output.integer(128, 127, refs.required - base - 1)
+            output.integer(0, insert_count_mask, refs.required % (2 * (this.maximum / 32)) + 1)
+            if (base >= refs.required) output.integer(0, delta_mask, base - refs.required)
+            else output.integer(negative_delta, delta_mask, refs.required - base - 1)
         }
         if (!output.data.append(lines.data.bytes().bytes)) throw network_error.limit_exceeded
         return qpack_encoded(instructions.data.bytes(), output.data.bytes())
@@ -418,3 +430,4 @@ class qpack_encoder(val maximum: usize, val blocked: usize) {
 }
 
 fun qpack_encode(fields: vector<http_field_pair>): byte[] = qpack_encoder(0, 0).encode(0, fields).block
+#endif

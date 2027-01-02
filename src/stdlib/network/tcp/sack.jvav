@@ -1,0 +1,163 @@
+#if target.desktop
+namespace std.network.stack.detail
+
+import std.network.wire
+import std.memory
+import std.memory.buffer
+import std.collections
+
+// Half-open byte offsets relative to the first data octet. A SACK never
+// releases retransmission storage. Only a cumulative ACK can do that.
+class tcp_range(val start: uint64, val end: uint64)
+class tcp_ranges {
+    val blocks = vector<tcp_range>()
+    fun add(start: uint64, end: uint64): bool {
+        var left = start
+        var right = end
+        var i: usize = 0
+        while (i < this.blocks.size() && this.blocks[i].end < left) i += 1
+        while (i < this.blocks.size() && this.blocks[i].start <= right) {
+            val block = this.blocks[i]
+            if (block.start <= left && block.end >= right) return false
+            if (block.start < left) left = block.start
+            if (block.end > right) right = block.end
+            discard this.blocks.remove_at(i)
+        }
+        this.blocks.insert(i, tcp_range(left, right))
+        return true
+    }
+    fun size(): uint64 {
+        var bytes: uint64 = 0
+        for (block in this.blocks) bytes += block.end - block.start
+        return bytes
+    }
+    fun forget(through: uint64) {
+        while (!this.blocks.empty() && this.blocks[0].end <= through) discard this.blocks.remove_at(0)
+        if (!this.blocks.empty() && this.blocks[0].start < through) {
+            val next = this.blocks.remove_at(0)
+            this.blocks.insert(0, tcp_range(through, next.end))
+        }
+    }
+    fun gap(start: uint64, end: uint64): tcp_range? {
+        var left = start
+        for (item in this.blocks) {
+            if (item.end <= left) continue
+            if (item.start >= end) break
+            if (item.start > left) return tcp_range(left, item.start)
+            if (item.end >= end) return null
+            left = item.end
+        }
+        return left < end ? tcp_range(left, end) : null
+    }
+}
+
+// RFC 2018 and RFC 2883. Put the duplicate first, followed by the block
+// containing the newest segment, then repeat as many other blocks as fit.
+class tcp_sack_report {
+    private mut var duplicate: tcp_range? = null
+    private mut var newest: uint64 = 0
+    fun observe(start: int64, size: usize, received: uint64, reordered: vector<received_range>) {
+        if (size == 0 || start < -(received as int64)) return
+        val left = (received as int64 + start) as uint64
+        val right = left + size as uint64
+        this.newest = left
+        if (left < received) this.duplicate = tcp_range(left, right < received ? right : received)
+        else {
+            for (item in reordered) {
+                if (item.start > left) break
+                if (item.end > left) {
+                    this.duplicate = tcp_range(left, item.end < right ? item.end : right)
+                    break
+                }
+            }
+        }
+    }
+    fun append(options: tcp_option_list, first: uint64, reordered: vector<received_range>) {
+        val duplicate = this.duplicate
+        this.duplicate = null
+        if (options.remaining < 10 || (duplicate == null && reordered.empty())) return
+        val limit = (options.remaining - 2) / 8
+        val ranges = tcp_ranges()
+        for (item in reordered) discard ranges.add(item.start, item.end)
+        val result = vector<tcp_range>()
+        if (duplicate != null) result.push_back(duplicate!!)
+        var latest: tcp_range? = null
+        for (block in ranges.blocks) {
+            if (block.start <= this.newest && this.newest < block.end) {
+                latest = block
+                if (result.size() < limit) result.push_back(block)
+                break
+            }
+        }
+        var i = ranges.blocks.size()
+        while (i != 0 && result.size() < limit) {
+            i -= 1
+            val block = ranges.blocks[i]
+            if (block != latest) result.push_back(block)
+        }
+        if (result.empty()) return
+        val data = byte[](result.size() * 8)
+        var w = wire_writer(data.writable, 0, true)
+        for (block in result) {
+            w.u32((first + block.start) as uint32 as usize)
+            w.u32((first + block.end) as uint32 as usize)
+        }
+        discard options.add(5, data)
+    }
+}
+
+class tcp_scoreboard {
+    val delivered = tcp_ranges()
+    mut var reports: uint64 = 0
+    mut var duplicates: uint64 = 0
+    mut var duplicate_end: uint64? = null
+    mut var highest: uint64 = 0
+    mut var repaired: uint64 = 0
+    fun clear() {
+        this.delivered.blocks.clear()
+        this.highest = 0
+        this.repaired = 0
+    }
+    fun update(data: byte[], first: uint64, ack: uint64, next: uint64): bool {
+        var r = wire_reader(data.bytes, 0, data.size(), true)
+        var changed = false
+        var leftmost: tcp_range? = null
+        while (r.remaining() >= 8) {
+            val left = tcp_offset(r.u32() as uint32, first + ack)
+            val right = tcp_offset(r.u32() as uint32, first + ack)
+            if (left >= right || left < -(ack as int64) || right > (next - ack) as int64) continue
+            if (right <= 0) {
+                if (r.pos == 8) {
+                    this.duplicates += 1
+                    this.duplicate_end = (ack as int64 + right) as uint64
+                }
+                continue
+            }
+            if (left <= 0) continue
+            val start = ack + left as uint64
+            val end = ack + right as uint64
+            if (r.pos == 8) leftmost = tcp_range(start, end)
+            if (r.pos == 16 && leftmost != null && start <= leftmost!!.start && end >= leftmost!!.end) {
+                this.duplicates += 1
+                this.duplicate_end = leftmost!!.end
+            }
+            this.reports += 1
+            if (end > this.highest) this.highest = end
+            if (this.delivered.add(start,end)) changed = true
+        }
+        return changed
+    }
+    // RFC 6675 IsLost, for DupThresh = 3.
+    fun lost(start: uint64, mss: uint64): bool {
+        var count = 0
+        var bytes: uint64 = 0
+        for (block in this.delivered.blocks) {
+            if (block.start <= start) continue
+            count += 1
+            bytes += block.end - block.start
+            if (count == 3 || bytes > 2 * mss) return true
+        }
+        return false
+    }
+}
+#endif

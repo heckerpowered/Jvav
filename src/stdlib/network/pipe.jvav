@@ -1,9 +1,9 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network
 
 import std.memory
 import std.network.tcp
-import std.network.pipes.detail
+import std.detail.os.network.pipes
 
 /** An anonymous, blocking byte stream. Each end closes with its last reference.
  * Creation throws network_error.socket_open_failed if either end cannot be set up. */
@@ -79,3 +79,4 @@ class paired_socket {
     fun is_open(): bool = this.port.is_open()
     nodiscard fun close(): int = this.port.close()
 }
+#endif

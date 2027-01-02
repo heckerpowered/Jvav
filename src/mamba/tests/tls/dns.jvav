@@ -22,7 +22,7 @@ unsafe fun dns_run(dst: uint8*, cap: usize, msg: view uint8*, n: usize, host: vi
     }
 }
 
-unsafe fun dns_tcp_run(port: int, dst: uint8*, cap: usize, msg: view uint8*, n: usize, address: view uint8*, size: usize): int {
+unsafe noexcept fun dns_tcp_run(port: int, dst: uint8*, cap: usize, msg: view uint8*, n: usize, address: view uint8*, size: usize): int {
     var socket = tcp_socket(~(0 as uintptr), -1)
     if (address == null) socket = tcp_connect("127.0.0.1", port)
     else {
@@ -30,8 +30,9 @@ unsafe fun dns_tcp_run(port: int, dst: uint8*, cap: usize, msg: view uint8*, n: 
     }
     if (socket.error != 0) return -1
     unsafe {
-        val answer = dns_exchange_tcp(socket, span<uint8>(dst, cap), span<view uint8>(msg, n))
+        val response = try? dns_exchange_tcp(socket, span<uint8>(dst, cap), span<view uint8>(msg, n))
         discard socket.close()
+        val answer = response ?: return -8
         if (answer.status == dns_status.success) return answer.length as int
     }
     return -2
@@ -45,11 +46,13 @@ unsafe fun dns_random_run(dst: uint8*, cap: usize, host: view uint8*, n: usize):
     }
 }
 
-unsafe fun dns_udp_run(port: int, dst: uint8*, cap: usize, msg: view uint8*, n: usize, timeout_ms: int, ipv6: int): int {
+// ctypes supplies only the declared C arguments. Keep failures from a
+// custom network stack inside this boundary even for a system resolver.
+unsafe noexcept fun dns_udp_run(port: int, dst: uint8*, cap: usize, msg: view uint8*, n: usize, timeout_ms: int, ipv6: int): int {
     var address: string_view = "127.0.0.1"
     if (ipv6 != 0) address = "::1"
     unsafe {
-        val reply = dns_exchange_udp(address, port, span<uint8>(dst, cap), span<view uint8>(msg, n), timeout_ms)
+        val reply = (try? dns_exchange_udp(address, port, span<uint8>(dst, cap), span<view uint8>(msg, n), timeout_ms)) ?: return -8
         if (reply.status == dns_status.success) return reply.length as int
         if (reply.status == dns_status.unmatched) return -2
         if (reply.status == dns_status.truncated) return -3

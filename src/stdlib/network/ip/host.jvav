@@ -1,0 +1,418 @@
+#if target.desktop
+namespace std.network.stack.detail
+
+import std.network
+import std.network.raw
+import std.runtime
+import std.network.wire
+import std.network.channels.detail
+import std.network.udp
+import std.network.tcp
+import std.network.tcp.device
+import std.collections
+import std.concurrency.thread
+import std.memory
+import std.memory.buffer
+import std.time
+import std.detail.os.time.clock
+
+private val first_prefix_bit: int = 0x80
+
+class stack_name(val name: string, mut var value: ip_address)
+class incoming_packet(val endpoint: ip_endpoint, val local: ip_endpoint, val data: byte[], val ecn: int)
+class ip_domain {
+    val routes = ip_routes()
+    val names = vector<stack_name>()
+    val bindings = vector<port_binding>()
+}
+
+fun unspecified(address: ip_address): bool = same_ip(address, address.is_ipv6() ? ipv6.any() : ipv4.any())
+
+class port_binding(val endpoint: ip_endpoint, val stream: bool, val via: ip_medium?) {
+    mut var backlog: tcp_backlog? = null
+    val packets = deque<incoming_packet>()
+    mut var peer: ip_endpoint? = null
+    mut var closed = false
+}
+
+class protocol_binding(val number: byte) {
+    val packets = deque<ip_datagram>()
+    mut var closed = false
+}
+
+class ip_node(val domain: ip_domain, val limits: ip_limits, val tcp: tcp_engine, val medium: ip_medium, val delayed: bool) {
+    val capacity = this.limits.capacity
+    mut var closed = false
+    val addresses = vector<ip_address>()
+    private val fragments = fragment_table()
+    val ids = datagram_ids()
+    private mut var next_port = 49152
+    fun owns(address: ip_address): bool {
+        for (item in this.addresses) if (same_ip(item, address)) return true
+        return false
+    }
+    fun remove(address: ip_address): bool {
+        for (var i: usize = 0; i < this.addresses.size(); i += 1) {
+            if (!same_ip(this.addresses[i], address)) continue
+            this.medium.unregister(address)
+            this.tcp.detach(address)
+            discard this.addresses.remove_at(i)
+            var j = this.domain.bindings.size()
+            while (j > 0) {
+                j -= 1
+                val item = this.domain.bindings[j]
+                if (same_ip(item.endpoint.address, address)) this.release(item)
+            }
+            return true
+        }
+        return false
+    }
+    view fun primary(v6: bool): ip_address {
+        for (var i: usize = 0; i < this.addresses.size(); i += 1) {
+            val item = this.addresses[i]
+            if (item.is_ipv6() == v6) return clone_ip(item)
+        }
+        return ip_address(byte[](v6 ? 16 : 4))
+    }
+    // Prefer an exact local destination, then the longest common prefix.
+    // Insertion order resolves equal scores on the same interface.
+    fun select_source(destination: ip_address): ip_address? {
+        if (!ip_unicast(destination)) return null
+        var best: ip_address? = null
+        var longest = -1
+        for (item in this.addresses) {
+            if (item.is_ipv6() != destination.is_ipv6()) continue
+            var bits = 0
+            for (var i: usize = 0; i < item.packed.size(); i += 1) {
+                val diff = item.packed.bytes[i] ^ destination.packed.bytes[i]
+                if (diff != 0) {
+                    var mask = first_prefix_bit
+                    while ((diff as int & mask) == 0) {
+                        mask >>= 1
+                        bits += 1
+                    }
+                    break
+                }
+                bits += 8
+            }
+            if (bits <= longest) continue
+            best = item
+            longest = bits
+        }
+        return best
+    }
+    fun lookup(port: int, address: ip_address, stream: bool): port_binding? {
+        for (item in this.domain.bindings) {
+            if (item.via != null && item.via != this.medium) continue
+            if (item.stream != stream || item.endpoint.port != port || item.endpoint.address.is_ipv6() != address.is_ipv6()) continue
+            if (unspecified(item.endpoint.address) || same_ip(item.endpoint.address, address)) return item
+        }
+        return null
+    }
+    private val protocols = vector<protocol_binding>()
+    fun open_protocol(number: byte): protocol_binding {
+        for (item in this.protocols) if (item.number == number) throw network_error.listen_failed
+        val item = protocol_binding(number)
+        this.protocols.push_back(item)
+        return item
+    }
+    fun release_protocol(item: mut protocol_binding) {
+        if (item.closed) return
+        item.closed = true
+        item.packets.clear()
+        for (var i: usize = 0; i < this.protocols.size(); i += 1) {
+            if (this.protocols[i] != item) continue
+            discard this.protocols.remove_at(i)
+            return
+        }
+    }
+    // Both families reach the same protocol dispatcher after validation
+    // and reassembly. No transport can observe an individual fragment.
+    // A link may use the source of an accepted datagram for its reply.
+    fun receive(data: byte[]): ip_address? {
+        if (data.size() == 0) return null
+        val version = data.bytes[0] >> 4
+        if (version == 4) {
+            val packet = ipv4_packet.decode(data.bytes) ?: return null
+            if (!this.owns(packet.destination) || packet.payload.size() + packet.options.size() + 20 > this.limits.mtu) return null
+            val ip = this.fragments.accept(packet, this.capacity) ?: return null
+            if (ip.protocol == 1) {
+                val error = icmpv4_message.decode(ip.payload.bytes) ?: return null
+                report_icmp(this.tcp, false, error.message_type, error.code, error.body, monotonic_nanoseconds())
+                return null
+            }
+            val quick = ip.protocol == 6 ? qs_option.find(ip.options, 0, ip.options.size(), ip.ttl, false) : null
+            this.dispatch(ip.source, ip.destination, ip.protocol, ip.payload, ip.traffic_class, quick)
+            return ip.source
+        }
+        if (version != 6) return null
+        val packet = ipv6_packet.decode(data.bytes) ?: return null
+        if (!this.owns(packet.destination) || packet.payload.size() + 40 > this.limits.mtu) return null
+        val ip = this.fragments.accept(packet, this.capacity) ?: return null
+        if (ip.next_header == 58) {
+            val error = icmpv6_message.decode(ip.payload.bytes, ip.source, ip.destination) ?: return null
+            report_icmp(this.tcp, true, error.message_type, error.code, error.body, monotonic_nanoseconds())
+            return null
+        }
+        if (ip.next_header == 0) {
+            val bytes = ip.payload
+            if (bytes.size() < 8 || bytes.bytes[0] != 6) return null
+            val end = (bytes.bytes[1] as usize + 1) * 8
+            if (end > bytes.size()) return null
+            val quick = qs_option.find(bytes, 2, end, ip.hop_limit, true)
+            this.dispatch(ip.source, ip.destination, 6, copy_of(bytes.bytes.subspan(end, bytes.size() - end)), ip.traffic_class, quick)
+            return ip.source
+        }
+        this.dispatch(ip.source, ip.destination, ip.next_header, ip.payload, ip.traffic_class, null)
+        return ip.source
+    }
+    private fun dispatch(source: ip_address, destination: ip_address, protocol: byte, bytes: byte[], traffic: byte, quick: qs_option?) {
+        if (protocol == 6) {
+            this.receive_tcp(source, destination, bytes, traffic, quick)
+            return
+        }
+        if (protocol == 17) {
+            this.receive_udp(source, destination, bytes, traffic, this.capacity)
+            return
+        }
+        for (item in this.protocols) {
+            if (item.number != protocol) continue
+            if (item.packets.size() < this.capacity) item.packets.push_back(ip_datagram(source, bytes))
+            return
+        }
+    }
+    private fun receive_tcp(source: ip_address, destination: ip_address, bytes: byte[], traffic: byte, quick: qs_option? = null) {
+        if (!ip_unicast(source) || !ip_unicast(destination)) return
+        val segment = tcp_segment.decode(bytes.bytes, source, destination) ?: return
+        val local = ip_endpoint(destination, segment.destination_port as int)
+        val remote = ip_endpoint(source, segment.source_port as int)
+        val binding = this.lookup(local.port, destination, true)
+        this.tcp.receive(local, remote, segment, binding?.backlog, monotonic_nanoseconds(), traffic, quick, batch: true, via: this.limits)
+    }
+    private fun receive_udp(source: ip_address, destination: ip_address, data: byte[], traffic: byte, capacity: usize) {
+        if (!udp_header.valid(data.bytes, source, destination)) return
+        val header = udp_header.decode(data.bytes) ?: return
+        val target = this.lookup(header.destination_port as int, destination, false) ?: return
+        if (val peer = target.peer) {
+            if (header.source_port as int != peer.port || !same_ip(source, peer.address)) return
+        }
+        if (target.packets.size() >= capacity) return
+        val origin = ip_endpoint(source, header.source_port as int)
+        target.packets.push_back(incoming_packet(origin, ip_endpoint(destination, target.endpoint.port), copy_of(data.bytes.subspan(8, data.size() - 8)), traffic as int & 3))
+    }
+    private fun available(port: int, address: ip_address, stream: bool, remote: ip_endpoint?, via: ip_medium?): bool {
+        val any = unspecified(address)
+        for (item in this.domain.bindings) {
+            if (item.stream != stream || item.endpoint.port != port || item.endpoint.address.is_ipv6() != address.is_ipv6()) continue
+            if (via != null && item.via != null && via != item.via) continue
+            if (any || unspecified(item.endpoint.address) || same_ip(item.endpoint.address, address)) return false
+        }
+        return !stream || !this.tcp.bound(port, address.is_ipv6(), remote, any ? null : address)
+    }
+    fun allocate(port: int, address: ip_address, stream: bool, remote: ip_endpoint?, via: ip_medium?): ip_endpoint {
+        if (port < 0 || port > 65535) throw network_error.invalid_port
+        var selected = port
+        if (selected == 0) {
+            for (var n = 0; n < 16384; n += 1) {
+                val candidate = this.next_port
+                this.next_port = candidate == 65535 ? 49152 : candidate + 1
+                if (this.available(candidate, address, stream, remote, via)) {
+                    selected = candidate
+                    break
+                }
+            }
+        }
+        if (selected == 0 || !this.available(selected, address, stream, remote, via)) throw network_error.listen_failed
+        return ip_endpoint(clone_ip(address), selected)
+    }
+    fun reserve(port: int, address: ip_address, stream: bool, via: ip_medium?): port_binding {
+        val entry = port_binding(this.allocate(port, address, stream, null, via), stream, via)
+        this.domain.bindings.push_back(entry)
+        return entry
+    }
+    fun release(item: port_binding) {
+        if (item.closed) return
+        item.closed = true
+        for (var i: usize = 0; i < this.domain.bindings.size(); i += 1) {
+            if (this.domain.bindings[i] != item) continue
+            discard this.domain.bindings.remove_at(i)
+            break
+        }
+        if (val queue = item.backlog) queue.close()
+    }
+}
+
+// Only the host retains the public handles. The runtime owns nodes and
+// their device state but never the host or handles that own the runtime.
+class host_interface(val node: ip_node, val ethernet: virtual_ethernet?, val packets: ip_link?)
+class ip_host(val lan: ip_runtime, val tcp: tcp_engine) {
+    val domain = ip_domain()
+    private val interfaces = vector<host_interface>()
+    fun active(): bool {
+        for (item in this.interfaces) if (!item.node.closed) return true
+        return false
+    }
+    fun owns(address: ip_address): bool {
+        for (item in this.interfaces) if (!item.node.closed && item.node.owns(address)) return true
+        return false
+    }
+    fun local(address: ip_address): ip_node {
+        for (item in this.interfaces) if (!item.node.closed && item.node.owns(address)) return item.node
+        throw network_error.invalid_host
+    }
+    fun select(address: ip_address): ip_node? {
+        var best: ip_node? = null
+        var length = -3
+        for (item in this.interfaces) {
+            val node = item.node
+            if (node.closed || node.select_source(address) == null) continue
+            val route = this.domain.routes.lookup(node.medium, address)
+            val candidate = route == null ? (node.medium.known(address) ? -1 : -2) : route!!.length
+            if (candidate <= length) continue
+            best = node
+            length = candidate
+        }
+        return best
+    }
+    fun path(address: ip_address): ip_node {
+        if (!ip_unicast(address) || address.scope_id != 0) throw network_error.invalid_host
+        return this.select(address) ?: throw network_error.connect_failed
+    }
+    fun add(node: mut ip_node, address: ip_address) {
+        if (node.closed) throw network_error.closed
+        if (!ip_unicast(address) || address.scope_id != 0) throw network_error.invalid_host
+        if (this.owns(address)) throw network_error.listen_failed
+        val saved = clone_ip(address)
+        node.medium.register(saved)
+        node.addresses.push_back(saved)
+    }
+    fun attach(item: mut host_interface, v4: ip_address, v6: ip_address) {
+        val guard = link_scope(ref this.lan.gate)
+        val node = item.node
+        if (this.lan.bound(node.medium) != null) throw network_error.listen_failed
+        node.medium.bind(node)
+        try {
+            if (!unspecified(v4)) this.add(node, v4)
+            if (!unspecified(v6)) this.add(node, v6)
+        } catch (error: network_error) {
+            node.medium.unbind(node)
+            throw error
+        }
+        this.interfaces.push_back(item)
+        this.lan.nodes.push_back(node)
+    }
+    ~ip_host() { try { this.detach() } catch { fastfail() } }
+    private fun detach() {
+        val guard = link_scope(ref this.lan.gate)
+        for (item in this.interfaces) this.lan.detach(item.node)
+        this.lan.gate.wake(true)
+    }
+}
+
+class attachment(val host: ip_host, val node: ip_node, val pinned: bool = false) {
+    val lan = this.host.lan
+    fun select(destination: ip_address, source: ip_address? = null): ip_node {
+        if (this.pinned) return this.node
+        if (source != null && !unspecified(source!!)) return this.host.local(source!!)
+        return this.host.path(destination)
+    }
+    fun inactive(item: port_binding): bool = item.closed || (item.via == null ? !this.host.active() : this.lan.bound(item.via!!) == null)
+    fun bind(address: ip_address, port: int, stream: bool, fast_open: bool = false, fresh: bool = false): port_binding {
+        val issuer = fast_open ? tcp_cookie_issuer() : null
+        val guard = link_scope(ref this.lan.gate)
+        val any = unspecified(address)
+        val local = any || this.pinned ? this.node : this.host.local(address)
+        if (local.closed && (this.pinned || !any || !this.host.active())) throw network_error.closed
+        if (!any && !local.owns(address)) throw network_error.listen_failed
+        val via = this.pinned || !any ? local.medium : null
+        val entry = local.reserve(port, address, stream, via)
+        if (stream) entry.backlog = tcp_backlog(issuer, fresh)
+        return entry
+    }
+    fun release(item: port_binding): int {
+        val guard = link_scope(ref this.lan.gate)
+        this.node.release(item)
+        if (item.stream) this.lan.flush_tcp(this.node)
+        this.lan.gate.wake(true)
+        return 0
+    }
+}
+
+class memory_udp(val owner: attachment, val binding: port_binding) : datagram_channel() {
+    override view fun local(): ip_endpoint = snapshot(this.binding.endpoint)
+    override fun active(): bool {
+        try {
+            val guard = link_scope(ref this.owner.lan.gate)
+            return !this.owner.inactive(this.binding)
+        } catch { return false }
+    }
+    override fun close(): int = this.owner.release(this.binding)
+    override fun readable(timeout_ms: int): bool {
+        val until = instant.now() + milliseconds(timeout_ms as int64)
+        while (true) {
+            {
+                val guard = link_scope(ref this.owner.lan.gate)
+                this.owner.lan.service_tcp()
+                if (this.owner.inactive(this.binding)) return false
+                if (!this.binding.packets.empty()) return true
+            }
+            if (timeout_ms == 0 || until.expired()) return false
+            thread.current.sleep(milliseconds(1))
+        }
+    }
+    private mut var no_fragments = false
+    override fun prevent_fragmentation(): bool {
+        val guard = link_scope(ref this.owner.lan.gate)
+        this.no_fragments = true
+        return !this.owner.inactive(this.binding)
+    }
+    override fun connect(peer: ip_endpoint) {
+        val guard = link_scope(ref this.owner.lan.gate)
+        if (this.owner.inactive(this.binding)) throw network_error.closed
+        if (peer.port == 0 || peer.address.is_ipv6() != this.binding.endpoint.address.is_ipv6() || !ip_unicast(peer.address) || peer.address.scope_id != 0) throw network_error.connect_failed
+        this.binding.peer = snapshot(peer)
+    }
+    override fun send(destination: ip_endpoint?, data: span<view byte>, ect: bool): int {
+        val source = this.binding.endpoint
+        val lan = this.owner.lan
+        val guard = link_scope(ref lan.gate)
+        lan.service_tcp()
+        val endpoint = destination ?: this.binding.peer ?: return -1
+        val v6 = source.address.is_ipv6()
+        if (endpoint.port == 0 || endpoint.address.is_ipv6() != v6) return -1
+        if (data.length > (v6 ? 65527 : 65507) as usize) return datagram_too_large
+        if (this.owner.inactive(this.binding)) return -1
+        val any = unspecified(source.address)
+        val local = this.binding.via == null ? this.owner.host.select(endpoint.address) : lan.bound(this.binding.via!!)
+        if (local == null) return -1
+        val path = lan.path(local!!, endpoint.address, any ? null : source.address) ?: return -1
+        val bytes = udp_header.datagram(ip_endpoint(path.source, source.port), endpoint, data)
+        val result = path.datagram(17, bytes, ect ? 2 as byte : 0 as byte, this.no_fragments)
+        if (result == ip_send_result.too_large) return datagram_too_large
+        if (result == ip_send_result.exhausted) return -1
+        lan.gate.wake(true)
+        return 0
+    }
+    override fun receive(dst: span<byte>): udp_datagram {
+        while (true) {
+            {
+                val guard = link_scope(ref this.owner.lan.gate)
+                this.owner.lan.service_tcp()
+                if (this.owner.inactive(this.binding)) return udp_datagram("", 0, 0, false, -1)
+                if (!this.binding.packets.empty()) return this.take_packet(dst)
+                if (!this.owner.lan.tcp_pending()) {
+                    guard.wait()
+                    continue
+                }
+            }
+            thread.current.sleep(milliseconds(1))
+        }
+    }
+    private fun take_packet(dst: span<byte>): udp_datagram {
+        val packet = this.binding.packets.pop_front()
+        val n = packet.data.size() < dst.length ? packet.data.size() : dst.length
+        for (var i: usize = 0; i < n; i += 1) dst[i] = packet.data.bytes[i]
+        return udp_datagram(packet.endpoint.address.to_string(), packet.endpoint.port, n, n < packet.data.size(), 0, packet.ecn, local_endpoint: snapshot(packet.local))
+    }
+}
+#endif

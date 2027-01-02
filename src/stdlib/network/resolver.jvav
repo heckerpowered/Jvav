@@ -1,13 +1,13 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network
 
-import std.network.interfaces.detail
+import std.detail.os.network.interfaces
 import std.concurrency.async
 import std.time
 import std.memory.buffer
 import std.io
 import std.text.encoding
-import std.network.host
+import std.detail.os.network.host
 import std.network.dns
 import std.network.hostname
 import std.network.tcp
@@ -37,8 +37,16 @@ class ip_addresses(val storage: byte[], val count: usize, private val scopes: by
     }
 }
 
+/** IN resource record types for packet queries. Use type_code for the IANA
+ * number. Unrecognized codes remain available as raw packet records. */
 enum dns_record {
-    a, aaaa, cname, mx, txt, srv, ptr, ns, soa, https, svcb, caa
+    a, aaaa, cname, mx, txt, srv, ptr, ns, soa, https, svcb, caa,
+    wks, hinfo, minfo, rp, afsdb, x25, isdn, rt, nsap, nsap_ptr, px, gpos,
+    loc, eid, nimloc, atma, naptr, kx, cert, dname, apl, ds, sshfp, ipseckey,
+    rrsig, nsec, dnskey, dhcid, nsec3, nsec3param, tlsa, smimea, hip, ninfo, rkey, talink,
+    cds, cdnskey, openpgpkey, csync, zonemd, dsync, hhit, brid, unece, iso, spf, uinfo,
+    uid, gid, unspec, nid, l32, l64, lp, eui48, eui64, uri, avc, doa,
+    amtrelay, resinfo, wallet, cla, ipn
 }
 
 /** Addresses in answer order and their minimum TTL in seconds. */
@@ -92,18 +100,18 @@ class dns {
 
     /** Sends a recursive IN question to a numeric resolver. UDP timeout is in milliseconds.
      * A truncated reply is retried over TCP. The result retains all sections in wire order. */
-    nodiscard static fun query(host: string_view, record: dns_record, server: string_view, port: int = 53, udp_timeout_ms: int = 3000): dns_packet {
+    nodiscard static fun query(host: string_view, record: dns_record, server: string_view, port: int = 53, udp_timeout_ms: int = 3000, stack: network_stack? = null): dns_packet {
         if (port < 1 || port > 65535) throw network_error.invalid_port
         discard ip_address.parse(server)
         val id = dns_packet.random_id()
         val request = dns_packet.query(host, record, id)
         val reply = byte[](65535)
-        val size = dns.exchange(server, port, request.bytes, reply.writable, udp_timeout_ms)
+        val size = dns.exchange(server, port, request.bytes, reply.writable, udp_timeout_ms, stack)
         return dns_packet.answer(reply.bytes.subspan(0, size), host, record, id)
     }
 
     /** Queries a numeric resolver directly for A or AAAA. Use query for other record types. */
-    nodiscard static fun lookup(host: string_view, server: string_view, record: dns_record = dns_record.a, port: int = 53, udp_timeout_ms: int = 3000): dns_answer {
+    nodiscard static fun lookup(host: string_view, server: string_view, record: dns_record = dns_record.a, port: int = 53, udp_timeout_ms: int = 3000, stack: network_stack? = null): dns_answer {
         if (port < 1 || port > 65535) throw network_error.invalid_port
         if (!dns_name_valid(host.as_bytes())) throw network_error.invalid_host
         discard ip_address.parse(server)
@@ -120,7 +128,7 @@ class dns {
         if (question.status != dns_status.success) throw network_error.dns_failed
         val request = query.bytes.subspan(0, question.length)
         val reply = byte[](65535)
-        val size = dns.exchange(server, port, request, reply.writable, udp_timeout_ms)
+        val size = dns.exchange(server, port, request, reply.writable, udp_timeout_ms, stack)
         val packed = byte[](size)
         val answer = dns_addresses(packed.writable, reply.bytes.subspan(0, size), name.bytes, question.id, kind)
         if (answer.status == dns_status.no_address || answer.rcode == 3) throw network_error.name_not_found
@@ -133,16 +141,18 @@ class dns {
         return dns_answer(ip_addresses(storage, answer.count), answer.ttl)
     }
 
-    friend(dns_udp_job) private static fun exchange(server: string_view, port: int, request: span<view byte>, reply: span<byte>, udp_timeout_ms: int): usize {
-        var result = dns_exchange_udp(server, port, reply, request, udp_timeout_ms)
+    friend(dns_udp_job) private static fun exchange(server: string_view, port: int, request: span<view byte>, reply: span<byte>, udp_timeout_ms: int, stack: network_stack?): usize {
+        var result = dns_exchange_udp(server, port, reply, request, udp_timeout_ms, stack)
         if (result.status == dns_status.truncated) {
-            val socket = tcp_connect(server, port)
-            if (socket.error != 0) throw network_error.connect_failed
+            val socket = stack == null || stack!!.is_system ? tcp_connect(server, port) : stack!!.tcp.connect(server, port)
+            if (socket.error != 0) throw __system_error(network_error.connect_failed, socket.is_native && socket.error > 0 ? socket.error as uintptr : 0)
             result = dns_exchange_tcp(socket, reply, request)
-            if (socket.close() != 0) throw network_error.close_failed
+            val closed = socket.close()
+            if (closed != 0) throw __system_error(network_error.close_failed, socket.is_native && closed > 0 ? closed as uintptr : 0)
         }
-        if (result.status == dns_status.timeout) throw network_error.dns_timeout
-        if (result.status != dns_status.success) throw network_error.dns_failed
+        val cause: uintptr = result.error > 0 && (stack == null || stack!!.is_system) ? result.error as uintptr : 0
+        if (result.status == dns_status.timeout) throw __system_error(network_error.dns_timeout, cause)
+        if (result.status != dns_status.success) throw __system_error(network_error.dns_failed, cause)
         return result.length
     }
 
@@ -166,9 +176,12 @@ nodiscard fun connect_tcp(host: string_view, port: int, local: ip_endpoint? = nu
     if (addresses.count > 1 && (local == null || local!!.port == 0) && (unsafe jvav_async_join_one(null)) != 0) {
         return dial_addresses(addresses, port, local, via, null).join()
     }
+    var cause: uintptr = 0
     for (var i: usize = 0; i < addresses.count; i += 1) {
         val socket = connect_candidate(addresses.at(i), port, local, via)
         if (socket.error == 0) return socket
+        if (socket.error > 0) cause = socket.error as uintptr
     }
-    throw network_error.connect_failed
+    throw __system_error(network_error.connect_failed, cause)
 }
+#endif

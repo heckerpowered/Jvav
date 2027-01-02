@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network.raw.fragments.detail
 
 import std.network
@@ -35,3 +35,4 @@ class fragment_slot(val source: ip_address, val destination: ip_address, val pro
         return this.received == this.end
     }
 }
+#endif

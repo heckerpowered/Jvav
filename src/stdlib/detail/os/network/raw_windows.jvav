@@ -1,0 +1,169 @@
+#if target.windows
+namespace std.detail.os.network.raw
+
+import std.memory
+import std.system.windows.errhandlingapi
+import std.memory.buffer
+import std.network
+import std.detail.os.network.interfaces
+import std.detail.os.network.sockets
+import std.system.windows.winsock2
+import std.system.windows.ws2ipdef
+import std.system.windows.sysinfoapi
+import std.system.windows.libloaderapi
+import std.system.windows.netioapi
+import std.system.windows.guiddef
+import std.system.windows.combaseapi
+
+// Keep the signed return bits separate from native system codes (see detail/message.jvav).
+private fun pcap_status(status: int): uintptr = status == 0 ? 0 : (0x4a56000400000000 as uint64 | (status as uint32) as uint64) as uintptr
+
+fun open_ip_socket(protocol: int, ipv6: bool, index: int, header: bool = false): uintptr {
+    var info: uint64[64] = {}
+    unsafe {
+        val startup = WSAStartup(0x0202, &info[0])
+        if (startup != 0) throw __system_error(network_error.socket_open_failed, startup as uintptr)
+        val fd = WSASocketW(ipv6 ? AF_INET6 : AF_INET, SOCK_RAW, protocol, null, 0, WSA_FLAG_NO_HANDLE_INHERIT)
+        var error = 0
+        if (fd == ~(0 as uintptr)) error = WSAGetLastError()
+        else {
+            if (index != 0) error = bind_interface(fd, ipv6, index, false)
+            if (error == 0) return fd
+            discard closesocket(fd)
+        }
+        discard WSACleanup()
+        if (error == 10013) throw __system_error(network_error.permission_denied, error as uintptr)
+        if (error == 10043) throw __system_error(network_error.protocol_not_supported, error as uintptr)
+        if (error > 0) throw __system_error(network_error.socket_open_failed, error as uintptr)
+        throw network_error.socket_open_failed
+    }
+}
+
+fun include_ip_header(fd: uintptr, ipv6: bool, data: byte[]) {
+    if (ipv6) set_integer(fd, ipv6_options, IPV6_HDRINCL, 1)
+    else set_integer(fd, ipv4_options, IP_HDRINCL, 1)
+}
+
+using pcap_open = extern "C" (view char*, int, int, int, char*) -> void*
+using pcap_link = extern "C" (void*) -> int
+using pcap_send = extern "C" (void*, view byte*, int) -> int
+using pcap_next = extern "C" (void*, void**, void**) -> int
+using pcap_close = extern "C" (void*) -> void
+
+private unsafe fun pcap_symbol<T>(module: uintptr, name: view char*): T {
+    constexpr { assert(sizeof(T) == sizeof(uintptr)) }
+    unsafe {
+        var address = GetProcAddress(module, name)
+        return *(&address as void* as T*)
+    }
+}
+
+// Resolve Npcap only when Ethernet is requested, never from the working directory.
+private fun load_npcap(): uintptr {
+    var path: char16[300] = {}
+    val suffix: string_view = "\\Npcap\\wpcap.dll"
+    unsafe {
+        val count = GetSystemDirectoryW(&path[0], 260)
+        if (count == 0) throw __system_error(network_error.driver_unavailable, GetLastError() as uintptr)
+        if (count >= 260) throw network_error.driver_unavailable
+        for (var i: usize = 0; i < suffix.size(); i += 1) path[count as usize + i] = suffix[i] as char16
+        val module = LoadLibraryExW(&path[0], 0, (LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32) as uint32)
+        if (module == 0) throw __system_error(network_error.driver_unavailable, GetLastError() as uintptr)
+        return module
+    }
+}
+
+private fun adapter_name(index: uint32, name: span<byte>) {
+    var luid: uint64 = 0
+    var guid: GUID[1] = {}
+    var text: uint16[39] = {}
+    unsafe {
+        val luid_status = ConvertInterfaceIndexToLuid(index, &luid as void*)
+        if (luid_status != 0) throw __system_error(network_error.interface_not_found, luid_status as uintptr)
+        val guid_status = ConvertInterfaceLuidToGuid(&luid as view void*, &guid[0])
+        if (guid_status != 0) throw __system_error(network_error.interface_not_found, guid_status as uintptr)
+        if (StringFromGUID2(&guid[0], &text[0], 39) != 39) throw network_error.interface_not_found
+    }
+    val prefix: string_view = "\\Device\\NPF_"
+    for (var i: usize = 0; i < prefix.size(); i += 1) name[i] = prefix[i] as byte
+    for (var i: usize = 0; i < 39; i += 1) name[prefix.size() + i] = text[i] as byte
+}
+
+class ethernet_device {
+    private mut var module: uintptr = 0
+    private mut var handle: void* = null
+    private mut var transmit: pcap_send = null
+    private mut var next: pcap_next = null
+    private mut var release: pcap_close = null
+
+    private ethernet_device() {}
+    ~ethernet_device() { discard this.close() }
+
+    static fun open(nic: network_interface, receiving: bool): ethernet_device {
+        var name: byte[64] = {}
+        adapter_name(nic.index, span<byte>(name))
+        val device = ethernet_device()
+        device.module = load_npcap()
+        unsafe {
+            val start = pcap_symbol<pcap_open>(device.module, c"pcap_open_live")
+            val link = pcap_symbol<pcap_link>(device.module, c"pcap_datalink")
+            device.transmit = pcap_symbol<pcap_send>(device.module, c"pcap_sendpacket")
+            device.release = pcap_symbol<pcap_close>(device.module, c"pcap_close")
+            if (start == null || link == null || device.transmit == null || device.release == null) throw network_error.driver_unavailable
+            if (receiving) {
+                device.next = pcap_symbol<pcap_next>(device.module, c"pcap_next_ex")
+                if (device.next == null) throw network_error.driver_unavailable
+            }
+            var error: byte[256] = {}
+            device.handle = start(&name[0] as view void* as view char*, receiving ? 65550 : 64, 0, 10, &error[0] as void* as char*)
+            if (device.handle == null) throw network_error.socket_open_failed
+            if (link(device.handle) != 1) throw network_error.protocol_not_supported
+        }
+        return device
+    }
+
+    fun is_open(): bool = this.handle != null
+
+    fun send(data: span<view byte>) {
+        if (!this.is_open() || data.length < 14) throw network_error.write_failed
+        if (data.length > 0x7fffffff) throw network_error.limit_exceeded
+        val transmit = this.transmit
+        val status = unsafe transmit(this.handle, data.data, data.length as int)
+        if (status != 0) throw __system_error(network_error.write_failed, pcap_status(status))
+    }
+
+    fun receive(): byte[] {
+        val next = this.next
+        if (!this.is_open() || next == null) throw network_error.closed
+        unsafe {
+            while (true) {
+                var header: void* = null
+                var data: void* = null
+                val status = next(this.handle, &header, &data)
+                if (status == 0) continue
+                if (status != 1) throw __system_error(network_error.read_failed, pcap_status(status))
+                if (header == null || data == null) throw network_error.read_failed
+                // pcap_pkthdr has two 32-bit timeval fields on Windows.
+                val fields = span<view uint32>(header as uint32*, 4)
+                if (fields[2] != fields[3] || fields[2] > 65550) continue
+                return copy_of(span<view byte>(data as byte*, fields[2] as usize))
+            }
+        }
+    }
+
+    fun close(): int {
+        unsafe {
+            if (this.handle != null) {
+                val release = this.release
+                release(this.handle)
+                this.handle = null
+            }
+            if (this.module != 0) {
+                if (FreeLibrary(this.module) == 0) return -1
+                this.module = 0
+            }
+        }
+        return 0
+    }
+}
+#endif

@@ -1,0 +1,91 @@
+import std.network
+import std.network.smtp
+import std.memory
+import std.text
+import std.network.protocols.detail
+import std.network.tcp
+import std.memory.buffer
+import std.text.encoding
+
+fun open_session(): protocol_stream = protocol_stream.connect("127.0.0.1", TEST_PORT, false, network.system)
+
+fun rejected(wanted: network_error): bool {
+    val session = open_session()
+    try { discard session.reply() }
+    catch (error: network_error) {
+        if (error != wanted || session.socket.is_open()) return false
+        try { discard session.read_byte() } catch (network_error.closed) { return true }
+    }
+    session.close()
+    return false
+}
+
+fun encoded(message: string_view, expected: string_view): bool {
+    val result = smtp_client.encode_data(message)
+    val out = result.bytes
+    val wanted = expected.as_bytes()
+    if (out.length != wanted.length) return false
+    for (var i: usize = 0; i < out.length; i += 1) {
+        if (out[i] != wanted[i]) return false
+    }
+    return true
+}
+
+fun invalid(message: string_view, expected: network_error): bool {
+    try { discard smtp_client.encode_data(message) }
+    catch (error: network_error) { return error == expected }
+    return false
+}
+
+fun check_data(): int {
+    if (!encoded("", ".\r\n") || !encoded(".", "..\r\n.\r\n")) return 1
+    if (!encoded("\n.\r\n..X\n\nZ", "\r\n..\r\n...X\r\n\r\nZ\r\n.\r\n")) return 2
+    if (!encoded("a\tb\r\n\r\n", "a\tb\r\n\r\n.\r\n")) return 3
+    val longest = "x".repeat(998)
+    if (!encoded(longest, longest + "\r\n.\r\n")) return 4
+    if (!encoded(longest + "\r\n", longest + "\r\n.\r\n")) return 5
+    if (!invalid(longest + "A", network_error.limit_exceeded)) return 6
+    if (!invalid(longest + "A\r", network_error.protocol_error)) return 7
+    if (!invalid(longest + "A\n\0", network_error.limit_exceeded)) return 8
+    for (var length: usize = 0; length <= 65; length += 1) {
+        val part = "x".repeat(length)
+        if (!invalid(part + "\0xxxxxxx", network_error.protocol_error)) return 9
+        if (!invalid(part + "éxxxxxxx", network_error.protocol_error)) return 10
+        if (!invalid(part + "\rxxxxxxx", network_error.protocol_error)) return 11
+        if (!encoded(part + "\n." + part, part + "\r\n.." + part + "\r\n.\r\n")) return 12
+    }
+    return 0
+}
+
+fun main(): int {
+    val failure = check_data()
+    if (failure != 0) return 20 + failure
+    val session = open_session()
+    val first = session.reply()
+    if (first.code != 220 || first.text != "220 ready") return 1
+    val response = session.reply()
+    if (response.code != 250 || response.text != "250 你好") return 2
+    if (session.reply().text != "250 ÿ") return 3
+    val long = session.reply()
+    if (long.code != 250 || long.text.size() != 4096 || long.text[4095] != 'x') return 4
+    if (session.read_exact(0).size() != 0 || session.read_byte() != 42) return 5
+    val body = session.read_exact(17003)
+    val data = body.bytes
+    if (data.length != 17003) return 6
+    for (var i: usize = 0; i < data.length; i += 1) {
+        if (data[i] != (i % 251) as byte) return 7
+    }
+    if (session.reply().text != "221") return 8
+    if (first.text != "220 ready" || response.text != "250 你好" || long.text[4095] != 'x') return 9
+    try { discard session.read_byte(); return 10 } catch (network_error.unexpected_eof) {}
+    if (session.socket.is_open()) return 11
+    if (!rejected(network_error.protocol_error)) return 12
+    if (!rejected(network_error.protocol_error)) return 13
+    if (!rejected(network_error.protocol_error)) return 14
+    if (!rejected(network_error.protocol_error)) return 15
+    if (!rejected(network_error.limit_exceeded)) return 16
+    if (!rejected(network_error.unexpected_eof)) return 17
+    if (!rejected(network_error.invalid_response)) return 18
+    if (!rejected(network_error.limit_exceeded)) return 19
+    return 0
+}

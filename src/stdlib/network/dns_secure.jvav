@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network
 
 import std.collections
@@ -35,7 +35,7 @@ struct dns_exchange_guard {
 
 // The shared cache key has a zero ID. Rewrite only an independent packet,
 // and restore the ID after exchange has verified the resolver's response.
-class dns_udp_job(val server: string, val port: int, val timeout_ms: int, val question: byte[]) {
+class dns_udp_job(val server: string, val port: int, val timeout_ms: int, val question: byte[], val stack: network_stack) {
     fun run(): dns_wire_reply {
         if (this.question.size() < 12) throw network_error.dns_failed
         val id = dns_packet.random_id()
@@ -43,7 +43,7 @@ class dns_udp_job(val server: string, val port: int, val timeout_ms: int, val qu
         request.writable[0] = (id >> 8) as byte
         request.writable[1] = id as byte
         val message = byte[](65535)
-        val length = dns.exchange(this.server, this.port, request.bytes, message.writable, this.timeout_ms)
+        val length = dns.exchange(this.server, this.port, request.bytes, message.writable, this.timeout_ms, this.stack)
         message.writable[0] = 0
         message.writable[1] = 0
         return dns_wire_reply(copy_of(message.bytes.subspan(0, length)), 0, uint32.max_value)
@@ -52,12 +52,12 @@ class dns_udp_job(val server: string, val port: int, val timeout_ms: int, val qu
 
 // RFC 7858. Read just one length-delimited message. The two length octets
 // and the body may occupy separate TLS records. A server need not send EOF.
-private async fun dns_tls_reply(server: string, port: int, options: tls_options, question: byte[]): awaitable<dns_wire_reply> {
+private async fun dns_tls_reply(server: string, port: int, options: tls_options, question: byte[], stack: network_stack): awaitable<dns_wire_reply> {
     val frame = byte[](question.size() + 2)
     frame.writable[0] = (question.size() >> 8) as byte
     frame.writable[1] = question.size() as byte
     frame.put(2, question.bytes)
-    val stream = await tls_client.connect_async(server, port, options)
+    val stream = await tls_client.connect_async(server, port, options, stack)
     await stream.write_async(frame)
     var block = await stream.read_async()
     if (block.size() == 0) throw network_error.unexpected_eof
@@ -96,7 +96,7 @@ private fun dns_http_max_age(response: http_response): uint32 {
     for (field in control.split(",")) {
         val directive = trim_view(field)
         var i: usize = 0
-        while (i < directive.size() && directive[i] != 61) i += 1
+        while (i < directive.size() && directive[i] != '=') i += 1
         val name = trim_view(directive.slice(0, i))
         if (http_equal(name, "no-store") || http_equal(name, "no-cache")) return 0
         if (!http_equal(name, "max-age")) continue
@@ -116,7 +116,7 @@ private async fun dns_https_reply(client: http_client, url: string, question: by
     response.ensure_success()
     val media = http_list_field(response.headers, "content-type")
     var end: usize = 0
-    while (end < media.size() && media[end] != 59) end += 1
+    while (end < media.size() && media[end] != ';') end += 1
     if (!http_equal(trim_view(media.slice(0, end)), "application/dns-message")) throw network_error.invalid_response
     val age = http_list_field(response.headers, "age")
     val seconds_old = age.empty() ? 0 as int64 : alternative_seconds(age)
@@ -130,6 +130,7 @@ private async fun dns_https_reply(client: http_client, url: string, question: by
 class dns_client {
     private val server: string
     private val port: int
+    private val stack: network_stack
     private val udp_timeout_ms: int
     private val tls: tls_options?
     private val http: http_client?
@@ -137,7 +138,8 @@ class dns_client {
     private val cache = vector<dns_cache_entry>()
     private val pending = vector<dns_exchange>()
 
-    private dns_client(server: string, port: int, udp_timeout_ms: int, tls: tls_options?, http: http_client?, capacity: usize) {
+    private dns_client(server: string, port: int, udp_timeout_ms: int, tls: tls_options?, http: http_client?, capacity: usize, stack: network_stack) {
+        this.stack = stack
         this.server = server
         this.port = port
         this.udp_timeout_ms = udp_timeout_ms
@@ -148,24 +150,24 @@ class dns_client {
 
     /** Query a numeric resolver in plaintext. Only truncated UDP replies retry over TCP.
      * udp_timeout_ms limits the UDP exchange in milliseconds. */
-    nodiscard static fun over_udp(server: string_view, port: int = 53, udp_timeout_ms: int = 3000, cache_capacity: usize = 0): dns_client {
+    nodiscard static fun over_udp(server: string_view, port: int = 53, udp_timeout_ms: int = 3000, cache_capacity: usize = 0, stack: network_stack = network.system): dns_client {
         if (port < 1 || port > 65535) throw network_error.invalid_port
         discard ip_address.parse(server)
-        return dns_client(string(server), port, udp_timeout_ms, null, null, cache_capacity)
+        return dns_client(string(server), port, udp_timeout_ms, null, null, cache_capacity, stack)
     }
 
     /** Authenticate the resolver by its hostname or IP address. Each exchange uses a fresh TLS stream. */
-    nodiscard static fun over_tls(server: string_view, port: int = 853, options: tls_options = tls_options.create(), cache_capacity: usize = 0): dns_client {
+    nodiscard static fun over_tls(server: string_view, port: int = 853, options: tls_options = tls_options.create(), cache_capacity: usize = 0, stack: network_stack = network.system): dns_client {
         if (port < 1 || port > 65535) throw network_error.invalid_port
         if (server.empty()) throw network_error.invalid_host
-        return dns_client(string(server), port, 0, connection_policy(options, true), null, cache_capacity)
+        return dns_client(string(server), port, 0, connection_policy(options, true), null, cache_capacity, stack)
     }
 
     /** POST DNS wire messages to an absolute HTTPS URL. No redirect or plaintext fallback. */
-    nodiscard static fun over_https(url: string_view, options: tls_options = tls_options.create(), cache_capacity: usize = 0): dns_client {
+    nodiscard static fun over_https(url: string_view, options: tls_options = tls_options.create(), cache_capacity: usize = 0, stack: network_stack = network.system): dns_client {
         discard https_url.parse(url)
-        val client = http_client(connection_policy(options, true), max_response_bytes: 65535)
-        return dns_client(string(url), 0, 0, null, client, cache_capacity)
+        val client = http_client(connection_policy(options, true), max_response_bytes: 65535, stack: stack)
+        return dns_client(string(url), 0, 0, null, client, cache_capacity, stack)
     }
 
     /** Drop completed answers. Outstanding requests continue and can populate the cache. */
@@ -189,8 +191,8 @@ class dns_client {
 
     private fun send(question: byte[]): awaitable<dns_wire_reply> {
         if (this.http != null) return dns_https_reply(this.http!!, this.server, question)
-        if (this.tls != null) return dns_tls_reply(this.server, this.port, this.tls!!, question)
-        return run_network_job(dns_udp_job(this.server, this.port, this.udp_timeout_ms, question))
+        if (this.tls != null) return dns_tls_reply(this.server, this.port, this.tls!!, question, this.stack)
+        return run_network_job(dns_udp_job(this.server, this.port, this.udp_timeout_ms, question, this.stack))
     }
 
     friend(resolve_dns) private fun start(question: byte[]): dns_exchange {
@@ -249,3 +251,4 @@ private async fun resolve_dns(client: dns_client, host: string, record: dns_reco
     if (client.capacity != 0) client.remember(question, reply, result.ttl_seconds)
     return result
 }
+#endif

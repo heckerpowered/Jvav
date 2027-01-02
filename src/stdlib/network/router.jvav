@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network
 
 import std.text.encoding
@@ -177,3 +177,4 @@ class http_router {
         return sleep(0)
     }
 }
+#endif

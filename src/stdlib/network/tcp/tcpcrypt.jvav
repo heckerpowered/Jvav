@@ -1,0 +1,187 @@
+#if target.desktop
+namespace std.network.stack.detail
+
+import std.network
+import std.network.wire
+import std.memory
+import std.memory.buffer
+import std.cryptography
+import std.cryptography.primitives
+import std.cryptography.primitives.random
+import std.cryptography.primitives.x25519
+import std.cryptography.primitives.hkdf
+import std.cryptography.primitives.aes_gcm
+import std.cryptography.primitives.chacha20_poly1305
+
+// RFC 8548 sections 3.3 and 4.3. The info field is exactly the one-byte
+// constant followed by the session nonce, with no length or string prefix.
+fun crypt_expand(key: secret_bytes, label: byte, size: usize, nonce: byte[]? = null): secret_bytes {
+    val info = byte[](1 + (nonce?.size() ?: 0 as usize))
+    info.writable[0] = label
+    if (val bytes = nonce) info.put(1, bytes.bytes)
+    val result = secret_bytes.create(size)
+    if (!hkdf_expand_sha256(result.writable, key.bytes, info.bytes)) throw network_error.handshake_failed
+    return result
+}
+
+private fun cipher_id(cipher: tcp_cipher): usize = cipher == tcp_cipher.aes_128_gcm ? 1 as usize : cipher == tcp_cipher.aes_256_gcm ? 2 as usize : 16 as usize
+private fun cipher_for(id: usize): tcp_cipher? {
+    if (id == 1) return tcp_cipher.aes_128_gcm
+    if (id == 2) return tcp_cipher.aes_256_gcm
+    if (id == 16) return tcp_cipher.chacha20_poly1305
+    return null
+}
+
+// A fresh ephemeral scalar is generated for each Init exchange. The exact
+// encodings, including any ignored trailing bytes, enter the transcript.
+class crypt_exchange(val eno: tcp_eno) {
+    private val scalar = secret_bytes.create(32)
+    private mut var first: byte[]? = null
+    mut var reply: byte[]? = null
+
+    private fun message(selected: tcp_cipher?): byte[] {
+        val init1 = selected == null
+        val result = byte[](init1 ? 79 as usize : 74 as usize)
+        var w = wire_writer(result.writable, 0, true)
+        w.u32(init1 ? 0x15101a0e as usize : 0x097105e0 as usize)
+        w.u32(result.size())
+        if (init1) {
+            val preferred = cipher_id(this.eno.policy.preferred)
+            w.u8(3)
+            w.u16(preferred)
+            if (preferred != 1) w.u16(1)
+            if (preferred != 2) w.u16(2)
+            if (preferred != 16) w.u16(16)
+        } else w.u16(cipher_id(selected!!))
+        if (!secure_random(result.writable.subspan(w.pos, 32)) || !secure_random(this.scalar.writable)) throw network_error.handshake_failed
+        x25519_public_key(result.writable.subspan(w.pos + 32, 32), this.scalar.bytes)
+        return result
+    }
+    fun initiate(): byte[] {
+        this.first = this.message(null)
+        return this.first!!
+    }
+    fun complete(received: byte[]): crypt_keys {
+        val responder = this.eno.role_b
+        var reader = wire_reader(received.bytes, 0, received.size(), true)
+        if (reader.u32() != (responder ? 0x15101a0e as usize : 0x097105e0 as usize) || reader.u32() != received.size()) throw network_error.handshake_failed
+        val count: usize = responder ? reader.u8() : 1 as usize
+        if (count == 0 || received.size() < reader.pos + count * 2 + 64) throw network_error.handshake_failed
+        var choice: tcp_cipher? = null
+        for (var i: usize = 0; i < count; i += 1) {
+            val offered = cipher_for(reader.u16())
+            if (offered != null && (choice == null || offered!! == this.eno.policy.preferred)) choice = offered
+        }
+        val cipher = choice ?: throw network_error.handshake_failed
+        if (responder) {
+            this.first = received
+            this.reply = this.message(cipher)
+        }
+        val init1 = this.first!!
+        val init2 = responder ? this.reply!! : received
+        val transcript = this.eno.transcript()
+        val total = transcript.size() + init1.size() + init2.size()
+        val ikm = secret_bytes.create(total + 32)
+        var w = wire_writer(ikm.writable, 0, true)
+        w.bytes(transcript.bytes)
+        w.bytes(init1.bytes)
+        w.bytes(init2.bytes)
+        if (!x25519_shared_secret(ikm.writable.subspan(total, 32), this.scalar.bytes, received.bytes.subspan(reader.pos + 32, 32))) throw network_error.handshake_failed
+        this.scalar.clear()
+        val secret = secret_bytes.create(32)
+        val nonce_at = 9 + init1.bytes[8] as usize * 2
+        hkdf_extract_sha256(secret.writable, init1.bytes.subspan(nonce_at, 32), ikm.bytes)
+        return crypt_keys(this.eno, secret, cipher, false)
+    }
+}
+
+class crypt_keys {
+    val session_id: byte[]
+    val cipher: tcp_cipher
+    val resumed: bool
+    val chain: crypt_chain?
+    val send: crypt_direction
+    val receive: crypt_direction
+    crypt_keys(eno: tcp_eno, secret: secret_bytes, cipher: tcp_cipher, resumed: bool) {
+        this.cipher = cipher
+        this.resumed = resumed
+        this.session_id = byte[](33)
+        this.session_id.writable[0] = resumed ? 0xa3 as byte : 0x23 as byte
+        val identifier = crypt_expand(secret, 2, 32, eno.nonce)
+        this.session_id.put(1, identifier.bytes)
+        val master = crypt_expand(secret, 3, 32, eno.nonce)
+        val role_b = resumed ? eno.ticket!!.role_b : eno.role_b
+        this.send = crypt_direction(master, cipher, role_b ? 5 as byte : 4 as byte)
+        this.receive = crypt_direction(master, cipher, role_b ? 4 as byte : 5 as byte)
+        this.chain = eno.resume ? (eno.ticket?.chain ?: crypt_chain()) : null
+        if (val lineage = this.chain) eno.cache.save(crypt_ticket(eno.service, role_b, cipher, crypt_expand(secret, 1, 32), lineage))
+        secret.clear()
+        eno.ticket = null
+    }
+}
+
+// Directions advance separately. Frames are sealed once, before TCP
+// segmentation. Retransmission and reinjection use the stored wire bytes.
+class crypt_direction {
+    private mut var master: secret_bytes
+    private mut var traffic: secret_bytes
+    private val cipher: tcp_cipher
+    private val label: byte
+    private val key_size: usize
+    private mut var offset: uint64 = 0
+    mut var generation: uint64 = 0
+    crypt_direction(master: secret_bytes, cipher: tcp_cipher, label: byte) {
+        this.master = master
+        this.cipher = cipher
+        this.label = label
+        this.key_size = cipher == tcp_cipher.aes_128_gcm ? 16 as usize : 32 as usize
+        this.traffic = crypt_expand(master, label, this.key_size + 12)
+    }
+    private fun rotate() {
+        if (this.generation == uint64.max_value) throw network_error.protocol_error
+        this.master = crypt_expand(this.master, 3, 32)
+        this.traffic = crypt_expand(this.master, this.label, this.key_size + 12)
+        this.generation += 1
+    }
+    private fun frame_nonce(size: usize): secret_bytes {
+        if (uint64.max_value - this.offset < size as uint64) throw network_error.protocol_error
+        val result = secret_bytes.copy_from(this.traffic.bytes.subspan(this.key_size, 12))
+        for (var i: usize = 0; i < 8; i += 1) result.writable[11 - i] ^= (this.offset >> (8 * i)) as byte
+        return result
+    }
+    fun seal(data: span<view byte>, urgent: bool, fin: bool, rotate: bool): byte[] {
+        val header: usize = urgent ? 3 : 1
+        if (data.length > 65519 - header || (urgent && data.length == 0)) throw network_error.protocol_error
+        val plain = secret_bytes.create(header + data.length)
+        var w = wire_writer(plain.writable, 0, true)
+        w.u8((fin ? 1 as usize : 0 as usize) | (urgent ? 2 as usize : 0 as usize))
+        if (urgent) w.u16(data.length - 1)
+        w.bytes(data)
+        val n = plain.size() + 16
+        val frame = byte[](3 + n)
+        frame.writable[0] = rotate ? 1 as byte : 0 as byte
+        frame.writable[1] = (n >> 8) as byte
+        frame.writable[2] = n as byte
+        if (rotate) this.rotate()
+        val nonce = this.frame_nonce(frame.size())
+        val aad = frame.bytes.subspan(0, 3)
+        val dst = frame.writable.subspan(3, n)
+        val ok = this.cipher == tcp_cipher.chacha20_poly1305 ? chacha20_poly1305_seal(dst, this.traffic.bytes.subspan(0, this.key_size), nonce.bytes, aad, plain.bytes) : aes_gcm_seal(dst, this.traffic.bytes.subspan(0, this.key_size), nonce.bytes, aad, plain.bytes)
+        if (!ok) throw network_error.protocol_error
+        this.offset += frame.size() as uint64
+        return frame
+    }
+    fun open(frame: byte[]): secret_bytes {
+        if (frame.size() < 20 || frame.size() != 3 + (frame.bytes[1] as usize << 8) + frame.bytes[2] as usize) throw network_error.protocol_error
+        if ((frame.bytes[0] & 1) != 0) this.rotate()
+        val nonce = this.frame_nonce(frame.size())
+        val aad = frame.bytes.subspan(0, 3)
+        val src = frame.bytes.subspan(3, frame.size() - 3)
+        val plain = secret_bytes.create(src.length - 16)
+        val ok = this.cipher == tcp_cipher.chacha20_poly1305 ? chacha20_poly1305_open(plain.writable, this.traffic.bytes.subspan(0, this.key_size), nonce.bytes, aad, src) : aes_gcm_open(plain.writable, this.traffic.bytes.subspan(0, this.key_size), nonce.bytes, aad, src)
+        if (!ok) throw network_error.protocol_error
+        this.offset += frame.size() as uint64
+        return plain
+    }
+}
+#endif

@@ -1,0 +1,66 @@
+#if target.desktop && target.posix
+namespace std.detail.os.network.raw
+
+import std.memory
+import std.network
+import std.detail.os.network.interfaces
+import std.network.tcp.device
+import std.system.posix
+import std.system.posix.sys.socket
+
+fun open_error(error: int): network_error {
+    if (error == 1 || error == 13) return network_error.permission_denied
+    return network_error.socket_open_failed
+}
+
+fun open_ip_socket(protocol: int, ipv6: bool, index: int, header: bool = false): uintptr {
+    val family = ipv6 ? AF_INET6 : AF_INET
+    unsafe {
+        val socket = create_ip_socket(family, protocol, header)
+        if (socket < 0) throw __system_error(open_error(-socket as int), (-socket) as uintptr)
+        val fd = socket as uintptr
+        if (index == 0) return fd
+        val status = bind_interface(fd, ipv6, index, false)
+        if (status == 0) return fd
+        discard __syscall3(close_number, fd, 0, 0)
+        if (status > 0) throw __system_error(open_error(status), status as uintptr)
+        throw open_error(status)
+    }
+}
+
+class ethernet_device {
+    private mut var handle: uintptr = ~(0 as uintptr)
+    private val index: uint32
+    private val input = ethernet_input()
+
+    private ethernet_device(index: uint32) { this.index = index }
+    ~ethernet_device() { discard this.close() }
+
+    static fun open(nic: network_interface, receiving: bool): ethernet_device {
+        val device = ethernet_device(nic.index)
+        device.handle = open_ethernet(nic, receiving)
+        if (receiving) device.input.prepare(device.handle)
+        return device
+    }
+
+    fun is_open(): bool = this.handle != ~(0 as uintptr)
+    fun send(data: span<view byte>) {
+        if (data.length < 14 || !this.is_open()) throw network_error.write_failed
+        send_ethernet(this.handle, this.index, data)
+    }
+
+    fun receive(): byte[] {
+        if (!this.is_open()) throw network_error.closed
+        return this.input.read(this.handle)
+    }
+
+    fun close(): int {
+        var fd = this.handle
+        unsafe {
+            val status = __tcp_close(&fd)
+            this.handle = fd
+            return status
+        }
+    }
+}
+#endif

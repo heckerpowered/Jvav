@@ -1,14 +1,18 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network.dns
 
 import std.io
+import std.network
+import std.network.udp
 import std.memory
 import std.cryptography.primitives.random
 import std.network.wire
 import std.network.hostname
 import std.network.tcp
 import std.network.tcp.device
-import std.network.dns.device
+import std.detail.os.network.dns
+
+private val response_bit: byte = 0x80
 
 /** length is the encoded query size in bytes. Retain id and the original question for dns_addresses. */
 struct dns_question {
@@ -40,14 +44,24 @@ nodiscard fun dns_random_query(dst: span<byte>, name: span<view byte>, kind: uin
  * uses the 512-byte limit without EDNS. Retry over TCP on truncated. Check the returned
  * packet with dns_addresses before using it. Only success writes to the disjoint response.
  */
-nodiscard fun dns_exchange_udp(address: string_view, port: int, response: span<byte>, query: span<view byte>, timeout_ms: int): dns_exchange_result {
+nodiscard fun dns_exchange_udp(address: string_view, port: int, response: span<byte>, query: span<view byte>, timeout_ms: int, stack: network_stack? = null): dns_exchange_result {
     if (port <= 0 || port > 65535 || timeout_ms <= 0 || query.length < 12 || query.length > 512) return dns_exchange_result(dns_status.invalid_argument, 0, 0)
     if (response.length < 12) return dns_exchange_result(dns_status.short_buffer, 0, 0)
     var peer: byte[28] = {}
     val length = __ip_endpoint(address, port, span<byte>(peer))
     if (length < 0) return dns_exchange_result(dns_status.invalid_argument, 0, 0)
     var packet: byte[513] = {}
-    val n = dns_datagram(span<byte>(peer).subspan(0, length as usize), span<byte>(packet), query, timeout_ms)
+    var n: int = 0
+    if (stack != null && !stack!!.is_system) {
+        val remote = stack!!.resolve(address)
+        val socket = stack!!.udp.bind_any(remote.is_ipv6())
+        socket.connect(ip_endpoint(remote, port))
+        if (socket.send(query) != 0) return dns_exchange_result(dns_status.io_error, 0, -1)
+        if (!socket.readable(timeout_ms)) return dns_exchange_result(dns_status.timeout, 0, 0)
+        val part = socket.receive_from(span<byte>(packet))
+        if (part.error != 0) return dns_exchange_result(dns_status.io_error, 0, part.error)
+        n = part.bytes as int
+    } else n = dns_datagram(span<byte>(peer).subspan(0, length as usize), span<byte>(packet), query, timeout_ms) as int
     if (n < 0) {
         val error = -n as int
         if (dns_socket_timeout(error)) return dns_exchange_result(dns_status.timeout, 0, error)
@@ -55,7 +69,7 @@ nodiscard fun dns_exchange_udp(address: string_view, port: int, response: span<b
         return dns_exchange_result(dns_status.io_error, 0, error)
     }
     if (n < 12) return dns_exchange_result(dns_status.malformed, 0, 0)
-    if (packet[0] != query[0] || packet[1] != query[1] || (packet[2] & 128) == 0) return dns_exchange_result(dns_status.unmatched, 0, 0)
+    if (packet[0] != query[0] || packet[1] != query[1] || (packet[2] & response_bit) == 0) return dns_exchange_result(dns_status.unmatched, 0, 0)
     if (n > 512 || (packet[2] & 2) != 0) return dns_exchange_result(dns_status.truncated, 0, 0)
     if (!wire_copy(response, span<view byte>(packet).subspan(0, n as usize))) return dns_exchange_result(dns_status.short_buffer, 0, 0)
     return dns_exchange_result(dns_status.success, n as usize, 0)
@@ -80,6 +94,7 @@ nodiscard fun dns_exchange_tcp(socket: tcp_socket, response: span<byte>, query: 
     if (n > response.length) return dns_exchange_result(dns_status.short_buffer, 0, 0)
     error = read_exact(socket, response.subspan(0, n)).error
     if (error != 0) return dns_exchange_result(dns_status.io_error, 0, error)
-    if (response[0] != query[0] || response[1] != query[1] || (response[2] & 128) == 0) return dns_exchange_result(dns_status.unmatched, 0, 0)
+    if (response[0] != query[0] || response[1] != query[1] || (response[2] & response_bit) == 0) return dns_exchange_result(dns_status.unmatched, 0, 0)
     return dns_exchange_result(dns_status.success, n, 0)
 }
+#endif

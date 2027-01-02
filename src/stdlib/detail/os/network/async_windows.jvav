@@ -1,0 +1,227 @@
+#if target.windows
+namespace std.detail.os.network.events
+
+import std.network
+import std.detail.os.network.interfaces
+import std.network.tcp
+import std.network.tcp.device
+import std.concurrency.async
+import std.concurrency.completion
+import std.collections
+import std.time
+import std.memory
+import std.memory.buffer
+import std.io
+import std.system.windows.winsock2
+import std.system.windows.minwinbase
+
+// Each pending operation owns a manual-reset event. The native wait posts
+// its generation to the scheduler's IOCP. No pool callback touches the buffer.
+class socket_event {
+    val handle: uintptr
+    socket_event() { unsafe { this.handle = WSACreateEvent() } }
+    ~socket_event() { unsafe { if (handle != 0) discard WSACloseEvent(handle) } }
+}
+
+private fun submit<Buffer>(socket: tcp_socket, data: Buffer, offset: usize, count: usize, reading: bool, storage: byte[], event: socket_event): int {
+    unsafe {
+        // The operation and flags stay in the suspended frame until completion.
+        // Winsock copies the WSABUF descriptor during submission.
+        val block = storage.writable.data as void* as OVERLAPPED*
+        block.hEvent = event.handle
+        val flags = storage.writable.subspan(sizeof(OVERLAPPED), sizeof(uint32)).data as uint32*
+        var buf = WSABUF(count as uint32, data.writable.subspan(offset, count).data as void* as char*)
+        var result = 0
+        if (reading) result = WSARecv(socket.handle, &buf, 1, null, flags, block as void*, null)
+        else result = WSASend(socket.handle, &buf, 1, null, 0, block as void*, null)
+        if (result == 0) return 0
+        return WSAGetLastError()
+    }
+}
+
+private fun completed(socket: tcp_socket, storage: byte[]): async_io_result {
+    var n: uint32 = 0
+    var flags: uint32 = 0
+    unsafe {
+        if (WSAGetOverlappedResult(socket.handle, storage.writable.data, &n, 0, &flags) == 0) return async_io_result(n as usize, WSAGetLastError())
+    }
+    return async_io_result(n as usize, 0)
+}
+
+async fun transfer_socket<Buffer>(socket: tcp_socket, data: Buffer, offset: usize, count: usize, reading: bool, deadline: instant? = null, stop: cancellation_token? = null): awaitable<async_io_result> {
+    if (count == 0) return async_io_result(0, 0)
+    if (val driver = socket.channel) return await transfer_channel(driver, data, offset, count, reading, deadline, stop)
+    if (deadline == null && stop == null) return await transfer_or_wait(socket, data, offset, count, reading)
+    // With a deadline, wait for readiness before touching the buffer. Cancelling
+    // a pending Winsock send or receive would leave the socket unsafe to reuse.
+    val source = acquire_readiness(socket.handle) ?: return async_io_result(0, -1)
+    val operation = transfer_ready(socket, source, data, offset, count, reading, deadline, stop)
+    discard try? await operation
+    val restored = release_readiness(socket.handle, source)
+    val result = operation.result()
+    if (!restored && result.error == 0) return async_io_result(result.bytes, -1)
+    return result
+}
+
+// A zero-byte overlapped WSARecv signals readiness without consuming
+// input or changing the blocking mode of a synchronous connection.
+async fun wait_for_input(socket: tcp_socket): awaitable<bool> {
+    if (val driver = socket.channel) return await wait_channel(driver)
+    val result = await transfer_or_wait(socket, byte[](1), 0, 0, true)
+    return result.error == 0
+}
+
+private async fun transfer_or_wait<Buffer>(socket: tcp_socket, data: Buffer, offset: usize, count: usize, reading: bool): awaitable<async_io_result> {
+    val event = socket_event()
+    if (event.handle == 0) return async_io_result(0, -1)
+    val storage = byte[](sizeof(OVERLAPPED) + sizeof(uint32))
+    // Register first so a failed registration can never strand live kernel I/O.
+    val watch = subscribe_socket(event.handle, writing: !reading)
+    if (watch == null) return async_io_result(0, -1)
+    val size = count > 0x7fffffff ? 0x7fffffff as usize : count
+    val status = submit(socket, data, offset, size, reading, storage, event)
+    if (status == WSA_IO_PENDING) await watch!!.event.wait()
+    else withdraw_socket(watch!!)
+    if (status != 0 && status != WSA_IO_PENDING) return async_io_result(0, status)
+    val result = completed(socket, storage)
+    if (!reading && result.error == 0 && result.bytes == 0) return async_io_result(0, WSAECONNRESET)
+    return result
+}
+
+private fun restore_blocking(fd: uintptr): bool {
+    var disabled: uint32 = 0
+    unsafe {
+        return WSAEventSelect(fd, 0, 0) == 0 && ioctlsocket(fd, FIONBIO, &disabled) == 0
+    }
+}
+
+// WSAEventSelect permits one event per socket. The two directions on this
+// event loop can share its signal but keep independent stop tokens and timers.
+class transfer_readiness {
+    val event = socket_event()
+    mut var users = 1
+    mut var watch: socket_watch? = null
+}
+
+private val readiness = hash_map<uintptr, transfer_readiness>()
+
+private fun acquire_readiness(fd: uintptr): transfer_readiness? {
+    val active = readiness.get(fd)
+    if (active != null) {
+        active.users += 1
+        return active
+    }
+    val source = transfer_readiness()
+    val mask = (1 << FD_READ_BIT) | (1 << FD_WRITE_BIT) | (1 << FD_CLOSE_BIT)
+    unsafe {
+        if (source.event.handle == 0 || WSAEventSelect(fd, source.event.handle, mask) != 0) return null
+    }
+    readiness[fd] = source
+    return source
+}
+
+private fun release_readiness(fd: uintptr, source: transfer_readiness): bool {
+    source.users -= 1
+    if (source.users != 0) return true
+    discard readiness.remove(fd)
+    if (source.watch != null) withdraw_socket(source.watch!!)
+    return restore_blocking(fd)
+}
+
+private async fun transfer_ready<Buffer>(socket: tcp_socket, source: transfer_readiness, data: Buffer, offset: usize, count: usize, reading: bool, deadline: instant?, stop: cancellation_token?): awaitable<async_io_result> {
+    while (true) {
+        if (stop != null) stop.throw_if_cancelled()
+        if (deadline != null && deadline.expired()) throw async_error.timeout
+        var n: usize = 0
+        var status = 0
+        unsafe {
+            if (reading) status = __tcp_read(socket.handle, data.writable.subspan(offset, count).data, count, &n)
+            else status = __tcp_write(socket.handle, data.bytes.subspan(offset, count).data, count, &n)
+        }
+        if (status != WSAEWOULDBLOCK) return async_io_result(n, status)
+        if (source.watch == null) source.watch = subscribe_socket(source.event.handle, writing: !reading)
+        val watch = source.watch ?: return async_io_result(0, -1)
+        await watch.ready(deadline, stop)
+        // The first direction to wake consumes this event. A later wakeup
+        // must never clear a registration made by the faster direction.
+        if (source.watch != null && source.watch!!.key == watch.key) {
+            source.watch = null
+            var info = WSANETWORKEVENTS(0, {})
+            unsafe {
+                if (WSAEnumNetworkEvents(socket.handle, source.event.handle, &info) != 0) return async_io_result(0, WSAGetLastError())
+            }
+        }
+    }
+}
+
+private fun begin_accept(listener: tcp_listener, event: socket_event): bool {
+    unsafe { return event.handle != 0 && WSAEventSelect(listener.handle, event.handle, 1 << FD_ACCEPT_BIT) == 0 }
+}
+
+async fun accept_socket_async(listener: tcp_listener, stop: cancellation_token? = null): awaitable<tcp_socket> {
+    if (val driver = listener.channel) return await accept_channel_async(driver, stop)
+    val event = socket_event()
+    if (!begin_accept(listener, event)) return tcp_socket(uintptr.max_value, -1)
+    while (true) {
+        val peer = tcp_accept(listener)
+        if (peer.error != WSAEWOULDBLOCK) {
+            val restored = restore_blocking(listener.handle)
+            if (peer.error == 0 && !restore_blocking(peer.handle)) return tcp_socket(uintptr.max_value, -1)
+            if (!restored) return tcp_socket(uintptr.max_value, -1)
+            return peer
+        }
+        if (!await wait_socket(event.handle, writing: false, stop: stop) || !event_ok(listener.handle, event, FD_ACCEPT_BIT)) {
+            discard restore_blocking(listener.handle)
+            return tcp_socket(uintptr.max_value, -1)
+        }
+    }
+}
+
+private fun event_ok(fd: uintptr, event: socket_event, index: usize): bool {
+    var info = WSANETWORKEVENTS(0, {})
+    unsafe {
+        return index < info.iErrorCode.length && WSAEnumNetworkEvents(fd, event.handle, &info) == 0 && (info.lNetworkEvents & (1 << index)) != 0 && span<int>(info.iErrorCode)[index] == 0
+    }
+}
+
+private fun new_socket(ipv6: bool): tcp_socket {
+    var startup: uint64[64] = {}
+    unsafe {
+        if (WSAStartup(0x0202, &startup[0]) != 0) return tcp_socket(uintptr.max_value, -1)
+        val fd = WSASocketW(ipv6 ? AF_INET6 : AF_INET, SOCK_STREAM, IPPROTO_TCP, null, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT)
+        if (fd == uintptr.max_value) {
+            discard WSACleanup()
+            return tcp_socket(uintptr.max_value, -1)
+        }
+        return tcp_socket(fd, 0)
+    }
+}
+
+private fun begin_connect(socket: tcp_socket, address: ip_address, port: int, event: socket_event): int {
+    var peer: byte[28] = {}
+    val length = __ip_endpoint(address.packed.bytes, port, span<byte>(peer), address.scope_id)
+    if (length < 0 || port == 0 || event.handle == 0) return -1
+    unsafe {
+        if (WSAEventSelect(socket.handle, event.handle, 1 << FD_CONNECT_BIT) != 0) return -1
+        if (connect(socket.handle, &peer[0], length) == 0) return 0
+        return WSAGetLastError()
+    }
+}
+
+async fun connect_address<Address>(address: Address, port: int, index: int = 0, source: byte[]? = null, stop: cancellation_token? = null): awaitable<tcp_socket> {
+    if (index < 0) return tcp_socket(uintptr.max_value, -1)
+    val socket = new_socket(address.is_ipv6())
+    if (socket.error != 0) return socket
+    unsafe {
+        val binding = bind_source(socket.handle, address.is_ipv6() ? 28 : 16, index, source)
+        if (binding != 0) return tcp_socket(uintptr.max_value, binding)
+    }
+    val event = socket_event()
+    val status = begin_connect(socket, address, port, event)
+    if (status == WSAEWOULDBLOCK) {
+        if (!await wait_socket(event.handle, writing: true, stop: stop) || !event_ok(socket.handle, event, FD_CONNECT_BIT)) return tcp_socket(uintptr.max_value, -1)
+    } else if (status != 0) return tcp_socket(uintptr.max_value, status)
+    if (!restore_blocking(socket.handle)) return tcp_socket(uintptr.max_value, -1)
+    return socket
+}
+#endif

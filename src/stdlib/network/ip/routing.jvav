@@ -1,0 +1,269 @@
+#if target.desktop
+namespace std.network.stack.detail
+
+import std.network
+import std.network.raw
+import std.network.wire
+import std.detail.os.concurrency.sync
+import std.detail.os.time.clock
+import std.network.tcp
+import std.collections
+import std.memory
+import std.memory.buffer
+
+fun same_ip(a: ip_address, b: ip_address): bool = a.scope_id == b.scope_id && wire_equal(a.packed.bytes, b.packed.bytes)
+fun clone_ip(value: view ip_address): ip_address = ip_address(copy_of(value.packed.bytes), value.scope_id)
+fun snapshot(value: view ip_endpoint): ip_endpoint = ip_endpoint(clone_ip(value.address), value.port)
+
+fun ip_unicast(ip: ip_address): bool {
+    if (ip.is_multicast()) return false
+    if (ip.is_ipv6()) return !same_ip(ip, ipv6.any())
+    return ip.packed.size() == 4 && !same_ip(ip, ipv4.any()) && !same_ip(ip, ipv4.broadcast())
+}
+
+class ip_limits(val mtu: usize, val capacity: usize)
+enum ip_send_result { accepted, too_large, exhausted }
+
+// The runtime holds its gate across these operations. A driver enqueues
+// output rather than invoking application code or blocking on a device.
+abstract class ip_medium {
+    abstract fun register(address: ip_address)
+    abstract fun unregister(address: ip_address)
+    abstract fun bind(node: ip_node)
+    abstract fun unbind(node: ip_node)
+    abstract fun known(hop: ip_address): bool
+    abstract fun congestion(traffic: byte): byte
+    abstract fun emit(runtime: ip_runtime, hop: ip_address, packet: byte[])
+}
+
+// Only packets awaiting transmission from the removed address are invalid.
+// Source offsets are fixed in both base headers, including for fragments.
+fun discard_source(queue: mut deque<ip_transmission>, address: ip_address) {
+    val offset: usize = address.is_ipv6() ? 8 : 12
+    var remaining = queue.size()
+    while (remaining != 0) {
+        remaining -= 1
+        val item = queue.pop_front()
+        if (!wire_equal(item.packet.bytes.subspan(offset, address.packed.size()), address.packed.bytes)) queue.push_back(item)
+    }
+}
+
+class packet_device(val limits: ip_limits) : ip_medium() {
+    val output = deque<ip_transmission>()
+    mut var closed = false
+    override fun register(address: ip_address) {}
+    override fun unregister(address: ip_address) { discard_source(this.output, address) }
+    override fun bind(node: ip_node) {
+        if (this.closed) throw network_error.closed
+    }
+    override fun unbind(node: ip_node) { this.output.clear() }
+    override fun known(hop: ip_address): bool = false
+    override fun congestion(traffic: byte): byte = traffic
+    override fun emit(runtime: ip_runtime, hop: ip_address, packet: byte[]) {
+        if (this.output.size() >= this.limits.capacity) return
+        this.output.push_back(ip_transmission(clone_ip(hop), packet))
+        runtime.gate.wake(true)
+    }
+}
+
+class route_entry(val via: ip_medium, val prefix: ip_address, val length: int, val gateway: ip_address?) {
+    fun matches(address: ip_address): bool {
+        if (address.packed.size() != this.prefix.packed.size() || address.scope_id != this.prefix.scope_id) return false
+        val n = (this.length / 8) as usize
+        val a = address.packed.bytes
+        val b = this.prefix.packed.bytes
+        for (var i: usize = 0; i < n; i += 1) if (a[i] != b[i]) return false
+        val tail = this.length % 8
+        return tail == 0 || (a[n] as int >> (8 - tail)) == (b[n] as int >> (8 - tail))
+    }
+}
+
+class ip_routes {
+    private val entries = vector<route_entry>()
+    private fun find(via: ip_medium, prefix: ip_address, length: int): usize {
+        val width = prefix.packed.size()
+        if ((width != 4 && width != 16) || prefix.scope_id != 0 || length < 0 || length > width as int * 8) throw network_error.invalid_host
+        for (var i: usize = 0; i < this.entries.size(); i += 1) {
+            val entry = this.entries[i]
+            if (entry.via == via && entry.length == length && entry.matches(prefix)) return i
+        }
+        return this.entries.size()
+    }
+    fun install(via: ip_medium, prefix: ip_address, length: int, gateway: ip_address?) {
+        val i = this.find(via, prefix, length)
+        if (val hop = gateway) {
+            if (hop.scope_id != 0 || hop.packed.size() != prefix.packed.size() || !ip_unicast(hop)) throw network_error.invalid_host
+        }
+        val entry = route_entry(via, clone_ip(prefix), length, gateway == null ? null : clone_ip(gateway!!))
+        if (i == this.entries.size()) this.entries.push_back(entry)
+        else this.entries[i] = entry
+    }
+    fun remove(via: ip_medium, prefix: ip_address, length: int): bool {
+        val i = this.find(via, prefix, length)
+        if (i == this.entries.size()) return false
+        discard this.entries.remove_at(i)
+        return true
+    }
+    fun detach(via: ip_medium) {
+        var i = this.entries.size()
+        while (i > 0) {
+            i -= 1
+            if (this.entries[i].via == via) discard this.entries.remove_at(i)
+        }
+    }
+    fun lookup(via: ip_medium, address: ip_address): route_entry? {
+        var best: route_entry? = null
+        for (entry in this.entries) {
+            if (entry.via != via) continue
+            if (best != null && best!!.length >= entry.length) continue
+            if (entry.matches(address)) best = entry
+        }
+        return best
+    }
+}
+
+// One routing decision covers all fragments. The gateway is never used
+// in a transport checksum or written into the destination address field.
+class ip_path(val runtime: ip_runtime, val node: ip_node, val source: ip_address, val destination: ip_address, val hop: ip_address) {
+    fun output(protocol: byte, payload: byte[], traffic: byte = 0, hops: byte = 64, quick: qs_option? = null, identification: uint16 = 0, flags: uint16 = 0x4000) {
+        val marked = this.node.medium.congestion(traffic)
+        if (this.destination.is_ipv6()) {
+            val packet = quick == null ? ipv6_packet(this.source, this.destination, protocol, payload, hops, marked) : ipv6_packet(this.source, this.destination, 0, quick!!.hop_options(payload), hops, marked)
+            this.emit(packet.encode())
+            return
+        }
+        val packet = ipv4_packet(this.source, this.destination, protocol, payload, hops, marked, identification, flags, quick?.ipv4_options() ?: byte[](0))
+        this.emit(packet.encode())
+    }
+    fun emit(packet: byte[]) {
+        if (packet.size() > this.node.limits.mtu) throw network_error.limit_exceeded
+        this.node.medium.emit(this.runtime, this.hop, packet)
+    }
+    fun datagram(protocol: byte, bytes: byte[], traffic: byte, no_fragments: bool): ip_send_result {
+        val v6 = this.destination.is_ipv6()
+        val mtu = this.node.limits.mtu
+        if (bytes.size() + (v6 ? 40 : 20) as usize <= mtu) {
+            this.output(protocol, bytes, traffic)
+            return ip_send_result.accepted
+        }
+        if (no_fragments || mtu < (v6 ? 56 : 28) as usize) return ip_send_result.too_large
+        val id = this.node.ids.allocate(v6) ?: return ip_send_result.exhausted
+        send_fragments(this, protocol, bytes, traffic, id)
+        return ip_send_result.accepted
+    }
+}
+
+// Socket property access uses the link. Keep the condition accessible for
+// the entire critical section, without retaining the socket or its owner.
+struct link_scope {
+    private ref gate: native_condition
+    link_scope(ref gate: native_condition) {
+        this.gate = ref gate
+        gate.acquire()
+    }
+    link_scope(view other: link_scope) = delete
+    ~link_scope() { this.gate.release() }
+    view fun wait() { this.gate.wait() }
+}
+
+// A packet driver needs no simulated clock or Ethernet switch.
+abstract class link_events {
+    abstract fun pending(): bool
+    abstract fun deliver_due(runtime: ip_runtime, now: int64)
+}
+
+// One condition protects the simulation, its endpoint tables and all receive queues.
+// A waiting reader releases it. User callbacks never execute under the lock.
+class ip_runtime(private val events: link_events? = null) {
+    val gate = native_condition()
+    val nodes = vector<ip_node>()
+    fun bound(medium: ip_medium): ip_node? {
+        for (node in this.nodes) if (node.medium == medium) return node
+        return null
+    }
+    fun detach(node: ip_node) {
+        if (node.closed) return
+        node.closed = true
+        for (address in node.addresses) node.tcp.detach(address)
+        node.domain.routes.detach(node.medium)
+        var remaining = node.domain.bindings.size()
+        while (remaining != 0) {
+            remaining -= 1
+            val binding = node.domain.bindings[remaining]
+            if (binding.via == node.medium) node.release(binding)
+        }
+        node.medium.unbind(node)
+        for (var i: usize = 0; i < this.nodes.size(); i += 1) {
+            if (this.nodes[i] != node) continue
+            discard this.nodes.remove_at(i)
+            break
+        }
+        this.check_paths()
+    }
+    fun check_paths() {
+        for (local in this.nodes) {
+            for (c in local.tcp.connections) {
+                if (c.state == tcp_state.time_wait || !local.owns(c.local.address)) continue
+                if (this.path(local, c.remote.address) == null) c.fail()
+            }
+        }
+    }
+    fun path(node: ip_node, destination: ip_address, bound: ip_address? = null): ip_path? {
+        if (node.closed || destination.scope_id != 0 || !ip_unicast(destination)) return null
+        val hop = node.domain.routes.lookup(node.medium, destination)?.gateway ?: destination
+        val source = bound ?: node.select_source(destination) ?: return null
+        if (!node.owns(source) || source.is_ipv6() != destination.is_ipv6()) return null
+        return ip_path(this, node, source, destination, hop)
+    }
+    private fun egress(engine: tcp_engine, source: ip_address): ip_node? {
+        for (node in this.nodes) {
+            if (node.tcp == engine && node.owns(source)) return node
+        }
+        return null
+    }
+    fun reachable(engine: tcp_engine, source: ip_address, destination: ip_address): bool {
+        val local = this.egress(engine, source) ?: return false
+        return this.path(local, destination) != null
+    }
+    // Retransmissions and replies use the current route for their source.
+    // Drain in rounds so a synchronous ACK never recurses into the sender.
+    fun flush_tcp(node: ip_node) {
+        if (node.tcp.has_output) this.drain()
+    }
+    fun drain() {
+        while (true) {
+            var progress = false
+            for (origin in this.nodes) {
+                val engine = origin.tcp
+                if (!engine.has_output) continue
+                progress = true
+                engine.finish_batch()
+                while (!engine.outbox.empty()) {
+                    val packet = engine.outbox.pop_front()
+                    val local = this.egress(engine, packet.source) ?: continue
+                    val path = this.path(local, packet.destination, packet.source) ?: continue
+                    path.output(6, packet.bytes, packet.traffic, packet.hops, packet.quick)
+                }
+            }
+            if (!progress) break
+        }
+        this.gate.wake(true)
+    }
+    fun tcp_pending(): bool {
+        if (this.events != null && this.events!!.pending()) return true
+        for (node in this.nodes) if (node.tcp.timed()) return true
+        return false
+    }
+    fun service_tcp() {
+        if (val events = this.events) events.deliver_due(this, monotonic_nanoseconds())
+        // Sample after delivery so a timer cannot move PAWS timestamps back.
+        val now = monotonic_nanoseconds()
+        var output = false
+        for (node in this.nodes) {
+            node.tcp.tick(now, this)
+            if (node.tcp.has_output) output = true
+        }
+        if (output) this.drain()
+    }
+}
+#endif

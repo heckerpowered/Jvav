@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network
 
 import std.memory
@@ -7,6 +7,16 @@ import std.collections
 import std.network.wire
 import std.text.ascii
 import std.text.encoding
+
+private val integer_continuation: int = 0x80
+private val integer_payload_mask: int = 0x7F
+private val indexed_field: int = 0x80
+private val indexed_field_mask: int = 0x7F
+private val incremental_indexing: int = 0x40
+private val table_size_update: int = 0x20
+private val never_indexed: int = 0x10
+private val string_length_mask: int = 0x7F
+private val octet_mask: int = 0xFF
 
 // RFC 7541 Appendix B, binary decoding tree. Positive entries are offsets
 // to the next pair of edges. Leaves encode -(symbol + 1), including EOS.
@@ -201,12 +211,12 @@ class field_reader(val data: byte[], private val incremental: bool = false, priv
         var scale: usize = 1
         while (true) {
             val b = this.next()
-            val part = (b & 127) as usize
+            val part = (b & integer_payload_mask) as usize
             if (part > (4611686018427387903 - value) / scale) this.overflow()
             value += part * scale
-            if (b < 128) return value
+            if (b < integer_continuation) return value
             if (scale >= 72057594037927936) this.overflow()
-            scale *= 128
+            scale <<= 7
         }
     }
 
@@ -227,7 +237,7 @@ class field_reader(val data: byte[], private val incremental: bool = false, priv
         return copy_of(bytes)
     }
 
-    fun text(): byte[] = this.literal(this.next(), 127)
+    fun text(): byte[] = this.literal(this.next(), string_length_mask)
 }
 
 // One decoder per direction and connection. Even ignored streams participate
@@ -265,13 +275,13 @@ class hpack_decoder(maximum: usize = 4096) {
     fun decode(block: byte[]): vector<http_field_pair> {
         this.oversized = false
         if (block.size() > 131072) throw network_error.limit_exceeded
-        if (this.required != usize.max_value && (block.size() == 0 || (block.bytes[0] as int & 224) != 32)) throw network_error.protocol_error
+        if (this.required != usize.max_value && (block.size() == 0 || (block.bytes[0] as int & 224) != table_size_update)) throw network_error.protocol_error
         val input = field_reader(block)
         val fields = vector<http_field_pair>()
         var size: usize = 0
         while (input.pos < block.size()) {
             val b = input.next()
-            if (b >= 32 && b < 64) {
+            if (b >= table_size_update && b < incremental_indexing) {
                 val capacity = input.integer(b, 31)
                 if (size != 0 || capacity > this.allowed || capacity > this.required) throw network_error.protocol_error
                 this.required = usize.max_value
@@ -279,17 +289,17 @@ class hpack_decoder(maximum: usize = 4096) {
                 this.evict(0)
                 continue
             }
-            if (b >= 128) {
-                val field = this.field(input.integer(b, 127))
+            if (b >= indexed_field) {
+                val field = this.field(input.integer(b, indexed_field_mask))
                 size += field.cost
                 if (size <= 65536) fields.push_back(field)
             } else {
-                val index = input.integer(b, b >= 64 ? 63 : 15)
+                val index = input.integer(b, b >= incremental_indexing ? 63 : 15)
                 var name = byte[](0)
                 if (index == 0) name = input.text()
                 else name = this.field(index).name_bytes
-                val field = http_field_pair(name, input.text(), b >= 16 && b < 32)
-                if (b >= 64) {
+                val field = http_field_pair(name, input.text(), b >= never_indexed && b < table_size_update)
+                if (b >= incremental_indexing) {
                     this.evict(field.cost)
                     if (field.cost <= this.capacity) {
                         this.entries.push_back(field)
@@ -377,7 +387,7 @@ private fun pack_huffman(bytes: byte[]): byte[]? {
         count += huffman_length[b]
         while (count >= 8) {
             count -= 8
-            encoded.writable[pos] = ((bits >> count) & 255) as byte
+            encoded.writable[pos] = ((bits >> count) & octet_mask) as byte
             pos += 1
         }
         bits &= ((1 as usize) << count) - 1
@@ -387,7 +397,14 @@ private fun pack_huffman(bytes: byte[]): byte[]? {
 }
 
 class field_writer {
-    val data: network_buffer = network_buffer.create(131072)
+    val data: network_buffer
+
+    // Each field cost already includes 32 bytes of overhead. Leave space
+    // for table updates and the field section prefix as well.
+    field_writer(section_size: usize = 0) {
+        if (section_size > isize.max_value as usize - 32) throw network_error.limit_exceeded
+        this.data = network_buffer.create(section_size < 131040 ? 131072 : section_size + 32)
+    }
 
     fun octet(value: int) {
         var one: byte[1] = {}
@@ -399,9 +416,9 @@ class field_writer {
         if (value < mask as usize) { this.octet(flags + value as int); return }
         this.octet(flags + mask)
         var rest = value - mask as usize
-        while (rest >= 128) {
-            this.octet(128 + (rest % 128) as int)
-            rest /= 128
+        while (rest > integer_payload_mask as usize) {
+            this.octet(integer_continuation | (rest as int & integer_payload_mask))
+            rest >>= 7
         }
         this.octet(rest as int)
     }
@@ -444,19 +461,19 @@ class hpack_encoder {
             val ref = hpack_static(i)
             if (!ref.same_name(field)) continue
             if (name == 0) name = i
-            if (!field.sensitive && ref.same_value(field)) { out.integer(128, 127, i); return }
+            if (!field.sensitive && ref.same_value(field)) { out.integer(indexed_field, indexed_field_mask, i); return }
         }
         for (var i: usize = 0; i < this.entries.size(); i += 1) {
             val ref = this.entries[this.entries.size() - i - 1]
             if (!ref.same_name(field)) continue
             if (name == 0) name = i + 62
-            if (!field.sensitive && ref.same_value(field)) { out.integer(128, 127, i + 62); return }
+            if (!field.sensitive && ref.same_value(field)) { out.integer(indexed_field, indexed_field_mask, i + 62); return }
         }
         val index = !field.sensitive && field.cost <= this.capacity && field.name != ":path" && field.cost <= 512
-        if (index) out.integer(64, 63, name)
-        else out.integer(field.sensitive ? 16 : 0, 15, name)
-        if (name == 0) out.literal(0, 127, field.name_bytes)
-        out.literal(0, 127, field.value_bytes, !field.sensitive)
+        if (index) out.integer(incremental_indexing, 63, name)
+        else out.integer(field.sensitive ? never_indexed : 0, 15, name)
+        if (name == 0) out.literal(0, string_length_mask, field.name_bytes)
+        out.literal(0, string_length_mask, field.value_bytes, !field.sensitive)
         if (index) {
             this.evict(field.cost)
             this.entries.push_back(field)
@@ -464,11 +481,11 @@ class hpack_encoder {
         }
     }
 
-    fun encode(fields: vector<http_field_pair>): byte[] {
-        val out = field_writer()
+    fun encode(fields: vector<http_field_pair>, section_size: usize = 0): byte[] {
+        val out = field_writer(section_size)
         if (this.smallest != usize.max_value) {
-            if (this.smallest < this.capacity) out.integer(32, 31, this.smallest)
-            out.integer(32, 31, this.capacity)
+            if (this.smallest < this.capacity) out.integer(table_size_update, 31, this.smallest)
+            out.integer(table_size_update, 31, this.capacity)
             this.smallest = usize.max_value
         }
         for (field in fields) this.encode_field(out, field)
@@ -477,3 +494,4 @@ class hpack_encoder {
 }
 
 fun hpack_encode(fields: vector<http_field_pair>): byte[] = hpack_encoder().encode(fields)
+#endif

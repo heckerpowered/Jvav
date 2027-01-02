@@ -1,17 +1,18 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network.raw
 
 import std.network
 import std.network.wire
+import std.network.ip6
 import std.collections
 import std.memory
 import std.memory.buffer
 
 // The pseudo-header ends on a word boundary. Fold the two partial sums
-// separately so checking a borrowed packet never requires a payload copy.
+// separately so checking a packet in place never requires a payload copy.
 private fun upper_checksum(source: ip_address, destination: ip_address, protocol: byte, data: span<view byte>): uint16 {
     val width = source.packed.size()
-    if ((width != 4 && width != 16) || width != destination.packed.size() || (protocol == 58 && width != 16)) throw network_error.invalid_host
+    if ((width != 4 && width != 16) || width != destination.packed.size() || (protocol == IPPROTO_ICMPV6 && width != 16)) throw network_error.invalid_host
     if (data.length > 65535) throw network_error.limit_exceeded
     var header: byte[40] = {}
     var w = wire_writer(span<byte>(header), 0, true)
@@ -167,7 +168,7 @@ class udp_header(val source_port: uint16, val destination_port: uint16, val leng
 /** ICMPv6 message. Body includes all bytes following the checksum, including type-specific fields. */
 class icmpv6_message(val message_type: byte, val code: byte, val body: byte[]) {
     static fun decode(data: span<view byte>, source: ip_address, destination: ip_address): icmpv6_message? {
-        if (data.length < 4 || data.length > 65535 || upper_checksum(source, destination, 58, data) != 0) return null
+        if (data.length < 4 || data.length > 65535 || upper_checksum(source, destination, IPPROTO_ICMPV6 as byte, data) != 0) return null
         return icmpv6_message(data[0], data[1], copy_of(data.subspan(4, data.length - 4)))
     }
 
@@ -178,16 +179,16 @@ class icmpv6_message(val message_type: byte, val code: byte, val body: byte[]) {
         data.writable[1] = this.code
         write_checksum(data, 2, 0)
         data.put(4, this.body.bytes)
-        write_checksum(data, 2, upper_checksum(source, destination, 58, data.bytes))
+        write_checksum(data, 2, upper_checksum(source, destination, IPPROTO_ICMPV6 as byte, data.bytes))
         return data
     }
 }
 
 private fun nd_fixed_size(kind: byte): usize {
-    if (kind == 133) return 4
-    if (kind == 134) return 12
-    if (kind == 135 || kind == 136) return 20
-    if (kind == 137) return 36
+    if (kind == ND_ROUTER_SOLICIT) return 4
+    if (kind == ND_ROUTER_ADVERT) return 12
+    if (kind == ND_NEIGHBOR_SOLICIT || kind == ND_NEIGHBOR_ADVERT) return 20
+    if (kind == ND_REDIRECT) return 36
     return 0
 }
 
@@ -307,3 +308,4 @@ class gre_packet(val protocol_type: uint16, val payload: byte[], val checksum: b
         return data
     }
 }
+#endif

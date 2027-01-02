@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network.websocket
 
 import std.memory
@@ -55,3 +55,4 @@ fun check_upgrade(response: string_view, key: string_view): bool {
     }
     return upgrade && connection && accepted
 }
+#endif

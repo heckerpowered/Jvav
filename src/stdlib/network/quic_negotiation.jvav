@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network
 
 import std.cryptography
@@ -11,13 +11,15 @@ import std.network.wire
 import std.text.encoding
 import std.time
 
+private val long_header_bit: byte = 0x80
+
 // Only the version-independent part of a long header may be interpreted
 // before selecting a version. In particular, do not impose v1 CID limits.
 class quic_long_header(val first: usize, val version: usize, val dst: byte[], val src: byte[], val payload: usize) {
     static fun read(data: byte[]): quic_long_header {
         val r = quic_input(data)
         val first = r.number(1)
-        if (first < 128) throw network_error.protocol_error
+        if (first < long_header_bit) throw network_error.protocol_error
         val version = r.number(4)
         val dst = r.take(r.number(1))
         val src = r.take(r.number(1))
@@ -145,7 +147,7 @@ class quic_retry_tokens {
 // Return true if the datagram is a Retry, Version Negotiation or unknown
 // version packet and must not enter the protected packet parser.
 fun quic_negotiate(c: quic_connection, data: byte[]): bool {
-    if (data.size() == 0 || data.bytes[0] < 128) return false
+    if (data.size() == 0 || data.bytes[0] < long_header_bit) return false
     val h = try? quic_long_header.read(data)
     if (h == null) return true
     val header = h!!
@@ -169,3 +171,4 @@ fun quic_negotiate(c: quic_connection, data: byte[]): bool {
     c.retry(header.src, token)
     return true
 }
+#endif

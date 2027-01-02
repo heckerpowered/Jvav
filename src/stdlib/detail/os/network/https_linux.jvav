@@ -1,0 +1,11 @@
+#if target.linux
+namespace std.detail.os.network.resolver
+
+import std.system.dynamic_library
+
+// glibc 2.34 moved res_query into libc. Older systems export __res_query.
+fun https_query_symbol(): library_symbol {
+    try { return dynamic_library.open("libc.so.6").symbol("res_query") }
+    catch (error: library_error) { return dynamic_library.open("libresolv.so.2").symbol("__res_query") }
+}
+#endif

@@ -1,0 +1,84 @@
+#if target.windows
+namespace std.detail.os.network.pipes
+
+import std.memory
+import std.network
+import std.network.tcp
+import std.system.windows
+import std.system.windows.kernel32
+import std.system.windows.namedpipeapi
+
+class pipe_port {
+    private mut var input: uintptr = 0
+    private mut var output: uintptr = 0
+    ~pipe_port() { discard this.close() }
+
+    friend(open_pipe_channels) private fun connect_from(writer: pipe_port) {
+        var reader_handle: uintptr = 0
+        var writer_handle: uintptr = 0
+        unsafe {
+            if (CreatePipe(&reader_handle, &writer_handle, null, 0) == 0) throw __system_error(network_error.socket_open_failed, GetLastError() as uintptr)
+        }
+        this.input = reader_handle
+        writer.output = writer_handle
+    }
+
+    fun is_open(): bool = this.input != 0 || this.output != 0
+
+    fun read_some(dst: span<byte>): tcp_transfer {
+        if (this.input == 0) return tcp_transfer(0, -1)
+        if (dst.length == 0) return tcp_transfer(0, 0)
+        val size = dst.length > 65536 ? 65536 as uint32 : dst.length as uint32
+        var received: uint32 = 0
+        unsafe {
+            if (ReadFile(this.input, dst.data, size, &received, null) == 0) {
+                val error = GetLastError()
+                if (error == 109) return tcp_transfer(0, 0) // ERROR_BROKEN_PIPE
+                return tcp_transfer(0, error as int)
+            }
+        }
+        return tcp_transfer(received as usize, 0)
+    }
+
+    fun write_some(src: span<view byte>): tcp_transfer {
+        if (this.output == 0) return tcp_transfer(0, -1)
+        if (src.length == 0) return tcp_transfer(0, 0)
+        val size = src.length > 65536 ? 65536 as uint32 : src.length as uint32
+        var sent: uint32 = 0
+        unsafe {
+            if (WriteFile(this.output, src.data, size, &sent, null) == 0) return tcp_transfer(sent as usize, GetLastError() as int)
+        }
+        return tcp_transfer(sent as usize, sent == 0 ? -1 : 0)
+    }
+
+    fun shutdown_write(): int {
+        if (this.output == 0) return -1
+        unsafe {
+            if (CloseHandle(this.output) == 0) return GetLastError() as int
+        }
+        this.output = 0
+        return 0
+    }
+
+    fun close(): int {
+        val status = this.output == 0 ? 0 : this.shutdown_write()
+        if (this.input != 0) {
+            unsafe {
+                if (CloseHandle(this.input) == 0) return GetLastError() as int
+            }
+            this.input = 0
+        }
+        return status
+    }
+}
+
+class pipe_channels(val first: pipe_port, val second: pipe_port)
+
+fun open_pipe_channels(duplex: bool): pipe_channels {
+    val first = pipe_port()
+    val second = pipe_port()
+    first.connect_from(second)
+    if (duplex) second.connect_from(first)
+    return pipe_channels(first, second)
+}
+#endif

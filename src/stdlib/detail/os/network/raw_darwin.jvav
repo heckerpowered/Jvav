@@ -1,0 +1,139 @@
+#if target.darwin
+namespace std.detail.os.network.raw
+
+import std.io
+import std.memory
+import std.memory.buffer
+import std.network
+import std.detail.os.network.sockets
+import std.network.tcp.device
+import std.system.posix
+import std.system.posix.fcntl
+import std.system.posix.sys.socket
+
+// Keep the restricted ICMPv4 datagram socket for payload-only requests.
+unsafe fun create_ip_socket(family: int, protocol: int, header: bool = false): isize {
+    if (header && family == inet6_family) throw network_error.protocol_not_supported
+    val kind: usize = family == AF_INET && protocol == 1 && !header ? 2 : 3
+    unsafe {
+        val fd = __syscall3(socket_number, family as usize, kind, protocol as usize)
+        if (fd < 0) return fd
+        val status = prepare_socket(fd as uintptr)
+        if (status == 0) return fd
+        discard __syscall3(close_number, fd as uintptr, 0, 0)
+        return -status as isize
+    }
+}
+
+fun include_ip_header(fd: uintptr, ipv6: bool, data: byte[]) {
+    if (ipv6) throw network_error.protocol_not_supported
+    if (data.size() < 20) throw network_error.protocol_error
+    set_integer(fd, ipv4_options, 2, 1) // IP_HDRINCL
+    // Darwin takes ip_len and ip_off in host order. Only mutate the private send buffer.
+    val bytes = data.writable
+    val length = bytes[2]
+    bytes[2] = bytes[3]
+    bytes[3] = length
+    val offset = bytes[6]
+    bytes[6] = bytes[7]
+    bytes[7] = offset
+}
+
+constexpr val BIOCSETIF: usize = 0x8020426c
+constexpr val BIOCGDLT: usize = 0x4004426a
+constexpr val BIOCGBLEN: usize = 0x40044266
+constexpr val BIOCIMMEDIATE: usize = 0x80044270
+constexpr val BIOCSHDRCMPLT: usize = 0x80044275
+
+fun open_ethernet(nic: network_interface, receiving: bool): uintptr {
+    val name = nic.name
+    if (name.size() == 0 || name.size() >= 16) throw network_error.interface_not_found
+    var request: uint32[8] = {}
+    unsafe {
+        val bytes = span<byte>(&request[0] as void* as byte*, 32)
+        for (var i: usize = 0; i < name.size(); i += 1) bytes[i] = name.as_bytes()[i]
+        for (var i = 0; i < 256; i += 1) {
+            val path = format("/dev/bpf", i, "\0")
+            val result = __syscall3(open_number, path.as_bytes().data as uintptr, (O_RDWR | O_CLOEXEC) as usize, 0)
+            if (result == -16) continue // EBUSY
+            if (result < 0) throw __system_error(open_error(-result as int), (-result) as uintptr)
+            val fd = result as uintptr
+            var link: uint32 = 0
+            var status = __syscall3(ioctl_number, fd, BIOCSETIF, &request[0] as uintptr)
+            if (status == 0) status = __syscall3(ioctl_number, fd, BIOCGDLT, &link as uintptr)
+            if (status != 0 || link != 1) { // DLT_EN10MB
+                discard __syscall3(close_number, fd, 0, 0)
+                if (status != 0) throw __system_error(open_error(-status as int), (-status) as uintptr)
+                throw network_error.protocol_not_supported
+            }
+            // ethernet_frame.encode() supplies the complete header. Without
+            // this option Darwin routes writes through the IPv4 protocol.
+            var complete: uint32 = 1
+            status = __syscall3(ioctl_number, fd, BIOCSHDRCMPLT, &complete as uintptr)
+            if (status != 0) {
+                discard __syscall3(close_number, fd, 0, 0)
+                throw __system_error(network_error.socket_option_failed, (-status) as uintptr)
+            }
+            return fd
+        }
+    }
+    // Reaching the loop bound means every open returned EBUSY.
+    throw __system_error(network_error.socket_open_failed, 16)
+}
+
+fun send_ethernet(fd: uintptr, index: uint32, data: span<view byte>) {
+    unsafe {
+        var n: isize = -4
+        while (n == -4) n = __syscall3(write_number, fd, data.data as uintptr, data.length)
+        if (n < 0) throw __system_error(network_error.write_failed, (-n) as uintptr)
+        if (n as usize != data.length) throw network_error.write_failed
+    }
+}
+
+// One BPF read can return several records. Retain the tail for the next call.
+class ethernet_input {
+    private mut var buffer = byte[](0)
+    private mut var offset: usize = 0
+    private mut var end: usize = 0
+
+    fun prepare(fd: uintptr) {
+        var length: uint32 = 0
+        var immediate = 1
+        unsafe {
+            val query = __syscall3(ioctl_number, fd, BIOCGBLEN, &length as uintptr)
+            if (query < 0) throw __system_error(network_error.read_failed, (-query) as uintptr)
+            if (length < 18) throw network_error.read_failed
+            val setup = __syscall3(ioctl_number, fd, BIOCIMMEDIATE, &immediate as uintptr)
+            if (setup < 0) throw __system_error(network_error.socket_option_failed, (-setup) as uintptr)
+        }
+        this.buffer = byte[](length as usize)
+    }
+
+    fun read(fd: uintptr): byte[] {
+        while (true) {
+            if (this.offset >= this.end) {
+                unsafe {
+                    val n = __syscall3(read_number, fd, this.buffer.writable.data as uintptr, this.buffer.size())
+                    if (n == -4) continue
+                    if (n < 0) throw __system_error(network_error.read_failed, (-n) as uintptr)
+                    if (n == 0) throw network_error.read_failed
+                    this.end = n as usize
+                    this.offset = 0
+                }
+            }
+            val record = this.buffer.bytes.subspan(this.offset, this.end - this.offset)
+            if (record.length < 18) throw network_error.read_failed
+            unsafe {
+                // Darwin bpf_hdr uses timeval32 and four-byte record alignment.
+                val captured = read_unaligned<uint32>(record.data + 8) as usize
+                val size = read_unaligned<uint32>(record.data + 12) as usize
+                val header = read_unaligned<uint16>(record.data + 16) as usize
+                if (header < 18 || header > record.length || captured > record.length - header) throw network_error.read_failed
+                this.offset += (header + captured + 3) / 4 * 4
+                if (captured != size) continue
+                return copy_of(record.subspan(header, size))
+            }
+        }
+    }
+}
+#endif

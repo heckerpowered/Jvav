@@ -1,0 +1,58 @@
+#if target.windows
+namespace std.detail.os.network.host
+
+import std.network
+import std.memory.buffer
+import std.detail.os.network.resolver
+import std.system.windows
+import std.system.windows.kernel32
+import std.system.windows.winsock2
+import std.system.windows.ws2tcpip
+
+fun unix_seconds(): int64 {
+    var value = FILETIME(0, 0)
+    unsafe { GetSystemTimeAsFileTime(&value) }
+    val ticks = (value.dwHighDateTime as uint64 << 32) | value.dwLowDateTime as uint64
+    return (ticks / 10000000) as int64 - 11644473600
+}
+
+class resolver_winsock {
+    ~resolver_winsock() { unsafe { discard WSACleanup() } }
+}
+
+class resolver_list(val first: ADDRINFOA*) {
+    ~resolver_list() { unsafe { freeaddrinfo(this.first) } }
+}
+
+fun resolve_addresses(host: string_view): ip_addresses {
+    val name = terminated_name(host)
+    unsafe {
+        var startup: uint64[64] = {}
+        val init_status = WSAStartup(0x0202, &startup[0])
+        if (init_status != 0) throw __system_error(network_error.dns_failed, init_status as uintptr)
+        val winsock = resolver_winsock()
+        var hints = ADDRINFOA(0, AF_UNSPEC, SOCK_STREAM, IPPROTO_TCP, 0, null, null, null)
+        var first: ADDRINFOA* = null
+        val status = getaddrinfo(name.bytes.data as view void* as view char*, null, &hints, &first)
+        // WSATRY_AGAIN, WSAETIMEDOUT, WSAHOST_NOT_FOUND and WSANO_DATA.
+        if (status == 11002) throw __system_error(network_error.dns_temporary_failure, status as uintptr)
+        if (status == 10060) throw __system_error(network_error.dns_timeout, status as uintptr)
+        if (status == 11001 || status == 11004) throw __system_error(network_error.name_not_found, status as uintptr)
+        if (status != 0) throw __system_error(network_error.dns_failed, status as uintptr)
+        if (first == null) throw network_error.name_not_found
+        val list = resolver_list(first)
+        return resolved_addresses(list.first, AF_INET, AF_INET6)
+    }
+}
+
+// Compatibility for callers supplying bounded 17-byte records.
+fun resolve_addresses(host: string_view, addresses: byte[]): usize {
+    val result = (try? resolve_addresses(host)) ?: return 0
+    val capacity = addresses.size() / 17
+    val count = result.count < capacity ? result.count : capacity
+    addresses.put(0, result.storage.bytes.subspan(0, count * 17))
+    return count
+}
+
+fun ca_bundle_path(): string_view = ""
+#endif

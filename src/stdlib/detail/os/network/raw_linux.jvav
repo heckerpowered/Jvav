@@ -1,0 +1,113 @@
+#if target.linux
+namespace std.detail.os.network.raw
+
+import std.memory
+import std.memory.buffer
+import std.network
+import std.detail.os.network.sockets
+import std.network.tcp.device
+import std.system.posix
+import std.system.posix.ifaddrs
+import std.system.posix.types
+import std.system.posix.sys.socket
+import std.system.posix.fcntl
+
+unsafe fun create_ip_socket(family: int, protocol: int, header: bool = false): isize {
+    // SOCK_RAW | SOCK_CLOEXEC
+    unsafe { return __syscall3(socket_number, family as usize, (3 | O_CLOEXEC) as usize, protocol as usize) }
+}
+
+fun include_ip_header(fd: uintptr, ipv6: bool, data: byte[]) {
+    if (ipv6) set_integer(fd, ipv6_options, 36, 1) // IPV6_HDRINCL
+    else set_integer(fd, ipv4_options, 3, 1) // IP_HDRINCL
+}
+
+fun open_ethernet(nic: network_interface, receiving: bool): uintptr {
+    // Keep the destination MAC and the original length word for the shared frame filter.
+    unsafe {
+        val socket = __syscall3(socket_number, AF_PACKET as usize, (3 | O_CLOEXEC) as usize, 0)
+        if (socket < 0) throw __system_error(open_error(-socket as int), (-socket) as uintptr)
+        val fd = socket as uintptr
+        var target: uint32[5] = {}
+        target[0] = AF_PACKET as uint32
+        target[1] = nic.index
+        val address = span<byte>(&target[0] as void* as byte*, 20)
+        if (receiving) address[3] = 3 // ETH_P_ALL in network byte order
+        var length: uint32 = 20
+        var status = __syscall3(bind_number, fd, &target[0] as uintptr, 20)
+        if (status == 0) status = __syscall3(getsockname_number, fd, &target[0] as uintptr, &length as uintptr)
+        // sockaddr_ll.sll_hatype must be ARPHRD_ETHER even on six-byte links.
+        if (status == 0 && length >= 12 && (target[2] & 65535) == 1) return fd
+        discard __syscall3(close_number, fd, 0, 0)
+        if (status != 0) throw __system_error(open_error(-status as int), (-status) as uintptr)
+        throw network_error.protocol_not_supported
+    }
+}
+
+fun send_ethernet(fd: uintptr, index: uint32, data: span<view byte>) {
+    var target: uint32[5] = {}
+    target[0] = AF_PACKET as uint32
+    target[1] = index
+    unsafe {
+        val address = span<byte>(&target[0] as void* as byte*, 20)
+        // sll_protocol is metadata. SOCK_RAW preserves the actual Type/Length word.
+        if (data[12] < 6) address[3] = 1 // ETH_P_802_3
+        else {
+            address[2] = data[12]
+            address[3] = data[13]
+        }
+        address[11] = 6
+        for (var i: usize = 0; i < 6; i += 1) address[12 + i] = data[i]
+        var n: isize = -4
+        while (n == -4) n = __syscall6(sendto_number, fd, data.data as uintptr, data.length, send_flags, &target[0] as uintptr, 20)
+        if (n < 0) throw __system_error(network_error.write_failed, (-n) as uintptr)
+        if (n as usize != data.length) throw network_error.write_failed
+    }
+}
+
+// Linux delivers a tag stripped by VLAN offload in a SOL_PACKET/PACKET_AUXDATA message.
+constexpr val packet_level: int = 263
+constexpr val packet_auxdata: int = 8
+constexpr val vlan_valid: uint32 = 16
+constexpr val vlan_tpid_valid: uint32 = 64
+
+struct packet_control(var header: cmsghdr, var status: uint32, var length: uint32, var captured: uint32, var mac: uint16, var net: uint16, var tci: uint16, var tpid: uint16)
+
+class ethernet_input {
+    private mut var storage = byte[](0)
+
+    fun prepare(fd: uintptr) {
+        set_integer(fd, packet_level, packet_auxdata, 1)
+        this.storage = byte[](65550)
+    }
+
+    fun read(fd: uintptr): byte[] {
+        val data = this.storage
+        unsafe {
+            var buffer = iovec(data.writable.data as void*, data.size())
+            while (true) {
+                var aux = packet_control(cmsghdr(0, 0, 0), 0, 0, 0, 0, 0, 0, 0)
+                var msg = msghdr(null, 0, &buffer, 1, &aux as void*, sizeof(packet_control), 0)
+                val count = __syscall3(recvmsg_number, fd, &msg as uintptr, 0)
+                if (count == -4) continue
+                if (count < 0) throw __system_error(network_error.read_failed, (-count) as uintptr)
+                // Truncated control data can hide a stripped VLAN tag.
+                if (count < 14 || (msg.msg_flags & (32 | 8)) != 0) continue
+                val size = count as usize
+                if (aux.header.cmsg_level == packet_level && aux.header.cmsg_type == packet_auxdata && aux.header.cmsg_len >= sizeof(cmsghdr) + 20 && aux.header.cmsg_len <= msg.msg_controllen && (aux.status & vlan_valid) != 0) {
+                    val tpid: uint16 = (aux.status & vlan_tpid_valid) != 0 ? aux.tpid : 0x8100
+                    val result = byte[](size + 4)
+                    result.put(0, data.bytes.subspan(0, 12))
+                    result.writable[12] = (tpid >> 8) as byte
+                    result.writable[13] = tpid as byte
+                    result.writable[14] = (aux.tci >> 8) as byte
+                    result.writable[15] = aux.tci as byte
+                    result.put(16, data.bytes.subspan(12, size - 12))
+                    return result
+                }
+                return copy_of(data.bytes.subspan(0, size))
+            }
+        }
+    }
+}
+#endif

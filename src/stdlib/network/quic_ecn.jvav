@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network
 
 class quic_ecn_counts(val ect0: usize, val ect1: usize, val ce: usize)
@@ -70,3 +70,4 @@ class quic_ecn {
         return experienced && this.capable
     }
 }
+#endif

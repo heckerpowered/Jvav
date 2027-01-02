@@ -1,9 +1,9 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network.tcp
 
-import std.io.file
+import std.io.filesystem
 import std.memory
-import std.network.tcp.io_detail
+import std.detail.os.network.tcp_io
 
 /** Reads a prefix into nonoverlapping writable byte spans in order. One call
  * submits up to 16 nonempty ranges and 2147483647 bytes. A successful zero
@@ -17,6 +17,7 @@ nodiscard fun tcp_socket.read_vectored<T...>(parts: value T...): tcp_transfer {
         val dst: span<byte> = part
         if (count < batch.length && remaining != 0 && dst.length != 0) {
             val size = dst.length < remaining ? dst.length : remaining
+            if (!this.is_native) return this.read_some(dst.subspan(0, size))
             unsafe { batch[count] = input_range(dst.data, size) }
             count += 1
             remaining -= size
@@ -38,6 +39,7 @@ nodiscard fun tcp_socket.write_vectored<T...>(parts: value T...): tcp_transfer {
         val src: span<view byte> = part
         if (count < batch.length && remaining != 0 && src.length != 0) {
             val size = src.length < remaining ? src.length : remaining
+            if (!this.is_native) return this.write_some(src.subspan(0, size))
             unsafe { batch[count] = output_range(src.data, size) }
             count += 1
             remaining -= size
@@ -61,5 +63,7 @@ nodiscard fun tcp_socket.send_file(source: mapped_file, offset: usize = 0, count
  * of bytes already sent. An offset past EOF returns error -1. */
 nodiscard fun tcp_socket.send_file(path: string_view, offset: usize = 0, count: usize = usize.max_value): tcp_transfer {
     if (!this.is_open() || this.write_pending) return tcp_transfer(0, -1)
+    if (!this.is_native) return this.send_file(file.map(path, file_loading.on_demand), offset, count)
     return send_path(this, path, offset, count)
 }
+#endif

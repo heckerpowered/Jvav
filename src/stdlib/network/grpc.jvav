@@ -1,10 +1,11 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network.grpc
 
 import std.network
 import std.network.wire
 import std.memory
 import std.memory.buffer
+import std.text
 import std.text.ascii
 import std.text.encoding
 
@@ -13,23 +14,37 @@ class grpc_response(val status: int, val message: string, val payload: byte[], v
     fun is_success(): bool = this.status == 0
 }
 
-private fun grpc_message(text: string_view): string {
-    val bytes = byte[](text.size())
-    var end: usize = 0
-    for (var i: usize = 0; i < text.size(); i += 1) {
-        var ch = text.as_bytes()[i]
-        if (ch == 37 && text.size() - i >= 3) {
-            val hi = hex_value(text.as_bytes()[i + 1] as int)
-            val lo = hex_value(text.as_bytes()[i + 2] as int)
+private inline fun decode_message_bytes(input: span<view byte>, out: span<byte>, first: usize): usize {
+    var end = first
+    for (var p: usize = 0; p < first; p += 1) out[p] = input[p]
+    for (var i = first; i < input.length; i += 1) {
+        var ch = input[i]
+        if (ch == '%' && input.length - i >= 3) {
+            val hi = hex_value(input[i + 1] as int)
+            val lo = hex_value(input[i + 2] as int)
             if (hi >= 0 && lo >= 0) {
                 ch = (hi * 16 + lo) as byte
                 i += 2
             }
         }
-        bytes.writable[end] = ch
+        out[end] = ch
         end += 1
     }
-    return (try? decode_utf8(bytes.bytes.subspan(0, end))) ?: string(text)
+    return end
+}
+
+private fun grpc_message(text: string): string {
+    if (text.size() < 3) return text
+    val i = text.index_of("%")
+    if (i > text.size() - 3) return text
+    var local: byte[128] = {}
+    if (text.size() <= local.length) {
+        val n = decode_message_bytes(text.as_bytes(), span<byte>(local), i)
+        return (try? decode_utf8(span<view byte>(local).subspan(0, n))) ?: text
+    }
+    val bytes = byte[](text.size())
+    val n = decode_message_bytes(text.as_bytes(), bytes.writable, i)
+    return (try? decode_utf8(bytes.bytes.subspan(0, n))) ?: text
 }
 
 private fun skip_blanks(text: string_view, start: usize): usize {
@@ -47,14 +62,14 @@ private fun token_end(text: string_view, start: usize): usize {
 
 // A quoted parameter may contain semicolons and escaped quotes.
 private fun parameter_end(text: string_view, start: usize): usize {
-    if (start >= text.size() || text[start] as int != 34) return token_end(text, start)
+    if (start >= text.size() || text[start] as int != '"') return token_end(text, start)
     var pos = start + 1
     while (pos < text.size()) {
-        if (text[pos] as int == 34) return pos + 1
-        if (text[pos] as int == 92) pos += 1
+        if (text[pos] as int == '"') return pos + 1
+        if (text[pos] as int == '\\') pos += 1
         if (pos >= text.size()) throw network_error.invalid_response
         val c = text[pos] as int
-        if ((c < 32 && c != 9) || c == 127) throw network_error.invalid_response
+        if ((c < ' ' && c != '\t') || c == '\x7F') throw network_error.invalid_response
         pos += 1
     }
     throw network_error.invalid_response
@@ -67,17 +82,17 @@ private fun check_content_type(text: string_view) {
     if (end > text.size() || !http_equal(text.slice(start, end), base)) throw network_error.invalid_response
     var pos = end
     var supported = true
-    if (pos < text.size() && text[pos] as int == 43) {
+    if (pos < text.size() && text[pos] as int == '+') {
         pos = token_end(text, end + 1)
         supported = http_equal(text.slice(end + 1, pos), "proto")
     }
     pos = skip_blanks(text, pos)
     while (pos < text.size()) {
-        if (text[pos] as int != 59) throw network_error.invalid_response
+        if (text[pos] as int != ';') throw network_error.invalid_response
         pos = skip_blanks(text, pos + 1)
-        if (pos >= text.size() || text[pos] as int == 59) continue
+        if (pos >= text.size() || text[pos] as int == ';') continue
         pos = token_end(text, pos)
-        if (pos >= text.size() || text[pos] as int != 61) throw network_error.invalid_response
+        if (pos >= text.size() || text[pos] as int != '=') throw network_error.invalid_response
         pos = skip_blanks(text, parameter_end(text, pos + 1))
     }
     if (!supported) throw network_error.protocol_not_supported
@@ -87,10 +102,10 @@ private fun check_content_type(text: string_view) {
 class grpc_client {
     private val client: http_client
 
-    grpc_client() : this(tls_options.create()) {}
+    grpc_client(stack: network_stack? = null) : this(tls_options.create(), stack) {}
 
-    grpc_client(options: tls_options) {
-        this.client = http_client(options, protocol: http_protocol.http2)
+    grpc_client(options: tls_options, stack: network_stack? = null) {
+        this.client = http_client(options, protocol: http_protocol.http2, stack: stack)
     }
 
     /** Use a full method URL ending in /package.Service/Method. No message compression. */
@@ -114,8 +129,8 @@ class grpc_client {
         var code = 0
         for (var i: usize = 0; i < status.size(); i += 1) {
             val ch = status[i] as int
-            if (ch < 48 || ch > 57) throw network_error.invalid_response
-            code = code * 10 + ch - 48
+            if (ch < '0' || ch > '9') throw network_error.invalid_response
+            code = code * 10 + ch - '0'
         }
         val message = grpc_message(http_field(fields, "grpc-message"))
         if (response.trailers == null && response.body.size() != 0) throw network_error.invalid_response
@@ -128,3 +143,4 @@ class grpc_client {
         return grpc_response(0, message, copy_of(response.body.bytes.subspan(data.start, data.length)), response)
     }
 }
+#endif

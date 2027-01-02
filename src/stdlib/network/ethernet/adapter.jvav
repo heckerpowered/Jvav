@@ -1,0 +1,208 @@
+#if target.desktop
+namespace std.network.stack.detail
+
+import std.network
+import std.network.raw
+import std.network.ip6
+import std.memory
+import std.memory.buffer
+import std.collections
+import std.detail.os.time.clock
+
+private val ipv4_ether_type: uint16 = 0x0800
+private val arp_ether_type: uint16 = 0x0806
+private val ipv6_ether_type: uint16 = 0x86DD
+private val multicast_octet: byte = 0x33
+private val solicited_node_octet: byte = 0xFF
+private val solicited_flag: byte = (ND_NA_FLAG_SOLICITED >> 24) as byte
+private val override_flag: byte = (ND_NA_FLAG_OVERRIDE >> 24) as byte
+
+private val neighbor_hop_limit: byte = 0xFF
+
+class ethernet_neighbor(val address: ip_address, mut var mac: mac_address)
+class ethernet_neighbors {
+    private val entries = vector<ethernet_neighbor>()
+    fun lookup(address: ip_address): mac_address? {
+        for (entry in this.entries) if (same_ip(address, entry.address)) return entry.mac
+        return null
+    }
+    fun remember(address: ip_address, mac: mac_address, capacity: usize = 0) {
+        for (entry in this.entries) {
+            if (!same_ip(address, entry.address)) continue
+            entry.mac = mac
+            return
+        }
+        if (capacity != 0 && this.entries.size() >= capacity) discard this.entries.remove_at(0)
+        this.entries.push_back(ethernet_neighbor(address, mac))
+    }
+    fun remove(address: ip_address) {
+        for (var i: usize = 0; i < this.entries.size(); i += 1) {
+            if (!same_ip(this.entries[i].address, address)) continue
+            discard this.entries.remove_at(i)
+            return
+        }
+    }
+    fun forget(mac: mac_address) {
+        var i: usize = 0
+        while (i < this.entries.size()) {
+            if (this.entries[i].mac == mac) discard this.entries.remove_at(i)
+            else i += 1
+        }
+    }
+    fun clear() { this.entries.clear() }
+}
+
+fun encapsulate_ip(source: mac_address, destination: mac_address, packet: byte[]): ethernet_frame {
+    val kind: uint16 = (packet.bytes[0] >> 4) == 6 ? ipv6_ether_type : ipv4_ether_type
+    return ethernet_frame(destination, source, kind, packet)
+}
+
+private fun solicited_node(target: ip_address): ip_address {
+    val bytes = target.packed.bytes
+    return ipv6(0xff02, 0, 0, 0, 0, 1, 0xff00 + bytes[13] as int, bytes[14] as int * 256 + bytes[15] as int)
+}
+
+private fun neighbor_message(source: ip_address, destination: ip_address, target: ip_address, mac: mac_address, reply: bool): byte[] {
+    val fields = byte[](20)
+    if (reply) fields.writable[0] = solicited_flag | override_flag
+    fields.put(4, target.packed.bytes)
+    val option = byte[](8)
+    option.writable[0] = reply ? ND_OPT_TARGET_LINKADDR : ND_OPT_SOURCE_LINKADDR
+    option.writable[1] = 1
+    discard mac.write_to(option.writable.subspan(2, 6))
+    val message = ndp_message(reply ? ND_NEIGHBOR_ADVERT : ND_NEIGHBOR_SOLICIT, fields, option)
+    return ipv6_packet(source, destination, IPPROTO_ICMPV6 as byte, message.encode(source, destination), neighbor_hop_limit).encode()
+}
+
+private fun solicitation(node: ip_node, mac: mac_address, hop: ip_address): ethernet_frame {
+    if (!hop.is_ipv6()) {
+        val request = arp_packet(1, mac, node.select_source(hop) ?: throw network_error.invalid_host, mac_address(0, 0, 0, 0, 0, 0), hop)
+        return ethernet_frame(mac_address.broadcast(), mac, arp_ether_type, request.encode())
+    }
+    val bytes = hop.packed.bytes
+    val group = mac_address(multicast_octet, multicast_octet, solicited_node_octet, bytes[13], bytes[14], bytes[15])
+    return ethernet_frame(group, mac, ipv6_ether_type, neighbor_message(node.select_source(hop) ?: throw network_error.invalid_host, solicited_node(hop), hop, mac, false))
+}
+
+// Only accept a target link address option consistent with the frame.
+// ndp_message.decode already checked the lengths of all options.
+private fun advertised_mac(options: byte[], source: mac_address): bool {
+    var i: usize = 0
+    while (i < options.size()) {
+        val size = options.bytes[i + 1] as usize * 8
+        if (options.bytes[i] == ND_OPT_TARGET_LINKADDR && size == 8) {
+            val address = mac_address.from_bytes(options.bytes.subspan(i + 2, 6)) ?: return false
+            return address == source
+        }
+        i += size
+    }
+    return false
+}
+
+// Virtual segments pre-register their own addresses. An external adapter
+// accepts a resolution reply only while a packet awaits that next hop.
+fun ethernet_input(node: ip_node, mac: mac_address, frame: ethernet_frame, resolver: ethernet_resolver? = null, learned: ethernet_neighbors? = null): ethernet_frame? {
+    if (frame.source.is_multicast() || (!(frame.destination == mac) && !frame.destination.is_multicast())) return null
+    val data = frame.payload
+    if (frame.ether_type == arp_ether_type) {
+        val arp = arp_packet.decode(data.bytes) ?: return null
+        if (!(arp.sender_mac == frame.source) || !node.owns(arp.target_ip)) return null
+        if (arp.operation == 2) {
+            if (resolver != null && arp.target_mac == mac && frame.destination == mac) resolver!!.confirm(arp.sender_ip, frame.source)
+            return null
+        }
+        val reply = arp_packet(2, mac, arp.target_ip, frame.source, arp.sender_ip)
+        return ethernet_frame(frame.source, mac, arp_ether_type, reply.encode())
+    }
+    if (data.size() == 0) return null
+    val version = data.bytes[0] >> 4
+    if (frame.ether_type == ipv6_ether_type && version == 6) {
+        if (data.size() > 40 && data.bytes[6] == IPPROTO_ICMPV6 && (data.bytes[40] == ND_NEIGHBOR_SOLICIT || data.bytes[40] == ND_NEIGHBOR_ADVERT)) {
+            val ip = ipv6_packet.decode(data.bytes) ?: return null
+            if (ip.payload.size() + 40 > node.limits.mtu || ip.hop_limit != neighbor_hop_limit || !ip_unicast(ip.source)) return null
+            val msg = ndp_message.decode(ip.payload.bytes, ip.source, ip.destination) ?: return null
+            val target = ip_address(copy_of(msg.fields.bytes.subspan(4, 16)))
+            if (msg.message_type == ND_NEIGHBOR_ADVERT) {
+                if (resolver == null || !(frame.destination == mac) || !node.owns(ip.destination)) return null
+                if ((msg.fields.bytes[0] & solicited_flag) != 0 && advertised_mac(msg.options, frame.source)) resolver!!.confirm(target, frame.source)
+                return null
+            }
+            if (!node.owns(target)) return null
+            if (!node.owns(ip.destination) && !same_ip(ip.destination, solicited_node(target))) return null
+            return ethernet_frame(frame.source, mac, ipv6_ether_type, neighbor_message(target, ip.source, target, mac, true))
+        }
+    } else if (frame.ether_type != ipv4_ether_type || version != 4) return null
+    if (!(frame.destination == mac)) return null
+    val source = node.receive(data) ?: return null
+    // A bare peer may send before it has a registered address. Remember
+    // only direct return paths. Registered mappings always take priority.
+    if (learned != null && ip_unicast(source) && node.domain.routes.lookup(node.medium, source)?.gateway == null) {
+        learned!!.remember(source, frame.source, node.capacity)
+    }
+    return null
+}
+
+class pending_neighbor(val hop: ip_address, mut var sent: int64, mut var attempts: int)
+class ethernet_resolver(val mac: mac_address, val capacity: usize) {
+    val cache = ethernet_neighbors()
+    val replies = deque<ethernet_frame>()
+    private val pending = vector<pending_neighbor>()
+    fun reset() {
+        this.pending.clear()
+        this.cache.clear()
+        this.replies.clear()
+    }
+    fun confirm(hop: ip_address, address: mac_address) {
+        for (var i: usize = 0; i < this.pending.size(); i += 1) {
+            if (!same_ip(this.pending[i].hop, hop)) continue
+            discard this.pending.remove_at(i)
+            this.cache.remember(hop, address, this.capacity)
+            return
+        }
+    }
+    private fun expire(queue: mut deque<ip_transmission>, now: int64) {
+        var i: usize = 0
+        while (i < this.pending.size()) {
+            val request = this.pending[i]
+            if (request.attempts < 3 || now - request.sent < 1000000000) {
+                i += 1
+                continue
+            }
+            discard this.pending.remove_at(i)
+            var left = queue.size()
+            while (left != 0) {
+                left -= 1
+                val item = queue.pop_front()
+                if (!same_ip(item.next_hop, request.hop)) queue.push_back(item)
+            }
+        }
+    }
+    // Skip blocked next hops without reordering packets for the same peer.
+    fun poll(node: ip_node, queue: mut deque<ip_transmission>): ethernet_frame? {
+        if (!this.replies.empty()) return this.replies.pop_front()
+        val now = monotonic_nanoseconds()
+        this.expire(queue, now)
+        for (var i: usize = 0; i < queue.size(); i += 1) {
+            val hop = queue[i].next_hop
+            if (node.select_source(hop) == null) continue
+            if (val address = this.cache.lookup(hop)) {
+                for (var n: usize = 0; n < i; n += 1) queue.push_back(queue.pop_front())
+                val item = queue.pop_front()
+                for (var n: usize = 0; n < i; n += 1) queue.push_front(queue.pop_back())
+                return encapsulate_ip(this.mac, address, item.packet)
+            }
+            var request: pending_neighbor? = null
+            for (entry in this.pending) if (same_ip(entry.hop, hop)) request = entry
+            if (request == null) {
+                this.pending.push_back(pending_neighbor(hop, now, 1))
+                return solicitation(node, this.mac, hop)
+            }
+            if (now - request!!.sent < 1000000000) continue
+            request!!.sent = now
+            request!!.attempts += 1
+            return solicitation(node, this.mac, hop)
+        }
+        return null
+    }
+}
+#endif

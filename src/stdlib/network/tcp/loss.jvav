@@ -1,0 +1,117 @@
+#if target.desktop
+namespace std.network.stack.detail
+
+import std.network
+
+enum rto_ack { regular, wait, forward, repair, spurious }
+enum forward_step { inactive, first_ack, second_ack }
+
+// All recovery points are absolute stream offsets. Only TSval and
+// TSecr use serial-number arithmetic, independent of the byte sequence.
+class tcp_loss_detection(val policy: tcp_recovery) {
+    private mut var eifel_timeouts: uint64 = 0
+    private mut var eifel_fast: uint64 = 0
+    private mut var forward_timeouts: uint64 = 0
+    private mut var stamp: uint32? = null
+    private mut var by_timeout = false
+    private mut var recovery_end: uint64 = 0
+    private mut var forward = forward_step.inactive
+    private mut var retransmitted_end: uint64 = 0
+    private mut var high: uint64 = 0
+    private mut var sent = 0
+    private mut var previous_pipe: uint64 = 0
+    private mut var previous_rtt: int64 = 0
+    private mut var previous_variation: int64 = 0
+    private mut var sample_after: uint64? = null
+    private mut var congestion = false
+
+    fun info(): tcp_spurious_recovery = tcp_spurious_recovery(this.eifel_timeouts, this.eifel_fast, this.forward_timeouts)
+    val forwarding: bool get() = this.forward == forward_step.second_ack
+    val waiting: bool get() = this.forward != forward_step.inactive
+    fun allowance(mss: usize): usize = this.sent < 2 ? mss : 0 as usize
+    fun submitted() { if (this.forwarding) this.sent += 1 }
+    fun marked() { this.congestion = true }
+    fun cancel() {
+        this.forward = forward_step.inactive
+        this.stamp = null
+        this.sample_after = null
+    }
+
+    // RFC 3522 section 3.2. Preserve the original timestamp through
+    // subsequent retransmissions of the same flight.
+    fun begin(first: outstanding, next: uint64, timeout: bool, flow: tcp_flow, control: congestion_control, timer: retransmit_timer, now: int64) {
+        val entering = first.start >= this.recovery_end
+        if (entering) {
+            this.recovery_end = next
+            this.congestion = false
+            this.by_timeout = timeout
+            this.stamp = this.policy.eifel && flow.timestamps ? flow.stamp(now) : null
+            if (timeout) {
+                this.previous_pipe = control.threshold > next - first.start ? control.threshold : next - first.start
+                this.previous_rtt = timer.smoothed + 2000000
+                this.previous_variation = timer.variation
+                this.sample_after = null
+            }
+        }
+        this.forward = forward_step.inactive
+        if (!timeout || !this.policy.frto) return
+        this.high = next
+        if (!entering || first.timed_out || control.in_recovery) {
+            this.recovery_end = next
+            return
+        }
+        this.retransmitted_end = first.end
+        this.forward = forward_step.first_ack
+    }
+    private fun early(echoed: uint32, score: tcp_scoreboard, ack: uint64, next: uint64): bool {
+        val stamp = this.stamp ?: return false
+        this.stamp = null
+        if (tcp_offset(echoed, stamp as uint64) >= 0 || score.duplicate_end != null) return false
+        if (score.duplicates == 0 && ack == next) return false
+        if (!this.by_timeout) {
+            this.eifel_fast += 1
+            return false
+        }
+        this.eifel_timeouts += 1
+        return true
+    }
+    // RFC 5682 sections 2 and 3. Ignore pure window updates. SACK may
+    // prove delivery below RecoveryPoint even without a cumulative ACK.
+    fun acknowledge(ack: uint64, next: uint64, advances: bool, duplicate: bool, sack: bool, evidence: bool, score: tcp_scoreboard, echoed: uint32): rto_ack {
+        if (advances && this.early(echoed, score, ack, next)) {
+            this.forward = forward_step.inactive
+            this.high = this.recovery_end
+            return rto_ack.spurious
+        }
+        if (!this.waiting) return rto_ack.regular
+        if (!advances && !duplicate) return rto_ack.wait
+        if (this.forward == forward_step.first_ack) {
+            if (sack && !advances) return rto_ack.wait
+            this.high = next
+            if (ack < this.retransmitted_end || ack >= this.high) {
+                this.forward = forward_step.inactive
+                return ack < next ? rto_ack.repair : rto_ack.regular
+            }
+            this.forward = forward_step.second_ack
+            this.sent = 0
+            return rto_ack.forward
+        }
+        this.forward = forward_step.inactive
+        if (ack > this.high || (sack && score.highest > this.high) || (!advances && (!sack || !evidence))) return rto_ack.repair
+        this.forward_timeouts += 1
+        return rto_ack.spurious
+    }
+    fun restore(control: congestion_control, flight: uint64, bytes: uint64) {
+        this.recovery_end = 0
+        this.sample_after = this.high
+        // Do not undo a congestion response on a path that reported ECN.
+        if (!this.congestion) control.undo_timeout(flight, bytes, this.previous_pipe)
+    }
+    fun sample(timer: retransmit_timer, start: uint64, elapsed: int64) {
+        if (this.sample_after != null && start >= this.sample_after!!) {
+            timer.recover_sample(elapsed, this.previous_rtt, this.previous_variation)
+            this.sample_after = null
+        } else timer.sample(elapsed)
+    }
+}
+#endif

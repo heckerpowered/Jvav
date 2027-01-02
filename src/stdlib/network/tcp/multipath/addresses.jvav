@@ -1,0 +1,132 @@
+#if target.desktop
+namespace std.network.stack.detail
+
+import std.network
+import std.network.tcp
+import std.network.wire
+import std.collections
+import std.memory.buffer
+import std.cryptography
+import std.cryptography.primitives
+
+// An ADD_ADDR with no port uses zero in the HMAC input. Its actual
+// destination port is inherited from the subflow carrying the option.
+private fun address_mac(s: mp_session, data: byte[], size: usize, outgoing: bool): byte[] {
+    val n = size == 6 || size == 18 ? size + 2 : size
+    val message = byte[](n - 1)
+    message.put(0, data.bytes.subspan(1, size - 1))
+    val mac = outgoing ? mp_hmac(s.local, s.remote!!, message) : mp_hmac(s.remote!!, s.local, message)
+    return copy_of(mac.bytes.subspan(24, 8))
+}
+
+private fun announce(s: mp_session, id: byte, endpoint: ip_endpoint): byte[] {
+    val n = endpoint.address.packed.size() + (endpoint.port == 0 ? 2 as usize : 4 as usize)
+    val data = byte[](n + 8)
+    var writer = wire_writer(data.writable, 0, true)
+    writer.u8(48)
+    writer.u8(id as usize)
+    writer.bytes(endpoint.address.packed.bytes)
+    if (endpoint.port != 0) writer.u16(endpoint.port as usize)
+    data.put(n, address_mac(s, data, n, true).bytes)
+    return data
+}
+
+class mp_notice(val option: byte[], mut var retry_at: int64) {
+    mut var retries = 0
+}
+class mp_notices {
+    private val pending = vector<mp_notice>()
+    private val learned = vector<mp_address>()
+    val waiting: bool get() = !this.pending.empty()
+
+    fun addresses(): vector<tcp_path_address> {
+        val list = vector<tcp_path_address>()
+        for (entry in this.learned) list.push_back(tcp_path_address(entry.id, snapshot(entry.endpoint)))
+        return list
+    }
+    fun offer(c: tcp_connection, endpoint: ip_endpoint, now: int64): byte {
+        val s = c.mp!!.session
+        val id = s.id_for(endpoint, true)
+        val data = announce(s, id, endpoint)
+        if (data.size() + 2 > c.signal_space) throw network_error.invalid_socket_option
+        for (notice in this.pending) {
+            if (constant_time_equal(notice.option.bytes, data.bytes)) return id
+        }
+        if (this.pending.size() >= s.capacity) throw network_error.limit_exceeded
+        c.signal(data)
+        this.pending.push_back(mp_notice(data, now + c.timer.interval))
+        return id
+    }
+    fun withdraw(c: tcp_connection, id: byte) {
+        val s = c.mp!!.session
+        var found = false
+        for (entry in s.addresses) if (entry.id == id) found = true
+        if (!found) throw network_error.invalid_socket_option
+        val data = byte[](2)
+        data.writable[0] = 64
+        data.writable[1] = id
+        c.signal(data)
+        var i: usize = 0
+        while (i < this.pending.size()) {
+            if (this.pending[i].option.bytes[1] == id) discard this.pending.remove_at(i)
+            else i += 1
+        }
+    }
+    fun tick(c: tcp_connection, now: int64) {
+        var i: usize = 0
+        while (i < this.pending.size()) {
+            val notice = this.pending[i]
+            if (now < notice.retry_at) {
+                i += 1
+                continue
+            }
+            if (notice.retries >= 3 || notice.option.size() + 2 > c.signal_space) {
+                discard this.pending.remove_at(i)
+                continue
+            }
+            c.signal(notice.option)
+            notice.retries += 1
+            notice.retry_at = now + (c.timer.interval << notice.retries)
+            i += 1
+        }
+    }
+    fun remove(data: byte[]) {
+        for (var k: usize = 1; k < data.size(); k += 1) {
+            var i: usize = 0
+            while (i < this.learned.size()) {
+                if (this.learned[i].id == data.bytes[k]) discard this.learned.remove_at(i)
+                else i += 1
+            }
+        }
+    }
+    fun accept(s: mp_session, data: byte[], port: int): byte[]? {
+        val echo = (data.bytes[0] & 1) != 0
+        if (!echo && data.size() < 8) return null
+        val n = echo ? data.size() : data.size() - 8
+        if (n != 6 && n != 8 && n != 18 && n != 20) return null
+        if (echo) {
+            for (var i: usize = 0; i < this.pending.size(); i += 1) {
+                val orig = this.pending[i].option
+                if (orig.size() == n + 8 && constant_time_equal(orig.bytes.subspan(1, n - 1), data.bytes.subspan(1, n - 1))) {
+                    discard this.pending.remove_at(i)
+                    break
+                }
+            }
+            return null
+        }
+        if (!constant_time_equal(address_mac(s, data, n, false).bytes, data.bytes.subspan(n, 8))) return null
+        val id = data.bytes[1]
+        val width: usize = n < 18 ? 4 : 16
+        val ip = ip_address(copy_of(data.bytes.subspan(2, width)))
+        var reader = wire_reader(data.bytes, width + 2, n, true)
+        val endpoint = ip_endpoint(ip, width + 2 == n ? port : reader.u16() as int)
+        if (!s.identify(id, endpoint)) return null
+        var known = false
+        for (item in this.learned) if (id == item.id && item.endpoint.port == endpoint.port) known = true
+        if (!known && this.learned.size() < s.capacity) this.learned.push_back(mp_address(id, endpoint))
+        val response = copy_of(data.bytes.subspan(0, n))
+        response.writable[0] = 49
+        return response
+    }
+}
+#endif

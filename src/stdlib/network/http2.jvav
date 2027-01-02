@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network
 
 import std.collections
@@ -10,18 +10,22 @@ import std.format.integer
 import std.memory
 import std.memory.buffer
 import std.network.tcp
-import std.network.tcp.events
+import std.detail.os.network.events
 import std.network.tcp.device
 import std.network.tls
 import std.network.wire
 import std.text.encoding
+
+private val word_high_mask: int = 0x7F
+private val word_reserved_bit: int = 0x80
+private val priority_flag: int = 0x20
 
 private val h2_shutdown_ping: string_view = "shutdown"
 private val h2_event_thread = thread.current.id
 
 private fun h2_word(data: byte[], offset: usize): int {
     val p = data.bytes
-    return ((p[offset] as int & 127) << 24) | (p[offset + 1] as int << 16) | (p[offset + 2] as int << 8) | p[offset + 3] as int
+    return ((p[offset] as int & word_high_mask) << 24) | (p[offset + 1] as int << 16) | (p[offset + 2] as int << 8) | p[offset + 3] as int
 }
 
 private fun h2_put(data: byte[], offset: usize, n: int) {
@@ -188,7 +192,7 @@ class h2_session(val peer: http_peer, val router: http_router?, val origin: http
             return
         }
         if (this.awaiting_ack.empty()) return
-        if (data.bytes[0] < 128 && data.bytes[4] < 128 && h2_word(data, 0) == 0 && h2_word(data, 4) == this.reset_sequence) this.awaiting_ack.clear()
+        if (data.bytes[0] < word_reserved_bit && data.bytes[4] < word_reserved_bit && h2_word(data, 0) == 0 && h2_word(data, 4) == this.reset_sequence) this.awaiting_ack.clear()
     }
 
     fun idle(id: int): bool {
@@ -261,7 +265,7 @@ private async fun h2_read(s: h2_session, size: usize): awaitable<byte[]> {
                 peer.end = peer.data.size()
             } else if (s.synchronous) {
                 val part = peer.socket.read_some(peer.data.writable)
-                if (part.error != 0) throw network_error.read_failed
+                if (part.error != 0) throw __system_error(network_error.read_failed, peer.socket.is_native && part.error > 0 ? part.error as uintptr : 0)
                 peer.end = part.bytes
             } else if (peer.secure != null) {
                 val tls = peer.secure!!
@@ -274,7 +278,7 @@ private async fun h2_read(s: h2_session, size: usize): awaitable<byte[]> {
                 }
             } else {
                 val part = await socket_transfer(peer.socket, peer.data, 0, peer.data.size(), true)
-                if (part.error != 0) throw network_error.read_failed
+                if (part.error != 0) throw __system_error(network_error.read_failed, peer.socket.is_native && part.error > 0 ? part.error as uintptr : 0)
                 peer.end = part.bytes
             }
             if (peer.end == 0) throw network_error.unexpected_eof
@@ -325,7 +329,7 @@ private async fun h2_write(s: h2_session, data: byte[]) {
     }
 }
 
-private async fun h2_send(s: h2_session, stream: h2_stream, fields: vector<http_field_pair>, body: byte[], interim: bool = false) {
+private async fun h2_send(s: h2_session, stream: h2_stream, fields: vector<http_field_pair>, body: byte[], interim: bool = false, max_header_bytes: usize = 65536) {
     // HPACK mutations and the corresponding complete field block have
     // the same ordering, even when an earlier stream is flow controlled.
     while (!s.closed && !stream.reset && (s.writing || !s.may_open(stream))) {
@@ -335,16 +339,18 @@ private async fun h2_send(s: h2_session, stream: h2_stream, fields: vector<http_
     if (s.closed || stream.reset) return
     var size: usize = 0
     for (field in fields) {
-        size += field.cost
-        if (size > 65536 || size > s.field_limit) {
+        if (field.cost > max_header_bytes - size || field.cost > s.field_limit - size) {
             stream.error = network_error.limit_exceeded
             if (s.router == null) { stream.reset = true; s.remove(stream) }
             else await h2_reset(s, stream.id, 11)
             return
         }
+        size += field.cost
     }
-    val encoded = s.encoder.encode(fields)
-    val block = network_buffer.create(132000)
+    val encoded = s.encoder.encode(fields, size)
+    // Each HEADERS or CONTINUATION frame adds a nine-byte frame header.
+    val frames = encoded.size() / 16384 + 1
+    val block = network_buffer.create(encoded.size() + frames * 9)
     val end_on_headers = !interim && body.size() == 0
     var offset: usize = 0
     while (offset < encoded.size()) {
@@ -576,7 +582,7 @@ private fun h2_settings(s: h2_session, data: byte[]) {
     for (var i: usize = 0; i < p.length; i += 6) {
         val setting = p[i] as int * 256 + p[i + 1] as int
         val value = h2_word(data, i + 2)
-        val high = p[i + 2] >= 128
+        val high = p[i + 2] >= word_reserved_bit
         if (setting == 1) s.encoder.resize(high ? 4096 as usize : value as usize)
         if (setting == 6) s.field_limit = high ? usize.max_value : value as usize
         if (setting == 2 && (high || value > 1 || (s.router == null && value != 0))) s.fail(1)
@@ -642,7 +648,7 @@ private async fun h2_read_frame(s: h2_session) {
         }
         var dependency = 0
         var promised = 0
-        if (kind == 1 && (flags & 32) != 0) {
+        if (kind == 1 && (flags & priority_flag) != 0) {
             if (end - start < 5) s.fail(6)
             dependency = h2_word(data, start)
             start += 5
@@ -665,7 +671,7 @@ private async fun h2_read_frame(s: h2_session) {
         val stream = s.find(id)
         if (stream != null) {
             stream.reset = true
-            if (!stream.received_end || h2_word(data, 0) != 0 || data.bytes[0] >= 128) stream.error = network_error.protocol_error
+            if (!stream.received_end || h2_word(data, 0) != 0 || data.bytes[0] >= word_reserved_bit) stream.error = network_error.protocol_error
             s.remove(stream)
         }
     } else if (kind == 4) {
@@ -815,7 +821,7 @@ private async fun h2_pump(s: h2_session) {
         if (s.blocking) {
             if (!s.streams.empty()) break
             val peer = s.peer
-            if (peer.cursor == peer.end && __tcp_idle(peer.socket.handle)) {
+            if (peer.cursor == peer.end && peer.socket.transport_idle()) {
                 if (!await wait_for_input(peer.socket)) { s.abort(); break }
                 continue
             }
@@ -889,7 +895,7 @@ private async fun h2_request(connection: http_connection, target: http_url, requ
             await h2_write(s, start.bytes())
         }
         if (!s.blocking && !s.reader) discard h2_pump(s)
-        await h2_send(s, stream, fields, request.body)
+        await h2_send(s, stream, fields, request.body, max_header_bytes: request.limits.max_header_bytes)
         if (stream.received_end && !stream.reset && s.find(stream.id) != null) s.remove(stream)
         while (stream.fields == null && stream.error == network_error.none) {
             if (s.blocking) await h2_receive(s)
@@ -925,3 +931,4 @@ async fun stream_h2(connection: http_connection, target: http_url, request: http
     val line = "HTTP/2.0 " + fields.status + " " + http_reason(fields.code())
     return http_stream_response(fields.code(), fields.regular.bytes(), line, http_body_stream(h2_body(connection, stream)))
 }
+#endif

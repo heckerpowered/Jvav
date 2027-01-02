@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network.tls
 
 import std.memory
@@ -206,3 +206,4 @@ nodiscard fun tls_sign_server(state: mut tls_state, dst: span<byte>, spki: span<
     }
     return length
 }
+#endif

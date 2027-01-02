@@ -1,0 +1,14 @@
+#if target.linux
+namespace std.detail.os.network.udp
+
+// IP_MTU_DISCOVER and IPV6_MTU_DISCOVER with IP_PMTUDISC_PROBE.
+constexpr val ipv4_no_fragment: usize = 10
+constexpr val ipv6_no_fragment: usize = 23
+constexpr val no_fragment_value: int = 3
+
+constexpr val receive_tos: usize = 13
+constexpr val receive_class: usize = 66
+constexpr val tos_message: int = 3
+constexpr val class_message: int = 67
+constexpr val control_truncated: int = 8
+#endif

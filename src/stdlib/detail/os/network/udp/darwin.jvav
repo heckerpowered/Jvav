@@ -1,0 +1,14 @@
+#if target.darwin
+namespace std.detail.os.network.udp
+
+// IP_DONTFRAG and IPV6_DONTFRAG.
+constexpr val ipv4_no_fragment: usize = 28
+constexpr val ipv6_no_fragment: usize = 62
+constexpr val no_fragment_value: int = 1
+
+constexpr val receive_tos: usize = 27
+constexpr val receive_class: usize = 35
+constexpr val tos_message: int = 27
+constexpr val class_message: int = 36
+constexpr val control_truncated: int = 32
+#endif

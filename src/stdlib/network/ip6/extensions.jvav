@@ -1,4 +1,4 @@
-// jvav:target network_values
+#if target.desktop || target.freestanding || target.wasm
 namespace std.network.raw
 
 import std.network
@@ -156,3 +156,4 @@ fun inet6_opt_find(header: span<view byte>, kind: byte, offset: int = 0): ipv6_o
         pos = item.next_offset
     }
 }
+#endif

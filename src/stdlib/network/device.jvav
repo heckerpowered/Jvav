@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network.tcp.device
 
 import std.memory
@@ -57,11 +57,11 @@ unsafe noexcept fun __tcp_connect(address: span<view byte>, port: int, handle: u
     unsafe { return open_socket(&peer[0], length, handle, null) }
 }
 
-unsafe noexcept fun __tcp_listen(address: span<view byte>, port: int, handle: uintptr*, bound_port: int*): int {
+unsafe noexcept fun __tcp_listen(address: span<view byte>, port: int, handle: uintptr*, bound_port: int*, dual_stack: bool = false): int {
     var local: byte[28] = {}
     val length = __ip_endpoint(address, port, span<byte>(local))
     if (length < 0) return -1
-    unsafe { return open_socket(&local[0], length, handle, bound_port) }
+    unsafe { return open_socket(&local[0], length, handle, bound_port, dual_stack: dual_stack) }
 }
 
 /**
@@ -79,9 +79,10 @@ unsafe noexcept fun __tcp_connect(address: string_view, port: int, handle: uintp
  * Listens on a numeric address and reports the actual port through `bound_port`. Port zero lets
  * the system choose.
  */
-unsafe noexcept fun __tcp_listen(address: string_view, port: int, handle: uintptr*, bound_port: int*): int {
+unsafe noexcept fun __tcp_listen(address: string_view, port: int, handle: uintptr*, bound_port: int*, dual_stack: bool = false): int {
     var local: byte[28] = {}
     val length = __ip_endpoint(address, port, span<byte>(local))
     if (length < 0) return -1
-    unsafe { return open_socket(&local[0], length, handle, bound_port) }
+    unsafe { return open_socket(&local[0], length, handle, bound_port, dual_stack: dual_stack) }
 }
+#endif

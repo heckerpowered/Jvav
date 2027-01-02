@@ -1,22 +1,29 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network.tcp
 
+import std.detail.optimization
 import std.memory
+import std.network.channels.detail
 import std.network.tcp.device
 import std.network
-import std.network.ip6.detail
-import std.network.sockets.detail
+import std.detail.os.network.ip6
+import std.detail.os.network.sockets
 import std.time
+import std.concurrency.async
 
 /**
  * Represents a TCP connection shared by all references. Check `error` after connecting or
  * accepting, then call `close` when done.
  */
 class tcp_socket {
+    private fun native_handle(): uintptr {
+        if (this.channel != null) throw network_error.protocol_not_supported
+        return this.handle
+    }
     ~tcp_socket() { discard this.close() }
 
     /**
-     * Stores the native socket handle shared by all references. Use `close()` to release it and
+     * Native descriptor, or uintptr.max_value on a non-native transport. Use `close()` to release it and
      * leave this field unchanged.
      */
     mut var handle: uintptr
@@ -24,66 +31,164 @@ class tcp_socket {
     val error: int
     mut var read_pending = false
     mut var write_pending = false
-
-    /** Local address and assigned port, or null when unavailable. */
-    val local_endpoint: ip_endpoint? get() = socket_endpoint(this.handle, false)
-    /** Connected peer address and port, or null when unavailable. */
-    val remote_endpoint: ip_endpoint? get() = socket_endpoint(this.handle, true)
+    friend(transport_idle, interrupt, is_open, read_some, write_some, shutdown_write, close, local_endpoint, remote_endpoint, std.detail.os.network.events.transfer_socket, std.detail.os.network.events.wait_for_input) private val channel: stream_channel?
+    tcp_socket(handle: uintptr, error: int, read_pending: bool = false, write_pending: bool = false) {
+        this.handle = handle
+        this.error = error
+        this.read_pending = read_pending
+        this.write_pending = write_pending
+        this.channel = null
+    }
+    friend(std.network.stack.detail.tcp_opening, std.network.stack.detail.memory_listener) private tcp_socket(channel: stream_channel) {
+        this.handle = uintptr.max_value
+        this.error = 0
+        this.channel = channel
+    }
+    val is_native: bool get() = this.channel == null
 
     /** Persistent IPv6 options affect all aliases of this socket. */
-    fun set_ipv6(item: ipv6_control) { set_sticky(this.handle, item) }
-    fun get_ipv6(field: ipv6_field): ipv6_control = get_sticky(this.handle, field)
+    fun set_ipv6(item: ipv6_control) { set_sticky(this.native_handle(), item) }
+    fun get_ipv6(field: ipv6_field): ipv6_control = get_sticky(this.native_handle(), field)
     /** Current path MTU in bytes for a connected socket. */
-    val path_mtu: uint32 get() = current_path_mtu(this.handle)
+    val path_mtu: uint32 get() = this.channel == null ? current_path_mtu(this.native_handle()) : this.channel!!.option(stream_option.mtu) as uint32
+
+    private fun transport(): stream_channel = this.channel ?: throw network_error.protocol_not_supported
+
+    /** Virtual IPv4 or IPv6 Differentiated Services Code Point, 0 through
+     * 63. TCP manages the two ECN bits independently. */
+    mut var dscp: byte
+        get() = (this.channel ?: throw network_error.protocol_not_supported).option(stream_option.dscp) as byte
+        set(value) { (this.channel ?: throw network_error.protocol_not_supported).configure(stream_option.dscp, value as int64) }
+
+    /** Most recent virtual TCP delivery notice. Null until a notice arrives.
+     * The last notice remains available after a reset or timeout. */
+    fun last_notice(): tcp_notice? = this.transport().notice()
+    /** Wait for a notice distinct from after. Throws network_error.closed on orderly close. */
+    fun wait_notice_async(after: tcp_notice? = null, stop: cancellation_token? = null): awaitable<tcp_notice> = wait_for_notice(this.transport(), after, stop)
+
+    /** Local unacknowledged data deadline on a virtual TCP connection. */
+    mut var user_timeout: duration
+        get() = nanoseconds((this.channel ?: throw network_error.protocol_not_supported).option(stream_option.timeout))
+        set(value) { (this.channel ?: throw network_error.protocol_not_supported).configure(stream_option.timeout, value.nanoseconds) }
+
+    /** Distance to the first non-urgent octet on a virtual stream. The
+     * pointer can precede data arrival. Read the data with read_some. */
+    val urgent_bytes: uint64 get() = (this.channel ?: throw network_error.protocol_not_supported).option(stream_option.urgent) as uint64
+    /** Wait for an urgent mark, EOF or cancellation on a virtual stream. */
+    fun wait_urgent_async(stop: cancellation_token? = null): awaitable<uint64> = wait_for_urgent(this.transport(), stop)
+    /** Send an in-band urgent prefix. A short write marks the accepted bytes. */
+    fun write_urgent(src: span<view byte>): tcp_transfer {
+        val driver = this.transport()
+        if (src.length == 0) return tcp_transfer(0, 0)
+        return driver.urgent(src)
+    }
+    /** Immediately reset a virtual stream and discard pending data. */
+    fun abort() { this.transport().abort() }
+    /** Start an authenticated tcpcrypt key change. False if a change is
+     * outstanding or the send side is closing. Throws protocol_not_supported
+     * on native and unencrypted streams. */
+    fun rekey(): bool = this.transport().rekey()
+    /** Forget cached tcpcrypt secrets derived from this connection.
+     * Active traffic keys and unrelated sessions with the same peer stay intact. */
+    fun forget_session() { this.transport().forget_session() }
+    /** Select an installed TCP-AO send key on every active virtual path.
+     * A later authenticated peer request can change this selection. */
+    fun select_key(id: byte) { this.transport().select_key(id, true) }
+    /** Announce the preferred TCP-AO receive key on every active path. */
+    fun request_key(id: byte) { this.transport().select_key(id, false) }
+
+    /** Establish and authenticate an additional path on a virtual MPTCP
+     * connection. The endpoint must reach the same peer. Waits for MP_JOIN
+     * confirmation and returns the new local path ID. A failed join leaves
+     * the established paths intact. */
+    fun add_path(endpoint: ip_endpoint, backup: bool = false): uint32 = this.transport().add_path(endpoint, backup)
+    /** Announce a local virtual address for MP_JOIN. Zero port uses the
+     * current port. The peer chooses whether to open a new path. Returns
+     * the local address ID. The option must fit the TCP header. */
+    fun advertise_address(endpoint: ip_endpoint): byte = this.transport().advertise_address(endpoint)
+    /** Withdraw the announcements with this address ID. Established paths
+     * remain usable until explicitly retired or closed. */
+    fun withdraw_address(id: byte) { this.transport().withdraw_address(id) }
+    /** Ask the peer to reserve this path for use when regular paths stall. */
+    fun set_backup(path: uint32, backup: bool) { this.transport().set_backup(path, backup) }
+    /** Retire a path and reschedule unacknowledged bytes on another path.
+     * At least one established path must remain. Use close to end the stream. */
+    fun remove_path(path: uint32) { this.transport().remove_path(path) }
 
     /** Allow small writes without waiting for previous data to be acknowledged. */
     mut var no_delay: bool
-        get() = get_integer(this.handle, tcp_options, no_delay_option) != 0
-        set(enabled) { set_integer(this.handle, tcp_options, no_delay_option, enabled ? 1 : 0) }
+        get() = (this.channel == null ? get_integer(this.native_handle(), tcp_options, no_delay_option) : this.channel!!.option(stream_option.no_delay) as int) != 0
+        set(enabled) { if (this.channel != null) this.channel!!.configure(stream_option.no_delay, (enabled ? 1 : 0) as int64) else set_integer(this.native_handle(), tcp_options, no_delay_option, enabled ? 1 : 0) }
 
     /** Enable idle probes. Changing the timing properties alone does not enable probes. */
     mut var keep_alive: bool
-        get() = get_integer(this.handle, socket_options, keep_alive_option) != 0
-        set(enabled) { set_integer(this.handle, socket_options, keep_alive_option, enabled ? 1 : 0) }
+        get() = (this.channel == null ? get_integer(this.native_handle(), socket_options, keep_alive_option) : this.channel!!.option(stream_option.keep_alive) as int) != 0
+        set(enabled) { if (this.channel != null) this.channel!!.configure(stream_option.keep_alive, (enabled ? 1 : 0) as int64) else set_integer(this.native_handle(), socket_options, keep_alive_option, enabled ? 1 : 0) }
 
-    /** Idle time before the first probe, in positive whole seconds. */
+    /** Idle time before the first probe, in positive whole seconds. A virtual
+     * stream advertising UTO reports and uses at least the first whole
+     * second strictly beyond its current user timeout. */
     mut var keep_alive_idle: duration
-        get() = seconds(get_integer(this.handle, tcp_options, keep_idle_option) as int64)
-        set(delay) { set_integer(this.handle, tcp_options, keep_idle_option, keep_seconds(delay)) }
+        get() = seconds(this.channel == null ? get_integer(this.native_handle(), tcp_options, keep_idle_option) as int64 : this.channel!!.option(stream_option.idle))
+        set(delay) { if (this.channel != null) this.channel!!.configure(stream_option.idle, (keep_seconds(delay)) as int64) else set_integer(this.native_handle(), tcp_options, keep_idle_option, keep_seconds(delay)) }
 
     /** Time between unanswered probes, in positive whole seconds. */
     mut var keep_alive_interval: duration
-        get() = seconds(get_integer(this.handle, tcp_options, keep_interval_option) as int64)
-        set(interval) { set_integer(this.handle, tcp_options, keep_interval_option, keep_seconds(interval)) }
+        get() = seconds((this.channel == null ? get_integer(this.native_handle(), tcp_options, keep_interval_option) : this.channel!!.option(stream_option.interval) as int) as int64)
+        set(interval) { if (this.channel != null) this.channel!!.configure(stream_option.interval, (keep_seconds(interval)) as int64) else set_integer(this.native_handle(), tcp_options, keep_interval_option, keep_seconds(interval)) }
 
-    /** Number of unanswered probes before the host closes the connection. */
+    /** Number of unanswered probes before closing. Virtual connections
+     * round a request for one probe up to two. Native sockets use host policy. */
     mut var keep_alive_count: int
-        get() = get_integer(this.handle, tcp_options, keep_count_option)
+        get() = (this.channel == null ? get_integer(this.native_handle(), tcp_options, keep_count_option) : this.channel!!.option(stream_option.count) as int)
         set(count) {
             if (count <= 0) throw network_error.invalid_socket_option
-            set_integer(this.handle, tcp_options, keep_count_option, count)
+            if (this.channel != null) this.channel!!.configure(stream_option.count, (count) as int64) else set_integer(this.native_handle(), tcp_options, keep_count_option, count)
         }
 
-    /** Query the current connection without sending data. Unsupported fields are null. */
+    /** Read a connection snapshot. On virtual links, service expired retransmission timers first. Unsupported fields are null. */
     nodiscard fun statistics(): tcp_statistics {
         if (!this.is_open()) throw network_error.closed
+        if (val driver = this.channel) return driver.statistics()
         return query_tcp_statistics(this.handle)
     }
 
-    /** Request a positive send buffer size in bytes. Reads report the size chosen by the host. */
+    /** Request a send buffer size in bytes. The host validates or adjusts the value. */
     mut var send_buffer_size: int
-        get() = get_integer(this.handle, socket_options, send_buffer_option)
-        set(bytes) { set_buffer_size(this.handle, send_buffer_option, bytes) }
+        get() = (this.channel == null ? get_integer(this.native_handle(), socket_options, send_buffer_option) : this.channel!!.option(stream_option.send_size) as int)
+        set(bytes) { if (this.channel != null) this.channel!!.configure(stream_option.send_size, (bytes) as int64) else set_buffer_size(this.native_handle(), send_buffer_option, bytes) }
 
-    /** Request a positive receive buffer size in bytes. Reads report the size chosen by the host. */
+    /** Request a receive buffer size in bytes. The host validates or adjusts the value. */
     mut var receive_buffer_size: int
-        get() = get_integer(this.handle, socket_options, receive_buffer_option)
-        set(bytes) { set_buffer_size(this.handle, receive_buffer_option, bytes) }
+        get() = (this.channel == null ? get_integer(this.native_handle(), socket_options, receive_buffer_option) : this.channel!!.option(stream_option.receive_size) as int)
+        set(bytes) { if (this.channel != null) this.channel!!.configure(stream_option.receive_size, (bytes) as int64) else set_buffer_size(this.native_handle(), receive_buffer_option, bytes) }
 
     /** IPv4 TTL 1..255 or IPv6 unicast hop limit 0..255. IPv6 also accepts -1 to restore the system default. */
     mut var ttl: int
-        get() = get_hops(this.handle, socket_is_ipv6(this.handle))
-        set(limit) { set_hops(this.handle, socket_is_ipv6(this.handle), limit) }
+        get() = (this.channel == null ? get_hops(this.native_handle(), socket_is_ipv6(this.native_handle())) : this.channel!!.option(stream_option.hops) as int)
+        set(limit) { if (this.channel != null) this.channel!!.configure(stream_option.hops, (limit) as int64) else set_hops(this.native_handle(), socket_is_ipv6(this.native_handle()), limit) }
+}
+
+private async fun wait_for_notice(driver: stream_channel, after: tcp_notice?, stop: cancellation_token?): awaitable<tcp_notice> {
+    while (true) {
+        if (stop != null) stop.throw_if_cancelled()
+        val current = driver.notice()
+        if (current != null && current != after) return current!!
+        if (!driver.active()) throw network_error.closed
+        await sleep(1)
+    }
+}
+
+private async fun wait_for_urgent(driver: stream_channel, stop: cancellation_token?): awaitable<uint64> {
+    while (driver.active()) {
+        if (stop != null) stop.throw_if_cancelled()
+        val mark = driver.option(stream_option.urgent)
+        if (mark != 0) return mark as uint64
+        val state = driver.statistics().state
+        if (state == tcp_state.close_wait || state == tcp_state.closed || state == tcp_state.time_wait) return 0
+        await sleep(1)
+    }
+    return 0
 }
 
 private fun keep_seconds(value: duration): int {
@@ -96,10 +201,14 @@ private fun keep_seconds(value: duration): int {
  * close it when done.
  */
 class tcp_listener {
+    private fun native_handle(): uintptr {
+        if (this.channel != null) throw network_error.protocol_not_supported
+        return this.handle
+    }
     ~tcp_listener() { discard this.close() }
 
     /**
-     * Stores the native socket handle shared by all references. Use `close()` to release it and
+     * Native descriptor, or uintptr.max_value on a non-native transport. Use `close()` to release it and
      * leave this field unchanged.
      */
     mut var handle: uintptr
@@ -108,13 +217,25 @@ class tcp_listener {
     /** Gets the status of the operation that produced this result. Zero indicates success. */
     val error: int
     mut var accept_pending = false
+    friend(is_open, tcp_accept, close, local_endpoint, std.detail.os.network.events.accept_socket_async) private val channel: accept_channel?
+    tcp_listener(handle: uintptr, port: int, error: int, accept_pending: bool = false) {
+        this.handle = handle
+        this.port = port
+        this.error = error
+        this.accept_pending = accept_pending
+        this.channel = null
+    }
+    friend(std.network.stack_tcp) private tcp_listener(channel: accept_channel) {
+        this.handle = uintptr.max_value
+        this.port = channel.local().port
+        this.error = 0
+        this.channel = channel
+    }
+    val is_native: bool get() = this.channel == null
 
     /** Persistent IPv6 options affect all aliases of this socket. */
-    fun set_ipv6(item: ipv6_control) { set_sticky(this.handle, item) }
-    fun get_ipv6(field: ipv6_field): ipv6_control = get_sticky(this.handle, field)
-
-    /** Local address and assigned port, or null when unavailable. */
-    val local_endpoint: ip_endpoint? get() = socket_endpoint(this.handle, false)
+    fun set_ipv6(item: ipv6_control) { set_sticky(this.native_handle(), item) }
+    fun get_ipv6(field: ipv6_field): ipv6_control = get_sticky(this.native_handle(), field)
 }
 
 /** Reports how many bytes were sent or received and whether the transfer failed. */
@@ -159,48 +280,66 @@ nodiscard fun tcp_connect(address: span<view byte>, port: int): tcp_socket {
  * Starts listening for TCP connections on a local IPv4 or IPv6 address.
  *
  * Pass a port from 0 through 65535. Port zero lets the system choose a free port. On success
- * `error` is zero and `port` contains the assigned port.
+ * `error` is zero and `port` contains the assigned port. For IPv6, dual_stack requests
+ * IPv4-mapped connections too. The default is IPv6-only. IPv4 ignores this option.
  */
-nodiscard fun tcp_listen(address: string_view, port: int): tcp_listener {
+nodiscard fun tcp_listen(address: string_view, port: int, dual_stack: bool = false): tcp_listener {
     if (port < 0 || port > 65535) {
         return tcp_listener(~(0 as uintptr), 0, -1)
     }
     var handle = ~(0 as uintptr)
     var bound_port = 0
     unsafe {
-        val status = __tcp_listen(address, port, &handle, &bound_port)
+        val status = __tcp_listen(address, port, &handle, &bound_port, dual_stack)
         return tcp_listener(handle, bound_port, status)
     }
 }
 
-/** Bind a packed IPv4 or IPv6 address. Port zero lets the OS choose a port. */
-nodiscard fun tcp_listen(address: span<view byte>, port: int): tcp_listener {
+/** Bind a packed address. Port zero requests an available port. dual_stack applies to IPv6 only. */
+nodiscard fun tcp_listen(address: span<view byte>, port: int, dual_stack: bool = false): tcp_listener {
     var handle = ~(0 as uintptr)
     var bound_port = 0
     unsafe {
-        val status = __tcp_listen(address, port, &handle, &bound_port)
+        val status = __tcp_listen(address, port, &handle, &bound_port, dual_stack)
         return tcp_listener(handle, bound_port, status)
     }
 }
 
+/** True if an existing connection can wait for input without consuming it. */
+fun tcp_socket.transport_idle(): bool {
+    if (val driver = this.channel) {
+        try { return driver.idle() } catch { return false }
+    }
+    return __tcp_idle(this.handle)
+}
+/** Interrupt pending I/O during transport teardown. */
+fun tcp_socket.interrupt() {
+    if (val driver = this.channel) {
+        // The HTTP reader can own a pending read. Wake it even when close()
+        // would reject a concurrent operation.
+        discard try? driver.close()
+    } else __tcp_interrupt(this.handle)
+}
+
+/** Whether the local endpoint is open, independent of its peer. */
+[resource_probe("socket.open")]
+fun tcp_socket.is_open(): bool = this.channel?.active() ?: (this.handle != uintptr.max_value)
 /**
  * Indicates whether the local socket still has an open handle. This does not check the state of
  * the peer.
  */
-fun tcp_socket.is_open(): bool = this.handle != ~(0 as uintptr)
-/**
- * Indicates whether the local socket still has an open handle. This does not check the state of
- * the peer.
- */
-fun tcp_listener.is_open(): bool = this.handle != ~(0 as uintptr)
+[resource_probe("socket.open")]
+fun tcp_listener.is_open(): bool = this.channel?.active() ?: (this.handle != uintptr.max_value)
 
 /**
  * Waits for one incoming connection and returns a separate socket. The listener remains open.
  *
  * Check `error` before using the returned socket. Close each accepted connection separately.
  */
+[resource_use("socket.open")]
 nodiscard fun tcp_accept(listener: tcp_listener): tcp_socket {
     if (!listener.is_open()) return tcp_socket(~(0 as uintptr), -1)
+    if (val driver = listener.channel) return driver.accept(true) ?: tcp_socket(uintptr.max_value, -1)
     var handle = ~(0 as uintptr)
     unsafe {
         val status = __tcp_accept(listener.handle, &handle)
@@ -215,9 +354,11 @@ nodiscard fun tcp_accept(listener: tcp_listener): tcp_socket {
  * **Returns** For a nonempty destination, zero bytes with no error means the peer has finished
  * sending.
  */
+[resource_use("socket.open")]
 nodiscard fun tcp_socket.read_some(dst: span<byte>): tcp_transfer {
     if (!this.is_open()) return tcp_transfer(0, -1)
     if (dst.length == 0) return tcp_transfer(0, 0)
+    if (val driver = this.channel) return driver.read(dst, true)
     var received: usize = 0
     unsafe {
         val status = __tcp_read(this.handle, dst.data, dst.length, &received)
@@ -230,9 +371,11 @@ nodiscard fun tcp_socket.read_some(dst: span<byte>): tcp_transfer {
  *
  * Use `write_all` when the entire range must be sent.
  */
+[resource_use("socket.writable")]
 nodiscard fun tcp_socket.write_some(src: span<view byte>): tcp_transfer {
     if (!this.is_open()) return tcp_transfer(0, -1)
     if (src.length == 0) return tcp_transfer(0, 0)
+    if (val driver = this.channel) return driver.write(src, true)
     var sent: usize = 0
     unsafe {
         val status = __tcp_write(this.handle, src.data, src.length, &sent)
@@ -246,6 +389,7 @@ nodiscard fun tcp_socket.write_some(src: span<view byte>): tcp_transfer {
  * **Returns** `bytes` counts the successfully sent prefix. Resume at that offset to avoid sending
  * the same data twice.
  */
+[resource_use("socket.writable")]
 nodiscard fun tcp_socket.write_all(src: span<view byte>): tcp_transfer {
     if (!this.is_open()) return tcp_transfer(0, -1)
     var sent: usize = 0
@@ -262,6 +406,7 @@ nodiscard fun tcp_socket.write_all(src: span<view byte>): tcp_transfer {
  *
  * On failure `bytes` reports progress in bytes, which can end inside a multibyte character.
  */
+[resource_use("socket.writable")]
 nodiscard fun tcp_socket.write_text(text: string_view): tcp_transfer {
     if (!this.is_open()) return tcp_transfer(0, -1)
     var chunk: byte[2048] = {}
@@ -287,8 +432,10 @@ nodiscard fun tcp_socket.write_text(text: string_view): tcp_transfer {
  *
  * Returns zero on success. Call `close()` to release the handle when reading is complete.
  */
+[resource_close_on_zero("socket.writable")]
 nodiscard fun tcp_socket.shutdown_write(): int {
     if (!this.is_open()) return -1
+    if (val driver = this.channel) return driver.finish()
     return __tcp_shutdown_write(this.handle)
 }
 
@@ -297,8 +444,12 @@ nodiscard fun tcp_socket.shutdown_write(): int {
  *
  * Returns zero on success. Retry a failed close only if `is_open()` still returns `true`.
  */
+[resource_close_on_zero("socket.open")]
 nodiscard fun tcp_socket.close(): int {
     if (this.read_pending || this.write_pending) return -1
+    if (val driver = this.channel) {
+        try { return driver.close() } catch { return -1 }
+    }
     var handle = this.handle
     unsafe {
         val status = __tcp_close(&handle)
@@ -312,8 +463,12 @@ nodiscard fun tcp_socket.close(): int {
  *
  * Returns zero on success. Retry a failed close only if `is_open()` still returns `true`.
  */
+[resource_close_on_zero("socket.open")]
 nodiscard fun tcp_listener.close(): int {
     if (this.accept_pending) return -1
+    if (val driver = this.channel) {
+        try { return driver.close() } catch { return -1 }
+    }
     var handle = this.handle
     unsafe {
         val status = __tcp_close(&handle)
@@ -321,3 +476,11 @@ nodiscard fun tcp_listener.close(): int {
         return status
     }
 }
+
+/** Local address and assigned port, or null when unavailable. */
+val tcp_socket.local_endpoint: ip_endpoint? = this.channel == null ? socket_endpoint(this.handle, false) : this.channel!!.active() ? this.channel!!.local() : null
+/** Connected peer address and port, or null when unavailable. */
+val tcp_socket.remote_endpoint: ip_endpoint? = this.channel == null ? socket_endpoint(this.handle, true) : this.channel!!.active() ? this.channel!!.remote() : null
+/** Local address and assigned port, or null when unavailable. */
+val tcp_listener.local_endpoint: ip_endpoint? = this.channel == null ? socket_endpoint(this.handle, false) : this.channel!!.active() ? this.channel!!.local() : null
+#endif

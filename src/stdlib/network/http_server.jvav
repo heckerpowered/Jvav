@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network
 
 import std.collections
@@ -11,7 +11,7 @@ import std.memory.buffer
 import std.network.tcp
 import std.network.wire
 import std.network.tcp.device
-import std.network.tcp.events
+import std.detail.os.network.events
 import std.text
 import std.text.ascii
 import std.text.encoding
@@ -58,7 +58,7 @@ class request_head {
             this.method = "OPTIONS"
             i = 8
         } else {
-            while (i < line.length && line[i] != 32) {
+            while (i < line.length && line[i] != ' ') {
                 if (!http_token(line[i] as int)) return false
                 i += 1
             }
@@ -67,16 +67,16 @@ class request_head {
             i += 1
         }
         val begin = i
-        if (begin >= line.length || line[begin] != 47) return false
+        if (begin >= line.length || line[begin] != '/') return false
         if (line.length - begin <= 9) return false
         val end = line.length - 9
-        if (line[end] != 32) return false
+        if (line[end] != ' ') return false
         val remaining = line.subspan(begin, end - begin)
         val split = supported ? http_url.target_query_start(remaining) : usize.max_value
         if (split == usize.max_value) {
             // Reject misplaced separators before trying to
             // decode the version or diagnosing malformed UTF-8.
-            for (b in remaining) if (b == 32) return false
+            for (b in remaining) if (b == ' ') return false
             if (!supported) discard decode_utf8(line.subspan(end, 9))
             else if (!is_valid_utf8(remaining)) throw encoding_error.invalid_unicode
             return false
@@ -100,7 +100,7 @@ class request_head {
             if (trailer) return false
             var i: usize = 0
             while (i < value.length) {
-                if (value[i] == 44 || value[i] == 32 || value[i] == 9) {
+                if (value[i] == ',' || value[i] == ' ' || value[i] == '\t') {
                     i += 1
                     continue
                 }
@@ -128,7 +128,7 @@ class http_peer(val socket: tcp_socket) {
     mut var end: usize = 0
 
     fun interrupt() {
-        if (this.socket.is_open()) __tcp_interrupt(this.socket.handle)
+        if (this.socket.is_open()) this.socket.interrupt()
     }
 }
 
@@ -174,7 +174,7 @@ class http_server_state {
 class http_server {
     private val listener: tcp_listener
     private val identity: tls_server?
-    friend(listen_https) private mut var quic: h3_listener? = null
+    friend(listen_https) private mut var quic: quic_acceptor? = null
     private val capacity: usize
 
     http_server(listener: tcp_listener, identity: tls_server?, capacity: usize) {
@@ -244,7 +244,7 @@ private async fun receive_request(peer: http_peer, identity: tls_server?, head: 
             input.end = input.data.size()
         } else {
             val part = await socket_transfer(peer.socket, input.data, 0, input.data.size(), true)
-            if (part.error != 0) throw network_error.read_failed
+            if (part.error != 0) throw __system_error(network_error.read_failed, peer.socket.is_native && part.error > 0 ? part.error as uintptr : 0)
             input.end = part.bytes
         }
         if (input.end == 0) throw network_error.unexpected_eof
@@ -334,7 +334,7 @@ private async fun handle_peer(state: http_server_state, peer: http_peer, identit
     state.release(peer)
 }
 
-private async fun serve_http(state: http_server_state, listener: tcp_listener, identity: tls_server?, capacity: usize, router: http_router, quic: h3_listener?) {
+private async fun serve_http(state: http_server_state, listener: tcp_listener, identity: tls_server?, capacity: usize, router: http_router, quic: quic_acceptor?) {
     var udp: awaitable<void>? = null
     if (quic != null) udp = serve_h3(quic!!, state, router)
     val stop = state.stopping.token
@@ -366,3 +366,4 @@ private async fun serve_http(state: http_server_state, listener: tcp_listener, i
     state.drained.set()
     if (failed) throw network_error.listen_failed
 }
+#endif

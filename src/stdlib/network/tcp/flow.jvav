@@ -1,0 +1,230 @@
+#if target.desktop
+namespace std.network.stack.detail
+
+import std.network
+import std.network.raw
+import std.network.wire
+import std.time
+import std.memory
+import std.memory.buffer
+
+fun check_settings(settings: tcp_settings) {
+    if (val encryption = settings.encryption) {
+        if (encryption.nonce_bytes < 0 || encryption.nonce_bytes > 8 || encryption.max_init_bytes < 74) throw network_error.invalid_socket_option
+    }
+    if (val quick = settings.quick_start) {
+        if (quick.request_kbps < 0 || quick.limit_kbps < 0) throw network_error.invalid_socket_option
+    }
+    if (settings.dscp > 63) throw network_error.invalid_socket_option
+    if (settings.receive_buffer_size <= 0 || settings.send_buffer_size <= 0) throw network_error.invalid_socket_option
+    if (settings.ack_delay.nanoseconds < 0 || settings.ack_delay.nanoseconds >= 500000000) throw network_error.invalid_socket_option
+    var current = settings.authentication
+    while (current != null) {
+        val key = current!!
+        if (ao_lookup(key.next, key.send_id, true) != null || ao_lookup(key.next, key.receive_id, false) != null) throw network_error.invalid_socket_option
+        current = key.next
+    }
+    if (val timeout = settings.user_timeout) {
+        if (timeout.nanoseconds <= 0) throw network_error.invalid_socket_option
+    }
+}
+
+// RFC 7323. SYN windows are always unscaled. The two directions choose
+// shifts independently. Only a pair of offers enables either shift.
+private fun scale_for(bytes: int): int {
+    var shift = 0
+    while (shift < 14 && (65535 << shift) < bytes) shift += 1
+    return shift
+}
+class tcp_flow(val settings: tcp_settings, val initial: uint64) {
+    mut var window_changed = false
+    mut var receive_size = this.settings.receive_buffer_size
+    mut var send_size = this.settings.send_buffer_size
+    mut var no_delay = this.settings.no_delay
+    mut var read: uint64 = 0
+    mut var send_shift: int? = null
+    mut var receive_shift: int? = null
+    mut var sack = false
+    mut var ecn = false
+    mut var ace: tcp_ace? = null
+    mut var offered_ace = false
+    mut var timestamps = false
+    mut var marks: uint64 = 0
+    mut var echo = false
+    mut var reduce = false
+    mut var reduced_until: uint64 = 0
+    mut var last_ack: uint64 = 0
+    mut var delayed_until: int64 = 0
+    private mut var offered_scale = false
+    private mut var offered_sack = false
+    private val want_time: bool get() = this.settings.timestamps || this.settings.recovery.eifel
+    private mut var offered_time = false
+    private mut var recent: uint32 = 0
+    private mut var updated: int64 = 0
+    private mut var have_recent = false
+    mut var max_window: uint64 = 65535
+
+    // Established connections cannot renegotiate the window scale. Keep
+    // at least one representable unit when the application shrinks a buffer.
+    view noexcept fun resize(size: int) {
+        val unit = 1 << (this.receive_shift ?: 0)
+        this.receive_size = size < unit ? unit : size
+        this.window_changed = true
+    }
+    fun free(used: uint64): uint64 {
+        val limit = this.receive_size as uint64
+        val maximum = (65535 as uint64) << (this.receive_shift ?: 0)
+        if (used >= limit) return 0
+        return limit - used < maximum ? limit - used : maximum
+    }
+    fun advertise(bytes: uint64, syn: bool): uint16 {
+        if (syn) return bytes < 65535 ? bytes as uint16 : 65535 as uint16
+        return (bytes >> (this.receive_shift ?: 0)) as uint16
+    }
+    fun window(value: uint16): uint64 = (value as uint64) << (this.send_shift ?: 0)
+
+    // Millisecond ticks with a connection-local offset, independent of wall time.
+    fun stamp(now: int64): uint32 = (now as uint64 / 1000000 + this.initial) as uint32
+    private fun add_time(options: tcp_option_list, now: int64): bool {
+        val bytes = byte[](8)
+        var w = wire_writer(bytes.writable, 0, true)
+        w.u32(this.stamp(now) as usize)
+        w.u32(this.recent as usize)
+        return options.add(8, bytes)
+    }
+    fun syn(options: tcp_option_list, reply: bool, now: int64, compact: bool) {
+        if (compact && reply) this.timestamps = false
+        if (!compact && (reply ? this.timestamps : this.want_time)) {
+            this.offered_time = this.add_time(options, now)
+            if (reply && !this.offered_time) this.timestamps = false
+        }
+        if (reply ? this.receive_shift != null : this.settings.window_scaling) {
+            val scale = byte[](1)
+            scale.writable[0] = scale_for(this.receive_size) as byte
+            this.offered_scale = options.add(3, scale)
+            if (reply && !this.offered_scale) {
+                this.receive_shift = null
+                this.send_shift = null
+            }
+        }
+        if (reply ? this.sack : this.settings.sack) {
+            this.offered_sack = options.add(4, byte[](0))
+            if (reply && !this.offered_sack) this.sack = false
+        }
+    }
+    fun ordinary(options: tcp_option_list, now: int64) {
+        if (this.timestamps) discard this.add_time(options, now)
+    }
+    fun negotiate(segment: tcp_segment, offer: tcp_parameters, now: int64, traffic: byte) {
+        val reply = (segment.flags & 16) != 0
+        if (this.settings.ecn && this.settings.accurate_ecn && (reply ? this.offered_ace && ace_reply(segment.flags) : (segment.flags & 448) == 448)) {
+            this.ace = tcp_ace(traffic, reply)
+        }
+        this.ecn = this.ace != null || (this.settings.ecn && (reply ? (segment.flags & 448) == 64 : (segment.flags & 192) == 192))
+        this.sack = this.settings.sack && offer.sack && (!reply || this.offered_sack)
+        if (this.settings.window_scaling && offer.scale != null && (!reply || this.offered_scale)) {
+            this.receive_shift = scale_for(this.receive_size)
+            this.send_shift = offer.scale
+        }
+        this.timestamps = this.want_time && offer.timestamp != null && (!reply || this.offered_time)
+        if (this.timestamps) this.remember(offer.timestamp!!, now)
+    }
+    private fun remember(value: uint32, now: int64) {
+        this.recent = value
+        this.updated = now
+        this.have_recent = true
+    }
+    fun stale(value: uint32, now: int64): bool {
+        if (this.have_recent && now - this.updated >= 2073600000000000) this.have_recent = false
+        return this.have_recent && tcp_offset(value, this.recent as uint64) < 0
+    }
+    fun accepted(sequence: uint32, offer: tcp_parameters, now: int64) {
+        if (this.timestamps && offer.timestamp != null && tcp_offset(sequence, this.last_ack) <= 0) this.remember(offer.timestamp!!, now)
+    }
+    fun sample(echoed: uint32, now: int64): int64 {
+        val elapsed = tcp_offset(this.stamp(now), echoed as uint64)
+        if (elapsed < 0) return 0
+        return (elapsed + 1) * 1000000
+    }
+}
+
+// Local timeouts and keep-alive count only unanswered transmission time.
+// No wall-clock timer or background thread is needed for idle segments.
+class tcp_liveness(val settings: tcp_settings) {
+    mut var keep_alive = false
+    mut var idle = 7200
+    // RFC 5482 section 4.2. Derive this from the current UTO so changing
+    // either option, including by peer advice, preserves the requested idle.
+    val idle_seconds: int64 get() {
+        val requested = this.idle as int64
+        if (!this.settings.advertise_timeout) return requested
+        val minimum = this.timeout.nanoseconds / 1000000000 + 1
+        return requested < minimum ? minimum : requested
+    }
+    mut var interval = 75
+    mut var count = 9
+    mut var probes: uint64 = 0
+    private mut var unanswered = 0
+    private mut var activity: int64 = 0
+    private mut var last_probe: int64 = 0
+    private mut var fixed = this.settings.user_timeout != null
+    mut var timeout: duration = this.settings.user_timeout ?: minutes(5)
+    mut var peer: duration? = null
+    mut var advertise = this.settings.advertise_timeout
+    view noexcept fun copy_policy(other: view tcp_liveness, now: int64) {
+        if (this.keep_alive != other.keep_alive) {
+            this.keep_alive = other.keep_alive
+            this.activity = now
+            this.unanswered = 0
+        }
+        this.idle = other.idle
+        this.interval = other.interval
+        this.count = other.count
+        if (other.fixed && (!this.fixed || this.timeout.nanoseconds != other.timeout.nanoseconds)) {
+            this.fixed = true
+            this.timeout = other.timeout
+            this.advertise = this.settings.advertise_timeout
+        }
+    }
+    fun set_timeout(value: duration) {
+        this.timeout = value
+        this.fixed = true
+        this.advertise = this.settings.advertise_timeout
+    }
+    fun option(options: tcp_option_list) {
+        if (!this.advertise || options.remaining < 4) return
+        val n = this.timeout.seconds
+        val value = n <= 32767 ? (n < 1 ? 1 as int64 : n) : n >= 1966020 ? 65535 as int64 : 32768 + (n + 59) / 60
+        options.word(28, value as usize)
+        this.advertise = false
+    }
+    fun advice(value: int) {
+        val n = value & 32767
+        if (n == 0) return
+        val proposed = (value & 32768) == 0 ? seconds(n as int64) : minutes(n as int64)
+        this.peer = proposed
+        if (!this.settings.advertise_timeout || this.fixed) return
+        // RFC 5482. Lower bound exceeds the maximum retransmission interval.
+        this.timeout = proposed < minutes(5) ? minutes(5) : proposed > hours(1) ? hours(1) : proposed
+    }
+    fun heard(now: int64) {
+        this.activity = now
+        this.unanswered = 0
+    }
+    // A responding receiver can keep the window closed indefinitely unless
+    // the application fixed its own user timeout.
+    fun persist_expired(since: int64, now: int64): bool = this.expired(this.fixed || this.activity < since ? since : this.activity, now)
+    fun expired(since: int64, now: int64): bool = now - since >= this.timeout.nanoseconds
+    // Negative means exhausted, zero means not yet due, one sends a probe.
+    fun probe(now: int64): int {
+        if (!this.keep_alive || (now - this.activity) / 1000000000 < this.idle_seconds) return 0
+        if (this.unanswered != 0 && now - this.last_probe < this.interval as int64 * 1000000000) return 0
+        // RFC 9293 MUST-29. A single ACK can disappear on an otherwise live path.
+        if (this.unanswered >= 2 && this.unanswered >= this.count) return -1
+        this.last_probe = now
+        this.unanswered += 1
+        this.probes += 1
+        return 1
+    }
+}
+#endif

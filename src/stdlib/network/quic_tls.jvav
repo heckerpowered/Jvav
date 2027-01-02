@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network
 
 import std.collections
@@ -7,7 +7,7 @@ import std.cryptography.primitives.x509
 import std.cryptography.primitives.sha2
 import std.memory
 import std.memory.buffer
-import std.network.host
+import std.detail.os.network.host
 import std.network.tls
 import std.network.wire
 import std.text.encoding
@@ -30,11 +30,11 @@ private fun transport_parameters(c: quic_connection): byte[] {
     parameter(out, 1, 30000)
     parameter(out, 3, 1472)
     parameter(out, 4, 16777216)
-    val window: usize = c.channels == null ? 8519680 : quic_stream_window
+    val window: usize = c.service.receive_window(false)
     parameter(out, 5, window)
     parameter(out, 6, window)
-    parameter(out, 7, 65536)
-    if (c.server != null || c.channels != null) parameter(out, 8, c.receive_bidi)
+    parameter(out, 7, c.service.receive_window(true))
+    if (c.service.allow_peer_bidi(c)) parameter(out, 8, c.receive_bidi)
     parameter(out, 9, c.receive_uni)
     parameter(out, 14, 4)
     if (c.datagrams) parameter(out, 0x20, 65535)
@@ -314,7 +314,7 @@ private fun quic_handshake_message(c: quic_connection, space: quic_space, messag
         c.ready = true
         if (c.server != null) c.queue(c.application, hex_encoding.decode("1e"))
         c.ids.initialize(c)
-        if (c.channels == null) c.control()
+        c.service.ready(c)
     }
 }
 
@@ -359,3 +359,4 @@ fun quic_crypto_input(c: quic_connection, space: quic_space, offset: usize, data
         space.consumed = 0
     }
 }
+#endif

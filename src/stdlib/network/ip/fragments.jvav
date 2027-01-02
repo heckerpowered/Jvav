@@ -1,0 +1,112 @@
+#if target.desktop
+namespace std.network.stack.detail
+
+import std.network
+import std.network.raw
+import std.network.wire
+import std.collections
+import std.memory
+import std.memory.buffer
+import std.detail.os.time.clock
+
+// Reserve IPv4 IDs across the reassembly lifetime. Unfragmented DF packets
+// and IPv6 datagrams do not consume the 16-bit space.
+class datagram_ids {
+    private val recent = deque<int64>()
+    private mut var next4: uint32 = 0
+    private mut var next6: uint32 = 0
+    fun allocate(v6: bool): uint32? {
+        if (v6) {
+            this.next6 += 1
+            return this.next6
+        }
+        val now = monotonic_nanoseconds()
+        while (!this.recent.empty() && now - this.recent.front() >= 60000000000) discard this.recent.pop_front()
+        if (this.recent.size() >= 65536) return null
+        this.recent.push_back(now)
+        this.next4 = (this.next4 + 1) & 65535
+        return this.next4
+    }
+}
+
+// Each table belongs to one destination node and serves all IP protocols.
+// The remaining key is the source (including family) and identification.
+class partial_datagram(val source: ip_address, val destination: ip_address, val id: uint32, val protocol: byte, val started: int64) {
+    val assembler = ip_reassembler()
+}
+
+class fragment_table {
+    private val pending = vector<partial_datagram>()
+    private fun select(source: ip_address, destination: ip_address, id: uint32, protocol: byte, capacity: usize): usize {
+        val now = monotonic_nanoseconds()
+        while (!this.pending.empty() && now - this.pending[0].started >= 60000000000) discard this.pending.remove_at(0)
+        for (var i: usize = 0; i < this.pending.size(); i += 1) {
+            val entry = this.pending[i]
+            if (entry.id == id && entry.protocol == protocol && same_ip(source, entry.source) && same_ip(destination, entry.destination)) return i
+        }
+        if (this.pending.size() == capacity) discard this.pending.remove_at(0)
+        this.pending.push_back(partial_datagram(source, destination, id, protocol, now))
+        return this.pending.size() - 1
+    }
+    fun accept(packet: ipv4_packet, capacity: usize): ipv4_packet? {
+        if ((packet.flags_offset & 0x3fff) == 0) return packet
+        val index = this.select(packet.source, packet.destination, packet.identification as uint32, packet.protocol, capacity)
+        try {
+            val whole = this.pending[index].assembler.push(packet)
+            if (whole != null) discard this.pending.remove_at(index)
+            return whole
+        } catch (error: network_error) {
+            discard this.pending.remove_at(index)
+            return null
+        }
+    }
+    fun accept(packet: ipv6_packet, capacity: usize): ipv6_packet? {
+        if (packet.next_header != 44) return packet
+        val data = packet.payload.bytes
+        if (data.length < 8) return null
+        var header = wire_reader(data, 2, data.length, true)
+        if ((header.u16() & 0xfff9) == 0) {
+            try { return ip_reassembler().push(packet) }
+            catch (error: network_error) { return null }
+        }
+        val index = this.select(packet.source, packet.destination, header.u32() as uint32, data[0], capacity)
+        try {
+            val whole = this.pending[index].assembler.push(packet)
+            if (whole != null) discard this.pending.remove_at(index)
+            return whole
+        } catch (error: network_error) {
+            discard this.pending.remove_at(index)
+            return null
+        }
+    }
+}
+
+// Non-final payloads are multiples of eight. Offsets are bytes in
+// the IPv6 bit field, and groups of eight bytes in the IPv4 field.
+fun send_fragments(path: ip_path, protocol: byte, data: byte[], traffic: byte, id: uint32) {
+    val v6 = path.destination.is_ipv6()
+    val header: usize = v6 ? 48 : 20
+    val room = path.node.limits.mtu - header
+    var offset: usize = 0
+    while (offset < data.size()) {
+        val left = data.size() - offset
+        val more = left > room
+        val n = more ? room - room % 8 : left
+        val part = data.bytes.subspan(offset, n)
+        if (v6) {
+            val payload = byte[](8 + n)
+            var w = wire_writer(payload.writable, 0, true)
+            w.u8(protocol as usize)
+            w.u8(0)
+            w.u16(offset + (more ? 1 as usize : 0 as usize))
+            w.u32(id as usize)
+            w.bytes(part)
+            path.output(44, payload, traffic)
+        } else {
+            val flags = (offset / 8) as uint16 | (more ? 8192 as uint16 : 0 as uint16)
+            path.output(protocol, copy_of(part), traffic, identification: id as uint16, flags: flags)
+        }
+        offset += n
+    }
+}
+#endif

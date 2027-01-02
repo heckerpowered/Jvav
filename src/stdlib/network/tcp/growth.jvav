@@ -1,0 +1,155 @@
+#if target.desktop
+namespace std.network.stack.detail
+
+// Compute K once per epoch. The input is a finite, nonnegative number
+// of segments. Scale by powers of eight before Newton iteration so that
+// this works with the same precision on hosts without a CRT cbrt symbol.
+private fun inflection_time(distance: double): double {
+    if (distance <= 0.0) return 0.0
+    var normalized = distance / 0.4
+    var seconds = 1.0
+    while (normalized >= 8.0) {
+        normalized /= 8.0
+        seconds *= 2.0
+    }
+    while (normalized < 1.0) {
+        normalized *= 8.0
+        seconds /= 2.0
+    }
+    var root = 1.5
+    for (var i = 0; i < 6; i += 1) root = (2.0 * root + normalized / (root * root)) / 3.0
+    return seconds * root
+}
+
+// RFC 9438. The cubic curve is in units of SMSS and seconds. Retain its
+// fractional window between ACKs, but authorize only whole bytes.
+class tcp_cubic {
+    private mut var maximum = 0.0
+    private mut var prior = 0.0
+    private mut var epoch: int64 = -1
+    private mut var offset = 0.0
+    private mut var estimate = 0.0
+    private mut var fractional = 0.0
+
+    fun idle(duration: int64) {
+        if (this.epoch >= 0 && duration > 0) this.epoch += duration
+    }
+    fun reset() {
+        this.maximum = 0.0
+        this.epoch = -1
+    }
+    fun decrease(window: uint64, mss: uint64, timeout: bool) {
+        val current = window as double / mss as double
+        this.prior = current
+        this.maximum = timeout ? 0.0 : current < this.maximum ? current * 0.85 : current
+        this.epoch = -1
+    }
+    private fun curve(now: double): double {
+        val t = now - this.offset
+        return this.maximum + 0.4 * t * t * t
+    }
+    fun grow(window: uint64, mss: uint64, bytes: uint64, now: int64, rtt: int64): uint64 {
+        val current = window as double / mss as double
+        if (this.epoch < 0) {
+            this.epoch = now
+            this.estimate = current
+            this.fractional = 0.0
+            if (this.maximum <= current) this.maximum = current
+            this.offset = inflection_time(this.maximum - current)
+        }
+        val elapsed = now > this.epoch ? (now - this.epoch) as double / 1000000000.0 : 0.0
+        val alpha = this.estimate < this.prior ? 9.0 / 17.0 : 1.0
+        this.estimate += alpha * bytes as double / window as double
+        if (this.curve(elapsed) < this.estimate) {
+            val friendly = (this.estimate * mss as double) as uint64
+            return friendly > window ? friendly : window
+        }
+        val target = this.curve(elapsed + rtt as double / 1000000000.0)
+        val bounded = target < current ? current : target > current * 1.5 ? current * 1.5 : target
+        this.fractional += (bounded - current) * mss as double / current
+        val delta = this.fractional as uint64
+        this.fractional -= delta as double
+        return window + delta
+    }
+}
+
+// RFC 9406. A round ends when the ACK passes the last byte in flight
+// at the start of the round. Jitter can return CSS to normal slow start.
+class tcp_hystart {
+    private mut var end: uint64 = 0
+    private mut var minimum: int64 = 0
+    private mut var previous: int64 = 0
+    private mut var baseline: int64 = 0
+    private mut var samples = 0
+    private mut var rounds = 0
+    mut var done = false
+
+    fun sent(next: uint64) {
+        if (this.end == 0) this.end = next
+    }
+    fun increment(bytes: uint64, ack: uint64, next: uint64, measured: int64): uint64 {
+        if (this.done) return bytes
+        val reduced = this.baseline != 0
+        if (measured > 0) {
+            if (this.minimum == 0 || measured < this.minimum) this.minimum = measured
+            this.samples += 1
+            if (this.samples >= 8 && this.previous != 0) {
+                val eighth = this.previous / 8
+                val limit: int64 = eighth < 4000000 ? 4000000 : eighth > 16000000 ? 16000000 : eighth
+                if (!reduced && this.minimum >= this.previous + limit) this.baseline = this.minimum
+                else if (reduced && this.minimum < this.baseline) {
+                    this.baseline = 0
+                    this.rounds = 0
+                }
+            }
+        }
+        if (ack >= this.end) {
+            if (this.baseline != 0) this.rounds += 1
+            if (this.rounds >= 5) this.done = true
+            this.end = next > ack ? next : 0 as uint64
+            this.previous = this.minimum
+            this.minimum = 0
+            this.samples = 0
+        }
+        return reduced ? bytes / 4 : bytes
+    }
+}
+
+// RFC 9937. Keep the recovery allowance separate from the congestion
+// target. A negative allowance means no further transmission on this ACK.
+class tcp_prr {
+    private mut var initial: uint64 = 0
+    private mut var delivered: uint64 = 0
+    private mut var sent: uint64 = 0
+    mut var recoveries: uint64 = 0
+    mut var allowance: uint64 = 0
+    val active: bool get() = this.initial != 0
+
+    fun start(outstanding: uint64) {
+        this.initial = outstanding > 0 ? outstanding : 1 as uint64
+        this.delivered = 0
+        this.sent = 0
+        this.allowance = 0
+        this.recoveries += 1
+    }
+    fun finish() { this.initial = 0 }
+    fun grant(bytes: uint64, flight: uint64, target: uint64, mss: uint64, safe: bool) {
+        if (!this.active) return
+        this.delivered += bytes
+        if (flight > target) {
+            val goal = (this.delivered * target + this.initial - 1) / this.initial
+            this.allowance = goal > this.sent ? goal - this.sent : 0 as uint64
+        } else {
+            val budget = this.delivered > this.sent ? this.delivered - this.sent : 0 as uint64
+            val count = (budget > bytes ? budget : bytes) + (safe ? mss : 0 as uint64)
+            this.allowance = count > target - flight ? target - flight : count
+        }
+        if (this.sent == 0 && this.allowance == 0) this.allowance = mss
+    }
+    fun transmit(bytes: uint64) {
+        if (!this.active) return
+        this.sent += bytes
+        this.allowance = bytes >= this.allowance ? 0 as uint64 : this.allowance - bytes
+    }
+}
+#endif

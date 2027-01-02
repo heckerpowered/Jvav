@@ -1,0 +1,251 @@
+#if target.desktop
+namespace std.network.stack.detail
+
+import std.network
+import std.network.raw
+import std.collections
+import std.memory
+import std.memory.buffer
+import std.detail.os.time.clock
+import std.time
+import std.concurrency.thread
+
+// Segment identity is independent of the scheduler. No forwarding between
+// segments is implied by sharing a clock or a host's TCP connection table.
+class virtual_segment {
+    val neighbors = ethernet_neighbors()
+    val mtu: usize
+    val capacity: usize
+    val latency: duration
+    virtual_segment(mtu: usize, capacity: usize, latency: duration) {
+        if (mtu == 0 || capacity == 0 || latency.nanoseconds < 0) throw network_error.invalid_socket_option
+        this.mtu = mtu
+        this.capacity = capacity
+        this.latency = latency
+    }
+}
+
+class virtual_port(val id: int, val mac: mac_address, val loop: bool, val segment: virtual_segment, val fabric: ethernet_fabric) : ip_medium() {
+    private val resolver = ethernet_resolver(this.mac, this.segment.capacity)
+    private val unresolved = deque<ip_transmission>()
+    val resolving: bool get() = !this.unresolved.empty()
+    override fun bind(node: ip_node) {
+        if (this.closed) throw network_error.closed
+    }
+    override fun register(address: ip_address) {
+        if (this.segment.neighbors.lookup(address) != null) throw network_error.listen_failed
+        this.segment.neighbors.remember(address, this.mac)
+    }
+    override fun unregister(address: ip_address) {
+        this.segment.neighbors.remove(address)
+        discard_source(this.unresolved, address)
+        this.resolver.reset()
+    }
+    override fun unbind(node: ip_node) {
+        this.segment.neighbors.forget(this.mac)
+        this.unresolved.clear()
+        this.resolver.reset()
+    }
+    fun forget(mac: mac_address) { this.resolver.cache.forget(mac) }
+    // Only a registered peer supplies an implicit connected host route.
+    // A cached MAC never participates in route selection.
+    override fun known(hop: ip_address): bool = this.segment.neighbors.lookup(hop) != null
+    override fun emit(runtime: ip_runtime, hop: ip_address, packet: byte[]) {
+        val mac = this.segment.neighbors.lookup(hop) ?: this.resolver.cache.lookup(hop)
+        if (mac != null) {
+            this.fabric.transmit(runtime, this, encapsulate_ip(this.mac, mac!!, packet), false)
+            return
+        }
+        if (this.unresolved.size() >= this.segment.capacity) return
+        this.unresolved.push_back(ip_transmission(clone_ip(hop), packet))
+        this.poll(runtime)
+    }
+    fun poll(runtime: ip_runtime) {
+        if (!this.resolving) return
+        val node = runtime.bound(this) ?: return
+        while (this.resolving) {
+            val frame = this.resolver.poll(node, this.unresolved) ?: return
+            if (frame.payload.size() <= this.segment.mtu) this.fabric.transmit(runtime, this, frame, false)
+        }
+    }
+    fun input(runtime: ip_runtime, node: ip_node, frame: ethernet_frame, raw: bool) {
+        val reply = ethernet_input(node, this.mac, frame, this.resolver, raw ? this.resolver.cache : null)
+        if (reply != null && reply!!.payload.size() <= this.segment.mtu) this.fabric.transmit(runtime, this, reply!!, false)
+        if (this.resolving) this.poll(runtime)
+    }
+    val transit = deque<in_transit>()
+    fun enqueue(item: in_transit) { this.transit.push_back(item) }
+    fun discard_pending() {
+        this.transit.clear()
+        this.reserved = 0
+    }
+    val frames = deque<byte[]>()
+    fun accepts(sender: virtual_port, destination: mac_address, local_delivery: bool = false): bool {
+        if (sender.segment != this.segment) return false
+        if (sender == this) return this.loop || (local_delivery && destination == this.mac)
+        return destination.is_multicast() || this.mac == destination
+    }
+    fun next_frame(): byte[] = this.frames.pop_front()
+    mut var reserved: usize = 0
+    mut var closed = false
+    mut var skip: usize = 0
+    mut var loss: usize = 0
+    mut var marks: usize = 0
+    override fun congestion(traffic: byte): byte {
+        if (this.marks == 0 || (traffic & 3) == 0) return traffic
+        this.marks -= 1
+        return traffic | 3
+    }
+    fun dropped(): bool {
+        if (this.loss == 0) return false
+        if (this.skip != 0) {
+            this.skip -= 1
+            return false
+        }
+        this.loss -= 1
+        return true
+    }
+    mut var tx: uint64 = 0
+    mut var rx: uint64 = 0
+}
+
+// Constant latency keeps each receiving port's queue sorted. The frame
+// does not retain its port. Closing a port discards just its own queue.
+class in_transit(val due: int64, val order: uint64, val frame: ethernet_frame, val raw: bool)
+
+// The public port handle owns the attachment. Its destructor disconnects
+// the port from this registry even when no stack ever used it.
+class ethernet_fabric : link_events() {
+    val ports = vector<virtual_port>()
+    private mut var serial = 0
+    private mut var ordered: uint64 = 0
+    private mut var in_flight: usize = 0
+    override fun pending(): bool {
+        if (this.in_flight != 0) return true
+        for (port in this.ports) if (port.resolving) return true
+        return false
+    }
+    fun attach(runtime: ip_runtime, segment: virtual_segment, loop: bool): virtual_port {
+        val guard = link_scope(ref runtime.gate)
+        if (this.serial == 0xffffff) throw network_error.limit_exceeded
+        this.serial += 1
+        val id = this.serial
+        val port = virtual_port(id, mac_address(2, 0, 0, (id >> 16) as byte, (id >> 8) as byte, id as byte), loop, segment, this)
+        this.ports.push_back(port)
+        return port
+    }
+    fun disconnect(runtime: ip_runtime, port: virtual_port) {
+        val guard = link_scope(ref runtime.gate)
+        if (port.closed) return
+        port.closed = true
+        this.in_flight -= port.transit.size()
+        port.discard_pending()
+        for (other in this.ports) if (other.segment == port.segment) other.forget(port.mac)
+        if (val node = runtime.bound(port)) runtime.detach(node)
+        else runtime.check_paths()
+        for (var i: usize = 0; i < this.ports.size(); i += 1) {
+            if (this.ports[i] != port) continue
+            discard this.ports.remove_at(i)
+            break
+        }
+        runtime.gate.wake(true)
+    }
+    fun sent(runtime: ip_runtime, port: virtual_port): uint64 {
+        val guard = link_scope(ref runtime.gate)
+        return port.tx
+    }
+    fun delivered(runtime: ip_runtime, port: virtual_port): uint64 {
+        val guard = link_scope(ref runtime.gate)
+        runtime.service_tcp()
+        return port.rx
+    }
+    fun send(runtime: ip_runtime, port: virtual_port, frame: ethernet_frame) {
+        val guard = link_scope(ref runtime.gate)
+        if (port.closed) throw network_error.closed
+        runtime.service_tcp()
+        this.transmit(runtime, port, frame, true)
+        runtime.drain()
+    }
+    // Explicit sends also feed raw observers on attached interfaces.
+    // Stack traffic only needs a raw queue at a bare endpoint.
+    fun transmit(runtime: ip_runtime, port: virtual_port, frame: ethernet_frame, observe: bool) {
+        if (frame.payload.size() > port.segment.mtu) throw network_error.limit_exceeded
+        val data = frame.encode()
+        val incoming = ethernet_frame.decode(data.bytes) ?: throw network_error.protocol_error
+        if (observe) {
+            for (target in this.ports) {
+                if (!target.accepts(port, frame.destination)) continue
+                if (target.frames.size() + target.reserved >= target.segment.capacity) throw network_error.limit_exceeded
+            }
+        }
+        port.tx += 1
+        if (port.dropped()) return
+        for (target in this.ports) {
+            if (!target.accepts(port, frame.destination, !observe)) continue
+            val node = runtime.bound(target)
+            val raw = observe || node == null
+            if (raw && target.frames.size() + target.reserved >= target.segment.capacity) continue
+            if (port.segment.latency.nanoseconds != 0) {
+                this.schedule(runtime, target, incoming, raw)
+                continue
+            }
+            if (raw) target.frames.push_back(data)
+            target.rx += 1
+            if (node != null) target.input(runtime, node!!, incoming, raw)
+        }
+        runtime.gate.wake(true)
+    }
+    fun receive(runtime: ip_runtime, port: virtual_port, blocking: bool): ethernet_frame? {
+        while (true) {
+            {
+                val guard = link_scope(ref runtime.gate)
+                runtime.service_tcp()
+                if (port.closed) throw network_error.closed
+                if (!port.frames.empty()) return ethernet_frame.decode(port.next_frame().bytes) ?: throw network_error.protocol_error
+                if (!blocking) return null
+                if (!runtime.tcp_pending()) {
+                    guard.wait()
+                    continue
+                }
+            }
+            thread.current.sleep(milliseconds(1))
+        }
+    }
+    private fun schedule(runtime: ip_runtime, target: virtual_port, frame: ethernet_frame, raw: bool) {
+        val now = monotonic_nanoseconds()
+        val delay = target.segment.latency.nanoseconds
+        val due = delay > int64.max_value - now ? int64.max_value : now + delay
+        if (raw) target.reserved += 1
+        target.enqueue(in_transit(due, this.ordered, frame, raw))
+        this.ordered += 1
+        this.in_flight += 1
+        runtime.gate.wake(true)
+    }
+    override fun deliver_due(runtime: ip_runtime, now: int64) {
+        for (port in this.ports) if (port.resolving) port.poll(runtime)
+        while (this.in_flight != 0) {
+            // A later send on a low-latency cable may arrive first.
+            var first: virtual_port? = null
+            for (port in this.ports) {
+                if (port.transit.empty()) continue
+                val candidate = port.transit.front()
+                if (candidate.due > now) continue
+                if (first != null) {
+                    val current = first!!.transit.front()
+                    if (candidate.due > current.due || (candidate.due == current.due && candidate.order > current.order)) continue
+                }
+                first = port
+            }
+            val target = first ?: return
+            val item = target.transit.pop_front()
+            this.in_flight -= 1
+            if (item.raw) target.reserved -= 1
+            target.rx += 1
+            if (item.raw) target.frames.push_back(item.frame.encode())
+            // service_tcp drains replies after the whole due batch.
+            if (val node = runtime.bound(target)) target.input(runtime, node, item.frame, item.raw)
+            runtime.gate.wake(true)
+        }
+    }
+}
+#endif

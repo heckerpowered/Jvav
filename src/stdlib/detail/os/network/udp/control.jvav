@@ -1,0 +1,7 @@
+#if target.desktop
+namespace std.detail.os.network.udp
+
+// The control message length excludes padding. The buffer passed to the
+// socket includes the trailing padding required by the target header.
+struct udp_traffic_class<Header>(var header: Header, var value: uint32)
+#endif

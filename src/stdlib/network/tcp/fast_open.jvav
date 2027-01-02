@@ -1,0 +1,113 @@
+#if target.desktop
+namespace std.network.stack.detail
+
+import std.network
+import std.collections
+import std.cryptography
+import std.cryptography.primitives.random
+import std.cryptography.primitives.hmac
+import std.memory
+import std.memory.buffer
+
+// A fresh listener gets a new secret. A client port changes on every
+// connection, so the cookie binds the address, never the ephemeral port.
+class tcp_cookie_issuer {
+    private val key = secret_bytes.create(32)
+    private mut var pending: usize = 0
+    tcp_cookie_issuer() {
+        if (!secure_random(this.key.writable)) throw network_error.handshake_failed
+    }
+    fun issue(remote: ip_address, compact: bool, multipath: bool = false): byte[] {
+        val tag = secret_bytes.create(32)
+        hmac_sha256(tag.writable, this.key.bytes, remote.packed.bytes)
+        return copy_of(tag.bytes.subspan(0, compact && multipath ? 4 as usize : compact || multipath ? 8 as usize : 16 as usize))
+    }
+    // An early accept removes a socket from the backlog before the third
+    // handshake packet. Count it here until establishment or teardown.
+    fun reserve(cookie: byte[], issued: byte[], capacity: usize): bool {
+        if (this.pending >= capacity || !cookie.fixed_time_equals(issued)) return false
+        this.pending += 1
+        return true
+    }
+    fun complete() { this.pending -= 1 }
+}
+
+// A host can have several interfaces on isolated links with overlapping
+// peer addresses. Scope cached handshake state to the address pair and
+// service port. Ephemeral client ports change on every active open.
+class tcp_service(val local: ip_address, val remote: ip_address, val port: int) {
+    fun matches(other: tcp_service): bool = this.port == other.port && same_ip(this.local, other.local) && same_ip(this.remote, other.remote)
+}
+
+class tcp_cookie(val service: tcp_service, val value: byte[]?, val mss: usize, val expires: int64, val replacement: tcp_cookie? = null)
+class tcp_cookie_cache(val capacity: usize) {
+    private val entries = vector<tcp_cookie>()
+    private fun find(service: tcp_service): usize {
+        for (var i: usize = 0; i < this.entries.size(); i += 1) {
+            val entry = this.entries[i]
+            if (entry.service.matches(service)) return i
+        }
+        return this.entries.size()
+    }
+    fun lookup(service: tcp_service, now: int64): tcp_cookie? {
+        val i = this.find(service)
+        if (i == this.entries.size()) return null
+        if (now < this.entries[i].expires) return this.entries[i]
+        if (val replacement = this.entries.remove_at(i).replacement) {
+            if (now < replacement.expires) {
+                this.entries.push_back(replacement)
+                return replacement
+            }
+        }
+        return null
+    }
+    fun request(data: byte[], service: tcp_service, now: int64): tcp_early_write = tcp_early_write(data, this, service, this.lookup(service, now))
+    // A late error on an older open cannot invalidate a newer cookie.
+    fun reject(service: tcp_service, previous: tcp_cookie?, now: int64, replacement: tcp_cookie? = null) {
+        if (this.lookup(service, now) == previous) this.remember(service, null, 0, now, replacement)
+    }
+    fun remember(service: tcp_service, value: byte[]?, mss: usize, now: int64, replacement: tcp_cookie? = null) {
+        val i = this.find(service)
+        if (i != this.entries.size()) discard this.entries.remove_at(i)
+        if (this.entries.size() >= this.capacity) discard this.entries.remove_at(0)
+        val ttl: int64 = value == null ? 60000000000 : 3600000000000
+        this.entries.push_back(tcp_cookie(service, value, mss, now + ttl, replacement))
+    }
+}
+
+class tcp_early_write(val data: byte[], val cache: tcp_cookie_cache, val service: tcp_service, val previous: tcp_cookie?) {
+    mut var offered: usize = 0
+    mut var requested = false
+    fun offer(options: tcp_option_list, limit: usize, auth_size: usize = 0): byte[] {
+        val cookie = this.previous == null ? byte[](0) : this.previous!!.value
+        if (cookie == null || !options.add(34, cookie!!)) return byte[](0)
+        this.requested = true
+        if (this.previous == null) return byte[](0)
+        val cached = this.previous!!.mss
+        // Both MSS values exclude the fixed TCP/IP headers. Reserve AO
+        // and the other SYN options against the smaller of the two limits.
+        val room = cached < limit ? cached : limit
+        val overhead = options.padded + auth_size
+        if (room <= overhead) return byte[](0)
+        this.offered = this.data.size() < room - overhead ? this.data.size() : room - overhead
+        return copy_of(this.data.bytes.subspan(0, this.offered))
+    }
+    fun rejected(now: int64) {
+        if (this.requested) this.cache.reject(this.service, this.previous, now)
+    }
+    fun response(cookie: byte[]?, mss: usize, accepted: usize, now: int64) {
+        if (!this.requested) return
+        // RFC 7413 sections 4.1.3 and 4.1.3.1 apply independently. Keep
+        // a replacement cookie but suppress SYN data during the negative TTL.
+        val fresh = cookie != null && cookie!!.size() != 0
+        if (this.offered != 0 && accepted == 0) {
+            val old = this.previous?.value
+            val changed = fresh && (old == null || !old!!.fixed_time_equals(cookie!!))
+            val replacement = changed ? tcp_cookie(this.service, cookie, mss, now + 3600000000000) : null
+            this.cache.reject(this.service, this.previous, now, replacement)
+        } else if (fresh) this.cache.remember(this.service, cookie, mss, now)
+        else if (accepted == 0) this.rejected(now)
+        else this.cache.remember(this.service, this.previous?.value, mss, now)
+    }
+}
+#endif

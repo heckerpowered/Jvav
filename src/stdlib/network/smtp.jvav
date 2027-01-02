@@ -1,7 +1,8 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network.smtp
 
 import std.network
+import std.network.tcp
 import std.network.protocols.detail
 import std.memory
 import std.memory.buffer
@@ -12,9 +13,29 @@ private fun address_path(address: string_view): string {
     if (address.empty() || address.size() > 254) throw network_error.protocol_error
     for (var i: usize = 0; i < address.size(); i += 1) {
         val ch = address[i] as int
-        if (ch <= 32 || ch >= 127 || ch == 60 || ch == 62) throw network_error.protocol_error
+        if (ch <= ' ' || ch >= '\x7F' || ch == '<' || ch == '>') throw network_error.protocol_error
     }
     return "<" + string(address) + ">"
+}
+
+private inline fun line_end(data: span<view byte>, start: usize): usize {
+    var pos = start
+    while (pos < data.length) {
+        // Ordinary 7-bit text has no zero, CR or LF. Control
+        // characters below 14 still receive the scalar check.
+        if (data.length - pos >= 8) unsafe {
+            val word = read_unaligned<uint64>(data.data + pos)
+            if (((word | (word - 0x0e0e0e0e0e0e0e0e)) & 0x8080808080808080) == 0) {
+                pos += 8
+                continue
+            }
+        }
+        val ch = data[pos]
+        if (ch == '\n' || ch == '\r') break
+        if (ch == '\0' || ch > '\x7F') throw network_error.protocol_error
+        pos += 1
+    }
+    return pos
 }
 
 /** Blocking SMTP for a relay accepting unauthenticated mail. Use implicit TLS by default. */
@@ -22,11 +43,11 @@ class smtp_client {
     private val channel: protocol_stream
     private smtp_client(channel: protocol_stream) { this.channel = channel }
 
-    static fun connect(host: string_view, client_name: string_view, port: int = 465, secure: bool = true): smtp_client {
+    static fun connect(host: string_view, client_name: string_view, port: int = 465, secure: bool = true, stack: network_stack = network.system): smtp_client {
         if (client_name.empty() || !is_ascii(client_name)) throw network_error.protocol_error
         val greeting = "EHLO " + string(client_name)
         check_line(greeting)
-        val channel = protocol_stream.connect(host, port, secure)
+        val channel = protocol_stream.connect(host, port, secure, stack)
         channel.reply().expect(220)
         channel.command(greeting).expect(250)
         return smtp_client(channel)
@@ -36,26 +57,55 @@ class smtp_client {
      * doubles leading dots and appends the DATA terminator. */
     static fun encode_data(message: string_view): byte[] {
         if (message.size() > 8388608) throw network_error.limit_exceeded
-        // Each input byte costs at most two output bytes after line normalization and dot stuffing.
-        val out = network_buffer.create(message.size() * 2 + 5)
+        // A line gains at most one leading dot and a missing CR or
+        // CRLF. Size the result, including the terminator, before copying.
+        val data = message.as_bytes()
+        var size = data.length + 3
         var start: usize = 0
-        for (var i: usize = 0; i <= message.size(); i += 1) {
-            if (i < message.size() && message[i] != 10) {
-                if (message[i] == 0 || message.as_bytes()[i] > 127) throw network_error.protocol_error
-                if (message[i] == 13 && (i + 1 == message.size() || message[i + 1] != 10)) throw network_error.protocol_error
-                continue
-            }
-            if (i == message.size() && start == i) break
-            var end = i
-            if (end > start && message[end - 1] == 13) end -= 1
+        while (start < data.length) {
+            val end = line_end(data, start)
+            if (end < data.length && data[end] == '\r' && (end + 1 >= data.length || data[end + 1] != '\n')) throw network_error.protocol_error
             if (end - start > 998) throw network_error.limit_exceeded
-            if (end > start && message[start] == 46) discard out.append(".".as_bytes())
-            discard out.append(message.as_bytes().subspan(start, end - start))
-            discard out.append("\r\n".as_bytes())
-            start = i + 1
+            if (data[start] == '.') size += 1
+            if (end == data.length) {
+                size += 2
+                break
+            }
+            if (data[end] == '\n') {
+                size += 1
+                start = end + 1
+            } else start = end + 2
         }
-        discard out.append(".\r\n".as_bytes())
-        return out.bytes()
+
+        val out = byte[](size)
+        val dest = out.writable
+        var pos: usize = 0
+        if (size == data.length + 3) {
+            out.put(0, data)
+            pos = data.length
+        } else {
+            start = 0
+            while (start < data.length) {
+                val end = line_end(data, start)
+                if (data[start] == '.') {
+                    dest[pos] = '.'
+                    pos += 1
+                }
+                if (end > start) unsafe {
+                    val chunk = dest.subspan(pos, end - start)
+                    copy_bytes(chunk.data, data.data + start, chunk.length)
+                }
+                pos += end - start
+                dest[pos] = '\r'
+                dest[pos + 1] = '\n'
+                pos += 2
+                start = end < data.length && data[end] == '\r' ? end + 2 : end + 1
+            }
+        }
+        dest[pos] = '.'
+        dest[pos + 1] = '\r'
+        dest[pos + 2] = '\n'
+        return out
     }
 
     /** One envelope recipient. Returns after the relay accepts the message. */
@@ -80,3 +130,4 @@ class smtp_client {
         this.channel.close()
     }
 }
+#endif

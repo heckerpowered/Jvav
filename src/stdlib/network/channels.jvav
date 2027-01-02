@@ -1,0 +1,52 @@
+#if target.desktop
+namespace std.network.channels.detail
+
+import std.network
+import std.network.tcp
+import std.network.udp
+import std.memory
+
+// The native path keeps its original descriptor and pays no allocation for an adapter.
+// Other transports own the entire operation, including the wait and the close.
+enum stream_option { no_delay, keep_alive, idle, interval, count, receive_size, send_size, hops, mtu, timeout, urgent, dscp }
+abstract class stream_channel {
+    abstract view fun option(key: stream_option): int64
+    abstract view fun configure(key: stream_option, value: int64)
+    abstract fun abort()
+    abstract fun notice(): tcp_notice?
+    abstract fun rekey(): bool
+    abstract fun forget_session()
+    abstract fun select_key(id: byte, outgoing: bool)
+    abstract fun add_path(endpoint: ip_endpoint, backup: bool): uint32
+    abstract fun advertise_address(endpoint: ip_endpoint): byte
+    abstract fun withdraw_address(id: byte)
+    abstract fun set_backup(path: uint32, backup: bool)
+    abstract fun remove_path(path: uint32)
+    abstract fun urgent(src: span<view byte>): tcp_transfer
+    abstract view fun local(): ip_endpoint
+    abstract view fun remote(): ip_endpoint
+    abstract fun active(): bool
+    abstract fun idle(): bool
+    abstract fun read(dst: span<byte>, blocking: bool): tcp_transfer
+    abstract fun write(src: span<view byte>, blocking: bool): tcp_transfer
+    abstract fun finish(): int
+    abstract fun close(): int
+    abstract fun statistics(): tcp_statistics
+}
+abstract class accept_channel {
+    abstract view fun local(): ip_endpoint
+    abstract fun active(): bool
+    abstract fun accept(blocking: bool): tcp_socket?
+    abstract fun close(): int
+}
+abstract class datagram_channel {
+    abstract view fun local(): ip_endpoint
+    abstract fun active(): bool
+    abstract fun readable(timeout_ms: int): bool
+    abstract fun prevent_fragmentation(): bool
+    abstract fun connect(peer: ip_endpoint)
+    abstract fun send(endpoint: ip_endpoint?, data: span<view byte>, ect: bool): int
+    abstract fun receive(dst: span<byte>): udp_datagram
+    abstract fun close(): int
+}
+#endif

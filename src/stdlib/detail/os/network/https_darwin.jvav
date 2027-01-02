@@ -1,0 +1,7 @@
+#if target.darwin
+namespace std.detail.os.network.resolver
+
+import std.system.dynamic_library
+
+fun https_query_symbol(): library_symbol = dynamic_library.open("/usr/lib/libresolv.9.dylib").symbol("res_9_query")
+#endif

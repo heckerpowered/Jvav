@@ -1,0 +1,86 @@
+#if target.darwin
+namespace std.detail.os.network.sockets
+
+import std.network
+import std.network.tcp
+import std.system.posix.sys.socket
+import std.time
+import std.system.posix.types
+import std.concurrency.thread.device
+
+constexpr val fast_open_option: usize = 0x105 // TCP_FASTOPEN
+constexpr val fast_open_value: int = 1
+constexpr val keep_idle_option: int = 0x10 // TCP_KEEPALIVE
+constexpr val keep_interval_option: int = 0x101 // TCP_KEEPINTVL
+constexpr val keep_count_option: int = 0x102 // TCP_KEEPCNT
+
+// TCP_CONNECTION_INFO, through tcpi_txretransmitpackets. Older hosts
+// may return a prefix without the final counter.
+struct tcp_connection_info {
+    var state: byte
+    var window_scales: byte[3]
+    var options: uint32
+    var flags: uint32
+    var rto: uint32
+    var mss: uint32
+    var threshold: uint32
+    var cwnd: uint32
+    var send_window: uint32
+    var send_buffer: uint32
+    var receive_window: uint32
+    var current_rtt: uint32
+    var srtt: uint32
+    var rttvar: uint32
+    var fast_open: uint32
+    var tx_packets: uint64
+    var tx_bytes: uint64
+    var retransmitted_bytes: uint64
+    var rx_packets: uint64
+    var rx_bytes: uint64
+    var out_of_order: uint64
+    var retransmitted_packets: uint64
+}
+
+private fun connection_state(code: byte): tcp_state {
+    if (code == 4) return tcp_state.established
+    if (code == 0) return tcp_state.closed
+    if (code == 1) return tcp_state.listen
+    if (code == 2) return tcp_state.syn_sent
+    if (code == 3) return tcp_state.syn_received
+    if (code == 5) return tcp_state.close_wait
+    if (code == 6) return tcp_state.fin_wait_1
+    if (code == 7) return tcp_state.closing
+    if (code == 8) return tcp_state.last_ack
+    if (code == 9) return tcp_state.fin_wait_2
+    if (code == 10) return tcp_state.time_wait
+    return tcp_state.unknown
+}
+
+fun query_tcp_statistics(fd: uintptr): tcp_statistics {
+    constexpr { assert(sizeof(tcp_connection_info) == 112) }
+    var length = sizeof(tcp_connection_info) as uint32
+    var info: tcp_connection_info[1] = {}
+    unsafe {
+        if (getsockopt(fd as int, tcp_options, 0x106, &info[0] as void*, &length) != 0) throw __system_error(network_error.socket_option_failed, (*thread_errno()) as uintptr)
+        if (length < 52) throw network_error.socket_option_failed
+    }
+    val item = info[0]
+    return tcp_statistics(connection_state(item.state), milliseconds(item.srtt as int64), item.mss, item.cwnd as uint64, length >= 96 ? item.rx_bytes : null, length >= 72 ? item.tx_bytes : null, length >= 80 ? item.retransmitted_bytes : null, length >= 112 ? item.retransmitted_packets : null, milliseconds(item.rttvar as int64), send_buffer_bytes: item.send_buffer)
+}
+
+struct connect_endpoints(val source_index: uint32, val source: view void*, val source_size: uint32, val destination: view void*, val destination_size: uint32)
+
+unsafe noexcept fun send_fast_open(fd: uintptr, peer: byte*, length: int, initial: fast_open_payload*): int {
+    constexpr { assert(sizeof(const_iovec) == sizeof(iovec)) }
+    unsafe {
+        var endpoints = connect_endpoints(0, null, 0, peer as view void*, length as uint32)
+        var buffer = const_iovec((*initial).data as view void*, (*initial).length)
+        // CONNECT_DATA_IDEMPOTENT permits the kernel to send data in the SYN.
+        var written: usize = 0
+        val result = connectx(fd as int, &endpoints as view void*, 0, 2, &buffer as void* as iovec*, 1, &written, null)
+        val error = result == 0 ? 0 : *thread_errno()
+        (*initial).sent = written
+        return error
+    }
+}
+#endif

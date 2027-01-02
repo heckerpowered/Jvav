@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network
 
 import std.collections
@@ -57,3 +57,4 @@ class http_trace_attempt(private val record: http_trace_record, private val firs
         }
     }
 }
+#endif

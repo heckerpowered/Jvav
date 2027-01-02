@@ -1,0 +1,126 @@
+#if target.desktop && target.posix
+namespace std.detail.os.network.interfaces
+
+import std.network
+import std.concurrency.thread.device
+import std.network.tcp.device
+import std.collections
+import std.memory
+import std.memory.buffer
+import std.system.posix
+import std.system.posix.ifaddrs
+import std.system.posix.string
+import std.system.posix.sys.socket
+
+private val first_prefix_bit: byte = 0x80
+
+class adapter_list(val head: ifaddrs*, val fd: isize) {
+    ~adapter_list() {
+        unsafe {
+            if (this.fd >= 0) discard __syscall3(close_number, this.fd as uintptr, 0, 0)
+            if (this.head != null) freeifaddrs(this.head)
+        }
+    }
+}
+
+private fun read_mtu(fd: isize, name: string_view): uint32 {
+    if (fd < 0 || name.size() >= 16) return 0
+    // ifreq starts with IFNAMSIZ bytes followed by a union. Reserve the
+    // larger Linux record, with the same offset for ifr_mtu on Darwin.
+    var request: uint32[10] = {}
+    unsafe {
+        val bytes = span<byte>(&request[0] as void* as byte*, 16)
+        for (var i: usize = 0; i < name.size(); i += 1) bytes[i] = name[i] as byte
+        if (__syscall3(ioctl_number, fd as uintptr, SIOCGIFMTU, &request[0] as uintptr) != 0) return 0
+        return request[4]
+    }
+}
+
+private fun find_adapter(entries: mut vector<adapter_snapshot>, name: string, index: uint32, flags: uint32, fd: isize): adapter_snapshot {
+    for (entry in entries) {
+        if (entry.v4 == index) return entry
+    }
+    val item = adapter_snapshot(name, name, index, index, (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) != 0, (flags & IFF_MULTICAST) != 0, read_mtu(fd, name))
+    item.administratively_up = item.up
+    item.broadcast = (flags & 2) != 0
+    item.point_to_point = (flags & 16) != 0
+    item.promiscuous = (flags & 256) != 0
+    if (item.loopback) item.kind = interface_kind.loopback
+    if (!item.up) item.state = link_state.down
+    entries.push_back(item)
+    return item
+}
+
+private unsafe fun mask_prefix(mask: byte*, offset: usize, width: usize): int? {
+    if (mask == null) return null
+    unsafe {
+        var length = offset + width
+        // Darwin may omit trailing zero bytes of a routing mask.
+        if (family_offset == 1 && mask[0] as usize < length) length = mask[0] as usize
+        var result = 0
+        var zero = false
+        for (var i = offset; i < length; i += 1) {
+            for (var bit = 0; bit < 8; bit += 1) {
+                if ((mask[i] & (first_prefix_bit >> bit)) == 0) zero = true
+                else if (zero) return null
+                else result += 1
+            }
+        }
+        return result
+    }
+}
+
+private unsafe fun peer_address(data: byte*, family: int): ip_address? {
+    if (data == null) return null
+    unsafe {
+        if (data[family_offset] as int != family) return null
+        if (family == AF_INET) return ip_address(copy_of(span<view byte>(data, 16).subspan(4, 4)))
+        if (family == AF_INET6) {
+            val raw = span<view byte>(data, 28)
+            return ip_address(copy_of(raw.subspan(8, 16)), __ipv6_scope(raw))
+        }
+    }
+    return null
+}
+
+fun list_adapters(): vector<adapter_snapshot> {
+    val entries = vector<adapter_snapshot>()
+    unsafe {
+        var first: ifaddrs* = null
+        if (getifaddrs(&first) != 0) throw __system_error(network_error.interface_query_failed, (*thread_errno()) as uintptr)
+        val list = adapter_list(first, __syscall3(socket_number, AF_INET as usize, datagram_flags, 0))
+        var current = list.head
+        while (current != null) {
+            val row = current
+            current = row.ifa_next
+            if (row.ifa_name == null) continue
+            val index = if_nametoindex(row.ifa_name)
+            if (index == 0) continue
+            val name = string(string_view(row.ifa_name, strlen(row.ifa_name)))
+            val item = find_adapter(entries, name, index, row.ifa_flags, list.fd)
+            val addr = row.ifa_addr
+            if (addr == null) continue
+            val family = span<view byte>(addr, 2)[family_offset] as int
+            if (family == AF_INET || family == AF_INET6) {
+                val local = peer_address(addr, family) ?: continue
+                val prefix = family == AF_INET ? mask_prefix(row.ifa_netmask, 4, 4) : mask_prefix(row.ifa_netmask, 8, 16)
+                var broadcast: ip_address? = null
+                var peer: ip_address? = null
+                if ((row.ifa_flags & 16) != 0) peer = peer_address(row.ifa_dstaddr, family)
+                else if (family == AF_INET && (row.ifa_flags & 2) != 0) broadcast = peer_address(row.ifa_dstaddr, family)
+                item.addresses.push_back(interface_address(local, prefix, broadcast, peer))
+            } else if (family == link_family) {
+                item.mac = link_address(addr)
+                read_link(item, addr, list.fd)
+            }
+        }
+    }
+    return entries
+}
+
+fun listener_address(address: ip_address, via: network_interface?): ip_address = address
+
+unsafe noexcept fun bind_local_address(fd: uintptr, address: byte*, length: int): int {
+    unsafe { return -__syscall3(bind_number, fd, address as uintptr, length as usize) as int }
+}
+#endif

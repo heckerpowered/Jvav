@@ -1,0 +1,190 @@
+#if target.desktop
+namespace std.network.stack.detail
+
+import std.network
+import std.network.raw
+import std.network.wire
+import std.cryptography
+import std.cryptography.primitives
+import std.cryptography.primitives.aes
+import std.cryptography.primitives.legacy
+import std.memory
+import std.memory.buffer
+
+// RFC 5926 specifies HMAC-SHA-1 for interoperability only. Keep the
+// legacy algorithm local to this protocol.
+private fun ao_hmac(key: span<view byte>, input: span<view byte>): secret_bytes {
+    val pad = secret_bytes.create(64)
+    if (key.length > 64) {
+        var hash = legacy_sha1()
+        hash.finish(pad.writable, key)
+    } else {
+        for (var i: usize = 0; i < key.length; i += 1) pad.writable[i] = key[i]
+    }
+    val digest = secret_bytes.create(20)
+    var inner = legacy_sha1()
+    for (var i: usize = 0; i < 64; i += 1) pad.writable[i] ^= 0x36
+    inner.block(pad.bytes)
+    inner.finish(digest.writable, input)
+    var outer = legacy_sha1()
+    for (var i: usize = 0; i < 64; i += 1) pad.writable[i] ^= 0x36 ^ 0x5c
+    outer.block(pad.bytes)
+    outer.finish(digest.writable, digest.bytes)
+    return digest
+}
+
+private fun double_subkey(block: span<byte>) {
+    var carry: byte = 0
+    for (var i: usize = 16; i > 0; i -= 1) {
+        val b = block[i - 1]
+        block[i - 1] = (b << 1) | carry
+        carry = b >> 7
+    }
+    block[15] ^= (0x87 * carry as int) as byte
+}
+
+// RFC 4493. All intermediate key material is in zeroizing storage.
+private fun ao_cmac(key: span<view byte>, input: span<view byte>): secret_bytes {
+    val schedule = secret_bytes.create(176)
+    val subkey = secret_bytes.create(16)
+    val state = secret_bytes.create(16)
+    if (!aes_expand_key(schedule.writable, key)) throw network_error.handshake_failed
+    if (!aes_encrypt_expanded(subkey.writable, schedule.bytes, state.bytes)) throw network_error.handshake_failed
+    double_subkey(subkey.writable)
+    var i: usize = 0
+    while (input.length - i > 16) {
+        for (var j: usize = 0; j < 16; j += 1) state.writable[j] ^= input[i + j]
+        if (!aes_encrypt_expanded(state.writable, schedule.bytes, state.bytes)) throw network_error.handshake_failed
+        i += 16
+    }
+    val tail = input.length - i
+    if (tail != 16) {
+        double_subkey(subkey.writable)
+        state.writable[tail] ^= 128
+    }
+    for (var j: usize = 0; j < tail; j += 1) state.writable[j] ^= input[i + j]
+    for (var j: usize = 0; j < 16; j += 1) state.writable[j] ^= subkey.bytes[j]
+    if (!aes_encrypt_expanded(state.writable, schedule.bytes, state.bytes)) throw network_error.handshake_failed
+    return state
+}
+
+fun ao_key(key: tcp_authentication, source: ip_endpoint, destination: ip_endpoint, first: uint32, second: uint32): secret_bytes {
+    val context = byte[](21 + source.address.packed.size() + destination.address.packed.size())
+    val aes = key.algorithm == tcp_mac.aes_128_cmac_96
+    var w = wire_writer(context.writable, 0, true)
+    w.u8(1)
+    w.bytes("TCP-AO".as_bytes())
+    w.bytes(source.address.packed.bytes)
+    w.bytes(destination.address.packed.bytes)
+    w.u16(source.port as usize)
+    w.u16(destination.port as usize)
+    w.u32(first as usize)
+    w.u32(second as usize)
+    w.u16(aes ? 128 as usize : 160 as usize)
+    if (!aes) return ao_hmac(key.master.bytes, context.bytes)
+    if (key.master.size() == 16) return ao_cmac(key.master.bytes, context.bytes)
+    val zero = secret_bytes.create(16)
+    val extracted = ao_cmac(zero.bytes, key.master.bytes)
+    return ao_cmac(extracted.bytes, context.bytes)
+}
+
+// offset indexes the kind byte in the encoded TCP segment. The checksum
+// and tag are zero for the MAC. The pseudo-header uses the wire length,
+// including any options intentionally omitted from authentication.
+fun ao_tag(key: tcp_authentication, traffic: secret_bytes, source: ip_address, destination: ip_address, sne: uint32, segment: byte[], offset: usize): byte[] {
+    val header = (segment.bytes[12] as usize >> 4) * 4
+    if (offset < 20 || offset + 16 > header || header > segment.size()) throw network_error.protocol_error
+    val pseudo: usize = source.is_ipv6() ? 40 : 12
+    val n = key.include_options ? segment.size() : segment.size() - header + 36
+    val data = byte[](4 + pseudo + n)
+    var w = wire_writer(data.writable, 0, true)
+    w.u32(sne as usize)
+    w.bytes(source.packed.bytes)
+    w.bytes(destination.packed.bytes)
+    if (source.is_ipv6()) {
+        w.u32(segment.size())
+        w.u32(6)
+    } else {
+        w.u16(6)
+        w.u16(segment.size())
+    }
+    w.bytes(segment.bytes.subspan(0, 16))
+    w.u16(0)
+    if (key.include_options) w.bytes(segment.bytes.subspan(18, offset - 18))
+    else w.bytes(segment.bytes.subspan(18, 2))
+    w.bytes(segment.bytes.subspan(offset, 4))
+    for (var i = 0; i < 12; i += 1) w.u8(0)
+    val rest = key.include_options ? offset + 16 : header
+    w.bytes(segment.bytes.subspan(rest, segment.size() - rest))
+    val mac = key.algorithm == tcp_mac.aes_128_cmac_96 ? ao_cmac(traffic.bytes, data.bytes) : ao_hmac(traffic.bytes, data.bytes)
+    return copy_of(mac.bytes.subspan(0, 12))
+}
+
+fun ao_lookup(chain: tcp_authentication?, id: byte, outgoing: bool): tcp_authentication? {
+    var item = chain
+    while (item != null) {
+        val key = item!!
+        if ((outgoing ? key.send_id : key.receive_id) == id) return key
+        item = key.next
+    }
+    return null
+}
+
+class tcp_auth_state(val keys: tcp_authentication) {
+    mut var sending = this.keys
+    mut var requested = this.keys.receive_id
+    mut var received: byte? = null
+    mut var peer_requested: byte? = null
+    private mut var outbound: secret_bytes? = null
+    private mut var inbound: secret_bytes? = null
+    mut var drops: uint64 = 0
+
+    private fun change_sender(key: tcp_authentication) {
+        if (this.sending == key) return
+        this.sending = key
+        this.outbound = null
+    }
+    fun select(id: byte, outgoing: bool) {
+        val key = ao_lookup(this.keys, id, outgoing) ?: throw network_error.invalid_socket_option
+        if (outgoing) this.change_sender(key)
+        else this.requested = id
+    }
+    fun preference(id: byte) {
+        this.peer_requested = id
+        if (val next = ao_lookup(this.keys, id, true)) this.change_sender(next)
+    }
+    fun encode(local: ip_endpoint, remote: ip_endpoint, initial: uint32, peer: uint32, sne: uint32, segment: tcp_segment): byte[] {
+        val key = this.sending
+        val syn = (segment.flags & 18) == 2
+        val opts = byte[](segment.options.size() + 16)
+        opts.put(0, segment.options.bytes)
+        val offset = segment.options.size()
+        opts.writable[offset] = 29
+        opts.writable[offset + 1] = 16
+        opts.writable[offset + 2] = key.send_id
+        opts.writable[offset + 3] = this.requested
+        val packet = tcp_segment(segment.source_port, segment.destination_port, segment.sequence, segment.acknowledgement, segment.flags, segment.window, segment.payload, opts, segment.urgent_pointer)
+        val traffic = syn ? ao_key(key, local, remote, initial, 0) : this.outbound ?: ao_key(key, local, remote, initial, peer)
+        if (!syn) this.outbound = traffic
+        val raw = packet.encode(local.address, remote.address)
+        val tag = ao_tag(key, traffic, local.address, remote.address, sne, raw, 20 + offset)
+        opts.put(offset + 4, tag.bytes)
+        return packet.encode(local.address, remote.address)
+    }
+    fun verify(local: ip_endpoint, remote: ip_endpoint, initial: uint32, peer: uint32, sne: uint32, segment: tcp_segment, offer: tcp_parameters): bool {
+        val auth = offer.authentication ?: return false
+        val key = ao_lookup(this.keys, auth.bytes[0], false) ?: return false
+        val syn = (segment.flags & 18) == 2
+        val traffic = syn ? ao_key(key, remote, local, peer, 0) : this.received == key.receive_id && this.inbound != null ? this.inbound!! : ao_key(key, remote, local, peer, initial)
+        val raw = segment.encode(remote.address, local.address)
+        val expected = ao_tag(key, traffic, remote.address, local.address, sne, raw, offer.auth_offset)
+        if (!constant_time_equal(expected.bytes, auth.bytes.subspan(2, 12))) return false
+        if (!syn) {
+            this.received = key.receive_id
+            this.inbound = traffic
+        }
+        this.preference(auth.bytes[1])
+        return true
+    }
+}
+#endif

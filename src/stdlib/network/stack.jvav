@@ -1,0 +1,354 @@
+#if target.desktop
+namespace std.network
+
+import std.network.stack.detail
+import std.network.raw
+import std.collections
+import std.time
+import std.runtime
+import std.network.tcp
+import std.network.udp
+import std.network.hostname
+import std.memory.buffer
+import std.concurrency.async
+import std.concurrency.thread
+import std.memory
+
+enum network_access { host }
+constexpr val network = network_access.host
+val network_access.system: network_stack = network_stack()
+
+/** A routing and name-resolution context. The empty constructor uses the OS.
+ * The root view selects routes across the host. Attached views pin an
+ * interface. The address properties report the primary address or any. */
+class network_stack {
+    private val owner: attachment?
+    network_stack() { this.owner = null }
+    /** An unspecified address selects the port-derived address of that family. */
+    network_stack(link: virtual_ethernet, address: ip_address = ipv4.any(), address_v6: ip_address = ipv6.any(), tcp: tcp_settings = tcp_settings()) {
+        check_settings(tcp)
+        val segment = link.port.segment
+        val host = ip_host(link.lan, tcp_engine(segment.mtu, segment.capacity, tcp))
+        this.owner = network_stack.bind_interface(host, link, address, address_v6)
+    }
+    /** A packet device starts unnumbered for each omitted family. */
+    network_stack(link: ip_link, address: ip_address = ipv4.any(), address_v6: ip_address = ipv6.any(), tcp: tcp_settings = tcp_settings()) {
+        check_settings(tcp)
+        val limits = link.device.limits
+        val host = ip_host(link.lan, tcp_engine(limits.mtu, limits.capacity, tcp))
+        this.owner = network_stack.bind_interface(host, link, address, address_v6)
+    }
+    private network_stack(local: attachment) { this.owner = local }
+    /** Attach a separate interface to this virtual host and return its stack
+     * view. Use a port created alongside an existing one. The host retains
+     * both ports. Direct connections, listeners and UDP use the chosen
+     * view, while MPTCP can join through any attached interface. */
+    fun attach(link: virtual_ethernet, address: ip_address = ipv4.any(), address_v6: ip_address = ipv6.any()): network_stack {
+        val local = this.owner ?: throw network_error.protocol_not_supported
+        if (link.lan != local.lan) throw network_error.invalid_host
+        val bound = network_stack.bind_interface(local.host, link, address, address_v6)
+        return network_stack(attachment(local.host, bound.node, true))
+    }
+    fun attach(link: ip_link, address: ip_address = ipv4.any(), address_v6: ip_address = ipv6.any()): network_stack {
+        val local = this.owner ?: throw network_error.protocol_not_supported
+        if (link.lan != local.lan) throw network_error.invalid_host
+        val bound = network_stack.bind_interface(local.host, link, address, address_v6)
+        return network_stack(attachment(local.host, bound.node, true))
+    }
+    private static fun bind_interface(host: ip_host, link: ip_link, address: ip_address, address_v6: ip_address): attachment {
+        if (address.packed.size() != 4 || !address_v6.is_ipv6() || address.scope_id != 0 || address_v6.scope_id != 0) throw network_error.invalid_host
+        val node = ip_node(host.domain, link.device.limits, host.tcp, link.device, true)
+        host.attach(host_interface(node, null, link), address, address_v6)
+        return attachment(host, node)
+    }
+    private static fun bind_interface(host: ip_host, link: virtual_ethernet, address: ip_address, address_v6: ip_address): attachment {
+        val id = link.port.id
+        if (address.packed.size() != 4 || !address_v6.is_ipv6() || address.scope_id != 0 || address_v6.scope_id != 0) throw network_error.invalid_host
+        if (address.is_multicast() || address_v6.is_multicast() || same_ip(address, ipv4.broadcast())) throw network_error.invalid_host
+        val a: ip_address = same_ip(address, ipv4.any()) ? ipv4(10, id >> 16, (id >> 8) & 255, id & 255) : address
+        val b: ip_address = same_ip(address_v6, ipv6.any()) ? ipv6(0xfd00, 0, 0, 0, 0, 0, id >> 16, id & 65535) : address_v6
+        val segment = link.port.segment
+        val node = ip_node(host.domain, ip_limits(segment.mtu, segment.capacity), host.tcp, link.port, segment.latency.nanoseconds != 0)
+        host.attach(host_interface(node, link, null), a, b)
+        return attachment(host, node)
+    }
+    val is_system: bool get() = this.owner == null
+    val address: ip_address get() = this.primary(false)
+    val address_v6: ip_address get() = this.primary(true)
+    private view fun primary(v6: bool): ip_address {
+        if (this.owner == null) return v6 ? ipv6(0, 0, 0, 0, 0, 0, 0, 1) : ipv4(127, 0, 0, 1)
+        val local = this.owner!!
+        val guard = link_scope(ref local.lan.gate)
+        return local.node.primary(v6)
+    }
+    /** Pin even wildcard binds and unbound opens to this interface. */
+    fun on_interface(): network_stack {
+        val local = this.owner ?: throw network_error.protocol_not_supported
+        return network_stack(attachment(local.host, local.node, true))
+    }
+    /** A snapshot of this interface in assignment order. */
+    val addresses: vector<ip_address> get() {
+        val local = this.owner ?: throw network_error.protocol_not_supported
+        val guard = link_scope(ref local.lan.gate)
+        val result = vector<ip_address>()
+        val source = local.node.addresses
+        for (var i: usize = 0; i < source.size(); i += 1) result.push_back(clone_ip(source[i]))
+        return result
+    }
+    fun add_address(address: ip_address) {
+        val local = this.owner ?: throw network_error.protocol_not_supported
+        val guard = link_scope(ref local.lan.gate)
+        local.host.add(local.node, address)
+    }
+    /** Removing an address stops its TCP flows and explicit binds. */
+    fun remove_address(address: ip_address): bool {
+        val local = this.owner ?: throw network_error.protocol_not_supported
+        val guard = link_scope(ref local.lan.gate)
+        if (local.node.closed) throw network_error.closed
+        val removed = local.node.remove(address)
+        if (removed) local.lan.gate.wake(true)
+        return removed
+    }
+
+    /** Install or replace a route on this interface. Prefix length is in
+     * bits. A null gateway means on-link. The longest matching prefix wins.
+     * Without a match the link is asked to reach the destination directly. */
+    fun set_route(prefix: ip_address, prefix_length: int, gateway: ip_address? = null) {
+        val local = this.owner ?: throw network_error.protocol_not_supported
+        val guard = link_scope(ref local.lan.gate)
+        if (local.node.closed) throw network_error.closed
+        local.host.domain.routes.install(local.node.medium, prefix, prefix_length, gateway)
+    }
+    /** Remove this interface's matching prefix. Host bits are ignored. */
+    fun remove_route(prefix: ip_address, prefix_length: int): bool {
+        val local = this.owner ?: throw network_error.protocol_not_supported
+        val guard = link_scope(ref local.lan.gate)
+        if (local.node.closed) throw network_error.closed
+        return local.host.domain.routes.remove(local.node.medium, prefix, prefix_length)
+    }
+    /** Select the most specific route on this host. Ties favor the first
+     * attached interface. The returned view pins subsequent socket binds. */
+    fun route_to(destination: ip_address): network_stack {
+        val local = this.owner ?: throw network_error.protocol_not_supported
+        val guard = link_scope(ref local.lan.gate)
+        val selected = local.host.path(destination)
+        return network_stack(attachment(local.host, selected, true))
+    }
+
+    /** Bind a numeric upper-layer protocol on both IP families. One socket
+     * owns a number per interface. Built-in protocols and header selectors
+     * cannot be intercepted. No operating-system socket is opened. */
+    fun open_protocol(protocol: int): ip_protocol_socket {
+        val local = this.owner ?: throw network_error.protocol_not_supported
+        if (protocol <= 0 || protocol > 255 || protocol == 1 || protocol == 6 || protocol == 17 || protocol == 43 || protocol == 44 || protocol == 58 || protocol == 59 || protocol == 60) throw network_error.protocol_not_supported
+        val guard = link_scope(ref local.lan.gate)
+        if (local.node.closed) throw network_error.closed
+        return ip_protocol_socket(local, local.node.open_protocol(protocol as byte))
+    }
+
+    /** Add a distinct candidate to the host-wide private resolver. */
+    fun add_host(host: string_view, address: ip_address) {
+        val local = this.owner ?: throw network_error.protocol_not_supported
+        val name = host_name(host)
+        if (!ip_unicast(address) || address.scope_id != 0) throw network_error.invalid_host
+        val guard = link_scope(ref local.lan.gate)
+        for (item in local.host.domain.names) {
+            if (hostname_equal(item.name.as_bytes(), name.name.as_bytes()) && same_ip(item.value, address)) return
+        }
+        local.host.domain.names.push_back(stack_name(name.name, clone_ip(address)))
+    }
+    fun clear_host(host: string_view) {
+        val local = this.owner ?: throw network_error.protocol_not_supported
+        val guard = link_scope(ref local.lan.gate)
+        val names = local.host.domain.names
+        var i = names.size()
+        while (i > 0) {
+            i -= 1
+            if (hostname_equal(names[i].name.as_bytes(), host.as_bytes())) discard names.remove_at(i)
+        }
+    }
+    fun resolve_all(host: string_view): ip_addresses {
+        val bytes = numeric_address(host)
+        if (bytes.size() == 0 && this.is_system) return dns.get_host_addresses(host)
+        val candidates = vector<ip_address>()
+        if (bytes.size() != 0) candidates.push_back(ip_address(bytes))
+        else {
+            val local = this.owner ?: throw network_error.protocol_not_supported
+            val guard = link_scope(ref local.lan.gate)
+            for (item in local.host.domain.names) {
+                if (hostname_equal(item.name.as_bytes(), host.as_bytes())) candidates.push_back(item.value)
+            }
+        }
+        if (candidates.empty()) throw network_error.name_not_found
+        val packed = byte[](17 * candidates.size())
+        for (var i: usize = 0; i < candidates.size(); i += 1) {
+            val data = candidates[i].packed
+            packed.writable[17 * i] = data.size() as byte
+            packed.put(17 * i + 1, data.bytes)
+        }
+        return ip_addresses(packed, candidates.size())
+    }
+    fun resolve(host: string_view): ip_address = this.resolve_all(host).at(0)
+    friend(stack_tcp, stack_udp, open_stack_async, ip_link) private fun attached(): attachment? = this.owner
+}
+
+/** An interface-bound queue of reassembled IP payloads. The caller owns
+ * upper-layer framing and checksums. A full queue drops the new payload. */
+class ip_protocol_socket {
+    private val owner: attachment
+    private val binding: protocol_binding
+    friend(network_stack) private ip_protocol_socket(owner: attachment, binding: protocol_binding) {
+        this.owner = owner
+        this.binding = binding
+    }
+    /** Submit one payload. Local acceptance does not guarantee delivery. */
+    fun send_to(destination: ip_address, payload: span<view byte>, prevent_fragmentation: bool = false) {
+        val runtime = this.owner.lan
+        val guard = link_scope(ref runtime.gate)
+        if (this.owner.node.closed || this.binding.closed) throw network_error.closed
+        if (payload.length > (destination.is_ipv6() ? 65535 : 65515) as usize) throw network_error.limit_exceeded
+        runtime.service_tcp()
+        val path = runtime.path(this.owner.node, destination) ?: throw network_error.invalid_host
+        val status = path.datagram(this.binding.number, copy_of(payload), 0, prevent_fragmentation)
+        if (status == ip_send_result.too_large) throw network_error.limit_exceeded
+        if (status == ip_send_result.exhausted) throw network_error.write_failed
+        runtime.gate.wake(true)
+    }
+    fun receive(): ip_datagram = this.take(true) ?: throw network_error.closed
+    fun try_receive(): ip_datagram? = this.take(false)
+    private fun take(blocking: bool): ip_datagram? {
+        val runtime = this.owner.lan
+        while (true) {
+            {
+                val guard = link_scope(ref runtime.gate)
+                if (this.owner.node.closed || this.binding.closed) throw network_error.closed
+                runtime.service_tcp()
+                if (!this.binding.packets.empty()) return this.binding.packets.pop_front()
+                if (!blocking) return null
+                if (!runtime.tcp_pending()) {
+                    guard.wait()
+                    continue
+                }
+            }
+            thread.current.sleep(milliseconds(1))
+        }
+    }
+    fun close() {
+        val guard = link_scope(ref this.owner.lan.gate)
+        this.owner.node.release_protocol(this.binding)
+        this.owner.lan.gate.wake(true)
+    }
+    ~ip_protocol_socket() { try { this.close() } catch { fastfail() } }
+}
+
+val network_stack.tcp: stack_tcp = stack_tcp(this)
+class stack_tcp {
+    private val stack: network_stack
+    private val fresh: bool
+    stack_tcp(stack: network_stack) {
+        this.stack = stack
+        this.fresh = false
+    }
+    private stack_tcp(stack: network_stack, fresh: bool) {
+        this.stack = stack
+        this.fresh = fresh
+    }
+    /** Return a view that neither resumes nor caches tcpcrypt sessions.
+     * Applies to connections opened here and children of new listeners.
+     * Other views and existing tickets are unchanged. Virtual TCP only. */
+    fun without_resumption(): stack_tcp {
+        if (this.stack.is_system) throw network_error.protocol_not_supported
+        return stack_tcp(this.stack, true)
+    }
+    /** A local endpoint fixes the source port for this active open. Port
+     * zero requests an ephemeral port. A virtual address must belong to
+     * this stack or be the wildcard of the destination family. */
+    fun connect(endpoint: ip_endpoint, local: ip_endpoint? = null): tcp_socket = this.connect(endpoint.address, endpoint.port, local)
+    fun connect(address: ip_address, port: int, local: ip_endpoint? = null): tcp_socket {
+        if (port < 1 || port > 65535) throw network_error.invalid_port
+        if (val owner = this.stack.attached()) return open_stream(owner, ip_endpoint(address, port), local, this.fresh)
+        return try tcp.connect(address, port, local)
+    }
+    fun connect(host: string_view, port: int, local: ip_endpoint? = null): tcp_socket {
+        if (this.stack.is_system) return connect_tcp(host, port, local)
+        val owner = this.stack.attached() ?: throw network_error.connect_failed
+        val race = stack_dial(owner, this.stack.resolve_all(host), port, local, this.fresh)
+        while (true) {
+            if (val socket = race.poll()) return socket
+            thread.current.sleep(milliseconds(1))
+        }
+    }
+    fun connect_async(endpoint: ip_endpoint, local: ip_endpoint? = null): awaitable<tcp_socket> = this.connect_async(endpoint.address, endpoint.port, local)
+    fun connect_async(address: ip_address, port: int, local: ip_endpoint? = null): awaitable<tcp_socket> {
+        if (this.stack.is_system) return try tcp.connect_async(address, port, local)
+        return open_stack_async(this.stack, address.to_string(), port, local, this.fresh)
+    }
+    fun connect_async(host: string, port: int, local: ip_endpoint? = null): awaitable<tcp_socket> {
+        if (this.stack.is_system) return connect_tcp_async(host, port, local)
+        return open_stack_async(this.stack, host, port, local, this.fresh)
+    }
+    /** Only submit replay-safe data. A cold connection requests a cookie.
+     * Resume any suffix at result.bytes. This count does not confirm delivery.
+     * Virtual stacks configured for TCP-ENO defer the prefix until negotiation
+     * completes, even when plaintext fallback is allowed. */
+    fun connect_fast_open(endpoint: ip_endpoint, initial: span<view byte>): tcp_open_result {
+        if (this.stack.is_system) return tcp_connect_fast_open(endpoint, initial)
+        val opening = this.open_prefix(endpoint, initial)
+        while (true) {
+            if (val socket = opening.attempt()) return tcp_open_result(socket, opening.connection.submitted)
+            thread.current.sleep(opening.delay())
+        }
+    }
+    /** Virtual stacks only. The initial bytes must be safe to replay. */
+    fun connect_fast_open_async(endpoint: ip_endpoint, initial: byte[]): awaitable<tcp_open_result> = finish_prefix_async(this.open_prefix(endpoint, initial.bytes))
+    private fun open_prefix(endpoint: ip_endpoint, initial: span<view byte>): tcp_opening {
+        val owner = this.stack.attached() ?: throw network_error.protocol_not_supported
+        if (endpoint.port == 0) throw network_error.invalid_port
+        if (initial.length == 0) throw network_error.invalid_socket_option
+        val limit = owner.node.tcp.settings.send_buffer_size as usize
+        var n = initial.length < owner.node.limits.mtu ? initial.length : owner.node.limits.mtu
+        if (n > limit) n = limit
+        return begin_stream(owner, endpoint, copy_of(initial.subspan(0, n)), fresh: this.fresh)
+    }
+    fun listen(port: int, fast_open: bool = false): tcp_listener = this.listen(this.stack.address, port, fast_open)
+    fun listen(endpoint: ip_endpoint, fast_open: bool = false): tcp_listener = this.listen(endpoint.address, endpoint.port, fast_open)
+    fun listen(address: ip_address, port: int, fast_open: bool = false): tcp_listener {
+        if (val owner = this.stack.attached()) {
+            val item = owner.bind(address, port, true, fast_open, this.fresh)
+            return tcp_listener(memory_listener(owner, item))
+        }
+        return try tcp.listen(address, port, fast_open: fast_open)
+    }
+}
+
+private async fun finish_prefix_async(opening: tcp_opening): awaitable<tcp_open_result> {
+    while (true) {
+        if (val socket = opening.attempt()) return tcp_open_result(socket, opening.connection.submitted)
+        await sleep(opening.delay())
+    }
+}
+
+private async fun open_stack_async(stack: network_stack, host: string, port: int, local: ip_endpoint?, fresh: bool): awaitable<tcp_socket> {
+    if (port < 1 || port > 65535) throw network_error.invalid_port
+    val owner = stack.attached() ?: throw network_error.connect_failed
+    val race = stack_dial(owner, stack.resolve_all(host), port, local, fresh)
+    while (true) {
+        if (val socket = race.poll()) return socket
+        await sleep(milliseconds(1))
+    }
+}
+
+val network_stack.udp: stack_udp = stack_udp(this)
+class stack_udp(private val stack: network_stack) {
+    fun bind_any(ipv6_family: bool, port: int = 0): udp_socket {
+        if (ipv6_family) return this.bind(ipv6.any(), port)
+        return this.bind(ipv4.any(), port)
+    }
+    fun bind(port: int = 0): udp_socket = this.bind(this.stack.address, port)
+    fun bind(endpoint: ip_endpoint): udp_socket = this.bind(endpoint.address, endpoint.port)
+    fun bind(address: ip_address, port: int): udp_socket {
+        if (val owner = this.stack.attached()) return udp_socket(memory_udp(owner, owner.bind(address, port, false)))
+        return udp_socket.bind(address, port)
+    }
+}
+#endif

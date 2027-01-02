@@ -1,10 +1,36 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network
 
-import std.network.interfaces.detail
+import std.detail.os.network.interfaces
 import std.collections
 import std.memory.buffer
 import std.network.wire
+
+private val first_prefix_bit: byte = 0x80
+
+enum interface_kind { other, loopback, ethernet, wifi, cellular, bluetooth, infiniband, bridge, vlan, bond, ppp, tunnel, tun, tap, can, slip, ieee802154, firewire, atm, fddi, token_ring, wimax, fibre_channel, cable, dsl, power_line, irda, mesh, monitor, wireless_wan }
+enum link_duplex { half, full }
+enum link_state { unknown, up, down, testing, dormant, not_present, lower_layer_down }
+
+/** A unicast assignment. A missing or non-contiguous mask has no prefix length.
+ * Broadcast is IPv4 only. Peer denotes the other end of a point-to-point link. */
+struct interface_address(val address: ip_address, val prefix_length: int?, val broadcast: ip_address? = null, val peer: ip_address? = null) {
+    val netmask: ip_address? get() {
+        val prefix = this.prefix_length ?: return null
+        val bytes = byte[](this.address.packed.size())
+        if (prefix < 0 || prefix as usize > bytes.size() * 8) return null
+        for (var bit = 0; bit < prefix; bit += 1) {
+            val i = (bit / 8) as usize
+            bytes.writable[i] = bytes.bytes[i] | (first_prefix_bit >> (bit % 8))
+        }
+        return ip_address(bytes)
+    }
+}
+
+private fun address_copy(value: view ip_address?): ip_address? {
+    if (value == null) return null
+    return ip_address(copy_of(value!!.packed.bytes), value!!.scope_id)
+}
 
 /** A snapshot of one network interface. Names and indices can be reused after removal.
  * Obtain a new snapshot to observe address or link changes. */
@@ -17,6 +43,17 @@ class network_interface {
     val description: string get() = this.info.description
     /** The IPv4 index, or the IPv6 index for an IPv6-only adapter. */
     val index: uint32 get() = this.info.v4 != 0 ? this.info.v4 : this.info.v6
+    val kind: interface_kind get() = this.info.kind
+    /** Raw ARPHRD type on Linux, IFT type on Darwin or IfType on Windows. */
+    val native_type: uint32? get() = this.info.native_type
+    val state: link_state get() = this.info.state
+    val duplex: link_duplex? get() = this.info.duplex
+    val carrier: bool? get() = this.info.carrier
+    val is_point_to_point: bool? get() = this.info.point_to_point
+    val supports_broadcast: bool? get() = this.info.broadcast
+    val is_promiscuous: bool? get() = this.info.promiscuous
+    /** Whether the interface is enabled. This can be true without a carrier. */
+    val administratively_up: bool? get() = this.info.administratively_up
     val is_up: bool get() = this.info.up
     val is_loopback: bool get() = this.info.loopback
     /** Capability reported by the host. An individual multicast join can still fail. */
@@ -25,6 +62,8 @@ class network_interface {
     val mtu: uint32 get() = this.info.mtu
     /** Live outbound link rate in bits per second. Null when the host has no rate. */
     val speed: uint64? get() = this.statistics().send_speed
+    val receive_speed: uint64? get() = this.statistics().receive_speed
+    val send_speed: uint64? get() = this.statistics().send_speed
     /** Reads fresh counters for this interface index. */
     fun statistics(): network_statistics = read_statistics(this.index, this.name)
     /** Next hops of default routes currently assigned to this interface. */
@@ -46,8 +85,19 @@ class network_interface {
     val addresses: vector<ip_address> get() {
         val result = vector<ip_address>()
         for (var i: usize = 0; i < this.info.addresses.size(); i += 1) {
-            val address = this.info.addresses[i]
+            val address = this.info.addresses[i].address
             result.push_back(ip_address(copy_of(address.packed.bytes), address.scope_id))
+        }
+        return result
+    }
+
+    /** Prefix, broadcast and peer metadata in the same order as addresses. */
+    val assignments: vector<interface_address> get() {
+        val result = vector<interface_address>()
+        for (var i: usize = 0; i < this.info.addresses.size(); i += 1) {
+            val item = this.info.addresses[i]
+            val address = ip_address(copy_of(item.address.packed.bytes), item.address.scope_id)
+            result.push_back(interface_address(address, item.prefix_length, address_copy(item.broadcast), address_copy(item.peer)))
         }
         return result
     }
@@ -55,7 +105,7 @@ class network_interface {
     fun has_address(address: ip_address): bool {
         if (address.scope_id != 0 && address.scope_id != this.info.v6) return false
         for (item in this.info.addresses) {
-            if (wire_equal(item.packed.bytes, address.packed.bytes)) return true
+            if (wire_equal(item.address.packed.bytes, address.packed.bytes)) return true
         }
         return false
     }
@@ -90,3 +140,4 @@ class network_interface {
         throw network_error.interface_not_found
     }
 }
+#endif

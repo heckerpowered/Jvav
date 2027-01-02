@@ -1,9 +1,9 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network
 
 import std.concurrency.async
 import std.memory
-import std.network.ipc.detail
+import std.detail.os.network.ipc
 import std.network.tcp
 import std.network.worker
 
@@ -79,3 +79,4 @@ struct local {
     nodiscard static fun listen(name: string_view): local_listener = local_listener(local_server(name))
     nodiscard static fun connect(name: string_view): local_socket = local_socket(open_local(name))
 }
+#endif

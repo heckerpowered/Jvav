@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network
 
 import std.collections
@@ -152,3 +152,4 @@ class quic_sender(val id: usize, initial: usize) {
         return frame.bytes()
     }
 }
+#endif

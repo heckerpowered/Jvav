@@ -1,0 +1,218 @@
+#if target.desktop
+namespace std.network.stack.detail
+
+import std.network
+import std.network.wire
+import std.cryptography.primitives.random
+import std.memory.buffer
+
+private val rate_report_bit: int = 0x80
+private val ttl_mask: int = 0xFF
+
+// RFC 4782 sections 3 and 4. The nonce occupies the high 30 bits.
+// TTL on an incoming request is converted to TTL Diff before it reaches TCP.
+class qs_option(val rate: int, val ttl: byte, val nonce: uint32, val report: bool = false) {
+    val kbps: int get() = this.rate == 0 ? 0 : 80 << (this.rate - 1)
+    fun encode(): byte[] {
+        val value = byte[](6)
+        var w = wire_writer(value.writable, 0, true)
+        w.u8((this.rate | (this.report ? rate_report_bit : 0)) as usize)
+        w.u8(this.ttl as usize)
+        w.u32((this.nonce & 0xfffffffc) as usize)
+        return value
+    }
+    fun ipv4_options(): byte[] {
+        val bytes = byte[](8)
+        bytes.writable[0] = 25
+        bytes.writable[1] = 8
+        bytes.put(2, this.encode().bytes)
+        return bytes
+    }
+    fun hop_options(payload: byte[]): byte[] {
+        val bytes = byte[](16 + payload.size())
+        bytes.writable[0] = 6
+        bytes.writable[1] = 1
+        // RFC 4782 erratum 2034. The IPv6 mutable option is 0x26.
+        bytes.writable[2] = 0x26
+        bytes.writable[3] = 6
+        bytes.put(4, this.encode().bytes)
+        bytes.writable[10] = 1
+        bytes.writable[11] = 4
+        bytes.put(16, payload.bytes)
+        return bytes
+    }
+    static fun decode(bytes: byte[], offset: usize, hops: byte? = null): qs_option? {
+        if (offset > bytes.size() || bytes.size() - offset < 6) return null
+        var r = wire_reader(bytes.bytes, offset, offset + 6, true)
+        val code = r.u8() as int
+        val ttl = r.u8()
+        val nonce = r.u32() as uint32 & 0xfffffffc
+        if (hops == null) return qs_option(code & 15, ttl as byte, nonce)
+        if ((code >> 4) == 8) return qs_option(code & 15, 0, nonce, true)
+        if (code >= 16 || code == 0) return null
+        return qs_option(code, ((hops!! as int + 256 - ttl as int) & ttl_mask) as byte, nonce)
+    }
+    static fun find(bytes: byte[], start: usize, end: usize, hops: byte, v6: bool): qs_option? {
+        var pos = start
+        while (pos < end) {
+            val kind = bytes.bytes[pos]
+            if (!v6 && kind == 0) break
+            if (v6 ? kind == 0 : kind == 1) {
+                pos += 1
+                continue
+            }
+            if (end - pos < 2) return null
+            val width = bytes.bytes[pos + 1] as usize + (v6 ? 2 as usize : 0 as usize)
+            if (width < 2 || width > end - pos) return null
+            if (width == 8 && (v6 ? kind == 0x26 : kind == 25)) return qs_option.decode(bytes, pos + 2, hops)
+            pos += width
+        }
+        return null
+    }
+}
+
+class quick_start_state(val settings: tcp_quick_start) {
+    private mut var request: qs_option? = null
+    private mut var request_end: uint64 = 0
+    private mut var window_start: uint64 = 0
+    private mut var window_end: uint64 = 0
+    private mut var last_rtt: int64 = 0
+    private mut var interrupted = false
+    private mut var disabled = false
+    private mut var idle_request = false
+    val requesting: bool get() = this.request != null
+    val has_option: bool get() = this.outgoing != null
+    val can_probe: bool get() = !this.pacing && !this.requesting && !this.has_option
+    private mut var expected: byte = 0
+    private mut var requested_at: int64 = 0
+    private mut var response: qs_option? = null
+    private mut var outgoing: qs_option? = null
+    private mut var approved = 0
+    private mut var reported: int? = null
+    private mut var pacing = false
+    private mut var packets: uint64 = 0
+    private mut var due: int64 = 0
+    private mut var expires: int64 = 0
+    private mut var used: uint64 = 0
+    private mut var original: uint64 = 0
+    fun info(): tcp_startup_rate = tcp_startup_rate(this.approved, this.pacing, this.packets, this.reported)
+
+    fun initiate(hops: byte, now: int64, end: uint64 = 0) {
+        if (this.disabled || this.request != null || this.pacing || this.settings.request_kbps == 0) return
+        if (this.last_rtt != 0 && now - this.requested_at < this.last_rtt) return
+        if (end != 0 && !this.settings.after_idle) return
+        this.request_end = end
+        this.interrupted = false
+        val random = byte[](5)
+        if (!secure_random(random.writable)) return
+        var r = wire_reader(random.bytes, 0, 5, true)
+        val ttl = r.u8() as byte
+        val nonce = r.u32() as uint32 & 0xfffffffc
+        var code = 1
+        while (code < 15 && (80 << (code - 1)) < this.settings.request_kbps) code += 1
+        this.request = qs_option(code, ttl, nonce)
+        this.expected = ((hops as int + 256 - ttl as int) & ttl_mask) as byte
+        this.outgoing = this.request
+        this.requested_at = now
+    }
+    fun receive(option: qs_option?) {
+        val ip = option ?: return
+        if (ip.report) {
+            this.reported = ip.kbps
+            return
+        }
+        var code = ip.rate
+        while (code > 0 && (80 << (code - 1)) > this.settings.limit_kbps) code -= 1
+        if (code != 0) this.response = qs_option(code, ip.ttl, ip.nonce)
+    }
+    fun answer(options: tcp_option_list) {
+        if (val response = this.response) {
+            discard options.add(27, response.encode())
+            this.response = null
+        }
+    }
+    fun take_ip(): qs_option? {
+        val result = this.outgoing
+        this.outgoing = null
+        return result
+    }
+    fun complete(answer: qs_option?, now: int64, retried: bool, control: congestion_control, overhead: usize) {
+        val sent = this.request ?: return
+        this.request = null
+        this.idle_request = this.request_end != 0
+        this.window_start = this.request_end
+        this.window_end = this.window_start
+        this.used = 0
+        this.approved = 0
+        this.last_rtt = now - this.requested_at
+        this.outgoing = qs_option(0, 0, sent.nonce, true)
+        val accepted = answer ?: return
+        if (retried || this.interrupted || accepted.rate < 1 || accepted.rate > sent.rate || accepted.ttl != this.expected) return
+        // Only the last 2*K nonce bits (before the two reserved bits)
+        // survive all legitimate reductions to rate K.
+        val mask = (0xfffffffc as uint32) >> (30 - 2 * accepted.rate) & 0xfffffffc
+        if (((accepted.nonce ^ sent.nonce) & mask) != 0) {
+            this.disabled = true
+            return
+        }
+        this.approved = accepted.kbps
+        this.outgoing = qs_option(accepted.rate, 0, sent.nonce, true)
+        val elapsed = now - this.requested_at
+        if (elapsed <= 0) return
+        val rate = this.approved as uint64 * 125
+        val rtt = elapsed > 60000000000 ? 60000000000 as uint64 : elapsed as uint64
+        val packets = (rate * rtt / 1000000000) / (control.mss + overhead as uint64)
+        val window = packets * control.mss
+        if (window <= control.window) return
+        this.original = control.window
+        control.window = window > 1073725440 ? 1073725440 as uint64 : window
+        control.limited_start = true
+        this.expires = now + (elapsed < 3000000000 ? elapsed : 3000000000 as int64)
+        this.pacing = true
+    }
+    fun ready(now: int64, control: congestion_control): bool {
+        if (!this.pacing) return true
+        if (now >= this.expires && this.used == 0) this.stop(control)
+        return !this.pacing || now >= this.due
+    }
+    fun pace(size: usize, overhead: usize, now: int64, start: uint64 = 0) {
+        if (!this.pacing) return
+        if (this.used == 0) this.window_start = start
+        this.window_end = start + size as uint64
+        this.packets += 1
+        this.used += size as uint64
+        val rate = this.approved as int64 * 125
+        this.due = now + ((size + overhead) as int64 * 1000000000 + rate - 1) / rate
+    }
+    fun acknowledged(ack: uint64, answer: qs_option?, now: int64, control: congestion_control, overhead: usize): bool {
+        if (this.request != null && this.request_end != 0 && ack >= this.request_end) {
+            this.complete(answer, now, false, control, overhead)
+            return true
+        }
+        return false
+    }
+    fun covers(ack: uint64): bool = this.pacing && this.used != 0 && ack > this.window_start
+
+    // The first ACK ends pacing. Loss of a later packet from the same
+    // window still revokes the grant (RFC 4782 sections 4.6 and 4.8).
+    fun congestion(acked: uint64, control: congestion_control) {
+        this.interrupted = true
+        this.disabled = true
+        if (acked >= this.window_end || this.used == 0) return
+        this.stop(control)
+        val delivered = acked > this.window_start ? acked - this.window_start : 0 as uint64
+        val threshold = delivered / 2 > 2 * control.mss ? delivered / 2 : 2 * control.mss
+        if (control.threshold > threshold) control.threshold = threshold
+        val limit = this.idle_request && this.used / 2 < this.original ? this.used / 2 : this.original
+        val window = limit < control.mss ? control.mss : limit
+        if (control.window > window) control.window = window
+        this.window_end = acked
+    }
+    fun stop(control: congestion_control) {
+        if (!this.pacing) return
+        this.pacing = false
+        val window = this.used == 0 ? this.original : this.used
+        if (control.window > window) control.window = window
+    }
+}
+#endif

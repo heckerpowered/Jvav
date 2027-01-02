@@ -108,6 +108,54 @@ def read_head(conn):
     return data
 
 
+def protocol_replies(args, work):
+    def serve(listener):
+        valid = (b'220 ready\r\n250-first line\r\nmore\r\n' + '250 你好\r\n'.encode() +
+                 b'250 \xff\r\n250 ' + b'x' * 4092 + b'\r\n*' +
+                 bytes(i % 251 for i in range(17003)) + b'221\r\n')
+        replies = [
+            valid, b'220 invalid\n', b'220\x00more\r\n', b'220 invalid\r!',
+            b'250 ' + b'x' * 4092 + b'\x00', b'250 ' + b'x' * 4093 + b'\r\n',
+            b'220 truncated\r', b'2A0 invalid\r\n',
+            b'250-start\r\n' + b'250-more\r\n' * 128,
+        ]
+        for data in replies:
+            conn, _ = listener.accept()
+            with conn:
+                conn.settimeout(5)
+                conn.sendall(data)
+
+    run_http_peer(args, work, 'protocol', serve)
+    print('Protocol replies, byte reads, limits and close on error passed')
+
+
+def mqtt_frames(args, work):
+    def serve(listener):
+        conn, _ = listener.accept()
+        with conn:
+            conn.settimeout(5)
+
+            def check(header, body):
+                assert read_exact(conn, len(header)) == header
+                assert read_exact(conn, len(body)) == body
+
+            check(b'\x10\x10', b'\x00\x04MQTT\x04\x02\x00\x00\x00\x04test')
+            conn.sendall(b'\x20\x02\x00\x00')
+            check(b'\x82\x0e', b'\x00\x01\x00\x09' + 'bus/+/值'.encode() + b'\x00')
+            conn.sendall(b'\x90\x03\x00\x01\x00')
+            # The two-byte topic length and nine UTF-8 bytes are part of Remaining Length.
+            lengths = [0, 1, 116, 117, 118, 16372, 16373, 16374]
+            encoded = [b'\x0b', b'\x0c', b'\x7f', b'\x80\x01', b'\x81\x01', b'\xff\x7f', b'\x80\x80\x01', b'\x81\x80\x01']
+            for size, prefix in zip(lengths, encoded):
+                topic = b'\x00\x09' + 'bus/1/值'.encode()
+                check(bytes([0x30 | (size & 1)]) + prefix, topic + bytes(i & 255 for i in range(size)))
+            assert read_exact(conn, 2) == b'\xe0\x00'
+            assert conn.recv(1) == b''
+
+    run_http_peer(args, work, 'mqtt', serve)
+    print('MQTT CONNECT, SUBSCRIBE, Remaining Length, QoS 0 and DISCONNECT passed')
+
+
 def plain_http(args, work):
     def serve(listener):
         replies = [
@@ -335,6 +383,8 @@ def main():
         work = Path(directory)
         reactor(args, work)
         plain_http(args, work)
+        protocol_replies(args, work)
+        mqtt_frames(args, work)
         shortcuts(args, work)
         downloads(args, work)
         pki = PKI(args.openssl, work)

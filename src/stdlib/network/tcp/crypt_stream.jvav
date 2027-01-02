@@ -1,0 +1,186 @@
+#if target.desktop
+namespace std.network.stack.detail
+
+import std.network
+import std.network.wire
+import std.collections
+import std.memory
+import std.memory.buffer
+
+// Assemble one length-delimited message at a time. Hold only the header
+// until the length has been checked. TCP segment boundaries are irrelevant.
+class crypt_record {
+    private mut var storage = byte[](8)
+    private mut var filled: usize = 0
+    private mut var header = true
+    val full: bool get() = !this.header && this.filled == this.storage.size()
+    fun start(frames: bool) {
+        this.storage = byte[](frames ? 3 as usize : 8 as usize)
+        this.filled = 0
+        this.header = true
+    }
+    fun append(data: span<view byte>, limit: usize): usize {
+        val room = this.storage.size() - this.filled
+        val n = room < data.length ? room : data.length
+        this.storage.put(this.filled, data.subspan(0, n))
+        this.filled += n
+        if (this.header && this.filled == this.storage.size()) {
+            val frame = this.filled == 3
+            var r = wire_reader(this.storage.bytes, frame ? 1 as usize : 4 as usize, this.filled, true)
+            val size: usize = frame ? 3 + r.u16() : r.u32()
+            if (frame ? size < 20 : size < 74 || size > limit) throw network_error.protocol_error
+            val message = byte[](size)
+            message.put(0, this.storage.bytes)
+            this.storage = message
+            this.header = false
+        }
+        return n
+    }
+    fun message(): byte[] = this.storage
+}
+
+// One instance per logical stream, even when MPTCP changes subflows. It
+// owns neither the TCP connection nor the engine. The caller holds the
+// link lock for framing, ordering, flow credit and ticket consumption.
+class crypt_stream(val eno: tcp_eno, val started: int64) {
+    private mut var exchange: crypt_exchange? = null
+    private mut var keys: crypt_keys? = null
+    private val record = crypt_record()
+    private val output = deque<byte[]>()
+    private mut var sent_offset: usize = 0
+    private mut var input_offset: usize = 0
+    private mut var urgent_end: uint64 = 0
+    private mut var read: uint64 = 0
+    private mut var release_requested = false
+    mut var received: uint64 = 0
+    mut var sent: uint64 = 0
+    mut var eof = false
+    mut var closing = false
+    val application = deque<byte[]>()
+    val ready: bool get() = this.keys != null
+    val awaiting_rekey: bool get() = this.keys != null && !this.eof && this.keys!!.send.generation > this.keys!!.receive.generation
+    val urgent_bytes: uint64 get() = this.urgent_end > this.read ? this.urgent_end - this.read : 0
+    val pending: bool get() = !this.output.empty() || !this.ready
+    fun begin() {
+        if (val ticket = this.eno.ticket) {
+            this.keys = crypt_keys(this.eno, ticket.secret, ticket.cipher, true)
+            this.record.start(true)
+            return
+        }
+        this.exchange = crypt_exchange(this.eno)
+        if (!this.eno.role_b) this.output.push_back(this.exchange!!.initiate())
+    }
+    fun info(): tcp_encryption_info? {
+        val k = this.keys ?: return null
+        return tcp_encryption_info(copy_of(k.session_id.bytes), k.cipher, k.resumed, this.eno.peer_aware, k.send.generation, k.receive.generation)
+    }
+    fun forget() {
+        if (val chain = this.keys?.chain) this.eno.cache.forget(chain)
+    }
+    fun rekey(): bool {
+        val k = this.keys ?: return false
+        if (this.closing || k.send.generation > k.receive.generation) return false
+        this.output.push_back(k.send.seal(byte[](0).bytes, false, false, true))
+        return true
+    }
+    fun write(src: span<view byte>, limit: int, urgent: bool): usize {
+        if (this.pending || this.closing || src.length == 0) return 0
+        val max_frame: usize = urgent ? 65516 : 65518
+        var n = src.length < max_frame ? src.length : max_frame
+        if (n > limit as usize) n = limit as usize
+        this.output.push_back(this.keys!!.send.seal(src.subspan(0, n), urgent, false, false))
+        this.sent += n as uint64
+        return n
+    }
+    fun finish(release: bool) {
+        if (release) {
+            this.release_requested = true
+            this.application.clear()
+        }
+        if (this.closing) return
+        this.output.push_back(this.keys!!.send.seal(byte[](0).bytes, false, true, false))
+        this.closing = true
+    }
+    fun consumed(n: usize) { this.read += n as uint64 }
+    private fun accept_record() {
+        if (val exchange = this.exchange) {
+            this.keys = exchange.complete(this.record.message())
+            if (val reply = exchange.reply) this.output.push_back(reply)
+            this.exchange = null
+            return
+        }
+        val k = this.keys!!
+        val plain = k.receive.open(this.record.message())
+        val flags = plain.bytes[0]
+        val urgent = (flags & 2) != 0
+        val skip: usize = urgent ? 3 : 1
+        if (plain.size() < skip) throw network_error.protocol_error
+        if (urgent) {
+            val mark = this.received + (plain.bytes[1] as uint64 << 8) + plain.bytes[2] as uint64 + 1
+            if (mark > this.urgent_end) this.urgent_end = mark
+        }
+        this.eof = (flags & 1) != 0
+        val n = plain.size() - skip
+        if (n != 0 && !this.release_requested) this.application.push_back(copy_of(plain.bytes.subspan(skip, n)))
+        this.received += n as uint64
+        if (k.receive.generation > k.send.generation && !this.closing) discard this.rekey()
+    }
+    private fun consume_wire(c: tcp_connection, paths: mp_paths?) {
+        val wire = c.incoming()
+        val previous = c.receive_window
+        var consumed: usize = 0
+        while (!wire.empty()) {
+            if (this.eof) throw network_error.protocol_error
+            // Allow one incomplete record to cross a very small TCP window.
+            // Stop pulling the next record while the application is behind.
+            if (!this.release_requested && (this.received - this.read >= c.flow.receive_size as uint64 || this.application.size() >= c.capacity || this.output.size() >= c.capacity + 1)) break
+            val head = wire.front()
+            val used = this.record.append(head.bytes.subspan(this.input_offset, head.size() - this.input_offset), this.eno.policy.max_init_bytes)
+            this.input_offset += used
+            consumed += used
+            if (this.input_offset == head.size()) {
+                discard wire.pop_front()
+                this.input_offset = 0
+            }
+            if (this.record.full) {
+                this.accept_record()
+                this.record.start(true)
+            }
+        }
+        if (consumed != 0) {
+            if (paths == null) c.consumed(consumed, previous)
+            else paths!!.consumed(consumed, previous)
+        }
+        // A plain TCP FIN cannot forge authenticated end of stream.
+        if (wire.empty() && c.stream_eof && !this.eof) throw network_error.protocol_error
+    }
+    fun service(c: tcp_connection, paths: mp_paths?, now: int64) {
+        if (!this.ready && c.life.expired(this.started, now)) throw network_error.handshake_failed
+        val waiting = this.awaiting_rekey
+        this.consume_wire(c, paths)
+        if (waiting && !this.awaiting_rekey) {
+            if (paths == null) c.life.heard(now)
+            else paths!!.heard(now)
+        }
+        // The first encrypted record may fill all available option space.
+        // Wait for DSS confirmation before using an additional mapping.
+        if (paths != null && !paths!!.session.confirmed) return
+        while (!this.output.empty()) {
+            val frame = this.output.front()
+            val remaining = frame.bytes.subspan(this.sent_offset, frame.size() - this.sent_offset)
+            val n = paths == null ? c.write(remaining, now) : paths!!.write(remaining, now, c.flow.send_size)
+            if (n == 0) return
+            this.sent_offset += n
+            if (this.sent_offset == frame.size()) {
+                discard this.output.pop_front()
+                this.sent_offset = 0
+            }
+        }
+        if (!this.closing) return
+        if (val group = paths) {
+            if (!group.session.closing || (this.release_requested && !group.session.released)) group.finish(now, this.release_requested)
+        } else if (this.release_requested && !c.released) c.release(now)
+        else c.finish(now)
+    }
+}
+#endif

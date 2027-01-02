@@ -1,0 +1,220 @@
+#if target.desktop
+namespace std.network.stack.detail
+
+import std.network
+import std.network.tcp
+import std.network.raw
+import std.network.wire
+import std.memory
+import std.memory.buffer
+
+// RFC 4821. Keep an independent search for each TCP subflow. An
+// ordinary retransmission never counts as delivery of the larger packet.
+class tcp_mtu_search(val ceiling: usize, val v6: bool, val initial: usize? = null, val header: usize = 0) {
+    private val base: usize get() {
+        val wanted = this.initial ?: (this.v6 ? 1280 as usize : 1024 as usize)
+        val minimum = this.floor > this.header ? this.floor : this.header + 1
+        return wanted < minimum ? minimum : wanted
+    }
+    private val floor: usize get() = this.v6 ? 1280 : 68
+    mut var lower = this.ceiling < this.base ? this.ceiling : this.base
+    private mut var upper = this.ceiling
+    private mut var start: uint64 = 0
+    private mut var end: uint64 = 0
+    private mut var probe: usize = 0
+    private mut var retry_at: int64 = 0
+    private mut var refresh_at: int64 = 0
+    private mut var sent: uint64 = 0
+    private mut var succeeded: uint64 = 0
+    private mut var failed: uint64 = 0
+    private mut var black_holes: uint64 = 0
+    private mut var previous: usize = 0
+    private mut var large: uint64 = 0
+    private mut var losses: uint64 = 0
+    private mut var verify_at: int64 = 0
+    private mut var reversions: uint64 = 0
+
+    fun info(): tcp_mtu_discovery = tcp_mtu_discovery(this.lower, this.upper, this.probe == 0 ? null : this.probe, this.sent, this.succeeded, this.failed, this.black_holes, this.reversions)
+    fun candidate(start: uint64, available: usize, room: usize, overhead: usize, now: int64): usize {
+        if (this.probe != 0 || now < this.retry_at) return 0
+        if (this.refresh_at != 0 && now >= this.refresh_at) {
+            this.upper = this.ceiling
+            this.refresh_at = 0
+        }
+        if (this.upper <= this.lower) return 0
+        val step = this.upper == this.ceiling ? this.upper : this.lower + (this.upper - this.lower + 1) / 2
+        val size = step < 2 * this.lower ? step : 2 * this.lower
+        if (size <= overhead || size - overhead > available || size - overhead >= room) return 0
+        this.start = start
+        this.end = start + (size - overhead) as uint64
+        this.probe = size
+        this.sent += 1
+        return size - overhead
+    }
+    fun acknowledge(ack: uint64, now: int64): bool {
+        if (this.probe == 0 || ack < this.end) return false
+        this.previous = this.lower
+        this.large = 0
+        this.losses = 0
+        this.verify_at = 0
+        this.lower = this.probe
+        this.probe = 0
+        this.succeeded += 1
+        if (this.lower == this.upper) this.refresh_at = now + 600000000000
+        return true
+    }
+    // Only a contiguous SACK of everything beyond the probe can rule
+    // out other losses. Ambiguous cases go through ordinary recovery.
+    fun lost_alone(ack: uint64, next: uint64, score: tcp_scoreboard, control: congestion_control, timer: retransmit_timer, now: int64): bool {
+        if (this.probe == 0 || this.start != ack || this.end >= next || control.in_recovery) return false
+        if (!score.lost(ack, control.mss) || score.delivered.gap(this.end, next) != null) return false
+        this.upper = this.probe - 1
+        this.failed += 1
+        this.probe = 0
+        // RFC 4821 section 7.6.2. Wait more RTTs than cwnd in packets.
+        val rounds = (control.window / control.mss) as int64 + 2
+        val rtt = timer.smoothed > 0 ? timer.smoothed : timer.interval
+        val remaining = int64.max_value - now
+        val wait = rounds > remaining / rtt ? remaining : rounds * rtt
+        this.retry_at = now + wait
+        this.refresh_at = now + 600000000000
+        return true
+    }
+    fun sent_packet(size: usize, now: int64, rto: int64) {
+        if (this.previous == 0 || size <= this.previous) return
+        if (this.verify_at == 0) this.verify_at = now + rto * 2
+        this.large += 1
+    }
+    fun lost_packet(size: usize) {
+        if (this.previous != 0 && size > this.previous) this.losses += 1
+    }
+    // A single successful probe can select an MTU that only some
+    // packets can use. Check sustained loss over two RTOs (section 7.8).
+    fun verify(now: int64): bool {
+        if (this.previous == 0 || this.verify_at == 0 || now < this.verify_at) return false
+        val saved = this.previous
+        this.previous = 0
+        if (this.losses < 2 || this.losses <= this.large / 10) return false
+        this.reversions += 1
+        this.upper = this.lower - 1
+        this.lower = saved
+        this.probe = 0
+        this.retry_at = now + 60000000000
+        this.refresh_at = now + 600000000000
+        return true
+    }
+    fun retransmit(start: uint64, end: uint64, now: int64, interval: int64, only_probe: bool) {
+        if (this.probe == 0) return
+        if (start < this.end && end > this.start && only_probe) {
+            this.upper = this.probe - 1
+            this.failed += 1
+        }
+        // Loss elsewhere in the flight makes the probe inconclusive.
+        this.probe = 0
+        this.retry_at = now + interval
+        this.refresh_at = now + 600000000000
+    }
+    fun too_big(mtu: usize, now: int64) {
+        if (mtu >= this.upper) return
+        this.upper = mtu
+        if (this.probe > mtu) {
+            this.probe = 0
+            this.failed += 1
+        }
+        if (this.lower > mtu) {
+            this.lower = mtu
+            this.previous = 0
+        }
+        this.refresh_at = now + 600000000000
+    }
+    fun full_stop(now: int64, overhead: usize): bool {
+        if (this.lower <= this.floor || this.lower <= overhead + 1) return false
+        var reduced = this.lower > this.base ? this.base : this.lower / 2
+        if (reduced < this.floor) reduced = this.floor
+        if (reduced <= overhead) reduced = overhead + 1
+        this.upper = this.lower - 1
+        this.lower = reduced
+        this.probe = 0
+        this.previous = 0
+        this.black_holes += 1
+        this.retry_at = now + 60000000000
+        this.refresh_at = now + 600000000000
+        return true
+    }
+}
+
+// ICMP quotes can end after only eight TCP octets. Validate the available
+// prefix independently of the original packet length. Never manufacture
+// missing TCP bytes or pass a partial segment to the TCP decoder.
+class tcp_quote(val local: ip_endpoint, val remote: ip_endpoint, val sequence: uint32, val size: usize) {
+    static fun decode(body: byte[], v6: bool): tcp_quote? {
+        if (body.size() < (v6 ? 52 as usize : 32 as usize)) return null
+        val data = body.bytes.subspan(4, body.size() - 4)
+        val width: usize = v6 ? 16 : 4
+        val start: usize = v6 ? 8 : 12
+        val header: usize = v6 ? 40 : (data[0] as usize & 15) * 4
+        var n: usize = 0
+        if (v6) {
+            if ((data[0] >> 4) != 6 || data[6] != 6) return null
+            n = 40 + (data[4] as usize << 8) + data[5] as usize
+        } else {
+            if ((data[0] >> 4) != 4 || header < 20 || data.length < header + 8 || data[9] != 6) return null
+            if ((data[6] & 31) != 0 || data[7] != 0 || internet_checksum(data.subspan(0, header)) != 0) return null
+            n = (data[2] as usize << 8) + data[3] as usize
+        }
+        if (n < header + 20) return null
+        var r = wire_reader(data, header, data.length, true)
+        val source = ip_address(copy_of(data.subspan(start, width)))
+        val destination = ip_address(copy_of(data.subspan(start + width, width)))
+        val local = ip_endpoint(source, r.u16() as int)
+        val remote = ip_endpoint(destination, r.u16() as int)
+        return tcp_quote(local, remote, r.u32() as uint32, n)
+    }
+}
+
+// RFC 1191 plateaus are used only for old IPv4 messages with a zero
+// next-hop MTU. An ICMP indication can lower the estimate, never raise it.
+private fun older_mtu(size: usize): usize {
+    if (size > 32000) return 32000
+    if (size > 17914) return 17914
+    if (size > 8166) return 8166
+    if (size > 4352) return 4352
+    if (size > 2002) return 2002
+    if (size > 1492) return 1492
+    if (size > 1006) return 1006
+    if (size > 508) return 508
+    if (size > 296) return 296
+    return 68
+}
+
+fun report_icmp(engine: tcp_engine, v6: bool, kind: byte, code: byte, body: byte[], now: int64) {
+    val too_big = v6 ? kind == 2 : kind == 3 && code == 4
+    val unreachable = v6 ? kind == 1 : kind == 3
+    val expired = v6 ? kind == 3 : kind == 11
+    val parameter = v6 ? kind == 4 : kind == 12
+    // Source Quench and informational messages do not affect TCP.
+    if (!too_big && !unreachable && !expired && !parameter) return
+    val q = tcp_quote.decode(body, v6) ?: return
+    val c = engine.find(q.local, q.remote) ?: return
+    if (!c.in_flight_sequence(q.sequence)) return
+    if (too_big) {
+        var r = wire_reader(body.bytes, 0, 4, true)
+        var mtu = r.u32()
+        if (!v6) {
+            mtu &= 65535
+            if (mtu == 0) mtu = older_mtu(q.size)
+        }
+        if (mtu >= q.size || mtu < (v6 ? 1280 as usize : 68 as usize)) return
+        c.reject_fast_open(now)
+        c.lower_mtu(mtu, code, now)
+        return
+    }
+    val reason = expired ? tcp_notice_kind.time_exceeded : parameter ? tcp_notice_kind.parameter_problem : tcp_notice_kind.unreachable
+    c.reject_fast_open(now)
+    c.notice = tcp_notice(reason, code)
+    // Established streams and authenticated handshakes never terminate
+    // solely on an ICMP error. Let user timeout handle persistent failure.
+    val hard = unreachable && (v6 ? code == 4 : code == 2 || code == 3)
+    if (hard && c.opening && c.authentication == null) c.fail()
+}
+#endif

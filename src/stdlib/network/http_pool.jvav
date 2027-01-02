@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network
 
 import std.memory.buffer
@@ -9,7 +9,7 @@ import std.concurrency.sync
 import std.cryptography
 import std.network.tcp
 import std.network.tcp.device
-import std.network.host.detail
+import std.detail.os.network.resolver
 import std.network.wire
 import std.time
 import std.concurrency.thread
@@ -46,7 +46,7 @@ class http_connection(val socket: tcp_socket, val tls: tls_stream?, val origin: 
             if (stream.state.read_closed || stream.state.write_closed || io.error != network_error.none ||
                 io.offset != io.end || io.buffered_size() != 0) return false
         }
-        return __tcp_idle(this.socket.handle)
+        return this.socket.transport_idle()
     }
 
     // Abandoned exchanges and stale transports must not perform a blocking
@@ -57,7 +57,7 @@ class http_connection(val socket: tcp_socket, val tls: tls_stream?, val origin: 
         // The idle reader can still own a registered socket wait or a TLS
         // record. Wake it before the session releases the transport.
         if (this.multiplex?.reader ?: false) {
-            __tcp_interrupt(this.socket.handle)
+            this.socket.interrupt()
             return
         }
         discard (this.tls?.retire() ?: this.socket.close())
@@ -66,7 +66,8 @@ class http_connection(val socket: tcp_socket, val tls: tls_stream?, val origin: 
 
 class idle_http_connection(val connection: http_connection, val since: instant)
 
-class http_pool(private val capacity: usize, private val timeout: duration, val protocol: http_protocol = http_protocol.automatic, val allow_http3_early_data: bool = false) {
+class http_pool(private val capacity: usize, private val timeout: duration, val protocol: http_protocol = http_protocol.automatic, val allow_http3_early_data: bool = false, val stack: network_stack? = null) {
+    val in_memory: bool get() = this.stack != null && !this.stack!!.is_system
     val reusable: bool get() = this.capacity != 0
     val transport = h3_pool(this.capacity, this.timeout)
     private val gate = basic_mutex()
@@ -207,7 +208,8 @@ private fun new_connection(target: http_url, options: tls_options?, pool: http_p
     var policy: tls_options? = null
     if (target.secure) policy = connection_policy(options, pool != null)
     val attempt = trace?.begin(http_transport.tcp, target.host, target.port)
-    val socket = connect_tcp(target.host, target.port)
+    val scope = pool?.stack
+    val socket = scope == null ? connect_tcp(target.host, target.port) : scope!!.tcp.connect(target.host, target.port)
     if (attempt != null && policy != null) attempt.mark(http_event_kind.connected)
     var stream: tls_stream? = null
     if (policy != null) stream = tls_client.start(socket, target.host, policy!!, http_protocols(pool))
@@ -219,7 +221,8 @@ private async fun new_connection_async(target: http_url, options: tls_options?, 
     var policy: tls_options? = null
     if (target.secure) policy = connection_policy(options, pool != null)
     val attempt = trace?.begin(http_transport.tcp, target.host, target.port)
-    val socket = await connect_tcp_async(target.host, target.port)
+    val scope = pool?.stack
+    val socket = await (scope == null ? connect_tcp_async(target.host, target.port) : scope!!.tcp.connect_async(target.host, target.port))
     if (attempt != null && policy != null) attempt.mark(http_event_kind.connected)
     var stream: tls_stream? = null
     if (policy != null) stream = await tls_client.start_async(socket, target.host, policy!!, http_protocols(pool))
@@ -273,3 +276,4 @@ async fun close_http_connection_async(peer: http_connection?) {
     if (peer.tls != null) await peer.tls!!.close_async()
     else if (peer.socket.close() != 0) throw network_error.close_failed
 }
+#endif

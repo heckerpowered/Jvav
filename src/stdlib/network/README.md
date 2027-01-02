@@ -1,6 +1,184 @@
-# HTTP, HTTPS, TLS and DNS
+# Networking, HTTP, HTTPS, TLS and DNS
 
 Use `import std.network` on hosted native targets. When opening an HTTPS connection, the client resolves the host, connects and checks the certificate chain and service identity. Use a server that supports the [TLS profile](tls/README.md). This implementation is experimental. See [HTTP/2 and HTTP/3](#http2-and-http3) for protocol selection and limits.
+
+## In-process networks
+
+On macOS, Linux and Windows, `network.system` uses the host. Existing calls such as `tcp.connect`, `udp_socket.bind` and `https.get` keep that default. Choose a network when constructing a client or opening a listener. The choice stays local to those objects.
+
+The experimental [user-space stack](stack.jvav) runs entirely in process. This example runs an HTTP server and a client over a private IPv6 link. Both tasks share one scheduler, so use the asynchronous methods on both sides.
+
+```jvav
+import std.network
+import std.utility
+import std.concurrency.async
+
+async fun main(): awaitable<int> {
+    val (a, b) = virtual_ethernet.pair(mtu: 1500)
+    val client = network_stack(a)
+    val server = network_stack(b)
+    client.add_host("service.test", server.address_v6)
+    val service = server.http.listen(server.address_v6, 8080)
+    val running = service.run_async {
+        get("/") { text("Hello") }
+    }
+    val reply = await client.http.get_async("service.test:8080/")
+    await service.stop_async()
+    await running
+    return reply.status_code == 200 ? 0 : 1
+}
+```
+
+Use `tcp.listen(8080)` to listen on 127.0.0.1 with the system stack. For direct I/O also import `std.network.tcp` or `std.network.udp`. Each interface owns one address per family. Supply `address` and `address_v6` to override the defaults derived from the port number. A stack view selects one such interface. The primary address is IPv4. Port zero requests a free port in the selected family and transport.
+
+```jvav
+val listener = tcp.listen(8080, stack: server) // Same as server.tcp.listen(8080)
+val stream = tcp.connect(server.address, 8080, stack: client)
+val peer = listener.accept()
+val sender = client.udp.bind()
+val receiver = server.udp.bind()
+sender.connect(ip_endpoint(server.address, receiver.port))
+```
+
+- **Links.** Use [virtual_ethernet.loopback()](links.jvav) for a single port, `pair()` for two, or call `attach()` on the same `ethernet_switch` for each participant. The `ethernet_link` concept covers `send` and `receive` on native and virtual Ethernet. Explicit frame sends are copied to the raw queues of matching peers. Valid unicast UDP and TCP, including reassembled fragments, can also reach local sockets. A virtual port without an attached stack can exchange frames with a TCP listener. Use its MAC address as the source so replies reach its raw queue. Stack-to-stack traffic uses its own queues. The port counters include both paths.
+- **Isolation.** One stack may attach per port. All views of one host share names, routes and port bindings. Each client owns its connection pool. Register multiple addresses with `add_host`, inspect them with `resolve_all` and remove the name with `clear_host`. Unknown names fail locally. Keep a connection's service name for TLS authentication. The segment never registers a device, changes a route or uses system DNS. No host permissions are needed for virtual links.
+- **Protocols.** Use `client.http` or `client.https` for GET, POST and listeners. Pass `stack: client` to `http_client`, `tls_client.connect`, `websocket.connect`, `grpc_client`, the FTP, SMTP and MQTT connect methods, the DNS client factories and QUIC. Explicit DNS queries still need a resolver on that segment. For private HTTPS, use `http_client(tls_options.with_ca_file("root.pem"), stack: client)`. Automatic mode uses TLS ALPN over TCP. Select `protocol: http_protocol.http3` to use virtual UDP. Use the host stack for interface migration and host-only socket options.
+- **Limits.** The default Ethernet payload MTU is 65575 bytes. `queue_capacity` defaults to 256 entries per raw receive queue, accept backlog, TCP direction or UDP endpoint. Set both at link creation. Full raw queues reject the send, full backlogs reject connections, TCP waits for readers and UDP drops new arrivals. Incomplete IP datagrams have a separate limit of the same size per node. The oldest assembly is evicted first.
+- **Loss.** Call `a.drop_next()` after connecting to lose the next outbound frame on port `a`. Use `a.drop_next(2, after: 3)` to pass three frames before losing two. A new call replaces the schedule. Zero cancels it. A dropped frame increments only the transmit counter. This also applies to control traffic, including ACKs.
+- **Connections.** All interfaces on a virtual host share one [TCP engine](tcp/engine.jvav). It looks up a connection by local and remote IP addresses and ports before considering a listener. Only serialized packets cross the link. A listener owns its half-open and completed backlog entries until `accept()` returns them. Closing it aborts unaccepted entries and leaves accepted sockets intact. Each socket reports its local `statistics().state`.
+- **TCP handshake.** [Initial sequence numbers](tcp/sequence.jvav) combine a monotonic counter with HMAC-SHA-256 over the address and port tuple using a per-stack random key. SYN retries keep the same sequence number and MSS option. Each side advertises its own maximum payload. `statistics().mss` reports the effective send limit after applying the peer offer, the path MTU and the space reserved for negotiated options. An absent offer defaults to 536 bytes for IPv4 and 1220 for IPv6. For example, on a 1500-byte link an IPv4 peer offering 1200 bytes limits that direction to 1200 bytes.
+- **TCP sequence space.** Sequence and ACK numbers wrap at 32 bits. SYN and FIN each consume one position. Only an exact reset at the expected sequence position aborts a synchronized connection. An in-window mismatch prompts a rate-limited challenge ACK. During TIME-WAIT the four-tuple remains reserved, resets are ignored and a retransmission of the final FIN restarts the timer.
+- **TCP.** Writes accept local bytes. Each direction segments to its effective MSS and retains unacknowledged data. The receiver buffers out-of-order segments and suppresses duplicates. When its queue fills, it advertises a zero window. Reading a segment reopens it. A waiting writer probes after timeout if the update is lost. See [congestion control and retransmission timers](tcp/recovery.jvav) for slow start, congestion avoidance, Limited Transmit, NewReno and RTT estimation. Timeout starts at one second and doubles up to 60 seconds. Either side drives timers during I/O or `statistics()`. There is no worker when both sides are idle. Inspect `congestion_window`, `slow_start_threshold`, `bytes_in_flight`, `retransmissions` and `retransmission_timeout` on a socket snapshot.
+- **UDP.** The source [fragments](ip/fragments.jvav) oversized IPv4 and IPv6 packets. Maximum UDP payloads are 65507 and 65527 bytes respectively. Only complete, validated datagrams reach the socket. Fragments expire after 60 seconds. There is no UDP retry. Use `prevent_fragmentation()` to reject an oversized send and `udp_socket.too_large(status)` to recognize the error.
+- **Lifetime.** Sockets retain their attachment. Call `shutdown_write()` to wait for acknowledgement before closing. Releasing the last reference closes a socket. The local engine retains outstanding protocol state independently of the handle. Active close retains TIME_WAIT for 240 seconds. Explicitly closing a port disconnects all aliases and wakes waiters. Avoid blocking both ends on the same thread. Asynchronous virtual operations retry after a one-millisecond scheduler delay when they cannot progress.
+
+### IP packets, routes and link drivers
+
+[IP](ip/routing.jvav) selects a next hop for a final destination. TCP, UDP and application protocols use the same IP output path. Each [input interface](ip/host.jvav) validates the destination, reassembles fragments and dispatches the payload by protocol number.
+
+| Boundary | Send | Receive |
+| --- | --- | --- |
+| Application protocol | `socket.send_to(peer, payload)` | `socket.receive()` returns a source address and payload |
+| Packet driver | `link.send(packet.bytes)` supplies inbound IP | `link.receive()` returns an outbound packet and its next hop |
+| Ethernet driver | `adapter.input(frame)` supplies inbound Ethernet | `adapter.try_output()` returns a frame or null |
+
+```jvav
+import std.network
+import std.network.raw
+
+val link = ip_link()
+val host = network_stack(link, ipv4(192, 0, 2, 10), ipv6(0xfd00, 0, 0, 0, 0, 0, 0, 10))
+host.set_route(ipv4.any(), 0, ipv4(192, 0, 2, 1))
+host.set_route(ipv4(192, 0, 2, 0), 24)
+val socket = host.open_protocol(253)
+socket.send_to(ipv4(198, 51, 100, 7), "hello".as_bytes())
+val outbound = link.receive()
+```
+
+Here `outbound.next_hop` is 192.0.2.1. The destination in `outbound.packet` remains 198.51.100.7. The /24 route takes precedence for local destinations. Without a matching route the link is asked for direct delivery. Use `remove_route(prefix, length)` to remove one entry. The root stack chooses the longest matching prefix across active interfaces. Use `host.route_to(peer)` to pin the result, or `host.on_interface()` to pin the current interface. Wildcard listeners and UDP sockets on the root cover all addresses of the chosen family, including addresses added later. The stack does not forward transit traffic or install OS routes.
+
+A packet interface may start unnumbered. Use `add_address` and `remove_address` to update it. The first address of each family is its primary address. Read `addresses` for a snapshot. The default source shares the longest prefix with the destination on the selected interface.
+
+A packet driver can carry IPv4 and IPv6 directly, with no MAC addresses. For Ethernet, construct `ethernet_adapter(link, local_mac)` after binding the device. Use the adapter as the exclusive consumer of the packet queue. Pass received Ethernet frames to `input` and send frames returned by `try_output` on the underlying Ethernet link. Keep polling while waiting for replies. The [adapter](ethernet/adapter.jvav) handles ARP and IPv6 neighbor solicitations and advertisements. Resolution retries run on polls, with up to three attempts spaced at least one second apart. The next poll at least one second after the final unanswered request drops the waiting packets. Call `clear_neighbors()` when mappings change. The caller owns the underlying device, its receive filters and the I/O loop. No driver starts automatically.
+
+On a [virtual segment](ethernet/virtual_link.jvav), attaching a stack registers its configured addresses without extra frames. This keeps the existing loss schedule, frame counters and latency model. Use `ip_link(alongside: host)` and `host.attach(link, v4, v6)` to add a packet driver to the same host.
+
+### Fast Open on a delayed link
+
+Pass a nonnegative `latency` to `pair`, `loopback` or `ethernet_switch`. It is the one-way propagation delay of every frame, including the SYN, ACK and response. The default is zero. Use the same client stack and listener for both connections so the second one can reuse the first cookie.
+
+```jvav
+import std.network
+import std.network.tcp
+import std.memory.buffer
+import std.utility
+import std.time
+
+val (a, b) = virtual_ethernet.pair(mtu: 1500, latency: milliseconds(150))
+val client = network_stack(a)
+val server = network_stack(b)
+val listener = server.tcp.listen(8080, fast_open: true)
+val endpoint = ip_endpoint(server.address, listener.port)
+val first = client.tcp.connect_fast_open(endpoint, "ping".as_bytes())
+val peer = listener.accept()
+val next = client.tcp.connect_fast_open(endpoint, "ping".as_bytes())
+val early = next.socket.statistics().fast_open_bytes
+```
+
+Use only replay-safe prefixes with [Fast Open](tcp/fast_open.jvav) ([RFC 7413](https://www.rfc-editor.org/rfc/rfc7413.html)). A new listener has a fresh cookie secret. A missing, stale or rejected cookie permits ordinary delivery after the SYN-ACK. A virtual stack caches a cookie for an hour, keyed by local address, peer address and service port. A timeout, a relevant ICMP error or the rejection of SYN data suppresses Fast Open for that endpoint for 60 seconds. A replacement cookie becomes usable after this interval. The virtual stack reports the locally accepted prefix in `result.bytes`. Write any suffix starting at that offset. `statistics().fast_open_bytes` counts the subset acknowledged on the SYN. For example, a 1500-byte MTU with IPv4, the default options and a 16-byte cookie leaves 1432 bytes for early data.
+
+To measure a request and response, start a concurrent `accept_async()` and read before the client starts `connect_fast_open_async(endpoint, request)`. Allow the server to reply while still in `syn_received`. Measure until the client reads the response. The connect operation itself still waits for the SYN-ACK. Saving one round trip requires enough early bytes to produce the response. A listener can accept early data before the final handshake ACK, so a peer can disconnect after the application has acted.
+
+To compare recovery, call `a.drop_next()` immediately before an otherwise idle client sends its SYN, or `b.drop_next()` before the server replies. A lost SYN forces the client to retry without early data. When the SYN-ACK is lost, the server may have already sent a response that the client cannot yet accept. A handshake timeout sets a retransmission interval of at least three seconds upon establishment ([RFC 6298, section 5](https://www.rfc-editor.org/rfc/rfc6298.html#section-5)). The response can then arrive later than on an ordinary connection.
+
+### Virtual TCP policy
+
+Create a fresh pair of ports for this example. The [settings](tcp_settings.jvav) apply to new connections on that stack. The system stack keeps its native transport.
+
+```jvav
+val recovery = tcp_recovery(congestion: tcp_congestion.cubic, rack: true, prr: true)
+val policy = tcp_settings(timestamps: true, accurate_ecn: true, recovery: recovery)
+val client = network_stack(a, tcp: policy)
+val server = network_stack(b, tcp: policy)
+val listener = server.tcp.listen(8080)
+val socket = client.tcp.connect(server.address, listener.port)
+val peer = listener.accept()
+val negotiated = socket.statistics().extensions
+```
+
+- **Flow control.** Window scaling, SACK and ECN are on by default. Timestamps enable PAWS and echo-based round-trip samples. Use `mark_next(count)` to mark upcoming ECN-capable IP packets. AccECN records packet and byte feedback when negotiated. `ack_delay` defaults to zero and must be less than 500 ms. `no_delay` defaults to true. A positive receive buffer is at least one negotiated window unit. Set `user_timeout` to bound the wait for acknowledgement or a closed window to reopen. Keep-alive tolerates at least one lost reply. With `advertise_timeout` enabled, the effective idle period must exceed the current user timeout. Read back `keep_alive_idle` for the adjusted value in seconds.
+- **Recovery.** NewReno is the default. [CUBIC and HyStart++](tcp/growth.jvav), [RACK and tail loss probes](tcp/rack.jvav), proportional rate reduction and IW10 are selectable independently. RACK needs SACK. `last_notice()` reports path MTU changes, delivery errors and timeouts. `wait_notice_async(after)` waits for a new report. `abort()` discards outstanding data. `write_urgent` keeps bytes in the ordinary stream and `urgent_bytes` measures the distance to the first non-urgent byte. Enable `eifel` to offer timestamps for detecting spurious retransmissions and `frto` to use forward recovery after a timeout. Read `statistics().extensions!!.spurious` for the detection counters.
+- **Authentication.** With [TCP-AO](tcp/auth.jvav) each endpoint supplies `tcp_settings(authentication: tcp_authentication(secret, send_id: 1, receive_id: 2))` using the same `secret_bytes` and reciprocal IDs. Configure both ends with the same algorithm and option coverage. The default is AES-128-CMAC-96 with TCP options included. Another supported algorithm is HMAC-SHA-1-96. Chain additional keys with `next`. Use `select_key(id)` to choose an installed send key and `request_key(id)` to advertise a preferred receive key. Check `statistics().extensions` for the current identifiers, peer preferences and authentication drops. TCP-AO authenticates segments and leaves their contents visible.
+- **Path MTU.** With `plpmtud: true`, a sender probes using queued stream bytes. `probe_base` selects an initial IP packet size in bytes. The defaults are 1024 for IPv4 and 1280 for IPv6. A small write can fit entirely below the probe size. Inspect `statistics().extensions!!.discovery` for the search bounds and pending probe.
+- **Quick-Start.** Pass `quick_start: tcp_quick_start(request_kbps: 20480)` at one end and `quick_start: tcp_quick_start(limit_kbps: 10240)` at the other. These decimal kilobit rates govern the initial exchange on a direct link. A valid grant can increase the initial window and pace the first flight. Inspect `statistics().extensions!!.startup` for the grant and pacing counters.
+- **Multipath.** Set `multipath: true` on both stacks. The nullable `statistics().multipath` reports negotiated paths, data counters and peer announcements. [MPTCP](tcp/multipath/paths.jvav) supports simultaneous active opens, Fast Open, urgent data, TCP-AO and data-level half-close. A peer declining MPTCP can use ordinary TCP.
+
+### Two links to the same virtual host
+
+Use `alongside` to give a second segment the same simulation clock. The links have separate frame queues, MTUs, latency and loss controls. `attach` returns a view for ordinary sockets on the new interface. An MPTCP connection can join a directly connected address on a second segment without a new listener or a second `accept()`.
+
+```jvav
+import std.network
+import std.network.tcp
+import std.utility
+
+val (a, b) = virtual_ethernet.pair(mtu: 1500)
+val (x, y) = virtual_ethernet.pair(mtu: 1280, alongside: a)
+val policy = tcp_settings(multipath: true)
+val client = network_stack(a, tcp: policy)
+val server = network_stack(b, tcp: policy)
+val auxiliary = client.attach(x)
+val alternate = server.attach(y)
+val listener = server.tcp.listen(8080)
+val socket = client.tcp.connect(server.address, listener.port)
+val peer = listener.accept()
+val path = socket.add_path(ip_endpoint(alternate.address_v6, listener.port))
+socket.set_backup(path, true)
+socket.remove_path(0)
+```
+
+Path zero is the initial path. `set_backup` asks the peer to reserve a path. `remove_path` reschedules outstanding bytes and requires a surviving path. Use `advertise_address` and `withdraw_address` to exchange address IDs. The application decides which addresses to join.
+
+### Encrypted virtual streams
+
+For a fresh pair, supply the following policy to both endpoints. [TCP-ENO and tcpcrypt](tcp/tcpcrypt.jvav) negotiate the Curve25519 profile and support AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305. TCP-ENO is off by default. When enabled, encryption is required unless the caller explicitly allows plaintext fallback during negotiation. A Fast Open prefix waits for negotiation and never travels in the SYN.
+
+```jvav
+val policy = tcp_settings(encryption: tcp_encryption(resume: true))
+val client = network_stack(a, tcp: policy)
+val server = network_stack(b, tcp: policy)
+val listener = server.tcp.listen(8080)
+val socket = client.tcp.connect(server.address, listener.port)
+val peer = listener.accept()
+val session = socket.statistics().extensions!!.encryption!!
+val id = session.session_id
+val requested = socket.rekey()
+socket.forget_session()
+```
+
+Use a separate authentication mechanism to bind the session identifier to a peer identity. Keep HTTPS certificate checks in place. A key change is asynchronous and `rekey()` returns whether it was queued. Opting into resumption enables single-use cached secrets scoped to an address pair, service port and original role. Use `client.tcp.without_resumption()` to opt out for new calls, or `socket.forget_session()` to retire the associated local cache entry while preserving the current stream.
+
+See the [RFC 9293 implementation checklist](TCP_CONFORMANCE.md) for the scope of the virtual stack, including conditional and optional behavior.
 
 ## One-shot requests
 
@@ -13,7 +191,19 @@ async fun page_async(): awaitable<string> = await https.get_string_async("exampl
 fun local_page(): http_response = http.get("localhost:8080/items?page=1")
 ```
 
-Static request methods on `http` and `https` supply the scheme when you omit it. For example, `https.get("example.com")`, `https.get("//example.com")` and `https.get("https://example.com")` select the same URL. This also applies to uploads, downloads, asynchronous calls and the URL in a request passed to `http.send` or `https.send`. A conflicting scheme raises `network_error.invalid_url`. The 8192-byte limit includes the supplied prefix.
+Static request methods on `http` and `https` supply the scheme when you omit it. For example, `https.get("example.com")`, `https.get("//example.com")` and `https.get("https://example.com")` select the same URL. This also applies to uploads, downloads, asynchronous calls and the URL in a request passed to `http.send` or `https.send`. A conflicting scheme raises `network_error.invalid_url`. The default 8192-byte limit includes the supplied prefix. An absolute DNS name such as `example.com.` keeps its final dot in the URL authority and during resolution. TLS omits the dot from SNI and the name used for certificate verification.
+Use an immutable `http_limits` value for outgoing requests. String calls on `http_client(limits: policy)` use the client's policy. A supplied URL or request keeps its own policy, including during asynchronous submission.
+
+```jvav
+val policy = http_limits(max_url_bytes: 16384, max_field_bytes: 12288, max_header_bytes: 98304, max_method_bytes: 80)
+val target = https("example.com", limits: policy) { path("items") }
+val request = http_request.create("GET", target)
+request.add_header("X-Request-Id", "abc")
+val reply = https.send(request)
+```
+
+The four defaults are 8192 bytes for the URL, 8192 per field name or value, 65536 for the custom header block including separators and line endings, and 64 for the method. HTTP/2 and HTTP/3 also apply the header budget to the uncompressed field list, including pseudo-fields and 32 bytes per field. The peer's advertised limit still applies. Response and listener limits are independent.
+
 
 To build a URL from components, pass a host to the constructor as in `http("localhost", port: 8080)`. Use `url.parse(input)` for a complete URL. The same instance methods work on a constructed URL, a parsed URL or the result of appending path segments.
 
@@ -91,7 +281,7 @@ The desktop standard library includes Jvav implementations of HTTP/2, HPACK, HTT
 
 Automatic selection reuses a suitable pooled connection first. With one address and no HTTP/3 endpoint, the client connects directly over TCP. Otherwise, each transport alternates IPv6 and IPv4 addresses in resolver order within each family. QUIC prefers the family that last succeeded on this network. The next address starts after 50 ms or sooner on failure, with at most two pending handshakes per transport. The first authenticated winner stops the other attempts.
 
-When both transports are available, [`plan_https`](https_policy.jvav) computes the next start times from the following observations. The second transport starts immediately if the first runs out of candidates.
+When both transports are available, [`plan_https`](../detail/os/network/https_policy.jvav) computes the next start times from the following observations. The second transport starts immediately if the first runs out of candidates.
 
 | Observations since the last QUIC success or reset | First start | Second start |
 | --- | --- | --- |
@@ -229,13 +419,13 @@ Import `std.concurrency.async`, `std.time`, `std.io`, `std.network` and `std.net
 
 ### TCP counters and transfers
 
-`peer.statistics()` reads a snapshot from the kernel. RTT and its variation are durations. MSS and congestion window use bytes. Retransmitted segments and retransmitted bytes are separate counters. Delivery rate is in bytes per second. Unavailable fields are null. Enable probes with `keep_alive`. The properties `keep_alive_idle` and `keep_alive_interval` take positive whole seconds as durations and `keep_alive_count` takes a positive integer.
+`peer.statistics()` reads a snapshot from the kernel or the selected virtual stack. RTT and its variation are durations. MSS and congestion window use bytes. Retransmitted segments and retransmitted bytes are separate counters. Delivery rate is in bytes per second. Unavailable fields are null. Enable probes with `keep_alive`. The properties `keep_alive_idle` and `keep_alive_interval` take positive whole seconds as durations and `keep_alive_count` takes a positive integer.
 
-Use `tcp.listen(endpoint, fast_open: true)` to opt into TCP Fast Open. Only submit replay-safe data to `tcp_connect_fast_open(endpoint, initial)`. The host decides whether to send it during the handshake. Check `result.socket.error` and resume at `result.bytes` on success. This count indicates acceptance by the socket, not delivery to the peer. The library never retries this operation.
+On the host stack, use `tcp.listen(endpoint, fast_open: true)` to opt into TCP Fast Open. Only submit replay-safe data to `tcp_connect_fast_open(endpoint, initial)`. The host decides whether to send it during the handshake. Check `result.socket.error` and resume at `result.bytes` on success. This count indicates acceptance by the socket, not delivery to the peer. The library never retries this operation.
 
 `read_vectored(first.writable, second.writable)` and `write_vectored(header.bytes, body.bytes)` transfer a prefix of up to 16 nonempty spans and 2,147,483,647 bytes per call. Use disjoint writable ranges. The returned `tcp_transfer.bytes` counts bytes across all spans even on error. A short transfer may stop inside a span.
 
-`peer.send_file(source, offset: 0, count: n)` accepts a path or an existing `std.io.file.mapped_file`. Omit the count to send through EOF. Keep the file size stable. A supplied mapping includes private changes. Resume failures at the original offset plus the reported byte count. The macOS path overload uses sendfile. Linux and Windows use on-demand file mapping with ordinary socket writes.
+`peer.send_file(source, offset: 0, count: n)` accepts a path or an existing `std.io.filesystem.mapped_file`. Omit the count to send through EOF. Keep the file size stable. A supplied mapping includes private changes. Resume failures at the original offset plus the reported byte count. The macOS path overload uses sendfile. Linux and Windows use on-demand file mapping with ordinary socket writes.
 
 ## Host network state
 
@@ -254,7 +444,9 @@ fun outbound_speed(peer: ip_address): uint64? {
 
 Use `nic.statistics()` to sample cumulative byte, packet, error and drop counters in both directions. A counter can decrease after a reset. `receive_speed` and `send_speed` are link rates in bits per second or null if unavailable. `nic.speed` reads the outbound rate. Query a fresh interface after removal because the host can reuse indices.
 
-`network_change.watch()` subscribes to interface and address changes. Call `watcher.wait(timeout_ms: 1000)` to wait up to one second for a batch. Zero polls, a negative value waits indefinitely and an empty batch means timeout. Compare `before` and `after` on each change. One is null on addition or removal. Notifications can coalesce between snapshots. Use one waiter per watcher and release the last reference to unsubscribe.
+Each `network_interface` snapshot exposes `kind`, `native_type`, `state`, `carrier`, `duplex` and administrative flags where reported. `assignments` follows `addresses` in the same order and adds prefix length, netmask, broadcast and point-to-point peer when known. `receive_speed` and `send_speed` read current statistics in bits per second.
+
+`network_change.watch()` subscribes to interface and address changes. Call `watcher.wait(timeout_ms: 1000)` to wait up to one second for a batch. Zero polls, a negative value waits indefinitely and an empty batch means timeout. Compare `before` and `after` on each change. One is null on addition or removal. Changes to the link can produce `link_changed`. Address changes include prefix changes. Notifications can coalesce between snapshots. Use one waiter per watcher and release the last reference to unsubscribe.
 
 `dns_configuration.current()` reads the default resolver on macOS, `/etc/resolv.conf` on Linux or active adapter settings on Windows. Servers can be local stubs. Per-domain policies may be absent. `network_connectivity.current()` distinguishes `offline`, `local_only`, `routed` and `unknown` using active, addressed, non-loopback interfaces and their default routes. It does not probe Internet reachability.
 
@@ -277,7 +469,7 @@ val actual = client.receive_buffer_size
 | `send_buffer_size`, `receive_buffer_size` | Positive TCP or UDP buffer sizes in bytes. Reading returns the size chosen by the system, which may differ from the request. |
 | `ttl` | IPv4 unicast TTL from 1 through 255. IPv6 unicast hop limit from 0 through 255, or -1 to request the system default. |
 | `broadcast` | Permit IPv4 UDP broadcast. Use `ipv4.broadcast()` for the limited broadcast destination. |
-| `multicast_ttl` | Separate UDP multicast limit from 0 through 255. Zero keeps traffic local to the host. |
+| `multicast_ttl` | Separate UDP multicast limit from 0 through 255. Zero keeps traffic local to the host. Assign -1 for IPv6 to restore the default hop limit. |
 | `multicast_interface` | Outgoing multicast interface. Null requests the bound interface or system default. |
 | `multicast_address` | Specific outgoing IPv4 multicast address. Null restores the bound interface or system default. |
 
@@ -421,7 +613,18 @@ fun send_message(nic: network_interface, destination: ip_address, message: icmpv
 
 Both senders release their resources automatically when the last reference goes away. An optional `close()` affects every alias and returns zero on success. A successful send means local acceptance only. A failed send throws. Neither operation waits for a reply.
 
-Ethernet requires an active non-loopback adapter with a six-byte address. The frame source must match `link.source`. Linux uses packet sockets, macOS uses BPF, and Windows loads an existing Npcap installation only when opening an Ethernet socket. Missing Npcap raises `network_error.driver_unavailable`.
+On macOS, BPF sends the complete Ethernet header even when the interface has no IPv4 protocol attached. To inspect a failed system write, keep the exception binding. A short write without a system error has code zero and a static explanation. POSIX resolver errors use the `getaddrinfo` domain. Npcap send and receive failures use `Npcap`. Read either signed status with `e.code as int`. An Npcap open failure that provides only a temporary text buffer has no numeric cause.
+
+```jvav
+try {
+    socket.send(frame)
+} catch (e) {
+    if (e != network_error.write_failed) throw e
+    println(e.name, " ", e.domain, " ", e.code, " ", e.message)
+}
+```
+
+Ethernet requires a nonzero interface index, a six-byte address and a backend that exposes Ethernet frames on that interface. The snapshot's `is_loopback` and `is_up` flags do not decide whether the device can open. `link.source` records the interface address for constructing frames. Both `send(frame)` and `send_frame(frame)` pass the frame's source address to the host without comparing it with that interface address. Acceptance and any source address rewriting follow host, driver and device rules. Linux uses packet sockets, macOS uses BPF, and Windows loads an existing Npcap installation only when opening an Ethernet socket. Missing Npcap raises `network_error.driver_unavailable`.
 
 For IP, `ip_protocol.icmp` selects IPv4 and `ip_protocol.icmpv6` selects IPv6. The numeric overload passes 0 through 255 unchanged to the host for IPv4 (the default) or IPv6 (`ipv6: true`). Values outside that range throw `network_error.protocol_not_supported`. The host decides how to interpret each number, including 0 and 255, and whether to allow it for the selected family. macOS uses its restricted ICMPv4 datagram socket for requests such as echo. This socket adds no UDP header.
 
@@ -458,7 +661,7 @@ Each complete send opens a dedicated socket. Supply `via` to select the outgoing
 
 `raw_ethernet_socket.open(nic)` is send-only. Select an outer EtherType with `receive_type`, untagged length frames with `receive_ieee8023: true`, or both. For VLAN and QinQ use the outer tag type. The default destination is the local unicast address. Add `broadcast: true` or `multicast: true` independently to include broadcast or other group destinations delivered by the host. These flags require a receive selection. They do not join a multicast group or enable promiscuous mode.
 
-`receive()` blocks for a complete matching frame, skipping frames with the local source address. A driver may remove tags or padding. Linux restores the outer VLAN tag when the kernel supplies its metadata. The original `send_frame()` and `receive_frame()` names remain available.
+`receive()` blocks for a complete matching frame. The same type and destination checks apply to local and remote senders. A host may deliver a copy of an outgoing frame. Sending a frame to the interface's own MAC does not guarantee a copy, and receiving one does not confirm a round trip over the wire. A driver may remove tags or padding. Linux restores the outer VLAN tag when the kernel supplies its metadata. The original `send_frame()` and `receive_frame()` names remain available.
 
 ```jvav
 import std.network
@@ -494,15 +697,18 @@ The IP codecs operate on complete wire packets. Pass only the upper-layer bytes 
 
 ```jvav
 val connection = await quic.connect_async("example.com", 443, "echo/1")
+connection.max_local_streams = 200
 val stream = connection.open_stream()
 stream.write_all(data)
 stream.shutdown_write()
 val count = await stream.read_some_async(buffer)
 ```
 
+Each connection allows 100 live locally opened streams by default. A lower limit preserves live streams. Zero pauses new opens. The peer must also grant stream credit.
+
 Use the same application protocol identifier with `quic.listen(address, port, identity, "echo/1")`. Await `listener.accept_async()`, then `connection.accept_stream_async()`. Clients use the first resolved address and authenticate the original host. Both peers must agree on the ALPN identifier. These connections carry application bytes directly without HTTP framing or early data.
 
-Either side can open a bidirectional stream when credit is available. Its first write or FIN announces it to the peer. A write copies the data into the send queue. `shutdown_write()` queues FIN and `finish_async()` waits for acknowledgment. A nonempty read returning zero signals FIN. Use one reader and writer per stream. Closing the listener ends all connections sharing its UDP socket. Use asynchronous methods inside the event loop.
+Either side can call `open_stream()` for a bidirectional stream or `open_unidirectional_stream()` for a send-only stream. The peer accepts the latter with `accept_unidirectional_stream()`. The two kinds have separate credits. Check `can_read` and `can_write` for the direction of a handle. The transport’s `path` includes both endpoints. A native wildcard socket may lack the actual local destination. Its first write or FIN announces it to the peer. A write copies the data into the send queue. `shutdown_write()` queues FIN and `finish_async()` waits for acknowledgment. A nonempty read returning zero signals FIN. Use one reader and writer per stream. Closing the listener ends all connections sharing its UDP socket. Use asynchronous methods inside the event loop.
 
 The transport selects the earliest deadline for loss recovery, pacing, path validation, idle expiry or shutdown. A datagram or application activity can wake it earlier. An empty listener waits for incoming traffic or shutdown.
 
@@ -518,10 +724,14 @@ Each client owns its connection resources. Serialize operations and use the prot
 
 | Import | Operation | Scope |
 | --- | --- | --- |
-| `std.network.mqtt` | `mqtt_client.connect(host, client_id)`, `subscribe(filter)`, `publish(topic, bytes)`, `receive()`, `disconnect()` | MQTT 3.1.1 clean session, QoS 0, no authentication or keepalive, 8 MiB remaining-length limit. Implicit TLS on port 8883 by default. |
+| `std.network.mqtt` | `mqtt_client.connect(host, client_id)`, `subscribe(filter)`, `publish(topic, bytes)`, `receive()`, `disconnect()` | MQTT 3.1.1 clean session, QoS 0, no authentication or keepalive, 8 MiB default remaining-length limit. Implicit TLS on port 8883 by default. |
 | `std.network.ftp` | `ftp_client.connect(host)`, `download(path)`, `quit()` | Anonymous plaintext FTP on port 21. Binary transfers with EPSV to the control peer only. Default download limit 8 MiB. |
 | `std.network.smtp` | `smtp_client.connect(host, client_name)`, `send(sender, recipient, message)`, `quit()` | Implicit TLS on port 465 by default. Requires a relay that accepts unauthenticated mail. Supply headers and body as a complete 7-bit message, at most 8 MiB and 998 bytes per line. |
 | `std.network.grpc` | `grpc_client().unary(target, bytes)` | [Unary gRPC over HTTP/2](https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md). Use a full `http_url` with the method path and supply serialized protobuf bytes. No compression, streaming or stub generation. |
+
+Use `mqtt_client.connect(host, id, limits: mqtt_limits(max_message_bytes: 16777216, max_pending_messages: 128, max_pending_bytes: 33554432))` to adjust the packet and queue budgets. The defaults are 8 MiB per incoming packet or outgoing publication and 64 publications totaling at most 8 MiB while waiting for SUBACK. Byte counts use MQTT Remaining Length. Zero in either queue budget disables queuing. An incoming excess closes the connection. An oversized publication fails before transmission.
+
+Pass an empty MQTT client ID to request a broker-assigned identifier for the clean session. A broker refusal raises `network_error.connect_failed`.
 
 For plaintext MQTT and SMTP explicitly set both `port` and `secure: false`. No STARTTLS upgrade is attempted. Reconnect after a failed FTP transfer or SMTP transaction. Do not automatically repeat a submission after a lost final reply, since the relay might already have accepted it.
 
@@ -702,11 +912,14 @@ fun direct(host: string_view, resolver: string_view): dns_answer =
 | Record | Decoded field |
 | --- | --- |
 | A, AAAA | `address` |
-| CNAME, NS, PTR | `target` |
+| CNAME, NS, PTR, DNAME | `target` |
+| HINFO, RP, NAPTR, URI | `hinfo`, `rp`, `naptr`, `uri` respectively |
 | MX, SRV, SOA, CAA | `mx`, `srv`, `soa`, `caa` respectively |
-| TXT | `txt` as binary chunks |
+| TXT, SPF, AVC, RESINFO | `txt` as binary chunks |
 | HTTPS, SVCB | `binding` |
-| Unknown | `type_code` and `data` |
+| Other and unknown types | `type_code` and raw `data` |
+
+Use `dns_record.type_code` on a record kind to get its wire number. A packet can contain a known kind without a dedicated decoder. Its bytes are preserved. The `kind` property is null for unrecognized type numbers.
 
 ```jvav
 val resolver = dns_client.over_https("https://resolver.example/dns-query", cache_capacity: 64)
@@ -721,9 +934,9 @@ Choose `over_udp` for a numeric resolver, `over_tls` for authenticated DNS over 
 
 Use `local.listen(name)` and `local.connect(name)` for unrelated processes. On macOS and Linux supply a Unix-domain socket path in a trusted directory. Binding preserves existing paths. On Windows supply a local named pipe name without the system prefix. The Windows-only `named_pipe` also exposes these operations. Accept one connection at a time. `accept_async()` runs on a worker. Timing out a wait leaves the accept pending. Accepted sockets outlive the listener. Serialize operations on an endpoint. `peer_credentials()` reports available process, user and group IDs. Missing IDs are null.
 
-For shared bytes import `std.memory.mapping`. Keep the owner of `shared_memory.create(name, size)` alive until peers call `shared_memory.open(name, size)`. For an existing regular file use `file_view.open(path, mapping_access.read_write)` and call `flush()` to observe writeback errors. Read-only access is the default. A copy-on-write mapping keeps modifications private. Keep an owning reference for every borrowed span and never resize a mapped file during use.
+For shared bytes import `std.memory.mapping`. Keep the owner of `shared_memory.create(name, size)` alive until peers call `shared_memory.open(name, size)`. For an existing regular file use `file_view.open(path, mapping_access.read_write)` and call `flush()` to observe writeback errors. Read-only access is the default. A copy-on-write mapping keeps modifications private. Keep an owning reference while using any span and never resize a mapped file during use.
 
-Coordinate processes with `named_mutex(name)` from `std.concurrency.sync`. Keep the guard returned by `lock()` on its acquiring thread. Avoid recursive acquisition or suspension. `try_lock(timeout)` returns null on contention or timeout. On Windows check `guard.abandoned` and repair shared data as needed. The POSIX implementation uses a private persistent lock file in the shared temporary directory and cannot report abandonment.
+Coordinate processes with `named_mutex(name)` from `std.concurrency.sync`. Names are nonempty and limited to 110 bytes by default. Use `named_mutex(name, max_name_bytes: 1024)` for longer names. Short names keep their original identity. Longer names use a separate SHA-256 digest namespace. Keep the guard returned by `lock()` on its acquiring thread. Avoid recursive acquisition or suspension. `try_lock(timeout)` returns null on contention or timeout. On Windows check `guard.abandoned` and repair shared data as needed. The POSIX implementation uses a private persistent lock file in the shared temporary directory and cannot report abandonment.
 
 ## Failures and verification
 
@@ -732,5 +945,5 @@ Catch specific `network_error` values such as `invalid_url`, `identity_mismatch`
 Run the [loopback tests](../../mamba/tests/tls/easy/verify.py) on macOS or Linux with Python 3 and a local OpenSSL that supports X25519MLKEM768. The tests create temporary credentials and do not install trust anchors.
 
 ```sh
-python3 -B src/mamba/tests/tls/easy/verify.py build/project -O2 --openssl /path/to/openssl
+python3 -B src/mamba/tests/tls/easy/verify.py build/mamba -O2 --openssl /path/to/openssl
 ```

@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network
 
 import std.memory.buffer
@@ -288,3 +288,4 @@ async fun save_download_async(pending: awaitable<http_stream_response>, destinat
 
 private fun h3_response_stream(reply: http_response, body: h3_body): http_stream_response =
     http_stream_response(reply.status_code, reply.headers, reply.status_line, http_body_stream(body))
+#endif

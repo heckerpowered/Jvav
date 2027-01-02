@@ -1,0 +1,107 @@
+#if target.desktop
+namespace std.network.stack.detail
+
+import std.network
+import std.network.wire
+import std.memory.buffer
+
+// RFC 9768. The SYN and final pure ACK encode an IP codepoint, not the
+// low three bits of the cumulative counter used after the handshake.
+fun ace_handshake(value: byte): uint16 {
+    val code = value & 3
+    return code == 0 ? 128 as uint16 : code == 1 ? 192 as uint16 : code == 2 ? 256 as uint16 : 384 as uint16
+}
+fun ace_reply(flags: uint16): bool {
+    val code = flags & 448
+    return code == 128 || code == 192 || code == 256 || code == 384
+}
+
+private fun extend_counter(current: uint64, low: usize): uint64 {
+    val delta = (low + 16777216 - (current as usize & 16777215)) & 16777215
+    return current + delta as uint64
+}
+
+class tcp_ace(val handshake: byte, reply: bool) {
+    private mut var packets: uint64 = reply && (this.handshake & 3) == 3 ? 6 : 5
+    private mut var marked: uint64 = 0
+    private mut var ect0: uint64 = 1
+    private mut var ect1: uint64 = 1
+    private mut var remote_packets: uint64 = 5
+    private mut var remote_marked: uint64 = 0
+    private mut var remote_ect0: uint64 = 1
+    private mut var remote_ect1: uint64 = 1
+    private mut var last_code: byte = 0
+    private mut var need: byte = 0
+    mut var final_ack = reply
+    mut var enabled = true
+
+    fun info(): tcp_ecn_feedback = tcp_ecn_feedback(this.packets - 5, this.marked, this.ect0 - 1, this.ect1 - 1, this.remote_packets - 5, this.remote_marked, this.remote_ect0 - 1, this.remote_ect1 - 1)
+    fun field(empty: bool): uint16 {
+        if (this.final_ack) {
+            this.final_ack = false
+            if (empty) return ace_handshake(this.handshake)
+        }
+        return ((this.packets & 7) << 6) as uint16
+    }
+    fun observe(traffic: byte, bytes: usize): bool {
+        val code = traffic & 3
+        if (code == 3) {
+            this.packets += 1
+            this.marked += bytes as uint64
+            this.need |= 2
+        } else if (code == 2) {
+            this.ect0 += bytes as uint64
+            this.need |= 1
+        } else if (code == 1) {
+            this.ect1 += bytes as uint64
+            this.need |= 4
+        }
+        val change = this.last_code != code
+        this.last_code = code
+        return code == 3 || change
+    }
+    fun option(options: tcp_option_list) {
+        val alternate = (this.need & 4) != 0 && (this.need & 1) == 0
+        val all = (this.need & 5) == 5
+        val n: usize = options.remaining >= 11 ? 9 : options.remaining >= 8 ? 6 : options.remaining >= 5 ? 3 : 0
+        if (n == 0 || (all && n < 9) || ((this.need & 2) != 0 && n < 6)) return
+        val data = byte[](n)
+        var w = wire_writer(data.writable, 0, true)
+        val first = alternate ? this.ect1 : this.ect0
+        val last = alternate ? this.ect0 : this.ect1
+        w.u24((first & 16777215) as usize)
+        if (n >= 6) w.u24((this.marked & 16777215) as usize)
+        if (n == 9) w.u24((last & 16777215) as usize)
+        if (options.add(alternate ? 174 as byte : 172 as byte, data)) this.need = 0
+    }
+    fun feedback(offer: tcp_parameters, flags: uint16, pure_final: bool, covered: uint64, mss: uint64): bool {
+        val code = (flags as uint64 >> 6) & 7
+        val before = this.remote_marked
+        if (val data = offer.feedback) {
+            var r = wire_reader(data.bytes, 0, data.size(), true)
+            if (r.remaining() >= 3) {
+                if (offer.alternate) this.remote_ect1 = extend_counter(this.remote_ect1, r.u24())
+                else this.remote_ect0 = extend_counter(this.remote_ect0, r.u24())
+            }
+            if (r.remaining() >= 3) this.remote_marked = extend_counter(this.remote_marked, r.u24())
+            if (r.remaining() >= 3) {
+                if (offer.alternate) this.remote_ect0 = extend_counter(this.remote_ect0, r.u24())
+                else this.remote_ect1 = extend_counter(this.remote_ect1, r.u24())
+            }
+        }
+        if (pure_final) {
+            if (code == 0) this.enabled = false
+            if (code == 6) this.remote_packets = 6
+            return code == 6
+        }
+        if (!this.enabled) return false
+        var delta = (code + 8 - (this.remote_packets & 7)) & 7
+        // A run of lost ACKs can hide a complete ACE wrap. In the
+        // absence of a byte counter use the conservative packet estimate.
+        val segments = (covered + mss - 1) / mss
+        if ((offer.feedback == null || offer.feedback!!.size() < 6) && segments >= delta + 8) delta += (segments - delta) / 8 * 8
+        this.remote_packets += delta
+        return delta != 0 || this.remote_marked > before
+    }
+}
+#endif

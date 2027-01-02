@@ -1,11 +1,11 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network
 
-import std.network.interfaces.detail
+import std.detail.os.network.interfaces
 import std.collections
 import std.memory.buffer
 import std.network.wire
-import std.time.clock
+import std.detail.os.time.clock
 
 /** A route reported by the host. A null gateway denotes a directly attached path.
  * Source and metric are optional. The metric is native to the provider. */
@@ -67,7 +67,7 @@ struct network_connectivity {
     }
 }
 
-enum network_change_kind { added, removed, up, down, addresses_changed }
+enum network_change_kind { added, removed, up, down, addresses_changed, link_changed }
 
 /** A before/after pair. One side is null only on addition or removal. */
 class network_change(val kind: network_change_kind, val before: network_interface?, val after: network_interface?) {
@@ -81,12 +81,37 @@ private fun find_snapshot(items: vector<network_interface>, item: network_interf
     return null
 }
 
+private fun same_address(a: ip_address?, b: ip_address?): bool {
+    if (a == null || b == null) return a == null && b == null
+    return a!!.scope_id == b!!.scope_id && wire_equal(a!!.packed.bytes, b!!.packed.bytes)
+}
+
 private fun same_addresses(a: network_interface, b: network_interface): bool {
-    val left = a.addresses
-    val right = b.addresses
+    val left = a.assignments
+    val right = b.assignments
     if (left.size() != right.size()) return false
-    for (address in left) if (!b.has_address(address)) return false
+    val used = byte[](right.size())
+    for (address in left) {
+        var found = false
+        for (var i: usize = 0; i < right.size(); i += 1) {
+            if (used.bytes[i] != 0) continue
+            val item = right[i]
+            if (!same_address(address.address, item.address) || (address.prefix_length ?: -1) != (item.prefix_length ?: -1)) continue
+            if (!same_address(address.broadcast, item.broadcast) || !same_address(address.peer, item.peer)) continue
+            used.writable[i] = 1
+            found = true
+            break
+        }
+        if (!found) return false
+    }
     return true
+}
+
+private fun same_link(a: network_interface, b: network_interface): bool {
+    if (a.mtu != b.mtu || a.kind != b.kind || a.state != b.state) return false
+    if ((a.carrier == null) != (b.carrier == null) || (a.carrier ?: false) != (b.carrier ?: false)) return false
+    if ((a.administratively_up == null) != (b.administratively_up == null) || (a.administratively_up ?: false) != (b.administratively_up ?: false)) return false
+    return (a.duplex == null) == (b.duplex == null) && (a.duplex ?: link_duplex.half) == (b.duplex ?: link_duplex.half)
 }
 
 /** Subscribes before taking the initial snapshot. Serialize all waits on a watcher.
@@ -106,6 +131,7 @@ class network_watcher {
             }
             val nic = item!!
             if (old.is_up != nic.is_up) changes.push_back(network_change(nic.is_up ? network_change_kind.up : network_change_kind.down, old, nic))
+            else if (!same_link(old, nic)) changes.push_back(network_change(network_change_kind.link_changed, old, nic))
             if (!same_addresses(old, nic)) changes.push_back(network_change(network_change_kind.addresses_changed, old, nic))
         }
         for (nic in current) {
@@ -116,7 +142,7 @@ class network_watcher {
     }
 
     // On the HTTPS reuse path an empty poll needs no clock or result vector.
-    friend(std.network.host.detail.https_history) private fun poll_changed(): bool =
+    friend(std.detail.os.network.resolver.https_history) private fun poll_changed(): bool =
         this.events.wait(0) && !this.changes().empty()
 
     /** Returns a batch or an empty vector on timeout. A negative timeout waits indefinitely. */
@@ -135,3 +161,4 @@ class network_watcher {
         return vector<network_change>()
     }
 }
+#endif

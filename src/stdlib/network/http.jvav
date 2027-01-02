@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network
 
 import std.memory.buffer
@@ -18,6 +18,11 @@ import std.network.wire
 import std.network.worker
 import std.cryptography
 
+private val percent_bytes: uint64 = (0x0101010101010101 as uint64) * '%'
+private val question_mark_bytes: uint64 = (0x0101010101010101 as uint64) * '?'
+private val hash_bytes: uint64 = (0x0101010101010101 as uint64) * '#'
+private val backslash_bytes: uint64 = (0x0101010101010101 as uint64) * '\\'
+
 private fun http_char(text: string_view, index: usize): int {
     if (index >= text.size()) return -1
     return text[index] as int
@@ -33,8 +38,8 @@ class https_url {
     val target: string
 
     /** Accepts an absolute ASCII HTTPS URL. Encode non-ASCII path and query bytes first. */
-    nodiscard static fun parse(url: string_view): https_url {
-        val parsed = try http_url.parse(url)
+    nodiscard static fun parse(url: string_view, limits: http_limits = http_limits()): https_url {
+        val parsed = try http_url.parse(url, limits)
         if (!parsed.secure) throw network_error.invalid_url
         return https_url(parsed.host, parsed.port, parsed.authority, parsed.target)
     }
@@ -45,7 +50,7 @@ private fun as_headers(action: request_headers.() -> void): request_headers.() -
 private val empty_headers = as_headers {}
 
 /** An absolute HTTP or HTTPS URL. The scheme determines the default port. */
-class http_url(val secure: bool, val host: string, val port: int, val authority: string, val target: string) {
+class http_url(val secure: bool, val host: string, val port: int, val authority: string, val target: string, val limits: http_limits = http_limits()) {
     fun to_string(): string = format_url(this)
     operator /(base: http_url, part: string_view): http_url = append_segment(base, part)
     operator /(base: http_url, part: int): http_url = append_segment(base, format(part))
@@ -112,12 +117,12 @@ class http_url(val secure: bool, val host: string, val port: int, val authority:
     nodiscard fun post_string_async<T>(body: T, content_type: string_view = "application/json", configure: request_headers.() -> void = empty_headers): awaitable<string> =
         response_text_async(this.post_async(body, content_type, configure))
 
-    nodiscard static fun parse(url: string_view): http_url = http_url.parse_input(url, null)
+    nodiscard static fun parse(url: string_view, limits: http_limits = http_limits()): http_url = http_url.parse_input(url, null, limits)
 
     // Only the scheme-specific request methods supply a default. Keep the
     // original view so a shorthand URL needs no prefixed string allocation.
-    friend(secure_target, plain_target) private static fun parse_input(url: string_view, default_secure: bool?): http_url {
-        if (url.empty() || url.size() > 8192) throw network_error.invalid_url
+    friend(secure_target, plain_target) private static fun parse_input(url: string_view, default_secure: bool?, limits: http_limits): http_url {
+        if (url.empty() || url.size() > limits.max_url_bytes) throw network_error.invalid_url
         var start: usize = 0
         var secure = false
         if (url.size() >= 8 && http_equal(url.slice(0, 8), "https://")) {
@@ -129,54 +134,54 @@ class http_url(val secure: bool, val host: string, val port: int, val authority:
             secure = default_secure ?: throw network_error.invalid_url
             if (url.size() >= 2 && url.slice(0, 2) == "//") start = 2
             val prefix: usize = secure ? 8 : 7
-            if (url.size() - start > 8192 - prefix) throw network_error.invalid_url
+            if (prefix > limits.max_url_bytes || url.size() - start > limits.max_url_bytes - prefix) throw network_error.invalid_url
         }
         if (default_secure != null && secure != default_secure!!) throw network_error.invalid_url
         for (var i: usize = 0; i < url.size(); i += 1) {
             val c = url[i]
-            if (c <= 32 || c >= 127 || c == 92) throw network_error.invalid_url
-            if (c == 37 && (i + 2 >= url.size() || hex_value(http_char(url, i + 1)) < 0 || hex_value(http_char(url, i + 2)) < 0)) throw network_error.invalid_url
+            if (c <= ' ' || c >= '\x7F' || c == '\\') throw network_error.invalid_url
+            if (c == '%' && (i + 2 >= url.size() || hex_value(http_char(url, i + 1)) < 0 || hex_value(http_char(url, i + 2)) < 0)) throw network_error.invalid_url
         }
         var end = start
-        while (end < url.size() && http_char(url, end) != 47 && http_char(url, end) != 63 && http_char(url, end) != 35) end += 1
+        while (end < url.size() && http_char(url, end) != '/' && http_char(url, end) != '?' && http_char(url, end) != '#') end += 1
         if (end == start) throw network_error.invalid_url
         // An unrecognized scheme such as ftp:// is not a host with an empty port.
-        if (start == 0 && http_char(url, end - 1) == 58 && http_char(url, end) == 47 && http_char(url, end + 1) == 47) throw network_error.invalid_url
+        if (start == 0 && http_char(url, end - 1) == ':' && http_char(url, end) == '/' && http_char(url, end + 1) == '/') throw network_error.invalid_url
         val authority = url.slice(start, end)
         var stop = end
-        while (stop < url.size() && url[stop] != 35) stop += 1
+        while (stop < url.size() && url[stop] != '#') stop += 1
         var target = string(url.slice(end, stop))
-        if (end == stop || http_char(url, end) == 63) target = "/" + target
+        if (end == stop || http_char(url, end) == '?') target = "/" + target
         var pos: usize = 0
         var host: string = ""
-        if (http_char(authority, 0) == 91) {
+        if (http_char(authority, 0) == '[') {
             pos = 1
-            while (pos < authority.size() && http_char(authority, pos) != 93) pos += 1
+            while (pos < authority.size() && http_char(authority, pos) != ']') pos += 1
             if (pos == authority.size()) throw network_error.invalid_url
             host = string(authority.slice(1, pos))
             if (numeric_address(host).size() != 16) throw network_error.invalid_url
             pos += 1
         } else {
-            while (pos < authority.size() && http_char(authority, pos) != 58) pos += 1
+            while (pos < authority.size() && http_char(authority, pos) != ':') pos += 1
             host = string(authority.slice(0, pos))
-            if (!hostname_valid(host.as_bytes())) throw network_error.invalid_url
+            if (!dns_name_valid(host.as_bytes())) throw network_error.invalid_url
         }
         var port = 80
         if (secure) port = 443
         if (pos < authority.size()) {
-            if (http_char(authority, pos) != 58) throw network_error.invalid_url
+            if (http_char(authority, pos) != ':') throw network_error.invalid_url
             pos += 1
             port = 0
             while (pos < authority.size()) {
                 val c = http_char(authority, pos)
                 if (!is_digit(c)) throw network_error.invalid_url
-                port = port * 10 + c - 48
+                port = port * 10 + c - '0'
                 if (port > 65535) throw network_error.invalid_port
                 pos += 1
             }
             if (port == 0) throw network_error.invalid_port
         }
-        return http_url(secure, host, port, string(authority), target)
+        return http_url(secure, host, port, string(authority), target, limits)
     }
 
     // Return the offset of the first literal question mark, or the size for a
@@ -190,15 +195,15 @@ class http_url(val secure: bool, val host: string, val port: int, val authority:
                 val word = unsafe read_unaligned<uint64>(data.data + i)
                 if (!valid_route_word(word, true)) return usize.max_value
                 // A percent escape or a question mark needs its exact byte position.
-                if (has_zero_byte(word ^ (0x2525252525252525 as uint64)) || has_zero_byte(word ^ (0x3f3f3f3f3f3f3f3f as uint64))) break
+                if (has_zero_byte(word ^ percent_bytes) || has_zero_byte(word ^ question_mark_bytes)) break
                 i += 8
             }
         }
         while (i < data.length) {
             val c = data[i]
-            if (c < 33 || c >= 127 || c == 35 || c == 92) return usize.max_value
-            if (c == 63 && split == data.length) split = i
-            if (c == 37) {
+            if (c < '!' || c >= '\x7F' || c == '#' || c == '\\') return usize.max_value
+            if (c == '?' && split == data.length) split = i
+            if (c == '%') {
                 if (data.length - i < 3) return usize.max_value
                 val encoded = data.subspan(i, 3)
                 if (hex_value(encoded[1] as int) < 0 || hex_value(encoded[2] as int) < 0) return usize.max_value
@@ -223,13 +228,13 @@ private consteval fun token_mask(base: int): uint64 {
     var mask: uint64 = 0
     for (var i = 0; i < 64; i += 1) {
         val c = base + i
-        if (is_alnum(c) || c == 33 || (c >= 35 && c <= 39) || c == 42 || c == 43 || c == 45 || c == 46 || (c >= 94 && c <= 96) || c == 124 || c == 126) mask |= (1 as uint64) << i
+        if (is_alnum(c) || c == '!' || (c >= '#' && c <= '\'') || c == '*' || c == '+' || c == '-' || c == '.' || (c >= '^' && c <= '`') || c == '|' || c == '~') mask |= (1 as uint64) << i
     }
     return mask
 }
 
 fun http_token(c: int): bool {
-    if (c < 0 || c >= 128) return false
+    if (!is_ascii(c)) return false
     val mask = c < 64 ? token_mask(0) : token_mask(64)
     return ((mask >> (c & 63)) & 1) != 0
 }
@@ -241,7 +246,7 @@ private inline fun has_zero_byte(bits: uint64): bool =
 
 private inline fun valid_route_word(word: uint64, path: bool): bool {
     if (((word | (word - 0x2121212121212121) | (word + 0x0101010101010101)) & 0x8080808080808080) != 0) return false
-    return !path || (!has_zero_byte(word ^ (0x2323232323232323 as uint64)) && !has_zero_byte(word ^ (0x5c5c5c5c5c5c5c5c as uint64)))
+    return !path || (!has_zero_byte(word ^ hash_bytes) && !has_zero_byte(word ^ backslash_bytes))
 }
 
 // A block passes only if each byte is printable, non-space ASCII.
@@ -258,7 +263,7 @@ private inline fun valid_route_text(text: string_view, path: bool): bool {
     }
     while (i < text.size()) {
         val c = text[i]
-        if (c <= 32 || c >= 127 || (path && (c == 92 || c == '#'))) return false
+        if (c <= ' ' || c >= '\x7F' || (path && (c == '\\' || c == '#'))) return false
         i += 1
     }
     return true
@@ -288,7 +293,7 @@ private fun permitted_request_field(name: string_view): bool {
 fun valid_http_field(name: string_view, value: string_view): bool =
     valid_token(name) && permitted_request_field(name) && valid_field_value(value)
 
-private inline fun valid_field_byte(c: int): bool = c == 9 || (c >= 32 && c < 127)
+private inline fun valid_field_byte(c: int): bool = c == '\t' || (c >= ' ' && c < '\x7F')
 
 private fun valid_field_value(value: string_view): bool {
     for (var i: usize = 0; i < value.size(); i += 1) {
@@ -313,9 +318,14 @@ private inline fun write_http_text<Parts...>(writer: mut wire_writer, parts: vie
 // into its final allocation so no intermediate string owns a second copy.
 private fun request_bytes<Parts...>(with_length: bool, length: usize, parts: view Parts...): byte[] {
     var count: usize = 0
-    for (part in parts) count += part.size()
+    for (part in parts) {
+        if (part.size() > isize.max_value as usize - count) throw network_error.limit_exceeded
+        count += part.size()
+    }
     val digits = with_length ? formatted_size(dec(length as int64)) : 0 as usize
-    val output = byte[](count + digits + (with_length ? 4 : 2))
+    val suffix = digits + (with_length ? 4 : 2)
+    if (count > isize.max_value as usize - suffix) throw network_error.limit_exceeded
+    val output = byte[](count + suffix)
     val bytes = output.writable
     var writer = wire_writer(bytes, 0, true)
     write_http_text(writer, parts...)
@@ -336,22 +346,36 @@ class http_request {
     var headers: string
     var content_type: string
     var body: byte[]
+    val limits: http_limits
 
-    nodiscard static inline fun create(method: string_view, url: string_view): http_request =
-        http_request(string(method), string(url), "", "", byte[](0))
+    http_request(method: string, url: string, headers: string, content_type: string, body: byte[], limits: http_limits = http_limits()) {
+        this.method = method
+        this.url = url
+        this.headers = headers
+        this.content_type = content_type
+        this.body = body
+        this.limits = limits
+    }
+
+    nodiscard static inline fun create(method: string_view, url: string_view, limits: http_limits = http_limits()): http_request =
+        http_request(string(method), string(url), "", "", byte[](0), limits)
 
     nodiscard static inline fun create(method: string, target: http_url): http_request =
-        http_request(method, target.to_string(), "", "", byte[](0))
+        http_request(method, target.to_string(), "", "", byte[](0), target.limits)
 
     nodiscard static inline fun create(method: string_view, target: http_url): http_request =
-        http_request(string(method), target.to_string(), "", "", byte[](0))
+        http_request(string(method), target.to_string(), "", "", byte[](0), target.limits)
 
     inline fun add_header(name: string_view, value: string_view) {
         if (!valid_http_field(name, value)) throw network_error.invalid_header
         val previous = this.headers
-        if (name.size() > 8192 || value.size() > 8192 || previous.size() > 65536) throw network_error.limit_exceeded
+        val field = this.limits.max_field_bytes
+        val limit = this.limits.max_header_bytes
+        if (name.size() > field || value.size() > field || previous.size() > limit || limit - previous.size() < 4) throw network_error.limit_exceeded
+        val available = limit - previous.size() - 4
+        if (name.size() > available || value.size() > available - name.size()) throw network_error.limit_exceeded
         val count = previous.size() + name.size() + value.size() + 4
-        if (count > 65536) throw network_error.limit_exceeded
+        if (count > isize.max_value as usize) throw network_error.limit_exceeded
         // The prefix is an owning string. Both new fields have already
         // passed the ASCII checks, so the result cannot split a scalar.
         var joined = ""
@@ -379,30 +403,34 @@ class http_request {
         this.encode_target(authority, target, false)
 
     friend(send_http_request, send_http_request_async) private fun encode_target(authority: string_view, target: string_view, persistent: bool): byte[] {
-        if (authority.empty() || target.empty() || target[0] != '/' || authority.size() > 8192 || target.size() > 8192) throw network_error.invalid_url
+        if (authority.empty() || target.empty() || target[0] != '/' || authority.size() > this.limits.max_url_bytes || target.size() > this.limits.max_url_bytes) throw network_error.invalid_url
         if (!valid_route_text(authority, false) || !valid_route_text(target, true)) throw network_error.invalid_url
         val method = this.method
         if (!valid_token(method) || http_equal(method, "CONNECT") || http_equal(method, "TRACE")) throw network_error.invalid_header
         val fields = this.headers
         val content_type = this.content_type
         if (!valid_field_value(content_type)) throw network_error.invalid_header
-        if (fields.size() > 65536 || content_type.size() > 8192 || method.size() > 64) throw network_error.limit_exceeded
+        if (fields.size() > this.limits.max_header_bytes || content_type.size() > this.limits.max_field_bytes || method.size() > this.limits.max_method_bytes) throw network_error.limit_exceeded
         var i: usize = 0
         while (i < fields.size()) {
             val start = i
-            while (i < fields.size() && fields[i] != 58) {
+            while (i < fields.size() && fields[i] != ':') {
                 if (!http_token(fields[i] as int)) throw network_error.invalid_header
                 i += 1
             }
             if (i == start || i == fields.size()) throw network_error.invalid_header
+            if (i - start > this.limits.max_field_bytes) throw network_error.limit_exceeded
             val name = fields.slice(start, i)
             if (!permitted_request_field(name) || (!content_type.empty() && http_equal(name, "content-type"))) throw network_error.invalid_header
             i += 1
-            while (i < fields.size() && fields[i] != 13) {
+            // Exclude the separator space written by add_header.
+            val value_start = i < fields.size() && fields[i] == ' ' ? i + 1 : i
+            while (i < fields.size() && fields[i] != '\r') {
                 if (!valid_field_byte(fields[i] as int)) throw network_error.invalid_header
                 i += 1
             }
-            if (i + 1 >= fields.size() || http_char(fields, i + 1) != 10) throw network_error.invalid_header
+            if (i - value_start > this.limits.max_field_bytes) throw network_error.limit_exceeded
+            if (i + 1 >= fields.size() || http_char(fields, i + 1) != '\n') throw network_error.invalid_header
             i += 2
         }
         val with_type = !content_type.empty()
@@ -421,23 +449,25 @@ class http_request {
  */
 class http_client {
     private val pool: http_pool?
+    val limits: http_limits
     val options: tls_options
     /** Maximum response body after dechunking. Defaults to 8 MiB. */
     var max_response_bytes: usize
     /** Limit the asynchronous wait. A timed-out request can still reach the server. */
     var timeout: duration?
 
-    http_client(options: tls_options, max_response_bytes: usize = default_http_limit, timeout: duration? = null, max_idle_connections: usize = 8, idle_timeout: duration = seconds(30), protocol: http_protocol = http_protocol.automatic, allow_http3_early_data: bool = false) {
+    http_client(options: tls_options, max_response_bytes: usize = default_http_limit, timeout: duration? = null, max_idle_connections: usize = 8, idle_timeout: duration = seconds(30), protocol: http_protocol = http_protocol.automatic, allow_http3_early_data: bool = false, limits: http_limits = http_limits(), stack: network_stack? = null) {
         val reuse = max_idle_connections != 0 && idle_timeout.nanoseconds > 0
-        if (reuse) this.pool = http_pool(max_idle_connections, idle_timeout, protocol, allow_http3_early_data)
-        else if (protocol == http_protocol.automatic) this.pool = null
-        else this.pool = http_pool(0, seconds(30), protocol, allow_http3_early_data)
+        if (reuse) this.pool = http_pool(max_idle_connections, idle_timeout, protocol, allow_http3_early_data, stack)
+        else if (protocol == http_protocol.automatic && stack == null) this.pool = null
+        else this.pool = http_pool(0, seconds(30), protocol, allow_http3_early_data, stack)
         this.options = options
+        this.limits = limits
         this.max_response_bytes = max_response_bytes
         this.timeout = timeout
     }
-    http_client(timeout: duration? = null, max_idle_connections: usize = 8, idle_timeout: duration = seconds(30), protocol: http_protocol = http_protocol.automatic, allow_http3_early_data: bool = false)
-        : this(tls_options.create(), default_http_limit, timeout, max_idle_connections, idle_timeout, protocol, allow_http3_early_data) {}
+    http_client(timeout: duration? = null, max_idle_connections: usize = 8, idle_timeout: duration = seconds(30), protocol: http_protocol = http_protocol.automatic, allow_http3_early_data: bool = false, limits: http_limits = http_limits(), stack: network_stack? = null)
+        : this(tls_options.create(), default_http_limit, timeout, max_idle_connections, idle_timeout, protocol, allow_http3_early_data, limits, stack) {}
 
     /** Probe a new local address for an existing HTTP/3 connection on the
      * calling scheduler. A false result leaves the old route in use. The
@@ -465,8 +495,8 @@ class http_client {
     }
 
     /** This client accepts only HTTPS for request URLs supplied as strings. */
-    nodiscard fun send(request: http_request, trace: bool = false): http_response = this.exchange(client_target(request.url), request, trace)
-    nodiscard fun send_async(request: http_request, trace: bool = false): awaitable<http_response> = this.start(client_target(request.url), request, trace)
+    nodiscard fun send(request: http_request, trace: bool = false): http_response = this.exchange(client_target(request.url, request.limits), request, trace)
+    nodiscard fun send_async(request: http_request, trace: bool = false): awaitable<http_response> = this.start(client_target(request.url, request.limits), request, trace)
 
     friend(http_get_job) private fun exchange(target: http_url, request: http_request, trace: bool = false): http_response =
         http_job(target, request, this.options, this.max_response_bytes, this.pool, trace).run()
@@ -518,30 +548,30 @@ class http_client {
     nodiscard fun post_string_async<T>(target: http_url, body: T, content_type: string_view = "application/json", configure: request_headers.() -> void = empty_headers): awaitable<string> =
         response_text_async(this.post_async(target, body, content_type, configure))
 
-    nodiscard fun get(url: string_view, trace: bool = false): http_response = this.get(client_target(url), trace)
-    nodiscard fun get_async(url: string_view, trace: bool = false): awaitable<http_response> = this.get_async(client_target(url), trace)
-    nodiscard fun get_bytes(url: string_view): byte[] = this.get_bytes(client_target(url))
-    nodiscard fun get_bytes_async(url: string_view): awaitable<byte[]> = this.get_bytes_async(client_target(url))
-    nodiscard fun get_string(url: string_view): string = this.get_string(client_target(url))
-    nodiscard fun get_string_async(url: string_view): awaitable<string> = this.get_string_async(client_target(url))
-    nodiscard fun get_json(url: string_view): json_value = this.get_json(client_target(url))
-    nodiscard fun get_json_async(url: string_view): awaitable<json_value> = this.get_json_async(client_target(url))
-    nodiscard fun get_json<T>(url: string_view): T = this.get_json<T>(client_target(url))
-    nodiscard fun get_json_async<T>(url: string_view): awaitable<T> = this.get_json_async<T>(client_target(url))
-    nodiscard fun post<T>(url: string_view, body: T, content_type: string_view = "application/json"): http_response = this.post(client_target(url), body, content_type)
-    nodiscard fun post_async<T>(url: string_view, body: T, content_type: string_view = "application/json"): awaitable<http_response> = this.post_async(client_target(url), body, content_type)
-    nodiscard fun post_string<T>(url: string_view, body: T, content_type: string_view = "application/json"): string = this.post_string(client_target(url), body, content_type)
-    nodiscard fun post_string_async<T>(url: string_view, body: T, content_type: string_view = "application/json"): awaitable<string> = this.post_string_async(client_target(url), body, content_type)
+    nodiscard fun get(url: string_view, trace: bool = false): http_response = this.get(client_target(url, this.limits), trace)
+    nodiscard fun get_async(url: string_view, trace: bool = false): awaitable<http_response> = this.get_async(client_target(url, this.limits), trace)
+    nodiscard fun get_bytes(url: string_view): byte[] = this.get_bytes(client_target(url, this.limits))
+    nodiscard fun get_bytes_async(url: string_view): awaitable<byte[]> = this.get_bytes_async(client_target(url, this.limits))
+    nodiscard fun get_string(url: string_view): string = this.get_string(client_target(url, this.limits))
+    nodiscard fun get_string_async(url: string_view): awaitable<string> = this.get_string_async(client_target(url, this.limits))
+    nodiscard fun get_json(url: string_view): json_value = this.get_json(client_target(url, this.limits))
+    nodiscard fun get_json_async(url: string_view): awaitable<json_value> = this.get_json_async(client_target(url, this.limits))
+    nodiscard fun get_json<T>(url: string_view): T = this.get_json<T>(client_target(url, this.limits))
+    nodiscard fun get_json_async<T>(url: string_view): awaitable<T> = this.get_json_async<T>(client_target(url, this.limits))
+    nodiscard fun post<T>(url: string_view, body: T, content_type: string_view = "application/json"): http_response = this.post(client_target(url, this.limits), body, content_type)
+    nodiscard fun post_async<T>(url: string_view, body: T, content_type: string_view = "application/json"): awaitable<http_response> = this.post_async(client_target(url, this.limits), body, content_type)
+    nodiscard fun post_string<T>(url: string_view, body: T, content_type: string_view = "application/json"): string = this.post_string(client_target(url, this.limits), body, content_type)
+    nodiscard fun post_string_async<T>(url: string_view, body: T, content_type: string_view = "application/json"): awaitable<string> = this.post_string_async(client_target(url, this.limits), body, content_type)
 }
 
-private fun client_target(input: string_view): http_url {
-    val target = http_url.parse(input)
+private fun client_target(input: string_view, limits: http_limits = http_limits()): http_url {
+    val target = http_url.parse(input, limits)
     if (!target.secure) throw network_error.invalid_url
     return target
 }
 
-private fun secure_target(input: string_view): http_url = http_url.parse_input(input, true)
-private fun plain_target(input: string_view): http_url = http_url.parse_input(input, false)
+private fun secure_target(input: string_view, limits: http_limits = http_limits()): http_url = http_url.parse_input(input, true, limits)
+private fun plain_target(input: string_view, limits: http_limits = http_limits()): http_url = http_url.parse_input(input, false, limits)
 
 /** Apply request configuration on the caller before starting any network work. */
 class request_headers(private val request: http_request) {
@@ -581,10 +611,10 @@ private fun prepare_post<T>(target: http_url, body: T, content_type: string_view
 
 /** Send an absolute HTTP or HTTPS request with the default policy for its scheme. */
 nodiscard fun send(request: http_request, trace: bool = false): http_response =
-    http_job(http_url.parse(request.url), request, null, default_http_limit, null, trace).run()
+    http_job(http_url.parse(request.url, request.limits), request, null, default_http_limit, null, trace).run()
 /** Snapshot the headers and body before returning control to the caller. */
 nodiscard fun send_async(request: http_request, trace: bool = false): awaitable<http_response> =
-    http_job(http_url.parse(request.url), request, null, default_http_limit, null, trace).start()
+    http_job(http_url.parse(request.url, request.limits), request, null, default_http_limit, null, trace).start()
 
 class https : http_url {
     /** Use the same request handlers as HTTP with a separate TLS handshake for every peer. */
@@ -593,54 +623,65 @@ class https : http_url {
     static fun listen(address: ip_address, port: int, identity: tls_server, max_connections: usize = 128): http_server =
         listen_https(address, port, identity, max_connections)
 
-    https(host: string_view, port: int = 443) : super(true, url_host(host), port, url_authority(string(host), port, 443), "/") {}
+    https(host: string_view, port: int = 443, limits: http_limits = http_limits()) : super(true, url_host(host), port, url_authority(string(host), port, 443), "/", limits) {}
     https(host: string_view, port: int = 443, build: url_builder.() -> void) : super(true, url_host(host), port, url_authority(string(host), port, 443), make_target(build)) {}
-    https(address: ip_address, port: int = 443) : super(true, address.to_string(), port, address_authority(address, port, 443), "/") {}
+    https(host: string_view, port: int = 443, limits: http_limits, build: url_builder.() -> void) : super(true, url_host(host), port, url_authority(string(host), port, 443), make_target(limits, build), limits) {}
+    https(address: ip_address, port: int = 443, limits: http_limits = http_limits()) : super(true, address.to_string(), port, address_authority(address, port, 443), "/", limits) {}
     https(address: ip_address, port: int = 443, build: url_builder.() -> void) : super(true, address.to_string(), port, address_authority(address, port, 443), make_target(build)) {}
+    https(address: ip_address, port: int = 443, limits: http_limits, build: url_builder.() -> void) : super(true, address.to_string(), port, address_authority(address, port, 443), make_target(limits, build), limits) {}
 
     static fun download(url: string_view, destination: string_view, limit: usize = usize.max_value, configure: request_headers.() -> void = empty_headers) {
         secure_target(url).download(destination, limit, configure)
     }
+    static fun download(url: string_view, destination: string_view, limit: usize = usize.max_value, limits: http_limits, configure: request_headers.() -> void = empty_headers) {
+        secure_target(url, limits).download(destination, limit, configure)
+    }
     static fun download_async(url: string_view, destination: string_view, limit: usize = usize.max_value, configure: request_headers.() -> void = empty_headers): awaitable<void> =
         secure_target(url).download_async(destination, limit, configure)
+    static fun download_async(url: string_view, destination: string_view, limit: usize = usize.max_value, limits: http_limits, configure: request_headers.() -> void = empty_headers): awaitable<void> =
+        secure_target(url, limits).download_async(destination, limit, configure)
     nodiscard static fun upload(url: string_view, source: string_view, content_type: string_view = "application/octet-stream", configure: request_headers.() -> void = empty_headers): http_response =
         secure_target(url).upload(source, content_type, configure)
+    nodiscard static fun upload(url: string_view, source: string_view, content_type: string_view = "application/octet-stream", limits: http_limits, configure: request_headers.() -> void = empty_headers): http_response =
+        secure_target(url, limits).upload(source, content_type, configure)
     nodiscard static fun upload_async(url: string_view, source: string_view, content_type: string_view = "application/octet-stream", configure: request_headers.() -> void = empty_headers): awaitable<http_response> =
         secure_target(url).upload_async(source, content_type, configure)
+    nodiscard static fun upload_async(url: string_view, source: string_view, content_type: string_view = "application/octet-stream", limits: http_limits, configure: request_headers.() -> void = empty_headers): awaitable<http_response> =
+        secure_target(url, limits).upload_async(source, content_type, configure)
 
     nodiscard static fun send(request: http_request, max_response_bytes: usize = default_http_limit, trace: bool = false): http_response =
-        http_job(secure_target(request.url), request, null, max_response_bytes, null, trace).run()
+        http_job(secure_target(request.url, request.limits), request, null, max_response_bytes, null, trace).run()
     nodiscard static fun send_async(request: http_request, max_response_bytes: usize = default_http_limit, trace: bool = false): awaitable<http_response> =
-        http_job(secure_target(request.url), request, null, max_response_bytes, null, trace).start()
+        http_job(secure_target(request.url, request.limits), request, null, max_response_bytes, null, trace).start()
 
-    nodiscard static fun get(url: string_view, trace: bool = false): http_response =
-        secure_target(url).get(trace)
-    nodiscard static fun get_async(url: string_view, trace: bool = false): awaitable<http_response> =
-        secure_target(url).get_async(trace)
-    nodiscard static fun get_string(url: string_view): string =
-        secure_target(url).get_string()
-    nodiscard static fun get_string_async(url: string_view): awaitable<string> =
-        secure_target(url).get_string_async()
-    nodiscard static fun get_bytes(url: string_view): byte[] =
-        secure_target(url).get_bytes()
-    nodiscard static fun get_bytes_async(url: string_view): awaitable<byte[]> =
-        secure_target(url).get_bytes_async()
-    nodiscard static fun get_json(url: string_view): json_value =
-        secure_target(url).get_json()
-    nodiscard static fun get_json_async(url: string_view): awaitable<json_value> =
-        secure_target(url).get_json_async()
-    nodiscard static fun get_json<T>(url: string_view): T =
-        secure_target(url).get_json<T>()
-    nodiscard static fun get_json_async<T>(url: string_view): awaitable<T> =
-        secure_target(url).get_json_async<T>()
-    nodiscard static fun post<T>(url: string_view, body: T, content_type: string_view = "application/json"): http_response =
-        secure_target(url).post(body, content_type)
-    nodiscard static fun post_async<T>(url: string_view, body: T, content_type: string_view = "application/json"): awaitable<http_response> =
-        secure_target(url).post_async(body, content_type)
-    nodiscard static fun post_string<T>(url: string_view, body: T, content_type: string_view = "application/json"): string =
-        secure_target(url).post_string(body, content_type)
-    nodiscard static fun post_string_async<T>(url: string_view, body: T, content_type: string_view = "application/json"): awaitable<string> =
-        secure_target(url).post_string_async(body, content_type)
+    nodiscard static fun get(url: string_view, trace: bool = false, limits: http_limits = http_limits()): http_response =
+        secure_target(url, limits).get(trace)
+    nodiscard static fun get_async(url: string_view, trace: bool = false, limits: http_limits = http_limits()): awaitable<http_response> =
+        secure_target(url, limits).get_async(trace)
+    nodiscard static fun get_string(url: string_view, limits: http_limits = http_limits()): string =
+        secure_target(url, limits).get_string()
+    nodiscard static fun get_string_async(url: string_view, limits: http_limits = http_limits()): awaitable<string> =
+        secure_target(url, limits).get_string_async()
+    nodiscard static fun get_bytes(url: string_view, limits: http_limits = http_limits()): byte[] =
+        secure_target(url, limits).get_bytes()
+    nodiscard static fun get_bytes_async(url: string_view, limits: http_limits = http_limits()): awaitable<byte[]> =
+        secure_target(url, limits).get_bytes_async()
+    nodiscard static fun get_json(url: string_view, limits: http_limits = http_limits()): json_value =
+        secure_target(url, limits).get_json()
+    nodiscard static fun get_json_async(url: string_view, limits: http_limits = http_limits()): awaitable<json_value> =
+        secure_target(url, limits).get_json_async()
+    nodiscard static fun get_json<T>(url: string_view, limits: http_limits = http_limits()): T =
+        secure_target(url, limits).get_json<T>()
+    nodiscard static fun get_json_async<T>(url: string_view, limits: http_limits = http_limits()): awaitable<T> =
+        secure_target(url, limits).get_json_async<T>()
+    nodiscard static fun post<T>(url: string_view, body: T, content_type: string_view = "application/json", limits: http_limits = http_limits()): http_response =
+        secure_target(url, limits).post(body, content_type)
+    nodiscard static fun post_async<T>(url: string_view, body: T, content_type: string_view = "application/json", limits: http_limits = http_limits()): awaitable<http_response> =
+        secure_target(url, limits).post_async(body, content_type)
+    nodiscard static fun post_string<T>(url: string_view, body: T, content_type: string_view = "application/json", limits: http_limits = http_limits()): string =
+        secure_target(url, limits).post_string(body, content_type)
+    nodiscard static fun post_string_async<T>(url: string_view, body: T, content_type: string_view = "application/json", limits: http_limits = http_limits()): awaitable<string> =
+        secure_target(url, limits).post_string_async(body, content_type)
 }
 
 class http : http_url {
@@ -649,54 +690,65 @@ class http : http_url {
     static fun listen(address: ip_address, port: int, max_connections: usize = 128): http_server =
         listen_http(address, port, max_connections)
 
-    http(host: string_view, port: int = 80) : super(false, url_host(host), port, url_authority(string(host), port, 80), "/") {}
+    http(host: string_view, port: int = 80, limits: http_limits = http_limits()) : super(false, url_host(host), port, url_authority(string(host), port, 80), "/", limits) {}
     http(host: string_view, port: int = 80, build: url_builder.() -> void) : super(false, url_host(host), port, url_authority(string(host), port, 80), make_target(build)) {}
-    http(address: ip_address, port: int = 80) : super(false, address.to_string(), port, address_authority(address, port, 80), "/") {}
+    http(host: string_view, port: int = 80, limits: http_limits, build: url_builder.() -> void) : super(false, url_host(host), port, url_authority(string(host), port, 80), make_target(limits, build), limits) {}
+    http(address: ip_address, port: int = 80, limits: http_limits = http_limits()) : super(false, address.to_string(), port, address_authority(address, port, 80), "/", limits) {}
     http(address: ip_address, port: int = 80, build: url_builder.() -> void) : super(false, address.to_string(), port, address_authority(address, port, 80), make_target(build)) {}
+    http(address: ip_address, port: int = 80, limits: http_limits, build: url_builder.() -> void) : super(false, address.to_string(), port, address_authority(address, port, 80), make_target(limits, build), limits) {}
 
     static fun download(url: string_view, destination: string_view, limit: usize = usize.max_value, configure: request_headers.() -> void = empty_headers) {
         plain_target(url).download(destination, limit, configure)
     }
+    static fun download(url: string_view, destination: string_view, limit: usize = usize.max_value, limits: http_limits, configure: request_headers.() -> void = empty_headers) {
+        plain_target(url, limits).download(destination, limit, configure)
+    }
     static fun download_async(url: string_view, destination: string_view, limit: usize = usize.max_value, configure: request_headers.() -> void = empty_headers): awaitable<void> =
         plain_target(url).download_async(destination, limit, configure)
+    static fun download_async(url: string_view, destination: string_view, limit: usize = usize.max_value, limits: http_limits, configure: request_headers.() -> void = empty_headers): awaitable<void> =
+        plain_target(url, limits).download_async(destination, limit, configure)
     nodiscard static fun upload(url: string_view, source: string_view, content_type: string_view = "application/octet-stream", configure: request_headers.() -> void = empty_headers): http_response =
         plain_target(url).upload(source, content_type, configure)
+    nodiscard static fun upload(url: string_view, source: string_view, content_type: string_view = "application/octet-stream", limits: http_limits, configure: request_headers.() -> void = empty_headers): http_response =
+        plain_target(url, limits).upload(source, content_type, configure)
     nodiscard static fun upload_async(url: string_view, source: string_view, content_type: string_view = "application/octet-stream", configure: request_headers.() -> void = empty_headers): awaitable<http_response> =
         plain_target(url).upload_async(source, content_type, configure)
+    nodiscard static fun upload_async(url: string_view, source: string_view, content_type: string_view = "application/octet-stream", limits: http_limits, configure: request_headers.() -> void = empty_headers): awaitable<http_response> =
+        plain_target(url, limits).upload_async(source, content_type, configure)
 
     nodiscard static fun send(request: http_request, max_response_bytes: usize = default_http_limit, trace: bool = false): http_response =
-        http_job(plain_target(request.url), request, null, max_response_bytes, null, trace).run()
+        http_job(plain_target(request.url, request.limits), request, null, max_response_bytes, null, trace).run()
     nodiscard static fun send_async(request: http_request, max_response_bytes: usize = default_http_limit, trace: bool = false): awaitable<http_response> =
-        http_job(plain_target(request.url), request, null, max_response_bytes, null, trace).start()
+        http_job(plain_target(request.url, request.limits), request, null, max_response_bytes, null, trace).start()
 
-    nodiscard static fun get(url: string_view, trace: bool = false): http_response =
-        plain_target(url).get(trace)
-    nodiscard static fun get_async(url: string_view, trace: bool = false): awaitable<http_response> =
-        plain_target(url).get_async(trace)
-    nodiscard static fun get_string(url: string_view): string =
-        plain_target(url).get_string()
-    nodiscard static fun get_string_async(url: string_view): awaitable<string> =
-        plain_target(url).get_string_async()
-    nodiscard static fun get_bytes(url: string_view): byte[] =
-        plain_target(url).get_bytes()
-    nodiscard static fun get_bytes_async(url: string_view): awaitable<byte[]> =
-        plain_target(url).get_bytes_async()
-    nodiscard static fun get_json(url: string_view): json_value =
-        plain_target(url).get_json()
-    nodiscard static fun get_json_async(url: string_view): awaitable<json_value> =
-        plain_target(url).get_json_async()
-    nodiscard static fun get_json<T>(url: string_view): T =
-        plain_target(url).get_json<T>()
-    nodiscard static fun get_json_async<T>(url: string_view): awaitable<T> =
-        plain_target(url).get_json_async<T>()
-    nodiscard static fun post<T>(url: string_view, body: T, content_type: string_view = "application/json"): http_response =
-        plain_target(url).post(body, content_type)
-    nodiscard static fun post_async<T>(url: string_view, body: T, content_type: string_view = "application/json"): awaitable<http_response> =
-        plain_target(url).post_async(body, content_type)
-    nodiscard static fun post_string<T>(url: string_view, body: T, content_type: string_view = "application/json"): string =
-        plain_target(url).post_string(body, content_type)
-    nodiscard static fun post_string_async<T>(url: string_view, body: T, content_type: string_view = "application/json"): awaitable<string> =
-        plain_target(url).post_string_async(body, content_type)
+    nodiscard static fun get(url: string_view, trace: bool = false, limits: http_limits = http_limits()): http_response =
+        plain_target(url, limits).get(trace)
+    nodiscard static fun get_async(url: string_view, trace: bool = false, limits: http_limits = http_limits()): awaitable<http_response> =
+        plain_target(url, limits).get_async(trace)
+    nodiscard static fun get_string(url: string_view, limits: http_limits = http_limits()): string =
+        plain_target(url, limits).get_string()
+    nodiscard static fun get_string_async(url: string_view, limits: http_limits = http_limits()): awaitable<string> =
+        plain_target(url, limits).get_string_async()
+    nodiscard static fun get_bytes(url: string_view, limits: http_limits = http_limits()): byte[] =
+        plain_target(url, limits).get_bytes()
+    nodiscard static fun get_bytes_async(url: string_view, limits: http_limits = http_limits()): awaitable<byte[]> =
+        plain_target(url, limits).get_bytes_async()
+    nodiscard static fun get_json(url: string_view, limits: http_limits = http_limits()): json_value =
+        plain_target(url, limits).get_json()
+    nodiscard static fun get_json_async(url: string_view, limits: http_limits = http_limits()): awaitable<json_value> =
+        plain_target(url, limits).get_json_async()
+    nodiscard static fun get_json<T>(url: string_view, limits: http_limits = http_limits()): T =
+        plain_target(url, limits).get_json<T>()
+    nodiscard static fun get_json_async<T>(url: string_view, limits: http_limits = http_limits()): awaitable<T> =
+        plain_target(url, limits).get_json_async<T>()
+    nodiscard static fun post<T>(url: string_view, body: T, content_type: string_view = "application/json", limits: http_limits = http_limits()): http_response =
+        plain_target(url, limits).post(body, content_type)
+    nodiscard static fun post_async<T>(url: string_view, body: T, content_type: string_view = "application/json", limits: http_limits = http_limits()): awaitable<http_response> =
+        plain_target(url, limits).post_async(body, content_type)
+    nodiscard static fun post_string<T>(url: string_view, body: T, content_type: string_view = "application/json", limits: http_limits = http_limits()): string =
+        plain_target(url, limits).post_string(body, content_type)
+    nodiscard static fun post_string_async<T>(url: string_view, body: T, content_type: string_view = "application/json", limits: http_limits = http_limits()): awaitable<string> =
+        plain_target(url, limits).post_string_async(body, content_type)
 }
 
 private fun response_bytes(response: http_response): byte[] {
@@ -710,6 +762,40 @@ private async fun response_text_async(pending: awaitable<http_response>): awaita
 private async fun response_bytes_async(pending: awaitable<http_response>): awaitable<byte[]> = response_bytes(await pending)
 private async fun response_json_async<T>(pending: awaitable<http_response>): awaitable<T> = response_json<T>(await pending)
 
+/** Scheme-specific shortcuts. Use http_client(stack: ...) for a reusable pool
+ * and custom trust roots. A virtual server listens only on the attached link. */
+val network_stack.http: stack_http = stack_http(this, false)
+val network_stack.https: stack_http = stack_http(this, true)
+class stack_http(private val stack: network_stack, private val secure: bool) {
+    private fun target(url: string_view, limits: http_limits): http_url = this.secure ? secure_target(url, limits) : plain_target(url, limits)
+    private fun job(target: http_url, request: http_request, trace: bool): http_job {
+        val pool = this.stack.is_system ? null : http_pool(0, seconds(30), stack: this.stack)
+        return http_job(target, request, null, default_http_limit, pool, trace)
+    }
+    nodiscard fun get(url: string_view, trace: bool = false, limits: http_limits = http_limits()): http_response {
+        val target = this.target(url, limits)
+        return this.job(target, prepare_get(target, empty_headers), trace).run()
+    }
+    nodiscard fun get_async(url: string_view, trace: bool = false, limits: http_limits = http_limits()): awaitable<http_response> {
+        val target = this.target(url, limits)
+        return this.job(target, prepare_get(target, empty_headers), trace).start()
+    }
+    nodiscard fun post<T>(url: string_view, body: T, content_type: string_view = "application/json", limits: http_limits = http_limits()): http_response {
+        val target = this.target(url, limits)
+        return this.job(target, prepare_post(target, body, content_type, empty_headers), false).run()
+    }
+    nodiscard fun post_async<T>(url: string_view, body: T, content_type: string_view = "application/json", limits: http_limits = http_limits()): awaitable<http_response> {
+        val target = this.target(url, limits)
+        return this.job(target, prepare_post(target, body, content_type, empty_headers), false).start()
+    }
+    fun listen(port: int, identity: tls_server? = null, max_connections: usize = 128): http_server = this.listen(this.stack.address, port, identity, max_connections)
+    fun listen(address: ip_address, port: int, identity: tls_server? = null, max_connections: usize = 128): http_server {
+        if (this.secure != (identity != null)) throw network_error.protocol_error
+        if (identity != null) return listen_https(address, port, identity!!, max_connections, this.stack)
+        return http_server(this.stack.tcp.listen(address, port), identity, max_connections)
+    }
+}
+
 /** Compatibility for callers that constructed a GET job explicitly. */
 class http_get_job(val client: http_client, val target: http_url, val request: http_request) {
     fun run(): http_response = this.client.exchange(this.target, this.request)
@@ -720,7 +806,7 @@ class http_job(val target: http_url, val request: http_request, val options: tls
     fun start(): awaitable<http_response> {
         // A caller can edit a reusable request or a shared byte buffer immediately after submission.
         val source = this.request
-        val snapshot = http_request(source.method, source.url, source.headers, source.content_type, copy_of(source.body.bytes))
+        val snapshot = http_request(source.method, source.url, source.headers, source.content_type, copy_of(source.body.bytes), source.limits)
         return exchange_async(this.target, snapshot, this.options, this.max_response_bytes, this.pool, this.trace_enabled ? http_trace_record() : null)
     }
 
@@ -763,3 +849,4 @@ private async fun exchange_async(target: http_url, request: http_request, option
     if (trace != null) return trace.finish(response, http_protocol.http1)
     return response
 }
+#endif

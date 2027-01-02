@@ -1,0 +1,117 @@
+#if target.desktop
+namespace std.network.stack.detail
+
+import std.collections
+
+// RFC 8985. Schedule probes and reordering by monotonic transmission
+// time. Equal timestamps are ordered by the ending sequence number.
+class tcp_rack {
+    mut var losses: uint64 = 0
+    mut var probes: uint64 = 0
+    private mut var latest: int64 = 0
+    private mut var latest_end: uint64 = 0
+    private mut var highest: uint64 = 0
+    private mut var minimum: int64 = 0
+    private mut var rtt: int64 = 0
+    private mut var reordered = false
+    private mut var multiplier: int64 = 1
+    private mut var grow_after: uint64 = 0
+    private mut var persist = 0
+    private mut var fresh = false
+    private mut var probe_end: uint64 = 0
+    mut var check_at: int64 = 0
+    mut var probe_at: int64 = 0
+
+    fun reset_probe() {
+        this.probe_at = 0
+        this.probe_end = 0
+    }
+    fun timeout() {
+        this.reset_probe()
+        this.check_at = 0
+        this.latest = 0
+        this.latest_end = 0
+        this.fresh = false
+    }
+    fun enter_recovery() {
+        this.reset_probe()
+        if (this.persist > 0) this.persist -= 1
+        else this.multiplier = 1
+    }
+    fun arm(now: int64, timer: retransmit_timer, count: usize) {
+        this.probe_at = 0
+        if (count == 0 || this.check_at != 0 || this.probe_end != 0 || !this.fresh || timer.smoothed == 0) return
+        val delay = 2 * timer.smoothed + (count == 1 ? 200000000 as int64 : 0 as int64)
+        // At equality the RTO is already due. Never defer the RTO.
+        if (now + delay < timer.deadline) this.probe_at = now + delay
+    }
+    fun probe(end: uint64) {
+        this.probe_at = 0
+        this.probe_end = end
+        this.probes += 1
+        this.fresh = false
+    }
+    fun probe_ack(ack: uint64, duplicate: bool, dsack: uint64?): bool {
+        if (this.probe_end == 0 || ack < this.probe_end) return false
+        if (dsack == this.probe_end || duplicate) {
+            this.probe_end = 0
+            return false
+        }
+        if (ack == this.probe_end) return false
+        this.probe_end = 0
+        return true
+    }
+    private fun record(part: outstanding, now: int64) {
+        val elapsed = now > part.transmitted ? now - part.transmitted : 1 as int64
+        if (part.repeated && elapsed < this.minimum) return
+        if (!part.repeated) {
+            if (part.end < this.highest) this.reordered = true
+            this.fresh = true
+        }
+        if (part.end > this.highest) this.highest = part.end
+        if (this.minimum == 0 || elapsed < this.minimum) this.minimum = elapsed
+        if (part.transmitted > this.latest || (part.transmitted == this.latest && part.end > this.latest_end)) {
+            this.latest = part.transmitted
+            this.latest_end = part.end
+            this.rtt = elapsed
+        }
+    }
+    fun delivered(pending: deque<outstanding>, score: tcp_scoreboard, position: uint64, next: uint64, duplicate: bool, now: int64) {
+        if (duplicate && position >= this.grow_after) {
+            this.reordered = true
+            this.grow_after = next
+            this.persist = 16
+            if (this.multiplier < 1024) this.multiplier += 1
+        }
+        for (part in pending) {
+            if (part.start >= position && part.start >= score.highest) break
+            if (part.sacked) continue
+            if (part.end > position && score.delivered.gap(part.start, part.end) != null) continue
+            part.sacked = true
+            this.record(part, now)
+        }
+    }
+    fun detect(pending: deque<outstanding>, now: int64, smoothed: int64, threshold: bool): bool {
+        this.check_at = 0
+        if (this.latest == 0) return false
+        var wait: int64 = 0
+        if (this.reordered || !threshold) {
+            wait = this.minimum / 4 * this.multiplier
+            if (smoothed != 0 && wait > smoothed) wait = smoothed
+        }
+        var lost = false
+        for (part in pending) {
+            if (part.sacked || part.lost) continue
+            if (part.transmitted > this.latest || (part.transmitted == this.latest && part.end >= this.latest_end)) continue
+            val due = part.transmitted + this.rtt + wait
+            if (now >= due) {
+                part.lost = true
+                this.losses += 1
+                lost = true
+            } else if (due > this.check_at) this.check_at = due
+        }
+        if (this.check_at != 0) this.probe_at = 0
+        return lost
+    }
+}
+#endif

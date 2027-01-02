@@ -1,0 +1,167 @@
+#if target.desktop
+namespace std.network.stack.detail
+
+import std.network
+import std.collections
+import std.memory
+import std.memory.buffer
+import std.cryptography
+import std.cryptography.primitives.random
+
+private val variable_bit: byte = 0x80
+private val variable_spec_start: byte = 0xA0
+private val spec_mask: byte = 0x7F
+private val tcpcrypt_spec: byte = 0x23
+private val tcpcrypt_variable_spec: byte = 0xA3
+
+// Only the next secret in a chain is kept. Lookup and removal are one
+// operation under the link lock, including on an abandoned active open.
+class crypt_chain { mut var cacheable = true }
+class crypt_ticket(val service: tcp_service, val role_b: bool, val cipher: tcp_cipher, val secret: secret_bytes, val chain: crypt_chain = crypt_chain()) {
+    fun identifier(sending: bool): byte[] {
+        val both = crypt_expand(this.secret, 6, 18)
+        val index: usize = this.role_b == sending ? 9 : 0
+        return copy_of(both.bytes.subspan(index, 9))
+    }
+}
+
+class crypt_cache(val capacity: usize) {
+    private val tickets = vector<crypt_ticket>()
+    fun take(service: tcp_service, role_b: bool, expected: byte[]? = null): crypt_ticket? {
+        for (var i: usize = 0; i < this.tickets.size(); i += 1) {
+            val ticket = this.tickets[i]
+            if (ticket.role_b != role_b || !ticket.service.matches(service)) continue
+            if (expected != null && !ticket.identifier(false).fixed_time_equals(expected!!)) continue
+            return this.tickets.remove_at(i)
+        }
+        return null
+    }
+    fun forget(chain: crypt_chain) {
+        chain.cacheable = false
+        for (var i: usize = 0; i < this.tickets.size(); i += 1) {
+            if (this.tickets[i].chain == chain) {
+                discard this.tickets.remove_at(i)
+                return
+            }
+        }
+    }
+    fun save(ticket: crypt_ticket) {
+        if (this.capacity == 0 || !ticket.chain.cacheable) return
+        discard this.take(ticket.service, ticket.role_b)
+        if (this.tickets.size() >= this.capacity) discard this.tickets.remove_at(0)
+        this.tickets.push_back(ticket)
+    }
+}
+
+// Walk the complete option even after finding Curve25519. A malformed
+// length anywhere invalidates the entire SYN offer (RFC 8547 section 4.4).
+class eno_offer(val role_b: bool, val aware: bool, val variable: bool, val data: byte[]) {
+    static fun decode(value: byte[]): eno_offer? {
+        var global_bits: byte? = null
+        var variable = false
+        var body: byte[]? = null
+        var i: usize = 0
+        while (i < value.size()) {
+            var code = value.bytes[i]
+            i += 1
+            if (code < 32) {
+                if (global_bits == null) global_bits = code
+                continue
+            }
+            var size: usize = 0
+            if (code >= variable_bit && code < variable_spec_start) {
+                if (i == value.size()) return null
+                size = (code & 31) as usize + 1
+                code = value.bytes[i]
+                i += 1
+                if (code < variable_spec_start || size > value.size() - i) return null
+            } else if (code >= 160) size = value.size() - i
+            if ((code & spec_mask) == tcpcrypt_spec) {
+                if (body != null) return null
+                variable = code >= variable_bit
+                body = copy_of(value.bytes.subspan(i, size))
+            }
+            i += size
+        }
+        val flags = global_bits ?: 0 as byte
+        if (body == null) return null
+        return eno_offer((flags & 1) != 0, (flags & 2) != 0, variable, body!!)
+    }
+}
+
+// ENO runs once per stream. Reuse the exact SYN bytes for retransmission
+// and simultaneous open. Never infer the transcript from parsed fields.
+class tcp_eno(val policy: tcp_encryption, val cache: crypt_cache, val service: tcp_service, val passive: bool, fresh: bool = false) {
+    val resume = this.policy.resume && !fresh
+    val role_b = this.passive || this.policy.passive_role
+    mut var local = byte[](0)
+    private mut var other: byte[]? = null
+    mut var peer_aware = false
+    mut var need_option = true
+    mut var ticket: crypt_ticket? = null
+    mut var nonce = byte[](0)
+    private mut var local_nonce = byte[](0)
+
+    private fun encode() {
+        val aware = this.policy.application_aware
+        val index: usize = this.role_b || aware ? 1 : 0
+        val size: usize = this.ticket == null ? 0 : 9 as usize + this.policy.nonce_bytes as usize
+        this.local = byte[](index + 1 + size)
+        if (index != 0) this.local.writable[0] = (this.role_b ? 1 as byte : 0 as byte) | (aware ? 2 as byte : 0 as byte)
+        this.local.writable[index] = this.ticket == null ? tcpcrypt_spec as byte : tcpcrypt_variable_spec as byte
+        if (val previous = this.ticket) {
+            this.local_nonce = byte[](this.policy.nonce_bytes as usize)
+            if (this.local_nonce.size() != 0 && !secure_random(this.local_nonce.writable)) throw network_error.handshake_failed
+            this.local.put(index + 1, previous.identifier(true).bytes)
+            this.local.put(index + 10, this.local_nonce.bytes)
+        }
+    }
+    private fun can_resume(room: usize): bool {
+        val global_size: usize = this.role_b || this.policy.application_aware ? 1 : 0
+        return this.resume && room >= global_size + 12 + this.policy.nonce_bytes as usize
+    }
+    fun initiate(room: usize) {
+        if (!this.role_b && this.can_resume(room)) this.ticket = this.cache.take(this.service, false)
+        this.encode()
+    }
+    fun negotiate(remote: byte[]?, room: usize): bool {
+        val wire = remote ?: return false
+        if (this.other != null) return this.other!!.fixed_time_equals(wire)
+        val offer = eno_offer.decode(wire) ?: return false
+        if (offer.role_b == this.role_b || (this.policy.require_application_aware && !offer.aware)) return false
+        this.peer_aware = offer.aware
+        val resumable = offer.variable && offer.data.size() >= 9 && offer.data.size() <= 17
+        if (this.passive) {
+            if (resumable && this.can_resume(room)) this.ticket = this.cache.take(this.service, true, copy_of(offer.data.bytes.subspan(0, 9)))
+            this.encode()
+        } else if (!this.role_b) {
+            if (offer.variable) {
+                if (!resumable || this.ticket == null || !this.ticket!!.identifier(false).fixed_time_equals(copy_of(offer.data.bytes.subspan(0, 9)))) return false
+            } else this.ticket = null
+        }
+        if (this.local.size() + 2 > room) return false
+        if (this.ticket != null) {
+            val received = copy_of(offer.data.bytes.subspan(9, offer.data.size() - 9))
+            val a = this.role_b ? received : this.local_nonce
+            val b = this.role_b ? this.local_nonce : received
+            this.nonce = byte[](a.size() + b.size())
+            this.nonce.put(0, a.bytes)
+            this.nonce.put(a.size(), b.bytes)
+        }
+        this.other = wire
+        return true
+    }
+    fun transcript(): byte[] {
+        val a = this.role_b ? this.other!! : this.local
+        val b = this.role_b ? this.local : this.other!!
+        val bytes = byte[](a.size() + b.size() + 4)
+        bytes.writable[0] = 69
+        bytes.writable[1] = (2 + a.size()) as byte
+        bytes.put(2, a.bytes)
+        bytes.writable[2 + a.size()] = 69
+        bytes.writable[3 + a.size()] = (2 + b.size()) as byte
+        bytes.put(4 + a.size(), b.bytes)
+        return bytes
+    }
+}
+#endif

@@ -1,0 +1,1564 @@
+#if target.desktop
+namespace std.network.stack.detail
+
+import std.network
+import std.network.raw
+import std.network.wire
+import std.network.tcp
+import std.collections
+import std.memory
+import std.memory.buffer
+import std.detail.os.time.clock
+
+private val urg_flag: uint16 = 0x20
+private val ece_flag: uint16 = 0x40
+private val cwr_flag: uint16 = 0x80
+private val mp_checksum_required: byte = 0x80
+
+// A node owns the output queue. Only encoded segments and addressing values
+// cross the boundary between TCP and IP.
+class tcp_output(val source: ip_address, val destination: ip_address, val bytes: byte[], val traffic: byte = 0, val hops: byte = 64, val quick: qs_option? = null)
+
+private fun encode_output(local: ip_endpoint, remote: ip_endpoint, seq: uint64, ack: uint64, flags: uint16, window: uint16, data: byte[], options: byte[] = byte[](0), traffic: byte = 0, hops: byte = 64, urgent: uint16 = 0): tcp_output {
+    val segment = tcp_segment(local.port as uint16, remote.port as uint16, seq as uint32, ack as uint32, flags, window, data, options, urgent)
+    return tcp_output(local.address, remote.address, segment.encode(local.address, remote.address), traffic, hops)
+}
+
+// Never reply to a reset with another reset. An ACK supplies the reset
+// sequence. Otherwise acknowledge the full segment, including SYN and FIN.
+private fun reset_reply(local: ip_endpoint, remote: ip_endpoint, segment: tcp_segment): tcp_output {
+    if ((segment.flags & 16) != 0) return encode_output(local, remote, segment.acknowledgement as uint64, 0, 4, 0, byte[](0))
+    val expected = segment.sequence as uint64 + tcp_length(segment) as uint64
+    return encode_output(local, remote, 0, expected, 20, 0, byte[](0))
+}
+
+class outstanding(mut var start: uint64, mut var data: byte[], val sent: int64) {
+    mut var mapping: mp_mapping? = null
+    mut var transmitted = this.sent
+    mut var sacked = false
+    mut var lost = false
+    mut var repeated = false
+    mut var timed_out = false
+    val end: uint64 get() = this.start + this.data.size() as uint64
+}
+
+class received_range(val start: uint64, val bytes: byte[]) {
+    val end: uint64 get() = this.start + this.bytes.size() as uint64
+
+    // Disjoint ranges bound storage by the receive window even if subflows
+    // retransmit with different segment boundaries. First arrival wins.
+    fun queue(ranges: mut vector<received_range>, limit: usize): bool {
+        var i: usize = 0
+        while (i < ranges.size() && ranges[i].end <= this.start) i += 1
+        if (i == ranges.size() || ranges[i].start >= this.end) {
+            if (ranges.size() >= limit) return false
+            ranges.insert(i, this)
+            return true
+        }
+        if (ranges[i].start <= this.start && ranges[i].end >= this.end) return true
+        val left = ranges[i].start < this.start ? ranges[i].start : this.start
+        var j = i + 1
+        while (j < ranges.size() && ranges[j].start < this.end) j += 1
+        val right = ranges[j - 1].end > this.end ? ranges[j - 1].end : this.end
+        val merged = byte[]((right - left) as usize)
+        merged.put((this.start - left) as usize, this.bytes.bytes)
+        while (j > i) {
+            j -= 1
+            val previous = ranges.remove_at(j)
+            merged.put((previous.start - left) as usize, previous.bytes.bytes)
+        }
+        ranges.insert(i, received_range(left, merged))
+        return true
+    }
+}
+
+// The backlog retains local children until accept transfers their ownership.
+// No child references the listener or a remote connection.
+class tcp_backlog(val cookies: tcp_cookie_issuer? = null, val fresh: bool = false) {
+    private val children = vector<tcp_connection>()
+    mut var state = tcp_state.listen
+    fun full(capacity: usize): bool {
+        var i: usize = 0
+        while (i < this.children.size()) {
+            if (this.children[i].state == tcp_state.closed) discard this.children.remove_at(i)
+            else i += 1
+        }
+        return this.children.size() >= capacity
+    }
+    fun pending(): bool {
+        for (child in this.children) if (child.opening || (!child.failed && child.exchanging)) return true
+        return false
+    }
+    fun add(child: tcp_connection) { this.children.push_back(child) }
+    fun accept(): tcp_connection? {
+        for (var i: usize = 0; i < this.children.size(); i += 1) {
+            val state = this.children[i].state
+            if (this.children[i].exchanging) continue
+            if (state == tcp_state.established || state == tcp_state.close_wait || this.children[i].early_reader) return this.children.remove_at(i)
+        }
+        return null
+    }
+    fun close() {
+        this.state = tcp_state.closed
+        for (child in this.children) child.abort()
+        this.children.clear()
+    }
+}
+
+class tcp_connection(val local: ip_endpoint, val remote: ip_endpoint, val initial: uint64, val local_limit: usize, val capacity: usize, val outbox: deque<tcp_output>, val passive: bool, val settings: tcp_settings = tcp_settings()) {
+    mut var mp: mp_leg? = null
+    mut var eno: tcp_eno? = null
+    mut var crypt: crypt_stream? = null
+    val exchanging: bool get() = this.eno != null && (this.crypt == null || !this.crypt!!.ready)
+    fun application(): deque<byte[]> = this.crypt == null ? this.incoming() : this.crypt!!.application
+    val application_eof: bool get() = this.crypt == null ? this.stream_eof : this.crypt!!.eof
+    // MP_JOIN adds a carrier for the same protected stream. It must not
+    // start another ENO negotiation or consume another ticket.
+    fun prepare_eno(cache: crypt_cache, fresh: bool = false) {
+        val policy = this.settings.encryption ?: return
+        val service = tcp_service(this.local.address, this.remote.address, this.passive ? this.local.port : this.remote.port)
+        this.eno = tcp_eno(policy, cache, service, this.passive, fresh)
+        if (!this.passive) {
+            this.eno!!.initiate(this.eno_room)
+            if (this.eno!!.local.size() + 2 > this.eno_room) {
+                this.eno = null
+                if (policy.required) throw network_error.handshake_failed
+            }
+        }
+    }
+    private val eno_room: usize get() {
+        val space = this.local_limit < 40 ? this.local_limit / 4 * 4 : 40 as usize
+        val used = this.auth_size + 4 + (this.mp == null ? 0 as usize : this.passive ? 12 as usize : 4 as usize)
+        return space > used ? space - used : 0 as usize
+    }
+    private fun disable_eno() {
+        val negotiation = this.eno ?: return
+        this.eno = null
+        if (negotiation.policy.required) {
+            this.send(this.initial + 1, 20, byte[](0))
+            this.fail()
+        }
+    }
+    // Socket policy is shared by all paths. The RTT estimator, offered
+    // scale and timers remain specific to each negotiated subflow.
+    view noexcept fun copy_policy(other: view tcp_connection, now: int64) {
+        this.dscp = other.dscp
+        this.hops = other.hops
+        this.flow.no_delay = other.flow.no_delay
+        this.flow.send_size = other.flow.send_size
+        if (this.flow.receive_size != other.flow.receive_size) this.flow.resize(other.flow.receive_size)
+        this.life.copy_policy(other.life, now)
+    }
+    // Copy only the key identifiers when joining. Each subflow derives
+    // traffic keys from its own addresses, ports and sequence numbers.
+    fun join_policy(other: tcp_connection, now: int64) {
+        this.copy_policy(other, now)
+        this.crypt = other.crypt
+        val auth = this.authentication ?: return
+        val current = other.authentication ?: return
+        auth.select(current.sending.send_id, true)
+        auth.select(current.requested, false)
+    }
+    fun session(): mp_session? = this.mp?.session
+    fun incoming(): deque<byte[]> = this.mp == null ? this.input : this.mp!!.session.input
+    val stream_eof: bool get() = this.mp == null ? this.eof : this.mp!!.session.eof
+    val authentication: tcp_auth_state? = this.settings.authentication == null ? null : tcp_auth_state(this.settings.authentication!!)
+    private val auth_size: usize get() = this.authentication == null ? 0 : 16
+    val flow = tcp_flow(this.settings, this.initial)
+    val life = tcp_liveness(this.settings)
+    mut var hops: byte = 64
+    mut var dscp = this.settings.dscp
+    mut var peer_dscp: byte = 0
+    mut var notice: tcp_notice? = null
+    private val overhead: usize get() = this.local.address.is_ipv6() ? 60 : 40
+    mut var path_mtu = this.local_limit + this.overhead
+    private val quick: quick_start_state? = this.settings.quick_start == null ? null : quick_start_state(this.settings.quick_start!!)
+    private mut var discovery: tcp_mtu_search? = null
+    // MP_CAPABLE with data, checksum and option header needs 24 bytes.
+    // With TCP-AO that leaves no room for a piggybacked 64-bit Data ACK.
+    private val mapping_space: usize get() = this.mp == null ? 0 : this.auth_size == 0 ? 28 : 24
+    private val data_overhead: usize get() = this.overhead + this.auth_size + (this.flow.timestamps ? 12 as usize : 0 as usize) + this.mapping_space
+    private mut var timeouts = 0
+    mut var recheck_path = false
+    private mut var blocked_since: int64 = 0
+    private mut var waiting_since: int64 = 0
+    private mut var last_time: int64 = 0
+    private mut var urgent_end: uint64 = 0
+    private mut var sent_urgent: uint64 = 0
+    val urgent_bytes: uint64 get() = this.urgent_end > this.flow.read ? this.urgent_end - this.flow.read : 0
+    mut var control = congestion_control(this.local_limit, this.settings.recovery)
+    val mss: usize get() = this.control.mss as usize
+    private mut var early: tcp_early_write? = null
+    private mut var cookie_reply: byte[]? = null
+    private mut var reservation: tcp_cookie_issuer? = null
+    mut var fast_open_bytes: usize = 0
+    val fast_open: bool get() = this.fast_open_bytes != 0
+    mut var submitted: usize = 0
+    val early_reader: bool get() = this.passive && this.fast_open && this.state == tcp_state.syn_received
+    private mut var window_seq: uint32 = 0
+    private mut var window_ack: uint32 = 0
+    private mut var challenge_after: int64 = 0
+    val timer = retransmit_timer()
+    mut var input = deque<byte[]>()
+    private val reordered = vector<received_range>()
+    private val pending = deque<outstanding>()
+    private val report = tcp_sack_report()
+    private val scoreboard = tcp_scoreboard()
+    private val rack = tcp_rack()
+    private val detection: tcp_loss_detection? = this.settings.recovery.eifel || this.settings.recovery.frto ? tcp_loss_detection(this.settings.recovery) : null
+    private mut var write_waiting = false
+    private val use_rack: bool get() = this.settings.recovery.rack && this.flow.sack
+    private val use_prr: bool get() = this.settings.recovery.prr && this.flow.sack
+    private mut var first: uint64 = 0
+    private mut var syn_data: byte[]? = null
+    private mut var remote_fin: uint64? = null
+    private mut var window: uint64 = 65535
+    private mut var expires: int64 = 0
+    private mut var probe_at: int64 = 0
+    private mut var probe_due = false
+    private mut var last_byte: byte = 0
+    private mut var probe_interval: int64 = 0
+    val timed: bool get() = (this.crypt != null && this.crypt!!.pending) || (this.mp != null && (this.mp!!.awaiting != 0 || this.mp!!.fail_at != 0 || this.mp!!.session.retry_fin != 0 || this.mp!!.session.notices.waiting || !this.mp!!.session.pending.empty())) || this.timer.deadline != 0 || this.probe_at != 0 || this.flow.delayed_until != 0 || (this.life.keep_alive && this.state == tcp_state.established)
+    private mut var limited: uint64 = 0
+    private mut var last_send: int64 = 0
+    private mut var acked: uint64 = 0
+    mut var received: uint64 = 0
+    mut var next: uint64 = 0
+    mut var retransmissions: uint64 = 0
+    mut var resent: uint64 = 0
+    mut var state = tcp_state.closed
+    mut var failed = false
+    mut var released = false
+    val flight: uint64 get() = this.next - this.acked
+    val opening: bool get() = this.state == tcp_state.syn_sent || this.state == tcp_state.syn_received
+    val writable: bool get() = this.state == tcp_state.established || this.state == tcp_state.close_wait || this.early_reader
+    val eof: bool get() = this.state == tcp_state.close_wait || this.state == tcp_state.last_ack || this.state == tcp_state.closing || this.state == tcp_state.time_wait || this.state == tcp_state.closed
+    val awaiting_fin: bool get() = this.state == tcp_state.fin_wait_1 || this.state == tcp_state.closing || this.state == tcp_state.last_ack
+    private val send_next: uint64 get() = this.initial + 1 + this.next + (this.writable || this.opening ? 0 as uint64 : 1 as uint64)
+    private val receive_next: uint64 get() = this.first + this.received + (this.eof ? 1 as uint64 : 0 as uint64)
+
+    val receive_window: uint64 get() {
+        if (this.mp != null) {
+            val session = this.mp!!.session
+            return session.input.size() >= this.capacity ? 0 as uint64 : this.flow.free(session.buffered)
+        }
+        return this.input.size() >= this.capacity ? 0 as uint64 : this.flow.free(this.received - this.flow.read)
+    }
+    fun consumed(count: usize, previous: uint64) {
+        this.flow.read += count as uint64
+        if (this.eof || this.opening) return
+        val available = this.receive_window
+        // Compare advertised units, including small buffers that scale down
+        // to zero. RFC 9293 receiver SWS avoidance bounds the update delay.
+        if (available <= previous || available <= this.last_advertised || this.flow.advertise(available, false) == 0) return
+        val half = (this.flow.receive_size as uint64 + 1) / 2
+        val threshold = half < this.control.mss ? half : this.control.mss
+        if (this.last_advertised == 0 || available - this.last_advertised >= threshold) this.confirm()
+    }
+    private mut var last_advertised: uint64 = 0
+    fun extensions(): tcp_extensions = tcp_extensions(this.flow.send_shift, this.flow.receive_shift, this.window, this.receive_window, this.flow.timestamps, this.flow.sack, this.flow.ecn, this.scoreboard.reports, this.scoreboard.duplicates, this.flow.marks, this.life.probes, this.life.timeout, this.life.peer, this.authentication == null ? null : this.authentication!!.sending.send_id, this.authentication?.received, this.authentication?.drops ?: 0, this.settings.recovery.congestion, this.rack.losses, this.rack.probes, this.control.prr.recoveries, this.flow.ace?.info(), this.peer_dscp, this.authentication?.requested, this.authentication?.peer_requested, this.detection?.info(), this.discovery?.info(), this.quick?.info(), this.crypt?.info())
+    private val send_una: uint64 get() = this.initial + 1 + this.acked + (this.state == tcp_state.fin_wait_2 ? 1 as uint64 : 0 as uint64)
+
+    private fun send(seq: uint64, flags: uint16, bytes: byte[], retry: bool = false, mapping: mp_mapping? = null, probing: bool = false) {
+        val syn = (flags & 2) != 0
+        val ack = (flags & 16) != 0
+        val reset = (flags & 4) != 0
+        val ip_options = this.quick != null && this.quick!!.has_option ? this.qs_size : 0 as usize
+        // A SYN-ACK advertises the receiving interface's MSS. The peer's
+        // MSS and our initial probe size constrain subsequent data, not
+        // the SYN options we have already agreed to send.
+        val limit = syn ? this.local_limit : this.path_mtu - this.overhead
+        val room = probing ? this.data_overhead - this.overhead : limit - bytes.size() - ip_options
+        val options = tcp_option_list((room > 40 ? 40 as usize : room) - this.auth_size)
+        var bits = flags
+        var traffic: byte = 0
+        var payload = bytes
+        var acknowledges_data = this.mp == null
+        if (syn) {
+            options.word(2, this.local_limit)
+            if (val leg = this.mp) {
+                if (!options.add(30, leg.syn(ack))) throw network_error.invalid_socket_option
+            }
+            if (this.eno != null && !options.add(69, this.eno!!.local)) throw network_error.invalid_socket_option
+            if (this.passive && this.cookie_reply != null && this.retransmissions == 0) discard options.add(34, this.cookie_reply!!)
+            val compact = this.auth_size != 0 && (this.mp != null || this.early != null || this.cookie_reply != null)
+            this.flow.syn(options, ack, this.last_time, compact)
+            if (!ack && this.settings.ecn && this.retransmissions == 0) {
+                this.flow.offered_ace = this.settings.accurate_ecn
+                bits |= this.flow.offered_ace ? 448 as uint16 : 192 as uint16
+            }
+            if (ack && this.flow.ecn) bits |= this.flow.ace == null ? ece_flag as uint16 : ace_handshake(this.flow.ace!!.handshake)
+            if (this.retransmissions == 0) {
+                if (this.state == tcp_state.syn_sent && this.early != null) payload = this.early!!.offer(options, this.local_limit, this.auth_size)
+                if (ack && this.flow.ace != null) this.flow.ace!!.option(options)
+            }
+        }
+        else if (!reset) {
+            if (this.eno != null && this.eno!!.need_option && !options.add(69, byte[](0))) throw network_error.invalid_socket_option
+            this.flow.ordinary(options, this.last_time)
+            if (val leg = this.mp) {
+                val control = leg.next_option
+                leg.next_option = null
+                if (control != null) {
+                    if (!options.add(30, control!!)) throw network_error.invalid_socket_option
+                } else if (leg.session.active || (this.early_reader && mapping != null)) {
+                    val data = !this.passive && leg.id == 0 && !leg.session.confirmed && mapping != null && mapping!!.seq == 1 && !mapping!!.fin ? leg.first_mapping(mapping!!) : mp_dss(leg.session.active ? leg.session.receive_next : 0 as uint64, mapping, options.remaining, leg.session.active)
+                    if (!options.add(30, data)) throw network_error.invalid_socket_option
+                    acknowledges_data = (data.bytes[0] >> 4) == 2 && (data.bytes[1] & 1) != 0
+                }
+            }
+            if (this.flow.ecn) {
+                if (val ace = this.flow.ace) bits |= ace.field(payload.size() == 0 && flags == 16)
+                else if (this.flow.echo) bits |= ece_flag
+                if (!retry && bytes.size() != 0 && (this.flow.ace == null || this.flow.ace!!.enabled)) {
+                    traffic = 2
+                    if (this.flow.reduce && this.flow.ace == null) {
+                        bits |= cwr_flag
+                        this.flow.reduce = false
+                    }
+                }
+            }
+            if (this.flow.sack && ack && payload.size() == 0) this.report.append(options, this.first, this.reordered)
+            if (val ace = this.flow.ace) ace.option(options)
+            this.life.option(options)
+        }
+        if (ack && !reset && this.quick != null) this.quick!!.answer(options)
+        if (reset && this.mp != null && this.mp!!.next_option != null) {
+            discard options.add(30, this.mp!!.next_option!!)
+            this.mp!!.next_option = null
+        }
+        if (ack) {
+            this.flow.last_ack = this.receive_next
+            // With TCP-AO the mapping can leave no space for a Data ACK.
+            // The subflow ACK alone must not cancel a delayed Data ACK.
+            if (acknowledges_data) {
+                this.flow.delayed_until = 0
+                this.queued_ack = false
+            }
+        }
+        var urgent: uint16 = 0
+        if (!syn && !reset && this.sent_urgent > this.acked && seq < this.initial + 1 + this.sent_urgent) {
+            val offset = this.initial + 1 + this.sent_urgent - seq
+            bits |= urg_flag
+            urgent = offset > 65535 ? 65535 : offset as uint16
+        }
+        val window = this.flow.advertise(this.receive_window, syn)
+        this.last_advertised = syn ? window as uint64 : (window as uint64) << (this.flow.receive_shift ?: 0)
+        if (probing) options.pad()
+        val packet = tcp_segment(this.local.port as uint16, this.remote.port as uint16, seq as uint32, this.receive_next as uint32, bits, window, payload, options.finish(), urgent)
+        val encoded = this.authentication == null ? packet.encode(this.local.address, this.remote.address) : this.authentication!!.encode(this.local, this.remote, this.initial as uint32, (this.first - 1) as uint32, (seq >> 32) as uint32, packet)
+        this.outbox.push_back(tcp_output(this.local.address, this.remote.address, encoded, (this.dscp << 2) | traffic, this.hops, this.quick?.take_ip()))
+    }
+    private fun challenge(now: int64) {
+        if (now < this.challenge_after) return
+        this.challenge_after = now + 100000000
+        this.confirm()
+    }
+    private fun negotiate(segment: tcp_segment, peer_limit: usize, offer: tcp_parameters, now: int64, traffic: byte) {
+        this.last_time = now
+        this.peer_dscp = traffic >> 2
+        this.flow.negotiate(segment, offer, now, traffic)
+        this.life.heard(now)
+        this.life.advice(offer.timeout)
+        this.first = segment.sequence as uint64 + 1
+        if (this.eno != null && !this.eno!!.negotiate(offer.eno, this.eno_room)) this.disable_eno()
+        if (this.failed) return
+        // Hold ordinary SYN data until establishment and acknowledge only
+        // bytes inside the receive window. An MP handshake has no mapping yet.
+        // RFC 8547 section 4.7 forbids accepting SYN+ENO data even when
+        // encryption is disabled here. This profile has no SYN data.
+        if (this.mp == null && offer.eno == null && segment.payload.size() != 0) {
+            val free = this.receive_window as usize
+            if (free != 0) this.syn_data = segment.payload.size() <= free ? segment.payload : copy_of(segment.payload.bytes.subspan(0, free))
+        }
+        this.window = segment.window as uint64
+        this.window_seq = segment.sequence
+        this.window_ack = (this.initial + 1) as uint32
+        val maximum = this.path_mtu - this.overhead
+        val limit = peer_limit < maximum ? peer_limit : maximum
+        val fixed = this.auth_size + this.mapping_space
+        if (limit <= fixed) {
+            this.fail()
+            return
+        }
+        if (limit <= fixed + 12 || fixed > 28) this.flow.timestamps = false
+        var size = limit - fixed - (this.flow.timestamps ? 12 as usize : 0 as usize)
+        if (this.settings.plpmtud) {
+            // The first ACK can also carry a Quick-Start report. Reserve
+            // its IP option until the request has been answered. A TCP
+            // timestamp already leaves two bytes for the ENO confirmation.
+            var header = this.data_overhead
+            if (this.eno != null && !this.flow.timestamps && this.mp == null) header += 4
+            if (this.quick != null && this.quick!!.settings.request_kbps != 0 && this.local_limit >= this.qs_size + 40) header += this.qs_size
+            val search = tcp_mtu_search(limit + this.overhead, this.local.address.is_ipv6(), this.settings.probe_base, header)
+            this.discovery = search
+            this.path_mtu = search.lower
+            size = this.path_mtu - this.data_overhead
+        }
+        if (size != this.local_limit) {
+            this.control = congestion_control(size, this.settings.recovery)
+            if (this.retransmissions != 0) this.control.window = this.control.mss
+        }
+    }
+    fun in_flight_sequence(sequence: uint32): bool {
+        if (this.opening) return sequence == this.initial as uint32
+        val delta = tcp_offset(sequence, this.send_una)
+        return delta >= 0 && delta as uint64 < this.send_next - this.send_una
+    }
+    fun lower_mtu(mtu: usize, code: byte, now: int64) {
+        val overhead = this.data_overhead
+        if (mtu <= overhead || (this.mp != null && mtu < this.overhead + 40)) return
+        if (val search = this.discovery) search.too_big(mtu, now)
+        if (mtu >= this.path_mtu) return
+        if (val d = this.detection) d.cancel()
+        this.notice = tcp_notice(tcp_notice_kind.path_mtu, code, mtu as uint32)
+        this.path_mtu = mtu
+        if (mtu - overhead >= this.mss) return
+        val previous = this.control
+        this.control = congestion_control(mtu - overhead, this.settings.recovery)
+        this.control.window = previous.window / previous.mss * this.control.mss
+        if (this.control.window < this.control.mss) this.control.window = this.control.mss
+        this.control.threshold = previous.threshold
+        if (this.pending.empty()) return
+        // Split only the unacknowledged queue. The original byte offsets
+        // and MPTCP mapping (if present) remain valid across resegmentation.
+        val count = this.pending.size()
+        for (var i: usize = 0; i < count; i += 1) {
+            val old = this.pending.pop_front()
+            var pos: usize = 0
+            while (pos < old.data.size()) {
+                val n = old.data.size() - pos < this.mss ? old.data.size() - pos : this.mss
+                val part = outstanding(old.start + pos as uint64, copy_of(old.data.bytes.subspan(pos, n)), old.sent)
+                part.mapping = old.mapping
+                part.timed_out = old.timed_out
+                part.repeated = old.repeated
+                part.transmitted = old.transmitted
+                this.pending.push_back(part)
+                pos += n
+            }
+        }
+        this.rack.timeout()
+        this.scoreboard.clear()
+        this.timer.start(now)
+        this.last_time = now
+        var sent: uint64 = 0
+        for (part in this.pending) {
+            if (sent + part.data.size() as uint64 > this.control.window) break
+            this.resend(part, part.start, part.end, now)
+            sent += part.data.size() as uint64
+        }
+    }
+    friend(tcp_engine) private mut var queued_ack = false
+    fun flush_ack() {
+        if (this.queued_ack && this.state != tcp_state.closed) this.confirm()
+    }
+    fun confirm() { this.send(this.send_next, 16, byte[](0)) }
+    fun probe_ack() { this.send(this.send_next - 1, 16, byte[](0)) }
+    val signal_space: usize get() = 40 - this.auth_size - (this.flow.timestamps ? 10 as usize : 0 as usize)
+    fun signal(option: byte[]) {
+        val leg = this.mp ?: throw network_error.protocol_not_supported
+        leg.next_option = option
+        this.confirm()
+    }
+    fun data_fin(now: int64) {
+        val session = this.mp!!.session
+        if (!session.closing) session.fin_started = now
+        session.closing = true
+        session.fin_path = this.mp!!.id
+        session.retry_fin = now + this.timer.interval
+        val map = mp_mapping.create(session.local.first + session.sent, 0, byte[](0), true, session.checksum)
+        this.send(this.send_next, 16, byte[](0), false, map)
+    }
+    private val qs_size: usize get() = this.local.address.is_ipv6() ? 16 : 8
+    private fun request_start(now: int64) {
+        val q = this.quick ?: return
+        if (this.local_limit < this.qs_size + 40) return
+        q.initiate(this.hops, now)
+        if (q.requesting) this.timer.interval = 3000000000
+    }
+    fun start(now: int64, early: tcp_early_write? = null) {
+        this.last_time = now
+        this.waiting_since = now
+        this.early = early
+        // Leave enough space for the IPv6 hop-by-hop header as well as
+        // every negotiated TCP option. Do not change the SYN data budget.
+        if (early == null) this.request_start(now)
+        this.state = tcp_state.syn_sent
+        this.timer.start(now)
+        this.send(this.initial, 2, byte[](0))
+    }
+    fun synchronize(segment: tcp_segment, peer_limit: usize, now: int64, offer: tcp_parameters = tcp_parameters(), issuer: tcp_cookie_issuer? = null, traffic: byte = 0) {
+        // A policy refusal during negotiation must acknowledge the SYN,
+        // without the extra sequence number used after a received FIN.
+        this.state = tcp_state.syn_received
+        this.negotiate(segment, peer_limit, offer, now, traffic)
+        if (this.failed) return
+        // The engine verified the SYN before allocating the passive child.
+        if (this.authentication != null && offer.authentication != null) this.authentication!!.preference(offer.authentication!!.bytes[1])
+        if (val q = this.quick) q.receive(offer.quick_ip)
+        if (val cookie = offer.cookie) {
+            // A rejected request must be sent again in the established stream.
+            this.syn_data = null
+            if (issuer != null && this.eno == null && offer.eno == null) {
+                val reply = issuer!!.issue(this.remote.address, this.auth_size != 0, this.mp != null)
+                this.cookie_reply = reply
+                if (segment.payload.size() != 0 && segment.payload.size() as uint64 <= this.receive_window && issuer!!.reserve(cookie, reply, this.capacity)) {
+                    this.reservation = issuer
+                    this.fast_open_bytes = segment.payload.size()
+                    if (val leg = this.mp) {
+                        leg.ready = true
+                        leg.session.prefix_received = this.fast_open_bytes as uint64
+                        leg.session.input.push_back(segment.payload)
+                    }
+                    this.append(0, segment.payload)
+                }
+            }
+        }
+        if (this.passive && this.cookie_reply == null) this.request_start(now)
+        this.waiting_since = now
+        this.timer.start(now)
+        this.send(this.initial, 18, byte[](0))
+    }
+    fun reject_fast_open(now: int64) {
+        if (val prefix = this.early) prefix.rejected(now)
+    }
+    private fun end_handshake() {
+        if (val issuer = this.reservation) issuer.complete()
+        this.reservation = null
+        this.cookie_reply = null
+    }
+    fun fail() {
+        this.end_handshake()
+        this.failed = true
+        this.syn_data = null
+        this.early = null
+        this.probe_at = 0
+        this.input.clear()
+        this.state = tcp_state.closed
+        this.timer.deadline = 0
+        this.pending.clear()
+        this.reordered.clear()
+    }
+    fun abort() {
+        if (this.state == tcp_state.closed) return
+        // If a lost segment preceded the reset, SND.NXT is ahead of the
+        // receiver. Use its last cumulative ACK for the reset sequence.
+        this.send(this.opening ? this.send_next : this.send_una, 20, byte[](0))
+        this.fail()
+    }
+    private fun time_wait(now: int64) {
+        this.state = tcp_state.time_wait
+        this.timer.deadline = 0
+        this.expires = now + 240000000000
+    }
+    fun finish(now: int64) {
+        if (!this.writable || this.opening || !this.pending.empty()) return
+        this.last_time = now
+        this.waiting_since = now
+        this.probe_at = 0
+        this.state = this.state == tcp_state.close_wait ? tcp_state.last_ack : tcp_state.fin_wait_1
+        this.timer.start(now)
+        this.send(this.initial + this.next + 1, 17, byte[](0))
+    }
+    private fun finish_ack(now: int64) {
+        this.timer.deadline = 0
+        if (this.state == tcp_state.fin_wait_1) this.state = tcp_state.fin_wait_2
+        else if (this.state == tcp_state.closing) this.time_wait(now)
+        else if (this.state == tcp_state.last_ack) this.state = tcp_state.closed
+    }
+    private fun receive_fin(now: int64) {
+        if (this.state == tcp_state.established) this.state = tcp_state.close_wait
+        else if (this.state == tcp_state.fin_wait_1) this.state = tcp_state.closing
+        else if (this.state == tcp_state.fin_wait_2) this.time_wait(now)
+        this.reordered.clear()
+        if (this.mp != null && !this.released) this.release(now)
+    }
+    fun persist(now: int64) {
+        if (this.probe_at == 0) {
+            this.blocked_since = now
+            this.probe_interval = this.timer.interval
+            this.probe_at = now + this.probe_interval
+        }
+    }
+    private fun probe_window(now: int64) {
+        if (!this.pending.empty()) {
+            val first = this.pending.front()
+            this.resend(first, first.start, first.start + 1, now)
+        } else if (this.next != 0) {
+            val previous = byte[](1)
+            previous.writable[0] = this.last_byte
+            this.send(this.send_next - 1, 16, previous, true)
+        } else if (this.mp == null) this.probe_due = true
+        else this.probe_ack()
+        this.probe_interval = this.probe_interval >= 30000000000 ? 60000000000 : this.probe_interval * 2
+        this.probe_at = now + this.probe_interval
+    }
+    fun write(src: span<view byte>, now: int64, urgent: bool = false, reinject: uint64? = null): usize {
+        this.last_time = now
+        if (this.quick != null && !this.quick!!.ready(now, this.control)) return 0
+        val idle = this.pending.empty() && this.next != 0 && now - this.last_send >= this.timer.interval
+        if (idle) this.control.restart()
+        if (this.window == 0) this.persist(now)
+        // Before the first byte has been sent there is nothing to repeat.
+        // Let the waiting writer provide one octet at the probe deadline.
+        val probe = this.window == 0 && this.probe_due && this.flight == 0
+        val limit = probe ? 1 as uint64 : this.window < this.flow.send_size as uint64 ? this.window : this.flow.send_size as uint64
+        if (this.flight >= limit) return 0
+        val room = (limit - this.flight) as usize
+        val forwarding = this.detection?.forwarding ?: false
+        val available = forwarding ? this.detection!!.allowance(this.mss) : this.control.available(this.flight)
+        this.write_waiting = available == 0 && src.length != 0
+        val confirming = this.eno != null && this.eno!!.need_option
+        val budget_mss = confirming && this.mss > 4 ? this.mss - 4 : this.mss
+        var n = src.length < budget_mss ? src.length : budget_mss
+        if (n > room) n = room
+        if (n > available) n = available
+        if (n == 0) return 0
+        if (!forwarding && this.flight != 0 && n < this.mss && (!this.flow.no_delay || (n < src.length && n as uint64 * 2 < this.flow.max_window))) return 0
+        var probing = false
+        if (idle && !confirming && !probe && !forwarding && this.quick != null && this.mss > this.qs_size && this.local_limit >= this.qs_size + 40) {
+            val reduced = n < this.mss - this.qs_size ? n : this.mss - this.qs_size
+            this.quick!!.initiate(this.hops, now, this.next + reduced as uint64)
+            if (this.quick!!.has_option) n = reduced
+        }
+        if (this.discovery != null && !confirming && (this.quick?.can_probe ?: true) && !this.opening && !probe && !forwarding && this.timeouts == 0 && !this.control.in_recovery && this.scoreboard.delivered.blocks.empty() && this.acked >= this.flow.reduced_until) {
+            val budget = room < available ? room : available
+            val target = this.discovery!!.candidate(this.next, src.length, budget, this.data_overhead, now)
+            if (target > n) {
+                n = target
+                probing = true
+            }
+        }
+        if (!probing && this.discovery != null) this.discovery!!.sent_packet(n + this.data_overhead, now, this.timer.interval)
+        if (this.pending.empty() && !this.opening) this.waiting_since = now
+        val item = outstanding(this.next, copy_of(src.subspan(0, n)), now)
+        if (this.pending.empty() && !this.opening) this.timer.start(now)
+        if (this.flight + n as uint64 > this.control.window) this.limited += n as uint64
+        if (val leg = this.mp) {
+            val context = leg.session
+            val dsn = reinject ?: context.track(item.data, leg.id, now, now + this.timer.interval, urgent)
+            val prefix = leg.id == 0 ? context.prefix_sent : 0 as uint64
+            item.mapping = mp_mapping.create(dsn, (item.start - prefix + 1) as uint32, item.data, false, context.checksum)
+            leg.sent += n as uint64
+        }
+        this.pending.push_back(item)
+        this.probe_due = false
+        this.last_byte = item.data.bytes[n - 1]
+        this.next = item.end
+        this.control.sent(this.next, n as uint64, now)
+        if (forwarding) this.detection!!.submitted()
+        if (val q = this.quick) q.pace(n, this.data_overhead, now, item.start)
+        if (this.use_rack && !this.control.in_recovery) this.rack.arm(now, this.timer, this.pending.size())
+        if (urgent) this.sent_urgent = this.next
+        this.last_send = now
+        this.send(this.initial + 1 + item.start, 24, item.data, false, item.mapping, probing)
+        return n
+    }
+    private fun retry(now: int64, timeout: bool) {
+        val part = this.pending.front()
+        if (timeout) {
+            if (val d = this.detection) d.begin(part, this.next, true, this.flow, this.control, this.timer, now)
+            this.rack.timeout()
+            for (item in this.pending) {
+                item.sacked = false
+                item.lost = false
+            }
+            this.scoreboard.clear()
+            this.control.timeout(this.flight, this.next, part.timed_out)
+            this.timer.back_off(now)
+            this.limited = 0
+            part.timed_out = true
+        } else this.timer.start(now)
+        if (val q = this.quick) q.congestion(this.acked, this.control)
+        if (timeout || !this.flow.sack) this.resend(part, part.start, part.end, now)
+        else this.repair_holes(now)
+    }
+    private fun resend(part: outstanding, start: uint64, end: uint64, now: int64) {
+        if (val search = this.discovery) {
+            if (!part.repeated && (part.lost || part.timed_out || this.control.in_recovery)) search.lost_packet(part.data.size() + this.data_overhead)
+            search.retransmit(start, end, now, this.timer.interval, this.timeouts == 1 && this.pending.size() == 1 && start == this.acked)
+        }
+        if (this.control.in_recovery && start == this.acked && this.detection != null) this.detection!!.begin(part, this.next, false, this.flow, this.control, this.timer, now)
+        part.repeated = true
+        part.transmitted = now
+        part.lost = false
+        this.control.prr.transmit(end - start)
+        this.resent += end - start
+        this.last_send = now
+        // A lost probe is repaired using packets of the last confirmed
+        // size. Keep its original data sequence mapping across all pieces.
+        var pos = start
+        while (pos < end) {
+            val stop = end - pos > this.control.mss ? pos + this.control.mss : end
+            val bytes = pos == part.start && stop == part.end ? part.data : copy_of(part.data.bytes.subspan((pos - part.start) as usize, (stop - pos) as usize))
+            this.retransmissions += 1
+            this.send(this.initial + 1 + pos, 24, bytes, true, part.mapping)
+            pos = stop
+        }
+    }
+    private fun in_flight(): uint64 {
+        var pipe: uint64 = 0
+        val score = this.scoreboard
+        for (part in this.pending) {
+            var start = part.start
+            while (start < part.end) {
+                val gap = score.delivered.gap(start, part.end) ?: break
+                val lost = this.use_rack ? part.lost : gap.start >= score.repaired && score.lost(gap.start, this.control.mss)
+                if (!lost) pipe += gap.end - gap.start
+                start = gap.end
+            }
+        }
+        return pipe
+    }
+    private fun recovery_budget(initial: uint64, delivered: uint64, safe: bool, entering: bool) {
+        if (entering) this.rack.enter_recovery()
+        if (!this.use_prr) return
+        val prr = this.control.prr
+        if (entering) prr.start(initial)
+        if (!prr.active || (delivered == 0 && !entering)) return
+        val flight = this.in_flight()
+        prr.grant(delivered, flight, this.control.threshold, this.control.mss, safe)
+        this.control.window = flight + prr.allowance
+    }
+    private fun repair_holes(now: int64) {
+        // A retransmission updates its transmit time. Only RACK can
+        // subsequently declare that retransmission lost before the RTO.
+        val score = this.scoreboard
+        val prr = this.control.prr
+        var pipe = this.in_flight()
+        for (part in this.pending) {
+            if (this.use_rack && !part.lost) continue
+            var start = this.use_rack || part.start > score.repaired ? part.start : score.repaired
+            while (start < part.end) {
+                val gap = score.delivered.gap(start, part.end) ?: break
+                if (!this.use_rack && gap.start != this.acked && !score.lost(gap.start, this.control.mss)) return
+                if (prr.active) {
+                    if (prr.allowance == 0) return
+                } else if (gap.start != this.acked && pipe + gap.end - gap.start > this.control.window) return
+                this.resend(part, gap.start, gap.end, now)
+                if (!this.use_rack) score.repaired = gap.end
+                pipe += gap.end - gap.start
+                start = gap.end
+            }
+        }
+    }
+    private fun timed_recovery(now: int64) {
+        if (this.rack.check_at != 0 && now >= this.rack.check_at && this.rack.detect(this.pending, now, this.timer.smoothed, this.control.in_recovery)) {
+            val entering = !this.control.in_recovery && this.control.duplicate(this.acked, this.next, this.limited, true)
+            if (this.control.in_recovery) {
+                if (entering && this.quick != null) this.quick!!.congestion(this.acked, this.control)
+                this.recovery_budget(this.flight - this.scoreboard.delivered.size(), 0, false, entering)
+                this.repair_holes(now)
+            }
+        }
+        if (this.rack.probe_at != 0 && now >= this.rack.probe_at && !this.control.in_recovery && now < this.timer.deadline) {
+            val tail = this.pending.back()
+            this.rack.probe(tail.end)
+            this.resend(tail, tail.start, tail.end, now)
+            this.timer.start(now)
+        }
+    }
+    private fun repair_after_timeout(now: int64) {
+        if (this.pending.empty()) return
+        if (this.control.window > 3 * this.control.mss) this.control.window = 3 * this.control.mss
+        val part = this.pending.front()
+        this.resend(part, part.start, part.end, now)
+    }
+    private fun acknowledge(segment: tcp_segment, offer: tcp_parameters, now: int64, confirms_syn: bool = false) {
+        val advance = tcp_offset(segment.acknowledgement, this.send_una)
+        if (advance < 0) return
+        val distance = advance as uint64
+        if (this.awaiting_fin && distance == 1) {
+            this.finish_ack(now)
+            return
+        }
+        if (distance > this.flight) return
+        val scaled = this.flow.window(segment.window)
+        val unchanged = this.window == scaled
+        // SND.WL1 and SND.WL2 keep a reordered update from replacing a
+        // newer window, including when either wire number has wrapped.
+        val order = tcp_offset(segment.sequence, this.window_seq as uint64)
+        if (order > 0 || (order == 0 && tcp_offset(segment.acknowledgement, this.window_ack as uint64) >= 0)) {
+            this.window_seq = segment.sequence
+            this.window_ack = segment.acknowledgement
+            this.window = scaled
+            if (scaled > this.flow.max_window) this.flow.max_window = scaled
+            if (this.window != 0) {
+                this.probe_at = 0
+                this.probe_due = false
+            } else if (distance < this.flight) this.persist(now)
+        }
+        val position = this.acked + distance
+        val score = this.scoreboard
+        score.duplicate_end = null
+        val previous = this.use_prr ? score.delivered.size() : 0 as uint64
+        if (distance != 0) score.delivered.forget(position)
+        val evidence = this.flow.sack && offer.blocks != null && score.update(offer.blocks!!, this.initial + 1, position, this.next)
+        // The third handshake packet acknowledges the SYN even if none
+        // of the early response has arrived at the peer yet.
+        val duplicate = !confirms_syn && distance == 0 && (segment.flags & 7) == 0 && segment.payload.size() == 0 && unchanged
+        if (this.use_rack && this.rack.probe_ack(position, duplicate, score.duplicate_end)) this.control.congestion(this.flight)
+        if (this.pending.empty()) return
+        val result = this.detection?.acknowledge(position, this.next, distance != 0, duplicate, this.flow.sack, evidence, score, offer.echoed) ?: rto_ack.regular
+        if (result == rto_ack.wait) return
+        val initial = this.flight - previous
+        val delivered = this.use_prr ? distance + score.delivered.size() - previous : distance
+        var lost = false
+        if (this.use_rack) {
+            this.rack.delivered(this.pending, score, position, this.next, score.duplicate_end != null, now)
+            lost = this.rack.detect(this.pending, now, this.timer.smoothed, this.control.in_recovery || score.lost(position, this.control.mss))
+        }
+        if (distance == 0) {
+            if (result == rto_ack.spurious) {
+                this.detection!!.restore(this.control, this.flight, 0)
+                return
+            }
+            if (result == rto_ack.repair) {
+                this.repair_after_timeout(now)
+                return
+            }
+            if (this.mp != null && (offer.path_signals != null || (offer.multipath != null && (offer.multipath!!.bytes[0] >> 4) != 2))) return
+            if (evidence && this.acked >= this.flow.reduced_until && this.discovery != null && this.discovery!!.lost_alone(this.acked, this.next, score, this.control, this.timer, now)) {
+                val first = this.pending.front()
+                this.control.repair_probe()
+                this.timer.start(now)
+                this.resend(first, first.start, first.end, now)
+                return
+            }
+            val signal = this.use_rack ? lost : this.flow.sack ? evidence : duplicate
+            val entering = signal && this.control.duplicate(this.acked, this.next, this.limited, lost || (evidence && score.lost(this.acked, this.control.mss)))
+            if (this.control.in_recovery) {
+                this.recovery_budget(initial, delivered, false, entering)
+                if (entering) this.retry(now, false)
+                else if (evidence || lost) this.repair_holes(now)
+            }
+            return
+        }
+        val startup_ack = this.quick?.covers(position) ?: false
+        if (startup_ack) this.quick!!.stop(this.control)
+        val sent = this.pending.front().sent
+        val start = this.pending.front().start
+        var ambiguous = false
+        while (!this.pending.empty() && this.pending.front().start < position) {
+            val part = this.pending.front()
+            if (part.repeated) ambiguous = true
+            if (part.end > position) {
+                part.data = copy_of(part.data.bytes.subspan((position - part.start) as usize, (part.end - position) as usize))
+                part.start = position
+                break
+            }
+            discard this.pending.pop_front()
+        }
+        var measured: int64 = 0
+        if (this.flow.timestamps && offer.echoed != 0) measured = this.flow.sample(offer.echoed, now)
+        else if (!ambiguous) measured = now - sent
+        if (measured > 0) {
+            if (val d = this.detection) d.sample(this.timer, start, measured)
+            else this.timer.sample(measured)
+        }
+        this.waiting_since = now
+        this.timeouts = 0
+        if (this.pending.empty()) {
+            this.timer.deadline = 0
+            this.scoreboard.clear()
+            this.control.rested = now
+        } else this.timer.start(now)
+        this.acked = position
+        if (this.discovery != null && this.discovery!!.acknowledge(position, now)) {
+            this.path_mtu = this.discovery!!.lower
+            this.control.raise_mss(this.path_mtu - this.data_overhead, this.settings.recovery.iw10)
+        }
+        this.limited = 0
+        if (result == rto_ack.spurious) {
+            this.detection!!.restore(this.control, this.flight, distance)
+            if (this.use_rack) this.rack.arm(now, this.timer, this.pending.size())
+            return
+        }
+        val partial = !startup_ack && this.control.advance(distance, position, this.next, now, this.timer.smoothed, measured)
+        if (this.quick != null && this.quick!!.acknowledged(position, offer.quick_reply, now, this.control, this.data_overhead)) this.confirm()
+        if (result == rto_ack.forward) {
+            // Writes are unbuffered. A blocked writer can now send two new
+            // segments. With no writer, elicit an ACK (RFC 5682 Appendix A).
+            if (!this.write_waiting || this.flight >= this.window || this.flight >= this.flow.send_size as uint64) this.send(this.send_una - 1, 16, byte[](0))
+            return
+        }
+        if (result == rto_ack.repair) {
+            this.repair_after_timeout(now)
+            return
+        }
+        val entering = lost && !this.control.in_recovery && this.control.duplicate(position, this.next, 0, true)
+        if (this.control.in_recovery) {
+            this.recovery_budget(initial, delivered, !lost, entering)
+            if ((partial || lost) && !this.pending.empty()) this.retry(now, false)
+        } else if (this.use_rack) this.rack.arm(now, this.timer, this.pending.size())
+    }
+
+    // Out-of-order bytes are owned by this receiver. Keep one slot available
+    // for the missing prefix even when the receive queue is almost full.
+    private fun buffer(start: uint64, data: byte[]) {
+        if (this.input.size() >= this.capacity) return
+        discard received_range(start, data).queue(this.reordered, this.capacity - this.input.size() - 1)
+    }
+    private fun append(start: uint64, bytes: byte[]) {
+        val skipped = (this.received - start) as usize
+        if (skipped >= bytes.size()) return
+        var n = bytes.size() - skipped
+        if (val end = this.remote_fin) {
+            if (end <= this.received) return
+            if (n as uint64 > end - this.received) n = (end - this.received) as usize
+        }
+        if (!this.released && this.mp == null) this.input.push_back(skipped == 0 && n == bytes.size() ? bytes : copy_of(bytes.bytes.subspan(skipped, n)))
+        this.received += n as uint64
+    }
+    private fun receive_data(segment: tcp_segment, start: int64, now: int64, window: uint64) {
+        // Trim both edges before remembering a FIN or buffering later data.
+        val end = start + segment.payload.size() as int64
+        val limit = window as int64
+        if ((segment.flags & 1) != 0 && end >= 0 && end < limit && this.remote_fin == null) this.remote_fin = this.received + end as uint64
+        val left = start < 0 ? 0 as int64 : start
+        val right = end > limit ? limit : end
+        if (right > left) {
+            val bytes = left == start && right == end ? segment.payload : copy_of(segment.payload.bytes.subspan((left - start) as usize, (right - left) as usize))
+            if (left > 0) this.buffer(this.received + left as uint64, bytes)
+            else {
+                if (!this.reordered.empty() && this.reordered[0].start < this.received + bytes.size() as uint64) {
+                    discard received_range(this.received, bytes).queue(this.reordered, this.capacity)
+                } else this.append(this.received, bytes)
+                while (!this.reordered.empty() && this.reordered[0].start <= this.received) {
+                    val part = this.reordered.remove_at(0)
+                    this.append(part.start, part.bytes)
+                }
+            }
+        }
+        if (this.remote_fin == this.received) this.receive_fin(now)
+    }
+    private fun establish(now: int64) {
+        this.end_handshake()
+        this.timeouts = 0
+        this.state = tcp_state.established
+        this.life.heard(now)
+        if (val data = this.syn_data) {
+            this.append(0, data)
+            this.syn_data = null
+        }
+        this.timer.deadline = 0
+        // RFC 6298 section 5.7 also applies to data already queued by
+        // a Fast Open server. Restore the interval before arming its timer.
+        if (this.retransmissions != 0 && this.timer.interval < 3000000000) this.timer.interval = 3000000000
+        if (!this.pending.empty()) this.timer.start(now)
+    }
+    // Derive the receive extension from RCV.NXT, without advancing any state
+    // on invalid input. Retransmissions may belong to the previous epoch.
+    fun authenticate(segment: tcp_segment, offer: tcp_parameters): bool {
+        val auth = this.authentication ?: return offer.authentication == null
+        val syn = (segment.flags & 2) != 0
+        val peer = syn ? segment.sequence : (this.first - 1) as uint32
+        val absolute = this.receive_next as int64 + tcp_offset(segment.sequence, this.receive_next)
+        val epoch: uint32 = syn ? 0 : (absolute >> 32) as uint32
+        if (auth.verify(this.local, this.remote, this.initial as uint32, peer, epoch, segment, offer)) return true
+        auth.drops += 1
+        return false
+    }
+    private fun can_fallback(leg: mp_leg): bool {
+        val s = leg.session
+        return leg.id == 0 && s.serial == 0 && !s.closing && s.remote_fin == null && s.received + s.prefix_received == this.received && s.sent + s.prefix_sent == this.next
+    }
+    private fun mapping_error(leg: mp_leg, now: int64) {
+        if (val start = leg.damaged) {
+            // A single contiguous subflow can exchange MP_FAIL and keep
+            // the byte stream. Never acknowledge or enqueue damaged data.
+            if (this.can_fallback(leg) && leg.fail_attempts < 3) {
+                leg.fail_at = now + this.timer.interval
+                leg.fail_attempts += 1
+                this.signal(mp_failure(start))
+                return
+            }
+            leg.next_option = mp_failure(start)
+        } else leg.next_option = mp_reset(6)
+        this.abort()
+    }
+    private fun fallback(leg: mp_leg, reverse: bool, now: int64): bool {
+        if (!this.can_fallback(leg)) {
+            leg.next_option = mp_reset(6)
+            this.abort()
+            return false
+        }
+        val s = leg.session
+        if (reverse && leg.fail_at == 0) this.signal(mp_failure(s.remote!!.first + s.received))
+        val infinite = mp_mapping(s.local.first + s.acked, (s.acked + 1) as uint32, 0, false, s.checksum ? 0 as uint16 : null)
+        this.signal(mp_dss(s.receive_next, infinite, this.signal_space))
+        this.flow.read = s.read + s.prefix_read
+        this.input = s.input
+        this.mp = null
+        if (reverse && !this.pending.empty()) {
+            val first = this.pending.front()
+            this.resend(first, first.start, first.end, now)
+        }
+        return true
+    }
+    private fun reset(segment: tcp_segment, now: int64, offer: tcp_parameters) {
+        // RFC 1337 F1: a reset cannot retire a TIME-WAIT tuple early.
+        if (this.state == tcp_state.time_wait) return
+        if (this.state == tcp_state.syn_sent) {
+            val acknowledged = tcp_offset(segment.acknowledgement, this.initial + 1)
+            if ((segment.flags & 16) != 0 && acknowledged >= 0 && acknowledged as usize <= (this.early?.offered ?: 0)) {
+                this.reject_fast_open(now)
+                this.fail()
+            }
+            return
+        }
+        val offset = tcp_offset(segment.sequence, this.receive_next)
+        if (offset == 0) {
+            this.notice = tcp_notice(tcp_notice_kind.reset)
+            if (val leg = this.mp) {
+                if (mp_fast_close(offer.multipath, leg.session.local)) leg.session.failed = true
+            }
+            this.fail()
+        }
+        else if (offset > 0 && offset < this.receive_window as int64) this.challenge(now)
+    }
+    private fun establish_active(segment: tcp_segment, peer_limit: usize, now: int64, offer: tcp_parameters, traffic: byte, accepted: usize) {
+        if (val leg = this.mp) {
+            if (!leg.reply(offer.multipath, this.local, this.remote, now)) {
+                if (leg.join != null) {
+                    leg.next_option = mp_reset(1)
+                    this.abort()
+                    return
+                }
+                this.mp = null
+            }
+        }
+        this.negotiate(segment, peer_limit, offer, now, traffic)
+        if (this.failed) return
+        this.establish(now)
+        if (val q = this.quick) {
+            q.receive(offer.quick_ip)
+            q.complete(offer.quick_reply, now, this.retransmissions != 0, this.control, this.data_overhead)
+        }
+        if (val prefix = this.early) {
+            this.early = null
+            this.fast_open_bytes = accepted
+            if (this.fast_open_bytes != 0) this.last_byte = prefix.data.bytes[this.fast_open_bytes - 1]
+            this.next = accepted as uint64
+            this.acked = this.next
+            this.submitted = accepted
+            if (val leg = this.mp) {
+                leg.session.prefix_sent = accepted as uint64
+                // Finish the key exchange before mapping any unaccepted suffix.
+                this.confirm()
+            }
+            prefix.response(offer.cookie, peer_limit, this.submitted, now)
+            if (this.submitted < prefix.data.size()) {
+                val n = this.write(prefix.data.bytes.subspan(this.submitted, prefix.data.size() - this.submitted), now)
+                this.submitted += n
+                if (n != 0) return
+            }
+            if (this.mp != null) return
+        }
+        this.confirm()
+    }
+
+    // No subflow bytes become readable until the negotiated mapping and
+    // checksum have been processed at connection level.
+    private fun accept_mapping(leg: mp_leg, segment: tcp_segment, offer: tcp_parameters, offset: int64, length: int64, completed: bool, now: int64): bool {
+        if (segment.payload.size() != 0 && (offset < 0 || offset + length > this.receive_window as int64)) {
+            this.confirm()
+            return false
+        }
+        val confirm_primary = leg.awaiting != 0 && leg.id == 0 && !leg.session.confirmed
+        val prefix = leg.id == 0 ? leg.session.prefix_received : 0 as uint64
+        val relative = segment.sequence - (this.first - 1 + prefix) as uint32
+        if ((segment.flags & urg_flag) != 0 && segment.payload.size() != 0) leg.urgent_pointer = relative + segment.urgent_pointer as uint32
+        val advances = this.flight != 0 && tcp_offset(segment.acknowledgement, this.send_una) > 0
+        val action = leg.receive(offer.multipath, relative, segment.payload, this.flow.window(segment.window), this.flow.receive_size, offset > 0, advances)
+        if (action == mp_input.fallback) {
+            val reverse = offer.multipath != null && (offer.multipath!!.bytes[0] >> 4) == 6
+            return this.fallback(leg, reverse, now)
+        }
+        if (action == mp_input.invalid) {
+            this.mapping_error(leg, now)
+            return false
+        }
+        if (action == mp_input.deferred) {
+            this.acknowledge(segment, offer, now)
+            this.confirm()
+            return false
+        }
+        if (leg.awaiting != 0) {
+            leg.awaiting = 0
+            leg.ready = true
+        }
+        if (completed || action == mp_input.confirm || (confirm_primary && leg.session.confirmed)) this.confirm()
+        if (val signals = offer.path_signals) {
+            for (data in signals) {
+                if (val echo = leg.control(data, this.remote.port)) this.signal(echo)
+            }
+        }
+        return true
+    }
+
+    private fun process_ecn(segment: tcp_segment, offer: tcp_parameters, traffic: byte, final_ack: bool) {
+        var reduce = (segment.flags & ece_flag) != 0
+        if (val ace = this.flow.ace) {
+            this.flow.echo = ace.observe(traffic, segment.payload.size())
+            val advance = tcp_offset(segment.acknowledgement, this.send_una)
+            reduce = advance >= 0 && ace.feedback(offer, segment.flags, final_ack, advance as uint64, this.control.mss)
+        } else {
+            if ((segment.flags & cwr_flag) != 0) this.flow.echo = false
+            if ((traffic & 3) == 3) this.flow.echo = true
+        }
+        if ((traffic & 3) == 3) this.flow.marks += 1
+        if (reduce && this.flight != 0 && this.acked >= this.flow.reduced_until) {
+            this.control.congestion(this.flight)
+            if (val q = this.quick) q.congestion(this.acked, this.control)
+            if (val d = this.detection) d.marked()
+            this.flow.reduce = true
+            this.flow.reduced_until = this.next
+        }
+    }
+
+    fun receive(segment: tcp_segment, peer_limit: usize, now: int64, offer: tcp_parameters = tcp_parameters(), traffic: byte = 0, batch: bool = false) {
+        this.last_time = now
+        val syn = (segment.flags & 2) != 0
+        val ack = (segment.flags & 16) != 0
+        val fin = (segment.flags & 1) != 0
+        val syn_ack = tcp_offset(segment.acknowledgement, this.initial + 1)
+        val sent_on_syn: usize = this.early?.offered ?: 0
+        val valid_syn_ack = ack && syn_ack >= 0 && syn_ack as uint64 <= (this.early_reader ? this.next : sent_on_syn as uint64)
+        if ((segment.flags & 4) != 0) {
+            this.reset(segment, now, offer)
+            return
+        }
+        if (this.state == tcp_state.syn_sent) {
+            if (ack && !valid_syn_ack) {
+                this.outbox.push_back(reset_reply(this.local, this.remote, segment))
+                return
+            }
+            if (!syn || fin) return
+            if (!ack) {
+                // In simultaneous open, each endpoint publishes its own key
+                // on SYN-ACK and checks the other key in the returning ACK.
+                if (this.mp != null && this.mp!!.join != null) {
+                    this.abort()
+                    return
+                }
+                if (offer.multipath == null || !mp_supported(offer.multipath!!, 2)) this.mp = null
+                else if (val leg = this.mp) leg.session.checksum = leg.session.checksum || (offer.multipath!!.bytes[1] & mp_checksum_required) != 0
+                this.synchronize(segment, peer_limit, now, offer, traffic: traffic)
+                return
+            }
+            this.establish_active(segment, peer_limit, now, offer, traffic, syn_ack as usize)
+            return
+        }
+        val offset = tcp_offset(segment.sequence, this.receive_next)
+        val length = tcp_length(segment)
+        if (this.flow.timestamps && !syn) {
+            val stamp = offer.timestamp ?: return
+            if (this.flow.stale(stamp, now)) {
+                this.confirm()
+                return
+            }
+        }
+        if (this.state == tcp_state.time_wait) {
+            // Retransmitted FINs can include the final bytes again.
+            if (fin && ack && !syn && offset + length == 0) {
+                this.time_wait(now)
+                this.confirm()
+            } else if (syn || length != 0) this.challenge(now)
+            return
+        }
+        if (syn) {
+            if (this.state == tcp_state.syn_received && !fin && segment.sequence == (this.first - 1) as uint32) {
+                if (!ack) this.send(this.initial, 18, byte[](0))
+                else if (!this.passive && valid_syn_ack) {
+                    if (this.eno != null && !this.eno!!.negotiate(offer.eno, this.eno_room)) this.disable_eno()
+                    if (this.failed) return
+                    if (val leg = this.mp) {
+                        if (!leg.reply(offer.multipath, this.local, this.remote, now)) this.mp = null
+                    }
+                    this.establish(now)
+                    if (val q = this.quick) q.complete(offer.quick_reply, now, this.retransmissions != 0, this.control, this.data_overhead)
+                    this.confirm()
+                }
+            } else if (valid_syn_ack && !fin && segment.sequence == (this.first - 1) as uint32) {
+                if (this.mp != null && !this.passive) this.mp!!.next_option = this.mp!!.third()
+                if (this.flow.ace != null && !this.passive) this.flow.ace!!.final_ack = true
+                this.confirm()
+            }
+            else this.challenge(now)
+            return
+        }
+        val valid_ack = ack && tcp_offset(segment.acknowledgement, this.send_next) <= 0 && tcp_offset(segment.acknowledgement, this.send_una) >= -(this.flow.max_window as int64)
+        if (this.flow.sack && valid_ack && !this.eof) this.report.observe(offset, segment.payload.size(), this.received, this.reordered)
+        val acceptable = tcp_acceptable(offset, length, this.receive_window as int64)
+        // The pointer denotes the first non-urgent octet. Urgent bytes stay
+        // in the ordinary stream, including a mark at a closed window.
+        if ((segment.flags & urg_flag) != 0 && valid_ack && (this.state != tcp_state.syn_received || valid_syn_ack) && !this.eof && (acceptable || (offset == 0 && this.receive_window == 0))) {
+            val mark = offset + segment.urgent_pointer as int64
+            if (mark > 0 && this.received + mark as uint64 > this.urgent_end) this.urgent_end = this.received + mark as uint64
+        }
+        if (!acceptable) {
+            this.confirm()
+            return
+        }
+        if (!ack) return
+        if (val q = this.quick) q.receive(offer.quick_ip)
+        var completed = false
+        val confirms_syn = this.state == tcp_state.syn_received
+        val final_ack = confirms_syn && length == 0 && offer.blocks == null
+        if (confirms_syn) {
+            if (!valid_syn_ack) {
+                if (this.authentication == null) this.outbox.push_back(reset_reply(this.local, this.remote, segment))
+                else this.send(segment.acknowledgement as uint64, 4, byte[](0))
+                return
+            }
+            if (this.eno != null && offer.eno == null) this.disable_eno()
+            if (this.failed) return
+            if (val leg = this.mp) {
+                if (!leg.complete(offer.multipath, this.local, this.remote)) {
+                    if (leg.join != null || offer.multipath != null) {
+                        leg.next_option = mp_reset(1)
+                        this.abort()
+                        return
+                    }
+                    this.mp = null
+                } else completed = true
+            }
+            this.establish(now)
+            if (val q = this.quick) q.complete(offer.quick_reply, now, this.retransmissions != 0, this.control, this.data_overhead)
+            if ((!this.fast_open && this.received != 0 && length == 0) || (this.quick?.has_option ?: false)) this.confirm()
+        }
+        // Reject the entire segment before touching window, data or FIN.
+        if (!valid_ack) {
+            this.challenge(now)
+            return
+        }
+        if (val negotiated = this.eno) negotiated.need_option = false
+        if (val leg = this.mp) {
+            if (!this.accept_mapping(leg, segment, offer, offset, length, completed, now)) return
+        }
+        if (this.crypt == null || !this.crypt!!.awaiting_rekey) this.life.heard(now)
+        this.life.advice(offer.timeout)
+        this.peer_dscp = traffic >> 2
+        this.flow.accepted(segment.sequence, offer, now)
+        if (this.flow.ecn) this.process_ecn(segment, offer, traffic, final_ack)
+        this.acknowledge(segment, offer, now, confirms_syn)
+        if (this.state == tcp_state.closed || length == 0) return
+        // Establishing may have consumed data carried on the SYN.
+        val gap = !this.reordered.empty()
+        // Confirm the first subflow bytes with an explicit Data ACK even
+        // if the application replies immediately with a full option area.
+        val first_mapping = this.mp != null && this.received == 0
+        if (!this.eof) this.receive_data(segment, tcp_offset(segment.sequence, this.receive_next), now, this.mp == null ? this.receive_window : length as uint64 + offset as uint64)
+        // Aggregate in-order data within the current receive batch. The
+        // second segment and signals that need immediate feedback bypass
+        // both forms of deferral (RFC 9293 section 3.10.7.4).
+        val ordinary = offer.quick_ip == null && !first_mapping && !gap && !fin && offset == 0 && this.receive_window != 0 && !this.flow.echo
+        if (!ordinary || this.flow.delayed_until != 0 || this.queued_ack) this.confirm()
+        else if (this.settings.ack_delay.nanoseconds != 0) this.flow.delayed_until = now + this.settings.ack_delay.nanoseconds
+        else if (batch) this.queued_ack = true
+        else this.confirm()
+    }
+
+    fun release(now: int64) {
+        this.released = true
+        this.input.clear()
+        if (this.state != tcp_state.time_wait) this.expires = now + 240000000000
+        this.finish(now)
+    }
+    fun tick(now: int64) {
+        this.last_time = now
+        if (this.state == tcp_state.closed) return
+        if (val leg = this.mp) {
+            if (leg.fail_at != 0 && now >= leg.fail_at) {
+                this.mapping_error(leg, now)
+                return
+            }
+            if (leg.awaiting != 0 && now >= leg.awaiting) {
+                if (leg.retries >= 8) {
+                    this.abort()
+                    return
+                }
+                leg.retries += 1
+                leg.awaiting = now + (1000000000 as int64 << (leg.retries > 6 ? 6 : leg.retries))
+                this.signal(leg.third())
+            }
+        }
+        if (this.released && this.state != tcp_state.time_wait && now >= this.expires) {
+            this.fail()
+            return
+        }
+        if (this.released && this.writable && this.pending.empty()) this.finish(now)
+        if (this.state == tcp_state.time_wait) {
+            if (now >= this.expires) this.state = tcp_state.closed
+            return
+        }
+        if (this.discovery != null && this.discovery!!.verify(now)) this.lower_mtu(this.discovery!!.lower, 0, now)
+        if (this.flow.window_changed && !this.opening && !this.eof) {
+            this.flow.window_changed = false
+            this.confirm()
+        }
+        if (this.flow.delayed_until != 0 && now >= this.flow.delayed_until) this.confirm()
+        val expired = this.probe_at != 0 ? this.life.persist_expired(this.blocked_since, now) : this.timer.deadline != 0 && this.life.expired(this.waiting_since, now)
+        if (expired) {
+            this.reject_fast_open(now)
+            this.notice = tcp_notice(tcp_notice_kind.timeout)
+            this.abort()
+            return
+        }
+        if (this.state == tcp_state.established && this.pending.empty() && this.probe_at == 0 && !this.released) {
+            val probe = this.life.probe(now)
+            if (probe < 0) {
+                this.notice = tcp_notice(tcp_notice_kind.timeout)
+                this.abort()
+                return
+            }
+            if (probe > 0) {
+                // RFC 8548 section 3.9. A fresh generation requires an
+                // authenticated answer. Do not queue a second rekey while
+                // one is outstanding, even on a different MPTCP path.
+                if (this.crypt == null || this.crypt!!.eof) this.probe_ack()
+                else if (this.crypt!!.ready && !this.crypt!!.pending) discard this.crypt!!.rekey()
+            }
+        }
+        // RFC 9293 section 3.8.6.1. A closed window is not a loss signal.
+        // Probe separately from RTO and keep-alive. A duplicate byte only
+        // elicits the current window, even if a prior update was lost.
+        if (this.probe_at != 0) {
+            if (now >= this.probe_at) this.probe_window(now)
+            if (this.window == 0) return
+        }
+        if (this.use_rack && !this.pending.empty() && !this.opening && !(this.detection?.waiting ?: false)) this.timed_recovery(now)
+        if (this.timer.deadline == 0 || now < this.timer.deadline) return
+        this.timeouts += 1
+        // RFC 7413 section 4.1.3.1. A late successful SYN-ACK may
+        // replace this negative entry before the next connection.
+        if (this.opening && this.timeouts == 1) this.reject_fast_open(now)
+        if (this.timeouts == 3) {
+            this.recheck_path = true
+            this.notice = tcp_notice(tcp_notice_kind.retransmission)
+        }
+        if (!this.opening && !this.pending.empty()) {
+            if (this.timeouts >= 3 && this.discovery != null && this.discovery!!.full_stop(now, this.data_overhead)) {
+                this.control.timeout(this.flight, this.next, true)
+                this.timer.back_off(now)
+                this.lower_mtu(this.discovery!!.lower, 0, now)
+                return
+            }
+            this.retry(now, true)
+            return
+        }
+        if (this.opening && this.settings.user_timeout == null && this.retransmissions >= 8) {
+            this.notice = tcp_notice(tcp_notice_kind.timeout)
+            this.fail()
+            return
+        }
+        this.retransmissions += 1
+        this.timer.back_off(now)
+        if (this.opening) {
+            this.control.window = this.control.mss
+            this.send(this.initial, this.state == tcp_state.syn_sent ? 2 as uint16 : 18 as uint16, byte[](0))
+        } else if (this.awaiting_fin) this.send(this.initial + this.next + 1, 17, byte[](0))
+    }
+}
+
+// One table per IP node. A connection owns only its local sequence space,
+// buffers and timers. The link sees output packets, never a child socket.
+class tcp_engine(val mtu: usize, val capacity: usize, val settings: tcp_settings = tcp_settings()) {
+    val outbox = deque<tcp_output>()
+    private val acknowledgements = deque<tcp_connection>()
+    val has_output: bool get() = !this.outbox.empty() || !this.acknowledgements.empty()
+    fun finish_batch() {
+        while (!this.acknowledgements.empty()) this.acknowledgements.pop_front().flush_ack()
+    }
+    val connections = vector<tcp_connection>()
+    private val sequences = tcp_sequence_source()
+    private val cookies = tcp_cookie_cache(this.capacity)
+    private val tickets = this.settings.encryption == null ? null : crypt_cache(this.capacity)
+
+    // Drive key exchange and record I/O on inbound packets and timer
+    // service, without waiting for an application to call accept or read.
+    fun service_crypt(c: tcp_connection, now: int64) {
+        if (c.opening || c.failed || c.released || c.state == tcp_state.closed) return
+        if (c.mp != null && (c.mp!!.session.released || c.mp!!.session.failed)) return
+        val group = c.mp == null ? null : this.paths(c.mp!!.session)
+        try {
+            if (c.crypt == null) {
+                val negotiation = c.eno ?: return
+                c.crypt = crypt_stream(negotiation, now)
+                c.crypt!!.begin()
+            }
+            c.crypt!!.service(c, group, now)
+        } catch {
+            // An invalid Init, AEAD failure or unauthenticated FIN cannot
+            // turn into a plaintext stream or successful EOF.
+            if (val stream = c.crypt) stream.forget()
+            if (group == null || !group!!.session.active) c.abort()
+            else group!!.abort()
+        }
+    }
+
+    fun bound(port: int, v6: bool, remote: ip_endpoint?, address: ip_address? = null): bool {
+        for (c in this.connections) {
+            if (c.state == tcp_state.closed || c.local.port != port || c.local.address.is_ipv6() != v6) continue
+            if (address != null && !same_ip(c.local.address, address!!)) continue
+            // RFC 9293 MUST-42. A listener may coexist with an active
+            // open. Matching segments go to the four-tuple before LISTEN.
+            if (remote == null && c.opening) continue
+            if (c.state != tcp_state.time_wait && !c.passive) return true
+            if (remote != null && c.remote.port == remote!!.port && same_ip(c.remote.address, remote!!.address)) return true
+        }
+        return false
+    }
+    fun find(local: ip_endpoint, remote: ip_endpoint): tcp_connection? {
+        for (c in this.connections) {
+            if (c.state == tcp_state.closed || c.local.port != local.port || c.remote.port != remote.port) continue
+            if (same_ip(c.local.address, local.address) && same_ip(c.remote.address, remote.address)) return c
+        }
+        return null
+    }
+    private fun create(local: ip_endpoint, remote: ip_endpoint, passive: bool, now: int64, segment: ip_limits?): tcp_connection {
+        val mtu = segment?.mtu ?: this.mtu
+        val v6 = local.address.is_ipv6()
+        val overhead: usize = v6 ? 60 : 40
+        if (mtu <= overhead + (this.settings.authentication == null ? 0 as usize : 16 as usize)) throw network_error.connect_failed
+        val size = mtu - overhead
+        val maximum: usize = v6 ? 65515 : 65495
+        val initial = this.sequences.initial(local, remote, now)
+        val c = tcp_connection(snapshot(local), snapshot(remote), initial, size < maximum ? size : maximum, segment?.capacity ?: this.capacity, this.outbox, passive, this.settings)
+        c.path_mtu = mtu
+        this.connections.push_back(c)
+        return c
+    }
+    fun paths(session: mp_session): mp_paths = mp_paths(this.connections, session)
+    private fun lookup(token: uint32): mp_session? {
+        for (c in this.connections) {
+            val s = c.session() ?: continue
+            if (s.local.token == token && c.state != tcp_state.closed) return s
+        }
+        return null
+    }
+    private fun primary(checksum: bool): mp_leg {
+        var key = mp_key(mp_random(8))
+        while (this.lookup(key.token) != null) key = mp_key(mp_random(8))
+        return mp_leg(mp_session(key, checksum || this.settings.multipath_checksum, this.capacity), 0)
+    }
+    fun join(s: mp_session, local: ip_endpoint, remote: ip_endpoint, backup: bool, now: int64, segment: ip_limits? = null): tcp_connection {
+        if (!s.active || s.closing || s.released || !s.confirmed) throw network_error.connect_failed
+        if (!s.join_allowed && s.peers[0].id == 0 && same_ip(s.peers[0].endpoint.address, remote.address) && s.peers[0].endpoint.port == remote.port) throw network_error.connect_failed
+        if (this.paths(s).count() >= this.capacity || s.serial == uint32.max_value) throw network_error.limit_exceeded
+        if ((segment?.mtu ?: this.mtu) < (remote.address.is_ipv6() ? 100 as usize : 80 as usize)) throw network_error.connect_failed
+        val handshake = mp_join(s.local, s.remote!!, s.id_for(local, true), backup)
+        val c = this.create(local, remote, false, now, segment)
+        s.serial += 1
+        if (val current = this.paths(s).next()) c.join_policy(current, now)
+        val leg = mp_leg(s, s.serial, handshake)
+        leg.backup = backup
+        c.mp = leg
+        c.start(now)
+        return c
+    }
+    private fun accept_join(option: byte[], local: ip_endpoint, remote: ip_endpoint, segment: tcp_segment, offer: tcp_parameters, now: int64, via: ip_limits?): bool {
+        if (option.size() != 10 || segment.payload.size() != 0) return false
+        var reader = wire_reader(option.bytes, 2, option.size(), true)
+        val s = this.lookup(reader.u32() as uint32) ?: return false
+        if (!s.active || !s.confirmed || s.closing || s.released || this.paths(s).count() >= this.capacity || s.serial == uint32.max_value) return false
+        if ((via?.mtu ?: this.mtu) < (local.address.is_ipv6() ? 100 as usize : 80 as usize)) return false
+        val join = mp_join(s.local, s.remote!!, s.id_for(local, true), false)
+        if (!join.accept(option, true, false)) return false
+        val child = this.create(local, remote, true, now, via)
+        s.serial += 1
+        if (val current = this.paths(s).next()) child.join_policy(current, now)
+        child.mp = mp_leg(s, s.serial, join)
+        child.synchronize(segment, offer.peer_mss(local.address.is_ipv6()), now, offer)
+        return true
+    }
+    fun open(local: ip_endpoint, remote: ip_endpoint, now: int64, initial: byte[]? = null, segment: ip_limits? = null, fresh: bool = false): tcp_connection {
+        val c = this.create(local, remote, false, now, segment)
+        if (this.settings.multipath && c.local_limit >= 40) c.mp = this.primary(false)
+        if (val cache = this.tickets) c.prepare_eno(cache, fresh)
+        c.start(now, initial == null || this.tickets != null ? null : this.cookies.request(initial!!, tcp_service(local.address, remote.address, remote.port), now))
+        return c
+    }
+    fun receive(local: ip_endpoint, remote: ip_endpoint, segment: tcp_segment, listener: tcp_backlog?, now: int64, traffic: byte = 0, quick: qs_option? = null, batch: bool = false, via: ip_limits? = null) {
+        val offer = tcp_parameters.decode(segment) ?: return
+        offer.quick_ip = quick
+        val peer_limit = offer.peer_mss(local.address.is_ipv6())
+        if (val c = this.find(local, remote)) {
+            if (!c.authenticate(segment, offer)) return
+            if (val s = c.session()) c.control.linked = this.paths(s).increase_factor()
+            val queued = c.queued_ack
+            c.receive(segment, peer_limit, now, offer, traffic, batch)
+            if (!queued && c.queued_ack) this.acknowledgements.push_back(c)
+            if (c.eno != null || c.crypt != null) this.service_crypt(c, now)
+            return
+        }
+        if ((segment.flags & 4) != 0) return
+        if (val key = this.settings.authentication) {
+            if ((segment.flags & 18) != 2 || !tcp_auth_state(key).verify(local, remote, 0, segment.sequence, 0, segment, offer)) return
+        } else if (offer.authentication != null) return
+        val option = offer.multipath
+        if ((segment.flags & 23) == 2 && option != null && (option!!.bytes[0] >> 4) == 1) {
+            if (this.settings.multipath && this.accept_join(option!!, local, remote, segment, offer, now, via)) return
+            val options = tcp_option_list(40)
+            discard options.add(30, mp_reset(1))
+            this.outbox.push_back(encode_output(local, remote, 0, segment.sequence as uint64 + tcp_length(segment) as uint64, 20, 0, byte[](0), options.finish()))
+            return
+        }
+        if (listener != null && listener!!.state == tcp_state.listen && (segment.flags & 23) == 2 && !listener!!.full(this.capacity)) {
+            val child = this.create(local, remote, true, now, via)
+            if (this.settings.multipath && child.local_limit >= 40 && option != null && mp_supported(option!!, 2) && (segment.payload.size() == 0 || offer.cookie != null)) {
+                child.mp = this.primary((option!!.bytes[1] & mp_checksum_required) != 0)
+            }
+            if (val cache = this.tickets) child.prepare_eno(cache, listener!!.fresh)
+            child.synchronize(segment, peer_limit, now, offer, listener!!.cookies, traffic)
+            listener!!.add(child)
+            return
+        }
+        this.outbox.push_back(reset_reply(local, remote, segment))
+    }
+    fun timed(): bool {
+        for (c in this.connections) if (c.timed) return true
+        return false
+    }
+    fun detach(address: ip_address) {
+        for (c in this.connections) {
+            if (!same_ip(c.local.address, address)) continue
+            c.fail()
+            if (val s = c.session()) {
+                if (this.paths(s).count() == 0) s.failed = true
+            }
+        }
+    }
+    private mut var serviced_at: int64 = -1
+    fun tick(now: int64, network: ip_runtime? = null) {
+        // The same engine is visible through each local interface.
+        if (network != null && this.serviced_at == now) return
+        this.serviced_at = now
+        var i: usize = 0
+        while (i < this.connections.size()) {
+            val c = this.connections[i]
+            c.tick(now)
+            if (c.eno != null || c.crypt != null) this.service_crypt(c, now)
+            if (c.recheck_path && network != null) {
+                c.recheck_path = false
+                if (!network!!.reachable(this, c.local.address, c.remote.address)) c.fail()
+            }
+            if (c.mp == null && c.state == tcp_state.closed) discard this.connections.remove_at(i)
+            else i += 1
+        }
+        if (!this.settings.multipath) return
+        // Decide whether a session still has a usable path after all of its
+        // subflows have processed their timeouts, before retiring any of them.
+        i = 0
+        while (i < this.connections.size()) {
+            val c = this.connections[i]
+            if (val session = c.session()) {
+                if ((session.active || session.failed) && session.serviced_at != now) this.paths(session).service(now)
+            }
+            if (c.state == tcp_state.closed) discard this.connections.remove_at(i)
+            else i += 1
+        }
+    }
+}
+#endif

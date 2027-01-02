@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network
 
 import std.cryptography
@@ -455,3 +455,4 @@ private async fun close_stream(stream: tls_stream) {
     stream.busy = false
     if (!sent || status != 0) throw network_error.close_failed
 }
+#endif

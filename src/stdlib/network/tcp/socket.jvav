@@ -1,0 +1,483 @@
+#if target.desktop
+namespace std.network.stack.detail
+
+import std.network
+import std.collections
+import std.network.channels.detail
+import std.network.tcp
+import std.memory
+import std.memory.buffer
+import std.time
+import std.detail.os.time.clock
+import std.concurrency.thread
+
+// Use the same family order, concurrency bound and stagger as native TCP.
+// Each unpublished opening aborts its SYN when the race releases it.
+class stack_dial(val owner: attachment, val addresses: ip_addresses, val port: int, val local: ip_endpoint?, val fresh: bool) {
+    private val queue = connection_candidates(addresses, instant.now())
+    private val attempts = vector<tcp_opening>()
+    fun poll(): tcp_socket? {
+        if (this.port < 1 || this.port > 65535) throw network_error.invalid_port
+        while (true) {
+            val now = instant.now()
+            if (this.queue.available && (this.attempts.empty() || (now >= this.queue.due && (this.local?.port ?: 0) == 0))) {
+                val address = this.queue.start(now)
+                try {
+                    this.attempts.push_back(begin_stream(this.owner, ip_endpoint(address, this.port), source: this.local, fresh: this.fresh))
+                } catch (error: network_error) {
+                    this.queue.pending -= 1
+                    this.queue.error = error
+                    continue
+                }
+            }
+            var i: usize = 0
+            while (i < this.attempts.size()) {
+                try {
+                    if (val socket = this.attempts[i].attempt()) return socket
+                    i += 1
+                } catch (error: network_error) {
+                    this.queue.error = error
+                    discard this.attempts.remove_at(i)
+                    this.queue.pending -= 1
+                    this.queue.due = now
+                }
+            }
+            if (this.queue.exhausted) throw this.queue.error
+            if (!this.attempts.empty()) return null
+        }
+    }
+}
+
+// The application owns only a local endpoint. Cancelling an unpublished
+// open withdraws that endpoint under the same lock as packet dispatch.
+class tcp_opening(val owner: attachment, val connection: tcp_connection, val deferred: byte[]? = null) {
+    private mut var published = false
+    fun delay(): duration {
+        val guard = link_scope(ref this.owner.lan.gate)
+        if (this.connection.settings.encryption != null || this.owner.node.delayed || this.connection.settings.user_timeout != null) return milliseconds(1)
+        val remaining = this.connection.timer.deadline - monotonic_nanoseconds()
+        return nanoseconds(remaining > 0 ? remaining : 0 as int64)
+    }
+    fun attempt(): tcp_socket? {
+        val guard = link_scope(ref this.owner.lan.gate)
+        this.owner.lan.service_tcp()
+        if (this.owner.node.closed || this.connection.failed) throw network_error.connect_failed
+        if (this.connection.opening || this.connection.exchanging) return null
+        if (!this.connection.writable) throw network_error.connect_failed
+        if (val bytes = this.deferred) {
+            // ENO cannot carry TFO application data in a SYN. Submit the
+            // prefix once, through the final negotiated stream.
+            val c = this.connection
+            val now = monotonic_nanoseconds()
+            if (val stream = c.crypt) {
+                c.submitted = stream.write(bytes.bytes, c.flow.send_size, false)
+                this.owner.node.tcp.service_crypt(c, now)
+            } else c.submitted = c.write(bytes.bytes, now)
+            this.owner.lan.flush_tcp(this.owner.node)
+            if (c.failed) throw network_error.connect_failed
+            if (c.submitted == 0) return null
+        }
+        val socket = tcp_socket(memory_stream(this.owner, this.connection))
+        this.published = true
+        return socket
+    }
+    private fun cancel() {
+        val guard = link_scope(ref this.owner.lan.gate)
+        this.connection.abort()
+        this.owner.lan.flush_tcp(this.owner.node)
+    }
+    ~tcp_opening() {
+        if (!this.published) discard try? this.cancel()
+    }
+}
+
+fun begin_stream(owner: attachment, destination: ip_endpoint, initial: byte[]? = null, source: ip_endpoint? = null, fresh: bool = false): tcp_opening {
+    val lan = owner.lan
+    val guard = link_scope(ref lan.gate)
+    lan.service_tcp()
+    if (!ip_unicast(destination.address)) throw network_error.invalid_host
+    val via = owner.select(destination.address, source?.address)
+    if (via.closed) throw network_error.closed
+    if (source != null && source!!.address.is_ipv6() != destination.address.is_ipv6()) throw network_error.invalid_host
+    val requested = source == null || unspecified(source!!.address) ? null : source!!.address
+    val path = lan.path(via, destination.address, requested) ?: throw network_error.connect_failed
+    val local = via.allocate(source?.port ?: 0, path.source, true, destination, via.medium)
+    val c = via.tcp.open(local, destination, monotonic_nanoseconds(), initial, via.limits, fresh)
+    lan.flush_tcp(via)
+    return tcp_opening(attachment(owner.host, via, true), c, c.settings.encryption == null ? null : initial)
+}
+
+fun open_stream(owner: attachment, destination: ip_endpoint, local: ip_endpoint? = null, fresh: bool = false): tcp_socket {
+    val opening = begin_stream(owner, destination, source: local, fresh: fresh)
+    while (true) {
+        if (val socket = opening.attempt()) return socket
+        thread.current.sleep(opening.delay())
+    }
+}
+
+class memory_listener(val owner: attachment, val binding: port_binding) : accept_channel() {
+    override view fun local(): ip_endpoint = snapshot(this.binding.endpoint)
+    override fun active(): bool {
+        try {
+            val guard = link_scope(ref this.owner.lan.gate)
+            return !this.owner.inactive(this.binding)
+        } catch { return false }
+    }
+    override fun close(): int = this.owner.release(this.binding)
+    override fun accept(blocking: bool): tcp_socket? {
+        while (true) {
+            {
+                val guard = link_scope(ref this.owner.lan.gate)
+                this.owner.lan.service_tcp()
+                if (this.owner.inactive(this.binding)) return tcp_socket(uintptr.max_value, -1)
+                val backlog = this.binding.backlog!!
+                if (val child = backlog.accept()) {
+                    val via = this.owner.host.local(child.local.address)
+                    return tcp_socket(memory_stream(attachment(this.owner.host, via, true), child))
+                }
+                if (!blocking) return null
+                if (!backlog.pending() && !this.owner.lan.tcp_pending()) {
+                    guard.wait()
+                    continue
+                }
+            }
+            thread.current.sleep(milliseconds(1))
+        }
+    }
+}
+
+class memory_stream(val owner: attachment, val connection: tcp_connection) : stream_channel() {
+    private mut var offset: usize = 0
+    override view fun local(): ip_endpoint = snapshot(this.connection.local)
+    override view fun remote(): ip_endpoint = snapshot(this.connection.remote)
+    private view noexcept fun usable(): bool {
+        if (val leg = this.connection.mp) return !leg.session.released && !leg.session.failed
+        if (this.owner.node.closed) return false
+        return !this.connection.released && !this.connection.failed
+    }
+    private fun paths(): mp_paths {
+        if (!this.usable()) throw network_error.closed
+        val s = this.connection.session() ?: throw network_error.protocol_not_supported
+        return this.owner.node.tcp.paths(s)
+    }
+    override fun active(): bool {
+        try {
+            val guard = link_scope(ref this.owner.lan.gate)
+            return this.usable()
+        } catch { return false }
+    }
+    override fun idle(): bool {
+        val guard = link_scope(ref this.owner.lan.gate)
+        this.owner.lan.service_tcp()
+        return this.usable() && this.connection.application().empty() && !this.connection.application_eof
+    }
+    override fun read(dst: span<byte>, blocking: bool): tcp_transfer {
+        while (true) {
+            val part = this.read_once(dst, blocking)
+            if (!blocking || part.error != -2) return part
+            thread.current.sleep(milliseconds(1))
+        }
+    }
+    private fun read_once(dst: span<byte>, blocking: bool): tcp_transfer {
+        val lan = this.owner.lan
+        val guard = link_scope(ref lan.gate)
+        val c = this.connection
+        while (true) {
+            lan.service_tcp()
+            if (!this.usable()) return tcp_transfer(0, -1)
+            if (!c.application().empty()) break
+            if (c.application_eof) return tcp_transfer(0, 0)
+            if (!blocking || lan.tcp_pending()) return tcp_transfer(0, -2)
+            guard.wait()
+        }
+        val input = c.application()
+        val previous = c.receive_window
+        var copied: usize = 0
+        while (copied < dst.length && !input.empty()) {
+            val data = input.front()
+            val left = data.size() - this.offset
+            val n = left < dst.length - copied ? left : dst.length - copied
+            for (var i: usize = 0; i < n; i += 1) dst[copied + i] = data.bytes[this.offset + i]
+            copied += n
+            this.offset += n
+            if (this.offset == data.size()) {
+                discard input.pop_front()
+                this.offset = 0
+            }
+        }
+        if (val stream = c.crypt) {
+            stream.consumed(copied)
+            this.drive_crypt(monotonic_nanoseconds())
+        } else if (c.mp == null) c.consumed(copied, previous)
+        else this.paths().consumed(copied, previous)
+        lan.flush_tcp(this.owner.node)
+        return tcp_transfer(copied, 0)
+    }
+    override view fun option(key: stream_option): int64 {
+        this.owner.lan.gate.acquire()
+        val result = this.read_option(key)
+        this.owner.lan.gate.release()
+        if (result < 0) throw network_error.closed
+        return result
+    }
+    private view noexcept fun read_option(key: stream_option): int64 {
+        if (!this.usable()) return -1
+        val c = this.connection
+        if (key == stream_option.no_delay) return c.flow.no_delay ? 1 : 0
+        if (key == stream_option.keep_alive) return c.life.keep_alive ? 1 : 0
+        if (key == stream_option.idle) return c.life.idle_seconds
+        if (key == stream_option.interval) return c.life.interval as int64
+        if (key == stream_option.count) return c.life.count as int64
+        if (key == stream_option.receive_size) return c.flow.receive_size as int64
+        if (key == stream_option.send_size) return c.flow.send_size as int64
+        if (key == stream_option.hops) return c.hops as int64
+        if (key == stream_option.dscp) return c.dscp as int64
+        if (key == stream_option.mtu) return c.path_mtu as int64
+        if (key == stream_option.timeout) return c.life.timeout.nanoseconds
+        if (key == stream_option.urgent) return (c.crypt?.urgent_bytes ?: c.mp?.session.urgent_bytes ?: c.urgent_bytes) as int64
+        return -1
+    }
+    override view fun configure(key: stream_option, value: int64) {
+        val now = monotonic_nanoseconds()
+        this.owner.lan.gate.acquire()
+        val open = this.usable()
+        val changed = open && this.change_option(key, value, now)
+        this.owner.lan.gate.release()
+        if (!open) throw network_error.closed
+        if (!changed) throw network_error.invalid_socket_option
+        this.owner.lan.gate.wake(true)
+    }
+    private view noexcept fun change_option(key: stream_option, value: int64, now: int64): bool {
+        val c = this.connection
+        if (key == stream_option.no_delay) c.flow.no_delay = value != 0
+        else if (key == stream_option.keep_alive) {
+            c.life.keep_alive = value != 0
+            c.life.heard(now)
+        } else if (key == stream_option.timeout) {
+            if (value <= 0) return false
+            c.life.set_timeout(nanoseconds(value))
+        }
+        else if (key == stream_option.dscp) {
+            if (value < 0 || value > 63) return false
+            c.dscp = value as byte
+        } else if (key == stream_option.hops) {
+            if (value < (c.local.address.is_ipv6() ? -1 as int64 : 1 as int64) || value > 255) return false
+            c.hops = value < 0 ? 64 : value as byte
+        } else if (value <= 0 || value > int.max_value) return false
+        else if (key == stream_option.idle) c.life.idle = value as int
+        else if (key == stream_option.interval) c.life.interval = value as int
+        else if (key == stream_option.count) c.life.count = value < 2 ? 2 : value as int
+        else if (key == stream_option.send_size) c.flow.send_size = value as int
+        else if (key == stream_option.receive_size) c.flow.resize(value as int)
+        else return false
+        if (val leg = c.mp) {
+            val connections = this.owner.node.tcp.connections
+            for (var i: usize = 0; i < connections.size(); i += 1) {
+                val path = connections[i]
+                if (val other = path.mp) {
+                    if (path != c && other.session == leg.session) path.copy_policy(c, now)
+                }
+            }
+        }
+        return true
+    }
+    override fun add_path(endpoint: ip_endpoint, backup: bool): uint32 {
+        if (endpoint.port == 0) throw network_error.invalid_port
+        val lan = this.owner.lan
+        var joining: tcp_connection? = null
+        val started = monotonic_nanoseconds()
+        while (true) {
+            {
+                val guard = link_scope(ref lan.gate)
+                lan.service_tcp()
+                val paths = this.paths()
+                val now = monotonic_nanoseconds()
+                if (this.connection.life.expired(started, now)) {
+                    if (val c = joining) c.abort()
+                    lan.flush_tcp(this.owner.node)
+                    throw network_error.connect_failed
+                }
+                if (joining == null && paths.session.confirmed) {
+                    val via = this.owner.host.path(endpoint.address)
+                    val address = via.select_source(endpoint.address) ?: throw network_error.connect_failed
+                    val local = via.allocate(0, address, true, endpoint, via.medium)
+                    joining = via.tcp.join(paths.session, local, endpoint, backup, now, via.limits)
+                    lan.flush_tcp(this.owner.node)
+                }
+                if (val c = joining) {
+                    if (c.failed || c.state == tcp_state.closed) throw network_error.connect_failed
+                    if (c.mp!!.ready && c.writable) return c.mp!!.id
+                }
+            }
+            thread.current.sleep(milliseconds(1))
+        }
+    }
+    override fun advertise_address(endpoint: ip_endpoint): byte {
+        val guard = link_scope(ref this.owner.lan.gate)
+        this.owner.lan.service_tcp()
+        if (!this.owner.host.owns(endpoint.address)) throw network_error.invalid_host
+        val paths = this.paths()
+        val c = paths.next() ?: throw network_error.closed
+        val id = paths.session.notices.offer(c, endpoint, monotonic_nanoseconds())
+        this.owner.lan.flush_tcp(this.owner.node)
+        return id
+    }
+    override fun withdraw_address(id: byte) {
+        val guard = link_scope(ref this.owner.lan.gate)
+        this.owner.lan.service_tcp()
+        val paths = this.paths()
+        paths.session.notices.withdraw(paths.next() ?: throw network_error.closed, id)
+        this.owner.lan.flush_tcp(this.owner.node)
+    }
+    override fun set_backup(path: uint32, backup: bool) {
+        val guard = link_scope(ref this.owner.lan.gate)
+        this.owner.lan.service_tcp()
+        this.paths().backup(path, backup)
+        this.owner.lan.flush_tcp(this.owner.node)
+    }
+    override fun remove_path(path: uint32) {
+        val guard = link_scope(ref this.owner.lan.gate)
+        this.owner.lan.service_tcp()
+        this.paths().retire(path, monotonic_nanoseconds())
+        this.owner.lan.flush_tcp(this.owner.node)
+    }
+    override fun notice(): tcp_notice? {
+        val guard = link_scope(ref this.owner.lan.gate)
+        this.owner.lan.service_tcp()
+        return this.connection.notice
+    }
+    private fun drive_crypt(now: int64) {
+        val c = this.connection
+        val current = c.mp == null ? c : (this.paths().next() ?: c)
+        this.owner.node.tcp.service_crypt(current, now)
+    }
+    override fun rekey(): bool {
+        val guard = link_scope(ref this.owner.lan.gate)
+        this.owner.lan.service_tcp()
+        if (!this.usable()) throw network_error.closed
+        val stream = this.connection.crypt ?: throw network_error.protocol_not_supported
+        if (!stream.rekey()) return false
+        this.drive_crypt(monotonic_nanoseconds())
+        this.owner.lan.flush_tcp(this.owner.node)
+        if (!this.usable()) throw network_error.closed
+        return true
+    }
+    override fun forget_session() {
+        val guard = link_scope(ref this.owner.lan.gate)
+        val stream = this.connection.crypt ?: throw network_error.protocol_not_supported
+        stream.forget()
+    }
+    override fun select_key(id: byte, outgoing: bool) {
+        val guard = link_scope(ref this.owner.lan.gate)
+        if (!this.usable()) throw network_error.closed
+        val auth = this.connection.authentication ?: throw network_error.protocol_not_supported
+        auth.select(id, outgoing)
+        if (val s = this.connection.session()) {
+            for (c in this.owner.node.tcp.connections) {
+                if (c.session() == s && c.writable && !c.released) {
+                    c.authentication!!.select(id, outgoing)
+                    c.confirm()
+                }
+            }
+        } else this.connection.confirm()
+        this.owner.lan.flush_tcp(this.owner.node)
+    }
+    override fun abort() {
+        val guard = link_scope(ref this.owner.lan.gate)
+        if (!this.usable()) return
+        if (this.connection.mp == null) this.connection.abort()
+        else this.paths().abort()
+        this.owner.lan.flush_tcp(this.owner.node)
+        this.owner.lan.gate.wake(true)
+    }
+    override fun urgent(src: span<view byte>): tcp_transfer {
+        while (true) {
+            val part = this.write_once(src, true, true)
+            if (part.error != -2) return part
+            thread.current.sleep(milliseconds(1))
+        }
+    }
+    override fun write(src: span<view byte>, blocking: bool): tcp_transfer {
+        while (true) {
+            val part = this.write_once(src, blocking)
+            if (!blocking || part.error != -2) return part
+            thread.current.sleep(milliseconds(1))
+        }
+    }
+    private fun write_once(src: span<view byte>, blocking: bool, urgent: bool = false): tcp_transfer {
+        val lan = this.owner.lan
+        val guard = link_scope(ref lan.gate)
+        while (true) {
+            lan.service_tcp()
+            if (!this.usable()) return tcp_transfer(0, -1)
+            val c = this.connection
+            if (c.mp == null ? !c.writable : c.mp!!.session.closing) return tcp_transfer(0, -1)
+            val now = monotonic_nanoseconds()
+            if (c.crypt != null && c.crypt!!.closing) return tcp_transfer(0, -1)
+            val n = c.crypt != null ? c.crypt!!.write(src, c.flow.send_size, urgent) : c.mp == null ? c.write(src, now, urgent) : this.paths().write(src, now, c.flow.send_size, urgent)
+            if (n != 0) {
+                if (c.crypt != null) this.drive_crypt(now)
+                lan.flush_tcp(this.owner.node)
+                return tcp_transfer(n, 0)
+            }
+            if (!blocking || lan.tcp_pending()) return tcp_transfer(0, -2)
+            guard.wait()
+        }
+    }
+    override fun finish(): int {
+        while (true) {
+            {
+                val guard = link_scope(ref this.owner.lan.gate)
+                this.owner.lan.service_tcp()
+                if (!this.usable()) return -1
+                if (val stream = this.connection.crypt) {
+                    stream.finish(false)
+                    this.drive_crypt(monotonic_nanoseconds())
+                    this.owner.lan.flush_tcp(this.owner.node)
+                    if (!this.usable()) return -1
+                    if (val s = this.connection.session()) {
+                        if (s.finished) return 0
+                    } else if (!this.connection.writable && !this.connection.awaiting_fin) return 0
+                } else if (val session = this.connection.session()) {
+                    this.paths().finish(monotonic_nanoseconds(), false)
+                    this.owner.lan.flush_tcp(this.owner.node)
+                    if (session.finished) return 0
+                } else {
+                    this.connection.finish(monotonic_nanoseconds())
+                    this.owner.lan.flush_tcp(this.owner.node)
+                    if (this.connection.failed) return -1
+                    if (!this.connection.writable && !this.connection.awaiting_fin) return 0
+                }
+            }
+            thread.current.sleep(milliseconds(1))
+        }
+    }
+    override fun close(): int {
+        val guard = link_scope(ref this.owner.lan.gate)
+        val c = this.connection
+        if (val stream = c.crypt) {
+            if (!this.usable()) return 0
+            stream.finish(true)
+            this.drive_crypt(monotonic_nanoseconds())
+        } else if (val session = c.session()) {
+            if (session.released || session.failed) return 0
+            this.paths().finish(monotonic_nanoseconds(), true)
+        } else {
+            if (c.released) return 0
+            c.release(monotonic_nanoseconds())
+        }
+        this.owner.lan.flush_tcp(this.owner.node)
+        this.owner.lan.gate.wake(true)
+        return 0
+    }
+    override fun statistics(): tcp_statistics {
+        val guard = link_scope(ref this.owner.lan.gate)
+        this.owner.lan.service_tcp()
+        val session = this.connection.session()
+        val paths = session == null ? null : this.owner.node.tcp.paths(session!!)
+        val c = paths?.next() ?: this.connection
+        val timer = c.timer
+        return tcp_statistics(c.state, nanoseconds(timer.smoothed), c.mss as uint32, c.control.window, c.crypt?.received ?: (session == null ? c.received : session!!.received + session!!.prefix_received), c.crypt?.sent ?: (session == null ? c.next : session!!.sent + session!!.prefix_sent), c.resent, c.retransmissions, nanoseconds(timer.variation), bytes_in_flight: c.flight as uint32, retransmission_timeout: nanoseconds(timer.interval), slow_start_threshold: c.control.threshold, fast_open: c.fast_open, extensions: c.extensions(), multipath: paths?.info(), fast_open_bytes: c.fast_open_bytes)
+    }
+}
+#endif

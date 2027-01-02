@@ -63,6 +63,19 @@ def check(lib):
     ipv6 = bytes.fromhex('20010db8000000000000000000000001')
     assert decode(response([rr(owner, 28, 180, ipv6)], 28), 28) == (ipv6, 180)
 
+    for kind, width in [(1, 4), (28, 16)]:
+        for count in (1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129):
+            packed = [bytes([i + 1]) * width for i in range(count)]
+            size = width * count
+            answers = [rr(owner, kind, 256 - i, data) for i, data in enumerate(packed)]
+            address_packet = response(answers, kind)
+            assert decode(address_packet, kind, size) == (b''.join(packed), 257 - count)
+            assert decode(address_packet, kind, size - 1) == -4
+            assert decode(address_packet + b'\0', kind, size) == -1
+            aliases = [rr(alias, kind, 90, data) for data in packed]
+            aliases.append(rr(owner, 5, 30, alias))
+            assert decode(response(aliases, kind), kind, size) == (b''.join(packed), 30)
+
     random_question = lib.dns_random_run(buf, len(buf), name, len(name))
     assert random_question >> 16 == len(q)
     assert buf.raw[:2] == (random_question & 65535).to_bytes(2, 'big') and buf.raw[2:len(q)] == q[2:]

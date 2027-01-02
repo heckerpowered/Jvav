@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network
 
 import std.io
@@ -11,6 +11,13 @@ import std.memory.buffer
 import std.network.wire
 import std.network.tcp
 import std.network.tls
+
+private val cr_bytes: uint64 = (0x0101010101010101 as uint64) * '\r'
+private val hyphen_bytes: uint64 = (0x0101010101010101 as uint64) * '-'
+
+private val first_non_ascii: int = 0x80
+private val two_byte_prefix: int = 0xC0
+private val continuation_prefix: int = 0x80
 
 /** A complete response. Status and headers remain available on non-2xx responses. */
 class http_response {
@@ -44,10 +51,13 @@ class http_response {
 
 inline fun http_field(owner: byte[], name: string_view): string = find_http_field(owner.bytes, name)
 
-fun http_list_field(owner: byte[], name: string_view): string = find_http_field(owner.bytes, name, string_buffer())
+fun http_list_field(owner: byte[], name: string_view): string = find_http_field(owner.bytes, name, true)
 
-private inline fun find_http_field(data: span<view uint8>, name: string_view, list: string_buffer? = null): string {
+private inline fun find_http_field(data: span<view uint8>, name: string_view, collect: bool = false): string {
+    // Preserve an empty first value. Only repeated fields need a buffer.
     var found = false
+    var first = ""
+    var list: string_buffer? = null
     var start: usize = 0
     while (start < data.length) {
         // CR cannot be part of a field name. A missing colon therefore
@@ -59,14 +69,18 @@ private inline fun find_http_field(data: span<view uint8>, name: string_view, li
             val line = data.subspan(start, end - start)
             val value = field_value(line, split)
             val text = http_field_text(line.subspan(value.start, value.length))
-            if (list == null) return text
-            if (found) discard list!!.print(", ")
-            discard list!!.print(text)
-            found = true
+            if (!collect) return text
+            if (!found) {
+                first = text
+                found = true
+            } else if (list == null) {
+                list = string_buffer()
+                discard list!!.print(first, ", ", text)
+            } else discard list!!.print(", ", text)
         }
         start = end + 2
     }
-    return list == null ? "" : list!!.take()
+    return list?.take() ?: first
 }
 
 // HTTP permits opaque obs-text octets. Keep the original bytes in the
@@ -79,11 +93,11 @@ fun http_field_text(data: span<view byte>): string {
     var n: usize = 0
     for (var i: usize = 0; i < data.length; i += 1) {
         val value = data[i] as int
-        if (value < 128) encoded.writable[n] = data[i]
+        if (value < first_non_ascii) encoded.writable[n] = data[i]
         else {
-            encoded.writable[n] = (192 + value / 64) as byte
+            encoded.writable[n] = (two_byte_prefix + value / 64) as byte
             n += 1
-            encoded.writable[n] = (128 + value % 64) as byte
+            encoded.writable[n] = (continuation_prefix + value % 64) as byte
         }
         n += 1
     }
@@ -97,7 +111,7 @@ private inline fun field_end(data: span<view byte>, begin: usize): usize {
     val order: uint16[1] = { 1 }
     if (begin <= data.length) unsafe {
         while (data.length - i >= 8) {
-            val delta = read_unaligned<uint64>(data.data + i) ^ 0x0d0d0d0d0d0d0d0d
+            val delta = read_unaligned<uint64>(data.data + i) ^ cr_bytes
             val hits = (delta - 0x0101010101010101) & ~delta & 0x8080808080808080
             if (hits != 0) {
                 if (*(&order[0] as view void* as view byte*) != 0) return i + (count_trailing_zeros(hits) >> 3) as usize
@@ -106,7 +120,7 @@ private inline fun field_end(data: span<view byte>, begin: usize): usize {
             i += 8
         }
     }
-    while (i < data.length && data[i] != 13) i += 1
+    while (i < data.length && data[i] != '\r') i += 1
     return i
 }
 
@@ -116,7 +130,7 @@ private inline fun name_exceptions(word: uint64): uint64 {
     val low = word & 0x7f7f7f7f7f7f7f7f
     val folded = low | 0x2020202020202020
     val letters = (folded + 0x1f1f1f1f1f1f1f1f) & ~(folded + 0x0505050505050505)
-    val hyphens = ~((low ^ 0x2d2d2d2d2d2d2d2d) + 0x7f7f7f7f7f7f7f7f)
+    val hyphens = ~((low ^ hyphen_bytes) + 0x7f7f7f7f7f7f7f7f)
     val high = 0x8080808080808080 as uint64
     val digits = (low + 0x5050505050505050) & ~(low + 0x4646464646464646)
     return (~(letters | hyphens | digits) | word) & high
@@ -136,7 +150,7 @@ private inline fun field_split(line: span<view uint8>): usize {
         }
     }
     while (i < line.length) {
-        if (line[i] == 58) return i
+        if (line[i] == ':') return i
         if (!http_token(line[i] as int)) return 0
         i += 1
     }
@@ -183,7 +197,7 @@ private inline fun field_value(line: span<view uint8>, split: usize): wire_range
 private fun permits_reuse(value: span<view uint8>): bool {
     var i: usize = 0
     while (i < value.length) {
-        if (is_blank(value[i] as int) || value[i] == 44) {
+        if (is_blank(value[i] as int) || value[i] == ',') {
             i += 1
             continue
         }
@@ -193,13 +207,13 @@ private fun permits_reuse(value: span<view uint8>): bool {
         val option = value.subspan(start, i - start)
         if (http_field_matches(option, "close") || http_field_matches(option, "upgrade")) return false
         while (i < value.length && is_blank(value[i] as int)) i += 1
-        if (i < value.length && value[i] != 44) return false
+        if (i < value.length && value[i] != ',') return false
     }
     return true
 }
 
 private inline fun status_code(line: span<view uint8>): int {
-    if (line.length < 13 || line[8] != 32 || line[12] != 32) return 0
+    if (line.length < 13 || line[8] != ' ' || line[12] != ' ') return 0
     unsafe {
         val version = fold_field_word(read_unaligned<uint64>(line.data))
         val first = read_unaligned<uint64>("http/1.0".as_bytes().data)
@@ -209,7 +223,7 @@ private inline fun status_code(line: span<view uint8>): int {
     var code = 0
     for (var i: usize = 9; i < 12; i += 1) {
         if (!is_digit(line[i] as int)) return 0
-        code = code * 10 + line[i] as int - 48
+        code = code * 10 + line[i] as int - '0'
     }
     return code
 }
@@ -238,7 +252,7 @@ class http_input {
     mut var chunked: bool
     val buffer: network_buffer
 
-    // Streaming consumers borrow a range from the current transport block.
+    // Streaming consumers use a range within the current transport block.
     // Do not refill that block until the caller has drained the range.
     private mut var streaming = false
     private mut var decoded: usize = 0
@@ -354,7 +368,7 @@ class http_input {
             this.length = 0
             for (var i: usize = 0; i < value.length; i += 1) {
                 if (!is_digit(value[i] as int) || this.length > (~(0 as usize) - 10) / 10) return false
-                this.length = this.length * 10 + (value[i] as usize - 48)
+                this.length = this.length * 10 + (value[i] as usize - '0')
             }
         } else if (http_field_matches(name, "transfer-encoding")) {
             if (trailer || this.length != ~(0 as usize) || this.chunked || !http_field_matches(value, "chunked")) return false
@@ -384,7 +398,7 @@ class http_input {
         val n = line.length
         var count: usize = 0
         var i: usize = 0
-        while (i < n && line[i] != 59) {
+        while (i < n && line[i] != ';') {
             val digit = hex_value(line[i] as int)
             if (digit < 0 || count > ~(0 as usize) / 16) return false
             count = count * 16 + digit as usize
@@ -405,7 +419,7 @@ class http_input {
             if (this.responses > 16) return false
             this.status = status_code(line)
             if (this.status < 100 || this.status == 101 || this.status > 599) return false
-            this.legacy = line[7] == 48
+            this.legacy = line[7] == '0'
             if (this.legacy) this.persistent = false
             if (this.status >= 200) this.status_line = copy_of(line)
             this.used = 0
@@ -480,7 +494,7 @@ class http_input {
         }
         while (pos < this.end) {
             val c = src[pos]
-            if (c == 13) {
+            if (c == '\r') {
                 this.cr = true
                 pos += 1
                 break
@@ -492,7 +506,7 @@ class http_input {
                 this.cursor += 1
                 return this.fail(network_error.limit_exceeded)
             }
-            if ((c < 32 && c != 9) || c >= 127) {
+            if ((c < ' ' && c != '\t') || c >= '\x7F') {
                 this.cursor = pos + 1
                 this.line_size = n
                 return this.fail(network_error.invalid_response)
@@ -506,7 +520,7 @@ class http_input {
         return true
     }
 
-    // Borrow only a complete, valid CRLF line in a private connection
+    // Refer directly only to a complete, valid CRLF line in a private connection
     // buffer. Return end for partial lines and errors so the incremental
     // reader still owns growth, error codes and precise cursor positions.
     private fun complete_line_end(src: span<view byte>): usize {
@@ -528,11 +542,11 @@ class http_input {
         }
         while (pos < end && pos - start <= http_line_limit) {
             val c = src[pos]
-            if (c == 13) {
-                if (pos + 1 < end && src[pos + 1] == 10) return pos
+            if (c == '\r') {
+                if (pos + 1 < end && src[pos + 1] == '\n') return pos
                 return end
             }
-            if ((c < 32 && c != 9) || c >= 127) return end
+            if ((c < ' ' && c != '\t') || c >= '\x7F') return end
             pos += 1
         }
         return end
@@ -558,7 +572,7 @@ class http_input {
                 val c = src[this.cursor]
                 this.cursor += 1
                 this.cr = false
-                if (c != 10 || !this.finish_line(dest.subspan(0, this.line_size), head)) return this.fail(network_error.invalid_response)
+                if (c != '\n' || !this.finish_line(dest.subspan(0, this.line_size), head)) return this.fail(network_error.invalid_response)
             }
             this.line_size = 0
             if (this.complete() || this.outstanding != 0 || this.phase == http_phase.until_close) break
@@ -613,3 +627,4 @@ class http_input {
         return http_response(this.status, copy_of(fields.bytes.subspan(0, this.used)), this.buffer.to_byte_array(), try this.status_line.to_utf8())
     }
 }
+#endif

@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network.raw
 
 import std.network
@@ -6,7 +6,7 @@ import std.network.wire
 import std.network.raw.fragments.detail
 import std.memory
 import std.memory.buffer
-import std.time.clock
+import std.detail.os.time.clock
 
 private fun same_endpoint(a: ip_address, b: ip_address): bool = a.scope_id == b.scope_id && wire_equal(a.packed.bytes, b.packed.bytes)
 
@@ -104,3 +104,4 @@ private fun join_fragment(first: ipv6_packet, tail: span<view byte>): ipv6_packe
     data.put(first.payload.size(), tail)
     return ipv6_packet(first.source, first.destination, first.next_header, data, first.hop_limit, first.traffic_class, first.flow_label)
 }
+#endif

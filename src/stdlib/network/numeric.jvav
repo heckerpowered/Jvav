@@ -1,23 +1,25 @@
-// jvav:target network_values
+#if target.desktop || target.freestanding || target.wasm
 namespace std.network.tcp.device
 
 import std.memory
+
+private val ascii_case_bit: int = 0x20
 
 private inline fun ipv4(text: string_view, start: usize, out: span<byte>): bool {
     var i = start
     for (var part: usize = 0; part < 4; part += 1) {
         if (i >= text.size()) return false
-        var n = text[i] as int - 48
+        var n = text[i] as int - '0'
         if (n as uint32 > 9) return false
         i += 1
         // A zero stands alone. The separator check also rejects a fourth digit.
         if (n != 0 && i < text.size()) {
-            val second = text[i] as int - 48
+            val second = text[i] as int - '0'
             if (second as uint32 < 10) {
                 n = n * 10 + second
                 i += 1
                 if (i < text.size()) {
-                    val third = text[i] as int - 48
+                    val third = text[i] as int - '0'
                     if (third as uint32 < 10) {
                         n = n * 10 + third
                         if (n > 255) return false
@@ -28,16 +30,16 @@ private inline fun ipv4(text: string_view, start: usize, out: span<byte>): bool 
         }
         out[part] = n as byte
         if (part == 3) return i == text.size()
-        if (i >= text.size() || text[i] != 46) return false
+        if (i >= text.size() || text[i] != '.') return false
         i += 1
     }
     return false
 }
 
 private inline fun hex_digit(c: int): int {
-    if (c >= 48 && c <= 57) return c - 48
-    val folded = c | 32
-    if (folded >= 97 && folded <= 102) return folded - 87
+    if (c >= '0' && c <= '9') return c - '0'
+    val folded = c | ascii_case_bit
+    if (folded >= 'a' && folded <= 'f') return folded - 'a' + 10
     return -1
 }
 
@@ -46,8 +48,8 @@ private fun ipv6(text: string_view, out: span<byte>): bool {
     var used: usize = 0
     var gap: usize = 17
     if (text.size() < 2) return false
-    if (text[0] == 58) {
-        if (text[1] != 58) return false
+    if (text[0] == ':') {
+        if (text[1] != ':') return false
         gap = 0
         i = 2
     }
@@ -63,7 +65,7 @@ private fun ipv6(text: string_view, out: span<byte>): bool {
             i += 1
         }
         if (first == i) return false
-        if (i < text.size() && text[i] == 46) {
+        if (i < text.size() && text[i] == '.') {
             if (used > 12 || !ipv4(text, first, out.subspan(used, 4))) return false
             used += 4
             break
@@ -72,10 +74,10 @@ private fun ipv6(text: string_view, out: span<byte>): bool {
         out[used + 1] = n as byte
         used += 2
         if (i >= text.size()) break
-        if (text[i] != 58) return false
+        if (text[i] != ':') return false
         i += 1
         if (i >= text.size()) return false
-        if (text[i] == 58) {
+        if (text[i] == ':') {
             if (gap != 17) return false
             gap = used
             i += 1
@@ -99,10 +101,11 @@ fun parse_numeric_address(text: string_view, out: span<byte>): usize {
     if (text.empty() || text.size() > 45 || out.length < 16) return 0
     // The first dot follows 1..3 decimal digits. In IPv6 an embedded
     // IPv4 tail can start at byte two only after a leading ::.
-    if (text.size() >= 7 && text.size() <= 15 && text[0] != 58 && (text[1] == 46 || text[2] == 46 || text[3] == 46)) {
+    if (text.size() >= 7 && text.size() <= 15 && text[0] != ':' && (text[1] == '.' || text[2] == '.' || text[3] == '.')) {
         if (ipv4(text, 0, out.subspan(0, 4))) return 4
         return 0
     }
     if (ipv6(text, out.subspan(0, 16))) return 16
     return 0
 }
+#endif

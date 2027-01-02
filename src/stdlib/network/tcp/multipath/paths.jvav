@@ -1,0 +1,202 @@
+#if target.desktop
+namespace std.network.stack.detail
+
+import std.network
+import std.network.tcp
+import std.collections
+import std.memory
+import std.memory.buffer
+import std.time
+
+// Short-lived access to one session under the link lock. No subflow or
+// session owns this view of the engine, so closing the last handle cannot
+// leave a reference cycle.
+class mp_paths(val connections: vector<tcp_connection>, val session: mp_session) {
+    private fun eligible(c: tcp_connection): bool = c.session() == this.session && !c.released && c.writable && c.mp!!.ready
+    fun count(): usize {
+        var n: usize = 0
+        for (c in this.connections) if (c.session() == this.session && c.state != tcp_state.closed && !c.released) n += 1
+        return n
+    }
+    fun path(id: uint32): tcp_connection? {
+        for (c in this.connections) if (this.eligible(c) && c.mp!!.id == id) return c
+        return null
+    }
+    fun next(exclude: uint32? = null): tcp_connection? {
+        var best: tcp_connection? = null
+        for (c in this.connections) {
+            if (!this.eligible(c)) continue
+            val leg = c.mp!!
+            if (leg.id == exclude) continue
+            if (best == null || (best!!.mp!!.priority && !leg.priority)) best = c
+        }
+        return best
+    }
+    // RFC 6356 linked increases. The total window cancels from
+    // alpha / cwnd_total. With one path keep ordinary congestion control.
+    fun increase_factor(): double {
+        var count = 0
+        var best = 0.0
+        var total = 0.0
+        for (c in this.connections) {
+            if (!this.eligible(c) || c.mp!!.priority) continue
+            val rtt = c.timer.smoothed > 0 ? c.timer.smoothed as double : 1000000.0
+            val window = c.control.in_recovery ? c.control.threshold : c.control.window
+            val rate = window as double / rtt
+            if (rate / rtt > best) best = rate / rtt
+            total += rate
+            count += 1
+        }
+        return count < 2 ? 0.0 : best / (total * total)
+    }
+    fun info(): tcp_multipath_info {
+        val paths = vector<tcp_path>()
+        val s = this.session
+        for (c in this.connections) {
+            if (!this.eligible(c)) continue
+            val leg = c.mp!!
+            paths.push_back(tcp_path(leg.id, snapshot(c.local), snapshot(c.remote), leg.backup, leg.priority, leg.sent, c.received, nanoseconds(c.timer.smoothed), c.control.window))
+        }
+        return tcp_multipath_info(paths, s.checksum, s.sent, s.acked, s.received, s.reinjected, s.notices.addresses())
+    }
+    fun backup(id: uint32, value: bool) {
+        val c = this.path(id) ?: throw network_error.invalid_socket_option
+        val option = byte[](1)
+        option.writable[0] = value ? 81 as byte : 80 as byte
+        c.signal(option)
+        c.mp!!.backup = value
+    }
+    fun retire(id: uint32, now: int64) {
+        val c = this.path(id) ?: throw network_error.invalid_socket_option
+        if (this.next(id) == null) throw network_error.invalid_socket_option
+        if (c.flight == 0) c.release(now)
+        else {
+            c.mp!!.next_option = mp_reset(0)
+            c.abort()
+        }
+        this.recover(now)
+        if (this.session.retry_fin != 0) this.next()!!.data_fin(now)
+    }
+    fun abort() {
+        val option = byte[](10)
+        option.writable[0] = 112
+        option.put(2, this.session.remote!!.bytes.bytes)
+        for (c in this.connections) {
+            if (c.session() != this.session || c.state == tcp_state.closed) continue
+            c.mp!!.next_option = option
+            c.abort()
+        }
+        this.session.failed = true
+        this.session.pending.clear()
+        this.session.input.clear()
+    }
+    fun finish(now: int64, release: bool) {
+        val s = this.session
+        if (release) {
+            s.released = true
+            s.input.clear()
+            s.shutdown_at = now + 240000000000
+        }
+        if (!s.closing) {
+            val c = this.next() ?: throw network_error.closed
+            c.data_fin(now)
+        }
+    }
+    // A verified rekey reply belongs to the protected stream regardless
+    // of which subflow carried the request or the response.
+    fun heard(now: int64) {
+        for (c in this.connections) if (this.eligible(c)) c.life.heard(now)
+    }
+    fun consumed(n: usize, previous: uint64) {
+        val remaining = this.session.prefix_received - this.session.prefix_read
+        val prefix = n as uint64 < remaining ? n as uint64 : remaining
+        this.session.prefix_read += prefix
+        this.session.read += n as uint64 - prefix
+        for (c in this.connections) if (this.eligible(c)) c.consumed(0, previous)
+    }
+    // Each write visits regular paths once, beginning just beyond the last
+    // winner. Only use a backup if no regular subflow can accept more data.
+    fun write(bytes: span<view byte>, now: int64, send_size: int, urgent: bool = false): usize {
+        val s = this.session
+        val outstanding = s.sent - s.acked
+        if (outstanding >= send_size as uint64 || s.pending.size() >= s.capacity) return 0
+        val room = send_size as uint64 - outstanding
+        var n = bytes.length as uint64 > room ? room as usize : bytes.length
+        if (val limit = s.limit) {
+            if (limit <= s.sent) {
+                for (c in this.connections) if (this.eligible(c)) c.persist(now)
+                return 0
+            }
+            if (n as uint64 > limit - s.sent) n = (limit - s.sent) as usize
+        }
+        for (var stage = 0; stage < 4; stage += 1) {
+            for (c in this.connections) {
+                if (!this.eligible(c)) continue
+                val leg = c.mp!!
+                if (leg.priority != (stage >= 2) || (leg.id < s.cursor) != (stage % 2 == 1)) continue
+                val accepted = c.write(bytes.subspan(0, n), now, urgent)
+                if (accepted != 0) {
+                    s.cursor = leg.id + 1
+                    return accepted
+                }
+            }
+        }
+        return 0
+    }
+    private fun recover(now: int64) {
+        val s = this.session
+        for (item in s.pending) {
+            if (item.retry_at > now && this.path(item.path) != null) continue
+            val target = this.next(item.path) ?: continue
+            if (s.acked > item.start + item.cursor as uint64) item.cursor = (s.acked - item.start) as usize
+            while (item.cursor < item.data.size()) {
+                val n = target.write(item.data.bytes.subspan(item.cursor, item.data.size() - item.cursor), now, item.urgent, reinject: s.local.first + item.start + item.cursor as uint64)
+                if (n == 0) return
+                item.cursor += n
+                s.reinjected += n as uint64
+            }
+            item.path = target.mp!!.id
+            item.cursor = 0
+            item.retry_at = now + target.timer.interval
+        }
+    }
+    fun service(now: int64) {
+        val s = this.session
+        if (s.serviced_at == now) return
+        s.serviced_at = now
+        if (s.failed || (s.released && now >= s.shutdown_at)) {
+            for (c in this.connections) if (c.session() == s) c.fail()
+            return
+        }
+        if (s.finished && s.eof) {
+            for (c in this.connections) if (c.session() == s && !c.released) c.release(now)
+            return
+        }
+        val current = this.next()
+        if (current == null) {
+            if (this.count() == 0) s.failed = true
+            return
+        }
+        // A subflow may acknowledge every byte while its separate Data ACK
+        // is lost. Bound this wait even when no subflow timer is running.
+        val waiting = !s.pending.empty() && current!!.life.persist_expired(s.pending.front().submitted, now)
+        if (waiting || (s.retry_fin != 0 && current!!.life.expired(s.fin_started, now))) {
+            current!!.notice = tcp_notice(tcp_notice_kind.timeout)
+            this.abort()
+            return
+        }
+        if (s.notices.waiting) s.notices.tick(current!!, now)
+        if (!s.pending.empty()) {
+            val head = s.pending.front()
+            if (head.retry_at <= now && current!!.flight == 0 && head.path == current!!.mp!!.id && this.next(head.path) == null) {
+                current!!.probe_ack()
+                head.retry_at = now + current!!.timer.interval
+            } else this.recover(now)
+        }
+        if (s.retry_fin != 0 && now >= s.retry_fin) {
+            val alternate = this.next(s.fin_path) ?: current!!
+            alternate.data_fin(now)
+        }
+    }
+}
+#endif

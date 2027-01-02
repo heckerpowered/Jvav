@@ -1,0 +1,24 @@
+#if target.desktop && target.posix
+namespace std.detail.os.network.resolver
+
+import std.collections
+import std.memory
+import std.memory.buffer
+import std.network
+import std.system.dynamic_library
+
+using resolver_query = extern "C" (view byte*, int, int, byte*, int) -> int
+
+fun query_https(host: string): vector<https_record> {
+    val name = terminated_name(host)
+    val answer = byte[](65535)
+    val symbol = https_query_symbol()
+    unsafe {
+        var address = symbol.address()
+        val query = *(&address as void* as resolver_query*)
+        val size = query(name.bytes.data, 1, 65, answer.writable.data, 65535)
+        if (size < 12 || size > 65535) throw network_error.dns_failed
+        return https_answers(answer.bytes.subspan(0, size as usize), host)
+    }
+}
+#endif

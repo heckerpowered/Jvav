@@ -1,17 +1,18 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network.udp
 
 import std.concurrency.async
 import std.concurrency.completion
 import std.collections
 import std.time
-import std.network.udp.detail
-import std.network.interfaces.detail
-import std.network.sockets.detail
+import std.detail.os.network.udp
+import std.detail.os.network.interfaces
+import std.detail.os.network.sockets
 import std.memory
+import std.network.channels.detail
 import std.memory.buffer
 import std.network
-import std.network.ip6.detail
+import std.detail.os.network.ip6
 import std.network.tcp.device
 import std.cryptography
 
@@ -20,8 +21,9 @@ import std.cryptography
  * and 3 for CE. A value of -1 means no marking information was received.
  * timestamp is kernel wall time on POSIX. Winsock supplies native clock ticks
  * in timestamp_ticks. dropped_packets is a socket-wide cumulative uint32
- * counter, subject to wrap. Missing ancillary data yields null. */
-class udp_datagram(val address: string, val port: int, val bytes: usize, val truncated: bool, val error: int, val ecn: int = -1, val timestamp: timestamp? = null, val timestamp_ticks: uint64? = null, val dropped_packets: uint32? = null)
+ * counter, subject to wrap. local_endpoint identifies the destination when
+ * reported by the driver. Missing ancillary data yields null. */
+class udp_datagram(val address: string, val port: int, val bytes: usize, val truncated: bool, val error: int, val ecn: int = -1, val timestamp: timestamp? = null, val timestamp_ticks: uint64? = null, val dropped_packets: uint32? = null, val local_endpoint: ip_endpoint? = null)
 
 /** One outgoing payload. A configured segment_size may split it into several datagrams. */
 class udp_packet(val endpoint: ip_endpoint, val data: byte[])
@@ -34,7 +36,7 @@ class udp_receive_result(val datagrams: vector<udp_datagram>, val error: int)
 
 /** Blocking UDP endpoint. Copies share one socket. The last reference closes it. */
 class udp_socket {
-    private mut var handle: uintptr
+    friend(local_endpoint) private mut var handle: uintptr
     private val ipv6: bool
     private val bound_index: int
     private mut var feedback: udp_ecn_receiver? = null
@@ -43,6 +45,7 @@ class udp_socket {
     val error: int
 
     private udp_socket(handle: uintptr, port: int, error: int, ipv6: bool = false, index: int = 0) {
+        this.channel = null
         this.ipv6 = ipv6
         this.bound_index = index
         this.handle = handle
@@ -52,36 +55,61 @@ class udp_socket {
 
     ~udp_socket() { discard this.close() }
 
+    friend(local_endpoint, wait_incoming) private val channel: datagram_channel?
+    private fun native_handle(): uintptr {
+        if (this.channel != null) throw network_error.protocol_not_supported
+        return this.handle
+    }
+    friend(std.network.stack_udp) private udp_socket(channel: datagram_channel) {
+        val endpoint = channel.local()
+        this.channel = channel
+        this.handle = uintptr.max_value
+        this.ipv6 = endpoint.address.is_ipv6()
+        this.bound_index = 0
+        this.port = endpoint.port
+        this.error = 0
+    }
+
     /** Persistent IPv6 options affect all aliases of this socket. */
-    fun set_ipv6(item: ipv6_control) { set_sticky(this.handle, item) }
-    fun get_ipv6(field: ipv6_field): ipv6_control = get_sticky(this.handle, field)
+    fun set_ipv6(item: ipv6_control) { set_sticky(this.native_handle(), item) }
+    fun get_ipv6(field: ipv6_field): ipv6_control = get_sticky(this.native_handle(), field)
     /** Current path MTU in bytes for a connected socket. */
-    val path_mtu: uint32 get() = current_path_mtu(this.handle)
+    val path_mtu: uint32 get() = current_path_mtu(this.native_handle())
 
     /** Request metadata on subsequent receives. Packets already queued may lack the field. */
-    fun receive_ipv6(field: ipv6_field, enabled: bool = true) { receive_field(this.handle, field, enabled) }
-    fun receiving_ipv6(field: ipv6_field): bool = receiving_field(this.handle, field)
+    fun receive_ipv6(field: ipv6_field, enabled: bool = true) { receive_field(this.native_handle(), field, enabled) }
+    fun receiving_ipv6(field: ipv6_field): bool = receiving_field(this.native_handle(), field)
     /** Returns the payload and ordered control records from one receive, with independent truncation flags. */
-    fun receive_message_from(capacity: usize = 65535, control_capacity: usize = 16384): ipv6_message = receive_message(this.handle, capacity, control_capacity)
+    fun receive_message_from(capacity: usize = 65535, control_capacity: usize = 16384): ipv6_message = receive_message(this.native_handle(), capacity, control_capacity)
 
     /** Associate a peer for the host's path MTU query and connected datagram semantics. */
-    fun connect(peer: ip_endpoint) { connect_peer(this.handle, peer) }
+    fun connect(peer: ip_endpoint) {
+        if (val driver = this.channel) driver.connect(peer)
+        else connect_peer(this.handle, peer)
+    }
 
     /** Send to the connected peer without supplying a second destination. */
-    nodiscard fun send(data: span<view byte>, controls: ipv6_controls = ipv6_controls()): int = send_message(this.handle, null, data, controls)
+    nodiscard fun send(data: span<view byte>, controls: ipv6_controls = ipv6_controls()): int {
+        if (this.channel != null && controls.size() == 0) return this.channel!!.send(null, data, false)
+        return send_message(this.native_handle(), null, data, controls)
+    }
 
     /** Control values override sticky settings only for this datagram. Returns zero or a native error. */
-    nodiscard fun send_to(endpoint: ip_endpoint, data: span<view byte>, controls: ipv6_controls): int = send_message(this.handle, endpoint, data, controls)
+    nodiscard fun send_to(endpoint: ip_endpoint, data: span<view byte>, controls: ipv6_controls): int {
+        if (this.channel != null && controls.size() == 0) return this.send_to(endpoint, data)
+        return send_message(this.native_handle(), endpoint, data, controls)
+    }
 
     /** Wait at most timeout_ms milliseconds for a datagram. A readable
      * indication belongs to the single consumer of this socket. */
     fun readable(timeout_ms: int): bool {
         if (!this.is_open() || timeout_ms < 0) return false
+        if (val driver = this.channel) return driver.readable(timeout_ms)
         return udp_readable(this.handle, timeout_ms)
     }
 
     friend(std.network.quic_receive) private fun wait_pair(other: udp_socket, timeout_ms: int) {
-        udp_wait_pair(this.handle, other.handle, timeout_ms)
+        udp_wait_pair(this.native_handle(), other.handle, timeout_ms)
     }
 
     // kqueue has one read filter per descriptor. Multiplexed streams must
@@ -91,7 +119,7 @@ class udp_socket {
     friend(std.network.serve_h3, std.network.quic_connection, std.network.quic_dispatch) private fun wait_datagram(stop: cancellation_token? = null, deadline: instant? = null, other: udp_socket? = null): awaitable<void> = wait_incoming(this, stop, deadline, other)
 
     friend(wait_incoming) private fun subscribe(): udp_interest? {
-        if (this.incoming == null) this.incoming = udp_subscribe(this.handle)
+        if (this.incoming == null) this.incoming = udp_subscribe(this.native_handle())
         return this.incoming
     }
 
@@ -106,27 +134,28 @@ class udp_socket {
         interest.watch.event.set()
     }
 
-    fun is_open(): bool = this.handle != ~(0 as uintptr)
+    val is_native: bool get() = this.channel == null
+    fun is_open(): bool = this.channel?.active() ?: (this.handle != uintptr.max_value)
 
     /** Payload bytes per outgoing datagram. Zero disables segmentation.
      * Unsupported options throw. The setting applies to every alias of this socket. */
     mut var segment_size: int
-        get() = udp_segment_size(this.handle)
+        get() = udp_segment_size(this.native_handle())
         set(bytes) {
             if (bytes < 0 || bytes > 65535) throw network_error.invalid_socket_option
-            set_udp_segment_size(this.handle, bytes)
+            set_udp_segment_size(this.native_handle(), bytes)
         }
 
     /** Request kernel timestamps before packets arrive. False means unavailable or refused. */
     fun enable_timestamps(): bool {
-        if (!this.is_open() || !udp_timestamps(this.handle)) return false
+        if (!this.is_native || !this.is_open() || !udp_timestamps(this.native_handle())) return false
         this.metadata = true
         return true
     }
 
     /** Request receive queue overflow counts on systems that report them. */
     fun enable_drop_count(): bool {
-        if (!this.is_open() || !udp_drop_count(this.handle)) return false
+        if (!this.is_native || !this.is_open() || !udp_drop_count(this.native_handle())) return false
         this.metadata = true
         return true
     }
@@ -135,7 +164,16 @@ class udp_socket {
     nodiscard fun send_batch(packets: vector<udp_packet>): udp_send_result {
         if (packets.empty()) return udp_send_result(0, 0)
         if (!this.is_open()) return udp_send_result(0, -1)
-        return udp_send_batch(this, this.handle, packets)
+        if (this.channel != null) {
+            var n: usize = 0
+            for (packet in packets) {
+                val status = this.send_to(packet.endpoint, packet.data.bytes)
+                if (status != 0) return udp_send_result(n, status)
+                n += 1
+            }
+            return udp_send_result(n, 0)
+        }
+        return udp_send_batch(this, this.native_handle(), packets)
     }
 
     /** Wait for one datagram, then drain available datagrams into distinct buffers.
@@ -145,64 +183,71 @@ class udp_socket {
         if (buffers.empty()) return udp_receive_result(packets, 0)
         if (!this.is_open()) return udp_receive_result(packets, -1)
         packets.reserve(buffers.size())
-        return udp_receive_batch(this, this.handle, buffers, packets)
+        if (this.channel != null) {
+            for (buffer in buffers) {
+                if (!packets.empty() && !this.readable(0)) break
+                val part = this.receive_from(buffer.writable)
+                if (part.error != 0) return udp_receive_result(packets, part.error)
+                packets.push_back(part)
+            }
+            return udp_receive_result(packets, 0)
+        }
+        return udp_receive_batch(this, this.native_handle(), buffers, packets)
     }
-
-    /** Local address and assigned port, or null when unavailable. */
-    val local_endpoint: ip_endpoint? get() = socket_endpoint(this.handle, false)
 
     /** Permit sending IPv4 broadcasts. IPv6 has no broadcast addresses. */
     mut var broadcast: bool
         get {
             if (this.ipv6) throw network_error.invalid_socket_option
-            return get_integer(this.handle, socket_options, broadcast_option) != 0
+            return get_integer(this.native_handle(), socket_options, broadcast_option) != 0
         }
         set(enabled) {
             if (this.ipv6) throw network_error.invalid_socket_option
-            set_integer(this.handle, socket_options, broadcast_option, enabled ? 1 : 0)
+            set_integer(this.native_handle(), socket_options, broadcast_option, enabled ? 1 : 0)
         }
 
-    /** Request a positive send buffer size in bytes. Reads report the size chosen by the host. */
+    /** Request a send buffer size in bytes. The host validates or adjusts the value. */
     mut var send_buffer_size: int
-        get() = get_integer(this.handle, socket_options, send_buffer_option)
-        set(bytes) { set_buffer_size(this.handle, send_buffer_option, bytes) }
+        get() = get_integer(this.native_handle(), socket_options, send_buffer_option)
+        set(bytes) { set_buffer_size(this.native_handle(), send_buffer_option, bytes) }
 
-    /** Request a positive receive buffer size in bytes. Reads report the size chosen by the host. */
+    /** Request a receive buffer size in bytes. The host validates or adjusts the value. */
     mut var receive_buffer_size: int
-        get() = get_integer(this.handle, socket_options, receive_buffer_option)
-        set(bytes) { set_buffer_size(this.handle, receive_buffer_option, bytes) }
+        get() = get_integer(this.native_handle(), socket_options, receive_buffer_option)
+        set(bytes) { set_buffer_size(this.native_handle(), receive_buffer_option, bytes) }
 
     /** IPv4 TTL 1..255 or IPv6 unicast hop limit 0..255. IPv6 also accepts -1 to restore the system default. */
     mut var ttl: int
-        get() = get_hops(this.handle, this.ipv6)
-        set(limit) { set_hops(this.handle, this.ipv6, limit) }
+        get() = get_hops(this.native_handle(), this.ipv6)
+        set(limit) { set_hops(this.native_handle(), this.ipv6, limit) }
 
-    /** Multicast TTL or hop limit from 0 through 255. Zero keeps traffic local to this host. */
+    /** Multicast TTL or hop limit from 0 through 255. Zero keeps traffic local.
+     * For IPv6, assign -1 to restore the default hop limit. */
     mut var multicast_ttl: int
         get {
-            if (this.ipv6) return get_integer(this.handle, ipv6_options, ipv6_multicast_hops)
-            return get_integer(this.handle, ipv4_options, ipv4_multicast_ttl, ipv4_multicast_ttl_size)
+            if (this.ipv6) return get_integer(this.native_handle(), ipv6_options, ipv6_multicast_hops)
+            return get_integer(this.native_handle(), ipv4_options, ipv4_multicast_ttl, ipv4_multicast_ttl_size)
         }
         set(limit) {
-            if (limit < 0 || limit > 255) throw network_error.invalid_socket_option
-            if (this.ipv6) set_integer(this.handle, ipv6_options, ipv6_multicast_hops, limit)
-            else set_integer(this.handle, ipv4_options, ipv4_multicast_ttl, limit, ipv4_multicast_ttl_size)
+            if (limit < (this.ipv6 ? -1 : 0) || limit > 255) throw network_error.invalid_socket_option
+            if (this.ipv6) set_integer(this.native_handle(), ipv6_options, ipv6_multicast_hops, limit == -1 ? ipv6_multicast_default : limit)
+            else set_integer(this.native_handle(), ipv4_options, ipv4_multicast_ttl, limit, ipv4_multicast_ttl_size)
         }
 
     /** Outgoing multicast only. Assign null to restore the bound interface or system default. */
     mut var multicast_interface: network_interface?
-        get() = outgoing_interface(this.handle, this.ipv6)
+        get() = outgoing_interface(this.native_handle(), this.ipv6)
         set(via) {
             val adapter = multicast_adapter(this.ipv6, this.bound_index, via) ?: throw network_error.invalid_socket_option
-            if (this.ipv6) set_integer(this.handle, ipv6_options, ipv6_multicast_if, adapter)
-            else set_integer(this.handle, ipv4_options, ipv4_multicast_if, adapter)
+            if (this.ipv6) set_integer(this.native_handle(), ipv6_options, ipv6_multicast_if, adapter)
+            else set_integer(this.native_handle(), ipv4_options, ipv4_multicast_if, adapter)
         }
 
     /** Exact outgoing IPv4 multicast address. Null restores the bound or default interface. */
     mut var multicast_address: ip_address?
         get {
             if (this.ipv6) throw network_error.invalid_socket_option
-            return outgoing_ipv4(this.handle)
+            return outgoing_ipv4(this.native_handle())
         }
         set(local) {
             if (this.ipv6) throw network_error.invalid_socket_option
@@ -210,8 +255,8 @@ class udp_socket {
                 this.multicast_interface = null
                 return
             }
-            val adapter = multicast_ipv4(this.bound_index, local!!) ?: throw network_error.invalid_socket_option
-            set_integer(this.handle, ipv4_options, ipv4_multicast_if, adapter)
+            val adapter = multicast_ipv4(local!!) ?: throw network_error.invalid_socket_option
+            set_integer(this.native_handle(), ipv4_options, ipv4_multicast_if, adapter)
         }
 
     /** Join a group on the requested interface, the bound one, or the system default. */
@@ -223,18 +268,18 @@ class udp_socket {
     nodiscard fun leave_group(group: ip_address, local: ip_address): bool = this.change_membership(group, null, local, false)
 
     private fun change_membership(group: ip_address, via: network_interface?, local: ip_address?, join: bool): bool {
-        if (!this.is_open() || !group.is_multicast() || group.is_ipv6() != this.ipv6) return false
+        if (!this.is_native || !this.is_open() || !group.is_multicast() || group.is_ipv6() != this.ipv6) return false
         if (local != null) {
             if (this.ipv6) return false
-            val address = multicast_ipv4(this.bound_index, local!!) ?: return false
-            return change_group(this.handle, group, address, join)
+            val address = multicast_ipv4(local!!) ?: return false
+            return change_group(this.native_handle(), group, address, join)
         }
         var adapter = multicast_adapter(this.ipv6, this.bound_index, via) ?: return false
         if (group.scope_id != 0) {
             if (!this.ipv6 || (adapter != 0 && adapter as uint32 != group.scope_id)) return false
             adapter = group.scope_id as int
         }
-        return change_group(this.handle, group, adapter, join)
+        return change_group(this.native_handle(), group, adapter, join)
     }
 
     /** Returns whether send_to rejected a datagram because of its size. */
@@ -245,14 +290,16 @@ class udp_socket {
      * Returns false if the socket is closed or the system refused the option. */
     fun prevent_fragmentation(): bool {
         if (!this.is_open()) return false
-        unsafe { return udp_prevent_fragmentation(this.handle, this.ipv6) }
+        if (val driver = this.channel) return driver.prevent_fragmentation()
+        unsafe { return udp_prevent_fragmentation(this.native_handle(), this.ipv6) }
     }
 
     /** Requests per-datagram ECN feedback before the first receive. If the
      * system cannot provide the marking, ordinary receives remain available. */
     fun enable_ecn(): bool {
         if (!this.is_open()) return false
-        if (this.feedback == null) unsafe { this.feedback = udp_collect_ecn(this.handle, this.ipv6) }
+        if (this.channel != null) return true
+        if (this.feedback == null) unsafe { this.feedback = udp_collect_ecn(this.native_handle(), this.ipv6) }
         return this.feedback != null
     }
 
@@ -288,6 +335,7 @@ class udp_socket {
 
     nodiscard fun send_to(endpoint: ip_endpoint, data: span<view byte>): int {
         if (!this.is_open() || endpoint.port == 0 || data.length > 65535) return -1
+        if (val driver = this.channel) return driver.send(endpoint, data, false)
         var peer: byte[28] = {}
         val length = __ip_endpoint(endpoint.address.packed.bytes, endpoint.port, span<byte>(peer), endpoint.address.scope_id)
         return this.send(span<byte>(peer), length, data)
@@ -296,6 +344,7 @@ class udp_socket {
     /** Sends one complete datagram. Returns zero on success or an error code. */
     nodiscard fun send_to(address: string_view, port: int, data: span<view byte>): int {
         if (!this.is_open() || port == 0 || data.length > 65535) return -1
+        if (val driver = this.channel) return driver.send(ip_endpoint(ip_address.parse(address), port), data, false)
         var peer: byte[28] = {}
         val length = __ip_endpoint(address, port, span<byte>(peer))
         return this.send(span<byte>(peer), length, data)
@@ -306,6 +355,7 @@ class udp_socket {
      * Returns a nonzero error if the system cannot send with that marking. */
     nodiscard fun send_ect0_to(endpoint: ip_endpoint, data: span<view byte>): int {
         if (!this.is_open() || endpoint.port == 0 || data.length > 65535) return -1
+        if (val driver = this.channel) return driver.send(endpoint, data, true)
         var peer: byte[28] = {}
         val length = __ip_endpoint(endpoint.address.packed.bytes, endpoint.port, span<byte>(peer), endpoint.address.scope_id)
         return this.send(span<byte>(peer), length, data, true)
@@ -313,6 +363,7 @@ class udp_socket {
 
     nodiscard fun send_ect0_to(address: string_view, port: int, data: span<view byte>): int {
         if (!this.is_open() || port == 0 || data.length > 65535) return -1
+        if (val driver = this.channel) return driver.send(ip_endpoint(ip_address.parse(address), port), data, true)
         var peer: byte[28] = {}
         val length = __ip_endpoint(address, port, span<byte>(peer))
         return this.send(span<byte>(peer), length, data, true)
@@ -334,6 +385,7 @@ class udp_socket {
     /** Consumes one datagram, copying only the prefix that fits. */
     nodiscard fun receive_from(dst: span<byte>): udp_datagram {
         if (!this.is_open()) return udp_datagram("", 0, 0, false, -1)
+        if (val driver = this.channel) return driver.receive(dst)
         if (this.metadata) return udp_with_metadata(this.handle, dst)
         // One extra byte distinguishes exact fits from truncated messages, even on Darwin.
         val capacity: usize = dst.length >= 65535 ? 65535 : dst.length + 1
@@ -362,6 +414,9 @@ class udp_socket {
 
     /** Retry a failed close only if is_open() still reports true. */
     nodiscard fun close(): int {
+        if (val driver = this.channel) {
+            try { return driver.close() } catch { return -1 }
+        }
         this.release_watch()
         var handle = this.handle
         unsafe {
@@ -375,6 +430,11 @@ class udp_socket {
 class udp_interest(val watch: socket_watch, val native_event: uintptr = 0)
 
 private async fun wait_incoming(socket: udp_socket, stop: cancellation_token?, deadline: instant?, other: udp_socket?) {
+    if (socket.channel != null) {
+        // Recheck the dispatcher's stop and timer state even on an idle link.
+        if (!socket.readable(0) && (stop == null || !stop.cancelled()) && (deadline == null || !deadline.expired())) await sleep(1)
+        return
+    }
     val interest = socket.subscribe() ?: throw network_error.read_failed
     val signal = interest.watch.event.wait()
     if (other != null) {
@@ -394,3 +454,7 @@ private async fun wait_incoming(socket: udp_socket, stop: cancellation_token?, d
     // Wake all multiplexed readers. A later arrival may own a new registration.
     socket.release_watch(interest)
 }
+
+/** Local address and assigned port, or null when unavailable. */
+val udp_socket.local_endpoint: ip_endpoint? = this.channel == null ? socket_endpoint(this.handle, false) : this.channel!!.active() ? this.channel!!.local() : null
+#endif

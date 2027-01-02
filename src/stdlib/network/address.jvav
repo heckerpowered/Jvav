@@ -1,16 +1,18 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network
 
-import std.network.interfaces.detail
+import std.detail.os.network.interfaces
 import std.network.tcp.device
 import std.memory
 import std.memory.buffer
 import std.concurrency.async
 import std.time
-import std.network.tcp.events
+import std.detail.os.network.events
 import std.cryptography
 import std.network.hostname
 import std.network.tcp
+
+private val broadcast_octet: int = 0xFF
 
 private inline fun address_bytes<Parts...>(width: usize, components: Parts...): byte[] {
     // The valid ranges are 0xff and 0xffff. Test the combined high
@@ -39,7 +41,7 @@ fun __named_zone(name: string_view): uint32 = network_interface.by_name(name).in
 class ipv4: ip_address {
     static fun any(): ipv4 = ipv4(0, 0, 0, 0)
     /** Limited broadcast destination for the local network. */
-    static fun broadcast(): ipv4 = ipv4(255, 255, 255, 255)
+    static fun broadcast(): ipv4 = ipv4(broadcast_octet, broadcast_octet, broadcast_octet, broadcast_octet)
     ipv4(a: int, b: int, c: int, d: int): super(address_bytes(1, a, b, c, d)) {}
 }
 
@@ -75,6 +77,22 @@ class host_name {
 
 /** Typed network entry points. Address values never trigger name resolution. */
 struct tcp {
+    /** Listen on IPv4 loopback by default, or the primary address of the selected stack. */
+    static fun listen(port: int, stack: network_stack = network.system, fast_open: bool = false): tcp_listener requires port >= 0 && port <= 65535 else throw network_error.invalid_port = stack.tcp.listen(port, fast_open)
+    static fun listen(endpoint: ip_endpoint, stack: network_stack, fast_open: bool = false): tcp_listener = stack.tcp.listen(endpoint, fast_open)
+    static fun listen(address: ip_address, port: int, stack: network_stack, fast_open: bool = false): tcp_listener requires port >= 0 && port <= 65535 else throw network_error.invalid_port = stack.tcp.listen(address, port, fast_open)
+
+    /** Submit a replay-safe prefix. Resume at the accepted byte count. */
+    static fun connect_fast_open(endpoint: ip_endpoint, initial: span<view byte>, stack: network_stack = network.system): tcp_open_result = stack.tcp.connect_fast_open(endpoint, initial)
+    /** Start Fast Open on an explicitly selected virtual stack. */
+    static fun connect_fast_open_async(endpoint: ip_endpoint, initial: byte[], stack: network_stack): awaitable<tcp_open_result> = stack.tcp.connect_fast_open_async(endpoint, initial)
+    static fun connect(endpoint: ip_endpoint, stack: network_stack, local: ip_endpoint? = null): tcp_socket = stack.tcp.connect(endpoint, local)
+    static fun connect(address: ip_address, port: int, stack: network_stack, local: ip_endpoint? = null): tcp_socket requires port >= 1 && port <= 65535 else throw network_error.invalid_port = stack.tcp.connect(address, port, local)
+    static fun connect(host: string_view, port: int, stack: network_stack, local: ip_endpoint? = null): tcp_socket requires port >= 1 && port <= 65535 else throw network_error.invalid_port = stack.tcp.connect(host, port, local)
+    static fun connect_async(endpoint: ip_endpoint, stack: network_stack, local: ip_endpoint? = null): awaitable<tcp_socket> = stack.tcp.connect_async(endpoint, local)
+    static fun connect_async(address: ip_address, port: int, stack: network_stack, local: ip_endpoint? = null): awaitable<tcp_socket> requires port >= 1 && port <= 65535 else throw network_error.invalid_port = stack.tcp.connect_async(address, port, local)
+    static fun connect_async(host: string_view, port: int, stack: network_stack, local: ip_endpoint? = null): awaitable<tcp_socket> requires port >= 1 && port <= 65535 else throw network_error.invalid_port = stack.tcp.connect_async(string(host), port, local)
+
     /** A local address requests an ephemeral source port. An endpoint can fix it.
      * The interface applies to every candidate connection, not system DNS queries.
      * A timeout covers resolution and all attempts. Use connect_async in a running
@@ -89,7 +107,8 @@ struct tcp {
             return connect_numeric(address, port, local, via, timeout, null).join()
         }
         val socket = connect_candidate(address, port, local, via)
-        if (socket.error != 0) throw network_error.connect_failed
+        if (socket.error > 0) throw __system_error(network_error.connect_failed, socket.error as uintptr)
+        if (socket.error < 0) throw network_error.connect_failed
         return socket
     }
     static fun connect(address: ip_address, port: int, local: ip_address, via: network_interface? = null, timeout: duration? = null): tcp_socket requires port >= 1 && port <= 65535 else throw network_error.invalid_port = tcp.connect(address, port, ip_endpoint(local, 0), via, timeout)
@@ -101,8 +120,10 @@ struct tcp {
     static fun connect_async(address: ip_address, port: int, local: ip_endpoint? = null, via: network_interface? = null, timeout: duration? = null, stop: cancellation_token? = null): awaitable<tcp_socket> requires port >= 1 && port <= 65535 else throw network_error.invalid_port = connect_numeric(address, port, local, via, timeout, stop)
     static fun connect_async(address: ip_address, port: int, local: ip_address, via: network_interface? = null, timeout: duration? = null, stop: cancellation_token? = null): awaitable<tcp_socket> requires port >= 1 && port <= 65535 else throw network_error.invalid_port = tcp.connect_async(address, port, ip_endpoint(local, 0), via, timeout, stop)
 
-    static fun listen(endpoint: ip_endpoint, via: network_interface? = null, fast_open: bool = false): tcp_listener = try tcp.listen(endpoint.address, endpoint.port, via, fast_open)
-    static fun listen(address: ip_address, port: int, via: network_interface? = null, fast_open: bool = false): tcp_listener requires port >= 0 && port <= 65535 else throw network_error.invalid_port {
+    /** IPv6-only by default. dual_stack requests IPv4-mapped connections before bind.
+     * The host determines support. The option has no effect on an IPv4 listener. */
+    static fun listen(endpoint: ip_endpoint, via: network_interface? = null, fast_open: bool = false, dual_stack: bool = false): tcp_listener = try tcp.listen(endpoint.address, endpoint.port, via, fast_open, dual_stack)
+    static fun listen(address: ip_address, port: int, via: network_interface? = null, fast_open: bool = false, dual_stack: bool = false): tcp_listener requires port >= 0 && port <= 65535 else throw network_error.invalid_port {
         val index = selected_index(via, address.is_ipv6(), address)
         if (index < 0) throw network_error.listen_failed
         val local = listener_address(address, via)
@@ -112,7 +133,9 @@ struct tcp {
         var handle = uintptr.max_value
         var bound = 0
         unsafe {
-            if (open_socket(&peer[0], length, &handle, &bound, index, null, fast_open) != 0) throw network_error.listen_failed
+            val status = open_socket(&peer[0], length, &handle, &bound, index, null, fast_open, dual_stack: dual_stack)
+            if (status > 0) throw __system_error(network_error.listen_failed, status as uintptr)
+            if (status < 0) throw network_error.listen_failed
         }
         return tcp_listener(handle, bound, 0)
     }
@@ -120,7 +143,8 @@ struct tcp {
 
 fun tcp_listener.accept(): tcp_socket {
     val socket = tcp_accept(this)
-    if (socket.error != 0) throw network_error.connect_failed
+    if (socket.error > 0) throw __system_error(network_error.connect_failed, socket.error as uintptr)
+    if (socket.error < 0) throw network_error.connect_failed
     return socket
 }
 
@@ -129,7 +153,7 @@ private async fun accept_one(listener: tcp_listener): awaitable<tcp_socket> {
     listener.accept_pending = true
     val peer = await accept_socket_async(listener)
     listener.accept_pending = false
-    if (peer.error != 0) throw network_error.connect_failed
+    if (peer.error != 0) throw __system_error(network_error.connect_failed, listener.is_native && peer.error > 0 ? peer.error as uintptr : 0)
     return peer
 }
 
@@ -140,3 +164,4 @@ private async fun connections(listener: tcp_listener): async_generator<tcp_socke
 }
 
 fun tcp_listener.async_iterator(): async_generator_iterator<tcp_socket> = connections(this).async_iterator()
+#endif

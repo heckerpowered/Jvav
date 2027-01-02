@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network.protocols.detail
 
 import std.network
@@ -11,20 +11,24 @@ import std.text
 
 /** One blocking transport. A read may span several TCP segments or TLS records. */
 class protocol_stream {
+    val stack: network_stack
     val socket: tcp_socket
     private val secure: tls_stream?
     private mut var block = byte[](0)
     private mut var offset: usize = 0
+    // Only [offset, end) is valid, even when a shorter read reuses the block.
+    private mut var end: usize = 0
 
-    private protocol_stream(socket: tcp_socket, secure: tls_stream?) {
+    private protocol_stream(socket: tcp_socket, secure: tls_stream?, stack: network_stack) {
+        this.stack = stack
         this.socket = socket
         this.secure = secure
     }
 
-    static fun connect(host: string_view, port: int, secure: bool): protocol_stream {
-        if (!secure) return protocol_stream(connect_tcp(host, port), null)
-        val stream = tls_client.connect(host, port)
-        return protocol_stream(stream.transport.socket, stream)
+    static fun connect(host: string_view, port: int, secure: bool, stack: network_stack): protocol_stream {
+        if (!secure) return protocol_stream(stack.tcp.connect(host, port), null, stack)
+        val stream = tls_client.connect(host, port, stack: stack)
+        return protocol_stream(stream.transport.socket, stream, stack)
     }
 
     fun close() {
@@ -46,25 +50,31 @@ class protocol_stream {
         } else if (this.socket.write_all(bytes.bytes).error != 0) this.fail(network_error.write_failed)
     }
 
-    private fun refill() {
+    private inline fun refill() {
         if (!this.socket.is_open()) throw network_error.closed
-        if (this.offset < this.block.size()) return
+        if (this.offset >= this.end) this.receive()
+    }
+
+    private fun receive() {
         if (this.secure != null) {
             try { this.block = this.secure!!.read() }
             catch (error: network_error) { this.fail(error) }
+            this.end = this.block.size()
         } else {
-            val data = byte[](8192)
+            if (this.block.size() == 0) this.block = byte[](8192)
+            val data = this.block
             val result = this.socket.read_some(data.writable)
-            if (result.error != 0) this.fail(network_error.read_failed)
-            this.block = copy_of(data.bytes.subspan(0, result.bytes))
+            if (result.error != 0 || result.bytes > data.size()) this.fail(network_error.read_failed)
+            this.end = result.bytes
         }
         this.offset = 0
-        if (this.block.size() == 0) this.fail(network_error.unexpected_eof)
+        if (this.end == 0) this.fail(network_error.unexpected_eof)
     }
 
-    fun read_byte(): byte {
+    inline fun read_byte(): byte {
         this.refill()
-        val result = this.block.bytes[this.offset]
+        ref owner = this.block
+        val result = owner.bytes[this.offset]
         this.offset += 1
         return result
     }
@@ -74,9 +84,10 @@ class protocol_stream {
         var pos: usize = 0
         while (pos < length) {
             this.refill()
-            val available = this.block.size() - this.offset
+            val owner = this.block
+            val available = this.end - this.offset
             val n = available < length - pos ? available : length - pos
-            bytes.put(pos, this.block.bytes.subspan(this.offset, n))
+            bytes.put(pos, owner.bytes.subspan(this.offset, n))
             this.offset += n
             pos += n
         }
@@ -84,18 +95,45 @@ class protocol_stream {
     }
 
     private fun line(): string {
-        val data = byte[](4096)
-        var pos: usize = 0
+        var partial: byte[]? = null
+        var used: usize = 0
         while (true) {
-            val ch = this.read_byte()
-            if (ch == 13) {
-                if (this.read_byte() != 10) this.fail(network_error.protocol_error)
-                return http_field_text(data.bytes.subspan(0, pos))
+            this.refill()
+            val owner = this.block
+            val data = owner.bytes.subspan(this.offset, this.end - this.offset)
+            var n: usize = 0
+            // Any byte below 14 is a candidate for CR, LF or NUL.
+            // Falling back for other control characters is harmless.
+            unsafe {
+                while (n + 8 <= data.length && used + n + 8 <= 4096) {
+                    val word = read_unaligned<uint64>(data.data + n)
+                    if (((word - 0x0e0e0e0e0e0e0e0e) & ~word & 0x8080808080808080) != 0) break
+                    n += 8
+                }
             }
-            if (ch == 10 || ch == 0) this.fail(network_error.protocol_error)
-            if (pos == data.size()) this.fail(network_error.limit_exceeded)
-            data.writable[pos] = ch
-            pos += 1
+            while (n < data.length) {
+                val ch = data[n]
+                if (ch == '\r') break
+                if (ch == '\n' || ch == '\0') this.fail(network_error.protocol_error)
+                if (used + n == 4096) this.fail(network_error.limit_exceeded)
+                n += 1
+            }
+            this.offset += n
+            if (used == 0 && n + 1 < data.length) {
+                if (data[n + 1] != '\n') this.fail(network_error.protocol_error)
+                this.offset += 2
+                return http_field_text(data.subspan(0, n))
+            }
+            // A refill may overwrite the plain TCP block. Preserve only
+            // the fragment before the CR, including when LF arrives later.
+            if (partial == null) partial = byte[](4096)
+            partial!!.put(used, data.subspan(0, n))
+            used += n
+            if (n < data.length) {
+                this.offset += 1
+                if (this.read_byte() != '\n') this.fail(network_error.protocol_error)
+                return http_field_text(partial!!.bytes.subspan(0, used))
+            }
         }
     }
 
@@ -106,13 +144,13 @@ class protocol_stream {
         var code = 0
         for (var i: usize = 0; i < 3; i += 1) {
             if (!is_digit(first[i] as int)) this.fail(network_error.invalid_response)
-            code = code * 10 + first[i] as int - 48
+            code = code * 10 + first[i] as int - '0'
         }
-        if (first.size() == 3 || first[3] == 32) return protocol_reply(code, first)
-        if (first[3] != 45) this.fail(network_error.invalid_response)
+        if (first.size() == 3 || first[3] == ' ') return protocol_reply(code, first)
+        if (first[3] != '-') this.fail(network_error.invalid_response)
         for (var i = 0; i < 128; i += 1) {
             val line = this.line()
-            if (line.size() >= 3 && line[0] == first[0] && line[1] == first[1] && line[2] == first[2] && (line.size() == 3 || line[3] == 32)) return protocol_reply(code, line)
+            if (line.size() >= 3 && line[0] == first[0] && line[1] == first[1] && line[2] == first[2] && (line.size() == 3 || line[3] == ' ')) return protocol_reply(code, line)
         }
         discard this.socket.close()
         throw network_error.limit_exceeded
@@ -134,6 +172,7 @@ class protocol_reply(val code: int, val text: string) {
 fun check_line(text: string_view) {
     if (text.size() > 510) throw network_error.limit_exceeded
     for (var i: usize = 0; i < text.size(); i += 1) {
-        if (text[i] == 0 || text[i] == 10 || text[i] == 13) throw network_error.protocol_error
+        if (text[i] == '\0' || text[i] == '\n' || text[i] == '\r') throw network_error.protocol_error
     }
 }
+#endif

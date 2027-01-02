@@ -1,0 +1,10 @@
+#if target.linux
+namespace std.detail.os.network.host
+
+fun ca_bundle_path(): string_view = "/etc/ssl/certs/ca-certificates.crt"
+
+// getaddrinfo status codes from the platform's netdb.h.
+constexpr val resolver_again: int = -3
+constexpr val resolver_no_data: int = -5
+constexpr val resolver_no_name: int = -2
+#endif

@@ -94,9 +94,9 @@ The [DNS parser](../dns.jvav) checks [message bounds and compression pointers](h
 Run from the repository root on macOS or Linux with an LLVM-enabled compiler, Python 3 and a C linker. The first command uses only checked-in vectors. The full suite requires loopback access and a local OpenSSL build with the three hybrid groups and ML-DSA. The runner reports unavailable TLS signature schemes and optional CCM suites.
 
 ```sh
-python3 src/mamba/tests/tls/verify.py build/project -O2 --vectors-only
-python3 src/mamba/tests/tls/verify.py build/project -O2 --openssl /path/to/openssl
-python3 src/mamba/tests/tls/verify.py build/project -O0 --openssl /path/to/openssl
+python3 src/mamba/tests/tls/verify.py build/mamba -O2 --vectors-only
+python3 src/mamba/tests/tls/verify.py build/mamba -O2 --openssl /path/to/openssl
+python3 src/mamba/tests/tls/verify.py build/mamba -O0 --openssl /path/to/openssl
 ```
 
 The [tests](../../../mamba/tests/tls/verify.py) use the [RFC 8448 section 3](https://www.rfc-editor.org/rfc/rfc8448.html#section-3) record trace and 75 [NIST ACVP key generation vectors](https://github.com/usnistgov/ACVP-Server/tree/master/gen-val/json-files/ML-DSA-keyGen-FIPS204). The compact fixture stores each input seed and SHA-256 digests of the decoded public and expanded private key. The source Git blob IDs are `c26a23ea20906da1d8de3722f0a0058af8b56797` for the prompts and `12bb207f4000ce5476d26ac04d80acc4f358c47c` for expected results.

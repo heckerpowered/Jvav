@@ -1,0 +1,62 @@
+#if target.desktop
+namespace std.detail.os.network.resolver
+
+import std.memory
+import std.memory.buffer
+import std.network
+import std.network.tcp.device
+import std.network.wire
+
+fun terminated_name(host: string_view): byte[] {
+    val name = byte[](host.size() + 1)
+    name.put(0, host.as_bytes())
+    return name
+}
+
+// The resolver ABIs expose the same fields, but their lengths and pointer
+// order differ. Copy the address bytes before releasing the native list.
+unsafe fun resolved_addresses<T>(first: T*, ipv4: int, ipv6: int): ip_addresses {
+    unsafe {
+        var capacity: usize = 0
+        var cursor = first
+        while (cursor != null) {
+            if (capacity == usize.max_value / 17) throw network_error.limit_exceeded
+            capacity += 1
+            cursor = cursor.ai_next
+        }
+        val addresses = byte[](capacity * 17)
+        val scopes = byte[](capacity * 4)
+        val count = copy_addresses(first, addresses, ipv4, ipv6, scopes)
+        if (count == 0) throw network_error.name_not_found
+        return ip_addresses(addresses, count, scopes)
+    }
+}
+
+unsafe fun copy_addresses<T>(first: T*, addresses: byte[], ipv4: int, ipv6: int, scopes: byte[]? = null): usize {
+    var count: usize = 0
+    unsafe {
+        var cursor = first
+        while (cursor != null && count < addresses.size() / 17) {
+            var offset: usize = 4
+            var width: usize = 0
+            if (cursor.ai_family == ipv4 && cursor.ai_addrlen >= 16) width = 4
+            if (cursor.ai_family == ipv6 && cursor.ai_addrlen >= 28) {
+                width = 16
+                offset = 8
+            }
+            if (width != 0 && cursor.ai_addr != null) {
+                val raw = span<view byte>(cursor.ai_addr as byte*, cursor.ai_addrlen as usize)
+                if (width == 16 && scopes != null) {
+                    val ids = scopes!!
+                    write_unaligned<uint32>(ids.writable.subspan(count * 4, 4).data, __ipv6_scope(raw))
+                }
+                addresses.writable[count * 17] = width as uint8
+                discard wire_copy(addresses.writable.subspan(count * 17 + 1, width), raw.subspan(offset, width))
+                count += 1
+            }
+            cursor = cursor.ai_next
+        }
+    }
+    return count
+}
+#endif

@@ -1,0 +1,139 @@
+#if target.desktop
+namespace std.detail.os.network.resolver
+
+import std.collections
+import std.io
+import std.memory
+import std.memory.buffer
+import std.network
+import std.network.dns
+import std.network.hostname
+import std.network.wire
+import std.text.encoding
+
+// The platform resolver supplies either a wire response or a list of
+// records. Keep the answer owner so unrelated HTTPS records cannot win.
+class https_record(val owner: string, val alias: string, val data: byte[])
+class https_service(val host: string, val port: int, val priority: usize)
+
+private fun same_name(a: string_view, b: string_view): bool =
+    hostname_equal(a.as_bytes().subspan(0, dns_label_length(a.as_bytes())), b.as_bytes().subspan(0, dns_label_length(b.as_bytes())))
+
+private fun domain(r: mut wire_reader, compressed: bool): string {
+    var name: byte[253] = {}
+    val n = dns_read_name(r, span<byte>(name), compressed)
+    if (!r.ok) throw network_error.dns_failed
+    return decode_utf8(span<view byte>(name).subspan(0, n))
+}
+
+fun https_answers(packet: span<view byte>, name: string_view): vector<https_record> {
+    var r = wire_reader(packet, 2, packet.length, true)
+    val flags = r.u16()
+    if ((flags & 0xfa0f) != 0x8000 || r.u16() != 1) throw network_error.dns_failed
+    val count = r.u16()
+    discard r.take(4)
+    if (!same_name(domain(r, true), name) || r.u16() != 65 || r.u16() != 1) throw network_error.dns_failed
+    val records = vector<https_record>()
+    for (var i: usize = 0; i < count; i += 1) {
+        val owner = domain(r, true)
+        val kind = r.u16()
+        val group = r.u16()
+        discard r.u32()
+        val data = r.vector(2)
+        if (!r.ok) throw network_error.dns_failed
+        if (group != 1) continue
+        if (kind == 65) records.push_back(https_record(owner, "", copy_of(packet.subspan(data.start, data.length))))
+        if (kind == 5) {
+            var alias = wire_reader(packet, data.start, data.end(), true)
+            val next = domain(alias, true)
+            if (!alias.done() || next.empty()) throw network_error.dns_failed
+            records.push_back(https_record(owner, next, byte[](0)))
+        }
+    }
+    return records
+}
+
+// RFC 9460. Only an exact length-prefixed h3 ALPN ID offers QUIC.
+// Check the entire parameter list, including keys after a matching ID.
+private fun service(record: https_record, origin_port: int): https_service? {
+    val data = record.data
+    var r = wire_reader(data.bytes, 0, data.size(), true)
+    val priority = r.u16()
+    val target = domain(r, false)
+    if (!target.empty() && !hostname_valid(target.as_bytes())) return null
+    if (priority == 0) return https_service(target, 0, 0)
+    var port = origin_port
+    var previous = -1
+    var mandatory = 0
+    var present = 0
+    var h3 = false
+    while (r.remaining() != 0) {
+        val key = r.u16() as int
+        val value = r.vector(2)
+        if (!r.ok || key <= previous || key == 65535) return null
+        previous = key
+        if (key <= 3) present |= 1 << key
+        var field = wire_reader(data.bytes, value.start, value.end(), true)
+        if (key == 0) {
+            if (value.length == 0) return null
+            var last = 0
+            while (!field.done()) {
+                val required = field.u16() as int
+                if (!field.ok || required <= last || required > 3) return null
+                mandatory |= 1 << required
+                last = required
+            }
+        } else if (key == 1) {
+            while (!field.done()) {
+                val id = field.vector(1)
+                if (!field.ok || id.length == 0) return null
+                if (id.length == 2 && wire_equal(data.bytes.subspan(id.start, 2), "h3".as_bytes())) h3 = true
+            }
+        } else if (key == 2) {
+            if (value.length != 0) return null
+        } else if (key == 3) {
+            port = field.u16() as int
+            if (!field.done() || port == 0) return null
+        } else if (key == 4 && (value.length == 0 || value.length % 4 != 0)) return null
+        else if (key == 6 && (value.length == 0 || value.length % 16 != 0)) return null
+    }
+    if (!r.done() || !h3 || (mandatory & present) != mandatory) return null
+    return https_service(target.empty() ? record.owner : target, port, priority)
+}
+
+fun select_https(records: vector<https_record>, name: string, port: int): https_service? {
+    var owner = name
+    for (var depth = 0; depth < 8; depth += 1) {
+        var best: https_service? = null
+        var next = ""
+        for (record in records) {
+            if (!same_name(owner, record.owner)) continue
+            if (!record.alias.empty()) {
+                next = record.alias
+                break
+            }
+            val candidate = service(record, port)
+            if (candidate == null) continue
+            if (candidate!!.priority == 0) return candidate
+            if (best == null || candidate!!.priority < best!!.priority) best = candidate
+        }
+        if (next.empty()) return best
+        owner = next
+    }
+    return null
+}
+
+class https_lookup(val host: string, val port: int) {
+    fun run(): https_service {
+        var name = this.port == 443 ? this.host : format("_", this.port, "._https.", this.host)
+        for (var depth = 0; depth < 8; depth += 1) {
+            val choice = select_https(query_https(name), name, this.port) ?: throw network_error.dns_failed
+            if (choice.host.empty()) throw network_error.dns_failed
+            if (choice.priority != 0) return choice
+            if (same_name(choice.host, name)) throw network_error.dns_failed
+            name = choice.host
+        }
+        throw network_error.dns_failed
+    }
+}
+#endif

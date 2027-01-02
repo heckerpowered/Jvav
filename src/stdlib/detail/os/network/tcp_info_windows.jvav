@@ -1,0 +1,91 @@
+#if target.windows
+namespace std.detail.os.network.sockets
+
+import std.network
+import std.network.tcp
+import std.system.windows.winsock2
+import std.system.windows.ws2ipdef
+import std.time
+import std.system.windows.minwinbase
+
+constexpr val keep_idle_option: int = TCP_KEEPIDLE
+constexpr val keep_interval_option: int = TCP_KEEPINTVL
+constexpr val keep_count_option: int = TCP_KEEPCNT
+
+// SIO_TCP_INFO with version 0 uses TCPSTATE, not MIB_TCP_STATE.
+struct tcp_info_v0 {
+    var state: uint32
+    var mss: uint32
+    var connection_ms: uint64
+    var timestamp_flags: uint32
+    var rtt_us: uint32
+    var min_rtt_us: uint32
+    var bytes_in_flight: uint32
+    var cwnd: uint32
+    var windows_and_buffer: uint32[3]
+    var bytes_out: uint64
+    var bytes_in: uint64
+    var reordered: uint32
+    var bytes_retransmitted: uint32
+    var loss_counters: uint32[4]
+}
+
+private fun connection_state(code: uint32): tcp_state {
+    if (code == 4) return tcp_state.established
+    if (code == 0) return tcp_state.closed
+    if (code == 1) return tcp_state.listen
+    if (code == 2) return tcp_state.syn_sent
+    if (code == 3) return tcp_state.syn_received
+    if (code == 5) return tcp_state.fin_wait_1
+    if (code == 6) return tcp_state.fin_wait_2
+    if (code == 7) return tcp_state.close_wait
+    if (code == 8) return tcp_state.closing
+    if (code == 9) return tcp_state.last_ack
+    if (code == 10) return tcp_state.time_wait
+    return tcp_state.unknown
+}
+
+fun query_tcp_statistics(fd: uintptr): tcp_statistics {
+    constexpr { assert(sizeof(tcp_info_v0) == 88) }
+    var version: uint32 = 0
+    var length: uint32 = 0
+    var info: tcp_info_v0[1] = {}
+    unsafe {
+        if (WSAIoctl(fd, 0xd8000027 as uint32, &version as void*, 4, &info[0] as void*, sizeof(tcp_info_v0) as uint32, &length, null, null) != 0) throw __system_error(network_error.socket_option_failed, WSAGetLastError() as uintptr)
+        if (length < 72) throw network_error.socket_option_failed
+    }
+    val item = info[0]
+    return tcp_statistics(connection_state(item.state), microseconds(item.rtt_us as int64), item.mss, item.cwnd as uint64, item.bytes_in, item.bytes_out, item.bytes_retransmitted as uint64, bytes_in_flight: item.bytes_in_flight)
+}
+
+using connect_ex = extern "system" (uintptr, view byte*, int, view byte*, uint32, uint32*, void*) -> int
+
+unsafe noexcept fun send_fast_open(fd: uintptr, peer: byte*, length: int, initial: fast_open_payload*): int {
+    // ConnectEx requires a bound socket. Resolve it through this socket's
+    // provider and finish the overlapped operation before releasing the buffer.
+    var local: byte[28] = {}
+    var enabled = 1
+    var id: uint32[4] = {0x25a207b9, 0x4660ddf3, 0xe576e98e, 0x3e06748c}
+    var start: connect_ex = null
+    var size: uint32 = 0
+    var written: uint32 = 0
+    var flags: uint32 = 0
+    var operation: OVERLAPPED[1] = {}
+    unsafe {
+        local[0] = peer[0]
+        local[1] = peer[1]
+        if (WSAIoctl(fd, SIO_GET_EXTENSION_FUNCTION_POINTER, &id[0] as void*, 16, &start as void*, sizeof(uintptr) as uint32, &size, null, null) != 0) return WSAGetLastError()
+        if (start == null) return -1
+        if (setsockopt(fd, IPPROTO_TCP, TCP_FASTOPEN, &enabled, 4) != 0 || bind(fd, &local[0], length) != 0) return WSAGetLastError()
+        if (start(fd, peer, length, (*initial).data, (*initial).length as uint32, &written, &operation[0] as void*) == 0) {
+            val error = WSAGetLastError()
+            if (error != WSA_IO_PENDING) return error
+            if (WSAGetOverlappedResult(fd, &operation[0] as void*, &written, 1, &flags) == 0) return WSAGetLastError()
+        }
+        (*initial).sent = written as usize
+        // SO_UPDATE_CONNECT_CONTEXT makes the resulting socket usable for normal I/O.
+        if (setsockopt(fd, SOL_SOCKET, 0x7010, null, 0) != 0) return WSAGetLastError()
+        return 0
+    }
+}
+#endif

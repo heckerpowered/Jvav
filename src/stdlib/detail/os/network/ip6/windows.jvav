@@ -1,0 +1,104 @@
+#if target.windows
+namespace std.detail.os.network.ip6
+
+import std.network
+import std.detail.os.network.sockets
+import std.memory
+import std.memory.buffer
+import std.system.windows.ws2ipdef
+import std.system.windows.winsock2
+
+// A missing Winsock option has no portable numeric substitute.
+using cmsg_length = usize
+constexpr val control_alignment: usize = sizeof(cmsg_length)
+constexpr val control_header_size: usize = sizeof(WSACMSGHDR)
+constexpr val truncated_payload: int = 0x0100
+constexpr val truncated_controls: int = 0x0200
+constexpr val checksum_option: int = IPV6_CHECKSUM
+constexpr val filter_option: int = -1
+constexpr val filter_bit_passes: bool = false
+
+constexpr val opt_packet_info: int = IPV6_PKTINFO
+constexpr val opt_hop_limit: int = IPV6_HOPLIMIT
+constexpr val opt_next_hop: int = -1
+constexpr val opt_traffic_class: int = IPV6_TCLASS
+constexpr val opt_hop_options: int = IPV6_HOPOPTS
+constexpr val opt_route_destination_options: int = -1
+constexpr val opt_routing_header: int = IPV6_RTHDR
+constexpr val opt_destination_options: int = -1
+constexpr val opt_minimum_mtu: int = -1
+constexpr val opt_dont_fragment: int = IPV6_DONTFRAG
+constexpr val opt_path_mtu: int = -1
+
+constexpr val recv_packet_info: int = IPV6_PKTINFO
+constexpr val recv_hop_limit: int = IPV6_HOPLIMIT
+constexpr val recv_traffic_class: int = IPV6_RECVTCLASS
+constexpr val recv_hop_options: int = -1
+constexpr val recv_routing_header: int = IPV6_RECVRTHDR
+constexpr val recv_destination_options: int = -1
+constexpr val recv_path_mtu: int = -1
+
+// Windows uses IPV6_PKTINFO and IPV6_HOPLIMIT as receive switches on setsockopt.
+fun sticky_number(field: ipv6_field): int {
+    if (field == ipv6_field.packet_info || field == ipv6_field.hop_limit) return -1
+    return option_number(field)
+}
+
+fun write_bytes_option(fd: uintptr, level: int, option: int, data: byte[]) {
+    if (data.size() > int.max_value as usize) throw network_error.limit_exceeded
+    unsafe {
+        if (setsockopt(fd, level, option, data.writable.data as void* as int*, data.size() as int) != 0) throw __system_error(network_error.socket_option_failed, WSAGetLastError() as uintptr)
+    }
+}
+
+fun read_bytes_option(fd: uintptr, level: int, option: int, capacity: int): byte[] {
+    val data = byte[](capacity as usize)
+    var size = capacity
+    unsafe {
+        if (getsockopt(fd, level, option, data.writable.data as void* as char*, &size) != 0) throw __system_error(network_error.socket_option_failed, WSAGetLastError() as uintptr)
+        if (size < 0 || size > capacity) throw network_error.socket_option_failed
+    }
+    return copy_of(data.bytes.subspan(0, size as usize))
+}
+
+fun current_path_mtu(fd: uintptr): uint32 = get_integer(fd, IPPROTO_IPV6, IPV6_MTU) as uint32
+
+unsafe fun native_connect(fd: uintptr, address: byte*, length: int): bool {
+    unsafe { return connect(fd, address, length) == 0 }
+}
+
+unsafe fun native_send(fd: uintptr, peer: byte*, length: int, data: view byte*, count_bytes: usize, control: byte[]): int {
+    if (count_bytes > uint32.max_value as usize) throw network_error.limit_exceeded
+    unsafe {
+        var buffer = WSABUF_VIEW(count_bytes as uint32, data as view void* as view char*)
+        val ancillary = WSABUF(control.size() as uint32, control.size() == 0 ? null : control.writable.data as void* as char*)
+        var msg = WSAMSG(peer as void*, length, &buffer as void* as WSABUF*, 1, ancillary, 0)
+        var count: uint32 = 0
+        if (WSASendMsg(fd, &msg, 0, &count, null, null) != 0) return WSAGetLastError()
+        return count as usize == count_bytes ? 0 : -1
+    }
+}
+
+unsafe fun native_receive(fd: uintptr, peer: byte*, length: int*, data: byte[], control: byte[], used: usize*, flags: int*): usize {
+    if (data.size() > uint32.max_value as usize) throw network_error.limit_exceeded
+    var id: uint32[4] = {0xf689d7c8, 0x436b6f1f, 0x4fe5538a, 0x22c351e3}
+    var read: LPFN_WSARECVMSG = null
+    var size: uint32 = 0
+    unsafe {
+        if (WSAIoctl(fd, SIO_GET_EXTENSION_FUNCTION_POINTER, &id[0] as void*, 16, &read as void*, sizeof(uintptr) as uint32, &size, null, null) != 0) throw __system_error(network_error.protocol_not_supported, WSAGetLastError() as uintptr)
+        if (read == null) throw network_error.protocol_not_supported
+        var buffer = WSABUF(data.size() as uint32, data.writable.data as void* as char*)
+        val ancillary = WSABUF(control.size() as uint32, control.size() == 0 ? null : control.writable.data as void* as char*)
+        var msg = WSAMSG(peer as void*, *length, &buffer, 1, ancillary, 0)
+        var count: uint32 = 0
+        if (read(fd, &msg, &count, null, null) != 0) {
+            val code = WSAGetLastError()
+            if (code != WSAEMSGSIZE) throw __system_error(network_error.read_failed, code as uintptr)
+        }
+        *length = msg.namelen
+        *used = msg.Control.len as usize
+        *flags = msg.dwFlags as int
+        return count as usize
+    }
+}
+#endif

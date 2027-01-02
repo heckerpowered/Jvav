@@ -13,7 +13,7 @@ Rebuild the compiler first. It embeds the standard library, so changing `.jvav` 
 - Pass source archives as tar.gz files without extracting them. The reference corpora are [http2jp/hpack-test-case at 8a1406e](https://github.com/http2jp/hpack-test-case/tree/8a1406e7d14bfcb6c046021f13cc15cfb162726d) and [qpackers/qifs at da52cd9](https://github.com/qpackers/qifs/tree/da52cd936b3e34dac7ac12aa8066fc57676af106).
 
 ```sh
-python3 src/mamba/tests/tls/easy/verify_rfc.py build/project -O 0 \
+python3 src/mamba/tests/tls/easy/verify_rfc.py build/mamba -O 0 \
     --gnutls /path/to/libgnutls.so \
     --hpack-corpus /path/to/hpack-test-case.tar.gz \
     --qpack-corpus /path/to/qifs.tar.gz \
@@ -27,8 +27,8 @@ The runner checks the independent tools' reported outcomes, including skips and 
 For shorter iterations, run individual suites. These commands omit optional peers and corpora unless enabled with the flags shown by each script's `--help`.
 
 ```sh
-python3 src/mamba/tests/tls/easy/verify_h2.py build/project --report build/h2spec.xml --tls-report build/h2spec-tls.xml --h2specd h2specd
-python3 src/mamba/tests/tls/easy/verify_multiplex.py build/project
+python3 src/mamba/tests/tls/easy/verify_h2.py build/mamba --report build/h2spec.xml --tls-report build/h2spec-tls.xml --h2specd h2specd
+python3 src/mamba/tests/tls/easy/verify_multiplex.py build/mamba
 ```
 
 ## Requirements exercised

@@ -1,0 +1,161 @@
+#if target.desktop
+namespace std.detail.os.network.sockets
+
+import std.network
+import std.network.tcp.device
+import std.detail.os.network.interfaces
+import std.collections
+import std.memory
+import std.memory.buffer
+
+private fun query_address(fd: uintptr, remote: bool, address: span<byte>): int {
+    if (fd == uintptr.max_value || address.length < 28) return 0
+    var size = 28
+    unsafe {
+        if (!socket_name(fd, remote, address.data, &size)) return 0
+    }
+    val family = address[family_offset] as int
+    if (size == 16 && family == 2) return 16
+    if (size == 28 && family == inet6_family) return 28
+    return 0
+}
+
+fun socket_endpoint(fd: uintptr, remote: bool): ip_endpoint? {
+    var address: byte[28] = {}
+    val size = query_address(fd, remote, span<byte>(address))
+    if (size == 0) return null
+    val port = address[2] as int * 256 + address[3] as int
+    val bytes = span<view byte>(address)
+    if (size == 16) return ip_endpoint(ip_address(copy_of(bytes.subspan(4, 4))), port)
+    return ip_endpoint(ip_address(copy_of(bytes.subspan(8, 16)), __ipv6_scope(bytes)), port)
+}
+
+fun socket_is_ipv6(fd: uintptr): bool {
+    if (fd == uintptr.max_value) throw network_error.closed
+    var address: byte[28] = {}
+    val size = query_address(fd, false, span<byte>(address))
+    if (size == 0) throw network_error.socket_option_failed
+    return size == 28
+}
+
+fun set_integer(fd: uintptr, level: int, option: int, value: int, size: int = 4) {
+    if (fd == uintptr.max_value) throw network_error.closed
+    if (size != 1 && size != 4) throw network_error.invalid_socket_option
+    var data = value
+    unsafe {
+        val status = write_option_status(fd, level, option, &data, size)
+        if (status > 0) throw __system_error(network_error.socket_option_failed, status as uintptr)
+        if (status < 0) throw network_error.socket_option_failed
+    }
+}
+
+fun get_integer(fd: uintptr, level: int, option: int, size: int = 4): int {
+    if (fd == uintptr.max_value) throw network_error.closed
+    if (size != 1 && size != 4) throw network_error.invalid_socket_option
+    var data = 0
+    unsafe {
+        val status = read_option_status(fd, level, option, &data, size)
+        if (status > 0) throw __system_error(network_error.socket_option_failed, status as uintptr)
+        if (status < 0) throw network_error.socket_option_failed
+    }
+    return data
+}
+
+fun set_buffer_size(fd: uintptr, option: int, bytes: int) {
+    set_integer(fd, socket_options, option, bytes)
+}
+
+fun set_hops(fd: uintptr, ipv6: bool, limit: int) {
+    if (limit < (ipv6 ? -1 : 1) || limit > 255) throw network_error.invalid_socket_option
+    if (ipv6) set_integer(fd, ipv6_options, ipv6_hops_option, limit)
+    else set_integer(fd, ipv4_options, ipv4_ttl_option, limit)
+}
+
+fun get_hops(fd: uintptr, ipv6: bool): int {
+    if (ipv6) return get_integer(fd, ipv6_options, ipv6_hops_option)
+    return get_integer(fd, ipv4_options, ipv4_ttl_option)
+}
+
+// IPv6 uses a host-order interface index. IPv4 ip_mreq uses the four
+// address octets verbatim. Only a genuinely omitted interface may use zero.
+fun multicast_adapter(ipv6: bool, bound_index: int, via: network_interface?): int? {
+    if (via == null && bound_index == 0) return 0
+    if (via == null && ipv6) return bound_index
+    val nic = via ?: (try? network_interface.by_index(bound_index as uint32)) ?: return null
+    val index = selected_index(nic, ipv6, null)
+    if (index <= 0 || (bound_index != 0 && index != bound_index)) return null
+    if (ipv6) return index
+    val addresses = nic.addresses
+    for (address in addresses) {
+        val bytes = address.packed.bytes
+        if (bytes.length != 4 || unspecified(bytes)) continue
+        unsafe { return read_unaligned<int>(bytes.data) }
+    }
+    return null
+}
+
+// IP_MULTICAST_IF and ip_mreq use the same network-order address.
+// Only check its representation here. The host decides whether the address is usable.
+fun multicast_ipv4(local: ip_address): int? {
+    val bytes = local.packed.bytes
+    if (bytes.length != 4 || local.scope_id != 0) return null
+    unsafe { return read_unaligned<int>(bytes.data) }
+}
+
+fun outgoing_ipv4(fd: uintptr): ip_address? {
+    val selected = get_integer(fd, ipv4_options, ipv4_multicast_if)
+    if (selected == 0) return null
+    val data = byte[](4)
+    unsafe { write_unaligned<int>(data.writable.data, selected as int) }
+    return ip_address(data)
+}
+
+fun outgoing_interface(fd: uintptr, ipv6: bool): network_interface? {
+    if (ipv6) {
+        val index = get_integer(fd, ipv6_options, ipv6_multicast_if)
+        if (index == 0) return null
+        return network_interface.by_index(index as uint32)
+    }
+    val selected = get_integer(fd, ipv4_options, ipv4_multicast_if)
+    if (selected == 0) return null
+    val all = network_interface.interfaces()
+    for (nic in all) {
+        val addresses = nic.addresses
+        for (address in addresses) {
+            val bytes = address.packed.bytes
+            if (bytes.length != 4) continue
+            unsafe {
+                if (read_unaligned<int>(bytes.data) == selected) return nic
+            }
+        }
+    }
+    throw network_error.interface_not_found
+}
+
+// ip_mreq contains two IPv4 addresses. ipv6_mreq contains a 16-byte
+// address followed by a 32-bit interface index on all three targets.
+struct ipv4_membership(var group: int, var address: int)
+struct ipv6_membership {
+    var group: byte[16]
+    var index: int
+}
+
+fun change_group(fd: uintptr, group: ip_address, adapter: int, join: bool): bool {
+    constexpr {
+        assert(sizeof(ipv4_membership) == 8)
+        assert(sizeof(ipv6_membership) == 20)
+    }
+    val bytes = group.packed.bytes
+    unsafe {
+        if (bytes.length == 4) {
+            var request = ipv4_membership(read_unaligned<int>(bytes.data), adapter)
+            return write_option(fd, ipv4_options, join ? ipv4_join : ipv4_leave, &request as void* as int*, sizeof(ipv4_membership) as int)
+        }
+        if (bytes.length != 16) return false
+        var request6: ipv6_membership[1] = {}
+        copy_bytes(&request6[0].group[0], bytes.data, 16)
+        request6[0].index = adapter
+        return write_option(fd, ipv6_options, join ? ipv6_join : ipv6_leave, &request6[0] as void* as int*, sizeof(ipv6_membership) as int)
+    }
+}
+#endif

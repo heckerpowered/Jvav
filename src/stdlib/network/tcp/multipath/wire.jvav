@@ -1,0 +1,205 @@
+#if target.desktop
+namespace std.network.stack.detail
+
+import std.network
+import std.network.raw
+import std.network.wire
+import std.memory
+import std.memory.buffer
+import std.cryptography
+import std.cryptography.primitives
+import std.cryptography.primitives.random
+import std.cryptography.primitives.sha2
+import std.cryptography.primitives.hmac
+
+private val mp_reset_subtype: byte = 0x80
+
+// RFC 8684 v1. The option codec supplies Kind 30 and Length. All offsets
+// below therefore start at the subtype byte.
+fun mp_random(size: usize): byte[] {
+    val bytes = byte[](size)
+    if (!secure_random(bytes.writable)) throw network_error.handshake_failed
+    return bytes
+}
+
+fun mp_read64(bytes: byte[], offset: usize): uint64 {
+    var r = wire_reader(bytes.bytes, offset, bytes.size(), true)
+    val high = r.u32() as uint64
+    return (high << 32) | r.u32() as uint64
+}
+
+class mp_key {
+    val bytes: byte[]
+    val token: uint32
+    val first: uint64
+    mp_key(bytes: byte[]) {
+        if (bytes.size() != 8) throw network_error.protocol_error
+        this.bytes = bytes
+        val hash = byte[](32)
+        sha256(hash.writable, bytes.bytes)
+        var r = wire_reader(hash.bytes, 0, 32, true)
+        this.token = r.u32() as uint32
+        this.first = mp_read64(hash, 24) + 1
+    }
+}
+
+fun mp_hmac(first: mp_key, second: mp_key, message: byte[]): secret_bytes {
+    val key = secret_bytes.create(16)
+    for (var i: usize = 0; i < 8; i += 1) {
+        key.writable[i] = first.bytes.bytes[i]
+        key.writable[8 + i] = second.bytes.bytes[i]
+    }
+    val result = secret_bytes.create(32)
+    hmac_sha256(result.writable, key.bytes, message.bytes)
+    return result
+}
+
+fun mp_capable(local: mp_key, remote: mp_key?, checksum: bool, syn: bool, ack: bool): byte[] {
+    val data = byte[](!ack ? 2 as usize : syn ? 10 as usize : 18 as usize)
+    data.writable[0] = 1
+    data.writable[1] = checksum ? 129 as byte : 1 as byte
+    if (ack) data.put(2, local.bytes.bytes)
+    if (ack && !syn) data.put(10, remote!!.bytes.bytes)
+    return data
+}
+
+fun mp_failure(dsn: uint64): byte[] {
+    val bytes = byte[](10)
+    var w = wire_writer(bytes.writable, 0, true)
+    w.u16(0x6000)
+    w.u32((dsn >> 32) as usize)
+    w.u32(dsn as uint32 as usize)
+    return bytes
+}
+
+fun mp_reset(code: byte): byte[] {
+    val bytes = byte[](2)
+    bytes.writable[0] = mp_reset_subtype
+    bytes.writable[1] = code
+    return bytes
+}
+
+fun mp_fast_close(data: byte[]?, key: mp_key): bool = data != null && data!!.size() == 10 && (data!!.bytes[0] >> 4) == 7 && constant_time_equal(data!!.bytes.subspan(2, 8), key.bytes.bytes)
+
+fun mp_supported(data: byte[], length: usize): bool = data.size() == length && data.bytes[0] == 1 && (data.bytes[1] & 65) == 1
+
+// Nonces are private to one handshake. A failed exchange cannot be
+// retried with a different MAC on the same pending subflow.
+class mp_join(val local: mp_key, val remote: mp_key, val id: byte, val backup: bool) {
+    private val nonce = mp_random(4)
+    private mut var other: byte[]? = null
+    mut var remote_id: byte = 0
+    mut var remote_backup = false
+    private fun tag(outgoing: bool): secret_bytes {
+        val peer = this.other!!
+        val data = byte[](8)
+        data.put(0, outgoing ? this.nonce.bytes : peer.bytes)
+        data.put(4, outgoing ? peer.bytes : this.nonce.bytes)
+        return outgoing ? mp_hmac(this.local, this.remote, data) : mp_hmac(this.remote, this.local, data)
+    }
+    fun option(syn: bool, ack: bool): byte[] {
+        val data = byte[](!ack ? 10 as usize : syn ? 14 as usize : 22 as usize)
+        data.writable[0] = syn && this.backup ? 17 as byte : 16 as byte
+        if (syn) data.writable[1] = this.id
+        if (!ack) {
+            var w = wire_writer(data.writable, 2, true)
+            w.u32(this.remote.token as usize)
+            data.put(6, this.nonce.bytes)
+        } else {
+            val mac = this.tag(true)
+            data.put(2, mac.bytes.subspan(0, syn ? 8 as usize : 20 as usize))
+            if (syn) data.put(10, this.nonce.bytes)
+        }
+        return data
+    }
+    fun accept(data: byte[], syn: bool, ack: bool): bool {
+        if (data.size() != (!ack ? 10 as usize : syn ? 14 as usize : 22 as usize) || (data.bytes[0] >> 4) != 1) return false
+        if (syn) {
+            this.remote_id = data.bytes[1]
+            this.remote_backup = (data.bytes[0] & 1) != 0
+            this.other = copy_of(data.bytes.subspan(data.size() - 4, 4))
+        }
+        if (!ack) return true
+        val mac = this.tag(false)
+        val n: usize = syn ? 8 : 20
+        return constant_time_equal(mac.bytes.subspan(0, n), data.bytes.subspan(2, n))
+    }
+}
+
+fun mp_checksum(dsn: uint64, seq: uint32, length: usize, bytes: byte[]): uint16 {
+    val input = byte[](16 + bytes.size())
+    var w = wire_writer(input.writable, 0, true)
+    w.u32((dsn >> 32) as usize)
+    w.u32(dsn as uint32 as usize)
+    w.u32(seq as usize)
+    w.u16(length)
+    w.u16(0)
+    w.bytes(bytes.bytes)
+    return internet_checksum(input.bytes)
+}
+
+// A mapping is immutable across subflow retransmissions. Reinjection on
+// a different subflow retains dsn, but uses that subflow's own sequence.
+class mp_mapping(val dsn: uint64, val seq: uint32, val length: usize, val fin: bool, val checksum: uint16?) {
+    val size: usize get() = this.fin ? this.length - 1 : this.length
+    static fun create(dsn: uint64, seq: uint32, bytes: byte[], fin: bool, checksum: bool): mp_mapping {
+        val n = bytes.size() + (fin ? 1 as usize : 0 as usize)
+        return mp_mapping(dsn, seq, n, fin, checksum ? mp_checksum(dsn, seq, n, bytes) : null)
+    }
+    fun valid(bytes: byte[]): bool = this.checksum == null || this.checksum == mp_checksum(this.dsn, this.seq, this.length, bytes)
+}
+
+// Send full-width sequence numbers. Leave out the optional Data ACK if
+// other negotiated options need the space. Pure ACKs always carry it.
+fun mp_dss(ack: uint64, mapping: mp_mapping?, room: usize, known: bool = true): byte[] {
+    val mapped: usize = mapping == null ? 0 : mapping!!.checksum == null ? 14 : 16
+    val with_ack = known && room >= 12 + mapped
+    val data = byte[](2 + mapped + (with_ack ? 8 as usize : 0 as usize))
+    var w = wire_writer(data.writable, 0, true)
+    w.u8(32)
+    val flags: usize = mapping == null ? 0 : mapping!!.fin ? 28 : 12
+    w.u8(flags | (with_ack ? 3 as usize : 0 as usize))
+    if (with_ack) {
+        w.u32((ack >> 32) as usize)
+        w.u32(ack as uint32 as usize)
+    }
+    if (val item = mapping) {
+        w.u32((item.dsn >> 32) as usize)
+        w.u32(item.dsn as uint32 as usize)
+        w.u32(item.seq as usize)
+        w.u16(item.length)
+        if (item.checksum != null) w.u16(item.checksum!! as usize)
+    }
+    return data
+}
+
+private fun mp_number(r: mut wire_reader, wide: bool, base: uint64): uint64 {
+    if (wide) {
+        val high = r.u32() as uint64
+        return (high << 32) | r.u32() as uint64
+    }
+    val distance = tcp_offset(r.u32() as uint32, base)
+    return base + distance as uint64
+}
+class mp_signal(val ack: uint64?, val mapping: mp_mapping?) {
+    static fun decode(data: byte[], ack_base: uint64, receive_base: uint64, checksum: bool): mp_signal? {
+        if (data.size() < 2 || (data.bytes[0] >> 4) != 2) return null
+        val flags = data.bytes[1]
+        var r = wire_reader(data.bytes, 2, data.size(), true)
+        var ack: uint64? = null
+        if ((flags & 1) != 0) ack = mp_number(r, (flags & 2) != 0, ack_base)
+        var mapping: mp_mapping? = null
+        if ((flags & 4) != 0) {
+            val dsn = mp_number(r, (flags & 8) != 0, receive_base)
+            val seq = r.u32() as uint32
+            val length = r.u16()
+            val fin = (flags & 16) != 0
+            if (length == 0 && fin) return null
+            val sum: uint16? = checksum ? r.u16() as uint16 : null
+            mapping = mp_mapping(dsn, seq, length, fin, sum)
+        } else if ((flags & 16) != 0) return null
+        if (!r.done()) return null
+        return mp_signal(ack, mapping)
+    }
+}
+#endif

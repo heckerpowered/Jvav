@@ -1,8 +1,8 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.network
 
 import std.memory.buffer
-import std.io.file
+import std.io.filesystem
 import std.concurrency.async
 import std.network.tcp
 import std.network.tls
@@ -50,7 +50,7 @@ class tls_server {
     /** Binds a numeric address. Pass port zero to let the operating system choose. */
     nodiscard fun listen(address: string_view, port: int): tls_listener {
         val listener = tcp_listen(address, port)
-        if (listener.error != 0) throw network_error.listen_failed
+        if (listener.error != 0) throw __system_error(network_error.listen_failed, listener.is_native && listener.error > 0 ? listener.error as uintptr : 0)
         return tls_listener(this, listener, listener.port)
     }
 
@@ -60,7 +60,7 @@ class tls_server {
     /** Accepts one client. The listener remains with the caller. */
     nodiscard fun accept(listener: tcp_listener): tls_stream {
         val socket = tcp_accept(listener)
-        if (socket.error != 0) throw network_error.connect_failed
+        if (socket.error != 0) throw __system_error(network_error.connect_failed, listener.is_native && socket.error > 0 ? socket.error as uintptr : 0)
         return try this.authenticate(socket)
     }
 
@@ -182,3 +182,4 @@ private async fun server_handshake_async(server: tls_server, stream: tls_stream,
     val finished = await next_tls_fragment(stream)
     return tls_accept_finished(stream.state, finished.bytes)
 }
+#endif

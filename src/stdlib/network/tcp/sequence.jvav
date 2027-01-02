@@ -1,0 +1,62 @@
+#if target.desktop
+namespace std.network.stack.detail
+
+import std.network
+import std.network.raw
+import std.network.wire
+import std.cryptography
+import std.cryptography.primitives.random
+import std.cryptography.primitives.hmac
+import std.memory
+import std.memory.buffer
+
+// RFC 9293 section 3.4.1. Only the clock component is shared between
+// tuples. Generate the per-stack key lazily, under the segment lock.
+class tcp_sequence_source {
+    private mut var key: secret_bytes? = null
+    private mut var clock: uint64 = 0
+
+    fun initial(local: ip_endpoint, remote: ip_endpoint, now: int64): uint64 {
+        if (this.key == null) {
+            val secret = secret_bytes.create(32)
+            if (!secure_random(secret.writable)) throw network_error.handshake_failed
+            this.key = secret
+        }
+        val tuple = byte[](local.address.packed.size() + remote.address.packed.size() + 4)
+        var w = wire_writer(tuple.writable, 0, true)
+        w.bytes(local.address.packed.bytes)
+        w.u16(local.port as usize)
+        w.bytes(remote.address.packed.bytes)
+        w.u16(remote.port as usize)
+        val mac = secret_bytes.create(32)
+        hmac_sha256(mac.writable, this.key!!.bytes, tuple.bytes)
+        var r = wire_reader(mac.bytes, 0, 32, true)
+        val tick = now as uint64 / 4000
+        this.clock = tick > this.clock ? tick : this.clock + 1
+        return (this.clock + r.u32() as uint64) & 4294967295
+    }
+}
+
+// Project a wire number onto the signed half-space around a known position.
+// All local windows are strictly smaller than half the sequence space.
+fun tcp_offset(value: uint32, base: uint64): int64 {
+    val distance = (value as uint64 + 4294967296 - (base as uint32) as uint64) & 4294967295
+    return distance < 2147483648 ? distance as int64 : distance as int64 - 4294967296
+}
+
+fun tcp_length(segment: tcp_segment): int64 {
+    var n = segment.payload.size() as int64
+    if ((segment.flags & 2) != 0) n += 1
+    if ((segment.flags & 1) != 0) n += 1
+    return n
+}
+
+// RFC 9293 table 6. A zero-length segment can still carry an ACK when
+// the receive window is closed.
+fun tcp_acceptable(start: int64, length: int64, window: int64): bool {
+    if (window == 0) return length == 0 && start == 0
+    if (start >= 0 && start < window) return true
+    val last = start + length - 1
+    return length != 0 && last >= 0 && last < window
+}
+#endif

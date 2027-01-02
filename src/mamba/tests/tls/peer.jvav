@@ -28,14 +28,16 @@ unsafe fun peer_phase(s: mut tls_state): int {
     unsafe { return read_phase(s) }
 }
 
-unsafe fun peer_client(s: mut tls_state, dst: uint8*, cap: usize, storage: uint8*, name: view uint8*, n: usize, protocols: view uint8*, m: usize, suite: uint16, group: uint16, require_mldsa: int): int {
+unsafe noexcept fun peer_client(s: mut tls_state, dst: uint8*, cap: usize, storage: uint8*, name: view uint8*, n: usize, protocols: view uint8*, m: usize, suite: uint16, group: uint16, require_mldsa: int): int {
     unsafe {
         val out = span<uint8>(dst, cap)
         val keys = span<uint8>(storage, tls_client_private_size(group))
         val host = span<view uint8>(name, n)
         val alpn = span<view uint8>(protocols, m)
-        if (require_mldsa != 0) return tls_begin_client(s, out, keys, host, alpn, suite, group, tls_signature_policy.mldsa_only) as int
-        return tls_begin_client(s, out, keys, host, alpn, suite, group) as int
+        try {
+            if (require_mldsa != 0) return tls_begin_client(s, out, keys, host, alpn, suite, group, tls_signature_policy.mldsa_only) as int
+            return tls_begin_client(s, out, keys, host, alpn, suite, group) as int
+        } catch { return -1 }
     }
 }
 
@@ -47,8 +49,11 @@ unsafe fun peer_accept(s: mut tls_state, client: view uint8*, n: usize, server: 
     unsafe { return tls_accept_server_hello(s, span<view uint8>(client, n), span<view uint8>(server, m), span<uint8>(storage, k)) as int }
 }
 
-unsafe fun peer_extensions(dst: uint8*, cap: usize, protocol: view uint8*, n: usize, ack: int): int {
-    unsafe { return tls_write_extensions(span<uint8>(dst, cap), ack != 0, span<view uint8>(protocol, n)) as int }
+unsafe noexcept fun peer_extensions(dst: uint8*, cap: usize, protocol: view uint8*, n: usize, ack: int): int {
+    unsafe {
+        val written = (try? tls_write_extensions(span<uint8>(dst, cap), ack != 0, span<view uint8>(protocol, n))) ?: return -1
+        return written as int
+    }
 }
 
 unsafe fun peer_check_extensions(s: mut tls_state, client: view uint8*, m: usize, message: view uint8*, n: usize, protocol: view uint8*, size: usize): int {

@@ -1,0 +1,75 @@
+#if target.linux
+namespace std.detail.os.network.interfaces
+
+import std.memory
+import std.network
+import std.io.filesystem
+import std.detail.os.system.proc
+import std.text
+import std.memory.buffer
+import std.system.posix
+import std.system.posix.ifaddrs
+import std.system.posix.sys.socket
+
+constexpr val link_family: int = AF_PACKET
+
+// sockaddr_ll stores the address length immediately before sll_addr.
+unsafe fun link_address(addr: byte*): byte[] {
+    unsafe {
+        val data = span<view byte>(addr, 20)
+        val size = data[11] as usize
+        if (size > 8) return byte[](0)
+        return copy_of(data.subspan(12, size))
+    }
+}
+
+private fun hardware_kind(value: uint32): interface_kind = match (value) {
+    1, 2 -> interface_kind.ethernet
+    19 -> interface_kind.atm
+    24 -> interface_kind.firewire
+    32 -> interface_kind.infiniband
+    256, 257, 258, 259 -> interface_kind.slip
+    280 -> interface_kind.can
+    512 -> interface_kind.ppp
+    768, 769, 776, 778, 823 -> interface_kind.tunnel
+    772 -> interface_kind.loopback
+    774 -> interface_kind.fddi
+    783 -> interface_kind.irda
+    800 -> interface_kind.token_ring
+    801 -> interface_kind.wifi
+    802, 803 -> interface_kind.monitor
+    804, 805 -> interface_kind.ieee802154
+    else -> interface_kind.other
+}
+
+unsafe fun read_link(item: adapter_snapshot, addr: byte*, fd: isize) {
+    val code = unsafe read_unaligned<uint16>(addr + 8) as uint32
+    item.native_type = code
+    item.kind = hardware_kind(code)
+    val root = "/sys/class/net/" + item.name + "/"
+    val index = record(root + "ifindex")
+    if (index.empty() || digits(index) != item.v4 as uint64) return
+    val state = record(root + "operstate")
+    if (state == "up") item.state = link_state.up
+    else if (state == "down") item.state = link_state.down
+    else if (state == "dormant") item.state = link_state.dormant
+    else if (state == "lowerlayerdown") item.state = link_state.lower_layer_down
+    else if (state == "testing") item.state = link_state.testing
+    else if (state == "notpresent") item.state = link_state.not_present
+    val carrier = record(root + "carrier")
+    if (carrier == "0" || carrier == "1") item.carrier = carrier == "1"
+    val duplex = record(root + "duplex")
+    if (duplex == "full") item.duplex = link_duplex.full
+    else if (duplex == "half") item.duplex = link_duplex.half
+    if (directory.exists(root + "wireless") || !record(root + "phy80211/index").empty()) item.kind = interface_kind.wifi
+    else if (directory.exists(root + "bridge")) item.kind = interface_kind.bridge
+    else if (directory.exists(root + "bonding")) item.kind = interface_kind.bond
+    else if (!record(root + "tun_flags").empty()) item.kind = code == 1 ? interface_kind.tap : interface_kind.tun
+    else if (field(record(root + "uevent"), "DEVTYPE=") == "vlan") item.kind = interface_kind.vlan
+}
+
+unsafe noexcept fun bind_interface(fd: uintptr, ipv6: bool, index: int, datagram: bool): int {
+    var value = index
+    unsafe { return -__syscall6(setsockopt_number, fd, SOL_SOCKET as usize, SO_BINDTOIFINDEX, &value as uintptr, 4, 0) as int }
+}
+#endif

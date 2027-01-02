@@ -1,0 +1,100 @@
+#if target.desktop
+namespace std.network
+
+import std.time
+import std.cryptography
+
+/** RFC 5926 traffic key derivation and 96-bit TCP authentication tags. */
+enum tcp_mac { hmac_sha1_96, aes_128_cmac_96 }
+
+/** Require TCP-AO on the virtual stack. Install matching secrets at both
+ * endpoints, with send_id and receive_id reversed. The master is copied.
+ * Additional keys can be selected locally or requested by the peer. */
+class tcp_authentication(secret: secret_bytes, val send_id: byte = 0, val receive_id: byte = 0, val algorithm: tcp_mac = tcp_mac.aes_128_cmac_96, val include_options: bool = true, val next: tcp_authentication? = null) {
+    friend(std.network.stack.detail.ao_key) private val master = secret_bytes.copy_from(secret.bytes)
+}
+
+/** Congestion avoidance on a virtual single-path TCP connection.
+ * MPTCP uses linked increases when more than one subflow is active. */
+enum tcp_congestion { new_reno, cubic }
+
+/** Loss recovery and startup on a virtual stack. Rack includes the tail
+ * loss probe and requires negotiated SACK. PRR paces fast recovery.
+ * HyStart++ monitors delay in the initial slow start. IW10 requests the
+ * larger experimental initial window of RFC 6928. Eifel offers timestamps
+ * and checks the first cumulative ACK after a retransmission. F-RTO uses
+ * new data or a window probe to distinguish delay from loss. */
+class tcp_recovery(val congestion: tcp_congestion = tcp_congestion.new_reno, val rack: bool = false, val prr: bool = false, val hystart: bool = false, val iw10: bool = false, val eifel: bool = false, val frto: bool = false)
+
+/** Counts of detected spurious recoveries. A timeout identified by
+ * both algorithms is counted once, under Eifel. */
+class tcp_spurious_recovery(val eifel_timeouts: uint64, val eifel_fast_retransmits: uint64, val frto_timeouts: uint64)
+
+/** Experimental Quick-Start at connection initiation, on a directly
+ * connected virtual link. Decimal kilobits per second. A zero request only
+ * answers incoming requests. A zero limit declines them. The requester
+ * rounds up and the receiver rounds down to an RFC 4782 rate. after_idle
+ * requests a new grant with data after an idle retransmission interval,
+ * provided the connection has not reported congestion. */
+class tcp_quick_start(val request_kbps: int = 0, val limit_kbps: int = 1310720, val after_idle: bool = false)
+
+/** The rate reported by this sender. Zero means denied. Pacing ends when
+ * an ACK covers data sent using the approved window. */
+class tcp_startup_rate(val approved_kbps: int, val pacing: bool, val paced_packets: uint64, val reported_kbps: int?)
+
+/** Cipher preference for tcpcrypt. The responder selects from the
+ * initiator's list. All three suites use a 16-byte authentication tag. */
+enum tcp_cipher { aes_128_gcm, aes_256_gcm, chacha20_poly1305 }
+
+/** Experimental TCP-ENO and tcpcrypt on a virtual stack (RFC 8547/8548).
+ * Enabling encryption requires it unless required is false. An optional
+ * connection may proceed in cleartext only before negotiation commits.
+ * This protects data, but does not authenticate the peer. The application
+ * can authenticate the session ID over a separately authenticated channel.
+ * Set passive_role on exactly one simultaneous opener. A listener always
+ * takes role B. Application awareness is an application-level signal.
+ * Resumption is opt-in and consumes a cached secret at most once. Each
+ * nonce has 0 to 8 random bytes. max_init_bytes limits each received key
+ * exchange message including its header and any ignored extension bytes. */
+class tcp_encryption(val required: bool = true, val preferred: tcp_cipher = tcp_cipher.aes_128_gcm, val resume: bool = false, val application_aware: bool = false, val require_application_aware: bool = false, val passive_role: bool = false, val nonce_bytes: int = 8, val max_init_bytes: usize = 65535)
+
+/** A snapshot after key agreement. The public session ID is copied and
+ * changes on each resumption. Generation zero is the first traffic key.
+ * The counters advance independently as each direction changes keys. */
+class tcp_encryption_info(val session_id: byte[], val cipher: tcp_cipher, val resumed: bool, val peer_application_aware: bool, val send_generation: uint64, val receive_generation: uint64)
+
+/** Initial policy for each TCP endpoint of a virtual stack. Receive and send
+ * buffers are byte limits per connection. Window scaling is negotiated only
+ * during the handshake. The ACK delay must be nonnegative and below 500 ms.
+ * A null user timeout uses the stack default. A supplied timeout is local
+ * policy and cannot be extended by the peer. Enable plpmtud to discover
+ * the path MTU with in-band probes even without ICMP feedback. The
+ * optional probe_base is an initial IP packet size in bytes. It defaults
+ * to 1024 for IPv4 and 1280 for IPv6 and is clamped to the family floor,
+ * usable header size and negotiated path ceiling. */
+class tcp_settings(val receive_buffer_size: int = 262140, val send_buffer_size: int = 262140, val window_scaling: bool = true, val timestamps: bool = false, val sack: bool = true, val ecn: bool = true, val ack_delay: duration = duration(0), val user_timeout: duration? = null, val advertise_timeout: bool = false, val no_delay: bool = true, val authentication: tcp_authentication? = null, val multipath: bool = false, val multipath_checksum: bool = true, val recovery: tcp_recovery = tcp_recovery(), val accurate_ecn: bool = false, val dscp: byte = 0, val plpmtud: bool = false, val quick_start: tcp_quick_start? = null, val encryption: tcp_encryption? = null, val probe_base: usize? = null)
+
+/** Per-path PLPMTUD search bounds and any current probe include IP and
+ * TCP headers in bytes. Only unambiguously acknowledged data raises the MTU. */
+class tcp_mtu_discovery(val lower: usize, val upper: usize, val pending: usize?, val sent: uint64, val succeeded: uint64, val failed: uint64, val black_holes: uint64, val reversions: uint64 = 0)
+
+/** Negotiated TCP parameters on a virtual connection. Window sizes are in
+ * bytes. A null shift means that the peers did not negotiate scaling.
+ * Counters count blocks, congestion marks and transmitted probes.
+ * requested_key_id is the preferred receive key sent to the peer.
+ * peer_requested_key_id records its latest authenticated preference,
+ * even if the corresponding send key is unavailable. */
+class tcp_extensions(val send_shift: int?, val receive_shift: int?, val send_window: uint64, val receive_window: uint64, val timestamps: bool, val sack: bool, val ecn: bool, val sack_blocks: uint64, val duplicate_blocks: uint64, val ecn_marks: uint64, val keep_alive_probes: uint64, val user_timeout: duration, val peer_timeout: duration?, val send_key_id: byte?, val receive_key_id: byte?, val authentication_drops: uint64, val congestion: tcp_congestion, val rack_losses: uint64, val tail_probes: uint64, val proportional_recoveries: uint64, val accurate_ecn: tcp_ecn_feedback?, val peer_dscp: byte, val requested_key_id: byte? = null, val peer_requested_key_id: byte? = null, val spurious: tcp_spurious_recovery? = null, val discovery: tcp_mtu_discovery? = null, val startup: tcp_startup_rate? = null, val encryption: tcp_encryption_info? = null)
+
+/** Reports from the virtual TCP and IP layers. */
+enum tcp_notice_kind { retransmission, timeout, reset, unreachable, time_exceeded, parameter_problem, path_mtu }
+
+/** A path change or delivery problem. Code is the original ICMP or
+ * ICMPv6 code, if any. Path MTU is measured in bytes. */
+class tcp_notice(val kind: tcp_notice_kind, val code: byte? = null, val path_mtu: uint32? = null)
+
+/** AccECN counters with protocol initialization offsets removed.
+ * Local counts cover incoming traffic. Peer counts report feedback on
+ * outgoing traffic. A missing byte-counter option can delay updates. */
+class tcp_ecn_feedback(val marked_packets: uint64, val marked_bytes: uint64, val ect0_bytes: uint64, val ect1_bytes: uint64, val peer_marked_packets: uint64, val peer_marked_bytes: uint64, val peer_ect0_bytes: uint64, val peer_ect1_bytes: uint64)
+#endif
