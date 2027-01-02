@@ -83,7 +83,7 @@ From the repository root on Apple Silicon with Homebrew Cairo and Clang, run
 ```sh
 cd examples/ascii-rasterizer
 mkdir -p .lakers/bench
-../../build/project -O3 src/font.jvav src/rasterizer.jvav src/torus.jvav src/output.jvav bench/main.jvav -o .lakers/bench/jvav
+../../build/mamba -O3 src/font.jvav src/rasterizer.jvav src/torus.jvav src/output.jvav bench/main.jvav -o .lakers/bench/jvav
 clang++ -isysroot /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk -std=c++20 -O3 bench/reference.cpp -o .lakers/bench/cpp
 DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib python3 bench/run.py
 ```

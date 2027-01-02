@@ -279,7 +279,7 @@ class Registry:
         return f"    fun {key}({self.parameters(node)}){suffix}"
 
     def method(self, key):
-        """Bind the owner, borrow input records and derive simple array counts."""
+        """Bind the owner, access input records in place and derive simple array counts."""
         _, node, level = self.functions[key]
         params = list(vulkan(node.findall("param")))
         types = {name(p): self.field_type(p) for p in params}
@@ -485,7 +485,7 @@ struct device_resource(val handle: void*, val destroy: device_release)
 /**
  * Owns default-allocator resources on one live device. Copies share the list.
  * Finish GPU work before release or the last reference goes out of scope.
- * The device itself is borrowed. Externally synchronize access to this scope.
+ * The caller retains ownership of the device. Externally synchronize access to this scope.
  */
 class device_resources(val device: device_dispatch) {
     private val pending = vector<device_resource>()
@@ -522,7 +522,7 @@ def bound_dispatch(registry, level):
     return f'''import std.memory
 import std.memory.allocator
 
-/** Borrow a live {handle}. The caller owns the native handle and must keep it alive during use. */
+/** Refer to a live {handle}. The caller owns the native handle and must keep it alive during use. */
 unsafe fun bind_{level}(handle: {handle}): {wrapper} {{
     if (handle == null) throw vulkan_argument_error.null_handle
     val pool = allocator<{table}>()
@@ -552,7 +552,7 @@ class {wrapper} {{
         unsafe {{ allocator<{table}>().deallocate(this.entries, 1) }}
     }}
 
-    /** Borrow the raw entry points for capability checks or calls with the original C signature. */
+    /** Access the raw entry points for capability checks or calls with the original C signature. */
     unsafe fun commands(): view {table}* = this.entries
 
 ''' + "\n\n".join(methods) + "\n}"
@@ -561,7 +561,7 @@ class {wrapper} {{
 def dispatch(registry, level):
     handle = "Vk" + level.capitalize()
     lookup = "vkGet" + level.capitalize() + "ProcAddr"
-    fields = [f"/** Borrowed entry points for one {handle}. Unsupported commands can be null. */",
+    fields = [f"/** Non-owning references to entry points for one {handle}. Unsupported commands can be null. */",
               f"struct {level}_commands {{"]
     loads = [f"/** Fill every slot. Use the table only with this {level} and its children. */",
              f"unsafe fun load_{level}_commands({level}: {handle}, table: {level}_commands*) {{", "    unsafe {"]

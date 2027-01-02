@@ -8,7 +8,7 @@ Start in the repository root. Use a Mamba compiler with `std.network` and `std.s
 
 ```sh
 cd examples/curl
-export JVAV_COMPILER="$PWD/../../build/project"
+export JVAV_COMPILER="$PWD/../../build/mamba"
 lakers build --release
 lakers run --release -- --help
 ```

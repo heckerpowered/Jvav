@@ -15,7 +15,7 @@ struct query_result<T>(val status: VkResult, val value: T)
 
 /**
  * Owns the host array returned by a count-and-fill operation. Copies share
- * storage. Keep the result alive while borrowing items. Handles in the array
+ * storage. Keep the result alive while accessing items. Handles in the array
  * retain their Vulkan lifetime and are never destroyed by this object.
  * Failure returns an empty span. A changing list gets up to four attempts.
  */

@@ -116,7 +116,7 @@ unsafe {
 }
 ```
 
-An [enumeration_result](src/results.jvav) owns the array behind `items`. Keep the result alive while reading the span. Arrays of handles borrow native objects from their original owners. Count-and-fill calls retry a changing list up to four attempts. Use the explicit pointer overloads for custom output chains through `pNext`.
+An [enumeration_result](src/results.jvav) owns the array behind `items`. Keep the result alive while reading the span. Arrays of handles refer to native objects without acquiring ownership. Count-and-fill calls retry a changing list up to four attempts. Use the explicit pointer overloads for custom output chains through `pNext`.
 
 ### Creating and releasing handles
 
@@ -138,7 +138,7 @@ For an existing native handle use `bind_instance(handle)` or `bind_device(handle
 
 For offscreen use, `create_headless_instance()` requests portability enumeration and properties2 where available. `create_queue_device(instance, physical, family)` requests one queue and enables the portability subset when advertised. Get the queue with `device.vkGetDeviceQueue(family, 0)`.
 
-A [device_resources](src/device_resources.jvav) scope releases children in reverse acquisition order on `release()` or when the last copy goes away. Copies share ownership. The scope borrows the device and **does not wait for GPU work**. Unmap memory and finish all uses before release. Never destroy a scoped handle twice. Use `create_buffer(scope, physical, bytes, usage, flags)` for a buffer with dedicated memory. Its result has `status`, `buffer` and `memory` fields. The scope orders buffer destruction before memory release.
+A [device_resources](src/device_resources.jvav) scope releases children in reverse acquisition order on `release()` or when the last copy goes away. Copies share ownership. The caller retains ownership of the device. The scope **does not wait for GPU work**. Unmap memory and finish all uses before release. Never destroy a scoped handle twice. Use `create_buffer(scope, physical, bytes, usage, flags)` for a buffer with dedicated memory. Its result has `status`, `buffer` and `memory` fields. The scope orders buffer destruction before memory release.
 
 ### Recording and presenting
 
@@ -248,7 +248,7 @@ To run a [Jvav compute shader](../../docs/llvm.md#vulkan-shaders), pass aligned 
 
 - Use `null` for null handles and the default allocator. Match creation and destruction allocators. The allocator parameters accept `view void*` for compatibility with the original package.
 - Named constructors initialize the specified `sType` and supply zero or null defaults. Tagged records containing arrays or unions that cannot use field defaults provide a `calloc()` factory, such as `VkRenderingAttachmentInfo.calloc()`. It returns a value with the outer `sType` initialized. Raw zero-filled arrays bypass field defaults. Set each required tag before passing them to Vulkan.
-- Keep all referenced arrays, records, strings and callbacks alive for the required native lifetime. A span borrows its backing storage.
+- Keep all referenced arrays, records, strings and callbacks alive for the required native lifetime. A span refers to its backing storage without owning it.
 - Multidimensional C arrays use contiguous row-major storage. For example, `VkTransformMatrixKHR.matrix` has 12 floats, indexed by `row * 4 + column`. Named bit fields map onto 32-bit words in little-endian order.
 - Platform-specific types use their ABI representation. Opaque native objects are passed by pointer. Declarations for other platforms do not install their window systems or add a new loader target. For desktop windows, [GLFW](../glfw/src/glfw.jvav) supplies the required instance extension names and creates the surface.
 
@@ -274,15 +274,15 @@ The full run requires all three groups. Missing GPU or surface support fails the
 For an independent ABI check, supply the Mamba compiler, registry file and matching Vulkan-Headers include directory. The [binding check](test/bindings.py) uses Python 3 and a C11 compiler (`CC`, default `cc`). It compares registry command coverage, regenerates bindings in a temporary directory, then compares Jvav sizes, alignments and ordinary field offsets against `vulkan_core.h`. Bitfield records get size and alignment checks only.
 
 ```sh
-python3 packages/vulkan/test/bindings.py build/project /path/to/registry/vk.xml /path/to/include
+python3 packages/vulkan/test/bindings.py build/mamba /path/to/registry/vk.xml /path/to/include
 ```
 
 Rebuild the fixtures after editing their sources with `glslc` on PATH.
 
 ```sh
-build/project --emit-spirv compute packages/vulkan/test/Increment.jvav -o packages/vulkan/test/increment.spv
-build/project --emit-spirv vertex --entry vertex --shader-f32 packages/vulkan/test/Triangle.jvav -o packages/vulkan/test/triangle.vert.spv
-build/project --emit-spirv fragment --entry fragment --shader-f32 packages/vulkan/test/Triangle.jvav -o packages/vulkan/test/triangle.frag.spv
+build/mamba --emit-spirv compute packages/vulkan/test/Increment.jvav -o packages/vulkan/test/increment.spv
+build/mamba --emit-spirv vertex --entry vertex --shader-f32 packages/vulkan/test/Triangle.jvav -o packages/vulkan/test/triangle.vert.spv
+build/mamba --emit-spirv fragment --entry fragment --shader-f32 packages/vulkan/test/Triangle.jvav -o packages/vulkan/test/triangle.frag.spv
 ```
 
 ## Updating the bindings

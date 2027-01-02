@@ -8,7 +8,7 @@ import vulkan.detail
 
 /**
  * Fixed-size, zero-initialized host storage. Copies share the allocation.
- * Keep an owner alive while borrowing values. Indices and length count words.
+ * Keep an owner alive while accessing the values. Indices and length count words.
  */
 class compute_data {
     val values: span<uint32>

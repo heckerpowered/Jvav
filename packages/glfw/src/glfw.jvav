@@ -43,7 +43,7 @@ extern "C" dynamic import "libglfw.3.dylib" {
     fun glfwSwapInterval(interval: int)
 
     fun glfwVulkanSupported(): int
-    /** Borrowed array of UTF-8 names valid until glfwTerminate. Null means unavailable. */
+    /** Pointer to an array of UTF-8 names valid until glfwTerminate. Null means unavailable. */
     fun glfwGetRequiredInstanceExtensions(count: uint32*): view char**
     /** Supply a VkInstance. On VK_SUCCESS destroy the VkSurfaceKHR with vkDestroySurfaceKHR before the window. */
     fun glfwCreateWindowSurface(instance: void*, window: GLFWwindow, allocator: view void*, surface: void**): int

@@ -27,7 +27,7 @@ import vulkan.detail
 import std.memory
 import std.memory.allocator
 
-/** Borrow a live VkInstance. The caller owns the native handle and must keep it alive during use. */
+/** Refer to a live VkInstance. The caller owns the native handle and must keep it alive during use. */
 unsafe fun bind_instance(handle: VkInstance): instance_dispatch {
     if (handle == null) throw vulkan_argument_error.null_handle
     val pool = allocator<instance_commands>()
@@ -57,7 +57,7 @@ class instance_dispatch {
         unsafe { allocator<instance_commands>().deallocate(this.entries, 1) }
     }
 
-    /** Borrow the raw entry points for capability checks or calls with the original C signature. */
+    /** Access the raw entry points for capability checks or calls with the original C signature. */
     unsafe fun commands(): view instance_commands* = this.entries
 
     unsafe fun vkDestroyInstance(pAllocator: view void* = null) {

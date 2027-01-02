@@ -22,7 +22,7 @@
 
 namespace vulkan
 
-/** Borrowed entry points for one VkInstance. Unsupported commands can be null. */
+/** Non-owning references to entry points for one VkInstance. Unsupported commands can be null. */
 struct instance_commands {
     // Vulkan 1.0
     var vkCreateInstance: PFN_vkCreateInstance

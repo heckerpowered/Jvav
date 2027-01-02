@@ -30,7 +30,7 @@ struct device_resource(val handle: void*, val destroy: device_release)
 /**
  * Owns default-allocator resources on one live device. Copies share the list.
  * Finish GPU work before release or the last reference goes out of scope.
- * The device itself is borrowed. Externally synchronize access to this scope.
+ * The caller retains ownership of the device. Externally synchronize access to this scope.
  */
 class device_resources(val device: device_dispatch) {
     private val pending = vector<device_resource>()

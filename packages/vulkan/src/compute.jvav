@@ -159,7 +159,7 @@ private unsafe fun fits_compute_limits(physical: VkPhysicalDevice, count: usize)
 }
 
 /**
- * Run a trusted SPIR-V main entry on a borrowed compute queue from family on
+ * Run a trusted SPIR-V main entry on a caller-provided compute queue from family on
  * device, created from physical. Externally synchronize queue access. Supply
  * one read/write uint32 storage buffer at set 0 binding 0 and a shader using
  * one invocation per workgroup. Dispatches (data.length, 1, 1) synchronously.

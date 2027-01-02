@@ -31,7 +31,7 @@ extern "C" dynamic import "libsqlite3.dylib" {
     fun sqlite3_open(filename: view char*, database: sqlite3*): int
     /** Finalize all statements first. SQLITE_BUSY leaves the connection open for a retry. */
     fun sqlite3_close(database: sqlite3): int
-    /** Borrowed error message. Copy before the next operation on this connection. */
+    /** Error message owned by the connection. Copy before the next operation on this connection. */
     fun sqlite3_errmsg(database: sqlite3): view char*
     fun sqlite3_changes(database: sqlite3): int
     fun sqlite3_last_insert_rowid(database: sqlite3): int64
@@ -59,7 +59,7 @@ extern "C" dynamic import "libsqlite3.dylib" {
     fun sqlite3_column_int(statement: sqlite3_stmt, column: int): int
     fun sqlite3_column_int64(statement: sqlite3_stmt, column: int): int64
     fun sqlite3_column_double(statement: sqlite3_stmt, column: int): double
-    /** Borrowed UTF-8. Copy before converting the column, advancing, resetting or finalizing. */
+    /** A view of UTF-8 data. Copy before converting the column, advancing, resetting or finalizing. */
     fun sqlite3_column_text(statement: sqlite3_stmt, column: int): view uint8*
     fun sqlite3_column_blob(statement: sqlite3_stmt, column: int): view void*
     fun sqlite3_column_bytes(statement: sqlite3_stmt, column: int): int
