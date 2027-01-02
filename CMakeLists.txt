@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.30)
 
-project(project LANGUAGES C CXX)
+project(Jvav LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED OFF)
@@ -56,12 +56,9 @@ add_subdirectory(src/toolchain)
 add_subdirectory(src/helicopter)
 add_subdirectory(src/lakers)
 
-# Keep the compiler's build-tree name for existing development workflows.
 add_custom_target(kdj)
-add_dependencies(kdj project lsp lakers heli jvav)
-install(PROGRAMS "$<TARGET_FILE:project>" DESTINATION bin
-        RENAME "mamba${CMAKE_EXECUTABLE_SUFFIX}" COMPONENT KDJ)
-install(TARGETS lsp lakers heli jvav RUNTIME DESTINATION bin COMPONENT KDJ)
+add_dependencies(kdj mamba lsp lakers heli jvav)
+install(TARGETS mamba lsp lakers heli jvav RUNTIME DESTINATION bin COMPONENT KDJ)
 if(WIN32)
     install(PROGRAMS src/toolchain/kdj.cmd DESTINATION bin COMPONENT KDJ)
     install(FILES docs/website/install.ps1 DESTINATION libexec COMPONENT KDJ)

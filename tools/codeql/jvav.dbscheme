@@ -1,0 +1,54 @@
+// Locations use one-based lines and UTF-8 byte columns, both endpoints inclusive.
+sourceLocationPrefix(string prefix: string ref);
+files(unique int id: @file, string name: string ref);
+locations_default(
+  unique int id: @location_default, int file: @file ref,
+  int beginLine: int ref, int beginColumn: int ref,
+  int endLine: int ref, int endColumn: int ref
+);
+jvav_expanded(unique int file: @file ref);
+
+jvav_nodes(unique int id: @jvav_node, int file: @file ref, string kind: string ref);
+jvav_symbols(
+  unique int id: @jvav_symbol, string kind: string ref,
+  string name: string ref, string module_name: string ref
+);
+jvav_types(unique int id: @jvav_type, string spelling: string ref);
+@jvav_element = @jvav_node | @jvav_symbol;
+jvav_locations(unique int element: @jvav_element ref, int loc: @location_default ref);
+jvav_type_of(unique int element: @jvav_element ref, int element_type: @jvav_type ref);
+
+// The bound tree can share a child between several operations.
+#keyset[parent, idx]
+jvav_children(int parent: @jvav_node ref, int idx: int ref, int child: @jvav_node ref);
+jvav_generated(unique int node: @jvav_node ref);
+jvav_unsafe(unique int node: @jvav_node ref);
+jvav_names(unique int node: @jvav_node ref, string name: string ref);
+jvav_literals(unique int node: @jvav_node ref, string spelling: string ref);
+jvav_operators(unique int node: @jvav_node ref, string spelling: string ref);
+
+jvav_declarations(unique int sym: @jvav_symbol ref, int decl: @jvav_node ref);
+jvav_bindings(unique int node: @jvav_node ref, int sym: @jvav_symbol ref);
+jvav_constants(unique int node: @jvav_node ref, int sym: @jvav_symbol ref);
+jvav_addresses(unique int node: @jvav_node ref, int sym: @jvav_symbol ref);
+#keyset[fn, idx]
+jvav_parameters(int fn: @jvav_symbol ref, int idx: int ref, int param: @jvav_symbol ref);
+jvav_call_targets(unique int site: @jvav_node ref, int fn: @jvav_symbol ref);
+jvav_indirect_calls(unique int site: @jvav_node ref);
+#keyset[site, slot]
+jvav_arguments(
+  int site: @jvav_node ref, int slot: int ref, int step: int ref,
+  int arg: @jvav_node ref, int is_default: int ref
+);
+
+// Block numbers are local to the owning declaration, expression or initializer.
+#keyset[owner, idx]
+jvav_blocks(
+  unique int id: @jvav_block, int owner: @jvav_node ref,
+  int idx: int ref, int reachable: int ref
+);
+jvav_entries(unique int owner: @jvav_node ref, int entry_block: @jvav_block ref);
+#keyset[block, idx]
+jvav_operations(int block: @jvav_block ref, int idx: int ref, int node: @jvav_node ref);
+jvav_terminators(unique int block: @jvav_block ref, string kind: string ref, int node: @jvav_node ref);
+jvav_edges(int predecessor: @jvav_block ref, int successor: @jvav_block ref, string kind: string ref);

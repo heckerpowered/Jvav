@@ -1,0 +1,12 @@
+name: jvav
+display_name: Jvav
+version: 0.1.0
+column_kind: utf8
+build_modes:
+  - none
+  - manual
+file_types:
+  - name: jvav
+    display_name: Jvav sources
+    extensions:
+      - .jvav

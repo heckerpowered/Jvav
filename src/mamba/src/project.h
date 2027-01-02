@@ -12,6 +12,7 @@
 #include <vector>
 
 class build_progress;
+class sarif_report;
 
 namespace mamba {
     inline bool cpp_module_source(const std::filesystem::path& path) {
@@ -32,6 +33,14 @@ namespace mamba {
 
         boost::json::object to_json() const;
     };
+
+    namespace detail {
+        struct local_dependency { constant_string path; };
+        struct git_dependency { constant_string url, revision; };
+        struct named_dependency { constant_string name, revision; };
+        struct product_dependency { constant_string name; };
+        using build_dependency = std::variant<local_dependency, git_dependency, named_dependency, product_dependency>;
+    }
 
     struct project_description {
         std::string name;
@@ -64,31 +73,21 @@ namespace mamba {
             return native.name();
         }
 
-        // Bit positions are part of the std.build.build_context storage mapping.
-        std::uint16_t flags() const {
-            std::uint16_t result = release ? 1u << 7 : 0;
-            if (managed) {
-                if (*managed == managed_target::jvm) result |= 1u << 0;
-                if (*managed == managed_target::dotnet) result |= 1u << 1;
-                if (*managed == managed_target::wasm) result |= 1u << 12;
-                return result;
-            }
-            if (native.os == "windows") result |= 1u << 2;
-            if (native.os == "linux") result |= 1u << 3;
-            if (native.os == "darwin") result |= 1u << 4;
-            if (native.arch == "aarch64") result |= 1u << 5;
-            if (native.arch == "x86_64") result |= 1u << 6;
-            if (native.os == "android") result |= 1u << 8;
-            if (native.os == "ios") result |= 1u << 9;
-            if (native.os == "uefi") result |= 1u << 10;
-            if (native.os == "freestanding") result |= 1u << 11;
-            return result;
-        }
+        std::uint16_t flags() const;
+    };
+
+    // Inputs observed while decoding the library's length-prefixed product data.
+    struct build_inputs {
+        std::vector<std::string> files, environment;
+        bool always = false;
+        bool declared_inputs = false;
+
+        project_description decode(std::string_view bytes, const std::string& product, const std::filesystem::path& root, const language_pack& language);
     };
 
     // Analyze build.jvav separately from the program. An empty result means
     // diagnostics have already been printed against the build description.
-    std::optional<project_description> describe_project(const char* path, std::string_view source, const std::filesystem::path& root, const std::filesystem::path& workspace, build_context target, const language_pack& language, build_progress& progress);
+    std::optional<project_description> describe_project(const char* path, std::string_view source, const std::filesystem::path& root, const std::filesystem::path& workspace, build_context target, const language_pack& language, build_progress& progress, sarif_report* report);
 
     struct package_sources {
         std::string name;

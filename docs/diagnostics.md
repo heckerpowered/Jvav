@@ -4,12 +4,12 @@ Mamba includes English and Simplified Chinese diagnostics. The command-line comp
 
 ## Selecting a language
 
-Use `--locale` to select a built-in language or `--language-pack` to load a [custom translation](#creating-a-language-pack). Run these examples from a source checkout after [building the compiler](../CONTRIBUTING.md#build-from-source). In an extracted toolchain, replace `build/project` with `bin/mamba`.
+Use `--locale` to select a built-in language or `--language-pack` to load a [custom translation](#creating-a-language-pack). Run these examples from a source checkout after [building the compiler](../CONTRIBUTING.md#build-from-source). In an extracted toolchain, replace `build/mamba` with `bin/mamba`.
 
 ```sh
-build/project --locale zh-CN main.jvav
-build/project --locale en main.jvav
-build/project --language-pack translations/ja.mlang main.jvav
+build/mamba --locale zh-CN main.jvav
+build/mamba --locale en main.jvav
+build/mamba --language-pack translations/ja.mlang main.jvav
 build/lakers --locale zh-CN --help
 build/heli --locale en --help
 ```
@@ -30,13 +30,29 @@ bad.jvav:1:9: error: undeclared identifier 'missing'
 
 On terminals that support color, errors appear in red, warnings in yellow and markers in green. Redirecting standard error or setting `NO_COLOR` to a nonempty value selects plain text.
 
+## SARIF reports
+
+Use `--sarif` to check sources and write a [SARIF 2.1.0](https://json.schemastore.org/sarif-2.1.0.json) report. Run from the repository root to keep source paths relative to the checkout.
+
+```sh
+build/mamba --sarif main.jvav
+build/mamba --sarif --locale zh-CN main.jvav -o diagnostics.sarif
+build/mamba --sarif --project . -o project.sarif
+```
+
+The default destination and `-o -` both select standard output. Terminal diagnostics still go to standard error. In this mode `-o` selects the report file and Mamba skips executable generation. Choose a separate invocation for code generation, project descriptions or proof reports. The usual project configuration and dependency requirements apply.
+
+Each entry in `runs[0].results` contains a severity, a localized message and the source range. Named warnings keep their diagnostic code, such as `check-then-act`. Diagnostics without a specific code use `mamba-error`, `mamba-warning` or `mamba-note`. Additional source locations appear in `relatedLocations` on the same result. Lines and UTF-16 columns start at 1 and the end position is exclusive.
+
+Warnings alone leave the exit status at zero. Source errors produce a report and a nonzero exit status. A successful check with no diagnostics writes an empty results array. Command-line and input failures can stop the check before a report is written. Use a fresh output path in CI to avoid reading a previous run's report.
+
 ## Tracing a secret value
 
 When a `constant_time` check cannot establish that an index, shift count or loop condition is public, the error marks the use. The path starts with the source and ends at the use. Each arrow points to a value or operation that depends on the preceding value.
 
-For example, `secret parameter 'key' → offset → index → array index` means that `offset` depends on `key`, `index` depends on `offset`, and the array access uses `index`. The notes start at the declaration of `key` and follow the same direction. A borrowed local may have unknown secrecy even when the compiler cannot identify a secret input.
+For example, `secret parameter 'key' → offset → index → array index` means that `offset` depends on `key`, `index` depends on `offset`, and the array access uses `index`. The notes start at the declaration of `key` and follow the same direction. A local passed by reference may have unknown secrecy even when the compiler cannot identify a secret input.
 
-The command line shows a source excerpt for each step. The language server attaches the steps to the error as related locations. The checker reports one dependency path and considers all writes to each local, including writes in later loop iterations. A note at a borrow or call explains where the checker could no longer establish that a value was public.
+The command line shows a source excerpt for each step. The language server attaches the steps to the error as related locations. The checker reports one dependency path and considers all writes to each local, including writes in later loop iterations. A note at a reference binding or call explains where the checker could no longer establish that a value was public.
 
 ## Reading a template diagnostic
 
@@ -132,3 +148,13 @@ The header contains the four-byte signature `MLPK`, a one-byte version number (1
 Messages appear in key order. A message with N arguments has N + 1 segments. Each segment contains a two-byte little-endian text length, a one-byte argument index and that many bytes of UTF-8 text. Index 0 marks the final segment. Any other index identifies the argument to append immediately after the text. Empty text allows an argument at the start of a message or two adjacent arguments.
 
 The loader checks the fingerprint, record boundaries, argument indices and end of file. Each generated C++ message ID contains the index of the first segment and the argument count. The formatter looks up the segments by index and appends text and arguments in order. It treats names and operators from the source as data.
+
+## File check followed by an operation
+
+Mamba and the language server report `check-then-act` when a file operation depends on `std.io.filesystem.file.exists()` and both calls use the same unchanged path. For example, `if (file.exists(name)) file.read_text(name)` produces a warning at `read_text` with a note pointing to `exists`. An existence query describes a moment in time. Another process can change the file before the operation runs. Perform the operation directly and handle its result when possible.
+
+The first version recognizes direct branches, negation, Boolean comparisons, necessary short-circuit conditions, loops, returning guards and immutable local Boolean aliases. Path matching uses bound symbol identities, immutable local aliases or identical constant strings. Merely displaying an existence result, operating on another path or performing an operation after both branches merge does not trigger the rule. A user-defined class with methods named `exists` and `read_text` does not acquire these semantics.
+
+This is a warning about a potentially stale check. It does not prove that another process changes the file. The analysis deliberately skips mutable or borrowed path identities, computed path equivalence, filesystem aliases, interprocedural dependencies and predicates beyond its tracking limit. It does not infer operating-system-wide exclusion from an ordinary application lock. It uses the existing per-file control-flow diagnostic cache. `[shutup(check_then_act)]` suppresses the warning in its scope.
+
+The API model follows the filesystem check/use distinction documented by [CodeQL](https://codeql.github.com/codeql-query-help/cpp/cpp-toctou-race-condition/). The implementation uses Mamba's own syntax, bindings and control-flow graphs. It does not copy another analyzer's rule implementation. [GCC's analyzer documentation](https://gcc.gnu.org/onlinedocs/gcc/Static-Analyzer-Options.html) describes the precision and cost limits of general path exploration, and [Clang's inlining documentation](https://clang.llvm.org/docs/analyzer/developer-docs/IPA.html) describes bounded interprocedural analysis. This first version keeps the check intraprocedural and bounded for interactive use.

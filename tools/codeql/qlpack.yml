@@ -1,0 +1,4 @@
+name: jvav/jvav
+version: 0.1.0
+extractor: jvav
+dbscheme: jvav.dbscheme

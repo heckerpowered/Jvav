@@ -1,5 +1,7 @@
 #include <diagnostic_printer.h>
+#include <code_analysis/warnings.h>
 #include <messages.h>
+#include "sarif.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -94,13 +96,15 @@ static void print_source_message(const char* path, std::string_view source, cons
     print_line(number, source.substr(start, end - start), offset, span.length, color);
 }
 
-void print_diagnostic(const char* path, std::string_view source, const mamba::compilation_unit_result& file, mamba::diagnostic_view diagnostic) {
+void print_diagnostic(const char* path, std::string_view source, const mamba::compilation_unit_result& file, mamba::diagnostic_view diagnostic, sarif_report* report, std::string_view code) {
+    if (report) report->add(path, source, file, diagnostic, code);
     const bool error = diagnostic.severity == mamba::diagnostic_severity::error;
-    print_source_message(path, source, file, diagnostic.span, diagnostic.description,
-                         file.syntax.language(error ? mamba::msg::error : mamba::msg::warning), error ? "\033[91m" : "\033[93m");
+    const bool info = diagnostic.severity == mamba::diagnostic_severity::information;
+    const auto label = error ? mamba::msg::error : info ? mamba::msg::information : mamba::msg::warning;
+    print_source_message(path, source, file, diagnostic.span, diagnostic.description, file.syntax.language(label), error ? "\033[91m" : info ? "\033[96m" : "\033[93m");
 }
 
-bool print_conditions(const char* path, std::string_view source, const mamba::conditional_source& selected, const mamba::language_pack& language) {
+bool print_conditions(const char* path, std::string_view source, const mamba::conditional_source& selected, const mamba::language_pack& language, sarif_report* report) {
     if (selected.issues.empty()) return true;
     mamba::compilation_unit_result file;
     file.syntax.language = language;
@@ -113,17 +117,19 @@ bool print_conditions(const char* path, std::string_view source, const mamba::co
     bool success = true;
     for (const auto& issue : selected.issues) {
         const auto severity = issue.warning ? mamba::diagnostic_severity::warning : mamba::diagnostic_severity::error;
-        print_diagnostic(path, source, file, {{issue.offset, issue.length}, issue.message, severity});
+        print_diagnostic(path, source, file, {{issue.offset, issue.length}, issue.message, severity}, report, "conditional-directive");
         if (!issue.warning) success = false;
     }
     return success;
 }
 
 static void print_notes(const char* path, std::string_view source, const mamba::compilation_unit_result& file,
-                        const mamba::binding_diagnostic* binding) {
+                        const mamba::binding_diagnostic* binding, sarif_report* report = nullptr) {
     if (!binding) return;
-    for (const auto& note : binding->notes)
+    for (const auto& note : binding->notes) {
+        if (report) report->note(path, source, file, note.span, note.message);
         print_source_message(path, source, file, note.span, note.message, file.syntax.language(mamba::msg::note), "\033[96m");
+    }
 }
 
 bool print_diagnostics(const char* path, std::string_view source, const mamba::compilation_unit_result& file) {
@@ -137,23 +143,27 @@ bool print_diagnostics(const char* path, std::string_view source, const mamba::c
 }
 
 bool print_diagnostics(const mamba::compilation_context& compilation, std::size_t index,
-                       std::span<const std::string_view> sources, const std::function<const char*(std::size_t)>& path) {
+                       std::span<const std::string_view> sources, const std::function<const char*(std::size_t)>& path, sarif_report* report) {
     bool success = true;
     const auto& file = compilation.files[index];
     for (const auto& [diagnostic, binding] : mamba::detailed_diagnostics_for(file)) {
         if (diagnostic.severity == mamba::diagnostic_severity::error) success = false;
+        std::string_view code;
+        if (report && diagnostic.severity == mamba::diagnostic_severity::warning)
+            code = binding ? mamba::warning_code(*binding) : "reserved-identifier";
         if (!binding || !binding->has_context()) {
-            print_diagnostic(path(index), sources[index], file, diagnostic);
-            print_notes(path(index), sources[index], file, binding);
+            print_diagnostic(path(index), sources[index], file, diagnostic, report, code);
+            print_notes(path(index), sources[index], file, binding, report);
             continue;
         }
         const auto detail = mamba::explain_template(compilation, index, *binding,
             [&](std::size_t i) { return sources[i]; });
         const auto site = detail.primary ? detail.primary->file_index : index;
         const auto span = detail.primary ? detail.primary->span : diagnostic.span;
-        print_diagnostic(path(site), sources[site], compilation.files[site], { span, detail.message, diagnostic.severity });
-        print_notes(path(index), sources[index], file, binding);
+        print_diagnostic(path(site), sources[site], compilation.files[site], { span, detail.message, diagnostic.severity }, report, code);
+        print_notes(path(index), sources[index], file, binding, report);
         for (const auto& note : detail.related) {
+            if (report) report->note(path(note.file_index), sources[note.file_index], compilation.files[note.file_index], note.span, note.message);
             const auto& starts = compilation.files[note.file_index].syntax.lexical.line_starts;
             const auto next = std::upper_bound(starts.begin(), starts.end(), note.span.offset);
             perrln("  ", os_c_str(path(note.file_index)), ":", next - starts.begin(), ":", note.span.offset - *(next - 1) + 1,

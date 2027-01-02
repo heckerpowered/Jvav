@@ -53,24 +53,24 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
 cmake --build build --parallel
 ```
 
-With Ninja, the compiler and language server are `build/project` and `build/lsp`. The native project and package managers are `build/lakers` and `build/heli`. On Windows, all four executables have the `.exe` suffix. See [KDJ](docs/kdj.md) for individual targets and installation. The compiler embeds [native support written in Jvav](docs/llvm.md#freestanding-programs).
+With Ninja, the compiler and language server are `build/mamba` and `build/lsp`. The native project and package managers are `build/lakers` and `build/heli`. On Windows, all four executables have the `.exe` suffix. See [KDJ](docs/kdj.md) for individual targets and installation. The compiler embeds [native support written in Jvav](docs/llvm.md#freestanding-programs).
 
 ### Work on the compiler
 
 Save the [README example](README.md#compile-a-jvav-file) as `MathLib.jvav` in the repository root. Use the local compiler to check the file.
 
 ```sh
-build/project MathLib.jvav
+build/mamba MathLib.jvav
 ```
 
-To debug the compiler in VS Code, install [CMake Tools](https://marketplace.visualstudio.com/items?itemName=ms-vscode.cmake-tools) and [CodeLLDB](https://marketplace.visualstudio.com/items?itemName=vadimcn.vscode-lldb). Select `project` as the CMake launch target, set `args` to `["MathLib.jvav"]` in [launch.json](.vscode/launch.json), build the target and press F5.
+To debug the compiler in VS Code, install [CMake Tools](https://marketplace.visualstudio.com/items?itemName=ms-vscode.cmake-tools) and [CodeLLDB](https://marketplace.visualstudio.com/items?itemName=vadimcn.vscode-lldb). Select `mamba` as the CMake launch target, set `args` to `["MathLib.jvav"]` in [launch.json](.vscode/launch.json), build the target and press F5.
 
 ### Check a change
 
 Choose checks that exercise the behavior you changed. The [LLVM guide](docs/llvm.md#external-functions) includes a native compile-and-link example. For the JVM and .NET backends, install a JDK and the .NET 8 SDK and run the [host toolchain checks](docs/managed.md#verification-with-the-host-toolchains).
 
 ```sh
-python3 src/mamba/tests/managed/verify.py build/project
+python3 src/mamba/tests/managed/verify.py build/mamba
 ```
 
 For editor changes, follow the [VSIX packaging instructions](src/vscode/README.md#build-the-extension). You can build a server-only package for editor work. To test running and debugging, include the compiler with its LLVM backend. For website changes, use the [local preview](docs/website/README.md#local-preview).
