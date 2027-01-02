@@ -298,7 +298,7 @@
               </li>
               <li data-keywords="">
                 <a href="../mapped/index.html">Mapping a file and reading its first byte →</a>
-                <code>std.io.file</code>
+                <code>std.io.filesystem</code>
                 <code class="api-names">file.open · mapped_file · file_loading · bytes · file_error</code>
               </li>
               <li data-keywords="压缩 解压 zlib gzip">
@@ -318,7 +318,7 @@
               </li>
               <li data-keywords="">
                 <a href="../transfer/index.html">Transferring an exact byte count →</a>
-                <code>std.io · std.io.file · std.network.tcp</code>
+                <code>std.io · std.io.filesystem · std.network.tcp</code>
                 <code class="api-names">transmit_exactly · close · file.create</code>
               </li>
             </ul>
@@ -441,10 +441,10 @@
                 <code>std.math.bit</code>
                 <code class="api-names">popcount · rotate_left · rotate_right · count_leading_zeros · is_power_of_two</code>
               </li>
-              <li data-keywords="">
+              <li data-keywords="random_source next_int64 next_bool next_uint32 next_uint64 next_float fill uniform bernoulli exponential poisson binomial gamma random_seed choice weighted_choice sample shuffle 随机数 抽样 概率分布">
                 <a href="../random/index.html">Reproducing a random sample →</a>
-                <code>std.math.random</code>
-                <code class="api-names">random_engine · next_int · below · next_double · normal</code>
+                <code>std.math.random · std.math.random.system</code>
+                <code class="api-names">random_engine · pcg32 · xoshiro256ss · next_int · below · next_double · normal · make_random_engine · system_random</code>
               </li>
               <li data-keywords="">
                 <a href="../complex/index.html">Magnitude and phase of complex numbers →</a>
@@ -487,7 +487,7 @@
             <h2>Memory</h2>
             <ul>
               <li data-keywords="">
-                <a href="../span/index.html">Borrowing a span →</a>
+                <a href="../span/index.html">Views of contiguous storage →</a>
                 <code>std.memory</code>
                 <code class="api-names">span · subspan</code>
               </li>

@@ -189,10 +189,16 @@
 true</samp></div>
         </div>
         <p>上界 7 不在结果里。把第一次调用重复一次再比较时，两台引擎就处在不同的位置，即使偶尔仍掷出相同点数。</p>
+        <h2>共用一台引擎</h2>
+        <p>用 <code>random_engine(42)</code> 创建 SplitMix64 引擎，也可以选 <code>pcg32(42)</code> 或 <code>xoshiro256ss(42)</code>。重放时要保持引擎类型、种子、PCG 流编号和调用顺序一致。复制带种子的引擎可以保存当前进度，副本会独立推进。</p>
+        <p>导入 <code>std.algorithm</code> 后，可以把同一个变量传给 <code>shuffle(cards, rng)</code>、<code>choice(cards, rng)</code> 和 <code>sample(cards, 3, rng)</code>。抽样结果保留所选位置的原始顺序。用 <code>weighted_choice(cards, weights, rng)</code> 按权重抽牌时，每张牌对应一个有限非负权重，且至少一项须为正。</p>
+        <p>在宿主环境中再导入 <a href="../../reference/index.html?module=std.math.random.system"><code>std.math.random.system</code></a>，就能用 <code>make_random_engine()</code> 自动为 SplitMix64 取一次种子。需要记录种子时用 <code>random_seed()</code>，每次都向系统取随机数时用 <code>system_random()</code>。系统取随机数失败会抛出 <code>random_error.unavailable</code>。</p>
         <h2>接口速查</h2>
         <dl class="terms">
           <div><dt><code>below</code></dt><dd>传入正上界 <code>n</code>，返回 <code>[0, n)</code> 中的整数。零上界会终止执行。</dd></div>
-          <div><dt><code>next_double</code></dt><dd>产生 <code>[0, 1)</code> 中的模拟样本。记录种子和调用顺序才能重放。</dd></div>
+          <div><dt><code>next_double</code></dt><dd>默认在 <code>[0, 1)</code> 内取样。也可传入两个递增的有限端点，结果不含上界。</dd></div>
+          <div><dt><code>bernoulli(rng, 0.25)</code></dt><dd>以 25% 的概率返回真。需要等概率时用 <code>rng.next_bool()</code>。</dd></div>
+          <div><dt>宿主环境中的分布</dt><dd>用 <code>normal</code>、<code>exponential</code> 或 <code>gamma</code> 抽取实数，用 <code>binomial</code> 或 <code>poisson</code> 抽取次数。第一个参数都传引擎。</dd></div>
         </dl>
         <p class="edition">查阅声明 &nbsp; <a href="../../reference/index.html?module=std.math.random"><code>std.math.random</code></a></p>
       <nav class="lesson-pager" aria-label="章节导航">

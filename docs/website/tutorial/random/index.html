@@ -189,10 +189,16 @@
 true</samp></div>
         </div>
         <p>The upper bound 7 is excluded. Draw twice from the first engine and the two states diverge, even if a pair of rolls happens to match.</p>
+        <h2>Sharing one engine</h2>
+        <p>Use <code>random_engine(42)</code> for SplitMix64, <code>pcg32(42)</code> for PCG32 or <code>xoshiro256ss(42)</code> for xoshiro256**. To replay a run, use the same engine type, seed, PCG stream and call order. Copying a seeded engine gives you an independent snapshot.</p>
+        <p>Import <code>std.algorithm</code> to use the same variable in <code>shuffle(cards, rng)</code>, <code>choice(cards, rng)</code> and <code>sample(cards, 3, rng)</code>. The sample preserves the order of the chosen positions. For a weighted draw, use <code>weighted_choice(cards, weights, rng)</code> with one finite nonnegative weight per card and at least one positive weight.</p>
+        <p>On hosted systems, also import <a href="../../reference/index.html?module=std.math.random.system"><code>std.math.random.system</code></a>. Use <code>make_random_engine()</code> to seed SplitMix64 once, <code>random_seed()</code> to save the seed yourself or <code>system_random()</code> to draw from the system each time. System failures throw <code>random_error.unavailable</code>.</p>
         <h2>API quick reference</h2>
         <dl class="terms">
           <div><dt><code>below</code></dt><dd>Pass a positive bound <code>n</code> for an integer in <code>[0, n)</code>. A zero bound stops execution.</dd></div>
-          <div><dt><code>next_double</code></dt><dd>Draws a simulation sample in <code>[0, 1)</code>. Record the seed and the order of calls to replay a run.</dd></div>
+          <div><dt><code>next_double</code></dt><dd>Draws in <code>[0, 1)</code> or between two finite, increasing bounds. The upper bound is excluded.</dd></div>
+          <div><dt><code>bernoulli(rng, 0.25)</code></dt><dd>Returns true with probability 25%. Use <code>rng.next_bool()</code> for an even chance.</dd></div>
+          <div><dt>Hosted distributions</dt><dd>Use <code>normal</code>, <code>exponential</code> or <code>gamma</code> for real values. Use <code>binomial</code> or <code>poisson</code> for counts. Pass the engine first.</dd></div>
         </dl>
         <p class="edition">Browse declarations &nbsp; <a href="../../reference/index.html?module=std.math.random"><code>std.math.random</code></a></p>
       <nav class="lesson-pager" aria-label="Lesson navigation">

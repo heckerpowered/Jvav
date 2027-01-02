@@ -190,7 +190,7 @@
           <div class="result"><span>预期输出</span><samp>-3 42 false</samp></div>
         </div>
         <h2>失败后哪些值变了</h2>
-        <p><code>memory_buffer(32)</code> 创建一个容量为 32 字节的内存缓冲区。写入位置和读取位置相互独立，所以 <code>println</code> 写完一行后，就能从头读取。</p>
+        <p><code>memory_buffer(32)</code> 创建一个初始容量为 32 字节、可自动扩容的内存缓冲区。写入位置和读取位置相互独立，所以 <code>println</code> 写完一行后，就能从头读取。</p>
         <dl class="terms">
           <div><dt><code>id</code></dt><dd>从 7 变成 42。第一个字段转换成功。</dd></div>
           <div><dt><code>enabled</code></dt><dd>保持 <code>false</code>。<code>oops</code> 无法转换为布尔值。</dd></div>

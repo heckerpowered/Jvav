@@ -192,7 +192,7 @@ red//blue/</samp></div>
         <p>如果字段两端的空格也没有意义，可以在遍历时对每一项调用 <code>trim</code>。如果引号内允许出现逗号，就需要理解引号规则的解析器，<code>split</code> 会把引号里的逗号也当成分隔符。</p>
         <h2>接口速查</h2>
         <dl class="terms">
-          <div><dt><a href="../../reference/index.html?symbol=std.text.trim"><code>trim</code></a></dt><dd>返回去掉两端 ASCII 空白的字符串。<code>trim_view</code> 借用原来的存储，使用时要保证原文仍然有效。</dd></div>
+          <div><dt><a href="../../reference/index.html?symbol=std.text.trim"><code>trim</code></a></dt><dd>返回去掉两端 ASCII 空白的字符串。<code>trim_view</code> 与原文共享存储，使用时要保证原文仍然有效。</dd></div>
           <div><dt><a href="../../reference/index.html?symbol=std.text.split"><code>split</code></a></dt><dd>从左到右匹配互不重叠的分隔符。空分隔符会抛出 <code>text_error.empty_separator</code>。</dd></div>
           <div><dt><a href="../../reference/index.html?symbol=std.text.join"><code>join</code></a></dt><dd>只在相邻两项之间插入分隔符。空字段也算一项。</dd></div>
         </dl>

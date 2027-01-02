@@ -68,6 +68,10 @@ def inline(source):
                     number = arg.split(':')[-1]
                     parts.append(f'<a href="?chapter={number}">{number}</a>')
                 elif cmd == 'hyperref':
+                    module = re.fullmatch(r'libns:(std\.[\w.]+)', target)
+                    if module:
+                        parts.append(f'<a href="?module={module[1]}">{arg}</a>')
+                        continue
                     ref = re.fullmatch(r'par:([a-z.]+):(\d+)', target)
                     if not ref:
                         raise ValueError(target)

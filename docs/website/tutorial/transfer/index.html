@@ -175,7 +175,7 @@
         <div class="sample">
           <div class="code-toolbar"><span>Example functions</span><button class="copy-button" type="button" hidden data-copy="src-transfer-1" aria-label="Copy code"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">Copy</span></button></div>
           <pre tabindex="0" aria-label="Example functions"><code id="src-transfer-1"><span class="kw">import</span> std.io
-<span class="kw">import</span> std.io.file
+<span class="kw">import</span> std.io.filesystem
 <span class="kw">import</span> std.network.tcp
 
 <span class="kw">fun</span> <span class="fn">save_message</span>(client: tcp_socket, path: string_view, length: uint64): <span class="type">int</span> {
@@ -192,7 +192,7 @@
         <dl class="terms">
           <div><dt><a href="../../reference/index.html?symbol=std.io.transmit_exactly"><code>transmit_exactly</code></a></dt><dd>Length is in bytes. A single record can end well before the peer closes the connection.</dd></div>
         </dl>
-        <p class="edition">Browse declarations &nbsp; <a href="../../reference/index.html?module=std.io"><code>std.io</code></a> · <a href="../../reference/index.html?module=std.io.file"><code>std.io.file</code></a> · <a href="../../reference/index.html?module=std.network.tcp"><code>std.network.tcp</code></a></p>
+        <p class="edition">Browse declarations &nbsp; <a href="../../reference/index.html?module=std.io"><code>std.io</code></a> · <a href="../../reference/index.html?module=std.io.filesystem"><code>std.io.filesystem</code></a> · <a href="../../reference/index.html?module=std.network.tcp"><code>std.network.tcp</code></a></p>
       <nav class="lesson-pager" aria-label="Lesson navigation">
           <a rel="prev" href="../zip/index.html">
             <span><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>Previous</span>

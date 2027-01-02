@@ -187,7 +187,7 @@
         <p>如果 <code>position</code> 为 1、<code>offset</code> 为 3，第一段已经写完，第二段也已经写了三个字节。重试时从第二段第四个字节开始。</p>
         <h2>接口速查</h2>
         <dl class="terms">
-          <div><dt><a href="../../reference/index.html?symbol=std.io.io_scatter"><code>io_scatter</code></a></dt><dd>描述符借用原始字节，调用返回前保持两段存储有效。</dd></div>
+          <div><dt><a href="../../reference/index.html?symbol=std.io.io_scatter"><code>io_scatter</code></a></dt><dd>描述符直接指向原始字节，调用返回前保持两段存储有效。</dd></div>
           <div><dt><a href="../../reference/index.html?symbol=std.io.scatter_write_all"><code>scatter_write_all</code></a></dt><dd>全部写完时 <code>position</code> 等于段数，<code>offset</code> 为零。出错时检查 <code>error</code> 和已完成位置。</dd></div>
         </dl>
         <p class="edition">查阅声明 &nbsp; <a href="../../reference/index.html?module=std.io"><code>std.io</code></a> · <a href="../../reference/index.html?module=std.system"><code>std.system</code></a> · <a href="../../reference/index.html?module=std.memory"><code>std.memory</code></a></p>

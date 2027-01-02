@@ -190,7 +190,7 @@
           <div class="result"><span>Expected output</span><samp>-3 42 false</samp></div>
         </div>
         <h2>What changes on failure?</h2>
-        <p>The call <code>memory_buffer(32)</code> creates a buffer with room for 32 bytes. Its read position is independent of the append position, so you can read from the beginning immediately after writing a line.</p>
+        <p>The call <code>memory_buffer(32)</code> creates a growable buffer with an initial capacity of 32 bytes. Its read position is independent of the append position, so you can read from the beginning immediately after writing a line.</p>
         <dl class="terms">
           <div><dt><code>id</code></dt><dd>Changes from 7 to 42 when the first conversion succeeds.</dd></div>
           <div><dt><code>enabled</code></dt><dd>Stays <code>false</code> because <code>oops</code> is not a valid Boolean.</dd></div>

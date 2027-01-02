@@ -4,10 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#ffffff">
-  <title>Structs and borrowing — Programming in Jvav</title>
-  <meta name="description" content="A struct groups related fields into one value. A function can take a copy or borrow the caller’s value. The parameter type tells you which it does.">
-  <meta property="og:title" content="Structs and borrowing — Programming in Jvav">
-  <meta property="og:description" content="A struct groups related fields into one value. A function can take a copy or borrow the caller’s value. The parameter type tells you which it does.">
+  <title>Structs and parameter passing — Programming in Jvav</title>
+  <meta name="description" content="A struct groups related fields into one value. A function can work on a copy or access the caller’s value directly. The parameter type tells you which it does.">
+  <meta property="og:title" content="Structs and parameter passing — Programming in Jvav">
+  <meta property="og:description" content="A struct groups related fields into one value. A function can work on a copy or access the caller’s value directly. The parameter type tells you which it does.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://jvav.heckerpowered.net/tutorial/access/">
   <link rel="canonical" href="https://jvav.heckerpowered.net/tutorial/access/">
@@ -62,7 +62,7 @@
         <a data-lesson="contracts" href="../contracts/index.html">Preconditions and postconditions</a>
         <a data-lesson="optional" href="../optional/index.html">Optional values and defaults</a>
         <strong>Data and objects</strong>
-        <a data-lesson="access" href="../access/index.html" aria-current="page">Structs and borrowing</a>
+        <a data-lesson="access" href="../access/index.html" aria-current="page">Structs and parameter passing</a>
         <a data-lesson="constructors" href="../constructors/index.html">Primary constructors</a>
         <a data-lesson="patterns" href="../patterns/index.html">Destructuring records</a>
         <a data-lesson="methods" href="../methods/index.html">Receiver access in methods</a>
@@ -85,7 +85,7 @@
         <strong>Views and properties</strong>
         <a data-lesson="properties" href="../properties/index.html">Extension properties</a>
         <a data-lesson="views" href="../views/index.html">Strings and views</a>
-        <a data-lesson="span" href="../span/index.html">Borrowing a span</a>
+        <a data-lesson="span" href="../span/index.html">Views of contiguous storage</a>
         <strong>Async functions</strong>
         <a data-lesson="async" href="../async/index.html">Async functions and await</a>
         <strong>Projects and targets</strong>
@@ -108,9 +108,9 @@
     <article id="access">
       <header>
         <div class="course">Programming in Jvav <span aria-hidden="true">/</span> Data and objects</div>
-        <h1>Structs and borrowing</h1>
+        <h1>Structs and parameter passing</h1>
       </header>
-        <p>A <code>struct</code> groups related fields into one value. A function can take a copy or borrow the caller’s value. The parameter type tells you which it does.</p>
+        <p>A <code>struct</code> groups related fields into one value. A function can work on a copy or access the caller’s value directly. The parameter type tells you which it does.</p>
         <div class="sample">
           <div class="code-toolbar"><span>src/main.jvav</span><button class="copy-button" type="button" hidden data-copy="src-access" aria-label="Copy code"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">Copy</span></button></div>
           <pre tabindex="0" aria-label="src/main.jvav"><code id="src-access"><span class="kw">import</span> std.io
@@ -139,10 +139,10 @@
         <h2>Choosing a parameter type</h2>
         <dl class="terms">
           <div><dt><code>c: counter</code></dt><dd>Copy the fields into a separate counter.</dd></div>
-          <div><dt><code>c: view counter</code></dt><dd>Borrow the counter for reading, as <code>read</code> does here.</dd></div>
-          <div><dt><code>c: mut counter</code></dt><dd>Borrow writable storage. Changes to <code>c.value</code> in <code>add</code> reach the caller.</dd></div>
+          <div><dt><code>c: view counter</code></dt><dd>Read the original counter without copying it, as <code>read</code> does here.</dd></div>
+          <div><dt><code>c: mut counter</code></dt><dd>Modify the original counter. Changes to <code>c.value</code> in <code>add</code> reach the caller.</dd></div>
         </dl>
-        <p>Both borrows end when the call returns. Try changing <code>add(current, 2)</code> to <code>add(snapshot, 2)</code>. The field is declared with <code>var</code>, but the read-only <code>snapshot</code> cannot satisfy the <code>mut counter</code> parameter.</p>
+        <p>Both parameters refer to the original counter only for the duration of the call. Try changing <code>add(current, 2)</code> to <code>add(snapshot, 2)</code>. The field is declared with <code>var</code>, but the read-only <code>snapshot</code> cannot satisfy the <code>mut counter</code> parameter.</p>
         <p>The <code>view</code> qualifier governs access through a particular parameter. To rule out other effects such as logging, see <a href="../effects/index.html">pure functions</a>.</p>
         <a class="source" href="../../documents/J0001R1.pdf">Read the draft  [expr.struct] →</a>
       <nav class="lesson-pager" aria-label="Lesson navigation">

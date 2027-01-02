@@ -62,7 +62,7 @@
         <a data-lesson="contracts" href="../contracts/index.html">前置条件与后置条件</a>
         <a data-lesson="optional" href="../optional/index.html">可选值与默认值</a>
         <strong>数据与对象</strong>
-        <a data-lesson="access" href="../access/index.html">结构体与借用</a>
+        <a data-lesson="access" href="../access/index.html">结构体与参数传递</a>
         <a data-lesson="constructors" href="../constructors/index.html">主构造函数</a>
         <a data-lesson="patterns" href="../patterns/index.html">解构与嵌套模式</a>
         <a data-lesson="methods" href="../methods/index.html">成员函数的访问权限</a>
@@ -130,7 +130,8 @@
           <div class="result"><span>预期输出</span><samp>10 -1</samp></div>
         </div>
         <h2>匹配一个值</h2>
-        <p><code>state.busy</code> 是枚举 <code>state</code> 的一个值。<code>match</code> 对括号中的表达式求值一次，然后按书写顺序检查各个分支。箭头左边写模式，右边写匹配成功时的结果。整个 <code>match</code> 表达式的值就是 <code>delay</code> 的返回值。</p>
+        <p><code>state.busy</code> 是枚举 <code>state</code> 的一个值。通过 <code>state.busy.name</code> 可以直接得到枚举项的名字 <code>"busy"</code>。</p>
+        <p><code>match</code> 对括号中的表达式求值一次，然后按书写顺序检查各个分支。箭头左边写模式，右边写匹配成功时的结果。整个 <code>match</code> 表达式的值就是 <code>delay</code> 的返回值。</p>
         <h2>给分支加条件</h2>
         <p>两次调用传入的状态都是 <code>busy</code>。第一次调用中，<code>if retry</code> 成立，函数返回 10。第二次条件为假，匹配继续进行。最后一条分支把 <code>busy</code> 和 <code>stopped</code> 列在一起，两者都返回 −1。</p>
         <p>如果从最后一条分支删掉 <code>state.busy</code>，就没有分支处理 <code>delay(state.busy, false)</code>。编译器会指出匹配不完整。</p>

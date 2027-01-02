@@ -62,7 +62,7 @@
         <a data-lesson="contracts" href="../contracts/index.html">Preconditions and postconditions</a>
         <a data-lesson="optional" href="../optional/index.html">Optional values and defaults</a>
         <strong>Data and objects</strong>
-        <a data-lesson="access" href="../access/index.html">Structs and borrowing</a>
+        <a data-lesson="access" href="../access/index.html">Structs and parameter passing</a>
         <a data-lesson="constructors" href="../constructors/index.html">Primary constructors</a>
         <a data-lesson="patterns" href="../patterns/index.html">Destructuring records</a>
         <a data-lesson="methods" href="../methods/index.html">Receiver access in methods</a>
@@ -85,7 +85,7 @@
         <strong>Views and properties</strong>
         <a data-lesson="properties" href="../properties/index.html">Extension properties</a>
         <a data-lesson="views" href="../views/index.html">Strings and views</a>
-        <a data-lesson="span" href="../span/index.html">Borrowing a span</a>
+        <a data-lesson="span" href="../span/index.html">Views of contiguous storage</a>
         <strong>Async functions</strong>
         <a data-lesson="async" href="../async/index.html">Async functions and await</a>
         <strong>Projects and targets</strong>
@@ -130,7 +130,8 @@
           <div class="result"><span>Expected output</span><samp>10 -1</samp></div>
         </div>
         <h2>Matching a value</h2>
-        <p>The name <code>state.busy</code> refers to one value of the enum <code>state</code>. A <code>match</code> expression evaluates its subject once and tries the arms in order. Each arm puts a pattern to the left of the arrow and a result to the right. The selected result becomes the return value of <code>delay</code>.</p>
+        <p>The name <code>state.busy</code> refers to one value of the enum <code>state</code>. To print its identifier, use <code>state.busy.name</code>, which returns <code>"busy"</code>.</p>
+        <p>A <code>match</code> expression evaluates its subject once and tries the arms in order. Each arm puts a pattern to the left of the arrow and a result to the right. The selected result becomes the return value of <code>delay</code>.</p>
         <h2>Adding a guard</h2>
         <p>Both calls pass <code>busy</code>. In the first, the guard <code>if retry</code> succeeds and the result is 10. In the second, the guard fails and matching continues. The last arm lists both <code>busy</code> and <code>stopped</code>, giving either one the result −1.</p>
         <p>Remove <code>state.busy</code> from the last arm and no arm covers <code>delay(state.busy, false)</code>. The compiler reports the incomplete match.</p>

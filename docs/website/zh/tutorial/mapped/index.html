@@ -196,6 +196,21 @@
         </div>
         <h2>文件缺失和文件为空</h2>
         <p>一个只包含 ASCII 字符 A 的文件会输出 65。空文件返回 0，没有输出。找不到文件时返回 2，其他文件错误返回 3。</p>
+        <h2>写入和追加</h2>
+        <p>用 <code>file.open_write(name)</code> 打开共享可写映射，直接修改 <code>bytes</code>。系统会安排回写。需要等待同步完成并处理错误时，调用 <code>flush()</code>。</p>
+        <p>映射本身没有游标。导入 <code>std.io.buffer</code>，用 <code>memory_buffer(mapped.bytes)</code> 包装映射，再调用缓冲区的 <code>seek(1)</code> 创建独立视图。下面的例子先写正文，再回填首字节，最后从正文原来的位置继续写入。使用这些视图期间请保持映射有效。</p>
+        <pre><code><span class="kw">val</span> mapped = file.<span class="fn">create</span>(<span class="str">"record.bin"</span>, <span class="num">6</span>)
+<span class="kw">val</span> header = <span class="fn">memory_buffer</span>(mapped.bytes)
+<span class="kw">val</span> body = header.<span class="fn">seek</span>(<span class="num">1</span>)
+body.<span class="fn">append</span>(<span class="str">"abc"</span>)
+header.<span class="fn">print</span>(<span class="num">5</span>)
+body.<span class="fn">println</span>(<span class="str">"d"</span>)</code></pre>
+        <p>要从文件末尾追加，<code>file.append(name, 6)</code> 会把文件扩展 6 字节。映射的 <code>bytes</code> 只覆盖这 6 字节。直接写入后，调用 <code>advance</code> 告诉流接下来从哪里写。长度未知时，使用 <code>file.append(name)</code> 按实际写入量追加。</p>
+        <pre><code><span class="kw">val</span> tail = file.<span class="fn">append</span>(<span class="str">"data.bin"</span>, <span class="num">6</span>)
+<span class="kw">val</span> out = <span class="fn">memory_buffer</span>(tail.bytes)
+tail.bytes[<span class="num">0</span>] = <span class="num">1</span>
+out.<span class="fn">advance</span>(<span class="num">1</span>)
+out.<span class="fn">append</span>(<span class="str">"id="</span>).<span class="fn">println</span>(<span class="num">7</span>)</code></pre>
         <h2>接口速查</h2>
         <dl class="terms">
           <div><dt><a href="../../reference/index.html?symbol=std.io.file.mapped_file"><code>mapped_file</code></a></dt><dd>使用 <code>bytes</code> 时保留映射对象。映射期间保持文件大小稳定。</dd></div>

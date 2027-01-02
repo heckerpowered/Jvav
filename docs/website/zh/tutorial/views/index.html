@@ -62,7 +62,7 @@
         <a data-lesson="contracts" href="../contracts/index.html">前置条件与后置条件</a>
         <a data-lesson="optional" href="../optional/index.html">可选值与默认值</a>
         <strong>数据与对象</strong>
-        <a data-lesson="access" href="../access/index.html">结构体与借用</a>
+        <a data-lesson="access" href="../access/index.html">结构体与参数传递</a>
         <a data-lesson="constructors" href="../constructors/index.html">主构造函数</a>
         <a data-lesson="patterns" href="../patterns/index.html">解构与嵌套模式</a>
         <a data-lesson="methods" href="../methods/index.html">成员函数的访问权限</a>
@@ -136,7 +136,7 @@
         </dl>
         <p>把起点改成 7 就会得到 <code>.jvav</code>。5 和 6 都落在「猫」的编码中间，不能作为切片边界。使用外部传入的下标时，先检查起点不大于终点，再用 <code>is_boundary</code> 检查两端。</p>
         <h2>视图能保留多久</h2>
-        <p><code>noalloc</code> 约束函数内的动态分配。<code>tail</code> 返回的切片仍然借用原文。这里的字面量在程序运行期间一直有效。换成动态创建的字符串后，使用视图时必须保证原文仍有效且未被修改。需要单独保存文件名时，趁原文仍有效，构造 <code>string(name)</code>。</p>
+        <p><code>noalloc</code> 约束函数内的动态分配。<code>tail</code> 返回的切片仍指向原文。这里的字面量在程序运行期间一直有效。换成动态创建的字符串后，使用视图时必须保证原文仍有效且未被修改。需要单独保存文件名时，趁原文仍有效，构造 <code>string(name)</code>。</p>
         <a class="source" href="https://github.com/heckerpowered/Jvav/blob/5e115811b6fc38b792de8014d5ffb325eeceaa74/src/stdlib/README.md#strings-and-views">查阅标准库 →</a>
       <nav class="lesson-pager" aria-label="章节导航">
           <a rel="prev" href="../properties/index.html">

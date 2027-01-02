@@ -62,7 +62,7 @@
         <a data-lesson="contracts" href="../contracts/index.html">前置条件与后置条件</a>
         <a data-lesson="optional" href="../optional/index.html">可选值与默认值</a>
         <strong>数据与对象</strong>
-        <a data-lesson="access" href="../access/index.html">结构体与借用</a>
+        <a data-lesson="access" href="../access/index.html">结构体与参数传递</a>
         <a data-lesson="constructors" href="../constructors/index.html">主构造函数</a>
         <a data-lesson="patterns" href="../patterns/index.html">解构与嵌套模式</a>
         <a data-lesson="methods" href="../methods/index.html">成员函数的访问权限</a>
@@ -140,7 +140,7 @@
         <p><code>~ticket()</code> 是 <code>ticket</code> 的析构函数。每次执行时，它把原来的数字乘以 10，再加上票号。读输出时，从左到右就是释放次序。</p>
         <h2>为什么只有两位</h2>
         <p><code>move first</code> 将第一张票转交给 <code>held</code>。离开 <code>visit</code> 时，先析构最后创建的 <code>last</code>，记下 2。再析构 <code>held</code>，记下 1。<code>first</code> 已经移出，不会再为第一张票执行一次析构。</p>
-        <p>把 <code>last</code> 的声明挪到 <code>move</code> 前面。此时最后接手一张票的是 <code>held</code>，所以输出变成 <code>12</code>。若函数只需要查看票号，可以用<a href="../access/index.html">只读借用</a>，让票仍由调用者保管。</p>
+        <p>把 <code>last</code> 的声明挪到 <code>move</code> 前面。此时最后接手一张票的是 <code>held</code>，所以输出变成 <code>12</code>。若函数只需要查看票号，可以用<a href="../access/index.html">只读视图</a>，让票仍由调用者保管。</p>
       <nav class="lesson-pager" aria-label="章节导航">
           <a rel="prev" href="../escape/index.html">
             <span><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>上一节</span>

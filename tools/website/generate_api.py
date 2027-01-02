@@ -8,26 +8,26 @@ from pathlib import Path
 
 def bundled_files(root):
     # Same list as the front end, including the two generated header groups.
-    cmake = (root / 'src/mamba/CMakeLists.txt').read_text(encoding='utf-8')
-    block = re.search(r'foreach\(module IN ITEMS\s+([^)]*)\)\s+set\(source "[^"]*/stdlib/', cmake)
-    if not block:
-        raise ValueError('Cannot locate the Mamba standard library list')
+    cmake = (root / 'src/stdlib/detail/modules.cmake').read_text(encoding='utf-8')
     library = root / 'src/stdlib'
-    for name in re.sub(r'#.*', '', block[1]).split():
-        if name == '${windows_modules}':
+    for name in (library / 'detail/modules.tsv').read_text(encoding='utf-8').splitlines():
+        if not name or name.startswith('#'):
+            continue
+        if name == '@windows_modules':
             for part in ('', 'headers', 'wdk'):
                 yield from sorted((library / 'system/windows' / part).glob('*.jvav'))
-        elif name == '${system_modules}':
+        elif name == '@system_modules':
             platforms = re.search(r'foreach\(platform IN ITEMS ([^)]+)\)', cmake)[1]
             for platform in platforms.split():
                 yield from sorted((library / 'system' / platform / 'headers').rglob('*.jvav'))
-        elif name == '${wasm_runtime}':
+        elif name == '@wasm_runtime':
             # Runtime support files have no public API.
             continue
-        elif '$' in name:
+        elif name.startswith('@'):
             raise ValueError(f'Unrecognized module group {name}')
         else:
-            yield library / (name + '.jvav')
+            for stem in name.split('\t')[1].split():
+                yield library / (stem + '.jvav')
 
 
 # Brackets in comments and literals must not affect declaration scopes.
@@ -49,8 +49,12 @@ class Source:
     def __init__(self, path, library):
         self.text = path.read_text(encoding='utf-8-sig')
         self.file = path.relative_to(library).as_posix()
-        target = re.match(r'// jvav:target (\w+)', self.text)
-        self.target = target[1] if target else ''
+        guard = re.match(r'#if ([^\n]+)\n', self.text)
+        self.target = ''
+        if guard:
+            self.target = re.sub(r'^target\.(\w+)$', r'\1', guard[1])
+            # Hide the directives from the declaration scanner, retaining source lines.
+            self.text = '\n' + self.text[guard.end():].removesuffix('#endif\n')
         self.tokens = []
         self.positions = []
         self.lines = []
@@ -225,9 +229,8 @@ class Source:
 IMPLEMENTATION_MODULES = {
     'std.concurrency.atomic.representation', 'std.concurrency.completion',
     'std.cryptography.storage', 'std.io.filesystem.syntax',
-    'std.network.host', 'std.network.tcp.events', 'std.network.worker',
+    'std.network.worker',
     'std.system.host', 'std.testing.runner', 'std.text.unicode.data',
-    'std.time.clock', 'std.ui.host',
 }
 
 # In mixed namespaces select the public entry points, including their members
@@ -238,8 +241,9 @@ PUBLIC_ROOTS = {
     'std.network': {
         'dns', 'dns_answer', 'dns_record', 'host_name', 'ip_address', 'ip_addresses',
         'dns_client', 'dns_packet', 'dns_packet_question', 'dns_resource_record',
-        'dns_mx', 'dns_srv', 'dns_soa', 'dns_caa', 'dns_service_parameter', 'dns_service_binding',
+        'dns_hinfo', 'dns_rp', 'dns_naptr', 'dns_uri', 'dns_mx', 'dns_srv', 'dns_soa', 'dns_caa', 'dns_service_parameter', 'dns_service_binding',
         'ip_endpoint', 'ipv4', 'ipv6', 'network_error', 'network_interface',
+        'interface_kind', 'link_duplex', 'link_state', 'interface_address',
         'local_port', 'remote_port', 'mac_address', 'network_route', 'neighbor_state',
         'network_neighbor', 'network_statistics', 'dns_configuration', 'connectivity',
         'network_connectivity', 'network_change_kind', 'network_change', 'network_watcher',
@@ -248,7 +252,10 @@ PUBLIC_ROOTS = {
         'local', 'local_credentials', 'local_socket', 'local_listener',
         'pipe', 'pipe_reader', 'pipe_writer', 'socket_pair', 'paired_socket',
         'connect_tcp', 'connect_tcp_async', 'tcp', 'tcp_listener',
-        'quic', 'quic_transport', 'quic_listener', 'quic_stream',
+        'network', 'network_access', 'network_stack', 'stack_tcp', 'stack_udp',
+        'ip_link', 'ip_transmission', 'ip_protocol_socket', 'ethernet_link', 'ethernet_adapter',
+        'ethernet_pair', 'ethernet_switch', 'virtual_ethernet',
+        'quic', 'quic_transport', 'quic_listener', 'quic_stream', 'network_path',
         'http', 'https', 'http_url', 'https_url', 'url', 'url_builder',
         'http_transport', 'http_event_kind', 'http_event', 'http_trace',
         'http_body_stream', 'http_client', 'http_protocol', 'http_request', 'http_response',
@@ -282,7 +289,9 @@ IMPLEMENTATION_NAMES = {
 
 
 def public_declarations(module, rows, modules):
-    if module in IMPLEMENTATION_MODULES or 'device' in module.split('.'):
+    # std.device is a public package. Other modules use a nested device
+    # namespace to hide their host adapters behind portable declarations.
+    if module in IMPLEMENTATION_MODULES or 'device' in module.split('.')[2:]:
         return
     roots = PUBLIC_ROOTS.get(module)
     hidden = IMPLEMENTATION_NAMES.get(module, ())
@@ -292,8 +301,6 @@ def public_declarations(module, rows, modules):
         if roots is not None and root not in roots:
             continue
         if name.startswith('jvav_') or root in hidden or name in hidden:
-            continue
-        if module == 'std.concurrency.thread' and source.startswith('concurrency/pool_'):
             continue
         # Expose file_info and file_kind under their public aliases, including
         # the fields, methods and enumerators declared in the device layer.

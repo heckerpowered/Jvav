@@ -183,7 +183,7 @@
     samples.<span class="fn">push_back</span>(<span class="num">2</span>)
     samples.<span class="fn">push_back</span>(<span class="num">4</span>)
     <span class="kw">val</span> scale = <span class="num">3</span>
-    <span class="kw">val</span> scaled = samples.filter { it % <span class="num">2</span> == <span class="num">0</span> }.map { it * scale }
+    <span class="kw">val</span> scaled = samples.filter { it % <span class="num">2</span> == <span class="num">0</span> }.map { it * scale }.<span class="fn">to_vector</span>()
     samples.<span class="fn">push_back</span>(<span class="num">6</span>)
 
     <span class="kw">var</span> total = <span class="num">0</span>
@@ -197,12 +197,13 @@
         <p>The name <code>it</code> refers to the current element. The predicate <code>it % 2 == 0</code> checks whether division by two leaves a remainder of zero. You can name the element explicitly by writing <code>{ x -&gt; x * scale }</code> in place of <code>{ it * scale }</code>.</p>
         <dl class="terms">
           <div><dt><code>samples</code></dt><dd>The input at the time of the call is 1, 2, 4.</dd></div>
-          <div><dt><code>filter</code></dt><dd>Builds a new vector containing the even values 2 and 4.</dd></div>
-          <div><dt><a href="../../reference/index.html?symbol=std.collections.map"><code>map</code></a></dt><dd>Multiplies each value by 3 and builds another vector containing 6 and 12.</dd></div>
+          <div><dt><code>filter</code></dt><dd>Stores the predicate. During traversal it selects the even values 2 and 4.</dd></div>
+          <div><dt><code>map</code></dt><dd>Multiplies each selected value by 3 as it is requested.</dd></div>
+          <div><dt><code>to_vector()</code></dt><dd>Traverses the chain once and collects 6 and 12 into a new vector.</dd></div>
         </dl>
         <h2>When the work happens</h2>
-        <p>Both calls build their results immediately. Appending 6 afterwards leaves the sum at 18. Move <code>samples.push_back(6)</code> above the call to <code>filter</code> and the sum becomes 36.</p>
-        <p>If you only need the sum, a loop avoids both intermediate vectors. Replace the lines from <code>val scaled</code> through the original loop with the following.</p>
+        <p>The call to <code>to_vector()</code> starts the work of <code>filter</code> and <code>map</code>. Appending 6 afterwards leaves the collected values at 6 and 12, so the sum is 18. Move the insertion before <code>filter</code> and the sum becomes 36.</p>
+        <p>For just the sum, use <code>val total = samples.filter { it % 2 == 0 }.map { it * scale }.sum()</code>. Like the loop below, it traverses the input once without intermediate vectors. For a single step that immediately produces a vector, use <code>map_now</code> or <code>filter_now</code>.</p>
         <div class="sample">
           <div class="code-toolbar"><span>Snippet</span><button class="copy-button" type="button" hidden data-copy="src-collections-1" aria-label="Copy code"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">Copy</span></button></div>
           <pre tabindex="0" aria-label="Snippet"><code id="src-collections-1"><span class="kw">var</span> total = <span class="num">0</span>
@@ -210,7 +211,7 @@
     <span class="kw">if</span> (x % <span class="num">2</span> == <span class="num">0</span>) total += x * scale
 }</code></pre>
         </div>
-        <p>Keep the vector’s structure stable during iteration. Inserting or removing elements stops execution, even when you make the change through another reference.</p>
+        <p>From the first lazy transformation until traversal ends, keep the vector’s structure stable. Inserting or removing elements through any reference invalidates the sequence. The next access to the source stops execution.</p>
         <a class="source" href="https://github.com/heckerpowered/Jvav/blob/5e115811b6fc38b792de8014d5ffb325eeceaa74/src/stdlib/README.md#vectors-and-iteration">Library reference →</a>
         <p class="edition">Browse declarations &nbsp; <a href="../../reference/index.html?module=std.collections"><code>std.collections</code></a></p>
       <nav class="lesson-pager" aria-label="Lesson navigation">

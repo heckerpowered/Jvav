@@ -174,7 +174,7 @@
         <p>Place <code>data.bin</code> in the working directory. Read its first byte through a mapping and finish quietly for an empty file.</p>
         <div class="sample">
           <div class="code-toolbar"><span>src/main.jvav</span><button class="copy-button" type="button" hidden data-copy="src-mapped-1" aria-label="Copy code"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">Copy</span></button></div>
-          <pre tabindex="0" aria-label="src/main.jvav"><code id="src-mapped-1"><span class="kw">import</span> std.io.file
+          <pre tabindex="0" aria-label="src/main.jvav"><code id="src-mapped-1"><span class="kw">import</span> std.io.filesystem
 <span class="kw">import</span> std.io
 
 <span class="kw">fun</span> <span class="fn">show_first_byte</span>(path: string_view): <span class="type">int</span> {
@@ -196,12 +196,27 @@
         </div>
         <h2>Missing and empty files</h2>
         <p>A file containing just the ASCII character A prints 65. An empty file returns 0 without output. A missing file returns 2 and other file errors return 3.</p>
+        <h2>Writing and appending</h2>
+        <p>Use <code>file.open_write(name)</code> for a shared writable mapping and edit <code>bytes</code> directly. The system schedules writeback. Call <code>flush()</code> to wait for synchronization and handle errors.</p>
+        <p>The mapping has no cursor. Import <code>std.io.buffer</code>, wrap the bytes with <code>memory_buffer(mapped.bytes)</code> and call <code>seek(1)</code> on the buffer to get a second view. Filling the header leaves the body position unchanged. Keep the mapping alive while using either view.</p>
+        <pre><code><span class="kw">val</span> mapped = file.<span class="fn">create</span>(<span class="str">"record.bin"</span>, <span class="num">6</span>)
+<span class="kw">val</span> header = <span class="fn">memory_buffer</span>(mapped.bytes)
+<span class="kw">val</span> body = header.<span class="fn">seek</span>(<span class="num">1</span>)
+body.<span class="fn">append</span>(<span class="str">"abc"</span>)
+header.<span class="fn">print</span>(<span class="num">5</span>)
+body.<span class="fn">println</span>(<span class="str">"d"</span>)</code></pre>
+        <p>To append at the file end, <code>file.append(name, 6)</code> extends the file by six bytes. The mapped <code>bytes</code> cover just those six bytes. After a direct write, call <code>advance</code> to tell the stream where to continue. For an unknown length, <code>file.append(name)</code> grows the file as you write.</p>
+        <pre><code><span class="kw">val</span> tail = file.<span class="fn">append</span>(<span class="str">"data.bin"</span>, <span class="num">6</span>)
+<span class="kw">val</span> out = <span class="fn">memory_buffer</span>(tail.bytes)
+tail.bytes[<span class="num">0</span>] = <span class="num">1</span>
+out.<span class="fn">advance</span>(<span class="num">1</span>)
+out.<span class="fn">append</span>(<span class="str">"id="</span>).<span class="fn">println</span>(<span class="num">7</span>)</code></pre>
         <h2>API quick reference</h2>
         <dl class="terms">
-          <div><dt><a href="../../reference/index.html?symbol=std.io.file.mapped_file"><code>mapped_file</code></a></dt><dd>Keep the mapping alive while using <code>bytes</code> and keep the file size stable.</dd></div>
-          <div><dt><a href="../../reference/index.html?symbol=std.io.file.file_loading"><code>file_loading</code></a></dt><dd>Preloading is a hint. The system may still load pages on demand.</dd></div>
+          <div><dt><a href="../../reference/index.html?symbol=std.io.filesystem.mapped_file"><code>mapped_file</code></a></dt><dd>Keep the mapping alive while using <code>bytes</code> and keep the file size stable.</dd></div>
+          <div><dt><a href="../../reference/index.html?symbol=std.io.filesystem.file_loading"><code>file_loading</code></a></dt><dd>Preloading is a hint. The system may still load pages on demand.</dd></div>
         </dl>
-        <p class="edition">Browse declarations &nbsp; <a href="../../reference/index.html?module=std.io.file"><code>std.io.file</code></a></p>
+        <p class="edition">Browse declarations &nbsp; <a href="../../reference/index.html?module=std.io.filesystem"><code>std.io.filesystem</code></a></p>
       <nav class="lesson-pager" aria-label="Lesson navigation">
           <a rel="prev" href="../directories/index.html">
             <span><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>Previous</span>

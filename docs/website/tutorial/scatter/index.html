@@ -187,7 +187,7 @@
         <p>If <code>position</code> is 1 and <code>offset</code> is 3, the first range is complete and three bytes of the second are written. Retry from byte four of the second range.</p>
         <h2>API quick reference</h2>
         <dl class="terms">
-          <div><dt><a href="../../reference/index.html?symbol=std.io.io_scatter"><code>io_scatter</code></a></dt><dd>Borrows the bytes. Keep both buffers valid until the call returns.</dd></div>
+          <div><dt><a href="../../reference/index.html?symbol=std.io.io_scatter"><code>io_scatter</code></a></dt><dd>Refers to the original bytes without copying them. Keep both buffers valid until the call returns.</dd></div>
           <div><dt><a href="../../reference/index.html?symbol=std.io.scatter_write_all"><code>scatter_write_all</code></a></dt><dd>On completion <code>position</code> equals the range count and <code>offset</code> is zero. Inspect <code>error</code> and the cursor on failure.</dd></div>
         </dl>
         <p class="edition">Browse declarations &nbsp; <a href="../../reference/index.html?module=std.io"><code>std.io</code></a> · <a href="../../reference/index.html?module=std.system"><code>std.system</code></a> · <a href="../../reference/index.html?module=std.memory"><code>std.memory</code></a></p>

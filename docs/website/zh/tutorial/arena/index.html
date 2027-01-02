@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#ffffff">
   <title>给临时分配设置检查点 — Jvav 标准库</title>
-  <meta name="description" content="解析一条记录时先借用工作区。只有成功后才保留本次分配，否则离开作用域时回退。">
+  <meta name="description" content="解析一条记录时先使用临时工作区。只有成功后才保留本次分配，否则离开作用域时回退。">
   <meta property="og:title" content="给临时分配设置检查点 — Jvav 标准库">
-  <meta property="og:description" content="解析一条记录时先借用工作区。只有成功后才保留本次分配，否则离开作用域时回退。">
+  <meta property="og:description" content="解析一条记录时先使用临时工作区。只有成功后才保留本次分配，否则离开作用域时回退。">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://jvav.heckerpowered.net/zh/tutorial/arena/">
   <link rel="canonical" href="https://jvav.heckerpowered.net/zh/tutorial/arena/">
@@ -171,7 +171,7 @@
         <div class="course"><a href="../imports/index.html">标准库教程</a> <span aria-hidden="true">/</span> 内存</div>
         <h1>给临时分配设置检查点</h1>
       </header>
-        <p>解析一条记录时先借用工作区。只有成功后才保留本次分配，否则离开作用域时回退。</p>
+        <p>解析一条记录时先使用临时工作区。只有成功后才保留本次分配，否则离开作用域时回退。</p>
         <div class="sample">
           <div class="code-toolbar"><span>src/main.jvav</span><button class="copy-button" type="button" hidden data-copy="src-arena-1" aria-label="复制代码"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M11 8h6c1.2 0 1.9 0 2.45.55S20 9.8 20 11v6c0 1.2 0 1.9-.55 2.45S18.2 20 17 20h-6c-1.2 0-1.9 0-2.45-.55S8 18.2 8 17v-6c0-1.2 0-1.9.55-2.45S9.8 8 11 8ZM16 8V6c0-1.2 0-1.9-.55-2.45S14.2 3 13 3H6c-1.2 0-1.9 0-2.45.55S3 4.8 3 6v7c0 1.2 0 1.9.55 2.45S4.8 16 6 16h2"/></svg><span aria-live="polite">复制</span></button></div>
           <pre tabindex="0" aria-label="src/main.jvav"><code id="src-arena-1"><span class="kw">import</span> std.io
@@ -198,7 +198,7 @@ true</samp></div>
         <p>两次分配使用同一片存储。第一次返回时检查点自动回退，第二次提交后才保留空间。回退前取得的指针不能再用于访问已撤销的对象。</p>
         <h2>接口速查</h2>
         <dl class="terms">
-          <div><dt><a href="../../reference/index.html?symbol=std.memory.allocator.fixed_linear_allocator"><code>fixed_linear_allocator</code></a></dt><dd>独占借用调用者的存储，耗尽时不会自动向堆申请空间。</dd></div>
+          <div><dt><a href="../../reference/index.html?symbol=std.memory.allocator.fixed_linear_allocator"><code>fixed_linear_allocator</code></a></dt><dd>独占使用调用者提供的存储，耗尽时不会自动向堆申请空间。</dd></div>
           <div><dt><code>try_allocate</code></dt><dd>空间不足时可检查返回的空指针。检查点仍活动时不要调用 <code>reset</code>。</dd></div>
         </dl>
         <p class="edition">查阅声明 &nbsp; <a href="../../reference/index.html?module=std.memory.allocator"><code>std.memory.allocator</code></a></p>

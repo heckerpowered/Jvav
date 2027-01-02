@@ -192,7 +192,7 @@ red//blue/</samp></div>
         <p>If spaces around each field are insignificant, call <code>trim</code> on each item as you iterate. Quoted CSV needs a parser that understands quoting. <code>split</code> treats commas inside quotes as separators too.</p>
         <h2>API quick reference</h2>
         <dl class="terms">
-          <div><dt><a href="../../reference/index.html?symbol=std.text.trim"><code>trim</code></a></dt><dd>Returns a string with outer ASCII whitespace removed. <code>trim_view</code> borrows storage, so keep the source alive while using the view.</dd></div>
+          <div><dt><a href="../../reference/index.html?symbol=std.text.trim"><code>trim</code></a></dt><dd>Returns a string with outer ASCII whitespace removed. <code>trim_view</code> shares storage with its input, so keep the source alive while using the view.</dd></div>
           <div><dt><a href="../../reference/index.html?symbol=std.text.split"><code>split</code></a></dt><dd>Matches non-overlapping separators from left to right. An empty separator throws <code>text_error.empty_separator</code>.</dd></div>
           <div><dt><a href="../../reference/index.html?symbol=std.text.join"><code>join</code></a></dt><dd>Inserts a separator between adjacent items. Empty fields still count as items.</dd></div>
         </dl>
