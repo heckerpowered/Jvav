@@ -55,7 +55,7 @@ namespace jvav {
     };
 
     unsigned source_targets(std::string_view text);
-    std::shared_ptr<const source_index> index_source(std::string_view text);
+    std::shared_ptr<const source_index> index_source(std::string_view text, std::optional<unsigned> targets = {});
 
     struct library_signature {
         std::size_t offset;
@@ -357,7 +357,7 @@ namespace jvav {
         };
 
         // Retain one rendered local receiver while the user filters its
-        // members. The request borrows the current edit until lookup returns.
+        // members. The request refers to the current edit until lookup returns.
         class member_preview {
         public:
             struct request {
@@ -413,6 +413,7 @@ namespace jvav {
         class editor_diagnostics;
         class quick_fixes;
         static std::string_view diagnostic_code(const mamba::binding_diagnostic& issue);
+        static std::set<const mamba::binding_diagnostic*> redundant_unreachable(const mamba::compilation_unit_result& unit);
         struct visible_bindings {
             std::map<std::string, mamba::symbol_id, std::less<>> names;
             std::optional<mamba::symbol_id> enclosing;
@@ -579,6 +580,7 @@ namespace jvav {
             mamba::type_symbol argument = mamba::type_symbol::error;
 
             bool method() const { return !parameters.empty(); }
+            std::string reflection_signature(const mamba::declaration_index& declarations) const;
             std::string signature() const { return std::string(name) + std::string(parameters) + ": " + std::string(type); }
         };
 
@@ -603,6 +605,7 @@ namespace jvav {
         static constexpr std::string_view supports_signature = "target.supports(feature: cpu_feature): bool";
         static constexpr std::string_view supports_description = "True at compile time if the selected target has the requested CPU feature enabled.";
 
+        const builtin_member* enum_name_property(std::size_t index, mamba::type_symbol receiver, std::optional<std::size_t> scalar = {}) const;
         static std::span<const builtin_member> builtin_members(mamba::type_symbol receiver);
         static mamba::source_span operator_site(mamba::token_kind op, const mamba::call_expression& call, const mamba::syntax_tree& tree, std::string_view text);
         void index_reflection(std::size_t index) const;
@@ -703,6 +706,7 @@ namespace jvav {
             // Declaration offset to the distinct concrete types seen so far.
             mutable std::map<std::size_t, std::set<mamba::type_symbol>> parameter_types{};
             mutable std::unordered_map<std::size_t, mamba::reflection_kind> descriptors{};
+            mutable std::unordered_map<std::size_t, mamba::type_symbol> reflection_sequences{};
             mutable std::vector<mamba::compilation_unit_result::reflection_binding> descriptor_scopes{};
             mutable std::unordered_map<std::size_t, cached_completion> completions{};
             // Bundled signatures are keyed by source offset, not by transient symbol ID.
@@ -792,7 +796,7 @@ namespace jvav {
         struct member_probe {
             std::set<std::size_t> sources;
             std::set<std::string> receivers;
-            // The private compiler borrows text even after the editor
+            // The private compiler refers to the text even after the editor
             // has replaced the corresponding buffer in the live snapshot.
             std::vector<source_text> buffers;
             std::unique_ptr<mamba::extension_probe> compiler;
@@ -856,7 +860,7 @@ namespace jvav {
         json::value template_request(std::size_t index, std::size_t byte, const json::value& params) const;
         json::array inlay_hints(std::size_t index, const json::value& requested) const;
         std::optional<expression_hint> hint_at(std::size_t index, const hint_site& site) const;
-        json::value hover_at(std::size_t index, std::size_t byte) const;
+        json::value hover_at(std::size_t index, std::size_t byte, bool expand_exceptions = false) const;
         json::array code_lenses(std::size_t index) const;
         bool unbound_name(const documents& sources, std::string_view word, bool functions_only) const;
         json::array code_actions(std::size_t index, const json::value& params, const json::value* suggestions = nullptr) const;
@@ -879,6 +883,7 @@ namespace jvav {
             const layout_builtin* layout = nullptr;
             std::optional<mamba::node_id> callee{};
             std::optional<std::size_t> register_position{};
+            std::string_view register_mnemonic{};
             std::string_view argument_label{};
             std::vector<std::string_view> supplied_labels{};
             std::vector<mamba::compilation_unit_result::member_template> open_templates{};
@@ -897,6 +902,7 @@ namespace jvav {
             struct parameter {
                 std::string label;
                 std::string_view name;
+                mamba::type_symbol type = mamba::type_symbol::error;
             };
             mamba::template_source source;
             std::string label;
@@ -907,7 +913,8 @@ namespace jvav {
         };
         std::optional<call_signature> field_signature(mamba::template_source source, mamba::type_symbol type, const mamba::member_access_scope& access) const;
         std::vector<call_signature> call_signatures(std::size_t index, std::size_t byte, const argument_list& list) const;
-        void suggest_argument_labels(json::array& result, std::size_t index, std::size_t byte, std::string_view word, const argument_list& list) const;
+        void suggest_enum_arguments(json::array& result, std::size_t index, std::string_view word, const argument_list& list, std::span<const call_signature> signatures, std::optional<std::size_t> dot) const;
+        void suggest_argument_labels(json::array& result, std::size_t index, std::size_t byte, std::string_view word, const argument_list& list, std::span<const call_signature> signatures) const;
         struct template_argument_choices {
             bool accepts_type = false;
             std::set<mamba::type_symbol> value_types;
@@ -958,8 +965,7 @@ namespace jvav {
         const library_signature* indexed_signature(mamba::symbol_id id) const;
         enum class signature_format { compact, hover, declaration, dot_call, outline };
         std::string result_sources_clause(mamba::symbol_id id) const;
-        std::string signature(mamba::symbol_id id, signature_format format = signature_format::compact,
-                              const mamba::proof::report* facts = nullptr) const;
+        std::string signature(mamba::symbol_id id, signature_format format = signature_format::compact, const mamba::proof::report* facts = nullptr, bool expand_exceptions = false) const;
         std::string_view documentation_body(std::size_t index, mamba::source_span declaration) const;
         std::string documentation(std::size_t index, mamba::source_span declaration) const;
         enum class documentation_view { completion, hover };
@@ -976,7 +982,7 @@ namespace jvav {
         void attach_completion_documentation(json::object& item, std::size_t index, mamba::source_span declaration) const;
         void attach_function_documentation(json::object& item, mamba::symbol_id id) const;
         std::string hover_type_names(std::string text) const;
-        json::value hover(std::size_t index, const occurrence& name) const;
+        json::value hover(std::size_t index, const occurrence& name, bool expand_exceptions = false) const;
         std::string receiver_key(mamba::type_symbol type, std::optional<std::size_t> scalar) const;
         std::optional<mamba::symbol_id> caller_at(std::size_t index, std::size_t byte) const;
         mamba::member_access_scope access_scope(std::size_t index, std::optional<mamba::symbol_id> caller) const;
@@ -994,6 +1000,7 @@ namespace jvav {
         receiver_match match_dot_receiver(mamba::symbol_id id, const receiver_argument& argument) const;
         using dot_import = std::pair<std::string_view, json::object>;
         std::vector<dot_import> projected_calls(std::size_t index, const receiver_argument& argument, const unbound_members& missing, const std::set<std::string, std::less<>>& names) const;
+        void append_interface_methods(json::array& result, std::size_t index, const receiver_argument& argument) const;
         json::array member_completions(std::size_t index, const receiver_argument& argument, const completion_scope* peers = nullptr, const unbound_members* missing = nullptr) const;
         json::array declared_members(std::size_t index, const receiver_argument& argument) const;
         std::optional<receiver_argument> dereferenced_receiver(const receiver_argument& argument, const mamba::member_access_scope& access) const;

@@ -1,3 +1,4 @@
+#include <library_roles.h>
 #include <analysis.h>
 #include <header_index.h>
 #include <messages.h>
@@ -6,6 +7,7 @@
 #include <code_analysis/binding/operators.h>
 #include <code_analysis/binding/semantics.h>
 #include <code_analysis/binding/templates.h>
+#include <code_analysis/binding/text_members.h>
 #include <code_analysis/parser/parse_members.h>
 #include <code_analysis/standard_library.h>
 
@@ -31,6 +33,16 @@ namespace jvav {
     namespace {
         std::size_t end_of(source_span span) {
             return span.offset + span.length;
+        }
+
+        // Compatibility names and OS adapters stay available to explicit imports.
+        // Offer the canonical filesystem declaration when adding a new import.
+        bool compatibility_namespace(std::string_view space) {
+            return std::ranges::any_of(library_roles::compatibility_aliases, [space](auto alias) { return alias.space == space; });
+        }
+
+        bool explicit_import_only(std::string_view space) {
+            return compatibility_namespace(space) || space.starts_with(library_roles::adapter_prefix);
         }
 
         // Keep runtime entry points and shared implementation functions out
@@ -97,7 +109,7 @@ namespace jvav {
                     if (fn->return_type && contains(*fn->return_type)) return type_site::ordinary;
                     for (const auto& param : fn->parameters) {
                         if (param.inferred_type || !param.name.length) continue;
-                        // Once parsed, the borrow modifier precedes the type span.
+                        // Once parsed, the parameter access modifier precedes the type span.
                         // Keep its completion context while editing that token.
                         if (!param.reference && (param.borrow != borrow_kind::none || param.view_pack) &&
                             end_of(param.name) < byte && byte < param.type.offset) return type_site::parameter;
@@ -348,7 +360,7 @@ namespace jvav {
             { "textDocumentSync", 2 },
             { "documentFormattingProvider", true },
             { "documentRangeFormattingProvider", true },
-            { "documentOnTypeFormattingProvider", json::object{ { "firstTriggerCharacter", "}" }, { "moreTriggerCharacter", json::array{ "\n" } } } },
+            { "documentOnTypeFormattingProvider", json::object{ { "firstTriggerCharacter", "}" }, { "moreTriggerCharacter", json::array{ "\n", "." } } } },
             { "foldingRangeProvider", true },
             { "selectionRangeProvider", true },
             { "documentHighlightProvider", true },
@@ -392,18 +404,44 @@ namespace jvav {
         return limits;
     }
 
+    const analysis::builtin_member* analysis::enum_name_property(std::size_t index, type_symbol receiver, std::optional<std::size_t> scalar) const {
+        if (!context.declarations.has_enumerator_name(receiver) || context.declarations.field_owner(receiver, "name") != type_symbol::error) return nullptr;
+        bool ambiguous = false;
+        if (context.lookup_extension(context.files[index].scope, receiver, scalar, "$get$name", ambiguous) || ambiguous) return nullptr;
+        static constexpr builtin_member property{"name", "string", "The identifier of the active enum case, without the enum type or payload."};
+        return &property;
+    }
+
     std::span<const analysis::builtin_member> analysis::builtin_members(type_symbol receiver) {
+        if (receiver == type_symbol::exception_type) {
+            static constexpr std::string_view descriptions[] = {
+                "Fully qualified name of the exception member.",
+                "Name of the original exception type.",
+                "Name of the original exception member.",
+                "Source of the numeric code, such as POSIX, Win32 or getaddrinfo. Without a code, yields the original type name.",
+                "Numeric cause saved at failure. Zero means no code was saved. Interpret nonzero values in the reported domain.",
+                "Looks up a saved cause on demand. Falls back to the library description or the exception name. May allocate.",
+            };
+            static_assert(std::size(descriptions) == std::size(exception_properties));
+            static constexpr auto properties = [] {
+                std::array<builtin_member, std::size(exception_properties)> members{};
+                for (std::size_t i = 0; i < members.size(); ++i) {
+                    const auto name = exception_properties[i];
+                    members[i] = {name, name == "code" ? "uintptr" : "string", descriptions[i]};
+                }
+                return members;
+            }();
+            return properties;
+        }
+        if (const auto kind = descriptor_kind(receiver)) return reflection_members(*kind);
         if (is_text(receiver)) {
             static constexpr auto members = [](std::string_view view) {
-                return std::array{
-                    builtin_member{ "size", "usize", "Returns the number of code units in constant time. A single character can occupy multiple code units.", "()" },
-                    builtin_member{ "byte_size", "usize", "Returns the number of bytes occupied by the encoded text.", "()" },
-                    builtin_member{ "empty", "bool", "Returns `true` if the text contains no code units.", "()" },
-                    builtin_member{ "as_bytes", "span<view byte>", "Borrows the encoded bytes in native byte order. Import std.memory to use the span.", "()" },
-                    builtin_member{ "code_units", view, "Returns a view of all code units without copying the text.", "()" },
-                    builtin_member{ "is_boundary", "bool", "Returns `true` if `index` starts a Unicode scalar or equals the length in code units.", "(index: usize)" },
-                    builtin_member{ "slice", view, "Returns a view from `first` up to but excluding `end`. Both code unit offsets must be Unicode scalar boundaries.", "(first: usize, end: usize)" }
-                };
+                std::array<builtin_member, std::size(text_members)> result{};
+                for (std::size_t i = 0; i < result.size(); ++i) {
+                    const auto& member = text_members[i];
+                    result[i] = { member.name, member.result.empty() ? view : member.result, member.description, member.parameters };
+                }
+                return result;
             };
             static constexpr auto utf8 = members("string_view");
             static constexpr auto utf16 = members("string16_view");
@@ -535,6 +573,7 @@ namespace jvav {
                 c_calls.file_index = revisions.size();
             }
             if (uri == objc_header_uri && text == objc_headers.text) c_calls.objc_binding_file = revisions.size();
+            if (uri == cpp_header_uri && text == cpp_headers.text) c_calls.cpp_binding_file = revisions.size();
             while (old < files.size() && files[old].uri < uri) ++old;
             if (old < files.size() && files[old].uri == uri) {
                 const auto index = old++;
@@ -976,6 +1015,12 @@ namespace jvav {
         };
         auto index_member = [&](source_span span, type_symbol receiver, type_symbol argument = type_symbol::error) {
             if (receiver == type_symbol::reflection) return;
+            if (span.text(text) == "name") {
+                if (const auto* property = enum_name_property(i, receiver)) {
+                    names.push_back({span, member_access{receiver, property}, false});
+                    return;
+                }
+            }
             if (is_struct_pointer(receiver)) receiver = pointee(receiver);
             if (is_struct_type(receiver) || is_class_type(receiver)) {
                 if (const auto field = find_field(receiver, span.text(text))) names.push_back({ span, *field, false });
@@ -1033,6 +1078,11 @@ namespace jvav {
                 types.emplace(raw, type_site{first, names.back().span.offset - span.offset});
         };
 
+        auto index_static_owner = [&](source_span name, symbol_id target) {
+            if (!context.function_syntax(target).is_static) return;
+            const auto dot = name.text(text).rfind('.');
+            if (dot != text.npos) index_type({ name.offset, dot });
+        };
         auto index_integer_limit = [&](const qualified_name_expression& name) {
             const auto qualifier = path_name(name.qualifier.text(text));
             bool ambiguous = false;
@@ -1073,9 +1123,13 @@ namespace jvav {
             const auto j = default_nodes.contains(origin) ? default_nodes.at(origin) : origin;
             const auto& syntax = nodes[j];
             const auto& value = syntax.value;
-            if (const auto constant = unit.constant_references.find(j); constant != unit.constant_references.end()) {
+            if (const auto* query = std::get_if<unevaluated_expression>(&value); query && query->query != unevaluated_expression::nonthrowing) {
+                const auto* entry = find_instruction(query->query == unevaluated_expression::prove ? "proveit" : "sayswho");
+                names.push_back({ {syntax.span.offset, entry->label.size()}, instruction_use{ entry, type_symbol::error }, false });
+            } else if (const auto constant = unit.constant_references.find(j); constant != unit.constant_references.end()) {
                 names.push_back({ last_identifier(syntax.span, text), constant->second, false });
             } else if (const auto address = unit.function_addresses.find(j); address != unit.function_addresses.end()) {
+                index_static_owner(syntax.span, address->second);
                 names.push_back({ last_identifier(syntax.span, text), address->second, false });
             } else if (const auto* lambda = std::get_if<lambda_expression>(&value)) {
                 const auto& decl = std::get<function_declaration>(nodes[lambda->declaration.index].value);
@@ -1092,6 +1146,12 @@ namespace jvav {
                 if (syntax.span.length && syntax.span.offset < text.size() && (type == type_symbol::integer || is_floating(type)) &&
                     std::string_view("0123456789.").contains(text[syntax.span.offset])) numbers.push_back(syntax.span);
             } else if (const auto* fun = std::get_if<function_declaration>(&value)) {
+                for (const auto& contract : fun->contracts.ownership) {
+                    if (contract.span.offset >= text.size()) continue;
+                    const auto clause = contract.span.text(text);
+                    const auto offset = clause.substr(0, clause.find('(')).find("dibs");
+                    if (offset != clause.npos) names.push_back({ {contract.span.offset + offset, 4}, instruction_use{ find_instruction("dibs"), type_symbol::error }, false });
+                }
                 if (!fun->extension && !fun->accessor_name.empty()) continue;
                 const bool machine_member = !fun->machine_target.empty() && !fun->is_instruction;
                 for (const auto& param : fun->parameters) {
@@ -1121,6 +1181,13 @@ namespace jvav {
                 if (unary->operation == token_kind::dot) {
                     const auto* operand = unit.expression_for(unary->operand);
                     const auto* bound = unit.expression_for({ j });
+                    if (bound && bound->operation && bound->operation->operation == token_kind::enum_member_name &&
+                        unary->operand.index > unit.syntax.tree.root.index && !unit.constant_references.contains(unary->operand.index)) {
+                        const auto& input = unit.syntax.tree[unary->operand];
+                        if (std::holds_alternative<name_expression>(input.value) && input.span.length) {
+                            if (const auto target = source_symbol(unary->operand.index)) names.push_back({input.span, *target, false});
+                        }
+                    }
                     if (bound && !bound->operation && is_enum_type(bound->type)) {
                         index_type(unit.syntax.tree[unary->operand].span);
                         if (const auto* ordinal = std::get_if<std::int32_t>(&bound->constant))
@@ -1210,7 +1277,7 @@ namespace jvav {
                     if (const auto* var = std::get_if<variable_symbol>(&symbol); var && var->type) {
                         index_member(name->member, *var->type);
                     } else if (const auto* parameter = std::get_if<parameter_symbol>(&symbol)) {
-                        if (is_native_type(parameter->type) || is_struct_pointer(parameter->type) || is_machine_record(parameter->type) ||
+                        if (is_enum_type(parameter->type) || is_native_type(parameter->type) || is_struct_pointer(parameter->type) || is_machine_record(parameter->type) ||
                             !builtin_members(parameter->type).empty()) {
                             index_member(name->member, parameter->type);
                             continue;
@@ -1228,10 +1295,12 @@ namespace jvav {
                     index_target(name->qualifier, name->member);
                     continue;
                 }
-                if (name->path_prefix) continue;
-                index_type(name->qualifier);
-                index_integer_limit(*name);
                 const auto* bound = unit.expression_for({ j });
+                if (name->path_prefix && (!bound || !is_enum_type(bound->type))) continue;
+                if (!name->contextual_enum()) {
+                    index_type(name->qualifier);
+                    index_integer_limit(*name);
+                }
                 if (!bound || !is_enum_type(bound->type)) continue;
                 if (const auto* ordinal = std::get_if<std::int32_t>(&bound->constant)) {
                     names.push_back({ name->member, enum_member{ bound->type, static_cast<std::size_t>(*ordinal) }, false });
@@ -1317,10 +1386,7 @@ namespace jvav {
                             if (position < params.size()) names.push_back({ label, params[position], false });
                         });
                     }
-                    if (call && context.function_syntax(*target).is_static) {
-                        const auto dot = call->name.text(text).rfind('.');
-                        if (dot != text.npos) index_type({ call->name.offset, dot });
-                    }
+                    if (call) index_static_owner(call->name, *target);
                     if (call && !context.function_syntax(*target).machine_target.empty()) {
                         const auto overloads = unit.machine_overloads.find(j);
                         if (overloads == unit.machine_overloads.end() || overloads->second.size() < 2) {
@@ -1385,7 +1451,7 @@ namespace jvav {
                     }
                 }
                 const auto spelling = span.text(text);
-                if (!spelling.starts_with("__") && !(call && call->instruction == instruction_kind::literal_query)) continue;
+                if (!spelling.starts_with("__") && !(call && (call->instruction == instruction_kind::literal_query || call->instruction == instruction_kind::assume || call->instruction == instruction_kind::exclusive))) continue;
                 const auto* entry = find_instruction(spelling);
                 if (!entry) continue;
                 const auto* operand = call && !call->arguments.empty() ? unit.expression_for(call->arguments.front()) : nullptr;
@@ -1663,7 +1729,7 @@ namespace jvav {
             const auto file = it++;
             if (file->first == uri) continue;
             const auto& index = *file->second.index;
-            if (index.declares_types && index.scope.name.starts_with("std.system."))
+            if (index.declares_types && index.scope.name.starts_with(mamba::library_roles::system_prefix))
                 system_types.insert(*file);
             // The binding view omits independent sysroot constants. Keep
             // their catalog available even during the first project preview.
@@ -1708,7 +1774,7 @@ namespace jvav {
         std::set<std::string_view> needed;
         for (const auto& [path, input] : inputs) {
             const auto& scope = input.index->scope;
-            if (scope.name.starts_with("std.system.")) needed.insert(scope.imports.begin(), scope.imports.end());
+            if (scope.name.starts_with(mamba::library_roles::system_prefix)) needed.insert(scope.imports.begin(), scope.imports.end());
         }
         for (bool changed = true; changed;) {
             changed = false;
@@ -1799,7 +1865,7 @@ namespace jvav {
             while (end_of(span) < text.size() && continuation(text[end_of(span)])) ++span.length;
             json::object diagnostic{
                 { "range", range(index, span) }, { "message", message }, { "source", "Jvav" },
-                { "severity", severity == diagnostic_severity::error ? 1 : 2 }
+                { "severity", severity == diagnostic_severity::error ? 1 : severity == diagnostic_severity::information ? 3 : 2 }
             };
             if (!binding) diagnostic["code"] = severity == diagnostic_severity::error ? "syntax" : "reserved-identifier";
             if (binding && owner == index) {
@@ -1810,7 +1876,10 @@ namespace jvav {
             if (!related.empty()) diagnostic["relatedInformation"] = std::move(related);
             result.push_back(std::move(diagnostic));
         };
-        for (const auto& item : detailed_diagnostics_for(context.files[index])) publish(index, item.diagnostic, item.binding);
+        const auto redundant = redundant_unreachable(context.files[index]);
+        for (const auto& item : detailed_diagnostics_for(context.files[index])) {
+            if (!redundant.contains(item.binding)) publish(index, item.diagnostic, item.binding);
+        }
         for (std::size_t i = 0; i < context.files.size(); ++i) {
             if (i == index) continue;
             for (const auto& item : context.files[i].binding_diagnostics) {
@@ -1888,7 +1957,67 @@ namespace jvav {
         return fallback;
     }
 
-    std::string analysis::signature(symbol_id id, signature_format format, const proof::report* facts) const {
+    static std::size_t member_count(std::span<const exception_value> boundaries) {
+        std::size_t count = 0;
+        for (std::size_t i = 0; i < boundaries.size(); i += 2)
+            count += boundaries[i + 1].ordinal - boundaries[i].ordinal;
+        return count;
+    }
+
+    static std::string exception_list(const compilation_context& context, const namespace_scope& scope, exception_domain values, std::string_view separator, bool expand) {
+        std::string result;
+        auto append = [&](std::string_view text) {
+            if (!result.empty()) result += separator;
+            result += text;
+        };
+        // A complement stays open even in expanded mode. List only exclusions.
+        const bool excluded = values.complement;
+        values.complement = false;
+        if (!expand) {
+            while (!values.empty()) {
+                auto best = context.error_sets.end();
+                std::size_t size = 0;
+                for (auto it = context.error_sets.begin(); it != context.error_sets.end(); ++it) {
+                    const auto count = member_count(it->second.boundaries);
+                    if (count <= size || !it->second.without(values).empty()) continue;
+                    bool ambiguous = false;
+                    if (scope.lookup(context.error_sets, short_name(it->first), ambiguous) != it || ambiguous) continue;
+                    best = it;
+                    size = count;
+                }
+                if (best == context.error_sets.end()) break;
+                append(best->first);
+                values = values.without(best->second);
+            }
+        }
+        std::span<const exception_value> rest = values.boundaries;
+        while (!rest.empty()) {
+            const auto type = rest.front().type;
+            std::size_t end = 2;
+            while (end < rest.size() && rest[end].type == type) end += 2;
+            const auto group = rest.first(end);
+            rest = rest.subspan(end);
+            const auto count = member_count(group);
+            if (!expand && is_enum_type(type) && count > 1) {
+                const auto& definition = context.declarations.definition(type);
+                if (count == definition.members.size()) {
+                    append(definition.name);
+                    continue;
+                }
+                if (count > 3) {
+                    append(definition.name + " { " + std::to_string(count) + "/" + std::to_string(definition.members.size()) + " }");
+                    continue;
+                }
+            }
+            for (std::size_t i = 0; i < end; i += 2)
+                for (auto value = group[i]; value.ordinal < group[i + 1].ordinal; ++value.ordinal)
+                    append(exception_name(context, value));
+        }
+        if (!excluded) return result;
+        return result.empty() ? "exception" : "exception except (" + result + ")";
+    }
+
+    std::string analysis::signature(symbol_id id, signature_format format, const proof::report* facts, bool expand_exceptions) const {
         const auto& item = context[id];
         auto display_type = [&](type_symbol type, std::optional<source_span> annotation) {
             // A declaration preview may omit the module defining a named type.
@@ -2023,7 +2152,9 @@ namespace jvav {
             if ((!constructor && !declaration.destructor) || cpp) {
                 result += ": ";
                 if (declaration.result_reference != borrow_kind::none) result += declaration.result_reference == borrow_kind::mut ? "mut ref " : "ref ";
-                result += display_type(fun->return_type, declaration.return_type);
+                const auto produced = context.declarations.deferred_result(fun->return_type);
+                if (produced != type_symbol::error) result += "defer " + display_type(produced, declaration.deferred_result);
+                else result += display_type(fun->return_type, declaration.return_type);
             }
             // Completion and parameter hints have little room. Keep contracts
             // and the transitive exception set available in hover and proofs.
@@ -2106,11 +2237,21 @@ namespace jvav {
             }
             if (!fun->is_noexcept()) {
                 const bool multiline = format == signature_format::hover;
-                result += multiline ? "\n    throws" : "  // throws ";
-                for (const auto value : fun->exceptions) {
-                    if (multiline) result += "\n        ";
-                    else if (value != *fun->exceptions.begin()) result += ", ";
-                    result += exception_name(context, value);
+                const auto& scope = context.files[id.file_index].scope;
+                const auto separator = multiline ? "\n        " : ", ";
+                result += multiline ? "\n    throws\n        " : "  // throws ";
+                result += exception_list(context, scope, fun->exceptions.fixed, separator, expand_exceptions);
+                bool first = fun->exceptions.fixed.empty();
+                for (const auto& term : fun->exceptions.dependent) {
+                    if (!first) result += separator;
+                    first = false;
+                    const auto name = term.parameter < fun->parameters.size() ? context[fun->parameters[term.parameter]].name : "?";
+                    if (term.source == exception_source::argument) result += "value(" + name + ")";
+                    else if (term.source == exception_source::completion) result += "throws(await " + name + ")";
+                    else result += "throws(" + name + ")";
+                    if (term.possible != exception_domain::any() && (expand_exceptions || term.possible.complement)) {
+                        result += " & (" + exception_list(context, scope, term.possible, multiline ? "\n            " : " | ", expand_exceptions) + ")";
+                    }
                 }
             }
             return result;
@@ -2130,6 +2271,12 @@ namespace jvav {
             if (param->reference) prefix += param->borrow == borrow_kind::mut ? "mut ref " : "ref ";
             else if (declaration.constructor == constructor_kind::move) prefix += "move ";
             else if (declaration.constructor == constructor_kind::copy) prefix += "view ";
+            const auto produced = context.declarations.deferred_result(param->type);
+            if (std::cmp_less(index, declaration.parameters.size())) {
+                const auto& syntax = declaration.parameters[index];
+                if (syntax.move_parameter) prefix += "move ";
+                if (syntax.deferred || produced != type_symbol::error) prefix += "defer ";
+            }
             const bool by_value = std::cmp_less(index, declaration.parameters.size()) && declaration.parameters[index].value_parameter;
             const auto mode = !prefix.empty() ? "" : by_value ? "value " : param->borrow == borrow_kind::mut ? "mut " : param->borrow == borrow_kind::view ? "view " : "";
             if (!declaration.patterns.empty() || !declaration.machine_target.empty()) {
@@ -2148,7 +2295,7 @@ namespace jvav {
             }
             const auto annotation = std::cmp_less(index, declaration.parameters.size())
                 ? std::optional{ declaration.parameters[index].type } : std::nullopt;
-            auto type = display_type(param->type, annotation);
+            auto type = display_type(produced != type_symbol::error ? produced : param->type, annotation);
             if (param->borrow == borrow_kind::view && is_pointer(param->type)) type = "(" + type + ")";
             return prefix + name + ": " + mode + type + default_value;
         }
@@ -2161,7 +2308,11 @@ namespace jvav {
         const bool show_val = var.read_only && (!slot_view || declaration.keyword == token_kind::val_keyword);
         const auto binding = declaration.explicit_alias && !declaration.match_subject ? (show_val ? "ref " : "mut ref ") : (show_val ? "val " : "var ");
         auto result = (declaration.requires_constant ? "constexpr val " : binding) + item.name;
-        if (var.type) result += ": " + display_type(*var.type, declaration.type);
+        if (var.type) {
+            const auto produced = context.declarations.deferred_result(*var.type);
+            if (produced != type_symbol::error) result = "defer " + result + ": " + display_type(produced, declaration.type);
+            else result += ": " + display_type(*var.type, declaration.type);
+        }
         return result;
     }
 
@@ -2253,7 +2404,10 @@ namespace jvav {
             emit_through(name.span.offset);
             token_type kind = function;
             int modifiers = name.declaration ? declaration : 0;
-            if (name.indirect_call) {
+            if (const auto* use = std::get_if<instruction_use>(&name.target); use && use->entry &&
+                (use->entry->label == "trustme" || use->entry->label == "dibs" || use->entry->label == "sayswho" || use->entry->label == "proveit")) {
+                kind = keyword;
+            } else if (name.indirect_call) {
                 kind = function;
             } else if (std::holds_alternative<closure_site>(name.target)) {
                 kind = operator_token;
@@ -2499,7 +2653,7 @@ namespace jvav {
             return context.declarations.spelling(type);
         if (is_struct_type(type) || is_class_type(type)) {
             const auto& record = context.declarations.native_definition(type);
-            if (!record.closure_environment && !record.cpp_object()) return record.name;
+            if (!record.closure_environment && !record.cpp_object) return record.name;
         }
         return {};
     }
@@ -2523,7 +2677,38 @@ namespace jvav {
         return caller;
     }
 
-    void analysis::suggest_argument_labels(json::array& result, std::size_t index, std::size_t byte, std::string_view word, const argument_list& list) const {
+    void analysis::suggest_enum_arguments(json::array& result, std::size_t index, std::string_view word, const argument_list& list, std::span<const call_signature> signatures, std::optional<std::size_t> dot) const {
+        if (!list.source || list.template_arguments) return;
+        std::set<type_symbol> types;
+        for (const auto& entry : signatures) {
+            if (list.position >= entry.parameters.size() || !entry.accepts_labels(list)) continue;
+            const auto type = optional_base(entry.parameters[entry.active].type);
+            if (is_enum_type(type)) types.insert(type);
+        }
+        // Overloads may share a spelling. Only omit the type if the member
+        // itself identifies a single enum across these signatures.
+        std::map<std::string_view, std::size_t> counts;
+        for (const auto type : types)
+            for (const auto& member : context.declarations.definition(type).members) ++counts[member];
+        for (const auto type : types) {
+            json::array items;
+            suggest_enum_values(items, type);
+            const auto& name = context.declarations.definition(type).name;
+            for (auto& value : items) {
+                auto& item = value.as_object();
+                const std::string label(item.at("label").as_string());
+                if (!matches_completion(label, word)) continue;
+                item["sortText"] = "00" + label;
+                const bool ambiguous = counts.at(label) > 1;
+                if (dot) {
+                    if (ambiguous) item["additionalTextEdits"] = json::array{json::object{{"range", range(index, {*dot, 0})}, {"newText", name}}};
+                } else item["insertText"] = (ambiguous ? name : std::string{}) + "." + label;
+                result.push_back(std::move(value));
+            }
+        }
+    }
+
+    void analysis::suggest_argument_labels(json::array& result, std::size_t index, std::size_t byte, std::string_view word, const argument_list& list, std::span<const call_signature> signatures) const {
         if (!list.source || list.template_arguments || !list.argument_label.empty()) return;
         const auto positional = list.position - list.supplied_labels.size();
         const auto text = std::string_view(*files[index].text);
@@ -2531,7 +2716,7 @@ namespace jvav {
         const auto next = text.find_first_not_of(" \t", std::min(after, text.size()));
         const bool colon = next != text.npos && text[next] == ':';
         std::set<std::string_view> seen;
-        for (const auto& entry : call_signatures(index, byte, list)) {
+        for (const auto& entry : signatures) {
             if (positional >= entry.parameters.size() || !entry.accepts_labels(list)) continue;
             const auto remaining = std::span(entry.parameters).subspan(positional);
             for (const auto& parameter : remaining) {
@@ -2573,7 +2758,7 @@ namespace jvav {
 
     analysis::member_key analysis::member_cache_key(const receiver_argument& argument) const {
         // Extensions depend on the type. Ordinary dot calls can additionally
-        // borrow the receiver or convert an integer constant that fits.
+        // bind the receiver by reference or convert an integer constant that fits.
         member_key key{receiver_key(argument.type, argument.scalar), argument.storage, {}, argument.safe_context};
         // Local preview compilations renumber symbols, but the declaration
         // before an edit in its own body retains its byte offset.
@@ -2682,7 +2867,7 @@ namespace jvav {
     std::vector<std::size_t> analysis::dot_candidates(const receiver_argument& argument) const {
         auto result = generic_receivers;
         // Check conversions once per type, including integer literal fits.
-        // Borrow, alias, safety and overload checks still use match_dot_receiver.
+        // Access, alias, safety and overload checks still use match_dot_receiver.
         const bool literal = is_integer(argument.type) && !std::holds_alternative<std::monostate>(argument.constant);
         for (const auto& [type, entries] : by_first_parameter) {
             if (!mamba::detail::value_conversion(context.declarations, argument.type, type) && !(literal && is_integer(type))) continue;
@@ -2713,7 +2898,7 @@ namespace jvav {
         if (first.inferred_type) return generic;
         const auto type = path_name(first.type.text(text));
         if (std::ranges::any_of(fn.patterns, [&](const auto& pattern) {
-            return !pattern.value_type && pattern.spelling.text(text) == type;
+            return !pattern.value_parameter && pattern.spelling.text(text) == type;
         })) return generic;
         const auto& file = context.files[id.file_index];
         // A type parameter can occur under a pointer or more than once in
@@ -2722,7 +2907,7 @@ namespace jvav {
             const mamba::detail::type_deduction deduction{context, file.syntax.tree, text};
             bool matched = false;
             for (const auto& pattern : fn.patterns) {
-                if (pattern.value_type || pattern.implicit) continue;
+                if (pattern.value_parameter || pattern.implicit) continue;
                 const auto part = deduction.component(type, receiver, pattern.spelling.text(text));
                 if (!part) continue;
                 if (*part == type_symbol::error || (*part == type_symbol::void_type && !is_function_pointer(receiver))) return none;
@@ -2782,6 +2967,26 @@ namespace jvav {
         return result;
     }
 
+    void analysis::append_interface_methods(json::array& result, std::size_t index, const receiver_argument& argument) const {
+        const auto& defaults = context.files[index].interface_methods;
+        if (const auto it = defaults.find(argument.type); it != defaults.end()) {
+            const auto declared = result.size();
+            for (const auto& method : it->second) {
+                const auto id = method.id;
+                const auto& fn = context.function_syntax(id);
+                if (argument.safe_context && requires_unsafe_call(id)) continue;
+                const auto name = fn.name.text(*files[id.file_index].text);
+                if (std::ranges::any_of(std::span(result.data(), declared), [&](const auto& item) {
+                    return item.at("kind").template to_number<int>() != 2 && item.at("label").as_string() == name;
+                })) continue;
+                json::object item{ { "label", name }, { "kind", 2 }, { "detail", method_template_header(method) } };
+                rank_member(item, member_group::interface_default);
+                attach_function_documentation(item, id);
+                result.push_back(std::move(item));
+            }
+        }
+    }
+
     json::array analysis::member_completions(std::size_t index, const receiver_argument& argument, const completion_scope* peers, const unbound_members* missing) const {
         const auto receiver = argument.type;
         const auto scalar = argument.scalar;
@@ -2836,23 +3041,7 @@ namespace jvav {
             auto& item = entry.as_object();
             rank_member(item, item.at("kind").to_number<int>() == 2 ? member_group::method : member_group::field);
         }
-        const auto& defaults = context.files[index].interface_methods;
-        if (const auto it = defaults.find(receiver); it != defaults.end()) {
-            const auto declared = result.size();
-            for (const auto& method : it->second) {
-                const auto id = method.id;
-                const auto& fn = context.function_syntax(id);
-                if (argument.safe_context && requires_unsafe_call(id)) continue;
-                const auto name = fn.name.text(*files[id.file_index].text);
-                if (std::ranges::any_of(std::span(result.data(), declared), [&](const auto& item) {
-                    return item.at("kind").template to_number<int>() != 2 && item.at("label").as_string() == name;
-                })) continue;
-                json::object item{ { "label", name }, { "kind", 2 }, { "detail", method_template_header(method) } };
-                rank_member(item, member_group::interface_default);
-                attach_function_documentation(item, id);
-                result.push_back(std::move(item));
-            }
-        }
+        append_interface_methods(result, index, argument);
         const auto& scope = context.files[index].scope;
         const auto insertion = import_point(index);
         const auto declared = result.size();
@@ -2886,7 +3075,7 @@ namespace jvav {
             attach_function_documentation(item, id);
             const auto text = std::string_view(*files[id.file_index].text);
             const bool generic = std::ranges::any_of(fn.patterns, [&](const auto& pattern) {
-                return !pattern.value_type && pattern.spelling.text(text) == fn.owner.text(text);
+                return !pattern.value_parameter && pattern.spelling.text(text) == fn.owner.text(text);
             });
             rank_member(item, member_group::extension, !target, generic ? receiver_match::generic : receiver_match::exact);
             (target ? result : importable).push_back(std::move(item));
@@ -2946,7 +3135,7 @@ namespace jvav {
                 if (is_header(uri) || space.empty() || key != qualify(space, name)) continue;
                 // Avoid proposing an unrelated platform header solely because
                 // a numeric receiver widens to its first C argument.
-                if (best == receiver_match::convertible && fn.external() && space.starts_with("std.system.")) continue;
+                if (best == receiver_match::convertible && fn.external() && space.starts_with(mamba::library_roles::system_prefix)) continue;
                 auto candidate = scope;
                 candidate.imports.push_back(space);
                 const auto imported = context.lookup_call(candidate, name, ambiguous);
@@ -3125,6 +3314,12 @@ namespace jvav {
                 { "documentation", json::object{ { "kind", "markdown" }, { "value", instructions.localized(summary) } } }
             });
         };
+        if (const auto* property = enum_name_property(index, receiver, argument.scalar)) {
+            result.push_back(json::object{
+                {"label", property->name}, {"kind", 10}, {"detail", property->signature()},
+                {"documentation", json::object{{"kind", "markdown"}, {"value", instructions.localized(property->description)}}}
+            });
+        }
         if (is_struct_pointer(receiver)) {
             storage = storage_for(qualifiers(receiver));
             receiver = pointee(receiver);
@@ -3134,7 +3329,7 @@ namespace jvav {
             const auto access = access_scope(index, argument.caller);
             for (auto type = receiver; is_native_type(type); type = context.declarations.native_definition(type).base) {
                 const auto& parent = context.declarations.native_definition(type);
-                if (parent.closure_environment || parent.object || parent.cpp_object() || !parent.variants.empty()) break;
+                if (parent.closure_environment || parent.object || parent.cpp_object || !parent.variants.empty()) break;
                 const auto* decl = std::get_if<native_type_declaration>(&definition({ parent.file_index, parent.node_index }).value);
                 for (std::size_t i = 0; i < parent.fields.size(); ++i) {
                     if (!access.allows(parent, i, receiver)) continue;
@@ -3174,10 +3369,7 @@ namespace jvav {
                 }
             }
             suggest_methods(result, record.name, access, argument.safe_context, receiver, storage);
-            if (record.cpp_object()) suggest_cpp(result, record.name, {}, cpp_lookup::members);
-            if (record.span_pointer != type_symbol::error)
-                method("subspan", "subspan(offset: usize, count: usize): " + record.name,
-                       "Borrows `count` elements starting at `offset` without copying. An out-of-bounds range traps.");
+            if (record.cpp_object) suggest_cpp(result, record.name, {}, cpp_lookup::members);
             return result;
         }
         if (is_machine_record(receiver)) {
@@ -3192,7 +3384,7 @@ namespace jvav {
         }
         for (const auto& member : builtin_members(receiver)) {
             json::object item{
-                { "label", member.name }, { "kind", member.method() ? 2 : 10 }, { "detail", member.signature() },
+                { "label", member.name }, { "kind", member.method() ? 2 : 10 }, { "detail", is_descriptor(receiver) ? member.reflection_signature(context.declarations) : member.signature() },
                 { "documentation", json::object{ { "kind", "markdown" }, { "value", instructions.localized(member.description) } } }
             };
             if (member.method()) item["labelDetails"] = json::object{ { "detail", member.parameters } };
@@ -3341,7 +3533,7 @@ namespace jvav {
         if (ambiguous || (found != entries.end() && found->first != path)) return {};
         if (found != entries.end()) return std::string_view{};
         const auto dot = path.rfind('.');
-        if (dot == path.npos) return {};
+        if (dot == path.npos || explicit_import_only(path.substr(0, dot))) return {};
         return path.substr(0, dot);
     }
 
@@ -3391,7 +3583,7 @@ namespace jvav {
                 return std::string_view{};
             }
             const auto dot = path.rfind('.');
-            if (dot == path.npos) return {};
+            if (dot == path.npos || explicit_import_only(path.substr(0, dot))) return {};
             return path.substr(0, dot);
         }
     };
@@ -3428,6 +3620,9 @@ namespace jvav {
         for (std::size_t i = 0; i < entry.members.size(); ++i) {
             json::object item{ { "label", entry.members[i] }, { "kind", 20 }, { "detail", entry.name } };
             attach_completion_documentation(item, entry.file_index, decl.members[i]);
+            const auto text = exception_description(context, {type, static_cast<std::int32_t>(i)});
+            if (!text.empty() && !item.contains("documentation"))
+                item["documentation"] = json::object{ { "kind", "markdown" }, { "value", instructions.localized(text) } };
             result.push_back(std::move(item));
         }
     }
@@ -3448,7 +3643,11 @@ namespace jvav {
             const auto owner_end = name.rfind('.');
             if (owner_end == name.npos) continue;
             const auto module = name.substr(0, owner_end);
+            // file.open resolves to the static member. Only a rooted reference
+            // should also expose the legacy free function.
+            if (!absolute && compatibility_namespace(module)) continue;
             if (space.empty()) {
+                if (explicit_import_only(module)) continue;
                 if (short_name(module) != qualifier || module == caller.name || primitive_function(id)) continue;
             } else if (module != space) continue;
             if (safe_call && exclude_unsafe_call(id, unavailable)) continue;
@@ -3522,6 +3721,16 @@ namespace jvav {
                 }
             }
         };
+        suggest_types(word, false, {}, [&](const auto& table, std::string_view name, int kind, std::string_view detail, std::optional<template_source> source = {}) {
+            if (kind != 7 && kind != 22) return;
+            const auto label = short_name(name);
+            bool ambiguous = false;
+            const auto found = scope.lookup(table, qualify(path, label), ambiguous);
+            if (found == table.end() || found->first != name || ambiguous) return;
+            json::object item{{"label", label}, {"kind", kind}, {"detail", detail}};
+            if (source) attach_completion_documentation(item, source->file_index, definition(*source).span);
+            result.push_back(std::move(item));
+        });
         if (!path.empty()) collect(path);
         else {
             collect(scope.name);
@@ -3531,7 +3740,7 @@ namespace jvav {
         return result;
     }
 
-    // Header spellings borrow the same immutable library text as signature_index.
+    // Header spellings refer to the same immutable library text as signature_index.
     // An edit of ordinary code changes neither their order nor their labels.
     std::span<analysis::indexed_constant> analysis::indexed_constants() const {
         if (library_constants) return library_constants->entries;
@@ -3766,7 +3975,7 @@ namespace jvav {
             json::object item{{"label", short_name(path)}, {"kind", kind}, {"detail", detail}};
             if (source) {
                 attach_completion_documentation(item, source->file_index, definition(*source).span);
-                // A native alias borrows the target's documentation, but
+                // A native alias uses the target's documentation, but
                 // the catalog must export it from the file declaring it.
                 const auto& declarations = context.declarations;
                 const auto alias = declarations.scalar_names.find(path);
@@ -3871,7 +4080,16 @@ namespace jvav {
         if (!caller) return {};
         const bool safe = in_safe_context(tree, dot - 1);
         bool resolved = false;
-        auto items = suggest_fields(index, prefix.substr(0, start), {}, safe, nullptr, resolved, missing);
+        std::optional<json::array> items;
+        const auto separator = prefix.substr(0, dot).find_last_not_of(" \t\r\n");
+        if (separator != prefix.npos && (prefix[separator] == '(' || prefix[separator] == ',' || prefix[separator] == ':')) {
+            // A leading dot has no receiver. In a named argument the previous
+            // identifier denotes the parameter, not a value to dereference.
+            const auto list = arguments_at(index, dot);
+            if (!list || (prefix[separator] == ':' && list->argument_label.empty())) return {};
+            suggest_enum_arguments(items.emplace(), index, {}, *list, call_signatures(index, dot, *list), dot);
+            resolved = true;
+        } else items = suggest_fields(index, prefix.substr(0, start), {}, safe, nullptr, resolved, missing);
         if (!resolved && missing && missing->namespaces.contains(path)) return {};
         if (!resolved && !path.empty() && !path.contains('.') && !native_namespace(path) && !context.declarations.namespaces.contains(path)) {
             const auto type = file->bound_type({dot - path.size(), path.size()});
@@ -4121,7 +4339,7 @@ namespace jvav {
                 const auto& index = *it->second;
                 for (const auto& name : index.scope.imports) require(name);
                 for (const auto& name : index.preview_qualifiers) require(name);
-                if (index.default_hash) require("std.utility");
+                if (index.default_hash) require(mamba::library_roles::hash_fields);
             }
         }
         std::optional<preview_rank> omitted;
@@ -4239,6 +4457,9 @@ namespace jvav {
         }
         if (!found) return {};
         auto imported = [&](std::string_view name) { return name == scope.name || std::ranges::contains(scope.imports, name); };
+        // A precomputed page cannot account for a visible compatibility alias.
+        for (const auto& alias : library_roles::compatibility_aliases)
+            if (root == alias.name && imported(alias.space)) return {};
         const library_members* page = nullptr;
         for (const auto& [path, provider] : inputs) {
             if (path == uri) continue;
@@ -4277,7 +4498,20 @@ namespace jvav {
         bool rerank = false;
         for (auto& value : items.as_array()) {
             auto& item = value.as_object();
-            const bool function = item.at("kind").to_number<unsigned>() == 3;
+            const auto kind = item.at("kind").to_number<unsigned>();
+            if (kind == 20 && instructions.chinese) {
+                // The prebuilt member page stores the English documentation once.
+                auto* docs = item.if_contains("documentation");
+                if (docs && docs->is_object()) {
+                    auto* value = docs->as_object().if_contains("value");
+                    if (value && value->is_string()) {
+                        const std::string_view english = value->as_string();
+                        const auto text = instructions.localized(english);
+                        if (text != english) *value = text;
+                    }
+                }
+            }
+            const bool function = kind == 3;
             // The index also includes functions usable only as callbacks.
             if (function && (ambiguous || calling)) return {};
             const auto* details = item.if_contains("labelDetails");
@@ -4326,6 +4560,7 @@ namespace jvav {
             std::string_view label, space;
             std::size_t row;
             unsigned kind;
+            bool workspace;
 
             json::object item() const {
                 return {{"label", label}, {"kind", kind}, {"data", json::object{{"library", row}}}};
@@ -4358,12 +4593,12 @@ namespace jvav {
         std::vector<match> page;
         page.reserve(import_limit + 1);
         auto rank = [&](const match& entry) {
-            return std::tuple{!entry.label.starts_with(word), entry.label.size(), entry.label, entry.space};
+            return import_rank(entry.label, entry.space, entry.workspace, entry.label.starts_with(word));
         };
         auto offer = [&](const match& entry) {
             if (entry.label == word) {
                 if (!direct.contains(lookup_key(entry.label, entry.kind)))
-                    imports.push_back({std::string(entry.space), std::make_shared<const json::object>(entry.item())});
+                    imports.push_back({std::string(entry.space), std::make_shared<const json::object>(entry.item()), entry.workspace});
                 return;
             }
             // Keep one extra candidate for isIncomplete. Exact alternatives
@@ -4382,9 +4617,11 @@ namespace jvav {
         auto scan = [&](lookup mode) {
             for (const auto& [path, source] : inputs) {
                 const auto& catalog = source.completions;
+                const bool workspace = !path.starts_with("jvav-stdlib:");
                 if (catalog.names.empty() || !catalog.target) continue;
                 const std::string_view space = source.index->scope.name;
                 const bool imported = space.empty() || space == scope.name || std::ranges::contains(scope.imports, space);
+                if (!imported && explicit_import_only(space)) continue;
                 if (mode != lookup::instructions && imported != (mode == lookup::visible_names)) continue;
                 // Within each file the generator orders ordinary names and
                 // instruction forms separately, then by label in each group.
@@ -4400,9 +4637,9 @@ namespace jvav {
                     if ((!imported && it->primitive) || !(it->targets & catalog.target) || (safe_call && it->unsafe_call)) continue;
                     // A fuzzy pass starts only when prefixes didn't fill the
                     // page. Once full, its worst entry is necessarily fuzzy.
-                    // Length alone then rules out longer names before we
+                    // Within one origin, length rules out longer names before we
                     // touch the label bytes or probe either visibility map.
-                    if (mode == lookup::fuzzy && page.size() > import_limit && label.size() > page.front().label.size()) continue;
+                    if (mode == lookup::fuzzy && page.size() > import_limit && workspace == page.front().workspace && label.size() > page.front().label.size()) continue;
                     if (mode == lookup::fuzzy && label.starts_with(word)) continue;
                     if ((mode != lookup::prefix && !matches_completion(label, word)) || visible.contains(label)) continue;
                     const auto name = lookup_key(label, it->kind);
@@ -4416,7 +4653,7 @@ namespace jvav {
                         continue;
                     }
                     if (!imported && mode != lookup::instructions) {
-                        offer({label, space, catalog.first + (it - catalog.names.begin()), it->kind});
+                        offer({label, space, catalog.first + (it - catalog.names.begin()), it->kind, workspace});
                         continue;
                     }
                     const auto payload = instructions.chinese && it->localized != it->end
@@ -4452,7 +4689,7 @@ namespace jvav {
         if (page.size() <= import_limit) scan(lookup::fuzzy);
         std::ranges::sort_heap(page, {}, rank);
         for (const auto& entry : page) {
-            imports.push_back({std::string(entry.space), std::make_shared<const json::object>(entry.item())});
+            imports.push_back({std::string(entry.space), std::make_shared<const json::object>(entry.item()), entry.workspace});
         }
     }
 
@@ -4887,7 +5124,9 @@ namespace jvav {
         if (position == instruction_position::argument) return result;
         const bool layout_query = prefix.contains("offsetof") || prefix.contains("alignof") || prefix.contains("sizeof");
         const bool argument_start = separator != prefix.npos && (prefix[separator] == '(' || prefix[separator] == ',');
-        const auto active = !importing && !in_mode && (argument_start || prefix.contains('<') || layout_query || imports_native_instructions(unit.scope))
+        const auto argument_separator = after_dot ? prefix.substr(0, separator).find_last_not_of(" \t\r\n") : separator;
+        const bool argument_value = argument_separator != prefix.npos && (prefix[argument_separator] == '(' || prefix[argument_separator] == ',' || prefix[argument_separator] == ':');
+        const auto active = !importing && !in_mode && (argument_value || prefix.contains('<') || layout_query || imports_native_instructions(unit.scope))
             ? arguments_at(index, byte) : std::nullopt;
         if (active && active->layout && active->layout->name == "offsetof" && active->position) {
             if (active->position != 1 || before_word.size() < active->name_offset) return result;
@@ -4930,6 +5169,14 @@ namespace jvav {
             for (const auto& space : unit.scope.imports)
                 if (space != unit.scope.name) append_internal(items, space);
         };
+        auto suggest_static = [&](std::string_view qualifier, const member_access_scope& access) {
+            bool ambiguous = false;
+            const auto type = context.declarations.resolve(unit.scope, qualifier, ambiguous);
+            if (is_native_type(type)) {
+                suggest_static_methods(result, type, access, safe_context);
+            } else if (const auto it = unit.scope.lookup(record_templates, qualifier, ambiguous); it != record_templates.end())
+                suggest_methods(result, it->first, access, safe_context);
+        };
         // Resolve :: before receiver completion, even when a local shadows
         // the first component. Rooted references never need an import edit.
         if (line.contains("::")) {
@@ -4953,12 +5200,28 @@ namespace jvav {
                 if (capture) return nullptr;
                 auto items = global_completions(index, *root, word, safe_call);
                 if (root->empty()) append_visible_internal(items);
-                else append_internal(items, *root);
+                else {
+                    append_internal(items, *root);
+                    suggest_static(*root, access_scope(index, caller_at(index, byte)));
+                    for (auto& item : result) {
+                        const std::string_view label = item.at("label").as_string();
+                        if (!matches_completion(label, word)) continue;
+                        const auto path = qualify(*root, label);
+                        if (context.functions.contains(path) || context.functions.contains(private_name(path, index))) continue;
+                        items.push_back(std::move(item));
+                    }
+                }
                 return items;
             }
         }
         const auto* peers = capture ? capture->peers : nullptr;
         bool resolved = false;
+        std::vector<call_signature> signatures;
+        if (active && argument_value && !types_only && !active->template_arguments && (prefix[argument_separator] != ':' || !active->argument_label.empty())) {
+            signatures = call_signatures(index, byte, *active);
+            suggest_enum_arguments(result, index, word, *active, signatures, after_dot ? std::optional{separator} : std::nullopt);
+            if (after_dot) return result;
+        }
         const bool pending_headers = after_dot && available_headers && available_headers->pending();
         auto members = after_dot && !types_only && !importing ? suggest_fields(index, before_word, literal, safe_context, peers, resolved) : std::nullopt;
         // A C++ specialization may still need Clang. A Jvav receiver
@@ -5316,8 +5579,8 @@ namespace jvav {
         auto suggest_view = [&] {
             if (!matches_completion("view", word)) return;
             const auto docs = annotation == type_site::parameter
-                ? instructions.localized("A `view T` parameter borrows local or global storage for reading. Multiple views may share a location. Use `view (int*)` to borrow the pointer itself.")
-                : instructions.localized("Use `view int*` to read an integer through a pointer and `int* view` to prevent reassignment of the pointer. The two can be combined as `view int* view`. A parameter of type `view (int*)` borrows the pointer itself for the call.");
+                ? instructions.localized("A `view T` parameter provides read-only access to local or global storage. Multiple views may share a location. Use `view (int*)` to read the pointer itself by reference.")
+                : instructions.localized("Use `view int*` to read an integer through a pointer and `int* view` to prevent reassignment of the pointer. The two can be combined as `view int* view`. A parameter of type `view (int*)` provides read-only access to the pointer itself during the call.");
             result.push_back(json::object{ { "label", "view" }, { "kind", 14 },
                 { "documentation", json::object{ { "kind", "markdown" }, { "value", docs } } } });
         };
@@ -5374,7 +5637,7 @@ namespace jvav {
                 result.clear();
             }
         }
-        if (argument_start && active && !types_only) suggest_argument_labels(result, index, byte, word, *active);
+        if (argument_start && active && !types_only) suggest_argument_labels(result, index, byte, word, *active, signatures);
         if (!after_dot) suggest_parameters(result, index, byte, (types_only || in_template) && !mixed_arguments ? std::optional<bool>{types_only} : std::nullopt);
         if (separator != prefix.npos && prefix[separator] == ':' && header.contains('<') &&
             (header.contains("fun ") || header.starts_with("class ") || header.starts_with("struct ")) &&
@@ -5388,10 +5651,14 @@ namespace jvav {
                 suggest_bool |= type == type_symbol::boolean || type == type_symbol::error;
                 suggest_null |= is_pointer(type) || type == type_symbol::error;
                 if (!is_enum_type(type)) continue;
-                const auto& entry = declarations.definition(type);
-                for (const auto& member : entry.members) {
-                    auto label = after_dot ? member : std::string(short_name(entry.name)) + "." + member;
-                    result.push_back(json::object{ { "label", label }, { "kind", 20 }, { "detail", entry.name } });
+                const auto first = result.size();
+                suggest_enum_values(result, type);
+                if (!after_dot) {
+                    const auto prefix = std::string(short_name(declarations.definition(type).name)) + ".";
+                    for (auto i = first; i < result.size(); ++i) {
+                        auto& label = result[i].as_object().at("label");
+                        label = prefix + std::string(label.as_string());
+                    }
                 }
             }
             if (after_dot && !result.empty()) return result;
@@ -5401,9 +5668,9 @@ namespace jvav {
             if (suggest_null) result.push_back(json::object{ { "label", "null" }, { "kind", 12 } });
         }
         if ((!value_argument || mixed_arguments) && !after_dot) {
-            for (const auto name : { "bitint", "ubitint" }) {
+            for (const std::string_view name : { "bitint", "ubitint", "bitfloat" }) {
                 if (!matches_completion(name, word)) continue;
-                result.push_back(json::object{ { "label", name }, { "kind", 7 }, { "detail", std::string(name) + "(N)" } });
+                result.push_back(json::object{ { "label", name }, { "kind", 7 }, { "detail", std::string(name) + (name == "bitfloat" ? "(N, E)" : "(N)") } });
             }
             for (const auto& type : builtin_types) {
                 if (!matches_completion(type.name, word)) continue;
@@ -5500,14 +5767,6 @@ namespace jvav {
             return std::move(result);
         };
         const auto access = access_scope(index, after_dot ? caller_at(index, byte) : std::nullopt);
-        auto suggest_static = [&](std::string_view qualifier) {
-            bool ambiguous = false;
-            const auto type = declarations.resolve(unit.scope, qualifier, ambiguous);
-            if (is_native_type(type)) {
-                suggest_static_methods(result, type, access, safe_context);
-            } else if (const auto it = unit.scope.lookup(record_templates, qualifier, ambiguous); it != record_templates.end())
-                suggest_methods(result, it->first, access, safe_context);
-        };
         auto suggest_unimported_members = [&](std::string_view qualifier, bool calls_only) {
             if (qualifier.empty() || qualifier.contains('.') || declarations.namespaces.contains(qualifier)) return;
             auto methods = [&](const auto& entries, std::string_view path) {
@@ -5530,7 +5789,7 @@ namespace jvav {
         if (types_only && !after_dot) {
             if (annotation == type_site::parameter && !in_template && separator != prefix.npos && prefix[separator] == ':') {
                 if (matches_completion("mut", word)) {
-                    const auto docs = instructions.localized("A `mut T` parameter requires writable local or global storage. Other arguments must not borrow overlapping storage. The borrow provides no thread synchronization.");
+                    const auto docs = instructions.localized("A `mut T` parameter requires writable local or global storage. No other argument may refer to overlapping storage. Passing a `mut` argument does not synchronize threads.");
                     result.push_back(json::object{ { "label", "mut" }, { "kind", 14 }, { "documentation", json::object{ { "kind", "markdown" }, { "value", docs } } } });
                 }
                 if (matches_completion("value", word))
@@ -5552,7 +5811,7 @@ namespace jvav {
             if (path.starts_with("cpp.") || (types_only && native_namespace(path))) {
                 result.clear();
                 suggest_namespace(path, false);
-                if (!types_only) suggest_static(path);
+                if (!types_only) suggest_static(path, access);
                 return namespace_choices(path);
             }
             if (!path.empty() && !native_namespace(path)) {
@@ -5611,7 +5870,7 @@ namespace jvav {
                 const auto qualifier = path_name(path.substr(0, dot));
                 result.clear();
                 suggest_namespace(qualifier, true);
-                suggest_static(qualifier);
+                suggest_static(qualifier, access);
                 suggest_unimported_members(qualifier, true);
                 return namespace_choices(qualifier);
             }
@@ -5640,7 +5899,7 @@ namespace jvav {
                     suggest_enum_members(machine::operation_type);
                 } else if (!ambiguous) {
                     suggest_namespace(qualifier, false);
-                    suggest_static(qualifier);
+                    suggest_static(qualifier, access);
                     if (type == type_symbol::error) suggest_unimported_members(qualifier, false);
                 }
                 return namespace_choices(qualifier);
@@ -5721,7 +5980,7 @@ namespace jvav {
             if (site == keyword_site::after_name) keywords({"is", "as", "as?"});
             if (!expression) {
                 keywords({"discard", "catch", "constexpr", "val", "var", "else", "mut ref"});
-                if (!block) keywords({"namespace", "import", "architecture", "instruction", "enum", "struct", "class", "public", "private", "fun",
+                if (!block) keywords({"namespace", "import", "architecture", "instruction", "enum", "error_set", "struct", "class", "public", "private", "fun",
                     "static", "mut", "volatile", "pure", "async", "constant_time", "noalloc", "isolated", "noreturn", "nodiscard", "distinct", "using",
                     "concept", "interface", "type", "where", "naked", "annotation", "copy", "dynamic", "batch_for", "ensures", "ensures result from", "consteval", "inline", "forceinline", "extern", "operator",
                     "abstract", "final", "override", "virtual", "internal", "protected", "explicit", "friend", "init"});
@@ -5775,7 +6034,7 @@ namespace jvav {
                 if (!name.starts_with(word)) continue;
                 const auto& item = context[id];
                 if (in_register) {
-                    if (!register_operand_width(item)) continue;
+                    if (!register_operand_width(item, active->register_mnemonic)) continue;
                     const auto* var = std::get_if<variable_symbol>(&item.value);
                     if (*active->register_position == 0 && (!var || var->read_only)) continue;
                 } else if (const auto* param = std::get_if<parameter_symbol>(&item.value)) {
@@ -5788,9 +6047,12 @@ namespace jvav {
             }
             return operands;
         }
-        if (!machine_body && !in_template && !value_argument && matches_completion("is_literal", word)) {
-            const auto& query = *find_instruction("is_literal");
-            result.push_back(json::object{ { "label", query.label }, { "kind", 3 }, { "detail", query.name }, { "documentation", instructions.description(query) } });
+        if (!machine_body && !in_template && !value_argument) {
+            for (std::string_view name : { "is_literal", "trustme", "dibs", "sayswho", "proveit" }) {
+                if (!matches_completion(name, word)) continue;
+                const auto& query = *find_instruction(name);
+                result.push_back(json::object{ { "label", query.label }, { "kind", name == "is_literal" ? 3 : 14 }, { "detail", query.name }, { "documentation", instructions.description(query) } });
+            }
         }
         if (machine_body && !visible.contains("target")) {
             result.push_back(json::object{ { "label", "target" }, { "kind", 6 }, { "detail", "target.supports, target.choose" } });
@@ -5974,7 +6236,10 @@ namespace jvav {
             const auto format = shared && *shared == "pattern" ? import_insertion::encoding::pattern : import_insertion::encoding::full;
             return completions(index, byte, trigger && trigger->is_string() ? std::string_view(trigger->as_string()) : std::string_view{}, nullptr, search, loading_headers, {}, format);
         }
-        if (method == "textDocument/hover") return hover_at(index, byte);
+        if (method == "textDocument/hover") {
+            const auto* expand = params.as_object().if_contains("jvavExpandExceptions");
+            return hover_at(index, byte, expand && expand->is_bool() && expand->as_bool());
+        }
         if (host_tools && method == "textDocument/definition" && (!headers.dependencies.empty() || !cpp_headers.dependencies.empty() || !objc_headers.dependencies.empty())) {
             auto target = header_definition(index, byte);
             if (!target.is_null()) return target;

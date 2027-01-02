@@ -113,6 +113,21 @@ edit(main, documents[main][1].replace("b.read(true)", 'b.read("a")').replace("n.
 for key, name in (("method", "b.read"), ("extension", "n.test")):
     query(key + "_bad", main, name + "(", "signatureHelp")
     query(key + "_bad_definition", main, name, "definition")
+calls = """class parent { fun write(x: int): int = x }
+class child : parent() { fun write(x: double): int = 10 }
+fun run(w: child, spare: int) {
+    discard w.write(42)
+    discard w.write(43)
+}
+"""
+one = calls.replace("fun run", "[shutup(.unused_parameter)] fun run").replace("discard w.write(42)", "[shutup(.base_exact_match)] discard w.write(42)")
+both = calls.replace("fun run", "[shutup(.base_exact_match, unused_parameter)] fun run")
+expected = {}
+for source, lines in ((calls, [3, 4]), (one, [4]), (both, []), (calls, [3, 4])):
+    edit(main, source)
+    version = documents[main][0]
+    expected[version] = lines
+    query(f"warning-{version}", main, "w.write(43")
 send("shutdown", {}, "end")
 send("exit", {})
 
@@ -129,7 +144,16 @@ while data:
         assert "error" not in message, message
         replies[message["id"]] = message["result"]
     elif message["method"] == "textDocument/publishDiagnostics":
-        errors.extend(issue for issue in message["params"]["diagnostics"] if issue["severity"] == 1)
+        params = message["params"]
+        issues = params["diagnostics"]
+        errors.extend(issue for issue in issues if issue["severity"] == 1)
+        if params["uri"] == main and params["version"] in expected:
+            lines = expected.pop(params["version"])
+            exact = [issue for issue in issues if issue.get("code") == "base-exact-match"]
+            assert [issue["range"]["start"]["line"] for issue in exact] == lines, issues
+            assert all(issue["severity"] == 2 and len(issue["relatedInformation"]) == 2 for issue in exact)
+            assert any(issue.get("code") == "unused-parameter" and issue["range"]["start"]["line"] == 2 for issue in issues) == (len(lines) == 2)
+assert not expected, expected
 
 
 def hover(key):

@@ -1,5 +1,7 @@
+#include <library_roles.h>
 #include <analysis.h>
 #include <code_analysis/binding/semantics.h>
+#include <code_analysis/standard_library.h>
 
 #include <algorithm>
 #include <charconv>
@@ -55,8 +57,9 @@ namespace jvav {
         }
 
         std::string pattern_label(const template_pattern& pattern, std::string_view text) {
-            auto result = std::string(pattern.spelling.text(text));
-            if (pattern.value_type) result += ": " + std::string(pattern.value_type->text(text));
+            auto result = std::string(pattern.value_parameter ? "val " : "");
+            result += pattern.spelling.text(text);
+            if (pattern.annotation) result += ": " + std::string(pattern.annotation->text(text));
             if (pattern.pack) result += "...";
             return result;
         }
@@ -64,6 +67,33 @@ namespace jvav {
         std::string_view trim(std::string_view text) {
             text.remove_prefix(std::min(text.size(), text.find_first_not_of(" \t\r\n")));
             return text.substr(0, text.find_last_not_of(" \t\r\n") + 1);
+        }
+
+        // The editor may have only a partial expression and no imports yet.
+        // Derive import suggestions from the same defaults the binder will see.
+        const auto& iterable_defaults() {
+            static const auto methods = [] {
+                std::vector<std::pair<std::string_view, std::string_view>> result;
+                for (const auto& source : all_library_sources()) {
+                    if (std::string_view(source.path) != library_roles::iteration_action_path) continue;
+                    const auto text = source.text;
+                    const auto parsed = parse_sources({&text, 1}, lexer_options{.worker_count = 1});
+                    const auto& tree = parsed.front().tree;
+                    for (const auto& decl : tree.interfaces) {
+                        if (std::ranges::none_of(decl.defaults, [&](auto node) {
+                            return std::get<function_declaration>(tree[node].value).name.text(text) == library_roles::iteration_action;
+                        })) continue;
+                        for (auto id : decl.defaults) {
+                            const auto& fn = std::get<function_declaration>(tree[id].value);
+                            if (fn.visibility != member_visibility::public_ || fn.unsafe_call || !fn.body()) continue;
+                            const auto start = tree[id].span.offset;
+                            result.emplace_back(fn.name.text(text), trim(text.substr(start, tree[*fn.body()].span.offset - start)));
+                        }
+                    }
+                }
+                return result;
+            }();
+            return methods;
         }
 
         // Before instantiation only a direct constructor supplies a reliable
@@ -357,6 +387,14 @@ namespace jvav {
                 continue;
             }
             auto type = declarations.resolve(unit.scope, path, ambiguous);
+            if (path == "bitfloat" && i + 1 < tokens.size() && tokens[i + 1].kind == open_parenthesis) {
+                for (auto j = i + 2; j < tokens.size() && j <= i + 9; ++j) {
+                    if (tokens[j].kind != close_parenthesis) continue;
+                    const auto name = path_name(text.substr(start, end_of(tokens[j].span) - start));
+                    if (const auto it = unit.record_annotations.find(name); it != unit.record_annotations.end()) type = it->second;
+                    break;
+                }
+            }
             if ((path == "bitint" || path == "ubitint") && i + 3 < tokens.size() && tokens[i + 1].kind == open_parenthesis)
                 type = lookup_type(path_name(text.substr(start, end_of(tokens[i + 3].span) - start)));
             if (type != type_symbol::error) {
@@ -507,14 +545,13 @@ namespace jvav {
                 const auto parameter = std::ranges::find(introduced, span.offset, &source_span::offset);
                 if (parameter != introduced.end()) {
                     const auto id = *parameter;
-                    const auto kind = pattern.value_type && !pattern.value_type->text(text).contains('<')
-                        ? binding_kind::value : binding_kind::type;
-                    auto detail = pattern.value_type ? pattern_label(pattern, text) : std::string(id.text(text)) + (pattern.pack ? "..." : "");
+                    const auto kind = pattern.value_parameter ? binding_kind::value : binding_kind::type;
+                    auto detail = pattern.annotation ? pattern_label(pattern, text) : std::string(id.text(text)) + (pattern.pack ? "..." : "");
                     declare({ id, node.span, kind, std::move(detail), pattern.pack });
                 } else if (span.length) {
                     index_type_names(index, span);
                 }
-                if (pattern.value_type) index_type_names(index, *pattern.value_type);
+                if (pattern.annotation) index_type_names(index, *pattern.annotation);
                 if (pattern.default_type) index_type_names(index, *pattern.default_type);
             }
 
@@ -700,7 +737,7 @@ namespace jvav {
                 const auto& pattern = original.patterns[std::min(i, original.patterns.size() - 1)];
                 if (std::ranges::find(info.parameters, pattern.spelling.offset, &source_span::offset) == info.parameters.end()) continue;
                 auto type = args[i].type;
-                if (!pattern.value_type) {
+                if (!pattern.value_parameter) {
                     for (char ch : pattern.spelling.text(text))
                         if (ch == '*' && is_pointer(type)) type = pointee(type);
                 }
@@ -866,7 +903,7 @@ namespace jvav {
             const auto owner = fn.owner.text(source);
             const bool record = key.contains('<') && owner.contains('<') &&
                 short_name(std::string_view(key).substr(0, key.find('<'))) == short_name(owner.substr(0, owner.find('<')));
-            if (!record && !std::ranges::any_of(fn.patterns, [&](const auto& pattern) { return pattern.spelling.text(source) == owner; })) continue;
+            if (!record && !std::ranges::any_of(fn.patterns, [&](const auto& pattern) { return !pattern.value_parameter && pattern.spelling.text(source) == owner; })) continue;
             candidates.push_back(id);
             modules.insert(context.files[id.file_index].scope.name);
         }
@@ -970,9 +1007,28 @@ namespace jvav {
         const auto* receiver = literal.type == type_symbol::error ? file.name_at(last) : nullptr;
         if (auto kind = reflection_at(index, last + 1)) {
             json::array items;
+            const auto sequence = file.reflection_sequences.find(last + 1);
+            const bool imported = unit.scope.name == library_roles::iteration_action_space || std::ranges::contains(unit.scope.imports, library_roles::iteration_action_space);
             for (const auto& member : reflection_members(*kind)) {
-                items.push_back(json::object{{"label", member.name}, {"kind", member.method() ? 2 : 10}, {"detail", member.signature()},
-                    {"documentation", instructions.localized(member.description)}});
+                json::object item{{"label", member.name}, {"kind", member.method() ? 2 : 10}, {"detail", member.reflection_signature(context.declarations)},
+                    {"documentation", instructions.localized(member.description)}};
+                if (member.name == "iterator" && sequence != file.reflection_sequences.end()) {
+                    item["detail"] = "iterator(): iterator<" + context.declarations.spelling(element_type(sequence->second)) + ">";
+                    if (!imported) import_point(index).attach(item, library_roles::iteration_action_space);
+                }
+                items.push_back(std::move(item));
+            }
+            if (sequence != file.reflection_sequences.end()) {
+                const auto declared = items.size();
+                append_interface_methods(items, index, {sequence->second, {}, receiver_storage::read_only, {}, safe_context, caller_at(index, dot)});
+                if (items.size() == declared) {
+                    const auto insertion = import_point(index);
+                    for (const auto& [name, signature] : iterable_defaults()) {
+                        json::object item{{"label", name}, {"kind", 2}, {"detail", signature}};
+                        if (!imported) insertion.attach(item, library_roles::iteration_action_space);
+                        items.push_back(std::move(item));
+                    }
+                }
             }
             resolved = true;
             return items;
@@ -1095,9 +1151,19 @@ namespace jvav {
         }
         if (pack) return json::array{ json::object{ { "label", "length" }, { "kind", 10 }, { "detail", "length: int (compile-time)" } } };
         if (type == type_symbol::error || before_word[last] == ')' || argument.storage == receiver_storage::unknown) {
-            for (std::size_t j = 0; j < unit.syntax.tree.root.index; ++j) {
-                const auto& node = unit.syntax.tree.nodes[j];
+            const auto& tree = unit.syntax.tree;
+            for (std::size_t j = 0; j < tree.root.index; ++j) {
+                const auto& node = tree.nodes[j];
                 if (end_of(node.span) != last + 1) continue;
+                // The trailing block and its call end at the same brace. Inline
+                // iteration lowers the block to the element declaration (it).
+                // Neither argument is the receiver, even in a snapshot from
+                // before the dot was typed.
+                if (std::holds_alternative<variable_declaration>(node.value)) continue;
+                if (std::holds_alternative<lambda_expression>(node.value)) {
+                    const auto* call = std::get_if<call_expression>(&tree.nodes[j + 1].value);
+                    if (call && call->trailing_lambda && !call->arguments.empty() && call->arguments.back().index == j) continue;
+                }
                 if (const auto* bound = unit.expression_for({ j }); bound && bound->type != type_symbol::error) {
                     // Postorder puts the operand of a postfix dot before
                     // any surrounding unary or binary expression.
@@ -1382,7 +1448,7 @@ namespace jvav {
                             const bool statement = prefix.find_first_not_of(" \t", begin) == prefix.npos;
                             const auto gap = text.substr(end_of(id), token.span.offset - end_of(id));
                             const auto* bound = hit ? std::get_if<const assembly_opcode*>(&hit->target) : nullptr;
-                            if (path == "is_literal") {
+                            if (path == "is_literal" || path == "trustme" || path == "__assume" || path == "dibs" || path == "__exclusive" || path == "sayswho" || path == "proveit") {
                                 list = argument_list{ {}, 0, false, id.offset };
                                 list->query = find_instruction(path);
                             } else if (bound) list = argument_list{ {}, 0, false, id.offset, *bound };
@@ -1390,6 +1456,7 @@ namespace jvav {
                                      stack.back().list->accepts_register()) {
                                 list = argument_list{ {}, 0, false, id.offset };
                                 list->register_position = stack.back().list->position;
+                                list->register_mnemonic = stack.back().list->instruction->mnemonic;
                             }
                             else if (statement && !hit && !list && gap.find_first_of("\r\n") == gap.npos) {
                                 // The parser has no instruction node until the closing parenthesis.
@@ -1451,12 +1518,12 @@ namespace jvav {
             const auto parameters = argument_patterns(definition(source));
             if (parameters.empty() || (list.position >= parameters.size() && !parameters.back().pack)) return;
             const auto& param = parameters[std::min(list.position, parameters.size() - 1)];
-            if (!param.value_type) {
+            if (!param.value_parameter) {
                 choices.accepts_type = true;
                 return;
             }
             const auto index = source.file_index;
-            const auto name = path_name(param.value_type->text(*files[index].text));
+            const auto name = path_name(param.annotation->text(*files[index].text));
             if (name.contains('<')) return;
             bool ambiguous = false;
             choices.value_types.insert(context.declarations.resolve(context.files[index].scope, name, ambiguous));
@@ -1797,13 +1864,18 @@ namespace jvav {
         if (!list) return nullptr;
         if (list->register_position || list->query) {
             const auto& entry = list->register_position ? register_of : *list->query;
+            const auto parameter = list->register_position ? "name" :
+                entry.label == "dibs" || entry.label == "__exclusive" ? "resource" :
+                entry.label == "trustme" || entry.label == "__assume" ? "condition: bool" : "expression";
+            json::array parameters{json::object{{"label", parameter}}};
+            if (entry.label == "proveit") parameters.push_back(json::object{{"label", "message: string"}});
             json::object item{
                 { "label", entry.name },
-                { "parameters", json::array{ json::object{ { "label", list->register_position ? "name" : "expression" } } } },
+                { "parameters", std::move(parameters) },
                 { "documentation", json::object{ { "kind", "markdown" }, { "value", instructions.description(entry) } } }
             };
             return json::object{ { "signatures", json::array{ std::move(item) } },
-                                 { "activeSignature", 0 }, { "activeParameter", 0 } };
+                                 { "activeSignature", 0 }, { "activeParameter", entry.label == "proveit" && list->position ? 1 : 0 } };
         }
         if (list->instruction) return instruction_help(*list->instruction, list->position);
         if (list->layout || is_function_pointer(list->callback)) return native_signature_help(index, *list);
@@ -1830,7 +1902,7 @@ namespace jvav {
                 if (!arguments.empty()) {
                     json::array params;
                     for (const auto& p : arguments)
-                        params.push_back(json::object{ { "label", p.spelling.text(*file.text) } });
+                        params.push_back(json::object{ { "label", pattern_label(p, *file.text) } });
                     const auto active = std::min(list->position, params.size() - 1);
                     json::object item{ { "label", binding.detail }, { "parameters", std::move(params) } };
                     return json::object{ { "signatures", json::array{ std::move(item) } },
@@ -1904,7 +1976,7 @@ namespace jvav {
             if (field.initializer) item += " = " + std::string(context.files[source.file_index].syntax.tree[*field.initializer].span.text(text));
             if (!result.parameters.empty()) result.label += ", ";
             result.label += item;
-            result.parameters.push_back({ std::move(item), name });
+            result.parameters.push_back({ std::move(item), name, instance && i < instance->fields.size() ? instance->fields[i].second : type_symbol::error });
         }
         result.label += ')';
         return result;
@@ -1981,8 +2053,9 @@ namespace jvav {
                         continue;
                     }
                     if (std::holds_alternative<function_declaration>(node.value)) {
-                        const auto end = end_of(param.value_type.value_or(param.spelling));
-                        auto item = std::string(text.substr(param.spelling.offset, end - param.spelling.offset));
+                        const auto end = end_of(param.annotation.value_or(param.spelling));
+                        auto item = std::string(param.value_parameter ? "val " : "");
+                        item += text.substr(param.spelling.offset, end - param.spelling.offset);
                         if (param.pack) item += "...";
                         add(std::move(item));
                     } else add(pattern_label(param, text));
@@ -2021,6 +2094,8 @@ namespace jvav {
                         if (!param.name.length) continue;
                         std::string item;
                         if (param.reference) item = param.borrow == borrow_kind::mut ? "mut ref " : "ref ";
+                        if (param.move_parameter) item += "move ";
+                        if (param.deferred) item += "defer ";
                         if (param.inferred_type) {
                             item += param.name.text(text);
                             add(std::move(item), param.name.text(text));
@@ -2033,6 +2108,11 @@ namespace jvav {
                         if (param.pack) item += "...";
                         add(std::move(item), param.name.text(text));
                     }
+                }
+                if (id && fn->constructor != constructor_kind::field_defaults && fn->constructor != constructor_kind::inherited_fields) {
+                    const auto& parameters = std::get<function_symbol>(context[*id].value).parameters;
+                    for (std::size_t i = 0; i < params.size() && first + i < parameters.size(); ++i)
+                        params[i].type = std::get<parameter_symbol>(context[parameters[first + i]].value).type;
                 }
                 if (free_receiver && id) label = signature(*id, signature_format::dot_call);
             } else {

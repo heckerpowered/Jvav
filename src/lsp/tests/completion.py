@@ -290,6 +290,35 @@ def check_namespaces():
         editor.close()
 
 
+def check_rooted_static():
+    editor = Editor()
+    try:
+        editor.edit(library, """namespace storage
+class file {
+    static fun open(n: int): int = n
+    private static fun hidden(): int = 0
+    fun read(): int = 2
+}
+""")
+        prefix = "import storage\nfun demo(): int {\n    val file = file()\n    return file.read() + "
+        editor.edit(main, prefix + "::file.\n}\n")
+        labels = member_labels(editor, "::file.")
+        assert "open" in labels and "read" not in labels and "hidden" not in labels, labels
+        editor.edit(main, prefix + "::file.open(40)\n}\n")
+        visible(editor, "::fi", "file")
+        visible(editor, "::file.op", "open")
+        assert editor.query("definition", "::fi")["uri"] == library
+        assert editor.query("definition", "::file.op")["range"]["start"]["line"] == 2
+        assert "open(n: int)" in editor.query("hover", "::file.op")["contents"]["value"]
+        assert "n: int" in editor.query("signatureHelp", "::file.open(")["signatures"][0]["label"]
+        assert not [d for d in editor.diagnostics[main, editor.versions[main]] if d["severity"] == 1]
+        editor.edit(main, prefix + "file.\n}\n")
+        labels = member_labels(editor, "file.")
+        assert "read" in labels and "open" not in labels, labels
+    finally:
+        editor.close()
+
+
 def check_library_visibility():
     editor = Editor()
     try:
@@ -308,6 +337,43 @@ def check_library_visibility():
         editor.edit(main, "import custom\nimport std.concurrency.async\nfun demo() { unsafe { jvav_ } }\n")
         visible(editor, "jvav_", "jvav_custom")
         assert not editor.complete("jvav_", "jvav_async_step")
+    finally:
+        editor.close()
+
+
+def check_enum_arguments():
+    editor = Editor()
+    try:
+        for prefix, trigger in [("", "("), ("cam", None), (".", "."), (".cam", None), ("kind: ", " "), ("kind: .", ".")]:
+            marker = "system_device.devices(" + prefix
+            editor.edit(main, "import std.device\nimport std.collections\nfun demo() { " + marker + ") }")
+            for phase in ("typing", "bound"):
+                if phase == "bound":
+                    editor.query("hover", "fun demo")
+                result = editor.query("completion", marker, trigger=trigger)
+                items = result["items"] if isinstance(result, dict) else result
+                camera = [item for item in items if item["label"] == "camera" and item["kind"] == 20]
+                assert len(camera) == 1, (phase, marker, items[:4])
+                item = camera[0]
+                assert item.get("insertText", item["label"]) == ("camera" if "." in prefix else ".camera"), item
+                assert item["sortText"].startswith("00"), item
+        editor.edit(main, "enum K { camera, can }\nfun use(i: int, k: K) {}\nfun demo() { use(1,) }")
+        items = editor.query("completion", "use(1,", trigger=",")
+        assert any(item.get("insertText") == ".can" for item in items), items
+        editor.edit(main, "enum K { camera, can }\nenum M { camera, manual }\nfun use(k: K) {}\nfun use(m: M) {}\nfun demo() { use() }")
+        items = editor.query("completion", "use(", trigger="(")
+        assert {item["insertText"] for item in items if item["label"] == "camera"} == {"K.camera", "M.camera"}, items
+        assert any(item.get("insertText") == ".manual" for item in items), items
+        editor.edit(main, "import std.device\nfun demo() { system_device.devices(kind: .xyz) }")
+        editor.query("hover", "fun demo")
+        assert not editor.query("completion", "kind: .xyz")
+        editor.edit(main, "import std.device\nfun demo() { system_device.devices(.camera) }")
+        assert "device_kind.camera" in str(editor.query("hover", "devices(.cam"))
+        assert editor.query("definition", "devices(.cam")["uri"].endswith("/device/device.jvav")
+        editor.edit(main, "import std.system.graphics\nfun demo(): bool = gpu.adapters().first().support(.metal_depth_bounds) ?: false")
+        assert "gpu_feature.metal_depth_bounds" in str(editor.query("hover", "support(.metal_dep"))
+        assert editor.query("definition", "support(.metal_dep")["uri"].endswith("/desktop/gpu_features.jvav")
+        assert not [issue for issue in editor.diagnostics[main, editor.versions[main]] if issue["severity"] == 1]
     finally:
         editor.close()
 
@@ -595,6 +661,35 @@ fun demo(x: int, p: int*, pp: int**, f: (int) -> int, g: (int) -> bool) {
         editor.close()
 
 
+def check_trailing_block_members():
+    editor = Editor()
+    try:
+        source = "import std.network\nimport std.collections\nfun demo() {\n    val x = network_interface.interfaces()\n        .map { it.statistics() }"
+        rooted = source.replace("fun demo()", "fun demo(network_interface: int)").replace("= network_interface.", "= ::network_interface.")
+        filtered = "\n        .filter { it.send_speed != null }"
+        for chain in (source, source + filtered, rooted, rooted + filtered):
+            for suffix in ("\n        .", "", ".", ".fi"):
+                editor.edit(main, chain + suffix + "\n}\n")
+                if not suffix:
+                    editor.query("hover", "val x")
+                    continue
+                marker = "}" + suffix
+                # Unimported extensions can arrive later. The actual receiver
+                # and its element type must already be right on the first key.
+                early = dot_items(editor, marker)
+                editor.query("hover", "fun demo")
+                for items in (early, dot_items(editor, marker)):
+                    labels = {item["label"] for item in items}
+                    assert {"first", "count", "filter"} <= labels and not labels & {"size", "addresses", "gateways", "send_speed"}, labels
+                    assert any("network_statistics" in item["detail"] for item in items if item["label"] == "first")
+        editor.edit(main, source.replace("it.statistics()", "it.") + "\n}\n")
+        assert "addresses" in member_labels(editor, "it.")
+        editor.edit(main, "struct Parcel { val cost: int }\nfun wrap(f: (int) -> int): Parcel = Parcel(f(3))\nfun demo() { wrap { n -> n * 2 }. }\n")
+        assert "cost" in member_labels(editor, "}.")
+    finally:
+        editor.close()
+
+
 def check_factory_members():
     editor = Editor()
     try:
@@ -711,8 +806,10 @@ if __name__ == "__main__":
     check_import_prefix()
     check_invalidation()
     check_namespaces()
+    check_rooted_static()
     check_library_visibility()
     check_reflected_alias()
+    check_enum_arguments()
     check_completion_context()
     check_async_iteration()
     check_member_templates()
@@ -720,6 +817,7 @@ if __name__ == "__main__":
     check_literal_members()
     check_receiver_storage()
     check_dependent_receivers()
+    check_trailing_block_members()
     check_factory_members()
     check_receiver_changes()
     check_indexed_members()

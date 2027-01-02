@@ -65,8 +65,8 @@ add_library(lsp_analysis STATIC
     src/editing.cpp
     src/navigation.cpp
 )
-target_include_directories(lsp_analysis PUBLIC "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_link_libraries(lsp_analysis PUBLIC mamba mamba_messages Boost::json)
+target_include_directories(lsp_analysis PUBLIC "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/include" "$<TARGET_PROPERTY:mamba_core,BINARY_DIR>")
+target_link_libraries(lsp_analysis PUBLIC mamba_core mamba_messages Boost::json)
 if(EMSCRIPTEN)
     # A browser workspace has no host compiler, SDK or system header paths.
     target_include_directories(lsp_analysis PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../mamba/src")

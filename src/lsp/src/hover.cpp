@@ -1,4 +1,5 @@
 #include <analysis.h>
+#include <code_analysis/binding/exceptions.h>
 #include <messages.h>
 
 #include <algorithm>
@@ -61,6 +62,9 @@ namespace jvav {
                 return result;
             }
             switch (type) {
+                case type_symbol::exception_type:
+                    return chinese ? "保留原异常成员及可选的错误码。结合 `domain` 和 `code` 判断原因，读取 `message` 获取说明。" :
+                        "Keeps the original exception member and an optional cause. Branch on `domain` and `code` and read `message` for a description on demand.";
                 case type_symbol::single:
                     return chinese ? "IEEE 754 binary32 单精度浮点数，有效精度为 24 个二进制位。可无损转换为 `double`。" :
                         "An IEEE 754 binary32 number with 24 bits of precision. Conversion to `double` is exact.";
@@ -270,14 +274,28 @@ namespace jvav {
         else attach_completion_documentation(item, id.file_index, context.files[id.file_index].syntax.tree[fn.declaration].span);
     }
 
-    json::value analysis::hover_at(std::size_t index, std::size_t byte) const {
+    json::value analysis::hover_at(std::size_t index, std::size_t byte, bool expand_exceptions) const {
         const auto& file = files[index];
         const auto* name = file.name_at(byte);
-        auto result = name ? hover(index, *name) : json::value(nullptr);
+        auto result = name ? hover(index, *name, expand_exceptions || name->declaration) : json::value(nullptr);
         const auto& tree = context.files[index].syntax.tree;
         const auto contains = [byte](source_span span) {
             return span.length && span.offset <= byte && byte < span.offset + span.length;
         };
+        for (const auto& decl : tree.error_sets) {
+            if (!contains(decl.name)) continue;
+            const auto alias = context.error_sets.find(qualify(context.files[index].scope.name, decl.spelling));
+            if (alias == context.error_sets.end()) break;
+            std::string message = "```jvav\nerror_set " + decl.spelling + " =";
+            bool first = true;
+            for (const auto value : alias->second.expand(context)) {
+                message += first ? "\n    " : "\n    | ";
+                first = false;
+                message += exception_name(context, value);
+            }
+            message += "\n```";
+            return json::object{{"contents", json::object{{"kind", "markdown"}, {"value", std::move(message)}}}, {"range", range(index, decl.name)}};
+        }
 
         // Use the identifier for calls, including qualified calls. Hovering an argument
         // must not show the result or template arguments of the enclosing call.
@@ -341,7 +359,7 @@ namespace jvav {
         };
     }
 
-    json::value analysis::hover(std::size_t index, const occurrence& name) const {
+    json::value analysis::hover(std::size_t index, const occurrence& name, bool expand_exceptions) const {
         const auto& declarations = context.declarations;
         std::string code;
         std::string description;
@@ -386,7 +404,7 @@ namespace jvav {
 
         if (!name.selections.empty()) {
             for (const auto& selection : name.selections) {
-                auto entry = hover(index, { name.span, selection, false });
+                auto entry = hover(index, { name.span, selection, false }, expand_exceptions);
                 if (entry.is_null()) continue;
                 if (!message.empty()) message += "\n\n---\n\n";
                 message += std::string_view(entry.at("contents").at("value").as_string());
@@ -461,8 +479,8 @@ namespace jvav {
                     }
                 }
             }
-            if (summary) code = summary->hover;
-            else code = restricted ? restricted->label : signature(*id, signature_format::hover, facts ? &*facts : nullptr);
+            if (summary && !expand_exceptions) code = summary->hover;
+            else code = restricted ? restricted->label : signature(*id, signature_format::hover, facts ? &*facts : nullptr, expand_exceptions);
             if (abbreviated && !instantiated) {
                 // The declaration has no single parameter or result type.
                 // Show only the concrete signatures used by this workspace.
@@ -471,7 +489,7 @@ namespace jvav {
                     const symbol_id instance{ id->file_index, index };
                     const auto& fn = context.function_syntax(instance);
                     if (fn.template_origin && fn.template_origin->index == selected->node_index)
-                        instances.insert(signature(instance, signature_format::hover));
+                        instances.insert(signature(instance, signature_format::hover, nullptr, expand_exceptions));
                 }
                 if (!instances.empty()) {
                     code.clear();
@@ -642,8 +660,11 @@ namespace jvav {
             } else {
                 code = (member->method() ? "fun " : "val ") + member->signature();
                 if (access->receiver == type_symbol::error) origin = instructions.localized("Jvav · Parameter pack");
-                else if (access->receiver == type_symbol::reflection) origin = instructions.chinese ? "Jvav · 编译期反射" : "Jvav · Compile-time reflection";
-                else if (is_text(access->receiver) || is_optional(access->receiver) || is_fixed_array(access->receiver))
+                else if (access->receiver == type_symbol::reflection || is_descriptor(access->receiver)) {
+                    origin = instructions.chinese ? "Jvav · 编译期反射" : "Jvav · Compile-time reflection";
+                    code = (member->method() ? "fun " : "val ") + member->reflection_signature(declarations);
+                }
+                else if (access->receiver == type_symbol::exception_type || is_text(access->receiver) || is_optional(access->receiver) || is_fixed_array(access->receiver) || declarations.has_enumerator_name(access->receiver))
                     origin = "Jvav · `" + hover_type_names(declarations.spelling(access->receiver)) + "`";
                 else if (is_array_type(access->receiver)) origin = instructions.localized("Jvav · Array");
                 else if (access->receiver == type_symbol::register_value) origin = instructions.localized("Jvav · Register");
@@ -757,6 +778,8 @@ namespace jvav {
             code = std::string(short_name(entry.name)) + "." + entry.members.at(member->ordinal);
             code += (instructions.chinese ? "\n// 枚举成员序号 " : "\n// Enum constant ordinal: ") + std::to_string(member->ordinal);
             describe(entry.file_index, id, id, entry.name);
+            const auto text = exception_description(context, {member->type, static_cast<std::int32_t>(member->ordinal)});
+            if (!text.empty() && description.empty()) description = instructions.localized(text);
         } else if (const auto* opcode = std::get_if<const assembly_opcode*>(&name.target)) {
             code = assembly_signature(**opcode);
             description = instructions.description(**opcode, true);

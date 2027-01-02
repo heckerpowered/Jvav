@@ -73,29 +73,29 @@ namespace jvav {
         }
     }
 
-    void analysis::quick_fixes::socket_options(const diagnostic_site& site, const binding_diagnostic::closed_socket& problem) {
+    void analysis::quick_fixes::resource_options(const diagnostic_site& site, const binding_diagnostic::unavailable_resource& problem) {
         if (automatic || !remaining_previews || problem.operation.index >= tree.root.index || problem.previous.index >= tree.root.index) return;
         const auto* call = std::get_if<call_expression>(&tree[problem.operation].value);
         if (!call || call->arguments.empty()) return;
-        const auto& socket = tree[call->arguments.front()];
-        if (!std::holds_alternative<name_expression>(socket.value) || socket.move_prefix || socket.ref_prefix || socket.unsafe_prefix) return;
+        const auto& resource = tree[call->arguments.front()];
+        if (!std::holds_alternative<name_expression>(resource.value) || resource.move_prefix || resource.ref_prefix || resource.unsafe_prefix) return;
         const auto current = enclosing_statement(problem.operation);
         if (!current) return;
         const auto& statement = tree[*current];
         const auto* expr = std::get_if<expression_statement>(&statement.value);
         const bool standalone = expr && expr->expression.index == problem.operation.index;
         const auto span = statement.span;
-        if (!problem.write_side) {
-            const auto test = std::string(socket.span.text(text)) + ".is_open()";
+        if (!problem.guard.empty()) {
+            const auto test = std::string(resource.span.text(text)) + "." + std::string(problem.guard) + "()";
             if (standalone && !span.text(text).contains('\n')) {
                 const auto code = "if (" + test + ") { " + std::string(span.text(text)) + " }";
-                checked_option(site, {span, code, chinese ? "仅在套接字打开时执行" : "Run only when the socket is open"});
+                checked_option(site, {span, code, chinese ? "仅在资源可用时执行" : "Run only when the resource is available"});
             }
             const auto owner = project.caller_at(index, site.span.offset);
             if (owner && problem.operation.index < current->index && (standalone || std::holds_alternative<variable_declaration>(statement.value)) &&
                 std::get<function_symbol>(project.context[*owner].value).return_type == type_symbol::void_type) {
                 const auto line = (text.contains("\r\n") ? "\r\n" : "\n") + indent_at(span.offset);
-                checked_option(site, {{span.offset, 0}, "if (!" + test + ") { return }" + line, chinese ? "套接字已关闭时提前返回" : "Return early when the socket is closed"});
+                checked_option(site, {{span.offset, 0}, "if (!" + test + ") { return }" + line, chinese ? "资源不可用时提前返回" : "Return early when the resource is unavailable"});
             }
         }
         if (!standalone) return;
@@ -105,7 +105,7 @@ namespace jvav {
         const auto id = unit.symbol_for(problem.previous);
         const auto* callee = id ? std::get_if<function_symbol>(&project.context[*id].value) : nullptr;
         if (!earlier || earlier->expression.index != problem.previous.index || !callee ||
-            (callee->socket != socket_effect::close && callee->socket != socket_effect::shutdown_write)) return;
+            callee->resource.action != resource_action::close_on_zero) return;
         const auto list = siblings(*current, false);
         const auto it = std::ranges::find(list, current->index, &node_id::index);
         if (it == list.begin() || it == list.end() || std::prev(it)->index != previous->index) return;
@@ -114,7 +114,7 @@ namespace jvav {
         const auto gap = text.substr(end_of(closing), span.offset - end_of(closing));
         if (gap.find_first_not_of(" \t\r\n;") != text.npos) return;
         const auto code = std::string(span.text(text)) + std::string(gap) + std::string(closing.text(text));
-        checked_option(site, {{closing.offset, end_of(span) - closing.offset}, code, chinese ? "将本次操作移到关闭之前" : "Move this operation before closing the socket"});
+        checked_option(site, {{closing.offset, end_of(span) - closing.offset}, code, chinese ? "将本次操作移到关闭之前" : "Move this operation before closing the resource"});
     }
 
     std::optional<source_span> analysis::quick_fixes::local_val(symbol_id id) const {
@@ -269,7 +269,7 @@ namespace jvav {
         if (mut && (same_type || project.context.declarations.derives(value->type, project.binding_type(*alias)))) {
             json::array edits{edit({*mut, {}, {}})};
             if (marker) edits.push_back(edit({*marker, {}, {}}));
-            action(site, chinese ? "改为只读引用 ref" : "Borrow through a read-only ref", workspace(std::move(edits)), false);
+            action(site, chinese ? "改为只读引用 ref" : "Bind a read-only ref", workspace(std::move(edits)), false);
         }
         if (!same_type) return;
         if (mut) {
@@ -278,7 +278,7 @@ namespace jvav {
                 if (marker) edits.push_back(edit({*marker, {}, {}}));
                 action(site, chinese ? "将被引用的变量改为 var" : "Make the referenced variable writable", workspace(std::move(edits)), false);
             }
-        } else if (marker) offer(site, {*marker, {}, chinese ? "直接绑定引用，移除初始化前缀" : "Borrow directly without an initializer prefix"}, false);
+        } else if (marker) offer(site, {*marker, {}, chinese ? "直接绑定引用，移除初始化前缀" : "Bind the reference directly without an initializer prefix"}, false);
         if (!input.move_prefix && !project.context.declarations.can_copy(value->type)) return;
         if (input.move_prefix && !project.context.declarations.can_move(value->type)) return;
         json::array edits{edit({{start, local->name.offset - start}, mut ? "var " : "val ", {}})};
@@ -366,7 +366,7 @@ namespace jvav {
         auto suggest = [&](std::string keyword) {
             json::array edits{edit({{node.span.offset, 3}, keyword, {}})};
             if (prefix) edits.push_back(edit({*prefix, {}, {}}));
-            const auto title = (chinese ? "改用局部引用 " : "Borrow the original value with ") + keyword + " " + std::string(decl->name.text(text));
+            const auto title = (chinese ? "改用局部引用 " : "Refer to the original value with ") + keyword + " " + std::string(decl->name.text(text));
             action(site, title, workspace(std::move(edits)), false);
         };
         if (!target->reassigned) suggest("ref");

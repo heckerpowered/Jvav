@@ -54,17 +54,23 @@ namespace jvav {
                     for (auto& literal : values_for({}, type)) values.push_back(std::move(literal));
                 }
                 std::vector<std::string> cases;
-                for (const auto& exception : symbol->exceptions) {
-                    if (!is_enum_type(exception.type) || exception.ordinal < 0 || symbol->exceptions.size() > 4) {
-                        cases.clear();
-                        break;
+                const auto possible = symbol->exceptions.upper_bound();
+                if (!possible.complement) {
+                    for (std::size_t i = 0; i < possible.boundaries.size(); i += 2) {
+                        const auto first = possible.boundaries[i];
+                        const auto end = possible.boundaries[i + 1].ordinal;
+                        if (!is_enum_type(first.type) || first.ordinal < 0 || cases.size() + (end - first.ordinal) > 4) {
+                            cases.clear();
+                            break;
+                        }
+                        const auto& entry = context.declarations.definition(first.type);
+                        if (static_cast<std::size_t>(end) > entry.members.size()) {
+                            cases.clear();
+                            break;
+                        }
+                        for (auto ordinal = first.ordinal; ordinal < end; ++ordinal)
+                            cases.push_back(visible_type(entry.name) + "." + entry.members[ordinal]);
                     }
-                    const auto& entry = context.declarations.definition(exception.type);
-                    if (static_cast<std::size_t>(exception.ordinal) >= entry.members.size()) {
-                        cases.clear();
-                        break;
-                    }
-                    cases.push_back(visible_type(entry.name) + "." + entry.members[exception.ordinal]);
                 }
                 const auto indent = indent_at(body.offset);
                 const std::string newline = text.contains("\r\n") ? "\r\n" : "\n";

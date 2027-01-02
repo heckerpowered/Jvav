@@ -272,17 +272,7 @@ namespace jvav {
             auto test = branch->condition;
             while (const auto* group = std::get_if<parenthesized_expression>(&tree[test].value)) test = group->expression;
             if (test.index != id.index || has_comment(node.span)) continue;
-            if (!condition.result && !branch->else_branch) {
-                offer(site, {node.span, {}, chinese ? "移除不会执行的 if 分支" : "Remove the unreachable if branch"}, false);
-                return;
-            }
-            const auto chosen = condition.result ? branch->then_branch : *branch->else_branch;
-            const auto kept = tree[chosen].span;
-            if (!kept.length || kept.offset <= node.span.offset || end_of(kept) > end_of(node.span)) return;
-            const auto code = std::string(kept.text(text));
-            const auto replacement = code.starts_with('{') ? code : "{ " + code + " }";
-            offer(site, {node.span, replacement, chinese ? "只保留会执行的分支" : "Keep only the reachable branch"}, false);
-            return;
+            return simplify_branch(site, {i}, condition.result);
         }
     }
 } // namespace jvav

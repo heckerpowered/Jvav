@@ -1,6 +1,7 @@
 #include <header_index.h>
 #include <code_analysis/lexer/lexer.h>
-#include <cpp_adapter.h>
+#include <code_analysis/binding/c_calls.h>
+#include <cpp_profiles.h>
 
 #include <algorithm>
 #include <array>
@@ -8,6 +9,7 @@
 #include <fstream>
 #include <map>
 #include <optional>
+#include <ranges>
 #include <tuple>
 
 namespace jvav {
@@ -35,92 +37,54 @@ namespace jvav {
                    name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") == name.npos;
         }
 
-        int standard_kind(std::string_view name, std::string_view header, bool cpp) {
-            if (name == "FILE" || name == "ostream" || name.ends_with("_t")) return 7;
-            if (!cpp) return name.front() >= 'A' && name.front() <= 'Z' ? 21 : 3;
-            if (header == "iostream" && name != "endl") return 21;
-            if (name == header || name == "pair" || name == "unique_ptr" || name == "shared_ptr" ||
-                name == "weak_ptr" || name == "function" || name == "multiset" || name == "multimap" ||
-                name == "priority_queue" || name == "unordered_multiset" || name == "unordered_multimap") return 7;
-            return 3;
-        }
-
         using parameter = header_index::parameter;
         using type = mamba::type_symbol;
+        namespace profiles = mamba::cpp::profiles;
 
-        // The standard-library name index also contains macros, values and
-        // classes. Only add receiver shapes for callable families supported
-        // by the bridge. These are hints, never permission to make a call.
-        std::optional<parameter> standard_parameter(std::string_view header, std::string_view name, bool cpp) {
-            using enum parameter::kind;
-            auto one_of = [name](std::string_view words) {
-                while (!words.empty()) {
-                    const auto word = words.substr(0, words.find(' '));
-                    if (word == name) return true;
-                    words.remove_prefix(std::min(words.size(), word.size() + 1));
+        // The offline index supplies names only. Profiles provide the same
+        // provisional argument shapes as the importer. Clang and the binder
+        // still check provenance, the complete signature and preconditions.
+        struct header_hints {
+            using key = std::pair<std::string_view, std::string_view>;
+            std::map<key, std::optional<parameter>> entries;
+            std::map<std::string_view, parameter> c, cpp;
+            std::map<std::string_view, const profiles::extension*> adapters;
+            std::set<std::string_view> exported;
+
+            header_hints() {
+                using enum parameter::kind;
+                using enum mamba::c_argument_check;
+                using mamba::c_argument_check;
+                constexpr auto characters = mamba::pointer_to(type::char8, 1);
+                const struct {
+                    std::string_view name, signature;
+                    std::initializer_list<c_argument_check> checks;
+                } prototypes[] = {
+#include <c_prototypes.inc>
+                };
+                for (const auto& prototype : prototypes) {
+                    auto first = *prototype.checks.begin();
+                    if (first == literal || first == format) c.emplace(prototype.name, parameter{concrete, characters});
                 }
-                return false;
-            };
-            if (header == "algorithm" && one_of("min max clamp")) return parameter{algorithm};
-            if (header == "numeric") {
-                if (name == "gcd") return parameter{integral};
-                if (name == "lcm") return parameter{integral, type::error, true};
-                if (name == "midpoint") return parameter{arithmetic, type::error, true};
+                for (const auto& op : profiles::integer_algorithms) {
+                    const auto name = op.qualified.substr(op.qualified.rfind("::") + 2);
+                    cpp.emplace(name, parameter{op.proof == profiles::obligation::representable_magnitudes ? integral : algorithm});
+                }
+                for (const auto& adapter : profiles::extensions) {
+                    adapters.emplace(std::string_view(adapter.header).substr(1), &adapter);
+                    exported.insert(adapter.names.begin(), adapter.names.end());
+                }
+                const struct {
+                    std::string_view header, names;
+                    std::optional<parameter> first;
+                } hints[] = {
+#include "../data/header_hints.inc"
+                };
+                for (const auto& hint : hints)
+                    for (auto name : hint.names | std::views::split(' '))
+                        entries.emplace(key{hint.header, std::string_view(name.begin(), name.end())}, hint.first);
             }
-            if (header == "bit") {
-                if (name == "byteswap") return parameter{integral, type::error, true};
-                if (one_of("bit_ceil bit_floor bit_width countl_one countl_zero countr_one countr_zero has_single_bit popcount rotl rotr"))
-                    return parameter{unsigned_integer, type::error, true};
-            }
-            if (header == "utility" && one_of("cmp_equal cmp_not_equal cmp_greater cmp_greater_equal cmp_less cmp_less_equal"))
-                return parameter{integral, type::error, true};
-            if (header == "string") {
-                if (name == "to_string") return parameter{arithmetic, type::error, true};
-                if (one_of("stod stoi stol stoll stoul stoull")) return parameter{concrete, type::string, true};
-            }
-            if (header == "cmath" || header == "math.h") {
-                if (one_of("acos acosh asin asinh atan atan2 atanh cbrt ceil copysign cos cosh erf erfc exp exp2 expm1 fabs fdim floor fma fmax fmin fmod hypot ilogb ldexp lgamma llrint llround log log10 log1p log2 logb lrint lround nearbyint nextafter pow remainder rint round scalbn scalbln sin sinh sqrt tan tanh tgamma trunc"))
-                    return cpp ? parameter{arithmetic, type::error, true} : parameter{concrete, type::real};
-                if (cpp && one_of("abs fpclassify isfinite isinf isnan isnormal signbit")) return parameter{arithmetic, type::error, true};
-                if (!cpp && one_of("frexp modf remquo")) return parameter{concrete, type::real, true};
-            }
-            // Darwin's C character classifiers are inline definitions, which
-            // the C importer deliberately skips.
-            if (header == "cctype") return parameter{arithmetic, type::error, true};
-#ifndef __APPLE__
-            if (header == "ctype.h") return parameter{concrete, type::integer};
-#endif
-            if (header == "cstdio" && name == "putchar") return parameter{arithmetic, type::error, true};
-            if (header == "cstdlib" && one_of("abs labs llabs srand")) return parameter{arithmetic, type::error, true};
-            constexpr auto characters = mamba::pointer_to(type::char8, 1);
-            if (header == "stdio.h") {
-                if (name == "putchar") return parameter{concrete, type::integer};
-                if (one_of("fputc putc ungetc")) return parameter{concrete, type::integer, true};
-                if (one_of("puts printf")) return parameter{concrete, characters};
-                if (one_of("fopen freopen perror remove rename scanf sscanf")) return parameter{concrete, characters, true};
-            }
-            if (header == "stdlib.h") {
-                if (one_of("abs div exit quick_exit")) return parameter{concrete, type::integer};
-                if (one_of("labs ldiv")) return parameter{concrete, mamba::lookup_type(mamba::cpp::scalar("long"))};
-                if (one_of("llabs lldiv")) return parameter{concrete, mamba::integer_type(64)};
-                if (name == "srand") return parameter{concrete, mamba::integer_type(32, true)};
-                if (one_of("atof atoi atol atoll strtod strtol strtoll strtoul strtoull getenv system")) return parameter{concrete, characters, true};
-                if (one_of("malloc calloc aligned_alloc")) return parameter{concrete, mamba::usize_type, true};
-                if (one_of("free realloc qsort")) return parameter{concrete, mamba::pointer_to(type::void_type), true};
-            }
-            if (header == "string.h") {
-                if (one_of("strlen strcmp")) return parameter{concrete, characters};
-                if (one_of("strchr strcoll strcspn strncmp strpbrk strrchr strspn strstr")) return parameter{concrete, characters, true};
-                if (one_of("strcat strcpy strncat strncpy strtok strxfrm")) return parameter{concrete, mamba::pointer_to(type::char8), true};
-                if (one_of("memchr memcmp")) return parameter{concrete, mamba::pointer_to(type::void_type, 1), true};
-                if (one_of("memcpy memmove memset")) return parameter{concrete, mamba::pointer_to(type::void_type), true};
-                if (name == "strerror") return parameter{concrete, type::integer, true};
-            }
-            if (header == "signal.h" && name == "raise") return parameter{concrete, type::integer};
-            if (header == "inttypes.h" && name == "imaxabs") return parameter{concrete, mamba::integer_type(64)};
-            if (header == "fenv.h" && one_of("feclearexcept feraiseexcept fesetround fetestexcept")) return parameter{concrete, type::integer};
-            return {};
-        }
+        };
 
         using tokens = std::span<const std::string_view>;
 
@@ -248,20 +212,32 @@ namespace jvav {
     }
 
     void header_index::index_standard(std::string_view name, std::string_view group, bool cpp, std::size_t file) {
-        while (!group.empty()) {
-            const auto word = group.substr(0, group.find(' '));
-            group.remove_prefix(std::min(group.size(), word.size() + 1));
-            if (!identifier(word)) continue;
-            // Mamba's stream adapter provides these bindings together, and
-            // only when iostream is present. Input and wide streams have no adapter.
-            if (name == "iostream" && word != "cout" && word != "clog" && word != "cerr") continue;
-            if (name == "ostream" && (word == "endl" || word == "ostream")) continue;
-            symbols.push_back({std::string(word), {}, file, standard_kind(word, name, cpp), cpp});
-            symbols.back().first = standard_parameter(name, word, cpp);
+        static const header_hints hints;
+        if (cpp) {
+            // An adapter owns its entire visible interface, even when Clang
+            // indexes one of its declarations under a different header.
+            if (const auto entry = hints.adapters.find(name); entry != hints.adapters.end()) {
+                const auto& adapter = *entry->second;
+                const std::string_view native = adapter.native_type;
+                const auto receiver = native.substr(native.rfind("::") + 2);
+                for (const auto* word : adapter.names)
+                    symbols.push_back({word, {}, file, word == receiver ? 7 : 21, true});
+                return;
+            }
         }
-        if (name == "iostream") {
-            symbols.push_back({"endl", {}, file, 21, true});
-            symbols.push_back({"ostream", {}, file, 7, true});
+        const auto& shapes = cpp ? hints.cpp : hints.c;
+        for (auto part : group | std::views::split(' ')) {
+            const std::string_view word(part.begin(), part.end());
+            if (!identifier(word) || (cpp && hints.exported.contains(word))) continue;
+            const bool type_name = word.ends_with("_t") || (cpp && word == name);
+            const bool macro = !cpp && word.front() >= 'A' && word.front() <= 'Z';
+            auto& current = symbols.emplace_back(std::string(word), std::string{}, file, type_name ? 7 : macro ? 21 : 3, cpp);
+            if (const auto first = shapes.find(word); first != shapes.end()) {
+                current.first = first->second;
+            } else if (const auto hint = hints.entries.find({name, word}); hint != hints.entries.end()) {
+                if (hint->second) current.first = hint->second;
+                else current.kind = 7;
+            }
         }
     }
 

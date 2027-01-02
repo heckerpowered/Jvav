@@ -1,4 +1,5 @@
 #include <quick_fixes.h>
+#include <code_analysis/warnings.h>
 #include <messages.h>
 
 #include <algorithm>
@@ -53,6 +54,9 @@ namespace jvav {
     std::string_view analysis::diagnostic_code(const binding_diagnostic& issue) {
         using diagnostic = binding_diagnostic;
         const auto& detail = issue.detail;
+        if (issue.severity == diagnostic_severity::information) return "sayswho";
+        if (issue.reason == msg::proveit_failed) return "proveit";
+        if (issue.severity == diagnostic_severity::warning) return warning_code(issue);
         if (!issue.instance && !issue.selected && !issue.argument && !issue.custom_assertion && issue.requirements.empty()) {
             if (std::holds_alternative<diagnostic::restricted_member>(detail)) return "member-inaccessible";
             if (const auto* choices = std::get_if<diagnostic::overload_set>(&detail))
@@ -69,13 +73,7 @@ namespace jvav {
                 (issue.candidates.size() != 1 || !issue.requirements.empty())) return {};
         }
         if (issue.numeric_cast != type_symbol::error) return "numeric-cast";
-        if (std::holds_alternative<diagnostic::unreachable_code>(detail)) return "unreachable";
-        if (std::holds_alternative<diagnostic::unreleased_access>(detail)) return "unreleased-access";
-        if (const auto* socket = std::get_if<diagnostic::closed_socket>(&detail))
-            return socket->write_side ? "socket-write-closed" : "socket-closed";
-        if (std::holds_alternative<diagnostic::ignored_result>(detail)) return "ignored-result";
         if (std::holds_alternative<diagnostic::readonly_assignment>(detail)) return "readonly-assignment";
-        if (std::holds_alternative<diagnostic::qualified_name>(detail)) return "qualified-name";
         if (std::holds_alternative<diagnostic::unknown_name>(detail)) return "unknown-name";
         if (std::holds_alternative<diagnostic::ambiguous_name>(detail)) return "ambiguous-name";
         if (std::holds_alternative<diagnostic::argument_names>(detail)) return "argument-name";
@@ -107,9 +105,9 @@ namespace jvav {
         if (std::holds_alternative<diagnostic::index_range>(detail)) return "index-out-of-bounds";
         if (std::holds_alternative<diagnostic::array_size>(detail)) return "array-size";
         if (std::holds_alternative<diagnostic::unimplemented_method>(detail)) return "missing-implementation";
+        if (std::holds_alternative<diagnostic::missing_requirement>(detail)) return "missing-implementation";
         if (std::holds_alternative<diagnostic::lambda_parameter>(detail)) return "lambda-parameter";
         if (std::holds_alternative<diagnostic::lambda_arity>(detail)) return "lambda-arity";
-        if (std::holds_alternative<diagnostic::constant_condition>(detail)) return "constant-condition";
         if (std::holds_alternative<diagnostic::inferred_result>(detail)) return "return-type-deduction";
         if (issue.reason == msg::mutable_receiver) return "writable-receiver";
         if (issue.reason == msg::argument_writable || issue.reason == msg::argument_initial_value ||
@@ -185,12 +183,42 @@ namespace jvav {
         return {};
     }
 
+    // A for constexpr loop has a separate statement ID per iteration, but
+    // only one editable source range. Never gray out or delete that range
+    // when even one copy can execute.
+    std::set<const binding_diagnostic*> analysis::redundant_unreachable(const compilation_unit_result& unit) {
+        std::set<const binding_diagnostic*> redundant;
+        if (unit.expanded_iterations.empty()) return redundant;
+        const auto& tree = unit.syntax.tree;
+        std::set<std::size_t> dead;
+        std::map<std::pair<std::size_t, std::size_t>, const binding_diagnostic*> first;
+        for (const auto& issue : unit.binding_diagnostics) {
+            const auto* code = std::get_if<binding_diagnostic::unreachable_code>(&issue.detail);
+            if (!code || issue.has_context() || code->statement.index <= tree.root.index) continue;
+            dead.insert(code->statement.index);
+            if (!first.try_emplace({issue.span.offset, issue.span.length}, &issue).second) redundant.insert(&issue);
+        }
+        if (first.empty()) return redundant;
+        for (const auto& [owner, graph] : unit.control_flow) {
+            for (const auto& boundary : graph.boundaries) {
+                if (boundary.statement.index <= tree.root.index || dead.contains(boundary.statement.index)) continue;
+                const auto span = tree[boundary.statement].span;
+                auto match = first.find({span.offset, span.length});
+                if (match != first.end()) redundant.insert(match->second);
+            }
+        }
+        return redundant;
+    }
+
     void analysis::quick_fixes::collect(bool quick, bool fix_all) {
         const auto& sites = project.diagnostic_sites.at(index);
         std::set<std::string_view> selected;
         if (quick) {
             syntax_fixes();
+            const auto redundant = redundant_unreachable(unit);
             for (const auto& issue : unit.binding_diagnostics) {
+                if (redundant.contains(&issue)) continue;
+                if (issue.severity == diagnostic_severity::warning && unit.syntax.suppresses(issue.span, warning_code(issue))) continue;
                 if (!intersects(issue.span)) {
                     const auto* deduction = std::get_if<binding_diagnostic::template_deduction>(&issue.detail);
                     if (!deduction) continue;
@@ -301,7 +329,7 @@ namespace jvav {
                 break;
             }
         }
-        // One edit can address several diagnostics, e.g. an invalid borrow
+        // One edit can address several diagnostics, e.g. an invalid reference binding
         // and a forbidden async parameter on the same declaration.
         for (auto& previous : result) {
             auto* candidate = previous.if_object();
@@ -376,7 +404,8 @@ namespace jvav {
     // Only remove complete statements from a list. An unbraced branch,
     // a for header and a value-producing block need their surrounding syntax.
     std::span<const node_id> analysis::quick_fixes::siblings(node_id id, bool include_top_level) const {
-        for (std::size_t i = id.index + 1; i < tree.root.index; ++i) {
+        const auto end = id.index < tree.root.index ? tree.root.index : tree.nodes.size();
+        for (std::size_t i = id.index + 1; i < end; ++i) {
             const auto& parent = tree.nodes[i];
             const auto* block = std::get_if<block_statement>(&parent.value);
             if (!block || !parent.span.text(text).starts_with('{')) continue;
@@ -1121,6 +1150,54 @@ namespace jvav {
         }
     }
 
+    void analysis::quick_fixes::simplify_branch(const diagnostic_site& site, node_id statement, bool condition) {
+        const auto& node = tree[statement];
+        const auto& branch = std::get<if_statement>(node.value);
+        if (!condition && !branch.else_branch) {
+            offer(site, {removal(text, node.span), {}, chinese ? "移除不会执行的 if 分支" : "Remove the unreachable if branch"}, false);
+            return;
+        }
+        const auto kept = tree[condition ? branch.then_branch : *branch.else_branch].span;
+        if (!kept.length || kept.offset <= node.span.offset || end_of(kept) > end_of(node.span)) return;
+        const auto code = std::string(kept.text(text));
+        const auto replacement = code.starts_with('{') ? code : "{ " + code + " }";
+        offer(site, {node.span, replacement, chinese ? "只保留会执行的分支" : "Keep only the reachable branch"}, false);
+    }
+
+    void analysis::quick_fixes::unreachable_branch(const diagnostic_site& site, node_id statement) {
+        // Binding replaces a for constexpr body with copies after the
+        // syntax root. Follow the actual statement ID in the reported copy.
+        auto starts_at_warning = [&](node_id body) {
+            if (const auto* block = std::get_if<block_statement>(&tree[body].value)) {
+                if (block->expanded_loop || block->statements.empty()) return false;
+                body = block->statements.front();
+            }
+            return body.index == statement.index;
+        };
+        const auto end = statement.index < tree.root.index ? tree.root.index : tree.nodes.size();
+        for (auto i = statement.index + 1; i < end; ++i) {
+            const auto& node = tree.nodes[i];
+            const auto* branch = std::get_if<if_statement>(&node.value);
+            if (!branch || branch->constant_begin) continue;
+            const bool then_dead = starts_at_warning(branch->then_branch);
+            if (!then_dead && (!branch->else_branch || !starts_at_warning(*branch->else_branch))) continue;
+            const auto dead = tree[then_dead ? branch->then_branch : *branch->else_branch].span;
+            if (!dead.length || end_of(dead) > text.size() || has_comment(dead)) return;
+            auto test = branch->condition;
+            while (const auto* group = std::get_if<parenthesized_expression>(&tree[test].value)) test = group->expression;
+            // noexcept never evaluates its operand. Other conditions may
+            // have effects even if the compiler knows which arm is taken.
+            const bool pure = std::holds_alternative<unevaluated_expression>(tree[test].value) ||
+                std::holds_alternative<literal_expression>(tree[test].value) || project.effect_free(index, test);
+            if (!pure || has_comment(node.span) || siblings({i}).empty()) {
+                offer(site, {dead, "{}", chinese ? "清空不可达分支，保留条件判断" : "Clear unreachable branch and keep the condition"}, false);
+            } else {
+                simplify_branch(site, {i}, !then_dead);
+            }
+            return;
+        }
+    }
+
     void analysis::quick_fixes::compiler_fix(const binding_diagnostic& issue) {
         if (!issue.span.length || end_of(issue.span) > text.size()) return;
         const diagnostic_site site{issue.span, diagnostic_code(issue), {}};
@@ -1133,7 +1210,7 @@ namespace jvav {
             if (site.code == "output-argument") return output_argument(site);
             if (site.code == "async-signature") return async_signature(site);
             if (const auto* resource = std::get_if<binding_diagnostic::unreleased_access>(&issue.detail)) return release_options(site, *resource);
-            if (const auto* socket = std::get_if<binding_diagnostic::closed_socket>(&issue.detail)) return socket_options(site, *socket);
+            if (const auto* resource = std::get_if<binding_diagnostic::unavailable_resource>(&issue.detail)) return resource_options(site, *resource);
             if (site.code == "duplicate-annotation" || site.code == "invalid-annotation") return annotation_options(site, issue.reason);
             if (site.code == "duplicate-declaration" || site.code == "inheritance" || site.code == "void-parameter" ||
                 site.code == "integer-width") return base_options(site, issue.reason);
@@ -1149,6 +1226,7 @@ namespace jvav {
             if (const auto* array = std::get_if<binding_diagnostic::array_size>(&issue.detail)) return array_options(site, *array);
             if (const auto* calls = std::get_if<binding_diagnostic::overload_set>(&issue.detail)) return overload_options(site, *calls);
             if (const auto* missing = std::get_if<binding_diagnostic::unimplemented_method>(&issue.detail)) return implement_method(site, missing->method);
+            if (const auto* missing = std::get_if<binding_diagnostic::missing_requirement>(&issue.detail)) return implement_requirement(site, missing->header);
             if (const auto* field = std::get_if<binding_diagnostic::field_initialization>(&issue.detail)) return field_options(site, *field, issue.reason);
             if (const auto* effect = std::get_if<binding_diagnostic::function_effect>(&issue.detail)) return effect_options(site, *effect);
         }
@@ -1259,10 +1337,11 @@ namespace jvav {
                   {{node.span.offset, 3}, "var", chinese ? "将声明从 val 改为 var" : "Change declaration from val to var"});
             declare_assignment(site, true);
         } else if (const auto* dead = std::get_if<binding_diagnostic::unreachable_code>(&issue.detail)) {
-            if (dead->statement.index >= tree.root.index) return;
+            if (dead->statement.index >= tree.nodes.size()) return;
+            if (dead->statement.index >= tree.root.index) return unreachable_branch(site, dead->statement);
             const auto list = siblings(dead->statement, false);
             const auto it = std::ranges::find(list, dead->statement.index, &node_id::index);
-            if (it == list.end() || it == list.begin()) return;
+            if (it == list.end() || it == list.begin()) return unreachable_branch(site, dead->statement);
             const auto& previous = tree[*std::prev(it)].value;
             if (!std::holds_alternative<return_statement>(previous) && !std::holds_alternative<throw_statement>(previous) &&
                 !std::holds_alternative<break_statement>(previous) && !std::holds_alternative<continue_statement>(previous)) return;

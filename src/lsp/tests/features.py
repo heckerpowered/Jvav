@@ -1,6 +1,6 @@
 """Exercise record, sum, expression and reflection support through the editor protocol."""
 
-from completion import Editor, library, main
+from completion import Editor, library, main, root
 
 
 class LanguageEditor(Editor):
@@ -46,6 +46,50 @@ class LanguageEditor(Editor):
         instances = self.request(request, marker)["instances"]
         labels = [item["label"] for item in instances]
         return self.request(request, marker, instance=labels.index(title), label=title)
+
+
+def check_library_conditions(editor):
+    editor.open_source("""#if target.desktop
+import std.network
+fun inspect(adapter: network_interface) {}
+#endif
+""")
+    definition = editor.query("definition", "network_interfa")
+    assert definition["uri"] == "jvav-stdlib:/stdlib/network/interface.jvav", definition
+    text = editor.send("jvav/stdlibSource", {"uri": definition["uri"]}, True)
+    assert text.startswith("#if target.desktop\n") and text.endswith("#endif\n")
+    start = definition["range"]["start"]
+    assert text.splitlines()[start["line"]][start["character"]:].startswith("network_interface")
+
+    # Without an explicit target the two alternatives still have disjoint scopes.
+    editor.edit(library, "#if target.mobile\nnamespace platform\nfun code(): int = 1\n#endif\n")
+    editor.open_source("#if target.desktop\nnamespace platform\nfun code(): int = 2\n#endif\n")
+    mobile = "#if target.mobile\nfun mobile_only(): int = 1\n#endif\n"
+    editor.edit(library, mobile)
+    editor.edit(library, mobile + "fun shared_code(): int = 3\n")
+    editor.open_source("#if target.desktop\nfun sample(): int = shared_code()\n#endif\n")
+    editor.edit(library, mobile)
+    editor.open_source("#if target.desktop\nfun mobile_only(): int = 2\n#endif\n")
+    editor.edit(library, "")
+
+
+def check_library_checkout(editor):
+    # An unchanged checkout can reuse the bundled index. Definitions must
+    # still point to the selected file in the workspace.
+    providers = {"target.desktop && target.posix": "posix", "target.windows": "windows", "target.mobile": "mobile", "target.wasm": "provider"}
+    files = {}
+    for condition, provider in providers.items():
+        path = f"/stdlib/memory/pages_{provider}.jvav"
+        text = editor.send("jvav/stdlibSource", {"uri": "jvav-stdlib:" + path}, True)
+        files[condition] = {"uri": root + path, "text": text}
+    editor.send("jvav/workspaceFiles", {"reset": True, "files": list(files.values())})
+    for condition, source in files.items():
+        editor.open_source(f"#if {condition}\nimport std.memory.pages\nfun sample(): usize = page_bytes\n#endif\n")
+        definition = editor.query("definition", "page_byte")
+        assert definition["uri"] == source["uri"], definition
+        start = definition["range"]["start"]
+        assert source["text"].splitlines()[start["line"]][start["character"]:].startswith("page_bytes")
+    editor.send("jvav/workspaceFiles", {"reset": True, "files": []})
 
 
 def check_byte_type(editor):
@@ -484,6 +528,54 @@ fun main(): int { val x = Item(41); val b = Box(); return x.value + b.count }
         assert "Box(count: int = convert(42))" in editor.query("signatureHelp", "b = Box(")["signatures"][0]["label"]
 
 
+def check_scope_functions(editor):
+    editor.edit(main, "fun demo(x: int) { x.le }")
+    assert any(edit["newText"] == "import std.scope\n" for item in editor.complete("x.le", "let") for edit in item.get("additionalTextEdits", []))
+    editor.edit(main, "import std.scope\nstruct Point(val x: int)\nfun demo(x: Point) { x.ap }")
+    assert not editor.complete("x.ap", "apply")
+
+    editor.open_source("""import std.scope
+class Settings(var port: int)
+fun positive(n: int?): int = n?.take_if { it > 0 }?.let { it * 2 } ?: 0
+fun negative(n: int): int = n.take_unless { it >= 0 }?.let { it + 1 } ?: 0
+fun configure(n: int): int {
+    val cfg = Settings(0).apply { this.port = n }.also { it.port }
+    return cfg.run { port } + with(cfg) { this.port }
+}
+""")
+    assert {"let", "also", "apply", "run", "take_if", "take_unless"} <= editor.labels("Settings(0).")
+    assert "port" in editor.labels("also { it.")
+    assert "port" in editor.labels("apply { this.")
+    assert "T.take_if" in editor.hover("n?.take_i")
+    assert "it >= 1" in editor.hover("it > 0 }?.let { it")
+    assert "it <= -1" in editor.hover("it >= 0 }?.let { it")
+
+    editor.open_source("""import std.scope
+inline fun take_if<F: (int) -> bool>(x: int, predicate: F): int? {
+    if (predicate(x)) return x
+    return x
+}
+fun unchanged(n: int): int = take_if(n) { it > 0 }?.let { it * 2 } ?: 0
+""")
+    assert "it >= 1" not in editor.hover("?.let { it")
+
+
+def check_optional_equality(editor):
+    editor.open_source("""import std.network
+import std.collections
+fun active() = network_interface.interfaces().filter { it.speed != 0 }
+fun read_rate(speed: uint64?): uint64 {
+    if (speed == 42) return speed
+    if (speed != 0) return speed ?: 12
+    return 0
+}
+""")
+    assert "speed: uint64?" in editor.hover("it.spe")
+    assert "speed == 42" in editor.hover("42) return sp")
+    assert "speed == 42" not in editor.hover("0) return sp")
+    editor.open_source("fun read_rate(speed: uint64?): uint64 { if (speed != 0) return speed; return 0 }", "expected uint64")
+
+
 def check_optional_storage(editor):
     source = """struct Slot { val data: int?[2] }
 fun read(a: view int?[2]): int = a.length as int
@@ -522,8 +614,8 @@ fun read(x: view Value?): bool = x.has_value
 
 
 def check_type_arguments(editor):
-    source = """struct Tag<V: float>(val value: int)
-interface Source<out T, N: int> {
+    source = """struct Tag<val V: float>(val value: int)
+interface Source<out T, val N: int> {
     fun read(): T
     fun count(): int = N
 }
@@ -586,7 +678,7 @@ def check_default_methods(editor):
 interface Source<T> : Scaled<T> {
     fun read(): T
     fun plus<U>(amount: U, base: T = read()): T = base + (amount as T)
-    fun count<N: int>(): int = N
+    fun count<val N: int>(): int = N
     fun consume<P...>(values: P...): int = 2
 }
 class Item() : Source<int> { override fun read(): int = 40 }
@@ -615,7 +707,7 @@ fun main(): int {
         assert editor.query("definition", "source.pl")["range"]["start"]["line"] == 5
         assert editor.query("definition", "concrete.pl")["range"]["start"]["line"] == 1
         assert editor.query("definition", "source.plus(am")["range"]["start"]["character"] == 16
-        assert editor.query("signatureHelp", "source.count<")["signatures"][0]["parameters"] == [{"label": "N: int"}]
+        assert editor.query("signatureHelp", "source.count<")["signatures"][0]["parameters"] == [{"label": "val N: int"}]
         assert editor.query("signatureHelp", "concrete.plus(base: 42, amount: 2, scale: ")["activeParameter"] == 1
         assert editor.query("signatureHelp", "source.consume(1, ")["activeParameter"] == 1
         for marker in ("source.", "concrete."):
@@ -658,7 +750,7 @@ def check_method_overloads(editor):
                 assert "n:" in result["signatures"][result["activeSignature"]]["label"]
                 assert result["activeParameter"] == 0
 
-    for first, second in (("T", "N: bool"), ("N: bool", "T")):
+    for first, second in (("T", "val N: bool"), ("val N: bool", "T")):
         editor.edit(main, "struct A() { fun f<" + first + ">(): int = 2; fun f<" + second + ">(x: int): int = 40 }\nfun main(): int { val a = A(); return a.f<")
         for label in ("true", "false", "int", "A"):
             assert editor.complete("a.f<", label), label
@@ -803,6 +895,38 @@ fun use(): int {
             assert "matching permissions" in messages[0], messages
 
 
+def check_chain_indentation(editor):
+    options = {"tabSize": 4, "insertSpaces": True}
+    expected = """fun demo() {
+    val x = source()
+        .map {
+            it.items()
+                ?.first()
+        }
+        .filter { it.valid }
+    return
+}
+"""
+    editor.edit(main, "\n".join(line.lstrip() for line in expected.splitlines()) + "\n")
+    edits = editor.send("textDocument/formatting", {"textDocument": {"uri": main}, "options": options}, True)
+    lines = editor.texts[main].splitlines(True)
+    for edit in edits:
+        start = edit["range"]["start"]
+        assert start == edit["range"]["end"] and start["character"] == 0, edit
+        lines[start["line"]] = edit["newText"] + lines[start["line"]]
+    assert "".join(lines) == expected, lines
+    editor.edit(main, expected)
+    assert not editor.send("textDocument/formatting", {"textDocument": {"uri": main}, "options": options}, True)
+
+    for suffix, ch, depth in (("    .", ".", 2), ("    ?.", ".", 2), ("    .map {\n", "\n", 3),
+                              ("    .map {\n    }", "}", 2), ("    .map { it }\n", "\n", 1)):
+        editor.edit(main, "fun demo() {\n    val x = source()\n" + suffix + "\n}\n")
+        edit, = editor.request("textDocument/onTypeFormatting", "source()\n" + suffix, ch=ch, options=options)
+        assert edit["newText"] == "    " * depth, edit
+    editor.edit(main, "fun demo() {\nsource.\n}\n")
+    assert not editor.request("textDocument/onTypeFormatting", "source.", ch=".", options=options)
+
+
 def check_operators(editor):
     editor.open_source("""struct Matrix(var n: int) {
     operator [](row: int, col: int): int = n + row + col
@@ -831,6 +955,8 @@ fun main(): int {
 if __name__ == "__main__":
     editor = LanguageEditor()
     try:
+        check_library_conditions(editor)
+        check_library_checkout(editor)
         check_byte_type(editor)
         check_scan_fields(editor)
         check_access(editor)
@@ -843,7 +969,10 @@ if __name__ == "__main__":
         check_for_match(editor)
         check_templates(editor)
         check_inference(editor)
+        check_chain_indentation(editor)
         check_operators(editor)
+        check_scope_functions(editor)
+        check_optional_equality(editor)
         check_optional_storage(editor)
         check_type_arguments(editor)
         check_reference_signatures(editor)

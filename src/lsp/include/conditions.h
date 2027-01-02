@@ -7,6 +7,8 @@ namespace jvav {
     struct condition_view {
         mamba::definitions initial;
         mamba::conditional_source selection;
+        // A whole-file conditional can exclude an implementation entirely.
+        std::optional<unsigned> targets;
         std::vector<std::size_t> starts;
 
         // Without a target, retain a consistent binding view but only dim

@@ -1,3 +1,4 @@
+#include <library_roles.h>
 #include <analysis.h>
 #include <source_variants.h>
 #include <code_analysis/lexer/lexer.h>
@@ -164,7 +165,7 @@ namespace jvav {
                 const auto uri = "jvav-stdlib:/" + std::string(paths[id.file_index]);
                 if (!decl.asynchronous) {
                     // A declaration-only provider must not lose a mutation,
-                    // a borrow, or any code executed by a default argument.
+                    // a reference binding, or any code executed by a default argument.
                     if (fn.mutable_receiver || fn.atomic_receiver || !has_declaration_inputs(unit, fn, decl)) continue;
                     if (decl.constructor != mamba::constructor_kind::none ||
                         decl.evaluation != mamba::evaluation_policy::ordinary ||
@@ -175,7 +176,10 @@ namespace jvav {
                     coroutines[space].emplace(uri, decl.name.offset);
                 }
                 effect value{decl.name.offset, std::string(decl.name.text(file.text)), fn.inferred_pure, fn.inferred_noalloc, fn.inferred_isolated, {}};
-                for (const auto& e : fn.exceptions) {
+                // The flat provider index cannot express parameter dependencies.
+                // Keep the body available for call-site substitution instead.
+                if (!fn.exceptions.dependent.empty() || fn.exceptions.fixed.complement) continue;
+                for (const auto& e : fn.exceptions.fixed.expand(context)) {
                     const auto name = e.type == mamba::type_symbol::void_type ? std::string{} : context.declarations.definition(e.type).name;
                     value.raises.emplace(name, e.ordinal);
                 }
@@ -219,7 +223,7 @@ namespace jvav {
                     const auto& text = library.at(path);
                     sources.push_back({*text, {}, false, "$std", false, text});
                 }
-                mamba::incremental_compilation snapshot({}, false, mamba::incremental_compilation::purpose::editor);
+                mamba::incremental_compilation snapshot;
                 (void)snapshot.update(sources);
                 const auto& context = snapshot.result();
                 if (std::ranges::any_of(context.files, [](const auto& file) {
@@ -280,7 +284,7 @@ namespace jvav {
                 }
                 if (!mask) continue;
                 const bool generic = std::ranges::any_of(fn.patterns, [&](const auto& pattern) {
-                    return !pattern.value_type && pattern.spelling.text(*file.text) == fn.owner.text(*file.text);
+                    return !pattern.value_parameter && pattern.spelling.text(*file.text) == fn.owner.text(*file.text);
                 });
                 auto render = [&](bool chinese) {
                     snapshot.instructions.chinese = chinese;
@@ -302,7 +306,7 @@ namespace jvav {
                 const auto name = fn.name.text(*snapshot.files[id.file_index].text);
                 if (name.empty() || name.starts_with("_cpp_") || name.starts_with("jvav_cpp_") || key != qualify(space, name)) continue;
                 const auto hidden = shadowed.find(key);
-                const bool platform = fn.external() && space.starts_with("std.system.");
+                const bool platform = fn.external() && space.starts_with(mamba::library_roles::system_prefix);
                 auto append = [&](symbol_id overload) {
                     const auto& function = std::get<function_symbol>(context[overload].value);
                     const auto& syntax = context.function_syntax(overload);
@@ -554,7 +558,7 @@ namespace jvav {
             // A getter on an enum constant has a known result even when the
             // editor has not bound the receiver yet (environment.current_directory.).
             // An unambiguous, parameterless static call has the same fixed
-            // result. Keep overload resolution and borrowed results live.
+            // result. Keep overload resolution and non-owning results live.
             for (const auto& [key, id] : snapshot.context.functions) {
                 const auto& decl = snapshot.context.function_syntax(id);
                 const bool getter = decl.extension && decl.accessor_name.starts_with("$get$");
@@ -685,8 +689,8 @@ int main(int argc, char** argv) try {
     jvav::source_variants variants(jvav::all_targets);
     for (const auto& file : mamba::all_library_sources()) {
         const auto uri = std::string("jvav-stdlib:/") + file.path;
-        const auto flags = jvav::index_source(file.text);
         const auto mask = jvav::library_targets(file);
+        const auto flags = jvav::index_source(file.text, mask);
         sources.emplace(uri, flags);
         targets.emplace(uri, mask);
         if (mask) variants.offer(flags->scope.name, mask);
@@ -858,8 +862,10 @@ int main(int argc, char** argv) try {
             output << "    {" << literal(entry.first) << ", " << literal(entry.second) << ", " << mask << "},\n";
     output << "};\nstatic const library_entry catalog[] = {\n";
     std::size_t first = 0, constant = 0, name = 0, path = 0, effect = 0, member = 0;
-    for (const auto& [uri, entries] : index.signatures) {
-        const auto& flags = sources.at(uri);
+    // Checkout files also reuse this catalog. Policy-only sources such as
+    // default_propagate have no target signatures but still own a paths row.
+    for (const auto& [uri, flags] : sources) {
+        const auto& entries = index.signatures[uri];
         output << "    {" << literal(uri) << ", " << first << ", " << entries.size() << ", "
                << constant << ", " << index.constants[uri].size() << ", " << flags->entry_point << ", " << flags->declares_types << ", " << flags->extensions << ", " << flags->open_receiver << ", " << index.static_imports[uri] << ", " << name << ", " << index.names[uri].size() << ", "
                << literal(flags->scope.name) << ", " << path << ", " << flags->scope.imports.size() << ", " << flags->qualified_namespaces.size() << ", " << flags->rooted_modules.size() << ", " << flags->default_hash << ", " << effect << ", " << counts[uri] << ", " << member << ", " << index.members[uri].size() << "},\n";

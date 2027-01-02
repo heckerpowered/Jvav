@@ -73,13 +73,14 @@ namespace jvav {
         std::set<std::string_view> used_spaces, unresolved_calls;
         std::map<std::pair<std::size_t, std::size_t>, std::optional<std::string_view>> deprecated;
 
-        json::object& report(source_span span, level severity, std::string_view code, std::string_view message,
-                             tag marking = tag::none, std::optional<node_id> node = {}) {
+        bool report(source_span span, level severity, std::string_view code, std::string_view message, tag marking = tag::none, std::optional<node_id> node = {}) {
+            if (severity == level::warning && unit.syntax.suppresses(span, code)) return false;
             sites.push_back({span, code, node});
             json::object item{{"range", project.range(index, span)}, {"source", "Jvav"}, {"code", code},
                               {"severity", static_cast<int>(severity)}, {"message", message}};
             if (marking != tag::none) item["tags"] = json::array{static_cast<int>(marking)};
-            return result.emplace_back(std::move(item)).as_object();
+            result.emplace_back(std::move(item));
+            return true;
         }
 
         node_id ungroup(node_id id) const {
@@ -194,8 +195,7 @@ namespace jvav {
                     detail += chinese ? "。" : ". ";
                     detail += *entry->second;
                 }
-                report(site, level::warning, "deprecated", detail, tag::deprecated);
-                sites.back().deprecation = *entry->second;
+                if (report(site, level::warning, "deprecated", detail, tag::deprecated)) sites.back().deprecation = *entry->second;
             };
             auto declaration = [&](template_source source) {
                 if (source.file_index != index) used_spaces.insert(context.files[source.file_index].scope.name);
@@ -358,9 +358,9 @@ namespace jvav {
                 const auto id = previous->second;
                 const auto& hidden = context[id];
                 if (!project.hidden_local(id) && !std::holds_alternative<function_symbol>(hidden.value)) {
-                    auto& info = report(item.name_span, level::information, "shadowing",
+                    report(item.name_span, level::information, "shadowing",
                         chinese ? "此声明遮蔽了同名变量或参数" : "This declaration shadows an earlier variable or parameter");
-                    info["relatedInformation"] = json::array{json::object{
+                    result.back().as_object()["relatedInformation"] = json::array{json::object{
                         {"location", project.location(id.file_index, hidden.name_span)},
                         {"message", chinese ? "先前的声明" : "Previous declaration"}}};
                 }

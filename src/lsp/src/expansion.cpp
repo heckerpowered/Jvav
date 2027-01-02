@@ -593,8 +593,14 @@ namespace jvav {
                 out += "{ "; list(array->elements); out += " }";
             } else if (const auto* raised = std::get_if<throw_statement>(&v)) {
                 out += "throw "; print(raised->expression);
-            } else if (const auto* query = std::get_if<noexcept_expression>(&v)) {
-                out += "noexcept("; print(query->operand); out += ")";
+            } else if (const auto* query = std::get_if<unevaluated_expression>(&v)) {
+                out += query->query == unevaluated_expression::nonthrowing ? "noexcept(" :
+                    query->query == unevaluated_expression::prove ? "proveit(" : "sayswho(";
+                if (query->property.length) out += "monotonic(";
+                print(query->operand);
+                if (query->property.length) out += ")";
+                if (query->message) { out += ", "; print(*query->message); }
+                out += ")";
             } else if (const auto* op = std::get_if<binary_expression>(&v)) {
                 out += "("; print(op->left); out += " "; out += op->operator_text(text); out += " "; print(op->right); out += ")";
             } else if (const auto* assign = std::get_if<assignment_expression>(&v)) {

@@ -36,7 +36,7 @@ namespace jvav {
         if (is_struct_pointer(receiver)) receiver = pointee(receiver);
         if (!is_struct_type(receiver) && !is_class_type(receiver)) return;
         const auto& record = project.context.declarations.native_definition(receiver);
-        if (record.file_index != index || record.node_index >= tree.root.index || record.cpp_object()) return;
+        if (record.file_index != index || record.node_index >= tree.root.index || record.cpp_object) return;
         const auto& node = tree.nodes[record.node_index];
         const auto* owner = std::get_if<native_type_declaration>(&node.value);
         if (!owner || !owner->fields || owner->is_interface || owner->is_union || !owner->patterns.empty() || owner->enum_owner.length) return;
@@ -288,6 +288,30 @@ namespace jvav {
                     break;
                 }
             }
+        }
+    }
+
+    void analysis::quick_fixes::implement_requirement(const diagnostic_site& site, const std::string& header) {
+        if (automatic || header.empty()) return;
+        const std::string newline = text.contains("\r\n") ? "\r\n" : "\n";
+        auto insert = [&](std::size_t end, bool braced, bool extension) {
+            const auto indent = indent_at(site.span.offset);
+            const auto deeper = indent + (indent.contains('\t') ? "\t" : "    ");
+            const auto body = newline + deeper + (extension ? "override " : "") + header + " {" + newline + deeper + "}" + newline + indent;
+            const auto title = (chinese ? "实现 " : "Implement ") + header;
+            offer(site, {{end, 0}, braced ? body : " {" + body + "}", title}, false);
+        };
+        for (const auto& block : tree.extensions) {
+            if (std::ranges::contains(block.interfaces, site.span.offset, &source_span::offset))
+                return insert(block.closing_brace.offset, true, true);
+        }
+        for (const auto member : std::get<compilation_unit>(tree[tree.root].value).members) {
+            const auto& node = tree[member];
+            const auto* type = std::get_if<native_type_declaration>(&node.value);
+            if (!type || type->is_interface || type->is_union || end_of(node.span) > text.size()) continue;
+            if (!std::ranges::contains(type->interfaces, site.span.offset, &source_span::offset)) continue;
+            const bool braced = node.span.text(text).ends_with('}');
+            return insert(end_of(node.span) - braced, braced, false);
         }
     }
 

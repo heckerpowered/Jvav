@@ -103,7 +103,7 @@ acct@return chdir@return fchdir@return chroot@return chown@return lchown@return 
 opendir	Opens a directory stream for enumeration.	打开目录流以枚举目录项。
 opendir@return	A stream to release with `closedir`, or null on failure.	成功返回目录流，使用后调用 `closedir` 释放。失败返回空指针。
 readdir readdir64	Reads the next directory entry.	读取下一个目录项。
-readdir@return readdir64@return	A borrowed entry that a later read can overwrite. Null indicates end of stream or an error.	返回借用的目录项，后续读取可能覆盖它。空指针表示到达流末尾或发生错误。
+readdir@return readdir64@return	A directory entry owned by the stream that a later read can overwrite. Null indicates end of stream or an error.	返回由目录流持有的目录项，后续读取可能覆盖它。空指针表示到达流末尾或发生错误。
 closedir	Closes a directory stream and its underlying descriptor.	关闭目录流及其底层描述符。
 getpid	Returns the calling process ID.	返回当前进程 ID。
 getppid	Returns the parent process ID.	返回父进程 ID。
@@ -306,7 +306,7 @@ AAsset_read	Reads bytes from the asset's current position.	从资源的当前位
 AAsset_read.buf	Writable destination for at least `count` bytes.	至少容纳 `count` 字节的可写缓冲区。
 AAsset_read.count	Maximum number of bytes to read.	最多读取的字节数。
 AAsset_read@return	Bytes read, zero at end of asset or a negative value on error.	实际读取的字节数。资源结束时返回 0，出错时返回负数。
-AAsset_getBuffer	Borrows a pointer to the complete asset contents if available.	在可用时借用指向完整资源内容的指针。
+AAsset_getBuffer	Returns a pointer to the complete asset contents if available.	在可用时返回指向完整资源内容的指针。
 AAsset_getLength AAsset_getLength64	Returns the total length of the asset in bytes.	返回资源总字节数。
 AAsset_getRemainingLength AAsset_getRemainingLength64	Returns the bytes remaining from the current position.	返回从当前位置到资源末尾的剩余字节数。
 AAsset_seek AAsset_seek64	Changes the current read position in the asset.	调整资源的当前读取位置。
@@ -468,7 +468,7 @@ pthread_rwlock_unlock	Releases a read or write lock held by the calling thread.	
 pthread_cond_wait.cond pthread_cond_timedwait.cond pthread_cond_init.cond pthread_cond_destroy.cond pthread_cond_signal.cond pthread_cond_broadcast.cond	Address of the condition variable.	条件变量的地址。
 pthread_attr_init@return pthread_attr_destroy@return pthread_detach@return pthread_once@return pthread_key_create@return pthread_key_delete@return pthread_setspecific@return pthread_cond_init@return pthread_cond_destroy@return pthread_cond_signal@return pthread_cond_broadcast@return pthread_cond_wait@return pthread_cond_timedwait@return pthread_rwlock_init@return pthread_rwlock_destroy@return pthread_rwlock_rdlock@return pthread_rwlock_wrlock@return pthread_rwlock_unlock@return	Zero on success, otherwise an error number.	成功返回 0，否则直接返回错误编号。
 getenv	Finds an environment variable in the current process.	在当前进程中查找环境变量。
-getenv@return	A borrowed value, or null if the variable is absent. Changes to the environment can invalidate the pointer.	返回借用的变量值，不存在时返回空指针。环境发生变化后指针可能失效。
+getenv@return	A pointer to the value in the environment, or null if the variable is absent. Changes to the environment can invalidate the pointer.	返回指向环境变量值的指针，不存在时返回空指针。环境发生变化后指针可能失效。
 setenv	Adds or conditionally replaces an environment variable.	添加环境变量，或按选项替换已有值。
 unsetenv	Removes a variable from the process environment.	从进程环境中移除指定变量。
 gethostname	Copies the system host name into a buffer.	将系统主机名复制到缓冲区。

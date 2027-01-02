@@ -142,14 +142,14 @@ namespace jvav {
         };
         auto accepts = [&](symbol_id id, std::size_t position, unsigned bits) {
             const auto& symbol = project.context[id];
-            if (register_operand_width(symbol) != bits) return false;
+            if (register_operand_width(symbol, op.mnemonic) != bits) return false;
             const auto* variable = std::get_if<variable_symbol>(&symbol.value);
             return position || (variable && !variable->read_only);
         };
         if (operands.size() > count) {
             const auto first = binding(0);
             if (!first) return;
-            const auto width = register_operand_width(project.context[*first]);
+            const auto width = register_operand_width(project.context[*first], op.mnemonic);
             if (!width) return;
             for (std::size_t i = 0; i < count; ++i) {
                 const auto id = binding(i);
@@ -174,7 +174,7 @@ namespace jvav {
                     valid = false;
                     break;
                 }
-                if (!width) width = register_operand_width(project.context[*id]);
+                if (!width) width = register_operand_width(project.context[*id], op.mnemonic);
                 if (!width || !accepts(*id, j, width)) {
                     valid = false;
                     break;
@@ -187,21 +187,24 @@ namespace jvav {
             auto operand = [&](const std::string& name) {
                 return wrapped ? name : "register_of(" + name + ")";
             };
-            if (!i && previous && previous->file_index == index && register_operand_width(project.context[*previous]) == width) {
+            if (!i && previous && previous->file_index == index && register_operand_width(project.context[*previous], op.mnemonic) == width) {
                 if (const auto keyword = local_val(*previous)) {
                     const auto title = (chinese ? "将指令输出声明改为 var " : "Make instruction output writable: var ") + project.context[*previous].name;
                     offer(site, {*keyword, "var", title}, false);
                 }
             }
-            if (previous && previous->file_index == index && register_operand_width(project.context[*previous]) && operands.size() == count) {
+            if (previous && previous->file_index == index && register_operand_width(project.context[*previous], op.mnemonic) && operands.size() == count) {
                 const auto statement = enclosing_statement(instruction);
                 const auto& original = project.context[*previous].name;
                 const auto name = original + (i ? "Input" : "Output");
                 if (statement && tree[*statement].span.offset == op.span.offset && !text.contains(name) &&
                     !original.empty() && original.find_first_not_of(identifier_characters) == text.npos) {
-                    const auto type = integer_type(width, is_unsigned_integer(project.binding_type(*previous)));
+                    const auto input = project.binding_type(*previous);
+                    const auto type = input == type_symbol::real || input == type_symbol::single
+                        ? (width == 32 ? type_symbol::single : type_symbol::real)
+                        : integer_type(width, is_unsigned_integer(input));
                     auto declaration = (i ? "val " : "var ") + name + " = " + original;
-                    if (register_operand_width(project.context[*previous]) != width)
+                    if (register_operand_width(project.context[*previous], op.mnemonic) != width)
                         declaration += " as " + project.context.declarations.spelling(type);
                     const auto title = (chinese ? "为指令创建局部变量 " : "Create an instruction local: ") + declaration;
                     const auto gap = (text.contains("\r\n") ? "\r\n" : "\n") + indent_at(op.span.offset);

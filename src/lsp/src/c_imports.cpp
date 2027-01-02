@@ -229,7 +229,7 @@ namespace jvav {
             const bool integer = width == 8 || width == 16 || width == 32 || width == 64;
             const bool number = integer || type == type_symbol::real;
             const bool scalar = number || type == type_symbol::boolean;
-            const bool cpp_object = is_class_type(type) && context.declarations.native_definition(type).cpp_object();
+            const bool cpp_object = is_class_type(type) && context.declarations.native_definition(type).cpp_object;
             const bool c_record = is_struct_type(type) && files[context.declarations.native_definition(type).file_index].uri == header_uri;
             const bool cpp_value = scalar || type == type_symbol::string || cpp_object;
             const bool address = is_pointer(type) || type == type_symbol::null_pointer;

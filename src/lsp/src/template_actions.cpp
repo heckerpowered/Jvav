@@ -327,7 +327,7 @@ namespace jvav {
                 // Only offer a type that all occurrences of the parameter can accept.
                 // Value parameters and pointer patterns need an explicit user choice.
                 if (fn && fn->parameters.size() == call->arguments.size() && fn->patterns.size() == 1 &&
-                    !fn->patterns.front().value_type && !fn->patterns.front().pack) {
+                    !fn->patterns.front().annotation && !fn->patterns.front().pack) {
                     const std::string_view source = *files[primary.file_index].text;
                     const auto parameter = fn->patterns.front().spelling.text(source);
                     std::set<type_symbol> types;

@@ -81,10 +81,14 @@ namespace jvav {
                 "aarch64_ios", "x86_64_uefi", "aarch64_uefi", "jvm", "msil", "wasm", "vulkan", "provider"
             };
             std::vector<mamba::condition_issue> shared;
+            unsigned present = 0;
+            bool excluded_file = false;
             for (const auto machine : candidates) {
                 const auto platform = mamba::source_target_for(machine);
                 if (!mamba::source_enabled(text, platform)) continue;
                 auto next = evaluate(machine);
+                if (next.masked && next.masked->find_first_not_of(" \t\r\n") == std::string::npos) excluded_file = true;
+                else present |= 1u << static_cast<unsigned>(platform);
                 if (alternatives.empty()) {
                     shared = next.issues;
                     inactive = next.inactive;
@@ -104,6 +108,7 @@ namespace jvav {
                 if (same == alternatives.end()) alternatives.push_back(std::move(next));
                 else if (binding_order(next) < binding_order(*same)) *same = std::move(next);
             }
+            if (excluded_file && present) targets = present;
             if (!alternatives.empty()) {
                 std::ranges::stable_sort(alternatives, {}, binding_order);
                 selection = std::move(alternatives.front());
@@ -116,11 +121,15 @@ namespace jvav {
 
     bool condition_view::body::accepts(std::string_view text, std::size_t unchanged) const {
         if (unchanged < offset || text.substr(offset).contains('#')) return false;
+        // Removing the last shared declaration can leave only a guarded file.
+        if (offset && text.find_first_not_of(" \t\r\n", offset) == text.npos) return false;
         return !offset || text[offset - 1] != '\r' || offset == text.size() || text[offset] != '\n';
     }
 
     std::optional<condition_view::body> condition_view::plain_body() const {
-        if (selection.directives.empty() || !selection.issues.empty()) return {};
+        // Appending a declaration after a whole-file guard can make the
+        // document visible on targets where it used to be empty.
+        if (targets || selection.directives.empty() || !selection.issues.empty()) return {};
         const auto line = selection.directives.back() + 1;
         if (line >= starts.size()) return {};
         auto active = [line](const auto& source) {

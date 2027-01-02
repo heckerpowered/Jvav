@@ -45,8 +45,8 @@ namespace jvav {
             if (fn.owner.length && !fn.is_static && !fn.extension && fn.constructor == constructor_kind::none)
                 while (!patterns.empty() && patterns.front().spelling.offset < fn.name.offset) patterns = patterns.subspan(1);
             const auto param = std::ranges::find_if(patterns, [&](const auto& p) { return p.spelling.text(source) == name; });
-            if (param == patterns.end() || param->pack || !param->value_type || param->implicit) return {};
-            const auto type = param->value_type->text(source);
+            if (param == patterns.end() || param->pack || !param->value_parameter || param->implicit) return {};
+            const auto type = param->annotation->text(source);
             if (type != "int" && type != "int32" && type != "bool") return {};
             constant_options choices{std::size_t(param - patterns.begin()), name};
             std::vector<std::int32_t> candidates;
@@ -244,7 +244,7 @@ namespace jvav {
                 const auto arity = problem.record_arity;
                 const auto fixed = patterns.size() - patterns.back().pack;
                 if (arity > patterns.size() && fixed == patterns.size()) continue;
-                if (std::ranges::any_of(patterns.first(std::min(arity, patterns.size())), [](const auto& p) { return p.value_type.has_value(); })) continue;
+                if (std::ranges::any_of(patterns.first(std::min(arity, patterns.size())), [](const auto& p) { return p.value_parameter; })) continue;
                 if (arity < fixed && std::ranges::any_of(patterns.subspan(arity, fixed - arity), [](const auto& p) { return !p.default_type; })) continue;
                 bool ambiguous = false;
                 const auto found = unit.scope.lookup(project.record_templates, short_name(path), ambiguous);

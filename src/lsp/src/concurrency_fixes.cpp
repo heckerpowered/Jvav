@@ -1,3 +1,4 @@
+#include <library_roles.h>
 #include <quick_fixes.h>
 #include <code_analysis/binding/atomics.h>
 
@@ -10,7 +11,7 @@ namespace jvav {
     void analysis::quick_fixes::atomic_orders(const diagnostic_site& site, const binding_diagnostic::atomic_order& orders) {
         using enum fence_order;
         constexpr std::array alternatives{sequentially_consistent, acquire_release, acquire, release, relaxed};
-        constexpr std::array standard{"relaxed", "acquire", "release", "acquire_release", "sequentially_consistent"};
+        static_assert(std::size(library_roles::atomic_orders) == alternatives.size());
         const auto& types = project.context.declarations;
         const auto a = orders.success;
         const auto b = orders.failure;
@@ -25,12 +26,12 @@ namespace jvav {
         auto type = order_type(success);
         if (type == type_symbol::error) type = order_type(failure);
         const bool standard_type = type == type_symbol::error;
-        const auto path = standard_type ? std::string("std.concurrency.atomic.memory_order") : types.definition(type).name;
+        const auto path = standard_type ? std::string(library_roles::atomic_order) : types.definition(type).name;
         if (path.empty() || path.contains('$')) return;
         const auto qualifier = visible_type(path);
         const auto member = [&](fence_order value) -> std::string {
             const auto i = static_cast<std::size_t>(value);
-            if (standard_type) return standard[i];
+            if (standard_type) return library_roles::atomic_orders[i];
             return types.definition(type).members[i];
         };
         const auto current = [&](const bound_expression& value) -> std::optional<fence_order> {
@@ -351,8 +352,10 @@ namespace jvav {
              !is_floating(result) && !(is_reference_type(result) && !is_optional(result)) && !(is_integer(result) && integer_width(result) <= 64))) return;
         if (name.text(text) == "main" && unit.scope.name.empty() && (fn.yielding || !fn.parameters.empty() ||
             (result != type_symbol::void_type && result != type_symbol::integer))) return;
-        const std::string space = fn.yielding && !fn.asynchronous ? "std.concurrency.coroutine" : "std.concurrency.async";
-        const std::string handle = !fn.yielding ? "awaitable" : fn.asynchronous ? "async_generator" : yields ? "generator" : "coroutine";
+        const auto binding = !fn.yielding ? library_roles::frame_awaitable : fn.asynchronous ? library_roles::frame_async_generator :
+            yields ? library_roles::frame_generator : library_roles::frame_coroutine;
+        const std::string space = binding.space;
+        const std::string handle = binding.name;
         const auto full = space + "." + handle;
         std::string payload;
         source_span target{};

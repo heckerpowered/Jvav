@@ -1,3 +1,4 @@
+#include <library_roles.h>
 #include <analysis.h>
 #include <code_analysis/lexer/lexer.h>
 #include <code_analysis/standard_library.h>
@@ -13,12 +14,12 @@ namespace jvav {
     }
 
     // Use the lexer so comments, strings and methods cannot split a project.
-    std::shared_ptr<const source_index> index_source(std::string_view text) {
+    std::shared_ptr<const source_index> index_source(std::string_view text, std::optional<unsigned> targets) {
         auto result = std::make_shared<source_index>();
         result->scope = mamba::source_scope(text);
-        result->targets = source_targets(text);
-        // standard_library_for implicitly imports std.utility for default hash_code.
-        result->default_hash = text.contains("hash_code") && text.contains("default");
+        result->targets = targets ? *targets : source_targets(text);
+        // Mirror the implicit dependency added by standard_library_for.
+        result->default_hash = text.contains(mamba::library_roles::default_hash) && text.contains("default");
         const bool entry = result->scope.name.empty() && text.contains("main");
         std::visit([&](const auto& tokens) {
             using enum mamba::token_kind;

@@ -1,4 +1,5 @@
 #include <analysis.h>
+#include <code_analysis/binding/operations.h>
 
 #include <algorithm>
 #include <array>
@@ -147,7 +148,7 @@ namespace jvav {
             if (group == file.annotations.end()) continue;
             for (const auto& annotation : group->second) {
                 const auto& type = context.declarations.native_definition(annotation.type);
-                if (type.name != "std.testing.test" || context.module(type.file_index) != "$std") continue;
+                if (context.module(type.file_index) != "$std" || mamba::detail::model(context, type, "test_marker") != "test") continue;
                 const auto label = fn->name.text(*files[index].text);
                 result.push_back(json::object{{"name", qualify(file.scope.name, label)}, {"range", range(index, fn->name)}});
                 break;

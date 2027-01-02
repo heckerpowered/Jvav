@@ -50,6 +50,12 @@ namespace jvav {
                 if (line >= starts.size()) return result;
                 first = starts[line];
                 if (line + 1 < starts.size()) last = starts[line + 1] - 1;
+                if (params.at("ch").as_string() == ".") {
+                    const auto cursor = byte_offset(index, params.at("position"));
+                    const auto prefix = text.substr(first, cursor - first);
+                    const auto head = prefix.find_first_not_of(" \t");
+                    if (head == prefix.npos || (prefix.substr(head) != "." && prefix.substr(head) != "?.")) return result;
+                }
             } else if (const auto* requested = params.as_object().if_contains("range")) {
                 first = byte_offset(index, requested->at("start"));
                 last = byte_offset(index, requested->at("end"));
@@ -91,7 +97,12 @@ namespace jvav {
         }
         // Only tokens can open or close a group. Leave strings, comments and
         // whitespace inside the conditional compilation mask untouched.
-        std::vector<std::pair<char, std::size_t>> groups;
+        struct group {
+            char close;
+            std::size_t line;
+            std::size_t continuations;
+        };
+        std::vector<group> groups;
         std::visit([&](const auto& tokens) {
             std::size_t cursor = 0;
             for (std::size_t line = 0; line < starts.size(); ++line) {
@@ -102,9 +113,14 @@ namespace jvav {
                 const bool has_token = cursor < tokens.starts.size() && tokens.starts[cursor] < end;
                 const bool blank_line = typing && start == first && head == text.npos && params.at("ch").as_string() == "\n";
                 const bool code = has_token && head != text.npos && start + head == tokens.starts[cursor] && text[start + head] != '#';
+                // Sibling links share one continuation indent. Only groups
+                // opened on a link carry that indent into subsequent lines.
+                auto continuations = groups.empty() ? 0 : groups.back().continuations;
+                if (code && (tokens.kinds[cursor] == token_kind::dot ||
+                    (tokens.kinds[cursor] == token_kind::question && text.substr(start + head).starts_with("?.")))) ++continuations;
                 if (!folding && (code || blank_line)) {
-                    const bool closing = code && !groups.empty() && groups.back().first == text[start + head];
-                    const auto depth = groups.size() - closing;
+                    const bool closing = code && !groups.empty() && groups.back().close == text[start + head];
+                    const auto depth = groups.size() + continuations - closing;
                     std::string prefix;
                     for (std::size_t d = 0; d < depth; ++d) prefix += indent;
                     const auto spaces = blank_line ? std::min(end - start, text.substr(start, end - start).find_first_not_of(" \t")) : head;
@@ -116,9 +132,9 @@ namespace jvav {
                     const auto offset = tokens.starts[cursor];
                     const auto word = text.substr(offset, tokens.lengths[cursor++]);
                     if (word == "{" || word == "(" || word == "[") {
-                        groups.emplace_back(word == "{" ? '}' : word == "(" ? ')' : ']', line);
-                    } else if (word.size() == 1 && !groups.empty() && word.front() == groups.back().first) {
-                        const auto open = groups.back().second;
+                        groups.push_back({word == "{" ? '}' : word == "(" ? ')' : ']', line, continuations});
+                    } else if (word.size() == 1 && !groups.empty() && word.front() == groups.back().close) {
+                        const auto open = groups.back().line;
                         groups.pop_back();
                         if (folding && open + 1 < line)
                             result.push_back(json::object{{"startLine", open}, {"endLine", line - 1}});

@@ -45,7 +45,8 @@ namespace jvav {
         "Asks LLVM to choose a register for a local variable or a by-value parameter for this instruction. "
         "The register can differ from the one used to pass the argument.\n\n"
         "**Example** `mov(register_of(result), register_of(value))` copies `value` into `result`. "
-        "The destination must be a writable local variable. Use 32-bit or 64-bit integers of the same width."
+        "The destination must be a writable local variable. Use matching 32-bit or 64-bit integers for integer instructions. "
+        "Use matching floating-point operands for fsqrt, double for sqrtsd and float for sqrtss."
         " On AArch64, use variables for all operands in this form. A physical register such as `w1` cannot be mixed with `register_of`.",
         "", true
     };

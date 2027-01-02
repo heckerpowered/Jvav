@@ -9,26 +9,38 @@ namespace jvav {
             return { label, signature, documentation, "", true };
         }
 
+        constexpr std::string_view assumption_documentation =
+            "Establishes a side-effect-free condition without a runtime check. Unproven conditions require unsafe. "
+            "Combine __readable, __writable and __aligned with &&.";
+
+        constexpr std::string_view exclusive_documentation =
+            "Compile-time exclusive access to a named resource. Use in requires, unsafe requires, ensures or a standalone __assume.";
+
         constexpr instruction_reference builtins[] = {
+            builtin("dibs", "dibs(resource): bool", exclusive_documentation),
+            builtin("proveit", "proveit(expression, message: string = ...)",
+                    "Requires proof on every admitted path. Success is silent. Failure reports the optional string literal with a counterexample or the analysis limit."),
+            builtin("sayswho", "sayswho(expression)",
+                    "Explains a Boolean fact without executing it. Use sayswho(noexcept(f(x))) for exception dependencies or sayswho(monotonic(f(x))) for ordering."),
             builtin("is_literal", "is_literal(expression): bool",
                     "True at compile time for a literal or a template parameter forwarding one. A variable initialized with a literal yields false."),
+            builtin("trustme", "fun trustme(condition: bool): void", assumption_documentation),
             builtin("__addressof", "fun __addressof(obj: C): view void*",
-                    "Borrows a stable address identifying the class object. The address grants no access to its bytes. Use &obj for the address of the variable holding the reference."),
+                    "Returns a stable, non-owning address identifying the class object. The address grants no access to its bytes. Use &obj for the address of the variable holding the reference."),
             builtin("__aligned", "__aligned(ptr: T*, bytes: usize): bool",
                     "Inside __assume, promises a power-of-two byte alignment. The alignment must be constant."),
-            builtin("__assume", "fun __assume(condition: bool): void",
-                    "Establishes a side-effect-free condition without a runtime check. Unproven conditions require unsafe. "
-                    "Combine __readable, __writable and __aligned with &&."),
+            builtin("__assume", "fun __assume(condition: bool): void", assumption_documentation),
             builtin("__assume_bounds", "fun __assume_bounds(ptr: T*, count: usize): T*",
                     "Compatibility form returning the same pointer. Prefer __assume with __readable or __writable. "
                     "Unproven bounds require unsafe."),
             builtin("__exchange_acquire", "fun __exchange_acquire(ptr: uint32*, value: uint32): uint32",
                     "Atomically replaces the word at ptr with value and returns the previous value. "
                     "Uses acquire ordering. Requires a live, readable and writable word aligned to 4 bytes. Use unsafe only for unproven requirements."),
-            builtin("__exclusive", "__exclusive(resource): bool",
-                    "Compile-time exclusive access to a named resource. Use in requires, unsafe requires, ensures or a standalone __assume."),
+            builtin("__exclusive", "__exclusive(resource): bool", exclusive_documentation),
             builtin("__fastfail", "noreturn fun __fastfail(): void",
                     "Terminates execution immediately with a trap. Control never returns to the caller."),
+            builtin("__fault_transfer", "unsafe fun __fault_transfer(dst: byte*, src: view byte*, count: usize): uintptr",
+                    "Copies disjoint live byte ranges. Returns zero on success or an opaque fault status. Prefer __fault_copy in std.memory.mapping."),
             builtin("__fence", "__fence(order: enum): void",
                     "Emits a thread fence. The five enum members select relaxed (no fence), acquire, release, acquire-release and sequentially consistent ordering, in declaration order."),
             builtin("__readable", "__readable(ptr: T*, count: usize): bool",
@@ -40,6 +52,8 @@ namespace jvav {
                     "Issues a native three-argument system call. Use the target kernel ABI. Errors return negative errno."),
             builtin("__syscall6", "unsafe fun __syscall6(number: usize, a: usize, b: usize, c: usize, d: usize, e: usize, f: usize): isize",
                     "Issues a native six-argument system call. Errors return negative errno."),
+            builtin("__system_error", "fun __system_error(reason: enum, code: uintptr): exception",
+                    "Preserves the exception member for matching. Capture the positive OS error code at the failing operation. Zero means no system cause."),
             builtin("__writable", "__writable(ptr: T*, count: usize): bool",
                     "Inside __assume, promises count writable elements starting at a named mutable pointer.")
         };

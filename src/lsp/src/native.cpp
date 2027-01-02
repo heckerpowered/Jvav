@@ -5,6 +5,13 @@
 namespace jvav {
     using namespace mamba;
 
+    std::string analysis::builtin_member::reflection_signature(const declaration_index& declarations) const {
+        if (name == "get_all") return "get_all<T>(): iterable<T>";
+        const auto element = reflection_element(name);
+        if (element == type_symbol::error || method()) return signature();
+        return std::string(name) + ": iterable<" + declarations.spelling(element) + ">";
+    }
+
     std::span<const analysis::builtin_member> analysis::reflection_members(reflection_kind kind) {
         static constexpr builtin_member name{"name", "string", "The declaration name at compile time."};
         static constexpr builtin_member visibility{"visibility", "string", "The declared access modifier. A descriptor does not grant access."};
@@ -22,12 +29,15 @@ namespace jvav {
             {"has_fieldwise_constructor", "bool", "Whether a struct has a constructor that directly initializes every field without an init block. Access is checked separately."},
             {"is_distinct", "bool", "Whether the type has a distinct nominal identity."},
             {"is_unsigned", "bool", "Whether the integer or character type is unsigned."},
-            {"bit_width", "usize", "Number of bits in the integer or character value."},
+            {"bit_width", "usize", "Number of bits in the integer, character or floating-point value."},
+            {"exponent_width", "usize", "Number of exponent bits in a binary floating-point type."},
             {"is_polymorphic", "bool", "Whether the declaration uses virtual dispatch."},
             {"has_storage", "bool", "Whether the value has a known nonzero storage size."},
             {"variants", "sequence", "Payload types in declaration order for a data enum."},
+            {"variant_name", "string", "The identifier of a concrete data enum case, or an empty string for other types."},
             {"is_complete", "bool", "Whether the type definition is complete."},
-            {"contains_reference", "bool", "Whether a stored field recursively contains a borrow."},
+            {"is_trivially_destructible", "bool", "Whether destruction needs no special lifetime handling."},
+            {"contains_reference", "bool", "Whether any field, including a nested field, is a non-owning reference."},
             {"has_base", "bool", "Whether the declaration has a direct base."},
             {"underlying_type", "type", "Representation type of a distinct value or ordinary enum."},
             {"element_type", "type", "Pointee, array element or optional payload type."},
@@ -52,8 +62,8 @@ namespace jvav {
             {"is_trivial", "bool", "Whether the operation requires no special lifetime handling."}
         };
         static constexpr builtin_member fields[] = {
-            name, metadata, type, parent, visibility, is_static, {"is_mutable", "bool", "Whether the field permits writes."},
-            {"is_reference", "bool", "Whether the field borrows a location."},
+            name, metadata, type, parent, visibility, is_static, {"index", "usize", "The field index in the declaring type."}, {"is_mutable", "bool", "Whether the field permits writes."},
+            {"is_reference", "bool", "Whether the field refers to a storage location."},
             {"offset", "usize", "Byte offset from the start of the declaring struct."},
             {"get", "T", "Reads the selected field through the supplied receiver.", "(obj)"},
             {"set", "void", "Writes the selected field through a writable receiver.", "(obj, value)"}
@@ -68,14 +78,15 @@ namespace jvav {
         static constexpr builtin_member functions[] = {
             name, metadata, result, parameters, {"invoke", "T", "Calls this function.", "(args...)"}
         };
+        static constexpr builtin_member iterator{"iterator", "iterator<T>", "Returns a fresh iterator positioned before the first element. Calling this method again starts an independent traversal.", "()"};
         static constexpr builtin_member annotations[] = {
-            {"length", "usize", "Number of annotations."},
+            {"length", "usize", "Number of annotations."}, iterator,
             {"has", "bool", "Checks for an annotation of type T.", "<T>()"},
             {"get", "T", "Gets the only annotation of type T.", "<T>()"},
             {"get_all", "sequence", "Gets annotations of type T in source order.", "<T>()"}
         };
-        static constexpr builtin_member arguments[] = {name, metadata, type, {"has_default", "bool", "Whether this parameter has a default argument."}};
-        static constexpr builtin_member sequence[] = {{"length", "usize", "The number of elements known at compile time."}};
+        static constexpr builtin_member arguments[] = {name, metadata, type, {"index", "usize", "The parameter index in the declaration."}, {"has_default", "bool", "Whether this parameter has a default argument."}};
+        static constexpr builtin_member sequence[] = {{"length", "usize", "The number of elements known at compile time."}, iterator};
         switch (kind) {
             case reflection_kind::type: return types;
             case reflection_kind::lifetime: return lifetime;
@@ -96,12 +107,18 @@ namespace jvav {
         const auto& tree = unit.syntax.tree;
         const std::string_view text = *file.text;
         file.descriptors.clear();
+        file.reflection_sequences.clear();
         file.descriptor_scopes = unit.reflection_bindings;
-        if (unit.reflection_kinds.empty() && !text.contains("typeof")) return;
+        if (unit.reflection_kinds.empty() && file.descriptor_scopes.empty() && !text.contains("typeof") && !text.contains("current_package")) return;
         for (const auto& [node, kind] : unit.reflection_kinds) {
             if (node >= tree.nodes.size()) continue;
             const auto span = tree.nodes[node].span;
-            file.descriptors.emplace(span.offset + span.length, kind);
+            const auto end = span.offset + span.length;
+            file.descriptors.emplace(end, kind);
+            if (kind == reflection_kind::sequence || kind == reflection_kind::annotations) {
+                if (const auto* value = unit.expression_for({node}); value && is_array_type(value->type))
+                    file.reflection_sequences.emplace(end, value->type);
+            }
         }
 
         // Expanded loops replace their bodies with ordinary field accesses
@@ -113,15 +130,6 @@ namespace jvav {
             const auto it = originals.find(node);
             return it != originals.end() ? *it->second : tree.nodes[node];
         };
-        auto element_kind = [](std::string_view input) -> std::optional<reflection_kind> {
-            const auto member = short_name(input);
-            if (member == "fields" || member == "all_fields") return reflection_kind::field;
-            if (member == "methods" || member == "all_methods") return reflection_kind::method;
-            if (member == "constructors" || member == "all_constructors") return reflection_kind::constructor;
-            if (member == "parameters") return reflection_kind::parameter;
-            if (member == "interfaces" || member == "variants" || member == "template_arguments") return reflection_kind::type;
-            return {};
-        };
         std::map<std::size_t, source_span> accesses;
         for (std::size_t i = 0; i < tree.root.index; ++i) {
             const auto& syntax = original(i);
@@ -130,9 +138,17 @@ namespace jvav {
                 file.descriptors.emplace(syntax.span.offset + syntax.span.length, reflection_kind::type);
             } else if (const auto* loop = std::get_if<pack_iteration>(&syntax.value); loop && loop->input && !loop->limit) {
                 const auto input = original(loop->input->index).span.text(text);
-                if (const auto kind = element_kind(input))
+                if (const auto kind = descriptor_kind(reflection_element(short_name(input))))
                     file.descriptor_scopes.push_back({loop->element, original(loop->body.index).span, *kind});
-            } else if (const auto* access = std::get_if<qualified_name_expression>(&syntax.value)) member = access->member;
+            } else if (const auto* access = std::get_if<qualified_name_expression>(&syntax.value)) {
+                member = access->member;
+                if (!unit.symbol_for({i}) && access->qualifier.text(text) == "current_package" && member.text(text) == "functions") {
+                    static constexpr builtin_member functions{"functions", "sequence", "Ordinary top-level functions visible in this package at compile time."};
+                    file.names.push_back({member, member_access{type_symbol::reflection, &functions}, false});
+                    file.descriptors.emplace(member.offset + member.length, reflection_kind::sequence);
+                    file.reflection_sequences.emplace(member.offset + member.length, array_of(type_symbol::reflected_function));
+                }
+            }
             else if (const auto* op = std::get_if<unary_expression>(&syntax.value); op && op->operation == token_kind::dot) member = op->operator_span;
             else if (const auto* call = std::get_if<call_expression>(&syntax.value)) {
                 const auto name = short_name(call->name.text(text));
@@ -154,6 +170,10 @@ namespace jvav {
             if (found->type == "lifetime") file.descriptors.emplace(offset + member.length, reflection_kind::lifetime);
             if (found->type == "annotations") file.descriptors.emplace(offset + member.length, reflection_kind::annotations);
             if (found->type == "sequence") file.descriptors.emplace(offset + member.length, reflection_kind::sequence);
+            if (found->type == "sequence" || found->type == "annotations") {
+                const auto element = reflection_element(found->name);
+                if (element != type_symbol::error) file.reflection_sequences.emplace(offset + member.length, array_of(element));
+            }
         }
     }
 
@@ -167,7 +187,7 @@ namespace jvav {
         const compilation_unit_result::reflection_binding* closest = nullptr;
         for (const auto& binding : file.descriptor_scopes) {
             if (start < binding.scope.offset || end > binding.scope.offset + binding.scope.length) continue;
-            if (binding.name.text(text) != name) continue;
+            if ((binding.name.length ? binding.name.text(text) : "it") != name) continue;
             if (!closest || closest->scope.length > binding.scope.length) closest = &binding;
         }
         if (closest) return closest->kind;
