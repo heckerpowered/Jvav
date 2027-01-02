@@ -154,7 +154,7 @@ fun call(f: () -> int): int = f()
 fun read(p: view int*): int = unsafe p.read_x()
 fun sum(p: view int*): int = unsafe (read_x(p) + read_x(p))
 fun nested(p: view int*): int = unsafe plus(read_x(p), read_x(p))
-fun trailing(): int = unsafe call { -> load_text(c"text") }
+fun trailing(): int = unsafe call { -> unsafe load_text(c"text") }
 fun explicit(): int = unsafe call({ -> unsafe load_text(c"text") })
 fun statement(p: view int*) {
     unsafe read_x(p)
@@ -171,6 +171,8 @@ unsafe unsafe naked()
     for expression in ("unsafe read_x(p) + read_x(p)", "plus(unsafe read_x(p), read_x(p))"):
         rejected(api + "fun demo(p: view int*): int = " + expression, "explicit unsafe")
     rejected(api + "fun demo(p: view int*) { unsafe read_x(p); read_x(p) }", "explicit unsafe")
+    # Both forms of a closure start a fresh safety context.
+    rejected(api + 'fun demo(): int = unsafe call { -> load_text(c"text") }', "explicit unsafe")
     rejected(api + 'fun demo(): int = unsafe call({ -> load_text(c"text") })', "explicit unsafe")
     rejected("fun demo(p: view int*) { unsafe (*p = 2) }", "read-only")
     rejected("fun demo() { val a = {1, 2}; discard unsafe a[9] }", "array index 9")

@@ -1,4 +1,6 @@
 #include "cpp_imports.h"
+#include <code_analysis/binding/c_calls.h>
+#include <cpp_profiles.h>
 
 #include <algorithm>
 #include <map>
@@ -21,10 +23,9 @@ namespace mamba::cpp {
         return name + ">";
     }
 
-    std::string invocation(std::string target, const std::string& method,
-                           std::span<const std::string> arguments, bool checked) {
-        if (method == "_cpp_assign") {
-            const auto slot = checked ? ".at(" + arguments[0] + ")" : "[" + arguments[0] + "]";
+    std::string invocation(std::string target, const std::string& method, std::span<const std::string> arguments, subscript indexing, bool checked) {
+        if (indexing == subscript::write) {
+            const auto slot = checked ? "." + method + "(" + arguments[0] + ")" : "[" + arguments[0] + "]";
             return "static_cast<void>(" + target + slot + " = " + arguments[1] + ")";
         }
         if (!method.empty()) target += "." + method;
@@ -37,85 +38,7 @@ namespace mamba::cpp {
     }
 
     namespace {
-        const char* support = R"jvav(namespace cpp
-
-import std.memory
-import std.io.buffer
-import std.text.utf8
-
-enum cpp_error { out_of_range, allocation_failed, length_error, other }
-
-private fun _cpp_check(status: int) {
-    if (status == 0) return
-    if (status == 1) throw cpp_error.out_of_range
-    if (status == 2) throw cpp_error.allocation_failed
-    if (status == 3) throw cpp_error.length_error
-    throw cpp_error.other
-}
-
-)jvav";
-
-        const char* ownership = R"jvav(class _cpp_region
-extern "C" unsafe fun jvav_cpp_region(address: void*, destroy: (void*, usize) -> void): _cpp_region
-struct _cpp_type<T> { val marker: int }
-
-)jvav";
-
-        // C++ receives an owning copy. No pointer to a managed object, view
-        // or temporary may outlive the call, even if an exception is thrown.
-        const char* text_input = R"jvav(private fun _cpp_bytes(value: string_view): byte_buffer {
-    val buffer = memory_buffer(value.size())
-    val bytes = buffer.bytes
-    for (var i: usize = 0; i < bytes.length && i < value.size(); i += 1) bytes[i] = value[i]
-    return buffer
-}
-
-)jvav";
-
-        const char* text_output = R"jvav(extern "C" unsafe fun jvav_cpp_text_free(data: byte*)
-private fun _cpp_string(data: byte*, length: usize): string {
-    unsafe {
-        if (!is_valid_utf8(span<view byte>(data, length))) {
-            jvav_cpp_text_free(data)
-            throw cpp_error.other
-        }
-        val value = string(string_view(data as view void* as view char8*, length))
-        jvav_cpp_text_free(data)
-        return value
-    }
-}
-
-)jvav";
-
-        const char* text_copy = R"cpp(extern "C" void jvav_cpp_text_free(std::uint8_t* data) noexcept { delete[] data; }
-namespace {
-void jvav_cpp_text_copy(std::uint8_t** out, std::size_t* size, const std::string& value) {
-    auto* bytes = new std::uint8_t[value.size()];
-    std::memcpy(bytes, value.data(), value.size());
-    *size = value.size();
-    *out = bytes;
-}
-}
-)cpp";
-
-        const char* boundary = R"cpp(#include <cstddef>
-#include <cstdint>
-#include <new>
-#include <stdexcept>
-#include <cstring>
-#include <string>
-#include <type_traits>
-
-namespace {
-template<class F> int jvav_cpp_try(F run) noexcept {
-    try { run(); return 0; }
-    catch (const std::out_of_range&) { return 1; }
-    catch (const std::bad_alloc&) { return 2; }
-    catch (const std::length_error&) { return 3; }
-    catch (...) { return 4; }
-}
-}
-)cpp";
+#include <cpp_support.inc>
 
         void append(std::string& list, const std::string& next) {
             if (!list.empty()) list += ", ";
@@ -130,7 +53,7 @@ template<class F> int jvav_cpp_try(F run) noexcept {
             std::map<std::string, std::string> deleters;
             std::string helpers;
             std::size_t serial = 0;
-            bool input_text = false, output_text = false;
+            bool output_text = false;
 
             void name(const std::string& text, const c_origin& origin) {
                 if (!origin.path.empty()) origins.emplace(source.size(), origin);
@@ -139,6 +62,7 @@ template<class F> int jvav_cpp_try(F run) noexcept {
 
             void member(const binding& record, operation& op, const std::string& helper,
                         const std::vector<std::string>& parameters) {
+                if (op.indexing != subscript::none && !op.instances.empty()) return;
                 const bool ctor = op.name.empty();
                 const auto result = ctor ? specialize(record.name, parameters, false) : op.result;
                 std::string signature, args, inferred;
@@ -151,13 +75,15 @@ template<class F> int jvav_cpp_try(F run) noexcept {
                 }
                 source += "    ";
                 if (ctor) source += "static ";
-                if ((!record.trusted || !op.instances.empty()) && op.safety != call_safety::checked) source += "unsafe ";
-                source += "fun ";
+                if ((!record.trusted || !op.instances.empty()) && !op.safe_when) source += "unsafe ";
+                source += op.indexing == subscript::none ? "fun " : "operator ";
                 op.declaration = source.size();
-                if (ctor) {
+                if (op.indexing != subscript::none) {
+                    name(op.indexing == subscript::read ? "[]" : "[]=", op.origin);
+                } else if (ctor) {
                     auto origin = op.origin.path.empty() ? record.origin : op.origin;
                     origin.identifier = record.origin.identifier.empty() ? record.name : record.origin.identifier;
-                    name("_cpp_construct" + std::to_string(op.parameters.size()), origin);
+                    name(cpp_constructor_name(op.parameters.size()), origin);
                 } else name(op.name, op.origin);
                 if (!inferred.empty()) source += "<" + inferred + ">";
                 source += "(" + signature + ")";
@@ -215,16 +141,14 @@ template<class F> int jvav_cpp_try(F run) noexcept {
                         continue;
                     }
                     if (type == "string") {
-                        if (!input_text) {
-                            input_text = true;
-                            helpers += text_input;
-                        }
+                        // The argument owns the text throughout this call. Only
+                        // the receiving std::string needs its own copy.
                         const auto buffer = "_bytes" + std::to_string(i);
-                        buffers += "    val " + buffer + " = _cpp_bytes(" + param.name + ")\n";
-                        append(extern_args, arg + ": byte*, " + arg + "_size: usize");
+                        buffers += "    val " + buffer + " = " + param.name + ".as_bytes()\n";
+                        append(extern_args, arg + ": view byte*, " + arg + "_size: usize");
                         append(wrapper, "const std::uint8_t* " + arg + ", std::size_t " + arg + "_size");
-                        append(call, buffer + ".bytes.data, " + buffer + ".bytes.length");
-                        args.push_back("std::string(reinterpret_cast<const char*>(" + arg + "), " + arg + "_size)");
+                        append(call, buffer + ".data, " + buffer + ".length");
+                        args.push_back("jvav_cpp_string(" + arg + ", " + arg + "_size)");
                         continue;
                     }
                     append(extern_args, arg + ": " + type);
@@ -249,32 +173,29 @@ template<class F> int jvav_cpp_try(F run) noexcept {
                 }
                 if (ctor) invoke = invocation("new ::" + native, {}, args);
                 else if (free) invoke = invocation("::" + native, {}, args);
-                else invoke = invocation("object", op.name, args, op.instances.empty());
+                else invoke = invocation("object", op.name, args, op.indexing, op.instances.empty());
                 // Direct initialization preserves guaranteed elision for a
                 // factory returning a non-copyable, non-movable class.
                 if (object_result && !ctor) invoke = "new ::" + objects.at(result) + "(" + invoke + ")";
                 if (result != "string" && result != "void") invoke = "*out = " + invoke;
                 adapter += "extern \"C\" int " + symbol + "(" + wrapper + ") noexcept {\n    return jvav_cpp_try([&]{\n";
                 if (!ctor && !free) adapter += "        auto& object = *static_cast<" + native + "*>(p);\n";
-                if (op.requires_element) adapter += "        if (object.empty()) throw std::out_of_range(\"empty container\");\n";
+                if (!op.receiver_guard.empty()) adapter += "        " + std::string(op.receiver_guard) + "(object);\n";
                 if (result == "string") invoke = "jvav_cpp_text_copy(out, size, " + invoke + ")";
                 adapter += "        " + invoke + ";\n    });\n}\n";
                 helpers += "extern \"C\" unsafe fun " + symbol + "(" + extern_args + "): int\n";
-                if (free) {
-                    if (op.safety != call_safety::checked) source += "unsafe ";
-                    source += "fun ";
+                const bool concrete_operator = op.indexing != subscript::none && !op.instances.empty();
+                if (free || concrete_operator) {
+                    if (!op.safe_when || !op.safe_when->empty()) source += "unsafe ";
+                    source += concrete_operator ? "operator " : "fun ";
                     op.declaration = source.size();
-                    name(op.name, op.origin);
+                    if (concrete_operator) name(op.indexing == subscript::read ? "[]" : "[]=", op.origin);
+                    else name(op.name, op.origin);
                 } else helpers += "private fun " + helper;
-                auto& body = free ? source : helpers;
+                auto& body = free || concrete_operator ? source : helpers;
                 body += "(" + signature + ")";
                 if (result != "void") body += ": " + result;
-                if (op.safety == call_safety::ordered_bounds) body += " unsafe requires arg1 <= arg2";
-                if (op.safety == call_safety::representable_magnitudes) {
-                    // std::gcd requires both absolute values to fit the common type.
-                    const std::string minimum = result == "int" ? "-2147483648" : "-9223372036854775808";
-                    body += " unsafe requires arg0 > " + minimum + " && arg1 > " + minimum;
-                }
+                if (op.safe_when && !op.safe_when->empty()) body += " unsafe requires " + std::string(*op.safe_when);
                 body += " {\n" + buffers;
                 if (object_result) body += "    var _result: void* = null\n";
                 else if (result == "string") body += "    var _result: byte* = null\n    var _length: usize = 0\n";
@@ -282,7 +203,7 @@ template<class F> int jvav_cpp_try(F run) noexcept {
                 body += "    unsafe {\n        _cpp_check(" + symbol + "(" + call + "))\n";
                 if (object_result) body += "        return " + result + "(jvav_cpp_region(_result, _" + destroy + "), _result)\n";
                 body += "    }\n";
-                if (result == "string") body += "    return _cpp_string(_result, _length)\n";
+                if (result == "string") body += "    return unsafe _cpp_string(_result, _length)\n";
                 else if (!object_result && result != "void") body += result == "bool" ? "    return _result != 0\n" : "    return _result\n";
                 body += "}\n";
             }
@@ -330,67 +251,7 @@ template<class F> int jvav_cpp_try(F run) noexcept {
                     }
                 }
             }
-
-            void streams(const std::string& path);
         };
-
-        void generator::streams(const std::string& path) {
-            source += "struct ostream { val channel: int }\n";
-            int channel = 0;
-            for (const std::string id : {"cout", "cerr", "clog"}) {
-                source += "constexpr val ";
-                name(id, {path, "std::ostream& std::" + id, std::string::npos});
-                source += ": ostream = ostream(" + std::to_string(++channel) + ")\n";
-            }
-            adapter += R"cpp(namespace {
-std::ostream& jvav_cpp_stream(int channel) {
-    if (channel == 1) return std::cout;
-    if (channel == 2) return std::cerr;
-    return std::clog;
-}
-}
-)cpp";
-            for (const auto& [type, native] : scalar_types) {
-                if (type == "usize" || type == "string") continue;
-                const auto symbol = "jvav_cpp_stream_" + type;
-                adapter += "extern \"C\" int " + symbol + "(int channel, " + native + " value) noexcept {\n"
-                    "    return jvav_cpp_try([&]{ jvav_cpp_stream(channel) << value; });\n}\n";
-                helpers += "extern \"C\" unsafe fun " + symbol + "(channel: int, value: " + type + "): int\n";
-                source += "fun _cpp_insert(stream: ostream, value: " + type + "): ostream {\n"
-                    "    unsafe { _cpp_check(" + symbol + "(stream.channel, value)) }\n    return stream\n}\n";
-            }
-            adapter += R"cpp(extern "C" int jvav_cpp_stream_text(int channel, const std::uint8_t* data, std::size_t size) noexcept {
-    return jvav_cpp_try([&]{ jvav_cpp_stream(channel).write(reinterpret_cast<const char*>(data), size); });
-}
-extern "C" int jvav_cpp_stream_endl(int channel) noexcept {
-    return jvav_cpp_try([&]{ jvav_cpp_stream(channel) << std::endl; });
-}
-)cpp";
-            source += R"jvav(extern "C" unsafe fun jvav_cpp_stream_text(channel: int, data: byte*, length: usize): int
-extern "C" unsafe fun jvav_cpp_stream_endl(channel: int): int
-struct stream_endl { val marker: int }
-constexpr val endl: stream_endl = stream_endl(0)
-fun _cpp_insert(stream: ostream, value: stream_endl): ostream {
-    unsafe { _cpp_check(jvav_cpp_stream_endl(stream.channel)) }
-    return stream
-}
-fun _cpp_insert(stream: ostream, value: string_view): ostream {
-    var buffer: byte[256] = {}
-    val bytes = span<byte>(buffer)
-    var index: usize = 0
-    while (index < value.size()) {
-        var n: usize = 0
-        while (n < bytes.length && index < value.size()) {
-            bytes[n] = value[index]
-            index += 1
-            n += 1
-        }
-        unsafe { _cpp_check(jvav_cpp_stream_text(stream.channel, &buffer[0], n)) }
-    }
-    return stream
-}
-)jvav";
-        }
     }
 
     void generate_adapter(cpp_header_index& index, interface& api, const cpp_template_uses& arguments) {
@@ -398,10 +259,13 @@ fun _cpp_insert(stream: ostream, value: string_view): ostream {
         generator output{bindings.source, index.adapter, bindings.origins, api.objects};
         bindings.source = support;
         if (!api.classes.empty()) bindings.source += ownership;
-        index.adapter += boundary;
+        index.adapter += profiles::boundary;
         for (auto& type : api.classes) output.generate(type, arguments);
         for (auto& [qualified, function] : api.functions) output.bridge(function, {}, qualified, {}, {});
-        if (!api.iostream.empty()) output.streams(api.iostream);
+        for (const auto& profile : profiles::extensions) {
+            const auto found = api.extensions.find(profile.header);
+            if (found != api.extensions.end()) profile.emit(output.source, output.adapter, output.origins, found->second);
+        }
         bindings.source += output.helpers;
     }
 } // namespace mamba::cpp

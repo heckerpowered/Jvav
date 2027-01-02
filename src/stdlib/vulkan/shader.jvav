@@ -1,34 +1,43 @@
 namespace std.vulkan
 
+import std.detail.optimization
+
 // Vulkan stage operations. Locations, components and bindings are constant
 // zero-based indices. Interface vectors contain four 32-bit floats.
 extern "C" {
     /** Returns the vertex index for the current vertex shader invocation. */
+    [shader_operation("vertex_index")]
     fun vertex_index(): int
     /** Returns the instance index for the current vertex shader invocation. */
+    [shader_operation("instance_index")]
     fun instance_index(): int
     /** Sets the clip-space position of the current vertex using four homogeneous coordinates. */
+    [shader_operation("vertex_position")]
     fun vertex_position(x: double, y: double, z: double, w: double)
     /**
      * Returns one component of the current fragment coordinate. Use the constants 0 through 3 for
      * x, y, z and w.
      */
+    [shader_operation("frag_coord")]
     fun frag_coord(component: int): double
     /**
      * Reads one component of a four-component input at the specified shader location. Both
      * indices must be constants. Components range from 0 to 3.
      */
+    [shader_operation("shader_input")]
     fun shader_input(location: int, component: int): double
     /**
      * Writes four components of a stage output or fragment color. Supply a constant, zero-based
      * location.
      */
+    [shader_operation("shader_output")]
     fun shader_output(location: int, x: double, y: double, z: double, w: double)
     /**
      * Samples a 2D image at `(u, v)` in the fragment shader and returns one component.
      *
      * Use a constant binding in descriptor set 0 and a constant component index from 0 to 3.
      */
+    [shader_operation("sample_2d")]
     fun sample_2d(binding: int, u: double, v: double, component: int): double
 
     // Compute buffers use std430 uint32 arrays in descriptor set zero.
@@ -36,15 +45,18 @@ extern "C" {
      * Returns one axis of the global compute invocation ID. Use a constant 0, 1 or 2 for x, y or
      * z.
      */
+    [shader_operation("global_id")]
     fun global_id(component: int): uint32
     /**
      * Reads an unsigned 32-bit element from a storage buffer in descriptor set 0. Use a constant
      * binding and keep `index` within the bound array.
      */
+    [shader_operation("buffer_read")]
     fun buffer_read(binding: int, index: uint32): uint32
     /**
      * Writes an unsigned 32-bit element to a storage buffer in descriptor set 0. Use a constant
      * binding, keep `index` in bounds and prevent conflicting writes.
      */
+    [shader_operation("buffer_write")]
     fun buffer_write(binding: int, index: uint32, value: uint32)
 }

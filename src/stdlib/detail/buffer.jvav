@@ -1,3 +1,4 @@
+import std.detail.optimization
 import std.memory
 
 #if !defined(compact_buffer_runtime)
@@ -83,6 +84,8 @@ private inline noexcept fun hash_string_bytes(data: span<view byte>): usize {
 // must never be written. Concurrent misses store the same value.
 // A zero hash just causes a recomputation. A table needing more than
 // 32 bits for its index always computes the full hash.
+[native_policy("inline")]
+[handle_policy("cache_read")]
 unsafe noexcept fun jvav_string_bucket_hash(data: view byte*, length: usize, mask: usize): usize {
     if (length == 0) return 0
     unsafe {

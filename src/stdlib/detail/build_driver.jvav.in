@@ -1,0 +1,27 @@
+import std.build
+import std.io
+import std.io.filesystem
+import std.type_traits
+import std.format
+@imports@
+
+fun main(): int {
+    try {
+        val context = build_context(@flags@)
+        var data = ""
+        if constexpr (is_same<typeof(build(context)), void>()) {
+            build(context)
+            data = context.declarations()
+        } else {
+            val app = build(context)
+            data = decimal(app.name.size() as int64) + ":" + app.name + decimal(app.version.size() as int64) + ":" + app.version + app.build_data()
+        }
+        val output = @output@
+        val written = output.print(data, ".")
+        val status = output.close()
+        if (!written || status != 0) return 1
+        return 0
+    } catch {
+        return 1
+    }
+}

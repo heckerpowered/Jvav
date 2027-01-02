@@ -1,3 +1,5 @@
+#include <native_abi.h>
+#include <code_analysis/binding/operations.h>
 #include <code_generation/llvm/emitter.h>
 
 #include <llvm/ADT/DenseMap.h>
@@ -82,7 +84,7 @@ namespace mamba::codegen {
                 !function.hasFnAttribute("jvav.crypto_primitive");
         }
 
-        // Native concat borrows both arguments and its caller releases them
+        // Native concat reads both arguments in place and its caller releases them
         // immediately afterwards. A view can change during evaluation of a
         // later operand, so leave the separate view helper alone.
         struct text_destinations {
@@ -113,7 +115,7 @@ namespace mamba::codegen {
             // Recognize a straight-line return of a + b. Promote only private
             // pointer slots so argument identity is visible through local loads.
             // An owning parameter's final drop cancels its initial retain.
-            // A borrowed parameter still needs that retain in the caller.
+            // A parameter passed by reference still needs that retain in the caller.
             std::optional<producer> describe(llvm::Function& function) const {
                 if (!eligible(function) || function.hasFnAttribute(llvm::Attribute::NoInline) || function.isInterposable() ||
                     function.size() > 2 || !function.getReturnType()->isPointerTy() || function.getInstructionCount() > 48) return {};
@@ -164,12 +166,12 @@ namespace mamba::codegen {
 
             void expand(llvm::CallInst& call, const producer& body) const {
                 if (call.isNoInline() || !calls(&call, body.join->getFunction())) return;
-                auto* equal = call.getModule()->getFunction("std.detail.native.equal");
+                auto* equal = call.getModule()->getFunction(native_abi::equal);
                 auto sink = [&](llvm::User* user) {
                     auto* use = llvm::dyn_cast<llvm::CallInst>(user);
                     auto* target = use ? use->getCalledFunction() : nullptr;
                     return target && use->getParent() == call.getParent() &&
-                        (target == bytes || target == equal || target->hasFnAttribute("jvav.text.consumer"));
+                        (target == bytes || target == equal);
                 };
                 const bool consumed = llvm::any_of(call.users(), [&](llvm::User* user) {
                     auto* use = llvm::dyn_cast<llvm::Instruction>(user);
@@ -333,7 +335,7 @@ namespace mamba::codegen {
                 llvm::IRBuilder<> out(&root);
                 auto* word = out.getIntNTy(integer_width(usize_type));
                 auto* parts = write_parts(out, seq);
-                auto helper = module.getOrInsertFunction("std.detail.native.concat_parts", out.getPtrTy(), out.getPtrTy(), word);
+                auto helper = module.getOrInsertFunction(native_abi::concat_parts, out.getPtrTy(), out.getPtrTy(), word);
                 root.replaceAllUsesWith(out.CreateCall(helper, { parts, llvm::ConstantInt::get(word, seq.parts.size()) }));
                 finish(seq, root.getNextNode()->getNextNode()->getNextNode());
             }
@@ -346,16 +348,7 @@ namespace mamba::codegen {
                 const bool compare = target == equal;
                 const bool length = target == bytes;
                 auto& module = *call.getModule();
-                llvm::Function* hook = nullptr;
-                if (!compare && !length) {
-                    if (!target->hasFnAttribute("jvav.text.consumer") || call.isNoInline()) return;
-                    hook = module.getFunction(target->getFnAttribute("jvav.text.consumer").getValueAsString());
-                    if (!hook || hook->isDeclaration() || !hook->hasFnAttribute("jvav.text.hook")) return;
-                    const bool output = call.getType()->isIntegerTy(1);
-                    const auto expected = output ? call.arg_size() + 3 : 2;
-                    if (hook->arg_size() != expected || hook->getReturnType() != call.getType()) return;
-                    if (call.arg_size() == 2 && call.getArgOperand(0)->getType() != hook->getArg(0)->getType()) return;
-                }
+                if (!compare && !length) return;
                 const unsigned first = compare ? 0 : call.arg_size() - 1;
                 sequence seq;
                 seq.split = compare ? 1 : 0;
@@ -363,18 +356,16 @@ namespace mamba::codegen {
                 auto* drop = call.getNextNode();
                 for (unsigned i = first; i < call.arg_size(); ++i) {
                     auto* input = call.getArgOperand(i);
-                    if (!hook) {
-                        if (!drops(drop, input)) return;
-                        drop = drop->getNextNode();
-                    }
+                    if (!drops(drop, input)) return;
+                    drop = drop->getNextNode();
                     auto* binding = single_reader(input, call);
                     if (binding) {
                         if (llvm::is_contained(seq.bindings, binding)) return;
                         seq.bindings.push_back(binding);
                         input = binding->getValueOperand();
-                    } else if (hook && target->hasFnAttribute("jvav.text.reference")) return;
+                    }
                     if (joins(llvm::dyn_cast<llvm::Instruction>(input))) {
-                        if (!binding && !input->hasNUses(hook ? 1 : 2)) return;
+                        if (!binding && !input->hasNUses(2)) return;
                         roots.push_back(input);
                     }
                     seq.parts.push_back(input);
@@ -394,33 +385,16 @@ namespace mamba::codegen {
                     auto* left = llvm::ConstantInt::get(word, seq.split);
                     auto* right = llvm::ConstantInt::get(word, seq.parts.size() - seq.split);
                     auto* tail = out.CreateInBoundsGEP(ptr, parts, left);
-                    auto helper = module.getOrInsertFunction("std.detail.native.equal_parts", call.getType(), ptr, word, ptr, word);
+                    auto helper = module.getOrInsertFunction(native_abi::equal_parts, call.getType(), ptr, word, ptr, word);
                     result = out.CreateCall(helper, { parts, left, tail, right });
                 } else {
-                    auto size = module.getOrInsertFunction("std.detail.native.concat_size", word, ptr, word);
-                    // Even a sink which does not use the length must preserve
-                    // the original overflow failure before writing anything.
-                    auto* total = out.CreateCall(size, { parts, count });
-                    result = total;
-                    if (hook) {
-                        llvm::SmallVector<llvm::Value*, 5> args;
-                        if (first) args.push_back(call.getArgOperand(0));
-                        args.push_back(parts);
-                        args.push_back(count);
-                        if (call.getType()->isIntegerTy(1)) {
-                            args.push_back(total);
-                            args.push_back(out.getInt1(target->hasFnAttribute("jvav.text.newline")));
-                        }
-                        auto* replacement = out.CreateCall(hook, args);
-                        replacement->setCallingConv(hook->getCallingConv());
-                        replacement->setAttributes(hook->getAttributes());
-                        result = replacement;
-                    }
+                    auto size = module.getOrInsertFunction(native_abi::concat_size, word, ptr, word);
+                    result = out.CreateCall(size, { parts, count });
                 }
                 call.replaceAllUsesWith(result);
                 auto* resume = call.getNextNode();
                 call.eraseFromParent();
-                // The local stays empty on all cleanup edges. The borrowed
+                // The local stays empty on all cleanup edges. The referenced
                 // inputs now live until the segmented consumer has returned.
                 for (auto* root : roots) root->replaceAllUsesWith(llvm::ConstantPointerNull::get(ptr));
                 finish(seq, resume);
@@ -432,7 +406,7 @@ namespace mamba::codegen {
                 for (auto& op : llvm::instructions(function)) {
                     auto* call = llvm::dyn_cast<llvm::CallInst>(&op);
                     auto* target = call ? call->getCalledFunction() : nullptr;
-                    if (target && (target == bytes || target == equal || target->hasFnAttribute("jvav.text.consumer")))
+                    if (target && (target == bytes || target == equal))
                         consumers.push_back(call);
                 }
                 for (auto& call : llvm::reverse(consumers))
@@ -443,70 +417,25 @@ namespace mamba::codegen {
 
     // The binder authenticates the embedded source. Match the resolved overload
     // here, before linking and inline expansion erase parameter passing modes.
-    void register_text_consumer(llvm::Function& function, const compilation_context& compilation, symbol_id id) {
-        const auto& file = compilation.files[id.file_index];
-        const auto& syntax = compilation.function_syntax(id);
-        const auto& source = syntax.template_origin ? std::get<function_declaration>(file.syntax.tree[*syntax.template_origin].value) : syntax;
-        const auto name = source.name.text(file.text_library_source);
-        if (syntax.contracts.file_private) {
-            if (!syntax.template_origin && (name == "print_text_parts" || name == "print_stdout_parts" || name == "print_buffer_parts" ||
-                name == "hash_utf8_parts" || name == "hash_utf16_parts" || name == "hash_utf32_parts")) {
-                function.addFnAttr("jvav.text.hook");
-                function.setLinkage(llvm::GlobalValue::ExternalLinkage);
-            }
-            return;
-        }
-        const auto& fn = std::get<function_symbol>(compilation[id].value);
-        if (!fn.is_noexcept() || fn.parameters.empty() || fn.parameters.size() != function.arg_size()) return;
-        const auto& item = std::get<parameter_symbol>(compilation[fn.parameters.back()].value);
-        std::string_view hook;
-        if (name == "hash_code" && syntax.extension && fn.parameters.size() == 1) {
-            if (item.type == type_symbol::string) hook = "hash_utf8_parts";
-            else if (item.type == type_symbol::string16) hook = "hash_utf16_parts";
-            else if (item.type == type_symbol::string32) hook = "hash_utf32_parts";
-            else return;
-        } else if ((name == "print" || name == "println") && item.type == type_symbol::string) {
-            // A pack with several values includes its own formatting and
-            // failure order. Only replace a single text item.
-            if (source.parameters.size() != fn.parameters.size() || !source.parameters.back().pack) return;
-            if (fn.parameters.size() == 1) hook = "print_stdout_parts";
-            else if (fn.parameters.size() == 2) {
-                const auto& output = std::get<parameter_symbol>(compilation[fn.parameters.front()].value);
-                if (output.by_address()) return;
-                if (is_class_type(output.type)) {
-                    if (!output.borrowed_handle() || compilation.declarations.native_definition(output.type).name != "std.io.buffer.byte_buffer") return;
-                    hook = "print_buffer_parts";
-                } else hook = "print_text_parts";
-            } else return;
-        } else return;
-        const auto target = compilation.find_function(private_name(qualify(file.scope.name, hook), id.file_index));
-        if (!target) return;
-        function.addFnAttr("jvav.text.consumer", compilation.runtime_name(*target, 0));
-        if (name == "println") function.addFnAttr("jvav.text.newline");
-        if (item.by_address()) function.addFnAttr("jvav.text.reference");
-    }
-
     void defer_text_materialization(llvm::Module& module) {
-        for (auto& function : module)
-            if (function.hasFnAttribute("jvav.text.hook")) function.setLinkage(llvm::GlobalValue::InternalLinkage);
-        text_destinations text{ module.getFunction("std.detail.native.concat"), module.getFunction("std.detail.native.string_bytes"),
-            module.getFunction("std.detail.native.retain"), module.getFunction("std.detail.native.release") };
+        text_destinations text{ module.getFunction(native_abi::concat), module.getFunction(native_abi::string_bytes),
+            module.getFunction(native_abi::retain), module.getFunction(native_abi::release) };
         if (!text.concat || !text.release) return;
         text.expand_producers(module);
-        auto* equal = module.getFunction("std.detail.native.equal");
+        auto* equal = module.getFunction(native_abi::equal);
         for (auto& function : module)
             if (eligible(function)) text.consume_results(function, equal);
     }
 
     void forward_result_storage(llvm::Module& module) {
-        text_destinations text{ module.getFunction("std.detail.native.concat"), module.getFunction("std.detail.native.string_bytes"),
-            module.getFunction("std.detail.native.retain"), module.getFunction("std.detail.native.release") };
+        text_destinations text{ module.getFunction(native_abi::concat), module.getFunction(native_abi::string_bytes),
+            module.getFunction(native_abi::retain), module.getFunction(native_abi::release) };
         if (text.concat && text.release) text.expand_producers(module);
         for (auto& function : module) {
             if (!eligible(function)) continue;
             remove_writebacks(function);
             if (!text.concat || !text.release) continue;
-            text.consume_results(function, module.getFunction("std.detail.native.equal"));
+            text.consume_results(function, module.getFunction(native_abi::equal));
             llvm::SmallVector<llvm::WeakTrackingVH> joins;
             for (auto& op : llvm::instructions(function))
                 if (calls(&op, text.concat)) joins.push_back(&op);

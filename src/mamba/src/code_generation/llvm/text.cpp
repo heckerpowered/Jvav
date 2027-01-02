@@ -1,7 +1,11 @@
+#include <native_abi.h>
 #include <code_generation/llvm/emitter.h>
+#include "exception_cause.h"
 
 #include <llvm/IR/Constants.h>
+#include <llvm/TargetParser/Triple.h>
 #include <map>
+#include <vector>
 
 namespace mamba::codegen {
     llvm::Value* function_emitter::emit_text_literal(const std::string& bytes, type_symbol type) {
@@ -29,7 +33,46 @@ namespace mamba::codegen {
         return object;
     }
 
-    llvm::Value* function_emitter::emit_exception_text(llvm::Value* status, exception_property property) {
+    llvm::Value* function_emitter::emit_enum_name(node_id input, type_symbol type) {
+        const auto& types = compilation.declarations;
+        if (types.is_variant(type)) {
+            // A constructor or function producing a known case must still run.
+            emit_reference(input);
+            return emit_text_literal(std::string(types.enumerator_name(type, 0)), type_symbol::string);
+        }
+        auto* ordinal = is_enum_type(type) ? emit_expression(input) :
+            builder.CreateAlignedLoad(builder.getInt32Ty(), emit_reference(input), llvm::Align(1));
+        const auto count = types.enumerator_count(type);
+        const auto key = ".jvav.enum.names." + std::to_string(static_cast<std::size_t>(type));
+        auto* table = module.getNamedGlobal(key);
+        if (!table) {
+            // One table of immortal strings per referenced enum. Reserve the
+            // last slot for an invalid ordinal supplied by foreign code.
+            std::vector<llvm::Constant*> entries;
+            entries.reserve(count + 1);
+            for (std::size_t i = 0; i < count; ++i) {
+                auto* name = emit_text_literal(std::string(types.enumerator_name(type, i)), type_symbol::string);
+                entries.push_back(llvm::cast<llvm::Constant>(name));
+            }
+            entries.push_back(llvm::ConstantPointerNull::get(builder.getPtrTy()));
+            auto* data = llvm::ConstantArray::get(llvm::ArrayType::get(builder.getPtrTy(), entries.size()), entries);
+            table = new llvm::GlobalVariable(module, data->getType(), true, llvm::GlobalValue::PrivateLinkage, data, key);
+            table->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+        }
+        auto* end = builder.getInt32(count);
+        auto* index = builder.CreateSelect(builder.CreateICmpULT(ordinal, end), ordinal, end);
+        auto* slot = builder.CreateInBoundsGEP(table->getValueType(), table, {builder.getInt32(0), index});
+        return builder.CreateLoad(builder.getPtrTy(), slot);
+    }
+
+    llvm::Value* function_emitter::emit_exception_text(llvm::Value* value, exception_property property) {
+        auto* cause = builder.CreateExtractValue(value, 1);
+        auto* status = exception_identity(value);
+        const llvm::Triple target(module.getTargetTriple());
+        native_cause native{cause, builder.getInt32(0)};
+        if (property == exception_property::code || property == exception_property::message || property == exception_property::domain)
+            native = decode_cause(builder, compilation, target, status, cause);
+        if (property == exception_property::code) return native.code;
         // Generate only the requested projection. The linker can merge identical
         // lookups, and catching or forwarding a status needs no name data.
         const auto name = ".jvav.exception.text." + std::to_string(static_cast<unsigned>(property));
@@ -58,15 +101,42 @@ namespace mamba::codegen {
                 dispatch->addCase(builder.getInt32(exception_code(compilation, value)), label);
             });
         }
-        return builder.CreateCall(lookup, { status });
+        auto* description = builder.CreateCall(lookup, { status });
+        if (property == exception_property::domain) {
+            const auto& profile = jvav::host::status_abi(target);
+            auto* system = emit_text_literal(profile.system, type_symbol::string);
+            if (native.provider != builder.getInt32(0)) {
+                for (const auto& provider : profile.providers) {
+                    if (!provider.ordinal) continue;
+                    auto* match = builder.CreateICmpEQ(native.provider, builder.getInt32(provider.ordinal));
+                    system = builder.CreateSelect(match, emit_text_literal(provider.domain, type_symbol::string), system);
+                }
+            }
+            return builder.CreateSelect(builder.CreateIsNull(cause), description, system);
+        }
+        if (property != exception_property::message || !(target.isMacOSX() || target.isOSLinux() || target.isOSWindows())) return description;
+        auto* current = builder.GetInsertBlock();
+        auto* format = llvm::BasicBlock::Create(module.getContext(), "system.message", &function);
+        auto* done = llvm::BasicBlock::Create(module.getContext(), "message", &function);
+        builder.CreateCondBr(builder.CreateIsNull(cause), done, format);
+        builder.SetInsertPoint(format);
+        auto helper = module.getOrInsertFunction(native_abi::system_message, builder.getPtrTy(), cause->getType(), builder.getInt32Ty());
+        auto* text = builder.CreateCall(helper, {native.code, native.provider});
+        auto* fallback = builder.CreateSelect(builder.CreateIsNull(text), description, text);
+        builder.CreateBr(done);
+        builder.SetInsertPoint(done);
+        auto* result = builder.CreatePHI(builder.getPtrTy(), 2);
+        result->addIncoming(description, current);
+        result->addIncoming(fallback, format);
+        return result;
     }
 
     llvm::Value* function_emitter::as_text_view(llvm::Value* value) {
         if (value->getType()->isStructTy()) return value;
         auto* ptr = builder.getPtrTy();
         auto* word = builder.getIntNTy(integer_width(usize_type));
-        auto data = module.getOrInsertFunction("std.detail.native.string_data", ptr, ptr);
-        auto bytes = module.getOrInsertFunction("std.detail.native.string_bytes", word, ptr);
+        auto data = module.getOrInsertFunction(native_abi::string_data, ptr, ptr);
+        auto bytes = module.getOrInsertFunction(native_abi::string_bytes, word, ptr);
         auto* view = llvm::PoisonValue::get(llvm_type(builder.getContext(), type_symbol::string_view, compilation));
         auto* start = builder.CreateInsertValue(view, builder.CreateCall(data, { value }), 0);
         return builder.CreateInsertValue(start, builder.CreateCall(bytes, { value }), 1);
@@ -100,7 +170,7 @@ namespace mamba::codegen {
             auto* data = is_fixed_array(source) ? emit_address(receiver) : emit_expression(receiver);
             auto* count = is_fixed_array(source) ? llvm::ConstantInt::get(word, fixed_length(source)) : emit_expression(call.arguments.back());
             auto* unit = llvm::ConstantInt::get(word, stride(text_unit(result)));
-            auto validate = module.getOrInsertFunction("std.detail.native.view_bytes", word, ptr, word, word);
+            auto validate = module.getOrInsertFunction(native_abi::view_bytes, word, ptr, word, word);
             auto* length = builder.CreateCall(validate, { data, count, unit });
             auto* view = llvm::PoisonValue::get(llvm_type(builder.getContext(), result, compilation));
             return builder.CreateInsertValue(builder.CreateInsertValue(view, data, 0), length, 1);
@@ -114,7 +184,7 @@ namespace mamba::codegen {
             llvm::Value* length;
             if (input->getType()->isStructTy()) length = builder.CreateExtractValue(input, 1);
             else {
-                auto bytes = module.getOrInsertFunction("std.detail.native.string_bytes", word, ptr);
+                auto bytes = module.getOrInsertFunction(native_abi::string_bytes, word, ptr);
                 length = builder.CreateCall(bytes, { input });
             }
             if (input->getType()->isPointerTy()) release(input);
@@ -138,13 +208,13 @@ namespace mamba::codegen {
             if (op == text_slice) {
                 auto* end = emit_expression(call.arguments[call.parameter_at(2)]);
                 if (call.parameter_at(1) == 2) std::swap(first, end);
-                auto slice = module.getOrInsertFunction("std.detail.native.slice", ptr, ptr, word, word, word, word);
+                auto slice = module.getOrInsertFunction(native_abi::slice, ptr, ptr, word, word, word, word);
                 auto* start = builder.CreateCall(slice, { data, bytes, first, end, width });
                 auto* length = builder.CreateMul(builder.CreateSub(end, first), width);
                 return builder.CreateInsertValue(builder.CreateInsertValue(view, start, 0), length, 1);
             }
             if (owns_receiver) pending_references.pop_back();
-            auto check = module.getOrInsertFunction("std.detail.native.boundary", builder.getInt32Ty(), ptr, word, word, word);
+            auto check = module.getOrInsertFunction(native_abi::boundary, builder.getInt32Ty(), ptr, word, word, word);
             value = builder.CreateIsNotNull(builder.CreateCall(check, { data, bytes, first, width }));
         }
         if (input->getType()->isPointerTy()) release(input);
@@ -158,7 +228,7 @@ namespace mamba::codegen {
         llvm::Value* result;
         if (left->getType()->isPointerTy() && right->getType()->isPointerTy()) {
             if (join) return emit_allocation("concat", { left, right }, { left, right });
-            auto helper = module.getOrInsertFunction("std.detail.native.equal", result_type, ptr, ptr);
+            auto helper = module.getOrInsertFunction(native_abi::equal, result_type, ptr, ptr);
             result = builder.CreateCall(helper, { left, right });
         } else {
             auto* word = builder.getIntNTy(integer_width(usize_type));
@@ -169,7 +239,7 @@ namespace mamba::codegen {
                 builder.CreateExtractValue(b, 0), builder.CreateExtractValue(b, 1)
             };
             if (join) return emit_allocation("join", parts, { left, right });
-            auto helper = module.getOrInsertFunction("std.detail.native.equal_bytes", result_type, ptr, word, ptr, word);
+            auto helper = module.getOrInsertFunction(native_abi::equal_bytes, result_type, ptr, word, ptr, word);
             result = builder.CreateCall(helper, parts);
         }
         if (left->getType()->isPointerTy()) release(left);

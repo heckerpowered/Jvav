@@ -32,12 +32,75 @@ def verify(compiler, directory, flags):
         assert result.stderr == error, (files, result)
         assert re.fullmatch(output, result.stdout), (files, result)
 
+    # Each target must see exactly one page provider, including when a
+    # desktop-only import precedes the shared imports.
+    conditional = source("conditional", """#if target.desktop
+import std.network
+#endif
+import std.memory.pages
+#if target.desktop != (target.linux || target.darwin || target.windows)
+#error "wrong desktop selection"
+#endif
+#if target.mobile != (target.android || target.ios) || target.hosted != (target.mobile || target.desktop)
+#error "wrong mobile or hosted selection"
+#endif
+#if target.desktop
+fun inspect(adapter: network_interface) {}
+#endif
+fun page_size(): usize = page_bytes
+""")
+    for target in ("aarch64_darwin", "x86_64_linux", "x86_64_windows", "aarch64_ios", "x86_64_android", "aarch64_freestanding", "x86_64_uefi"):
+        subprocess.run([compiler, "--locale", "en", "--target", target, conditional], check=True)
+    print("Conditional standard library providers passed")
+
     # The packaged AArch64 selector exhausted the compiler stack on this carry chain.
     wide = HERE / "wide_integers.jvav"
     if platform.machine().lower() not in ("arm64", "aarch64"):
         emit([wide], "-c", "--target", "aarch64_linux")
     run([wide, source("wide_main", "fun main(): int = check_wide_integers()")])
+    if "-O2" in flags or "-O3" in flags:
+        ir = emit([wide], "--emit-llvm", output="wide.ll").read_text()
+        products = [("wide_times_word", 320), ("word_times_wide", 320), ("low_square", 1024), ("full_square", 1024)]
+        if platform.machine().lower() in ("arm64", "aarch64"):
+            products.extend([("low_multiply_add", 1024), ("full_multiply_add", 1088)])
+        for name, width in products:
+            body = ir.split("@" + name + "(", 1)[1].split("\n}", 1)[0]
+            assert not re.search(rf"\bmul (?:\w+ )*i{width}\b", body), body
+            assert re.search(r"\bmul (?:\w+ )*i128\b", body), body
+        if platform.machine().lower() in ("arm64", "aarch64"):
+            body = ir.split("@add_rows(", 1)[1].split("\n}", 1)[0]
+            assert not re.search(r"\badd (?:\w+ )*i2048\b", body), body
+            assert re.search(r"\badd i832\b", body), body
+            body = ir.split("@add_aligned(", 1)[1].split("\n}", 1)[0]
+            assert re.search(r"\badd i1024\b", body), body
+            run([source("full_products", """
+fun product(x: ubitint(3072), y: ubitint(3072), z: ubitint(6144)): ubitint(6144) = (x as ubitint(6144)) * (y as ubitint(6144)) + z
+fun square(x: ubitint(3072)): ubitint(6144) = (x as ubitint(6144)) * (x as ubitint(6144))
+fun main(): int {
+    val ones = -(1 as ubitint(3072))
+    val one = 1 as ubitint(6144)
+    if (square(ones) != one - (one << 3073)) return 1
+    if (product(ones, ones - 1, (3 * one << 3072) - 2) != 0) return 2
+    return 0
+}
+""")])
     print("Wide integer call, carry and wraparound passed")
+
+    squares = HERE / "square_runs.jvav"
+    run([squares, source("square_main", "fun main(): int = check_square_runs()")])
+    if ("-O2" in flags or "-O3" in flags) and "-g" not in flags:
+        ir = emit([squares], "--emit-llvm", output="square_runs.ll").read_text()
+        assert re.search(r"call void @square_by_width\.repeat\(.*i32 3\)", ir)
+        assert ir.count("switch i64") >= 1 and "check.width" in ir
+    print("Repeated wide squares, aliasing and width changes passed")
+
+    selects = HERE / "bit_selects.jvav"
+    run([selects, source("select_main", "fun main(): int = check_bit_selects()")])
+    if platform.machine().lower() in ("arm64", "aarch64") and ("-O2" in flags or "-O3" in flags) and "-g" not in flags and "--no-simd" not in flags:
+        ir = emit([selects], "--emit-llvm", output="bit_selects.ll").read_text()
+        body = ir.split("@blend_rows(", 1)[1].split("\n}", 1)[0]
+        assert body.count("store <2 x i64>") >= 2, body
+    print("Masked word selection and scalar tails passed")
 
     ordinary = source("plain", "fun main(): int = 7")
     run([ordinary], 7)
@@ -139,6 +202,22 @@ fun unbounded(n: int): int {
 
     storage = HERE / "temporary_storage.jvav"
     run([storage])
+    if ("-O2" in flags or "-O3" in flags) and "-g" not in flags:
+        owner = source("local_owner", """import std.memory
+[export] fun local_pair(n: int): int {
+    var a = indirect<int>(n)
+    val b = a
+    *a = 42
+    return *a + *b
+}
+fun main(): int = local_pair(7) - 49
+""")
+        run([owner])
+        # The copy has independent storage. With the native heap both
+        # slots are local scalars, including after a direct construction.
+        pair = body(emit([owner], "--emit-llvm", output="local_owner.ll").read_text(), "local_pair")
+        assert "call " not in pair and "alloca " not in pair, pair
+
     if "-O2" in flags and "-g" not in flags:
         # Lower callers only after the other file's body is available.
         # The forwarding function has a direct, trivially copied result.

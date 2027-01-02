@@ -1,0 +1,36 @@
+namespace {
+std::ostream& jvav_cpp_stream(int channel) {
+    if (channel == 1) return std::cout;
+    if (channel == 2) return std::cerr;
+    return std::clog;
+}
+}
+
+#define JVAV_STREAM_INSERT(name, type) \
+    extern "C" int jvav_cpp_stream_##name(int channel, type value) noexcept { \
+        return jvav_cpp_try([&]{ jvav_cpp_stream(channel) << value; }); \
+    }
+
+JVAV_STREAM_INSERT(int, int)
+JVAV_STREAM_INSERT(uint32, std::uint32_t)
+JVAV_STREAM_INSERT(int64, std::int64_t)
+JVAV_STREAM_INSERT(uint64, std::uint64_t)
+JVAV_STREAM_INSERT(int8, std::int8_t)
+JVAV_STREAM_INSERT(uint8, std::uint8_t)
+JVAV_STREAM_INSERT(byte, std::uint8_t)
+JVAV_STREAM_INSERT(int16, std::int16_t)
+JVAV_STREAM_INSERT(uint16, std::uint16_t)
+JVAV_STREAM_INSERT(char, char)
+JVAV_STREAM_INSERT(float, float)
+JVAV_STREAM_INSERT(double, double)
+JVAV_STREAM_INSERT(bool, bool)
+
+#undef JVAV_STREAM_INSERT
+
+extern "C" int jvav_cpp_stream_text(int channel, const std::uint8_t* data, std::size_t size) noexcept {
+    return jvav_cpp_try([&]{ jvav_cpp_stream(channel).write(reinterpret_cast<const char*>(data), size); });
+}
+
+extern "C" int jvav_cpp_stream_endl(int channel) noexcept {
+    return jvav_cpp_try([&]{ jvav_cpp_stream(channel) << std::endl; });
+}

@@ -1,5 +1,6 @@
 namespace std.detail.native
 
+import std.detail.optimization
 import std.memory.resource
 import std.memory
 import std.runtime
@@ -54,6 +55,7 @@ unsafe noexcept fun free_log(log: ownership_log*) {
     }
 }
 
+[native_policy("inline")]
 private unsafe noexcept fun find_change(log: ownership_log*, owner: object_header*): owner_change* {
     unsafe {
         val mask = log.capacity - 1
@@ -182,6 +184,7 @@ private unsafe noexcept fun start_direct(log: ownership_log*, cache: object_head
 // differ. Stop hashing a low-reuse stream before the first resize. A later
 // change to the sampled slot signals another pass. For computed subscripts
 // use the incoming identity as a hint, without keeping a reference to it.
+[native_policy("inline")]
 private unsafe noexcept fun record_uncached(log: ownership_log*, previous: object_header*, current: object_header*, cache: object_header**, width: usize, key: usize): ownership_log* {
     if (previous == current) return log
     unsafe {
@@ -212,12 +215,14 @@ private unsafe noexcept fun record_uncached(log: ownership_log*, previous: objec
     }
 }
 
+[native_policy("inline")]
 unsafe noexcept fun record_exchange(log: ownership_log*, previous: object_header*, current: object_header*): ownership_log* {
     return unsafe record_uncached(log, previous, current, null, 0, 0)
 }
 
 // The compiler supplies two zeroed arrays in one stack allocation. Reuse
 // their endpoints for low indices even when the upper bound is dynamic.
+[native_policy("inline")]
 unsafe noexcept fun record_indexed(log: ownership_log*, previous: object_header*, current: object_header*, cache: object_header**, width: usize, key: usize): ownership_log* {
     unsafe {
         if (key >= width) return record_uncached(log, previous, current, cache, width, key)

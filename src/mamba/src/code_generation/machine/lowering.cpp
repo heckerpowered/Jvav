@@ -655,6 +655,7 @@ namespace mamba::machine {
 
             integer intrinsic(const function_body& file, locals& bindings, const call_expression& call) {
                 using enum instruction_kind;
+                if (call.instruction == fault_transfer) throw std::invalid_argument(language(msg::fault_transfer_target));
                 if (call.instruction == native_syscall) {
                     if (!machine.members.contains(call.arguments.size() == 7 ? "syscall6" : "syscall3")) throw std::invalid_argument(language(msg::syscall_target));
                     system_call request;
@@ -700,6 +701,7 @@ namespace mamba::machine {
                                      std::span<const integer> inputs = {}) {
                 const auto width = storage_width(bound->type);
                 const auto& syntax = file.syntax.tree[node].value;
+                if (file.source.fault_kinds(node)) throw std::invalid_argument(language(msg::fault_transfer_target));
                 if (std::holds_alternative<try_expression>(syntax)) throw std::invalid_argument(language(msg::exception_machine));
                 if (const auto* selection = std::get_if<match_statement>(&syntax))
                     return match_value(file, bindings, *selection, bound->type);
@@ -802,16 +804,6 @@ namespace mamba::machine {
                             if (!is_fixed_array(file.expression_for(array)->type)) unsupported();
                             const auto count = fixed_length(file.expression_for(array)->type);
                             return { address(file, bindings, array), scalar(literal(count, storage_width(usize_type))) };
-                        }
-                        if (call->instruction == instruction_kind::span_subspan) {
-                            const auto span = expression(file, bindings, call->arguments[0]);
-                            const auto offset = expression(file, bindings, call->arguments[1]);
-                            const auto count = scalar(expression(file, bindings, call->arguments[2]));
-                            check_span_bounds(token_kind::greater, scalar(offset), span.at(1));
-                            const auto remaining = binary({ token_kind::minus, usize_type, usize_type }, { span.at(1) }, offset);
-                            check_span_bounds(token_kind::greater, count, scalar(remaining));
-                            const auto element = pointee(context.declarations.span_pointer(bound->type));
-                            return { offset_address(span.front(), element, offset, usize_type), count };
                         }
                         std::vector<integer> fields(call->arguments.size());
                         for (std::size_t step = 0; step < fields.size(); ++step) {

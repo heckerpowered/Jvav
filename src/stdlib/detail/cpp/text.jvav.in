@@ -1,0 +1,18 @@
+extern "C" unsafe fun jvav_cpp_text_free(data: byte*)
+
+// The allocation belongs to the C++ adapter until the UTF-8 bytes have
+// been validated and copied into an owning string.
+@local@unsafe fun _cpp_string(data: byte*, length: usize): string {
+    unsafe {
+        try {
+            if (!is_valid_utf8(span<view byte>(data, length))) throw cpp_error.other
+            val value = string(string_view(data as view void* as view char8*, length))
+            jvav_cpp_text_free(data)
+            return value
+        } catch (error) {
+            jvav_cpp_text_free(data)
+            throw error
+        }
+    }
+}
+

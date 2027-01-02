@@ -6,12 +6,14 @@
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Module.h>
 
-namespace mamba { struct llvm_debug_report; struct llvm_observer; }
+#include <utility>
+
+namespace mamba { struct llvm_debug_report; struct llvm_observer; struct shell_global; }
 
 namespace mamba::codegen {
     class native_assembly;
     class debug_info;
-    enum class exception_breakpoints { none, uncaught, all, runtime, selectable };
+    enum class exception_breakpoints { none, uncaught, caught, all, runtime, selectable };
     struct module_options {
         bool specialize_loops = false;
         bool optimized = false;
@@ -26,16 +28,16 @@ namespace mamba::codegen {
         bool preserve_sections = false;
         bool hosted = false;
         llvm_observer* progress = nullptr;
+        std::vector<shell_global>* shell_globals = nullptr;
         std::span<const detail::field_relations> relations{};
         exception_breakpoints exceptions = exception_breakpoints::none;
     };
     void emit_module(llvm::Module& module, const compilation_context& compilation, const native_assembly& assembly, module_options options = {});
     llvm::Type* llvm_type(llvm::LLVMContext& context, type_symbol type, const compilation_context& compilation);
-    llvm::Function& declare_function(llvm::Module& module, const compilation_context& compilation, symbol_id id, std::size_t index);
+    llvm::Function& declare_function(llvm::Module& module, const compilation_context& compilation, symbol_id id, std::size_t index, bool guarded = false);
     void apply_callback_abi(llvm::CallInst& call, const function_signature& signature, const declaration_index& types);
     llvm::Function* import_resolver(llvm::Module& module, const compilation_context& compilation, symbol_id id);
     void lower_record_abi(llvm::Module& module, const compilation_context& compilation);
-    void register_text_consumer(llvm::Function& function, const compilation_context& compilation, symbol_id id);
     void defer_text_materialization(llvm::Module& module);
     void forward_result_storage(llvm::Module& module);
     void emit_dynamic_imports(llvm::Module& module, const compilation_context& compilation, std::span<const std::string> runtime_libraries);
@@ -102,7 +104,8 @@ namespace mamba::codegen {
         llvm::Value* erase_value(const bound_expression& input, llvm::Value* value, llvm::Value* destination);
         llvm::Constant* erased_descriptor(type_symbol type, bool borrowed);
         llvm::Value* dynamic_type(type_symbol type, llvm::Value* receiver);
-        llvm::Value* test_type(llvm::Value* descriptor, type_symbol target);
+        std::optional<symbol_id> class_receiver;
+        llvm::Value* test_type(llvm::Value* descriptor, type_symbol target, bool receiver_cast);
         llvm::Value* build_erased(llvm::Value* descriptor, llvm::Value* value);
         std::optional<symbol_id> constructing;
         addresses active_locals;
@@ -159,6 +162,7 @@ namespace mamba::codegen {
             llvm::BasicBlock* destination;
             std::size_t keep;
             std::size_t keep_owners = 0;
+            llvm::Value* fault_origin = nullptr;
         };
         std::vector<handler> handlers;
         struct pending_operand {
@@ -194,7 +198,20 @@ namespace mamba::codegen {
         llvm::Value* exception_slot = nullptr;
 
         llvm::Value* exception_address();
-        void propagate(llvm::Value* code);
+        llvm::Value* fault_output = nullptr;
+        llvm::Value* fault_slot = nullptr;
+        addresses fault_origins;
+        llvm::Value* fault_origin(node_id saved);
+        bool protects_faults() const;
+        void propagate(llvm::Value* code, llvm::Value* payload = nullptr, bool fault = false);
+        void resume_exception(llvm::Value* code, llvm::Value* payload, llvm::Value* origin);
+        void raise_fault(exception_value fault);
+        llvm::Value* fault_address();
+        void check_fault();
+        llvm::Value* protect_native(llvm::Instruction* operation);
+        std::pair<llvm::Value*, llvm::Value*> emit_system_error(const call_expression& call);
+        llvm::Value* exception_value_for(llvm::Value* code, llvm::Value* payload);
+        llvm::Value* exception_identity(llvm::Value* value);
         llvm::Value* emit_try(const try_expression& attempt, type_symbol type, llvm::Value* destination);
         llvm::Value* emit_match(const match_statement& selection, type_symbol type, llvm::Value* destination);
         void allocate_local(symbol_id id, type_symbol type, llvm::Value* incoming = nullptr);
@@ -206,22 +223,30 @@ namespace mamba::codegen {
         llvm::Value* address(symbol_id id);
         llvm::Value* emit_reference(node_id node);
 
-        // A reference-valued expression transfers one reference to its consumer.
+        // A destination denotes uninitialized storage for the converted result.
+        // An address returned by ref instead denotes a live source.
+        void emit_initialization(node_id node, llvm::Value* destination);
+        llvm::Value* emit_branch_result(node_id node, llvm::Value* destination, type_symbol wrap = type_symbol::error);
+        void initialize_member(const native_type& record, std::size_t index, node_id argument, llvm::Value* slot);
+        void store_initial_value(llvm::Value* value, llvm::Value* destination);
         llvm::Value* emit_expression(node_id node, llvm::Value* destination = nullptr);
         llvm::Value* emit_address(node_id node, bool borrow = false);
         void keep_borrowed_owner(llvm::Value* owner);
+        void keep_span_owner(node_id input, type_symbol type, type_symbol result, llvm::Value* value, bool by_address);
         addresses pointer_origins;
         llvm::Value* pointer_origin_slot(std::size_t index);
         llvm::Value* borrow_object_address(node_id node);
+        void check_array_bounds(llvm::Value* array, llvm::Value* index);
         void check_span_bounds(llvm::Value* valid);
         bool volatile_access(node_id node) const;
         llvm::Value* emit_value(node_id node, const bound_expression& bound, llvm::Value* destination = nullptr);
         using array_values = std::unordered_map<const array_value*, llvm::Value*>;
         llvm::Value* emit_constant(const constant_value& value, type_symbol type, array_values& emitted);
+        llvm::Value* emit_enum_name(node_id input, type_symbol type);
         llvm::Value* emit_exception_text(llvm::Value* status, exception_property property);
         llvm::Value* emit_text_literal(const std::string& bytes, type_symbol type);
         llvm::Value* as_text_view(llvm::Value* value);
-        // Only owning temporaries borrowed during the current full expression.
+        // Only owning temporaries accessed by reference during the current full expression.
         std::vector<owner> temporary_owners;
         std::unordered_map<std::size_t, std::vector<owner>> reference_owners;
         void keep_until_expression_end(llvm::Value* value);
@@ -249,6 +274,7 @@ namespace mamba::codegen {
         };
         std::unordered_map<type_symbol, class_layout> class_layouts;
         const class_layout& layout_for(type_symbol type);
+        llvm::Function* guarded_dispatch(symbol_id method, llvm::Function& contract);
         llvm::Function* interface_dispatch(symbol_id id);
         void emit_dispatch(const parameter_symbol& receiver);
         llvm::Value* emit_class(type_symbol type, std::span<const node_id> arguments, std::span<const std::size_t> order = {}, bool complete = true, llvm::Value* prepared = nullptr);
@@ -256,8 +282,8 @@ namespace mamba::codegen {
         void visit_variant(type_symbol type, llvm::Value* source, llvm::Value* destination, value_transfer operation);
         void finish_construction(llvm::Value* object, type_symbol type);
         llvm::Value* prepare_move(node_id node, type_symbol type);
-        llvm::Value* emit_indexed_iterator(const call_expression& call, type_symbol result);
-        llvm::Value* emit_block(const call_expression& call, type_symbol callback);
+
+        llvm::Value* emit_block(const call_expression& call, type_symbol callback, bool guarded);
         void check_exception(std::optional<node_id> import_site = {});
         llvm::Value* class_field_slot(llvm::Value* object, const bound_operator& field);
         bool stable_handle(symbol_id id) const;
@@ -270,11 +296,11 @@ namespace mamba::codegen {
         void emit_thread_fence(node_id argument);
         llvm::Value* emit_atomic(const call_expression& call);
         llvm::Value* emit_optional_import(node_id node, const call_expression& call, llvm::Value* destination);
-        llvm::Value* emit_call(node_id node, const call_expression& call, std::span<llvm::Value* const> inputs = {},
-                               llvm::Value* resolved = nullptr, llvm::Value* captured_left = nullptr, llvm::Value* destination = nullptr);
+        llvm::Value* emit_call(node_id node, const call_expression& call, std::span<llvm::Value* const> inputs = {}, llvm::Value* resolved = nullptr, llvm::Value* captured_left = nullptr, llvm::Value* destination = nullptr);
         llvm::Value* callback_address(const call_expression& call, const indirect_call& target);
-        llvm::Value* emit_indirect(const call_expression& call, const indirect_call& target);
-        llvm::Value* emit_assignment(const assignment_expression& assignment, const bound_expression& bound, llvm::Value** stored_at = nullptr);
+        llvm::Value* emit_indirect(const call_expression& call, const indirect_call& target, llvm::Value* destination);
+        llvm::Value* emit_fault_access(node_id node, llvm::Value* address, type_symbol type, llvm::Value* input = nullptr);
+        llvm::Value* emit_assignment(node_id node, const assignment_expression& assignment, const bound_expression& bound, llvm::Value** stored_at = nullptr);
         llvm::Value* assignment_value(const assignment_expression& assignment, const bound_expression& bound, llvm::Value* previous);
         void require_value(llvm::Value* condition, exception_value failure, node_id node);
         llvm::Value* emit_cast(node_id node, const bound_operator& op, llvm::Value* value);
@@ -286,6 +312,7 @@ namespace mamba::codegen {
         llvm::Value* emit_short_circuit(const binary_expression& binary, llvm::Value* left);
         llvm::Value* emit_integer_division(bound_operator operation, llvm::Value* left, llvm::Value* right);
         llvm::Value* emit_shift(bound_operator operation, llvm::Value* left, llvm::Value* right);
+        llvm::Value* emit_scalar_binary(bound_operator operation, llvm::Value* left, llvm::Value* right);
         llvm::Value* emit_binary(bound_operator operation, llvm::Value* left, llvm::Value* right);
         llvm::Value* emit_string_operation(token_kind operation, llvm::Value* left, llvm::Value* right);
 

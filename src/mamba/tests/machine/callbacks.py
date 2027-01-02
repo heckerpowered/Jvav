@@ -191,7 +191,7 @@ def check_diagnostics(root):
         ("fun f(): (int) -> int = { x: bool -> 1 }", "closure parameter 'x' has type bool"),
         ("fun f(): (int) -> int = { x -> x > 0 }", "expected int for the return value"),
         ("fun f(x: int): (int) -> int = { n -> x = n }", "read-only variable"),
-        ("fun f(x: view int): () -> int = { -> x }", "cannot capture borrowed parameter"),
+        ("fun f(x: view int): () -> int = { -> x }", "cannot capture parameter"),
         ("fun f(x: int*): () -> int* = { -> x }", "cannot capture 'x'"),
         ('using callback = extern "C" (int) -> int\nfun f(n: int): callback = { x -> n + x }', "native function pointer"),
         ('extern "" fun use(f: (int) -> int): int\nfun f(n: int): int = use({ x -> x + n })', "native function pointer"),

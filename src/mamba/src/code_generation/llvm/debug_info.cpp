@@ -115,8 +115,20 @@ namespace mamba::codegen {
         return hook;
     }
 
+    void debug_info::enter_catch(llvm::IRBuilder<>& ir, source_span span) {
+        if (!span.length || (exceptions != exception_breakpoints::caught && exceptions != exception_breakpoints::selectable)) return;
+        llvm::IRBuilderBase::InsertPointGuard guard(ir);
+        mark(ir, span);
+        ir.CreateCall(exception_hook("__jvav_debug_catch_", span));
+    }
+
     llvm::Value* debug_info::check_failure(llvm::IRBuilder<>& ir, std::int32_t code, source_span span) {
         return record_exception(ir, ir.getInt32(code), span, code, 1, true);
+    }
+
+    llvm::Value* debug_info::check_failure(llvm::IRBuilder<>& ir, llvm::Value* code, type_symbol type, source_span span) {
+        const auto& definition = compilation.declarations.definition(type);
+        return record_exception(ir, code, span, definition.first_exception, definition.members.size(), true);
     }
 
     llvm::Value* debug_info::raise(llvm::IRBuilder<>& ir, llvm::Value* code, source_span span, std::int32_t first, std::size_t count) {
@@ -124,7 +136,7 @@ namespace mamba::codegen {
     }
 
     llvm::Value* debug_info::record_exception(llvm::IRBuilder<>& ir, llvm::Value* code, source_span span, std::int32_t first, std::size_t count, bool check) {
-        if (exceptions == exception_breakpoints::none) return code;
+        if (exceptions == exception_breakpoints::none || exceptions == exception_breakpoints::caught) return code;
         llvm::IRBuilderBase::InsertPointGuard guard(ir);
         mark(ir, span);
         if (exceptions == exception_breakpoints::selectable || exceptions == exception_breakpoints::all || (exceptions == exception_breakpoints::runtime && check))
@@ -171,7 +183,7 @@ namespace mamba::codegen {
 
     // Exception codes are positive and local to the linked program. Reserve a
     // negative range per site after linking the worker modules. This preserves
-    // the i32 slots used by calls and suspended tasks, including simultaneous
+    // the separate native cause in calls and suspended tasks, including simultaneous
     // failures with the same enum value. Only handlers and entry points decode.
     void debug_info::link_exception_sites(llvm::Module& module) {
         auto* marker = module.getFunction(site_marker);
@@ -318,7 +330,10 @@ namespace mamba::codegen {
         } else if (is_distinct_type(type)) {
             result = symbols.createTypedef(describe(compilation.declarations.representation(type)), name, file, 0, file);
         } else if (type == type_symbol::exception_type) {
-            result = symbols.createTypedef(describe(type_symbol::integer), name, file, 0, file);
+            auto* domain = symbols.createPointerType(describe(type_symbol::integer), pointer_bits);
+            auto* descriptor = symbols.createMemberType(file, "descriptor", file, 0, pointer_bits, pointer_bits, 0, llvm::DINode::FlagZero, domain);
+            auto* code = symbols.createMemberType(file, "code", file, 0, pointer_bits, pointer_bits, pointer_bits, llvm::DINode::FlagZero, describe(usize_type));
+            result = symbols.createStructType(file, name, file, 0, 2 * pointer_bits, pointer_bits, llvm::DINode::FlagZero, nullptr, symbols.getOrCreateArray({ descriptor, code }));
         } else if (is_enum_type(type)) {
             std::vector<llvm::Metadata*> members;
             for (const auto& member : compilation.declarations.definition(type).members)

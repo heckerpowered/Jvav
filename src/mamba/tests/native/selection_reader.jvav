@@ -33,7 +33,7 @@ fun repeated(n: int, mask: int, factor: int): int {
     return sum
 }
 
-// Materialize integer values so the reference never uses borrowed slots.
+// Materialize integer values so the reference never accesses slots by reference.
 fun expected(n: int, mask: int, factor: int): int {
     var sum = 0
     for (var phase = -4; phase <= 4; phase += 1) {

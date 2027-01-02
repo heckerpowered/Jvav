@@ -17,7 +17,7 @@ namespace mamba {
 
         build_script(const std::filesystem::path& workspace, const std::filesystem::path& root, std::string_view source, build_context target);
         std::optional<signature> load_program() const;
-        std::string driver(const build_context& target, bool declarations) const;
+        std::string driver(const build_context& target) const;
         void compile(const compilation_context& compilation, const signature& info);
         project_description evaluate(const signature& info, const language_pack& language);
 
@@ -27,9 +27,7 @@ namespace mamba {
         std::filesystem::path root, cache_root, directory, executable, artifact_directory;
         std::string key, bytes, script_id, product;
         std::size_t source_size;
-        jvav::strings files, environment;
-        bool always = false;
-        bool declared_inputs = false;
+        build_inputs observed;
 
         void prepare_run();
         void record_program(const signature& info) const;

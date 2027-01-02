@@ -1,0 +1,9 @@
+extern "C" void jvav_cpp_text_free(std::uint8_t* data) noexcept { delete[] data; }
+namespace {
+void jvav_cpp_text_copy(std::uint8_t** out, std::size_t* size, const std::string& value) {
+    auto* bytes = new std::uint8_t[value.size()];
+    std::memcpy(bytes, value.data(), value.size());
+    *size = value.size();
+    *out = bytes;
+}
+}

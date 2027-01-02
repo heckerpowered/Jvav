@@ -16,6 +16,7 @@ namespace mamba::cpp {
         std::string receiver; // Distinguishes a short name from an explicitly qualified binding.
         std::vector<std::string> types, arguments;
         std::map<std::string, std::string> objects;
+        subscript indexing = subscript::none;
         auto operator<=>(const call&) const = default;
     };
 

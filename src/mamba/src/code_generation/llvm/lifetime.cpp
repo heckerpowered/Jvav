@@ -151,7 +151,7 @@ namespace mamba::codegen {
 
     llvm::Value* function_emitter::keep_temporary(type_symbol type, llvm::Value* value, llvm::Value* slot) {
         if (!slot) slot = storage(type);
-        builder.CreateAlignedStore(value, slot, llvm::Align(1));
+        store_initial_value(value, slot);
         if (compilation.declarations.needs_drop(type)) {
             auto* active = owns_handle(type) ? nullptr : active_flag();
             if (active) builder.CreateStore(builder.getTrue(), active);
@@ -402,11 +402,18 @@ namespace mamba::codegen {
             return address(id);
         }
         auto* prepared = storage(type);
-        builder.CreateAlignedStore(emit_expression(node, prepared), prepared, llvm::Align(1));
+        emit_initialization(node, prepared);
         return prepared;
     }
 
     llvm::Value* function_emitter::transfer_value(node_id node, const bound_expression& input, llvm::Value* destination) {
+        if (file.source.protects_access(node, fault_output != nullptr)) {
+            // The plan admits only trivial transfers. Reuse an assignment's
+            // result instead of reading its destination a second time.
+            auto* value = emit_value(node, input);
+            if (destination) builder.CreateAlignedStore(value, destination, llvm::Align(1));
+            return value;
+        }
         const auto& syntax = file.syntax.tree[node].value;
         if (input.operation && (input.operation->operation == token_kind::coalesce || input.operation->operation == token_kind::unwrap ||
                                 input.operation->operation == token_kind::safe_unwrap)) {
@@ -423,8 +430,7 @@ namespace mamba::codegen {
                 join = llvm::BasicBlock::Create(builder.getContext(), "optional.end", &function);
                 builder.CreateCondBr(present, some, none);
                 builder.SetInsertPoint(none);
-                auto* value = emit_expression(fallback->right, target);
-                builder.CreateAlignedStore(value, target, llvm::Align(1));
+                emit_initialization(fallback->right, target);
                 builder.CreateBr(join);
                 builder.SetInsertPoint(some);
             } else if (input.throws_empty || input.operation->operation == token_kind::safe_unwrap) {

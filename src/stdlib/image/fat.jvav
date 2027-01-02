@@ -3,6 +3,11 @@ namespace std.image.fat
 import std.image
 import std.memory
 
+private val fixed_media: byte = 0xF8
+private val fixed_disk_number: byte = 0x80
+private val extended_boot_signature: byte = 0x29
+private val boot_signature: uint16 = 0xAA55
+
 // One reserved sector, two 32-sector FATs and 512 root entries.
 // The remaining 16287 sectors contain 8143 whole 1 KiB clusters.
 private fun cluster_offset(cluster: usize): usize {
@@ -22,34 +27,34 @@ private fun new_volume(): image_buffer {
     disk.bytes[16] = 2
     disk.le16(17, 512)
     disk.le16(19, 16384)
-    disk.bytes[21] = 0xf8
+    disk.bytes[21] = fixed_media
     disk.le16(22, 32)
     disk.le16(24, 32)
     disk.le16(26, 64)
-    disk.bytes[36] = 0x80
-    disk.bytes[38] = 0x29
+    disk.bytes[36] = fixed_disk_number
+    disk.bytes[38] = extended_boot_signature
     disk.le32(39, 0x4a564156)
     disk.ascii(43, "NO NAME    FAT16   ")
-    disk.le16(510, 0xaa55)
+    disk.le16(510, boot_signature)
     disk.le32(512, 0xfffffff8)
     disk.le32(33 * 512, 0xfffffff8)
     return disk
 }
 
 private fun short_name(path: string_view, start: usize, end: usize, name: span<byte>) {
-    for (var i: usize = 0; i < 11; i += 1) name[i] = 32
+    for (var i: usize = 0; i < 11; i += 1) name[i] = ' '
     var pos: usize = 0
     var extension = false
     for (var i = start; i < path.size(); i += 1) {
         if (i >= end) break
         var c = path[i] as byte
-        if (c == 46 && !extension && pos > 0) {
+        if (c == '.' && !extension && pos > 0) {
             extension = true
             pos = 8
             continue
         }
-        if (c >= 97 && c <= 122) c -= 32
-        if (!(c >= 65 && c <= 90 || c >= 48 && c <= 57 || c == 45 || c == 95)) throw image_error.invalid_name
+        if (c >= 'a' && c <= 'z') c -= 'a' - 'A'
+        if (!(c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_')) throw image_error.invalid_name
         if ((!extension && pos == 8) || pos == 11) throw image_error.invalid_name
         name[pos] = c
         pos += 1

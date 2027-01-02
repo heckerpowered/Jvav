@@ -1,3 +1,4 @@
+#include <native_abi.h>
 #include <code_generation/llvm/reference_elision.h>
 
 #include <llvm/ADT/DenseMap.h>
@@ -115,7 +116,7 @@ namespace mamba::codegen {
                         if (write || store->getValueOperand() != incoming) return false;
                         write = store;
                     } else if (auto* call = llvm::dyn_cast<llvm::CallInst>(&op)) {
-                        if (named(*call, "std.detail.native.retain") || named(*call, "std.detail.native.release")) counters.push_back(call);
+                        if (named(*call, native_abi::retain) || named(*call, native_abi::release)) counters.push_back(call);
                         else if (call->hasOperandBundles() || !read_only_access(call->getCalledFunction(), budget)) return false;
                     } else if (auto* load = llvm::dyn_cast<llvm::LoadInst>(&op)) {
                         if (!load->isSimple()) return false;
@@ -131,10 +132,10 @@ namespace mamba::codegen {
                 if (!displaced || !displaced->hasOneUse() || !displaced->getMetadata("jvav.count_layout") ||
                     displaced->getPointerOperand() != write->getPointerOperand() || acquire->getNextNode() != write ||
                     write->getNextNode() != drop || drop->getNextNode() != end ||
-                    !named(*acquire, "std.detail.native.retain") || acquire->getArgOperand(0) != incoming ||
-                    !named(*drop, "std.detail.native.release") || drop->getArgOperand(0) != displaced ||
-                    !named(*end, "std.detail.native.release") || end->getArgOperand(0) != incoming) return false;
-                if (borrowed && (!adjacent_effects(counters.front(), displaced) || !named(*counters.front(), "std.detail.native.retain") ||
+                    !named(*acquire, native_abi::retain) || acquire->getArgOperand(0) != incoming ||
+                    !named(*drop, native_abi::release) || drop->getArgOperand(0) != displaced ||
+                    !named(*end, native_abi::release) || end->getArgOperand(0) != incoming) return false;
+                if (borrowed && (!adjacent_effects(counters.front(), displaced) || !named(*counters.front(), native_abi::retain) ||
                     counters.front()->getArgOperand(0) != incoming)) return false;
                 llvm::DominatorTree dom(fn);
                 if (!dom.dominates(write, result) || !address(fn, dom)) return false;
@@ -261,14 +262,14 @@ namespace mamba::codegen {
             if (cache) {
                 auto* width = llvm::ConstantInt::get(word, cache_type->getNumElements() / 2);
                 auto* key = domain.shift ? step.CreateLShr(domain.key, domain.shift) : domain.key;
-                auto record = module->getOrInsertFunction("std.detail.native.record_indexed", ptr, ptr, ptr, ptr, ptr, word, word);
+                auto record = module->getOrInsertFunction(native_abi::record_indexed, ptr, ptr, ptr, ptr, ptr, word, word);
                 step.CreateStore(step.CreateCall(record, {log, old, incoming, cache, width, key}), state);
-                auto settle = module->getOrInsertFunction("std.detail.native.settle_indexed", finish.getVoidTy(), ptr, ptr, word);
+                auto settle = module->getOrInsertFunction(native_abi::settle_indexed, finish.getVoidTy(), ptr, ptr, word);
                 commit = finish.CreateCall(settle, {finish.CreateLoad(ptr, state), cache, width});
             } else {
-                auto record = module->getOrInsertFunction("std.detail.native.record_exchange", ptr, ptr, ptr, ptr);
+                auto record = module->getOrInsertFunction(native_abi::record_exchange, ptr, ptr, ptr, ptr);
                 step.CreateStore(step.CreateCall(record, {log, old, incoming}), state);
-                auto settle = module->getOrInsertFunction("std.detail.native.settle_owners", finish.getVoidTy(), ptr);
+                auto settle = module->getOrInsertFunction(native_abi::settle_owners, finish.getVoidTy(), ptr);
                 commit = finish.CreateCall(settle, finish.CreateLoad(ptr, state));
             }
             commit->setMetadata("jvav.deferred_settlement", llvm::MDNode::get(module->getContext(), {}));
@@ -306,13 +307,13 @@ namespace mamba::codegen {
             if (slots > 1) {
                 auto* word = finish.getIntPtrTy(module->getDataLayout());
                 auto* type = llvm::FunctionType::get(finish.getVoidTy(), {finish.getPtrTy(), finish.getPtrTy(), word}, false);
-                auto helper = module->getOrInsertFunction("std.detail.native.settle_slots", type);
+                auto helper = module->getOrInsertFunction(native_abi::settle_slots, type);
                 auto* commit = finish.CreateCall(helper, {first, last, llvm::ConstantInt::get(word, slots)});
                 commit->setIsNoInline();
                 commit->setMetadata("jvav.deferred_settlement", tag);
             } else {
-                auto* retain = module->getFunction("std.detail.native.retain");
-                auto* release = module->getFunction("std.detail.native.release");
+                auto* retain = module->getFunction(native_abi::retain);
+                auto* release = module->getFunction(native_abi::release);
                 finish.CreateCall(retain, finish.CreateLoad(finish.getPtrTy(), last))->setMetadata("jvav.deferred_settlement", tag);
                 finish.CreateCall(release, finish.CreateLoad(finish.getPtrTy(), first))->setMetadata("jvav.deferred_settlement", tag);
             }
@@ -337,7 +338,7 @@ namespace mamba::codegen {
                     --budget;
                     if (auto* call = llvm::dyn_cast<llvm::CallInst>(&op)) {
                         if (call->hasOperandBundles()) return;
-                        if (named(*call, "std.detail.native.retain") || named(*call, "std.detail.native.release")) {
+                        if (named(*call, native_abi::retain) || named(*call, native_abi::release)) {
                             counters.push_back(call);
                             continue;
                         }
@@ -366,10 +367,10 @@ namespace mamba::codegen {
             if (!incoming || !incoming->getMetadata(class_handle_load) || incoming->getParent() != update->getParent()) return;
             const bool borrowed = update->getCalledFunction()->getAttributes().hasParamAttr(arg, borrowed_class);
             auto* acquire = llvm::dyn_cast_or_null<llvm::CallInst>(incoming->getNextNode());
-            if (!acquire || !adjacent_effects(acquire, update) || !named(*acquire, "std.detail.native.retain") ||
+            if (!acquire || !adjacent_effects(acquire, update) || !named(*acquire, native_abi::retain) ||
                 acquire->getArgOperand(0) != incoming) return;
             auto* drop = borrowed ? llvm::dyn_cast_or_null<llvm::CallInst>(update->getNextNode()) : nullptr;
-            if (borrowed && (!drop || !named(*drop, "std.detail.native.release") || drop->getArgOperand(0) != incoming)) return;
+            if (borrowed && (!drop || !named(*drop, native_abi::release) || drop->getArgOperand(0) != incoming)) return;
             // Other reads may carry expression guards. Match each pair in
             // one basic block so neither a branch nor a backedge can separate it.
             llvm::SmallPtrSet<llvm::Value*, 8> guards;
@@ -380,7 +381,7 @@ namespace mamba::codegen {
                 if (call == acquire || call == drop) continue;
                 auto* value = llvm::dyn_cast<llvm::LoadInst>(call->getArgOperand(0));
                 if (!value || value == incoming || !value->getMetadata(class_handle_load) || value->getParent() != call->getParent()) return;
-                if (named(*call, "std.detail.native.retain")) {
+                if (named(*call, native_abi::retain)) {
                     if (value->getNextNode() != call || !guards.insert(value).second) return;
                 } else if (!guards.erase(value)) return;
             }
@@ -394,7 +395,7 @@ namespace mamba::codegen {
         }
 
         // Some containers return an owned copy instead of a slot. A private
-        // entry can borrow that result if the only effect is its final retain.
+        // entry can omit retaining that result if the only effect is its final retain.
         llvm::CallInst* result_retain(llvm::Function& getter) {
             llvm::CallInst* acquire = nullptr;
             unsigned budget = 512;
@@ -404,7 +405,7 @@ namespace mamba::codegen {
                 auto* value = llvm::dyn_cast_or_null<llvm::LoadInst>(ret->getReturnValue());
                 auto* call = llvm::dyn_cast_or_null<llvm::CallInst>(ret->getPrevNode());
                 if (acquire || !value || !value->getMetadata(class_handle_load) || !call ||
-                    !named(*call, "std.detail.native.retain") || call->getArgOperand(0) != value) return nullptr;
+                    !named(*call, native_abi::retain) || call->getArgOperand(0) != value) return nullptr;
                 acquire = call;
             }
             if (!acquire || !read_only_access(&getter, budget, acquire)) return nullptr;
@@ -432,9 +433,8 @@ namespace mamba::codegen {
             }
         };
 
-        // An inner collection may borrow from an outer one only while the
+        // An inner collection may refer to elements of an outer one only while the
         // latter still has an owner. Keep its complete set of effects together.
-        using nested_loans = llvm::SmallVector<llvm::SmallVector<llvm::Instruction*, 8>, 2>;
 
         // The destination is fresh, cannot be published and has no independent
         // elements. Its writes may only select references from live source slots.
@@ -444,69 +444,13 @@ namespace mamba::codegen {
             llvm::Function& function;
             exchanges& methods;
             llvm::SmallVector<llvm::CallInst*> replacements;
-            llvm::CallInst* vector = nullptr;
             llvm::CallInst* array = nullptr;
-            llvm::CallInst* drop = nullptr;
-            llvm::StructType* layout = nullptr;
-            unsigned length_index = 0;
             llvm::SmallPtrSet<llvm::Instruction*, 32> interval;
             llvm::SmallPtrSet<llvm::Instruction*, 16> allowed;
             llvm::SmallPtrSet<llvm::Value*, 16> elements;
-            llvm::SmallPtrSet<llvm::Argument*, 4> lending_arrays;
             llvm::SmallPtrSet<llvm::CallInst*, 16> counters;
             llvm::SmallVector<llvm::Instruction*> writes;
             llvm::DenseMap<llvm::CallInst*, llvm::CallInst*> copies;
-
-            bool select_vector(llvm::CallInst& create) {
-                vector = &create;
-                for (auto* user : create.users()) {
-                    auto* call = llvm::dyn_cast<llvm::CallInst>(user);
-                    if (!call || call->arg_empty() || call->getArgOperand(0) != vector) return false;
-                    if (named(*call, "std.detail.native.release")) {
-                        if (drop) return false;
-                        drop = call;
-                    } else if (operation(*call, "jvav.vector.append")) {
-                        writes.push_back(call);
-                        allowed.insert(call);
-                    } else if (operation(*call, "jvav.vector.reserve")) allowed.insert(call);
-                    else if (operation(*call, "jvav.reference_result")) {
-                        for (auto* access : call->users()) {
-                            auto* load = llvm::dyn_cast<llvm::LoadInst>(access);
-                            if (!load || !load->isSimple() || !load->getMetadata(class_handle_load)) return false;
-                            elements.insert(load);
-                        }
-                    } else if (const auto* effect = methods.lookup(*call); effect && effect->index) {
-                        replacements.push_back(call);
-                        allowed.insert(call);
-                    } else if (!call->getType()->isIntegerTy()) return false;
-                }
-                if (!drop || writes.empty()) return false;
-                auto* append = llvm::cast<llvm::CallInst>(writes.front())->getCalledFunction();
-                if (append->getFnAttribute("jvav.vector.append").getValueAsString().getAsInteger(10, length_index)) return false;
-                for (auto* user : append->getArg(0)->users()) {
-                    auto* field = llvm::dyn_cast<llvm::GetElementPtrInst>(user);
-                    if (!field || !field->getMetadata(finalizable_field) || field->getNumIndices() != 2) continue;
-                    auto* index = llvm::dyn_cast<llvm::ConstantInt>(field->getOperand(2));
-                    if (index && index->equalsInt(length_index) && field->getResultElementType()->isIntegerTy())
-                        layout = llvm::dyn_cast<llvm::StructType>(field->getSourceElementType());
-                }
-                if (!layout) return false;
-
-                llvm::SmallVector<llvm::Instruction*> pending{create.getNextNode()};
-                while (!pending.empty()) {
-                    auto* start = pending.pop_back_val();
-                    for (auto* op = start; op; op = op->getNextNode()) {
-                        if (op == vector) return false;
-                        if (op == drop || !interval.insert(op).second) break;
-                        if (!op->isTerminator()) continue;
-                        if (llvm::succ_empty(op->getParent()) && !llvm::isa<llvm::UnreachableInst>(op)) return false;
-                        for (auto* next : llvm::successors(op->getParent())) pending.push_back(&next->front());
-                    }
-                }
-                for (auto* user : create.users())
-                    if (user != drop && !interval.contains(llvm::cast<llvm::Instruction>(user))) return false;
-                return true;
-            }
 
             bool select_array(llvm::CallInst& create) {
                 if (create.arg_size() != 3) return false;
@@ -519,15 +463,15 @@ namespace mamba::codegen {
                 for (auto* user : create.users()) {
                     auto* call = llvm::dyn_cast<llvm::CallInst>(user);
                     if (!call || call->arg_empty() || call->getArgOperand(0) != &create) return false;
-                    if (named(*call, "std.detail.native.payload") && !payload) payload = call;
-                    else if (named(*call, "std.detail.native.array_at")) {
+                    if (named(*call, native_abi::payload) && !payload) payload = call;
+                    else if (named(*call, native_abi::array_at)) {
                         for (auto* access : call->users()) {
                             auto* load = llvm::dyn_cast<llvm::LoadInst>(access);
                             if (!load || !load->isSimple() || !load->getMetadata(class_handle_load)) return false;
                             elements.insert(load);
                         }
-                    } else if (!named(*call, "std.detail.native.array_length") && !named(*call, "std.detail.native.retain") &&
-                        !named(*call, "std.detail.native.release")) return false;
+                    } else if (!named(*call, native_abi::array_length) && !named(*call, native_abi::retain) &&
+                        !named(*call, native_abi::release)) return false;
                     allowed.insert(call);
                 }
                 if (!payload) return false;
@@ -567,40 +511,6 @@ namespace mamba::codegen {
                 return true;
             }
 
-            // A by-value array parameter owns its handle until the epilogue.
-            // Only cancel balanced expression guards, never its final release.
-            bool array_parameter(llvm::CallInst& access) {
-                auto* owner = llvm::dyn_cast<llvm::Argument>(access.getArgOperand(0));
-                if (!owner || !drop) return false;
-                if (!lending_arrays.insert(owner).second) return true;
-                llvm::SmallPtrSet<llvm::BasicBlock*, 8> guarded;
-                bool final = false;
-                for (auto* user : owner->users()) {
-                    auto* call = llvm::dyn_cast<llvm::CallInst>(user);
-                    if (!call || call->arg_empty() || call->getArgOperand(0) != owner) return false;
-                    if (!interval.contains(call)) {
-                        if (final || !named(*call, "std.detail.native.release") || call->getParent() != drop->getParent() ||
-                            !drop->comesBefore(call)) return false;
-                        final = true;
-                    } else if (named(*call, "std.detail.native.retain") || named(*call, "std.detail.native.release")) {
-                        guarded.insert(call->getParent());
-                        counters.insert(call);
-                    } else if (!named(*call, "std.detail.native.array_at") && !named(*call, "std.detail.native.array_length")) return false;
-                }
-                for (auto* block : guarded) {
-                    unsigned depth = 0;
-                    for (auto& op : *block) {
-                        auto* call = llvm::dyn_cast<llvm::CallInst>(&op);
-                        if (!call || !counters.contains(call) || call->getArgOperand(0) != owner) continue;
-                        if (named(*call, "std.detail.native.retain")) ++depth;
-                        else if (!depth) return false;
-                        else --depth;
-                    }
-                    if (depth) return false;
-                }
-                return final;
-            }
-
             bool source(llvm::Value* value) {
                 auto* op = llvm::dyn_cast<llvm::Instruction>(value);
                 if (!op || !interval.contains(op)) return false;
@@ -609,8 +519,7 @@ namespace mamba::codegen {
                     if (!load->isSimple() || !load->getMetadata(class_handle_load)) return false;
                     auto* address = load->getPointerOperand();
                     if (auto* getter = llvm::dyn_cast<llvm::CallInst>(address))
-                        return interval.contains(getter) && (operation(*getter, "jvav.reference_result") ||
-                            (named(*getter, "std.detail.native.array_at") && array_parameter(*getter)));
+                        return interval.contains(getter) && operation(*getter, "jvav.reference_result");
                     auto* field = llvm::dyn_cast<llvm::GetElementPtrInst>(address);
                     return field && (field->getMetadata(plain_field) || field->getMetadata(finalizable_field) ||
                         llvm::isa<llvm::Argument>(field->getPointerOperand()));
@@ -639,7 +548,7 @@ namespace mamba::codegen {
                     }
                     auto* call = llvm::dyn_cast<llvm::CallInst>(op);
                     if (!call) return false;
-                    if (named(*call, "std.detail.native.retain") || named(*call, "std.detail.native.release")) counters.insert(call);
+                    if (named(*call, native_abi::retain) || named(*call, native_abi::release)) counters.insert(call);
                     else if (!borrows_locally(*call, value)) return false;
                 }
                 return true;
@@ -657,7 +566,7 @@ namespace mamba::codegen {
                 for (auto* op : interval) {
                     if (allowed.contains(op)) continue;
                     if (auto* call = llvm::dyn_cast<llvm::CallInst>(op)) {
-                        if (counters.contains(call) || named(*call, "std.detail.native.array_at") || named(*call, "std.detail.native.array_length")) continue;
+                        if (counters.contains(call) || named(*call, native_abi::array_at) || named(*call, native_abi::array_length)) continue;
                         auto* callee = call->getCalledFunction();
                         if (!callee || call->hasOperandBundles()) return false;
                         unsigned budget = 512;
@@ -673,43 +582,15 @@ namespace mamba::codegen {
         public:
             loan(llvm::Function& fn, exchanges& methods) : function(fn), methods(methods) {}
 
-            void apply(llvm::Instruction& target, getter_variants& variants, nested_loans& nested) {
+            void apply(llvm::Instruction& target, getter_variants& variants) {
                 if (auto* create = llvm::dyn_cast<llvm::CallInst>(&target)) {
-                    if (named(*create, "std.detail.native.new_array")) {
-                        if (!select_array(*create)) return;
-                    } else if (!select_vector(*create)) return;
+                    if (!select_array(*create)) return;
                 } else if (!select_fixed(llvm::cast<llvm::AllocaInst>(target))) return;
-                for (const auto& effects : nested) {
-                    if (llvm::all_of(effects, [&](auto* op) { return interval.contains(op); }))
-                        allowed.insert(effects.begin(), effects.end());
-                }
                 if (!covered()) return;
                 for (auto [getter, acquire] : copies) variants.borrow(*getter, *acquire);
                 for (auto* call : counters) call->eraseFromParent();
                 for (auto* write : writes) write->setMetadata("jvav.contained_borrow", llvm::MDNode::get(function.getContext(), {}));
                 if (array) array->setArgOperand(2, llvm::Constant::getNullValue(array->getArgOperand(2)->getType()));
-                if (vector) {
-                    // The normal destructor still releases the allocation. Its
-                    // slots borrowed their contents and must not release them.
-                    llvm::IRBuilder<> builder(drop);
-                    auto* length = builder.CreateStructGEP(layout, vector, length_index);
-                    auto* clear = builder.CreateAlignedStore(llvm::Constant::getNullValue(layout->getElementType(length_index)), length, llvm::Align(1));
-                    clear->setMetadata("jvav.borrow_end", llvm::MDNode::get(function.getContext(), {}));
-                    auto& effects = nested.emplace_back();
-                    effects.push_back(vector);
-                    effects.push_back(clear);
-                    effects.push_back(drop);
-                    for (auto* call : replacements) {
-                        auto* changed = methods.exchange(*call);
-                        changed->setMetadata("jvav.contained_borrow", llvm::MDNode::get(function.getContext(), {}));
-                        effects.push_back(changed);
-                    }
-                    for (auto* user : vector->users()) {
-                        auto* call = llvm::dyn_cast<llvm::CallInst>(user);
-                        if (call && (operation(*call, "jvav.vector.reserve") || operation(*call, "jvav.vector.append")))
-                            effects.push_back(call);
-                    }
-                }
             }
         };
     }
@@ -726,7 +607,7 @@ namespace mamba::codegen {
                 if (auto* call = llvm::dyn_cast<llvm::CallInst>(&op)) {
                     if (call->arg_size() >= 2 && call->getType()->isVoidTy() && call->getArgOperand(call->arg_size() - 1)->getType()->isPointerTy())
                         may_replace = true;
-                    if (operation(*call, "jvav.vector.empty") || named(*call, "std.detail.native.new_array")) targets.push_back(call);
+                    if (named(*call, native_abi::new_array)) targets.push_back(call);
                 } else if (auto* slot = llvm::dyn_cast<llvm::AllocaInst>(&op)) {
                     auto* type = llvm::dyn_cast<llvm::ArrayType>(slot->getAllocatedType());
                     if (type && type->getElementType()->isPointerTy()) targets.push_back(slot);
@@ -734,8 +615,7 @@ namespace mamba::codegen {
             }
             // Bound compilation work for functions with many independent locals.
             if (targets.size() > 262144 / (1 + function.getInstructionCount())) continue;
-            nested_loans nested;
-            for (auto* target : llvm::reverse(targets)) loan(function, methods).apply(*target, variants, nested);
+            for (auto* target : llvm::reverse(targets)) loan(function, methods).apply(*target, variants);
             if (may_replace) {
                 llvm::DominatorTree dom(function);
                 llvm::LoopInfo loops(dom);

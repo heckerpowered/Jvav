@@ -1,3 +1,4 @@
+#include <native_abi.h>
 #include "class_storage.h"
 
 #include <llvm/ADT/DenseMap.h>
@@ -15,7 +16,7 @@
 namespace mamba::codegen {
     namespace {
         // Only physical slot order can depend on these estimates. They never
-        // authorize borrowing, a different field offset or a non-atomic count.
+        // authorize retain elision, a different field offset or a non-atomic count.
         struct access_pattern {
             std::uint64_t step = 0;
             bool indirect = false;
@@ -237,7 +238,7 @@ namespace mamba::codegen {
             }
 
         public:
-            explicit placement_analysis(llvm::Module& module) : retain(module.getFunction("std.detail.native.retain")) {
+            explicit placement_analysis(llvm::Module& module) : retain(module.getFunction(native_abi::retain)) {
                 if (!retain || !retain->isDeclaration()) return;
                 for (auto& fn : module) {
                     if (fn.isDeclaration()) continue;
@@ -267,7 +268,7 @@ namespace mamba::codegen {
                 llvm::SmallVector<llvm::Value*, 7> args(call.args());
                 args.push_back(builder.getInt64(plan));
                 auto* type = llvm::FunctionType::get(call.getType(), llvm::SmallVector<llvm::Type*, 7>(7, builder.getInt64Ty()), false);
-                auto placed = call.getModule()->getOrInsertFunction("std.detail.native.new_placed_class", type);
+                auto placed = call.getModule()->getOrInsertFunction(native_abi::new_placed_class, type);
                 auto* allocation = builder.CreateCall(placed, args);
                 allocation->setMetadata("jvav.pooled_class", call.getMetadata("jvav.pooled_class"));
                 call.replaceAllUsesWith(allocation);
@@ -277,7 +278,7 @@ namespace mamba::codegen {
     }
 
     void infer_class_placement(llvm::Module& module) {
-        auto* pooled = module.getFunction("std.detail.native.new_pooled_class");
+        auto* pooled = module.getFunction(native_abi::new_pooled_class);
         if (!pooled || !pooled->isDeclaration() || pooled->use_empty()) return;
         const llvm::Triple target(module.getTargetTriple());
         const unsigned line = target.isMacOSX() && target.isAArch64() ? 128 : 64;

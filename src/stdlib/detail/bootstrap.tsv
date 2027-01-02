@@ -1,0 +1,41 @@
+# Selector	Kind	Name	Value
+# Dependencies needed before source binding or by the bootstrap backends.
+*	role	parallel_worker	std.concurrency.thread.thread
+# These syntax names must also be available without importing the provider.
+*	role	default_hash_member	hash_code
+*	role	iteration_action_member	for_each
+*	role	default_hash	std.utility
+*	role	runtime	std.detail.native
+*	role	internal_prefix	std.detail.
+*	role	aarch64	std.intrinsic.aarch64
+*	role	x86_64	std.intrinsic.x86_64
+*	role	operations	std.detail.optimization
+*	role	binary_float	std.math.bitfloat
+*	role	tests	std.testing
+*	role	jvm	std.intrinsic.jvm
+*	role	msil	std.intrinsic.msil
+*	direct	system/environment	std.system std.system.host std.io.terminal std.io.terminal.device
+*	runtime	std.detail.native	detail/object detail/settlement detail/os/runtime/object_posix detail/async detail/async_reactor
+!wasm	runtime	std.detail.native	detail/os/runtime/async_windows detail/os/runtime/async_darwin detail/os/runtime/async_linux detail/os/runtime/async_linux_x86_64 detail/os/runtime/async_linux_arm64
+wasm	runtime	std.detail.native	detail/os/runtime/async_wasm
+*	runtime	std.detail.native	detail/coroutine detail/bootstrap_frames detail/async_executor detail/async_process detail/thread
+*	requires	std.concurrency.async	std.detail.native
+*	requires	std.concurrency.coroutine	std.detail.native
+*	requires	std.io.file.device	std.detail.native
+!wasm	requires	std.cryptography.storage	std.detail.native
+*	runtime	std.concurrency.thread	detail/settlement detail/object_concurrent
+!wasm	exports	std.detail.string_storage	detail/buffer compact_buffer_runtime
+*	exports	std.io.file.device	detail/file
+!wasm	exports	std.cryptography.storage	detail/crypto
+# Hand-written SDK entry files and generated header families.
+windows	module	std.system.windows	system/windows/types
+windows	headers	std.system.windows.	system/windows/ system/windows/headers/
+darwin	headers	std.system.darwin.	system/darwin/headers/
+darwin	headers	std.system.posix.	system/darwin/headers/
+linux	headers	std.system.posix.	system/linux/headers/
+ios	headers	std.system.posix.	system/ios/headers/
+android	headers	std.system.posix.	system/android/headers/
+uefi	headers	std.system.uefi.	system/uefi/headers/
+posix	header	std.system.posix.netdb	addrinfo
+posix	header	std.system.posix.sys.socket	sys.socket_message
+*	module	std.detail.file	detail/os/runtime/file_posix detail/os/runtime/file_darwin detail/os/runtime/file_linux detail/os/runtime/file_windows

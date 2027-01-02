@@ -1,4 +1,6 @@
-#include "crypto.h"
+#include "carry_loops.h"
+#include "dit.h"
+#include "fault_access.h"
 #include <code_generation/llvm/constant_time.h>
 #include <messages.h>
 
@@ -10,6 +12,7 @@
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/Analysis/TargetTransformInfo.h>
 #include <llvm/CodeGen/MachineFunctionPass.h>
+#include <llvm/CodeGen/Passes.h>
 #include <llvm/CodeGen/TargetInstrInfo.h>
 #include <llvm/CodeGen/TargetSubtargetInfo.h>
 #include <llvm/Config/llvm-config.h>
@@ -72,7 +75,12 @@ namespace mamba::codegen {
         }
 
         bool permitted_callee(const llvm::Function* fn) {
-            return fn && (checked(*fn) || (!fn->isDeclaration() && fn->hasFnAttribute("jvav.crypto_primitive")));
+            if (!fn) return false;
+            if (!fn->isDeclaration()) return checked(*fn) || fn->hasFnAttribute("jvav.crypto_primitive");
+            // Native fault isolation moves llvm.trap into module assembly.
+            // A user declaration with the same symbol has no compiler marker.
+            return fn->hasFnAttribute(fatal_trap_attribute) && fn->doesNotReturn() && fn->doesNotThrow() &&
+                fn->getReturnType()->isVoidTy() && fn->arg_empty() && !fn->isVarArg();
         }
 
         bool permitted_call(const llvm::CallBase& call) {
@@ -82,11 +90,22 @@ namespace mamba::codegen {
             if (!fn) return false;
             switch (fn->getIntrinsicID()) {
                 case llvm::Intrinsic::aarch64_neon_umull:
+                    if (call.getFunction()->hasFnAttribute("jvav.dit.modular_lanes") && call.getFunction()->hasFnAttribute("jvav.dit")) return true;
+                    [[fallthrough]];
                 case llvm::Intrinsic::aarch64_neon_ld4:
-                    return call.getFunction()->hasFnAttribute("jvav.poly1305.batch") &&
+                    return call.getFunction()->hasFnAttribute("jvav.dit.widen_reduce") &&
                            call.getFunction()->hasFnAttribute("jvav.dit");
+                case llvm::Intrinsic::aarch64_crypto_eor3u:
+                    return call.getFunction()->hasFnAttribute("jvav.dit.byte_lookup") && call.getFunction()->hasFnAttribute("jvav.dit") &&
+                           call.getFunction()->getFnAttribute("target-features").getValueAsString().contains("+sha3");
+                case llvm::Intrinsic::aarch64_neon_tbl4:
+                    return call.getFunction()->hasFnAttribute("jvav.dit.byte_lookup") && call.getFunction()->hasFnAttribute("jvav.dit") &&
+                           llvm::isa<llvm::ConstantDataVector>(call.getArgOperand(0)) &&
+                           llvm::isa<llvm::ConstantDataVector>(call.getArgOperand(1)) &&
+                           llvm::isa<llvm::ConstantDataVector>(call.getArgOperand(2)) &&
+                           llvm::isa<llvm::ConstantDataVector>(call.getArgOperand(3));
                 case llvm::Intrinsic::aarch64_neon_vsri:
-                    return call.getFunction()->hasFnAttribute("jvav.chacha_poly") &&
+                    return (call.getFunction()->hasFnAttribute("jvav.dit.rotate_zip") || call.getFunction()->hasFnAttribute("jvav.dit.byte_lookup")) &&
                            call.getFunction()->hasFnAttribute("jvav.dit") &&
                            llvm::isa<llvm::ConstantInt>(call.getArgOperand(2));
                 case llvm::Intrinsic::trap:
@@ -186,8 +205,10 @@ namespace mamba::codegen {
                     require(&op);
                 } else if (op.isShift()) {
                     const auto* count = op.getOperand(1);
-                    if ((!op.getFunction()->hasFnAttribute("jvav.chacha_poly") &&
-                         !op.getFunction()->hasFnAttribute("jvav.poly1305.batch")) ||
+                    if ((!op.getFunction()->hasFnAttribute("jvav.dit.rotate_zip") &&
+                         !op.getFunction()->hasFnAttribute("jvav.dit.widen_reduce") &&
+                         !op.getFunction()->hasFnAttribute("jvav.dit.byte_lookup") &&
+                         !op.getFunction()->hasFnAttribute("jvav.dit.modular_lanes")) ||
                         !llvm::isa<llvm::ConstantDataVector>(count)) require(count);
                 } else if (const auto* call = llvm::dyn_cast<llvm::CallBase>(&op)) {
                     const auto* callee = call->getCalledFunction();
@@ -354,7 +375,7 @@ namespace mamba::codegen {
                             if (public_test(origin) && used.insert(origin).second) continue;
                         } else if (!op.isBranch() && integer_instruction(name, x86)) {
                             continue;
-                        } else if (!x86 && fn.hasFnAttribute("jvav.dit") && fn.hasFnAttribute("jvav.poly1305.batch") &&
+                        } else if (!x86 && fn.hasFnAttribute("jvav.dit") && fn.hasFnAttribute("jvav.dit.widen_reduce") &&
                                    (name == "INSvi32gpr" || name == "LD4Fourv4s" || name == "DUPi64" ||
                                     name == "DUPv2i32gpr" || name == "UMOVvi32" || name == "UZP1v4i32" ||
                                     name == "UMULLv2i32_v2i64" || name == "UMLALv2i32_v2i64" ||
@@ -362,13 +383,28 @@ namespace mamba::codegen {
                                     name == "USRAv4i32_shift" || name == "USRAv2i64_shift" ||
                                     name == "SHRNv2i32_shift" || name == "SHRNv4i32_shift")) {
                             continue;
-                        } else if (!x86 && fn.hasFnAttribute("jvav.dit") && fn.hasFnAttribute("jvav.chacha_poly") &&
+                        } else if (!x86 && fn.hasFnAttribute("jvav.dit") && fn.hasFnAttribute("jvav.dit.modular_lanes") &&
+                                   (name == "MULv4i32" || name == "MLAv4i32" || name == "MLSv4i32" ||
+                                    name == "UMULLv2i32_v2i64" || name == "UMULLv4i32_v2i64" || name == "DUPi64" || name == "DUPv4i32gpr" ||
+                                    name == "CMLTv4i32rz" || name == "TBLv16i8One" ||
+                                    name == "INSvi64lane" || name == "UZP1v4i32" || name == "UZP2v4i32" ||
+                                    name == "ZIP1v2i64" || name == "ZIP2v2i64" ||
+                                    name == "ZIP1v4i32" || name == "ZIP2v4i32")) {
+                            continue;
+                        } else if (!x86 && fn.hasFnAttribute("jvav.dit") && fn.hasFnAttribute("jvav.dit.byte_lookup") &&
+                                   (name == "SRIv4i32_shift" || name == "SHLv4i32_shift" || name == "TBLv16i8Four" || name == "EOR3" ||
+                                    name == "DUPi32" || name == "DUPv4i32gpr" || name == "DUPv4i32lane" ||
+                                    name == "INSvi32lane" || name == "INSvi32gpr" || name == "UMOVvi32")) {
+                            continue;
+                        } else if (!x86 && fn.hasFnAttribute("jvav.dit") && fn.hasFnAttribute("jvav.dit.rotate_zip") &&
                                    (name == "INSvi64lane" || name == "DUPv4i32gpr" || name == "SRIv4i32_shift" || name == "SHLv4i32_shift" ||
                                     name == "TBLv16i8One" || name == "ZIP1v4i32" || name == "ZIP2v4i32" ||
                                     name == "ZIP1v2i64" || name == "ZIP2v2i64")) {
                             continue;
                         } else if (!x86 && fn.hasFnAttribute("jvav.dit") &&
-                                   (name == "MADDXrrr" || name == "UMULHrr" || name == "UMADDLrrr")) {
+                                   (name == "MADDXrrr" || name == "MADDWrrr" || name == "MSUBXrrr" || name == "UMULHrr" || name == "UMADDLrrr")) {
+                            // A64 multiply-add and multiply-subtract require the verified DIT
+                            // guard. LLVM narrows products used modulo 2^32.
                             continue;
                         }
                         result.error = fn.getName().str() + " (" + name.str() + ")";
@@ -393,13 +429,18 @@ namespace mamba::codegen {
         // and the IR origin of each machine block is still available.
         class object_pipeline final : public llvm::legacy::PassManager {
             audit_result& result;
+            bool carry_loops;
         public:
-            explicit object_pipeline(audit_result& result) : result(result) {}
+            object_pipeline(audit_result& result, bool carry_loops) : result(result), carry_loops(carry_loops) {}
             void add(llvm::Pass* pass) override {
                 if (!result.pending.empty() && (pass->getPassName() == "X86 Assembly Printer" ||
                                                 pass->getPassName() == "AArch64 Assembly Printer"))
                     llvm::legacy::PassManager::add(new instruction_check(result));
+                // Physical registers and colored spill slots are available
+                // here, before frame indices are converted to stack offsets.
+                const bool after_sinking = carry_loops && pass->getPassID() == &llvm::PostRAMachineSinkingID;
                 llvm::legacy::PassManager::add(pass);
+                if (after_sinking) llvm::legacy::PassManager::add(create_carry_loop_pass());
             }
         };
     }
@@ -477,6 +518,11 @@ namespace mamba::codegen {
                         throw constant_time_rejection(language(msg::constant_time_call));
                     switch (op.getOpcode()) {
                         case llvm::Instruction::Mul:
+                            if (dit && fn.hasFnAttribute("jvav.dit.modular_lanes")) {
+                                const auto* lanes = llvm::dyn_cast<llvm::FixedVectorType>(op.getType());
+                                if (lanes && lanes->getNumElements() == 4 &&
+                                    lanes->getElementType()->isIntegerTy(32)) break;
+                            }
                             if (dit && (op.getType()->isIntegerTy(64) || op.getType()->isIntegerTy(128))) break;
                             [[fallthrough]];
                         case llvm::Instruction::SDiv: case llvm::Instruction::UDiv:
@@ -518,7 +564,7 @@ namespace mamba::codegen {
         const bool use_dag = target.getTargetTriple().isAArch64() &&
             (!result.pending.empty() || (target.Options.EnableGlobalISel && uses_wide_integers(module)));
         if (use_dag) target.setGlobalISel(false);
-        object_pipeline passes(result);
+        object_pipeline passes(result, target.getTargetTriple().isAArch64() && target.getOptLevel() >= llvm::CodeGenOptLevel::Default);
         if (target.addPassesToEmitFile(passes, output, nullptr, llvm::CodeGenFileType::ObjectFile))
             throw std::runtime_error(language(msg::object_unsupported));
         // Installing the -O0 pipeline turns on FastISel when GlobalISel is

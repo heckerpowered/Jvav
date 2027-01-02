@@ -86,22 +86,8 @@ namespace mamba {
             c_call_check check;
         };
 
-        constexpr system_prototype checked_prototypes[] = {
-            {"printf", "int (const char *, ...)", c_call_check::printf_format},
-            {"printf", "int (const char *restrict, ...)", c_call_check::printf_format},
-            {"puts", "int (const char *)", c_call_check::string},
-            {"strlen", "unsigned long (const char *)", c_call_check::string},
-            {"strlen", "unsigned int (const char *)", c_call_check::string},
-            {"strlen", "size_t (const char *)", c_call_check::string},
-            {"strcmp", "int (const char *, const char *)", c_call_check::string_pair},
-            {"mach_timebase_info", "kern_return_t (mach_timebase_info_t)", c_call_check::output},
-            {"clock_gettime", "int (clockid_t, struct timespec *)", c_call_check::clock_output},
-            {"clock_getres", "int (clockid_t, struct timespec *)", c_call_check::clock_output},
-            {"time", "time_t (time_t *)", c_call_check::time_output},
-            {"gettimeofday", "int (struct timeval *restrict, void *restrict)", c_call_check::time_of_day},
-            {"gettimeofday", "int (struct timeval *, void *)", c_call_check::time_of_day},
-            {"read", "ssize_t (int, void *, size_t)", c_call_check::read_bytes},
-            {"write", "ssize_t (int, const void *, size_t)", c_call_check::write_bytes},
+        const system_prototype checked_prototypes[] = {
+#include <c_prototypes.inc>
         };
 
         struct imported_function {

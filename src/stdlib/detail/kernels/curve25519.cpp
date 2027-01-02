@@ -6,7 +6,7 @@
 #include <array>
 #include <utility>
 
-namespace mamba::codegen {
+namespace jvav::kernels {
     namespace {
         using namespace llvm;
         using Builder = IRBuilder<>;

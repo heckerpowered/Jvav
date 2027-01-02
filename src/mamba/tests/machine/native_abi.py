@@ -171,8 +171,8 @@ def check_runtime_identity(cc):
 fun build(context: build_context): project = project("identity", "0.1.0")
 """)
     shared = """namespace identity
-struct Token<N: double>(val value: int)
-interface Source<out T, N: int> {
+struct Token<val N: double>(val value: int)
+interface Source<out T, val N: int> {
     fun value(): T
     fun code(): int = N
 }

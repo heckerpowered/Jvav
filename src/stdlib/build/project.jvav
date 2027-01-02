@@ -1,5 +1,6 @@
 namespace std.build
 
+import std.detail.optimization
 import std.format
 import std.io
 import std.runtime
@@ -18,8 +19,9 @@ constexpr val console_subsystem: string = "console"
 constexpr val windows_subsystem: string = "windows"
 
 // Lengths count UTF-8 bytes. Paths and revisions may contain quotes, colons and line breaks.
-private fun build_field(data: string, tag: string, value: string): string = format(data, tag, value.size() as int64, ":", value)
-private fun build_field(data: string, tag: string, first: string, second: string): string = format(data, tag, first.size() as int64, ":", first, second.size() as int64, ":", second)
+private fun encoded_field(value: string): string = decimal(value.size() as int64) + ":" + value
+private fun build_field(data: string, tag: string, value: string): string = data + tag + encoded_field(value)
+private fun build_field(data: string, tag: string, first: string, second: string): string = data + tag + (encoded_field(first) + encoded_field(second))
 
 private fun native_settings(target: string, environment: string, red_zone: bool, simd: bool, code_model: string, allocation_failure: string): string {
     var settings = ""
@@ -27,20 +29,23 @@ private fun native_settings(target: string, environment: string, red_zone: bool,
 
     if (target == "" && environment == "" && red_zone && simd && code_model == "") return settings
     // H carries three length-prefixed strings followed by two single-byte flags.
-    val target_bytes = target.size() as int64
-    val environment_bytes = environment.size() as int64
-    val model_bytes = code_model.size() as int64
-    return format(settings, "H", target_bytes, ":", target, environment_bytes, ":", environment, model_bytes, ":", code_model, red_zone ? "1" : "0", simd ? "1" : "0")
+    return settings + "H" + encoded_field(target) + encoded_field(environment) + encoded_field(code_model) + (red_zone ? "1" : "0") + (simd ? "1" : "0")
 }
 
+[build_operation("context")]
+private fun create_context(flags: uint16): build_context = build_context(flags)
+
 /** Describes the requested build, including when checking a project without emitting code. */
+[storage_model("build_context")]
 struct build_context(private val flags: uint16) {
     private val targets: build_targets = build_targets()
 
     /** Registers a library with the given package version. */
+    [build_operation("library")]
     fun library(name: string, version: string = "0.1.0"): library = this.targets.add_library(name, version)
 
     /** Runs configure once on the registered library and returns that library. */
+    [build_operation("library")]
     fun library(name: string, configure: library.() -> void): library {
         val result = this.library(name)
         result.configure()
@@ -48,9 +53,11 @@ struct build_context(private val flags: uint16) {
     }
 
     /** Registers an application built for the requested platform. */
+    [build_operation("target")]
     fun application(name: string, version: string = "0.1.0"): project = this.targets.add_application(name, version)
 
     /** Runs configure once on the registered application and returns that application. */
+    [build_operation("target")]
     fun application(name: string, configure: project.() -> void): project {
         val result = this.application(name)
         result.configure()
@@ -58,6 +65,7 @@ struct build_context(private val flags: uint16) {
     }
 
     /** Registers a Windows kernel driver. An explicit --target overrides the default architecture. */
+    [build_operation("target")]
     fun driver(name: string, version: string = "0.1.0"): project {
         val result = this.targets.add_application(name, version, "W")
         if (this.aarch64) result.target = "aarch64_windows"
@@ -65,6 +73,7 @@ struct build_context(private val flags: uint16) {
         return result
     }
 
+    [build_operation("target")]
     fun driver(name: string, configure: project.() -> void): project {
         val result = this.driver(name)
         result.configure()
@@ -107,40 +116,60 @@ struct build_context(private val flags: uint16) {
  * keeps the explicit target extension in std.build.artifacts available to image
  * recipes. With that extension imported, use context.application for the application.
  */
+[build_operation("target")]
 fun executable(context: build_context, name: string, version: string = "0.1.0"): project = context.application(name, version)
+[build_operation("target")]
 fun executable(context: build_context, name: string, configure: project.() -> void): project = context.application(name, configure)
 
 /** Constructs the single application returned by a build function. */
+[build_operation("target")]
 fun executable(name: string, version: string = "0.1.0"): project = project(name, version)
 
 /**
  * Describes a project built from the `src/` directory beside `build.jvav`. The project name
  * supplies the default output name.
  */
+[storage_model("build_project")]
 class project {
     /** Package name and default output stem. */
     val name: string
     /** Package version, initially 0.1.0 when omitted. */
+    [build_operation("metadata")]
     var version: string
-    var dependency_data: string
+    var dependency_data: string = ""
 
     /** Architecture or complete target name. Empty inherits the requested platform. */
-    var target: string
+    [build_operation("metadata")]
+    var target: string = ""
     /** Set to freestanding for standalone ELF output. */
-    var environment: string
+    [build_operation("metadata")]
+    var environment: string = ""
     /** False disables storage below the stack pointer in every generated function. */
-    var red_zone: bool
+    [build_operation("metadata")]
+    var red_zone: bool = true
     /** False restricts compiler-generated code to general-purpose registers. */
-    var simd: bool
+    [build_operation("metadata")]
+    var simd: bool = true
     /** Empty uses the target default. kernel_model requires x86-64 ELF. */
-    var code_model: string
+    [build_operation("metadata")]
+    var code_model: string = ""
     /** Empty or terminate_allocation_failure stops on exhaustion. propagate_allocation_failure throws allocation_error. */
-    var allocation_failure: string
+    [build_operation("metadata")]
+    var allocation_failure: string = ""
 
     /** An external ELF linker script relative to build.jvav. Mutually exclusive with layout. */
-    var linker_script: string
+    [build_operation("metadata")]
+    var linker_script: string = ""
     /** Windows executables use console_subsystem by default. windows_subsystem starts without a console. Both use main. */
-    var subsystem: string
+    var subsystem: string = ""
+
+    project(name: string, version: string = "0.1.0") {
+        this.name = name
+        this.version = version
+    }
+
+    [build_operation("descriptor")]
+    private fun descriptor(): string = encoded_field(this.name) + encoded_field(this.version) + this.build_data() + "."
 
     fun build_data(): string {
         val settings = native_settings(this.target, this.environment, this.red_zone, this.simd, this.code_model, this.allocation_failure)
@@ -151,11 +180,13 @@ class project {
     }
 
     /** Ask Lakers to sign the driver with a local test certificate. Only driver builds use the key. */
+    [build_operation("setting")]
     fun test_sign() {
         this.dependency_data = this.dependency_data + "K"
     }
 
     /** Compiles a library declared in the same build before the application. */
+    [build_operation("product")]
     fun dependency(target: library) {
         this.dependency_data = build_field(this.dependency_data, "L", target.name)
     }
@@ -164,47 +195,56 @@ class project {
      * Adds a local source package to the build. Resolve `path` relative to the directory
      * containing this `build.jvav`.
      */
+    [build_operation("local")]
     fun dependency(path: string) {
         this.dependency_data = build_field(this.dependency_data, "P", path)
     }
 
     /** Adds a Git source package. The root lock pins the resolved commit until an explicit update. */
+    [build_operation("git")]
     fun dependency(git: string, rev: string = "HEAD") {
         this.dependency_data = build_field(this.dependency_data, "G", git, rev)
     }
 
     /** Fetches a named source package from the Jvav Git repository. The lock pins the commit selected by `rev`. */
+    [build_operation("package")]
     fun package(name: string, rev: string = "HEAD") {
         this.dependency_data = build_field(this.dependency_data, "N", name, rev)
     }
 
     /** Reruns the build script when a file or directory tree changes. Relative paths start at the package directory. */
+    [build_operation("setting")]
     fun rerun_if_changed(path: string) {
         this.dependency_data = build_field(this.dependency_data, "F", path)
     }
 
     /** Reruns the build script when the environment variable is set, unset or changes value. */
+    [build_operation("setting")]
     fun rerun_if_env_changed(name: string) {
         this.dependency_data = build_field(this.dependency_data, "E", name)
     }
 
     /** Defines a boolean condition for this package's sources. Omitting the value enables the condition. */
+    [build_operation("setting")]
     fun define(name: string, value: bool = true) {
         if (value) this.dependency_data = build_field(this.dependency_data, "T", name)
         else this.dependency_data = build_field(this.dependency_data, "B", name)
     }
 
     /** Defines an integer condition for this package's sources. */
+    [build_operation("setting")]
     fun define(name: string, value: int64) {
         this.dependency_data = build_field(this.dependency_data, "I", name, decimal(value))
     }
 
     /** Defines a string condition for this package's sources. */
+    [build_operation("setting")]
     fun define(name: string, value: string) {
         this.dependency_data = build_field(this.dependency_data, "S", name, value)
     }
 
     /** Runs the script on every request for a package description while reusing its compiled program. */
+    [build_operation("setting")]
     fun rerun_always() {
         this.dependency_data = this.dependency_data + "A"
     }
@@ -214,27 +254,45 @@ class project {
  * Describes a library package. Lakers builds an object file by default. Local dependents compile
  * the library sources.
  */
+[storage_model("build_library")]
 class library {
     /** Package name and default output stem. */
     val name: string
     /** Package version, initially 0.1.0 when omitted. */
+    [build_operation("metadata")]
     var version: string
-    var dependency_data: string
-    var description: string
-    var license: string
+    var dependency_data: string = ""
+    [build_operation("metadata")]
+    var description: string = ""
+    [build_operation("metadata")]
+    var license: string = ""
 
     /** Architecture or complete target name. Empty inherits the requested platform. */
-    var target: string
+    [build_operation("metadata")]
+    var target: string = ""
     /** Set to freestanding for standalone ELF output. */
-    var environment: string
+    [build_operation("metadata")]
+    var environment: string = ""
     /** False disables storage below the stack pointer in every generated function. */
-    var red_zone: bool
+    [build_operation("metadata")]
+    var red_zone: bool = true
     /** False restricts compiler-generated code to general-purpose registers. */
-    var simd: bool
+    [build_operation("metadata")]
+    var simd: bool = true
     /** Empty uses the target default. kernel_model requires x86-64 ELF. */
-    var code_model: string
+    [build_operation("metadata")]
+    var code_model: string = ""
     /** Empty or terminate_allocation_failure stops on exhaustion. propagate_allocation_failure throws allocation_error. */
-    var allocation_failure: string
+    [build_operation("metadata")]
+    var allocation_failure: string = ""
+
+    library(name: string, version: string = "0.1.0") {
+        this.name = name
+        this.version = version
+    }
+
+    [build_operation("descriptor")]
+    private fun descriptor(): string = encoded_field(this.name) + encoded_field(this.version) + this.build_data() + "."
 
     fun build_data(): string {
         val settings = native_settings(this.target, this.environment, this.red_zone, this.simd, this.code_model, this.allocation_failure)
@@ -242,6 +300,7 @@ class library {
     }
 
     /** Adds a library declared in the same build. */
+    [build_operation("product")]
     fun dependency(target: library) {
         this.dependency_data = build_field(this.dependency_data, "L", target.name)
     }
@@ -250,47 +309,56 @@ class library {
      * Adds a local source package to the build. Resolve `path` relative to the directory
      * containing this `build.jvav`.
      */
+    [build_operation("local")]
     fun dependency(path: string) {
         this.dependency_data = build_field(this.dependency_data, "P", path)
     }
 
     /** Adds a Git source package. The root lock pins the resolved commit until an explicit update. */
+    [build_operation("git")]
     fun dependency(git: string, rev: string = "HEAD") {
         this.dependency_data = build_field(this.dependency_data, "G", git, rev)
     }
 
     /** Fetches a named source package from the Jvav Git repository. The lock pins the commit selected by `rev`. */
+    [build_operation("package")]
     fun package(name: string, rev: string = "HEAD") {
         this.dependency_data = build_field(this.dependency_data, "N", name, rev)
     }
 
     /** Reruns the build script when a file or directory tree changes. Relative paths start at the package directory. */
+    [build_operation("setting")]
     fun rerun_if_changed(path: string) {
         this.dependency_data = build_field(this.dependency_data, "F", path)
     }
 
     /** Reruns the build script when the environment variable is set, unset or changes value. */
+    [build_operation("setting")]
     fun rerun_if_env_changed(name: string) {
         this.dependency_data = build_field(this.dependency_data, "E", name)
     }
 
     /** Defines a boolean condition for this package's sources. Omitting the value enables the condition. */
+    [build_operation("setting")]
     fun define(name: string, value: bool = true) {
         if (value) this.dependency_data = build_field(this.dependency_data, "T", name)
         else this.dependency_data = build_field(this.dependency_data, "B", name)
     }
 
     /** Defines an integer condition for this package's sources. */
+    [build_operation("setting")]
     fun define(name: string, value: int64) {
         this.dependency_data = build_field(this.dependency_data, "I", name, decimal(value))
     }
 
     /** Defines a string condition for this package's sources. */
+    [build_operation("setting")]
     fun define(name: string, value: string) {
         this.dependency_data = build_field(this.dependency_data, "S", name, value)
     }
 
     /** Runs the script on every request for a package description while reusing its compiled program. */
+    [build_operation("setting")]
     fun rerun_always() {
         this.dependency_data = this.dependency_data + "A"
     }

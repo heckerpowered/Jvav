@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cpp_headers.h"
+#include <optional>
 
 namespace mamba::cpp {
     // The empty type marks an alias or a type parameter awaiting substitution.
@@ -19,18 +20,21 @@ namespace mamba::cpp {
         auto operator<=>(const instance&) const = default;
     };
 
-    enum class call_safety { explicit_unsafe, checked, ordered_bounds, representable_magnitudes };
+    enum class subscript { none, read, write };
 
     struct operation {
         std::string name; // Empty for a constructor.
         std::string result;
         std::vector<parameter> parameters;
         c_origin origin{};
-        bool requires_element = false;
+        std::string_view receiver_guard{}; // SDK function called before a profiled method.
         // Instantiations selected by Clang. Empty for declared signatures.
         std::map<instance, std::string> instances;
         std::size_t declaration = 0; // Byte offset in this revision's generated Jvav.
-        call_safety safety = call_safety::explicit_unsafe;
+        // A missing contract requires explicit unsafe. An empty condition is
+        // unconditional. Only a trusted system profile supplies a condition.
+        std::optional<std::string_view> safe_when{};
+        subscript indexing = subscript::none;
     };
 
     struct binding {
@@ -45,7 +49,7 @@ namespace mamba::cpp {
     struct interface {
         std::vector<binding> classes;
         std::vector<std::pair<std::string, operation>> functions;
-        std::string iostream;
+        std::map<std::string, std::string> extensions; // Trusted header suffix to indexed source path.
         // Concrete Jvav handle name -> catalog-verified C++ class spelling.
         std::map<std::string, std::string> objects;
     };
@@ -62,8 +66,7 @@ namespace mamba::cpp {
 
     // The expression probe and the compiled bridge must use the same
     // overload and the same subscript semantics.
-    std::string invocation(std::string target, const std::string& method,
-        std::span<const std::string> arguments, bool checked = false);
+    std::string invocation(std::string target, const std::string& method, std::span<const std::string> arguments, subscript indexing = subscript::none, bool checked = false);
 
     // Both standard-library profiles and Clang declarations use the same
     // scalar ABI, exception boundary and reference-counted ownership.

@@ -116,7 +116,7 @@ fun main() {
 
 ## Working with memory
 
-`std.memory` and `std.memory.allocator` use the same sources as the freestanding target. A pointer addresses bytes in the current WebAssembly instance. The compiler scales pointer arithmetic by the element size and uses the declaration layout for field offsets, including overlapping union fields. A span borrows its backing storage. Writes through a subspan update the original elements.
+`std.memory` and `std.memory.allocator` use the same sources as the freestanding target. A pointer addresses bytes in the current WebAssembly instance. The compiler scales pointer arithmetic by the element size and uses the declaration layout for field offsets, including overlapping union fields. A span refers to its backing storage without owning it. Writes through a subspan update the original elements.
 
 The default `vector` allocates contiguous storage through `allocator<T>`. The shared [heap](../src/stdlib/memory/resource.jvav) gets its pages from the [freestanding page provider](../src/stdlib/memory/pages_provider.jvav). The default pool holds 1 MiB. Configure `MAMBA_FREESTANDING_HEAP_BYTES` when building Mamba to change its size. A deallocated block can be reused by the heap. Growing the instance's linear memory does not enlarge this pool.
 
@@ -136,7 +136,7 @@ fun platform(): string = "Another target"
 #endif
 ```
 
-The compiler clears native OS and architecture flags for Wasm. Use `--release` to select `target.release`. A library implementation can opt in with a first-line `// jvav:target wasm` selector.
+The compiler clears native OS and architecture flags for Wasm. Use `--release` to select `target.release`. Enclose a WebAssembly implementation in `#if target.wasm` and `#endif`. A shared implementation can use a compound condition such as `#if target.hosted || target.wasm`.
 
 ## Build the playground
 

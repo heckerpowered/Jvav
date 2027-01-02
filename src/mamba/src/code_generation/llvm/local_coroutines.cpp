@@ -1,7 +1,9 @@
+#include <native_abi.h>
 #include "async.h"
 
 #include <llvm/ADT/SetVector.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/Config/llvm-config.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/InstIterator.h>
@@ -86,10 +88,10 @@ namespace mamba::codegen {
             for (auto* call : helpers) {
                 const auto name = call->getCalledFunction() ? call->getCalledFunction()->getName() : llvm::StringRef{};
                 llvm::IRBuilder<> ir(call);
-                if (name == "std.detail.native.async_storage" || name == "std.detail.native.async_output") call->replaceAllUsesWith(frame);
-                else if (name == "std.detail.native.coroutine_closing") call->replaceAllUsesWith(ir.getInt32(0));
-                else if (name == "std.detail.native.payload") call->replaceAllUsesWith(ir.CreateConstGEP1_64(ir.getInt8Ty(), frame, info.bytes));
-                else if (name == "std.detail.native.coroutine_finish") ir.CreateStore(ir.getInt32(completed), frame);
+                if (name == native_abi::async_storage || name == native_abi::async_output) call->replaceAllUsesWith(frame);
+                else if (name == native_abi::coroutine_closing) call->replaceAllUsesWith(ir.getInt32(0));
+                else if (name == native_abi::payload) call->replaceAllUsesWith(ir.CreateConstGEP1_64(ir.getInt8Ty(), frame, info.bytes));
+                else if (name == native_abi::coroutine_finish) ir.CreateStore(ir.getInt32(completed), frame);
                 else {
                     // A future runtime hook may require the shared representation.
                     step->eraseFromParent();
@@ -104,7 +106,7 @@ namespace mamba::codegen {
             const auto* target = call.getCalledFunction();
             if (!target) return {};
             auto name = target->getName();
-            if (name == "std.detail.native.retain" || name == "std.detail.native.release") return "count";
+            if (name == native_abi::retain || name == native_abi::release) return "count";
             const auto attr = target->getFnAttribute("jvav.cursor");
             return attr.isValid() ? attr.getValueAsString() : llvm::StringRef{};
         }
@@ -120,36 +122,60 @@ namespace mamba::codegen {
                     callee->hasFnAttribute(llvm::Attribute::NoInline) || callee->hasFnAttribute(llvm::Attribute::OptimizeNone) ||
                     callee->hasFnAttribute("jvav.constant_time") ||
                     callee->hasFnAttribute("jvav.crypto_primitive") ||
-                    !callee->getName().starts_with("std.collections.sequence.")) return nullptr;
+                    callee->isInterposable() || call->isMustTailCall() || !method(*call).empty()) return nullptr;
                 return callee;
             };
-            bool needed = false;
-            for (auto& op : llvm::instructions(fn)) {
-                auto* call = llvm::dyn_cast<llvm::CallInst>(&op);
-                if (!call || !call->getCalledFunction() || !call->getCalledFunction()->getMetadata("jvav.scalar_frame")) continue;
-                for (auto* user : call->users())
-                    if (adapter(llvm::dyn_cast<llvm::CallInst>(user))) needed = true;
-            }
-            if (!needed) return;
-            // Bound expansion even for deeply nested, generic pipelines.
+            // Follow only values that actually carry a scalar frame, through
+            // aggregates and local slots. Recompute the uses after each round
+            // because inlining can expose another layer of adapters.
             unsigned remaining = 1600;
+            bool changed = false;
             for (unsigned depth = 0; depth != 6; ++depth) {
+                llvm::SmallSetVector<llvm::Value*, 32> values;
+                for (auto& op : llvm::instructions(fn)) {
+                    auto* call = llvm::dyn_cast<llvm::CallInst>(&op);
+                    if (call && call->getCalledFunction() && call->getCalledFunction()->getMetadata("jvav.scalar_frame"))
+                        values.insert(call);
+                }
+                llvm::SmallPtrSet<llvm::CallInst*, 16> consumers;
+                for (unsigned i = 0; i < values.size() && i < 1024; ++i) {
+                    auto* value = values[i];
+                    for (auto* use : value->users()) {
+                        if (auto* call = llvm::dyn_cast<llvm::CallInst>(use)) {
+                            if (!adapter(call)) continue;
+                            consumers.insert(call);
+                        } else if (auto* store = llvm::dyn_cast<llvm::StoreInst>(use)) {
+                            if (store->getValueOperand() == value) {
+                                auto* slot = llvm::getUnderlyingObject(store->getPointerOperand());
+                                if (llvm::isa<llvm::AllocaInst>(slot)) values.insert(slot);
+                            }
+                            continue;
+                        } else if (!llvm::isa<llvm::InsertValueInst, llvm::ExtractValueInst, llvm::GetElementPtrInst,
+                                              llvm::LoadInst, llvm::PHINode, llvm::SelectInst>(use)) continue;
+                        if (use->getType()->isAggregateType() || use->getType()->isPointerTy()) values.insert(use);
+                    }
+                }
                 llvm::SmallVector<llvm::WeakTrackingVH, 16> expand;
                 for (auto& op : llvm::instructions(fn)) {
                     auto* call = llvm::dyn_cast<llvm::CallInst>(&op);
-                    auto* callee = adapter(call);
-                    if (!callee || callee->getInstructionCount() > remaining) continue;
+                    if (!call || !consumers.contains(call)) continue;
+                    auto* callee = call->getCalledFunction();
+                    if (callee->getInstructionCount() > remaining) continue;
                     remaining -= callee->getInstructionCount();
                     expand.push_back(call);
                 }
                 if (expand.empty()) break;
+                bool inlined = false;
                 for (auto& site : expand) {
                     auto* call = llvm::dyn_cast_or_null<llvm::CallInst>(site);
                     if (!call || !adapter(call)) continue;
                     llvm::InlineFunctionInfo info;
-                    (void)llvm::InlineFunction(*call, info);
+                    inlined |= llvm::InlineFunction(*call, info).isSuccess();
                 }
+                if (!inlined) break;
+                changed = true;
             }
+            if (!changed) return;
             // Run before record ABI lowering hides the cursor's aggregate
             // fields. As in the native backend, a name such as memcpy does
             // not establish a library contract in a Jvav module.

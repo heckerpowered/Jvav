@@ -1,5 +1,6 @@
 #include "cpp_headers.h"
 #include "cpp_imports.h"
+#include <cpp_profiles.h>
 #include "clang_ast.h"
 #include "clang_tools.h"
 
@@ -37,32 +38,6 @@ namespace mamba {
             std::vector<std::string> command{clang_driver(language, true), "-x", "c++", "-std=gnu++20"};
             command.insert(command.end(), flags.begin(), flags.end());
             return command;
-        }
-
-        // Profiles specify the safe surface; the external C++ compiler still
-        // instantiates the class and selects each actual overload. No iterators,
-        // addresses or proxy references survive a call.
-        cpp::binding sequence(const std::string& name, const std::string& path) {
-            cpp::binding type{name, "std::" + name, 1, true, {path, "std::" + name + "<T>"}};
-            type.operations = {
-                {"", "", {}}, {"", "", {{"count", "usize"}}}, {"", "", {{"count", "usize"}, {"value", "T"}}},
-                {"size", "usize", {}}, {"empty", "bool", {}}, {"clear", "void", {}},
-                {"resize", "void", {{"count", "usize"}}},
-                {"push_back", "void", {{"value", "T"}}}, {"pop_back", "void", {}, {}, true},
-                {"front", "T", {}, {}, true}, {"back", "T", {}, {}, true}
-            };
-            if (name != "list") {
-                type.operations.push_back({"at", "T", {{"index", "usize"}}});
-                type.operations.push_back({"_cpp_assign", "void", {{"index", "usize"}, {"value", "T"}}});
-            }
-            if (name == "vector") {
-                type.operations.push_back({"capacity", "usize", {}});
-                type.operations.push_back({"reserve", "void", {{"count", "usize"}}});
-            } else {
-                type.operations.push_back({"push_front", "void", {{"value", "T"}}});
-                type.operations.push_back({"pop_front", "void", {}, {}, true});
-            }
-            return type;
         }
     }
 
@@ -271,7 +246,7 @@ namespace mamba {
 
     bool cpp_checked_integer_algorithms(std::string_view receiver, const cpp_header_environment* environment) {
         return (!environment || environment->system_headers_only) &&
-            (receiver == "int" || receiver == "uint32" || receiver == "int64" || receiver == "uint64");
+            std::ranges::contains(cpp::profiles::integers, receiver);
     }
 
     std::vector<cpp_candidate> cpp_receiver_candidates(const cpp_header_environment& env, std::string_view receiver) {
@@ -284,10 +259,10 @@ namespace mamba {
         // importing entire STL overload sets into the editor.
         std::vector<cpp_candidate> result;
         if (cpp_checked_integer_algorithms(receiver)) {
-            for (const std::string name : {"min", "max", "clamp", "gcd"}) {
+            for (const auto& entry : cpp::profiles::integer_algorithms) {
+                const auto name = entry.name();
                 const auto path = env.catalog.qualify(name);
-                if (path == "std::" + name)
-                    result.push_back({name, path + (name == "clamp" ? "(value, low, high)" : "(a, b)"), false});
+                if (path == entry.qualified) result.push_back({name, path + entry.parameters, false});
             }
         }
         return result;
@@ -314,16 +289,18 @@ namespace mamba {
         auto& api = env->declarations;
         // These audited operations preserve the old safe API. They are
         // selected by declaration, never used to decide which files can load.
-        for (const std::string type : {"vector", "deque", "list"}) {
-            const auto owner = "std::" + type;
-            const auto entry = env->catalog.members.find(owner);
-            if (entry == env->catalog.members.end() || !entry->second.contains("push_back")) continue;
-            const auto file = std::ranges::find_if(env->index.dependencies, [&](const auto& path) { return path.ends_with("/" + type); });
-            if (file != env->index.dependencies.end()) api.classes.push_back(sequence(type, *file));
+        for (const auto& profile : cpp::profiles::sequences) {
+            const auto entry = env->catalog.members.find(profile.owner);
+            if (entry == env->catalog.members.end() || !entry->second.contains(profile.required_member)) continue;
+            const auto file = std::ranges::find_if(env->index.dependencies, [&](const auto& path) { return path.ends_with(profile.header); });
+            if (file != env->index.dependencies.end()) api.classes.push_back(profile.bind(*file));
         }
-        if (env->catalog.qualify("cout") == "std::cout" && env->catalog.qualify("clog") == "std::clog") {
+        for (const auto& profile : cpp::profiles::extensions) {
+            if (!std::ranges::all_of(profile.required, [&](const auto& symbol) {
+                return env->catalog.qualify(symbol.first) == symbol.second;
+            })) continue;
             for (const auto& path : env->index.dependencies)
-                if (path.ends_with("/iostream")) api.iostream = path;
+                if (path.ends_with(profile.header)) api.extensions[profile.header] = path;
         }
         if (!env->index.direct_headers.empty()) {
             const auto files = pending.valid() ? pending.get() : cpp::project_headers(*env, *env->index.direct_headers.begin(), language);
@@ -378,15 +355,19 @@ namespace mamba {
             auto& selected = api.classes.emplace_back(record);
             if (!environment.editor)
                 std::erase_if(selected.operations, [&](const auto& op) {
-                    return !op.name.empty() && !used.words.contains(op.name) && !(used.subscript && (op.name == "at" || op.name == "_cpp_assign"));
+                    if (op.indexing != cpp::subscript::none) return !used.subscript;
+                    return !op.name.empty() && !used.words.contains(op.name);
                 });
         }
         for (const auto& entry : environment.declarations.functions) {
             if (environment.editor || used.words.contains(entry.second.name)) api.functions.push_back(entry);
         }
-        if (environment.editor || used.words.contains("cout") || used.words.contains("cerr") ||
-            used.words.contains("clog") || used.words.contains("endl") || used.words.contains("ostream"))
-            api.iostream = environment.declarations.iostream;
+        for (const auto& profile : cpp::profiles::extensions) {
+            const auto found = environment.declarations.extensions.find(profile.header);
+            if (found == environment.declarations.extensions.end()) continue;
+            if (environment.editor || std::ranges::any_of(profile.names, [&](const auto& name) { return used.words.contains(name); }))
+                api.extensions.insert(*found);
+        }
         for (const auto& [name, arity] : used.calls) {
             const auto local = cpp_import_name(name);
             if (std::ranges::any_of(api.classes, [&](const auto& record) { return record.name == local; })) continue;

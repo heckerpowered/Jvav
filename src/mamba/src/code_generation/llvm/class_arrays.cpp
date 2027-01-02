@@ -1,3 +1,4 @@
+#include <native_abi.h>
 #include "class_arrays.h"
 
 #include <llvm/ADT/MapVector.h>
@@ -17,7 +18,7 @@ namespace mamba::codegen {
         }
 
         bool counter(llvm::CallInst& call) {
-            return runtime_call(call, "std.detail.native.retain", 1) || runtime_call(call, "std.detail.native.release", 1);
+            return runtime_call(call, native_abi::retain, 1) || runtime_call(call, native_abi::release, 1);
         }
 
         bool literal(llvm::Value* value, uint64_t expected) {
@@ -83,7 +84,7 @@ namespace mamba::codegen {
     }
 
     bool class_arrays::add_dynamic(llvm::CallInst& storage) {
-        if (!runtime_call(storage, "std.detail.native.new_array", 3)) return false;
+        if (!runtime_call(storage, native_abi::new_array, 3)) return false;
         const auto& layout = storage.getModule()->getDataLayout();
         auto* length = llvm::dyn_cast<llvm::ConstantInt>(storage.getArgOperand(0));
         if (!length || length->isZero() || length->getZExtValue() > 65536 ||
@@ -96,9 +97,9 @@ namespace mamba::codegen {
             auto* call = llvm::dyn_cast<llvm::CallInst>(user);
             if (!call || call->arg_empty() || call->getArgOperand(0) != &storage) return false;
             if (counter(*call)) array.guards.push_back(call);
-            else if (runtime_call(*call, "std.detail.native.array_length", 1)) array.lengths.push_back(call);
-            else if (runtime_call(*call, "std.detail.native.payload", 1) && !array.payload) array.payload = call;
-            else if (runtime_call(*call, "std.detail.native.array_at", 3)) {
+            else if (runtime_call(*call, native_abi::array_length, 1)) array.lengths.push_back(call);
+            else if (runtime_call(*call, native_abi::payload, 1) && !array.payload) array.payload = call;
+            else if (runtime_call(*call, native_abi::array_at, 3)) {
                 auto* stride = llvm::dyn_cast<llvm::Constant>(call->getArgOperand(2));
                 if (!stride || !literal(llvm::ConstantFoldConstant(stride, layout), layout.getPointerSize())) return false;
                 if (!llvm::all_of(call->users(), [](auto* u) { return llvm::isa<llvm::LoadInst>(u); }) || !add_address(array, *call)) return false;
@@ -126,8 +127,8 @@ namespace mamba::codegen {
         if (auto* allocation = llvm::dyn_cast<llvm::AllocaInst>(base))
             return address && (!arrays.insert(base) || add_fixed(*allocation));
         auto* helper = llvm::dyn_cast<llvm::CallInst>(base);
-        if (!helper || !(address ? runtime_call(*helper, "std.detail.native.payload", 1) :
-                                    runtime_call(*helper, "std.detail.native.array_at", 3))) return false;
+        if (!helper || !(address ? runtime_call(*helper, native_abi::payload, 1) :
+                                    runtime_call(*helper, native_abi::array_at, 3))) return false;
         auto* array = llvm::dyn_cast<llvm::CallInst>(helper->getArgOperand(0));
         return array && (!arrays.insert(array) || add_dynamic(*array));
     }
@@ -179,8 +180,8 @@ namespace mamba::codegen {
                     auto* call = llvm::dyn_cast<llvm::CallInst>(&instruction);
                     if (!call || call->arg_empty() || call->getArgOperand(0) != array.storage) continue;
                     if (!depth) return false;
-                    if (runtime_call(*call, "std.detail.native.retain", 1)) ++depth;
-                    if (!runtime_call(*call, "std.detail.native.release", 1)) continue;
+                    if (runtime_call(*call, native_abi::retain, 1)) ++depth;
+                    if (!runtime_call(*call, native_abi::release, 1)) continue;
                     if (--depth == 0) {
                         if (array.length > remaining) return false;
                         remaining -= array.length;
@@ -207,7 +208,7 @@ namespace mamba::codegen {
         if (!mutable_slots || llvm::any_of(rows, [](const row& r) { return r.payload != nullptr; })) return 0;
         llvm::DenseMap<llvm::Instruction*, int> change;
         for (auto* object : objects) change[object] = 1;
-        for (auto* op : operations) change[op] = runtime_call(*op, "std.detail.native.release", 1) ? -1 : 1;
+        for (auto* op : operations) change[op] = runtime_call(*op, native_abi::release, 1) ? -1 : 1;
         for (auto* store : stores)
             if (llvm::isa<llvm::ConstantPointerNull>(store->getValueOperand())) change[store] = 1;
 
@@ -264,7 +265,7 @@ namespace mamba::codegen {
             for (auto& op : block) {
                 auto* call = llvm::dyn_cast<llvm::CallInst>(&op);
                 if (!call || !active.contains(call)) continue;
-                const bool retain = runtime_call(*call, "std.detail.native.retain", 1);
+                const bool retain = runtime_call(*call, native_abi::retain, 1);
                 if (!first) {
                     if (retain) first = call;
                     protection = 0;
@@ -375,7 +376,7 @@ namespace mamba::codegen {
         for (auto* op : operations) {
             llvm::IRBuilder<> b(op);
             auto* id = keys.lookup(op->getArgOperand(0));
-            if (runtime_call(*op, "std.detail.native.release", 1)) b.CreateCall(drop, {&pool, head, id});
+            if (runtime_call(*op, native_abi::release, 1)) b.CreateCall(drop, {&pool, head, id});
             else {
                 auto* count = b.CreateGEP(word, counts, id);
                 b.CreateStore(b.CreateAdd(b.CreateLoad(word, count), b.CreateZExt(b.CreateIsNotNull(id), word)), count);
@@ -499,7 +500,7 @@ namespace mamba::codegen {
                 destroy.CreateCall(destructor, {lookup(destroy, index)})->setCallingConv(destructor->getCallingConv());
             };
             for (auto* call : operations)
-                change(call, keys.lookup(call->getArgOperand(0)), runtime_call(*call, "std.detail.native.release", 1) ? -1 : 1);
+                change(call, keys.lookup(call->getArgOperand(0)), runtime_call(*call, native_abi::release, 1) ? -1 : 1);
 
             for (const auto& array : rows) {
                 if (array.drops.empty()) continue;

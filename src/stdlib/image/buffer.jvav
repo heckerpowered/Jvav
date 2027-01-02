@@ -41,7 +41,7 @@ class image_buffer(val length: usize) {
 
     fun spaces(offset: usize, count: usize) {
         val dest = this.bytes.subspan(offset, count)
-        unsafe { fill_bytes(dest.data, 32, count) }
+        unsafe { fill_bytes(dest.data, ' ', count) }
     }
 
     fun put(offset: usize, source: span<byte>) {

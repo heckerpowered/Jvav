@@ -356,7 +356,7 @@ def verify(compiler, lakers, directory):
         run("cc", "case.o", "-o", "case")
         run(directory / "case")
 
-    disabled = (memory / "pages_disabled.jvav.in").read_text().removeprefix("// jvav:target freestanding\n")
+    disabled = (memory / "pages_disabled.jvav.in").read_text().removeprefix("#if target.freestanding || target.wasm\n").removesuffix("#endif\n")
     resource = (memory / "resource.jvav").read_text()
     resource = resource.replace("unsafe noexcept fun try_allocate_bytes", """var remaining = 10
 var blocks = 0

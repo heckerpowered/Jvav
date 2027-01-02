@@ -1,0 +1,24 @@
+#if target.aarch64
+namespace std.detail.native
+
+import std.detail.optimization
+import std.intrinsic.aarch64
+import std.memory
+
+// A nonempty multiple of eight bytes, with no alignment requirement.
+// CRC32X uses the IEEE polynomial. CRC32CX would compute CRC-32C.
+[native_features("+crc")]
+private unsafe noexcept fun crc_words_arm(crc: uint32, data: view byte*, length: usize): uint32 {
+    label(word_loop)
+    ldr(x3, [x1])
+    add(x1, x1, 8)
+    crc32x(w0, w0, x3)
+    subs(x2, x2, 8)
+    b_ne(word_loop)
+    ret()
+}
+
+inline noexcept fun crc_words_fast(crc: uint32, bytes: span<view byte>): uint32 {
+    unsafe { return crc_words_arm(crc, bytes.data, bytes.length) }
+}
+#endif

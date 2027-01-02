@@ -1,0 +1,47 @@
+struct ostream(val channel: int)
+struct stream_endl(val marker: int)
+
+constexpr val cout: ostream = ostream(1)
+constexpr val cerr: ostream = ostream(2)
+constexpr val clog: ostream = ostream(3)
+constexpr val endl: stream_endl = stream_endl(0)
+
+extern "C" unsafe fun jvav_cpp_stream_text(channel: int, data: view byte*, length: usize): int
+extern "C" unsafe fun jvav_cpp_stream_endl(channel: int): int
+extern "C" unsafe fun jvav_cpp_stream_int(channel: int, value: int): int
+extern "C" unsafe fun jvav_cpp_stream_uint32(channel: int, value: uint32): int
+extern "C" unsafe fun jvav_cpp_stream_int64(channel: int, value: int64): int
+extern "C" unsafe fun jvav_cpp_stream_uint64(channel: int, value: uint64): int
+extern "C" unsafe fun jvav_cpp_stream_int8(channel: int, value: int8): int
+extern "C" unsafe fun jvav_cpp_stream_uint8(channel: int, value: uint8): int
+extern "C" unsafe fun jvav_cpp_stream_byte(channel: int, value: byte): int
+extern "C" unsafe fun jvav_cpp_stream_int16(channel: int, value: int16): int
+extern "C" unsafe fun jvav_cpp_stream_uint16(channel: int, value: uint16): int
+extern "C" unsafe fun jvav_cpp_stream_char(channel: int, value: char): int
+extern "C" unsafe fun jvav_cpp_stream_float(channel: int, value: float): int
+extern "C" unsafe fun jvav_cpp_stream_double(channel: int, value: double): int
+extern "C" unsafe fun jvav_cpp_stream_bool(channel: int, value: bool): int
+
+operator <<(stream: ostream, value: int): ostream { unsafe { _cpp_check(jvav_cpp_stream_int(stream.channel, value)) }; return stream }
+operator <<(stream: ostream, value: uint32): ostream { unsafe { _cpp_check(jvav_cpp_stream_uint32(stream.channel, value)) }; return stream }
+operator <<(stream: ostream, value: int64): ostream { unsafe { _cpp_check(jvav_cpp_stream_int64(stream.channel, value)) }; return stream }
+operator <<(stream: ostream, value: uint64): ostream { unsafe { _cpp_check(jvav_cpp_stream_uint64(stream.channel, value)) }; return stream }
+operator <<(stream: ostream, value: int8): ostream { unsafe { _cpp_check(jvav_cpp_stream_int8(stream.channel, value)) }; return stream }
+operator <<(stream: ostream, value: uint8): ostream { unsafe { _cpp_check(jvav_cpp_stream_uint8(stream.channel, value)) }; return stream }
+operator <<(stream: ostream, value: byte): ostream { unsafe { _cpp_check(jvav_cpp_stream_byte(stream.channel, value)) }; return stream }
+operator <<(stream: ostream, value: int16): ostream { unsafe { _cpp_check(jvav_cpp_stream_int16(stream.channel, value)) }; return stream }
+operator <<(stream: ostream, value: uint16): ostream { unsafe { _cpp_check(jvav_cpp_stream_uint16(stream.channel, value)) }; return stream }
+operator <<(stream: ostream, value: char): ostream { unsafe { _cpp_check(jvav_cpp_stream_char(stream.channel, value)) }; return stream }
+operator <<(stream: ostream, value: float): ostream { unsafe { _cpp_check(jvav_cpp_stream_float(stream.channel, value)) }; return stream }
+operator <<(stream: ostream, value: double): ostream { unsafe { _cpp_check(jvav_cpp_stream_double(stream.channel, value)) }; return stream }
+operator <<(stream: ostream, value: bool): ostream { unsafe { _cpp_check(jvav_cpp_stream_bool(stream.channel, value)) }; return stream }
+operator <<(stream: ostream, value: stream_endl): ostream {
+    unsafe { _cpp_check(jvav_cpp_stream_endl(stream.channel)) }
+    return stream
+}
+
+operator <<(stream: ostream, value: string_view): ostream {
+    val bytes = value.as_bytes()
+    if (bytes.length != 0) unsafe { _cpp_check(jvav_cpp_stream_text(stream.channel, bytes.data, bytes.length)) }
+    return stream
+}

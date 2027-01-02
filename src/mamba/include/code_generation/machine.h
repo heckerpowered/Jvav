@@ -14,6 +14,6 @@ namespace mamba {
 
     // Export entry and include its reachable local functions and external relocations.
     // Supply the ordered user sources for hosted program lowering. The span
-    // excludes imported library files and is borrowed only during emission.
+    // excludes imported library files and is used only during emission.
     [[nodiscard]] std::string emit_machine_object(const compilation_context& compilation, std::string_view architecture, std::string_view entry, std::span<const std::string_view> cpu_features = {}, std::span<const std::string_view> sources = {});
 }

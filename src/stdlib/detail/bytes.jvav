@@ -1,4 +1,4 @@
-// jvav:target freestanding
+#if target.freestanding || defined(standalone_bytes)
 // LLVM may introduce these calls after IR linking. Volatile byte operations
 // keep the optimizer from replacing an implementation with a call to itself.
 unsafe noexcept fun memcpy(dst: volatile byte*, src: view byte*, count: usize): volatile byte* {
@@ -42,3 +42,4 @@ unsafe noexcept fun memcmp(a: view volatile byte*, b: view volatile byte*, count
     }
     return 0
 }
+#endif

@@ -1,6 +1,8 @@
 #include <code_generation/process_entry.h>
 #include <code_analysis/binding/exceptions.h>
+#include <code_analysis/binding/operations.h>
 
+#include <hosted.h>
 #include <algorithm>
 #include <map>
 #include <stdexcept>
@@ -14,6 +16,26 @@ namespace mamba {
 
         string local(symbol_id id) { return "s" + to_string(id.index); }
         string block_name(block_id id) { return "b" + to_string(id.index); }
+
+        // The bootstrap runtime has a word-sized ABI. Only the embedded
+        // library uses these adapters. Program definitions are lowered normally.
+        namespace hosted_abi {
+            string_view storage(const compilation_context& context, type_symbol type) {
+                if (is_enum_type(type)) return detail::enum_operation(context, context.declarations.definition(type), "bootstrap_layout");
+                if (!is_native_type(type)) return {};
+                return detail::model(context, context.declarations.native_definition(type), "bootstrap_layout");
+            }
+
+            string_view resolve(const compilation_context& context, symbol_id id) {
+                const auto role = detail::operation(context, id, "bootstrap_operation");
+                if (!role.empty()) return role;
+                const auto& fn = context.function_syntax(id);
+                if (fn.constructor == constructor_kind::none) return {};
+                const auto result = std::get<function_symbol>(context[id].value).return_type;
+                if (!is_native_type(result)) return {};
+                return detail::model(context, context.declarations.native_definition(result), "bootstrap_operation");
+            }
+        }
 
         // Only reachable functions need bodies. Standard library operations at
         // the hosted ABI boundary are implemented by the Darwin runtime.
@@ -29,19 +51,17 @@ namespace mamba {
             // so user code, rethrows and queries all see compilation-local codes.
             void emit_host_status() {
                 if (!has_host_errors) return;
-                static constexpr string_view names[] = {
-                    "std.io.file.file_error.invalid_path", "std.io.file.file_error.open_failed",
-                    "std.io.file.file_error.read_failed", "std.io.file.file_error.invalid_encoding",
-                    "std.io.file.file_error.write_failed", "std.io.file.file_error.rename_failed",
-                    "std.io.file.file_error.not_regular", "std.io.file.file_error.already_exists",
-                    "std.io.file.file_error.not_found", "std.io.file.file_error.close_failed",
-                    "std.system.process.process_error.start_failed", "std.system.process.process_error.wait_failed",
-                    "std.system.process.process_error.invalid_argument", "std.system.command_line.argument_error.invalid_utf8",
-                    "std.system.command_line.argument_error.unavailable", "std.utility.uuid.uuid_error.random_failed"
-                };
+                constexpr auto& names = jvav::word::statuses;
                 code += "local .host_status status\n";
                 for_each_exception(context, [&](exception_value value) {
-                    auto it = std::ranges::find(names, exception_name(context, value));
+                    if (!is_enum_type(value.type)) return;
+                    const auto& type = context.declarations.definition(value.type);
+                    const auto domain = detail::enum_operation(context, type, "bootstrap_status");
+                    if (domain.empty()) return;
+                    const auto& member = type.members.at(value.ordinal);
+                    auto it = std::ranges::find_if(names, [&](const auto& status) {
+                        return status.domain == domain && status.member == member;
+                    });
                     if (it == std::end(names)) return;
                     auto id = to_string(it - names + 1);
                     code += "eq match status " + id + "\nzero match next" + id + "\nreturn " +
@@ -92,6 +112,7 @@ namespace mamba {
                     string(file.syntax.tree[fn.declaration].span.text(source).substr(0, 42)) + ": " +
                     string(file.syntax.tree[n].span.text(source).substr(0, 90)));
             }
+        public:
             void line(const string& s) { module.code += s + "\n"; }
             string label() { return "L" + to_string(++serial); }
             string op(const string& code, const string& args) {
@@ -103,6 +124,7 @@ namespace mamba {
                 return op("call", ".rt." + name + " " + args);
             }
 
+        private:
             string error(node_id n) {
                 const auto type = bound(n).type;
                 auto value = expression(n);
@@ -117,6 +139,7 @@ namespace mamba {
             }
 
             string describe(const string& code, exception_property property) {
+                if (property == exception_property::code) return "0";
                 auto result = op("move", "0");
                 auto done = label();
                 for_each_exception(context, [&](exception_value value) {
@@ -175,6 +198,18 @@ namespace mamba {
             }
 
             string arithmetic(kind k, type_symbol t, string a, string b) {
+                if (is_optional(t)) {
+                    const auto done = label();
+                    const auto left = op("ne", a + " 0");
+                    const auto right = op("ne", b + " 0");
+                    const auto result = op(k == kind::double_equals ? "eq" : "ne", left + " " + right);
+                    line("zero " + left + " " + done);
+                    line("zero " + right + " " + done);
+                    const auto value = arithmetic(k, element_type(t), op("load", a), op("load", b));
+                    line("move " + result + " " + value);
+                    line("label " + done);
+                    return result;
+                }
                 if (is_text(t)) {
                     if (k == kind::plus) return runtime("concat", a + " " + b);
                     auto same = runtime("eq", a + " " + b);
@@ -221,6 +256,7 @@ namespace mamba {
                     return arithmetic(k, type_symbol::integer, left, error(b.right));
                 }
                 auto left = expression(b.left);
+                if (operation.presence_test) return arithmetic(k, type_symbol::integer, left, expression(b.right));
                 if (operation.variant_test)
                     return op("eq", op("load", left) + " " + to_string(operation.field_index));
                 if (k == kind::coalesce && bound(n).type == type_symbol::void_type) {
@@ -274,70 +310,32 @@ namespace mamba {
                 return result;
             }
 
-            string output(node_id n, const string& name, const std::vector<string>& args, bool member) {
-                auto& nodes = std::get<call_expression>(syntax(n)).arguments;
-                auto buf = member ? args.at(0) : runtime("alloc", "24");
-                string fd = "1";
-                for (std::size_t i = member; i < args.size(); ++i) {
-                    auto type = bound(nodes[i]).converted_type();
-                    auto spelling = context.declarations.spelling(type);
-                    auto value = args[i];
-                    if (spelling == "std.system.stream") fd = value;
-                    else if (spelling == "std.io.file.output_file") fd = op("load", value);
-                    else if (type == type_symbol::char8) runtime("ch", buf + " " + value);
-                    else if (type == type_symbol::integer || spelling == "uint64")
-                        runtime("decimal", buf + " " + value + (type == type_symbol::integer ? " 1" : " 0"));
-                    else {
-                        if (type == type_symbol::boolean) value = op("choose", value + " @.true @.false");
-                        else if (!is_text(type)) unsupported(n);
-                        runtime("append", buf + " " + value);
-                    }
+            string library_call(node_id n, string_view adapter, const std::vector<string>& args, const string& operands) {
+                if (adapter.empty()) unsupported(n);
+                const auto split = adapter.find(' ');
+                const auto operation = adapter.substr(0, split);
+                const string operand(split == string_view::npos ? string_view{} : adapter.substr(split + 1));
+                if (operation == "constant") return operand;
+                if (operation == "identity") return args.at(0);
+                if (operation == "allocate") return runtime("alloc", operand);
+                if (operation == "load") return op("load", args.at(0) + " " + operand);
+                if (operation == "empty") return op("eq", op("load", args.at(0)) + " 0");
+                if (operation == "checked" || operation == "forward") {
+                    const auto suffix = operand.find(' ');
+                    const auto result = suffix == string::npos ? runtime(operand, operands) :
+                        runtime(operand.substr(0, suffix), operands + operand.substr(suffix));
+                    return operation == "checked" ? checked(result, true) : result;
                 }
-                if (name == "println") runtime("ch", buf + " 10");
-                if (name == "format") return buf;
-                return member ? "1" : runtime("write", fd + " " + buf);
-            }
-
-            string library_call(node_id n, const string& symbol, string name, const std::vector<string>& args, const string& operands) {
-                if (symbol.starts_with("std.memory.buffer.") && (name == "bytes" || name == "writable")) return args.at(0);
-                if (symbol.starts_with("std.memory.$operator_set$member$span")) return runtime("put", operands);
-                if (symbol.starts_with("std.memory.$operator_get$member$span")) return runtime("char", operands);
-                if (name == "write_all" && args.size() == 2) {
-                    const auto first = std::get<call_expression>(syntax(n)).arguments.front();
-                    if (context.declarations.spelling(bound(first).type) == "std.io.file.output_file")
-                        return runtime("write_all", op("load", args[0]) + " " + args[1]);
-                }
-                if (symbol.starts_with("std.collections.")) {
-                    if (symbol.contains("$$constructor")) return runtime("alloc", "24");
-                    if (symbol.contains("$operator_")) {
-                        const bool set = symbol.contains("$operator_set");
-                        auto pair = args.at(0) + " " + args.at(1);
-                        auto address = symbol.contains("$hash_map$") ? runtime("lookup", pair + (set ? " 1" : " 0")) : runtime("at", pair);
-                        if (!set) return runtime("unwrap", address);
-                        line("store " + address + " " + args.at(2));
-                        return args.at(2);
-                    }
-                    if (symbol.contains("$iterator$")) return runtime("iterator", operands);
-                    if (symbol.contains("$has_next$")) return runtime("has_next", operands);
-                    if (symbol.contains("$next$")) return runtime("next", operands);
-                    if (name == "get" || name == "contains") name = "map_" + name;
-                }
-                if (symbol == "std.system.stderr") return "2";
-                if (symbol == "std.system.stdout") return "1";
-                if (symbol == "std.io.string_buffer$$fields") return runtime("alloc", "24");
-                if (name == "println" || name == "print" || name == "format")
-                    return output(n, name, args, symbol.starts_with("std.io.string_buffer$"));
-                if (name == "string" || name == "path" || name == "success" || name == "to_string") return args.at(0);
-                if (name == "size") return op("load", args.at(0));
-                if (name == "is_file") return op("load", args.at(0) + " 8");
-                if (name == "empty") return op("eq", op("load", args.at(0)) + " 0");
-                if (name == "flush") return "1";
-                if (name == "starts_with" || name == "ends_with" || name == "contains")
-                    return runtime("find", operands + (name == "contains" ? " 2" : name == "ends_with" ? " 1" : " 0"));
-                if (name == "/") return runtime("join", operands);
-                if (name.starts_with("file.") || name == "arguments" || name == "exists" || name == "command" ||
-                    name == "uuid_v4" || name == "run" || name == "arg") return checked(runtime(name, operands), true);
-                return runtime(name, operands);
+                const auto& nodes = std::get<call_expression>(syntax(n)).arguments;
+                const auto layout = [&](std::size_t index) -> string_view {
+                    const auto type = bound(nodes.at(index)).converted_type();
+                    if (is_text(type)) return "text";
+                    for (const auto& builtin : builtin_types)
+                        if (type == builtin.type) return builtin.name;
+                    return hosted_abi::storage(context, type);
+                };
+                if (auto result = jvav::word::expand(*this, operation, args, layout)) return *result;
+                unsupported(n);
             }
 
             string call(node_id n, const call_expression& call) {
@@ -368,8 +366,15 @@ namespace mamba {
                 if (id && id->file_index < module.sources.size())
                     return checked(op("call", module.function(*id) + operands));
                 if (id && context.function_syntax(*id).resumable()) unsupported(n);
-                if (id || text_instruction(call.instruction))
-                    return library_call(n, id ? context[*id].name : "", string(call.name.text(source)), args, operands);
+                if (id || text_instruction(call.instruction)) {
+                    string_view adapter;
+                    if (id) adapter = hosted_abi::resolve(context, *id);
+                    else if (call.instruction == instruction_kind::text_construct) adapter = "identity";
+                    else if (call.instruction == instruction_kind::text_size) adapter = "load 0";
+                    else if (call.instruction == instruction_kind::text_slice) adapter = "forward slice";
+                    else if (call.instruction == instruction_kind::text_empty) adapter = "empty";
+                    return library_call(n, adapter, args, operands);
+                }
                 if (call.assemble_fields || call.uninitialized || context.declarations.is_variant(type)) {
                     auto& record = context.declarations.native_definition(type);
                     auto p = runtime("alloc", to_string((record.fields.size() + 1) * 8));
@@ -399,11 +404,9 @@ namespace mamba {
                 auto base = field_base(n);
                 if (context.declarations.is_data_enum(t)) return op("load", base + " 8");
                 if (is_optional(t)) return op("ne", base + " 0");
-                auto name = context.declarations.spelling(t);
-                if (name == "std.io.filesystem.path") return field.field_index == 2 ? runtime("stem", base) : base;
-                if (name == "std.io.filesystem.device.file_info") return op("load", base);
-                if (t == array_of(type_symbol::byte_type)) return op("load", base);
-                if (name == "std.io.io_result") return base;
+                const auto layout = hosted_abi::storage(context, t);
+                if (layout == "first_word" || t == array_of(type_symbol::byte_type)) return op("load", base);
+                if (layout == "identity") return base;
                 return op("load", base + " " + to_string(field.field_index * 8));
             }
 
@@ -565,11 +568,7 @@ namespace mamba {
                     type && (type->is_class || !type->variants.empty())) return true;
                 auto id = file.symbol_for(node_id{j});
                 if (!id || id->file_index < count) continue;
-                const auto& symbol = context[*id].name;
-                if (symbol.starts_with("std.memory.buffer.") || symbol.starts_with("std.collections.") || symbol.starts_with("std.io.filesystem.") ||
-                    symbol.starts_with("std.system.command_line.") || symbol.starts_with("std.system.process.") ||
-                    symbol.starts_with("std.io.print$") || symbol.starts_with("std.io.println$") || symbol.starts_with("std.io.format$") ||
-                    symbol.starts_with("std.io.string_buffer") || symbol.starts_with("std.utility.uuid.")) return true;
+                if (std::holds_alternative<function_symbol>(context[*id].value) && !hosted_abi::resolve(context, *id).empty()) return true;
             }
         }
         return false;

@@ -1,4 +1,6 @@
+#include <native_abi.h>
 #include "async.h"
+#include "exception_abi.h"
 
 #include <code_analysis/binding/exceptions.h>
 
@@ -70,13 +72,13 @@ namespace mamba::codegen {
                 return phi;
             };
             auto* wait = select(ir.getFalse(), ir.getTrue());
-            auto* status = select(error, ir.getInt32(0));
+            auto* status = select(error, empty_status(ir.getContext()));
             auto* data = value->getType()->isVoidTy() ? nullptr : select(value, llvm::Constant::getNullValue(value->getType()));
             // Retain and release already have a no-op path for null.
             handle.setIncomingValue(direct, llvm::Constant::getNullValue(handle.getType()));
             for (auto* call : calls) {
                 auto name = call->getCalledFunction()->getName();
-                if (name == "std.detail.native.retain" || name == "std.detail.native.release") continue;
+                if (name == native_abi::retain || name == native_abi::release) continue;
                 auto* head = call->getParent();
                 auto* end = llvm::SplitBlockAndInsertIfThen(wait, call, false);
                 auto* normal = end->getParent();
@@ -87,7 +89,7 @@ namespace mamba::codegen {
                 auto* result = llvm::IRBuilder<>(read).CreatePHI(read->getType(), 2);
                 read->replaceAllUsesWith(result);
                 read->moveBefore(*normal, end->getIterator());
-                result->addIncoming(name == "std.detail.native.payload" ? data : status, head);
+                result->addIncoming(name == native_abi::payload ? data : status, head);
                 result->addIncoming(read, normal);
             }
             task.eraseFromParent();
@@ -103,7 +105,7 @@ namespace mamba::codegen {
             llvm::SmallVector<llvm::LoadInst*> reads;
             llvm::SmallVector<llvm::CallInst*> results;
             llvm::SmallVector<llvm::CallInst*> predicates;
-            auto* i32 = llvm::Type::getInt32Ty(task.getContext());
+            auto* error_type = status_type(task.getContext());
             auto* join = !record && task.hasOneUse() ? llvm::dyn_cast<llvm::PHINode>(*task.user_begin()) : nullptr;
             if (join && (owns_value || join->getNumIncomingValues() != 2 || join->getIncomingBlock(0) == join->getIncomingBlock(1))) return;
             auto* handle = join ? static_cast<llvm::Value*>(join) : &task;
@@ -126,10 +128,10 @@ namespace mamba::codegen {
                 }
                 if (use->arg_size() != 1) return;
                 const auto name = use->getCalledFunction()->getName();
-                if (name == "std.detail.native.async_error" || name == "std.detail.native.payload") {
+                if (name == native_abi::async_error || name == native_abi::payload) {
                     if (join && (!use->hasOneUse() || *use->user_begin() != use->getNextNode())) return;
-                    const bool address = record && name == "std.detail.native.payload";
-                    auto* type = name == "std.detail.native.async_error" ? i32 : address ? use->getType() : result_type;
+                    const bool address = record && name == native_abi::payload;
+                    auto* type = name == native_abi::async_error ? error_type : address ? use->getType() : result_type;
                     for (auto* item : use->users()) {
                         auto* load = llvm::dyn_cast<llvm::LoadInst>(item);
                         if (!load || !load->isSimple() || load->getType() != type) return;
@@ -144,7 +146,7 @@ namespace mamba::codegen {
                         }
                         reads.push_back(load);
                     }
-                } else if (!use->use_empty() || (name != ".jvav.await" && name != "std.detail.native.retain" && name != "std.detail.native.release")) return;
+                } else if (!use->use_empty() || (name != ".jvav.await" && name != native_abi::retain && name != native_abi::release)) return;
                 if (name == ".jvav.await") {
                     if (join && awaited) return;
                     awaited = true;
@@ -160,7 +162,7 @@ namespace mamba::codegen {
             }
             for (auto* read : reads) {
                 auto* call = llvm::cast<llvm::CallInst>(read->getPointerOperand());
-                read->replaceAllUsesWith(call->getCalledFunction()->getName() == "std.detail.native.payload" ? value : error);
+                read->replaceAllUsesWith(call->getCalledFunction()->getName() == native_abi::payload ? value : error);
                 read->eraseFromParent();
             }
             for (auto* done : predicates) {
@@ -178,7 +180,7 @@ namespace mamba::codegen {
             // still acquires its own reference, including on repeated awaits.
             for (auto* call : calls) {
                 auto name = call->getCalledFunction()->getName();
-                if (owns_value && (name == "std.detail.native.retain" || name == "std.detail.native.release"))
+                if (owns_value && (name == native_abi::retain || name == native_abi::release))
                     call->setArgOperand(0, value);
                 else call->eraseFromParent();
             }
@@ -231,15 +233,15 @@ namespace mamba::codegen {
             const bool task_join = task.getCalledFunction()->hasFnAttribute("jvav.join_body");
             llvm::CallInst* direct = nullptr;
             fold_ready_observers(task, body.getReturnType(), bytes, alignment, [&](llvm::IRBuilder<>& ir) {
-                auto* i32 = ir.getInt32Ty();
+                auto* error_type = status_type(ir.getContext());
                 llvm::SmallVector<llvm::Value*> args(task.args());
-                llvm::Value* error = ir.getInt32(0);
+                llvm::Value* error = empty_status(ir.getContext());
                 llvm::AllocaInst* slot = nullptr;
                 if (fallible) {
                     // Creation succeeds even when the body throws. Propagate
                     // the exception at each observation, not at construction.
                     auto& entry = task.getFunction()->getEntryBlock();
-                    slot = llvm::IRBuilder<>(&*entry.getFirstInsertionPt()).CreateAlloca(i32, nullptr, "ready.error");
+                    slot = llvm::IRBuilder<>(&*entry.getFirstInsertionPt()).CreateAlloca(error_type, nullptr, "ready.error");
                     ir.CreateStore(error, args.back());
                     ir.CreateStore(error, slot);
                     args.back() = slot;
@@ -256,10 +258,10 @@ namespace mamba::codegen {
                 if (task.isNoInline()) direct->setIsNoInline();
                 llvm::Value* value = direct;
                 if (output) value = output;
-                if (slot) error = ir.CreateLoad(i32, slot);
+                if (slot) error = ir.CreateLoad(error_type, slot);
                 return std::pair{value, error};
             }, owns_value);
-            // A short wrapper may only read a completed task or a borrowed
+            // A short wrapper may only read a completed task or an existing
             // array. Expose those reads within the per-caller inline budget.
             if (!direct) return;
             const bool observes_ready = has_ready_input(*direct);
@@ -289,9 +291,9 @@ namespace mamba::codegen {
             auto& module = *task.getModule();
             auto* word = module.getDataLayout().getIntPtrType(task.getContext());
             fold_ready_observers(task, word, 0, 0, [&](llvm::IRBuilder<>& ir) {
-                auto release = module.getOrInsertFunction("std.detail.native.release", ir.getVoidTy(), ir.getPtrTy());
+                auto release = module.getOrInsertFunction(native_abi::release, ir.getVoidTy(), ir.getPtrTy());
                 for (auto& arg : task.args()) ir.CreateCall(release, {arg.get()});
-                return std::pair{llvm::ConstantInt::get(word, 0), ir.getInt32(0)};
+                return std::pair{llvm::ConstantInt::get(word, 0), empty_status(ir.getContext())};
             });
         }
 
@@ -303,17 +305,17 @@ namespace mamba::codegen {
             auto& module = *task.getModule();
             auto* unit = llvm::Type::getVoidTy(task.getContext());
             fold_ready_observers(task, unit, 0, 0, [&](llvm::IRBuilder<>& ir) {
-                auto error = module.getOrInsertFunction("std.detail.native.async_error", ir.getPtrTy(), ir.getPtrTy());
-                auto release = module.getOrInsertFunction("std.detail.native.release", unit, ir.getPtrTy());
-                llvm::Value* first = ir.getInt32(0);
+                auto error = module.getOrInsertFunction(native_abi::async_error, ir.getPtrTy(), ir.getPtrTy());
+                auto release = module.getOrInsertFunction(native_abi::release, unit, ir.getPtrTy());
+                llvm::Value* first = empty_status(ir.getContext());
                 llvm::Value* last = nullptr;
                 for (unsigned i = 0; i < count; ++i) {
                     auto* arg = task.getArgOperand(i);
-                    auto* status = ir.CreateLoad(ir.getInt32Ty(), ir.CreateCall(error, {arg}));
-                    first = ir.CreateSelect(ir.CreateIsNull(first), status, first);
+                    auto* status = ir.CreateLoad(status_type(ir.getContext()), ir.CreateCall(error, {arg}));
+                    first = ir.CreateSelect(ir.CreateIsNull(ir.CreateExtractValue(first, 0)), status, first);
                     last = ir.CreateCall(release, {arg});
                 }
-                if (task.arg_size() > count) ir.CreateStore(ir.getInt32(0), task.getArgOperand(count));
+                if (task.arg_size() > count) ir.CreateStore(empty_status(ir.getContext()), task.getArgOperand(count));
                 return std::pair{last, first};
             });
         }
@@ -362,13 +364,32 @@ namespace mamba::codegen {
             return nullptr;
         }
 
+        // A status is split and reassembled at propagation sites before
+        // scalar replacement. Count the actual operations in the factory
+        // without charging each forwarded status word as a separate call cost.
+        bool small_task_factory(const llvm::Function& fn) {
+            const auto size = fn.getInstructionCount();
+            if (size <= 96) return true;
+            if (size > 128) return false;
+            unsigned cost = size;
+            const auto* status = status_type(fn.getContext());
+            for (const auto& op : llvm::instructions(fn)) {
+                if (const auto* insert = llvm::dyn_cast<llvm::InsertValueInst>(&op)) {
+                    if (insert->getType() == status) --cost;
+                } else if (const auto* extract = llvm::dyn_cast<llvm::ExtractValueInst>(&op)) {
+                    if (extract->getAggregateOperand()->getType() == status) --cost;
+                }
+            }
+            return cost <= 96;
+        }
+
         // Look through one forwarding function and a small conditional
         // factory, only when the result flows straight to await.
         bool returns_ready(llvm::Function& body, llvm::CallInst* call, unsigned depth) {
             auto* fn = call ? call->getCalledFunction() : nullptr;
             if (!fn || fn == &body || fn->isDeclaration() || fn->isInterposable() || fn->getMetadata("jvav.ready") ||
                 call->isNoInline() || call->hasOperandBundles() || fn->hasFnAttribute(llvm::Attribute::OptimizeNone) ||
-                fn->hasFnAttribute("jvav.crypto_primitive") || fn->hasFnAttribute("jvav.constant_time") || fn->getInstructionCount() > 96 ||
+                fn->hasFnAttribute("jvav.crypto_primitive") || fn->hasFnAttribute("jvav.constant_time") || !small_task_factory(*fn) ||
                 !can_complete_inline(*fn)) return false;
             llvm::CallInst* first = nullptr;
             bool ready = false;
@@ -529,7 +550,7 @@ namespace mamba::codegen {
 
     llvm::Value* function_emitter::read_record_result(type_symbol type, llvm::Value* owner, llvm::Value* destination, value_transfer operation) {
         auto* ptr = builder.getPtrTy();
-        auto* payload = builder.CreateCall(module.getOrInsertFunction("std.detail.native.payload", ptr, ptr), {owner});
+        auto* payload = builder.CreateCall(module.getOrInsertFunction(native_abi::payload, ptr, ptr), {owner});
         auto* source = builder.CreateLoad(ptr, payload);
         auto* value_type = llvm_type(builder.getContext(), type, compilation);
         if (!compilation.declarations.indirect_result(type)) return builder.CreateLoad(value_type, source);
@@ -550,23 +571,35 @@ namespace mamba::codegen {
                 llvm::Value* status = ir.getInt32(0);
                 if (compilation.allocation_error)
                     status = ir.CreateSelect(ir.CreateIsNull(task), ir.getInt32(exception_code(compilation, { *compilation.allocation_error, 0 })), status);
-                ir.CreateStore(status, entry.getArg(count));
+                ir.CreateStore(make_status(ir, status), entry.getArg(count));
             }
         };
-        const auto method = signature.coroutine_method;
-        if (method == "wait_all" || method == "when_any") {
+        const auto& frame = signature.frame;
+        const auto name = native_abi::prefix + std::string(frame.entry);
+        if (frame.starts_task()) {
+            llvm::SmallVector<llvm::Value*> arguments;
+            llvm::SmallVector<llvm::Type*> types;
+            for (unsigned i = 0; i < signature.parameters.size(); ++i) {
+                arguments.push_back(entry.getArg(i));
+                types.push_back(entry.getArg(i)->getType());
+            }
+            auto* task = ir.CreateCall(module.getOrInsertFunction(name, llvm::FunctionType::get(ptr, types, false)), arguments);
+            publish_task(task, arguments.size());
+            ir.CreateRet(task);
+            return;
+        }
+        if (frame.takes_pack()) {
             auto* word = ir.getIntPtrTy(module.getDataLayout());
             const auto count = signature.parameters.size();
             auto* length = llvm::ConstantInt::get(word, count);
             auto* tasks = ir.CreateAlloca(ptr, length);
             for (std::size_t i = 0; i < count; ++i)
                 ir.CreateStore(entry.getArg(i), ir.CreateConstGEP1_64(ptr, tasks, i));
-            if (method == "when_any" && count && signature.is_noexcept() && !compilation.allocation_error)
+            if (frame.races() && count && signature.is_noexcept() && !compilation.allocation_error)
                 entry.addFnAttr("jvav.when_any");
-            if (method == "wait_all" && count && !compilation.allocation_error)
+            if (frame.joins_all() && count && !compilation.allocation_error)
                 entry.addFnAttr("jvav.wait_all", signature.is_noexcept() ? "plain" : "fallible");
-            const auto operation = method == "when_any" ? "std.detail.native.async_any" : "std.detail.native.async_join";
-            auto* task = ir.CreateCall(module.getOrInsertFunction(operation, ptr, ptr, word), {tasks, length});
+            auto* task = ir.CreateCall(module.getOrInsertFunction(name, ptr, ptr, word), {tasks, length});
             publish_task(task, count);
             ir.CreateRet(task);
             return;
@@ -575,34 +608,29 @@ namespace mamba::codegen {
         const auto& self = std::get<parameter_symbol>(compilation[signature.parameters.front()].value);
         if (self.by_address()) owner = ir.CreateLoad(ptr, owner);
         const bool async = compilation.declarations.awaited_type(self.type) != type_symbol::error;
-        const bool iterator = method == "iterator" || method == "async_iterator";
-        const bool take_async = method == "next" && compilation.declarations.handle_argument(self.type, "std.concurrency.async.async_generator_iterator<") != type_symbol::error;
-        const auto name = (async ? "std.detail.native.async_" : "std.detail.native.coroutine_") + std::string(iterator ? "iterator" : take_async ? "take_async" : method);
-        const bool reads_value = method == "result" || method == "next";
-        const bool may_resume = method == "next" || method == "resume" || method == "has_next";
         const bool borrowed = self.by_address() || self.borrowed_handle();
-        const bool record = reads_value && is_struct_type(signature.return_type);
+        const bool record = frame.reads_value() && async_record_result(signature.return_type);
         const bool indirect = entry.hasFnAttribute("jvav.indirect_result");
-        if (!async && !take_async && !record && !self.by_address() && borrowed && entry.arg_size() == 1)
-            entry.addFnAttr("jvav.cursor", method);
+        if (!async && !frame.takes_ready() && !record && !self.by_address() && borrowed && entry.arg_size() == 1)
+            entry.addFnAttr("jvav.cursor", frame.operation);
         // A callback, copy constructor or destructor can replace the caller's last handle.
-        const bool pin = borrowed && (may_resume || method == "close" || (record && indirect));
-        if (pin) ir.CreateCall(module.getOrInsertFunction("std.detail.native.retain", ir.getVoidTy(), ptr), {owner});
-        const bool predicate = method == "has_next" || method == "running" || method == "suspended" || method == "done";
+        const bool pin = borrowed && (frame.calls_user_code() || (record && indirect));
+        if (pin) ir.CreateCall(module.getOrInsertFunction(native_abi::retain, ir.getVoidTy(), ptr), {owner});
+        const bool predicate = frame.predicate();
         llvm::Type* type = ir.getVoidTy();
-        if (iterator || method == "has_next_async") type = ptr;
+        if (frame.creates_handle()) type = ptr;
         else if (predicate) type = i32;
         llvm::SmallVector<llvm::Value*> arguments{owner};
         llvm::SmallVector<llvm::Type*> types{ptr};
-        if (may_resume || method == "result") {
+        if (frame.checks_status()) {
             if (!signature.is_noexcept()) exception_output = entry.getArg(indirect ? 2 : 1);
-            arguments.push_back(exception_output ? exception_output : ir.CreateAlloca(i32));
+            arguments.push_back(exception_output ? exception_output : ir.CreateAlloca(status_type(ir.getContext())));
             types.push_back(ptr);
         }
         auto* call = ir.CreateCall(module.getOrInsertFunction(name, llvm::FunctionType::get(type, types, false)), arguments);
         llvm::Value* result = nullptr;
         if (predicate) result = ir.CreateIsNotNull(call);
-        else if (iterator || method == "has_next_async") {
+        else if (frame.creates_handle()) {
             publish_task(call, 1);
             result = call;
         }
@@ -617,12 +645,12 @@ namespace mamba::codegen {
                 else ir.CreateRet(llvm::Constant::getNullValue(entry.getReturnType()));
                 ir.SetInsertPoint(ready);
             }
-            const auto operation = method == "next" ? value_transfer::move : value_transfer::copy;
+            const auto operation = frame.moves_value() ? value_transfer::move : value_transfer::copy;
             if (indirect) {
                 // Run the same cleanup on success and on a throwing copy.
                 hold_operand(owner);
                 if (!async) {
-                    ir.CreateCall(module.getOrInsertFunction("std.detail.native.coroutine_begin_transfer", ir.getVoidTy(), ptr), {owner});
+                    ir.CreateCall(module.getOrInsertFunction(native_abi::coroutine_begin_transfer, ir.getVoidTy(), ptr), {owner});
                     pending_references.back().manual_transfer = true;
                 }
                 read_record_result(signature.return_type, owner, entry.getArg(1), operation);
@@ -631,13 +659,13 @@ namespace mamba::codegen {
                 return;
             }
             result = read_record_result(signature.return_type, owner, nullptr, operation);
-        } else if (reads_value && !entry.getReturnType()->isVoidTy()) {
-            auto* slot = ir.CreateCall(module.getOrInsertFunction("std.detail.native.payload", ptr, ptr), {owner});
+        } else if (frame.reads_value() && !entry.getReturnType()->isVoidTy()) {
+            auto* slot = ir.CreateCall(module.getOrInsertFunction(native_abi::payload, ptr, ptr), {owner});
             result = ir.CreateLoad(entry.getReturnType(), slot);
-            if (method == "next") ir.CreateStore(ir.getInt64(0), slot);
-            else if (owns_handle(signature.return_type)) ir.CreateCall(module.getOrInsertFunction("std.detail.native.retain", ir.getVoidTy(), ptr), {result});
+            if (frame.moves_value()) ir.CreateStore(ir.getInt64(0), slot);
+            else if (owns_handle(signature.return_type)) ir.CreateCall(module.getOrInsertFunction(native_abi::retain, ir.getVoidTy(), ptr), {result});
         }
-        if (!borrowed || pin) ir.CreateCall(module.getOrInsertFunction("std.detail.native.release", ir.getVoidTy(), ptr), {owner});
+        if (!borrowed || pin) ir.CreateCall(module.getOrInsertFunction(native_abi::release, ir.getVoidTy(), ptr), {owner});
         if (result) ir.CreateRet(result);
         else ir.CreateRetVoid();
     }
@@ -660,7 +688,7 @@ namespace mamba::codegen {
         auto* word = start.getIntPtrTy(module.getDataLayout());
         auto* i32 = start.getInt32Ty();
         auto* unit = start.getVoidTy();
-        if (!signature.is_noexcept()) start.CreateStore(start.getInt32(0), entry.getArg(parameters.size()));
+        if (!signature.is_noexcept()) start.CreateStore(empty_status(start.getContext()), entry.getArg(parameters.size()));
         // No frame owns the captured arguments until both allocations succeed.
         auto check_storage = [&](llvm::Value* storage) {
             if (!compilation.allocation_error) return storage;
@@ -671,31 +699,18 @@ namespace mamba::codegen {
             for (std::size_t i = parameters.size(); i-- > 0;) {
                 const auto& parameter = std::get<parameter_symbol>(compilation[parameters[i]].value);
                 if (owns_handle(parameter.type) && !parameter.borrowed_handle() && !parameter.by_address())
-                    start.CreateCall(module.getOrInsertFunction("std.detail.native.release", unit, ptr), {entry.getArg(i)});
+                    start.CreateCall(module.getOrInsertFunction(native_abi::release, unit, ptr), {entry.getArg(i)});
             }
-            start.CreateStore(start.getInt32(exception_code(compilation, { *compilation.allocation_error, 0 })), entry.getArg(parameters.size()));
+            start.CreateStore(make_status(start, start.getInt32(exception_code(compilation, { *compilation.allocation_error, 0 }))), entry.getArg(parameters.size()));
             start.CreateRet(llvm::ConstantPointerNull::get(ptr));
             start.SetInsertPoint(ready);
             return storage;
         };
-        if (entry.getName().starts_with("std.concurrency.async.sleep_nanoseconds$private") && compilation.module(id.file_index) == "$std") {
-            start.CreateRet(check_storage(start.CreateCall(module.getOrInsertFunction("std.detail.native.async_sleep", ptr, start.getInt64Ty()), {entry.getArg(0)})));
-            return;
-        }
-        if (compilation.module(id.file_index) == "$std" && entry.getName().starts_with("std.concurrency.async.new_signal$private")) {
-            start.CreateRet(check_storage(start.CreateCall(module.getOrInsertFunction("std.detail.native.async_new_signal", ptr))));
-            return;
-        }
-        if (compilation.module(id.file_index) == "$std" && entry.getName() == "std.concurrency.async.yield_now") {
-            start.CreateRet(check_storage(start.CreateCall(module.getOrInsertFunction("std.detail.native.async_yield_now", ptr))));
-            return;
-        }
-
         // Keep the public return type a shared handle. Lower the body with
         // the original result type so returns and exception cleanup retain
         // exactly the same ownership rules as their synchronous equivalents.
         const auto value_type = generator ? element : result;
-        const bool record = is_struct_type(value_type);
+        const bool record = async_record_result(value_type);
         auto* storage_type = record ? unit : llvm_type(context, result, compilation);
         auto* payload_type = llvm_type(context, value_type, compilation);
         if (!record && !payload_type->isVoidTy() && module.getDataLayout().getTypeAllocSize(payload_type) > sizeof(std::uint64_t))
@@ -740,13 +755,13 @@ namespace mamba::codegen {
             if (record) {
                 auto* bytes = llvm::ConstantInt::get(word, record_bytes);
                 auto* alignment = llvm::ConstantInt::get(word, record_alignment);
-                if (manual) return start.CreateCall(module.getOrInsertFunction("std.detail.native.coroutine_create_record", ptr, word, word, ptr, ptr), {bytes, alignment, destroy, copy});
-                const auto* name = immediate ? "std.detail.native.async_create_ready_record" : "std.detail.native.async_create_record";
+                if (manual) return start.CreateCall(module.getOrInsertFunction(native_abi::coroutine_create_record, ptr, word, word, ptr, ptr), {bytes, alignment, destroy, copy});
+                const auto* name = immediate ? native_abi::async_create_ready_record : native_abi::async_create_record;
                 return start.CreateCall(module.getOrInsertFunction(name, ptr, word, word, ptr), {bytes, alignment, destroy});
             }
             auto* owned = start.getInt32(owns_handle(value_type));
-            if (manual) return start.CreateCall(module.getOrInsertFunction("std.detail.native.coroutine_create", ptr, i32, ptr), {owned, copy});
-            const auto* name = immediate ? "std.detail.native.async_create_ready" : "std.detail.native.async_create";
+            if (manual) return start.CreateCall(module.getOrInsertFunction(native_abi::coroutine_create, ptr, i32, ptr), {owned, copy});
+            const auto* name = immediate ? native_abi::async_create_ready : native_abi::async_create;
             return start.CreateCall(module.getOrInsertFunction(name, ptr, i32), {owned});
         };
 
@@ -780,11 +795,11 @@ namespace mamba::codegen {
             resume->eraseFromParent();
             code->setName(entry.getName() + ".immediate");
             auto* task = check_storage(create_task(nullptr));
-            auto payload = module.getOrInsertFunction("std.detail.native.payload", ptr, ptr);
+            auto payload = module.getOrInsertFunction(native_abi::payload, ptr, ptr);
             llvm::SmallVector<llvm::Value*> args;
             for (std::size_t i = 0; i < parameters.size(); ++i) args.push_back(entry.getArg(i));
             if (record) args.push_back(start.CreateLoad(ptr, start.CreateCall(payload, {task})));
-            if (!signature.is_noexcept()) args.push_back(start.CreateCall(module.getOrInsertFunction("std.detail.native.async_error", ptr, ptr), {task}));
+            if (!signature.is_noexcept()) args.push_back(start.CreateCall(module.getOrInsertFunction(native_abi::async_error, ptr, ptr), {task}));
             auto* value = start.CreateCall(code, args);
             if (!storage_type->isVoidTy()) start.CreateStore(value, start.CreateCall(payload, {task}));
             start.CreateRet(task);
@@ -797,18 +812,18 @@ namespace mamba::codegen {
 
         auto* frame = resume->getArg(0);
         llvm::IRBuilder<> dispatch(llvm::BasicBlock::Create(context, "dispatch", resume));
-        auto storage = module.getOrInsertFunction("std.detail.native.async_storage", ptr, ptr);
+        auto storage = module.getOrInsertFunction(native_abi::async_storage, ptr, ptr);
         auto* base = dispatch.CreateCall(storage, {frame});
-        auto* output = dispatch.CreateCall(module.getOrInsertFunction("std.detail.native.async_output", ptr, ptr), {frame});
+        auto* output = dispatch.CreateCall(module.getOrInsertFunction(native_abi::async_output, ptr, ptr), {frame});
         llvm::SmallVector<std::uint64_t> inputs;
         for (auto& arg : code->args()) {
             if (record && arg.getArgNo() == parameters.size()) {
-                auto* payload = dispatch.CreateCall(module.getOrInsertFunction("std.detail.native.payload", ptr, ptr), {output});
+                auto* payload = dispatch.CreateCall(module.getOrInsertFunction(native_abi::payload, ptr, ptr), {output});
                 arg.replaceAllUsesWith(dispatch.CreateLoad(ptr, payload));
                 continue;
             }
             if (arg.getArgNo() >= parameters.size()) {
-                arg.replaceAllUsesWith(dispatch.CreateCall(module.getOrInsertFunction(manual ? "std.detail.native.coroutine_error" : "std.detail.native.async_error", ptr, ptr), {output}));
+                arg.replaceAllUsesWith(dispatch.CreateCall(module.getOrInsertFunction(manual ? native_abi::coroutine_error : native_abi::async_error, ptr, ptr), {output}));
                 continue;
             }
             const auto offset = layout.reserve(arg.getType(), layout.layout.getABITypeAlign(arg.getType()));
@@ -838,9 +853,9 @@ namespace mamba::codegen {
         auto* invalid = llvm::BasicBlock::Create(context, "invalid", resume);
         llvm::IRBuilder<>(invalid).CreateUnreachable();
         llvm::Value* closing = nullptr;
-        if (manual) closing = dispatch.CreateIsNotNull(dispatch.CreateCall(module.getOrInsertFunction("std.detail.native.coroutine_closing", i32, ptr), {output}));
+        if (manual) closing = dispatch.CreateIsNotNull(dispatch.CreateCall(module.getOrInsertFunction(native_abi::coroutine_closing, i32, ptr), {output}));
         auto* states = dispatch.CreateSwitch(dispatch.CreateLoad(i32, base), invalid, suspensions.size() + 1);
-        auto finish = module.getOrInsertFunction(manual ? "std.detail.native.coroutine_finish" : "std.detail.native.async_finish", unit, ptr);
+        auto finish = module.getOrInsertFunction(manual ? native_abi::coroutine_finish : native_abi::async_finish, unit, ptr);
         if (manual) {
             // Before the first resume the parameter slots have not been
             // initialized. Only the captured arguments need to be dropped.
@@ -852,7 +867,7 @@ namespace mamba::codegen {
             for (std::size_t i = inputs.size(); i-- > 0;) {
                 if (!owns_handle(std::get<parameter_symbol>(compilation[parameters[i]].value).type)) continue;
                 auto* slot = drop.CreateConstGEP1_64(drop.getInt8Ty(), base, inputs[i]);
-                drop.CreateCall(module.getOrInsertFunction("std.detail.native.release", unit, ptr), {drop.CreateLoad(ptr, slot)});
+                drop.CreateCall(module.getOrInsertFunction(native_abi::release, unit, ptr), {drop.CreateLoad(ptr, slot)});
             }
             drop.CreateCall(finish, {frame});
             drop.CreateRetVoid();
@@ -867,7 +882,7 @@ namespace mamba::codegen {
             ir.CreateStore(index, base);
             if (marker->getCalledFunction()->getName().starts_with(".jvav.yield")) {
                 if (generator && !record) {
-                    auto* slot = ir.CreateCall(module.getOrInsertFunction("std.detail.native.payload", ptr, ptr), {output});
+                    auto* slot = ir.CreateCall(module.getOrInsertFunction(native_abi::payload, ptr, ptr), {output});
                     ir.CreateStore(marker->getArgOperand(0), slot);
                 }
                 // The emitter built cleanup in the exact lexical scope of
@@ -875,7 +890,7 @@ namespace mamba::codegen {
                 auto* route = llvm::BasicBlock::Create(context, "continue", resume);
                 states->addCase(index, route);
                 llvm::IRBuilder<>(route).CreateCondBr(closing, next, branch->getSuccessor(1));
-                if (asynchronous) ir.CreateCall(module.getOrInsertFunction("std.detail.native.coroutine_publish", unit, ptr), {frame});
+                if (asynchronous) ir.CreateCall(module.getOrInsertFunction(native_abi::coroutine_publish, unit, ptr), {frame});
                 ir.CreateBr(paused);
                 auto* placeholder = marker->getCalledFunction();
                 branch->eraseFromParent();
@@ -884,7 +899,7 @@ namespace mamba::codegen {
                 continue;
             }
             states->addCase(index, next);
-            auto* wait = ir.CreateCall(module.getOrInsertFunction("std.detail.native.async_wait", i32, ptr, ptr), {frame, marker->getArgOperand(0)});
+            auto* wait = ir.CreateCall(module.getOrInsertFunction(native_abi::async_wait, i32, ptr, ptr), {frame, marker->getArgOperand(0)});
             ir.CreateCondBr(ir.CreateIsNull(wait), next, paused);
             branch->eraseFromParent();
             marker->eraseFromParent();
@@ -892,7 +907,7 @@ namespace mamba::codegen {
         for (auto* exit : exits) {
             llvm::IRBuilder<> ir(exit);
             if (auto* value = exit->getReturnValue()) {
-                auto* slot = ir.CreateCall(module.getOrInsertFunction("std.detail.native.payload", ptr, ptr), {output});
+                auto* slot = ir.CreateCall(module.getOrInsertFunction(native_abi::payload, ptr, ptr), {output});
                 ir.CreateStore(value, slot);
             }
             ir.CreateCall(finish, {frame});
@@ -912,10 +927,10 @@ namespace mamba::codegen {
                 auto* address = clone.CreateConstGEP1_64(clone.getInt8Ty(), source, inputs[i]);
                 auto* value = clone.CreateLoad(entry.getArg(i)->getType(), address);
                 if (owns_handle(std::get<parameter_symbol>(compilation[parameters[i]].value).type))
-                    clone.CreateCall(module.getOrInsertFunction("std.detail.native.retain", unit, ptr), {value});
+                    clone.CreateCall(module.getOrInsertFunction(native_abi::retain, unit, ptr), {value});
                 args.push_back(value);
             }
-            if (!signature.is_noexcept()) args.push_back(clone.CreateAlloca(i32));
+            if (!signature.is_noexcept()) args.push_back(clone.CreateAlloca(status_type(clone.getContext())));
             clone.CreateRet(clone.CreateCall(&entry, args));
             copy = factory;
         }
@@ -928,7 +943,7 @@ namespace mamba::codegen {
             entry.setMetadata("jvav.scalar_frame", llvm::MDNode::get(context, frame_info));
         }
         auto* task = check_storage(create_task(copy));
-        auto allocate = module.getOrInsertFunction(manual ? "std.detail.native.coroutine_start" : "std.detail.native.async_start", ptr, ptr, ptr, word, word);
+        auto allocate = module.getOrInsertFunction(manual ? native_abi::coroutine_start : native_abi::async_start, ptr, ptr, ptr, word, word);
         auto* allocation = start.CreateCall(allocate, {task, resume, llvm::ConstantInt::get(word, layout.bytes), llvm::ConstantInt::get(word, layout.alignment.value())});
         check_storage(allocation);
         auto* data = start.CreateCall(storage, {allocation});
@@ -954,7 +969,7 @@ namespace mamba::codegen {
                 code->setSubprogram(resume->getSubprogram());
             }
             function_emitter emitter(*code, compilation, body, globals, assembly, debug);
-            if (generator && is_struct_type(value_type)) emitter.yield_slot = code->getArg(parameters.size());
+            if (generator && async_record_result(value_type)) emitter.yield_slot = code->getArg(parameters.size());
             emitter.emit(graph, parameters);
             if (is_struct_type(value_type) && compilation.declarations.needs_drop(value_type)) return emitter.element_operation(value_type, false);
             return nullptr;
@@ -988,7 +1003,7 @@ namespace mamba::codegen {
                         auto* target = call ? call->getCalledFunction() : nullptr;
                         if (!target || target->isDeclaration()) continue;
                         if (pending_body(target)) work.emplace_back(target, false);
-                        else if (target->getReturnType()->isPointerTy() && target->getInstructionCount() <= 96) {
+                        else if (target->getReturnType()->isPointerTy() && small_task_factory(*target)) {
                             // An ordinary factory may just forward to a collector.
                             for (auto& block : *target) {
                                 auto* ret = llvm::dyn_cast<llvm::ReturnInst>(block.getTerminator());

@@ -1,3 +1,5 @@
+#include <native_abi.h>
+#include <code_analysis/binding/operations.h>
 #include <code_generation/managed/module.h>
 #include <code_generation/managed/instructions.h>
 #include <code_generation/source_error.h>
@@ -26,6 +28,7 @@ namespace mamba::managed {
         using enum token_kind;
 
         constexpr auto address_type = integer_type(32, true);
+        constexpr unsigned byte_payload_offset = 8; // Two 32-bit words precede the linear-memory payload.
 
         // A suspended wide integer occupies one slot holding its Wasm address.
         type_symbol frame_word(type_symbol type) {
@@ -103,8 +106,15 @@ namespace mamba::managed {
         // Runtime callback sites are bound after all reachable producers have
         // been lowered. A frame can only resume a body of its own signature.
         struct frame_callbacks {
+            type_symbol resume_type = error, copy_type = error;
             std::optional<std::size_t> resume, copy;
             std::vector<std::size_t> continuations, factories;
+
+            std::optional<std::size_t> dispatcher(type_symbol type) const {
+                if (type == resume_type) return resume;
+                if (type == copy_type) return copy;
+                return {};
+            }
         };
 
         struct file_layout {
@@ -624,6 +634,32 @@ namespace mamba::managed {
             }
 
             void binary_operator(const bound_operator& operation) {
+                const auto type = operation.operand_type;
+                if (is_optional(type)) {
+                    const auto right = local(type), left = local(type);
+                    emit(opcode::store, type, right);
+                    emit(opcode::store, type, left);
+                    const auto empty = body.labels++, done = body.labels++;
+                    for (const auto slot : {left, right}) {
+                        emit(opcode::load, type, slot);
+                        emit(opcode::array_length);
+                        emit(opcode::if_false, integer, empty);
+                    }
+                    for (const auto slot : {left, right}) {
+                        emit(opcode::load, type, slot);
+                        unwrap_value(type, unwrap_mode::known_present);
+                    }
+                    binary_operator({operation.operation, context.declarations.representation(element_type(type)), boolean});
+                    emit(opcode::jump, void_type, done);
+                    emit(opcode::label, void_type, empty);
+                    for (const auto slot : {left, right}) {
+                        emit(opcode::load, type, slot);
+                        emit(opcode::array_length);
+                    }
+                    emit(binary_operation(operation.operation), integer);
+                    emit(opcode::label, void_type, done);
+                    return;
+                }
                 if (is_pointer(operation.operand_type) && (operation.operation == plus || operation.operation == minus)) {
                     const auto bytes = size_of(pointee(operation.operand_type));
                     if (operation.result_type == isize_type) {
@@ -973,7 +1009,7 @@ namespace mamba::managed {
                     const auto* binary = std::get_if<binary_expression>(&file.syntax.tree[node].value);
                     if (!binary) break;
                     const auto& operation = file.expression_for(node)->operation;
-                    if (operation && is_optional(operation->operand_type) && binary->operation != coalesce) break;
+                    if (operation && operation->presence_test) break;
                     parents.push_back(node);
                     node = binary->left;
                 }
@@ -998,7 +1034,7 @@ namespace mamba::managed {
                     }
                     // The native ABI passes trivial structures in registers and
                     // needs no transfer annotation. Wasm must copy their slots
-                    // at value boundaries too, while leaving borrows intact.
+                    // at value boundaries too, while preserving references.
                     if (target == managed_target::wasm && (is_fixed_array(current.type) || (is_struct_type(current.type) &&
                         !context.declarations.native_definition(current.type).closure_environment)) &&
                         (current.transfer == value_transfer::copy || (by_value && parents.empty() && current.transfer == value_transfer::none &&
@@ -1093,23 +1129,49 @@ namespace mamba::managed {
                 }
             }
 
-            void exception_text_value(exception_property property, std::size_t depth) {
+            void select_text(std::size_t depth, auto cases) {
                 body.max_stack = std::max(body.max_stack, 2 * (depth + 3));
-                const auto status = local(integer);
+                const auto selector = local(integer);
                 const auto done = body.labels++;
-                emit(opcode::store, integer, status);
-                for_each_exception(context, [&](exception_value value) {
+                emit(opcode::store, integer, selector);
+                cases([&](std::int32_t code, std::string_view text) {
                     const auto next = body.labels++;
-                    emit(opcode::load, integer, status);
-                    scalar(integer, exception_code(context, value));
+                    emit(opcode::load, integer, selector);
+                    scalar(integer, code);
                     emit(opcode::equal, integer);
                     emit(opcode::if_false, boolean, next);
-                    scalar(string, std::make_shared<const std::string>(exception_text(context, value, property)));
+                    scalar(string, std::make_shared<const std::string>(text));
                     emit(opcode::jump, void_type, done);
                     emit(opcode::label, void_type, next);
                 });
                 scalar(string, std::make_shared<const std::string>());
                 emit(opcode::label, void_type, done);
+            }
+
+            void enum_name_value(type_symbol type, std::size_t depth) {
+                const auto& types = context.declarations;
+                if (types.is_variant(type)) {
+                    emit(opcode::discard, storage_type(context, type, target));
+                    return scalar(string, std::make_shared<const std::string>(types.enumerator_name(type, 0)));
+                }
+                if (types.is_data_enum(type)) read_memory(integer);
+                select_text(depth, [&](auto entry) {
+                    const auto count = types.enumerator_count(type);
+                    for (std::size_t i = 0; i < count; ++i)
+                        entry(static_cast<std::int32_t>(i), types.enumerator_name(type, i));
+                });
+            }
+
+            void exception_text_value(exception_property property, std::size_t depth) {
+                if (property == exception_property::code) {
+                    emit(opcode::discard, integer);
+                    return scalar(usize_type, sized_integer{ usize_type, "0" });
+                }
+                select_text(depth, [&](auto entry) {
+                    for_each_exception(context, [&](exception_value value) {
+                        entry(exception_code(context, value), exception_text(context, value, property));
+                    });
+                });
             }
 
             void thread_fence(node_id argument, std::size_t depth) {
@@ -1233,7 +1295,7 @@ namespace mamba::managed {
                 if (bytes > INT32_MAX) throw std::invalid_argument(file.syntax.language(msg::wasm_storage));
                 emit(opcode::small_integer, integer, bytes);
                 emit(opcode::allocate_bytes);
-                offset(8);
+                offset(byte_payload_offset);
             }
 
             std::size_t cell_size(type_symbol type) const {
@@ -1379,40 +1441,15 @@ namespace mamba::managed {
                 emit(opcode::store, input, source);
                 const auto pointer = context.declarations.span_pointer(type);
                 const auto count = local(usize_type);
-                if (call.instruction == instruction_kind::span_subspan) {
-                    const auto start = local(usize_type);
-                    for (std::size_t step = 1; step < 3; ++step) {
-                        const auto i = call.parameter_at(step);
-                        expression(call.arguments[i], depth);
-                        emit(opcode::store, usize_type, i == 1 ? start : count);
-                    }
+                emit(opcode::load, input, source);
+                if (is_fixed_array(input)) emit(opcode::small_integer, usize_type, fixed_length(input));
+                else {
+                    offset(byte_payload_offset);
                     emit(opcode::load, input, source);
-                    offset(field_offset(input, 1));
-                    read_memory(usize_type);
-                    emit(opcode::duplicate, usize_type);
-                    emit(opcode::load, usize_type, start);
-                    emit(opcode::greater_equal, usize_type);
-                    require_true();
-                    emit(opcode::load, usize_type, start);
-                    emit(opcode::subtract, usize_type);
-                    emit(opcode::load, usize_type, count);
-                    emit(opcode::greater_equal, usize_type);
-                    require_true();
-                    emit(opcode::load, input, source);
-                    read_memory(pointer);
-                    emit(opcode::load, usize_type, start);
-                    index_offset(pointee(pointer), usize_type);
-                } else {
-                    emit(opcode::load, input, source);
-                    if (is_fixed_array(input)) emit(opcode::small_integer, usize_type, fixed_length(input));
-                    else {
-                        offset(8);
-                        emit(opcode::load, input, source);
-                        emit(opcode::array_length);
-                        if (integer_width(usize_type) > 32) emit(opcode::widen, address_type);
-                    }
-                    emit(opcode::store, usize_type, count);
+                    emit(opcode::array_length);
+                    if (integer_width(usize_type) > 32) emit(opcode::widen, address_type);
                 }
+                emit(opcode::store, usize_type, count);
                 const auto data = local(address_type);
                 emit(opcode::store, address_type, data);
                 allocate_storage(size_of(type));
@@ -1600,7 +1637,7 @@ namespace mamba::managed {
                 else if (integer_width(type) <= 32) emit(opcode::narrow);
             }
 
-            // Borrowed blocks run synchronously. Specialize the ordinary
+            // Inline blocks run synchronously. Specialize the ordinary
             // library body at this call site. The block reads the caller's
             // original cells, so a write is visible on the next iteration.
             void iteration_call(node_id node, const call_expression& call, symbol_id id, std::size_t depth) {
@@ -1684,7 +1721,7 @@ namespace mamba::managed {
                 for (std::size_t i = 0; i < saved.size(); ++i) emit(opcode::load, operands[i], saved[i]);
                 if (!task) return;
                 emit(opcode::load, address_type, *task);
-                emit(opcode::call, address_type, functions.at("std.detail.native.async_error"));
+                emit(opcode::call, address_type, functions.at(native_abi::async_error));
                 emit(opcode::load_memory, integer, 4);
                 const auto success = body.labels++;
                 emit(opcode::duplicate, integer);
@@ -1757,14 +1794,10 @@ namespace mamba::managed {
                     emit(opcode::label, void_type, next);
                 }
                 // Native runtime resume/copy pointers also name compiler-generated bodies.
-                if (context.module(file.source.scope.file_index) == "$std" && file.source.scope.name == "std.detail.native" &&
-                    signature.parameters.size() == 1 && is_pointer(signature.parameters.front()) &&
-                    pointee(signature.parameters.front()) == context.declarations.types.at("std.detail.native.async_frame") &&
-                    (signature.result == void_type || is_pointer(signature.result))) {
-                    const auto dispatcher = signature.result == void_type ? callbacks.resume : callbacks.copy;
+                if (const auto dispatcher = callbacks.dispatcher(target.type)) {
                     emit(opcode::load, address_type, callee);
                     emit(opcode::load, address_type, args.front());
-                    emit(opcode::call, signature.result, dispatcher.value());
+                    emit(opcode::call, signature.result, *dispatcher);
                 } else emit(opcode::trap);
                 emit(opcode::label, void_type, done);
             }
@@ -1825,7 +1858,7 @@ namespace mamba::managed {
                 }
                 if (std::holds_alternative<null_expression>(syntax) && is_optional(bound.type)) {
                     empty_value(bound.type);
-                } else if (const auto* comparison = std::get_if<binary_expression>(&syntax); comparison && bound.operation && is_optional(bound.operation->operand_type)) {
+                } else if (const auto* comparison = std::get_if<binary_expression>(&syntax); comparison && bound.operation && bound.operation->presence_test) {
                     const auto operand = file.expression_for(comparison->left)->type == null_pointer ? comparison->right : comparison->left;
                     expression(operand, depth);
                     emit(opcode::array_length);
@@ -1863,8 +1896,14 @@ namespace mamba::managed {
                 } else if (const auto* call = std::get_if<call_expression>(&syntax)) {
                     if (target == managed_target::wasm && call->instruction == instruction_kind::fastfail) return emit(opcode::trap);
                     if (target == managed_target::wasm) {
+                        if (call->instruction == instruction_kind::object_address) {
+                            // Ordinary class references already hold the instance address.
+                            const auto object = call->arguments.front();
+                            if (context.declarations.native_definition(file.expression_for(object)->type).closure_environment) unsupported(node);
+                            return expression(object, depth);
+                        }
                         if (call->instruction == instruction_kind::assume || call->instruction == instruction_kind::assume_bounds) return;
-                        if (call->instruction == instruction_kind::span_array || call->instruction == instruction_kind::span_subspan ||
+                        if (call->instruction == instruction_kind::span_array ||
                             call->instruction == instruction_kind::text_as_bytes) return make_span(*call, bound.type, depth);
                     }
                     if (target == managed_target::wasm && call->instruction == instruction_kind::text_construct && call->arguments.size() == 2 &&
@@ -2027,22 +2066,24 @@ namespace mamba::managed {
                             destroy(pointee(file.expression_for(call->arguments.at(1))->converted_type()));
                             return emit(opcode::discard);
                         }
-                        if (context.function_syntax(id).external() && context.module(id.file_index) == "$std" && context.external_name(id) == "jvav_instance_storage") {
+                        const auto storage = context.function_syntax(id).external() && context.module(id.file_index) == "$std" ?
+                            detail::operation(context, id, "managed_storage") : std::string_view{};
+                        if (storage == "instance") {
                             if (integer_width(usize_type) > 32) emit(opcode::checked_address);
                             emit(opcode::allocate_bytes);
-                            return offset(8);
+                            return offset(byte_payload_offset);
                         }
-                        if (context.function_syntax(id).external() && context.module(id.file_index) == "$std" && (context.external_name(id) == "jvav_string_storage" || context.external_name(id) == "jvav_io_storage")) {
+                        if (storage == "string" || storage == "buffer") {
                             const auto result = local(address_type);
                             emit(opcode::store, address_type, result);
                             if (integer_width(usize_type) > 32) emit(opcode::checked_address);
                             emit(opcode::allocate_bytes);
                             const auto text = local(string);
                             emit(opcode::store, string, text);
-                            if (context.external_name(id) == "jvav_io_storage") {
+                            if (storage == "buffer") {
                                 emit(opcode::load, address_type, result);
                                 emit(opcode::load, string, text);
-                                offset(8);
+                                offset(byte_payload_offset);
                                 write_memory(pointer_to(byte_type));
                                 return emit(opcode::load, string, text);
                             }
@@ -2050,7 +2091,7 @@ namespace mamba::managed {
                             emit(opcode::load, string, text);
                             write_memory(string);
                             emit(opcode::load, string, text);
-                            return offset(8);
+                            return offset(byte_payload_offset);
                         }
                     }
                     const bool can_throw = !signature.is_noexcept();
@@ -2112,6 +2153,8 @@ namespace mamba::managed {
                     }
                     if (unary->operation == safe_chain) return safe_access(unary->operand, bound.type, depth);
                     expression(unary->operand, depth);
+                    if (bound.operation && bound.operation->operation == enum_member_name)
+                        return enum_name_value(bound.operation->operand_type, depth);
                     if (bound.operation && bound.operation->operand_type == exception_type) {
                         if (unary->operation == dot)
                             return exception_text_value(static_cast<exception_property>(bound.operation->field_index), depth);
@@ -2161,7 +2204,7 @@ namespace mamba::managed {
                 resume.labels = body.labels;
                 auto& code = resume.code;
                 auto op = [&](opcode kind, type_symbol t = void_type, std::size_t index = 0) { code.push_back({ kind, t, index }); };
-                auto runtime = [&](std::string name, type_symbol t = void_type) { op(opcode::call, t, functions.at("std.detail.native." + name)); };
+                auto runtime = [&](std::string name, type_symbol t = void_type) { op(opcode::call, t, functions.at(native_abi::prefix + name)); };
                 auto load = [&](std::size_t slot) { op(opcode::load, address_type, slot); };
                 auto slot_address = [&](std::size_t i) {
                     load(storage);
@@ -2306,7 +2349,7 @@ namespace mamba::managed {
             static constexpr auto status = array_of(integer);
 
             std::size_t runtime(std::string name) const {
-                const auto it = functions.find("std.detail.native." + name);
+                const auto it = functions.find(native_abi::prefix + name);
                 if (it == functions.end()) throw std::logic_error("Missing task runtime function " + name);
                 return it->second;
             }
@@ -2319,27 +2362,18 @@ namespace mamba::managed {
                     });
             }
 
-            bool builtin(method& entry, symbol_id id, const function_symbol& signature, std::size_t count) const {
-                if (context.module(id.file_index) != "$std") return false;
-                const auto name = context.linkage_name(id);
-                const auto operation = signature.coroutine_method;
+            bool builtin(method& entry, const function_symbol& signature, std::size_t count) const {
+                const auto& frame = signature.frame;
+                if (!frame) return false;
                 auto& code = entry.code;
                 auto argument = [&](std::size_t i) { code.push_back({ opcode::load, entry.parameters.at(i), i }); };
-                auto call = [&](std::size_t target) { code.push_back({ opcode::call, program.methods[target].result, target }); };
-                if (entry.kind == method_kind::host_import && entry.name.starts_with("jvav_async_") && functions.contains("std.detail.executor." + entry.name)) {
-                    entry.kind = method_kind::function;
-                    reset_status(entry, count);
+                const auto target = runtime(std::string(frame.entry));
+                auto call = [&] { code.push_back({ opcode::call, program.methods[target].result, target }); };
+                reset_status(entry, count);
+                if (frame.starts_task()) {
                     for (std::size_t i = 0; i < count; ++i) argument(i);
-                    call(functions.at("std.detail.executor." + entry.name));
-                } else if (operation.empty()) {
-                    const bool sleep = name.starts_with("std.concurrency.async.sleep_nanoseconds$private");
-                    const bool signal = name.starts_with("std.concurrency.async.new_signal$private");
-                    if (!sleep && !signal && name != "std.concurrency.async.yield_now") return false;
-                    reset_status(entry, count);
-                    if (sleep) argument(0);
-                    call(runtime(sleep ? "async_sleep" : signal ? "async_new_signal" : "async_yield_now"));
-                } else if (operation == "when_any" || operation == "wait_all") {
-                    reset_status(entry, count);
+                    call();
+                } else if (frame.takes_pack()) {
                     code.push_back({ opcode::small_integer, integer, count * sizeof(void*) });
                     code.push_back({ opcode::allocate_bytes });
                     code.push_back({ opcode::small_integer, integer, 8 });
@@ -2352,18 +2386,13 @@ namespace mamba::managed {
                         code.push_back({ opcode::store_memory, address_type, sizeof(void*) });
                     }
                     code.push_back({ opcode::small_integer, usize_type, count });
-                    call(runtime(operation == "when_any" ? "async_any" : "async_join"));
+                    call();
                 } else {
                     const auto& receiver = std::get<parameter_symbol>(context[signature.parameters.front()].value);
-                    const bool task = context.declarations.awaited_type(receiver.type) != error;
-                    const bool take = operation == "next" && context.declarations.handle_argument(receiver.type, "std.concurrency.async.async_generator_iterator<") != error;
-                    const bool result = operation == "result" || operation == "next";
-                    const bool checks = result || operation == "has_next" || operation == "resume";
-                    reset_status(entry, count);
                     argument(0);
                     if (indirect_parameter(receiver)) code.push_back({ opcode::load_memory, address_type, sizeof(void*) });
-                    if (result && entry.result != void_type) code.push_back({ opcode::duplicate, address_type });
-                    if (checks) {
+                    if (frame.reads_value() && entry.result != void_type) code.push_back({ opcode::duplicate, address_type });
+                    if (frame.checks_status()) {
                         if (entry.parameters.size() > count) argument(count);
                         else {
                             code.push_back({ opcode::small_integer, integer, 1 });
@@ -2372,9 +2401,8 @@ namespace mamba::managed {
                         code.push_back({ opcode::small_integer, integer, 8 });
                         code.push_back({ opcode::add, address_type });
                     }
-                    const auto suffix = take ? "take_async" : operation == "async_iterator" ? "iterator" : operation;
-                    call(runtime(std::string(task ? "async_" : "coroutine_") + std::string(suffix)));
-                    if (result && entry.result != void_type) code.push_back({ opcode::load_memory, frame_word(entry.result), 8 });
+                    call();
+                    if (frame.reads_value() && entry.result != void_type) code.push_back({ opcode::load_memory, frame_word(entry.result), 8 });
                 }
                 code.push_back({ opcode::ret, entry.result });
                 return true;
@@ -2611,7 +2639,8 @@ namespace mamba::managed {
                     method body{ std::move(method_name), method_kind::function, storage_type(context, signature.return_type, options.target) };
                     if (wasm && context.function_syntax(id).result_reference != borrow_kind::none) body.result = address_type;
                     if (imported) {
-                        body.kind = context.files[id.file_index].hosted_math ? method_kind::math_import : method_kind::host_import;
+                        body.kind = method_kind::host_import;
+                        body.wasm_instruction = detail::operation(context, id, "wasm_instruction");
                         body.name = context.external_name(id);
                     }
                     body.inlining = context.function_syntax(id).inlining;
@@ -2630,16 +2659,28 @@ namespace mamba::managed {
 
             frame_callbacks callbacks;
             wasm_tasks tasks{ program, context, functions, callbacks };
-            if (wasm && !files.empty() && functions.contains("std.detail.native.async_run")) {
-                auto dispatcher = [&](type_symbol result) {
+            if (wasm && functions.contains(native_abi::async_run)) {
+                // Both runtime constructors take the callback as their second
+                // argument. Match the complete declared type at indirect calls.
+                auto dispatcher = [&](std::string_view constructor, type_symbol& type) -> std::optional<std::size_t> {
+                    const auto id = context.find_function(constructor);
+                    if (!id || context.module(id->file_index) != "$std") return {};
+                    const auto& parameters = std::get<function_symbol>(context[*id].value).parameters;
+                    if (parameters.size() < 2) return {};
+                    const auto callback = std::get<parameter_symbol>(context[parameters[1]].value).type;
+                    if (!is_function_pointer(callback)) return {};
+                    const auto& signature = context.declarations.signature(callback);
+                    if (signature.parameters.size() != 1 || !is_pointer(signature.parameters.front())) return {};
+                    type = callback;
+                    const auto result = storage_type(context, signature.result, options.target);
                     method body{ "$dispatch", method_kind::function, result };
                     body.file_private = true;
                     body.parameters = { address_type, address_type };
                     program.methods.push_back(std::move(body));
                     return program.methods.size() - 1;
                 };
-                callbacks.resume = dispatcher(void_type);
-                callbacks.copy = dispatcher(address_type);
+                callbacks.resume = dispatcher(native_abi::async_start, callbacks.resume_type);
+                callbacks.copy = dispatcher(native_abi::coroutine_create, callbacks.copy_type);
             }
             // Allocate every static field before any initializer can run.
             method startup{ "", method_kind::type_initializer, void_type };
@@ -2710,7 +2751,7 @@ namespace mamba::managed {
                 const auto parameters = context.runtime_parameters(id);
                 if (wasm) {
                     const auto& language = context.files[id.file_index].syntax.language;
-                    if (callbacks.resume && tasks.builtin(program.methods[index], id, signature, parameters.size())) {
+                    if (callbacks.resume && tasks.builtin(program.methods[index], signature, parameters.size())) {
                         calls(program.methods[index]);
                         continue;
                     }
@@ -2777,10 +2818,8 @@ namespace mamba::managed {
                 lowering(context, body, files[id.file_index], functions, program.methods[index], options.target, files, callbacks).emit(*body.flow_for(signature.declaration), parameters, wasm && syntax.result_reference != borrow_kind::none);
                 if (wasm) calls(program.methods[index]);
             }
-            if (callbacks.resume) {
-                bind_callbacks(program.methods[*callbacks.resume], callbacks.continuations);
-                bind_callbacks(program.methods[*callbacks.copy], callbacks.factories);
-            }
+            if (callbacks.resume) bind_callbacks(program.methods[*callbacks.resume], callbacks.continuations);
+            if (callbacks.copy) bind_callbacks(program.methods[*callbacks.copy], callbacks.factories);
             // Keep method indices stable for expansion. An unreachable library
             // declaration needs neither a body nor a host signature.
             for (std::size_t i = 0; i < scheduled.size(); ++i) {

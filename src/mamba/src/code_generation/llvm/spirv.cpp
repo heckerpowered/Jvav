@@ -1,4 +1,5 @@
 #include <code_generation/spirv.h>
+#include <code_analysis/binding/operations.h>
 #include <code_generation/source_error.h>
 #include <messages.h>
 
@@ -229,8 +230,9 @@ namespace mamba {
                         !std::holds_alternative<function_symbol>(module.context[*id].value)) fail(node);
                     if (bound.type == type_symbol::void_type && (!statement || !can_write)) fail(node);
                     if (module.context.function_syntax(*id).external()) {
-                        if (module.context.files[id->file_index].scope.name != "std.vulkan") fail(node);
-                        return builtin(node, *call, module.context.external_name(*id));
+                        const auto instruction = detail::operation(module.context, *id, "shader_operation");
+                        if (instruction.empty()) fail(node);
+                        return builtin(node, *call, instruction);
                     }
                     auto text = module.function(*id) + "(";
                     for (std::size_t i = 0; i < call->arguments.size(); ++i) {

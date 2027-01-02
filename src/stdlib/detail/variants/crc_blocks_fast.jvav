@@ -1,0 +1,107 @@
+#if target.aarch64
+namespace std.detail.native
+
+import std.detail.optimization
+import std.intrinsic.aarch64
+import std.memory
+
+// Advance a unit by a fixed number of bytes in reflected IEEE CRC-32.
+private consteval fun crc_factor(bytes: int): uint64 {
+    var value: uint32 = 1
+    for (var i = 0; i < bytes * 8; i += 1) {
+        val low = value & 1
+        value >>= 1
+        if (low != 0) value ^= 0xedb88320
+    }
+    return value
+}
+
+// Fold eight 16-byte lanes in parallel. Each pair of factors advances
+// the low and high halves of one lane, which are eight bytes apart.
+// x1 may be unaligned. x2 is a positive multiple of 128.
+[native_features("+neon,+aes,+crc,+sha3")]
+private unsafe noexcept fun crc_lanes_arm(crc: uint32, data: view byte*, length: usize, factors: view uint64*): uint32 {
+    ldp(q0, q1, [x1])
+    ldp(q2, q3, [x1, 32])
+    ldp(q4, q5, [x1, 64])
+    ldp(q6, q7, [x1, 96])
+    fmov(s16, w0)
+    eor(v0.16b, v0.16b, v16.16b)
+    subs(x2, x2, 128)
+    b_eq(join_lanes)
+    ldr(q16, [x3])
+    label(fold_lanes)
+    add(x1, x1, 128)
+    ldp(q17, q18, [x1, 0])
+    pmull(v19.1q, v0.1d, v16.1d)
+    pmull2(v21.1q, v0.2d, v16.2d)
+    pmull(v20.1q, v1.1d, v16.1d)
+    pmull2(v22.1q, v1.2d, v16.2d)
+    eor3(v0.16b, v19.16b, v21.16b, v17.16b)
+    eor3(v1.16b, v20.16b, v22.16b, v18.16b)
+    ldp(q17, q18, [x1, 32])
+    pmull(v19.1q, v2.1d, v16.1d)
+    pmull2(v21.1q, v2.2d, v16.2d)
+    pmull(v20.1q, v3.1d, v16.1d)
+    pmull2(v22.1q, v3.2d, v16.2d)
+    eor3(v2.16b, v19.16b, v21.16b, v17.16b)
+    eor3(v3.16b, v20.16b, v22.16b, v18.16b)
+    ldp(q17, q18, [x1, 64])
+    pmull(v19.1q, v4.1d, v16.1d)
+    pmull2(v21.1q, v4.2d, v16.2d)
+    pmull(v20.1q, v5.1d, v16.1d)
+    pmull2(v22.1q, v5.2d, v16.2d)
+    eor3(v4.16b, v19.16b, v21.16b, v17.16b)
+    eor3(v5.16b, v20.16b, v22.16b, v18.16b)
+    ldp(q17, q18, [x1, 96])
+    pmull(v19.1q, v6.1d, v16.1d)
+    pmull2(v21.1q, v6.2d, v16.2d)
+    pmull(v20.1q, v7.1d, v16.1d)
+    pmull2(v22.1q, v7.2d, v16.2d)
+    eor3(v6.16b, v19.16b, v21.16b, v17.16b)
+    eor3(v7.16b, v20.16b, v22.16b, v18.16b)
+    subs(x2, x2, 128)
+    b_ne(fold_lanes)
+    label(join_lanes)
+    ldp(q16, q17, [x3, 16])
+    ldp(q18, q19, [x3, 48])
+    ldp(q20, q21, [x3, 80])
+    ldr(q22, [x3, 112])
+    pmull(v23.1q, v0.1d, v16.1d)
+    pmull2(v24.1q, v0.2d, v16.2d)
+    eor3(v7.16b, v23.16b, v24.16b, v7.16b)
+    pmull(v23.1q, v1.1d, v17.1d)
+    pmull2(v24.1q, v1.2d, v17.2d)
+    eor3(v7.16b, v23.16b, v24.16b, v7.16b)
+    pmull(v23.1q, v2.1d, v18.1d)
+    pmull2(v24.1q, v2.2d, v18.2d)
+    eor3(v7.16b, v23.16b, v24.16b, v7.16b)
+    pmull(v23.1q, v3.1d, v19.1d)
+    pmull2(v24.1q, v3.2d, v19.2d)
+    eor3(v7.16b, v23.16b, v24.16b, v7.16b)
+    pmull(v23.1q, v4.1d, v20.1d)
+    pmull2(v24.1q, v4.2d, v20.2d)
+    eor3(v7.16b, v23.16b, v24.16b, v7.16b)
+    pmull(v23.1q, v5.1d, v21.1d)
+    pmull2(v24.1q, v5.2d, v21.2d)
+    eor3(v7.16b, v23.16b, v24.16b, v7.16b)
+    pmull(v23.1q, v6.1d, v22.1d)
+    pmull2(v24.1q, v6.2d, v22.2d)
+    eor3(v7.16b, v23.16b, v24.16b, v7.16b)
+    mov(x4, v7.d[0])
+    mov(x5, v7.d[1])
+    crc32x(w0, wzr, x4)
+    crc32x(w0, w0, x5)
+    ret()
+}
+
+inline noexcept fun crc_blocks_fast(crc: uint32, bytes: span<view byte>): uint32 {
+    val factors: uint64[16] = {
+        crc_factor(128), crc_factor(120), crc_factor(112), crc_factor(104),
+        crc_factor(96), crc_factor(88), crc_factor(80), crc_factor(72),
+        crc_factor(64), crc_factor(56), crc_factor(48), crc_factor(40),
+        crc_factor(32), crc_factor(24), crc_factor(16), crc_factor(8)
+    }
+    unsafe { return crc_lanes_arm(crc, bytes.data, bytes.length, &factors[0]) }
+}
+#endif

@@ -134,10 +134,10 @@ namespace mamba {
     std::string build_script::inputs() const {
         fingerprint hash;
         // An implicit linker input must not opt the script out of package tracking.
-        input_tree tree(hash, declared_inputs, cache_root);
-        if (!declared_inputs) tree.add(root);
-        for (const auto& file : files) tree.add(root / jvav::path_from(file));
-        for (const auto& name : environment) {
+        input_tree tree(hash, observed.declared_inputs, cache_root);
+        if (!observed.declared_inputs) tree.add(root);
+        for (const auto& file : observed.files) tree.add(root / jvav::path_from(file));
+        for (const auto& name : observed.environment) {
             hash.add(name);
             const auto* value = boost::nowide::getenv(name.c_str());
             hash.add(value ? "set" : "unset");
@@ -175,7 +175,7 @@ namespace mamba {
             bytes = jvav::read_file(result);
             if (saved.at("result").as_string() != digest(bytes)) return {};
             auto project = read_result(language);
-            if (always || saved.at("inputs").as_string() != inputs()) return {};
+            if (observed.always || saved.at("inputs").as_string() != inputs()) return {};
             return project;
         } catch (const std::exception&) {
             // Missing, unreadable or incompatible entries are cache misses.
@@ -184,10 +184,7 @@ namespace mamba {
     }
 
     void build_script::prepare_run() {
-        always = false;
-        declared_inputs = false;
-        files.clear();
-        environment.clear();
+        observed = {};
         if (!guard) return;
         // Invalidate the old success before any code that can fail or be interrupted.
         fs::remove(directory / "state.json");
@@ -210,7 +207,7 @@ namespace mamba {
         try {
             json::object state{{"script", script_id}};
             if (!defines.empty()) state["defines"] = json::value_from(defines);
-            if (!always) {
+            if (!observed.always) {
                 state["key"] = key;
                 state["result"] = digest(bytes);
                 state["inputs"] = inputs();

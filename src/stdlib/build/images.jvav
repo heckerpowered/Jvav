@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.build.images
 
 import std.build.artifacts
@@ -7,7 +7,7 @@ import std.image
 import std.image.fat
 import std.image.iso
 import std.io
-import std.io.file
+import std.io.filesystem
 import std.memory
 
 struct image_entry(val path: string, val source: artifact)
@@ -21,7 +21,7 @@ class fat16_image {
         this.entries.push_back(image_entry(path, source))
     }
 
-    fun inputs(): vector<artifact> = this.entries.map { it.source }
+    fun inputs(): vector<artifact> = this.entries.map_now { it.source }
 
     fun render(directory: string): image_buffer {
         val volume = fat16()
@@ -57,3 +57,4 @@ struct iso9660(val boot: fat16_image) {
         if (status != 0 || result.error != 0 || result.bytes != disc.length) throw image_error.write_failed
     }
 }
+#endif

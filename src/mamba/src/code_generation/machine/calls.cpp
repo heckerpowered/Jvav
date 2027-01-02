@@ -20,7 +20,7 @@ namespace mamba::machine {
 
     std::vector<type_symbol> value_components(const compilation_context& context, type_symbol type) {
         // This calling convention is private to the generated object. Text
-        // backed by a literal or a borrowed range travels as address + bytes.
+        // backed by a literal or a non-owning range travels as address + bytes.
         if (is_text(type)) return { usize_type, usize_type };
         if (!is_struct_type(type)) {
             const auto scalar = register_type(context.declarations.representation(type));

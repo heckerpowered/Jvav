@@ -4,7 +4,7 @@ Mamba compiles a set of source files into one JVM class or one .NET assembly con
 
 ## Building a class library
 
-The commands below use a [source build](../CONTRIBUTING.md#build-from-source). In an extracted toolchain, use `bin/mamba` in place of `build/project`.
+The commands below use a [source build](../CONTRIBUTING.md#build-from-source). In an extracted toolchain, use `bin/mamba` in place of `build/mamba`.
 
 Save this function in `MathLib.jvav`.
 
@@ -15,8 +15,8 @@ fun twice(x: int): int {
 ```
 
 ```sh
-build/project --emit-jvm MathLib.jvav -o MathLib.class
-build/project --emit-msil MathLib.jvav -o MathLib.dll
+build/mamba --emit-jvm MathLib.jvav -o MathLib.class
+build/mamba --emit-msil MathLib.jvav -o MathLib.dll
 ```
 
 For Java, place `MathLib.class` at the root of the class path. For C#, reference `MathLib.dll` in your project. In either language, `MathLib.twice(21)` returns 42. See the complete examples in [Java](../src/mamba/tests/managed/Check.java) and [C#](../src/mamba/tests/managed/Program.cs).
@@ -100,9 +100,9 @@ The [shared lowering stage](../src/mamba/src/code_generation/managed/lowering.cp
 Run these commands from the repository root with Python 3, a JDK and the .NET 8 SDK installed.
 
 ```sh
-python3 src/mamba/tests/managed/verify.py build/project
-python3 src/mamba/tests/managed/instructions.py build/project
-python3 src/mamba/tests/managed/instructions_coverage.py build/project
+python3 src/mamba/tests/managed/verify.py build/mamba
+python3 src/mamba/tests/managed/instructions.py build/mamba
+python3 src/mamba/tests/managed/instructions_coverage.py build/mamba
 ```
 
 The instruction checks run representative methods, decode the generated instructions and verify the diagnostic for each unavailable entry.
@@ -112,7 +112,7 @@ The script generates both binaries in a temporary directory. It compiles the Jav
 If you have ILVerify installed, you can also check every method in the assembly. Substitute the paths to your local tool and .NET runtime directory.
 
 ```sh
-python3 src/mamba/tests/managed/verify.py build/project \
+python3 src/mamba/tests/managed/verify.py build/mamba \
   --ilverify /path/to/ilverify \
   --references /path/to/shared/Microsoft.NETCore.App/8.0.3
 ```

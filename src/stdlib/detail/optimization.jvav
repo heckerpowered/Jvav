@@ -1,0 +1,33 @@
+namespace std.detail.optimization
+
+// Implementation contracts for the embedded library. Other backends can
+// execute the ordinary bodies. A contract never authorizes a user-supplied
+// replacement to bypass ownership, effect or alias checks.
+annotation struct library_type(val role: string)
+annotation struct storage_model(val layout: string)
+annotation struct storage_operation(val operation: string)
+annotation struct memory_operation(val operation: string)
+annotation struct handle_policy(val policy: string)
+annotation struct resource_probe(val capability: string)
+annotation struct resource_use(val capability: string)
+annotation struct resource_close_on_zero(val capability: string)
+annotation struct shell_output(val role: string)
+annotation struct native_instruction(val entry: string)
+annotation struct wasm_instruction(val opcode: string)
+annotation struct heap_operation(val operation: string)
+annotation struct native_policy(val policy: string)
+annotation struct native_variant(val entry: string)
+annotation struct shader_operation(val operation: string)
+annotation struct native_features(val features: string)
+annotation struct native_kernel(val operation: string)
+annotation struct bootstrap_operation(val role: string)
+annotation struct bootstrap_status(val domain: string)
+annotation struct status_domain(val role: string)
+annotation struct bootstrap_layout(val role: string)
+annotation struct managed_storage(val kind: string)
+annotation struct test_marker(val role: string)
+annotation struct build_operation(val operation: string)
+annotation struct entry_hook(val phase: string)
+annotation struct frame_type(val kind: string)
+annotation struct frame_operation(val operation: string)
+annotation struct frame_entry(val entry: string)

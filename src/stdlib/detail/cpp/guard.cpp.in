@@ -1,0 +1,26 @@
+#include <cstddef>
+#include <cstdint>
+#include <new>
+#include <stdexcept>
+#include <cstring>
+#include <string>
+#include <type_traits>
+
+namespace {
+std::string jvav_cpp_string(const std::uint8_t* data, std::size_t size) {
+    if (size == 0) return {};
+    return {reinterpret_cast<const char*>(data), size};
+}
+
+template<class Container> void jvav_cpp_require_element(Container& object) {
+    if (object.empty()) throw std::out_of_range("empty container");
+}
+
+template<class F> int jvav_cpp_try(F run) noexcept {
+    try { run(); return 0; }
+    catch (const std::out_of_range&) { return 1; }
+    catch (const std::bad_alloc&) { return 2; }
+    catch (const std::length_error&) { return 3; }
+    catch (...) { return 4; }
+}
+}

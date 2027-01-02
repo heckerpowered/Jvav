@@ -6,7 +6,7 @@ fun rotate(row: vector<entry>, n: usize, mask: usize) {
     for (var i: usize = 0; i < n; i += 1) row[i & mask] = row[(i + 24) & mask]
 }
 
-// Slots 0..15 borrow the only owners of 24..39. Draining the high
+// Slots 0..15 refer to objects owned solely by slots 24..39. Draining the high
 // indices first would free some of them before the cache retained them.
 fun check_rotation(n: usize): int {
     val row = vector<entry>()

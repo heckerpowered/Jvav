@@ -1,0 +1,371 @@
+# Namespace	Sources relative to the standard library without .jvav
+@wasm_runtime
+std.detail.os.time.clock	detail/os/time/wasm
+std.system	system/wasm
+std.algorithm	algorithm/algorithm algorithm/ordering algorithm/ranges
+std.build	build/project
+std.functional	functional/functional
+std.scope	scope/scope
+std.build.artifacts	build/artifacts
+std.build.images	build/images
+std.build.link	build/link
+std.link	link/symbols
+std.image	image/buffer
+std.image.fat	image/fat
+std.image.iso	image/iso
+std.cryptography.primitives	cryptography/primitives/primitives
+std.cryptography.primitives.field25519	cryptography/primitives/field25519
+std.cryptography.primitives	cryptography/primitives/field25519.extension
+std.cryptography.primitives.x25519	cryptography/primitives/x25519
+std.cryptography.primitives.aes	cryptography/primitives/aes
+std.cryptography.primitives.legacy	cryptography/primitives/legacy
+std.cryptography.primitives.sha2	cryptography/primitives/sha2
+std.cryptography.primitives.sha3	cryptography/primitives/sha3
+std.cryptography.primitives.ed25519	cryptography/primitives/ed25519
+std.cryptography.primitives.mlkem	cryptography/primitives/mlkem
+std.cryptography.primitives.mldsa	cryptography/primitives/mldsa
+std.cryptography.primitives.slhdsa	cryptography/primitives/slhdsa
+std.cryptography.primitives.hmac	cryptography/primitives/hmac
+std.cryptography.primitives.hkdf	cryptography/primitives/hkdf
+std.cryptography.primitives.pbkdf2	cryptography/primitives/pbkdf2
+std.cryptography.primitives.tls13	cryptography/primitives/tls13
+std.cryptography.primitives.aes_gcm	cryptography/primitives/aes_gcm
+std.cryptography.primitives.aes_ccm	cryptography/primitives/aes_ccm
+std.cryptography.primitives.aes_gcm_siv	cryptography/primitives/aes_gcm_siv
+std.cryptography.primitives.aes_cbc	cryptography/primitives/aes_cbc
+std.cryptography.primitives.aes_kw	cryptography/primitives/aes_kw
+std.cryptography.primitives.aes_xts	cryptography/primitives/aes_xts
+std.cryptography.primitives.chacha20	cryptography/primitives/chacha20
+std.cryptography.primitives.poly1305	cryptography/primitives/poly1305
+std.cryptography.primitives.chacha20_poly1305	cryptography/primitives/chacha20_poly1305
+std.cryptography.primitives.xchacha20_poly1305	cryptography/primitives/xchacha20_poly1305
+std.cryptography.primitives.nist	cryptography/primitives/nist
+std.cryptography.primitives.rsa	cryptography/primitives/rsa
+std.cryptography.primitives.rsa_arithmetic	cryptography/primitives/rsa_arithmetic
+std.cryptography.primitives.rsa_encoding	cryptography/primitives/rsa_encoding
+std.cryptography.primitives.rsa_private	cryptography/primitives/rsa_private
+std.cryptography.primitives.hybrid	cryptography/primitives/hybrid
+std.cryptography.primitives.xwing	cryptography/primitives/xwing
+std.cryptography.primitives.blake2	cryptography/primitives/blake2
+std.cryptography.primitives.blake3	cryptography/primitives/blake3
+std.cryptography.primitives.sm2	cryptography/primitives/sm2
+std.cryptography.primitives.sm3	cryptography/primitives/sm3
+std.cryptography.primitives.sm4	cryptography/primitives/sm4
+std.cryptography.primitives.argon2	cryptography/primitives/argon2
+std.cryptography.primitives.bcrypt	cryptography/primitives/bcrypt
+std.cryptography.primitives.der	cryptography/primitives/x509/der
+std.cryptography.primitives.x509	cryptography/primitives/x509/pem cryptography/primitives/x509/keys cryptography/primitives/x509/certificate cryptography/primitives/x509/constraints cryptography/primitives/x509/path
+std.cryptography.primitives.random	cryptography/primitives/random
+std.cryptography.primitives.random.device	detail/os/cryptography/primitives/random_posix detail/os/cryptography/primitives/random_darwin detail/os/cryptography/primitives/random_mobile detail/os/cryptography/primitives/random_windows
+std.cryptography.primitives.keygen	cryptography/primitives/keygen
+std.cryptography.storage	cryptography/storage
+std.cryptography	cryptography/bytes cryptography/hash cryptography/mac cryptography/pbkdf2 cryptography/blake2
+std.cryptography	cryptography/blake3 cryptography/sm2 cryptography/sm3 cryptography/sm4 cryptography/scrypt
+std.cryptography	cryptography/bcrypt cryptography/passwords cryptography/random cryptography/tokens cryptography/aead
+std.cryptography	cryptography/keys cryptography/x25519.extension cryptography/aes_cbc cryptography/aes_kw cryptography/aes_xts
+std.cryptography	cryptography/ecdh cryptography/verify cryptography/ml_kem cryptography/hybrid_encryption cryptography/ml_dsa
+std.cryptography	cryptography/slh_dsa cryptography/gate cryptography/hpke cryptography/hpke_xwing cryptography/secure_session
+std.cryptography.jwk	cryptography/jwk
+std.cryptography	cryptography/managed_key
+std.cryptography.key_memory	detail/os/cryptography/managed_key_posix detail/os/cryptography/managed_key_windows
+std.cryptography	cryptography/rsa cryptography/rsa.extension cryptography/key_format_der cryptography/key_format_pem cryptography/key_format_envelope
+std.cryptography	cryptography/key_format_pbes2 cryptography/key_format_rsa cryptography/key_format_ec cryptography/key_format_ml cryptography/key_format_export
+std.cryptography	cryptography/key_format
+std.cryptography.x509.detail	cryptography/x509/encoding
+std.cryptography.x509	cryptography/x509/subject cryptography/x509/certificate cryptography/x509/request cryptography/x509/bundle
+std.cryptography.x509.files	cryptography/x509/files
+std.cryptography.keystore.detail	cryptography/pkcs12_mac cryptography/pkcs12
+std.cryptography.keystore	cryptography/keystore
+std.cryptography.keystore.files	cryptography/keystore_file
+std.cryptography.streams	cryptography/streams cryptography/stream_files
+std.cryptography.messages	cryptography/messages
+std.cryptography.system_store	cryptography/system_store/store cryptography/system_store/desktop cryptography/system_store/android
+std.detail.os.cryptography.system_store	detail/os/cryptography/system_store/keychain detail/os/cryptography/system_store/windows detail/os/cryptography/system_store/linux detail/os/cryptography/system_store/android_jni detail/os/cryptography/system_store/android_keystore
+std.collections	collections/iterable collections/vector collections/maps collections/tree collections/queues
+std.collections	collections/list collections/bit_set
+std.collections.sequence	collections/sequence
+std.format	format/integer format/data
+std.format.integer	format/print
+std.intrinsic	intrinsic/intrinsic intrinsic/architecture
+std.intrinsic.aarch64	intrinsic/aarch64/aarch64 intrinsic/aarch64/abi intrinsic/aarch64/atomic intrinsic/aarch64/cpu_feature intrinsic/aarch64/floating
+std.intrinsic.aarch64	intrinsic/aarch64/integer intrinsic/aarch64/memory intrinsic/aarch64/system intrinsic/aarch64/vector intrinsic/aarch64/branch
+std.intrinsic.aarch64	intrinsic/aarch64/bootstrap
+std.intrinsic.x86_64	intrinsic/x86_64/cpu_feature
+std.intrinsic.jvm	intrinsic/jvm/instructions
+std.intrinsic.msil	intrinsic/msil/instructions
+std.memory.pages	memory/pages_hosted
+std.detail.os.memory.pages	detail/os/memory/pages_posix detail/os/memory/pages_mobile detail/os/memory/pages_windows
+std.memory.pages	memory/pages_cache memory/pages_provider
+std.math	math/integer math/floating math/hosted math/conversion
+std.math.bit	math/bit
+std.math.bitfloat	math/bitfloat
+std.math.random	math/random
+std.math.random.system	math/random/system
+std.math.random	math/distribution
+std.math.complex	math/complex
+std.system.fault	system/fault
+std.detail.system.fault	detail/system/fault
+std.memory.mapping	memory/mapping memory/fault
+std.detail.os.memory.mapping	detail/os/memory/mapping_posix detail/os/memory/mapping_darwin detail/os/memory/mapping_linux detail/os/memory/mapping_windows
+std.memory	memory/bytes memory/representation memory/span
+std.memory.resource	memory/resource
+std.memory.allocator	memory/allocator memory/default_terminate memory/default_propagate memory/linear
+std.memory	memory/indirect
+std.memory.buffer	memory/buffer
+std.detail.type_traits	detail/type_traits
+std.detail.optimization	detail/optimization
+std.type_traits	type_traits/type_traits
+std.meta	meta/meta
+std.network	network/interface
+std.detail.os.network.interfaces	detail/os/network/interface_detail detail/os/network/interface_posix detail/os/network/interface_darwin detail/os/network/interface_linux detail/os/network/interface_windows
+std.network	network/pipe
+std.detail.os.network.pipes	detail/os/network/pipe_posix detail/os/network/pipe_windows
+std.network	network/local
+std.detail.os.network.ipc	detail/os/network/local_posix detail/os/network/local_darwin detail/os/network/local_linux detail/os/network/local_windows
+std.network	network/local_named_pipe network/management
+std.detail.os.network.interfaces	detail/os/network/management_detail detail/os/network/management_posix detail/os/network/management_darwin detail/os/network/management_linux detail/os/network/management_windows
+std.network.raw	network/transport network/reassembly
+std.network.raw.fragments.detail	network/fragments
+std.network	network/mac
+std.network.raw	network/raw network/raw_socket
+std.detail.os.network.raw	detail/os/network/raw_posix detail/os/network/raw_linux detail/os/network/raw_darwin detail/os/network/raw_windows
+std.network.ip6	network/ip6/headers
+std.network.raw	network/ip6/extensions
+std.network	network/ip6/control
+std.detail.os.network.ip6	detail/os/network/ip6/messages detail/os/network/ip6/posix detail/os/network/ip6/darwin detail/os/network/ip6/linux detail/os/network/ip6/windows
+std.detail.os.network.sockets	detail/os/network/tcp_fast_open
+std.network.tcp	network/tcp_info
+std.detail.os.network.sockets	detail/os/network/tcp_info_darwin detail/os/network/tcp_info_linux detail/os/network/tcp_info_windows
+std.network.tcp	network/tcp_io
+std.detail.os.network.tcp_io	detail/os/network/tcp_io_posix detail/os/network/tcp_io_darwin detail/os/network/tcp_io_linux detail/os/network/tcp_io_windows
+std.detail.os.network.sockets	detail/os/network/options detail/os/network/options_posix detail/os/network/options_linux detail/os/network/options_darwin detail/os/network/options_windows
+std.network.channels.detail	network/channels
+std.detail.os.network.events	detail/os/network/channel_async
+std.network	network/links
+std.network.stack.detail	network/ethernet/virtual_link network/ip/host network/ip/routing network/ethernet/adapter network/ip/fragments
+std.network.stack.detail	network/tcp/recovery network/tcp/loss network/tcp/quick_start network/tcp/eno network/tcp/tcpcrypt
+std.network.stack.detail	network/tcp/crypt_stream network/tcp/sequence network/tcp/options network/tcp/fast_open
+std.network	network/tcp_settings
+std.network.stack.detail	network/tcp/flow network/tcp/sack network/tcp/auth network/tcp/multipath/wire network/tcp/multipath/data
+std.network.stack.detail	network/tcp/multipath/paths network/tcp/multipath/addresses network/tcp/growth network/tcp/rack network/tcp/ace
+std.network.stack.detail	network/tcp/path network/tcp/engine network/tcp/socket
+std.network	network/stack
+std.network.tcp	network/tcp
+std.detail.os.network.events	detail/os/network/async_posix detail/os/network/async_windows
+std.network.tcp.device	network/device detail/os/network/posix detail/os/network/darwin detail/os/network/linux detail/os/network/windows
+std.network.wire	network/wire
+std.network.hostname	network/hostname
+std.network.dns	network/dns network/dns_hosted
+std.detail.os.network.dns	detail/os/network/dns_posix detail/os/network/dns_windows
+std.detail.os.network.resolver	detail/os/network/host
+std.detail.os.network.host	detail/os/network/host_posix detail/os/network/host_darwin detail/os/network/host_linux detail/os/network/host_windows
+std.detail.os.network.resolver	detail/os/network/https_records detail/os/network/https_policy detail/os/network/https_posix detail/os/network/https_darwin detail/os/network/https_linux
+std.detail.os.network.resolver	detail/os/network/https_windows
+std.network	network/dial network/http_trace network/quic_api network/dns_records network/dns_secure
+std.network	network/ip
+std.network.tcp.device	network/numeric
+std.network	network/url_freestanding network/resolver
+std.network.worker	network/worker
+std.network	network/address network/url network/certificates network/stream network/client
+std.network	network/server network/http network/http_pool network/hpack network/http_fields
+std.network	network/http2 network/qpack network/quic_packet network/quic_session network/quic_tls
+std.network	network/quic_stream network/quic_mtu network/quic_ecn network/quic_recovery network/quic_negotiation
+std.network	network/quic_path network/quic network/http3 network/alt_svc network/http_transport
+std.network	network/http_stream network/response network/http_server network/router
+std.network.tls	network/tls/record network/tls/handshake network/tls/hello network/tls/retry network/tls/authentication
+std.network.tls	network/tls/state network/tls/exchange network/tls/traffic
+std.detail.os.network.udp	detail/os/network/udp/batch detail/os/network/udp/batch_posix detail/os/network/udp/batch_linux detail/os/network/udp/batch_darwin detail/os/network/udp/batch_windows
+std.network.udp	network/udp/socket
+std.detail.os.network.udp	detail/os/network/udp/control detail/os/network/udp/posix detail/os/network/udp/darwin detail/os/network/udp/linux detail/os/network/udp/windows
+std.network.websocket	network/websocket/handshake network/websocket/client
+std.network.grpc	network/grpc
+std.network.protocols.detail	network/protocol_stream
+std.network.ftp	network/ftp
+std.network.smtp	network/smtp
+std.network.mqtt	network/mqtt
+std.concurrency.sync	concurrency/named_mutex
+std.detail.os.concurrency.sync	detail/os/concurrency/named_mutex_posix detail/os/concurrency/named_mutex_darwin detail/os/concurrency/named_mutex_linux detail/os/concurrency/named_mutex_linux_x86_64 detail/os/concurrency/named_mutex_linux_arm64
+std.detail.os.concurrency.sync	detail/os/concurrency/named_mutex_windows
+std.concurrency.sync	concurrency/sync
+std.detail.os.concurrency.sync	detail/os/concurrency/sync_scope detail/os/concurrency/sync_darwin detail/os/concurrency/sync_linux detail/os/concurrency/sync_windows
+std.concurrency.sync	concurrency/spin_mutex
+std.concurrency.thread	concurrency/thread concurrency/current_thread
+std.concurrency.thread	concurrency/thread_pool concurrency/parallel
+std.detail.os.concurrency.pool	detail/os/concurrency/pool_posix detail/os/concurrency/pool_darwin detail/os/concurrency/pool_linux detail/os/concurrency/pool_windows
+std.concurrency.completion	concurrency/completion
+std.concurrency.thread.device	concurrency/thread_device detail/os/concurrency/thread_posix detail/os/concurrency/thread_linux detail/os/concurrency/thread_darwin detail/os/concurrency/thread_windows
+std.concurrency.async	concurrency/async concurrency/group concurrency/async_sequence concurrency/concurrent concurrency/executor
+std.concurrency.async	concurrency/scheduler concurrency/scheduler_native concurrency/scheduler_wasm
+std.concurrency.coroutine	concurrency/coroutine concurrency/coroutine_wasm
+std.concurrency.atomic	concurrency/atomic
+std.concurrency.atomic.representation	concurrency/atomic_word
+std.concurrency.atomic	concurrency/cell
+std.concurrency.shared	concurrency/shared
+std.testing	testing/testing
+std.testing.runner	testing/runner
+std.vulkan	vulkan/shader
+std.time	time/duration time/calendar time/instant time/timestamp time/stopwatch
+std.detail.os.time.clock	detail/os/time/posix detail/os/time/windows detail/os/time/freestanding
+std.io	time/print.extension
+std.ui	ui/ui ui/run_windows ui/run_darwin
+std.detail.os.ui	detail/os/ui/windows detail/os/ui/darwin
+std.runtime	runtime/fastfail
+std.io	io/io io/stdout io/wasm io/wasm_integer.extension
+std.io.device	io/stream_device
+std.io	io/transfer io/streams io/async.extension io/async_buffer.extension io/async_tcp.extension
+std.io	io/scatter
+std.io.device	io/vector
+std.io	io/scan
+std.io.buffer	io/buffer io/decimal_arm64
+std.io.file	io/file
+std.io.file.device	io/file_device
+std.serialization	serialization/record
+std.serialization.binary	serialization/binary
+std.detail.binary	serialization/streams serialization/buffer.extension
+std.serialization.frames	serialization/frames
+std.serialization.json	serialization/json
+std.io	serialization/print.extension
+std.serialization.csv	serialization/csv
+std.io	io/print_buffer io/floating io/strings
+std.io.terminal	io/terminal
+std.io.terminal.device	detail/os/io/terminal_posix detail/os/io/terminal_darwin detail/os/io/terminal_linux detail/os/io/terminal_windows
+std.io	io/terminal.extension
+std.io.logging	io/logging io/logging_hosted
+std.io	io/logging.extension io/buffer.extension io/file.extension io/tcp.extension
+std.io.filesystem	io/filesystem/path
+std.io.filesystem.syntax	io/filesystem/path_posix io/filesystem/path_windows io/filesystem/path_freestanding
+std.io.filesystem	io/filesystem/file
+std.io.filesystem.device	io/filesystem/device
+std.io.filesystem	io/filesystem/directory
+std.io	io/filesystem/print.extension
+std.io.filesystem.device	detail/os/io/filesystem/posix detail/os/io/filesystem/darwin detail/os/io/filesystem/linux detail/os/io/filesystem/linux_x86_64 detail/os/io/filesystem/linux_arm64
+std.io.filesystem.device	detail/os/io/filesystem/windows detail/os/io/filesystem/windows_entries
+std.io.compression	io/compression/codec
+std.io.compression.detail	io/compression/detail
+std.io.compression	io/compression/deflate io/compression/inflate io/compression/owned io/compression/streams.extension
+std.io	io/compression/transfer.extension io/compression/async.extension
+std.io.archive	io/archive/zip io/archive/writer io/archive/aes io/archive/no_encryption io/archive/entropy
+std.io.archive	io/archive/freestanding io/archive/mobile io/archive/files
+std.detail.os.io.archive	detail/os/io/archive/posix detail/os/io/archive/darwin detail/os/io/archive/linux detail/os/io/archive/windows
+std.detail.string_storage	detail/string_storage
+std.detail.unicode_index	detail/unicode_index
+std.text.ascii	text/ascii_operations
+std.text.decimal	text/decimal_input text/decimal_output
+std.text	text/view
+std.text.utf8	text/utf8
+std.text.unicode.data	text/unicode/data
+std.text.unicode	text/unicode/unicode
+std.text	text/operations text/concatenation
+std.text.encoding	text/encoding
+std.utility	utility/utility utility/hash
+std.utility.uuid	utility/uuid utility/uuid_random
+std.system.signal	system/signal/signal
+std.detail.os.system.signal	detail/os/system/signal/posix detail/os/system/signal/linux detail/os/system/signal/darwin detail/os/system/signal/windows
+std.system.dynamic_library	system/dynamic_library/library
+std.detail.os.system.dynamic_library	detail/os/system/dynamic_library/posix detail/os/system/dynamic_library/windows
+std.system.process	system/process/process
+std.detail.os.system.process	detail/os/system/process/inspection
+std.system.process	system/process/streams
+std.io	system/process/print.extension
+std.detail.os.system.process	detail/os/system/process/posix detail/os/system/process/darwin detail/os/system/process/linux detail/os/system/process/windows
+std.io.device	io/device
+std.io	io/hosted
+std.io.device	detail/os/io/posix detail/os/io/mobile detail/os/io/windows io/provider
+std.system	system/streams system/provider system/stream_imports
+std.system.x86_64.interrupt	system/x86_64/interrupt
+std.system.aarch64.interrupt	system/aarch64/interrupt
+std.system	system/environment
+std.system.host	detail/os/system/environment_posix detail/os/system/environment_darwin detail/os/system/environment_linux detail/os/system/environment_windows
+std.system.command_line	detail/os/system/arguments_posix detail/os/system/arguments_windows
+std.system.posix	system/android/errno system/ios/errno
+std.memory.pool	memory/pool
+std.memory.virtual	memory/virtual
+std.detail.os.memory.virtual	detail/os/memory/virtual_darwin detail/os/memory/virtual_linux detail/os/memory/virtual_posix detail/os/memory/virtual_windows
+std.collections	collections/ring
+std.concurrency.queue	concurrency/queue
+std.concurrency.sync	concurrency/condition
+std.detail.os.concurrency.sync	detail/os/concurrency/condition_posix detail/os/concurrency/condition_windows
+std.concurrency.sync	concurrency/wait
+std.concurrency.sync.waiters.detail	concurrency/waiters
+std.concurrency.thread.device	concurrency/thread_info detail/os/concurrency/thread_info_darwin detail/os/concurrency/thread_info_linux detail/os/concurrency/thread_info_posix detail/os/concurrency/thread_info_windows
+std.concurrency.thread	concurrency/thread_local
+std.io.temporary	io/filesystem/temporary
+std.detail.os.io.temporary	detail/os/io/filesystem/temporary_posix detail/os/io/filesystem/temporary_windows
+std.io.async	io/queue
+std.io.filesystem	io/filesystem/random
+std.io.filesystem.device	detail/os/io/filesystem/random_darwin detail/os/io/filesystem/random_linux detail/os/io/filesystem/random_posix detail/os/io/filesystem/random_windows
+std.io.filesystem.posix	io/filesystem/permissions_posix
+std.io.filesystem.windows	io/filesystem/permissions_windows
+std.detail.os.io.permissions	detail/os/io/filesystem/permissions_windows
+std.io.filesystem	io/filesystem/watch
+std.io.filesystem.device	detail/os/io/filesystem/watch_darwin detail/os/io/filesystem/watch_linux detail/os/io/filesystem/watch_posix detail/os/io/filesystem/watch_windows
+std.io.storage	io/filesystem/volume
+std.detail.os.io.storage	detail/os/io/filesystem/volume_darwin detail/os/io/filesystem/volume_linux detail/os/io/filesystem/volume_windows
+std.system.hardware.detail	detail/os/system/hardware/darwin
+std.system.hardware	system/hardware/hardware
+std.system.hardware.detail	detail/os/system/hardware/linux system/hardware/packages
+std.detail.os.system.proc	detail/os/system/hardware/proc_linux
+std.system.hardware.detail	detail/os/system/hardware/windows detail/os/system/hardware/features_darwin_arm64 detail/os/system/hardware/features_linux_arm64 detail/os/system/hardware/features_windows_arm64 system/hardware/features_x86_64
+std.system.hardware.detail	detail/os/system/hardware/cpuid_posix detail/os/system/hardware/cpuid_windows detail/os/system/hardware/xstate_darwin detail/os/system/hardware/xstate_linux
+std.system.graphics	system/desktop/graphics
+std.detail.os.system.graphics	detail/os/system/desktop/graphics_darwin detail/os/system/desktop/graphics_linux detail/os/system/desktop/graphics_windows detail/os/system/desktop/refresh_linux detail/os/system/desktop/refresh_darwin
+std.system.graphics	system/desktop/gpu_features
+std.detail.os.system.graphics	detail/os/system/desktop/gpu_report detail/os/system/desktop/gpu_metal detail/os/system/desktop/gpu_d3d12 detail/os/system/desktop/gpu_vulkan detail/os/system/desktop/gpu_vulkan_features
+std.detail.os.system.graphics	detail/os/system/desktop/gpu_metal_formats detail/os/system/desktop/gpu_d3d12_formats detail/os/system/desktop/gpu_vulkan_formats
+std.system.clipboard	system/desktop/clipboard
+std.detail.os.system.clipboard	detail/os/system/desktop/clipboard_darwin detail/os/system/desktop/clipboard_linux detail/os/system/desktop/clipboard_windows
+std.detail.os.system.desktop	detail/os/system/desktop/clock_posix detail/os/system/desktop/darwin
+std.system.desktop	system/desktop/desktop
+std.detail.os.system.desktop	detail/os/system/desktop/linux detail/os/system/desktop/x11_linux detail/os/system/desktop/windows detail/os/system/desktop/power
+std.detail.os.device	detail/os/device/stream_darwin detail/os/device/stream_linux detail/os/device/stream_posix detail/os/device/stream_windows
+std.device.can	device/slcan
+std.device.audio	device/audio
+std.detail.os.device.audio	detail/os/device/audio_linux
+std.device.audio	device/audio_darwin
+std.detail.os.device.audio	detail/os/device/pcm_darwin detail/os/device/audio_windows
+std.device.camera	device/camera_darwin
+std.detail.os.device.camera	detail/os/device/capture_darwin detail/os/device/camera_windows detail/os/device/camera_linux
+std.device.gamepad	device/gamepad_windows
+std.detail.os.device.gamepad	detail/os/device/controller_windows
+std.device.gpu	device/gpu_linux
+std.detail.os.device.transport	detail/os/device/transport detail/os/device/transport_linux detail/os/device/transport_other
+std.device.can	device/can
+std.device.gpio	device/gpio
+std.device.spi	device/spi
+std.device.i2c	device/i2c
+std.device.bluetooth	device/bluetooth
+std.detail.os.device.bluetooth	detail/os/device/bluetooth_address detail/os/device/bluetooth_darwin detail/os/device/bluetooth_linux detail/os/device/bluetooth_windows
+std.detail.os.device	detail/os/device/channel
+std.device.camera	device/camera
+std.device.usb	device/usb
+std.detail.os.device.usb	detail/os/device/usb_linux detail/os/device/usb_darwin detail/os/device/usb_windows
+std.device.hid	device/hid
+std.detail.os.device.hid	detail/os/device/hid_linux detail/os/device/hid_windows detail/os/device/hid_darwin
+std.detail.os.device	detail/os/device/input_darwin
+std.device.midi	device/midi
+std.detail.os.device.midi	detail/os/device/midi_port detail/os/device/midi_darwin detail/os/device/midi_linux detail/os/device/midi_windows
+std.detail.os.device	detail/os/device/input_buffer
+std.device.gamepad	device/gamepad device/gamepad_linux
+std.detail.os.device.gamepad	detail/os/device/gamepad_darwin
+std.device.gamepad	device/gamepad_sample
+std.detail.os.device.gamepad	detail/os/device/gamepad_axis
+std.device.serial	device/serial
+std.device.storage	device/storage
+std.detail.os.device.storage	detail/os/device/storage_darwin detail/os/device/storage_linux detail/os/device/storage_windows
+std.detail.os.device	detail/os/device/darwin
+std.device	device/device
+std.detail.os.device	detail/os/device/linux detail/os/device/media_darwin detail/os/device/windows
+std.concurrency.thread.device	detail/os/concurrency/thread_info_support_darwin
+std.system.host	detail/os/system/environment_support_darwin
+std.system.hardware.detail	detail/os/system/hardware/hardware_support_darwin
+std.io.filesystem.device	detail/os/io/filesystem/random_support_darwin
+std.detail.os.system.process	detail/os/system/process/process_limits_linux
+std.detail.os.io.storage	detail/os/io/filesystem/mounts_linux
+std.system.host	detail/os/system/environment_support_linux
+std.io.filesystem.device	detail/os/io/filesystem/random_support_linux
+@windows_modules
+@system_modules
+std.system.uefi	system/uefi/status
+std.system.windows.virtualization	system/windows/virtualization/real_mode
+std.system.windows.virtualization.detail	system/windows/virtualization/cpu system/windows/virtualization/svm system/windows/virtualization/vmx
+std.system.posix	system/posix/syscall system/posix/darwin_arm64 system/posix/darwin_x86_64 system/posix/linux_arm64 system/posix/linux_x86_64

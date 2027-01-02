@@ -1,4 +1,5 @@
 #include "cpp_imports.h"
+#include <cpp_profiles.h>
 #include "clang_ast.h"
 #include "clang_tools.h"
 
@@ -39,7 +40,7 @@ namespace mamba {
                                          const cpp_binding_plan& plan, call& query) {
             if (!is_class_type(type)) return nullptr;
             const auto& record = context.declarations.native_definition(type);
-            if (!record.cpp_object()) return nullptr;
+            if (!record.cpp_object) return nullptr;
             auto name = std::string_view(record.name).substr(4);
             name = name.substr(0, name.find('<'));
             const auto found = std::ranges::find(plan.api.classes, name, &cpp::binding::name);
@@ -57,6 +58,19 @@ namespace mamba {
             return query.types.size() == found->arity ? &*found : nullptr;
         }
 
+        // Discovery only. Leave the original syntax untouched so the normal
+        // overload resolver handles index access, assignment and safety checks.
+        std::optional<call_expression> index_call(const syntax_tree& tree, node_id node) {
+            const auto& syntax = tree[node].value;
+            const auto* update = std::get_if<assignment_expression>(&syntax);
+            const auto* index = std::get_if<subscript_expression>(update ? &tree[update->target].value : &syntax);
+            if (!index || !index->additional.empty() || index->assignment_target != (update != nullptr)) return {};
+            call_expression call{index->site, {index->array, index->index}};
+            call.method = true;
+            if (update) call.arguments.push_back(update->value);
+            return call;
+        }
+
         void collect(const cpp_header_environment& environment, cpp_binding_plan& plan,
                      const compilation_context& context, std::size_t file_index, std::string_view source,
                      const language_pack& language, requests& pending) {
@@ -70,16 +84,22 @@ namespace mamba {
             }
             for (std::size_t i = 0; i < nodes.size(); ++i) {
                 const auto* syntax = std::get_if<call_expression>(&nodes[i].value);
-                if (!syntax || syntax->invoke_value || syntax->implicit_receiver || !syntax->name.length) continue;
+                std::optional<call_expression> index;
+                if (!syntax) {
+                    index = index_call(file.syntax.tree, {i});
+                    if (!index) continue;
+                    syntax = &*index;
+                }
+                if (syntax->invoke_value || syntax->implicit_receiver || !syntax->name.length) continue;
                 if (syntax->name.offset + syntax->name.length > source.size()) continue;
                 const auto bound = file.symbol_for({i});
-                const bool local = bound && context.files[bound->file_index].scope.name != "cpp";
+                const bool local = bound && context.c_calls.cpp_binding_file != bound->file_index;
                 if (local && !syntax->method) continue;
                 call query{};
                 const auto has_object_argument = [&] {
                     for (std::size_t j = query.kind == call_kind::method; j < syntax->arguments.size(); ++j) {
                         const auto* value = file.expression_for(syntax->arguments[j]);
-                        if (value && is_class_type(value->type) && context.declarations.native_definition(value->type).cpp_object()) return true;
+                        if (value && is_class_type(value->type) && context.declarations.native_definition(value->type).cpp_object) return true;
                     }
                     return false;
                 };
@@ -95,12 +115,15 @@ namespace mamba {
                     query.kind = call_kind::method;
                     query.name = syntax->protocol_member.empty() ? spelling : std::string(syntax->protocol_member);
                     record = receiver_type(context, self->type, plan, query);
-                    if (!clang_ast::identifier(query.name)) continue;
+                    if (index) {
+                        if (!record || record->trusted || local) continue;
+                        query.indexing = syntax->arguments.size() == 2 ? cpp::subscript::read : cpp::subscript::write;
+                        query.name = query.indexing == cpp::subscript::read ? cpp::profiles::subscript_reader : "operator[]";
+                    } else if (!clang_ast::identifier(query.name)) continue;
                     const auto& members = environment.catalog.members;
                     const auto owner = members.find(query.qualified);
-                    if (query.name == "_cpp_assign") {
-                        if (!record || syntax->protocol_member.empty() || syntax->arguments.size() != 3 || record->trusted) continue;
-                    } else if (!record || owner == members.end() || !owner->second.contains(query.name)) {
+                    if (query.indexing != cpp::subscript::write && (!record || owner == members.end() || !owner->second.contains(query.name))) {
+                        if (index) continue;
                         // Only synthesize a free binding for an unresolved name
                         // or a previous free binding. Never replace a failed
                         // member/extension call with an unrelated overload.
@@ -108,7 +131,7 @@ namespace mamba {
                         bool ambiguous = false;
                         if (context.lookup_extension(file.scope, self->type, self->scalar, spelling, ambiguous) || ambiguous) continue;
                         const auto visible = context.lookup_call(file.scope, spelling, ambiguous);
-                        if (ambiguous || (visible != context.functions.end() && context.files[visible->second.file_index].scope.name != "cpp")) continue;
+                        if (ambiguous || (visible != context.functions.end() && context.c_calls.cpp_binding_file != visible->second.file_index)) continue;
                         record = nullptr;
                         query = {};
                     }
@@ -139,7 +162,7 @@ namespace mamba {
                 // A predeclared scalar overload does not cover a C++ handle.
                 // Keep the audited container signatures closed to extra overloads.
                 if (record && std::ranges::any_of(record->operations, [&](const cpp::operation& op) {
-                    return op.name == query.name && op.instances.empty();
+                    return op.indexing == query.indexing && op.name == query.name && op.instances.empty();
                 }) && (record->trusted || !has_object_argument())) continue;
                 const site where{file_index, syntax->name, statements.contains(i)};
                 bool ready = true;
@@ -177,7 +200,7 @@ namespace mamba {
                 arguments.push_back("std::declval<" + native + ">()");
             }
             if (query.kind == call_kind::method)
-                return cpp::invocation("std::declval<" + type + "&>()", query.name, arguments);
+                return cpp::invocation("std::declval<" + type + "&>()", query.name, arguments, query.indexing);
             return cpp::invocation(query.kind == call_kind::constructor ? "new " + type : type, {}, arguments);
         }
 
@@ -244,28 +267,6 @@ namespace mamba {
             for (std::size_t i = 0; i < batch.size(); ++i) env.checked.emplace(*batch[i], std::move(answers[i]));
         }
 
-        cpp::call_safety standard_call(const call& query, std::string_view result) {
-            using enum cpp::call_safety;
-            if (query.qualified == "std::optional" && query.types.size() == 1) {
-                const auto& element = query.types.front();
-                const auto& args = query.arguments;
-                if (query.kind == call_kind::constructor && (args.empty() || args == query.types)) return checked;
-                if (query.kind != call_kind::method) return explicit_unsafe;
-                if (args.empty() && ((query.name == "has_value" && result == "bool") ||
-                    (query.name == "reset" && result == "void") || (query.name == "value" && result == element))) return checked;
-                if (query.name == "value_or" && result == element && args == query.types) return checked;
-                return explicit_unsafe;
-            }
-            if (query.kind != call_kind::function) return explicit_unsafe;
-            if (result != "int" && result != "int64" && result != "uint32" && result != "uint64") return explicit_unsafe;
-            if (!std::ranges::all_of(query.arguments, [&](const auto& arg) { return arg == result; })) return explicit_unsafe;
-            if (query.qualified == "std::clamp" && query.arguments.size() == 3) return ordered_bounds;
-            if (query.arguments.size() != 2) return explicit_unsafe;
-            if (query.qualified == "std::min" || query.qualified == "std::max") return checked;
-            if (query.qualified == "std::gcd") return result.starts_with('u') ? checked : representable_magnitudes;
-            return explicit_unsafe;
-        }
-
         // A factory can introduce a class which the source never names. Use
         // the same catalog and namespace checks as an explicit constructor.
         std::string object_result(cpp_header_environment& env, cpp::interface& api, const resolution& answer, const language_pack& language) {
@@ -296,7 +297,8 @@ namespace mamba {
             cpp::operation op{query.name, result, {}};
             // A user header can change the selected overload, even for a
             // familiar short name. Only the system-only probe gets a profile.
-            if (env.system_headers_only) op.safety = standard_call(query, result);
+            op.indexing = query.indexing;
+            if (env.system_headers_only) op.safe_when = cpp::profiles::safe_when(query, result);
             const auto& symbols = cpp::locate(env, query.qualified, language);
             for (std::size_t i = 0; i < query.arguments.size(); ++i)
                 op.parameters.push_back({"arg" + std::to_string(i), query.arguments[i]});
@@ -312,13 +314,20 @@ namespace mamba {
                 record.origin.identifier = short_name(cpp_import_spelling(query.receiver));
             }
             op.origin = symbols.origin(query.name, query.arguments.size());
+            cpp::instance instance{query.types, query.arguments};
+            // Each index operator needs a concrete return type. Keep exactly
+            // the signature selected by Clang, including the receiver.
+            if (op.indexing != cpp::subscript::none) {
+                op.instances.emplace(std::move(instance), result);
+                record.operations.push_back(std::move(op));
+                return;
+            }
             // Group calls by method and arity, then deduce any varying
             // parameters independently. In map<int,int>, equal scalar types
             // do not say whether a parameter represents the key or value.
-            cpp::instance instance{query.types, query.arguments};
             for (auto& existing : record.operations) {
-                if (existing.instances.empty() || existing.name != op.name || existing.parameters.size() != op.parameters.size()) continue;
-                if (existing.safety != op.safety) existing.safety = cpp::call_safety::explicit_unsafe;
+                if (existing.instances.empty() || existing.indexing != op.indexing || existing.name != op.name || existing.parameters.size() != op.parameters.size()) continue;
+                if (existing.safe_when != op.safe_when) existing.safe_when.reset();
                 for (std::size_t i = 0; i < op.parameters.size(); ++i) {
                     if (existing.parameters[i].type != op.parameters[i].type) {
                         existing.parameters[i].type = "A" + std::to_string(i);

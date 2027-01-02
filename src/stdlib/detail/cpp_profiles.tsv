@@ -1,0 +1,40 @@
+# Only standard headers with matching declarations supply these contracts.
+# Algorithm, qualified name, editor suffix, arity, proof obligation.
+algorithm	std::min	(a, b)	2	total
+algorithm	std::max	(a, b)	2	total
+algorithm	std::clamp	(value, low, high)	3	ordered_bounds
+algorithm	std::gcd	(a, b)	2	representable_magnitudes
+# Read a subscript through this member unless a sequence supplies its own adapter.
+subscript	at
+# Sequence, qualified name, header suffix, required member, operation groups.
+sequence	std::vector	/vector	push_back	sequence indexed reservable
+sequence	std::deque	/deque	push_back	sequence indexed double_ended
+sequence	std::list	/list	push_back	sequence double_ended
+# Method, group, member, named parameters, result, adapter operation, optional guard on the receiver.
+method	sequence	-	-	-	construct
+method	sequence	-	count:usize	-	construct
+method	sequence	-	count:usize value:T	-	construct
+method	sequence	size	-	usize	call
+method	sequence	empty	-	bool	call
+method	sequence	clear	-	void	call
+method	sequence	resize	count:usize	void	call
+method	sequence	push_back	value:T	void	call
+method	sequence	pop_back	-	void	call	jvav_cpp_require_element
+method	sequence	front	-	T	call	jvav_cpp_require_element
+method	sequence	back	-	T	call	jvav_cpp_require_element
+method	indexed	at	index:usize	T	call
+method	indexed	at	index:usize	T	read
+method	indexed	at	index:usize value:T	void	write
+method	reservable	capacity	-	usize	call
+method	reservable	reserve	count:usize	void	call
+method	double_ended	push_front	value:T	void	call
+method	double_ended	pop_front	-	void	call	jvav_cpp_require_element
+# Value, owner, member, argument, result. T is the owner's sole type parameter.
+value	std::optional	-	-	-
+value	std::optional	-	T	-
+value	std::optional	has_value	-	bool
+value	std::optional	reset	-	void
+value	std::optional	value	-	T
+value	std::optional	value_or	T	T
+# Extension, header, record, required declarations, visible names.
+extension	iostream	std::ostream	std::cout std::cerr std::clog	cout cerr clog endl ostream

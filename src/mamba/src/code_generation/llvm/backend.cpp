@@ -1,16 +1,21 @@
+#include <native_abi.h>
 #include "class_storage.h"
-#include "crypto.h"
+#include <thread_abi.h>
+#include "library_kernels.h"
 #include "exception_abi.h"
-#include "vector_storage.h"
+#include "fault_access.h"
 #include <code_generation/llvm.h>
 #include <code_analysis/conditional.h>
+#include <code_analysis/binding/operations.h>
 #include <code_analysis/flow/closures.h>
 #include <code_analysis/standard_library.h>
 #include <llvm/ADT/StringSet.h>
 #include <llvm/Linker/Linker.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
+#include <llvm/Transforms/Utils/LoopUtils.h>
 #include <llvm/Transforms/Utils/ModuleUtils.h>
 #include <algorithm>
+#include <array>
 #include <messages.h>
 
 #include <code_generation/llvm/assembly.h>
@@ -24,7 +29,6 @@
 #include <llvm/Transforms/Scalar/LICM.h>
 #include <llvm/Transforms/Scalar/LoopPassManager.h>
 #include <code_generation/llvm/reference_elision.h>
-#include "temporary_storage.h"
 #include "executable.h"
 #include "parallel.h"
 #include <llvm/Transforms/IPO/Annotation2Metadata.h>
@@ -39,7 +43,6 @@
 #include <llvm/ADT/SmallString.h>
 #include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/SmallPtrSet.h>
-#include <llvm/ADT/StringSwitch.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/Analysis/AssumptionCache.h>
 #include <llvm/Analysis/LoopInfo.h>
@@ -67,125 +70,17 @@
 #include <llvm/Target/TargetMachine.h>
 #include <llvm/TargetParser/Host.h>
 
-#include <cmath>
 #include <cstdint>
 #include <iterator>
 #include <memory>
 #include <optional>
 #include <chrono>
+#include <set>
 #include <stdexcept>
 #include <utility>
 
 namespace mamba::codegen {
     namespace {
-        // Keep the hosted call for exceptional inputs. In particular, a
-        // non-finite operand must not reach speculative FP arithmetic here.
-        template<class Emit>
-        void guarded_math(llvm::CallInst& call, llvm::Value* use_fast, Emit emit) {
-            llvm::Instruction *fast, *fallback;
-            llvm::SplitBlockAndInsertIfThenElse(use_fast, &call, &fast, &fallback);
-            llvm::IRBuilder<> builder(fast);
-            builder.SetCurrentDebugLocation(call.getDebugLoc());
-            auto* value = emit(builder);
-            auto* join = call.getParent();
-            call.moveBefore(*fallback->getParent(), fallback->getIterator());
-            builder.SetInsertPoint(&join->front());
-            auto* result = builder.CreatePHI(call.getType(), 2);
-            call.replaceAllUsesWith(result);
-            result->addIncoming(value, fast->getParent());
-            result->addIncoming(&call, fallback->getParent());
-        }
-
-        void lower_nextafter(llvm::CallInst& call) {
-            llvm::IRBuilder<> guard(&call);
-            auto* x = guard.CreateBitCast(call.getArgOperand(0), guard.getInt64Ty());
-            auto* target = guard.CreateBitCast(call.getArgOperand(1), guard.getInt64Ty());
-            // The adjacent encoding must stay normal. Leave zeros, the two
-            // boundary magnitudes, subnormals and NaNs to the system library.
-            constexpr std::uint64_t first = 0x0010000000000001;
-            constexpr std::uint64_t last = 0x7fefffffffffffff;
-            constexpr std::uint64_t magnitude = 0x7fffffffffffffff;
-            auto* distance = guard.CreateSub(guard.CreateAnd(x, magnitude), guard.getInt64(first));
-            auto* interior = guard.CreateICmpULT(distance, guard.getInt64(last - first));
-            auto* ordered = guard.CreateICmpULE(guard.CreateAnd(target, magnitude), guard.getInt64(last + 1));
-            guarded_math(call, guard.CreateAnd(interior, ordered), [&](llvm::IRBuilder<>& b) {
-                // A same-sign target with a larger magnitude advances the
-                // encoding by one. A change of sign always heads toward zero.
-                auto* same_sign = b.CreateICmpSGE(b.CreateXor(x, target), b.getInt64(0));
-                auto* advance = b.CreateAnd(same_sign, b.CreateICmpUGT(target, x));
-                auto* step = b.CreateSelect(advance, b.getInt64(1), b.getInt64(-1));
-                auto* result = b.CreateSelect(b.CreateICmpEQ(x, target), target, b.CreateAdd(x, step));
-                return b.CreateBitCast(result, call.getType());
-            });
-        }
-
-        void lower_binary_remainder(llvm::CallInst& call, bool nearest) {
-            auto* divisor = llvm::dyn_cast<llvm::ConstantFP>(call.getArgOperand(1));
-            if (!divisor || !divisor->getValueAPF().isNormal()) return;
-            auto value = divisor->getValueAPF();
-            value.clearSign();
-            const int exponent = value.getExactLog2();
-            // A binary64 divisor 2^k has an exact reciprocal in this range.
-            // For |x| in [2^(k-1), 2^(k+52)), both scaling operations are
-            // exact, and the difference is either zero or a normal number.
-            if (exponent < -969 || exponent > 970) return;
-            llvm::IRBuilder<> guard(&call);
-            auto* x = call.getArgOperand(0);
-            auto* bits = guard.CreateBitCast(x, guard.getInt64Ty());
-            auto* power = guard.CreateLShr(bits, 52);
-            auto* distance = guard.CreateSub(guard.CreateAnd(power, 0x7ff), guard.getInt64(exponent + 1022));
-            guarded_math(call, guard.CreateICmpULT(distance, guard.getInt64(53)), [&](llvm::IRBuilder<>& b) {
-                auto* ratio = b.CreateFMul(x, llvm::ConstantFP::get(x->getType(), std::ldexp(1.0, -exponent)));
-                auto* count = b.CreateUnaryIntrinsic(nearest ? llvm::Intrinsic::roundeven : llvm::Intrinsic::trunc, ratio);
-                auto* multiple = b.CreateFMul(count, llvm::ConstantFP::get(x->getType(), value));
-                auto* remainder = b.CreateFSub(x, multiple);
-                llvm::Value* signed_value = b.CreateBinaryIntrinsic(llvm::Intrinsic::copysign, remainder, x);
-                if (!nearest) return signed_value;
-                // Rounding to nearest can change the sign of a nonzero remainder.
-                auto* exact = b.CreateFCmpOEQ(remainder, llvm::ConstantFP::get(x->getType(), 0.0));
-                return b.CreateSelect(exact, signed_value, remainder);
-            });
-        }
-
-        // Match direct calls after linking. An application definition, an
-        // indirect call or an unrelated extern with the same name must survive.
-        void lower_hosted_math(llvm::Module& module, bool native_rounding) {
-            for (auto& function : llvm::make_early_inc_range(module)) {
-                if (!function.isDeclaration() || !function.getReturnType()->isDoubleTy()) continue;
-                auto intrinsic = llvm::StringSwitch<llvm::Intrinsic::ID>(function.getName())
-                    .Case("ceil", llvm::Intrinsic::ceil)
-                    .Case("floor", llvm::Intrinsic::floor)
-                    .Case("trunc", llvm::Intrinsic::trunc)
-                    .Case("round", llvm::Intrinsic::round)
-                    .Case("copysign", llvm::Intrinsic::copysign)
-                    .Case("fma", llvm::Intrinsic::fma)
-                    .Default(llvm::Intrinsic::not_intrinsic);
-                const auto name = function.getName();
-                const bool adjacent = name == "nextafter";
-                const bool remainder = native_rounding && (name == "fmod" || name == "remainder");
-                if (intrinsic == llvm::Intrinsic::not_intrinsic && !adjacent && !remainder) continue;
-                for (auto* user : llvm::make_early_inc_range(function.users())) {
-                    auto* call = llvm::dyn_cast<llvm::CallInst>(user);
-                    if (!call || call->getCalledFunction() != &function || !call->getMetadata("jvav.hosted_math") ||
-                        call->getFunction()->hasFnAttribute(llvm::Attribute::OptimizeNone)) continue;
-                    if (adjacent || remainder) {
-                        const auto& caller = *call->getFunction();
-                        if (caller.hasOptSize() || caller.hasFnAttribute("jvav.constant_time") || caller.hasFnAttribute("jvav.crypto_primitive")) continue;
-                        if (call->isMustTailCall() || call->hasOperandBundles() || call->arg_size() != 2 ||
-                            !call->getArgOperand(0)->getType()->isDoubleTy() || !call->getArgOperand(1)->getType()->isDoubleTy()) continue;
-                        if (adjacent) lower_nextafter(*call);
-                        else lower_binary_remainder(*call, name == "remainder");
-                        continue;
-                    }
-                    llvm::IRBuilder<> builder(call);
-                    llvm::SmallVector<llvm::Value*, 3> args(call->args());
-                    auto* result = builder.CreateIntrinsic(intrinsic, {call->getType()}, args);
-                    call->replaceAllUsesWith(result);
-                    call->eraseFromParent();
-                }
-            }
-        }
-
         void configure_arithmetic(llvm::Module& module, const llvm_runtime_options& runtime,
                                   const llvm::Triple& triple, const language_pack& language) {
             // arm64 macOS targets only Apple Silicon. A scheduling model also
@@ -217,7 +112,7 @@ namespace mamba::codegen {
         // Only the remaining shared allocations need bookkeeping. Do not
         // specialize unknown sizes or layouts with dynamic field cleanup.
         void select_class_pages(llvm::Module& module, bool finalizable) {
-            auto* make = module.getFunction(finalizable ? "std.detail.native.new_finalizable_class" : "std.detail.native.new_shared_class");
+            auto* make = module.getFunction(finalizable ? native_abi::new_finalizable_class : native_abi::new_shared_class);
             if (!make || !make->isDeclaration()) return;
             for (auto* user : llvm::make_early_inc_range(make->users())) {
                 auto* call = llvm::dyn_cast<llvm::CallInst>(user);
@@ -232,7 +127,7 @@ namespace mamba::codegen {
                 llvm::IRBuilder<> builder(call);
                 builder.SetCurrentDebugLocation(call->getDebugLoc());
                 auto* type = llvm::FunctionType::get(call->getType(), llvm::SmallVector<llvm::Type*, 6>(6, builder.getInt64Ty()), false);
-                auto pooled = module.getOrInsertFunction("std.detail.native.new_pooled_class", type);
+                auto pooled = module.getOrInsertFunction(native_abi::new_pooled_class, type);
                 // Until proven otherwise clear every owned field and start
                 // with no owners beyond the constructor's own reference.
                 llvm::SmallVector<llvm::Value*, 6> args(call->args());
@@ -296,7 +191,7 @@ namespace mamba::codegen {
         void specialize_class_initializers(llvm::Module& module, llvm::StringRef name) {
             auto* pooled = module.getFunction(name);
             if (!pooled || !pooled->hasLocalLinkage()) return;
-            auto* retain = module.getFunction("std.detail.native.retain");
+            auto* retain = module.getFunction(native_abi::retain);
             llvm::SmallVector<llvm::CallInst*> allocations;
             for (auto* user : pooled->users()) {
                 auto* call = llvm::dyn_cast<llvm::CallInst>(user);
@@ -318,10 +213,10 @@ namespace mamba::codegen {
         }
 
         // Attach the layout fact only after ownership promotion. Headerless
-        // borrows must never inherit assumptions about a managed address.
+        // references must never inherit assumptions about a managed address.
         void specialize_counted_loads(llvm::Module& module) {
-            auto* retain = module.getFunction("std.detail.native.retain");
-            auto* release = module.getFunction("std.detail.native.release");
+            auto* retain = module.getFunction(native_abi::retain);
+            auto* release = module.getFunction(native_abi::release);
             llvm::SmallPtrSet<llvm::LoadInst*, 32> seen;
             for (auto* counter : {retain, release}) {
                 if (!counter || !counter->hasLocalLinkage()) continue;
@@ -353,18 +248,17 @@ namespace mamba::codegen {
             }
         }
 
-        // Foreign hosts can also enter a module without a visible launch.
-        // Importing the shared-view library declares that boundary explicitly.
+        // A foreign caller can share a value without a visible worker launch.
         bool concurrent_entries(const compilation_context& compilation, const llvm::Module& module) {
             for (const auto& unit : compilation.files)
-                if (unit.scope.name == "std.concurrency.shared" || std::ranges::find(unit.scope.imports, "std.concurrency.shared") != unit.scope.imports.end()) return true;
+                for (const auto& [offset, attribute] : unit.operations)
+                    if (attribute.kind == "native_policy" && attribute.argument == "concurrent_entry") return true;
             for (const auto& fn : module) {
                 if (fn.getMetadata("jvav.export")) return true;
                 if (!fn.isDeclaration() || fn.use_empty() || fn.isIntrinsic()) continue;
                 const auto name = fn.getName();
-                if (name == "pthread_create" || name == "pthread_create_suspended_np" || name == "CreateThread" ||
-                    name == "_beginthreadex" || name == "thrd_create") return true;
-                if (name.starts_with("std.detail.native.")) continue;
+                if (jvav::host::worker_for(name)) return true;
+                if (name.starts_with(native_abi::prefix)) continue;
                 for (const auto* user : fn.users()) {
                     const auto* call = llvm::dyn_cast<llvm::CallBase>(user);
                     if (!call || call->getCalledFunction() != &fn) continue;
@@ -378,13 +272,12 @@ namespace mamba::codegen {
         // Only guard the trusted allocator. All entry points share its page
         // lists. A replacement owns its synchronization and reentrancy policy.
         void serialize_heap(llvm::Module& module) {
-            for (auto name : {"std.memory.resource.heap$allocate", "std.memory.resource.try_allocate_bytes", "std.memory.resource.heap$deallocate", "std.memory.resource.heap$trim"}) {
-                auto* fn = module.getFunction(name);
-                if (!fn || fn->isDeclaration()) continue;
-                llvm::IRBuilder<> builder(&*fn->getEntryBlock().getFirstInsertionPt());
-                builder.CreateCall(module.getOrInsertFunction("std.detail.native.lock_heap", builder.getVoidTy()));
-                auto unlock = module.getOrInsertFunction("std.detail.native.unlock_heap", builder.getVoidTy());
-                for (auto& block : *fn) {
+            for (auto& fn : module) {
+                if (fn.isDeclaration() || !fn.hasFnAttribute("jvav.heap")) continue;
+                llvm::IRBuilder<> builder(&*fn.getEntryBlock().getFirstInsertionPt());
+                builder.CreateCall(module.getOrInsertFunction(native_abi::lock_heap, builder.getVoidTy()));
+                auto unlock = module.getOrInsertFunction(native_abi::unlock_heap, builder.getVoidTy());
+                for (auto& block : fn) {
                     if (!llvm::isa<llvm::ReturnInst>(block.getTerminator())) continue;
                     builder.SetInsertPoint(block.getTerminator());
                     builder.CreateCall(unlock);
@@ -399,29 +292,29 @@ namespace mamba::codegen {
                                  std::span<const std::string_view> features, source_target platform,
                                  const language_pack& language, bool standalone_bytes, bool concurrent, const compilation_context& program) {
             const bool replacement_heap = !detail::uses_default_heap(program);
-            const auto async_entry = [](llvm::StringRef name) {
-                return name == "jvav_async_step" || name == "jvav_async_clock" || name == "jvav_async_wait" ||
-                       name == "jvav_async_enter" || name == "jvav_async_open" || name == "jvav_async_close" ||
-                       name == "jvav_async_join_one" || name == "jvav_async_portable" ||
-                       name == "jvav_async_watch" || name == "jvav_async_unwatch" || name == "jvav_async_post" ||
-                       name == "jvav_async_retain_reactor" || name == "jvav_async_release_reactor";
-            };
-            const auto needs_runtime = [&](const llvm::Function& fn) {
-                const auto name = fn.getName();
-                if (!fn.isDeclaration() || fn.use_empty()) return false;
-                return name.starts_with("std.detail.native.") || async_entry(name) || name == "jvav_thread_execute" ||
-                       name == "jvav_io_storage" || name == "jvav_try_io_storage" ||
-                       name == "jvav_string_storage" || name == "jvav_string_bucket_hash" || name == "jvav_try_string_storage" ||
-                       name == "jvav_crypto_storage" || name == "jvav_init_crypto_storage" ||
-                       name == "jvav_cpp_region" || name == "jvav_objc_region" ||
-                       name == "jvav_open_file_mapping" || name == "jvav_create_file" ||
-                       name == "jvav_adopt_output" || name == "jvav_map_descriptor" ||
-                       name == "jvav_close_output_file" || name == "jvav_write_file";
+            static constexpr std::pair<std::string_view, std::string_view> exports[] = {
+#include <native_exports.inc>
             };
             const bool freestanding = platform == source_target::provider || platform == source_target::uefi || standalone_bytes;
-            if (!freestanding && !std::ranges::any_of(module, needs_runtime)) return;
+            bool needs_runtime = freestanding;
+            std::set<std::string_view> groups{"core"};
+            if (concurrent) groups.insert("concurrent");
+            if (freestanding) groups.insert("weak");
+            for (const auto& [symbol, group] : exports) {
+                if (group == "weak") continue;
+                const auto* fn = module.getFunction(llvm::StringRef(symbol));
+                if (!fn || !fn->isDeclaration() || fn->use_empty()) continue;
+                needs_runtime = true;
+                groups.insert(group);
+            }
+            if (!needs_runtime) return;
 
-            static constexpr library_source native[] = {
+            struct runtime_source {
+                library_source source;
+                std::string_view group;
+                std::string_view variant;
+            };
+            static constexpr runtime_source native[] = {
 #include <native.inc>
             };
             std::vector<library_source> files;
@@ -430,35 +323,38 @@ namespace mamba::codegen {
                 files.push_back(file);
                 sources.push_back(file.text);
             };
-            const bool manual_frames = llvm::any_of(module, [](const llvm::Function& fn) {
-                return fn.getName().starts_with("std.detail.native.coroutine_");
-            });
-            const bool async_frames = llvm::any_of(module, [&](const llvm::Function& fn) {
-                return fn.getName().starts_with("std.detail.native.async_") || async_entry(fn.getName());
-            });
             // Native helpers have their own definitions, independent of the
             // application. Keep the selected source alive through IR emission.
+            auto flags = library_conditions(platform, program.allocation_error.has_value());
+            if (standalone_bytes) flags.emplace("standalone_bytes", true);
             std::vector<std::string> selected_sources;
             selected_sources.reserve(std::size(native));
-            for (auto file : native) {
+            std::vector<std::string> variants;
+            for (const auto& unit : native) {
+                if (!unit.variant.empty()) {
+                    auto* declaration = module.getFunction(llvm::StringRef(unit.variant));
+                    if (!declaration || !declaration->isDeclaration()) continue;
+                    variants.emplace_back(unit.variant);
+                } else if (!groups.contains(unit.group)) continue;
+                auto file = unit.source;
                 const std::string_view path(file.path);
-                if (path == "stdlib/detail/integer.jvav" && !module.getFunction("std.detail.native.integer_text")) continue;
-                if (!concurrent && path == "stdlib/detail/object_concurrent.jvav") continue;
-                if (!manual_frames && (path == "stdlib/detail/coroutine.jvav" || path == "stdlib/detail/thread.jvav")) continue;
-                if (path.starts_with("stdlib/detail/async") && !manual_frames && !async_frames) continue;
-                // Only a throwing entry point needs the standard error stream.
-                if (path == "stdlib/detail/exception.jvav" && !module.getFunction("std.detail.native.report_uncaught_exception")) continue;
-
-                if (!source_enabled(file.text, platform) && !(standalone_bytes && path == "stdlib/detail/bytes.jvav")) continue;
-                auto selected = select_branches(file.text, {}, language);
+                auto selected = select_branches(file.text, flags, language);
                 for (const auto& issue : selected.issues) {
                     if (!issue.warning) throw std::runtime_error(std::string(path) + ": " + issue.message);
                 }
-                if (selected.masked) file.text = selected_sources.emplace_back(std::move(*selected.masked));
+                if (selected.masked) {
+                    if (selected.masked->find_first_not_of(" \t\r\n") == std::string::npos) continue;
+                    file.text = selected_sources.emplace_back(std::move(*selected.masked));
+                }
                 append(file);
             }
+            const auto native_count = files.size();
             for (const auto& file : standard_library_for(sources, {}, platform, program.allocation_error.has_value())) append(file);
-            const auto library = analyze_sources(sources, {}, language);
+            auto library = analyze_sources(sources, {}, language);
+            // Only this prefix comes from native.inc. Its target-selected text
+            // stays alive until after the private runtime module is linked.
+            for (std::size_t i = 0; i < native_count; ++i)
+                detail::read_embedded_operations(library.files[i], sources[i]);
             for (std::size_t i = 0; i < files.size(); ++i) {
                 for (const auto& error : diagnostics_for(library.files[i])) {
                     if (error.severity == diagnostic_severity::error)
@@ -470,59 +366,57 @@ namespace mamba::codegen {
             part->setDataLayout(module.getDataLayout());
             const native_assembly assembly(library, target, features);
             emit_module(*part, library, assembly);
+            for (const auto& entry : variants) {
+                auto* implementation = part->getFunction(entry);
+                if (!implementation || implementation->isDeclaration() || implementation->getFunctionType() != module.getFunction(entry)->getFunctionType())
+                    throw std::runtime_error("incompatible native variant " + entry);
+                implementation->addFnAttr(llvm::Attribute::AlwaysInline);
+            }
             // Generic instance numbers are local to a compilation. The
             // application and native library can both have a $T0 with
             // different types, even for the same template.
             for (const auto& [name, id] : library.functions) {
                 const auto& declaration = library.function_syntax(id);
-                if (!declaration.template_origin || declaration.external()) continue;
+                if (declaration.external()) continue;
+                const auto policy = id.file_index < native_count ? detail::operation(library, id, "native_policy") : std::string_view{};
+                const auto handle = id.file_index < native_count ? detail::operation(library, id, "handle_policy") : std::string_view{};
+                if (!declaration.template_origin && policy.empty() && handle.empty()) continue;
                 for (const auto instance : library.runtime_instances(id)) {
                     auto* fn = part->getFunction(library.runtime_name(id, instance));
-                    if (fn && !fn->isDeclaration()) fn->setLinkage(llvm::GlobalValue::InternalLinkage);
+                    if (!fn || fn->isDeclaration()) continue;
+                    if (declaration.template_origin) fn->setLinkage(llvm::GlobalValue::InternalLinkage);
+                    if (!handle.empty()) fn->addFnAttr("jvav.handle", handle);
+                    if (policy == "inline") fn->addFnAttr(llvm::Attribute::AlwaysInline);
+                    if (policy == "outline" || policy == "cold") fn->addFnAttr(llvm::Attribute::NoInline);
+                    if (policy == "cold") fn->addFnAttr(llvm::Attribute::Cold);
                 }
-            }
-            // Only the bundled implementation has this effect on a borrowed string.
-            if (auto* hash = part->getFunction("jvav_string_bucket_hash"); hash && !hash->isDeclaration()) {
-                hash->addFnAttr("jvav.string_key_cache");
-                hash->addFnAttr(llvm::Attribute::AlwaysInline);
             }
             // A replacement without a fallible entry point cannot release
             // storage obtained from the bundled heap. Treat it as exhausted.
             if (replacement_heap) {
-                constexpr auto hook = "std.memory.resource.try_allocate_bytes";
-                const auto* supplied = module.getFunction(hook);
+                const auto hook = detail::fallible_heap_allocator(library);
+                if (!hook) throw std::runtime_error(language(msg::link_failed));
+                const auto& name = library[*hook].name;
+                const auto* supplied = module.getFunction(name);
                 if (!supplied || supplied->isDeclaration()) {
-                    auto* attempt = part->getFunction(hook);
+                    auto* attempt = part->getFunction(name);
+                    if (!attempt) throw std::runtime_error(language(msg::link_failed));
                     attempt->deleteBody();
                     llvm::IRBuilder<> out(llvm::BasicBlock::Create(part->getContext(), "unavailable", attempt));
                     out.CreateRet(llvm::ConstantPointerNull::get(out.getPtrTy()));
                 }
             }
             if (concurrent && !replacement_heap) serialize_heap(*part);
-            // Apply only to private runtime definitions before linking. Leave
-            // application replacements and general heap calls untouched.
-            for (auto& fn : *part) {
-                auto name = fn.getName();
-                if (fn.isDeclaration() || !name.consume_front("std.detail.native.")) continue;
-                name = name.split('$').first;
-                if (name == "integer_text" || name == "record_exchange" || name == "record_indexed" || name == "record_uncached" || name == "find_change" ||
-                    name == "new_pooled_class" || name == "new_placed_class" || name == "take_class_slot" || name == "class_position" || name == "side_counter" || name == "drop_reference" ||
-                    name == "change_shared" || name == "change_count" || name == "retain" || name == "release" || name == "destroy_object") fn.addFnAttr(llvm::Attribute::AlwaysInline);
-                if (name == "append_borrow" || name == "destroy_pooled_class" || name == "destroy_other_object" || name == "open_class_page") fn.addFnAttr(llvm::Attribute::NoInline);
-                if (name == "retain_overflow" || name == "drop_overflow") {
-                    fn.addFnAttr(llvm::Attribute::NoInline);
-                    fn.addFnAttr(llvm::Attribute::Cold);
-                }
-            }
-
             // Code generation may introduce byte operations after IR linking.
             // Keep a weak definition for each unless the board supplies one.
-            const auto byte_operation = [](llvm::StringRef name) {
-                return name == "memcpy" || name == "memmove" || name == "memset" || name == "memcmp";
+            const auto weak_export = [](llvm::StringRef name) {
+                return std::ranges::any_of(exports, [&](const auto& entry) {
+                    return entry.second == "weak" && name == llvm::StringRef(entry.first);
+                });
             };
             if (freestanding) {
                 for (auto& fn : *part) {
-                    if (!byte_operation(fn.getName())) continue;
+                    if (!weak_export(fn.getName())) continue;
                     auto callee = module.getOrInsertFunction(fn.getName(), fn.getFunctionType());
                     llvm::appendToCompilerUsed(module, { llvm::cast<llvm::GlobalValue>(callee.getCallee()) });
                 }
@@ -555,11 +449,15 @@ namespace mamba::codegen {
                 [&](llvm::Module& linked, const llvm::StringSet<>& names) {
                     for (auto& fn : linked)
                         if (!fn.isDeclaration() && names.contains(fn.getName()))
-                            fn.setLinkage(freestanding && byte_operation(fn.getName())
+                            fn.setLinkage(freestanding && weak_export(fn.getName())
                                 ? llvm::GlobalValue::WeakAnyLinkage : llvm::GlobalValue::InternalLinkage);
                 })) throw std::runtime_error(language(msg::link_failed));
-            if (const auto unresolved = llvm::find_if(module, needs_runtime); unresolved != module.end())
-                throw std::runtime_error(std::string(language(msg::link_failed)) + " (" + unresolved->getName().str() + ")");
+            for (const auto& entry : exports) {
+                if (entry.second == "weak") continue;
+                const auto* fn = module.getFunction(llvm::StringRef(entry.first));
+                if (fn && fn->isDeclaration() && !fn->use_empty())
+                    throw std::runtime_error(std::string(language(msg::link_failed)) + " (" + fn->getName().str() + ")");
+            }
         }
 
         bool initialize_targets() {
@@ -743,7 +641,12 @@ namespace mamba::codegen {
             if (transfer->getSourceAddressSpace()) return 0;
             if (!transfer->getMetadata("jvav.disjoint_copy") && !transfer->getMetadata("jvav.byte_move")) return 0;
             constexpr unsigned stride = 128;
-            return bytes >= 32 * 1024 && bytes <= 64 * 1024 && bytes % stride == 0 ? stride : 0;
+            if (bytes < 32 * 1024 || bytes > 64 * 1024 || bytes % stride) return 0;
+            // With a common base, a large constant displacement can turn
+            // every paired store into two single stores. The system copy
+            // routine advances independent source and destination pointers.
+            if (llvm::getUnderlyingObject(transfer->getRawDest()) == llvm::getUnderlyingObject(transfer->getRawSource())) return 0;
+            return stride;
         }
 
         void expand_aligned_memory(llvm::Module& module) {
@@ -868,19 +771,89 @@ namespace mamba::codegen {
             return false;
         }
 
+        bool uses_fp_registers(const llvm::Function& fn) {
+            const auto invalid = [](const llvm::Instruction& op) {
+                return requires_fp_registers(op.getType()) ||
+                    llvm::any_of(op.operands(), [](const llvm::Use& input) { return requires_fp_registers(input->getType()); });
+            };
+            return llvm::any_of(fn.getFunctionType()->subtypes(), requires_fp_registers) || llvm::any_of(llvm::instructions(fn), invalid);
+        }
+
+        // An import brings in a complete namespace, e.g. the integer clock
+        // also brings duration.seconds_f64. Only the embedded library may
+        // drop unused operations that have no ABI on a scalar-only target.
+        void localize_fp_library_functions(llvm::Module& module, const compilation_context& compilation) {
+            llvm::SmallPtrSet<llvm::Function*, 32> library;
+            llvm::SmallVector<llvm::Function*> work;
+            for (const auto& [name, id] : compilation.functions) {
+                if (compilation.module(id.file_index) != "$std" || compilation.function_syntax(id).external()) continue;
+                for (const auto instance : compilation.runtime_instances(id)) {
+                    auto* fn = module.getFunction(compilation.runtime_name(id, instance));
+                    if (!fn || fn->isDeclaration() || !library.insert(fn).second) continue;
+                    if (uses_fp_registers(*fn)) work.push_back(fn);
+                }
+            }
+            while (!work.empty()) {
+                auto* fn = work.pop_back_val();
+                if (!library.erase(fn)) continue;
+                fn->setLinkage(llvm::GlobalValue::InternalLinkage);
+                for (auto* user : fn->users())
+                    if (auto* op = llvm::dyn_cast<llvm::Instruction>(user)) work.push_back(op->getFunction());
+            }
+        }
+
         // Reject unsupported ABIs before instruction selection. A backend
         // error here can otherwise abort the entire compiler process.
         void check_register_policy(const llvm::Module& module, const language_pack& language) {
             for (const auto& fn : module) {
-                if (fn.isDeclaration()) continue;
-                const auto invalid = [](const llvm::Instruction& op) {
-                    return requires_fp_registers(op.getType()) ||
-                        llvm::any_of(op.operands(), [](const llvm::Use& input) { return requires_fp_registers(input->getType()); });
-                };
-                if (llvm::any_of(fn.getFunctionType()->subtypes(), requires_fp_registers) || llvm::any_of(llvm::instructions(fn), invalid))
+                if (!fn.isDeclaration() && uses_fp_registers(fn))
                     throw std::invalid_argument(language(msg::native_simd_abi, fn.getName().str()));
             }
         }
+
+        // Inlining can join present and empty optional values before the
+        // caller tests the tag. Expose constant tags on the incoming edges
+        // so LLVM can bypass the join without speculating payload reads.
+        struct simplify_optional_tests : llvm::PassInfoMixin<simplify_optional_tests> {
+            static bool split(llvm::BasicBlock& block) {
+                using namespace llvm::PatternMatch;
+                if (!llvm::isa<llvm::PHINode>(block.front())) return false;
+                llvm::Value* condition;
+                llvm::BasicBlock* yes;
+                llvm::BasicBlock* no;
+                if (!match(block.getTerminator(), m_Br(m_Value(condition), yes, no))) return false;
+                auto* tag = llvm::dyn_cast<llvm::ExtractValueInst>(condition);
+                if (!tag || tag->getNumIndices() != 1 || tag->getIndices()[0] != 0) return false;
+                auto* join = llvm::dyn_cast<llvm::PHINode>(tag->getAggregateOperand());
+                if (!join || join->getParent() != &block) return false;
+                auto* type = llvm::dyn_cast<llvm::StructType>(join->getType());
+                if (!type || type->getNumElements() != 2) return false;
+
+                llvm::SmallVector<llvm::ConstantInt*, 4> flags;
+                for (auto& value : join->incoming_values()) {
+                    auto* flag = llvm::dyn_cast_or_null<llvm::ConstantInt>(llvm::FindInsertedValue(value.get(), { 0 }));
+                    if (!flag) return false;
+                    flags.push_back(flag);
+                }
+                llvm::IRBuilder<> builder(join);
+                auto* present = builder.CreatePHI(tag->getType(), join->getNumIncomingValues(), "present");
+                for (unsigned i = 0; i < flags.size(); ++i) present->addIncoming(flags[i], join->getIncomingBlock(i));
+                tag->replaceAllUsesWith(present);
+                tag->eraseFromParent();
+                return true;
+            }
+
+            llvm::PreservedAnalyses run(llvm::Function& fn, llvm::FunctionAnalysisManager&) {
+                if (fn.getSubprogram() || fn.hasFnAttribute("jvav.constant_time") || fn.hasFnAttribute("jvav.crypto_primitive"))
+                    return llvm::PreservedAnalyses::all();
+                bool changed = false;
+                for (auto& block : fn) changed |= split(block);
+                if (!changed) return llvm::PreservedAnalyses::all();
+                llvm::PreservedAnalyses kept;
+                kept.preserveSet<llvm::CFGAnalyses>();
+                return kept;
+            }
+        };
 
         // After inlining an inverse conversion, the equality assumption
         // and its caller can have separate copies of the same arithmetic.
@@ -901,10 +874,116 @@ namespace mamba::codegen {
             }
         };
 
+        // NEON lowers x ^ ((x ^ y) & mask) to a bitwise select. For
+        // eight inputs, processing two vectors together lets the backend
+        // pair the loads and overlap independent levels of the select tree.
+        struct interleave_bit_selects : llvm::PassInfoMixin<interleave_bit_selects> {
+            static bool candidate(llvm::Loop& loop) {
+                using namespace llvm::PatternMatch;
+                if (loop.getNumBlocks() != 1 || llvm::hasVectorizeTransformation(&loop) != llvm::TM_Unspecified) return false;
+                if (llvm::findOptionMDForLoop(&loop, "llvm.loop.interleave.count") || llvm::findOptionMDForLoop(&loop, "llvm.loop.vectorize.width") ||
+                    llvm::findOptionMDForLoop(&loop, "llvm.loop.vectorize.scalable.enable")) return false;
+
+                unsigned loads = 0, stores = 0, selects = 0;
+                for (auto& op : *loop.getHeader()) {
+                    if (auto* load = llvm::dyn_cast<llvm::LoadInst>(&op)) {
+                        if (!load->isSimple() || !load->getType()->isIntegerTy(64)) return false;
+                        ++loads;
+                    } else if (auto* store = llvm::dyn_cast<llvm::StoreInst>(&op)) {
+                        if (!store->isSimple() || !store->getValueOperand()->getType()->isIntegerTy(64)) return false;
+                        ++stores;
+                    } else if (op.mayReadOrWriteMemory() || op.mayHaveSideEffects()) return false;
+
+                    llvm::Value *mask, *x, *y;
+                    if (!op.getType()->isIntegerTy(64) || !op.hasOneUse() || !match(&op, m_c_And(m_Xor(m_Value(x), m_Value(y)), m_Value(mask)))) continue;
+                    if (loop.isLoopInvariant(mask) && match(*op.user_begin(), m_c_Xor(m_Specific(&op), m_CombineOr(m_Specific(x), m_Specific(y))))) ++selects;
+                }
+                // One additional load is allowed for a destination accumulator.
+                return stores == 1 && (loads == 8 || loads == 9) && selects == 7;
+            }
+
+            llvm::PreservedAnalyses run(llvm::Function& fn, llvm::FunctionAnalysisManager& analyses) {
+                if (fn.getSubprogram() || fn.hasOptSize() || fn.hasFnAttribute("jvav.crypto_primitive") || fn.hasFnAttribute("jvav.constant_time")) return llvm::PreservedAnalyses::all();
+                bool changed = false;
+                for (auto* loop : analyses.getResult<llvm::LoopAnalysis>(fn).getLoopsInPreorder()) {
+                    if (!candidate(*loop)) continue;
+                    llvm::addStringMetadataToLoop(loop, "llvm.loop.interleave.count", 2);
+                    changed = true;
+                }
+                return changed ? llvm::PreservedAnalyses::none() : llvm::PreservedAnalyses::all();
+            }
+        };
+
+        // Recover narrow data lanes and simple recurrences after LLVM has
+        // widened address arithmetic and inserted poison barriers.
+        struct simplify_integer_loops : llvm::PassInfoMixin<simplify_integer_loops> {
+            static bool narrow_offsets(llvm::Loop& loop, llvm::BasicBlock& entry, llvm::BasicBlock& latch) {
+                using namespace llvm::PatternMatch;
+                auto* index = loop.getCanonicalInductionVariable();
+                if (!index) return false;
+                bool changed = false;
+                llvm::IRBuilder<> init(entry.getTerminator());
+                for (auto& op : llvm::make_early_inc_range(latch)) {
+                    auto* trunc = llvm::dyn_cast<llvm::TruncInst>(&op);
+                    if (!trunc || !trunc->getType()->isIntegerTy() || !op.getDataLayout().isLegalInteger(trunc->getType()->getIntegerBitWidth())) continue;
+                    llvm::Instruction* add;
+                    llvm::Value* offset;
+                    if (!match(trunc->getOperand(0), m_Instruction(add, m_OneUse(m_c_Add(m_Specific(index), m_Value(offset))))) || !loop.isLoopInvariant(offset)) continue;
+
+                    // Addition commutes with truncation modulo 2^width. Keep
+                    // the wide index for addressing, and drop any nowrap flags.
+                    llvm::IRBuilder<> builder(trunc);
+                    auto* type = trunc->getType();
+                    auto* base = init.CreateTrunc(offset, type);
+                    trunc->replaceAllUsesWith(builder.CreateAdd(builder.CreateTrunc(index, type), base));
+                    trunc->eraseFromParent();
+                    add->eraseFromParent();
+                    changed = true;
+                }
+                return changed;
+            }
+
+            static bool expose_sum(llvm::PHINode& acc, llvm::BasicBlock& entry, llvm::BasicBlock& latch) {
+                using namespace llvm::PatternMatch;
+                if (!acc.getType()->isIntegerTy() || acc.getNumIncomingValues() != 2 || !acc.hasOneUse()) return false;
+                auto* frozen = llvm::dyn_cast<llvm::FreezeInst>(acc.getIncomingValueForBlock(&latch));
+                if (!frozen || frozen->getParent() != &latch) return false;
+                auto* add = llvm::dyn_cast<llvm::BinaryOperator>(frozen->getOperand(0));
+                llvm::Value* term;
+                if (!add || add->getParent() != &latch || !match(add, m_OneUse(m_c_Add(m_Specific(&acc), m_Value(term))))) return false;
+                if (add->hasNoSignedWrap() || add->hasNoUnsignedWrap()) return false;
+
+                // With a frozen seed and term, wrapping addition cannot
+                // produce poison. Keep freeze off the reduction backedge.
+                llvm::IRBuilder<> init(entry.getTerminator()), builder(add);
+                acc.setIncomingValueForBlock(&entry, init.CreateFreeze(acc.getIncomingValueForBlock(&entry)));
+                add->setOperand(add->getOperand(0) == term ? 0 : 1, builder.CreateFreeze(term));
+                frozen->replaceAllUsesWith(add);
+                frozen->eraseFromParent();
+                return true;
+            }
+
+            llvm::PreservedAnalyses run(llvm::Function& fn, llvm::FunctionAnalysisManager& analyses) {
+                if (fn.getSubprogram() || fn.hasOptSize() || fn.hasFnAttribute("jvav.crypto_primitive") || fn.hasFnAttribute("jvav.constant_time")) return llvm::PreservedAnalyses::all();
+                bool changed = false;
+                for (auto* loop : analyses.getResult<llvm::LoopAnalysis>(fn).getLoopsInPreorder()) {
+                    auto* entry = loop->getLoopPreheader();
+                    auto* latch = loop->getLoopLatch();
+                    if (!entry || !latch) continue;
+                    changed |= narrow_offsets(*loop, *entry, *latch);
+                    for (auto& acc : loop->getHeader()->phis()) changed |= expose_sum(acc, *entry, *latch);
+                }
+                return changed ? llvm::PreservedAnalyses::none() : llvm::PreservedAnalyses::all();
+            }
+        };
+
         // When every prefix fits in 32 bits, sum in the input lanes and
         // widen just once on exit. Otherwise LLVM widens every vector of
         // counts or flags before adding it to the 64-bit accumulator.
-        struct narrow_bounded_sums : llvm::PassInfoMixin<narrow_bounded_sums> {
+        struct optimize_integer_sums : llvm::PassInfoMixin<optimize_integer_sums> {
+            explicit optimize_integer_sums(bool use_neon) : neon(use_neon) {}
+            bool neon;
+
             struct reduction {
                 llvm::BasicBlock* entry;
                 llvm::PHINode* accumulator;
@@ -913,8 +992,21 @@ namespace mamba::codegen {
                 llvm::Value* term;
             };
 
+            static bool terms_fit(llvm::Value* term, const llvm::DataLayout& layout, uint64_t limit) {
+                auto fits = [&](llvm::Value* value) {
+                    return llvm::computeKnownBits(value, layout).getMaxValue().getZExtValue() <= limit;
+                };
+                if (fits(term)) return true;
+
+                // A join can exceed the depth of the known-bits query even
+                // when each predecessor independently proves the bound.
+                auto* extend = llvm::dyn_cast<llvm::ZExtInst>(term);
+                auto* choice = extend ? llvm::dyn_cast<llvm::PHINode>(extend->getOperand(0)) : nullptr;
+                return choice && choice->getNumIncomingValues() == 2 && llvm::all_of(choice->incoming_values(), fits);
+            }
+
             static void narrow(const reduction& sum) {
-                auto* block = sum.accumulator->getParent();
+                auto* latch = sum.update->getParent();
                 llvm::IRBuilder<> builder(sum.accumulator);
                 auto* word = builder.getInt32Ty();
                 auto* acc = builder.CreatePHI(word, 2);
@@ -929,47 +1021,99 @@ namespace mamba::codegen {
                     term = builder.CreateTrunc(sum.term, word);
                 }
                 auto* next = builder.CreateAdd(acc, term, "", true);
-                acc->addIncoming(next, block);
+                acc->addIncoming(next, latch);
                 builder.SetInsertPoint(sum.result);
                 auto* out = builder.CreatePHI(word, 1);
-                out->addIncoming(next, block);
+                out->addIncoming(next, latch);
                 builder.SetInsertPoint(&*sum.result->getParent()->getFirstInsertionPt());
                 sum.result->replaceAllUsesWith(builder.CreateZExt(out, builder.getInt64Ty()));
                 sum.result->eraseFromParent();
-                sum.accumulator->setIncomingValueForBlock(block, builder.getInt64(0));
+                sum.accumulator->setIncomingValueForBlock(latch, builder.getInt64(0));
                 sum.update->eraseFromParent();
                 sum.accumulator->eraseFromParent();
+            }
+
+            // NEON can accumulate both halves of four i32 inputs with
+            // SADDW and SADDW2 (or their unsigned forms). Leave memory
+            // loops and explicit vectorization hints to LLVM.
+            static bool prefer_full_width(llvm::Loop& loop, llvm::Value* term) {
+                using namespace llvm::PatternMatch;
+                llvm::Value* input;
+                if (!match(term, m_ZExtOrSExt(m_Value(input))) || !input->getType()->isIntegerTy(32)) return false;
+                if (loop.getNumBlocks() > 2 || llvm::hasVectorizeTransformation(&loop) != llvm::TM_Unspecified) return false;
+                if (llvm::findOptionMDForLoop(&loop, "llvm.loop.vectorize.width") || llvm::findOptionMDForLoop(&loop, "llvm.loop.vectorize.scalable.enable")) return false;
+                for (auto* block : loop.blocks()) {
+                    for (auto& operation : *block) {
+                        if (operation.mayReadOrWriteMemory() || operation.mayHaveSideEffects()) return false;
+                    }
+                }
+                llvm::addStringMetadataToLoop(&loop, "llvm.loop.vectorize.width", 4);
+                return true;
             }
 
             llvm::PreservedAnalyses run(llvm::Function& fn, llvm::FunctionAnalysisManager& analyses) {
                 using namespace llvm::PatternMatch;
                 if (fn.getSubprogram() || fn.hasFnAttribute("jvav.crypto_primitive")) return llvm::PreservedAnalyses::all();
                 llvm::SmallVector<reduction, 4> sums;
+                bool changed = false;
+                const bool widen = neon && !fn.hasOptSize() && !fn.hasFnAttribute("jvav.constant_time");
                 for (auto* loop : analyses.getResult<llvm::LoopAnalysis>(fn).getLoopsInPreorder()) {
-                    if (loop->getNumBlocks() != 1) continue;
-                    auto* block = loop->getHeader();
+                    auto* latch = loop->getLoopLatch();
                     auto* entry = loop->getLoopPreheader();
                     auto* exit = loop->getUniqueExitBlock();
-                    if (!entry || !exit || exit->getSinglePredecessor() != block || exit->getFirstInsertionPt() == exit->end() || exit->isEHPad()) continue;
-                    for (auto& acc : block->phis()) {
-                        if (!acc.getType()->isIntegerTy(64) || !acc.hasOneUse() || acc.getNumIncomingValues() != 2 || !match(acc.getIncomingValueForBlock(entry), m_Zero())) continue;
-                        auto* next = llvm::dyn_cast<llvm::BinaryOperator>(acc.getIncomingValueForBlock(block));
-                        if (!next || next->getParent() != block || !next->hasNUses(2)) continue;
+                    if (!entry || !latch || !exit || exit->getFirstInsertionPt() == exit->end() || exit->isEHPad()) continue;
+                    auto* exiting = exit->getSinglePredecessor();
+                    if (exiting != latch && (!widen || exiting != loop->getHeader())) continue;
+                    // A loop that checks the iterator before advancing exports
+                    // the old accumulator. Only narrow a completed update.
+                    const bool rotated = exiting == latch;
+                    for (auto& acc : loop->getHeader()->phis()) {
+                        if (!acc.getType()->isIntegerTy(64) || acc.getNumIncomingValues() != 2) continue;
+                        auto* next = llvm::dyn_cast<llvm::BinaryOperator>(acc.getIncomingValueForBlock(latch));
+                        if (!next || next->getParent() != latch) continue;
                         llvm::Value* term;
                         if (!match(next, m_c_Add(m_Specific(&acc), m_Value(term))) || loop->isLoopInvariant(term)) continue;
-                        auto* other = *next->user_begin() == &acc ? *std::next(next->user_begin()) : *next->user_begin();
+                        llvm::Instruction* last = &acc;
+                        llvm::Instruction* feedback = next;
+                        if (rotated) std::swap(last, feedback);
+                        if (!last->hasNUses(2) || !feedback->hasOneUse()) continue;
+                        auto* other = *last->user_begin() == feedback ? *std::next(last->user_begin()) : *last->user_begin();
                         auto* result = llvm::dyn_cast<llvm::PHINode>(other);
                         if (!result || result->getParent() != exit || result->getNumIncomingValues() != 1) continue;
-                        const auto maximum = llvm::computeKnownBits(term, fn.getDataLayout()).getMaxValue().getZExtValue();
-                        if (maximum > UINT32_MAX) continue;
                         const auto trips = analyses.getResult<llvm::ScalarEvolutionAnalysis>(fn).getSmallConstantTripCount(loop);
                         // Leave short loops to full unrolling.
-                        if (trips >= 32 && maximum <= UINT32_MAX / trips) sums.push_back({entry, &acc, next, result, term});
+                        if (rotated && trips >= 32 && match(acc.getIncomingValueForBlock(entry), m_Zero()) && terms_fit(term, fn.getDataLayout(), UINT32_MAX / trips)) {
+                            sums.push_back({entry, &acc, next, result, term});
+                            continue;
+                        }
+
+                        if (widen && trips >= 64) changed |= prefer_full_width(*loop, term);
                     }
                 }
                 // Finish all ScalarEvolution queries before changing any recurrence.
                 for (const auto& sum : sums) narrow(sum);
-                return sums.empty() ? llvm::PreservedAnalyses::all() : llvm::PreservedAnalyses::none();
+                return sums.empty() && !changed ? llvm::PreservedAnalyses::all() : llvm::PreservedAnalyses::none();
+            }
+        };
+
+        // (x * stride + offset) % divisor is independent of x when the
+        // stride is a multiple of the divisor. Both operations must be
+        // nonwrapping since the integer range need not divide evenly.
+        struct simplify_stride_remainder : llvm::PassInfoMixin<simplify_stride_remainder> {
+            llvm::PreservedAnalyses run(llvm::Function& fn, llvm::FunctionAnalysisManager&) {
+                using namespace llvm::PatternMatch;
+                if (fn.getSubprogram() || fn.hasFnAttribute("jvav.constant_time") || fn.hasFnAttribute("jvav.crypto_primitive"))
+                    return llvm::PreservedAnalyses::all();
+                bool changed = false;
+                for (auto& op : llvm::instructions(fn)) {
+                    if (op.getOpcode() != llvm::Instruction::URem || !op.getType()->isIntegerTy() || op.use_empty()) continue;
+                    llvm::ConstantInt *stride, *offset, *divisor;
+                    if (!match(&op, m_URem(m_NUWAdd(m_NUWMul(m_Value(), m_ConstantInt(stride)), m_ConstantInt(offset)), m_ConstantInt(divisor)))) continue;
+                    if (divisor->isZero() || !stride->getValue().urem(divisor->getValue()).isZero()) continue;
+                    op.replaceAllUsesWith(llvm::ConstantInt::get(fn.getContext(), offset->getValue().urem(divisor->getValue())));
+                    changed = true;
+                }
+                return changed ? llvm::PreservedAnalyses::none() : llvm::PreservedAnalyses::all();
             }
         };
 
@@ -1107,16 +1251,24 @@ namespace mamba::codegen {
                     const bool apple_lse = triple.getArch() == llvm::Triple::aarch64 && triple.isMacOSX() && mc_table(target.getMCSubtargetInfo()).checkFeatures("+lse");
                     builder.registerPeepholeEPCallback([](llvm::FunctionPassManager& passes, llvm::OptimizationLevel) {
                         passes.addPass(simplify_assumed_equalities{});
+                        passes.addPass(simplify_stride_remainder{});
+                        passes.addPass(simplify_optional_tests{});
                     });
-                    builder.registerVectorizerStartEPCallback([apple_lse, simd](llvm::FunctionPassManager& passes, llvm::OptimizationLevel) {
+                    builder.registerVectorizerStartEPCallback([apple_lse, simd, neon = triple.isAArch64()](llvm::FunctionPassManager& passes, llvm::OptimizationLevel) {
                         passes.addPass(simplify_bound_updates{});
                         passes.addPass(simplify_remainder_sign{});
                         // Inlining and guard folding can expose invariant loads of
                         // array storage after the main loop optimization pipeline.
                         // Hoist them before the vectorizer estimates the loop cost.
                         if (simd) passes.addPass(llvm::createFunctionToLoopPassAdaptor(llvm::LICMPass(llvm::LICMOptions()), true));
-                        if (simd) passes.addPass(narrow_bounded_sums{});
+                        if (simd) passes.addPass(simplify_integer_loops{});
+                        if (simd) passes.addPass(optimize_integer_sums{neon});
                         if (apple_lse) passes.addPass(probe_compare_exchange{});
+                    });
+                }
+                if (simd && target.getTargetTriple().isAArch64() && (optimization == llvm_optimization::O2 || optimization == llvm_optimization::O3)) {
+                    builder.registerVectorizerStartEPCallback([](llvm::FunctionPassManager& passes, llvm::OptimizationLevel) {
+                        passes.addPass(interleave_bit_selects{});
                     });
                 }
                 // Jvav allows user-defined functions with C library names. Their
@@ -1141,9 +1293,359 @@ namespace mamba::codegen {
             }
         };
 
+        // A wide integer times one zero-extended word needs only one row
+        // of products. Adjacent 128-bit terms overlap by 64 bits, so pack
+        // alternate terms separately and propagate carries just once.
+        void expand_word_products(llvm::Module& module) {
+            const auto single_word = [](llvm::Value* value) {
+                const auto* ext = llvm::dyn_cast<llvm::ZExtInst>(value);
+                return ext && ext->getSrcTy()->getIntegerBitWidth() <= 64;
+            };
+            for (auto& fn : module) {
+                if (fn.isDeclaration() || fn.hasFnAttribute(llvm::Attribute::OptimizeNone) || fn.hasFnAttribute("jvav.constant_time")) continue;
+                for (auto& op : llvm::make_early_inc_range(llvm::instructions(fn))) {
+                    if (op.getOpcode() != llvm::Instruction::Mul || !op.getType()->isIntegerTy()) continue;
+                    const auto bits = op.getType()->getIntegerBitWidth();
+                    // Bound the IR expansion to 128 products. Leave partial
+                    // words and small multiplies to normal legalization.
+                    if (bits < 256 || bits > 8192 || bits % 64 != 0) continue;
+                    auto* wide = op.getOperand(0);
+                    auto* word = op.getOperand(1);
+                    if (single_word(wide)) std::swap(wide, word);
+                    if (!single_word(word) || single_word(wide) || llvm::isa<llvm::Constant>(wide)) continue;
+                    llvm::IRBuilder<> b(&op);
+                    auto* factor = b.CreateTrunc(word, b.getInt128Ty());
+                    llvm::Value* rows[2] = {llvm::ConstantInt::get(op.getType(), 0), llvm::ConstantInt::get(op.getType(), 0)};
+                    for (unsigned i = 0; i < bits / 64; ++i) {
+                        auto* limb = b.CreateTrunc(b.CreateLShr(wide, 64 * i), b.getInt64Ty());
+                        auto* product = b.CreateMul(b.CreateZExt(limb, b.getInt128Ty()), factor);
+                        auto* term = b.CreateShl(b.CreateZExt(product, op.getType()), 64 * i);
+                        rows[i % 2] = b.CreateOr(rows[i % 2], term);
+                    }
+                    op.replaceAllUsesWith(b.CreateAdd(rows[0], rows[1]));
+                    op.eraseFromParent();
+                }
+            }
+        }
+
+        llvm::SmallVector<llvm::Value*, 32> product_limbs(llvm::IRBuilder<>& b, llvm::Value* input) {
+            const unsigned count = input->getType()->getIntegerBitWidth() / 64;
+            llvm::SmallVector<llvm::Value*, 32> limbs;
+            limbs.reserve(count);
+            input = b.CreateFreeze(input);
+            for (unsigned i = 0; i < count; ++i) {
+                auto* word = b.CreateTrunc(b.CreateLShr(input, 64 * i), b.getInt64Ty());
+                limbs.push_back(b.CreateZExt(word, b.getInt128Ty()));
+            }
+            return limbs;
+        }
+
+        // Accumulate one output limb at a time. Even with 128 input limbs,
+        // a column and its incoming carry fit in three words. This avoids
+        // keeping a wide partial product live for every row of the square.
+        llvm::Value* build_square(llvm::IRBuilder<>& b, llvm::Value* input, llvm::IntegerType* type) {
+            const unsigned count = input->getType()->getIntegerBitWidth() / 64;
+            const unsigned columns = std::min(type->getBitWidth() / 64, 2 * count);
+            auto* accumulator = b.getIntNTy(192);
+            auto limbs = product_limbs(b, input);
+            llvm::Value* carry = llvm::ConstantInt::get(accumulator, 0);
+            llvm::Value* result = llvm::ConstantInt::get(type, 0);
+            for (unsigned k = 0; k < columns; ++k) {
+                // Each off-diagonal pair contributes twice to column i + j.
+                llvm::Value* cross = llvm::ConstantInt::get(accumulator, 0);
+                const unsigned first = k < count ? 0 : k + 1 - count;
+                for (unsigned i = first; 2 * i < k; ++i) {
+                    auto* term = b.CreateMul(limbs[i], limbs[k - i]);
+                    cross = b.CreateAdd(cross, b.CreateZExt(term, accumulator));
+                }
+                auto* sum = b.CreateAdd(carry, b.CreateShl(cross, 1));
+                if (k % 2 == 0) {
+                    auto* x = limbs[k / 2];
+                    sum = b.CreateAdd(sum, b.CreateZExt(b.CreateMul(x, x), accumulator));
+                }
+                auto* word = b.CreateTrunc(sum, b.getInt64Ty());
+                result = b.CreateOr(result, b.CreateShl(b.CreateZExt(word, type), 64 * k));
+                carry = b.CreateLShr(sum, 64);
+            }
+            return result;
+        }
+
+        // A packed row can have a deeper OR tree than KnownBits traverses.
+        // Bound the walk to the number of limbs in the largest expansion.
+        bool has_zero_low_word(llvm::Value* row, const llvm::DataLayout& layout) {
+            llvm::SmallVector<llvm::Value*, 8> pending{row};
+            unsigned terms = 1;
+            while (!pending.empty()) {
+                auto* value = pending.pop_back_val();
+                if (auto* op = llvm::dyn_cast<llvm::BinaryOperator>(value); op && op->getOpcode() == llvm::Instruction::Or) {
+                    if (++terms > 128) return false;
+                    pending.push_back(op->getOperand(0));
+                    pending.push_back(op->getOperand(1));
+                } else if (llvm::computeKnownBits(value, layout).countMinTrailingZeros() < 64) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // After a one-word shift, a loop may still carry the zero high
+        // word through its phi. Keep only the live limbs across iterations.
+        // The addition itself still needs the original width for the carry.
+        void trim_shifted_recurrence(llvm::Value* value, llvm::ZExtInst& update) {
+            auto* phi = llvm::dyn_cast<llvm::PHINode>(value);
+            if (!phi || phi->getNumIncomingValues() != 2) return;
+            const unsigned back = phi->getIncomingValue(0) == &update ? 0 : 1;
+            if (phi->getIncomingValue(back) != &update || phi->getIncomingBlock(back) != phi->getParent()) return;
+            auto* initial = phi->getIncomingValue(1 - back);
+            if (llvm::computeKnownBits(initial, phi->getModule()->getDataLayout()).countMinLeadingZeros() < 64) return;
+            auto* entry = phi->getIncomingBlock(1 - back);
+            if (entry->getSingleSuccessor() != phi->getParent()) return;
+            auto* high = update.getSrcTy();
+            llvm::IRBuilder<> b(entry->getTerminator());
+            auto* seed = b.CreateTrunc(initial, high);
+            b.SetInsertPoint(phi);
+            auto* words = b.CreatePHI(high, 2);
+            words->addIncoming(seed, entry);
+            words->addIncoming(update.getOperand(0), phi->getIncomingBlock(back));
+            b.SetInsertPoint(phi->getParent(), phi->getParent()->getFirstInsertionPt());
+            phi->replaceAllUsesWith(b.CreateZExt(words, phi->getType()));
+            phi->eraseFromParent();
+        }
+
+        // A row with a zero low word cannot affect the carry out of that
+        // word. Add the other two rows first, then add the aligned row at
+        // the narrower width so that overflow still wraps before the shift.
+        bool narrow_shifted_sum(llvm::Instruction& shift, llvm::Value* left, llvm::Value* right, llvm::Value* last) {
+            const auto& layout = shift.getModule()->getDataLayout();
+            if (!has_zero_low_word(left, layout)) {
+                if (!has_zero_low_word(right, layout)) return false;
+                std::swap(left, right);
+            }
+            llvm::IRBuilder<> b(&shift);
+            auto* high = b.getIntNTy(shift.getType()->getIntegerBitWidth() - 64);
+            auto* sum = b.CreateAdd(right, last);
+            auto* carry = b.CreateTrunc(b.CreateLShr(sum, 64), high);
+            auto* row = b.CreateTrunc(b.CreateLShr(left, 64), high);
+            auto* update = b.CreateZExt(b.CreateAdd(carry, row), shift.getType());
+            shift.replaceAllUsesWith(update);
+            if (auto* ext = llvm::dyn_cast<llvm::ZExtInst>(update)) trim_shifted_recurrence(right, *ext);
+            shift.eraseFromParent();
+            return true;
+        }
+
+        // Multiple wide rows compete for the same registers. Finish a block
+        // of each row before moving on, carrying only the sum's upper word.
+        // On AArch64 the extra carry work pays off for five or more inputs
+        // at 2048 bits and above. Leave shorter chains to normal legalization.
+        void split_wide_sum(llvm::Instruction& shift) {
+            auto* type = llvm::dyn_cast<llvm::IntegerType>(shift.getType());
+            if (!type) return;
+            const unsigned bits = type->getBitWidth();
+            if (bits < 1024 || bits > 8192 || bits % 64 != 0) return;
+            const auto* amount = llvm::dyn_cast<llvm::ConstantInt>(shift.getOperand(1));
+            if (!amount || !amount->equalsInt(64)) return;
+
+            llvm::SmallVector<llvm::Instruction*, 4> adds;
+            llvm::SmallVector<llvm::Value*, 5> inputs;
+            auto* value = shift.getOperand(0);
+            while (auto* add = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
+                if (add->getOpcode() != llvm::Instruction::Add || add->getParent() != shift.getParent() || !add->hasOneUse()) break;
+                adds.push_back(add);
+                inputs.push_back(add->getOperand(1));
+                value = add->getOperand(0);
+            }
+            if (adds.size() == 2 && narrow_shifted_sum(shift, value, inputs[1], inputs[0])) {
+                for (auto* add : adds) add->eraseFromParent();
+                return;
+            }
+            if (bits < 2048 || adds.size() < 4) return;
+            inputs.push_back(value);
+            std::reverse(inputs.begin(), inputs.end());
+
+            llvm::IRBuilder<> b(&shift);
+            constexpr unsigned block_bits = 12 * 64;
+            llvm::Value* result = llvm::ConstantInt::get(type, 0);
+            llvm::Value* carry = b.getInt64(0);
+            for (unsigned offset = 0; offset < bits; offset += block_bits) {
+                const unsigned width = std::min(block_bits, bits - offset);
+                const bool last = offset + width == bits;
+                auto* block = b.getIntNTy(width);
+                // One extra word holds the carry from all rows. The final
+                // block wraps at the original width before the logical shift.
+                auto* acc = last ? block : b.getIntNTy(width + 64);
+                auto* sum = b.CreateZExt(carry, acc);
+                for (auto* input : inputs) {
+                    auto* part = b.CreateTrunc(b.CreateLShr(input, offset), block);
+                    sum = b.CreateAdd(sum, b.CreateZExt(part, acc));
+                }
+                if (!last) carry = b.CreateTrunc(b.CreateLShr(sum, width), b.getInt64Ty());
+                auto* part = b.CreateZExt(b.CreateTrunc(sum, block), type);
+                result = b.CreateOr(result, b.CreateShl(part, offset));
+            }
+            shift.setOperand(0, result);
+            for (auto* add : adds) add->eraseFromParent();
+        }
+
+        // Group adjacent output columns so a carry chain can cover several
+        // products without keeping a full intermediate row in registers.
+        llvm::Value* build_multiply_add(llvm::IRBuilder<>& b, llvm::Value* left, llvm::Value* right, llvm::Value* addend) {
+            auto* type = llvm::cast<llvm::IntegerType>(addend->getType());
+            const unsigned columns = type->getBitWidth() / 64;
+            auto x = product_limbs(b, left);
+            auto y = product_limbs(b, right);
+            addend = b.CreateFreeze(addend);
+            llvm::Value* carry = b.getInt64(0);
+            llvm::Value* result = llvm::ConstantInt::get(type, 0);
+            constexpr unsigned block_words = 8;
+            for (unsigned k = 0; k < columns; k += block_words) {
+                const unsigned width = std::min(block_words, columns - k);
+                auto* block = b.getIntNTy(width * 64);
+                // Products starting at the last word can extend one word
+                // past the block. Another word covers the sum of up to 128
+                // such products per column. Drop bits outside the result.
+                auto* acc = b.getIntNTy(std::min(width + 2, columns - k) * 64);
+                auto* part = b.CreateTrunc(b.CreateLShr(addend, 64 * k), block);
+                auto* sum = b.CreateZExt(part, acc);
+                for (unsigned parity = 0; parity < 2; ++parity) {
+                    llvm::Value* group = llvm::ConstantInt::get(acc, 0);
+                    const unsigned first = k + parity < y.size() ? 0 : k + parity + 1 - y.size();
+                    for (unsigned i = first; i < x.size() && i < k + width; ++i) {
+                        // Terms two columns apart occupy disjoint 128-bit slots.
+                        llvm::Value* row = llvm::ConstantInt::get(acc, 0);
+                        for (unsigned r = parity; r < width; r += 2) {
+                            if (k + r < i || k + r - i >= y.size()) continue;
+                            auto* term = b.CreateMul(x[i], y[k + r - i]);
+                            row = b.CreateOr(row, b.CreateShl(b.CreateZExtOrTrunc(term, acc), 64 * r));
+                        }
+                        group = b.CreateAdd(group, row);
+                    }
+                    sum = b.CreateAdd(sum, group);
+                }
+                sum = b.CreateAdd(sum, b.CreateZExtOrTrunc(carry, acc));
+                auto* words = b.CreateZExt(b.CreateTrunc(sum, block), type);
+                result = b.CreateOr(result, b.CreateShl(words, 64 * k));
+                if (k + width < columns) carry = b.CreateLShr(sum, width * 64);
+            }
+            return result;
+        }
+
+        bool split_full_product(unsigned width, unsigned bits) {
+            return width >= 3072 && width % 128 == 0 && bits == width * 2;
+        }
+
+        // One Karatsuba step for large full products. At smaller widths the
+        // extra carry chains and live temporaries cost more than the saved
+        // multiplies. Both halves and their sums have fixed, public widths.
+        llvm::Value* build_full_product(llvm::IRBuilder<>& b, llvm::Value* left, llvm::Value* right, llvm::IntegerType* type) {
+            const unsigned width = type->getBitWidth() / 2;
+            auto* half = b.getIntNTy(width / 2);
+            auto* full = b.getIntNTy(width);
+            // A sum of halves needs one extra bit, and its product two.
+            // Round both temporaries up to a whole limb.
+            auto* extra = b.getIntNTy(width / 2 + 64);
+            auto* mid = b.getIntNTy(width + 64);
+            auto split = [&](llvm::Value* input) {
+                input = b.CreateFreeze(input);
+                auto* lo = b.CreateTrunc(input, half);
+                auto* hi = b.CreateTrunc(b.CreateLShr(input, width / 2), half);
+                auto* sum = b.CreateAdd(b.CreateZExt(lo, extra), b.CreateZExt(hi, extra));
+                return std::array{lo, hi, sum};
+            };
+            auto product = [&](llvm::Value* x, llvm::Value* y, llvm::IntegerType* out) {
+                if (x == y) return build_square(b, x, out);
+                return build_multiply_add(b, x, y, llvm::ConstantInt::get(out, 0));
+            };
+            auto x = split(left);
+            auto y = left == right ? x : split(right);
+            auto* lo = product(x[0], y[0], full);
+            auto* hi = product(x[1], y[1], full);
+            auto* both = product(x[2], y[2], mid);
+            auto* cross = b.CreateSub(both, b.CreateAdd(b.CreateZExt(lo, mid), b.CreateZExt(hi, mid)));
+            auto* outer = b.CreateOr(b.CreateZExt(lo, type), b.CreateShl(b.CreateZExt(hi, type), width));
+            return b.CreateAdd(outer, b.CreateShl(b.CreateZExt(cross, type), width / 2));
+        }
+
+        void combine_wide_multiply_add(llvm::Instruction& add) {
+            using namespace llvm::PatternMatch;
+            auto* type = llvm::dyn_cast<llvm::IntegerType>(add.getType());
+            if (!type || type->getBitWidth() < 1024 || type->getBitWidth() > 8192 || type->getBitWidth() % 64 != 0) return;
+            llvm::Instruction* product;
+            llvm::Value* left;
+            llvm::Value* right;
+            llvm::Value* addend;
+            llvm::IRBuilder<> b(&add);
+            if (match(&add, m_c_Add(m_Instruction(product, m_OneUse(m_Mul(m_Value(left), m_Value(right)))), m_Value(addend)))) {
+                if (product->getParent() != add.getParent()) return;
+                if (auto* ext = llvm::dyn_cast<llvm::ZExtInst>(left)) left = ext->getOperand(0);
+                if (auto* ext = llvm::dyn_cast<llvm::ZExtInst>(right)) right = ext->getOperand(0);
+                if (left == right || llvm::isa<llvm::Constant>(left) || llvm::isa<llvm::Constant>(right)) return;
+                const unsigned m = left->getType()->getIntegerBitWidth();
+                const unsigned n = right->getType()->getIntegerBitWidth();
+                // Bound the expansion to 4096 limb products.
+                if (m < 512 || n < 512 || m % 64 != 0 || n % 64 != 0 || (m / 64) * (n / 64) > 4096) return;
+                if (m == n && split_full_product(m, type->getBitWidth()))
+                    add.replaceAllUsesWith(b.CreateAdd(build_full_product(b, left, right, type), addend));
+                else
+                    add.replaceAllUsesWith(build_multiply_add(b, left, right, addend));
+                add.eraseFromParent();
+                product->eraseFromParent();
+                return;
+            }
+
+            // Word products were already split into two packed rows. When
+            // the result is unpacked, start the first chain with the addend
+            // so the two rows need not both be live. Leave shifted sums alone.
+            if (type->getBitWidth() < 2048 || add.hasOneUse()) return;
+            llvm::Instruction* rows;
+            if (!match(&add, m_Add(m_Instruction(rows, m_OneUse(m_Add(m_Value(left), m_Value(right)))), m_Value(addend)))) return;
+            if (rows->getParent() != add.getParent() || !match(left, m_Or(m_Value(), m_Value())) || !match(right, m_Or(m_Value(), m_Value()))) return;
+            if (!has_zero_low_word(right, add.getModule()->getDataLayout())) return;
+            add.replaceAllUsesWith(b.CreateAdd(b.CreateAdd(left, addend), right));
+            add.eraseFromParent();
+            rows->eraseFromParent();
+        }
+
+        // Run after common subexpression elimination can expose x * x and
+        // reassociation has collected adjacent additions into chains.
+        void optimize_wide_arithmetic(llvm::Module& module, bool aarch64) {
+            fuse_wide_square_runs(module);
+            for (auto& fn : module) {
+                if (fn.isDeclaration() || fn.hasFnAttribute(llvm::Attribute::OptimizeNone) || fn.hasFnAttribute("jvav.constant_time")) continue;
+                for (auto& op : llvm::make_early_inc_range(llvm::instructions(fn))) {
+                    if (aarch64 && op.getOpcode() == llvm::Instruction::Add && !fn.hasFnAttribute("jvav.crypto_primitive")) {
+                        combine_wide_multiply_add(op);
+                        continue;
+                    }
+                    if (aarch64 && op.getOpcode() == llvm::Instruction::LShr) {
+                        split_wide_sum(op);
+                        continue;
+                    }
+                    if (op.getOpcode() != llvm::Instruction::Mul || op.getOperand(0) != op.getOperand(1)) continue;
+                    auto* type = llvm::dyn_cast<llvm::IntegerType>(op.getType());
+                    if (!type) continue;
+                    // Leave small products to LLVM and bound quadratic IR growth.
+                    const unsigned bits = type->getBitWidth();
+                    if (bits < 1024 || bits > 8192 || bits % 64 != 0) continue;
+                    auto* input = op.getOperand(0);
+                    if (auto* ext = llvm::dyn_cast<llvm::ZExtInst>(input)) input = ext->getOperand(0);
+                    const unsigned width = input->getType()->getIntegerBitWidth();
+                    if (width < 512 || width % 64 != 0 || llvm::isa<llvm::Constant>(input)) continue;
+                    llvm::IRBuilder<> b(&op);
+                    if (aarch64 && split_full_product(width, bits) && !fn.hasFnAttribute("jvav.crypto_primitive"))
+                        op.replaceAllUsesWith(build_full_product(b, input, input, type));
+                    else
+                        op.replaceAllUsesWith(build_square(b, input, type));
+                    op.eraseFromParent();
+                }
+            }
+        }
+
         void finish_optimizations(llvm::Module& module, llvm::TargetMachine& target, llvm_optimization optimization, bool simd) {
             // The language permits lock retention at every optimization level.
             retain_adjacent_locks(module);
+            if ((optimization == llvm_optimization::O2 || optimization == llvm_optimization::O3) &&
+                (target.getTargetTriple().isAArch64() || target.getTargetTriple().getArch() == llvm::Triple::x86_64))
+                optimize_wide_arithmetic(module, target.getTargetTriple().isAArch64());
             if (simd && optimization == llvm_optimization::O3 && target.getTargetTriple().isAArch64())
                 fold_literal_copies(module);
             if (simd && optimization == llvm_optimization::O3 && target.getTargetTriple().isMacOSX() && target.getTargetTriple().getArch() == llvm::Triple::aarch64)
@@ -1159,7 +1661,6 @@ namespace mamba::codegen {
         void optimize_module_loops(llvm::Module& module, llvm::FunctionAnalysisManager& functions, const llvm::TargetMachine& target, bool simd) {
             if (simd) {
                 vectorize_record_blocks(module, functions);
-                vectorize_integer_searches(module, functions);
             }
             if (!target.getTargetTriple().isOSUnknown()) optimize_checked_fills(module, functions);
         }
@@ -1200,19 +1701,23 @@ namespace mamba::codegen {
             const bool try_thin_lto = parallel && thin_lto_enabled(optimization);
             bool entry_prepared = false;
             optimization_pipeline passes(target, optimization, simd, progress);
+            if (!simd) {
+                llvm::ModulePassManager prune;
+                prune.addPass(llvm::GlobalDCEPass());
+                prune.run(module, passes.modules);
+            }
             auto& functions = passes.functions;
+            if (target.getTargetTriple().isAArch64() || target.getTargetTriple().getArch() == llvm::Triple::x86_64)
+                expand_word_products(module);
             if (level == llvm::OptimizationLevel::O0) {
                 canonicalize_lock_operations(module, functions);
             } else {
                 if (optimization == llvm_optimization::O3) {
                     split_local_record_arrays(module, functions);
-                    mark_vector_storage(module, functions);
                 }
                 elide_local_references(module, functions, optimization == llvm_optimization::O3);
-                if (optimization == llvm_optimization::O2 || optimization == llvm_optimization::O3)
-                    optimize_temporary_storage(module, functions, target.getTargetTriple().isX86() && mc_table(target.getMCSubtargetInfo()).checkFeatures("+bmi2"));
-                specialize_class_initializers(module, "std.detail.native.new_pooled_class");
-                specialize_class_initializers(module, "std.detail.native.new_placed_class");
+                specialize_class_initializers(module, native_abi::new_pooled_class);
+                specialize_class_initializers(module, native_abi::new_placed_class);
                 specialize_counted_loads(module);
                 functions.clear();
                 if (progress) progress->generating(llvm_stage::module_passes);
@@ -1230,6 +1735,9 @@ namespace mamba::codegen {
                     early.addPass(llvm::GlobalOptPass());
                     early.addPass(llvm::GlobalDCEPass());
                     early.run(module, passes.modules);
+                    // The fault leaf uses module assembly, which must stay with
+                    // its handler. Discard unused library wrappers before emitting it.
+                    lower_fault_transfers(module, language, !driver);
                     // Unused platform stubs can contain naked functions. Only
                     // surviving definitions constrain the final object split.
                     const auto workers = partition_count(module, partition_output::native);
@@ -1260,6 +1768,7 @@ namespace mamba::codegen {
                 llvm::ModulePassManager finish;
                 finish.addPass(llvm::GlobalDCEPass());
                 finish.run(module, passes.modules);
+                lower_fault_transfers(module, language, !driver);
                 if (level != llvm::OptimizationLevel::O0) {
                     const unsigned count = parallel && !entry_prepared ? partition_count(module, partition_output::object) : 1;
                     if (count > 1) {
@@ -1360,7 +1869,7 @@ namespace mamba {
         const auto language = compilation.files.empty() ? language_pack{} : compilation.files.front().syntax.language;
         const auto platform = source_target_for(target_name);
         const bool driver = format == llvm_output::windows_driver;
-        if (driver && platform != source_target::windows) throw std::invalid_argument(language(msg::driver_options));
+        if (driver && !is_windows_target(platform)) throw std::invalid_argument(language(msg::driver_options));
         const bool freestanding = driver || platform == source_target::provider || platform == source_target::uefi;
         if (compilation.has_dynamic_imports && freestanding)
             throw std::invalid_argument(language(msg::dynamic_import_target));
@@ -1411,9 +1920,10 @@ namespace mamba {
             .runtime_libraries = runtime.libraries,
             .preserve_sections = runtime.native.custom_layout(),
             .hosted = !freestanding,
-            .progress = runtime.progress
+            .progress = runtime.progress,
+            .shell_globals = runtime.shell_globals
         });
-        if (!freestanding && runtime.native.simd) codegen::specialize_crypto(module, compilation, triple);
+        if (!freestanding && runtime.native.simd) codegen::link_library_kernels(module, compilation, triple);
         const bool group_arrays = optimization == llvm_optimization::unspecified || optimization == llvm_optimization::O2 || optimization == llvm_optimization::O3;
         // Page pools and deferred ownership logs allocate outside a throwing
         // expression. Keep ordinary ownership operations in recoverable builds.
@@ -1426,9 +1936,13 @@ namespace mamba {
             codegen::select_class_pages(module, true);
             // Only the native default provider owns the class page cache.
             // serialize_heap inserts its lock before this call, when needed.
-            if (auto* trim = module.getFunction("std.memory.resource.heap$trim"); trim && !trim->isDeclaration() && module.getFunction("std.detail.native.new_pooled_class")) {
-                llvm::IRBuilder<> builder(&*trim->getEntryBlock().getFirstInsertionPt());
-                builder.CreateCall(module.getOrInsertFunction("std.detail.native.trim_class_pages", builder.getVoidTy()));
+            if (module.getFunction(native_abi::new_pooled_class)) {
+                for (auto& fn : module) {
+                    if (fn.isDeclaration() || !fn.hasFnAttribute("jvav.heap") || fn.getFnAttribute("jvav.heap").getValueAsString() != "trim") continue;
+                    llvm::IRBuilder<> builder(&*fn.getEntryBlock().getFirstInsertionPt());
+                    builder.CreateCall(module.getOrInsertFunction(native_abi::trim_class_pages, builder.getVoidTy()));
+                    break;
+                }
             }
         }
         const bool shared = triple.isAndroid() || triple.isiOS();
@@ -1444,27 +1958,27 @@ namespace mamba {
         // Replacing an allocation by a local slot must not hide an allocation
         // failure or skip any calls to a user-supplied heap or page provider.
         if (specialize_loops && !freestanding && !compilation.allocation_error && detail::uses_native_heap(compilation)) {
-            if (auto* array = module.getFunction("std.detail.native.new_zeroed_array"); array && array->hasLocalLinkage())
+            if (auto* array = module.getFunction(native_abi::new_zeroed_array); array && array->hasLocalLinkage())
                 array->addFnAttr("jvav.elidable_storage");
         }
         if (specialize_loops && !concurrent && detail::uses_native_heap(compilation)) {
-            for (auto name : {"std.memory.resource.heap$allocate", "std.memory.resource.heap$deallocate"}) {
-                auto* fn = module.getFunction(name);
-                if (!fn || fn->isDeclaration() || fn->hasFnAttribute(llvm::Attribute::NoInline)) continue;
-                for (auto* user : fn->users()) {
+            for (auto& fn : module) {
+                if (fn.isDeclaration() || !fn.hasFnAttribute("jvav.heap") || fn.hasFnAttribute(llvm::Attribute::NoInline)) continue;
+                const auto action = fn.getFnAttribute("jvav.heap").getValueAsString();
+                if (action != "allocate" && action != "deallocate") continue;
+                for (auto* user : fn.users()) {
                     auto* call = llvm::dyn_cast<llvm::CallInst>(user);
-                    if (call && call->getCalledFunction() == fn && !call->isNoInline() &&
+                    if (call && call->getCalledFunction() == &fn && !call->isNoInline() &&
                         llvm::isa<llvm::ConstantInt>(call->getArgOperand(call->arg_size() - 1))) call->addFnAttr(llvm::Attribute::AlwaysInline);
                 }
             }
         }
-        if (settings.ir != llvm::OptimizationLevel::O0) {
-            const bool native_rounding = triple.isAArch64() || (triple.isX86() && codegen::mc_table(target->getMCSubtargetInfo()).checkFeatures("+sse4.1"));
-            codegen::lower_hosted_math(module, native_rounding);
-        }
+        if (settings.ir != llvm::OptimizationLevel::O0) codegen::expand_library_instructions(module, *target);
         codegen::configure_arithmetic(module, runtime, triple, language);
         codegen::lower_exception_abi(module);
+        if (!executable || shared || runtime.native.custom_layout()) codegen::lower_fault_transfers(module, language, !freestanding);
         codegen::finalize_native_assembly(module);
+        if (!runtime.native.simd) codegen::localize_fp_library_functions(module, compilation);
         if (!runtime.native.code_model.empty()) module.setCodeModel(target->getCodeModel());
         codegen::apply_register_policy(module, *target, runtime.native);
 

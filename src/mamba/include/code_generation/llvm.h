@@ -17,11 +17,11 @@ namespace mamba {
 
     struct llvm_observer {
         virtual void generating(llvm_stage stage) = 0;
-        // Concurrent on different files. Function names are borrowed for this call only.
+        // Concurrent on different files. Function names are valid only during this call.
         virtual void emitting(std::size_t file, std::string_view function) = 0;
         virtual void emitted(std::size_t file) = 0;
         // Called once before launching the workers. Updates use stable, one-based
-        // partition numbers and may arrive concurrently. Text is borrowed.
+        // partition numbers and may arrive concurrently. Text is valid only during the call.
         virtual void optimizing_partitions(unsigned count) {}
         virtual void partition_optimized(unsigned number) {}
         virtual void partitions(unsigned count) {}
@@ -34,6 +34,16 @@ namespace mamba {
         virtual void optimization_pass(std::string_view pass, std::string_view function) = 0;
     protected:
         ~llvm_observer() = default;
+    };
+
+    // The shell retains the loaded image owning each address. Later cells
+    // import that storage without initializing or destroying it a second time.
+    struct shell_global {
+        std::string name;
+        std::string type;
+        std::size_t bytes;
+        std::size_t alignment;
+        void* address = nullptr;
     };
 
     struct llvm_runtime_options {
@@ -50,6 +60,7 @@ namespace mamba {
         bool tune_native = false;
         bool contract_fp = false;
         llvm_observer* progress = nullptr;
+        std::vector<shell_global>* shell_globals = nullptr;
     };
 
     // Use the same ABI for external header parsing and object emission.

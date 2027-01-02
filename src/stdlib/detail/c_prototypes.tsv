@@ -1,0 +1,18 @@
+# Only declarations originating in the SDK can use these rules.
+# Match every redeclaration exactly. A buffer is followed by its byte count.
+# Symbol	Clang type	Constraints in parameter order
+printf	int (const char *, ...)	format
+printf	int (const char *restrict, ...)	format
+puts	int (const char *)	literal
+strlen	unsigned long (const char *)	literal
+strlen	unsigned int (const char *)	literal
+strlen	size_t (const char *)	literal
+strcmp	int (const char *, const char *)	literal literal
+mach_timebase_info	kern_return_t (mach_timebase_info_t)	output
+clock_gettime	int (clockid_t, struct timespec *)	value output
+clock_getres	int (clockid_t, struct timespec *)	value output
+time	time_t (time_t *)	optional_output
+gettimeofday	int (struct timeval *restrict, void *restrict)	output null_pointer
+gettimeofday	int (struct timeval *, void *)	output null_pointer
+read	ssize_t (int, void *, size_t)	value writable_bytes count
+write	ssize_t (int, const void *, size_t)	value readable_bytes count

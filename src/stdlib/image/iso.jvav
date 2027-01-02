@@ -3,6 +3,8 @@ namespace std.image.iso
 import std.image
 import std.memory
 
+private val descriptor_terminator: byte = 0xFF
+
 private fun be16(disk: image_buffer, offset: usize, value: usize) {
     disk.bytes[offset] = (value >> 8) as byte
     disk.bytes[offset + 1] = value as byte
@@ -101,7 +103,7 @@ fun uefi_iso9660(volume: span<byte>): image_buffer {
     val disk = image_buffer(sectors * 2048)
     descriptor(disk, 16, 1)
     descriptor(disk, 17, 0)
-    descriptor(disk, 18, 255)
+    descriptor(disk, 18, descriptor_terminator)
     val pvd: usize = 16 * 2048
     disk.spaces(pvd + 8, 64)
     disk.ascii(pvd + 40, "JVAV")

@@ -4,6 +4,40 @@ Mamba and the language server include the Jvav sources for the namespaces below.
 
 The [standard library API proposal](../../docs/draft/discussion.md#standard-library-api-proposal) describes planned additions separately from the available interfaces documented here.
 
+## Platform implementations
+
+The [OS backends](detail/os/) implement standard library operations. The compiler selects sources using their target conditions. Application code uses the public modules below. Explicit OS bindings such as `std.system.posix` and `std.system.windows` remain in [system](system/).
+
+## Reading an error
+
+Catch the full exception with `catch (e)` to keep its numeric cause. Use `e.name` for the qualified member and `e.message` for a human-readable description. A zero `e.code` means no numeric cause was saved. For example, an invalid port has a static explanation even before the first system call. When `e.code` is nonzero, interpret it in `e.domain`. Reading `message` can query the host and allocate a string. Branch on the member and code, since translated text can change. Use `throw e` to forward the cause unchanged.
+
+Import [`std.system.fault`](system/fault.jvav) for `system_fault` on desktop, standalone ELF and UEFI targets. On bare metal, connect the kernel’s [exception dispatcher](intrinsic/README.md#recovering-synchronous-faults) before using protected operations.
+
+For a native fault record on desktop, import [`std.memory.mapping`](memory/fault.jvav). Decode the original record with the function for its platform, even when reading it on a different host. Each function returns `system_fault?` and yields `null` for an unknown code.
+
+| Record | Call | Result |
+| --- | --- | --- |
+| Windows SEH exception code | `fault_from_seh(0xc0000005)` | `access_violation` |
+| Linux x86-64 or AArch64 signal and cause | `fault_from_linux_signal(8, 1)` | `integer_divide_by_zero` |
+| Darwin signal and cause | `fault_from_darwin_signal(8, 1)` | `float_divide_by_zero` |
+
+These functions classify data without installing handlers. The `mapped_span` operations can raise only `system_fault.in_page_error` and `system_fault.unavailable`. For a Windows in-page error, the exception cause holds the underlying I/O status. Pass the original exception code to `fault_from_seh`. Keep the raw codes alongside the classification.
+
+To handle a synchronous memory fault during a direct span or pointer access, name `system_fault` in a handler. For example, given a writable `span<byte>` named `bytes` with at least one element, the following writes its first byte.
+
+```jvav
+try {
+    bytes[0] = 0
+} catch (e: system_fault) {
+    println(e)
+}
+```
+
+The handler also covers recoverable synchronous faults in functions called from the `try` body on the same thread. You can match a single cause such as `catch (system_fault.array_bounds_exceeded)`. Runtime integer division by zero, bounds failures and supported native faults leave the ordinary exception set and `noexcept` unchanged. Catch-all handlers do not intercept them. An explicit `throw` still follows ordinary exception rules. `fastfail()` remains fatal.
+
+An invalid pointer can still refer to writable memory. Recovery provides no address validation or rollback. Use foreign calls only when they can be abandoned safely. See [protected memory access](../../docs/llvm.md#protected-memory-access) for platform, signal and cleanup requirements.
+
 For project tests, import [`std.testing`](testing/testing.jvav) and run [`lakers test`](../../docs/kdj.md#run-tests). The assertions throw `assertion_error` in both debug and release builds.
 
 The [standard library test suite](../../test/stdlib/README.md) exercises the public APIs from a separate Lakers project. From the repository root, run `build/lakers --project test/stdlib test` after rebuilding Mamba.
@@ -17,6 +51,31 @@ For a struct result, each `await` or `result()` on an `awaitable<T>` and each `r
 Import [`std.concurrency.thread`](concurrency/thread.jvav) to [start a native thread](#native-threads) and join it synchronously or asynchronously.
 
 Import [`std.concurrency.coroutine`](concurrency/coroutine.jvav) for manual `coroutine<T>` handles and reusable `generator<T>` sources. See `[stmt.yield]`, `[lib.coroutine]` and `[lib.generator]` in the [draft](../../docs/draft/J0001R1.pdf) for suspension, iteration and cleanup.
+
+## Scope functions
+
+Import [`std.scope`](scope/scope.jvav) to run a block once on a value. Choose the function by how the block refers to the input and what you want to keep.
+
+| Inside the block | Keep the result | Keep the input |
+| --- | --- | --- |
+| `it` or a named parameter | `x.let { ... }` | `x.also { ... }` |
+| `this` or unqualified members | `x.run { ... }` or `with(x) { ... }` | `x.apply { ... }` |
+
+`apply` configures a shared object. It excludes structs because a block receiving a struct by value would change a copy. The two predicate functions return an optional. Use `take_if` to keep a matching value and `take_unless` to reject one.
+
+```jvav
+import std.scope
+
+class settings(var port: int)
+
+fun server(port: int?): int {
+    val chosen = port?.take_if { it > 0 } ?: 8080
+    val config = settings(0).apply { this.port = chosen }
+    return with(config) { this.port }
+}
+```
+
+Here a missing or nonpositive port selects 8080. The safe call skips the predicate for a missing port. If a block throws, the exception propagates.
 
 ## Describing a user interface
 
@@ -45,7 +104,7 @@ fun main(): int {
 
 Window dimensions describe the initial client area in logical units. Each layout block runs once. The window and columns stack children vertically. Rows place them horizontally. Spacing defaults to zero and applies only between children. Nonpositive window dimensions and negative gaps fail before the corresponding block runs.
 
-Run one window at a time on the main thread. The [AppKit host](ui/darwin.jvav) uses native stack views, labels, buttons and modal alerts. The [Win32 host](ui/windows.jvav) uses static text, push buttons and an owned message box. It sizes controls at creation using the system DPI and requires Windows 10 version 1607 or later. Use [`--subsystem windows`](../../docs/windows-sysroot.md#choose-the-application-subsystem) to launch without a console.
+Run one window at a time on the main thread. The [AppKit host](detail/os/ui/darwin.jvav) uses native stack views, labels, buttons and modal alerts. The [Win32 host](detail/os/ui/windows.jvav) uses static text, push buttons and an owned message box. It sizes controls at creation using the system DPI and requires Windows 10 version 1607 or later. Use [`--subsystem windows`](../../docs/windows-sysroot.md#choose-the-application-subsystem) to launch without a console.
 
 Handlers execute on the UI thread. A handler exception closes the window and propagates to the caller of `run()`. Native setup or event loop failures throw `ui_error.native_failure`. Other targets can still build a description and pass it to a custom host.
 
@@ -76,7 +135,7 @@ From the root of an extracted toolchain, compile the example for the JVM.
 bin/mamba --emit-jvm MathLib.jvav -o MathLib.class
 ```
 
-From a source checkout, use `build/project`. The [managed backend guide](https://github.com/heckerpowered/Jvav/blob/main/docs/managed.md) explains how to call the generated methods from Java or C#.
+From a source checkout, use `build/mamba`. The [managed backend guide](https://github.com/heckerpowered/Jvav/blob/main/docs/managed.md) explains how to call the generated methods from Java or C#.
 
 ## Editor documentation
 
@@ -110,7 +169,7 @@ In `compute`, the call selects the top-level function and the argument selects t
 
 ## Modules
 
-Import each namespace you use. For example, `std.collections` makes containers available. Add `std.collections.sequence` to use lazy traversal.
+Import each namespace you use. For example, `std.collections` provides containers and lazy transformations. Add `std.collections.sequence` for `range`, `as_sequence` and named sequence types.
 
 | Task | Import |
 | --- | --- |
@@ -124,11 +183,13 @@ Import each namespace you use. For example, `std.collections` makes containers a
 | Store values or traverse them lazily | [`std.collections`](collections/vector.jvav), [`std.collections.sequence`](collections/sequence.jvav) |
 | Allocate and release objects in groups | [`std.memory.allocator`](#linear-allocation) |
 | Build text, log records or style terminal output | [`std.io`](#building-strings), [`std.io.logging`](#logging), [`std.io.terminal`](#terminal-output-and-input) |
+| Read and write CSV or TSV, including typed records | [`std.serialization.csv`](#csv) |
 | Encode, inspect or decode JSON | [`std.serialization.json`](#json) |
 | Read host properties and environment variables | [`std.system`](#process-environment) |
 | Schedule continuations or dispatch work to a pool | [`std.concurrency.async` and `std.concurrency.thread`](#schedulers-and-thread-pools) |
 | Measure intervals, set deadlines, read the system clock or use calendar dates | [`std.time`](#time) |
 | Await a task, resume a coroutine or generator, order memory accesses | [`std.concurrency.async`](concurrency/async.jvav), [`std.concurrency.coroutine`](concurrency/coroutine.jvav), [`std.concurrency.atomic`](concurrency/atomic.jvav) |
+| Run an isolated in-process IPv4/IPv6 network | [Virtual Ethernet and user-space TCP/UDP](network/README.md#in-process-networks), [network_stack](network/stack.jvav) |
 | Send HTTP requests, resolve names or use TCP directly | [`std.network`](network/README.md), [`std.network.dns`](network/dns.jvav), [`std.network.tcp`](network/tcp.jvav) |
 | Use IPv6 control messages and extension headers | [Advanced IPv6 sockets](network/README.md#advanced-ipv6-sockets), [`std.network.ip6`](network/ip6/headers.jvav), [`std.network.raw`](network/ip6/extensions.jvav) |
 | Exchange datagrams or WebSocket messages | [`std.network.udp`](network/udp/socket.jvav), [`std.network.websocket`](network/websocket/client.jvav) |
@@ -151,6 +212,18 @@ Both calls are unsafe, synchronous and return `NTSTATUS`. Serialize them on a de
 
 [`std.vulkan`](vulkan/shader.jvav) provides stage inputs, outputs, texture sampling and storage buffers for [Vulkan shaders](../../docs/llvm.md#vulkan-shaders). Compile one entry at a time with `--emit-spirv`.
 
+Use `bitfloat(N, E)` for a binary format with N total bits and E exponent bits. Mamba loads [the arithmetic implementation](math/bitfloat.jvav) automatically. See the [width limits and storage rules](../../docs/llvm.md#binary-floating-point-formats).
+
+```jvav
+using half = bitfloat(16)
+using sample = bitfloat(37, 9)
+
+fun square<val N: int, val E: int>(x: bitfloat(N, E)): bitfloat(N, E) = x * x
+fun measure(x: half): sample = square(x as sample)
+```
+
+`typeof(sample).bit_width` is 37 and `typeof(sample).exponent_width` is 9. Normal values have 28 bits of precision. Use `as` to round to the nearest representable value with ties to even and `as?` to require an exact result. Decimal literals start as `double` or, with the `f` suffix, `float`. Converting a literal to a wider format cannot recover digits lost in that first rounding.
+
 The following functions are declared `constexpr`. They can run during translation or at run time.
 
 | Import | Functions | Contract |
@@ -169,7 +242,34 @@ The following functions are declared `constexpr`. They can run during translatio
 | [`std.text.ascii`](text/ascii_operations.jvav) | `is_ascii`, `is_digit`, `is_hex_digit`, `is_alpha`, `is_alnum`, `is_upper`, `is_lower`, `is_space`, `is_blank`, `is_control`, `is_printable`, `is_graphic`, `is_punctuation` | Take an integer character code. All predicates return false outside 0–127. Blank characters are space and tab. Graphic characters are printable characters except space. |
 | `std.text.ascii` | `to_lower`, `to_upper`, `hex_value` | Case conversion preserves nonletters. Invalid hexadecimal digits yield −1. |
 | [`std.format`](format/integer.jvav) | `format_int`, `binary`, `octal`, `decimal`, `hexadecimal` | Signed `int64` values use lowercase digits, a minus sign for negative values and no prefix. `format_int(value, base)` accepts bases 2–16 and returns `""` otherwise. |
-| [`std.math.random`](math/random.jvav) | `xorshift32` | Pass a `uint32` state and keep the returned word for the next call. Zero starts the same sequence as one. Use only for noncryptographic purposes. |
+| [`std.format`](format/data.jvav) | `bit_rate`, `byte_rate`, `byte_size`, `binary_size` | Format counts and rates with automatic or fixed units. See [Data sizes and rates](#data-sizes-and-rates). |
+| [`std.math.random`](math/random.jvav) | `random_engine`, `pcg32`, `xoshiro256ss`, `xorshift32` | See [Random numbers](#random-numbers) for reproducible draws and distributions. For `xorshift32`, keep the returned word as the next state. Zero starts the same sequence as one. |
+
+### Data sizes and rates
+
+Import `std.format`. Pass bits per second to `bit_rate`, bytes per second to `byte_rate` and bytes to both size functions. Each accepts signed and unsigned integers up to 64 bits wide and returns a string. Negative inputs return an empty string.
+
+```jvav
+import std.format
+
+fun link_label(speed: uint64?): string = speed?.bit_rate() ?: "Unknown"
+fun fixed_rate(speed: uint64): string = speed.bit_rate(unit: data_unit.mega, precision: 1, trim: false)
+```
+
+| Call | Result |
+| --- | --- |
+| `bit_rate(2500000000)` | `2.5 Gbps` |
+| `fixed_rate(2500000000)` | `2500.0 Mbps` |
+| `byte_rate(125000000)` | `125 MB/s` |
+| `byte_size(1536000)` | `1.536 MB` |
+| `binary_size(1536000)` | `1.46 MiB` |
+| `byte_rate(1536, unit: data_unit.kibi, decimal_point: ",", separator: "")` | `1,5KiB/s` |
+
+Choose `unit: data_unit.automatic` for steps of 1000 or `data_unit.automatic_binary` for steps of 1024. Only `binary_size` defaults to binary steps. Use `data_unit.base` to keep the input unit, or fix a prefix from `kilo` to `exa` or `kibi` to `exbi`. Changing the prefix preserves the distinction between bits and bytes.
+
+`precision` accepts 0 through 18 decimal places. The default is 3 for `byte_size` and 2 for the other functions. Set `trim: false` to retain trailing zeros. The default decimal point is a period and the default separator is one space.
+
+`data_rounding.nearest` rounds exact halves up. Select `data_rounding.down` to truncate or `data_rounding.up` to round any remainder up. If rounding reaches the next unit, automatic mode promotes the result. For example, `byte_size(999995, precision: 2)` returns `1 MB`. Adding `unit: data_unit.kilo` gives `1000 kB`.
 
 ### Mathematics
 
@@ -184,8 +284,6 @@ Use `value.coerce_at_least(1)` to set a floor and `value.coerce_at_most(100)` to
 In an argument list, `a..b` calls `a.range_to(b)` and `a..<b` calls `a.range_until(b)`. Each produces one argument. To reuse an interval, store the result of the explicit call, for example `val bounds = low.range_to(high)`.
 
 `std.math` provides `sqrt2`, `ln2`, `ln10` and `epsilon` for `double`. Both `is_normal` and `is_subnormal` exclude zero, infinities and NaNs. On hosted targets, use `complex<double>(3.0, 4.0)` from `std.math.complex`. Its `abs()` is 5 and its squared magnitude `norm()` is 25. Both `arg()` and `polar(radius, angle)` use radians.
-
-For reproducible simulations, create `var engine = random_engine(seed)` from `std.math.random`. Each copy advances independently. `engine.next_int(first, end)` requires a nonempty half-open interval. `engine.next_double()` returns a value in [0, 1). On hosted targets, `normal(engine)` draws a standard normal variate. Use system randomness for secrets.
 
 ```jvav
 import std.math
@@ -212,6 +310,49 @@ The [hosted native functions](math/hosted.jvav) use the platform math library at
 | Floating-point operations | `copysign`, `nextafter`, `fma` |
 
 `round` breaks ties away from zero. `fmod` truncates the quotient, while `remainder` rounds it to the nearest integer with ties to even. `log` uses base `e`. For small arguments, `log1p(x)` and `expm1(x)` avoid the loss of precision in `log(1 + x)` and `exp(x) - 1`.
+
+### Random numbers
+
+Import [`std.math.random`](math/random.jvav) for simulations. Choose `random_engine(seed)` for SplitMix64, `pcg32(seed, stream: 54)` for PCG XSH RR or `xoshiro256ss(seed)` for xoshiro256**. All accept a `uint64` seed including zero. PCG uses the low 63 bits of the stream number, which defaults to 54. Each copy advances independently. To replay a run, preserve the engine type, seed, stream and order of calls. Hosted math functions can round differently across platforms.
+
+```jvav
+import std.math.random
+import std.algorithm
+
+fun draw(seed: uint64): int {
+    var rng = pcg32(seed)
+    var cards: int[6] = { 1, 2, 3, 4, 5, 6 }
+    shuffle(cards, rng)
+    val hand = sample(cards, 3, rng)
+    val weights: int[3] = { 1, 2, 1 }
+    return weighted_choice(hand, weights, rng)
+}
+```
+
+The `random_source` concept interface requires `mut fun next_uint64(): uint64` producing uniform words. Its default methods also work on custom engines. Pass the engine as `mut E` with `E: random_source` to advance the caller's state.
+
+| Call | Result |
+| --- | --- |
+| `rng.next_bool()` | Either Boolean value with equal probability |
+| `rng.next_uint32()`, `rng.next_uint64()`, `rng.next_int()`, `rng.next_int64()` | All bit patterns of the result type |
+| `rng.below(n)`, `rng.next_int(n)`, `rng.next_int64(n)` | An integer in `[0, n)` for positive `n` |
+| `rng.next_float()`, `rng.next_double()` | A value in `[0, 1)` using 24 or 53 random bits |
+| `rng.next_int(a, b)`, `rng.next_int64(a, b)`, `rng.next_double(a, b)` | A value in `[a, b)` for finite `a < b` |
+| `rng.fill(destination)` | Fills a `byte[]` or `span<byte>`. Seeded engines emit each 64-bit word low byte first and discard the unused tail. |
+
+`uniform(rng)` draws a unit double. Pass two `int`, `int64` or `double` endpoints for a half-open range. `bernoulli(rng, p)` returns true with probability `p`, which defaults to 0.5. Probabilities must be in `[0, 1]`. Invalid bounds and distribution parameters stop execution.
+
+The [hosted distributions](math/distribution.jvav) use the platform math library. Both count distributions return `int64`. The binomial trial count and Poisson mean must be at most 2⁵³ − 1.
+
+| Call | Parameters |
+| --- | --- |
+| `normal(rng, mean, deviation)` | Defaults to mean zero and standard deviation one. The deviation must be finite and nonnegative. |
+| `exponential(rng, rate)` | Finite positive rate, default one. The mean is `1 / rate`. |
+| `gamma(rng, shape, scale)` | Finite positive shape and scale. Scale defaults to one. The mean is `shape * scale`. |
+| `binomial(rng, trials, probability)` | Nonnegative trial count and probability per independent trial |
+| `poisson(rng, mean)` | Finite nonnegative expected count |
+
+On hosted targets, also import [`std.math.random.system`](math/random/system.jvav). Use `var rng = make_random_engine()` for one system seed, or save `random_seed()` to initialize any of the three engines. `var rng = system_random()` requests fresh system bytes for every draw. A failed request throws `random_error.unavailable`. A failed system fill clears the destination. A failed shuffle may have already exchanged some elements. On Windows link `Bcrypt.lib`. For keys and other secrets use [`std.cryptography.random_number_generator`](cryptography/random.jvav).
 
 ## Extension functions
 
@@ -240,6 +381,7 @@ noalloc fun is_source(path: string_view): bool = path.ends_with(".jvav")
 | `std.text.ascii` | `int`, `char8`, `char16`, `char32` | All ASCII operations listed above. `to_lower` and `to_upper` preserve the receiver type. |
 | `std.text` | Strings and views in all three encodings | `starts_with`, `ends_with`, `find`, `contains`. The argument must use the same encoding. |
 | `std.format` | `int`, `int64` | `format_int`, `binary`, `octal`, `decimal`, `hexadecimal` return strings. |
+| `std.format` | Integers up to 64 bits wide | `bit_rate`, `byte_rate`, `byte_size`, `binary_size` return strings. |
 | `std.format.integer` | `int`, `int64` | `bin`, `oct`, `dec`, `hex` return an `integer_format`. Call `formatted_size()` on it for the byte count. |
 | `std.utility` | `cell<T>` | `slot.exchange(value)` replaces the shared value and returns the old one. |
 | `std.io` | `stream` from `std.system` | `read_byte`, `write_byte`, `write_int`, `print`, `println`, `flush` use the same locking and error handling as the corresponding stream functions. |
@@ -322,7 +464,7 @@ fun inspect() {
 | `is_scalar`, `is_distinct`, `is_enum`, `is_union`, `is_struct`, `is_class` | Scalars include booleans, numbers, characters, ordinary enums, distinct values, pointers and function types. Both ordinary and data enums satisfy `is_enum`. |
 | `is_copy_constructible`, `is_move_constructible` | The operation exists and is not deleted, including through subobjects. The caller still needs access. |
 | `is_trivially_copy_constructible`, `is_trivially_move_constructible`, `is_trivially_destructible` | The corresponding operation needs no special lifetime handling. |
-| `is_trivially_copyable` | Copy construction and destruction are trivial and no stored field borrows a location. |
+| `is_trivially_copyable` | Copy construction and destruction are trivial and no stored field refers to another storage location. |
 | `is_standard_layout` | A scalar, a fixed array of standard-layout elements, or a complete struct or union with standard-layout fields, no base, no virtual dispatch and no reference fields. |
 | `has_padding` | At least one representation can leave bits unused, including gaps inside nested records and tail padding. |
 | `has_unique_object_representations` | Equal stored values are guaranteed to have identical bits. The check is conservative and ignores overloaded equality. Floating-point values can have different representations of zero. |
@@ -355,7 +497,7 @@ val previous = exchange(alias, 20)  // previous is 10 and current.value is 20
 
 Use `is_sorted_until(items)` to locate the first element smaller than its predecessor. A result equal to the size means `is_sorted(items)` is true. On sorted input, `equal_range(items, value)` pairs the lower and upper bounds. Missing keys produce an empty range at the insertion point.
 
-`sample(items, count, seed)` chooses up to `count` distinct positions from a vector and returns their values in source order. Equal values at different positions may both appear. To enumerate combinations, start with indices 0 through k − 1 and call `next_combination(indices, size)`. It restores the initial indices when it returns false.
+`sample(items, count, seed)` chooses up to `count` distinct positions from a vector and returns their values in source order. Equal values at different positions may both appear. Pass a mutable [random engine](#random-numbers) in place of the seed to sample any indexed range. To enumerate combinations, start with indices 0 through k − 1 and call `next_combination(indices, size)`. It restores the initial indices when it returns false.
 
 Import `std.algorithm` for the [indexed algorithms](algorithm/ordering.jvav) and
 [vector operations](algorithm/ranges.jvav). Mutating calls require writable storage.
@@ -379,7 +521,8 @@ fun example(): int {
 | `sort`, `partial_sort` | In-place ascending sort with a worst-case comparison count of O(n log n). Integer vectors use partitioning with a heap fallback. The partial form uses a bounded heap to sort the smallest `min(count, size)` elements into the prefix. Ties can change order. |
 | `stable_sort`, `sort_by` | Stable ascending vector sort with linear scratch space. The key selector runs once per item. |
 | `lower_bound`, `upper_bound`, `binary_search` | Require ascending input. Bounds give the positions before and after equivalent items. The search returns a boolean. |
-| `reverse`, `rotate`, `shuffle` | Reverse in place, rotate left modulo size or shuffle with an explicit xorshift32 seed. `shuffle` returns the updated state and requires a length that fits in uint32. |
+| `reverse`, `rotate`, `shuffle` | Reverse in place, rotate left modulo size or shuffle in place. `shuffle(items, engine)` advances the engine. `shuffle(items, seed)` returns the updated xorshift32 state and requires a length that fits in uint32. |
+| `choice(items, engine)`, `weighted_choice(items, weights, engine)` | Copy one value from a nonempty indexed range. Supply one finite nonnegative weight per position and at least one positive weight. Integer weights up to 64 bits use an exact `uint64` total that must fit. Floating weights are scaled by the largest weight before summation. Invalid inputs stop execution. |
 | `next_permutation`, `prev_permutation` | Change the range to the adjacent lexicographic permutation. Return false on wraparound, including empty and singleton ranges. |
 | `find`, `find_if`, `count_if` | Searches return the first matching index or the range length. The predicate forms take vectors. |
 | `fill`, `copy`, `move`, `transform` | Fill an indexed range, append copies to another collection, transfer one vector into another or map a vector to a new vector. Use distinct source and destination objects. |
@@ -444,7 +587,7 @@ The default desktop heap can retain one 64 KiB page per small size class and up 
 
 ### Linear allocation
 
-Import [`std.memory.allocator`](memory/linear.jvav). A `linear_allocator` adds blocks on demand without moving earlier allocations. A `fixed_linear_allocator(storage)` borrows a writable byte array or span. Keep the bytes alive and exclusively available until the allocator is destroyed. The limit includes alignment padding and cleanup records.
+Import [`std.memory.allocator`](memory/linear.jvav). A `linear_allocator` adds blocks on demand without moving earlier allocations. A `fixed_linear_allocator(storage)` uses a caller-provided writable byte array or span. Keep the bytes alive and exclusively available until the allocator is destroyed. The limit includes alignment padding and cleanup records.
 
 ```jvav
 var storage: byte[4096] = {}
@@ -460,7 +603,7 @@ Close checkpoints in reverse order. Leaving scope without committing destroys th
 
 ## Vectors and iteration
 
-Use `for (ref x in items)` to borrow each vector or span element, or `for (mut ref x in items)` to update it in place. While the cursor holds vector storage, avoid structural changes. `for (move x in items)` consumes a vector one element at a time. Breaking or throwing leaves the unvisited suffix in the original vector. A queue, stack or priority queue consumes in pop order. A span can be partitioned with `split_at(index)` or traversed in nonoverlapping `chunks(count)`. Both borrow the original storage.
+Use `for (ref x in items)` to access each vector or span element by reference, or `for (mut ref x in items)` to update it in place. While the cursor holds vector storage, avoid structural changes. `for (move x in items)` consumes a vector one element at a time. Breaking or throwing leaves the unvisited suffix in the original vector. A queue, stack or priority queue consumes in pop order. A span can be partitioned with `split_at(index)` or traversed in nonoverlapping `chunks(count)`. Both refer to the original storage.
 
 
 `insert(index, value)` accepts positions through the current size. `remove_at(index)` preserves order and returns the removed element. `swap_remove(index)` fills the gap with the last element in constant time. Both removals require an existing index.
@@ -485,15 +628,17 @@ fun example(): int {
 }
 ```
 
-The expression visits the even numbers in order, scales them to 6 and 12, and returns 18. A block can declare locals, branch, loop and update enclosing variables. Use `it` for the current value or name it before `->`. A `return` exits just that invocation. In `map` and `filter`, supply the result with a final expression or an explicit return. Iteration runs immediately, including on arrays and [spans](#borrowing-contiguous-storage).
+Creating `scaled` stores the predicate and transform. The call to `for_each` starts traversal. It receives 6 and 12 in order, so the function returns 18. Use `it` for the current value or name it before `->`. A `return` exits just that invocation. A final expression can also supply the result.
 
 | Operation | Behavior |
 | --- | --- |
-| `map { expression }` | Builds a new vector of the expression's inferred element type using its default allocator. |
-| `filter { predicate }` | Builds a new vector of matching values in input order using the default allocator. |
-| `for_each { statements }` | Executes once per element and returns void. An empty block is valid. |
+| `map { expression }` | Returns a `transforming_sequence`. Each requested result runs the transform. |
+| `filter { predicate }` | Returns a `filtering_sequence`. Each search stops at the next match. |
+| `map_now { expression }` | Applies the transform immediately and returns a new vector of results. |
+| `filter_now { predicate }` | Immediately collects matching elements into a new vector in input order. |
+| `for_each { statements }` | Executes once per element now and returns void. An empty block is valid. |
 
-Each default collection `map` or `filter` materializes its result. Empty inputs skip the body. A structural change to the input vector during traversal stops execution, including insertion or removal through an alias. Updating an existing element is allowed. The current element is a copy. Use [`as_sequence()`](#lazy-sequences) for lazy traversal.
+Use `numbers.filter { it > 0 }.map { it * 2 }.to_vector()` to collect a whole chain in one traversal. For a single step, `map_now` and `filter_now` also let the block access local variables by reference, just like `for_each`. This is useful when a callback updates a local counter. Empty inputs skip the body. To stop early, use a terminal operation such as `first()` or `any { ... }` on the [lazy sequence](#lazy-sequences).
 
 For manual traversal, `numbers.iterator()` returns a cursor that keeps the vector alive. Call `has_next()` before `next()`. The latter returns a value and advances the cursor. Reading past the end or using an invalidated cursor stops execution. Copies share a position. Call `iterator()` again to start a separate traversal.
 
@@ -513,17 +658,21 @@ class samples {
 }
 ```
 
-A local `samples` value named `data` now supports `data.map { it * 2 }` and `for (item in data)`. Providing `size(): usize` also lets `map` reserve the output capacity in advance. Listing `class samples : iterable<int>, sized` explicitly requests conformance checking at the declaration. For generic collections the check runs on instantiation.
+A local `samples` value named `data` now supports `data.map { it * 2 }` and `for (item in data)`. Providing `size(): usize` also lets `map_now` reserve the output capacity in advance. Listing `class samples : iterable<int>, sized` explicitly requests conformance checking at the declaration. For generic collections the check runs on instantiation.
 
 ### Lazy sequences
 
 `element_at(index)` stops at the requested zero-based position and returns null on exhaustion. `zip_with_next()` pairs adjacent elements, so a singleton produces no pairs. `running_fold(initial, combine)` yields the initial value before consuming input and then one accumulated result per element.
 
-Import [`std.collections.sequence`](collections/sequence.jvav) to traverse a range or collection on demand.
-`range(first, end)` excludes `end` and is empty when `first >= end`. A vector's
-`as_sequence()` keeps the vector alive and records its version at the call site.
-For other iterable collections, `as_sequence()` creates the source iterator on the
-first request of each traversal. Keep borrowed storage alive until traversal ends.
+Start directly on any iterable with `std.collections` in scope. For example,
+`numbers.take(2)` and `numbers.sorted_by { it.id }` both defer reading input.
+The first transformation keeps a vector alive and records its version. For
+other collections the first request of each traversal creates a fresh source
+iterator. Keep [underlying storage](#views-of-contiguous-storage) alive until traversal ends.
+
+Import [`std.collections.sequence`](collections/sequence.jvav) for the explicit
+`as_sequence()` view or an integer range. `range(first, end)` excludes `end`
+and is empty when `first >= end`.
 
 ```jvav
 import std.collections.sequence
@@ -538,11 +687,10 @@ noalloc fun example(): int {
 }
 ```
 
-The loop reads 0 through 4, transforms only 3 and 4, and returns 21. The receiver
-selects the method. Given a vector `v`, `v.map { it * 2 }` immediately builds a vector.
-Calling `v.as_sequence().map { it * 2 }` stores the transform for traversal.
-Calling `to_vector()` switches subsequent calls back to the eager collection methods.
-Sequences also accept `map() { it * 2 }`, `map({ x -> x * 2 })` and named functions.
+The loop reads 0 through 4, transforms only 3 and 4, and returns 21. Given a
+vector `v`, `v.map { it * 2 }` and `v.as_sequence().map { it * 2 }` store the
+same transformation. Both forms also accept `map() { it * 2 }`, `map({ x -> x * 2 })`
+and named functions. A new `map` after `to_vector()` starts another lazy traversal.
 
 Each `iterator()` starts from the beginning. Range and vector cursors copy their
 positions by value. A copy of a running cursor can share a class iterator, a window
@@ -605,6 +753,14 @@ fun example(): int {
 support `C<T>()` with no arguments. The collector calls the first applicable
 operation among `push_back(item)`, `insert(item)` and `push(item)`.
 
+A sequence cursor can implement `view fun exact_remaining(): usize?` to help
+`to_vector()` reserve space. Report the number of items left at the current
+position, or `null` if the count is unknown. The query must leave the cursor
+unchanged and must not probe the input or run callbacks. For example,
+`range(0, 100).drop(10).take(20).map { it * 2 }` has 20 results before
+traversal. A filter generally has to examine the input to know its count,
+so collection proceeds incrementally.
+
 Vector elements are read by value. An element replacement is visible until the item is
 read or buffered. Structural edits invalidate the sequence and its cursors. The next
 access to the underlying vector stops execution. Reading past a cursor's end also stops
@@ -613,7 +769,7 @@ execution.
 Each lambda with a statically known capture layout has its own type. Passing one
 directly to `map` or `filter` stores its captures inside the cursor. The compiler can
 check the body for `noalloc` even when it captures several values. Captures are copied
-at creation. Borrowed parameters and class handles cannot be captured.
+at creation. Parameters bound to argument storage and class handles cannot be captured.
 
 Use an inferred return type for a function that returns a concrete sequence. Its
 cursor type includes the anonymous lambda type. A callback already converted to a
@@ -698,9 +854,11 @@ The [class definition](collections/vector.jvav) owns a pointer `data: T*` to con
 
 - `size()`, `capacity()` and `empty()` report the number of live elements, the number of reserved slots and whether the vector is empty.
 - `reserve(n)` ensures space for at least `n` elements. `push_back(value)` grows the buffer as needed. `pop_back()` removes and returns the last element. `clear()` keeps the reserved space.
-- `v[i]` and `v[i] = value` use zero-based indices. An invalid index or popping an empty vector stops execution. An element borrowed with `ref` must be released before growth, structural edits or replacement through an alias.
+- `v[i]` and `v[i] = value` use zero-based indices. An invalid index or popping an empty vector stops execution. Stop using a `ref` to an element before growth, structural edits or replacement through an alias.
 
-A vector stores each element with the same copy semantics as an owning field. Inserting a struct copies its fields. Inserting a class reference keeps the same object alive. Reading a reference keeps it valid even if the vector later replaces or removes that element. Borrowed string views cannot be stored.
+Use `items.push_back(defer make_item(x()))` to evaluate `x()` before growth and construct the result in the reserved slot. A named deferred value can be used again. Repeated calls share its cached result or exception. Taking a cached result by value requires a copyable element. If growth fails before demand, the factory stays pending. If construction throws, the size stays unchanged and any completed growth remains in effect. With `items.push_back(make_item(x()))` the whole call runs before entry.
+
+An existing struct follows the usual copy or move rules. Inserting a class reference keeps the same object alive. Reading a reference keeps it valid even if the vector later replaces or removes that element. Non-owning string views cannot be stored.
 
 ### Container allocation failures
 
@@ -730,7 +888,7 @@ A failed storage request leaves existing elements, order and iterator positions 
 
 Use the allocation unit of each container. For example, `list<int, throwing_allocator<list_node<int>>>` allocates nodes. In `hash_map<int, int, throwing_allocator<map_entry<int, int>>>`, both entries and buckets use the throwing policy. A separate bucket allocator may be passed explicitly. A rehash builds a temporary index and releases it on failure. A priority queue performs comparisons before rearranging elements.
 
-To supply a stateful allocator, pass its value to `vector<T, A>(pool)`. The struct `A` must implement `allocate(count: usize): T*` and a nonthrowing `deallocate(address: T*, count: usize)`. Existing allocators for managed references can also use `void**` for both addresses. The allocator only manages raw storage. Keep any backing resources alive until the last reference to the vector is released. The vector owns its allocator. It accepts a copy, a temporary or an explicit transfer such as `vector<T, A>(move pool)`. The allocator cannot contain borrowed fields. The same instance allocates new buffers and releases old ones with the original capacity. Its destructor runs after the last buffer is released. A custom allocator must return fresh, writable, suitably aligned storage for a positive count, throw or stop execution. Returning null for a positive count violates the container contract.
+To supply a stateful allocator, pass its value to `vector<T, A>(pool)`. The struct `A` must implement `allocate(count: usize): T*` and a nonthrowing `deallocate(address: T*, count: usize)`. Existing allocators for managed references can also use `void**` for both addresses. The allocator only manages raw storage. Keep any backing resources alive until the last reference to the vector is released. The vector owns its allocator. It accepts a copy, a temporary or an explicit transfer such as `vector<T, A>(move pool)`. The allocator cannot contain non-owning reference fields. The same instance allocates new buffers and releases old ones with the original capacity. Its destructor runs after the last buffer is released. A custom allocator must return fresh, writable, suitably aligned storage for a positive count, throw or stop execution. Returning null for a positive count violates the container contract.
 
 ## Strings and views
 
@@ -751,19 +909,19 @@ noalloc fun filename(path: string_view): string_view {
 }
 ```
 
-An owning string is immutable. A same-encoding string converts implicitly to a view. You can also write `string_view(s)` or `s.code_units()`. Both share the entire string. A view consists of a data pointer and a byte count. Copies and slices borrow the same storage without reference-count operations. Use `string(part)` to copy a UTF-8 view into an independent string before the source goes away. The wide types have the corresponding constructors. Calling a constructor without arguments produces an empty value.
+An owning string is immutable. A same-encoding string converts implicitly to a view. You can also write `string_view(s)` or `s.code_units()`. Both share the entire string. A view consists of a data pointer and a byte count. Copies and slices share the same storage without reference-count operations. Use `string(part)` to copy a UTF-8 view into an independent string before the source goes away. The wide types have the corresponding constructors. Calling a constructor without arguments produces an empty value.
 
-### Borrowing rules
+### View lifetimes
 
 - A literal has static storage. A view into a dynamic string can be used while its source remains alive and unchanged. Reassigning the source invalidates existing views. Rebind a view before using it again.
-- A function can return a slice of a view parameter. The caller inherits the borrow from the corresponding argument. A local owning string and a by-value owning parameter are released on exit, so their dynamic storage cannot back a returned view.
+- A function can return a slice of a view parameter. The result remains valid only while the corresponding argument's storage remains valid. A local owning string and a by-value owning parameter are released on exit, so their dynamic storage cannot back a returned view.
 - A temporary can back a call argument until the full expression ends. To keep a view of a concatenation, give the owning result a name first.
 - `string_view(buffer)` accepts an immutable fixed array of matching code units and includes every element, even a trailing zero. A local array cannot back a returned view.
 - `string_view(pointer, count)` requires `unsafe`. Supply a readable range of `count` code units that stays live and unchanged during all uses. A null pointer is valid only for zero units. The view cannot escape the enclosing block. The same rules apply to wide views. Constructing a view from an array or pointer validates the encoding once and stops execution on invalid input.
 
 ### Operations
 
-- With `std.memory` available, `text.as_bytes()` borrows a read-only `span<view byte>` of length `text.byte_size()`. The span uses the same storage and lifetime as the text. UTF-16 and UTF-32 expose their native byte order. No transcoding or terminator is added.
+- With `std.memory` available, `text.as_bytes()` returns a read-only `span<view byte>` of length `text.byte_size()`. The span uses the same storage and lifetime as the text. UTF-16 and UTF-32 expose their native byte order. No transcoding or terminator is added.
 - `size()` returns a `usize` code-unit count. `byte_size()` returns the encoded byte count and `empty()` tests for zero length. All three take constant time. For example, `u"😀".size()` is 2 and `u"😀".byte_size()` is 4.
 - `s[i]` reads one code unit. Use a `usize` index and establish its range, for example with `i < s.size()` in a loop. An index may point inside a multibyte character. A write through a subscript is invalid.
 - `s.slice(first, end)` returns a view of the half-open interval `[first, end)` in code units. Both endpoints must be Unicode scalar boundaries and `first <= end`. Invalid constant slices are diagnosed. An invalid dynamic slice stops execution. For untrusted offsets, check the ordering and call `s.is_boundary(index)` on both endpoints first. It returns false out of range and true at the end.
@@ -774,7 +932,7 @@ Literals and folded text use static storage. Viewing, slicing, indexing, compari
 
 ### Text transformations and binary encodings
 
-In [`std.text`](text/operations.jvav), `trim_view` borrows the input and `trim` copies the result. Both remove ASCII whitespace. `split` keeps empty fields, including the last one. `replace` visits non-overlapping matches from left to right. Both reject an empty separator or search pattern with `text_error.empty_separator`. `join` and `repeat` return owned strings. `index_of` uses the same miss convention as `find`.
+In [`std.text`](text/operations.jvav), `trim_view` returns a view of the input and `trim` copies the result. Both remove ASCII whitespace. `split` keeps empty fields, including the last one. `replace` visits non-overlapping matches from left to right. Both reject an empty separator or search pattern with `text_error.empty_separator`. `join` and `repeat` return owned strings. `index_of` uses the same miss convention as `find`.
 
 ```jvav
 import std.text
@@ -818,11 +976,11 @@ Import `std.text.encoding` for `encode_utf8(text)` and `decode_utf8(data)`. The 
 
 [`std.utility.uuid`](utility/uuid.jvav) reads the hyphenated 8-4-4-4-12 form with `uuid.parse(text)` and writes lowercase digits with `to_string()`. On hosted targets, `uuid_v4()` uses system randomness for a [version 4 UUID](https://www.rfc-editor.org/rfc/rfc9562.html#section-5.4) and throws `uuid_error.random_failed` on failure.
 
-## Borrowing contiguous storage
+## Views of contiguous storage
 
 Import `std.memory` for [`span<T>`](memory/span.jvav). A span stores a pointer and an element count. Copying it shares the same storage. It never allocates or frees the elements. Keep the source alive throughout every use, including uses of copies and subspans.
 
-Use `byte` for binary data. It is an unsigned 8-bit integer with values from 0 through 255. Overloads and templates distinguish it from `uint8` and the UTF-8 code unit `char8`. A `span<byte>` permits writes. A `span<view byte>` only permits reads. Both can borrow existing `uint8` storage without copying it, and the reverse conversion works with the same access rules. A read-only span always stays read-only.
+Use `byte` for binary data. It is an unsigned 8-bit integer with values from 0 through 255. Overloads and templates distinguish it from `uint8` and the UTF-8 code unit `char8`. A `span<byte>` permits writes. A `span<view byte>` only permits reads. Both can refer to existing `uint8` storage without copying it, and the reverse conversion works with the same access rules. A read-only span always stays read-only.
 
 ```jvav
 import std.memory
@@ -844,7 +1002,7 @@ fun update(): int {
 
 ## Cryptography
 
-Import [`std.cryptography`](cryptography/README.md) for native applications. Pass UTF-8 text or bytes directly. Digests, signatures, public keys and ciphertext use `byte[]`. Use `secret_bytes` for keys, seeds, shared secrets and authenticated plaintext. The last owner wipes the secret allocation. For caller-supplied buffers, import the specific [primitive module](cryptography/primitives/README.md) you need, such as `std.cryptography.primitives.sha2`.
+Import [`std.cryptography`](cryptography/README.md) for native applications. Pass UTF-8 text or bytes directly. Hashes and HMAC also accept [plain values](cryptography/README.md#hashing-and-key-derivation) such as `sha3_512.hash_data(114514)`. These use native byte order and omit record padding. Digests, signatures, public keys and ciphertext use `byte[]`. Use `secret_bytes` for keys, seeds, shared secrets and authenticated plaintext. The last owner wipes the secret allocation. For caller-supplied buffers, import the specific [primitive module](cryptography/primitives/README.md) you need, such as `std.cryptography.primitives.sha2`.
 
 ```jvav
 import std.cryptography
@@ -859,7 +1017,11 @@ fun round_trip(text: string): string {
 }
 ```
 
-The example creates a fresh AES-256 key for a single round trip. Keep the key separately to decrypt later. See [application examples and error handling](cryptography/README.md) for incremental hashing, HMAC, HKDF, authenticated encryption, signatures and key agreement.
+The example creates a fresh AES-256 key for a single round trip. Keep the key separately to decrypt later. To encrypt for a recipient using only their public key, see [`hybrid_encryption`](cryptography/README.md#public-key-encryption). See [application examples and error handling](cryptography/README.md) for hashing, HMAC, key derivation, authenticated encryption, signatures and key agreement.
+
+- For files and large inputs, see [streams](cryptography/STREAMS.md). For password verifiers and password-based encryption, see [Argon2id](cryptography/passwords.md).
+- To load and save keys, see [DER and PEM](cryptography/KEY_FORMATS.md), [JWK](cryptography/jwk.md), [PKCS #12](cryptography/KEYSTORE.md) and [platform storage](cryptography/system_store/README.md).
+- For certificates and signing requests, see [X.509](cryptography/x509/README.md).
 
 ## Cryptographic primitives
 
@@ -868,7 +1030,7 @@ Import [`std.cryptography.primitives`](cryptography/primitives/primitives.jvav) 
 | Operation | Contract |
 | --- | --- |
 | `constant_time_select<T>(condition, when_true, when_false)` | Evaluates both candidates and selects the first for true. Both have the same signed or unsigned 8, 16, 32 or 64-bit integer type. |
-| `constant_time_swap<T>(condition, left, right)` | Takes two disjoint mutable borrows of the same integer type. Writes both locations, exchanging the values for true. |
+| `constant_time_swap<T>(condition, left, right)` | Requires two disjoint writable locations of the same integer type. Writes both locations, exchanging the values for true. |
 | `constant_time_equal(left, right)` | Takes two `span<view byte>` values. Unequal lengths return false immediately. Equal lengths read both spans in full. Two empty spans compare equal. |
 | `secure_zero(data)` | Writes zero to every byte in a `span<byte>` using volatile stores. Copies in registers, spills, other buffers and saved state may survive. |
 
@@ -897,9 +1059,9 @@ constant_time fun first_32_are_zero(data: span<view byte>): bool {
 }
 ```
 
-Use constant bounds and advance a local counter by one in either direction. The counter cannot be modified or borrowed in the loop body. Indices and shift counts can use constants, these counters and local integers derived from them. For example, inside the loop above, `val offset = i + 1` is public. Reading `data[i]` produces a secret byte even though `i` is public.
+Use constant bounds and advance a local counter by one in either direction. The counter cannot be modified or passed by reference or view in the loop body. Indices and shift counts can use constants, these counters and local integers derived from them. For example, inside the loop above, `val offset = i + 1` is public. Reading `data[i]` produces a secret byte even though `i` is public.
 
-The compiler traces local values through initializers, assignments and compound assignments. It considers every write in the function, including writes in later loop iterations. A local used as an index or shift count must stay public throughout the function. Use a separate local if an earlier value was secret or its address was borrowed by a call. Runtime scalar parameters and call results are treated as secret. Span addresses and lengths are public.
+The compiler traces local values through initializers, assignments and compound assignments. It considers every write in the function, including writes in later loop iterations. A local used as an index or shift count must stay public throughout the function. Use a separate local if an earlier value was secret or a call received access to its storage. Runtime scalar parameters and call results are treated as secret. Span addresses and lengths are public.
 
 Integer division and remainder, including `/=` and `%=`, require proof that the divisor is nonzero. A constant divisor such as `7` needs no precondition. A runtime divisor can remain secret. The caller must establish the precondition before calling this function.
 
@@ -998,7 +1160,7 @@ Import `std.cryptography.primitives` alongside the field module for the [`field_
 
 ## Atomic operations
 
-[`std.concurrency.atomic`](concurrency/cell.jvav) stores an `atomic<T>` in place. Use `var` to modify it. Initialize the object before sharing it and keep it alive until all users have finished. Copy and move construction are deleted. Pass an existing object by borrow. The native LLVM targets support values that fit in one 1-, 2-, 4- or 8-byte atomic word. The `atomic_value<T>` constraint uses [type traits](type_traits/type_traits.jvav) to require trivial move construction and a unique object representation, including trivial copyability and no padding. Fixed arrays and function types are excluded. This admits ordinary enums, integer-backed distinct types and suitable structs. It excludes floating-point values, borrowed fields and values that require lifetime management.
+[`std.concurrency.atomic`](concurrency/cell.jvav) stores an `atomic<T>` in place. Use `var` to modify it. Initialize the object before sharing it and keep it alive until all users have finished. Copy and move construction are deleted. Pass an existing object by reference. The native LLVM targets support values that fit in one 1-, 2-, 4- or 8-byte atomic word. The `atomic_value<T>` constraint uses [type traits](type_traits/type_traits.jvav) to require trivial move construction and a unique object representation, including trivial copyability and no padding. Fixed arrays and function types are excluded. This admits ordinary enums, integer-backed distinct types and suitable structs. It excludes floating-point values, non-owning reference fields and values that require lifetime management.
 
 ```jvav
 import std.concurrency.atomic
@@ -1034,7 +1196,7 @@ Compare-exchange is strong. It writes `desired` exactly when all bits of the obs
 
 `atomic_flag()` starts clear. Query support at compile time with `is_always_lock_free<T>()`. Every supported cell reports `is_lock_free()` as true. The [LLVM implementation](../../docs/llvm.md#freestanding-atomics) requires no allocation, thread service or atomic runtime.
 
-To borrow existing storage, call `atomic_ref.from_pointer(&word)` inside `unsafe`. The address must be a nonzero multiple of `sizeof(T)`, even when `alignof(T)` is smaller. A null or misaligned address stops execution. Keep the writable word alive and access it exclusively through atomic operations while any reference is in use. Copies of the reference address the same word. A pointer-valued atomic synchronizes the pointer itself. Its pointee has an independent lifetime and synchronization requirements.
+To access existing storage atomically, call `atomic_ref.from_pointer(&word)` inside `unsafe`. The address must be a nonzero multiple of `sizeof(T)`, even when `alignof(T)` is smaller. A null or misaligned address stops execution. Keep the writable word alive and access it exclusively through atomic operations while any reference is in use. Copies of the reference address the same word. A pointer-valued atomic synchronizes the pointer itself. Its pointee has an independent lifetime and synchronization requirements.
 
 ## Shared views
 
@@ -1253,7 +1415,7 @@ async fun main(): awaitable<int> {
 - Use a synchronous inline lambda. Capture supported values by copy. Protect shared mutable data with synchronization. The worker must not operate on the executor's tasks or events. Results follow the native coroutine [frame restrictions](../../docs/llvm.md#async-functions-and-coroutines).
 - The optional `name` is best effort. An embedded NUL raises `thread_error.invalid_argument`. The optional `stack_size` is in bytes and defaults to zero for the OS default. Creation failure raises `thread_error.start_failed`. A join or notification registration failure raises `thread_error.wait_failed`.
 - Compare `worker.id` with `thread.current.id` while the worker is alive. The platform may reuse the identifier after join. `hardware_concurrency()` reports online logical processors or zero if unavailable. `thread.current.sleep(delay)` blocks the calling OS thread and `thread.current.yield()` offers its time slice to the OS. Use `await delay` and `await yield_now()` for cooperative suspension.
-- [`thread.current`](concurrency/current_thread.jvav) always acts on the calling thread. Save `thread.current.id` to remember its identity. Set `thread.current.name = "worker"` inside the worker. Assigning `thread.current.priority` keeps the current scheduling policy. The `this_thread` methods remain available.
+- [`thread.current`](concurrency/current_thread.jvav) always acts on the calling thread. Save `thread.current.id` to remember its identity. Set `thread.current.name = "worker"` inside the worker. Assigning `thread.current.priority` keeps the current scheduling policy. Assign `thread.current.qos = thread_qos.efficiency` to prefer efficiency. Other preferences are `performance` and `automatic`. Darwin exposes the numeric class as `native_qos`. The `this_thread` methods remain available.
 
 ## Asynchronous tasks
 
@@ -1479,6 +1641,8 @@ Supply transitions in chronological order. The zone name identifies this rule se
 
 Import [`std.system.signal`](system/signal/signal.jvav) and `std.concurrency.async`. Construct one `signal_listener` per process and keep it alive on the waiting scheduler. On macOS and Linux it intercepts SIGINT and SIGTERM as `system_signal.interrupt` and `system_signal.terminate`. On Windows consoles it handles Ctrl+C and Ctrl+Break as `interrupt` and `control_break`. Forced process termination cannot be awaited.
 
+Pass one `system_signal` or a span to replace the default set. Check `signal_listener.supports(value)` before opting into host-specific signals such as `window_changed`. An empty or unsupported request fails before changing any handlers. Signals can coalesce. Closing the listener restores the previous handlers.
+
 ```jvav
 val signals = signal_listener()
 val running = server.run_async { get("/") { text("ready") } }
@@ -1545,6 +1709,8 @@ val text = read_all(child.stdout)
 val status = child.wait()
 ```
 
+On Windows, the quoted command line can occupy up to 32767 UTF-16 code units including the executable name, escaping, separators and the terminating zero. A longer line raises `process_error.invalid_argument`.
+
 With a manual pipe, `println(child.stdin, value)` writes to the child and `child.stdin.close()` sends EOF. Drain output while the child can still write. Waiting first can deadlock when a pipe fills. Use `output()` for two streams, or read one stream incrementally with `read_some`. Pipe I/O, launch and capture are synchronous.
 
 ### Waiting and ownership
@@ -1573,7 +1739,7 @@ Dropping the last handle releases native resources without killing the child. A 
 
 ## Desktop services
 
-- [`std.system.dynamic_library`](system/dynamic_library/library.jvav) loads a trusted native library with `dynamic_library.open(path)`. Use an absolute path to select a specific file. A retained `library.symbol(name)` keeps the library loaded. Explicit `close()` reports `library_error.in_use` until the last symbol is released. The address returned by unsafe `address()` borrows that lifetime. The caller must match the native ABI.
+- [`std.system.dynamic_library`](system/dynamic_library/library.jvav) loads a trusted native library with `dynamic_library.open(path)`. Use an absolute path to select a specific file. A retained `library.symbol(name)` keeps the library loaded. Explicit `close()` reports `library_error.in_use` until the last symbol is released. The address returned by unsafe `address()` is valid only during that lifetime. The caller must match the native ABI.
 - [`std.network.udp`](network/udp/socket.jvav) binds a numeric IPv4 or IPv6 address with `udp_socket.bind(address, port)`. Port zero requests an ephemeral port. Check `error` before reading the assigned `port`. `send_to` returns a status. `receive_from(dst)` consumes one datagram and reports sender, byte count, truncation and error. A successful zero-byte receive can represent an empty datagram.
 - [`std.network.websocket`](network/websocket/client.jvav) provides a blocking [RFC 6455](https://www.rfc-editor.org/rfc/rfc6455.html) client. `websocket.connect(url)` accepts `ws://` and `wss://` using the existing TCP and TLS clients. Serialize calls to `send_text`, `send_binary`, `receive` and `close`. Incoming messages are reassembled up to `limit` bytes (default 8 MiB). Receive handles ping and pong internally and returns text, binary or close events. Local close sends a close frame without waiting for a reply. Extensions and subprotocols are unsupported.
 
@@ -1607,7 +1773,7 @@ Safe casts require equal nonzero sizes, standard layout, trivial copying and no 
 
 `read_unaligned<T>` and `write_unaligned` require a readable or writable byte range of at least `sizeof(T)` bytes. The first byte may be at any address. The caller must guarantee a valid stored representation before reading. Both operations access ordinary memory in native byte order. They provide no atomicity, synchronization, volatile device access or endian conversion.
 
-The [draft](../../docs/draft/J0001R1.pdf) covers fixed arrays in `[storage.array]`, borrowed parameters in `[access.param]` and the `__readable`, `__writable` and `__aligned` predicates in `[storage.assume]`.
+The [draft](../../docs/draft/J0001R1.pdf) covers fixed arrays in `[storage.array]`, parameters bound to argument storage in `[access.param]` and the `__readable`, `__writable` and `__aligned` predicates in `[storage.assume]`.
 
 ## Filesystem
 
@@ -1637,14 +1803,18 @@ fun main() {
 - `directory.create` creates missing parents. `directory.open` pins the opened directory across renames. Pass relative names to the handle. Absolute names are rejected. A handle provides no confinement guarantee. Intermediate links or parent components can lead outside the directory. Copies share the handle and closing one closes it for all copies.
 - `enumerate()` yields entries with an owned name, location and metadata snapshot. `enumerate_files()` yields paths to regular files. Paths from a handle are relative to it. Paths from `directory.enumerate` include the supplied base. Each iteration opens a fresh cursor, so keep the handle open until iteration begins.
 - Traversal is lazy and depth-first in system order. Recursive traversal and recursive removal skip descent through child links. Removal deletes the links themselves. A concurrent rename or deletion can change the result or cause an error. Recursive removal can leave a partially removed tree.
+- Use `directory.watch_detailed(name)` for additional change kinds. A `renamed` event carries `previous_location` and `location` relative to the watch root. A new identity at the same path can report `replaced`. Ambiguous moves, including multiple hard links, can appear as removal and creation. The default `watch()` keeps the three basic change kinds. Both compare snapshots and can miss transient changes.
+- File metadata distinguishes POSIX FIFOs, sockets, character and block devices, and Windows pipes, junctions and other reparse points when reported by the host.
 
 ### Files and failure handling
+
+Use `std.io.filesystem` for new code. The older `std.io.file` import aliases the same `file` class and retains its free functions. Both `file.create(name)` and `path.create()` fail if the name exists. Replace any previous use of `path.create()` for truncation with `path.overwrite()`.
 
 - `read_bytes` returns an owned byte array. `read_text` checks UTF-8 and throws `file_error.invalid_encoding` on malformed data. `write_text` and `write_bytes` create or truncate. `append_text` and `append_bytes` create or append. Whole-file reads and `copy` buffer the contents in memory. A failed write or copy can leave partial output.
 - `file.open` and `folder.open_file` return a [private mapping](#memory-mapped-files). `file.create` and `folder.create_file` exclusively create an output stream. Use `file.overwrite` or `file.append` to open a stream for those operations. Check its `close()` result for delayed errors.
 - `file.info` reports the entry itself, including a final link. `file.exists` selects regular files and `directory.exists` selects directories. These queries are snapshots. Attempt exclusive creation directly and handle `file_error.already_exists`. Use `remove_if_exists` to tolerate a missing file.
 - `copy` and `move` reject existing destinations by default. `file.replace(source, destination)` publishes by a single rename, replacing any previous destination. If the system cannot rename across the requested locations the call fails without falling back to copy and delete.
-- File and directory operations throw `file_error`. Supply 1 to 4095 UTF-8 bytes without embedded zeros. Native path limits also apply. Enumeration rejects names that cannot be represented in UTF-8.
+- File and directory operations throw `file_error`. Supply a nonempty UTF-8 path without embedded zeros. Native path limits apply. On POSIX, enumeration preserves non-UTF-8 names in `entry.component`. Use the component directly with the directory handle, or read its `bytes`. Check `has_text` before reading `entry.name` to avoid `path_error.invalid_encoding`.
 
 ## Desktop system facilities
 
@@ -1658,13 +1828,82 @@ The desktop library selects native macOS, Linux and Windows implementations at c
 | [std.concurrency.queue](concurrency/queue.jvav) | `bounded_queue<int>(128)` | Close to wake waiters. Accepted items remain readable. |
 | [std.concurrency.thread](concurrency/thread_local.jvav) | `thread_local<int>()` | Bind for a synchronous callback on the current OS thread. |
 | [std.io.filesystem](io/filesystem/random.jvav) | `file.open_random(path)` | Use byte offsets. Account for short transfers and sync explicitly. |
+| [std.io.filesystem](io/filesystem/random.jvav) | `file.permissions`, `file.owner` | Decimal Unix IDs or Windows SID strings. Import `std.io.filesystem.posix` for mode and native ACL text, or `std.io.filesystem.windows` for the DACL in SDDL. Use `file.acl` and `file.set_acl(text)`. |
 | [std.io.temporary](io/filesystem/temporary.jvav) | `temporary_file()` | The OS removes the name on POSIX or deletes on close on Windows. |
 | [std.io.storage](io/filesystem/volume.jvav) | `volume.volumes()` | Mounted volumes, with sizes in bytes. |
 | [std.system.process](system/process/process.jvav) | `process_group()` | Wait for directly launched children on scope exit. |
-| [std.system.hardware](system/hardware/hardware.jvav) | `cpu.statistics()` | Compare two samples using `utilization_since`. |
+| [std.system.hardware](system/hardware/hardware.jvav) | `cpu.supports(.avx2)`, `cpu.features()`, `cpu.statistics()` | List runtime features or compare two samples using `utilization_since`. |
 | [std.device](device/device.jvav) | `serial_port.ports()`, `usb_device.devices()`, `camera.cameras()`, `gamepad.controllers()` | Enumeration returns snapshots. Opening a stream requires a native path and permission. |
-| [std.system.graphics](system/desktop/graphics.jvav) | `gpu.adapters()` | Dedicated memory, shared memory and a recommended working set are separate byte counts. |
+| [std.system.graphics](system/desktop/graphics.jvav) | `gpu.adapters()` | Read features once with `adapter.capabilities()`. Use `adapter.statistics()` for utilization and memory counters. |
+| [std.system.graphics](system/desktop/graphics.jvav) | `screen.wait_vsync()`, `screen.on_refresh(action)` | Call `link.dispatch()` to wait and run the callback once on the calling thread. Requires an accessible output. |
+| [MIDI and Bluetooth Classic](device/README.md) | `midi_devices()`, `bluetooth_device.devices()` | Select a MIDI message endpoint or a paired Bluetooth peer. |
 | [std.system.desktop](system/desktop/desktop.jvav) | `display.displays()`, `power.status()` | Unknown properties are null. Poll watches at an interval appropriate for the application. |
+
+#### CPU capabilities and topology
+
+`cpu.features()` returns a fresh `vector<cpu_feature>` in declaration order. Each feature appears once. Use `cpu.supports(feature)` for a single query. An unknown or unreported capability yields `false`. The result describes the running host and can differ from the compilation target queried by `target.supports`.
+
+```jvav
+import std.collections
+import std.io
+import std.system.hardware
+
+fun main(): int {
+    val caps = cpu.capabilities()
+    caps.features().for_each { println(it) }
+    if (caps.supports(.crc32c)) println("CRC32C instructions available")
+    return 0
+}
+```
+
+Use `cpu.support(feature)` or `caps.support(feature)` to distinguish a negative result from an unavailable query (`null`). A snapshot stores both which features were queried and which were present. Read a new snapshot after changing execution context. Feature names describe specific instruction groups, state components and host indicators. They can overlap.
+
+`crc32` identifies the Arm CRC extension. `crc32c` covers both Arm CRC and x86 SSE4.2. On x86-64, AVX, AVX-512 and AMX queries account for OS support for the corresponding register state. Queries never request additional permissions. A hardware capability such as VMX alone does not authorize privileged instructions.
+
+For [x86-64 psABI levels](https://gitlab.com/x86-psABIs/x86-64-ABI/-/blob/master/x86-64-ABI/low-level-sys-info.tex), query `x86_64_baseline`, `x86_64_v2`, `x86_64_v3` or `x86_64_v4`. These are cumulative. For example, `caps.supports(.x86_64_v3)` accounts for every v2 requirement and the OS-enabled AVX state. A binary can require other instructions in addition to its level.
+
+The x86-64 implementation reads CPUID and checks [Linux thread permissions](https://man7.org/linux/man-pages/man2/arch_prctl.2.html) before executing CPUID on Linux. AArch64 reports what the host exposes through [Linux HWCAP](https://docs.kernel.org/arch/arm64/elf_hwcaps.html), [Darwin feature keys](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/arm/arm_features.inc) or [Windows processor feature flags](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-isprocessorfeaturepresent).
+
+Use `cpu.packages()` to group physical cores by processor package. Each snapshot entry has an `id` matching its cores' `package_id`, a `cores` vector and the counts `physical_cores` and `logical_cores`. Package IDs can have gaps. An empty result means the host did not provide a complete mapping. In that case, use `cpu.cores()` for the available topology.
+
+```jvav
+import std.io
+import std.system.hardware
+
+fun main() {
+    for (chip in cpu.packages()) {
+        println("CPU ", chip.id, " has ", chip.physical_cores, " cores and ", chip.logical_cores, " logical processors")
+    }
+}
+```
+
+Match `cpu.processor_statistics()` samples by `processor` (group and index), since online processors can change between samples. Inspect `cpu.cores()`, `cpu.caches()` and `numa_node.nodes()` for the corresponding processor lists, sharing and placement. A split L1 has separate instruction and data entries. Hosts exposing only aggregate topology leave unknown processor lists empty. `system_memory.statistics()` reports byte counts. `system_memory.pressure()` keeps host pressure levels and Linux stall counters separate.
+
+#### GPU capabilities
+
+Import `std.system.graphics` with `std.system.desktop` and `std.io`. The one-shot operations `adapter.supports(.mesh_shader)` and `adapter.features()` query the driver each time. Keep a snapshot for multiple lookups.
+
+```jvav
+for (adapter in gpu.adapters()) {
+    try {
+        val caps = adapter.capabilities()
+        println(caps.name, " ", caps.backend)
+        if (caps.supports(.mesh_shader)) println("Mesh shaders")
+        for (feature in caps.features()) println(feature)
+    } catch (desktop_error.unavailable) {
+        println(adapter.name, " has no accessible capability provider")
+    }
+}
+```
+
+- `support(feature)` returns true, false, or null when the query is unavailable or inapplicable. `supports(feature)` treats null as false. `features()` lists positive answers once in declaration order. Directly on an unavailable adapter these methods return null, false and an empty list respectively. `capabilities()` throws `desktop_error.unavailable` so callers can distinguish a missing backend from an empty list.
+- The [catalog](system/desktop/gpu_features.jvav) includes common names and native flags. macOS queries Metal by registry ID. Windows queries Direct3D 12 by adapter LUID. Linux matches a Vulkan physical device by DRM identity or PCI address. A snapshot owns its answers after the native objects are released. Driver support alone does not enable an application feature.
+- `gpu.vulkan_devices()` enumerates Vulkan independently of displays, including compute devices. The Vulkan loader is optional. A reported extension, its individual feature bits and an equivalent feature promoted to core can have different answers. Use `extensions()`, `extension_version(name)` and `supports_extension(name)` for exact names, including newly published extensions.
+- Use `limits()` and `bounds()` to discover the names of unsigned and signed or floating-point values. Read them with `limit(name)` and `bound(name)`. Unsupported or unreported values are null.
+- On Vulkan, `queue_families()` keeps the flags, queue count, transfer granularity and optional video, diagnostic and priority properties of each family together. A queue supporting graphics or compute can also transfer data. `vk_queue_video_decode_vp9` describes a queue operation. `vk_video_decode_vp9` describes the device feature bit. A queue operation alone gives no guarantee for a particular profile or resolution.
+- Use `memory_types()` to find a single type satisfying all required properties. Its `heap_index` selects an entry in `memory_heaps()`. Sum distinct heap sizes, since multiple types can refer to the same bytes. If the driver exposes `VK_EXT_memory_budget`, each heap includes process budget and usage estimates. Non-Vulkan snapshots have empty Vulkan lists.
+- Flags such as `vk_subgroup_stage_compute` and `vk_framebuffer_depth_samples_4x` expose individual bits of the native capability masks. Use `limit("subgroupSupportedStages")` and `limit("framebufferDepthSampleCounts")` for the full masks.
+- Format queries are opt-in. Use `adapter.formats()` or keep `adapter.capabilities(include_formats: true)` and call `format_info(name)` with a native name such as `VK_FORMAT_R8G8B8A8_UNORM`. Check the returned format's `support(.sampled)` or `support(.storage)`. Presence in the catalog alone gives no usage guarantee. Vulkan image flags describe optimal tiling, with the raw buffer and linear tiling masks also exposed. Metal reports family guarantees and available device queries. Resource creation can impose more restrictions.
 
 [std.io.async](io/queue.jvav) shares a bounded number of blocking workers across files and byte streams. A submitted request retains its buffer. Do not access aliases while it is pending. The cancellation token is checked before submission. Drain a batch before using any of its results.
 
@@ -1684,7 +1923,11 @@ async fun main(): awaitable<int> {
 }
 ```
 
-Use `system_device.devices(kind)` for a dynamic device kind. The USB, camera and gamepad selectors also provide `watch()`. Directory and device watches compare snapshots. A change reversed between polls may go unseen. Windows and macOS provide idle sleep inhibition and [plain text clipboard access](system/desktop/clipboard.jvav). These operations report `desktop_error.unavailable` on Linux. On the UI thread, read `clipboard.text` (null if no plain text is available) or assign `clipboard.text = "Hello"`. Assigning null or text containing a NUL raises `desktop_error.invalid_argument`. Windows requires an active window for writes. A Linux DRM connector can report a preferred mode while its active mode is unknown.
+See the [device guide](device/README.md) for per-protocol imports, platform support and [runnable examples](../../examples/devices/). Start with the offline CAN frame example to explore the API without opening a device.
+
+Use `system_device.devices(kind)` for a dynamic device kind. The USB, camera and gamepad selectors also provide `watch()`. Directory and device watches compare snapshots. A change reversed between polls may go unseen. Use `directory.watch(path, recursive: true).wait(timeout_ms: 5000)` to block for changes. A negative timeout waits indefinitely, zero polls once, and timeout returns an empty vector. Native notifications trigger a snapshot comparison. Recursive results can include a modified parent directory alongside the created or removed file. A recursive wait needs one inotify watch per directory on Linux. macOS kqueue can need a descriptor per entry. Windows subscribes to directory changes for the tree.
+
+Keep the result of `power.inhibit_sleep(reason)` alive while idle sleep would interrupt work. Linux requires logind and permission to hold an idle inhibitor. Linux [plain text clipboard access](system/desktop/clipboard.jvav) requires an accessible X11 or XWayland server and libxcb. Missing services report `desktop_error.unavailable`. The process serves UTF-8 text until it loses the selection or exits. On the UI thread, read `clipboard.text` (null if no plain text is available) or assign `clipboard.text = "Hello"`. Assigning null or text containing a NUL raises `desktop_error.invalid_argument`. Windows requires an active window for writes. A Linux DRM connector can report a preferred mode while its active mode is unknown.
 
 ### Host capabilities and limits
 
@@ -1694,26 +1937,36 @@ A device snapshot contains a native identifier and label. Identifiers can be reu
 | --- | --- | --- | --- |
 | USB, HID, Bluetooth, storage and GPU inventory | I/O Registry | sysfs | SetupAPI |
 | Audio, camera and MIDI inventory | Core Audio, CoreMediaIO, Core MIDI | sound and video classes | SetupAPI and WinMM |
+| MIDI message I/O | Core MIDI | Raw MIDI nodes and message decoder | WinMM |
+| Paired peers and RFCOMM | IOBluetooth | BlueZ, system bus and RFCOMM socket | Bluetooth APIs and Winsock |
+| USB bulk transfers | IOUSBHost | usbfs | WinUSB |
+| HID reports | IOHID | hidraw | HID class driver |
+| Camera capture | CoreMediaIO | V4L2 read | Media Foundation |
+| PCM audio | Audio Queue Services | ALSA | WinMM |
+| Disk geometry | IOMedia | Block ioctls | Disk geometry ioctl |
 | Controller inventory | HID primary usage | Joystick nodes | WinMM joystick slots |
 | CAN, GPIO, I²C and SPI inventory | Unavailable | sysfs | Unavailable |
 | Serial streams | Callout devices | TTY devices, optional RS-485 | COM ports |
+| Thread scheduling preference | QoS class | Scheduler utilization clamps | Execution speed throttling |
+| File permissions | Unix mode, extended ACL | Unix mode, access ACL via libacl | Owner and group SIDs, DACL in SDDL |
 | CPU affinity | Unavailable | CPU masks | Processor group and mask |
 | Graphics adapter memory | Metal unified memory flag and working set budget | Driver-reported VRAM where exposed | DXGI dedicated and shared bytes |
-| Display details | Core Graphics and AppKit | DRM connectors and preferred modes | Display settings, DXGI and monitor DPI |
-| Wait for vertical blank | Unavailable | Unavailable | DXGI output |
+| Display details | Core Graphics and AppKit | XRandR active mode, refresh rate and DPI when available, otherwise DRM preferred modes | Display settings, DXGI and monitor DPI |
+| GPU counters | Metal allocation and working set | DRM driver utilization and VRAM | DXGI local process usage and budget |
+| Wait for vertical blank | Core Video display link | Active DRM output via libdrm | DXGI output |
 
-Use `import std.system.graphics` alongside `import std.system.desktop` to read `screen.dpi` or `screen.hdr` on the UI thread. Use `screen.info()` for both in one query. DPI and HDR state can be unknown independently. Check for null before using either value. A working set budget can change as system conditions change.
+Use `import std.system.graphics` alongside `import std.system.desktop` to read `screen.dpi` or `screen.hdr` on the UI thread. Use `screen.info()` for both in one query. DPI and HDR state can be unknown independently. `hdr` describes the current mode and `hdr_supported` describes capability. `screen.modes()` lists host-reported modes. Unknown refresh rates, active and preferred markers remain null. `power.status()` separates connected power, charging, battery presence and estimated duration. `power.batteries()` returns individual readings where available and a combined reading on Windows. Check for null before using either value. A working set budget can change as system conditions change.
 
 The SPSC, MPSC and MPMC names select the same blocking queue. In particular, they give no lock-free progress guarantee. Use `process_group.wait()` to collect child results and observe wait errors. Drain redirected output concurrently if a child may fill a pipe.
 
 ## Memory-mapped files
 
-Import [`std.io.file`](io/file.jvav) on Linux, macOS or Windows with the native LLVM backend. Use `file.open(path)` to open a regular file. The call returns a usable `mapped_file` or throws a `file_error`. Empty files open successfully.
+Import [`std.io.filesystem`](io/filesystem/file.jvav) on Linux, macOS or Windows with the native LLVM backend. Use `file.open(path)` to open a regular file. The call returns a usable `mapped_file` or throws a `file_error`. Empty files open successfully.
 
-`file` is a class with three static methods. `file.open` and `file.map` return a `mapped_file` that owns the mapping. Its `bytes` field is a `span<byte>` that you can index and slice without a separate read buffer. Writes use copy-on-write and disappear when the mapping is released. `file.create` returns an `output_file` for writing. The original namespace functions remain available for existing callers.
+`file.open` and `file.map` return a `mapped_file` that owns the mapping. Its `bytes` field is a `span<byte>` that you can index and slice without a separate read buffer. Writes use copy-on-write and disappear when the mapping is released. Use `file.open_write` for a shared writable mapping. The original namespace functions remain available for existing callers.
 
 ```jvav
-import std.io.file
+import std.io.filesystem
 import std.io
 
 fun show_first_byte(path: string_view): int {
@@ -1736,19 +1989,72 @@ fun main(): int {
 
 The prefix `try` makes propagation explicit. A call without that prefix also propagates exceptions. Use `try { … } catch` to handle them locally. When linking a native executable, catch all file errors before they leave `main`, as shown above. A throwing Jvav function takes an extra exception pointer that the native startup code does not supply.
 
-Use `file.map(path, policy)` to choose when to request file pages. The default follows the [fast_io POSIX loader](https://github.com/cppfastio/fast_io/blob/4775a7dc41be07046e773eb042389096ce6664d2/include/fast_io_hosted/file_loaders/posix_file_loader.h).
+Use `file.map(path, policy)` to choose when to request file pages. On Linux and macOS, `file.open` hints that the entire mapping may be needed soon. For sparse access to a large file, choose `file_loading.on_demand` to skip that hint.
 
 | Policy | Linux | macOS | Windows |
 | --- | --- | --- | --- |
-| `file_loading.automatic` (also `file.open`) | [`MAP_POPULATE`](https://man7.org/linux/man-pages/man2/mmap.2.html) when available | On demand | On demand |
+| `file_loading.automatic` (also `file.open`) | [`MADV_WILLNEED`](https://man7.org/linux/man-pages/man2/madvise.2.html) | [`MADV_WILLNEED`](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/madvise.2.html) | On demand |
 | `file_loading.on_demand` | On demand | On demand | On demand |
-| `file_loading.preload` | `MAP_POPULATE` or `MADV_WILLNEED` | [`MADV_WILLNEED`](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/madvise.2.html) | [`PrefetchVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-prefetchvirtualmemory) when available |
+| `file_loading.preload` | [`MAP_POPULATE`](https://man7.org/linux/man-pages/man2/mmap.2.html) and `MADV_WILLNEED` | `MADV_WILLNEED` | [`PrefetchVirtualMemory`](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-prefetchvirtualmemory) when available |
 
 On demand leaves paging to the OS. An access can fault in a page, and the OS may use cached data or read ahead. Preloading is a hint and does not pin pages. A failed hint leaves a successful mapping usable. On Windows, [copy-on-write views](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-mapviewoffile) charge commit for the full view even when pages load on demand.
 
-- Paths use 1 to 4095 UTF-8 bytes without embedded zeros. System path limits also apply. File operations report opening failures through `file_error`. Its members include `invalid_path`, `not_found`, `access_denied`, `not_regular`, `too_large`, `open_failed`, `mapping_failed` and `already_exists`.
+- Supply a nonempty UTF-8 path without embedded zeros. Native path limits apply. File operations report opening failures through `file_error`. Its members include `invalid_path`, `not_found`, `access_denied`, `not_regular`, `too_large`, `open_failed`, `mapping_failed` and `already_exists`.
 - The file owns the mapping through RAII. Copies share ownership. The last reference releases the mapping automatically, including on early return, loop exit and exception propagation. Returning the file transfers a reference to the caller. As with object storage, failure to unmap stops execution.
-- `bytes`, its subspans and pointers borrow the mapped storage. Keep a named `val` file alive while using them. To keep the data beyond this scope, return the file or copy the needed bytes. Keep the underlying file stable while mapped. Truncation or a storage error can cause a fault during access after a successful open.
+- `bytes`, its subspans and pointers refer to the mapped storage. Keep a named `val` file alive while using them. To keep the data beyond this scope, return the file or copy the needed bytes. Keep the underlying file stable while mapped. Truncation or a storage error can cause a fault during access after a successful open.
+
+### Writing and appending
+
+Use `file.open_write(name)` to edit an existing file in place or `file.create(name, size)` to create a new file of exactly `size` bytes. Both return a shared writable mapping. The operating system schedules writeback. Call `flush()` when you need to wait for synchronization and handle errors. The last owner releases the mapping automatically.
+
+The `writable_file` owns the mapping and has no cursor. Wrap `mapped.bytes` in `memory_buffer` to write sequentially from byte zero. Keep the mapping alive for as long as any buffer uses it. Call `seek(offset)` on the buffer to create a second view with its own positions.
+
+```jvav
+import std.io
+import std.io.buffer
+import std.io.filesystem
+
+fun write_record(name: string_view) {
+    val mapped = file.create(name, 6)
+    val header = memory_buffer(mapped.bytes)
+    val body = header.seek(1)
+    body.append("abc")
+    header.print(5)
+    body.println("d")
+    mapped.flush()
+}
+```
+
+The result is `5abcd\n`. Filling the header leaves `body.position` at 4. Direct edits through `mapped.bytes` also leave both positions unchanged. Separate views can overwrite the same bytes if their writes overlap. Assigning a buffer to a second variable shares its positions.
+
+When you know the exact number of bytes to append, `file.append(name, size)` extends the file immediately and maps the new range. It creates a missing file. The same operations are available on a `path` from `std.io.filesystem`.
+
+```jvav
+import std.io
+import std.io.buffer
+import std.io.filesystem
+
+fun append_record(log: path) {
+    val mapped = log.append(6)
+    val out = memory_buffer(mapped.bytes)
+    mapped.bytes[0] = 1
+    out.advance(1)
+    out.append("id=").println(7)
+    mapped.flush()
+}
+```
+
+`bytes` covers the whole range, including bytes already written. `writable` starts at the current `position`. The example fills one byte directly and advances past it. The stream advances automatically for `write`, `append`, `print` and `println`. Copies share the position. An append past the end throws `buffer_error.overflow`. A shorter write leaves the unused part of the reservation in the file. Use one writer and keep the file size stable while mapped. A competing mapped append can fail to open or acquire the lock.
+
+For an unknown length, `file.append(name)` opens an ordinary stream at the file end. The system handles the append position for each write. The file grows only as bytes are written. Check the result of `println` for write failures and `close()` for late errors. To batch consecutive writes, use `val out = buffered_output(stream)` from `std.io.buffer`. Check `out.flush()` before closing the stream. A failed flush retains only the unsent suffix for retry.
+
+```jvav
+fun log_count(log: path, count: int): bool {
+    val out = log.append()
+    val ok = out.append("count=").println(count)
+    return out.close() == 0 && ok
+}
+```
 
 ## FAT16 and bootable ISO images
 
@@ -1797,8 +2103,8 @@ fun main(): int {
 | --- | --- | --- |
 | `std.system` | `stdin()` | `stdout()`, `stderr()` |
 | `std.network.tcp` | Connected `tcp_socket` | Connected `tcp_socket` |
-| `std.io.file` | `reader(mapping)` or a whole mapping for `transmit` | `try file.create(path)` |
-| `std.io.buffer` | `memory_buffer(capacity)`, `buffered(input)` | `memory_buffer(capacity)`, `buffered_output(channel)` |
+| `std.io.filesystem` | `reader(mapping)` or a whole mapping for `transmit` | `try file.create(path)` |
+| `std.io.buffer` | `memory_buffer(capacity)`, `memory_buffer(bytes)`, `buffered(input)` | `memory_buffer(capacity)`, `memory_buffer(bytes)`, `buffered_output(channel)` |
 
 ### Scanning fields and lines
 
@@ -1835,7 +2141,9 @@ Supply distinct writable variables for the fields. Each successful conversion up
 
 - Integers accept optional `+` or `-` and default to decimal. Import `std.format.integer` to select a radix. For example, `scan(input, hex(ref address), length)` reads `2a 16` as 42 and 16. Use `bin`, `oct`, `dec` or `hex` with an explicit writable reference. Digits are case-insensitive and take no prefix. Unsigned destinations reject `-`. Range checks cover signed and unsigned 8, 16, 32 and 64-bit types.
 - A `string` reads one UTF-8 token. Embedded zeros are preserved. Invalid UTF-8 reports `-3`. Use `lines(input)` to keep spaces or `scan_token` to bound storage.
-- `float` and `double` accept signed decimal numbers with an optional decimal point and an optional `e` or `E` exponent. For example, `scan(val name: string, val score: float, var weight: double)` accepts `Ada .75 +1.2e3`. At least one mantissa digit is required. An exponent needs at least one digit after its optional sign. Hexadecimal floats, NaN and infinity are rejected. Rounding uses the destination precision with ties to even. Overflow reports `-4`. Underflow can produce a subnormal or signed zero.
+- `float`, `double` and `bitfloat(N, E)` accept signed decimal numbers with an optional point and an optional `e` or `E` exponent. For example, `scan(val x: bitfloat(37, 9), val y: bitfloat(128))` accepts `.75 +1.2e3`. The significand needs at least one digit, as does the exponent after its optional sign. Hexadecimal floats are rejected.
+- [Decimal input](text/decimal_input.jvav) rounds directly to the destination precision, with ties to even. Overflow reports `-4`. Underflow can produce a subnormal or signed zero. The scanner supports the full exponent range of each `bitfloat` type. It keeps short fields inline and grows the digit buffer for long significands. If a scaled approximation straddles a rounding boundary, it uses the actual exponent to size the exact conversion. A recoverable allocation failure reports `-1` and leaves the field unchanged.
+- Software `bitfloat` formats also accept `NaN` and `Infinity` with an optional sign, matching [floating-point output](#floating-point-output). These spellings are case-sensitive. The native types `float` and `double`, including their `bitfloat(32)` and `bitfloat(64)` aliases, continue to reject nonfinite inputs.
 - Booleans accept `true`, `false`, `1` or `0`. A `char8` reads one non-whitespace byte.
 - Scanning skips leading ASCII whitespace. Without literal separators, scans other than `char8` consume one complete token and its first terminating whitespace byte, including on malformed input or overflow. EOF also terminates a nonempty token. On a live TCP connection send a delimiter or end the write side so the reader can finish the token.
 - `scan_token(input, dst)` stores one token in a writable `span<byte>`. `read_line(input, dst)` keeps spaces and empty lines, removes LF or CRLF and accepts a final line without a newline. Neither appends a zero byte. An oversized field fills the destination and consumes the rest of the field.
@@ -1843,7 +2151,7 @@ Supply distinct writable variables for the fields. Each successful conversion up
 | Status | Meaning | Exception from `scan` |
 | --- | --- | --- |
 | 0 | Success | None |
-| −1 | I/O failure or invalid device state | `scan_error.read_failed` |
+| −1 | I/O failure, invalid device state or unavailable conversion storage | `scan_error.read_failed` |
 | −2 | EOF before the next field or a required byte count | `scan_error.end_of_input` |
 | −3 | Malformed token | `scan_error.invalid_input` |
 | −4 | Numeric overflow | `scan_error.overflow` |
@@ -1872,7 +2180,7 @@ fun echo_records(client: tcp_socket): int {
 
 ### Explicit output buffering
 
-Use [`buffered_output(channel)`](io/buffer.jvav) for a sequence of writes to a writable system stream. Each writer owns a 128 KiB buffer. An optional second argument sets its capacity in bytes, with a minimum of one byte. The writer accepts `print`, `println` and byte transfers. Newlines stay buffered even on a terminal.
+Use [`buffered_output(channel)`](io/buffer.jvav) for a sequence of writes to a writable system stream, file, socket or other output device. Each writer owns a 128 KiB buffer. An optional second argument sets its capacity in bytes, with a minimum of one byte. The writer accepts `print`, `println` and byte transfers. A full buffer flushes automatically. Newlines stay buffered even on a terminal.
 
 ```jvav
 import std.io
@@ -1890,17 +2198,62 @@ fun main(): int {
 
 On Darwin and Linux AArch64, `-O3` can use the [library's batch implementation](io/decimal_arm64.jvav) for this loop. The [specialization contract](../../docs/llvm.md#library-defined-loop-specialization) preserves the order of writes and the iteration that reports a failure.
 
-Writes that fit in the private buffer take no stream lock. When the buffer fills or you call `out.flush()`, the writer locks the stream, flushes any earlier shared output and sends the private bytes directly to the device. Copies share the same pending bytes. Serialize access to the writer and flush it before writing through another handle or dropping the last reference. Flushing the underlying stream alone cannot send private bytes.
+For a system stream, writes that fit in the private buffer take no stream lock. When the buffer fills or you call `out.flush()`, the writer locks the stream, flushes any earlier shared output and sends the private bytes directly to the device. For other devices, the writer calls `write_some` until the buffer is empty or a write fails. Copies share the same pending bytes. Serialize access to the writer and check `out.flush()` before switching writers, closing the device or dropping the last reference. Flushing the underlying stream alone cannot send private bytes.
 
 If `out.flush()` fails, retry it to send the remaining suffix. A failed `print` or `println` may already have sent or buffered part of the record. Repeating the whole call can duplicate that prefix.
 
 ### Memory and file streams
 
-`input.tie(output)` flushes only before a device read. A buffered reader shares its existing cache with the adapter. `lines(input)` produces owning UTF-8 strings, strips LF and CRLF and preserves an unterminated last line. `chunks(input, size)` borrows the cursor's reusable byte storage until the next advance. Use `copy_of(chunk)` to retain a block.
+`input.tie(output)` flushes only before a device read. A buffered reader shares its existing cache with the adapter. `lines(input)` produces owning UTF-8 strings, strips LF and CRLF and preserves an unterminated last line. `chunks(input, size)` refers to the cursor's reusable byte storage until the next advance. Use `copy_of(chunk)` to retain a block.
 
-`read`, `read_at_least`, `read_exactly` and `write` accept a `byte[]` directly and throw on failure. `write_cursor(bytes)` tracks accepted bytes across retries. Copies share progress. Retry only when the destination protocol permits it. For async operations import `std.concurrency.async` and `std.memory.buffer`. Pass a `byte[]` to `read_async` or `write_async` and keep its contents exclusively available until completion. A write from a borrowed span or cursor copies the requested bytes before returning. Await a cursor write before reusing the cursor.
+`read`, `read_at_least`, `read_exactly` and `write` accept a `byte[]` directly and throw on failure. `write_cursor(bytes)` tracks accepted bytes across retries. Copies share progress. Retry only when the destination protocol permits it. For async operations import `std.concurrency.async` and `std.memory.buffer`. Pass a `byte[]` to `read_async` or `write_async` and keep its contents exclusively available until completion. A write from a non-owning span or cursor copies the requested bytes before returning. Await a cursor write before reusing the cursor.
 
-`memory_buffer(capacity)` allocates a fixed number of bytes. Writes append, reads advance a separate cursor, `rewind()` resets only the cursor and `clear()` resets both positions. Copies share state. Keep the buffer alive while using its `bytes` span. Only the prefix of length `size` holds published data. A failed formatted print leaves `size` unchanged.
+`memory_buffer(capacity)` creates a `byte_buffer` with the requested initial capacity in bytes. Writes grow the buffer automatically. Use `reserve(n)` to make room for at least `n` bytes in total. The buffer keeps earlier allocations alive until its last owner goes away. Fetch `bytes` again after growth to see subsequent writes. Formatted writes return a success flag.
+
+`memory_buffer(bytes)` wraps a `byte[]` or writable `span<byte>` as a fixed-capacity `byte_buffer_view`. Both positions start at zero. The view retains an array passed directly. For a span, keep its owner alive while using the view or any copy. For example, writes to `memory_buffer(f.bytes)` stay private to the mapping returned by `file.open`.
+
+On a fixed view, `position` equals `size`. Calling `out.seek(offset)` creates a new view of the same storage with `cursor` at zero and `position` at the absolute byte offset. This makes the preceding bytes readable in the new view. The original positions stay unchanged. Seeking to the end is valid. Seeking beyond the end throws `buffer_error.overflow`. After writing directly to `out.writable`, use `out.advance(count)` to include those bytes in the readable prefix.
+
+On a fixed view, `print` and `println` return the number of bytes appended as a `usize`, including LF for `println`. If the whole write cannot fit, they throw `buffer_error.overflow` before writing any part of it. The same capacity rule applies to each `write_some` call. Formatting failure raises `stream_error.write_failed`. Use a typed handler for overflow alone. Use `try?` with `?:` to handle any catchable failure. A successful empty print yields a present zero.
+
+For both kinds of memory buffer, writes append and reads advance a separate cursor. `rewind()` resets only the cursor and `clear()` resets both positions. Copies share state. Keep the buffer alive while using its `bytes` span. Only the prefix of length `size` holds published data.
+
+```jvav
+import std.io
+import std.io.buffer
+import std.memory
+
+fun write_header(bytes: byte[], version: int): bool {
+    val output = memory_buffer(bytes)
+    try {
+        output.println("version=", version)
+    } catch (buffer_error.overflow) {
+        return false
+    }
+    return true
+}
+
+fun write_line(region: span<byte>, text: string_view): usize {
+    val output = memory_buffer(region)
+    return (try? println(output, text)) ?: 0
+}
+```
+
+To wrap part of a [writable mapping](#writing-and-appending) in a separate buffer, pass a subspan of `mapped.bytes`. This buffer has its own positions.
+
+```jvav
+import std.io
+import std.io.buffer
+import std.io.filesystem
+
+fun overwrite_header(path: string_view, version: int): usize {
+    val mapped = file.open_write(path)
+    val output = memory_buffer(mapped.bytes)
+    return output.println("version=", version)
+}
+```
+
+The mapping covers the file's existing length. Set the size before mapping a new file, for example with `random_file.truncate`. Never truncate a live mapping. Writing fewer bytes leaves the remainder intact.
 
 ```jvav
 import std.io
@@ -1925,7 +2278,7 @@ The destination comes first, as in `fast_io`. `transmit(output, input)` copies t
 
 ```jvav
 import std.io
-import std.io.file
+import std.io.filesystem
 import std.network.tcp
 
 fun save_message(client: tcp_socket, path: string_view, length: uint64): int {
@@ -1949,7 +2302,7 @@ When declaring an `input_stream` or `output_stream` implementation, match the in
 
 ### Writing several byte ranges
 
-Use [`scatter_write_all`](io/scatter.jvav) to write borrowed ranges in order without joining them in a temporary string. Keep the ranges alive and separate from the destination's writable storage for the whole call.
+Use [`scatter_write_all`](io/scatter.jvav) to write the supplied ranges in order without joining them in a temporary string. Keep the ranges alive and separate from the destination's writable storage for the whole call.
 
 ```jvav
 import std.io
@@ -1982,7 +2335,7 @@ fun print_count(count: int): bool {
 }
 ```
 
-`stdin()`, `stdout()` and `stderr()` return borrowed `stream` objects. Each channel owns its lock and buffering state. Repeated calls and copies refer to the same channel. The system owns its lifetime. A program cannot manufacture a stream from an integer or close a standard handle through this API.
+`stdin()`, `stdout()` and `stderr()` return non-owning `stream` objects. Each channel owns its lock and buffering state. Repeated calls and copies refer to the same channel. The system owns its lifetime. A program cannot manufacture a stream from an integer or close a standard handle through this API.
 
 ### Printing a sequence of values
 
@@ -1993,7 +2346,9 @@ fun print_count(count: int): bool {
 | Value | Output |
 | --- | --- |
 | Signed and unsigned integers, including `bitint(N)` and `ubitint(N)` at every width supported by the target | Decimal digits with a leading minus sign for negative values |
+| `float`, `double`, `bitfloat(N, E)` on native targets | Shortest round-trip significand, with a choice of plain or scientific notation |
 | `bool` | `true` or `false` |
+| Enum value or concrete data enum case | The case identifier alone, such as `data` for `cache_kind.data`. Payloads are omitted. |
 | `char` or `char8` | One byte, including zero. Use `byte` or `uint8` to print its numeric value. |
 | `char16` or `char32` | One Unicode scalar encoded as UTF-8. A lone surrogate or an out-of-range value fails. |
 | `string`, `string_view` and their UTF-16 and UTF-32 variants | UTF-8 bytes, preserving embedded zeros. UTF-16 surrogate pairs are decoded together. |
@@ -2001,23 +2356,110 @@ fun print_count(count: int): bool {
 
 Pass wide integers directly to `print` or `println` to preserve all their digits. For example, `println((ubitint(129))1 << 128)` writes `340282366920938463463374607431768211456` followed by LF. The explicit base manipulators such as `dec` and `hex` take `int64`.
 
-### Adding a printer
+### Floating-point output
 
-Specialize `print_one_nolock<T>` in `std.io`. The caller already holds exclusive access. Use nonthrowing `_nolock` operations and propagate their result. Calling a locking operation on the same stream would deadlock. A type without a specialization fails at compile time.
+On native targets, `print`, `println` and `format` use the [same decimal conversion](io/floating.jvav) for `float`, `double` and `bitfloat(N, E)`. By default they choose the shortest decimal significand that reads back to the original value at its declared precision.
+
+For a nonzero finite value, let `e` be the exponent of the resulting decimal in normalized scientific notation. When `-4 ≤ e < 16`, the output uses plain notation and keeps `.0` on whole numbers such as `1000.0`. Outside that range, scientific notation uses a lowercase `e`, an explicit sign and at least two exponent digits, as in `1e-05` and `1e+16`. Zeros print as `0.0` and `-0.0`. Nonfinite values print as `Infinity`, `-Infinity` and `NaN`.
+
+Use `fixed(x, places)` or `scientific(x, places)` from `std.io` to choose the number of digits after the point. The count must be nonnegative. Both round the original binary value to nearest with ties to even, then pad with zeros. Omit the count in `scientific(x)` to keep the shortest round-trip significand.
 
 ```jvav
-namespace std.io
+val x = 1.125 as bitfloat(37, 9)
+println(x)                       // 1.125
+println(fixed(x, 2))             // 1.12
+println(scientific(x, 4))        // 1.1250e+00
+```
 
-import std.system
+All supported exponent widths use the same rounding rules. Large fixed-point results and difficult rounding cases can require temporary storage proportional to the actual exponent. If that storage is unavailable, `print` and `println` return `false` and `format` follows its usual printer failure path (`fastfail`). WebAssembly standard output keeps its host-provided `float` and `double` formatting.
+
+### Adding a printer
+
+Implement [`std.io.formattable`](io/io.jvav) for a type that should work with `format`, `print`, `println` and buffers. Declaring the interface on the type lets the compiler check the method signature before any call uses it.
+
+```jvav
+import std.io
+
+struct point(val x: int, val y: int) : formattable {
+    view fun format_to<Output: output_buffer>(out: Output) {
+        out.print('(', x)
+        out.print(", ", y, ')')
+    }
+}
+
+val label = format("position = ", point(10, 20))
+```
+
+The two writes share the destination and produce `position = (10, 20)` with the prefix supplied by `format`. Each nested value uses its own printer. Keep `out` inside the method and use its `print` operation. Calling the locking printer on the same stream can deadlock. If a write fails, later writes through this output are ignored. The enclosing operation handles the error. Only `println` adds a final newline.
+
+For a third-party type, put an extension block in your own namespace. This example assumes `geometry.point` has public fields and no `format_to` member.
+
+```jvav
+namespace display
+
 import geometry
+import std.io
 
-unsafe fun print_one_nolock<point>(channel: stream, item: point): bool
-    unsafe requires __exclusive(channel) {
-    return print_nolock(channel, '(', item.x, ", ", item.y, ')')
+extension point : formattable {
+    override view fun format_to<Output: output_buffer>(out: Output) {
+        out.print('(', this.x, ", ", this.y, ')')
+    }
 }
 ```
 
-This example assumes `geometry.point` has printable fields `x` and `y`. Pass [io.jvav](io/io.jvav) alongside the specialization and the application sources. An explicit file in `std.io` replaces the compiler's bundled copy of that namespace.
+Include the extension source in the compilation. The compiler checks that `override` satisfies a listed interface requirement. A block may list multiple structural interfaces or omit the list to group ordinary extensions. For a generic type, `extension box<T> : formattable where T is formattable` limits the implementation to printable elements.
+
+You can also define `view fun point.format_to<Output: output_buffer>(out: Output)` directly in the receiver's namespace for implicit matching. See [paths](io/filesystem/print.extension.jvav), [time values](time/print.extension.jvav) and [terminal text](io/terminal.jvav).
+
+Existing `print_one_nolock` and `print_value_nolock` specializations take priority for their specific destinations. The default enum printer applies when no custom printer matches. For example, a custom printer can display `D` while `cache_kind.data.name` still yields `"data"`.
+
+### Customizing output by argument-dependent lookup
+
+For types without `formattable`, define free functions in the type's namespace. The printer finds them by argument-dependent lookup (ADL). Use `print_to` to compose existing printers.
+
+```jvav
+namespace geometry
+
+import std.io
+
+struct point(val x: int, val y: int)
+
+fun print_to<Output: output_buffer>(out: Output, p: view point) {
+    out.print("(", p.x, ", ", p.y, ")")
+}
+
+struct rect(val min: point, val max: point) : formattable {
+    view fun format_to<Output: output_buffer>(out: Output) {
+        out.print("[", this.min, ", ", this.max, "]")
+    }
+}
+```
+
+Optimized native builds can reserve space for a whole record when the formatter only calls `out.print` with literals and stored fields. This works recursively across `format_to` and `print_to`. The example needs at most 26 bytes per point and 56 per rectangle. Strings contribute their actual UTF-8 byte length. The printer can also count the exact bytes when a conservative bound exceeds the available space.
+
+Keep each formatter independent of the concrete output type. A getter, another function call, a branch or a field without a known bound keeps the ordinary single-pass path. A size check never runs an arbitrary user callback. Destination-specific specializations, `formattable`, `print_scatter` and the explicit reserve pair take priority over `print_to`.
+
+A type that already has text can return a borrowed UTF-8 view with `print_scatter`. The text must stay valid until the printer consumes it. For custom byte encoding, provide both reserve functions.
+
+```jvav
+namespace display
+
+import std.memory
+
+struct status(val ready: bool)
+inline fun print_scatter(value: view status): string_view = value.ready ? "ready" : "busy"
+
+struct percentage(val full: bool)
+inline fun print_reserve_size(value: view percentage): usize = 4
+inline fun print_reserve_define(dst: span<byte>, value: view percentage): usize {
+    val text = value.full ? "100%" : "0%"
+    val bytes = text.as_bytes()
+    for (var i: usize = 0; i < bytes.length; i += 1) dst[i] = bytes[i]
+    return bytes.length
+}
+```
+
+`print_scatter` takes priority over the reserve pair. `print_reserve_size` gives an upper bound in bytes. `print_reserve_define` receives that much temporary space and returns the number of UTF-8 bytes written, excluding any terminator. Do not retain the span or acquire the same stream lock. A thrown exception or a count above the bound fails the print operation. The printer never calls the formatter a second time to handle a full destination buffer. Up to 256 bytes of scratch space fit on the stack. Larger bounds require an allocation.
 
 ### Printing without a string
 
@@ -2025,7 +2467,7 @@ This example assumes `geometry.point` has printable fields `x` and `y`. Pass [io
 
 Buffered output reserves a writable `span<byte>` under the stream lock. If the request fits in an empty buffer but exceeds the remaining space, the writer flushes first and checks the new position before taking the slice. Larger requests use successive slices. The cursor advances only after bytes have been written. A full buffer or a line-buffered newline triggers a flush after that advance.
 
-The integer printer computes the length and uses `format_into` to fill a slice directly in the stream buffer. UTF-8 text that fits copies directly into the buffer. On a fully buffered stream, text that fills or exceeds the remaining space goes to the device together with the pending prefix. A single UTF-8 argument to `println` includes the LF in that decision. Line-buffered output still flushes at each LF. Unbuffered streams write borrowed UTF-8 bytes directly and use bounded stack storage for integer conversion. The built-in printers allocate no intermediate Jvav strings. `write_int` uses the decimal formatter. The existing `std.format` module still returns strings for callers that need them.
+The integer printer computes the length and uses `format_into` to fill a slice directly in the stream buffer. UTF-8 text that fits copies directly into the buffer. On a fully buffered stream, text that fills or exceeds the remaining space goes to the device together with the pending prefix. A single UTF-8 argument to `println` includes the LF in that decision. Line-buffered output still flushes at each LF. Unbuffered streams write the supplied UTF-8 bytes directly and use bounded stack storage for integer conversion. The built-in printers allocate no intermediate Jvav strings. `write_int` uses the decimal formatter. The existing `std.format` module still returns strings for callers that need them.
 
 ### Reading, writing and retrying
 
@@ -2053,8 +2495,8 @@ The [hosted channel state](io/device.jvav) lives in Jvav static storage. Standar
 
 When native `main` returns normally, the hosted implementation [flushes pending standard output](io/hosted.jvav) without changing the return value. Use an explicit, checked `flush(stdout())` before waiting for a reply on a pipe, displaying a prompt without LF or returning a status that depends on successful delivery. A trap skips cleanup. Applications that supply their own entry point or stream provider manage their own final flush.
 
-- On Linux and macOS for x86-64 and ARM64, [POSIX transfers](io/posix.jvav) use descriptors 0, 1 and 2 with `__syscall3`. [Target files](system/posix/) supply the call numbers as `syscall_number`. The descriptor type is `file_descriptor`. Interrupted calls retry on EINTR. The process retains its signal policy, including SIGPIPE. The Darwin implementation depends on the [kernel ABI](https://github.com/apple-oss-distributions/xnu/blob/main/libsyscall/custom/SYS.h).
-- On Windows, [the device layer](io/windows.jvav) uses [GetStdHandle](https://learn.microsoft.com/en-us/windows/console/getstdhandle) and [GetConsoleMode](https://learn.microsoft.com/en-us/windows/console/getconsolemode) at startup. It transfers bytes through [ReadFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-readfile) and [WriteFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-writefile).
+- On Linux and macOS for x86-64 and ARM64, [POSIX transfers](detail/os/io/posix.jvav) use descriptors 0, 1 and 2 with `__syscall3`. [Target files](system/posix/) supply the call numbers as `syscall_number`. The descriptor type is `file_descriptor`. Interrupted calls retry on EINTR. The process retains its signal policy, including SIGPIPE. The Darwin implementation depends on the [kernel ABI](https://github.com/apple-oss-distributions/xnu/blob/main/libsyscall/custom/SYS.h).
+- On Windows, [the device layer](detail/os/io/windows.jvav) uses [GetStdHandle](https://learn.microsoft.com/en-us/windows/console/getstdhandle) and [GetConsoleMode](https://learn.microsoft.com/en-us/windows/console/getconsolemode) at startup. It transfers bytes through [ReadFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-readfile) and [WriteFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-writefile).
 - Other targets and builds configured with `MAMBA_USE_STREAM_PROVIDER=ON` use the [provider pointer alias](system/provider.jvav) and [device implementation](io/provider.jvav). A freestanding board can implement the three getters in [stream.h](system/stream.h). The provider owns stable stream objects, storage and synchronous callbacks.
 
 The hosted `stream` is an enum. The provider ABI uses a pointer-sized handle. Recompile callers and callees together when switching implementations. Dynamic strings, managed arrays and classes share the Jvav heap.
@@ -2089,7 +2531,44 @@ discard println(network.info, "port=", 8080)
 
 Import `std.io` and [`std.io.terminal`](io/terminal.jvav) on desktop targets. Use `println("Error".red.bold)` or `println("Ready".rgb(32, 220, 80))`. Standard output and error are checked independently. Redirection and string construction preserve the plain text. Windows styling requires a console with virtual terminal processing enabled.
 
-`terminal.move_cursor(column, row)` uses one-based coordinates. Keep the guards from `terminal.alternate_screen()` and `terminal.hide_cursor()` alive for the scope. Call `close()` explicitly to observe a failed restore. `terminal.read_key(echo: false)` reads one Unicode scalar and restores the input mode on exit.
+`terminal.move_cursor(column, row)` uses one-based coordinates. Keep the guards from `terminal.alternate_screen()` and `terminal.hide_cursor()` alive for the scope. Call `close()` explicitly to observe a failed restore. `terminal.read_key(echo: false)` reads one Unicode scalar and restores the input mode on exit. Use `terminal.read_key_event()` for navigation keys, function keys and modifiers. POSIX waits up to `escape_timeout_ms` (35 by default) between escape sequence bytes. Windows reports the console repeat count. The terminal may encode different chords identically.
+
+## CSV
+
+Import [`std.serialization.csv`](serialization/csv.jvav) directly. Projects moving from the former `csv` package can keep calling `parse_csv(text)` after changing the import and removing the package dependency.
+
+```jvav
+import std.serialization.csv
+import std.io
+
+struct user(val name: string, [csv_field(name: "Age")] val age: int)
+
+fun main() {
+    val text = "Age,name\n42,\"Ada, A.\"\n"
+    val rows = csv.parse(text)
+    println(rows[1][1])
+    val users = csv.decode<user>(text)
+    println(users[0].age)
+    print(csv.encode(users))
+}
+```
+
+`csv.parse` returns owned UTF-8 strings, keeps the header and permits rows of different widths. Empty input has no rows. A blank line has one empty field. Writers quote a lone empty field as `""` so readers that skip blank lines retain it. A final delimiter adds an empty field. Quoted fields preserve embedded CR and LF. Double the quote to include it in a quoted field.
+
+`csv.decode<T>` matches public record fields to the first row by name, in any column order. Use `[csv_field(name: "…")]` to change a column name. Extra columns are ignored. Each data row must have the header's width. Missing columns may use trailing constructor defaults. Fields can be strings, booleans (`true` or `false`), integers up to 64 bits, finite `float` or `double` values, or their optional forms. Empty fields decode to null for optional fields, including an empty optional string.
+
+Use `csv.reader(input)` for a stream. The reader can read ahead, so keep using the same instance. Iterate it directly for raw rows or call `records<T>()` once to consume the next row as a header. The following example copies one logical record at a time from TSV to CSV.
+
+```jvav
+fun convert<Input, Output>(input: Input, output: Output) {
+    val reader = csv.reader(input, csv_options(delimiter: '\t'))
+    for (row in reader) csv.write_row(output, row)
+}
+```
+
+`csv.encode(rows)` returns a string. `csv.write(output, rows)` writes a table and `csv.write_row(output, row)` writes one string row. Typed tables include a header in declaration order. Writers terminate every record with CRLF. Use `csv_options(crlf: false)` for LF. Choose distinct ASCII delimiter and quote characters. Set `escape` to prefix quotes and the escape character inside quoted fields. Streams remain open and callers control flushing.
+
+Malformed quoting, duplicate header names during mapping, mismatched widths and invalid values raise `csv_error`. Invalid UTF-8 raises `encoding_error.invalid_unicode`. Stream failures propagate as `stream_error`. Discard the reader after a failure.
 
 ## JSON
 
@@ -2104,7 +2583,7 @@ val root = json.object {
 val name = root.array("users").object(0).get<string>("name")
 ```
 
-Import `std.serialization.binary` for `binary.encode(value)`, `binary.decode<T>(bytes)`, `binary.write(output, value)` and `binary.read<T>(input)`. Integer fields use their declared width and default to little-endian. Pass `endian: endian.big` for big-endian. Records have no padding or outer length. Floating-point values preserve their bit representation. Strings carry a ULEB128 byte count and vectors carry a ULEB128 element count. A fixed array has no prefix. Decode one with `binary.decode_into(bytes, span<uint16>(items))`. A failed decode leaves earlier elements written. Use `binary.encode(varint(n))` and `binary.decode_varint<int>(bytes)` for variable integers. Signed values use ZigZag. `binary.size_of<T>()` gives the compile-time size of fixed records. `binary.size_of(value)` or `binary.encoded_size(value)` counts a specific encoding. `binary.encode_into(storage, value)` writes directly to caller storage.
+Import `std.serialization.binary` for `binary.encode(value)`, `binary.decode<T>(bytes)`, `binary.write(output, value)` and `binary.read<T>(input)`. Integer fields use their declared width and default to little-endian. Pass `endian: endian.big` for big-endian. Records have no padding or outer length. Floating-point values preserve their bit representation. A `bitfloat(N, E)` takes ⌈N/8⌉ bytes in the selected order. Unused high bits in the most significant byte must be zero, even when that byte comes last. Strings carry a ULEB128 byte count and vectors carry a ULEB128 element count. A fixed array has no prefix. Decode one with `binary.decode_into(bytes, span<uint16>(items))`. A failed decode leaves earlier elements written. Use `binary.encode(varint(n))` and `binary.decode_varint<int>(bytes)` for variable integers. Signed values use ZigZag. `binary.size_of<T>()` gives the compile-time size of fixed records. `binary.size_of(value)` or `binary.encoded_size(value)` counts a specific encoding. `binary.encode_into(storage, value)` writes directly to caller storage.
 
 Use `[binary_field(endian: endian.big)]` on a record to override inherited byte order, and `[binary_field(endian: endian.little)]` on a member to override it again. A nested record can supply its own order. `[binary_field(max_length: 64)]` checks a string's UTF-8 length or a vector's element count on input and output. `[json_field(name: "username", omit_empty: true)]` from `std.serialization` renames a JSON field and omits an empty string on output. Supply a trailing constructor default for omitted input. Each codec ignores the other codec's annotations.
 
@@ -2153,7 +2632,7 @@ fun main(): int {
 }
 ```
 
-Call `arguments()` from `main` or later. [POSIX startup](system/arguments_posix.jvav) passes the process arguments to the embedded library. [Windows](system/arguments_windows.jvav) uses [CommandLineToArgvW](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-commandlinetoargvw) and converts UTF-16 to UTF-8. Invalid text throws `argument_error.invalid_utf8`. An unavailable process argument list throws `argument_error.unavailable`. See the [curl example](../../examples/curl/README.md).
+Call `arguments()` from `main` or later. [POSIX startup](detail/os/system/arguments_posix.jvav) passes the process arguments to the embedded library. [Windows](detail/os/system/arguments_windows.jvav) uses [CommandLineToArgvW](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-commandlinetoargvw) and converts UTF-16 to UTF-8. Invalid text throws `argument_error.invalid_utf8`. An unavailable process argument list throws `argument_error.unavailable`. See the [curl example](../../examples/curl/README.md).
 
 ## DNS and TLS
 
@@ -2190,7 +2669,7 @@ TCP destinations accept ports `1..65535`. A listener also accepts zero for syste
 
 Pass an `ip_address` as `local` to let the system choose a source port, or an `ip_endpoint` to choose the port too. `tcp.connect_async` accepts the same arguments. `via` applies to every connection attempt following name resolution. DNS still uses the system resolver. A failed binding never retries over the default route. Check `packets.error` before use.
 
-For a Windows TCP listener with `via`, a wildcard requires exactly one address of that family on the selected interface. Specify the local address explicitly if several match.
+TCP and UDP check the address family and explicit IPv6 zone. The host decides whether the local address can be bound even if the supplied snapshot lacks it. Windows TCP listeners check the current addresses of the selected interface. With `via`, a wildcard requires exactly one address of that family on the selected interface. Specify the local address explicitly if several match.
 
 ## Blocking TCP
 
@@ -2278,7 +2757,7 @@ Copies share the same handle. Use the factory functions to create objects and le
 Use the hosted LLVM target with the [native socket implementation](network/device.jvav). For example, on Linux or macOS, save either program as `main.jvav` and use a source build with the default output directory.
 
 ```sh
-build/project -c main.jvav -o app.o
+build/mamba -c main.jvav -o app.o
 clang app.o -o app
 ```
 
@@ -2290,7 +2769,19 @@ On Windows, link `Kernel32.lib` and `Ws2_32.lib`. Winsock initialization and cle
 
 Top-level `constexpr val` declarations are available through namespace imports. For example, `import std.system.posix` makes `write_number` available as a constant of type `syscall_number`. Expressions that use the value can fold across source files without a call or a global load.
 
-The command-line driver and language server select platform files before name resolution. A first line such as `// jvav:target linux_x86_64` limits a file to that target. The supported selectors are `arm64` (Darwin and Linux AArch64), `linux_arm64`, `linux_x86_64`, `darwin_arm64`, `darwin_x86_64`, `windows`, `provider`, `linux`, `darwin`, `posix` (the four Linux and Darwin targets) and `hosted` (those four plus Windows). Untagged files are shared. The editor analyzes an open file for another target in a separate snapshot. Duplicate declarations within one target still produce errors.
+Platform implementations use [conditional compilation](../../docs/lexer.md#conditional-compilation). Put the namespace and imports inside the guard so an inactive file contributes no names or dependencies.
+
+```jvav
+#if target.desktop
+namespace app.platform
+
+import std.network
+
+fun adapters() = network_interface.interfaces()
+#endif
+```
+
+`target.desktop` covers Linux, macOS and Windows. `target.mobile` covers Android and iOS. Combine conditions for a narrower implementation, for example `#if target.linux && target.x86_64`, or share an implementation with WebAssembly using `#if target.freestanding || target.wasm`. The compiler and language server select implementations before name resolution. Duplicate declarations within one target still produce errors.
 
 Before analysis, the command-line driver selects bundled sources from imports and explicit global references starting with `::std.`. An explicit input declaring a bundled namespace supplies that entire namespace in place of the embedded copy. This lets you work on the library without rebuilding the compiler after each source edit. Rebuild to refresh the embedded copies. A qualified call without `::` alone does not select a module. Pass project dependencies and experimental machine descriptions explicitly. The C++ `analyze_sources` API continues to use exactly its supplied inputs.
 
@@ -2307,7 +2798,7 @@ fun publish_fence() {
 From the repository root, the compiler selects both [atomic.jvav](concurrency/atomic.jvav) and [intrinsic.jvav](intrinsic/intrinsic.jvav) once.
 
 ```sh
-build/project --emit-llvm publish.jvav -o publish.ll
+build/mamba --emit-llvm publish.jvav -o publish.ll
 ```
 
 The two files refer to each other's declarations. The first declares the enum and the public wrapper. The second imports the enum and wraps a compiler instruction in an ordinary Jvav function. Neither runs initialization code. Fully qualified references outside directives produce a warning unless prefixed with `::`. `memory_order.release` is ordinary member selection.
@@ -2361,6 +2852,6 @@ Library functions use the same name lookup, type checking and calling rules as a
 
 The [native string implementation](detail/text.jvav) manages opaque handles, byte storage, reference counts, concatenation and equality. See [string ownership](../../docs/llvm.md#string-ownership) for the contract.
 
-Keep target-specific operations in a separate namespace so portable modules can be compiled without a host. Register bundled source files in [Mamba's CMake configuration](../mamba/CMakeLists.txt). The driver follows each file's imports.
+Keep target-specific operations in a separate namespace so portable modules can be compiled without a host. Register bundled source files in [the library manifest](detail/modules.tsv). The driver follows each file's imports.
 
 For specializations connecting independent modules, use a bundled file ending in `.extension.jvav`. The driver includes it only when its namespace and all its imports are already present after ordinary dependency resolution. For example, importing `std.io` alone does not include the TCP implementation.

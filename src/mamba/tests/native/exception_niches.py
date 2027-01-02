@@ -28,6 +28,20 @@ fun one(x: int): Box {
     if (x < 0) throw fault.missing
     return Box(x)
 }
+fun plain(x: int) {
+    if (x < 0) throw fault.bad
+    if (x == 0) throw fault.missing
+}
+fun pass_through(x: int) { plain(x) }
+fun two_levels(x: int): int {
+    pass_through(x)
+    return x
+}
+fun native_failure(cause: uintptr) { throw __system_error(fault.missing, cause) }
+fun mixed(x: int, cause: uintptr) {
+    if (x == 1) native_failure(cause)
+    plain(x)
+}
 fun two(x: int): Box {
     if (x == 0) throw fault.bad
     return one(x)
@@ -75,8 +89,15 @@ def verify(compiler, directory, arch):
     for name in ("one", "checked", "valid", "reference", "maybe", "message"):
         match = re.search(r"^define ptr @" + name + r"\(([^)]*)\)", text, re.M)
         assert match and "," not in match[1], (arch, name)
-    for name in ("two", "nullable", "unchecked"):
-        assert "define { ptr, i32 } @" + name + "(" in text, (arch, name)
+    # A null pointer can be a success. A single failure needs a flag,
+    # while two possible failures must retain their distinct codes.
+    for name in ("nullable", "unchecked"):
+        assert "define { ptr, i1 } @" + name + "(" in text, (arch, name)
+    assert "define { ptr, i32 } @two(" in text, arch
+    assert "define i32 @pass_through(" in text, arch
+    assert "define { i32, i32 } @two_levels(" in text, arch
+    for name in ("native_failure", "mixed"):
+        assert "define { i32, i64 } @" + name + "(" in text, (arch, name)
     assert "define ptr @boundary(i32 %x, ptr %exception.out)" in text
     for name, depth in (("message", 1), ("maybe", 2)):
         body = text.split("define ptr @" + name + "(", 1)[1].split("\n}", 1)[0]

@@ -21,8 +21,10 @@ namespace mamba::codegen {
         void declare_global(llvm::GlobalVariable& storage, symbol_id id, type_symbol type);
         void declare_local(llvm::IRBuilderBase& builder, llvm::Value* storage, symbol_id id, type_symbol type, unsigned argument = 0);
         void mark(llvm::IRBuilderBase& builder, source_span span) const;
+        void enter_catch(llvm::IRBuilder<>& builder, source_span span);
         llvm::Value* raise(llvm::IRBuilder<>& builder, llvm::Value* code, source_span span, std::int32_t first, std::size_t count);
         llvm::Value* check_failure(llvm::IRBuilder<>& builder, std::int32_t code, source_span span);
+        llvm::Value* check_failure(llvm::IRBuilder<>& builder, llvm::Value* code, type_symbol type, source_span span);
         static void declare_exception_decoder(llvm::Module& module);
         static llvm::Value* caught_code(llvm::IRBuilder<>& builder, llvm::Value* status);
         static llvm::Value* uncaught_code(llvm::IRBuilder<>& builder, llvm::Value* status);

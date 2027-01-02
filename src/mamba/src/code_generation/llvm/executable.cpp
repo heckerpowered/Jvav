@@ -136,6 +136,28 @@ namespace mamba::codegen {
                 !main->getArg(0)->getType()->isPointerTy() || !main->getArg(1)->getType()->isPointerTy() ||
                 !main->getReturnType()->isIntegerTy(64))
                 throw std::invalid_argument(language(msg::uefi_entry));
+            if (triple.getArch() == llvm::Triple::x86_64) {
+                // The x64 COFF prologue probes large frames (including an IDT)
+                // before subtracting RAX from RSP. Firmware provides no CRT.
+                // Start at the caller's SP, preserve RAX and touch each page.
+                module.appendModuleInlineAsm(std::string(R"(
+.pushsection .text$chkstk,"xr",discard,__chkstk
+.globl __chkstk
+__chkstk:
+    leaq 8(%rsp), %r11
+    movq %rax, %r10
+1:  cmpq $4096, %r10
+    jbe 2f
+    subq $4096, %r11
+    testb $0, (%r11)
+    subq $4096, %r10
+    jmp 1b
+2:  subq %r10, %r11
+    testb $0, (%r11)
+    retq
+.popsection
+)"));
+            }
             auto& context = module.getContext();
             auto* entry = llvm::Function::Create(main->getFunctionType(), llvm::GlobalValue::ExternalLinkage, ".jvav.entry", module);
             llvm::IRBuilder<> ir(llvm::BasicBlock::Create(context, "entry", entry));

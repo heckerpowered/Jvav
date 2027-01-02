@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -76,7 +77,7 @@ namespace mamba::managed {
         std::variant<std::monostate, immediate, local_access, pool_literal, branch_target, branch_table, metadata_type, array_shape, member_operand> operand;
     };
 
-    enum class method_kind { function, file_initializer, type_initializer, host_import, math_import };
+    enum class method_kind { function, file_initializer, type_initializer, host_import };
 
     struct method {
         std::string name;
@@ -94,6 +95,8 @@ namespace mamba::managed {
         std::vector<vm_instruction> explicit_code;
         std::size_t temporary_words = 0;
         inline_policy inlining = inline_policy::none;
+        // References the embedded source, independent of the import's link name.
+        std::string_view wasm_instruction{};
     };
 
     // A method can overflow even if the rest of the output fits. Keep the

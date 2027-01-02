@@ -1,8 +1,10 @@
 namespace std.testing.runner
 
+import std.detail.optimization
 import std.system.command_line
 import std.collections
 
+[entry_hook("select_test")]
 noexcept fun selected_test(): int {
     try {
         val args = arguments()
@@ -11,7 +13,7 @@ noexcept fun selected_test(): int {
         if (arg.empty() || arg.size() > 9) return -1
         var index = 0
         for (var i: usize = 0; i < arg.size(); i += 1) {
-            val digit = arg[i] as int - 48
+            val digit = arg[i] as int - '0'
             if (digit < 0 || digit > 9) return -1
             index = index * 10 + digit
         }

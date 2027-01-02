@@ -2,6 +2,25 @@ fun add_monster(a: ubitint(65535), b: ubitint(65535)): ubitint(65535) {
     return a + b
 }
 
+fun wide_times_word(a: ubitint(320), b: uint64): ubitint(320) = a * (b as ubitint(320))
+fun word_times_wide(a: uint32, b: ubitint(320)): ubitint(320) = (a as ubitint(320)) * b
+
+fun low_square(x: ubitint(1024)): ubitint(1024) = x * x
+fun full_square(x: ubitint(512)): ubitint(1024) {
+    val wide = x as ubitint(1024)
+    return wide * wide
+}
+
+fun add_rows(a: ubitint(2048), b: ubitint(2048), c: ubitint(2048), d: ubitint(2048), e: ubitint(2048)): ubitint(2048) {
+    return (a + b + c + d + e) >> 64
+}
+
+fun add_aligned(a: ubitint(1088), b: ubitint(1088), c: ubitint(1088)): ubitint(1088) = (a + (b << 64) + c) >> 64
+fun add_product(t: ubitint(1088), x: ubitint(1088), word: uint64): ubitint(1088) = (t + x * (word as ubitint(1088))) >> 64
+fun low_multiply_add(x: ubitint(1024), y: ubitint(1024), z: ubitint(1024)): ubitint(1024) = x * y + z
+fun full_multiply_add(x: ubitint(576), y: ubitint(512), z: ubitint(1088)): ubitint(1088) = z + (x as ubitint(1088)) * (y as ubitint(1088))
+fun word_multiply_add(x: ubitint(2048), y: uint64, z: ubitint(2048)): ubitint(2048) = x * (y as ubitint(2048)) + z
+
 fun check_wide_integers(): int {
     val one = 1 as ubitint(65535)
     val top = one << 65534
@@ -9,5 +28,32 @@ fun check_wide_integers(): int {
     if ((carried >> 65534) as uint64 != 1) return 2
     if (carried as uint64 != 0) return 3
     if (add_monster(carried, top) != 0) return 4
+    val unit = 1 as ubitint(320)
+    val ones = -unit
+    if (wide_times_word(ones, uint64.max_value) != unit - (unit << 64)) return 5
+    val low = (unit << 192) - unit
+    if (wide_times_word(low, uint64.max_value) != (low << 64) - low) return 6
+    if (word_times_wide(3, low) != low + low + low) return 7
+    if (wide_times_word(unit << 319, 2) != 0) return 8
+    val u = 1 as ubitint(1024)
+    if (low_square(-u) != u) return 9
+    if (full_square(-(1 as ubitint(512))) != u - (u << 513)) return 10
+    if (low_square((u << 511) + u) != (u << 1022) + (u << 512) + u) return 11
+    val bit = 1 as ubitint(2048)
+    val row = (bit << 1536) - bit
+    if (add_rows(row, row, row, row, row) != (5 * bit << 1472) - bit) return 12
+    if (add_rows(-bit, -bit, -bit, -bit, -bit) != (bit << 1984) - bit) return 13
+    if (add_rows(-bit, 0, 0, 0, bit) != 0) return 14
+    val limb = 1 as ubitint(1088)
+    if (add_aligned((limb << 64) - limb, limb, limb) != 2) return 15
+    if (add_aligned(-limb, limb, limb) != limb) return 16
+    if (add_aligned(limb << 64, -limb, 0) != 0) return 17
+    if (add_product(-limb, -limb, uint64.max_value) != (limb << 1024) - limb) return 18
+    if (low_multiply_add(-u, -u, -u) != 0) return 19
+    if (low_multiply_add((u << 512) - u, (u << 512) + u, u) != 0) return 20
+    val high = (limb << 576) + (limb << 512)
+    if (full_multiply_add(-(1 as ubitint(576)), -(1 as ubitint(512)), -limb) != -high) return 21
+    if (full_multiply_add(-(1 as ubitint(576)), -(1 as ubitint(512)), high - limb) != 0) return 22
+    if (word_multiply_add(-bit, uint64.max_value, -bit) != -(bit << 64)) return 23
     return 0
 }

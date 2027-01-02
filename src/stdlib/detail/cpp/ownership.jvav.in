@@ -1,0 +1,4 @@
+class _cpp_region
+extern "C" unsafe fun jvav_cpp_region(address: void*, destroy: (void*, usize) -> void): _cpp_region
+struct _cpp_type<T> { val marker: int }
+

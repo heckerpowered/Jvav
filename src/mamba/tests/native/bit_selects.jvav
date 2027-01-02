@@ -1,0 +1,44 @@
+import std.memory
+
+private forceinline fun blend(a: uint64, b: uint64, mask: uint64): uint64 = a ^ ((a ^ b) & mask)
+
+fun blend_rows(dst: span<uint64>, rows: span<uint64>, lo: uint64, mid: uint64, hi: uint64) {
+    val n = dst.length
+    val r0 = rows.subspan(0, n)
+    val r1 = rows.subspan(n, n)
+    val r2 = rows.subspan(2 * n, n)
+    val r3 = rows.subspan(3 * n, n)
+    val r4 = rows.subspan(4 * n, n)
+    val r5 = rows.subspan(5 * n, n)
+    val r6 = rows.subspan(6 * n, n)
+    val r7 = rows.subspan(7 * n, n)
+    for (var i: usize = 0; i < n; i += 1) {
+        val a = blend(r0[i], r1[i], lo)
+        val b = blend(r2[i], r3[i], lo)
+        val c = blend(r4[i], r5[i], lo)
+        val d = blend(r6[i], r7[i], lo)
+        dst[i] = blend(blend(a, b, mid), blend(c, d, mid), hi)
+    }
+}
+
+fun check_bit_selects(): int {
+    var input: uint64[280] = {}
+    var output: uint64[36] = {}
+    for (var i: usize = 0; i < 280; i += 1) input[i] = (i as uint64 + 1) * 0x123456789abcdef
+    for (var n: usize = 0; n <= 35; n += 1) {
+        val dst = span<uint64>(output).subspan(0, n)
+        output[n] = 42
+        for (var row: usize = 0; row < 8; row += 1) {
+            val lo = -((row & 1) as uint64)
+            val mid = -(((row >> 1) & 1) as uint64)
+            val hi = -((row >> 2) as uint64)
+            blend_rows(dst, span<uint64>(input), lo, mid, hi)
+            val expected = span<uint64>(input).subspan(row * n, n)
+            for (var i: usize = 0; i < n; i += 1) {
+                if (dst[i] != expected[i]) return 1
+            }
+            if (span<uint64>(output)[n] != 42) return 2
+        }
+    }
+    return 0
+}

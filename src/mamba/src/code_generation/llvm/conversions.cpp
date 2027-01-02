@@ -1,3 +1,4 @@
+#include <native_abi.h>
 #include <code_analysis/binding/exceptions.h>
 #include <code_generation/llvm/debug_info.h>
 #include <code_generation/llvm/emitter.h>
@@ -68,7 +69,7 @@ namespace mamba::codegen {
                             ? address({ file.source.scope.file_index, origin.index }) : pointer_origin_slot(origin.index);
                         llvm::Value* base = builder.CreateLoad(builder.getPtrTy(), slot);
                         if (origin.source == evaluation_result::pointer_origin::kind::array)
-                            base = builder.CreateCall(module.getOrInsertFunction("std.detail.native.payload", builder.getPtrTy(), builder.getPtrTy()), { base });
+                            base = builder.CreateCall(module.getOrInsertFunction(native_abi::payload, builder.getPtrTy(), builder.getPtrTy()), { base });
                         return builder.CreateSub(builder.CreatePtrToInt(result, word), builder.CreatePtrToInt(base, word));
                     };
                     llvm::Value* fits = builder.getFalse();
@@ -86,7 +87,7 @@ namespace mamba::codegen {
                         }
                     } else if (const auto* array = std::get_if<evaluation_result::array_limit>(&found->second)) {
                         auto* owner = builder.CreateLoad(builder.getPtrTy(), pointer_origin_slot(array->index));
-                        auto length = module.getOrInsertFunction("std.detail.native.array_length", builder.getInt32Ty(), builder.getPtrTy());
+                        auto length = module.getOrInsertFunction(native_abi::array_length, builder.getInt32Ty(), builder.getPtrTy());
                         auto* count = builder.CreateZExtOrTrunc(builder.CreateCall(length, { owner }), word);
                         auto* bytes = builder.CreateMul(count, llvm::ConstantInt::get(word, array->stride));
                         auto* size = llvm::ConstantInt::get(word, array->required_bytes);

@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.build.artifacts
 
 import std.build
@@ -25,3 +25,4 @@ fun project.install<Recipe>(recipe: Recipe, name: string) {
     val args = try arguments()
     if (args.size() == 1) try recipe.write(args[0], args[0] + "/" + name)
 }
+#endif

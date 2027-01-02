@@ -1,8 +1,15 @@
 #include "crypto.h"
+#include "profiles.h"
+#include <array>
 #include <cstdint>
-#include <code_analysis/binding/namespaces.h>
-#include <code_analysis/compilation.h>
-
+#include "dit.h"
+#include <llvm/Bitcode/BitcodeWriter.h>
+#include <llvm/IR/Verifier.h>
+#include <llvm/Support/raw_ostream.h>
+#include <fstream>
+#include <map>
+#include <stdexcept>
+#include <vector>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/IntrinsicsAArch64.h>
@@ -10,9 +17,11 @@
 #include <llvm/IR/Module.h>
 #include <llvm/TargetParser/Triple.h>
 
-namespace mamba::codegen {
+namespace jvav::kernels {
     namespace {
         using namespace llvm;
+        using mamba::codegen::enter_dit;
+        using mamba::codegen::leave_dit;
         using namespace llvm::Intrinsic;
         using Builder = IRBuilder<>;
 
@@ -31,12 +40,18 @@ namespace mamba::codegen {
         constexpr capability aes{"AES", 3, 1, 25, "+neon,+aes", "+aes"};
         constexpr capability polynomial{"PMULL", 4, 1, 1, "+neon,+aes", "+pclmul"};
         constexpr capability gcm{nullptr, 0, 0, 0, "+neon,+aes,+sha3", nullptr};
+        constexpr capability sha1{"SHA1", 5, 0, 0, "+neon,+sha2", nullptr};
         constexpr capability sha256{"SHA256", 6, 7, 29, "+neon,+sha2", "+sha"};
         constexpr capability sha512{"SHA512", 21, 0, 0, "+neon,+sha3", nullptr};
         constexpr capability sha3{"SHA3", 17, 0, 0, "+neon,+sha3", nullptr};
         constexpr capability dit{"DIT", 24, 0, 0, "+dit", nullptr};
+        constexpr capability dit_sha3{nullptr, 0, 0, 0, "+dit,+sha3", nullptr};
 
         Value* available(Builder& b, Module& m, const Triple& target, const capability& feature) {
+            if (&feature == &dit_sha3) {
+                auto* timing = available(b, m, target, dit);
+                return b.CreateAnd(timing, available(b, m, target, sha3));
+            }
             if (&feature == &crc_lanes) {
                 auto* multiply = available(b, m, target, polynomial);
                 auto* fold = b.CreateAnd(multiply, available(b, m, target, sha3));
@@ -76,7 +91,7 @@ namespace mamba::codegen {
                 auto* hwcap = b.CreateCall(getauxval, {b.getInt64(16)}); // AT_HWCAP
                 return b.CreateICmpNE(b.CreateAnd(hwcap, 1u << feature.hwcap_bit), b.getInt64(0));
             }
-            if (target.isOSWindows() && (&feature == &aes || &feature == &polynomial || &feature == &sha256)) {
+            if (target.isOSWindows() && (&feature == &aes || &feature == &polynomial || &feature == &sha1 || &feature == &sha256)) {
                 auto query = m.getOrInsertFunction("IsProcessorFeaturePresent", word, word);
                 return b.CreateICmpNE(b.CreateCall(query, {b.getInt32(30)}), b.getInt32(0)); // PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE
             }
@@ -91,14 +106,15 @@ namespace mamba::codegen {
             auto* slow = &fn.getEntryBlock();
             auto* entry = BasicBlock::Create(ctx, "dispatch", &fn, slow);
             auto* fast = BasicBlock::Create(ctx, "accelerated", &fn, slow);
-            auto* hw = Function::Create(fn.getFunctionType(), GlobalValue::InternalLinkage, fn.getName() + ".hw", m);
+            const auto* suffix = feature == &dit_sha3 ? ".sha3.dispatch.hw" : ".hw";
+            auto* hw = Function::Create(fn.getFunctionType(), GlobalValue::InternalLinkage, fn.getName() + suffix, m);
             hw->addFnAttr(Attribute::NoInline);
             Builder b(entry);
             if (feature) {
                 hw->addFnAttr("target-features", target.isX86() ? feature->x86_features : feature->arm_features);
                 auto* probe = BasicBlock::Create(ctx, "detect", &fn, fast);
                 auto* cache = new GlobalVariable(m, b.getInt8Ty(), false, GlobalValue::InternalLinkage,
-                                                 b.getInt8(0), fn.getName() + ".capability");
+                                                 b.getInt8(0), hw->getName() + ".capability");
                 auto* state = b.CreateLoad(b.getInt8Ty(), cache);
                 state->setAtomic(AtomicOrdering::Monotonic);
                 auto* select = b.CreateSwitch(state, probe, 2);
@@ -115,11 +131,15 @@ namespace mamba::codegen {
             SmallVector<Value*> args;
             for (auto& arg : fn.args()) args.push_back(&arg);
             Value* saved = nullptr;
-            if (feature == &dit) {
+            if (feature == &dit || feature == &dit_sha3) {
                 // The feature query must succeed before touching DIT. The
                 // kernel is a direct, non-throwing call on the same thread.
                 fn.addFnAttr("target-features", "+dit");
                 hw->addFnAttr(Attribute::OptimizeNone);
+                // Keep the kernel ABI fixed. Argument promotion can otherwise
+                // insert loads between the DIT guard and the checked call.
+                if (const auto kind = Attribute::getAttrKindFromName("noipa"); kind != Attribute::None)
+                    hw->addFnAttr(kind);
                 hw->addFnAttr(Attribute::NoUnwind);
                 hw->addFnAttr("jvav.constant_time");
                 hw->addFnAttr("jvav.dit");
@@ -144,8 +164,7 @@ namespace mamba::codegen {
         // Keep the original checked definition intact. Its callers can use
         // this private primitive only for the bundled library. All branches
         // here depend on CPU support or a public span length.
-        void dispatch_dit(Function& portable, const Triple& target, auto emit,
-                          unsigned min_length = 0) {
+        void dispatch_dit(Function& portable, const Triple& target, auto emit, unsigned min_length = 0, bool with_sha3 = false) {
             auto& ctx = portable.getContext();
             auto* gate = Function::Create(portable.getFunctionType(), GlobalValue::InternalLinkage,
                                           portable.getName() + ".dispatch", portable.getParent());
@@ -165,7 +184,11 @@ namespace mamba::codegen {
             if (portable.getReturnType()->isVoidTy()) b.CreateRetVoid();
             else b.CreateRet(result);
             auto* fallback = b.GetInsertBlock();
-            dispatch(*gate, target, &dit, [&](Builder& body, Function& hw, bool) { emit(body, hw); });
+            auto kernel = [&](Builder& body, Function& hw, bool) { emit(body, hw); };
+            dispatch(*gate, target, &dit, kernel);
+            // Each dispatcher prepends its own probe. A CPU without SHA3
+            // still gets the DIT-only kernel when it supports DIT.
+            if (with_sha3) dispatch(*gate, target, &dit_sha3, kernel);
             if (min_length) {
                 auto* probe = &gate->getEntryBlock();
                 b.SetInsertPoint(BasicBlock::Create(ctx, "length", gate, probe));
@@ -184,152 +207,6 @@ namespace mamba::codegen {
 
         Value* op(Builder& b, Intrinsic::ID id, ArrayRef<Value*> args) {
             return b.CreateIntrinsic(id, ArrayRef<Type*>{}, args);
-        }
-
-        // The two Adler sums are A += sum(x) and B += n*A + sum(x[i]*(n-i)).
-        // Accumulate fixed weights within each 64-byte block. Each preceding
-        // block contributes 64 more times. Four independent dot products keep
-        // the recurrence off the load path. The caller caps n at 4096.
-        void adler_blocks(Builder& b, Function& fn, bool) {
-            fn.addFnAttr("target-features", "+neon,+dotprod");
-            auto* bytes = FixedVectorType::get(b.getInt8Ty(), 16);
-            auto* sums = FixedVectorType::get(b.getInt32Ty(), 4);
-            auto* base = b.CreateExtractValue(fn.getArg(1), 0);
-            auto* length = b.CreateExtractValue(fn.getArg(1), 1);
-            auto* entry = b.GetInsertBlock();
-            auto* loop = BasicBlock::Create(fn.getContext(), "adler", &fn);
-            auto* finish = BasicBlock::Create(fn.getContext(), "finish", &fn);
-            b.CreateBr(loop);
-            b.SetInsertPoint(loop);
-            auto* offset = b.CreatePHI(b.getInt64Ty(), 2);
-            offset->addIncoming(b.getInt64(0), entry);
-            auto sum = [&] {
-                auto* v = b.CreatePHI(sums, 2);
-                v->addIncoming(Constant::getNullValue(sums), entry);
-                return v;
-            };
-            auto* prior = sum();
-            PHINode* a[] = {sum(), sum(), sum(), sum()};
-            PHINode* w[] = {sum(), sum(), sum(), sum()};
-            auto add = [&](auto& v) { return b.CreateAdd(b.CreateAdd(v[0], v[1]), b.CreateAdd(v[2], v[3])); };
-            auto* history = b.CreateAdd(prior, add(a));
-            prior->addIncoming(history, loop);
-            auto* ones = b.CreateVectorSplat(16, b.getInt8(1));
-            Value* totals[4];
-            Value* weighted[4];
-            for (unsigned i = 0; i < 4; ++i) {
-                auto* ptr = b.CreateGEP(b.getInt8Ty(), base, b.CreateAdd(offset, b.getInt64(i * 16)));
-                auto* x = b.CreateAlignedLoad(bytes, ptr, Align(1));
-                std::uint8_t weights[16];
-                for (unsigned j = 0; j < 16; ++j) weights[j] = 64 - 16 * i - j;
-                auto* factors = ConstantDataVector::get(fn.getContext(), ArrayRef<std::uint8_t>(weights));
-                totals[i] = b.CreateIntrinsic(aarch64_neon_udot, {sums, bytes}, {a[i], x, ones});
-                weighted[i] = b.CreateIntrinsic(aarch64_neon_udot, {sums, bytes}, {w[i], x, factors});
-                a[i]->addIncoming(totals[i], loop);
-                w[i]->addIncoming(weighted[i], loop);
-            }
-            auto* next = b.CreateAdd(offset, b.getInt64(64));
-            offset->addIncoming(next, loop);
-            b.CreateCondBr(b.CreateICmpULT(next, length), loop, finish);
-            b.SetInsertPoint(finish);
-            auto* first = b.CreateAnd(fn.getArg(0), 65535);
-            auto* second = b.CreateLShr(fn.getArg(0), 16);
-            auto* low = b.CreateAdd(first, b.CreateAddReduce(add(totals)));
-            auto* contributions = b.CreateAdd(b.CreateShl(history, 6), add(weighted));
-            auto* high = b.CreateAdd(b.CreateAdd(second, b.CreateMul(first, b.CreateTrunc(length, b.getInt32Ty()))), b.CreateAddReduce(contributions));
-            auto* prime = b.getInt32(65521);
-            b.CreateRet(b.CreateOr(b.CreateShl(b.CreateURem(high, prime), 16), b.CreateURem(low, prime)));
-        }
-
-        // IEEE CRC-32 used by gzip and ZIP. The caller passes a non-empty
-        // multiple of eight bytes. The accumulator is not complemented here.
-        void crc_words(Builder& b, Function& fn, bool) {
-            fn.addFnAttr("target-features", "+crc");
-            auto* base = b.CreateExtractValue(fn.getArg(1), 0);
-            auto* length = b.CreateExtractValue(fn.getArg(1), 1);
-            auto* entry = b.GetInsertBlock();
-            auto* loop = BasicBlock::Create(fn.getContext(), "crc", &fn);
-            auto* finish = BasicBlock::Create(fn.getContext(), "finish", &fn);
-            b.CreateBr(loop);
-            b.SetInsertPoint(loop);
-            auto* offset = b.CreatePHI(b.getInt64Ty(), 2);
-            auto* sum = b.CreatePHI(b.getInt32Ty(), 2);
-            offset->addIncoming(b.getInt64(0), entry);
-            sum->addIncoming(fn.getArg(0), entry);
-            auto* word = b.CreateAlignedLoad(b.getInt64Ty(), b.CreateGEP(b.getInt8Ty(), base, offset), Align(1));
-            auto* updated = op(b, aarch64_crc32x, {sum, word});
-            auto* next = b.CreateAdd(offset, b.getInt64(8));
-            sum->addIncoming(updated, loop);
-            offset->addIncoming(next, loop);
-            b.CreateCondBr(b.CreateICmpULT(next, length), loop, finish);
-            b.SetInsertPoint(finish);
-            b.CreateRet(updated);
-        }
-
-        // Advance the reflected IEEE CRC-32 of a unit by a fixed byte
-        // count. The factors bring earlier bytes to the same position
-        // before the final two CRC32X reductions.
-        constexpr std::uint64_t crc_factor(unsigned bytes) {
-            std::uint32_t value = 1;
-            for (unsigned i = 0; i < bytes; ++i)
-                for (unsigned bit = 0; bit < 8; ++bit)
-                    value = (value >> 1) ^ ((value & 1) ? 0xedb88320u : 0u);
-            return value;
-        }
-
-        // crc_blocks supplies a nonempty multiple of 128 bytes. Fold
-        // eight 16-byte lanes independently, then join in input order.
-        void crc_blocks(Builder& b, Function& fn, bool) {
-            constexpr unsigned lanes = 8;
-            auto* pair = FixedVectorType::get(b.getInt64Ty(), 2);
-            auto* base = b.CreateExtractValue(fn.getArg(1), 0);
-            auto* length = b.CreateExtractValue(fn.getArg(1), 1);
-            auto* entry = b.GetInsertBlock();
-            auto* check = BasicBlock::Create(fn.getContext(), "crc.check", &fn);
-            auto* loop = BasicBlock::Create(fn.getContext(), "crc.lanes", &fn);
-            auto* finish = BasicBlock::Create(fn.getContext(), "crc.finish", &fn);
-            auto half = [&](Value* value, unsigned index) { return b.CreateExtractElement(value, b.getInt32(index)); };
-            auto advance = [&](Value* lane, unsigned bytes, Value* word) {
-                // The high half follows the low half by eight bytes.
-                // Both products fit in 128 bits before reduction.
-                auto* lo = op(b, aarch64_neon_pmull64, {half(lane, 0), b.getInt64(crc_factor(bytes))});
-                auto* hi = op(b, aarch64_neon_pmull64, {half(lane, 1), b.getInt64(crc_factor(bytes - 8))});
-                auto* value = b.CreateIntrinsic(aarch64_crypto_eor3s, {lo->getType()}, {lo, hi, b.CreateBitCast(word, lo->getType())});
-                return b.CreateBitCast(value, pair);
-            };
-            auto* zero = Constant::getNullValue(pair);
-            auto* initial = b.CreateInsertElement(zero, b.CreateZExt(fn.getArg(0), b.getInt64Ty()), b.getInt32(0));
-            auto read = [&](Value* pos, unsigned i) {
-                auto* at = b.CreateConstGEP1_64(b.getInt8Ty(), pos, i * 16);
-                return b.CreateAlignedLoad(pair, at, Align(1));
-            };
-            Value* data[lanes];
-            for (unsigned i = 0; i < lanes; ++i) data[i] = read(base, i);
-            data[0] = b.CreateXor(data[0], initial);
-            b.CreateBr(check);
-            b.SetInsertPoint(check);
-            auto* offset = b.CreatePHI(b.getInt64Ty(), 2);
-            offset->addIncoming(b.getInt64(lanes * 16), entry);
-            PHINode* previous[lanes];
-            for (unsigned i = 0; i < lanes; ++i) {
-                previous[i] = b.CreatePHI(pair, 2);
-                previous[i]->addIncoming(data[i], entry);
-            }
-            b.CreateCondBr(b.CreateICmpULT(offset, length), loop, finish);
-            b.SetInsertPoint(loop);
-            auto* pos = b.CreateGEP(b.getInt8Ty(), base, offset);
-            for (unsigned i = 0; i < lanes; ++i) {
-                previous[i]->addIncoming(advance(previous[i], lanes * 16, read(pos, i)), loop);
-            }
-            auto* next = b.CreateAdd(offset, b.getInt64(lanes * 16));
-            offset->addIncoming(next, loop);
-            b.CreateBr(check);
-
-            b.SetInsertPoint(finish);
-            Value* combined = previous[lanes - 1];
-            for (unsigned i = 0; i + 1 < lanes; ++i) combined = advance(previous[i], (lanes - 1 - i) * 16, combined);
-            auto* low = op(b, aarch64_crc32x, {b.getInt32(0), half(combined, 0)});
-            b.CreateRet(op(b, aarch64_crc32x, {low, half(combined, 1)}));
         }
 
         // Every store remains volatile, including when the caller's
@@ -646,15 +523,202 @@ namespace mamba::codegen {
             return ConstantVector::get({b.getInt32(0), b.getInt32(0), b.getInt32(0), b.getInt32(n)});
         }
 
-        void with_aes_rounds(Builder& b, Function& fn, auto generate) {
+        void with_aes_rounds(Builder& b, Function& fn, auto generate, bool allow192 = false) {
             auto* size = b.CreateExtractValue(fn.getArg(1), 1);
             auto* short_key = BasicBlock::Create(fn.getContext(), "aes128", &fn);
             auto* long_key = BasicBlock::Create(fn.getContext(), "aes256", &fn);
+            if (allow192) {
+                auto* medium_key = BasicBlock::Create(fn.getContext(), "aes192", &fn);
+                auto* other = BasicBlock::Create(fn.getContext(), "other", &fn);
+                b.CreateCondBr(b.CreateICmpEQ(size, b.getInt64(208)), medium_key, other);
+                b.SetInsertPoint(medium_key);
+                generate(12);
+                b.SetInsertPoint(other);
+            }
             b.CreateCondBr(b.CreateICmpEQ(size, b.getInt64(176)), short_key, long_key);
             b.SetInsertPoint(short_key);
             generate(10);
             b.SetInsertPoint(long_key);
             generate(14);
+        }
+
+        // IEEE 1619 stores the polynomial in little-endian order. The low lane
+        // receives the reduction term, the high lane receives the carry bit.
+        Value* advance_tweak(Builder& b, Value* tweak) {
+            auto* limbs = b.CreateBitCast(tweak, FixedVectorType::get(b.getInt64Ty(), 2));
+            auto* signs = b.CreateAShr(limbs, 63);
+            auto* factors = ConstantVector::get({b.getInt64(0x87), b.getInt64(1)});
+            auto* carry = b.CreateAnd(b.CreateShuffleVector(signs, {1, 0}), factors);
+            return b.CreateBitCast(b.CreateXor(b.CreateShl(limbs, 1), carry), tweak->getType());
+        }
+
+        // Issue the same round on independent blocks before the next round.
+        void transform_blocks(Builder& b, bool arm, bool decrypt, MutableArrayRef<Value*> state, ArrayRef<Value*> key) {
+            const unsigned rounds = key.size() - 1;
+            for (unsigned r = 0; r < rounds; ++r) {
+                for (auto*& v : state) {
+                    if (arm) {
+                        v = op(b, decrypt ? aarch64_crypto_aesd : aarch64_crypto_aese, {v, key[r]});
+                        if (r + 1 != rounds) v = op(b, decrypt ? aarch64_crypto_aesimc : aarch64_crypto_aesmc, {v});
+                    } else if (!r) v = b.CreateXor(v, key[0]);
+                    else v = op(b, decrypt ? x86_aesni_aesdec : x86_aesni_aesenc, {v, key[r]});
+                }
+            }
+            for (auto*& v : state) {
+                v = arm ? b.CreateXor(v, key[rounds])
+                        : op(b, decrypt ? x86_aesni_aesdeclast : x86_aesni_aesenclast, {v, key[rounds]});
+            }
+        }
+
+        // The caller validates the schedule and passes only whole blocks. The
+        // partial XTS pair is handled by the same Jvav code on every target.
+        template<bool Xts>
+        void aes_blocks(Builder& b, Function& fn, bool arm) {
+            auto* type = FixedVectorType::get(b.getIntNTy(arm ? 8 : 64), arm ? 16 : 2);
+            auto* dst = b.CreateExtractValue(fn.getArg(0), 0);
+            auto* schedule = b.CreateExtractValue(fn.getArg(1), 0);
+            auto* seed = b.CreateExtractValue(fn.getArg(2), 0);
+            auto* src = b.CreateExtractValue(fn.getArg(3), 0);
+            auto* size = b.CreateExtractValue(fn.getArg(3), 1);
+            auto* enc = BasicBlock::Create(fn.getContext(), "encrypt", &fn);
+            auto* dec = BasicBlock::Create(fn.getContext(), "decrypt", &fn);
+            b.CreateCondBr(fn.getArg(4), dec, enc);
+            for (bool decrypt : {false, true}) {
+                b.SetInsertPoint(decrypt ? dec : enc);
+                with_aes_rounds(b, fn, [&](unsigned rounds) {
+                    Value* key[15];
+                    for (unsigned i = 0; i <= rounds; ++i) {
+                        auto* k = load(b, type, schedule, (decrypt ? rounds - i : i) * 16);
+                        if (decrypt && i && i != rounds)
+                            k = op(b, arm ? Intrinsic::ID(aarch64_crypto_aesimc) : Intrinsic::ID(x86_aesni_aesimc), {k});
+                        key[i] = k;
+                    }
+                    Value* offset = b.getInt64(0);
+                    Value* chain = load(b, type, seed, 0);
+                    auto process = [&](unsigned count) {
+                        auto* init = b.GetInsertBlock();
+                        auto* test = BasicBlock::Create(fn.getContext(), "remaining", &fn);
+                        auto* body = BasicBlock::Create(fn.getContext(), "blocks", &fn);
+                        auto* done = BasicBlock::Create(fn.getContext(), "done", &fn);
+                        b.CreateBr(test);
+                        b.SetInsertPoint(test);
+                        auto* pos = b.CreatePHI(b.getInt64Ty(), 2);
+                        auto* mask = b.CreatePHI(type, 2);
+                        pos->addIncoming(offset, init);
+                        mask->addIncoming(chain, init);
+                        auto* stride = b.getInt64(count * 16);
+                        b.CreateCondBr(b.CreateICmpUGE(b.CreateSub(size, pos), stride), body, done);
+                        b.SetInsertPoint(body);
+                        auto* in = b.CreateGEP(b.getInt8Ty(), src, pos);
+                        auto* out = b.CreateGEP(b.getInt8Ty(), dst, pos);
+                        Value* state[8];
+                        Value* masks[8];
+                        Value* next = mask;
+                        for (unsigned i = 0; i < count; ++i) {
+                            auto* block = load(b, type, in, i * 16);
+                            masks[i] = next;
+                            state[i] = Xts || !decrypt ? b.CreateXor(block, next) : block;
+                            next = Xts ? advance_tweak(b, next) : block;
+                        }
+                        transform_blocks(b, arm, decrypt, {state, count}, {key, rounds + 1});
+                        for (unsigned i = 0; i < count; ++i) {
+                            auto* v = state[i];
+                            if (Xts || decrypt) v = b.CreateXor(v, masks[i]);
+                            else next = v;
+                            store(b, v, out, 16 * i);
+                        }
+                        pos->addIncoming(b.CreateAdd(pos, stride), body);
+                        mask->addIncoming(next, body);
+                        b.CreateBr(test);
+                        b.SetInsertPoint(done);
+                        offset = pos;
+                        chain = mask;
+                    };
+                    // CBC encryption feeds the previous result into each block.
+                    if (Xts || decrypt) process(Xts && arm ? 8 : 4);
+                    process(1);
+                    if (Xts) store(b, chain, seed, 0);
+                    b.CreateRetVoid();
+                }, !Xts);
+            }
+        }
+
+        enum class ccm_mode { seal, open, crypt };
+
+        // AES-128-CCM authenticates plaintext. Interleave a single CBC-MAC
+        // chain with independent counters. Opening keeps only the next mask
+        // in the caller's private scratch. The four-counter pass writes
+        // plaintext only after the Jvav caller has checked the complete tag.
+        template<ccm_mode Mode>
+        void ccm_blocks(Builder& b, Function& fn, bool arm) {
+            constexpr bool authenticate = Mode != ccm_mode::crypt;
+            constexpr bool opening = Mode == ccm_mode::open;
+            constexpr unsigned blocks = authenticate ? 1 : 4;
+            auto* type = FixedVectorType::get(b.getIntNTy(arm ? 8 : 64), arm ? 16 : 2);
+            auto* keys = b.CreateExtractValue(fn.getArg(1), 0);
+            auto* zero = b.CreateExtractValue(fn.getArg(2), 0);
+            auto* src = b.CreateExtractValue(fn.getArg(3), 0);
+            auto* length = b.CreateExtractValue(fn.getArg(3), 1);
+            auto* dst = b.CreateExtractValue(fn.getArg(authenticate ? 4 : 0), 0);
+            Value* key[11];
+            for (unsigned i = 0; i <= 10; ++i) key[i] = load(b, type, keys, 16 * i);
+
+            // The counter is the low 24 bits of the last big-endian word.
+            // The public length bound (2^24 - 1 bytes) leaves room for n+1.
+            auto* words = FixedVectorType::get(b.getInt32Ty(), 4);
+            auto* start = b.CreateUnaryIntrinsic(bswap, load(b, words, zero, 0));
+            auto* initial = b.CreateAdd(start, counter_step(b, opening ? 2 : 1));
+            Value* mac = nullptr;
+            Value* first = nullptr;
+            Value* mask = nullptr;
+            if constexpr (authenticate) {
+                mac = b.CreateExtractValue(fn.getArg(0), 0);
+                first = load(b, type, mac, 0);
+                if constexpr (opening) mask = load(b, type, dst, 0);
+            }
+            auto* entry = b.GetInsertBlock();
+            auto* loop = BasicBlock::Create(fn.getContext(), "blocks", &fn);
+            auto* finish = BasicBlock::Create(fn.getContext(), "finish", &fn);
+            b.CreateBr(loop);
+            b.SetInsertPoint(loop);
+            auto carry = [&](Value* value) {
+                auto* state = b.CreatePHI(value->getType(), 2);
+                state->addIncoming(value, entry);
+                return state;
+            };
+            auto* pos = carry(b.getInt64(0));
+            auto* counter = carry(initial);
+            auto* previous = authenticate ? carry(first) : nullptr;
+            auto* stream = opening ? carry(mask) : nullptr;
+            auto* in = b.CreateGEP(b.getInt8Ty(), src, pos);
+            Value* input[blocks];
+            Value* state[blocks + unsigned(authenticate)];
+            for (unsigned i = 0; i < blocks; ++i) {
+                auto* value = b.CreateAdd(counter, counter_step(b, i));
+                state[i] = b.CreateBitCast(b.CreateUnaryIntrinsic(bswap, value), type);
+                input[i] = load(b, type, in, 16 * i);
+            }
+            if constexpr (authenticate) {
+                auto* plain = opening ? b.CreateXor(input[0], stream) : input[0];
+                state[blocks] = b.CreateXor(previous, plain);
+            }
+            transform_blocks(b, arm, false, state, key);
+            if constexpr (authenticate) previous->addIncoming(state[blocks], loop);
+            if constexpr (opening) {
+                stream->addIncoming(state[0], loop);
+            } else {
+                auto* out = b.CreateGEP(b.getInt8Ty(), dst, pos);
+                for (unsigned i = 0; i < blocks; ++i)
+                    store(b, b.CreateXor(input[i], state[i]), out, 16 * i);
+            }
+            auto* next = b.CreateAdd(pos, b.getInt64(16 * blocks));
+            counter->addIncoming(b.CreateAdd(counter, counter_step(b, blocks)), loop);
+            pos->addIncoming(next, loop);
+            b.CreateCondBr(b.CreateICmpULT(next, length), loop, finish);
+            b.SetInsertPoint(finish);
+            if constexpr (authenticate) store(b, state[blocks], mac, 0);
+            if constexpr (opening) store(b, state[0], dst, 0);
+            b.CreateRetVoid();
         }
 
         enum class gcm_mode { absorb, crypt, seal };
@@ -971,6 +1035,37 @@ namespace mamba::codegen {
             return_hash(b, fn, hash);
         }
 
+        // Each Arm SHA-1 operation advances ABCD by four rounds. The new E
+        // is the original A rotated right by two, computed in parallel.
+        void sha1_block(Builder& b, Function& fn, bool) {
+            constexpr uint32_t constants[] = {0x5a827999, 0x6ed9eba1, 0x8f1bbcdc, 0xca62c1d6};
+            constexpr Intrinsic::ID rounds[] = {aarch64_crypto_sha1c, aarch64_crypto_sha1p,
+                                                aarch64_crypto_sha1m, aarch64_crypto_sha1p};
+            auto* words = FixedVectorType::get(b.getInt32Ty(), 4);
+            auto* dst = b.CreateExtractValue(fn.getArg(0), 0);
+            auto* data = b.CreateExtractValue(fn.getArg(1), 0);
+            auto* initial = load(b, words, dst, 0);
+            auto* last = load(b, b.getInt32Ty(), dst, 16);
+            auto* abcd = initial;
+            auto* e = last;
+            Value* w[20];
+            for (unsigned i = 0; i < 20; ++i) {
+                if (i < 4) {
+                    w[i] = b.CreateUnaryIntrinsic(bswap, load(b, words, data, i * 16));
+                } else {
+                    auto* t = op(b, aarch64_crypto_sha1su0, {w[i - 4], w[i - 3], w[i - 2]});
+                    w[i] = op(b, aarch64_crypto_sha1su1, {t, w[i - 1]});
+                }
+                auto* next = op(b, aarch64_crypto_sha1h, {b.CreateExtractElement(abcd, b.getInt32(0))});
+                auto* wk = b.CreateAdd(w[i], b.CreateVectorSplat(4, b.getInt32(constants[i / 5])));
+                abcd = op(b, rounds[i / 5], {abcd, e, wk});
+                e = next;
+            }
+            store(b, b.CreateAdd(initial, abcd), dst, 0);
+            store(b, b.CreateAdd(last, e), dst, 16);
+            b.CreateRetVoid();
+        }
+
         void rounds256(Builder& b, bool arm, Value* k, Value** state, Value** input) {
             auto* abcd = state[0];
             auto* efgh = state[1];
@@ -1101,18 +1196,88 @@ namespace mamba::codegen {
 
         // Keccak-f[1600] uses 25 SIMD registers, one per lane. Keep the
         // permutation as a register map so rho/pi need no register copies.
-        void keccak(Builder& b, Function& fn, bool) {
+        std::array<Value*, 25> keccak_rounds(Builder& b, Value* constants, const std::array<Value*, 25>& inputs, bool paired) {
             constexpr unsigned rotation[] = {0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43,
                                              25, 39, 41, 45, 15, 21, 8, 18, 2, 61, 56, 14};
             auto* type = FixedVectorType::get(b.getInt64Ty(), 2);
-            auto* dst = b.CreateExtractValue(fn.getArg(0), 0);
-            auto* constants = b.CreateExtractValue(fn.getArg(1), 0);
-            // Five parity registers, the theta delta and the round constant.
             constexpr unsigned delta = 30, iota = 31;
-            constexpr unsigned lane_counts[] = {0, 9, 13, 17, 18, 21};
             neon_asm kernel(b, type, 32);
             auto& code = kernel.code;
-            Value* inputs[25];
+            unsigned a[25];
+            for (unsigned i = 0; i < 25; ++i) a[i] = i;
+            for (unsigned i = 0; i < 25; ++i) kernel.tie(i, inputs[i]);
+            auto table = kernel.input(constants);
+            auto bytes = neon_asm::bytes;
+            auto pair = neon_asm::pair;
+            unsigned c[5] = {25, 26, 27, 28, 29};
+            for (unsigned r = 0; r < 24; ++r) {
+                for (unsigned x = 0; x < 5; ++x)
+                    code += "eor3 " + bytes(c[x]) + ", " + bytes(a[x]) + ", " + bytes(a[x + 5]) + ", " + bytes(a[x + 10]) + "\n\t";
+                for (unsigned x = 0; x < 5; ++x)
+                    code += "eor3 " + bytes(c[x]) + ", " + bytes(c[x]) + ", " + bytes(a[x + 15]) + ", " + bytes(a[x + 20]) + "\n\t";
+                unsigned temp[25];
+                for (unsigned x = 0; x < 5; ++x) {
+                    code += "rax1 " + pair(delta) + ", " + pair(c[(x + 4) % 5]) + ", " + pair(c[(x + 1) % 5]) + "\n\t";
+                    for (unsigned y = 0; y < 5; ++y) {
+                        const auto i = x + 5 * y;
+                        code += "xar " + pair(a[i]) + ", " + pair(a[i]) + ", " + pair(delta) + ", #" +
+                                std::to_string((64 - rotation[i]) % 64) + "\n\t";
+                        temp[y + 5 * ((2 * x + 3 * y) % 5)] = a[i];
+                    }
+                }
+                kernel.emit("ldr ${" + std::to_string(iota) + ":d}, [" + neon_asm::reg(table) + ", #" +
+                            std::to_string(8 * r) + "]");
+                if (paired) kernel.emit("dup " + pair(iota) + ", " + neon_asm::reg(iota) + ".d[0]");
+                // The last two outputs still need the first two inputs.
+                // Rotate those registers through two spare parity slots.
+                unsigned spare[] = {c[0], c[1]};
+                for (unsigned row = 0; row < 25; row += 5) {
+                    for (unsigned x = 0; x < 5; ++x) {
+                        unsigned i = row + x;
+                        a[i] = x < 2 ? spare[x] : temp[i];
+                        code += "bcax " + bytes(a[i]) + ", " + bytes(temp[i]) + ", " +
+                                bytes(temp[row + (x + 2) % 5]) + ", " + bytes(temp[row + (x + 1) % 5]) + "\n\t";
+                    }
+                    spare[0] = temp[row];
+                    spare[1] = temp[row + 1];
+                }
+                code += "eor " + bytes(a[0]) + ", " + bytes(a[0]) + ", " + bytes(iota) + "\n\t";
+                c[0] = spare[0];
+                c[1] = spare[1];
+            }
+            auto* result = kernel.call(false);
+            std::array<Value*, 25> next{};
+            for (unsigned i = 0; i < 25; ++i) next[i] = b.CreateExtractValue(result, a[i]);
+            return next;
+        }
+
+        // Each vector holds the same lane of two independent sponges.
+        // A SHA3 instruction acts independently on the low and high halves.
+        void keccak_pair(Builder& b, Function& fn, bool) {
+            auto* data = b.CreateExtractValue(fn.getArg(0), 0);
+            auto* constants = b.CreateExtractValue(fn.getArg(1), 0);
+            auto* type = FixedVectorType::get(b.getInt64Ty(), 2);
+            std::array<Value*, 25> inputs{};
+            for (unsigned i = 0; i < 25; ++i) {
+                auto* first = load(b, b.getInt64Ty(), data, 8 * i);
+                auto* second = load(b, b.getInt64Ty(), data, 8 * (i + 25));
+                auto* v = b.CreateInsertElement(PoisonValue::get(type), first, b.getInt32(0));
+                inputs[i] = b.CreateInsertElement(v, second, b.getInt32(1));
+            }
+            auto next = keccak_rounds(b, constants, inputs, true);
+            for (unsigned i = 0; i < 25; ++i) {
+                store(b, b.CreateExtractElement(next[i], b.getInt32(0)), data, 8 * i);
+                store(b, b.CreateExtractElement(next[i], b.getInt32(1)), data, 8 * (i + 25));
+            }
+            b.CreateRetVoid();
+        }
+
+        void keccak(Builder& b, Function& fn, bool) {
+            auto* type = FixedVectorType::get(b.getInt64Ty(), 2);
+            auto* dst = b.CreateExtractValue(fn.getArg(0), 0);
+            auto* constants = b.CreateExtractValue(fn.getArg(1), 0);
+            constexpr unsigned lane_counts[] = {0, 9, 13, 17, 18, 21};
+            std::array<Value*, 25> inputs{};
             auto* data = b.CreateExtractValue(fn.getArg(2), 0);
             auto* end = b.CreateExtractValue(fn.getArg(2), 1);
             auto* rate = fn.getArg(3);
@@ -1131,9 +1296,7 @@ namespace mamba::codegen {
             auto* pos = b.CreatePHI(b.getInt64Ty(), 2);
             pos->addIncoming(b.getInt64(0), entry);
             PHINode* state[25];
-            unsigned a[25];
             for (unsigned i = 0; i < 25; ++i) {
-                a[i] = i;
                 state[i] = b.CreatePHI(type, 2);
                 state[i]->addIncoming(initial[i], entry);
                 inputs[i] = state[i];
@@ -1162,51 +1325,8 @@ namespace mamba::codegen {
                 }
                 inputs[i] = word;
             }
-            for (unsigned i = 0; i < 25; ++i) kernel.tie(i, inputs[i]);
-            auto table = kernel.input(constants);
-            auto bytes = neon_asm::bytes;
-            auto pair = neon_asm::pair;
-            unsigned c[5] = {25, 26, 27, 28, 29};
-            for (unsigned r = 0; r < 24; ++r) {
-                for (unsigned x = 0; x < 5; ++x)
-                    code += "eor3 " + bytes(c[x]) + ", " + bytes(a[x]) + ", " + bytes(a[x + 5]) + ", " + bytes(a[x + 10]) + "\n\t";
-                for (unsigned x = 0; x < 5; ++x)
-                    code += "eor3 " + bytes(c[x]) + ", " + bytes(c[x]) + ", " + bytes(a[x + 15]) + ", " + bytes(a[x + 20]) + "\n\t";
-                unsigned temp[25];
-                for (unsigned x = 0; x < 5; ++x) {
-                    code += "rax1 " + pair(delta) + ", " + pair(c[(x + 4) % 5]) + ", " + pair(c[(x + 1) % 5]) + "\n\t";
-                    for (unsigned y = 0; y < 5; ++y) {
-                        const auto i = x + 5 * y;
-                        code += "xar " + pair(a[i]) + ", " + pair(a[i]) + ", " + pair(delta) + ", #" +
-                                std::to_string((64 - rotation[i]) % 64) + "\n\t";
-                        temp[y + 5 * ((2 * x + 3 * y) % 5)] = a[i];
-                    }
-                }
-                kernel.emit("ldr ${" + std::to_string(iota) + ":d}, [" + neon_asm::reg(table) + ", #" +
-                            std::to_string(8 * r) + "]");
-                // The last two outputs still need the first two inputs.
-                // Rotate those registers through two spare parity slots.
-                unsigned spare[] = {c[0], c[1]};
-                for (unsigned row = 0; row < 25; row += 5) {
-                    for (unsigned x = 0; x < 5; ++x) {
-                        unsigned i = row + x;
-                        a[i] = x < 2 ? spare[x] : temp[i];
-                        code += "bcax " + bytes(a[i]) + ", " + bytes(temp[i]) + ", " +
-                                bytes(temp[row + (x + 2) % 5]) + ", " + bytes(temp[row + (x + 1) % 5]) + "\n\t";
-                    }
-                    spare[0] = temp[row];
-                    spare[1] = temp[row + 1];
-                }
-                code += "eor " + bytes(a[0]) + ", " + bytes(a[0]) + ", " + bytes(iota) + "\n\t";
-                c[0] = spare[0];
-                c[1] = spare[1];
-            }
-            auto* result = kernel.call(false);
-            Value* next[25];
-            for (unsigned i = 0; i < 25; ++i) {
-                next[i] = b.CreateExtractValue(result, a[i]);
-                state[i]->addIncoming(next[i], permutation);
-            }
+            auto next = keccak_rounds(b, constants, inputs, false);
+            for (unsigned i = 0; i < 25; ++i) state[i]->addIncoming(next[i], permutation);
             auto* offset = b.CreateAdd(pos, rate);
             pos->addIncoming(offset, permutation);
             b.CreateCondBr(b.CreateICmpULT(offset, end), loop, finish);
@@ -1258,137 +1378,196 @@ namespace mamba::codegen {
         }
     }
 
-    void specialize_crypto(llvm::Module& module, const compilation_context& compilation, const llvm::Triple& target) {
-        if ((!target.isAArch64() && target.getArch() != llvm::Triple::x86_64) ||
-            module.getDataLayout().getPointerSizeInBits() != 64) return;
-        // Only private operations from the bundled library, after public
-        // length and alias checks. Never substitute a user implementation.
-        for (const auto& file : compilation.files) {
-            const auto index = file.scope.file_index;
-            if (compilation.module(index) != "$std") continue;
-            const auto& ns = file.scope.name;
-            auto install = [&](const char* name, const capability* feature, auto emit) {
-                auto* fn = module.getFunction(private_name(qualify(ns, name), index));
-                if (!fn || fn->isDeclaration() || !fn->hasLocalLinkage() || fn->hasFnAttribute("jvav.constant_time")) return;
-                dispatch(*fn, target, feature, emit);
+    // Compile one independently linkable module per operation. The placeholder
+    // block marks the branch into the original, target-independent body.
+    class catalog {
+        LLVMContext context;
+        std::ofstream index;
+        std::map<std::string, unsigned> blobs;
+        std::string directory;
+        Triple target;
+        std::string_view platform;
+
+        void add(StringRef name, Type* result, ArrayRef<Type*> inputs, auto emit, ArrayRef<unsigned> parameters = {}) {
+            Module module("stdlib", context);
+            auto* fn = Function::Create(FunctionType::get(result, inputs, false), GlobalValue::InternalLinkage, "kernel", module);
+            Builder(BasicBlock::Create(context, "fallback", fn)).CreateUnreachable();
+            emit(*fn);
+            auto* gate = module.getFunction("kernel.dispatch");
+            if (gate) {
+                fn->deleteBody();
+                fn->setLinkage(GlobalValue::ExternalLinkage);
+                fn->setName("portable");
+                gate->setName("entry");
+            } else fn->setName("entry");
+            (gate ? gate : fn)->setLinkage(GlobalValue::ExternalLinkage);
+            if (verifyModule(module, &errs())) throw std::runtime_error("invalid kernel " + name.str());
+            SmallVector<char> data;
+            raw_svector_ostream stream(data);
+            WriteBitcodeToFile(module, stream);
+            auto [item, inserted] = blobs.try_emplace(std::string(data.begin(), data.end()), blobs.size());
+            if (inserted) {
+                std::ofstream file(directory + "/" + std::to_string(item->second) + ".bc", std::ios::binary);
+                file.exceptions(std::ios::badbit | std::ios::failbit);
+                file.write(data.data(), data.size());
+            }
+            index << platform << ' ' << name.str() << ' ' << item->second;
+            for (auto p : parameters) index << ' ' << p;
+            index << '\n';
+        }
+
+        void generate() {
+            auto* unit = Type::getVoidTy(context);
+            auto* flag = Type::getInt1Ty(context);
+            auto* word = Type::getInt32Ty(context);
+            auto* wide = Type::getInt64Ty(context);
+            auto* pointer = PointerType::getUnqual(context);
+            auto* span = StructType::get(pointer, wide);
+            auto* pair = StructType::get(wide, wide);
+            auto* field = StructType::get(wide, wide, wide, wide, wide);
+            auto* point = StructType::get(field, field, field, field);
+            const bool arm = target.isAArch64();
+            const bool guarded = arm && (target.isOSDarwin() || target.isOSLinux());
+
+            auto install = [&](StringRef name, Type* result, ArrayRef<Type*> args, const capability* feature, auto emit) {
+                add(name, result, args, [&](Function& fn) { dispatch(fn, target, feature, emit); });
             };
-            auto guarded = [&](const char* name, auto emit, unsigned min_length = 0) {
-                if (!target.isAArch64() || !module.getDataLayout().isLittleEndian() ||
-                    !(target.isOSDarwin() || target.isOSLinux())) return;
-                auto* fn = module.getFunction(private_name(qualify(ns, name), index));
-                if (fn && !fn->isDeclaration() && fn->hasLocalLinkage())
-                    dispatch_dit(*fn, target, emit, min_length);
+            if (arm && (target.isMacOSX() || target.isOSLinux())) {
+                // The macOS baseline guarantees CRC and DotProd. Each entry
+                // calls the separately compiled Jvav instruction body.
+                auto native = [&](StringRef requirements, StringRef entry, const capability* feature) {
+                    install((requirements + "." + entry).str(), word, {word, span}, feature, [&](Builder& b, Function& fn, bool) {
+                        auto callee = fn.getParent()->getOrInsertFunction(("std.detail.native." + entry).str(), fn.getFunctionType());
+                        b.CreateRet(b.CreateCall(callee, {fn.getArg(0), fn.getArg(1)}));
+                    });
+                };
+                native("arm_crc", "crc_words_fast", target.isMacOSX() ? nullptr : &crc32);
+                native("arm_pmull_crc_sha3", "crc_blocks_fast", &crc_lanes);
+                native("arm_dotprod", "adler_blocks_fast", target.isMacOSX() ? nullptr : &dot_product);
+            }
+            install("public_length.clear_blocks", unit, {span}, nullptr, clear_blocks);
+            install("aes.expand", unit, {span, span}, &aes, expand_key);
+            install("aes.transform", unit, {span, span, span, flag}, &aes, aes_block);
+            install("aes_xts.crypt_blocks", unit, {span, span, span, span, flag}, &aes, aes_blocks<true>);
+            install("aes_cbc.crypt_blocks", unit, {span, span, span, span, flag}, &aes, aes_blocks<false>);
+            install("aes_ccm.open_blocks", unit, {span, span, span, span, span}, &aes, ccm_blocks<ccm_mode::open>);
+            install("aes_ccm.seal_blocks", unit, {span, span, span, span, span}, &aes, ccm_blocks<ccm_mode::seal>);
+            install("aes_ccm.crypt_groups", unit, {span, span, span, span}, &aes, ccm_blocks<ccm_mode::crypt>);
+            install("aes_gcm.multiply", pair, {pair, pair}, &polynomial, ghash);
+            add("aes_gcm.crypt_groups", unit, {span, span, span, span}, [&](Function& fn) {
+                if (arm) {
+                    dispatch(fn, target, &aes, arm_groups<gcm_mode::crypt, false>);
+                    dispatch(fn, target, &gcm, arm_groups<gcm_mode::crypt, true>);
+                } else dispatch(fn, target, &aes, x86_crypt_groups);
+            });
+            add("aes_gcm.absorb_groups", pair, {pair, pair, span}, [&](Function& fn) {
+                if (arm) {
+                    dispatch(fn, target, &polynomial, arm_groups<gcm_mode::absorb, false>);
+                    dispatch(fn, target, &gcm, arm_groups<gcm_mode::absorb, true>);
+                } else dispatch(fn, target, &polynomial, x86_absorb_groups);
+            });
+            install("sha2.compress256", unit, {span, span, span}, &sha256, sha2_blocks<256, false>);
+            install("sha2.blocks256", unit, {span, span, span, span}, &sha256, sha2_blocks<256, true>);
+            if (arm) {
+                install("aes_gcm.seal_groups", pair, {span, span, span, span, pair, pair}, &gcm, arm_groups<gcm_mode::seal, true>);
+                install("legacy.compress_sha1", unit, {span, span}, &sha1, sha1_block);
+                install("sha2.compress512", unit, {span, span, span}, &sha512, sha2_blocks<512, false>);
+                install("sha2.blocks512", unit, {span, span, span, span}, &sha512, sha2_blocks<512, true>);
+                install("sha3.permute", unit, {span, span, span, wide}, &sha3, keccak);
+                install("sha3.permute_pair", unit, {span, span}, &sha3, keccak_pair);
+                install("chacha20.block", unit, {span, span, span, word}, nullptr, emit_chacha_block);
+                install("chacha20.xor_groups", unit, {span, span, span, word, span}, nullptr, emit_chacha_groups);
+                install("chacha20.xor_bulk", unit, {span, span, span, word, span}, nullptr, emit_chacha_bulk);
+                install("chacha20.has_parallel_xor", flag, {}, nullptr, [](Builder& b, Function&, bool) { b.CreateRet(b.getTrue()); });
+            } else install("chacha20.block", unit, {span, span, span, word}, nullptr, x86_chacha_block);
+
+            auto* integer = StructType::get(ArrayType::get(word, 17));
+            for (StringRef op : {"add", "subtract", "reduce_once"}) {
+                add(("nist." + op).str(), integer, SmallVector<Type*>(op == "reduce_once" ? 2 : 3, pointer), [&](Function& fn) {
+                    fn.addFnAttr("jvav.constant_time");
+                    fn.addFnAttr(Attribute::OptimizeNone);
+                    fn.addFnAttr(Attribute::NoInline);
+                    lower_nist_carry(fn, op);
+                });
+            }
+            for (unsigned bits : {256, 384, 576}) {
+                auto* value = Type::getIntNTy(context, bits);
+                auto product = [&](Function& fn) {
+                    dispatch(fn, target, nullptr, emit_nist_product);
+                    if (bits == 256 && arm) fn.addFnAttr(Attribute::AlwaysInline);
+                };
+                add("nist.verify_product", value, {value, value}, product, {bits});
+                add("nist.verify_square", value, {value}, product, {bits});
+            }
+            if (!guarded) return;
+            auto protect = [&](StringRef name, Type* result, ArrayRef<Type*> args, auto emit, unsigned min_length = 0, bool sha3_path = false) {
+                add(name, result, args, [&](Function& fn) { dispatch_dit(fn, target, emit, min_length, sha3_path); });
             };
-            if (ns == "std.io.compression.detail" && target.isAArch64() && module.getDataLayout().isLittleEndian()) {
-                // arm64 macOS starts at Apple M1. Linux checks HWCAP_CRC32
-                // and HWCAP_ASIMDDP. x86 CRC32 uses a different polynomial.
-                if (target.isMacOSX() || target.isOSLinux()) {
-                    install("crc_words", target.isMacOSX() ? nullptr : &crc32, crc_words);
-                    install("crc_blocks", &crc_lanes, crc_blocks);
-                    install("adler_blocks", target.isMacOSX() ? nullptr : &dot_product, adler_blocks);
-                }
-            } else if (ns == "std.cryptography.primitives") {
-                install("clear_blocks", nullptr, clear_blocks);
-            } else if (ns == "std.cryptography.primitives.aes") {
-                if (module.getDataLayout().isLittleEndian()) install("expand", &aes, expand_key);
-                install("transform", &aes, aes_block);
-            } else if (ns == "std.cryptography.primitives.aes_gcm") {
-                install("multiply", &polynomial, ghash);
-                if (module.getDataLayout().isLittleEndian()) {
-                    if (target.isAArch64()) {
-                        // Install the individual dispatchers first. A CPU
-                        // lacking EOR3, AES or PMULL still uses any available
-                        // individual accelerator on the fallback path.
-                        install("crypt_groups", &aes, arm_groups<gcm_mode::crypt, false>);
-                        install("absorb_groups", &polynomial, arm_groups<gcm_mode::absorb, false>);
-                        install("crypt_groups", &gcm, arm_groups<gcm_mode::crypt, true>);
-                        install("absorb_groups", &gcm, arm_groups<gcm_mode::absorb, true>);
-                        install("seal_groups", &gcm, arm_groups<gcm_mode::seal, true>);
-                    } else {
-                        install("crypt_groups", &aes, x86_crypt_groups);
-                        install("absorb_groups", &polynomial, x86_absorb_groups);
+            protect("chacha20_poly1305.seal_groups", flag, {span, span, span, span, span, span}, emit_chacha_seal);
+            protect("x25519.ladder", field, {span, field}, emit_x25519, 32);
+            protect("x25519.base_ladder", field, {span}, emit_x25519_base, 32);
+            protect("ed25519.scale_point", point, {span, point}, emit_ed25519_scale, 32);
+            protect("ed25519.root_power", field, {field}, emit_ed25519_root);
+            protect("ed25519.scale_base", point, {span}, emit_ed25519_base, 32);
+            protect("ed25519.reduce_scalar", unit, {span, span, span}, emit_ed25519_reduce);
+            protect("ed25519.multiply_add", unit, {span, span, span, span}, emit_ed25519_multiply_add);
+            protect("field25519.multiply_reduced", field, {field, field}, emit_field_product);
+            protect("field25519.square_reduced", field, {field}, emit_field_product);
+            protect("field25519.invert_reduced", field, {field}, emit_field_inverse);
+            protect("poly1305.full_blocks", field, {field, field, span}, emit_poly1305_blocks);
+            protect("poly1305.aead_blocks", unit, {span, span, span, span}, emit_poly1305_aead);
+            protect("mlkem.ntt", unit, {span, span}, [](Builder& b, Function& f) { emit_mlkem_ntt(b, f, false); });
+            protect("mlkem.inverse_ntt", unit, {span, span}, [](Builder& b, Function& f) { emit_mlkem_ntt(b, f, true); });
+            protect("mlkem.accumulate", unit, {span, span, span, span}, emit_mlkem_accumulate);
+            protect("sm4.expand", unit, {span, span}, emit_sm4_expand, 0, true);
+            protect("sm4.encrypt_words", unit, {span, span, span}, [](Builder& b, Function& f) { emit_sm4_blocks(b, f, 1, false); }, 0, true);
+            protect("sm4.decrypt_words", unit, {span, span, span}, [](Builder& b, Function& f) { emit_sm4_blocks(b, f, 1, true); }, 0, true);
+            protect("sm4.encrypt_four", unit, {span, span, span}, [](Builder& b, Function& f) { emit_sm4_blocks(b, f, 4, false); }, 0, true);
+            protect("sm4.ccm_open_blocks", unit, {span, span, span, span, span}, [](Builder& b, Function& f) { emit_sm4_ccm(b, f, true); }, 0, true);
+            protect("sm4.ccm_seal_blocks", unit, {span, span, span, span, span}, [](Builder& b, Function& f) { emit_sm4_ccm(b, f, false); }, 0, true);
+
+            for (auto curve : {prime_curve::p256, prime_curve::p384, prime_curve::p521, prime_curve::sm2}) {
+                const auto layout = fixed_base_layout(curve);
+                unsigned digits = curve == prime_curve::p521 ? 17 : curve == prime_curve::p384 ? 12 : 8;
+                auto bind = [&](StringRef op, unsigned count, auto emit, bool comb = false) {
+                    SmallVector<unsigned> values;
+                    if (curve != prime_curve::sm2) {
+                        values.push_back(digits);
+                        if (comb) values.append({layout.rows, layout.words(digits)});
                     }
+                    auto name = ((curve == prime_curve::sm2 ? "sm2." : "nist.") + op).str();
+                    add(name, unit, SmallVector<Type*>(count, pointer), [&](Function& fn) {
+                        dispatch_dit(fn, target, [&](Builder& b, Function& f) { emit(b, f, curve, comb ? layout.rows : 0); });
+                    }, values);
+                };
+                for (bool order : {false, true}) {
+                    bind(order ? "order_product_words" : "field_product_words", 4, [order](Builder& b, Function& f, prime_curve curve, unsigned) { emit_curve_words(b, f, curve, order); });
+                    bind(order ? "inverse_order_words" : "inverse_coordinate_words", 3, [order](Builder& b, Function& f, prime_curve curve, unsigned) { emit_curve_inverse(b, f, curve, order); });
                 }
-            } else if (ns == "std.cryptography.primitives.sha2") {
-                install("compress256", &sha256, sha2_blocks<256, false>);
-                install("blocks256", &sha256, sha2_blocks<256, true>);
-                if (target.isAArch64()) {
-                    install("compress512", &sha512, sha2_blocks<512, false>);
-                    install("blocks512", &sha512, sha2_blocks<512, true>);
-                }
-            } else if (ns == "std.cryptography.primitives.sha3" && target.isAArch64() && module.getDataLayout().isLittleEndian()) {
-                install("permute", &sha3, keccak);
-            } else if (ns == "std.cryptography.primitives.chacha20") {
-                if (target.isX86()) {
-                    install("block", nullptr, x86_chacha_block);
-                } else if (module.getDataLayout().isLittleEndian()) {
-                    install("block", nullptr, emit_chacha_block);
-                    install("xor_groups", nullptr, emit_chacha_groups);
-                    install("xor_bulk", nullptr, emit_chacha_bulk);
-                    install("has_parallel_xor", nullptr, [](Builder& b, Function&, bool) { b.CreateRet(b.getTrue()); });
-                }
-            } else if (ns == "std.cryptography.primitives.chacha20_poly1305") {
-                guarded("seal_groups", emit_chacha_seal);
-            } else if (ns == "std.cryptography.primitives.x25519") {
-                guarded("ladder", emit_x25519, 32);
-                guarded("base_ladder", emit_x25519_base, 32);
-            } else if (ns == "std.cryptography.primitives.ed25519") {
-                guarded("scale_point", emit_ed25519_scale, 32);
-                guarded("root_power", emit_ed25519_root);
-                guarded("scale_base", emit_ed25519_base, 32);
-                guarded("reduce_scalar", emit_ed25519_reduce);
-                guarded("multiply_add", emit_ed25519_multiply_add);
-            } else if (ns == "std.cryptography.primitives.field25519") {
-                guarded("multiply_reduced", emit_field_product);
-                guarded("square_reduced", emit_field_product);
-                guarded("invert_reduced", emit_field_inverse);
-            } else if (ns == "std.cryptography.primitives.poly1305") {
-                guarded("full_blocks", emit_poly1305_blocks);
-                guarded("aead_blocks", emit_poly1305_aead);
-            } else if (ns == "std.cryptography.primitives.nist" && module.getDataLayout().isLittleEndian()) {
-                if (target.isAArch64() && (target.isOSDarwin() || target.isOSLinux())) {
-                    const auto prefix = private_name(qualify(ns, "field_product_words"), index) + "$T";
-                    // The template's instance number is unrelated to the
-                    // curve width. Read the bound public word count.
-                    for (auto it = compilation.functions.lower_bound(prefix); it != compilation.functions.end(); ++it) {
-                        const auto& [name, id] = *it;
-                        if (!name.starts_with(prefix)) break;
-                        const auto suffix = StringRef(name).drop_front(prefix.size());
-                        if (id.file_index != index || suffix.empty() || suffix.find_first_not_of("0123456789") != StringRef::npos) continue;
-                        const auto args = file.function_arguments.find(id.index);
-                        if (args == file.function_arguments.end() || args->second.size() != 1) continue;
-                        const auto* width = std::get_if<std::int32_t>(&args->second[0].value);
-                        if (!width || (*width != 9 && *width != 13 && *width != 17)) continue;
-                        auto* fn = module.getFunction(name);
-                        if (!fn || fn->isDeclaration() || !fn->hasLocalLinkage() || !fn->hasFnAttribute("jvav.constant_time") ||
-                            fn->isVarArg() || !fn->getReturnType()->isVoidTy() || fn->arg_size() != 4 ||
-                            !llvm::all_of(fn->args(), [](const Argument& arg) { return arg.getType()->isPointerTy(); })) continue;
-                        dispatch_dit(*fn, target, [words = *width](Builder& b, Function& f) { emit_nist_words(b, f, words); });
-                    }
-                }
-                for (const auto* name : {"add", "subtract", "reduce_once"}) {
-                    if (auto* fn = module.getFunction(private_name(qualify(ns, name), index))) lower_nist_carry(*fn, name);
-                }
-                // The three field widths instantiate the same private
-                // template. Match only the compiler's numeric instance IDs.
-                for (const auto* name : {"verify_product", "verify_square"}) {
-                    const auto prefix = private_name(qualify(ns, name), index) + "$T";
-                    for (auto& fn : module) {
-                        auto id = fn.getName();
-                        if (!id.consume_front(prefix) || id.empty() || id.find_first_not_of("0123456789") != llvm::StringRef::npos ||
-                            !fn.hasLocalLinkage() || fn.isDeclaration() || fn.hasFnAttribute("jvav.constant_time")) continue;
-                        auto* type = fn.getReturnType();
-                        const unsigned arity = llvm::StringRef(name) == "verify_square" ? 1 : 2;
-                        if (fn.arg_size() != arity || fn.isVarArg() || fn.getArg(0)->getType() != type ||
-                            (arity == 2 && fn.getArg(1)->getType() != type)) continue;
-                        if (type->isIntegerTy(256) || type->isIntegerTy(384) || type->isIntegerTy(576)) {
-                            dispatch(fn, target, nullptr, emit_nist_product);
-                            if (type->isIntegerTy(256) && target.isAArch64() && !fn.hasFnAttribute(llvm::Attribute::OptimizeNone))
-                                fn.addFnAttr(llvm::Attribute::AlwaysInline);
-                        }
-                    }
-                }
+                if (curve == prime_curve::sm2) bind("add_points", 5, [](Builder& b, Function& f, prime_curve, unsigned) { emit_sm2_add(b, f); });
+                bind("scale_point", 5, emit_curve_scale);
+                bind("comb_scale_words", 6, emit_curve_scale, true);
             }
         }
+
+    public:
+        explicit catalog(std::string path) : index(path + "/index"), directory(std::move(path)) {
+            index.exceptions(std::ios::badbit | std::ios::failbit);
+        }
+
+        void build() {
+            for (const auto& profile : profiles) {
+                target = Triple(profile.representative);
+                platform = profile.name;
+                if (profile_for(target) != platform) throw std::logic_error("inconsistent kernel profile");
+                generate();
+            }
+        }
+    };
+}
+
+namespace jvav::kernels {
+    void build_catalog(const char* directory) {
+        catalog(directory).build();
     }
 }

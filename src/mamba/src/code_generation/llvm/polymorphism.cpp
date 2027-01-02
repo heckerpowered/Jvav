@@ -1,5 +1,7 @@
+#include <native_abi.h>
 #include "class_storage.h"
 #include <code_analysis/binding/exceptions.h>
+#include "exception_abi.h"
 #include <code_generation/llvm/emitter.h>
 #include <code_generation/llvm/escape.h>
 
@@ -8,7 +10,7 @@
 namespace mamba::codegen {
     namespace {
         // Slots are pointers. The first entry is the stable identity shared by
-        // owning and borrowing representations, independent of symbol indices.
+        // owning and non-owning representations, independent of symbol indices.
         enum descriptor_slot : unsigned { identity, external, copy_value, drop_value, borrowed_descriptor, contracts, first_method };
 
         llvm::Value* entry(llvm::IRBuilder<>& builder, llvm::Value* descriptor, unsigned index) {
@@ -53,7 +55,7 @@ namespace mamba::codegen {
 
         void release_payload(llvm::IRBuilder<>& builder, llvm::Module& module, llvm::Value* data, storage_layout layout) {
             auto* word = builder.getIntNTy(integer_width(usize_type));
-            auto release = module.getOrInsertFunction("std.detail.native.delete_unique_class", builder.getVoidTy(), builder.getPtrTy(), word, word);
+            auto release = module.getOrInsertFunction(native_abi::delete_unique_class, builder.getVoidTy(), builder.getPtrTy(), word, word);
             builder.CreateCall(release, { data, llvm::ConstantInt::get(word, layout.size), llvm::ConstantInt::get(word, layout.alignment) });
         }
     }
@@ -253,7 +255,7 @@ namespace mamba::codegen {
     }
 
     // A base subobject can be smaller than the value the descriptor represents.
-    // Clone through the borrowed descriptor before any static base copy occurs.
+    // Clone through the non-owning descriptor before any static base copy occurs.
     llvm::Value* function_emitter::copy_polymorphic(type_symbol type, llvm::Value* object, type_symbol target) {
         auto* borrowed = storage(target);
         auto* result = storage(target);
@@ -305,7 +307,7 @@ namespace mamba::codegen {
         if (copy) {
             auto* out = action->getArg(1);
             nested.exception_output = action->getArg(2);
-            body.CreateStore(body.getInt32(0), nested.exception_output);
+            body.CreateStore(empty_status(body.getContext()), nested.exception_output);
             auto* word = body.CreateConstGEP1_64(pointer, out, 1);
             auto* target = indirect ? nested.emit_allocation("new_unique_class", payload_arguments(body, layout)) : word;
             llvm::BasicBlock* failed = nullptr;
@@ -320,7 +322,7 @@ namespace mamba::codegen {
                 body.CreateRetVoid();
                 body.SetInsertPoint(failed);
                 release_payload(body, module, target, layout);
-                body.CreateStore(body.CreateLoad(body.getInt32Ty(), nested.exception_address()), nested.exception_output);
+                body.CreateStore(body.CreateLoad(status_type(body.getContext()), nested.exception_address()), nested.exception_output);
             }
         } else {
             if (compilation.declarations.needs_drop(type)) nested.drop(type, source);
@@ -392,11 +394,15 @@ namespace mamba::codegen {
         return store(tables, name);
     }
 
-    llvm::Value* function_emitter::test_type(llvm::Value* descriptor, type_symbol target) {
+    llvm::Value* function_emitter::test_type(llvm::Value* descriptor, type_symbol target, bool receiver_cast) {
         const auto& types = compilation.declarations;
         if (types.erased(target) && types.native_definition(target).object) return builder.getTrue();
         if (types.erased(target)) return builder.CreateIsNotNull(find_contract(entry(builder, descriptor, contracts), target));
         auto* exact = same_identity(entry(builder, descriptor, identity), target);
+        if (receiver_cast) {
+            auto* type = llvm::ConstantAsMetadata::get(builder.getInt64(static_cast<std::size_t>(target)));
+            llvm::cast<llvm::Instruction>(exact)->setMetadata("jvav.receiver.cast", llvm::MDNode::get(builder.getContext(), type));
+        }
         if (!is_native_type(target) || types.native_definition(target).final_) return exact;
         auto* start = builder.GetInsertBlock();
         auto* bases = llvm::BasicBlock::Create(builder.getContext(), "cast.bases", &function);
@@ -422,7 +428,12 @@ namespace mamba::codegen {
         llvm::Value* matches = builder.getTrue();
         if (member) matches = builder.CreateICmpEQ(builder.CreateAlignedLoad(builder.getInt32Ty(), object, llvm::Align(1)),
             builder.getInt32(types.native_definition(target).variant_index));
-        else if (!wrap) matches = test_type(descriptor, target);
+        else if (!wrap) {
+            const bool receiver_cast = class_receiver && kind == cast_kind::convert && is_class_type(target) &&
+                std::holds_alternative<name_expression>(file.syntax.tree[argument].value) && file.symbol_for(argument) == class_receiver &&
+                types.derives(target, from);
+            matches = test_type(descriptor, target, receiver_cast);
+        }
         if (kind == cast_kind::test) return matches;
         if (kind == cast_kind::negated_test) return builder.CreateNot(matches);
         if (kind == cast_kind::checked) destination = payload_address(optional_of(target), destination);
@@ -487,7 +498,7 @@ namespace mamba::codegen {
         success = builder.GetInsertBlock();
         builder.CreateBr(end);
         builder.SetInsertPoint(failure);
-        if (exception_slot) builder.CreateStore(builder.getInt32(0), exception_slot);
+        if (exception_slot) builder.CreateStore(empty_status(builder.getContext()), exception_slot);
         auto* none = optional_none(optional_of(target));
         failure = builder.GetInsertBlock();
         builder.CreateBr(end);
@@ -496,6 +507,77 @@ namespace mamba::codegen {
         result->addIncoming(some, success);
         result->addIncoming(none, failure);
         return result;
+    }
+
+    // Keep the published vtable and witness ABIs unchanged. Select a
+    // protected entry only for concrete receiver types known in this image.
+    llvm::Function* function_emitter::guarded_dispatch(symbol_id method, llvm::Function& contract) {
+        const auto name = ".jvav.fault.dispatch." + compilation.linkage_name(method);
+        if (auto* existing = module.getFunction(name)) return existing;
+        const auto& fn = std::get<function_symbol>(compilation[method].value);
+        const auto owner = std::get<parameter_symbol>(compilation[fn.parameters.front()].value).type;
+        const bool erased = compilation.declarations.erased(owner);
+        auto* wrapper = llvm::Function::Create(contract.getFunctionType(), llvm::GlobalValue::InternalLinkage, name, module);
+        wrapper->setCallingConv(contract.getCallingConv());
+        function_emitter nested(*wrapper, compilation, file, globals, assembly);
+        auto& ir = nested.builder;
+        auto block = [&](auto label) { return llvm::BasicBlock::Create(module.getContext(), label, wrapper); };
+        ir.SetInsertPoint(block("entry"));
+        auto* receiver = wrapper->getArg(0);
+        auto* output = wrapper->getArg(wrapper->arg_size() - 1);
+        ir.CreateStore(empty_status(module.getContext()), output);
+        auto* descriptor = nested.dynamic_type(owner, receiver);
+        auto* tag = entry(ir, descriptor, identity);
+        auto finish = [&](llvm::CallInst* call) {
+            call->setCallingConv(wrapper->getCallingConv());
+            if (wrapper->getReturnType()->isVoidTy()) ir.CreateRetVoid();
+            else ir.CreateRet(call);
+        };
+        auto branch = [&](type_symbol type, symbol_id id) {
+            const auto& plan = compilation.files[id.file_index].fault_accesses;
+            if (!plan || !plan->functions.contains(id.index)) return;
+            auto* matched = block("protected");
+            auto* next = block("next");
+            ir.CreateCondBr(nested.same_identity(tag, type), matched, next);
+            ir.SetInsertPoint(matched);
+            auto& target = declare_function(module, compilation, id, 0, true);
+            llvm::Value* object = receiver;
+            if (erased && !compilation.declarations.erased(type)) {
+                object = nested.erased_payload(object);
+                if (is_class_type(type)) object = ir.CreateAlignedLoad(ir.getPtrTy(), object, llvm::Align(1));
+            }
+            llvm::SmallVector<llvm::Value*, 8> args{object};
+            for (unsigned i = 1; i + 1 < target.arg_size(); ++i) args.push_back(wrapper->getArg(i));
+            if (target.arg_size() < wrapper->arg_size()) ir.CreateStore(empty_status(module.getContext()), wrapper->getArg(wrapper->arg_size() - 2));
+            args.push_back(output);
+            auto* call = ir.CreateCall(&target, args);
+            call->setAttributes(target.getAttributes());
+            finish(call);
+            ir.SetInsertPoint(next);
+        };
+        if (erased) {
+            for (const auto& [type, witness] : fn.dispatch_targets) branch(type, witness);
+        } else if (fn.virtual_slot) {
+            for (const auto& [type, table] : compilation.virtual_tables) {
+                if (*fn.virtual_slot >= table.size() || (type != owner && !compilation.declarations.derives(type, owner))) continue;
+                branch(type, table[*fn.virtual_slot]);
+            }
+        }
+        auto& plain = declare_function(module, compilation, method, 0);
+        llvm::Value* callee = &plain;
+        auto* signature = plain.getFunctionType();
+        llvm::SmallVector<llvm::Value*, 8> args;
+        for (unsigned i = 0; i + 1 < wrapper->arg_size(); ++i) args.push_back(wrapper->getArg(i));
+        if (erased) callee = nested.interface_dispatch(method);
+        else if (fn.virtual_slot) {
+            callee = nested.virtual_target(method, receiver);
+            signature = declare_function(module, compilation, slot_declaration(owner, *fn.virtual_slot), 0).getFunctionType();
+            if (signature->getNumParams() > args.size()) args.push_back(nested.exception_address());
+        }
+        auto* call = ir.CreateCall(signature, callee, args);
+        call->setAttributes(plain.getAttributes());
+        finish(call);
+        return wrapper;
     }
 
     llvm::Function* function_emitter::interface_dispatch(symbol_id id) {

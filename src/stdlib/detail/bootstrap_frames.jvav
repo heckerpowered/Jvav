@@ -92,8 +92,8 @@ unsafe noexcept fun frame_fail(error: int) {
     unsafe {
         val state = current_context()
         val owner = state.frame.output
-        if (state.kind == task_kind) { *async_error(owner) = error }
-        else { *coroutine_error(owner) = error }
+        if (state.kind == task_kind) { *async_error(owner) = exception_status(error, 0) }
+        else { *coroutine_error(owner) = exception_status(error, 0) }
     }
 }
 
@@ -104,10 +104,61 @@ unsafe noexcept fun frame_await(input: object_header*) {
     }
 }
 
+// Bootstrap callers reserve only one int for a failure. Never pass that
+// address to a native operation writing a complete status.
+unsafe noexcept fun bootstrap_async_result(owner: object_header*, failure: int*) {
+    var status = exception_status(0, 0)
+    unsafe {
+        async_result(owner, &status)
+        *failure = status.code
+    }
+}
+
+unsafe noexcept fun bootstrap_coroutine_resume(owner: object_header*, failure: int*) {
+    var status = exception_status(0, 0)
+    unsafe {
+        coroutine_resume(owner, &status)
+        *failure = status.code
+    }
+}
+
+unsafe noexcept fun bootstrap_coroutine_result(owner: object_header*, failure: int*) {
+    var status = exception_status(0, 0)
+    unsafe {
+        coroutine_result(owner, &status)
+        *failure = status.code
+    }
+}
+
+unsafe noexcept fun bootstrap_coroutine_has_next(owner: object_header*, failure: int*): int {
+    var status = exception_status(0, 0)
+    unsafe {
+        val available = coroutine_has_next(owner, &status)
+        *failure = status.code
+        return available
+    }
+}
+
+unsafe noexcept fun bootstrap_coroutine_take_async(owner: object_header*, failure: int*) {
+    var status = exception_status(0, 0)
+    unsafe {
+        coroutine_take_async(owner, &status)
+        *failure = status.code
+    }
+}
+
+unsafe noexcept fun bootstrap_coroutine_next(owner: object_header*, failure: int*) {
+    var status = exception_status(0, 0)
+    unsafe {
+        coroutine_next(owner, &status)
+        *failure = status.code
+    }
+}
+
 unsafe noexcept fun frame_run(task: object_header*, failure: int*): int {
     unsafe {
         async_run(task)
-        async_result(task, failure)
+        bootstrap_async_result(task, failure)
         val status = *failure == 0 ? frame_value(task, false) as int : 0
         release(task)
         return status

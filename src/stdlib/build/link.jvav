@@ -1,4 +1,4 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.build.link
 
 import std.build
@@ -219,3 +219,4 @@ fun project.layout(configure: elf_layout.() -> void) {
     }
     this.dependency_data = format(this.dependency_data, tag, value.size() as int64, ":", value)
 }
+#endif

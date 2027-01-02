@@ -1,6 +1,7 @@
 #include <code_generation/managed/binary.h>
 
 #include <algorithm>
+#include <charconv>
 #include <map>
 #include <optional>
 #include <set>
@@ -86,16 +87,21 @@ namespace mamba::managed {
             return result;
         }
 
-        // Only bundled std.math declarations have these semantics. A user
-        // declaration with the same name must still call the supplied import.
-        std::optional<value> math_opcode(const method& body) {
-            if (body.kind != method_kind::math_import) return {};
-            if (body.name == "ceil") return 0x9b;
-            if (body.name == "floor") return 0x9c;
-            if (body.name == "trunc") return 0x9d;
-            if (body.name == "sqrt") return 0x9f;
-            if (body.name == "copysign") return 0xa6;
-            return {};
+        // Scalar FP opcodes have no immediates. Check the stack effect before
+        // eliding a host import, even for declarations from the bundled library.
+        std::optional<value> scalar_instruction(const method& body) {
+            const auto code = body.wasm_instruction;
+            if (body.kind != method_kind::host_import || code.size() != 2) return {};
+            value opcode{};
+            const auto end = code.data() + code.size();
+            const auto parsed = std::from_chars(code.data(), end, opcode, 16);
+            if (parsed.ec != std::errc{} || parsed.ptr != end) return {};
+            const auto type = opcode < 0x99 ? type_symbol::single : type_symbol::real;
+            const auto first = type == type_symbol::single ? 0x8b : 0x99;
+            if (opcode < first || opcode >= first + 14 || body.result != type) return {};
+            if (body.parameters.size() != (opcode < first + 7 ? 1u : 2u)) return {};
+            if (!std::ranges::all_of(body.parameters, [type](auto param) { return param == type; })) return {};
+            return opcode;
         }
 
         constexpr std::size_t first_address = 8;
@@ -552,7 +558,7 @@ namespace mamba::managed {
                         const auto& target = program.methods.at(index);
                         for (std::size_t i = 0; i < target.parameters.size(); ++i) pop();
                         push(representation(target.result));
-                        if (const auto op = math_opcode(target)) return out.u1(*op);
+                        if (const auto op = scalar_instruction(target)) return out.u1(*op);
                         return out.call(indices.at(index));
                     }
                     case thread_fence: return; // The module has no shared memory.
@@ -785,8 +791,8 @@ namespace mamba::managed {
         for (std::size_t i = 0; i < needed.size(); ++i) {
             if (!needed[i]) continue;
             const auto& body = program.methods[i];
-            if (math_opcode(body)) continue;
-            if (body.kind == method_kind::host_import || body.kind == method_kind::math_import) {
+            if (scalar_instruction(body)) continue;
+            if (body.kind == method_kind::host_import) {
                 indices[i] = imports.size();
                 imports.push_back(i);
             } else {

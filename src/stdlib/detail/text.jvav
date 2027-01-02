@@ -1,17 +1,20 @@
 namespace std.detail.native
 
+import std.detail.optimization
 import std.memory
 import std.runtime
 import std.detail.string_storage
 import std.text.utf8
 
 // Handles store byte counts, including for UTF-16 and UTF-32. A null handle
-// denotes the empty string. Input ranges are borrowed for the duration of a call.
+// denotes the empty string. Input ranges are accessed in place for the duration of a call.
+[handle_policy("payload_identity")]
 unsafe noexcept fun string_data(value: object_header*): uint8* {
     if (value == null) return null
     unsafe { return payload(value) }
 }
 
+[handle_policy("payload_bytes")]
 unsafe noexcept fun string_bytes(value: object_header*): usize {
     if (value == null) return 0
     unsafe { return extended(value).length }
@@ -63,7 +66,7 @@ unsafe noexcept fun try_concat(left: object_header*, right: object_header*, stat
     }
 }
 
-// Each entry borrows an owning string until the complete expression commits.
+// Each entry refers to an owning string until the complete expression commits.
 // A size-only consumer uses the same overflow checks without making a string.
 unsafe noexcept fun concat_size(parts: object_header**, count: usize): usize {
     unsafe {

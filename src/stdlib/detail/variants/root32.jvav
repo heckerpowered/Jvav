@@ -1,0 +1,19 @@
+namespace std.detail.native
+
+#if target.aarch64
+import std.intrinsic.aarch64
+#else
+import std.intrinsic.x86_64
+#endif
+
+// The closest non-square is more than a binary64 ulp from an integer.
+inline noexcept fun root32(value: uint32): uint32 {
+    val input = value as double
+    var result = 0.0
+#if target.aarch64
+    fsqrt(register_of(result), register_of(input))
+#else
+    sqrtsd(register_of(result), register_of(input))
+#endif
+    return result as uint32
+}

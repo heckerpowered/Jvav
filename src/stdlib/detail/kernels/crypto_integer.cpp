@@ -5,7 +5,7 @@
 #include <llvm/IR/IntrinsicsAArch64.h>
 #include <llvm/IR/Module.h>
 
-namespace mamba::codegen {
+namespace jvav::kernels {
     namespace {
         using namespace llvm;
         using Builder = IRBuilder<>;
@@ -178,6 +178,7 @@ namespace mamba::codegen {
             // using the scalar step and the original clamped key.
             Value* bulk(Value* h, Value* data, Value* bytes) {
                 fn.addFnAttr("jvav.poly1305.batch");
+                fn.addFnAttr("jvav.dit.widen_reduce");
                 auto* entry = b.GetInsertBlock();
                 auto* begin = BasicBlock::Create(fn.getContext(), "powers", &fn);
                 auto* loop = BasicBlock::Create(fn.getContext(), "bulk", &fn);
@@ -596,6 +597,7 @@ namespace mamba::codegen {
 
     void emit_chacha_seal(Builder& b, Function& fn) {
         fn.addFnAttr("jvav.chacha_poly");
+        fn.addFnAttr("jvav.dit.rotate_zip");
         auto* key = b.CreateExtractValue(fn.getArg(5), 0);
         auto mac = clamped(b, fn, key);
         auto* h = mac.padded(b.getInt(APInt(192, 0)), b.CreateExtractValue(fn.getArg(3), 0),

@@ -32,18 +32,22 @@ namespace mamba::codegen {
         native_assembly(const compilation_context& compilation, const llvm::TargetMachine& target, std::span<const std::string_view> features);
         bool emit_body(llvm::IRBuilder<>& builder, llvm::Function& function, const control_flow_graph& graph) const;
         void prepare_caller(llvm::IRBuilder<>& builder, const control_flow_graph& graph) const;
-        void emit(llvm::IRBuilder<>& builder, const assembly_expression& expression) const;
+        bool emit(llvm::IRBuilder<>& builder, const assembly_expression& expression) const;
+        bool inline_fault_leaf(llvm::CallInst& call, const assembly_expression& expression) const;
         const location* locate(std::uint64_t cookie) const;
 
     private:
         struct sequence {
             std::string text;
             std::string constraints;
+            std::string leaf_clobbers;
+            std::string features;
             std::vector<unsigned> lines;
             std::vector<std::size_t> callback_indices;
             unsigned alignment = 1;
             bool intel = false;
             bool calls = false;
+            bool recoverable = false;
         };
 
         const compilation_context& context;

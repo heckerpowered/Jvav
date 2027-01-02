@@ -1,5 +1,6 @@
 #include "test_discovery.h"
 
+#include <code_analysis/binding/operations.h>
 #include <code_generation/source_error.h>
 #include <messages.h>
 #include <boost/json/object.hpp>
@@ -34,10 +35,11 @@ namespace mamba {
                     const auto& type = compilation.declarations.native_definition(annotation.type);
                     // User-defined annotations with the same short names have no testing semantics.
                     if (compilation.module(type.file_index) != "$std") continue;
-                    if (type.name == "std.testing.test") test = true;
-                    if (type.name == "std.testing.ignore")
+                    const auto marker = detail::model(compilation, type, "test_marker");
+                    if (marker == "test") test = true;
+                    if (marker == "ignore")
                         item["ignore"] = *std::get<constant_string>(annotation.arguments->elements.at(0));
-                    if (type.name == "std.testing.timeout") {
+                    if (marker == "timeout") {
                         const auto ms = std::get<std::int32_t>(annotation.arguments->elements.at(0));
                         if (ms <= 0) throw source_error(index, subject, language(msg::test_timeout));
                         item["timeout"] = ms;

@@ -1,0 +1,55 @@
+#pragma once
+#include <string_view>
+
+// Bindings needed before analysis, or shared with a replacement provider.
+// Ordinary optimizations use the declaration's own operation contract.
+namespace mamba::library_roles {
+    struct binding { const char* space; const char* name; };
+@library_roles@
+    inline constexpr binding shell_display{"@shell_display_space@", "@shell_display@"};
+    inline constexpr char default_hash[] = "@default_hash_member@";
+    inline constexpr char iteration_action[] = "@iteration_action_member@";
+    inline constexpr char iteration_action_path[] = "@iteration_action_path@";
+    inline constexpr char iteration_action_space[] = "@iteration_action_space@";
+
+    // Names used while building the editor index, before the receiver or
+    // the import itself can be resolved by the binder.
+    inline constexpr char system_prefix[] = "std.system.";
+    inline constexpr char adapter_prefix[] = "std.detail.os.";
+    inline constexpr binding compatibility_aliases[] = {
+        {"@namespace_io/file@", "file"},
+    };
+    inline constexpr char atomic_order[] = "@namespace_concurrency/atomic@.memory_order";
+    inline constexpr const char* atomic_orders[] = {"relaxed", "acquire", "release", "acquire_release", "sequentially_consistent"};
+
+    inline constexpr std::string_view instruction_namespaces[] = {
+        "@namespace_intrinsic/aarch64/aarch64@", "@namespace_intrinsic/x86_64/cpu_feature@",
+        "@namespace_intrinsic/jvm/instructions@", "@namespace_intrinsic/msil/instructions@"
+    };
+    inline constexpr char write_mode[] = "@namespace_intrinsic/architecture@.write_mode";
+    inline constexpr char operation[] = "@namespace_intrinsic/architecture@.operation";
+    inline constexpr char heap[] = "@namespace_memory/resource@.heap";
+    inline constexpr char heap_module[] = "@namespace_memory/resource@";
+    inline constexpr char allocate[] = "@heap_allocate@";
+    inline constexpr char deallocate[] = "@heap_deallocate@";
+    inline constexpr char try_allocate[] = "@namespace_memory/resource@.@heap_try_allocate@";
+    inline constexpr char pages[] = "@namespace_memory/pages_provider@";
+    inline constexpr char allocator[] = "@namespace_memory/allocator@";
+    inline constexpr char allocation_error[] = "@namespace_memory/allocator@.allocation_error";
+    // Allocation failure codes shared by the native runtime and replacement allocators.
+    inline constexpr std::string_view allocation_statuses[] = {"out_of_memory", "size_overflow"};
+    inline constexpr char operations[] = "@namespace_detail/optimization@";
+
+    // A transitive dependency on streams must not enable argument capture.
+    struct direct_import { std::string_view path, trigger; };
+    inline constexpr direct_import direct_imports[] = {
+        {"stdlib/system/environment.jvav", "@namespace_system/environment@"},
+        {"stdlib/system/environment.jvav", "@namespace_detail/os/system/environment_posix@"},
+        {"stdlib/system/environment.jvav", "@namespace_io/terminal@"},
+        {"stdlib/system/environment.jvav", "@namespace_detail/os/io/terminal_posix@"},
+    };
+
+    // The transition expander runs before name lookup.
+    inline constexpr char launch[] = "::@namespace_concurrency/thread@.thread";
+    inline constexpr char join[] = "join";
+}

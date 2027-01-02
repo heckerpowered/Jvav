@@ -1,3 +1,4 @@
+#include "exception_abi.h"
 #include <code_analysis/binding/exceptions.h>
 #include <code_generation/llvm/emitter.h>
 #include <messages.h>
@@ -144,13 +145,13 @@ namespace mamba::codegen {
             if (!fallback) {
                 fallback = llvm::BasicBlock::Create(context, "missing", &function);
                 builder fail(fallback);
-                fail.CreateStore(fail.getInt32(import_failure_code), function.getArg(signature.parameters.size()));
+                fail.CreateStore(make_status(fail, fail.getInt32(import_failure_code)), function.getArg(signature.parameters.size()));
                 if (function.getReturnType()->isVoidTy()) fail.CreateRetVoid();
                 else fail.CreateRet(llvm::Constant::getNullValue(function.getReturnType()));
             }
             ir.CreateCondBr(ir.CreateIsNull(address), fallback, found);
             ir.SetInsertPoint(found);
-            if (!signature.is_noexcept()) ir.CreateStore(ir.getInt32(0), function.getArg(signature.parameters.size()));
+            if (!signature.is_noexcept()) ir.CreateStore(empty_status(context), function.getArg(signature.parameters.size()));
             function_signature native;
             const auto& declaration = compilation.function_syntax(id);
             native.abi = declaration.external()->abi;

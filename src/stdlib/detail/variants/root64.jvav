@@ -1,0 +1,24 @@
+namespace std.detail.native
+
+#if target.aarch64
+import std.intrinsic.aarch64
+#else
+import std.intrinsic.x86_64
+#endif
+
+// Rounding to binary64 may cross an integer boundary. A candidate of
+// 2^32 cannot be squared in uint64, including when value is uint64.max_value.
+inline noexcept fun root64(value: uint64): uint64 {
+    val input = value as double
+    var result = 0.0
+#if target.aarch64
+    fsqrt(register_of(result), register_of(input))
+#else
+    sqrtsd(register_of(result), register_of(input))
+#endif
+    val estimate = result as uint64
+    val next = estimate + 1
+    val high = estimate > uint32.max_value || estimate * estimate > value
+    val low = next <= uint32.max_value && next * next <= value
+    return high ? estimate - 1 : low ? next : estimate
+}

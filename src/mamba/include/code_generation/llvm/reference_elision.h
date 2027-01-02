@@ -20,6 +20,8 @@ namespace mamba::codegen {
 
     inline constexpr char finalizable_field[] = "jvav.finalizable_field";
     inline constexpr char plain_field[] = "jvav.plain_field";
+    // The final argument initializes storage supplied by the caller.
+    inline constexpr char local_class_initializer[] = "jvav.local_initializer";
 
     // The ABI keeps the incoming handle alive. Only the second marker also
     // proves that the body never publishes it or inspects its header.

@@ -1,5 +1,6 @@
+#include <native_abi.h>
 #include <code_generation/llvm/reference_elision.h>
-#include "temporary_storage.h"
+#include "exception_abi.h"
 
 #include <limits>
 #include <utility>
@@ -93,7 +94,7 @@ namespace mamba::codegen {
     }
 
     namespace {
-        // Identity comparisons, field accesses and verified borrows do not
+        // Identity comparisons, field accesses and verified non-retaining uses do not
         // transfer the receiver's ownership.
         bool local_uses(llvm::Instruction& owner, llvm::Function* retain, llvm::Function* release) {
             bool copied = false;
@@ -121,7 +122,7 @@ namespace mamba::codegen {
             return call && !call->hasOperandBundles() && call->getCalledFunction() == helper && call->arg_size() == 1 && call->getArgOperand(0) == value;
         }
 
-        // Borrowing the payload does not transfer ownership. Reject handles
+        // Accessing the payload by reference does not transfer ownership. Reject handles
         // that escape, cross suspension points, or flow through another value.
         bool local_array_uses(llvm::CallInst& owner, llvm::Function* retain, llvm::Function* release, llvm::Function* payload, bool promote) {
             bool copied = false;
@@ -244,7 +245,7 @@ namespace mamba::codegen {
             auto* pin = llvm::dyn_cast_or_null<llvm::CallInst>(data->getPrevNode());
             if (!pin || pin->arg_size() != 2 || pin->getArgOperand(1) != array || pin->hasOperandBundles()) return;
             auto* borrow = pin->getCalledFunction();
-            if (!borrow || !borrow->hasLocalLinkage() || borrow->getName() != "std.detail.native.borrow_object") return;
+            if (!borrow || !borrow->hasLocalLinkage() || borrow->getName() != native_abi::borrow_object) return;
             auto* hold = pin->getPrevNode();
             const bool copied = counter(hold, retain, array);
             if ((copied ? hold->getPrevNode() : hold) != array) return;
@@ -305,7 +306,7 @@ namespace mamba::codegen {
             auto* creator = llvm::dyn_cast<llvm::CallInst>(size.getArgOperand(0));
             if (!creator || creator->arg_size() != 2 || creator->hasOperandBundles()) return;
             auto* target = creator->getCalledFunction();
-            if (!target || !target->hasLocalLinkage() || target->getName() != "std.detail.native.new_zeroed_array") return;
+            if (!target || !target->hasLocalLinkage() || target->getName() != native_abi::new_zeroed_array) return;
             auto* count = creator->getArgOperand(0);
             if (count->getType() != size.getType()) return;
             size.replaceAllUsesWith(count);
@@ -360,33 +361,37 @@ namespace mamba::codegen {
             return initialized;
         }
 
-        // Only the bundled, internal text accessors have this layout. Check
-        // their bodies for writes before allowing the borrow to cross them.
-        bool text_read(const llvm::CallInst& call) {
-            auto* target = call.getCalledFunction();
-            if (!target || !target->hasLocalLinkage() || call.hasOperandBundles() || call.arg_size() != 1) return false;
-            const auto name = target->getName();
-            return name == "std.detail.native.string_data" || name == "std.detail.native.string_bytes";
+        llvm::StringRef handle_policy(const llvm::CallInst& call) {
+            const auto* target = call.getCalledFunction();
+            if (!target || !target->hasLocalLinkage() || call.hasOperandBundles()) return {};
+            const auto policy = target->getFnAttribute("jvav.handle");
+            return policy.isValid() ? policy.getValueAsString() : llvm::StringRef{};
         }
 
-        // string_data maps null to null and every live owner to the byte
-        // immediately after its fixed header. Comparing the owners avoids
-        // two address calculations and the null selects on the fast path.
+        bool payload_access(const llvm::CallInst& call) {
+            if (call.arg_size() != 1 || !call.getArgOperand(0)->getType()->isPointerTy()) return false;
+            const auto policy = handle_policy(call);
+            if (policy == "payload_identity") return call.getType()->isPointerTy();
+            return policy == "payload_bytes" && call.getType()->isIntegerTy();
+        }
+
+        // The identity projection is injective, including for the null
+        // handle. Comparing owners avoids two projections on the fast path.
         void fold_string_identity(llvm::ICmpInst& comparison) {
             if (!comparison.isEquality()) return;
             auto* a = llvm::dyn_cast<llvm::CallInst>(comparison.getOperand(0));
             auto* b = llvm::dyn_cast<llvm::CallInst>(comparison.getOperand(1));
-            if (!a || !b || !text_read(*a) || !text_read(*b) || a->getCalledFunction() != b->getCalledFunction() ||
-                a->getCalledFunction()->getName() != "std.detail.native.string_data") return;
+            if (!a || !b || !payload_access(*a) || !payload_access(*b) || a->getCalledFunction() != b->getCalledFunction() ||
+                !a->getType()->isPointerTy()) return;
             comparison.setOperand(0, a->getArgOperand(0));
             comparison.setOperand(1, b->getArgOperand(0));
         }
 
         // An inlined iterator can return a record by value. Split only
         // direct local records whose text fields are actually read. The
-        // usual borrow proof still has to validate all uses and exits.
-        bool reads_local_record(const llvm::CallInst& call) {
-            if (!text_read(call)) return false;
+        // usual lifetime analysis still has to validate all uses and exits.
+        bool reads_local_record(const llvm::CallInst& call, llvm::Function* retain) {
+            if (!payload_access(call)) return false;
             auto* load = llvm::dyn_cast<llvm::LoadInst>(call.getArgOperand(0));
             if (!load || !load->isSimple()) return false;
             auto* slot = llvm::dyn_cast<llvm::AllocaInst>(llvm::getUnderlyingObject(load->getPointerOperand()));
@@ -394,13 +399,14 @@ namespace mamba::codegen {
             for (auto* user : slot->users()) {
                 auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
                 if (store && store->isSimple() && store->getPointerOperand() == slot &&
-                    llvm::isa<llvm::InsertValueInst>(store->getValueOperand())) return true;
+                    (llvm::isa<llvm::InsertValueInst>(store->getValueOperand()) ||
+                     (store->getValueOperand()->getType()->isPointerTy() && counter(store->getPrevNode(), retain, store->getValueOperand())))) return true;
             }
             return false;
         }
 
         // The two retained edges select a local owner. Its temporary copy
-        // can borrow only if both originals outlive every use, including
+        // can omit retaining only if both originals outlive every use, including
         // cleanup on an exceptional exit. Neither handle can escape its slot.
         void borrow_choice(llvm::PHINode& value, llvm::Function* retain, llvm::Function* release, llvm::Function* size, llvm::Function* payload) {
             if (value.getNumIncomingValues() != 2 || !value.getType()->isPointerTy()) return;
@@ -438,7 +444,7 @@ namespace mamba::codegen {
                     copies.insert(call);
                     continue;
                 }
-                if (counter(call, size, &value) || counter(call, payload, &value) || text_read(*call)) continue;
+                if (counter(call, size, &value) || counter(call, payload, &value) || payload_access(*call)) continue;
                 // An owned argument needs its own acquisition. Preserve that
                 // copy and its eventual cleanup by the callee or its result.
                 auto* callee = call->getCalledFunction();
@@ -513,7 +519,7 @@ namespace mamba::codegen {
                     return;
                 }
                 if (auto* call = llvm::dyn_cast<llvm::CallInst>(op)) {
-                    if (!text_read(*call) || call->getArgOperand(0) != value || !read_only_access(call->getCalledFunction(), budget)) return;
+                    if (!payload_access(*call) || call->getArgOperand(0) != value || !read_only_access(call->getCalledFunction(), budget)) return;
                     if (call->getType()->isPointerTy()) data = call;
                 } else if (auto* load = llvm::dyn_cast<llvm::LoadInst>(op)) {
                     if (!data || !load->isSimple()) return;
@@ -524,21 +530,23 @@ namespace mamba::codegen {
             }
         }
 
-        // Only the native hash of this same live string may touch its
-        // memoized word during a borrow. Its payload and owner count stay
-        // untouched. Other calls still require the usual read-only proof.
-        bool hashes_owner(const llvm::CallInst& call, const llvm::LoadInst& owner) {
-            auto* target = call.getCalledFunction();
-            if (!target || !target->hasLocalLinkage() || !target->hasFnAttribute("jvav.string_key_cache") || call.arg_size() != 3) return false;
+        // The operation may memoize a result in a private header word.
+        // It neither modifies nor retains its borrowed payload. Both parts
+        // of the range must originate from the exact owner being protected.
+        bool reads_cached_payload(const llvm::CallInst& call, const llvm::LoadInst& owner) {
+            if (handle_policy(call) != "cache_read" || call.arg_size() < 2) return false;
+            for (unsigned i = 2; i < call.arg_size(); ++i)
+                if (!call.getArgOperand(i)->getType()->isIntegerTy()) return false;
             auto* data = llvm::dyn_cast<llvm::CallInst>(call.getArgOperand(0));
             auto* size = llvm::dyn_cast<llvm::CallInst>(call.getArgOperand(1));
-            return data && text_read(*data) && data->getCalledFunction()->getName() == "std.detail.native.string_data" && data->getArgOperand(0) == &owner &&
-                   size && text_read(*size) && size->getCalledFunction()->getName() == "std.detail.native.string_bytes" && size->getArgOperand(0) == &owner;
+            return data && payload_access(*data) && data->getType()->isPointerTy() && data->getArgOperand(0) == &owner &&
+                   size && payload_access(*size) && size->getType()->isIntegerTy() && size->getArgOperand(0) == &owner;
         }
 
         struct reference_operations {
             llvm::Function* retain;
             llvm::Function* release;
+            bool native_counters = false;
 
             // Match the complete owning write. The displaced class has no
             // children or finalizer, so its release cannot re-enter the store.
@@ -566,7 +574,27 @@ namespace mamba::codegen {
                 temporary->eraseFromParent();
             }
 
-            // Permit a nested read-only loop inside a text borrow, never a
+            bool releases_empty_slot(llvm::Instruction* op) const {
+                auto* call = llvm::dyn_cast_or_null<llvm::CallInst>(op);
+                return call && call->getCalledFunction() == release && release->hasLocalLinkage() && call->arg_size() == 1 &&
+                    !call->hasOperandBundles() && always_null(call->getArgOperand(0));
+            }
+
+            // A field can acquire its own reference just before its container's
+            // guard goes away. Only allow a native counter here, since overflow
+            // may require an allocation and user allocators can reenter.
+            bool retains_element_before_drop(llvm::CallInst& call, llvm::LoadInst& owner, llvm::CallInst* end) const {
+                if (!native_counters || call.getCalledFunction() != retain || !retain->hasLocalLinkage() ||
+                    call.hasOperandBundles() || call.arg_size() != 1) return false;
+                auto* element = llvm::dyn_cast<llvm::LoadInst>(call.getArgOperand(0));
+                if (!element || element == &owner || !element->isSimple() || element->getNextNode() != &call ||
+                    !element->getMetadata(class_handle_load)) return false;
+                auto* next = call.getNextNode();
+                if (releases_empty_slot(next)) next = next->getNextNode();
+                return next == end;
+            }
+
+            // Permit a nested read-only loop while a text view is active, never a
             // second acquisition or an exit without the matching release.
             bool protected_until(llvm::Instruction* start, llvm::LoadInst& owner, llvm::CallInst* end, llvm::DenseMap<llvm::BasicBlock*, bool>& visited, unsigned& budget, bool text) const {
                 auto* block = start->getParent();
@@ -593,10 +621,11 @@ namespace mamba::codegen {
                         // Successful optional extraction can leave a cleanup
                         // for an empty slot. Releasing null cannot invalidate
                         // the class handle kept alive by the outer slot.
-                        if (target == release && release->hasLocalLinkage() && call->arg_size() == 1 && !call->hasOperandBundles() && always_null(call->getArgOperand(0))) continue;
+                        if (releases_empty_slot(call)) continue;
+                        if (!text && retains_element_before_drop(*call, owner, end)) continue;
                         if (text) {
                             if (call->hasOperandBundles()) return false;
-                            if (hashes_owner(*call, owner)) continue;
+                            if (reads_cached_payload(*call, owner)) continue;
                             if (!local_effect(*call) && !reads_only(target, budget, nullptr, 8, local_writes::scratch)) return false;
                             continue;
                         }
@@ -623,7 +652,7 @@ namespace mamba::codegen {
                     auto* call = llvm::dyn_cast<llvm::CallInst>(user);
                     if (text) {
                         if (!call) return;
-                        if (call == acquire || text_read(*call)) continue;
+                        if (call == acquire || payload_access(*call)) continue;
                     } else if (!call || call == acquire || borrows_locally(*call, owner)) continue;
                     if (end || !counter(call, release, &owner)) return;
                     end = call;
@@ -707,8 +736,9 @@ namespace mamba::codegen {
         // A record returned into the caller's slot can take ownership of
         // the constructor arguments. Follow just a straight initialization
         // path, including cold cleanup edges with a constant condition.
+        // Limit this early pass to definitions with a use in this module.
         void transfer_result_fields(llvm::Function& fn, llvm::Function* retain, llvm::Function* release) {
-            if (fn.arg_empty() || fn.hasFnAttribute("jvav.exception_out")) return;
+            if (fn.use_empty() || fn.arg_empty() || fn.hasFnAttribute("jvav.exception_out")) return;
             const auto* destination = fn.getArg(fn.arg_size() - 1);
             llvm::SmallPtrSet<llvm::Argument*, 4> pending;
             llvm::SmallVector<llvm::CallInst*, 8> counts;
@@ -740,6 +770,10 @@ namespace mamba::codegen {
                     counts.push_back(call);
                 } else if (auto* write = llvm::dyn_cast<llvm::StoreInst>(op)) {
                     if (!write->isSimple() || llvm::getUnderlyingObject(write->getPointerOperand()) != destination) return;
+                } else if (auto* read = llvm::dyn_cast<llvm::LoadInst>(op)) {
+                    // Lowering can leave a discarded read of the result slot
+                    // after zero-initialization or after the last field store.
+                    if (!read->isSimple() || !read->use_empty() || llvm::getUnderlyingObject(read->getPointerOperand()) != destination) return;
                 } else if (op->isTerminator() || op->mayHaveSideEffects() || op->mayReadFromMemory()) return;
                 op = op->getNextNode();
             }
@@ -818,6 +852,14 @@ namespace mamba::codegen {
                 return false;
             }
 
+            // Resetting a distinct local exception slot cannot observe or
+            // overwrite any of the references delayed to the accepting edge.
+            bool clears_local_status(const llvm::StoreInst& store) const {
+                const auto* slot = llvm::dyn_cast<llvm::AllocaInst>(store.getPointerOperand());
+                return slot && slot != storage && slot->isStaticAlloca() && store.isSimple() && slot->getAllocatedType() == status_type(store.getContext()) &&
+                    store.getValueOperand() == empty_status(store.getContext());
+            }
+
             // All paths must converge on a single decision. Allow joins of
             // already proven paths, but reject loops, calls and writes.
             bool guard(llvm::Instruction* op) {
@@ -827,6 +869,8 @@ namespace mamba::codegen {
                     if (++steps > max_steps) return false;
                     if (auto* load = llvm::dyn_cast<llvm::LoadInst>(op)) {
                         if (!simple_read(*load)) return false;
+                    } else if (auto* store = llvm::dyn_cast<llvm::StoreInst>(op)) {
+                        if (!clears_local_status(*store)) return false;
                     } else if (llvm::isa<llvm::CallBase>(op) || op->mayReadOrWriteMemory() || op->mayHaveSideEffects()) return false;
                 }
                 if (++steps > max_steps || (!unconditional_branch(op) && !conditional_branch(op))) return false;
@@ -969,6 +1013,36 @@ namespace mamba::codegen {
             }
         }
 
+        // A promoted object's first stores are hidden inside the private
+        // initializer. Expose them before scalar replacement so that reads
+        // in a loop can use the incoming fields directly.
+        bool expand_local_initializers(llvm::Function& function) {
+            llvm::SmallVector<llvm::WeakTrackingVH, 4> pending;
+            unsigned budget = 96;
+            for (auto& op : llvm::instructions(function)) {
+                auto* call = llvm::dyn_cast<llvm::CallInst>(&op);
+                auto* target = call ? call->getCalledFunction() : nullptr;
+                if (!target || !target->hasLocalLinkage() || !target->hasFnAttribute(local_class_initializer)) continue;
+                if (target == &function || !inlineable_accessor(target) || target->getSubprogram() || target->hasOptSize() ||
+                    target->hasFnAttribute("jvav.constant_time") || target->hasFnAttribute(llvm::Attribute::Naked) ||
+                    call->isNoInline() || call->isMustTailCall() || call->arg_empty()) continue;
+                const auto count = target->getInstructionCount();
+                if (count > 32 || count > budget) continue;
+                auto* slot = llvm::dyn_cast<llvm::AllocaInst>(call->getArgOperand(call->arg_size() - 1));
+                if (!slot || !slot->isStaticAlloca()) continue;
+                pending.push_back(call);
+                budget -= count;
+            }
+            bool changed = false;
+            for (auto& site : pending) {
+                auto* call = llvm::dyn_cast_or_null<llvm::CallInst>(site);
+                if (!call) continue;
+                llvm::InlineFunctionInfo info;
+                if (llvm::InlineFunction(*call, info).isSuccess()) changed = true;
+            }
+            return changed;
+        }
+
         // Expose small checked accessors while the ARC operations are still
         // recognizable. Limit expansion to indexed loops over class arguments.
         bool expand_accessors(llvm::Function& function, llvm::LoopInfo& loops) {
@@ -1024,7 +1098,7 @@ namespace mamba::codegen {
                     auto* nested = llvm::dyn_cast<llvm::CallInst>(inner);
                     if (!nested || !inlineable_record_call(*nested, function, retain, release)) continue;
                     // Keep reads of immutable text visible to borrow_choice.
-                    if (field_access && text_read(*nested)) continue;
+                    if (field_access && payload_access(*nested)) continue;
                     auto* callee = nested->getCalledFunction();
                     if (callee->hasFnAttribute("jvav.indirect_result") || callee->getInstructionCount() <= 24) pending.push_back(nested);
                 }
@@ -1194,7 +1268,7 @@ namespace mamba::codegen {
             auto insert = preheader->getTerminator()->getIterator();
             for (auto* load : reads) {
                 auto* field = llvm::cast<llvm::GetElementPtrInst>(load->getPointerOperand());
-                // A non-null class parameter with a local borrow stays live
+                // A non-null class parameter accessed through a local reference stays live
                 // for the whole call. Only move field loads, never a trap or
                 // the indirect read from a potentially empty buffer.
                 auto* arg = llvm::cast<llvm::Argument>(field->getPointerOperand());
@@ -1206,27 +1280,13 @@ namespace mamba::codegen {
         }
     }
 
-    void hoist_borrowed_reads(llvm::Function& function, llvm::FunctionAnalysisManager& analyses) {
-        auto* module = function.getParent();
-        reference_operations arc{module->getFunction("std.detail.native.retain"), module->getFunction("std.detail.native.release")};
-        if (!arc.retain || !arc.release) return;
-        if (expand_accessors(function, analyses.getResult<llvm::LoopAnalysis>(function))) {
-            analyses.invalidate(function, llvm::PreservedAnalyses::none());
-            llvm::FunctionPassManager promote;
-            promote.addPass(llvm::PromotePass());
-            promote.run(function, analyses);
-        }
-        for (auto* loop : analyses.getResult<llvm::LoopAnalysis>(function).getLoopsInPreorder())
-            if (loop->isInnermost()) hoist_receiver_fields(*loop, arc, true);
-    }
-
     void elide_local_references(llvm::Module& module, llvm::FunctionAnalysisManager& analyses, bool optimize_loops) {
-        auto* retain = module.getFunction("std.detail.native.retain");
-        auto* release = module.getFunction("std.detail.native.release");
+        auto* retain = module.getFunction(native_abi::retain);
+        auto* release = module.getFunction(native_abi::release);
         if (!retain || !release) return;
-        auto* payload = module.getFunction("std.detail.native.payload");
-        auto* size = module.getFunction("std.detail.native.array_size");
-        auto* array = module.getFunction("std.detail.native.new_zeroed_array");
+        auto* payload = module.getFunction(native_abi::payload);
+        auto* size = module.getFunction(native_abi::array_size);
+        auto* array = module.getFunction(native_abi::new_zeroed_array);
         const bool local_bytes = array && array->hasFnAttribute("jvav.elidable_storage");
         if (local_bytes) array->removeFnAttr("jvav.elidable_storage");
         unsigned read_budget = 96;
@@ -1234,6 +1294,13 @@ namespace mamba::codegen {
             read_only_access(size, read_budget) && read_only_access(payload, read_budget);
         llvm::FunctionPassManager promote;
         promote.addPass(llvm::PromotePass());
+        // Remove constant failure paths after inlining. Otherwise dead incoming
+        // values can hide the size and ownership of a local array at a join.
+        llvm::FunctionPassManager initializers;
+        initializers.addPass(llvm::SROAPass(llvm::SROAOptions::PreserveCFG));
+        initializers.addPass(llvm::SimplifyCFGPass());
+        initializers.addPass(llvm::InstCombinePass());
+        initializers.addPass(llvm::SimplifyCFGPass());
         llvm::FunctionPassManager scalarize;
         scalarize.addPass(llvm::SROAPass(llvm::SROAOptions::PreserveCFG));
         scalarize.addPass(llvm::SimplifyCFGPass());
@@ -1243,6 +1310,10 @@ namespace mamba::codegen {
                 function.hasFnAttribute("jvav.crypto_primitive")) continue;
             const bool expand = optimize_loops && !function.hasFnAttribute("jvav.constant_time") && !function.getSubprogram();
             if (expand) {
+                if (!function.hasOptSize() && expand_local_initializers(function)) {
+                    analyses.invalidate(function, llvm::PreservedAnalyses::none());
+                    initializers.run(function, analyses);
+                }
                 // Promote the local holding a selection before inspecting
                 // its constructor uses. Most functions have no such join.
                 const bool choices = view_reads && llvm::any_of(llvm::instructions(function), [retain](auto& op) {
@@ -1265,9 +1336,9 @@ namespace mamba::codegen {
                     if (choices && (expose_record_choice(*call, analyses, retain, release, size, payload, attempts) || !attempts)) break;
                 }
             }
-            if (expand && llvm::any_of(llvm::instructions(function), [](auto& op) {
+            if (expand && llvm::any_of(llvm::instructions(function), [retain](auto& op) {
                     auto* call = llvm::dyn_cast<llvm::CallInst>(&op);
-                    return call && (reads_local_record(*call) || (call->getCalledFunction() && call->getCalledFunction()->hasFnAttribute("jvav.string_key_cache")));
+                    return call && (reads_local_record(*call, retain) || handle_policy(*call) == "cache_read");
                 })) scalarize.run(function, analyses);
             llvm::SmallVector<llvm::CallInst*> owners;
             llvm::SmallVector<llvm::CallInst*, 4> arrays;
@@ -1286,7 +1357,7 @@ namespace mamba::codegen {
                 auto* callee = call ? call->getCalledFunction() : nullptr;
                 if (callee && callee->hasFnAttribute("jvav.returns_owned_class")) owners.push_back(call);
                 if (view_reads && array && callee == array && array->hasLocalLinkage() && call->arg_size() == 2 && !call->hasOperandBundles()) arrays.push_back(call);
-                if (call && text_read(*call)) has_text = true;
+                if (call && payload_access(*call)) has_text = true;
                 if (view_reads && callee == size) views.push_back(call);
                 if (callee == retain && call->arg_size() == 1) {
                     if (counter(call->getPrevNode(), retain, call->getArgOperand(0))) repeated_retain = true;
@@ -1320,12 +1391,12 @@ namespace mamba::codegen {
                     budget -= width;
                 }
             }
-            reference_operations arc{ retain, release };
+            reference_operations arc{ retain, release, local_bytes && expand };
             if (has_text) {
                 llvm::SmallSetVector<llvm::LoadInst*, 16> reads;
                 for (auto& op : llvm::instructions(function)) {
                     auto* call = llvm::dyn_cast<llvm::CallInst>(&op);
-                    if (!call || !text_read(*call)) continue;
+                    if (!call || !payload_access(*call)) continue;
                     fold_text_guard(*call, retain, release);
                     auto* load = llvm::dyn_cast<llvm::LoadInst>(call->getArgOperand(0));
                     if (load && load->isSimple()) reads.insert(load);
@@ -1361,7 +1432,7 @@ namespace mamba::codegen {
                 }
             }
             if (optimize_loops && has_slots) delay_record_copies(function, retain, release);
-            // Let the borrow proof see the original accessor uses first.
+            // Let the lifetime analysis see the original accessor uses first.
             if (has_text && optimize_loops) {
                 for (auto& op : llvm::instructions(function))
                     if (auto* comparison = llvm::dyn_cast<llvm::ICmpInst>(&op)) fold_string_identity(*comparison);

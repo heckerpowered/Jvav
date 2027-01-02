@@ -21,29 +21,6 @@ namespace mamba::codegen {
     namespace fs = std::filesystem;
 
     namespace {
-        // Describe only known system exports. An unknown import must still
-        // fail at link time instead of becoming an unchecked runtime lookup.
-        constexpr const char* libc_functions[] = {
-            "abort", "exit", "_exit", "atexit", "malloc", "free", "calloc", "realloc", "aligned_alloc",
-            "posix_memalign", "memcpy", "memset", "memmove", "memcmp", "memchr", "bzero", "bcmp",
-            "strlen", "strnlen", "strcmp", "strncmp", "strchr", "strstr", "strcpy", "strncpy", "strdup",
-            "puts", "putchar", "getchar", "printf", "fprintf", "sprintf", "snprintf", "vprintf", "vsnprintf",
-            "fopen", "fclose", "fread", "fwrite", "fflush", "fputs", "perror", "strerror", "qsort", "bsearch",
-            "abs", "labs", "llabs", "atoi", "strtol", "strtoul", "strtoll", "strtoull", "strtod", "getenv",
-            "getpid", "getppid", "getentropy", "getrlimit", "setrlimit", "clock_gettime", "time", "sleep",
-            "posix_spawn", "posix_spawn_file_actions_init", "posix_spawn_file_actions_destroy",
-            "posix_spawn_file_actions_adddup2", "posix_spawn_file_actions_addchdir_np", "waitpid", "kill", "sigaction",
-            "read", "write", "open", "close", "mmap", "munmap", "mprotect", "poll", "socket", "connect",
-            "send", "recv", "bind", "listen", "accept", "shutdown", "getsockname", "getaddrinfo", "freeaddrinfo"
-        };
-        constexpr const char* math_functions[] = {
-            "floor", "ceil", "trunc", "round", "fmod", "remainder", "sqrt", "cbrt", "hypot", "exp", "exp2",
-            "expm1", "log", "log2", "log10", "log1p", "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
-            "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "copysign", "nextafter", "fma", "pow", "fabs",
-            "fmin", "fmax", "ldexp", "frexp", "modf", "nearbyint", "rint"
-        };
-        constexpr const char* loader_functions[] = {"dlopen", "dlsym", "dlclose", "dlerror"};
-
         struct system_exports {
             std::string_view platform;
             std::string_view library;
@@ -55,31 +32,12 @@ namespace mamba::codegen {
 #include "system_imports.inc"
         };
 
-        auto system_symbols(std::string_view platform, std::string_view library) {
-            std::set<std::string> names;
-            for (const auto& entry : exports) {
-                if (entry.platform == platform && entry.library == library)
-                    names.insert(entry.symbols.begin(), entry.symbols.end());
-            }
-            // Other Darwin images export only their own indexed symbols.
-            if ((platform == "darwin" || platform == "ios") && library != "libSystem.dylib") return names;
-            // Keep the original desktop ABI available to handwritten extern declarations.
-            if (platform == "darwin" || library == "libc.so.6")
-                names.insert(std::begin(libc_functions), std::end(libc_functions));
-            if (platform == "darwin") names.insert({"_NSGetEnviron", "CCRandomGenerateBytes"});
-            if (library == "libSystem.dylib") names.insert("sysctlbyname");
-            if (library == "libc.so.6" || library == "libc.so") names.insert("getauxval");
-            if (platform == "darwin" || library == "libdl.so.2")
-                names.insert(std::begin(loader_functions), std::end(loader_functions));
-            if (platform == "darwin" || library == "libm.so.6") {
-                for (auto name : math_functions) {
-                    names.insert(name);
-                    names.insert(std::string(name) + "f");
-                }
-            }
-            if (library == "libc.so.6") names.insert({"__libc_start_main", "__errno_location", "__stack_chk_fail"});
-            if (library == "libc.so") names.insert({"__errno", "__stack_chk_fail"});
-            return names;
+        // Only indexed symbols may enter the stub. Unknown imports still
+        // fail at link time, including those from other Darwin images.
+        std::span<const char* const> system_symbols(std::string_view platform, std::string_view library) {
+            for (const auto& entry : exports)
+                if (entry.platform == platform && entry.library == library) return {entry.symbols.begin(), entry.symbols.size()};
+            return {};
         }
 
         void write_darwin_stub(const fs::path& path, const std::string& arch, bool ios, std::string_view library, std::string_view install_name) {
@@ -95,15 +53,9 @@ namespace mamba::codegen {
                  << "  - targets: [ " << target << " ]\n"
                  << "    symbols: [ ";
             bool first = true;
-            if (library == "libSystem.dylib") {
-                file << "dyld_stub_binder, ___error, ___stack_chk_fail, ___stack_chk_guard, ___chkstk_darwin";
-                // The dispatch primitives used by std.concurrency.sync are outside the POSIX headers.
-                if (!ios) file << ", _dispatch_semaphore_create, _dispatch_semaphore_wait, _dispatch_semaphore_signal, _dispatch_time, _dispatch_release";
-                first = false;
-            }
             for (const auto& name : system_symbols(ios ? "ios" : "darwin", library)) {
                 if (!first) file << ", ";
-                file << '_' << name;
+                file << name;
                 first = false;
             }
             file << " ]\n...\n";

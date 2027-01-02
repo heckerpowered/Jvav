@@ -1,0 +1,43 @@
+import std.memory
+
+private forceinline fun square_words<val W: int>(data: span<uint64>) {
+    val words = data.subspan(0, W)
+    var x: ubitint(W * 64) = 0
+    for constexpr (i in 0..<W) x |= (words[i] as ubitint(W * 64)) << (64 * i)
+    val y = x * x
+    for constexpr (i in 0..<W) words[i] = (y >> (64 * i)) as uint64
+}
+
+fun square_by_width(data: span<uint64>, width: view uint64) {
+    if (width == 16) square_words<16>(data)
+    else if (width == 20) square_words<20>(data)
+    else if (width == 24) square_words<24>(data)
+    else data[0] += 1
+}
+
+fun square_three(data: span<uint64>, width: view uint64) {
+    for (var i = 0; i < 3; i += 1) square_by_width(data, width)
+}
+
+fun check_square_runs(): int {
+    var buffer: uint64[24] = {}
+    val data = span<uint64>(buffer)
+    data[0] = 2
+    val width: uint64 = 16
+    square_three(data, width)
+    if (data[0] != 256) return 1
+    // A write through data can change the selector in either direction.
+    data[0] = 16
+    square_three(data, data[0])
+    if (data[0] != 258) return 2
+    data[0] = 15
+    square_three(data, data[0])
+    if (data[0] != 257) return 3
+    data[0] = 2
+    data[16] = 1
+    val wider: uint64 = 20
+    square_by_width(data, width)
+    square_by_width(data, wider)
+    if (data[0] != 16 || data[16] != 8) return 4
+    return 0
+}

@@ -6,6 +6,7 @@
 #include <llvm/Analysis/ScalarEvolution.h>
 #include <llvm/Analysis/ScalarEvolutionExpressions.h>
 #include <llvm/IR/Dominators.h>
+#include <llvm/Transforms/Scalar/GVN.h>
 #include <llvm/Transforms/Scalar/LICM.h>
 #include <llvm/Transforms/Scalar/LoopPassManager.h>
 #include <llvm/Transforms/Scalar/LoopRotation.h>
@@ -31,6 +32,41 @@ namespace mamba::codegen {
         using conditional_branch = llvm::BranchInst;
         using direct_branch = llvm::BranchInst;
 #endif
+
+        // A check whose backedge always succeeds can only trap on entry.
+        // Keep it after all preheader effects, before the first iteration.
+        bool hoist_entry_trap(llvm::Loop& loop, llvm::LoopInfo& loops) {
+            auto* header = loop.getHeader();
+            auto* entry = loop.getLoopPreheader();
+            auto* latch = loop.getLoopLatch();
+            auto* branch = llvm::dyn_cast<conditional_branch>(header->getTerminator());
+            if (!entry || !latch || !branch || branch->getNumSuccessors() != 2 || !llvm::isa<direct_branch>(entry->getTerminator())) return false;
+            auto* flag = llvm::dyn_cast<llvm::PHINode>(branch->getCondition());
+            if (!flag || flag->getParent() != header || flag->getNumIncomingValues() != 2 || !flag->hasOneUse()) return false;
+            auto* next = llvm::dyn_cast<llvm::ConstantInt>(flag->getIncomingValueForBlock(latch));
+            if (!next) return false;
+            const unsigned success = next->isZero() ? 1 : 0;
+            auto* body = branch->getSuccessor(success);
+            auto* failure = branch->getSuccessor(1 - success);
+            if (!loop.contains(body) || body->getSinglePredecessor() != header || failure->size() != 2) return false;
+            auto* trap = llvm::dyn_cast<llvm::IntrinsicInst>(&failure->front());
+            if (!trap || trap->getIntrinsicID() != llvm::Intrinsic::trap || trap->hasOperandBundles() || !llvm::isa<llvm::UnreachableInst>(failure->back())) return false;
+            for (auto& op : *header) {
+                if (&op == branch || llvm::isa<llvm::PHINode, llvm::NoAliasScopeDeclInst>(op)) continue;
+                if (op.mayReadOrWriteMemory() || !llvm::isSafeToSpeculativelyExecute(&op)) return false;
+            }
+
+            auto* initial = flag->getIncomingValueForBlock(entry);
+            auto* before = llvm::SplitBlock(entry, entry->getTerminator(), static_cast<llvm::DomTreeUpdater*>(nullptr), &loops);
+            branch->setCondition(initial);
+            branch->setSuccessor(success, before);
+            branch->moveBefore(*entry, entry->getTerminator()->getIterator());
+            entry->getTerminator()->eraseFromParent();
+            llvm::IRBuilder<>(header).CreateBr(body);
+            flag->eraseFromParent();
+            llvm::MergeBlockIntoPredecessor(body, nullptr, &loops);
+            return true;
+        }
 
         // If the header chooses the idle path, nothing except the counter
         // changes on the back edge. The condition is then the same for every
@@ -367,63 +403,6 @@ namespace mamba::codegen {
             if (const auto* value = llvm::dyn_cast<llvm::ConstantInt>(amount)) return value->getZExtValue();
             if (const auto* bit = llvm::dyn_cast<llvm::ZExtInst>(amount); bit && bit->getSrcTy()->isIntegerTy(1)) return 1;
             return std::nullopt;
-        }
-
-        // A scoped cursor keeps the vector storage pinned until destruction.
-        // Writes through its element pointer cannot modify the cursor object.
-        // Prove that every write is either the cursor increment or an access
-        // to the corresponding slot. Do not speculate past a callback or exit.
-        bool forward_cursor_position(llvm::Loop& loop) {
-            auto* before = loop.getLoopPreheader();
-            if (!before || loop.getNumBlocks() != 1) return false;
-            auto& block = *loop.getHeader();
-            const auto& layout = block.getModule()->getDataLayout();
-            auto* word = layout.getIntPtrType(block.getContext());
-            for (auto& phi : block.phis()) {
-                if (phi.getType() != word) continue;
-                auto* reload = llvm::dyn_cast_or_null<llvm::LoadInst>(phi.getIncomingValueForBlock(&block));
-                if (!reload || reload->getParent() != &block || !reload->isSimple()) continue;
-                auto* position = reload->getPointerOperand();
-                std::int64_t offset;
-                auto* cursor = llvm::dyn_cast<llvm::CallInst>(llvm::GetPointerBaseWithConstantOffset(position, offset, layout));
-                if (!cursor || !cursor->getCalledFunction() || !cursor->getCalledFunction()->hasFnAttribute("jvav.vector.cursor") ||
-                    !loop.isLoopInvariant(cursor) || !loop.isLoopInvariant(position) || offset <= 0) continue;
-
-                llvm::SmallVector<llvm::LoadInst*, 4> fields;
-                llvm::StoreInst* update = nullptr;
-                for (auto& op : block) {
-                    if (auto* field = llvm::dyn_cast<llvm::LoadInst>(&op)) {
-                        if (!field->isSimple()) return false;
-                        std::int64_t start;
-                        if (llvm::GetPointerBaseWithConstantOffset(field->getPointerOperand(), start, layout) != cursor) continue;
-                        if (field == reload) continue;
-                        if (!loop.isLoopInvariant(field->getPointerOperand()) || start <= 0 || start >= offset ||
-                            layout.getTypeStoreSize(field->getType()) > static_cast<std::uint64_t>(offset - start)) return false;
-                        fields.push_back(field);
-                        continue;
-                    }
-                    if (llvm::isa<llvm::CallBase>(op) && !llvm::isa<llvm::IntrinsicInst>(op)) return false;
-                    if (!op.mayWriteToMemory()) continue;
-                    auto* store = llvm::dyn_cast<llvm::StoreInst>(&op);
-                    if (!store || !store->isSimple()) return false;
-                    if (store->getPointerOperand() == position) {
-                        if (update || !store->comesBefore(reload) || cursor_step(phi, store->getValueOperand()) != 1) return false;
-                        update = store;
-                        continue;
-                    }
-                    auto* element = llvm::dyn_cast<llvm::GetElementPtrInst>(store->getPointerOperand());
-                    if (!element || element->getNumIndices() != 1 || element->getOperand(1) != &phi ||
-                        layout.getTypeAllocSize(element->getSourceElementType()) != layout.getTypeStoreSize(store->getValueOperand()->getType())) return false;
-                    auto* data = llvm::dyn_cast<llvm::LoadInst>(element->getPointerOperand());
-                    if (!data || !llvm::is_contained(fields, data)) return false;
-                }
-                if (!update) continue;
-                for (auto* field : fields) field->moveBefore(*before, before->getTerminator()->getIterator());
-                reload->replaceAllUsesWith(update->getValueOperand());
-                reload->eraseFromParent();
-                return true;
-            }
-            return false;
         }
 
         std::optional<std::uint64_t> maximum_step(llvm::PHINode& cursor, llvm::Value* update) {
@@ -806,10 +785,19 @@ namespace mamba::codegen {
             // Finish all ScalarEvolution queries before replacing any loop values.
             for (const auto& plan : sums) narrow_scaled_sum(plan);
             if (!sums.empty()) return llvm::PreservedAnalyses::none();
-            bool changed = false;
-            for (auto* loop : analyses.getResult<llvm::LoopAnalysis>(fn).getLoopsInPreorder())
-                changed |= forward_cursor_position(*loop);
-            return changed ? llvm::PreservedAnalyses::none() : llvm::PreservedAnalyses::all();
+            auto& loops = analyses.getResult<llvm::LoopAnalysis>(fn);
+            if (!fn.hasOptSize() && !fn.hasFnAttribute("jvav.constant_time")) {
+                bool hoisted = false;
+                for (auto* loop : loops.getLoopsInPreorder()) hoisted |= hoist_entry_trap(*loop, loops);
+                if (hoisted) {
+                    // The first unconditional loads can now take their values
+                    // directly from the previous iteration's stores.
+                    analyses.invalidate(fn, llvm::PreservedAnalyses::none());
+                    llvm::GVNPass().run(fn, analyses);
+                    return llvm::PreservedAnalyses::none();
+                }
+            }
+            return llvm::PreservedAnalyses::all();
         }
         llvm::SmallPtrSet<llvm::BasicBlock*, 4> changed;
         for (auto* check : checks) {

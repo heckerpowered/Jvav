@@ -1,12 +1,17 @@
 namespace std.testing
 
+import std.detail.optimization
+
 /** Marks a parameterless top-level function for discovery by lakers test. */
+[test_marker("test")]
 annotation struct test()
 
 /** Skips a test without starting its process. The reason appears in the report. */
+[test_marker("ignore")]
 annotation struct ignore(val reason: string = "")
 
 /** Limits the test process to a positive number of milliseconds, including startup. */
+[test_marker("timeout")]
 annotation struct timeout(val milliseconds: int)
 
 enum assertion_error {

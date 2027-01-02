@@ -1,0 +1,15 @@
+namespace cpp
+
+import std.memory
+import std.text.utf8
+
+enum cpp_error { out_of_range, allocation_failed, length_error, other }
+
+@local@fun _cpp_check(status: int) {
+    if (status == 0) return
+    if (status == 1) throw cpp_error.out_of_range
+    if (status == 2) throw cpp_error.allocation_failed
+    if (status == 3) throw cpp_error.length_error
+    throw cpp_error.other
+}
+
