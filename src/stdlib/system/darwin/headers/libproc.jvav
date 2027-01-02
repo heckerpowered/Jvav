@@ -1,4 +1,4 @@
-// jvav:target darwin
+#if target.darwin
 namespace std.system.darwin.libproc
 
 import std.system.posix.types
@@ -13,3 +13,4 @@ extern "C" import "libSystem.dylib" {
 
 // Convert task CPU counters from Mach ticks using the host timebase.
 extern "C" import "libSystem.dylib!mach_timebase_info" fun process_timebase(info: mach_timebase_info*): int
+#endif

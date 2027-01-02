@@ -1,4 +1,4 @@
-// jvav:target linux
+#if target.linux
 namespace std.system.posix.semaphore
 
 extern "C" import "libc.so.6" {
@@ -7,3 +7,4 @@ extern "C" import "libc.so.6" {
     fun sem_wait(storage: void*): int
     fun sem_post(storage: void*): int
 }
+#endif

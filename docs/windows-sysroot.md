@@ -90,7 +90,7 @@ mamba --target aarch64_windows --subsystem windows hello.jvav -o hello-arm64.exe
 
 For a [Lakers project](kdj.md), use `lakers build --target x86_64_windows --subsystem windows` or select `aarch64_windows`. In VS Code, set `jvav.server.target` to the same target to get Windows completions and hover documentation. Run the executable on the chosen Windows architecture.
 
-`cu"Jvav"` is a static, zero-terminated UTF-16 literal. `RtlInitUnicodeString` borrows that storage. Passing `name.Buffer` to the dialog is valid because this particular buffer has a terminator. An arbitrary [UNICODE_STRING](https://learn.microsoft.com/en-us/windows/win32/api/ntdef/ns-ntdef-_unicode_string) need not have one. For a simple caption, pass the literal directly and omit the NT call.
+`cu"Jvav"` is a static, zero-terminated UTF-16 literal. `RtlInitUnicodeString` refers to that storage. Passing `name.Buffer` to the dialog is valid because this particular buffer has a terminator. An arbitrary [UNICODE_STRING](https://learn.microsoft.com/en-us/windows/win32/api/ntdef/ns-ntdef-_unicode_string) need not have one. For a simple caption, pass the literal directly and omit the NT call.
 
 ## Import by header
 
@@ -125,7 +125,7 @@ The original DLL namespaces remain available. If both styles expose the same nam
 The bindings follow [fast_io's direct Win32 declarations](https://github.com/cppfastio/fast_io/blob/4775a7dc41be07046e773eb042389096ce6664d2/include/fast_io_hosted/platforms/win32/apis.h). They use the system ABI and explicit widths. The caller is responsible for storage, handle ownership and errors.
 
 - [Windows types](https://learn.microsoft.com/en-us/windows/win32/winprog/windows-data-types) keep `BOOL`, `DWORD` and `LONG` at 32 bits. Test a `BOOL` against zero. Handles use `uintptr`. `LARGE_INTEGER` exposes the signed 64-bit value directly.
-- [CreateFileW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew) fails with `INVALID_HANDLE_VALUE`. Close each successful file handle once with `CloseHandle`. A standard handle from `GetStdHandle` is borrowed. A mapped view has its own lifetime and requires `UnmapViewOfFile`.
+- [CreateFileW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew) fails with `INVALID_HANDLE_VALUE`. Close each successful file handle once with `CloseHandle`. A standard handle from `GetStdHandle` remains owned by the system. A mapped view has its own lifetime and requires `UnmapViewOfFile`.
 - Read `GetLastError()` immediately when the failed API documents a last error. For an NT result, test the signed `NTSTATUS` and use [RtlNtStatusToDosError](https://learn.microsoft.com/en-us/windows/win32/api/winternl/nf-winternl-rtlntstatustodoserror) when a Win32 code is needed.
 - Keep pointers valid through the last use, including asynchronous completion. `UNICODE_STRING.Length` excludes the terminator and counts **bytes**. `GetEnvironmentVariableW` takes capacity in UTF-16 **code units**.
 

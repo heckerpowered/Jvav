@@ -1,4 +1,4 @@
-// jvav:target linux
+#if target.linux
 namespace std.system.posix.sys.socket
 
 import std.system.posix.types
@@ -19,3 +19,4 @@ struct msghdr {
 }
 
 struct cmsghdr(var cmsg_len: control_length, var cmsg_level: int, var cmsg_type: int)
+#endif

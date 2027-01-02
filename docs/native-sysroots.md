@@ -101,7 +101,7 @@ Both targets support standard streams and page allocation via libc. Use the POSI
 
 ## UEFI applications
 
-The [firmware entry point](https://uefi.org/specs/UEFI/2.10/04_EFI_System_Table.html) receives an image handle and a borrowed system table. This program calls the console protocol and returns its status. Keep the UTF-16 string zero-terminated. The image has no OS imports.
+The [firmware entry point](https://uefi.org/specs/UEFI/2.10/04_EFI_System_Table.html) receives an image handle and a pointer to the firmware's system table. This program calls the console protocol and returns its status. Keep the UTF-16 string zero-terminated. The image has no OS imports.
 
 ```jvav
 import std.system.uefi

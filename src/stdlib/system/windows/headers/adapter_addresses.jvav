@@ -1,4 +1,4 @@
-// jvav:target windows
+#if target.windows
 namespace std.system.windows.iptypes
 
 import std.system.windows.winsock2
@@ -31,3 +31,4 @@ struct IP_ADAPTER_ADDRESSES_PREFIX {
     var OperStatus: uint32
     var Ipv6IfIndex: uint32
 }
+#endif

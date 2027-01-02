@@ -1,4 +1,4 @@
-// jvav:target windows
+#if target.windows
 namespace std.system.windows.winsock2
 
 // Socket provider extensions obtained through WSAIoctl.
@@ -14,3 +14,4 @@ constexpr val WSAETIMEDOUT: int = 10060
 struct WSABUF_VIEW(val len: uint32, val buf: view char*)
 struct WSACMSGHDR(var cmsg_len: usize, var cmsg_level: int, var cmsg_type: int)
 using LPFN_WSARECVMSG = extern "system" (uintptr, WSAMSG*, uint32*, void*, extern "system" (uint32, uint32, void*, uint32) -> void) -> int
+#endif

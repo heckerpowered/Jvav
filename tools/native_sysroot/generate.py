@@ -349,7 +349,7 @@ def write_modules(platform, entries, directory):
         else:
             namespace = "std.system." + platform + "." + header.removeprefix("android/").replace("/", ".").replace("-", "_")
         origin = "system records" if header == "types" else header + ".h"
-        sections = [f"// jvav:target {platform}\n{BANNER}{origin}\nnamespace {namespace}"]
+        sections = [f"#if target.{platform}\n{BANNER}{origin}\nnamespace {namespace}"]
         declarations = []
         libraries = defaultdict(list)
         aliases = []
@@ -379,7 +379,7 @@ def write_modules(platform, entries, directory):
         path = directory / (header + ".jvav")
         paths.add(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        content = "\n\n".join(sections) + "\n"
+        content = "\n\n".join(sections) + "\n#endif\n"
         if path.exists() and BANNER not in path.read_text():
             raise SystemExit(f"Refusing to overwrite {path}")
         if not path.exists() or path.read_text() != content:

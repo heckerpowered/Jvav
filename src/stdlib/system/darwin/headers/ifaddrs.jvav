@@ -1,4 +1,4 @@
-// jvav:target darwin
+#if target.darwin
 namespace std.system.posix.ifaddrs
 
 constexpr val IP_BOUND_IF: usize = 25
@@ -20,8 +20,9 @@ struct ifaddrs {
 }
 
 extern "C" import "libSystem.dylib" {
-    /** Free the head once with freeifaddrs. All nested pointers are borrowed. */
+    /** Free the head once with freeifaddrs. Do not free nested pointers separately. */
     fun getifaddrs(result: ifaddrs**): int
     fun freeifaddrs(head: ifaddrs*)
     fun if_nametoindex(name: view char8*): uint32
 }
+#endif

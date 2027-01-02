@@ -34,6 +34,7 @@ def main(output, root):
             libraries[(source.parent.name == "wdk", dll)].add(name)
     # The compiler emits the stack probe directly.
     libraries[False, "KERNELBASE.DLL"].add("__chkstk")
+    libraries[False, "NTDLL.DLL"].add("__C_specific_handler")
     with output.open("w", encoding="utf-8") as index:
         for (kernel, dll), names in sorted(libraries.items()):
             index.write(f'{{ "{dll}", {str(kernel).lower()}, {{\n')

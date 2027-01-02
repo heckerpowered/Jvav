@@ -1,4 +1,4 @@
-// jvav:target windows
+#if target.windows
 namespace std.system.windows.ws2tcpip
 
 /** A node in the native resolver's list. All pointers expire when the head is freed. */
@@ -18,3 +18,4 @@ extern "system" import "ws2_32.dll" {
     fun getaddrinfo(node: view char*, service: view char*, hints: view ADDRINFOA*, result: ADDRINFOA**): int
     fun freeaddrinfo(result: ADDRINFOA*)
 }
+#endif

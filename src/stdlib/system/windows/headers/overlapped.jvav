@@ -1,4 +1,4 @@
-// jvav:target windows
+#if target.windows
 namespace std.system.windows.minwinbase
 
 import std.system.windows
@@ -12,3 +12,4 @@ struct OVERLAPPED {
     var OffsetHigh: DWORD
     var hEvent: HANDLE
 }
+#endif

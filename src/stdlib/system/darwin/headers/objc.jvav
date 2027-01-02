@@ -1,4 +1,4 @@
-// jvav:target darwin
+#if target.darwin
 namespace std.system.darwin.objc
 
 struct ns_rect(val x: double, val y: double, val width: double, val height: double)
@@ -19,3 +19,4 @@ extern "C" import "libobjc.dylib" {
 
 // This selector passes an NSRect by value. Let the target C ABI lower it.
 extern "C" import "libobjc.dylib!objc_msgSend" fun init_window(receiver: void*, selector: void*, rect: ns_rect, style: uintptr, backing: uintptr, defer_creation: bool): void*
+#endif

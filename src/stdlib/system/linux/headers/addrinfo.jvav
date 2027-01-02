@@ -1,4 +1,4 @@
-// jvav:target linux
+#if target.linux
 namespace std.system.posix.netdb
 
 /** A node in the native resolver's list. All pointers expire when the head is freed. */
@@ -18,3 +18,4 @@ extern "C" import "libc.so.6" {
     fun getaddrinfo(node: view char*, service: view char*, hints: view addrinfo*, result: addrinfo**): int
     fun freeaddrinfo(result: addrinfo*)
 }
+#endif
