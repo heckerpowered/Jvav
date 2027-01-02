@@ -539,7 +539,7 @@ namespace mamba::codegen {
                 // Keep register shuffles and compiler spills outside the
                 // assembly interval, even with the fast register allocator.
                 const auto* code = llvm::cast<llvm::InlineAsm>(call->getCalledOperand());
-                const auto text = "901:\n" + code->getAsmString().str() + "\n902:\n";
+                const auto text = "901:\n" + std::string(code->getAsmString()) + "\n902:\n";
                 call->setCalledOperand(llvm::InlineAsm::get(call->getFunctionType(), text, code->getConstraintString(), true, code->isAlignStack(), code->getDialect(), code->canThrow()));
             } else marker(builder.getVoidTy(), "901:", "~{memory}");
         }
