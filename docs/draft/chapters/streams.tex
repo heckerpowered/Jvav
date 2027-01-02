@@ -1,5 +1,5 @@
 \topic{Streams and devices}
-\lead{A stream is a borrowed channel. Acceptance, delivery to the device and persistence are separate events.}
+\lead{A stream refers to a channel owned by its provider. Acceptance, delivery to the device and persistence are separate events.}
 
 \begin{draftclause}{Standard channels}{lib.stream}
 
@@ -31,7 +31,11 @@
 
 \pnum Integers of every supported width, including \code{bitint($N$)} and \code{ubitint($N$)}, use decimal without leading zeroes. Zero prints as \code{0}. Negative values start with a minus sign. Booleans use \code{true} or \code{false} and \code{integer\_format} uses \clause{lib.format}. \code{write\_int} selects decimal and \code{write\_byte} emits one byte. \code{char8} emits its byte verbatim. A single wide character must represent one scalar. Text is emitted as UTF-8, preserving zeros and decoding UTF-16 pairs together. An invalid base or invalid scalar fails the item.
 
-\pnum A \code{print\_one\_nolock} specialization for the static type supplies its printer. An unsupported type is ill-formed. The printer must operate without throwing or reacquiring the lock and report failure. \code{print\_unbuffered\_nolock} takes the exact formatted size for a valid integer item. Built-in printers do not allocate intermediate strings. Device wait time and lock contention have no fixed bound.
+\pnum By default an enum value or a concrete data enum case prints the case identifier alone (\clause{dcl.enum}). For example, \code{println(cache\_kind.data)} writes \code{data} followed by LF. The printer omits the payload, including any field named \code{name}.
+
+\pnum For a value satisfying \code{std.io.formattable}, \code{format}, \code{print} and \code{println} use its \code{format\_to} method. A member or public extension can supply the method (\clause{temp.interface}). The parameter \code{out} provides access to the destination only during this call. Successive \code{out.print} calls continue at the current position without adding separators, appending LF or acquiring the lock again. After a failed write, further writes have no effect and the enclosing printer reports failure. An exception escaping the method counts as a printing failure. Only the enclosing \code{println} appends LF.
+
+\pnum Existing stream-specific \code{print\_one\_nolock} and destination-specific \code{print\_value\_nolock} specializations retain priority. A custom formatter precedes default enum output. An unsupported type is ill-formed. \code{print\_unbuffered\_nolock} takes the exact formatted size for a valid integer item. Built-in printers do not allocate intermediate strings. Device wait time and lock contention have no fixed bound.
 
 \end{draftclause}
 
@@ -69,11 +73,15 @@
 
 \pnum The operation \code{has\_exited()} polls for exit. Both \code{wait()} and \code{wait\_async()} return a shared \code{process\_result} on completion. The overloads taking a duration report whether exit was observed. A nonpositive duration polls once. A timeout leaves other waits and the process intact. Awaiting a process awaits \code{wait\_async()}.
 
+\pnum A result's \code{termination} distinguishes \code{exited}, \code{signaled} and \code{unavailable}. For POSIX signal termination, \code{signal\_number} holds the signal and \code{exit\_code} reports 128 plus that number for compatibility. A normal exit with the same code has no signal number. The \code{result} of captured output preserves this distinction.
+
 \pnum Waiting on an observer never consumes a child exit status. Its result has \code{has\_exit\_code} false. Reading \code{exit\_code} before exit raises \code{still\_running}. After exit, reading an unavailable code or its derived \code{success} raises \code{exit\_code\_unavailable}. A completed launch object retains its child's exit code.
 
 \pnum The operation \code{kill()} requests forced termination of the bound instance. It does nothing if exit has already been observed. The request requires permission and must fail if the target cannot be identified safely. Completion is observed separately by waiting.
 
 \example{After \code{val child = process.start(program)}, the expression \code{process.find(child.id)} can supply a second object for waiting. Only \code{child.wait()} supplies the exit code.}
+
+\pnum On Windows the quoted command line, including the executable name, separators, escapes and terminating zero, may occupy at most 32767 UTF-16 code units. Exceeding that limit raises \code{process\_error.invalid\_argument}.
 \end{draftclause}
 
 \input{chapters/generated/process}

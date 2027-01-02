@@ -8,17 +8,17 @@ These notes record decisions, alternatives and open questions for J0001R1. Cite 
 
 1. **Zero overhead.** Use the cost of expert hand-written C++ with equivalent semantics and safety as a baseline. Unused features should have no runtime cost. The basic cost model should hold with optimization disabled.
 2. **Predictability.** Similar operations should follow consistent rules that readers can infer from declarations and uses.
-3. **Low annotation burden.** Infer facts where possible. Ordinary code should need neither manual reference counting nor extra bindings solely to borrow a temporary.
+3. **Low annotation burden.** Infer facts where possible. Ordinary code should need neither manual reference counting nor extra bindings solely to bind a reference to a temporary.
 
 Define behavior and basic costs for separately compiled, unoptimized code first. Required static analysis can participate in type checking. Optional inlining, devirtualization or recovery of erased types cannot change program validity, overload resolution or results.
 
 Programs express values, identity, lifetimes and permissions. The compiler can choose local storage for local lifetimes, transfer unique ownership and count references for dynamic sharing. These choices preserve aliasing, address validity and observable construction and destruction.
 
-## Borrowing and access
+## Access paths and lifetimes
 
-See [access and ownership](chapters/access.tex), [parameters and results](chapters/profile.tex) and issues O04, O06 and O09. Treat rebinding, write access, responsibility for destruction and borrow duration as separate questions.
+See [access and ownership](chapters/access.tex), [parameters and results](chapters/profile.tex) and issues O04, O06 and O09. Treat rebinding, write access, responsibility for destruction and the period of permitted access as separate questions.
 
-**Decision.** `view` restricts writes and escape. A callee cannot retain the borrow in a global, longer-lived field or escaping closure. It can return a declared borrow. A visible `mut var` field remains writable through a runtime `val`, a `view` parameter or a pointer to a read-only structure. This exception changes neither visibility nor synchronization.
+**Decision.** `view` restricts writes and escape. A callee cannot retain the view in a global, longer-lived field or escaping closure. It can return a reference or view with a declared source. A visible `mut var` field remains writable through a runtime `val`, a `view` parameter or a pointer to a read-only structure. This exception changes neither visibility nor synchronization.
 
 ```jvav
 struct counter(var value: int) {
@@ -31,17 +31,17 @@ struct counter(var value: int) {
 }
 ```
 
-A view can observe writes through other paths. Mamba may pass a small value in a register or borrow a large structure if it preserves identity, writes through aliases, addresses, lifetimes and observable copy and destruction effects.
+A view can observe writes through other paths. Mamba may pass a small value in a register or access a large structure in place if it preserves identity, writes through aliases, addresses, lifetimes and observable copy and destruction effects.
 
 ### Iteration bindings
 
-**Decision.** Use the same explicit element bindings in `for`, `for await` and iteration callbacks such as `for_each`. An unqualified name or implicit `it` keeps its by-value semantics. Writing to a parameter in the body cannot silently select a mutable borrow.
+**Decision.** Use the same explicit element bindings in `for`, `for await` and iteration callbacks such as `for_each`. An unqualified name or implicit `it` keeps its by-value semantics. Writing to a parameter in the body cannot silently grant write access.
 
 | Binding | Access to the current element |
 | --- | --- |
 | `item` | Receive a value. A class value is a reference to the same object. |
-| `ref item` | Borrow the element slot for reading. |
-| `mut ref item` | Borrow the slot exclusively, including permission to replace the element. |
+| `ref item` | Bind a read-only reference to the element slot. |
+| `mut ref item` | Obtain exclusive access to the slot, including permission to replace the element. |
 | `move item` | Take ownership of the element, including a value with a deleted copy constructor. |
 
 ```jvav
@@ -54,7 +54,7 @@ for await (ref chunk in stream) { await output.write_async(chunk) }
 pixels.as_parallel().for_each { mut ref pixel -> pixel.brightness *= 2 }
 ```
 
-The binding requests an operation the source must support. A read-only span cannot supply mutable or consuming access. A borrowed element must remain valid through its last use, including across suspension. Concurrent writes require [disjoint mutable borrows](#disjoint-mutable-borrows).
+The binding requests an operation the source must support. A read-only span cannot supply mutable or consuming access. An element accessed by reference must remain valid through its last use, including across suspension. Concurrent writes require [disjoint writable ranges](#disjoint-writable-ranges).
 
 The `move` binding transfers the current element into the iteration variable. The second `move` in `push_back(move item)` transfers it to the destination. If the body still owns the element on exit, normal cleanup destroys it exactly once. The source must never destroy an element it has already transferred.
 
@@ -74,17 +74,17 @@ for (move item in move pending) {
 }
 ```
 
-In the first loop the iterator borrows the container exclusively. After three iterations over A, B, C, D and E, a `break` leaves D and E in `items`, in order. A failure while processing C also leaves D and E. Completing the traversal leaves the container empty and reusable. Conflicting access through any alias is prohibited until cleanup restores the container.
+In the first loop the iterator has exclusive access to the container. After three iterations over A, B, C, D and E, a `break` leaves D and E in `items`, in order. A failure while processing C also leaves D and E. Completing the traversal leaves the container empty and reusable. Conflicting access through any alias is prohibited until cleanup restores the container.
 
 In the second loop the source binding `pending` is consumed at entry. The iterator owns the remaining elements and destroys them on early exit, including exception unwinding. Require exclusive ownership of the container for this form. Moving a class reference alone does not establish uniqueness.
 
-**Direction.** A [`vector`](../../src/stdlib/collections/vector.jvav) iterator can track the consumed prefix and compact the remaining suffix once during cleanup before releasing its exclusive borrow. A complete traversal requires no compaction. An iterator that owns the container can destroy the remaining elements in place.
+**Direction.** A [`vector`](../../src/stdlib/collections/vector.jvav) iterator can track the consumed prefix and compact the remaining suffix once during cleanup before relinquishing exclusive access. A complete traversal requires no compaction. An iterator that owns the container can destroy the remaining elements in place.
 
 See [parallel consuming iteration](#parallel-consuming-iteration) for the effect of work already in flight on the remaining elements.
 
-### Returning a borrow
+### Returning a reference
 
-Ordinary functions, subscripts and dereference operators can return `ref T` or `mut ref T`. The result borrows from an argument or receiver without gaining permissions. In this example `items` is nonempty. Indexing still checks the current count.
+Ordinary functions, subscripts and dereference operators can return `ref T` or `mut ref T`. The result refers to storage supplied by an argument or receiver without gaining permissions. In this example `items` is nonempty. Indexing still checks the current count.
 
 ```jvav
 import std.collections
@@ -99,7 +99,7 @@ fun bad(): ref int {
 }
 ```
 
-Reallocation can invalidate the element borrow even while the container lives. Returning an independent integer avoids that dependency.
+Reallocation can invalidate the reference to the element even while the container lives. Returning an independent integer avoids that dependency.
 
 ### Sources of a returned reference
 
@@ -150,7 +150,7 @@ Binding a local reference to a temporary extends the owner's lifetime to the end
 ref p = point(10, 20)
 println(p.x)
 
-// Assume make_vector() is nonempty and first borrows from it.
+// Assume make_vector() is nonempty and first returns a reference to its first element.
 ref element = first(ref make_vector())
 println(element)
 ```
@@ -164,7 +164,7 @@ fun bad(): ref point {
 
 ### Ordinary and view parameters
 
-Both grant read-only access. An ordinary structure parameter receives a copy or an explicitly moved value. An ordinary class parameter can retain the reference when permitted. A `view` borrows the original without requiring a copy. In the example, `consume` takes ownership at the last use of `data`.
+Both grant read-only access. An ordinary structure parameter receives a copy or an explicitly moved value. An ordinary class parameter can retain the reference when permitted. A `view` accesses the original without requiring a copy. In the example, `consume` takes ownership at the last use of `data`.
 
 ```jvav
 struct buffer(var size: int)
@@ -220,7 +220,7 @@ replace(ref n, 42)  // n is 42
 
 ### Copying and moving reference fields
 
-A copied field retains the same target. A writable reference does not imply exclusive ownership. Both paths must respect active borrows.
+A copied field retains the same target. A writable reference does not imply exclusive ownership. Both paths must preserve the validity of existing references and views.
 
 ```jvav
 struct counter(mut ref value: int)
@@ -236,7 +236,7 @@ var c = move a    // a expires. Both b and c refer to n.
 
 Moving transfers the reference and invalidates the source. Neither operation copies or retains the target. Destruction leaves it alone.
 
-**Direction.** Track origins per field through copying, moving and returning, using the same source contracts across modules. A result may refer to caller storage, but cannot outlive local storage it borrows.
+**Direction.** Track origins per field through copying, moving and returning, using the same source contracts across modules. A result may refer to caller storage, but cannot outlive the local storage it refers to.
 
 ### Local bindings
 
@@ -274,7 +274,7 @@ See [storage](chapters/storage.tex), [safety contracts](chapters/contracts.tex) 
 
 ### Node ownership in linked lists
 
-**Direction.** A container can offer `remove_first(list, key)` with a mutable borrow limited to the call. Assume private links, structure borrows and node destruction. Every non-null link points to a live node belonging to a single acyclic list. Only the container owns and updates nodes. Copying a pointer transfers no ownership (O04, O09).
+**Direction.** A container can offer `remove_first(list, key)` with write access limited to the call. Assume private links, references to structures and node destruction. Every non-null link points to a live node belonging to a single acyclic list. Only the container owns and updates nodes. Copying a pointer transfers no ownership (O04, O09).
 
 ```jvav
 fun remove_first(list: mut linked_list, key: int): bool {
@@ -297,7 +297,7 @@ fun remove_first(list: mut linked_list, key: int): bool {
 
 The pointer slot handles removal at the head and in the middle with the same assignment. Unlink before release and return immediately. The container guarantees liveness. The null check only detects the end.
 
-Prevent shallow copies that would create a second owner, callbacks that can reenter and remove nodes, and safe access to removed nodes through stale addresses. Return a value or limit element borrows to a single call. Exposing unrestricted link mutation or destruction requires exposing the corresponding obligations.
+Prevent shallow copies that would create a second owner, callbacks that can reenter and remove nodes, and safe access to removed nodes through stale addresses. Return a value or limit access by reference to a single call. Exposing unrestricted link mutation or destruction requires exposing the corresponding obligations.
 
 For doubly linked lists, update both neighbors and any affected head or tail before release. Specify invalidation for iterators that survive a call. See `lib.iterable` for the current collection rules.
 
@@ -330,7 +330,7 @@ Generic types are invariant by default. Initially only ordinary interfaces can s
 
 Preserve parameter count, order and passing modes. Exclude slicing, numeric and user conversions. A `mut ref` target is invariant. Names can differ. Use the static receiver type for lookup, overload selection, named arguments and defaults. Overrides inherit defaults and cannot redeclare them. Dispatch selects the implementation.
 
-An override preserves visibility, `pure`, `noexcept`, `view` and the inherited contracts, including borrow sources. It may weaken preconditions or strengthen postconditions. It cannot widen the exception set. A nonvirtual method cannot be hidden by an identical signature. Other overloads join the inherited set.
+An override preserves visibility, `pure`, `noexcept`, `view` and the inherited contracts, including the sources of returned references and views. It may weaken preconditions or strengthen postconditions. It cannot widen the exception set. A nonvirtual method cannot be hidden by an identical signature. Other overloads join the inherited set.
 
 ```jvav
 class food {}
@@ -370,7 +370,7 @@ struct point3d(x: int, y: int, val z: int) : point2d(x, y)
 val p = point3d(1, 2, 3)
 val a: point2d = p    // Error. Implicit slicing.
 val b = point2d(p)    // Explicit copy of x and y only
-ref c: point2d = p    // Borrow the base subobject of p
+ref c: point2d = p    // Refer to the base subobject of p
 ```
 
 ### Method templates and virtual dispatch
@@ -439,18 +439,18 @@ Use `where requires { ... }` to select a declaration by checking expressions at 
 
 Scalars, structures, classes, enums, arrays and functions can use `object` without explicit inheritance or an extra header. Structure copies retain value semantics and class references retain identity.
 
-**Decision.** Like `std::any`, owning `object` requires a copy-constructible payload even for moves, in-place construction, assignment and container insertion. For a class this means copying its reference. Borrowed `view object`, `ref object` and `mut ref object` can refer to move-only values subject to ordinary permissions and lifetimes.
+**Decision.** Like `std::any`, owning `object` requires a copy-constructible payload even for moves, in-place construction, assignment and container insertion. For a class this means copying its reference. The non-owning forms `view object`, `ref object` and `mut ref object` can refer to move-only values subject to ordinary permissions and lifetimes.
 
 ```jvav
 // Assume file is move-only and inspect takes view object.
 val handle = file("log.txt")
-inspect(handle)                   // Temporary borrow
+inspect(handle)                   // Temporary reference
 val owned: object = move handle   // Error. file has no copy constructor.
 ```
 
 **Trial representation.** Use two machine words. One points to shared type information for dispatch, copying, moving and destruction. The other stores an inline value, class reference or pointer to separate storage. This works with an open set of types. The cross-module ABI remains unsettled.
 
-Concrete types retain their native layout. Borrowing can pass an address and descriptor without allocating or copying a payload. Inline storage depends on size, alignment and move semantics. Separate storage preserves value semantics and any dynamic allocation is subject to `noalloc`.
+Concrete types retain their native layout. Direct access can use an address and descriptor without allocating or copying a payload. Inline storage depends on size, alignment and move semantics. Separate storage preserves value semantics and any dynamic allocation is subject to `noalloc`.
 
 ```jvav
 struct point(val x: int32, val y: int32)
@@ -543,7 +543,7 @@ unsafe {
 }
 ```
 
-Check access at `get`, `set` or `invoke`. Explicit `unsafe` can bypass reflected visibility alone. Named access, typing, write permissions, initialized `val` fields, borrowing and lifetimes keep their usual rules. Reflected calls and construction resolve at compile time and preserve virtual dispatch.
+Check access at `get`, `set` or `invoke`. Explicit `unsafe` can bypass reflected visibility alone. Named access, typing, write permissions, initialized `val` fields, aliasing restrictions and lifetimes keep their usual rules. Reflected calls and construction resolve at compile time and preserve virtual dispatch.
 
 ### Hashing
 
@@ -634,7 +634,7 @@ A throwing constructor cleans up completed members and bases in reverse completi
 
 Write a destructor as `~T()` without repeating template arguments. Structures follow scope lifetime. Classes are destroyed on last release. Normal, early and exceptional exits all run cleanup. Execute the derived destructor body first, clean members in reverse completion order and destroy the base last.
 
-Use a `view` source for copy construction and `move` for move construction. Contextual `= default` requests generation and `= delete` prohibits the operation. Moves are destructive and implicitly `noexcept`. The moved binding cannot be reused, reassigned or destroyed. A conflicting borrow still needed later prevents the move.
+Use a `view` source for copy construction and `move` for move construction. Contextual `= default` requests generation and `= delete` prohibits the operation. Moves are destructive and implicitly `noexcept`. The moved binding cannot be reused, reassigned or destroyed. The move is invalid if a later use of an existing reference conflicts with it.
 
 **Implementation.** Mamba emits direct reverse cleanup for statically known completion order. When paths differ for fields with lifetime operations, it can record field indices after the last field. These contribute to `sizeof` while preserving field offsets. The external ABI remains open (O21).
 
@@ -653,7 +653,7 @@ val data = await task
 
 The call to `download` starts work and returns an `awaitable`. Clearing the vector may suspend the caller while destruction completes. The print follows completion of `clear()`, even if another task ran in the meantime. The download can finish before or after the print. Sequencing within one invocation gives no guarantee that shared state stays unchanged across a suspension.
 
-**Direction.** Infer whether an operation can suspend for each generic instantiation. Include implicit releases during assignment, container operations and scope exit, including exception unwinding. Apply the same borrow and lock checks at explicit and implicit suspension points. Reject a potentially suspending operation while a guard that forbids suspension is live. A synchronous context requires a synchronous implementation. Keep synchronous instantiations free of coroutine machinery introduced solely for cleanup.
+**Direction.** Infer whether an operation can suspend for each generic instantiation. Include implicit releases during assignment, container operations and scope exit, including exception unwinding. Apply the same access and lock checks at explicit and implicit suspension points. Reject a potentially suspending operation while a guard that forbids suspension is live. A synchronous context requires a synchronous implementation. Keep synchronous instantiations free of coroutine machinery introduced solely for cleanup.
 
 Use `nosuspend` as a proposed compile-time guarantee that an operation cannot suspend its caller. It gives no bound on blocking time. Expose potential implicit suspension points in the editor and consider `is_async_destructible<T>()` for reflection.
 
@@ -675,7 +675,7 @@ async ~connection() {
 }
 ```
 
-Follow the [I/O cancellation rules](#io-timeouts-and-cancellation) before releasing storage. Keep the coroutine frame and borrowed resources alive until pending operations have stopped accessing them. A timeout can initiate cancellation, so safe cleanup may take longer than the timeout. Ending a wait with `wait_for` or `wait_until` alone leaves the original operation free to continue and cannot justify releasing its resources.
+Follow the [I/O cancellation rules](#io-timeouts-and-cancellation) before releasing storage. Keep the coroutine frame and resources accessed by reference alive until pending operations have stopped accessing them. A timeout can initiate cancellation, so safe cleanup may take longer than the timeout. Ending a wait with `wait_for` or `wait_until` alone leaves the original operation free to continue and cannot justify releasing its resources.
 
 ### Generated operations
 
@@ -718,11 +718,11 @@ fun create_mutex(): mutex {
 }
 ```
 
-For named local owners prefer direct construction in the result slot, then automatic move, then a permitted copy. Borrowed parameters cannot move automatically.
+For named local owners prefer direct construction in the result slot, then automatic move, then a permitted copy. Parameters bound to the caller's storage cannot move automatically.
 
 ### Local shadowing
 
-Resolve the initializer in the old scope before introducing a new local. The new binding may change type or mutability. Shadowing preserves destruction timing. Reuse storage only after its prior use ends and only if layout, addresses and borrows allow it.
+Resolve the initializer in the old scope before introducing a new local. The new binding may change type or mutability. Shadowing preserves destruction timing. Reuse storage only after its prior use ends and only if layout, addresses and existing references allow it.
 
 ```jvav
 fun update() {
@@ -927,13 +927,13 @@ Only an explicit `<=>` defines ordering. Its `ordering` result determines the fo
 
 In `bits[next()] ^= true`, read a Boolean, compute and write back the bit. Compound assignments and increments evaluate the receiver and each index once, retaining the same location.
 
-Addresses and borrows require real storage. A writable element reference allows `points[i].x = 42`. A structure returned by value requires explicit read, modification and writeback even with `[]=`. Whole-element assignment remains available. A simple integer read needs no intermediate reference.
+Pointers and references require real storage. A writable element reference allows `points[i].x = 42`. A structure returned by value requires explicit read, modification and writeback even with `[]=`. Whole-element assignment remains available. A simple integer read needs no intermediate reference.
 
 ## Data enumerations
 
 Cases can name types. Match by case name or destructure with `val`. A successful branch gives its guard and body the narrowed receiver `this` and any destructured bindings.
 
-Evaluate the subject once and try branches in order like `if / else if`. Matching introduces no extra copying, moving or borrowing. `message.write -> println(it)` passes the payload like `if (msg is message.write) println(msg.it)`. A mutating guard invalidates contradictory narrowing facts.
+Evaluate the subject once and try branches in order like `if / else if`. Matching introduces no extra copies, moves or reference bindings. `message.write -> println(it)` passes the payload like `if (msg is message.write) println(msg.it)`. A mutating guard invalidates contradictory narrowing facts.
 
 Cases may define methods. Locals take precedence over members. Use `this.x` to disambiguate. A single unnamed payload `write(string)` means `write(it: string)`. Use `this.it` if a nested closure shadows it. Name all fields in a multi-field payload.
 
@@ -1252,9 +1252,9 @@ try {
 }
 ```
 
-`write_cursor(data)` borrows a read-only view of the source without copying its bytes. Its byte position starts at zero. Advance it by each confirmed transfer, including a prefix reported together with an error. After failure or cancellation, `remaining` counts the bytes beyond that position. Passing the cursor again starts at that position. Only resume when the device and protocol allow it. Acceptance by a stream does not guarantee delivery to a peer or persistence on disk.
+`write_cursor(data)` holds a read-only view of the source without copying its bytes. Its byte position starts at zero. Advance it by each confirmed transfer, including a prefix reported together with an error. After failure or cancellation, `remaining` counts the bytes beyond that position. Passing the cursor again starts at that position. Only resume when the device and protocol allow it. Acceptance by a stream does not guarantee delivery to a peer or persistence on disk.
 
-An asynchronous read borrows its destination exclusively. A write borrows its source for shared reading and, when supplied, its cursor exclusively. Keep borrowed locals alive at stable addresses in the coroutine frame while I/O can still access them. Reject conflicting access and operations that would carry a borrow beyond its lifetime. Dropping a handle or requesting cancellation cannot release the borrow early. Defer destruction of the borrowed objects and reclamation of the frame as needed without blocking the scheduler thread.
+An asynchronous read requires exclusive access to its destination. A write requires shared read access to its source and exclusive access to its cursor, if supplied. Keep the referenced local variables alive at stable addresses in the coroutine frame while I/O can still access them. Reject conflicting access and operations that would use a reference or view after it expires. Dropping a handle or requesting cancellation cannot end the access restrictions early. Defer destruction of the referenced objects and reclamation of the frame as needed without blocking the scheduler thread.
 
 ### Transfer lengths
 
@@ -1279,7 +1279,7 @@ These dot calls use the destination-first free functions through UFCS. Transferr
 
 ### Scanning with explicit references
 
-**Proposal.** Share the [integer manipulator names](../../src/stdlib/format/print.jvav) `bin`, `oct`, `dec` and `hex` between input and output. The argument selects the overload. `hex(value)` captures a value for output, including a literal or expression. `hex(ref value)` borrows a writable integer through a `mut ref` parameter and selects base 16 for input. The destination type determines the valid range.
+**Proposal.** Share the [integer manipulator names](../../src/stdlib/format/print.jvav) `bin`, `oct`, `dec` and `hex` between input and output. The argument selects the overload. `hex(value)` captures a value for output, including a literal or expression. `hex(ref value)` refers to a writable integer through a `mut ref` parameter and selects base 16 for input. The destination type determines the valid range.
 
 ```jvav
 var address = 0
@@ -1451,11 +1451,11 @@ for await (chunk in chunks(response.body, 65536)) {
 }
 ```
 
-`lines` yields a `string_view` for each line. Follow [`read_line`](../../src/stdlib/io/scan.jvav) for line endings. Strip LF or CRLF, preserve empty lines and yield a final unterminated line. A trailing newline adds no extra line. Borrow contiguous lines directly from the input buffer and use reusable scratch storage when a line spans buffers.
+`lines` yields a `string_view` for each line. Follow [`read_line`](../../src/stdlib/io/scan.jvav) for line endings. Strip LF or CRLF, preserve empty lines and yield a final unterminated line. A trailing newline adds no extra line. Read contiguous lines directly from the input buffer and use reusable scratch storage when a line spans buffers.
 
 `chunks` yields a `span<view byte>` containing between one and `size` bytes. Require a positive size. As with [`read_some`](../../src/stdlib/io/transfer.jvav), a short read is valid. Yield the available bytes without waiting to fill the chunk. End of input produces no empty chunk. Propagate read failures separately from end of input.
 
-Each view borrows storage for the current iteration. The iterator keeps that storage stable across an `await` in the loop body and may reuse it when the loop advances. Reject uses that outlive the iteration, including pending operations that could still access the view. To keep an element, explicitly copy it with `string(line)` or `copy_of(chunk)`. Leaving the loop keeps the underlying input open.
+Each view refers to storage valid for the current iteration. The iterator keeps that storage stable across an `await` in the loop body and may reuse it when the loop advances. Reject uses that outlive the iteration, including pending operations that could still access the view. To keep an element, explicitly copy it with `string(line)` or `copy_of(chunk)`. Leaving the loop keeps the underlying input open.
 
 ### I/O timeouts and cancellation
 
@@ -1469,9 +1469,9 @@ val count = await socket.read_async(response, timeout: deadline.remaining(), can
 
 Use [`instant.remaining()`](../../src/stdlib/time/instant.jvav) to share a budget across calls. The first version omits a separate `deadline` parameter on I/O operations.
 
-When the timeout expires or the token signals cancellation, request cancellation of the underlying operation. Report `async_error.timeout` or `async_error.cancelled`, respectively, only after the device has stopped accessing the buffer, the cursor reflects confirmed progress and the operation has released its borrows. Cleanup can therefore take longer than the timeout.
+When the timeout expires or the token signals cancellation, request cancellation of the underlying operation. Report `async_error.timeout` or `async_error.cancelled`, respectively, only after the device has stopped accessing the buffer, the cursor reflects confirmed progress and the operation no longer accesses the buffers. Cleanup can therefore take longer than the timeout.
 
-The existing [`wait_for` and `wait_until`](../../src/stdlib/concurrency/async.jvav) limit only the wait. If the wait times out or is cancelled, the original operation can still be pending. Its borrows remain in force until it completes. Keep the original handle to await it again before inspecting the cursor or reusing the destination.
+The existing [`wait_for` and `wait_until`](../../src/stdlib/concurrency/async.jvav) limit only the wait. If the wait times out or is cancelled, the original operation can still be pending. Its access restrictions remain in force until it completes. Keep the original handle to await it again before inspecting the cursor or reusing the destination.
 
 ### IP addresses and endpoints
 
@@ -1506,7 +1506,7 @@ for await (client in listener) {
 }
 ```
 
-Connections and listeners release their resources automatically when the last reference goes away. Retain `close()` for explicit shutdown. Closing a listener leaves previously accepted connections usable. Pending operations follow the [I/O cancellation and borrowing rules](#io-timeouts-and-cancellation).
+Connections and listeners release their resources automatically when the last reference goes away. Retain `close()` for explicit shutdown. Closing a listener leaves previously accepted connections usable. Pending operations follow the [I/O cancellation and buffer access rules](#io-timeouts-and-cancellation).
 
 **Open questions.** Should the existing [`tcp_socket`](../../src/stdlib/network/tcp.jvav) serve directly as the stream? Which local addresses should the shorthand `tcp.listen(port)` bind?
 
@@ -1529,7 +1529,7 @@ Use `hexadecimal(id)` from `std.format` to retain a string. For direct output, `
 
 **Proposal.** Share numeric representations across `print`, `println`, `format` and text encoders that accept numeric manipulators. Integers use decimal by default. Select other bases explicitly with `bin`, `oct` or `hex`. A binary codec follows its [binary encoding rules](#binary-serialization).
 
-For a finite floating-point value, use the shortest decimal significand that reads back to the same value in the original type. Choose the shorter of fixed and scientific notation, preferring fixed notation on a tie. A floating-point destination in [`scan`](#scanning-with-explicit-references) accepts both forms by default.
+For a nonzero finite floating-point value, use the shortest decimal significand that reads back to the same value in the original type. Let `e` be the exponent of the resulting decimal in normalized scientific notation. Use plain notation for `-4 ≤ e < 16`, retaining `.0` on whole numbers. Otherwise use scientific notation with a lowercase `e`, an explicit exponent sign and at least two exponent digits. Preserve the sign of zero as `0.0` or `-0.0`. A floating-point destination in [`scan`](#scanning-with-explicit-references) accepts both forms by default.
 
 Use `fixed(x)` or `scientific(x)` to force a notation. An optional second argument specifies the number of digits after the decimal point, as in `fixed(x, 2)` or `scientific(x, 3)`. Use `hexfloat(x)` for hexadecimal floating-point output.
 
@@ -1550,9 +1550,9 @@ val summary = build_string {
 }
 ```
 
-The buffer has no internal lock. Synchronize shared access externally. Existing shared streams retain their synchronization. Use `reserve` to request capacity, `clear` to reuse storage, `view` to borrow the current text until mutation, and `to_string` for an independent snapshot. `take` returns the contents and resets the buffer, transferring storage when possible.
+The buffer has no internal lock. Synchronize shared access externally. Existing shared streams retain their synchronization. Use `reserve` to request capacity, `clear` to reuse storage, `view` to access the current text without copying it until mutation, and `to_string` for an independent snapshot. `take` returns the contents and resets the buffer, transferring storage when possible.
 
-For known output sizes, check the total UTF-8 byte count for overflow, allocate the final string once and write directly into it without growth. Fold constant output when possible. Fuse consecutive writes when this preserves evaluation order, errors, side effects, borrows and observable buffer state. Sizing must never evaluate a user expression twice. For unknown sizes, allow segmented storage and a final copy into contiguous text. A fixed-capacity `byte_buffer` remains available when the output must fit a specified allocation.
+For known output sizes, check the total UTF-8 byte count for overflow, allocate the final string once and write directly into it without growth. Fold constant output when possible. Fuse consecutive writes when this preserves evaluation order, errors, side effects, access restrictions and observable buffer state. Sizing must never evaluate a user expression twice. For unknown sizes, allow segmented storage and a final copy into contiguous text. A fixed-capacity `byte_buffer` remains available when the output must fit a specified allocation.
 
 ### Log prefixes
 
@@ -1609,7 +1609,7 @@ Reserve `std.io.terminal.event` for keyboard, mouse and resize events, including
 | `std.time` | Build `duration` with `seconds(5)` and `milliseconds(50)`. Use monotonic `instant.now()` for intervals and deadlines and UTC `timestamp.now()` for persistence and display. Keep them distinct. Retain `sleep(milliseconds: int)`. |
 | `std.io.filesystem` | Compose lexical paths with `/` or `path.join`. Read UTF-8 text or raw bytes and enumerate entries through a path or an open directory handle. Filter entries with Jvav expressions. Recursive enumeration skips descent into child symbolic links. See the [filesystem guide](../../src/stdlib/README.md#filesystem). |
 | `std.io.file` | Preserve mapped `file.open` and exclusive `file.create`. The filesystem module also provides explicit overwrite, append and single-rename `file.replace`. |
-| `std.text` | Add a borrowed `split_view` with the same empty-field and separator rules as the existing owning `split`. |
+| `std.text` | Add a non-owning `split_view` with the same empty-field and separator rules as the existing owning `split`. |
 | `std.format` | Extend integer formatters with composable display rules. Predicted UTF-8 bytes must equal bytes written. Specify display width units separately. |
 | `std.concurrency.atomic`, `std.concurrency.sync`, `std.concurrency.thread` | Build synchronization on the [freestanding atomic operations](../../src/stdlib/README.md#atomic-operations). Use scope guards for mutexes and explicit `join()` for threads. Check [cross-thread transfers and captures](#cross-thread-transfers-and-captures) at compile time. |
 
@@ -1697,20 +1697,20 @@ Open questions include the error for a self-blocking join, queue saturation and 
 
 **Decision.** Infer exclusive transfers at compile time and retain explicit `move x`. Distinguish the ability to transfer ownership to another thread (`sendable`) from the ability to share access across threads (`shareable`). These are working names. Check captures, arguments and results at thread boundaries. Include destruction on the receiving thread in the transfer check. A guard that must unlock on its acquiring thread cannot cross that boundary by ownership.
 
-For a one-shot submission, allow an ordinary capture to transfer an independently owned mutable object when the compiler can prove exclusive access. Track outstanding borrows and aliases to the same mutable state, including references stored in other objects. Check the handoff when the work is submitted, even if the worker starts later.
+For a one-shot submission, allow an ordinary capture to transfer an independently owned mutable object when the compiler can prove exclusive access. Track active references and views and aliases to the same mutable state, including references stored in other objects. Check the handoff when the work is submitted, even if the worker starts later.
 
 ```jvav
 val buffer = make_buffer()
 val work = pool.submit { process(buffer) }
 ```
 
-If `buffer` is a mutable class instance, a later conflicting access through `buffer` or an alias prevents this transfer. An explicit `move buffer` consumes the source binding under the [existing move rules](chapters/access.tex). The same alias, lifetime and thread-affinity checks apply. Reject an unproven transfer and identify the conflicting use or outstanding borrow when known.
+If `buffer` is a mutable class instance, a later conflicting access through `buffer` or an alias prevents this transfer. An explicit `move buffer` consumes the source binding under the [existing move rules](chapters/access.tex). The same alias, lifetime and thread-affinity checks apply. Reject an unproven transfer and identify the conflicting use or existing reference when known.
 
 A callback passed to [parallel `for_each`](#parallel-consumption-and-side-effects) can run concurrently with itself. Moving a captured object into that callback once still leaves multiple invocations accessing it. Require safe sharing for common state. Reject unsynchronized updates to a captured counter and allow atomic increments on the same shared atomic storage. Neither a `val` binding nor thread-safe reference counting guarantees safe access to an object's fields.
 
-### Cross-thread borrowing
+### Cross-thread access
 
-**Decision.** Infer the lifetime of a borrow across a thread boundary. Allow a worker to borrow storage when the compiler can prove on every control-flow path that the storage remains alive and stable until the worker finishes using it, including cleanup. Check aliases under the [cross-thread access rules](#cross-thread-transfers-and-captures). Shared reads require safe sharing. An exclusive borrow prevents conflicting access by the caller and other workers.
+**Decision.** Determine how long another thread can access the original storage. Allow a worker to access existing storage when the compiler can prove on every control-flow path that the storage remains alive and stable until the worker finishes using it, including cleanup. Check aliases under the [cross-thread access rules](#cross-thread-transfers-and-captures). Shared reads require safe sharing. Exclusive access prevents conflicting access by the caller and other workers.
 
 ```jvav
 val work = pool.submit { process(data) }
@@ -1718,17 +1718,17 @@ await work
 modify(data)
 ```
 
-Here `process` reads borrowed data and returns no reference to it. Completion of `work` permits the caller to modify the data again. A timeout, a cancellation request or selection of another task by `when_any` leaves the borrow in force while the worker can still access the data. Dropping the handle alone proves nothing about completion.
+Here `process` reads the original data in place and returns no reference to it. Completion of `work` permits the caller to modify the data again. A timeout, a cancellation request or selection of another task by `when_any` leaves the access restrictions in force while the worker can still access the data. Dropping the handle alone proves nothing about completion.
 
-A synchronous parallel terminal operation such as [`for_each`](#parallel-algorithm-failures) finishes all started work before returning or throwing. For asynchronous work, use a proven completion point or the [task group](#structured-concurrency) that owns the work. Group cleanup covers early returns, exceptions and cancellation. A task started inside the scope must actually be tracked by the group for its exit to provide that guarantee. Reject a borrow if any exit could destroy the storage too early.
+A synchronous parallel terminal operation such as [`for_each`](#parallel-algorithm-failures) finishes all started work before returning or throwing. For asynchronous work, use a proven completion point or the [task group](#structured-concurrency) that owns the work. Group cleanup covers early returns, exceptions and cancellation. A task started inside the scope must actually be tracked by the group for its exit to provide that guarantee. Reject the access if any exit could destroy the storage too early.
 
-### Disjoint mutable borrows
+### Disjoint writable ranges
 
-**Decision.** Allow workers to modify separate regions of the same storage under the [cross-thread borrowing rules](#cross-thread-borrowing). Support three ways to establish that the regions are disjoint.
+**Decision.** Allow workers to modify separate regions of the same storage under the [cross-thread access rules](#cross-thread-access). Support three ways to establish that the regions are disjoint.
 
 | Form | Guarantee |
 | --- | --- |
-| `data.subspan(0, 512)` and `data.subspan(512, 512)` | Accept ordinary borrows when the compiler can prove that the element ranges do not overlap. |
+| `data.subspan(0, 512)` and `data.subspan(512, 512)` | Allow direct access when the compiler can prove that the element ranges do not overlap. |
 | `val [left, right] = data.split_at(i)` | A checked split at a runtime index gives the first `i` elements to `left` and the remaining elements to `right`. Either side can be empty. |
 | `data.chunks(n)` | For positive `n`, yield consecutive nonoverlapping views of up to `n` elements. Only the last chunk can be shorter. |
 
@@ -1737,7 +1737,7 @@ data.chunks(1024).as_parallel().for_each { process(it) }
 image.rows().as_parallel().for_each { apply_filter(it) }
 ```
 
-Each view preserves the source's element permissions. A row iterator can grant parallel write access when its rows occupy disjoint storage. The guarantee covers the element slots. Two distinct slots can still reference the same mutable object. Reject conflicting accesses through aliases, including the original span, while a worker holds an exclusive borrow.
+Each view preserves the source's element permissions. A row iterator can grant parallel write access when its rows occupy disjoint storage. The guarantee covers the element slots. Two distinct slots can still reference the same mutable object. Reject conflicting accesses through aliases, including the original span, while a worker has exclusive access.
 
 If ordinary range analysis is inconclusive, use a checked split or a partitioning iterator to establish disjointness. [I/O chunks](#iterating-over-lines-and-byte-chunks) may reuse a buffer between iterations and carry no such guarantee.
 
@@ -1809,7 +1809,7 @@ val result = await task_group {
 }
 ```
 
-On normal exit the group waits for all its children, including children whose results the caller never reads. If an exception or cancellation unwinds the scope, the group requests cooperative cancellation of unfinished children and waits for them. In both forms, [asynchronous destruction](#implicit-suspension-during-destruction) can suspend the caller. The scope finishes only after every child has completed its own [cleanup](#cancellation-during-asynchronous-destruction). Any storage borrowed by a child must remain valid through its last use, including during cleanup.
+On normal exit the group waits for all its children, including children whose results the caller never reads. If an exception or cancellation unwinds the scope, the group requests cooperative cancellation of unfinished children and waits for them. In both forms, [asynchronous destruction](#implicit-suspension-during-destruction) can suspend the caller. The scope finishes only after every child has completed its own [cleanup](#cancellation-during-asynchronous-destruction). Any storage accessed by a child must remain valid through its last use, including during cleanup.
 
 **Direction.** Register each child before invoking its closure. Jvav starts an async call immediately, so passing an already started operation to `fork` would be too late to control its start. Return an `awaitable<T>` for an individual result. Keep scheduling separate from group ownership.
 
@@ -1844,7 +1844,7 @@ In this example, either `source.cancel()` or [early termination](#element-failur
 
 Writing `download(it)` still works. The call receives no implicit token, so the traversal may have to wait for it to finish. [Asynchronous cleanup](#cancellation-during-asynchronous-destruction) retains its own cancellation policy.
 
-### Child task state and borrowing
+### Child task state and storage access
 
 **Decision.** Prefer to keep mutable working storage local to each child. Share read-only inputs and pass results back to the parent through return values. For example, each call to `receive` below reads from a distinct connection into its own buffer. The parent receives two byte counts.
 
@@ -1863,7 +1863,7 @@ val total = await task_group {
 }
 ```
 
-Each buffer stays in its coroutine frame while the read is pending. The child processes only the bytes read. A child that needs mutable access to a parent's storage follows the existing [exclusive borrowing rules for I/O](#stream-io-and-write-progress). While the read holds that borrow, neither the parent nor a sibling may access the destination. Requesting cancellation or ending a wait does not establish that the read has stopped accessing it.
+Each buffer stays in its coroutine frame while the read is pending. The child processes only the bytes read. A child that needs mutable access to a parent's storage follows the existing [exclusive access rules for I/O](#stream-io-and-write-progress). While the read has exclusive access, neither the parent nor a sibling may access the destination. Requesting cancellation or ending a wait does not establish that the read has stopped accessing it.
 
 ### Task group failures
 
@@ -1962,7 +1962,7 @@ val per_match = messages(socket).filter { it.valid }.with_timeout(5.seconds)
 
 In `per_message`, each raw message satisfies one timed request, even when the filter rejects it. In `per_match`, one request spans the search for the next valid message. Rejected messages do not restart that timer.
 
-On expiry or external cancellation, request cancellation of pending work and follow the [I/O borrowing rules](#io-timeouts-and-cancellation) before reporting `async_error.timeout` or `async_error.cancelled`, respectively. [Asynchronous cleanup](#cancellation-during-asynchronous-destruction) can outlast the budget. Ending a traversal leaves the caller's cancellation source untouched.
+On expiry or external cancellation, request cancellation of pending work and follow the [I/O buffer access rules](#io-timeouts-and-cancellation) before reporting `async_error.timeout` or `async_error.cancelled`, respectively. [Asynchronous cleanup](#cancellation-during-asynchronous-destruction) can outlast the budget. Ending a traversal leaves the caller's cancellation source untouched.
 
 **Decision.** If `async_error.timeout` escapes a request for the next element, the current traversal ends. Ordinary exception unwinding runs asynchronous cleanup and releases the traversal's coroutine frame. Catching the exception outside the traversal cannot resume that iterator. A caller can start a [new traversal](#repeated-traversal-of-asynchronous-generators) of a reusable source.
 
@@ -2044,9 +2044,9 @@ Both forms can compute results in parallel. The loop prints them in input order.
 
 ### Parallel consuming iteration
 
-**Direction.** Preserve the [two ownership forms](#sequential-consuming-iteration). When borrowing a container exclusively, transfer elements to workers in source order. An element leaves the container when the work takes ownership, even if the callback later fails or is cancelled. Reserving an index alone does not consume it. Workers may execute or steal already transferred work in any order. `unordered()` changes result delivery only.
+**Direction.** Preserve the [two ownership forms](#sequential-consuming-iteration). While holding exclusive access to a container, transfer elements to workers in source order. An element leaves the container when the work takes ownership, even if the callback later fails or is cancelled. Reserving an index alone does not consume it. Workers may execute or steal already transferred work in any order. `unordered()` changes result delivery only.
 
-On [early termination](#element-failures-and-early-termination), stop taking elements and wait for all started work to finish cleanup. Each transferred element has exactly one owner responsible for its cleanup. Restore the untouched suffix in order before releasing the borrow. For example, if workers have taken A through E when C fails, the caller retains F onward even if B and E were still running. With an explicitly moved container, workers may partition it freely and the traversal destroys any remaining elements on exit.
+On [early termination](#element-failures-and-early-termination), stop taking elements and wait for all started work to finish cleanup. Each transferred element has exactly one owner responsible for its cleanup. Restore the untouched suffix in order before relinquishing exclusive access. For example, if workers have taken A through E when C fails, the caller retains F onward even if B and E were still running. With an explicitly moved container, workers may partition it freely and the traversal destroys any remaining elements on exit.
 
 ```jvav
 files.take(3).as_parallel().for_each { move file -> process(move file) }
@@ -2092,7 +2092,7 @@ An outer `await` on `to_vector()` waits for collection. It preserves the element
 
 **Decision.** A transform that returns a task handle finishes as soon as it returns the handle. Any following [fused operations](#pipeline-stages-and-fusion) receive the handle as an ordinary value. Once the stage finishes processing that input, it releases its execution slot even if the task is pending. A handle awaiting delivery counts as a completed element under the [prefetch limits](#prefetch-and-backpressure).
 
-In `images`, at most eight downloads run at once. In `tasks`, collecting the handles can start every download before any finishes. The consumer decides when to await a delivered handle. The sequence does not automatically join or cancel the underlying task on account of its result type. Explicitly supplied cancellation tokens and the lifetime requirements of any borrowed data still apply.
+In `images`, at most eight downloads run at once. In `tasks`, collecting the handles can start every download before any finishes. The consumer decides when to await a delivered handle. The sequence does not automatically join or cancel the underlying task on account of its result type. Explicitly supplied cancellation tokens and the lifetime requirements of any data accessed by reference still apply.
 
 ### Prefetch and backpressure
 

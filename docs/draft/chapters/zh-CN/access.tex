@@ -1,6 +1,6 @@
 \begin{draftclause}{绑定、访问路径与所有权}{types.access}
 
-\pnum 绑定保存一个值。访问路径指定存储位置，并限定沿该路径可以进行的读写操作。借用在有限的生存期内允许访问。所有者负责结束所存值的生存期。
+\pnum 绑定保存一个值。访问路径指定存储位置，并限定沿该路径可以进行的读写操作。通过非拥有型路径访问存储不取得所有权。该路径仅在其来源有效期间可用。所有者负责结束所存值的生存期。
 
 \pnum \code{val} 固定所存的值，\code{var} 允许替换它。两者都引入独立绑定。结构体副本有自己的字段。复制类引用仍指向同一对象。复制指针保留目标访问权限。
 
@@ -21,11 +21,67 @@ fun example(): int {
 \example{结果为 9。\code{b} 保留第一个对象，\code{r} 读取 \code{a} 当前保存的内容。}
 \end{draftclause}
 
+\begin{draftclause}{值、存储位置与初始化目标}{access.result}
+
+\pnum 值描述计算的结果。存储位置标识对象所占的存储。相等的值可以占据不同的位置。访问路径的权限决定对该位置允许进行哪些操作（\clause{types.access}）。
+
+\pnum 有存储的名字、解引用、可寻址的字段或元素以及返回引用的调用都指代存储位置。投影受其所有者生存期的限制。位字段允许规定的读写操作，但没有独立地址。括号保留操作数的位置、权限和所有权。
+
+\pnum 将引用绑定到已有位置时，引用保留该位置的身份。绑定引用需要临时对象时，值只物化一次，生存期遵循 \clause{access.source}。转换产生的包装对象有自己的位置。即使其内容指向生存期更长的对象，对包装对象的引用仍受包装对象生存期的限制。
+
+\pnum 初始化目标为新结果提供存储。目标可以是绑定、值形参、函数结果、字段、数组元素或另一结果内部的载荷。目标可以没有源程序中的名字。仅有目标地址并不允许读取尚未初始化的对象或替换仍存活的对象。
+
+\pnum 构造函数或返回新值的调用初始化同类型目标时，其结果对象就是被初始化的对象。这条规则递归适用于括号、同类型返回、按值返回的转换运算符和分支选中的结果。中间无须复制或移动。可选值或枚举的载荷以外层存储中的对应部分为目标。
+
+\pnum 从已有位置取得独立值遵循 \clause{access.copy} 和 \clause{access.move}。引用结果提供源位置。调用在进入函数体前初始化值形参。声明为 \code{defer value: T} 的形参可以保留延迟值，在需要 \code{T} 时请求其结果。若该结果为新值，直接使用请求处的初始化目标（\clause{defer.general}）。
+
+\pnum 选择目标必须保留求值顺序和求值次数。初始化成功后，完整结果才开始存活。失败时按 \clause{access.dtor} 清理已完成构造的子对象。替换存活的值遵循 \clause{access.copy}。
+
+\begin{lstlisting}[language=Jvav]
+struct point(val x: int, val y: int)
+fun make_point(): point = point(3, 4)
+fun example() {
+    val p = (make_point())
+    ref r = p
+    val q = r
+}
+\end{lstlisting}
+
+\example{构造函数通过 \code{make\_point} 的返回直接初始化 \code{p}。别名 \code{r} 指代 \code{p} 的位置。副本 \code{q} 有自己的位置。}
+\end{draftclause}
+
+\begin{draftclause}{延迟求值}{defer.general}
+
+\pnum \code{defer E} 取当前表达式边界以内的完整表达式 \code{E}。按通常的优先级和结合性确定最外层操作。仅用于分组的括号不构成操作。创建延迟值时，按源程序的顺序对该操作直接需要的操作数各求值一次，保存所得的值。请求结果时，使用保存的值执行最外层操作。
+
+\pnum 调用保存接收者和实参，构造保存构造实参，下标访问保存被索引的值和下标。短路逻辑、可选值回退和条件选择只在创建时求出左操作数或条件。其余分支在请求时按原有规则选择和求值。副作用和异常归于实际执行相应操作的阶段。
+
+\begin{lstlisting}[language=Jvav]
+defer val result: int = combine(first(), second())
+val saved = result
+val answer: int = saved
+val again: int = result
+\end{lstlisting}
+
+\example{第一行先调用 \code{first()}，再调用 \code{second()}。第二行使 \code{saved} 和 \code{result} 共享同一次延迟求值。第三行调用 \code{combine}。第四行直接读取缓存的整数。在 \code{defer a() + b() * c()} 中，乘法在创建时完成，只有加法留到请求时。}
+
+\pnum 局部声明 \code{defer val x = E} 与 \code{val x = defer E} 一样创建延迟值。\code{x} 可标注结果类型。声明为 \code{defer value: T} 或 \code{move defer value: T} 的形参接受结果为 \code{T} 的延迟值，也接受已经求得的 \code{T}。普通实参仍在进入函数前求值。附加的 \code{move} 按通常的形参规则允许接管存储。绑定或返回类型标注 \code{: defer T} 允许转交延迟值。需要具体的 \code{T} 时请求结果。
+\end{draftclause}
+
+\begin{draftclause}{按需求值与缓存}{defer.demand}
+
+\pnum 同一个延迟值可请求任意次，最外层操作至多执行一次。推导类型的绑定、按值传参和返回延迟值时共享求值状态。显式移动仍遵循 \clause{access.move}。每次重新执行创建表达式都会产生独立的延迟值。
+
+\pnum 隐式请求和 \code{saved()} 这样的显式请求共享结果。第一次请求成功后，后续请求读取保存的结果，包括空可选值。无返回值的操作只记录完成状态。若操作抛出异常，后续请求重新抛出保存的异常，保留其类型和载荷。未请求的操作在销毁时不执行。
+
+\pnum 若能证明只需一次请求，可按 \clause{access.result} 直接在请求处构造结果。需要保留结果时，按值读取遵循通常的复制规则。复制结果失败不改变已保存的结果。在操作完成前递归请求同一延迟值会终止程序。跨线程共享和取消见 \issue{O16}，按引用捕获见 \issue{O17}。
+\end{draftclause}
+
 \begin{draftclause}{只读与禁止逃逸}{access.view}
 
-\pnum \code{view} 授予只读访问权限并禁止借用逃逸。被调函数不得将借用保存在全局存储、生存期更长的字段或逃逸闭包中。复制指向同一对象的句柄仍受此限制。投影、保留对象身份的转换及转交借用的调用均须保留该限制。对于选择表达式，能产生结果的每条路径都须允许所请求的访问。被调函数可以在来源生存期内返回已声明的借用（\clause{access.source}）。
+\pnum \code{view} 授予只读访问权限，并限制视图的保存范围。被调函数不得将视图保存在全局存储、生存期更长的字段或逃逸闭包中。复制指向同一对象的句柄仍受此限制。投影、保留对象身份的转换及转发视图的调用均须保留该限制。对于选择表达式，能产生结果的每条路径都须允许所请求的访问。被调函数可以返回引用或视图，但其声明的来源须在结果的所有使用期间有效（\clause{access.source}）。
 
-\pnum 借用本身无需复制。类型支持时，可以构造独立的值。经其他路径进行的合法修改可通过视图观察到。两次读取的结果可能不同。
+\pnum 创建视图无需复制。类型支持时，可以构造独立的值。经其他路径进行的合法修改可通过视图观察到。两次读取的结果可能不同。
 
 \pnum 实现可以通过寄存器传值，也可以沿用现有存储。它必须保留可观察的对象身份、地址、别名关系、生存期及构造与析构的效果。
 \end{draftclause}
@@ -43,16 +99,16 @@ fun example(): int {
 
 \pnum \code{ref} 是上下文关键字。引用声明不带 \code{val} 或 \code{var}。\code{ref} 和 \code{mut ref} 可用于形参、局部别名、结构体字段或返回值。引用本身不能作为模板实参。允许引用普通类型形参所指定的类型。取地址表达式 \code{\&x} 产生指针。
 
-\pnum 引用字段只初始化一次。复制保留目标，移动转移引用关系。两种操作都不复制目标，也不增加目标的持有计数。析构外围值不会析构目标。通过只读路径访问 \code{mut ref} 字段时只能读取目标。各别名必须遵守 \clause{storage.safety} 的借用规则。
+\pnum 引用字段只初始化一次。复制保留目标，移动转移引用关系。两种操作都不复制目标，也不增加目标的持有计数。析构外围值不会析构目标。通过只读路径访问 \code{mut ref} 字段时只能读取目标。各别名必须遵守 \clause{storage.safety} 的访问规则。
 \end{draftclause}
 
-\begin{draftclause}{普通形参与借用形参}{access.param}
+\begin{draftclause}{参数传递与实参访问}{access.param}
 
-\pnum 普通形参 \code{x: T} 授予只读访问权限。结构体实参按 \clause{access.copy} 和 \clause{access.move} 提供一个值。类实参提供对象引用，来源权限允许时被调函数可以保留该引用。\code{x: view T} 按 \clause{access.view} 借用实参。函数模板的自动转发形参按 \clause{temp.forward} 确定权限。
+\pnum 普通形参 \code{x: T} 授予只读访问权限。结构体实参按 \clause{access.copy} 和 \clause{access.move} 提供一个值。类实参提供对象引用，来源权限允许时被调函数可以保留该引用。\code{x: view T} 按 \clause{access.view} 只读访问实参。函数模板的自动转发形参按 \clause{temp.forward} 确定权限。
 
-\pnum \code{ref x: T} 以只读方式借用存储位置。对应实参写作 \code{ref 表达式}。返回的引用可以读出值，也可以直接绑定别名。独立复制产生的值仅通过其内部的引用继续依赖来源存储。
+\pnum \code{ref x: T} 将只读引用绑定到存储位置。对应实参写作 \code{ref 表达式}。返回的引用可以读出值，也可以直接绑定别名。独立复制产生的值仅通过其内部的引用继续依赖来源存储。
 
-\pnum 全局变量在其生存期内可按与局部变量相同的权限规则借用。自动转发保留所借存储的身份。通过别名或转发形参再次借用同一位置时，仍须检查实参借用是否重叠（\clause{storage.safety}）。
+\pnum 全局变量在其生存期内适用与局部变量相同的访问规则。自动转发保留原存储的身份。通过别名或转发形参访问同一位置时，仍须检查各实参指称的存储是否重叠（\clause{storage.safety}）。
 
 \begin{lstlisting}[language=Jvav]
 var count = 41
@@ -64,12 +120,12 @@ fun check(): bool {
 }
 \end{lstlisting}
 
-\example{两个只读形参可以同时借用 \code{count}。\code{increment(count)} 通过转发修改该全局变量。若 \code{equal} 的第一个形参改为 \code{mut int}，则 \code{equal(count, count)} 非良构。}
+\example{两个只读形参可以同时指向 \code{count}。\code{increment(count)} 通过转发修改该全局变量。若 \code{equal} 的第一个形参改为 \code{mut int}，则 \code{equal(count, count)} 非良构。}
 \end{draftclause}
 
 \begin{draftclause}{可写形参}{access.param.mut}
 
-\pnum \code{x: mut T} 允许修改实参对象。对类而言，这项权限作用于对象，调用方的引用槽位保持不变。\code{mut ref x: T} 允许写入存储位置本身，实参必须指称可写存储并带有 \code{ref}。替换完整值要求槽位类型相同。借用基类子对象或擦除类型（\clause{types.object}）不会授予这项权限。
+\pnum \code{x: mut T} 允许修改实参对象。对类而言，这项权限作用于对象，调用方的引用槽位保持不变。\code{mut ref x: T} 允许写入存储位置本身，实参必须指称可写存储并带有 \code{ref}。替换完整值要求槽位类型相同。绑定到基类子对象或擦除类型（\clause{types.object}）不会授予这项权限。
 
 \begin{lstlisting}[language=Jvav]
 fun replace<T>(mut ref target: T, value: T) {
@@ -87,7 +143,7 @@ fun update(): int {
 
 \begin{draftclause}{返回引用的来源}{access.source}
 
-\pnum 返回 \code{ref T} 或 \code{mut ref T} 的函数使用 \code{return ref 表达式}。结果借用所选位置，其生存期和权限受提供存储的接收者或实参限制。返回指向函数结束时失效的局部对象的引用是非良构的。
+\pnum 返回 \code{ref T} 或 \code{mut ref T} 的函数使用 \code{return ref 表达式}。结果指称所选位置，其生存期和权限受提供存储的接收者或实参限制。返回指向函数结束时失效的局部对象的引用是非良构的。
 
 \pnum \code{ensures result from x} 指定允许的来源。\code{this} 表示接收者。来源包含其字段与元素。不同位置上的值相等不足以证明来源关系。\code{from} 仅在 \code{ensures result} 之后用作上下文关键字。
 
@@ -104,14 +160,14 @@ fun select<T>(ref a: T, ref b: T, condition: bool): ref T
 
 \pnum 每条正常返回路径都必须满足声明的关系。函数体能确定该关系时可省略声明。重写必须满足所有继承的来源关系。模块接口携带已验证的关系。外部绑定必须说明所保证的关系。无法证明安全的调用要求 \code{unsafe}，该标记不延长生存期。
 
-\pnum 局部引用直接绑定临时对象时，该对象存活到引用所在作用域结束。经过函数调用仍能确定提供存储的临时对象时也适用这条规则。实参转换若在临时存储中构造可选值或枚举，指向该存储的借用受临时对象生存期限制，即使原实参生存期更长。来源被移动、生存期结束或所指存储失效后，不得再使用引用。例如，向量重新分配存储后，原分配中的元素引用失效。
+\pnum 局部引用直接绑定临时对象时，该对象存活到引用所在作用域结束。经过函数调用仍能确定提供存储的临时对象时也适用这条规则。实参转换若在临时存储中构造可选值或枚举，指向该存储的引用受临时对象生存期限制，即使原实参生存期更长。来源被移动、生存期结束或所指存储失效后，不得再使用引用。例如，向量重新分配存储后，原分配中的元素引用失效。
 \end{draftclause}
 
 \begin{draftclause}{所有者与存储}{access.owner}
 
-\pnum 每个结构体值的生存期由其存储决定。除 \clause{access.move} 规定的情况外，所有者必须对构造完成的值执行一次析构。多个类引用可以共享一个对象。最后一个所有者释放对象时触发析构。借用本身不取得所有权。
+\pnum 每个结构体值的生存期由其存储决定。除 \clause{access.move} 规定的情况外，所有者必须对构造完成的值执行一次析构。多个类引用可以共享一个对象。最后一个所有者释放对象时触发析构。通过非拥有型路径访问对象不转移所有权。
 
-\pnum 存储选择必须保持所有权的可观察效果。可观察行为一致时，同一源程序可以使用局部存储、独占转移或引用计数实现。优化不得改变重载选择、类型检查或借用的有效性。
+\pnum 存储选择必须保持所有权的可观察效果。可观察行为一致时，同一源程序可以使用局部存储、独占转移或引用计数实现。优化不得改变重载选择、类型检查或访问路径的有效性。
 \end{draftclause}
 
 \begin{draftclause}{复制构造与替换}{access.copy}
@@ -127,11 +183,11 @@ fun select<T>(ref a: T, ref b: T, condition: bool): ref T
 
 \begin{draftclause}{破坏性移动与直接构造}{access.move}
 
-\pnum \code{move x} 消耗所拥有的值。成功后源绑定的生存期结束，不得再读取、赋值或析构。仍将使用与移动冲突的借用时，移动是非良构的。\code{move} 是上下文关键字。
+\pnum \code{move x} 消耗所拥有的值。成功后源绑定的生存期结束，不得再读取、赋值或析构。若后续仍会通过已有别名访问源对象且该访问与移动冲突，则移动非良构。\code{move} 是上下文关键字。
 
 \pnum 移动构造函数 \code{buffer(move source: buffer)} 隐含 \code{noexcept}。未声明移动构造函数时，默认移动转移基类和字段。单独定义析构函数或复制构造函数不阻止生成移动构造函数。移动后不调用源对象的析构函数。
 
-\pnum 返回表达式直接构造同类型结果时，必须使用最终结果存储，即使该类型不可复制和移动。返回局部拥有值时优先使用结果存储，其次尝试合法的移动，最后尝试合法的复制。借用形参不参与隐式移动。
+\pnum 返回表达式直接构造同类型结果时，必须使用最终结果存储，即使该类型不可复制和移动。返回局部拥有值时优先使用结果存储，其次尝试合法的移动，最后尝试合法的复制。直接绑定到实参存储的形参不参与隐式移动。
 
 \begin{lstlisting}[language=Jvav]
 struct latch {

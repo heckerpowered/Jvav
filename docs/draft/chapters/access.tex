@@ -1,6 +1,6 @@
 \begin{draftclause}{Bindings, paths and ownership}{types.access}
 
-\pnum A binding stores a value. An access path designates storage and determines what can be read or written through that path. A borrow permits access for a limited lifetime. The owner is responsible for ending the lifetime of the stored value.
+\pnum A binding stores a value. An access path designates storage and determines what can be read or written through that path. A non-owning path permits access without acquiring ownership and is valid only while its source remains valid. The owner is responsible for ending the lifetime of the stored value.
 
 \pnum \code{val} fixes the stored value. \code{var} permits replacement. Each introduces an independent binding. A copy of a structure has its own fields. A copy of a class reference designates the same object. A copy of a pointer preserves its target permissions.
 
@@ -21,11 +21,67 @@ fun example(): int {
 \example{The result is 9. \code{b} retains the first object and \code{r} reads the current contents of \code{a}.}
 \end{draftclause}
 
+\begin{draftclause}{Values, locations and initialization destinations}{access.result}
+
+\pnum A value describes the result of a computation. A location identifies storage for an object. Equal values can occupy distinct locations. The permissions of an access path determine which uses of the location are valid (\clause{types.access}).
+
+\pnum A name with storage, a dereference, an addressable field or element, and a call returning a reference designate locations. A projection depends on the lifetime of its owner. A bit field permits the specified reads and writes but has no independent address. Parentheses preserve the operand's location, permissions and ownership.
+
+\pnum Binding a reference to a location preserves its identity. When binding a reference requires a temporary, materialize the value once and apply \clause{access.source}. A conversion that creates a wrapper gives the wrapper its own location. A reference to that wrapper depends on its lifetime even when its contents refer to a longer-lived object.
+
+\pnum An initialization destination supplies storage for a new result. It can be a binding, a value parameter, a function result, a field, an array element or a payload within another result. The destination need not have a source-level name. Its address alone grants no permission to read an uninitialized object or to replace a live one.
+
+\pnum When a constructor or a call returning a fresh value initializes a destination of the same type, its result object is the object being initialized. This rule applies recursively through parentheses, same-type returns, conversion operators returning by value and the selected result of a branch. It requires no intervening copy or move. The destination of an optional or enum payload is the corresponding part of the enclosing storage.
+
+\pnum Obtaining an independent value from an existing location follows \clause{access.copy} and \clause{access.move}. A reference result supplies the source location. A call initializes its value parameters before entering the body. A parameter declared \code{defer value: T} can retain a deferred value until a use requires \code{T}. A fresh result uses the initialization destination at that use (\clause{defer.general}).
+
+\pnum Destination selection preserves evaluation order and the number of evaluations. Only a successful initialization makes the complete result live. On failure unwind completed subobjects under \clause{access.dtor}. Replacement of a live value follows \clause{access.copy}.
+
+\begin{lstlisting}[language=Jvav]
+struct point(val x: int, val y: int)
+fun make_point(): point = point(3, 4)
+fun example() {
+    val p = (make_point())
+    ref r = p
+    val q = r
+}
+\end{lstlisting}
+
+\example{The constructor initializes \code{p} through the return of \code{make\_point}. The alias \code{r} designates the location of \code{p}. The copy \code{q} has its own location.}
+\end{draftclause}
+
+\begin{draftclause}{Deferred evaluation}{defer.general}
+
+\pnum In \code{defer E}, \code{E} extends to the current expression boundary. Ordinary precedence and associativity determine the outermost operation. Grouping parentheses add no operation. Creation evaluates each strict direct operand of that operation once in source order and stores its value. Demand performs the outermost operation using the saved values.
+
+\pnum A call saves its receiver and arguments, construction saves its arguments and subscripting saves the indexed value and indices. Short-circuit logic, optional fallback and conditional selection evaluate only the left operand or condition at creation. Demand selects and evaluates the remaining operands under the usual rules. Effects and exceptions belong to the phase that executes the operation.
+
+\begin{lstlisting}[language=Jvav]
+defer val result: int = combine(first(), second())
+val saved = result
+val answer: int = saved
+val again: int = result
+\end{lstlisting}
+
+\example{The first line calls \code{first()} and then \code{second()}. The second makes \code{saved} and \code{result} share a deferred computation. The third calls \code{combine}. The fourth reads the cached integer. In \code{defer a() + b() * c()}, creation includes multiplication. Only addition remains for demand.}
+
+\pnum A local declaration \code{defer val x = E} creates a deferred value as in \code{val x = defer E}. An optional type annotation on \code{x} specifies the result type. A parameter declared \code{defer value: T} or \code{move defer value: T} accepts such a producer of \code{T} or a ready \code{T}. Ordinary arguments are evaluated before entry. The additional \code{move} permits storage transfer under the usual parameter rules. A binding or return annotation \code{: defer T} permits forwarding the producer. A use requiring \code{T} demands the result.
+\end{draftclause}
+
+\begin{draftclause}{Demand and caching}{defer.demand}
+
+\pnum A deferred value permits any number of demands. Its outermost operation executes at most once. Inferred bindings, by-value arguments and returns of the deferred value share the same evaluation state. Explicit moves follow \clause{access.move}. Each execution of the creating expression produces an independent deferred value.
+
+\pnum Implicit demands and explicit calls such as \code{saved()} share the outcome. After success, later demands read the saved result, including an absent optional. A void operation records completion. If the operation throws, later demands rethrow the saved exception with its original type and payload. Destruction never initiates evaluation.
+
+\pnum When at most one demand is possible, the operation may construct the result directly at the destination under \clause{access.result}. When the result must be retained, by-value reads follow the ordinary copy rules. A failed copy leaves the saved result intact. Recursive demand before completion terminates the program. See \issue{O16} for cross-thread sharing and cancellation and \issue{O17} for captures by reference.
+\end{draftclause}
+
 \begin{draftclause}{Read-only, non-escaping access}{access.view}
 
-\pnum \code{view} grants read-only access and prohibits escape of the borrow. The callee must not retain it in global storage, a longer-lived field or an escaping closure. Copying a handle to the same object preserves this restriction. It also applies through projections, conversions that preserve identity, and calls that forward a borrow. For a choice expression, every alternative that can yield the result must permit the requested access. The callee may return a declared borrow within its source lifetime (\clause{access.source}).
+\pnum \code{view} grants read-only access and restricts where the view may be retained. The callee must not retain it in global storage, a longer-lived field or an escaping closure. Copying a handle to the same object preserves this restriction. It also applies through projections, conversions that preserve identity, and calls that forward the view. For a choice expression, every alternative that can yield the result must permit the requested access. The callee may return a reference or view whose declared source remains valid for all uses of the result (\clause{access.source}).
 
-\pnum The borrow itself requires no copy. A separate value can be constructed when its type supports the operation. A view observes legal changes made through another path. Two reads may yield different results.
+\pnum Creating the view requires no copy. A separate value can be constructed when its type supports the operation. A view observes legal changes made through another path. Two reads may yield different results.
 
 \pnum An implementation may pass a value in a register or use the existing storage. It must preserve observable object identity, addresses, aliasing, lifetime and the effects of construction and destruction.
 \end{draftclause}
@@ -43,16 +99,16 @@ fun example(): int {
 
 \pnum \code{ref} is contextual. A reference declaration uses neither \code{val} nor \code{var}. \code{ref} and \code{mut ref} may qualify a parameter, local alias, structure field or result. A reference cannot itself be a template argument. A reference to an ordinary type parameter is permitted. The address expression \code{\&x} produces a pointer.
 
-\pnum A reference field is initialized once. Copying it preserves its target and moving it transfers the reference. Neither operation copies or retains the target. Destroying the enclosing value does not destroy the target. A read-only path to a \code{mut ref} field permits only reads of the target. Aliases must respect the borrowing rules of \clause{storage.safety}.
+\pnum A reference field is initialized once. Copying it preserves its target and moving it transfers the reference. Neither operation copies or retains the target. Destroying the enclosing value does not destroy the target. A read-only path to a \code{mut ref} field permits only reads of the target. Aliases must respect the access rules of \clause{storage.safety}.
 \end{draftclause}
 
-\begin{draftclause}{Ordinary and borrowed parameters}{access.param}
+\begin{draftclause}{Parameter passing and access to arguments}{access.param}
 
-\pnum An ordinary \code{x: T} parameter grants read-only access. A structure argument supplies a value under \clause{access.copy} and \clause{access.move}. A class argument supplies a reference which the callee may retain subject to the permissions of its source. \code{x: view T} borrows the argument under \clause{access.view}. Forwarding parameters of function templates obtain their permissions under \clause{temp.forward}.
+\pnum An ordinary \code{x: T} parameter grants read-only access. A structure argument supplies a value under \clause{access.copy} and \clause{access.move}. A class argument supplies a reference which the callee may retain subject to the permissions of its source. \code{x: view T} provides read-only access to the argument under \clause{access.view}. Forwarding parameters of function templates obtain their permissions under \clause{temp.forward}.
 
-\pnum \code{ref x: T} borrows a storage location for reading. The corresponding argument is written \code{ref expression}. A returned reference can be read to obtain a value or used directly to bind an alias. A value obtained by an independent copy no longer depends on the source storage except through references contained in the copy.
+\pnum \code{ref x: T} binds a read-only reference to a storage location. The corresponding argument is written \code{ref expression}. A returned reference can be read to obtain a value or used directly to bind an alias. A value obtained by an independent copy no longer depends on the source storage except through references contained in the copy.
 
-\pnum A global variable can be borrowed during its lifetime under the same permission rules as a local variable. Automatic forwarding preserves the identity of the borrowed storage. Borrowing the same location through an alias or a forwarding parameter remains subject to the argument overlap rules (\clause{storage.safety}).
+\pnum During its lifetime, a global variable is subject to the same access permissions as a local variable. Automatic forwarding preserves the identity of the original storage. Access to the same location through an alias or a forwarding parameter remains subject to the argument overlap rules (\clause{storage.safety}).
 
 \begin{lstlisting}[language=Jvav]
 var count = 41
@@ -64,12 +120,12 @@ fun check(): bool {
 }
 \end{lstlisting}
 
-\example{Both read-only parameters can borrow \code{count} simultaneously. The call \code{increment(count)} modifies the global variable through forwarding. If the first parameter of \code{equal} were changed to \code{mut int}, the call \code{equal(count, count)} would be ill-formed.}
+\example{Both read-only parameters can refer to \code{count} simultaneously. The call \code{increment(count)} modifies the global variable through forwarding. If the first parameter of \code{equal} were changed to \code{mut int}, the call \code{equal(count, count)} would be ill-formed.}
 \end{draftclause}
 
 \begin{draftclause}{Mutable parameters}{access.param.mut}
 
-\pnum \code{x: mut T} permits modification of the supplied object. For a class this permission covers the object and leaves the caller's reference slot fixed. \code{mut ref x: T} grants write access to the storage location itself. Its argument must designate writable storage and carry \code{ref}. Replacing a whole value requires a slot of the same type. Borrowing a base subobject or erasing a value (\clause{types.object}) cannot grant that permission.
+\pnum \code{x: mut T} permits modification of the supplied object. For a class this permission covers the object and leaves the caller's reference slot fixed. \code{mut ref x: T} grants write access to the storage location itself. Its argument must designate writable storage and carry \code{ref}. Replacing a whole value requires a slot of the same type. Binding a reference to a base subobject or erasing a value (\clause{types.object}) cannot grant that permission.
 
 \begin{lstlisting}[language=Jvav]
 fun replace<T>(mut ref target: T, value: T) {
@@ -87,7 +143,7 @@ fun update(): int {
 
 \begin{draftclause}{Sources of a returned reference}{access.source}
 
-\pnum A function returning \code{ref T} or \code{mut ref T} uses \code{return ref expression}. The result borrows the selected location. Its lifetime and permissions are bounded by the receiver or argument supplying the storage. A reference to a local object that dies on return is ill-formed.
+\pnum A function returning \code{ref T} or \code{mut ref T} uses \code{return ref expression}. The result designates the selected location. Its lifetime and permissions are bounded by the receiver or argument supplying the storage. A reference to a local object that dies on return is ill-formed.
 
 \pnum \code{ensures result from x} names an allowed source. \code{this} denotes the receiver. Fields and elements of a source are included. Equal values at distinct locations cannot establish a source relation. \code{from} is contextual after \code{ensures result}.
 
@@ -104,14 +160,14 @@ fun select<T>(ref a: T, ref b: T, condition: bool): ref T
 
 \pnum Every normal return must satisfy the declared relation. The relation may be inferred when the body determines it. Overrides must respect all inherited source relations. A module interface carries the verified relation. An external binding must specify the relation it guarantees. A call whose safety cannot be established requires \code{unsafe}, which does not extend a lifetime.
 
-\pnum A local reference bound directly to a temporary extends its lifetime to the end of the reference's scope. The same rule applies through a call if the temporary supplying the storage can be identified. When converting an argument constructs an optional or an enum in temporary storage, a borrow of that storage depends on the temporary even if the original argument lives longer. Moving the source, ending its lifetime or invalidating the designated storage precludes subsequent use. In particular a vector reallocation invalidates references into the former allocation.
+\pnum A local reference bound directly to a temporary extends its lifetime to the end of the reference's scope. The same rule applies through a call if the temporary supplying the storage can be identified. When converting an argument constructs an optional or an enum in temporary storage, a reference to that storage depends on the temporary even if the original argument lives longer. Moving the source, ending its lifetime or invalidating the designated storage precludes subsequent use. In particular a vector reallocation invalidates references into the former allocation.
 \end{draftclause}
 
 \begin{draftclause}{Owners and storage}{access.owner}
 
-\pnum Each structure value has a lifetime determined by its storage. Its owner must destroy a completely constructed value once, subject to \clause{access.move}. Class references may share an object. The last owner to release a class object causes its destruction. Borrowing by itself does not acquire ownership.
+\pnum Each structure value has a lifetime determined by its storage. Its owner must destroy a completely constructed value once, subject to \clause{access.move}. Class references may share an object. The last owner to release a class object causes its destruction. Access through a non-owning path does not transfer ownership.
 
-\pnum Storage selection must preserve the effects of ownership. Local storage, exclusive transfer and reference counting may implement the same source program where their observable behavior agrees. An optimization cannot alter overload selection, type checking or the validity of a borrow.
+\pnum Storage selection must preserve the effects of ownership. Local storage, exclusive transfer and reference counting may implement the same source program where their observable behavior agrees. An optimization cannot alter overload selection, type checking or the validity of an access path.
 \end{draftclause}
 
 \begin{draftclause}{Copy construction and replacement}{access.copy}
@@ -127,11 +183,11 @@ fun select<T>(ref a: T, ref b: T, condition: bool): ref T
 
 \begin{draftclause}{Destructive move and direct construction}{access.move}
 
-\pnum \code{move x} consumes an owned value. After success the source binding's lifetime ends. It cannot be read, assigned or destroyed again. A move is ill-formed if a conflicting borrow of the source will still be used. \code{move} is contextual.
+\pnum \code{move x} consumes an owned value. After success the source binding's lifetime ends. It cannot be read, assigned or destroyed again. A move is ill-formed if a subsequent access to the source through an existing alias would conflict with the move. \code{move} is contextual.
 
 \pnum The move constructor \code{buffer(move source: buffer)} is implicitly \code{noexcept}. In its absence the default move transfers the base and fields. Defining a destructor or copy constructor alone does not suppress this move. The source destructor is not called.
 
-\pnum Construction of a result of the same type directly in the return expression uses the final result storage even if copying and moving are unavailable. A returned local owner uses the result storage where possible, otherwise a permitted move, then a permitted copy. A borrowed parameter is never moved implicitly.
+\pnum Construction of a result of the same type directly in the return expression uses the final result storage even if copying and moving are unavailable. A returned local owner uses the result storage where possible, otherwise a permitted move, then a permitted copy. A parameter bound directly to the caller's storage is never moved implicitly.
 
 \begin{lstlisting}[language=Jvav]
 struct latch {

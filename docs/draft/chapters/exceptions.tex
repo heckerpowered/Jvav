@@ -43,7 +43,21 @@ fun start(raw: int) {
 \end{draftclause}
 
 \begin{draftclause}{Inferred exception sets}{except.infer}
-\pnum The exception set contains the exception values that may escape. Throwing a known enumerator contributes that member alone. Throwing any other enumeration expression contributes every member of its type. Argument evaluation contributes its exceptions at the call. An ordinary call also contributes the callee's set. For a body that can suspend, its escaping exceptions contribute at the operations that can raise them (\clause{stmt.async}, \clause{lib.async}, \clause{lib.coroutine}, \clause{lib.generator}). External calls admit no Jvav exception across the foreign boundary (\issue{O22}).
+\pnum The exception set contains the exception values that may escape. A known enumerator contributes that member alone. An unknown enumeration value is bounded by its enumeration. Argument evaluation contributes its exceptions at the call. An ordinary call also contributes the callee's set after substitution. For a body that can suspend, its escaping exceptions contribute at the operations that can raise them (\clause{stmt.async}, \clause{lib.async}, \clause{lib.coroutine}, \clause{lib.generator}). External calls admit no Jvav exception across the foreign boundary (\issue{O22}).
+
+\pnum The set can depend on the value thrown from a parameter, the exceptions of an invoked callback or the exceptions delivered by an awaited task. Preserve these dependencies through read-only copies of known origin. At a call substitute the corresponding argument, retaining any exclusions imposed by handlers in the callee. A forwarded parameter can itself remain symbolic. When the producer cannot be determined, use the union of possible producers. Check a declared \code{noexcept} against all admitted inputs.
+
+\begin{lstlisting}[language=Jvav]
+enum io_error { missing, denied, invalid }
+enum parse_error { malformed }
+error_set read_error = io_error.missing | io_error.denied
+error_set load_error = read_error | parse_error
+
+fun raise(e: io_error) { throw e }
+fun read() { raise(io_error.missing) }
+\end{lstlisting}
+
+\pnum Only \code{io\_error.missing} escapes from \code{read}. A namespace declaration \code{error\_set} gives a name to a union of enumerations, individual members and other such sets. Each operand must resolve unambiguously. Forward references are permitted, cycles are ill-formed and duplicates contribute once. An enumeration contributes all its members. A set name may be used in other set declarations and in descriptions of inferred effects. It introduces no runtime value or type, imposes no annotation on a function and does not change handler matching.
 
 \pnum A required dynamic import without a fallback contributes \code{dynamic\_import\_error} on resolution failure (\clause{platform.dynamic}). With a fallback include its escaping exceptions. A potentially failing \code{!!}, access to an optional payload or checked runtime downcast by \code{as} contributes its check exception. These runtime exceptions match any catch-all handler (\clause{except.handle}) or \code{try?}. A proven successful check has no such contribution.
 
@@ -64,7 +78,13 @@ fun start(raw: int) {
 \lead{A handler can recover from one enumerator, every value of a type or any exception reaching the protected block.}
 
 \begin{draftclause}{Handler selection}{except.handle}
-\pnum Search the innermost handlers in source order. \code{catch (E.a, E.b)} matches any listed member by type and value. An enum binding matches its exact type. \code{catch}, \code{catch (e: exception)} and \code{catch (e)} match any exception. The last two bind the original exception. Bindings are read-only. No handler catches a trap.
+\pnum Search the innermost handlers in source order. \code{catch (E.a, E.b)} matches any listed member by type and value. An enum binding matches its exact type. \code{catch}, \code{catch (e: exception)} and \code{catch (e)} match any exception. The last two bind the original exception. Bindings are read-only. An unprotected trap remains fatal.
+
+\pnum A handler naming \code{std.system.fault.system\_fault} or one of its members protects execution of the corresponding \code{try} body (\clause{lib.memory.mapping}). Protection covers argument evaluation and synchronous calls on the same thread, independently of inlining. That handler list and its guards run outside this protection and may be protected by an enclosing handler. Protection does not follow a task across suspension or a change of thread.
+
+\pnum On a recoverable synchronous fault, search from the innermost protected operation outwards in source order for a handler explicitly naming the fault type or member. A false guard continues the search with the original fault. Perform cleanup for the scopes exited. A catch-all, \code{try?} and \code{try!} do not intercept a fault. An unmatched fault is fatal.
+
+\pnum A synchronous fault contributes nothing to the inferred exception set or to \code{noexcept}. Infer exceptions from reachable guards and handlers as usual. An explicit \code{throw} of a \code{system\_fault} value raises an ordinary exception, including when rethrowing a handler binding. Neither \code{fastfail()} nor \code{\_\_fastfail()} can be caught. Noncontinuable exceptions and loss of process integrity are unrecoverable.
 
 \pnum Evaluate an optional \code{if} guard once after a match, with the binding in scope. The guard has type \code{bool}. On false, test the next handler with the original exception. Exceptions raised by the guard propagate outward. A guarded match alone need not remove the exception from the inferred set. An unguarded catch-all must come last.
 
@@ -97,7 +117,23 @@ pure fun bounded(n: int): int {
 
 \pnum The read-only properties \code{name}, \code{type\_name} and \code{member\_name} have type \code{string}. For \code{input\_error.too\_large} they yield \code{"input\_error.too\_large"}, \code{"input\_error"} and \code{"too\_large"}, respectively. For a runtime exception without an enumeration, \code{type\_name} is \code{"exception"} and both other properties give the exception name, for example \code{"empty\_optional"}.
 
-\pnum A statement \code{throw e} raises the original exception. For a catch-all binding or a direct read-only copy of it, the throw contributes only the values that can reach that handler. An \code{exception} value of unknown origin contributes all catchable exceptions.
+\pnum A native \code{exception} value occupies two machine words, a pointer to a static descriptor and a \code{uintptr} payload. The descriptor identifies the exception member within a linked program. A handler that binds the enumeration alone observes only that member. A handler that binds \code{exception} retains the payload across copies, suspended execution and \code{throw e}. A handler guard that rejects the exception leaves both words unchanged.
+
+\pnum The read-only property \code{code} has type \code{uintptr}. Zero denotes the absence of a numeric cause. In this case \code{domain} yields \code{type\_name}. For standard library errors and built-in exceptions, \code{message} gives a short description of the member. It yields \code{name} if no description is available.
+
+\pnum For a saved numeric cause, \code{domain} identifies the source of the code, for example \code{"POSIX"}, \code{"Win32"} or \code{"getaddrinfo"}. Native desktop targets request a description only when reading \code{message} or reporting an uncaught exception. If no valid text is available, the member description or name applies. Text can depend on the locale and may require allocation. Use the exception member, domain and numeric code for program decisions.
+
+\pnum The native operation \code{\_\_system\_error(reason, code)} evaluates a payload-free enumeration value and a \code{uintptr}, in that order, and produces an \code{exception}. It does not read a global error variable. The payload does not participate in handler selection, equality, or the set of escaping exceptions. An implementation may omit any part of the representation on an internal call edge if it can reconstruct every observable result.
+
+\begin{lstlisting}[language=Jvav]
+enum failure { write_failed }
+
+fun failed(code: uintptr) {
+    throw __system_error(failure.write_failed, code)
+}
+\end{lstlisting}
+
+\pnum A statement \code{throw e} raises the original exception. For a handler binding or a read-only copy of known origin, the throw contributes only the values that can reach that handler. An \code{exception} of unknown origin contributes the open set of all catchable exceptions. A handler removes only the values it handles on that path. For example, after an unconditional handler for one enumeration, the open set excludes that enumeration and still admits unrelated exceptions.
 
 \begin{lstlisting}[language=Jvav]
 fun checked(n: int): int try {
@@ -118,6 +154,10 @@ fun checked(n: int): int try {
 \pnum \code{T?} is empty or contains one value of type \code{T}. A stored payload must be a value with finite layout. \code{void} cannot be a payload. Copy, move and destroy a present payload according to its type. Optionality alone does not require a separate allocation. \code{T??} distinguishes an empty outer optional from a present outer optional with an empty payload.
 
 \pnum A value of type \code{T} implicitly supplies a present \code{T?}. A contextual \code{null} denotes an empty optional or a null pointer of the target type. \code{x.has\_value} is true exactly when \code{x} is present. Comparing an optional with \code{null} tests absence. Use \code{as} to disambiguate a literal when needed.
+
+\pnum For a type \code{T} with built-in equality, \code{==} and \code{!=} compare two operands of type \code{T?}, or one operand of type \code{T?} and one of type \code{T} in either order. A literal that fits \code{T} may supply the latter operand. Each operand is evaluated once, from left to right. A plain value supplies a present operand. Two empty operands compare equal. An empty operand and a present operand compare unequal. Two present operands compare equal exactly when their payloads compare equal. This rule applies recursively to nested optionals. Inequality is the negation of equality. These rules introduce no ordering or arithmetic on optionals.
+
+\pnum For example, if \code{speed} has type \code{uint64?} and is empty, \code{speed != 0} is true and \code{speed != null} is false. To require a known nonzero speed, write \code{(speed ?: 0) != 0}.
 
 \begin{lstlisting}[language=Jvav]
 fun distinct_states(): bool {

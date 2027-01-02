@@ -11,6 +11,27 @@
 
 \pnum 可移植标量操作不依赖堆或流提供方。原生布局、原始内存、宽文本、文本视图与设备访问需要目标平台支持。概要中的目标选择条件见 \clause{lib.target}。实验性描述、兼容源码与编译器观察结果另行标明性质。
 
+\pnum 系统绑定保留宿主 API 的参数表示和错误语义。底层封装检查类型系统、内存安全、资源所有权及操作契约所要求的条件。满足这些条件后，宿主决定是否支持该请求。若请求的有效性取决于宿主当前状态，仅凭缓存的观测结果不得拒绝请求。
+
+\pnum 标准库将宿主失败转换为异常时，应在清理资源前保存可用的错误码。仅有布尔结果、参数检查失败或无法取得稳定错误码时，报告成员说明，\code{code} 为零。原生桌面上的 \code{getaddrinfo}（POSIX）、\code{ALSA}、\code{OSStatus} 与 \code{Npcap} 错误域保留有符号状态的低 32 位。以 \code{e.code as int} 读取其有符号值。
+
+\pnum 编解码器遵守所实现的格式和协议。高层操作可以设置资源预算。其契约应说明默认值、单位、作用范围、调整方式和超限结果。调整预算不改变协议字段宽度、对端通告的限制或宿主要求。
+
+\clausebreak
+\begin{drafttable}{YP{.38\linewidth}}
+\textbf{实验性实现} & \textbf{相关条款} \\ \midrule
+密码算法与原语 & \clause{lib.primitives} \\
+进程内虚拟以太网与双栈协议栈 & \clause{lib.network.stack} \\
+虚拟栈的 TCP Fast Open、TCP-AO 与多路径连接 & \clause{lib.network.tcp.fast}、\clause{lib.network.tcp.auth}、\clause{lib.network.tcp.multipath} \\
+TLS 1.3、HTTPS 协议选择、HTTP/2 与 HPACK、HTTP/3 与 QPACK & \clause{lib.network.https.protocol} \\
+QUIC v1 流与数据报 & \clause{lib.network.quic.streams}、\clause{lib.network.clients} \\
+MQTT、FTP、SMTP 与 gRPC 客户端 & \clause{lib.network.clients} \\
+USB、HID、MIDI、经典蓝牙、相机与 PCM 设备 I/O & \clause{lib.host.devices} \\
+\code{std.ui} 的原生窗口宿主 & \clause{lib.host.devices} \\
+资料性附录中的机器模型 & \clause{lib.machine} \\
+\end{drafttable}
+\note{目标平台的可用性与实现成熟度分别说明。未标记的功能也不保证接口稳定或在所有目标上可用。}
+
 \end{draftclause}
 
 \begin{draftclause}{命名空间索引}{lib.index}
@@ -76,22 +97,50 @@ struct point(val x: int, val y: int) {
 
 \input{chapters/generated/meta}
 
+\begin{draftclause}{作用域函数}{lib.scope.functions}
+\pnum 导入 \code{std.scope} 后可使用下列作用域函数。接收者或 \code{with} 的首个实参只求值一次。进入函数后，闭包恰好调用一次。闭包抛出的异常向调用方传播。安全访问链跳过调用时，也不执行闭包（\clause{except.optional}）。
+
+\pnum \code{x.let} 和 \code{x.also} 将 \code{x} 传给闭包的唯一形参，省略形参名时为 \code{it}。\code{x.run}、\code{x.apply} 和 \code{with(x)} 使用接收者闭包，其中 \code{this} 表示该值。\code{let}、\code{run} 和 \code{with} 返回闭包的结果，结果可以是 \code{void}。\code{also} 和 \code{apply} 执行结果为 \code{void} 的操作，随后返回原值。对类对象，返回的句柄仍指向同一对象。\code{apply} 不接受结构体，以免将闭包对副本的修改误认为对原值的修改。
+
+\pnum \code{x.take\_if} 与 \code{x.take\_unless} 将 \code{x} 传给一元布尔谓词。前者在条件为真时、后者在条件为假时返回含原值的可选值，其余情况返回 \code{null}。这些函数遵循普通闭包的参数、捕获和返回类型限制（\clause{types.function}）。
+
+\begin{lstlisting}[language=Jvav]
+import std.scope
+
+class settings(var port: int)
+
+fun server(port: int?): int {
+    val chosen = port?.take_if { it > 0 } ?: 8080
+    val config = settings(0).apply { this.port = chosen }
+    return with(config) { this.port }
+}
+\end{lstlisting}
+
+\input{chapters/generated/scope}
+\end{draftclause}
+
 \begin{draftclause}{迭代与集合变换}{lib.iterable}
 
-\pnum \code{std.collections} 中的 \code{iterable<T>} 以 \code{iterator()} 的返回类型作为关联类型。游标必须提供 \code{has\_next(): bool} 和 \code{next(): T}。数组和 \code{span} 提供按索引递增的游标。借用存储必须在整个遍历期间有效。
+\pnum \code{std.collections} 中的 \code{iterable<T>} 以 \code{iterator()} 的返回类型作为关联类型。游标必须提供 \code{has\_next(): bool} 和 \code{next(): T}。数组和 \code{span} 提供按索引递增的游标。底层存储必须在整个遍历期间有效。
 
 \pnum 对可迭代对象，\code{for (x in source)} 只求值一次 \code{source} 并调用一次 \code{iterator()}。迭代操作采用普通成员调用的查找规则，包括符合条件的自由函数。每次先调用 \code{has\_next()}，若为假则结束。否则调用一次 \code{next()}，将结果绑定为本轮只读变量 x，再执行循环体。\code{continue} 返回条件检查，\code{break} 结束循环。
 
-\pnum 接口默认方法可声明一个 \code{inline} 单参数回调。实参可以是尾随块或括号内的闭包表达式。用 \code{it} 或箭头前的显式名字引用元素。回调同步借用调用方变量，只能直接调用，不能保存或返回。
+\pnum 接口默认方法可声明一个 \code{inline} 单参数回调。实参可以是尾随块或括号内的闭包表达式。用 \code{it} 或箭头前的显式名字引用元素。回调同步访问调用方变量的原存储，只能直接调用，不能保存或返回。
 
 \pnum 回调体是独立的语句作用域，可包含局部声明、分支、循环和嵌套闭包。\code{return} 只结束本次回调。返回类型为 \code{void} 的回调允许空块并丢弃末尾表达式的结果。需要值时，每条正常结束的路径都须通过显式返回或末尾表达式提供结果。
 
-\pnum \code{iterable<T>} 的默认方法 \code{map} 和 \code{filter} 立即按遍历顺序产生使用默认分配器的新向量。前者收集每次变换的结果，后者保留谓词为真的原值。若源满足 \code{sized}，\code{map} 先按 \code{size()} 预留空间。\code{for\_each} 对每个元素执行一次操作。空序列不执行回调。异常终止遍历并向调用方传播。
+\pnum \code{iterable<T>} 的默认变换方法直接返回惰性序列。\code{map} 返回 \code{transforming\_sequence}，\code{filter} 返回 \code{filtering\_sequence}。两者均保存源和闭包，创建序列时不读取元素。每次遍历都按需执行回调，回调抛出的异常传播给请求元素的一方。\code{take}、\code{drop}、\code{flat\_map}、\code{distinct} 和 \code{sorted} 等变换也可直接用于源集合。
+
+\pnum \code{to\_vector()} 遍历源一次，按遍历顺序返回一个新向量。反射序列（\clause{temp.reflect}）上的遍历在编译期进行。
+
+\pnum \code{map\_now} 和 \code{filter\_now} 仅在调用期间使用回调，立即按遍历顺序产生使用默认分配器的新向量。前者收集每次变换的结果，后者保留谓词为真的原值。若源满足 \code{sized}，\code{map\_now} 先按 \code{size()} 预留空间。\code{for\_each} 对每个元素执行一次操作。空输入不执行回调。异常终止遍历并向调用方传播。
 
 \clausebreak
-\pnum 向量保存原生值和拥有引用。复制元素时复制结构体值或类引用。重新分配缓冲区时移动存活的元素，指向旧存储的借用随之失效。移除元素使对相应槽位的借用失效。通过别名操作或在求值实参期间也遵循这些规则。游标持有来源容器。改变元素个数使原有游标失效，替换元素值保留游标。使用失效游标或越过末尾会终止执行。
+\pnum 向量保存原生值和拥有引用。复制元素时复制结构体值或类引用。重新分配缓冲区时移动存活的元素，指向旧存储的引用和视图随之失效。移除元素使对相应槽位的引用和视图失效。通过别名操作或在求值实参期间也遵循这些规则。游标持有来源容器。改变元素个数使原有游标失效，替换元素值保留游标。使用失效游标或越过末尾会终止执行。
 
-\pnum 向量持有一个分配器实例。传入的分配器遵循一般的构造、复制和移动规则。有字段的分配器须显式传入，无字段的分配器可以使用可访问的默认构造方式。分配器和元素均不得含借用字段。扩容期间分配器的地址保持不变。最后一个引用释放时，先逆序析构剩余元素，再通过该分配器释放缓冲区，最后析构分配器。
+\pnum \code{v.push\_back(defer make\_item(x()))} 在扩容前求出 \code{x()}。向量准备好槽位后，在该处请求 \code{make\_item} 的结果（\clause{defer.general}、\clause{access.result}）。若传入的具名延迟值还会被读取，向量按值取得缓存结果（\clause{defer.demand}）。扩容失败不会触发求值。构造成功后才增加长度并使游标失效。构造抛出异常时长度不变，已经完成的扩容仍然有效。普通实参遵循通常的求值、复制和移动规则。
+
+\pnum 向量持有一个分配器实例。传入的分配器遵循一般的构造、复制和移动规则。有字段的分配器须显式传入，无字段的分配器可以使用可访问的默认构造方式。分配器和元素均不得含非拥有型引用字段。扩容期间分配器的地址保持不变。最后一个引用释放时，先逆序析构剩余元素，再通过该分配器释放缓冲区，最后析构分配器。
 
 \pnum 双端队列 \code{deque} 用环形缓冲区存放元素。\code{queue} 按插入顺序移除和遍历元素，\code{stack} 按插入顺序的逆序移除和遍历元素。\code{priority\_queue} 移除最大元素，按堆的存储顺序遍历。\code{list} 插入和删除时保持其余节点的地址不变。即使节点地址不变，结构变更也会使原有游标失效。
 
@@ -106,7 +155,7 @@ struct point(val x: int, val y: int) {
 \pnum 使用 \code{throwing\_allocator} 时，容量无法表示会抛出 \code{allocation\_error.size\_overflow}。哈希容器的条目使用此分配器时，若未指定桶分配器，桶数组使用 \code{throwing\_allocator<usize>}。其他情况下桶分配器默认为 \code{allocator<usize>}。
 
 \clausebreak
-\pnum 在 \code{std.collections.sequence} 中，\code{range(first, end)} 从 \code{first} 开始递增遍历整数，不含 \code{end}。向量的 \code{as\_sequence()} 保留向量并记录其版本。结构修改会使后续对源的访问失效。每次调用 \code{iterator()} 都会开始一次独立遍历。筛选游标可在 \code{has\_next()} 中预读并缓存一个匹配项。映射游标在 \code{next()} 请求元素时执行变换。\code{take(n)} 产出 \code{n} 个元素后停止读取源。带尾随块的调用根据接收者类型选择方法。序列的 \code{filter \{ it > 0 \}} 和 \code{map \{ it * 2 \}} 保存闭包，遍历时才执行。保留空实参列表的写法具有相同行为。\code{to\_vector()} 立即遍历序列并收集结果。
+\pnum 在 \code{std.collections.sequence} 中，\code{range(first, end)} 从 \code{first} 开始递增遍历整数，不含 \code{end}。对向量直接调用首个惰性变换或显式调用 \code{as\_sequence()}，都会保留向量并记录其版本。结构修改会使后续对源的访问失效。每次调用 \code{iterator()} 都会开始一次独立遍历。筛选游标可在 \code{has\_next()} 中预读并缓存一个匹配项。映射游标在 \code{next()} 请求元素时执行变换。\code{take(n)} 产出 \code{n} 个元素后停止读取源。带尾随块的调用根据接收者类型选择方法。集合和序列的 \code{filter \{ it > 0 \}} 和 \code{map \{ it * 2 \}} 保存闭包，遍历时才执行。保留空实参列表的写法具有相同行为。\code{to\_vector()} 立即遍历序列并收集结果。
 
 \pnum 调用 \code{to<C>()} 以空实参列表构造新的 \code{C<T>}，其中 \code{T} 是序列元素类型。遍历一次序列，按 \code{push\_back}、\code{insert}、\code{push} 的顺序选择第一个可用操作，逐个传入元素。目标容器决定遍历顺序和重复元素的处理方式。\code{to\_vector()} 等价于 \code{to<vector>()}。
 
@@ -332,13 +381,13 @@ fun main(): int {
 \end{draftclause}
 
 \topic{内存、终止与顺序}
-\lead{跨度描述借用的元素。字节操作规定访问的确切范围。屏障约束调用线程中的访问顺序。}
+\lead{跨度表示一段连续的元素，不拥有这些元素。字节操作规定访问的确切范围。屏障约束调用线程中的访问顺序。}
 
-\begin{draftclause}{连续存储借用}{lib.span}
+\begin{draftclause}{连续存储的视图}{lib.span}
 
-\pnum \code{span<T>(array)} 覆盖定长数组，或元素为内置数值或布尔类型的动态数组。对动态数组，跨度保留原数组的完整 \code{usize} 元素个数，重新绑定数组变量不会改变已借用的范围。\code{span<T>(p,n)} 从 \code{p} 起借用连续的 \code{n} 个可读元素。可变元素还要求可写存储。仅当元素数为零时可用空指针。调用方须证明范围或在 \code{unsafe} 中保证其有效。来源须在所有使用期间存活，包括副本及子跨度的使用。
+\pnum \code{span<T>(array)} 覆盖定长数组，或元素为内置数值或布尔类型的动态数组。对动态数组，跨度保留原数组的完整 \code{usize} 元素个数，重新绑定数组变量不会改变跨度指向的范围。\code{span<T>(p,n)} 从 \code{p} 起指向连续的 \code{n} 个可读元素。可变元素还要求可写存储。仅当元素数为零时可用空指针。调用方须证明范围或在 \code{unsafe} 中保证其有效。来源须在所有使用期间存活，包括副本及子跨度的使用。仅用于受保护的直接访存（\clause{except.handle}）时，\code{unsafe span<T>(p,n)} 可以描述已对齐、地址不回绕且映射和页权限尚未确认的范围。构造跨度不探测内存，也不授予访问权限。
 
-\pnum \code{span<T>} 和 \code{span<mut T>} 允许写入，\code{span<view T>} 只允许读取。\code{size()} 返回 \code{length}，\code{size\_bytes()} 将其乘以元素步长，\code{empty()} 判断是否为零。\code{usize} 下标选取单个元素。\code{subspan(offset,count)} 保留权限，要求 $offset\le length$ 且 $count\le length-offset$。已知越界非良构，动态越界触发陷阱。这些操作耗时常数，不分配或释放元素。
+\pnum \code{span<T>} 和 \code{span<mut T>} 允许写入，\code{span<view T>} 只允许读取。\code{size()} 返回 \code{length}，\code{size\_bytes()} 将其乘以元素步长，\code{empty()} 判断是否为零。\code{usize} 下标选取单个元素。\code{subspan(offset,count)} 保留权限，要求 $offset\le length$ 且 $count\le length-offset$。已知越界非良构，运行时下标越界在故障保护范围内报告 \code{array\_bounds\_exceeded}（\clause{except.handle}），在范围外触发陷阱。这些操作耗时常数，不分配或释放元素。
 
 \pnum 元素类型为 \code{byte} 或 \code{uint8} 的跨度值可隐式转换为这两种元素类型的跨度，保留地址、长度和源存储的生存期限制。转换可增加只读限制，不得移除。用任一元素类型的定长数组构造跨度时适用相同的访问规则。
 
@@ -355,6 +404,8 @@ fun main(): int {
 \pnum \code{throwing\_allocator<T>().allocate(n)} 在个数为零时返回空指针，成功时返回满足对齐要求的未初始化存储。字节数无法表示时抛出 \code{allocation\_error.size\_overflow}，无法取得存储时抛出 \code{allocation\_error.out\_of\_memory}。释放规则与 \code{allocator<T>} 相同。
 
 \pnum 读取元素前，每条到达读取处的路径都必须已初始化该元素。最后一次使用并完成必要的元素析构后，每次非空分配都须用原始指针和元素个数调用 \code{deallocate(p,n)}，恰好释放一次。该操作不析构元素。传入空指针且个数为零时无副作用。
+
+\pnum 不安全操作 \code{allocator<T>().construct\_at(p, e)} 要求 \code{p} 指向能容纳一个 \code{T}、满足对齐要求且没有存活元素的可写存储。当 \code{p} 先于 \code{e} 求值时，该位置就是 \code{e} 的初始化目标（\clause{access.result}）。若求值抛出异常，该位置没有完整元素。不安全操作 \code{destroy\_at(p)} 结束存活元素的生存期，保留其存储。
 
 \example{分配四个整数后，若只给 \code{p[0]} 赋过值，可以读取 \code{p[0]}，不能读取 \code{p[1]}。释放时的个数仍为四。}
 \end{draftclause}
@@ -373,7 +424,7 @@ fun main(): int {
 
 \begin{draftclause}{间接存储的值}{lib.indirect}
 
-\pnum \code{std.memory} 的 \code{indirect<T>} 持有单独存储的 \code{T}。复制按 \code{T} 的复制规则构造独立的值。移动转移存储的所有权。析构销毁活跃的值并释放存储。通过持有者借用时该存储须保持有效。
+\pnum \code{std.memory} 的 \code{indirect<T>} 持有单独存储的 \code{T}。复制按 \code{T} 的复制规则构造独立的值。移动转移存储的所有权。析构销毁活跃的值并释放存储。通过持有者取得的引用仅在该存储有效时可用。
 
 \pnum 一元 \code{*} 依接收者权限返回 \code{ref T} 或 \code{mut ref T}。成员查找遵循 \clause{expr.deref}。包装类型的布局不依赖 \code{T} 的大小。构造所存值须有完整布局。
 
@@ -388,11 +439,34 @@ enum list {
 \end{draftclause}
 
 \begin{draftclause}{文件映射与进程间共享}{lib.memory.mapping}
-\pnum 在 \code{std.memory.mapping} 中，\code{file\_view.open} 映射现有普通文件，不调整文件大小。默认只读。共享可写映射支持显式 \code{flush()}，失败时视图保持打开。写时复制的修改仅对当前映射可见。使用借用跨度期间须保持文件大小稳定并保留所有者。
+\pnum 在 \code{std.memory.mapping} 中，\code{file\_view.open} 映射现有普通文件，不调整文件大小。默认只读。共享可写映射支持显式 \code{flush()}，失败时视图保持打开。写时复制的修改仅对当前映射可见。使用映射区的跨度期间须保持文件大小稳定并保留所有者。
+
+\pnum 在 \code{std.memory.mapping} 中，\code{mapped\_span<T>} 借用可写的 \code{span<T>}，元素须可按字节复制。长度和下标按元素计，越界触发陷阱。\code{mapped\_file} 和 \code{writable\_file} 的 \code{checked\_bytes} 借用与 \code{bytes} 相同的存储。访问期间须保留所有者。
+
+\pnum \code{mapped\_span} 的下标访问以及不安全操作 \code{\_\_fault\_load<T>(address)}、\code{\_\_fault\_store<T>(address, value)} 和 \code{\_\_fault\_copy(dst, src, count)} 在同步映射页故障时抛出 \code{system\_fault.in\_page\_error}。无法建立保护时，在复制前抛出 \code{system\_fault.unavailable}。读写操作要求对象存活、具有相应访问权限且类型满足 \code{byte\_value<T>}。读取要求原存储含有合法的值表示。复制的字节范围须满足 \code{\_\_fault\_transfer} 的要求（\clause{lib.builtins}）。这些操作不保证原子性，也不回滚。失败时可能只写入了值的一部分。
+
+\pnum 在受保护主体内（\clause{except.handle}），通过跨度下标、指针下标、指针解引用或间接字段访问进行的非易失直接读写受保护。适用类型包括标量、指针以及可平凡复制且不含引用、无需析构的记录。复合赋值的读和写均受保护。仅计算地址不访问该处的内容。易失访问与原子操作通过原生操作边界受保护，保留易失访问的宽度和原子操作的内存序。隐式资源管理和经借用引用进行的访问不享有此保护。失败的写入可能只完成一部分。
+
+\pnum 标准库在桌面、独立 ELF 和 UEFI 目标上共用 \code{std.system.fault.system\_fault}。\code{std.memory.mapping.system\_fault} 是桌面目标上的兼容别名。独立 ELF 和 UEFI 目标的硬件故障分发见 \clause{lib.interrupts}。
+
+\pnum 在 x86-64 和 AArch64 桌面目标上，原生 LLVM 后端支持以下行为。同步页故障抛出 \code{in\_page\_error}。Windows 访问违例抛出 \code{access\_violation}。在 Linux 和 macOS 上，原因码为 \code{SEGV\_MAPERR} 或 \code{SEGV\_ACCERR} 的 \code{SIGSEGV} 分别抛出 \code{address\_not\_mapped} 或 \code{protection\_violation}。无法建立保护时，在访问前抛出 \code{unavailable}。只有指令与故障地址均匹配时才能恢复。访问任意地址未必触发故障。
+
+\pnum 受保护的整数除法或取余在运行时遇到零除数时报告 \code{integer\_divide\_by\_zero}。跨度和动态数组下标越界报告 \code{array\_bounds\_exceeded}。这些规则不改变编译期诊断。桌面目标上的原生指令和外部调用仅在平台投递可恢复的同步故障时报告对应成员。浮点环境屏蔽的异常不会因此触发故障。外部调用须允许故障时中止，恢复不保证撤销副作用或清理外部资源。
+
+\pnum \code{system\_fault} 还可描述原生故障记录。\code{fault\_from\_seh(code)} 接收 Windows 异常记录的 32 位异常码。\code{fault\_from\_linux\_signal(signal, code)} 和 \code{fault\_from\_darwin\_signal(signal, code)} 分别按 Linux（x86-64 或 AArch64）和 Darwin 的约定解读 \code{si\_signo} 与 \code{si\_code}。三者均返回 \code{system\_fault?}，无法识别时返回 \code{null}。调用方应保留原始记录以区分归入同一类别的故障。
+
+\pnum 分类函数只读取实参，不安装处理器，也不改变故障能否恢复。仅凭信号编号和原因码无法判定故障是否发生在受保护的访问中。
+
+\pnum 在 Linux 和 macOS 上，映射传输需要 \code{SIGBUS}，受保护的直接访存同时需要 \code{SIGBUS} 和 \code{SIGSEGV}。原生操作的保护边界还需要 \code{SIGILL}、\code{SIGTRAP} 和 \code{SIGFPE}，在 Linux 上还需要 \code{SIGSYS}。各信号须未被阻塞且在首次安装时采用默认处置方式。已有应用处理器时保护不可用。已安装的处理器须由实现管理至进程结束。恢复得到的异常在相应信号域中携带原因码。Windows 在 \code{NTSTATUS} 域中报告访问违例码或底层 I/O 状态码。其他故障沿用平台行为。
+
+\pnum \code{file\_view.read\_at} 和 \code{write\_at} 从视图内的字节偏移处开始复制整个缓冲区。源和目标须互不重叠，范围须落在视图内。页故障分别抛出 \code{file\_error.read\_failed} 或 \code{file\_error.write\_failed}，并保留原生原因。保护不可用时抛出 \code{file\_error.unsupported}。写入成功不保证回写成功。用 \code{flush()} 观察同步失败。
 
 \pnum \code{shared\_memory.create} 以独占方式创建初始内容为零的区域。其他进程打开视图前须保留创建者。POSIX 上创建者释放时移除名称。Windows 使用会话本地名称。只读映射拒绝可写访问。各进程须同步存在冲突的访问。
 
 \pnum \code{std.concurrency.sync.named\_mutex} 在同一 Windows 会话内或有效用户和临时目录相同的 POSIX 进程间标识一把锁。POSIX 保留锁文件。守卫在离开作用域时释放锁。须在获取锁的线程上持有守卫，避免递归加锁和挂起。\code{try\_lock} 在锁被占用或超时时返回空值。Windows 通过守卫报告持锁者异常退出。POSIX 上该字段为空。
+
+\pnum 互斥锁名是区分大小写的非空字节序列。构造参数 \code{max\_name\_bytes} 默认为 110。名称为空或超限时抛出 \code{sync\_error.creation\_failed}。不超过 110 字节的名称沿用十六进制表示。较长名称使用前缀 \code{sha256-} 加上完整名称的 SHA-256 摘要的十六进制表示。预算本身不参与锁的标识。摘要相同的长名称标识同一把锁。
+
 \end{draftclause}
 
 \input{chapters/generated/memory}

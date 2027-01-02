@@ -3,9 +3,11 @@
 
 \begin{draftclause}{源文件选择}{lib.target}
 
-\pnum 文件开头的 \code{// jvav:target } 后可写一个标签。标签匹配编译目标时选入文件。开头允许 UTF-8 字节序标记。标签之后的首个空格、制表或换行结束标签。无标签或无法识别的标签均保留文件。
+\pnum 条件组可以包含整个文件，包括命名空间和导入（\clause{lib.target.conditional}）。仅选入的源码贡献声明，选入集合内的冲突仍是错误。
 
-\pnum \code{linux\_arm64}、\code{linux\_x86\_64}、\code{darwin\_arm64} 与 \code{darwin\_x86\_64} 组成 \code{posix}。加上 \code{windows} 构成 \code{hosted}。\code{provider} 选择外部流实现。仅选入的源码贡献声明，选入集合内的冲突仍是错误。
+\pnum 为兼容已有源码，文件开头的 \code{// jvav:target } 后可写一个标签。开头允许 UTF-8 字节序标记。标签之后的首个空格、制表或换行结束标签。可识别的标签匹配编译目标时选入文件。无标签或无法识别的标签均保留文件。
+
+\pnum \code{desktop} 选择非移动的宿主目标。\code{desktop\_posix} 从中排除 Windows。\code{desktop\_non\_linux} 选择 Windows 和 macOS。
 
 \end{draftclause}
 
@@ -19,7 +21,9 @@
 
 \pnum 选入的 \code{\#define} 为本文件的后续指令引入名字。名字后可跟表达式，表达式前可写 \code{=}。默认值为 \code{true}。重新定义前须用 \code{\#undef} 移除原定义。表达式 \code{defined(name)} 检查名字是否已定义，即使值为假也可成立。对未绑定的名字求值非良构。定义不替换源码中的词法单元。
 
-\pnum 保留前缀 \code{target.} 提供布尔属性 \code{windows}、\code{linux}、\code{darwin}、\code{posix}、\code{hosted}、\code{provider}、\code{freestanding}、\code{uefi}、\code{x86\_64}、\code{aarch64}、\code{jvm}、\code{msil}、\code{vulkan}、\code{debug} 和 \code{release}。托管目标和着色器目标的原生平台与架构属性均为假。构建配置独立于优化级别。
+\pnum 保留前缀 \code{target.} 提供布尔属性 \code{windows}、\code{linux}、\code{darwin}、\code{android}、\code{ios}、\code{posix}、\code{desktop}、\code{mobile}、\code{hosted}、\code{provider}、\code{freestanding}、\code{uefi}、\code{x86\_64}、\code{aarch64}、\code{jvm}、\code{msil}、\code{wasm}、\code{vulkan}、\code{debug} 和 \code{release}。托管目标和着色器目标清除原生平台与架构属性。构建配置独立于优化。
+
+\pnum \code{target.desktop} 在 Linux、macOS 和 Windows 上为真。\code{target.mobile} 在 Android 和 iOS 上为真。两者的并集为 \code{target.hosted}。\code{target.posix} 选取除 Windows 以外的宿主目标。字符串属性 \code{target.allocation\_failure} 默认为 \code{"terminate"}，原生产物要求分配失败可恢复时为 \code{"propagate"}。
 
 \pnum 选入的 \code{\#error} 使程序非良构。选入的 \code{\#warning} 请求发出警告。两种指令均须提供诊断消息。
 
@@ -79,6 +83,8 @@ fun build(context: build_context) {
 
 \pnum 内存谓词及假定见 \clause{storage.assume}。\code{\_\_fastfail} 见 \clause{lib.bytes}，\code{\_\_syscall3} 见 \clause{lib.syscall}。下列 \code{T} 与 \code{enum} 是各操作的类型占位记号。使用这些保留名字无需导入。
 
+\pnum 在 x86-64 和 AArch64 的原生 LLVM 桌面目标上，\code{\_\_fault\_transfer(dst, src, count)} 按地址递增顺序复制 \code{count} 字节。调用者须在 \code{unsafe} 中保证目标可写、来源可读，两个范围存活且互不重叠。长度为零时成功，不访问任一地址。成功返回零，复制前无法建立保护时返回 \code{usize.max\_value}，同步映射页故障返回不透明的原生原因值（\clause{lib.memory.mapping}）。
+
 \pnum \code{\_\_exchange\_acquire} 以获取顺序原子替换一个字并返回旧值。\code{\_\_store\_release} 以释放顺序原子写入。两者都要求存活、可写、按四字节对齐的 \code{uint32}。替换还要求可读。仅在无法证明这些前提时要求 \code{unsafe}（\clause{storage.safety}）。\code{\_\_fence} 按 \clause{atomics.order} 中的枚举位置应用相应顺序。
 
 \end{draftclause}
@@ -136,7 +142,7 @@ private fun start(): int = 0
 
 \pnum 对于声明为 \code{noalloc unsafe naked} 的函数，编写者须保证手写指令不分配动态存储。实现检查该函数所绑定的每个编译期回调的分配效应。
 
-\pnum \code{register\_of(name)} 将本地整数值绑定到编译器分配的寄存器。绑定指令独立成序列。第一操作数若绑定到值，须为可写局部变量。输入还可使用按值形参。整数位宽须相同，且为 32 或 64。访问控制寄存器时可直接写局部名字，须使用 64 位值并置于显式 \code{unsafe} 块内。
+\pnum \code{register\_of(name)} 将本地标量值绑定到编译器分配的寄存器。绑定指令独立成序列。第一操作数若绑定到值，须为可写局部变量。输入还可使用按值形参。整数位宽须相同，且为 32 或 64。AArch64 的 \code{fsqrt} 两个操作数须同为 \code{float} 或同为 \code{double}。x86-64 的 \code{sqrtss} 两个操作数须同为 \code{float}，\code{sqrtsd} 两个操作数须同为 \code{double}。访问控制寄存器时可直接写局部名字，须使用 64 位值并置于显式 \code{unsafe} 块内。
 
 \pnum 普通代码中的原生指令序列可访问寄存器和内存，也可转移控制。物理寄存器的值不保证跨序列保留。若继续执行普通代码，序列须恢复栈指针等必要状态。若直接返回调用方，序列须遵守所在函数的调用约定。
 
@@ -154,11 +160,13 @@ fun sum(a: int64, b: int64): int64 {
 
 \begin{draftclause}{内核中断入口}{lib.interrupts}
 
-\pnum 独立 ELF 中断模块要求代码只使用通用寄存器。x86-64 上可在当前栈被中断的代码须禁用红区。传给处理函数的现场指针仅在本次调用期间有效。处理函数不得抛出异常或分配动态存储。
+\pnum 独立 ELF 和 UEFI 目标的中断模块要求代码只使用通用寄存器。x86-64 上可在当前栈被中断的代码须禁用红区。传给处理函数的现场指针仅在本次调用期间有效。处理函数不得抛出异常或分配动态存储。
 
-\pnum 在 \code{std.system.x86\_64.interrupt} 中，\code{install} 使用内核代码选择子 8 和 IST 索引零设置中断门。带错误码的重载适用于向量 8、10 至 14、17、21、29、30。另一重载把现场中的错误码槽置零。表在装载期间须保持地址不变。
+\pnum 在 \code{ExitBootServices} 成功后，UEFI 应用可在同一映像内处理同步硬件故障。内核须先在每个参与的处理器上安装自己的中断入口，才能依赖故障恢复。映像及其恢复表须保持映射在加载器确定的地址上。单独写出 \code{catch} 子句不会替换固件的异常处理程序。
 
-\pnum \code{interrupt\_table} 是借用 \code{idt\_storage} 的视图。装载后，IDTR 保存该存储的地址。下例假设只会出现向量号为 32 的软件中断。内核须在装载前设置所有可能用到的门，修改生效中的门时须做好同步。
+\pnum 在 \code{std.system.x86\_64.interrupt} 中，\code{install} 使用 IST 索引零设置中断门。独立 ELF 目标默认使用代码选择子 8，UEFI 目标默认使用当前的零特权级代码选择子。可用 \code{install\_gate} 指定其他内核代码段或 IST 索引。带错误码的重载适用于向量 8、10 至 14、17、21、29、30。另一重载把现场中的错误码槽置零。表在装载期间须保持地址不变。
+
+\pnum \code{interrupt\_table} 是指向 \code{idt\_storage} 的视图。装载后，IDTR 保存该存储的地址。下例假设只会出现向量号为 32 的软件中断。内核须在装载前设置所有可能用到的门，修改生效中的门时须做好同步。
 
 \begin{lstlisting}[language=Jvav]
 import std.system.x86_64.interrupt
@@ -178,6 +186,14 @@ fun initialize() {
 \end{lstlisting}
 
 \pnum 在 \code{std.system.aarch64.interrupt} 中，\code{install\_vectors} 设置当前处理器的 EL1 向量基址。向量槽号除以四的商表示异常来源，余数依次选择同步异常、IRQ、FIQ 或 SError。
+
+\pnum 内核可将尚未解决的同步硬件故障交给 \code{dispatch\_fault}。x86-64 入口传入当前现场指针和实际 IDT 向量号。AArch64 入口只传入当前现场指针。此操作要求现场有效、栈完整且当前操作可以安全放弃。内核应先尝试按需分页等可恢复原指令执行的处理。
+
+\pnum 仅当故障类别与受保护指令相符时，分发才更新返回地址和结果寄存器并返回 \code{true}。处理函数随后须立即返回。恢复代码按 \clause{except.handle} 传播故障，包括跨越同步 Jvav 调用的作用域清理。返回 \code{false} 时现场不变，内核继续处理。操作本身不安装中断入口，不进行动态分配，也不在处理函数内抛出异常。
+
+\pnum x86-64 支持内核态的除法错误、断点、无效操作码、错误码为零的一般保护故障、普通管理态数据缺页和对齐检查。AArch64 支持当前 EL1 的未定义指令、受陷的系统指令、断点，以及由地址大小、地址转换、访问标志、权限或对齐引起的数据中止。外部中断、不可屏蔽中断、双重故障、机器检查、SError 和 \code{fastfail()} 不参与分发。
+
+\pnum 保护只覆盖具有恢复位置的指令。原生代码须保持栈和调用约定，未登记的外部代码由内核处理。该机制不回滚故障前已经完成的写入或设备操作。
 
 \end{draftclause}
 
@@ -205,6 +221,8 @@ fun sum(a: int, b: int): int {
 \begin{draftclause}{目标特性}{lib.features}
 
 \pnum 在机器描述内，\code{target.supports} 使用目标自身的 \code{cpu\_feature} 查询翻译目标启用的特性。特性集合初始为空，与宿主处理器无关。
+
+\pnum 在桌面平台，\code{std.system.hardware} 中的 \code{cpu.support} 查询当前宿主。两个枚举中同名的项可能描述相同的指令组，但二者的类型与序号独立。
 
 \end{draftclause}
 

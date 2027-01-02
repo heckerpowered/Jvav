@@ -5,7 +5,7 @@
 namespace std.type_traits
 import std.detail.type_traits
 
-using conditional<Condition: bool, Yes, No> = No
+using conditional<val Condition: bool, Yes, No> = No
 using conditional<true, Yes, No> = Yes
 using underlying_type<T> = typeof(T).underlying_type
 using element_type<T> = typeof(T).element_type
@@ -59,8 +59,8 @@ import std.type_traits
 consteval fun pack_size<Types...>(): int
 consteval fun type_count<T, Types...>(): int
 consteval fun type_index<T, Types...>(): int
-consteval fun value_sum<Values: int...>(): int
-consteval fun value_product<Values: int...>(): int
+consteval fun value_sum<val Values: int...>(): int
+consteval fun value_product<val Values: int...>(): int
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.algorithm}
@@ -78,6 +78,7 @@ constexpr fun any<T...>(items: T...): bool
 \begin{lstlisting}[style=synopsis]
 namespace std.algorithm
 import std.collections
+import std.math
 import std.math.random
 import std.memory
 import std.memory.allocator
@@ -88,7 +89,10 @@ import std.utility
 fun move<T, A, B>(source: mut vector<T, A>, destination: mut vector<T, B>)
 fun reverse<C>(items: mut C)
 fun rotate<C>(items: mut C, count: usize)
-fun shuffle<C>(items: mut C, seed: uint32): uint32
+fun shuffle<C, S>(items: mut C, seed: S): uint32 where is_integer<S>()
+fun shuffle<C, E: random_source>(items: mut C, engine: mut E)
+fun choice<C, E: random_source>(items: view C, engine: mut E)
+fun weighted_choice<C, W, E: random_source>(items: view C, weights: view W, engine: mut E)
 fun partial_sort<C>(items: mut C, count: usize)
 fun sort<C>(items: mut C)
 fun find<C, T>(items: view C, value: T): usize
@@ -102,7 +106,8 @@ fun sort_by<T, A, K, F: (T) -> K>(items: mut vector<T, A>, key: F)
 fun is_sorted_until<C>(items: view C): usize
 fun is_sorted<C>(items: view C): bool
 fun equal_range<C, T>(items: view C, value: T): pair<usize, usize>
-fun sample<T, A>(items: vector<T, A>, count: usize, seed: uint64): vector<T>
+fun sample<C, S>(items: view C, count: usize, seed: S) where is_integer<S>()
+fun sample<C, E: random_source>(items: view C, count: usize, engine: mut E)
 inline fun next_combination(indices: mut vector<usize>, size: usize): bool
 \end{lstlisting}
 \Needspace{6\baselineskip}

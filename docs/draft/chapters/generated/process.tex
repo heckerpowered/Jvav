@@ -2,9 +2,8 @@
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.system.process}
 \begin{lstlisting}[style=synopsis]
-// jvav:target desktop
+#if target.desktop
 namespace std.system.process
-import std.system.process.device
 import std.collections
 import std.concurrency.async
 import std.concurrency.completion
@@ -24,7 +23,11 @@ struct process_limits(val open_files: resource_limit?, val stack_bytes: resource
 
 enum redirect { inherit, pipe, null_device }
 
+enum process_termination { exited, signaled, unavailable }
+
 class process_result {
+    val signal_number: int?
+    val termination: process_termination get()
     process_result(exit_code: int)
     val has_exit_code: bool get()
     val exit_code: int get()
@@ -32,9 +35,14 @@ class process_result {
 }
 
 class process_output {
-    val exit_code: int
+    val result: process_result
+    val exit_code: int get()
     val stdout_bytes: byte[]
     val stderr_bytes: byte[]
+    process_output(exit_code: int, stdout_bytes: byte[],
+        stderr_bytes: byte[]) : this(process_result(exit_code), stdout_bytes,
+        stderr_bytes)
+    process_output(result: process_result, stdout_bytes: byte[], stderr_bytes: byte[])
     val success: bool get()
     val stdout: string get()
     val stderr: string get()
@@ -104,16 +112,17 @@ class process_group {
     fun wait(): vector<process_result>
     ~process_group()
 }
+#endif
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
-// jvav:target desktop
+#if target.desktop
 namespace std.system.process
-import std.system.process.device
 import std.io
 import std.memory
 import std.memory.buffer
 import std.text.utf8
+import std.detail.string_storage
 
 fun process_text(data: view byte[]): string
 
@@ -148,11 +157,12 @@ class process_buffer {
     fun receive(input: mut process_reader): bool
     fun finish(): byte[]
 }
+#endif
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.io}
 \begin{lstlisting}[style=synopsis]
-// jvav:target desktop
+#if target.desktop
 namespace std.io
 import std.system.process
 import std.memory
@@ -168,4 +178,5 @@ unsafe fun write_print_chunk<process_print_buffer*>(output: process_print_buffer
     unsafe requires __exclusive(output)
 fun print<process_input, T...>(pipe: process_input, items: view T...): bool
 fun println<process_input, T...>(pipe: process_input, items: view T...): bool
+#endif
 \end{lstlisting}

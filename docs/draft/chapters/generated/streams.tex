@@ -2,7 +2,7 @@
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.system}
 \begin{lstlisting}[style=synopsis]
-// jvav:target hosted
+#if target.hosted
 namespace std.system
 
 enum stream {
@@ -13,10 +13,11 @@ enum stream {
 inline fun stdin(): stream
 inline fun stdout(): stream
 inline fun stderr(): stream
+#endif
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
-// jvav:target freestanding
+#if target.freestanding || target.wasm
 namespace std.system
 
 struct stream_state
@@ -24,4 +25,5 @@ using stream = stream_state*
 fun stdin(): stream
 fun stdout(): stream
 fun stderr(): stream
+#endif
 \end{lstlisting}

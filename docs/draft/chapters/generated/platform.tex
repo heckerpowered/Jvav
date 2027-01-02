@@ -2,10 +2,9 @@
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.memory.virtual}
 \begin{lstlisting}[style=synopsis]
-// jvav:target desktop
+#if target.desktop
 namespace std.memory.virtual
 import std.memory
-import std.memory.virtual.detail
 
 enum page_access { none, read_only, read_write }
 
@@ -35,11 +34,12 @@ class virtual_memory {
     unsafe fun bytes(offset: usize, length: usize): span<byte>
     unsafe fun address(): uintptr
 }
+#endif
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.memory.pool}
 \begin{lstlisting}[style=synopsis]
-// jvav:target desktop
+#if target.desktop
 namespace std.memory.pool
 import std.memory
 import std.memory.allocator
@@ -76,6 +76,7 @@ class pool_block {
     val writable: span<byte> get()
     ~pool_block()
 }
+#endif
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
@@ -112,9 +113,8 @@ class intrusive_list<T> {
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
-// jvav:target desktop
+#if target.desktop
 namespace std.concurrency.sync
-import std.concurrency.sync.device
 import std.runtime
 
 class condition_variable {
@@ -177,10 +177,11 @@ struct shared_guard {
     shared_guard(view other: shared_guard)
     ~shared_guard()
 }
+#endif
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
-// jvav:target desktop
+#if target.desktop
 namespace std.concurrency.sync
 import std.concurrency.atomic
 import std.concurrency.sync.waiters.detail
@@ -188,11 +189,12 @@ import std.concurrency.sync.waiters.detail
 fun atomic<T>.wait<T: atomic_value<T>>(expected: T)
 fun atomic<T>.notify_one<T: atomic_value<T>>()
 fun atomic<T>.notify_all<T: atomic_value<T>>()
+#endif
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.concurrency.queue}
 \begin{lstlisting}[style=synopsis]
-// jvav:target desktop
+#if target.desktop
 namespace std.concurrency.queue
 import std.collections
 import std.concurrency.sync
@@ -208,11 +210,12 @@ class bounded_queue<T> {
 using spsc_queue<T> = bounded_queue<T>
 using mpsc_queue<T> = bounded_queue<T>
 using mpmc_queue<T> = bounded_queue<T>
+#endif
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.concurrency.thread}
 \begin{lstlisting}[style=synopsis]
-// jvav:target desktop
+#if target.desktop
 namespace std.concurrency.thread
 import std.concurrency.async
 import std.concurrency.coroutine
@@ -239,13 +242,16 @@ fun available_parallelism(): int
 struct thread_schedule(val policy: int, val priority: int)
 
 struct thread_affinity(val group: uint16, val masks: vector<uint64>)
+#endif
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
-// jvav:target desktop
+#if target.desktop
 namespace std.concurrency.thread
 import std.concurrency.thread.device
 import std.time
+
+enum thread_qos { automatic, performance, efficiency }
 
 enum thread_access { host }
 constexpr val thread = thread_access.host
@@ -267,7 +273,10 @@ struct current_thread {
     mut var affinity: thread_affinity
     get()
     set(value)
-    mut var qos: uint32
+    mut var qos: thread_qos
+    get()
+    set(value)
+    mut var native_qos: uint32
     get()
     set(value)
     fun sleep(delay: duration)
@@ -291,10 +300,11 @@ struct this_thread {
     static fun sleep(delay: duration)
     static fun yield()
 }
+#endif
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
-// jvav:target desktop
+#if target.desktop
 namespace std.concurrency.thread
 import std.concurrency.thread.device
 import std.runtime
@@ -305,10 +315,11 @@ class thread_local<T> {
     fun get(): T
     fun with_value<R, F: () -> R>(value: T, action: F): R
 }
+#endif
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
-// jvav:target desktop
+#if target.desktop
 namespace std.system
 import std.system.host
 import std.system.command_line
@@ -349,35 +360,851 @@ struct user(val name: string, val uid: uint32?, val gid: uint32?) {
 }
 val process_environment.exit_code: int
 fun process_environment.set_exit_code(code: int)
+#endif
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.system.hardware}
 \begin{lstlisting}[style=synopsis]
-// jvav:target desktop
+#if target.desktop
 namespace std.system.hardware
 import std.collections
+import std.memory
 import std.system.hardware.detail
 
 enum hardware_error { unavailable, query_failed, invalid_sample }
 
-enum cpu_feature { sse2, avx, avx2, neon, aes, crc32 }
+enum cpu_feature {
+    sse2,
+    avx,
+    avx2,
+    neon,
+    aes,
+    crc32,
+    fpu,
+    cmov,
+    cx8,
+    cx16,
+    lahf_lm,
+    mmx,
+    mmxext,
+    amd_3dnow,
+    amd_3dnowext,
+    fxsr,
+    sse,
+    sse3,
+    ssse3,
+    sse4_1,
+    sse4_2,
+    sse4a,
+    popcnt,
+    lzcnt,
+    bmi,
+    bmi2,
+    adx,
+    tbm,
+    movbe,
+    f16c,
+    fma,
+    fma4,
+    xop,
+    erms,
+    fsrm,
+    fzrm,
+    fsrs,
+    fsrc,
+    cmpccxadd,
+    raoint,
+    clflush,
+    clflushopt,
+    clwb,
+    clzero,
+    cldemote,
+    prefetchw,
+    prefetchwt1,
+    prefetchi,
+    movdiri,
+    movdir64b,
+    movrs,
+    wbnoinvd,
+    rdpru,
+    pclmulqdq,
+    sha,
+    gfni,
+    vaes,
+    vpclmulqdq,
+    rdrand,
+    rdseed,
+    avx_vnni,
+    avx_ifma,
+    avx_vnni_int8,
+    avx_vnni_int16,
+    avx_ne_convert,
+    avx512f,
+    avx512dq,
+    avx512ifma,
+    avx512pf,
+    avx512er,
+    avx512cd,
+    avx512bw,
+    avx512vl,
+    avx512vbmi,
+    avx512vbmi2,
+    avx512vnni,
+    avx512bitalg,
+    avx512vpopcntdq,
+    avx512_4vnniw,
+    avx512_4fmaps,
+    avx512vp2intersect,
+    avx512bf16,
+    avx512fp16,
+    avx512bmm,
+    avx10_1,
+    avx10_2,
+    avx10_3,
+    amx_tile,
+    amx_int8,
+    amx_bf16,
+    amx_fp16,
+    amx_complex,
+    amx_fp8,
+    amx_avx512,
+    amx_movrs,
+    apx_f,
+    xsave,
+    osxsave,
+    xsaveopt,
+    xsavec,
+    xgetbv1,
+    xsaves,
+    xfd,
+    fsgsbase,
+    tsc,
+    rdtscp,
+    invariant_tsc,
+    tsc_deadline,
+    rdpid,
+    monitor,
+    monitorx,
+    waitpkg,
+    serialize,
+    pause_filter,
+    hle,
+    rtm,
+    tsxldtrk,
+    syscall,
+    sysenter,
+    nx,
+    page1gb,
+    pse,
+    pae,
+    pge,
+    pat,
+    pcid,
+    invpcid,
+    la57,
+    pku,
+    ospke,
+    smep,
+    smap,
+    umip,
+    shstk,
+    ibt,
+    sgx,
+    sgx1,
+    sgx2,
+    smx,
+    pconfig,
+    enqcmd,
+    uintr,
+    hreset,
+    ptwrite,
+    intel_pt,
+    apic,
+    x2apic,
+    htt,
+    hypervisor,
+    vmx,
+    svm,
+    npt,
+    avic,
+    cpuid,
+    crc32c,
+    sha1,
+    sha2,
+    sha512,
+    sm3,
+    sm4,
+    fp,
+    fp16,
+    fp16_convert,
+    bf16,
+    ebf16,
+    fhm,
+    rdm,
+    dot_product,
+    i8mm,
+    fcma,
+    jscvt,
+    frintts,
+    afp,
+    rpres,
+    fp_sync_exceptions,
+    pmull,
+    sha3,
+    rng,
+    lse,
+    lse2,
+    lse128,
+    lrcpc,
+    lrcpc2,
+    lrcpc3,
+    ls64,
+    lsfe,
+    dpb,
+    dpb2,
+    dgh,
+    mops,
+    rprfm,
+    cssc,
+    flagm,
+    flagm2,
+    hbc,
+    ecv,
+    ecv_poff,
+    wfxt,
+    dit,
+    ssbs,
+    sb,
+    specres,
+    specres2,
+    csv2,
+    csv3,
+    pauth,
+    pauth2,
+    paca,
+    pacg,
+    pacimp,
+    fpac,
+    fpaccombine,
+    bti,
+    mte,
+    mte3,
+    mte_far,
+    mte_store_only,
+    gcs,
+    poe,
+    evtstrm,
+    sve,
+    sve2,
+    sve2_1,
+    sve2_2,
+    sve2_3,
+    sve_aes,
+    sve_aes2,
+    sve_pmull,
+    sve_bitperm,
+    sve_sha3,
+    sve_sm4,
+    sve_i8mm,
+    sve_f32mm,
+    sve_f64mm,
+    sve_bf16,
+    sve_ebf16,
+    sve_b16b16,
+    sve_f16mm,
+    sve_b16mm,
+    sve_eltperm,
+    sve_bfscale,
+    sve_lut6,
+    sme,
+    sme2,
+    sme2_1,
+    sme2_2,
+    sme2_3,
+    sme_i16i64,
+    sme_f64f64,
+    sme_i8i32,
+    sme_f16f32,
+    sme_b16f32,
+    sme_f32f32,
+    sme_fa64,
+    sme_i16i32,
+    sme_bi32i32,
+    sme_b16b16,
+    sme_f16f16,
+    sme_lutv2,
+    sme_lut6,
+    sme_f8f16,
+    sme_f8f32,
+    sme_sf8fma,
+    sme_sf8dp4,
+    sme_sf8dp2,
+    sme_sbitperm,
+    sme_aes,
+    sme_sfexpa,
+    sme_stmop,
+    sme_smop4,
+    sme_sf8mm4,
+    sme_sf8mm8,
+    fpmr,
+    lut,
+    faminmax,
+    f8cvt,
+    f8fma,
+    f8dp4,
+    f8dp2,
+    f8e4m3,
+    f8e5m2,
+    f8mm8,
+    f8mm4,
+    f16mm,
+    f16f32dot,
+    f16f32mm,
+    cmpbr,
+    fprcvt,
+    dtes64,
+    ds_cpl,
+    eist,
+    tm2,
+    context_id,
+    sdbg,
+    xtpr,
+    pdcm,
+    dca,
+    vme,
+    debug_extensions,
+    msr,
+    mce,
+    mtrr,
+    mca,
+    pse36,
+    psn,
+    debug_store,
+    acpi,
+    self_snoop,
+    tm,
+    pbe,
+    mwait_ext,
+    mwait_irq_break,
+    digital_temp,
+    turbo_boost,
+    arat,
+    power_limit_event,
+    ecmd,
+    package_thermal,
+    hwp,
+    hwp_notify,
+    hwp_activity_window,
+    hwp_epp,
+    hwp_package_req,
+    hdc,
+    turbo_boost_max_3,
+    hwp_capabilities,
+    hwp_peci_override,
+    hwp_flexible,
+    hwp_fast,
+    hfi,
+    hwp_ignore_idle,
+    hwp_ctl,
+    thread_director,
+    therm_interrupt_25,
+    aperf_mperf,
+    energy_perf_bias,
+    perfcap_reporting,
+    encap_reporting,
+    tsc_adjust,
+    fdp_excptn_only,
+    pqm,
+    zero_fcs_fds,
+    mpx,
+    rdt_a,
+    tme,
+    kl,
+    bus_lock_detect,
+    sgx_lc,
+    pks,
+    sgx_keys,
+    srbds_ctrl,
+    md_clear,
+    rtm_always_abort,
+    tsx_force_abort,
+    hybrid_cpu,
+    arch_lbr,
+    spec_ctrl,
+    intel_stibp,
+    flush_l1d,
+    arch_capabilities,
+    core_capabilities,
+    ssbd,
+    lass,
+    arch_perfmon_ext,
+    fred,
+    lkgs,
+    wrmsrns,
+    nmi_src,
+    lam,
+    rd_wr_msrlist,
+    intel_ppin,
+    msr_imm,
+    usermsr,
+    cet_sss,
+    egpr,
+    push2pop2,
+    ppx,
+    ndd,
+    ccmp,
+    nf,
+    cf,
+    zu,
+    jmpabs,
+    intel_psfd,
+    ipred_ctrl,
+    rrsba_ctrl,
+    ddp_ctrl,
+    bhi_ctrl,
+    mcdt_no,
+    uclock_disable,
+    anythread_deprecation,
+    arch_perfmon,
+    xcr0_x87,
+    xcr0_sse,
+    xcr0_avx,
+    xcr0_mpx_bndregs,
+    xcr0_mpx_bndcsr,
+    xcr0_avx512_opmask,
+    xcr0_avx512_zmm_hi256,
+    xcr0_avx512_hi16_zmm,
+    xcr0_pkru,
+    xcr0_cet_u,
+    xcr0_cet_s,
+    xcr0_tileconfig,
+    xcr0_tiledata,
+    xcr0_apx,
+    xcr0_lwp,
+    xss_pt,
+    xss_pasid,
+    xss_cet_u,
+    xss_cet_s,
+    xss_hdc,
+    xss_uintr,
+    xss_lbr,
+    xss_hwp,
+    llc_qos_mon,
+    l3c_qm_overflow_bit,
+    io_rdt_cmt,
+    io_rdt_mbm,
+    l3c_qm_occupancy,
+    l3c_qm_mbm_total,
+    l3c_qm_mbm_local,
+    cat_l3,
+    cat_l2,
+    mba,
+    cat_l3_infrequent_updates,
+    cdp_l3,
+    cat_l3_sparse,
+    cdp_l2,
+    cat_l2_sparse,
+    mba_per_thread,
+    mba_delay_linear,
+    enclv_leaves,
+    encls_leaves,
+    enclu_everifyreport2,
+    encls_eupdatesvn,
+    enclu_edeccssa,
+    miscselect_exinfo,
+    miscselect_cpinfo,
+    sgx_secs_attr_init,
+    sgx_secs_attr_debug,
+    sgx_secs_attr_mode64bit,
+    sgx_secs_attr_provisionkey,
+    sgx_secs_attr_einittoken_key,
+    sgx_secs_attr_cet,
+    sgx_secs_attr_kss,
+    sgx_secs_attr_aexnotify,
+    sgx_xfrm_x87,
+    sgx_xfrm_sse,
+    sgx_xfrm_avx,
+    sgx_xfrm_mpx_bndregs,
+    sgx_xfrm_mpx_bndcsr,
+    sgx_xfrm_avx512_opmask,
+    sgx_xfrm_avx512_zmm_hi256,
+    sgx_xfrm_avx512_hi16_zmm,
+    sgx_xfrm_pkru,
+    sgx_xfrm_tileconfig,
+    sgx_xfrm_tiledata,
+    pt_cr3_filtering,
+    pt_psb_cyc,
+    pt_ip_filtering,
+    pt_mtc_timing,
+    pt_power_event_trace,
+    pt_psb_pmi_preserve,
+    pt_event_trace,
+    pt_tnt_disable,
+    pt_topa_output,
+    pt_topa_multiple_entries,
+    pt_single_range_output,
+    pt_trace_transport_output,
+    pt_ip_payloads_lip,
+    kl_cpl0_only,
+    kl_no_encrypt,
+    kl_no_decrypt,
+    aes_keylocker,
+    widekl,
+    kl_msr_iwkey,
+    loadiwkey_no_backup,
+    iwkey_rand,
+    lbr_deep_c_reset,
+    lbr_ip_is_lip,
+    lbr_cpl,
+    lbr_branch_filter,
+    lbr_call_stack,
+    lbr_mispredict,
+    lbr_timed_lbr,
+    lbr_branch_type,
+    hreset_thread_director,
+    pmu_unitmask2,
+    pmu_eq,
+    rdpmc_user_disable,
+    pmu_core_cycles_evt,
+    pmu_insn_retired_evt,
+    pmu_ref_cycles_evt,
+    pmu_llc_refs_evt,
+    pmu_llc_misses_evt,
+    pmu_br_insn_ret_evt,
+    pmu_br_mispr_evt,
+    pmu_td_slots_evt,
+    pmu_td_backend_bound_evt,
+    pmu_td_bad_spec_evt,
+    pmu_td_frontend_bound_evt,
+    pmu_td_retiring_evt,
+    pebs_allow_in_record,
+    pebs_counters_gp,
+    pebs_counters_fixed,
+    pebs_counters_metrics,
+    pebs_gpr,
+    pebs_aux,
+    avx10_1_512,
+    avx10_2_512,
+    avx10_v1_aux,
+    avx10_v2_aux,
+    avx10_vpmldsabflydq,
+    cmp_legacy,
+    extapic,
+    cr8_legacy,
+    misaligned_sse,
+    osvw,
+    ibs,
+    skinit,
+    wdt,
+    lwp,
+    tce,
+    nodeid_msr,
+    topoext,
+    perfctr_core,
+    perfctr_nb,
+    data_bp_ext,
+    perf_tsc,
+    perfctr_llc,
+    addr_mask_ext,
+    mp,
+    fxsr_opt,
+    long_mode,
+    mca_overflow_recovery,
+    succor,
+    hw_assert,
+    scalable_mca,
+    amd_digital_temp,
+    powernow_freq_id,
+    powernow_volt_id,
+    thermal_trip,
+    hw_thermal_control,
+    sw_thermal_control,
+    powernow_100mhz_steps,
+    hw_pstate,
+    core_perf_boost,
+    eff_freq_ro,
+    proc_feedback,
+    proc_power_reporting,
+    connected_standby,
+    rapl_interface,
+    amd_fast_cppc,
+    cppc_perf_prio,
+    insn_retired_perf,
+    xsave_err_ptr,
+    invlpgb,
+    amd_mba,
+    mcommit,
+    ibpb,
+    wbinvd_int,
+    ibrs,
+    stibp,
+    ibrs_always_on,
+    stibp_always_on,
+    ibrs_fast,
+    ibrs_same_mode,
+    no_efer_lmsle,
+    tlb_flush_nested,
+    amd_ppin,
+    amd_ssbd,
+    virt_ssbd,
+    amd_ssb_no,
+    cppc,
+    amd_psfd,
+    btc_no,
+    ibpb_ret,
+    branch_sampling,
+    pml,
+    x2avic_ext,
+    lbr_virt,
+    svm_lock,
+    nrip_save,
+    tsc_rate_msr,
+    vmcb_clean,
+    flush_by_asid,
+    decode_assists,
+    pf_threshold,
+    v_vmsave_vmload,
+    v_gif,
+    gmet,
+    x2avic,
+    sss_check,
+    v_spec_ctrl,
+    ro_gpt,
+    h_mce_override,
+    tlbsync_int,
+    nmi_virt,
+    ibs_virt,
+    ext_lvt_off_chg,
+    svme_addr_chk,
+    bus_lock_threshold,
+    idle_hlt,
+    fp_128,
+    movu_preferred,
+    fp_256,
+    ibs_flags,
+    ibs_fetch_sampling,
+    ibs_op_sampling,
+    ibs_rdwr_op_counter,
+    ibs_op_count,
+    ibs_branch_target,
+    ibs_op_counters_ext,
+    ibs_rip_invalid_chk,
+    ibs_op_branch_fuse,
+    ibs_fetch_ctl_ext,
+    ibs_op_data_4,
+    ibs_l3_miss_filter,
+    os_lwp_avail,
+    os_lwpval,
+    os_lwp_ire,
+    os_lwp_bre,
+    os_lwp_dme,
+    os_lwp_cnh,
+    os_lwp_rnh,
+    os_lwp_cont,
+    os_lwp_ptsc,
+    os_lwp_int,
+    lwp_data_addr,
+    lwp_branch_predict,
+    lwp_ip_filtering,
+    lwp_cache_levels,
+    lwp_cache_latency,
+    hw_lwp_avail,
+    hw_lwpval,
+    hw_lwp_ire,
+    hw_lwp_bre,
+    hw_lwp_dme,
+    hw_lwp_cnh,
+    hw_lwp_rnh,
+    hw_lwp_cont,
+    hw_lwp_ptsc,
+    hw_lwp_int,
+    amd_sme,
+    sev,
+    vm_page_flush,
+    sev_es,
+    sev_snp,
+    vmpl,
+    rmpquery,
+    vmpl_sss,
+    secure_tsc,
+    virt_tsc_aux,
+    amd_sme_coherent,
+    req_64bit_hypervisor,
+    restricted_injection,
+    alternate_injection,
+    debug_swap,
+    disallow_host_ibs,
+    virt_transparent_enc,
+    vmgexit_parameter,
+    virt_tom_msr,
+    virt_ibs,
+    rmpread,
+    segmented_rmp,
+    vmsa_reg_protection,
+    smt_protection,
+    allowed_sev_features,
+    svsm_page_msr,
+    nested_virt_snp_msr,
+    hv_inuse_wr_allowed,
+    coherency_sfw_no,
+    smba,
+    bmec,
+    l3rr,
+    abmc,
+    sdciae,
+    bmec_local_reads,
+    bmec_remote_reads,
+    bmec_local_nontemp_wr,
+    bmec_remote_nontemp_wr,
+    bmec_local_slow_mem_rd,
+    bmec_remote_slow_mem_rd,
+    bmec_all_dirty_victims,
+    no_nested_data_bp,
+    fsgs_non_serializing,
+    lfence_serializing,
+    smm_page_cfg_lock,
+    tlbsync_sfw_no,
+    verw_clear,
+    null_sel_clr_base,
+    upper_addr_ignore,
+    auto_ibrs,
+    no_smm_ctl_msr,
+    prefetch_ctl_msr,
+    l2_tlb_size_x32,
+    opcode_reclaim,
+    user_cpuid_disable,
+    epsf,
+    wl_feedback,
+    eraps,
+    sbpb,
+    ibpb_brtype,
+    srso_no,
+    srso_uk_no,
+    srso_msr_fix,
+    tsa_sq_no,
+    tsa_l1_no,
+    tsa_fill_no,
+    btb_ctx_isolation,
+    perfmon_v2,
+    lbr_v2,
+    lbr_pmc_freeze,
+    mem_hmk_mode,
+    rmpopt,
+    core_has_pwreff_ranking,
+    domain_has_hybrid_cores,
+    domain_core_count_asymm,
+    via_ccs_sm2,
+    via_ccs_sm2_en,
+    via_rng,
+    via_rng_en,
+    via_ccs_sm3_sm4,
+    via_ccs_sm3_sm4_en,
+    via_ace,
+    via_ace_en,
+    via_ace2,
+    via_ace2_en,
+    via_phe,
+    via_phe_en,
+    via_pmm,
+    via_pmm_en,
+    via_parallax,
+    via_parallax_en,
+    via_tm3,
+    via_tm3_en,
+    via_phe2,
+    via_phe2_en,
+    via_rsa,
+    via_rsa_en,
+    fphp,
+    asimdhp,
+    vfp_32_registers,
+    arm_divide,
+    arm_atomic64,
+    external_cache,
+    arm_fmac,
+    arm_crypto,
+    fp8,
+    x86_64_baseline,
+    x86_64_v2,
+    x86_64_v3,
+    x86_64_v4,
+    pauth_lr,
+    cpa,
+    cpa2,
+    mte2,
+    mte4,
+    mte_async,
+    mte_canonical_tags,
+    mte_no_address_tags,
+    ucnormal_mem
+}
+constexpr val cpu_feature_count: usize = 763
 
 enum core_kind { general, performance, efficiency }
 
 enum cache_kind { data, instruction, unified, other }
 
-struct cpu_core(val kind: core_kind, val logical_processors: uint32)
+struct logical_processor(val index: uint32, val group: uint16 = 0)
+
+struct cpu_core(val kind: core_kind, val logical_processors: uint32,
+    val processors: vector<logical_processor> = vector<logical_processor>(),
+    val core_id: uint32? = null, val package_id: uint32? = null,
+    val die_id: uint32? = null, val cluster_id: uint32? = null,
+    val numa_node_id: uint32? = null, val performance_level: uint32? = null,
+    val efficiency_class: uint32? = null, val capacity: uint32? = null)
+
+struct cpu_package(val id: uint32, val cores: vector<cpu_core>) {
+    val physical_cores: usize get()
+    val logical_cores: uint32 get()
+}
+
+enum cache_write_policy { write_back, write_through, other }
+
+enum cache_allocation { read, write, read_write, other }
 
 struct cpu_cache(val level: int, val kind: cache_kind, val size: uint64,
-    val line_size: uint32)
+    val line_size: uint32,
+    val shared_by: vector<logical_processor> = vector<logical_processor>(),
+    val id: uint32? = null, val ways: uint32? = null, val sets: uint64? = null,
+    val partitions: uint32? = null, val fully_associative: bool? = null,
+    val write_policy: cache_write_policy? = null,
+    val allocation: cache_allocation? = null, val performance_level: uint32? = null,
+    val shared_count: uint32? = null)
 
-struct memory_statistics(val total: uint64, val available: uint64)
+struct memory_statistics(val total: uint64, val available: uint64,
+    val free: uint64? = null, val cached: uint64? = null, val buffers: uint64? = null,
+    val active: uint64? = null, val inactive: uint64? = null, val wired: uint64? = null,
+    val compressed: uint64? = null, val swap_total: uint64? = null,
+    val swap_free: uint64? = null, val committed: uint64? = null,
+    val commit_limit: uint64? = null, val page_size: uint64? = null,
+    val shared: uint64? = null, val reclaimable: uint64? = null,
+    val kernel: uint64? = null, val dirty: uint64? = null, val writeback: uint64? = null,
+    val estimated_available: bool = false) {
+    val used: uint64 get()
+    val swap_used: uint64? get()
+}
 
-struct cpu_statistics(val busy: uint64, val idle: uint64) {
+enum pressure_level { normal, warning, critical }
+
+struct memory_pressure(val level: pressure_level? = null,
+    val some_stall_us: uint64? = null, val full_stall_us: uint64? = null)
+
+struct cpu_statistics(val busy: uint64, val idle: uint64,
+    val processor: logical_processor? = null, val user: uint64? = null,
+    val kernel: uint64? = null, val nice: uint64? = null, val io_wait: uint64? = null,
+    val interrupt: uint64? = null, val soft_interrupt: uint64? = null,
+    val steal: uint64? = null, val guest: uint64? = null, val guest_nice: uint64? = null,
+    val deferred: uint64? = null, val interrupt_count: uint64? = null) {
     fun utilization_since(previous: cpu_statistics): double
 }
 
-struct numa_node(val index: uint32) {
+struct numa_memory(val total: uint64? = null, val free: uint64? = null,
+    val available: uint64? = null)
+
+struct numa_node(val index: uint32,
+    val processors: vector<logical_processor> = vector<logical_processor>()) {
+    fun memory(): numa_memory
+    fun distance_to(other: numa_node): uint32?
     static fun nodes(): vector<numa_node>
 }
 
@@ -388,20 +1215,37 @@ val processor_info.logical_cores: uint32
 val processor_info.physical_cores: usize
 val processor_info.cache_line_size: uint32
 fun processor_info.supports(feature: cpu_feature): bool
+fun processor_info.support(feature: cpu_feature): bool?
+
+class processor_capabilities {
+    processor_capabilities()
+    fun support(feature: cpu_feature): bool?
+    fun supports(feature: cpu_feature): bool
+    fun features(): vector<cpu_feature>
+}
+fun processor_info.capabilities(): processor_capabilities
+fun processor_info.features(): vector<cpu_feature>
 fun processor_info.cores(): vector<cpu_core>
+fun processor_info.packages(): vector<cpu_package>
 fun processor_info.caches(): vector<cpu_cache>
 fun processor_info.statistics(): cpu_statistics
+fun processor_info.processor_statistics(): vector<cpu_statistics>
 
 struct system_memory {
     static fun statistics(): memory_statistics
+    static fun pressure(): memory_pressure
 }
+#endif
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.io.filesystem}
 \begin{lstlisting}[style=synopsis]
-// jvav:target desktop
+#if target.desktop
 namespace std.io.filesystem
 import std.io.file
+import std.io.file.device
+import std.memory.mapping
+import std.memory.allocator
 import std.io.filesystem.device
 import std.memory
 import std.memory.buffer
@@ -409,6 +1253,7 @@ import std.memory.buffer
 using file_error = std.io.file.file_error
 using file_loading = std.io.file.file_loading
 using mapped_file = std.io.file.mapped_file
+using writable_file = std.io.file.writable_file
 using output_file = std.io.file.output_file
 using file_info = std.io.filesystem.device.file_info
 using file_kind = std.io.filesystem.device.file_kind
@@ -420,11 +1265,14 @@ class file {
     static fun symbolic_link(target: string_view, destination: string_view,
         directory: bool = false)
     static fun clone(source: string_view, destination: string_view)
-    static fun open(name: string_view): mapped_file
-    static fun map(name: string_view, loading: file_loading): mapped_file
-    static fun create(name: string_view): output_file
-    static fun overwrite(name: string_view): output_file
-    static fun append(name: string_view): output_file
+    nodiscard static fun open(name: string_view): mapped_file
+    nodiscard static fun map(name: string_view, loading: file_loading): mapped_file
+    nodiscard static fun open_write(name: string_view): writable_file
+    nodiscard static fun create(name: string_view): output_file
+    nodiscard static fun create(name: string_view, size: usize): writable_file
+    nodiscard static fun overwrite(name: string_view): output_file
+    nodiscard static fun append(name: string_view): output_file
+    nodiscard static fun append(name: string_view, size: usize): writable_file
     static fun read_bytes(name: string_view): byte[]
     static fun read_text(name: string_view): string
     static fun write_bytes(name: string_view, data: span<view byte>)
@@ -445,7 +1293,12 @@ class file {
 }
 fun path.open(): mapped_file
 fun path.map(loading: file_loading): mapped_file
-fun path.create(): output_file
+fun path.open_write(): writable_file
+nodiscard fun path.create(): output_file
+nodiscard fun path.overwrite(): output_file
+fun path.create(size: usize): writable_file
+fun path.append(): output_file
+fun path.append(size: usize): writable_file
 fun path.info(): file_info
 fun path.exists(): bool
 fun path.is_file(): bool
@@ -462,10 +1315,11 @@ fun path.copy_to(destination: string_view, overwrite: bool = false)
 fun path.move_to(destination: string_view, overwrite: bool = false)
 fun path.remove()
 fun path.remove_if_exists(): bool
+#endif
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
-// jvav:target desktop
+#if target.desktop
 namespace std.io.filesystem
 import std.memory.buffer
 import std.io.filesystem.device
@@ -474,12 +1328,20 @@ import std.concurrency.coroutine
 import std.memory
 
 class directory_entry {
-    val name: string
+    val component: path
+    val name: string get()
     val location: path
     val info: file_info
+    directory_entry(name: string, location: path, info: file_info) : this(path(name),
+        location, info)
+    directory_entry(component: path, location: path, info: file_info)
     fun is_file(): bool
     fun is_directory(): bool
     fun is_symlink(): bool
+    fun is_pipe(): bool
+    fun is_socket(): bool
+    fun is_device(): bool
+    fun is_link(): bool
 }
 
 class directory_handle {
@@ -492,6 +1354,10 @@ class directory_handle {
     fun overwrite_file(name: string_view): output_file
     fun append_file(name: string_view): output_file
     fun create_directory(name: string_view)
+    fun info(name: path): file_info
+    fun read_bytes(name: path): byte[]
+    fun write_bytes(name: path, data: span<view byte>)
+    fun remove_file(name: path)
     fun info(name: string_view): file_info
     fun read_bytes(name: string_view): byte[]
     fun read_text(name: string_view): string
@@ -513,6 +1379,7 @@ class directory_handle {
 
 class directory {
     static fun watch(name: string_view, recursive: bool = false): directory_watch
+    static fun watch_detailed(name: string_view, recursive: bool = false): directory_watch
     static fun open(name: string_view): directory_handle
     static fun create(name: string_view)
     static fun exists(name: string_view): bool
@@ -528,15 +1395,18 @@ fun path.create_directory()
 fun path.remove_directory(recursive: bool = false)
 fun path.enumerate(recursive: bool = false): generator<directory_entry>
 fun path.enumerate_files(recursive: bool = false): generator<path>
+#endif
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
-// jvav:target desktop
+#if target.desktop
 namespace std.io.filesystem
 import std.io.filesystem.device
 import std.memory
 import std.memory.buffer
 import std.runtime
+
+struct file_permissions(val owner: string, val group: string, val mode: uint32?)
 
 class random_file {
     ~random_file()
@@ -554,6 +1424,8 @@ class random_file {
     fun allocate(size: uint64)
     fun punch_hole(offset: uint64, length: uint64)
     nodiscard fun lock(offset: uint64, length: uint64): file_lock
+    val permissions: file_permissions get()
+    val owner: string get()
     fun set_permissions(mode: uint32)
     fun attribute(name: string_view): byte[]
     fun set_attribute(name: string_view, data: view byte[])
@@ -564,56 +1436,90 @@ struct file_lock {
     file_lock(view other: file_lock)
     ~file_lock()
 }
+#endif
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\phantomsection\label{libns:std.io.filesystem.posix}
+\begin{lstlisting}[style=synopsis]
+#if target.desktop && target.posix
+namespace std.io.filesystem.posix
+import std.io.filesystem
+import std.io.filesystem.device
+import std.memory
+import std.text
+import std.memory.buffer
+import std.text.encoding
+
+val random_file.mode: uint32
+val random_file.acl: string? get()
+fun random_file.set_acl(text: string_view)
+#endif
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\phantomsection\label{libns:std.io.filesystem.windows}
+\begin{lstlisting}[style=synopsis]
+#if target.windows
+namespace std.io.filesystem.windows
+import std.io.filesystem
+
+val random_file.acl: string get()
+fun random_file.set_acl(text: string_view)
+#endif
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
-// jvav:target desktop
+#if target.desktop
 namespace std.io.filesystem
 import std.collections
+import std.text
 import std.io.filesystem.device
 
-enum change_kind { created, removed, modified }
+enum change_kind { created, removed, modified, renamed, attributes_changed, replaced }
 
-struct directory_change(val location: path, val kind: change_kind)
+struct directory_change(val location: path, val kind: change_kind,
+    val previous_location: path? = null)
 
 struct entry_snapshot(val kind: file_kind, val size: uint64, val modified: uint64,
-    val fraction: uint64)
+    val fraction: uint64, val identity: string = "", val attributes: uint64 = 0,
+    val owner: uint64 = 0, val links: uint64 = 0)
 
 class directory_watch {
-    directory_watch(name: string_view, recursive: bool = false)
+    directory_watch(name: string_view, recursive: bool = false, detailed: bool = false)
+    fun wait(timeout_ms: int = -1): vector<directory_change>
     fun poll(): vector<directory_change>
 }
+#endif
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.io.temporary}
 \begin{lstlisting}[style=synopsis]
-// jvav:target desktop
+#if target.desktop
 namespace std.io.temporary
 import std.io.filesystem
-import std.io.temporary.detail
 import std.memory.buffer
 import std.cryptography
 
 fun temporary_file(): random_file
 fun temporary_file(folder: string_view): random_file
+#endif
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.io.storage}
 \begin{lstlisting}[style=synopsis]
-// jvav:target desktop
+#if target.desktop
 namespace std.io.storage
 import std.collections
-import std.io.storage.detail
 
 struct volume(val root: string, val source: string, val filesystem: string,
     val capacity: uint64, val available: uint64) {
     static fun volumes(): vector<volume>
 }
+#endif
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.io.async}
 \begin{lstlisting}[style=synopsis]
-// jvav:target desktop
+#if target.desktop
 namespace std.io.async
 import std.io.filesystem
 import std.memory
@@ -655,13 +1561,13 @@ class io_batch {
     fun add(request: awaitable<transfer_result>)
     fun drain(): awaitable<vector<transfer_result>>
 }
+#endif
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.device}
 \begin{lstlisting}[style=synopsis]
-// jvav:target desktop
+#if target.desktop
 namespace std.device
-import std.device.detail
 import std.collections
 import std.memory
 import std.memory.buffer
@@ -676,10 +1582,21 @@ enum device_change_kind { attached, detached }
 
 struct device_change(val kind: device_change_kind, val device: system_device)
 
+struct device_properties(val vendor_id: uint32? = null, val product_id: uint32? = null,
+    val revision: uint32? = null, val manufacturer: string? = null,
+    val product: string? = null, val serial_number: string? = null,
+    val bus: string? = null, val location: string? = null, val driver: string? = null,
+    val bus_number: uint32? = null, val device_number: uint32? = null,
+    val usb_version: uint32? = null, val usb_class: uint32? = null,
+    val usb_subclass: uint32? = null, val usb_protocol: uint32? = null,
+    val configurations: uint32? = null, val usage_page: uint32? = null,
+    val usage: uint32? = null)
+
 struct system_device(val kind: device_kind, val id: string, val name: string,
     val path: string?) {
     static fun devices(kind: device_kind): vector<system_device>
     static fun watch(kind: device_kind): device_watch
+    fun properties(): device_properties
     fun open(writable: bool = false): device_stream
 }
 
@@ -707,6 +1624,7 @@ struct device_transfer(val bytes: usize, val error: int)
 
 class device_stream {
     ~device_stream()
+    static unsafe fun adopt(handle: uintptr): device_stream
     static fun open(path: string_view, writable: bool = false): device_stream
     nodiscard fun read_some(data: span<byte>): device_transfer
     nodiscard fun write_some(data: span<view byte>): device_transfer
@@ -715,18 +1633,404 @@ class device_stream {
     unsafe fun native_handle(): uintptr
 }
 
+enum serial_parity { none, odd, even, mark, space }
+
+enum serial_stop_bits { one, one_and_half, two }
+
+enum serial_flow_control { none, rts_cts, xon_xoff, both }
+
+struct serial_options(val baud_rate: uint32 = 115200, val data_bits: byte = 8,
+    val parity: serial_parity = serial_parity.none,
+    val stop_bits: serial_stop_bits = serial_stop_bits.one,
+    val flow_control: serial_flow_control = serial_flow_control.none,
+    val rs485: bool = false) {
+    val rts_cts: bool get()
+    val xon_xoff: bool get()
+}
+
 struct serial_port(val name: string, val path: string) {
     static fun ports(): vector<serial_port>
     fun open(baud_rate: uint32 = 115200, rs485: bool = false): device_stream
+    fun open(options: serial_options): device_stream
 }
+#endif
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\phantomsection\label{libns:std.device.serial}
+\begin{lstlisting}[style=synopsis]
+#if target.desktop
+namespace std.device.serial
+import std.device
+import std.collections
+
+fun serial_ports(): vector<serial_port>
+fun open_serial(path: string_view, baud_rate: uint32 = 115200,
+    rs485: bool = false): device_stream
+fun open_serial(path: string_view, options: serial_options): device_stream
+#endif
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\phantomsection\label{libns:std.device.can}
+\begin{lstlisting}[style=synopsis]
+#if target.desktop
+namespace std.device.can
+import std.device
+import std.collections
+import std.collections.sequence
+import std.memory
+import std.memory.buffer
+
+fun can_interfaces(): vector<system_device>
+
+class can_frame {
+    val id: uint32
+    val data: byte[]
+    val extended: bool
+    val fd: bool
+    val bitrate_switch: bool
+    val error_passive: bool
+    val requested_length: byte?
+    can_frame(id: uint32, data: view byte[], extended: bool = false, fd: bool = false,
+        bitrate_switch: bool = false, requested_length: byte? = null,
+        error_passive: bool = false)
+    fun encode(): byte[]
+    static fun decode(packet: view byte[]): can_frame
+}
+
+struct can_filter(val id: uint32, val mask: uint32, val extended: bool = false)
+
+class can_bus {
+    val fd: bool
+    static fun open(name: string_view, fd: bool = false): can_bus
+    fun set_filters(filters: vector<can_filter>)
+    fun accept_all()
+    fun send(frame: can_frame)
+    fun receive(): can_frame
+    fun readable(timeout_ms: int = 0): bool
+    fun iterator(): can_cursor
+    fun frames(): sequence<can_frame, can_cursor>
+}
+
+struct can_cursor(private val bus: can_bus) {
+    fun has_next(): bool
+    fun next(): can_frame
+}
+fun system_device.open_can(fd: bool = false): can_bus
+#endif
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+#if target.desktop
+namespace std.device.can
+import std.device
+import std.memory.buffer
+import std.text.ascii
+import std.text
+
+fun can_frame.to_slcan(): string
+fun parse_slcan(text: string_view): can_frame
+
+class serial_can(private val stream: device_stream) {
+    static fun open(port: serial_port, baud_rate: uint32 = 115200): serial_can
+    fun send(frame: can_frame)
+    fun receive(): can_frame
+}
+#endif
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\phantomsection\label{libns:std.device.gpio}
+\begin{lstlisting}[style=synopsis]
+#if target.desktop
+namespace std.device.gpio
+import std.device
+import std.collections
+
+fun gpio_chips(): vector<system_device>
+
+class gpio_line {
+    val output: bool
+    gpio_line(chip: system_device, offset: uint32, initial: bool? = null,
+        active_low: bool = false)
+    fun read(): bool
+    fun write(high: bool)
+}
+fun system_device.open_gpio(offset: uint32, initial: bool? = null,
+    active_low: bool = false): gpio_line
+#endif
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\phantomsection\label{libns:std.device.spi}
+\begin{lstlisting}[style=synopsis]
+#if target.desktop
+namespace std.device.spi
+import std.device
+import std.collections
+import std.memory.buffer
+
+fun spi_devices(): vector<system_device>
+
+class spi_device {
+    val speed_hz: uint32
+    spi_device(device: system_device, speed_hz: uint32, mode: byte = 0)
+    fun transfer(output: view byte[]): byte[]
+}
+fun system_device.open_spi(speed_hz: uint32, mode: byte = 0): spi_device
+#endif
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\phantomsection\label{libns:std.device.i2c}
+\begin{lstlisting}[style=synopsis]
+#if target.desktop
+namespace std.device.i2c
+import std.device
+import std.collections
+import std.memory.buffer
+
+fun i2c_buses(): vector<system_device>
+
+class i2c_device {
+    val address: uint16
+    i2c_device(bus: system_device, address: uint16)
+    fun transfer(output: view byte[], read_count: usize): byte[]
+    fun read(count: usize): byte[]
+    fun write(data: view byte[])
+}
+fun system_device.open_i2c(address: uint16): i2c_device
+#endif
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\phantomsection\label{libns:std.device.usb}
+\begin{lstlisting}[style=synopsis]
+#if target.desktop
+namespace std.device.usb
+import std.device
+import std.collections
+import std.memory.buffer
+
+fun usb_devices(): vector<system_device>
+
+class usb_interface {
+    usb_interface(device: system_device, number: byte)
+    fun read_bulk(endpoint: byte, buffer: byte[], timeout_ms: uint32 = 1000): usize
+    fun write_bulk(endpoint: byte, buffer: view byte[], timeout_ms: uint32 = 1000): usize
+}
+fun system_device.claim_usb(number: byte): usb_interface
+#endif
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\phantomsection\label{libns:std.device.hid}
+\begin{lstlisting}[style=synopsis]
+#if target.desktop
+namespace std.device.hid
+import std.device
+import std.collections
+import std.memory.buffer
+
+fun hid_devices(): vector<system_device>
+
+class hid_device {
+    hid_device(device: system_device, writable: bool = false)
+    fun read_report(capacity: usize = 4096, max_read_bytes: usize = 67108864): byte[]
+    fun write_report(data: view byte[], report_id: byte = 0)
+}
+fun system_device.open_hid(writable: bool = false): hid_device
+#endif
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\phantomsection\label{libns:std.device.bluetooth}
+\begin{lstlisting}[style=synopsis]
+#if target.desktop
+namespace std.device.bluetooth
+import std.device
+import std.utility.uuid
+import std.collections
+import std.memory.buffer
+import std.text.ascii
+
+fun bluetooth_adapters(): vector<system_device>
+
+struct bluetooth_device(val address: string, val name: string) {
+    static fun devices(): vector<bluetooth_device>
+    fun connect_rfcomm(channel: byte): device_stream
+    fun connect_rfcomm(service: uuid): device_stream
+}
+fun system_device.connect_rfcomm(peer: string_view, channel: byte): device_stream
+fun system_device.connect_rfcomm(peer: string_view, service: uuid): device_stream
+#endif
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\phantomsection\label{libns:std.device.midi}
+\begin{lstlisting}[style=synopsis]
+#if target.desktop
+namespace std.device.midi
+import std.device
+import std.time
+import std.collections
+import std.memory.buffer
+
+fun midi_devices(): vector<system_device>
+fun system_device.open_midi(writable: bool = false): device_stream
+
+class midi_decoder {
+    midi_decoder(max_message_bytes: usize = 65536)
+    fun reset()
+    fun push(value: byte): byte[]?
+}
+
+struct midi_message(val bytes: byte[], val timestamp: duration = nanoseconds(0))
+
+class midi_input {
+    midi_input(device: system_device, max_message_bytes: usize = 65536)
+    fun receive(): midi_message
+}
+
+class midi_output {
+    midi_output(device: system_device)
+    fun send(message: midi_message)
+    fun send(bytes: view byte[])
+}
+fun system_device.open_midi_input(max_message_bytes: usize = 65536): midi_input
+fun system_device.open_midi_output(): midi_output
+#endif
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\phantomsection\label{libns:std.device.camera}
+\begin{lstlisting}[style=synopsis]
+#if target.desktop
+namespace std.device.camera
+import std.device
+
+struct camera_format(val width: uint32, val height: uint32, val fourcc: uint32,
+    val stride: uint32, val size: uint32)
+
+class camera_capture {
+    camera_capture(device: system_device)
+    fun current_format(): camera_format
+    fun read_frame(max_read_bytes: usize = 67108864): byte[]
+}
+fun system_device.open_camera(): camera_capture
+#endif
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+#if target.darwin
+namespace std.device.camera
+import std.device
+
+struct camera_identity(val uid: string?, val model_uid: string?,
+    val manufacturer: string?)
+fun system_device.camera_info(): camera_identity
+#endif
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\phantomsection\label{libns:std.device.audio}
+\begin{lstlisting}[style=synopsis]
+#if target.desktop
+namespace std.device.audio
+import std.device
+import std.collections
+import std.memory.buffer
+
+fun audio_inputs(): vector<system_device>
+fun audio_outputs(): vector<system_device>
+
+class audio_stream {
+    val capture: bool
+    val channels: uint32
+    val sample_rate: uint32
+    audio_stream(device: system_device, sample_rate: uint32 = 48000,
+        channels: uint32 = 2, latency_us: uint32 = 100000, max_channels: uint32 = 256)
+    fun read_frames(buffer: byte[]): usize
+    fun write_frames(buffer: view byte[]): usize
+    fun drain()
+}
+fun system_device.open_audio(sample_rate: uint32 = 48000, channels: uint32 = 2,
+    latency_us: uint32 = 100000, max_channels: uint32 = 256): audio_stream
+#endif
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+#if target.darwin
+namespace std.device.audio
+import std.device
+
+fun system_device.sample_rate_hz(): double?
+#endif
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\phantomsection\label{libns:std.device.gamepad}
+\begin{lstlisting}[style=synopsis]
+#if target.desktop
+namespace std.device.gamepad
+import std.device
+import std.collections
+import std.memory.buffer
+
+enum controller_control { axis, button }
+
+struct controller_event(val time_ms: uint32, val control: controller_control,
+    val index: byte, val value: int16, val initial: bool) {
+    static fun decode(packet: view byte[]): controller_event
+}
+fun system_device.open_gamepad(): gamepad_input
+#endif
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+#if target.windows
+namespace std.device.gamepad
+import std.device
+import std.text
+
+struct gamepad_state(val x: uint32, val y: uint32, val z: uint32, val r: uint32,
+    val u: uint32, val v: uint32, val buttons: uint32, val pov: uint32)
+fun system_device.controller_state(): gamepad_state
+#endif
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\phantomsection\label{libns:std.device.storage}
+\begin{lstlisting}[style=synopsis]
+#if target.desktop
+namespace std.device.storage
+import std.device
+import std.collections
+
+fun disks(): vector<system_device>
+
+struct disk_geometry(val capacity: uint64, val sector_size: uint32,
+    val physical_sector_size: uint32? = null, val alignment_offset: uint32? = null,
+    val minimum_io_size: uint32? = null, val optimal_io_size: uint32? = null,
+    val maximum_transfer_size: uint64? = null, val discard_granularity: uint64? = null,
+    val maximum_discard_size: uint64? = null, val read_only: bool? = null,
+    val removable: bool? = null, val ejectable: bool? = null, val whole: bool? = null,
+    val rotational: bool? = null, val seek_penalty: bool? = null, val trim: bool? = null,
+    val write_cache: bool? = null, val command_queueing: bool? = null,
+    val bus: string? = null, val vendor: string? = null, val model: string? = null,
+    val revision: string? = null) {
+    val sector_count: uint64 get()
+}
+fun system_device.geometry(): disk_geometry
+#endif
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\phantomsection\label{libns:std.device.gpu}
+\begin{lstlisting}[style=synopsis]
+#if target.linux
+namespace std.device.gpu
+import std.device
+import std.text
+
+struct gpu_usage(val busy_percent: uint32?, val vram_used: uint64?,
+    val vram_total: uint64?)
+fun system_device.usage(): gpu_usage
+#endif
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.system.desktop}
 \begin{lstlisting}[style=synopsis]
-// jvav:target desktop
+#if target.desktop
 namespace std.system.desktop
 import std.collections
-import std.system.desktop.detail
 import std.system.hardware
 import std.time
 
@@ -734,8 +2038,13 @@ enum desktop_error { unavailable, query_failed, invalid_argument }
 
 struct resolution(val width: uint32, val height: uint32)
 
+struct display_mode(val pixels: resolution, val refresh_rate: double?,
+    val active: bool? = null, val preferred: bool? = null, val interlaced: bool? = null,
+    val bits_per_pixel: uint32? = null, val logical: resolution? = null)
+
 struct display(val id: string, val primary: bool?, val pixels: resolution?,
     val preferred: resolution?, val refresh_rate: double?) {
+    fun modes(): vector<display_mode>
     static fun displays(): vector<display>
     static fun watch(): display_watch
 }
@@ -744,12 +2053,31 @@ class display_watch {
     fun poll(): bool
 }
 
-struct power_status(val connected: bool?, val battery_percent: int?)
+enum battery_state { unknown, charging, discharging, full, idle }
+
+struct battery_info(val name: string?, val percent: int?, val state: battery_state,
+    val time_to_empty: duration? = null, val time_to_full: duration? = null,
+    val voltage_uv: uint64? = null, val current_ua: int64? = null,
+    val power_uw: uint64? = null, val energy_uwh: uint64? = null,
+    val full_energy_uwh: uint64? = null, val design_energy_uwh: uint64? = null,
+    val charge_uah: uint64? = null, val full_charge_uah: uint64? = null,
+    val design_charge_uah: uint64? = null, val cycle_count: uint64? = null,
+    val temperature_celsius: double? = null, val health: string? = null,
+    val technology: string? = null, val manufacturer: string? = null,
+    val combined: bool = false)
+
+struct power_status(val connected: bool?, val battery_percent: int?,
+    val batteries: vector<battery_info> = vector<battery_info>(),
+    val battery_present: bool? = null, val battery_saver: bool? = null,
+    val time_remaining: duration? = null, val full_lifetime: duration? = null) {
+    val charging: bool? get()
+}
 
 enum power_source { host }
 constexpr val power = power_source.host
 fun power_source.status(): power_status
 val power_source.connected: bool?
+fun power_source.batteries(): vector<battery_info>
 fun power_source.inhibit_sleep(reason: string_view): sleep_inhibitor
 
 class sleep_inhibitor {
@@ -772,39 +2100,2190 @@ class memory_watch {
     memory_watch(threshold: uint64)
     fun poll(): bool?
 }
+#endif
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.system.graphics}
 \begin{lstlisting}[style=synopsis]
-// jvav:target desktop
+#if target.desktop
 namespace std.system.graphics
+import std.time
 import std.collections
 import std.system.desktop
-import std.system.graphics.detail
 
 struct graphics_adapter(val name: string, val dedicated_memory: uint64?,
-    val shared_memory: uint64?, val unified: bool?,
-    val recommended_working_set: uint64?) {
+    val shared_memory: uint64?, val unified: bool?, val recommended_working_set: uint64?,
+    private val adapter_id: uint64? = null) {
     static fun adapters(): vector<graphics_adapter>
+    fun statistics(): gpu_statistics
+    fun capabilities(include_formats: bool = false): gpu_capabilities
+    fun formats(): vector<gpu_format_info>
+    fun support(feature: gpu_feature): bool?
+    fun supports(feature: gpu_feature): bool
+    fun features(): vector<gpu_feature>
+}
+
+struct gpu_statistics(val busy_percent: uint32?, val vram_used: uint64?,
+    val vram_total: uint64?, val process_memory: uint64?, val memory_budget: uint64?)
+
+enum graphics_backend { metal, direct3d12, vulkan }
+
+class gpu_capabilities(private val data: gpu_report) {
+    val name: string get()
+    val backend: graphics_backend get()
+    val vendor_id: uint32? get()
+    val device_id: uint32? get()
+    val api_version: uint32? get()
+    val driver_version: uint32? get()
+    fun support(feature: gpu_feature): bool?
+    fun supports(feature: gpu_feature): bool
+    fun features(): vector<gpu_feature>
+    fun extensions(): vector<string>
+    fun extension_version(name: string_view): uint32?
+    fun supports_extension(name: string_view): bool
+    fun limit(name: string_view): uint64?
+    fun limits(): vector<string>
+    fun bound(name: string_view): double?
+    fun bounds(): vector<string>
+    fun queue_families(): vector<vulkan_queue_family>
+    fun memory_types(): vector<vulkan_memory_type>
+    fun memory_heaps(): vector<vulkan_memory_heap>
+    val includes_formats: bool get()
+    fun formats(): vector<gpu_format_info>
+    fun format_info(name: string_view): gpu_format_info?
+}
+
+struct vulkan_memory_type(val index: uint32, val heap_index: uint32,
+    val property_flags: uint32) {
+    val device_local: bool get()
+    val host_visible: bool get()
+    val host_coherent: bool get()
+    val host_cached: bool get()
+    val lazily_allocated: bool get()
+    val protected_memory: bool get()
+    val device_coherent_amd: bool get()
+    val device_uncached_amd: bool get()
+    val rdma_capable_nv: bool get()
+}
+
+struct vulkan_memory_heap(val index: uint32, val size: uint64, val flags: uint32,
+    val budget: uint64?, val usage: uint64?) {
+    val device_local: bool get()
+    val multi_instance: bool get()
+    val tile_memory_qcom: bool get()
+}
+
+struct vulkan_extent(val width: uint32, val height: uint32, val depth: uint32)
+
+struct vulkan_queue_priorities(val low: bool, val medium: bool, val high: bool,
+    val realtime: bool)
+
+struct vulkan_queue_family(val index: uint32, val queue_count: uint32,
+    val queue_flags: uint32, val timestamp_valid_bits: uint32,
+    val minimum_image_transfer_granularity: vulkan_extent,
+    val video_codec_operations: uint32? = null,
+    val query_result_status_support: bool? = null,
+    val global_priorities: vulkan_queue_priorities? = null,
+    val optimal_image_transfer_to_queue_families: uint32? = null,
+    val optimal_image_transfer_granularity: vulkan_extent? = null,
+    val checkpoint_execution_stage_mask: uint64? = null) {
+    val graphics: bool get()
+    val compute: bool get()
+    val transfer: bool get()
+    val sparse_binding: bool get()
+    val protected_queue: bool get()
+    val video_decode: bool get()
+    val video_encode: bool get()
+    val optical_flow_nv: bool get()
+    val data_graph_arm: bool get()
+}
+
+enum gpu_format_feature {
+    sampled, linear_filter, color_attachment, blend, depth_stencil_attachment, storage,
+        storage_atomic,
+    multisample, resolve, sparse, vertex_buffer, index_buffer, texel_buffer,
+        storage_texel_buffer,
+    storage_texel_buffer_atomic, blit_source, blit_destination, transfer_source,
+        transfer_destination,
+    texture_1d, texture_2d, texture_3d, texture_cube, shader_load, comparison_sample,
+        mipmaps,
+    display, video_decode_output, video_encode_input, video_processor_input,
+        video_processor_output,
+    acceleration_structure_vertex_buffer, acceleration_structure_radius_buffer,
+        fragment_shading_rate_attachment, fragment_density_map,
+    storage_read_without_format, storage_write_without_format, sampled_depth_comparison,
+        cubic_filter,
+    minmax_filter, ycbcr_conversion_linear_filter, disjoint_planes,
+    midpoint_chroma_samples, cosited_chroma_samples, ycbcr_separate_reconstruction_filter,
+    ycbcr_explicit_reconstruction, ycbcr_forceable_reconstruction, host_image_transfer,
+    video_decode_dpb, video_encode_dpb, video_encode_quantization_delta_map,
+        video_encode_emphasis_map,
+    linear_color_attachment, weight_image, weight_sampled_image, block_matching,
+        block_matching_sxd,
+    box_filter_sampled, tensor_shader, tensor_image_aliasing, tensor_data_graph,
+        optical_flow_image,
+    optical_flow_vector, optical_flow_cost, copy_image_indirect_destination,
+        sampled_image_filter_linear_2d,
+    depth_copy_on_compute_queue, depth_copy_on_transfer_queue,
+        stencil_copy_on_compute_queue, stencil_copy_on_transfer_queue,
+    data_graph_optical_flow_image, data_graph_optical_flow_vector,
+        data_graph_optical_flow_cost,
+    buffer, stream_output, mono_text, cast_within_layout, multisample_load,
+        shader_gather, back_buffer_cast,
+    shader_gather_comparison, atomic_add, atomic_bitwise, atomic_compare_exchange,
+        atomic_exchange,
+    atomic_signed_min_max, atomic_unsigned_min_max, typed_load, typed_store, logic_op,
+        multiplane_overlay,
+    sampler_feedback, texture_buffer_only
+}
+
+class gpu_format_info(private val data: gpu_format_report) {
+    val backend: graphics_backend get()
+    val name: string get()
+    val native_id: uint32 get()
+    fun support(feature: gpu_format_feature): bool?
+    fun supports(feature: gpu_format_feature): bool
+    fun features(): vector<gpu_format_feature>
+    val linear_tiling_features: uint64? get()
+    val optimal_tiling_features: uint64? get()
+    val buffer_features: uint64? get()
+    val d3d12_support1: uint32? get()
+    val d3d12_support2: uint32? get()
 }
 
 struct gpu {
     static fun adapters(): vector<graphics_adapter>
+    static fun vulkan_devices(include_formats: bool = false): vector<gpu_capabilities>
 }
 
-struct display_info(val dpi: double?, val hdr: bool?)
+struct display_info(val dpi: double?, val hdr: bool?, val hdr_supported: bool? = null,
+    val scale: double? = null, val wide_color_supported: bool? = null,
+    val bits_per_channel: uint32? = null, val minimum_luminance: double? = null,
+    val maximum_luminance: double? = null,
+    val maximum_full_frame_luminance: double? = null, val brightness: double? = null,
+    val maximum_bits_per_channel: uint32? = null, val edr_headroom: double? = null,
+    val maximum_edr_headroom: double? = null)
 val display.dpi: double?
 val display.hdr: bool?
+val display.hdr_supported: bool?
+val display.scale: double?
 fun display.info(): display_info
 fun display.wait_vsync()
+
+class refresh_frame(val timestamp: duration)
+
+class refresh_link {
+    refresh_link(screen: display, action: (refresh_frame) -> void)
+    fun dispatch()
+}
+fun display.on_refresh(action: (refresh_frame) -> void): refresh_link
+#endif
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+#if target.desktop
+namespace std.system.graphics
+
+enum gpu_feature {
+    graphics_pipeline,
+    compute_shader,
+    geometry_shader,
+    tessellation,
+    mesh_shader,
+    task_shader,
+    ray_tracing,
+    ray_query,
+    ray_tracing_pipeline,
+    acceleration_structure,
+    ray_tracing_motion_blur,
+    variable_rate_shading,
+    fragment_shader_interlock,
+    fragment_shader_barycentric,
+    conservative_rasterization,
+    programmable_sample_positions,
+    multiview,
+    sparse_resources,
+    sparse_textures,
+    indirect_draw,
+    indirect_draw_count,
+    sampler_anisotropy,
+    texture_compression_bc,
+    texture_compression_etc2,
+    texture_compression_astc,
+    shader_float16,
+    shader_float64,
+    shader_int8,
+    shader_int16,
+    shader_int64,
+    subgroup_operations,
+    subgroup_matrix,
+    texture_atomics,
+    buffer_int64_atomics,
+    depth_bounds,
+    depth_clamp,
+    dual_source_blend,
+    independent_blend,
+    logic_op,
+    unified_memory,
+    cache_coherent_uma,
+    low_power,
+    headless,
+    removable,
+    msaa_2x,
+    msaa_4x,
+    msaa_8x,
+    msaa_16x,
+    msaa_32x,
+    msaa_64x,
+    metal_apple1,
+    metal_apple2,
+    metal_apple3,
+    metal_apple4,
+    metal_apple5,
+    metal_apple6,
+    metal_apple7,
+    metal_apple8,
+    metal_apple9,
+    metal_apple10,
+    metal_mac1,
+    metal_mac2,
+    metal_common1,
+    metal_common2,
+    metal_common3,
+    metal_mac_catalyst1,
+    metal_mac_catalyst2,
+    metal_family_metal3,
+    metal_family_metal4,
+    metal_macos_gpu1_v1,
+    metal_macos_gpu1_v2,
+    metal_macos_read_write_texture_tier2,
+    metal_macos_gpu1_v3,
+    metal_macos_gpu1_v4,
+    metal_macos_gpu2_v1,
+    metal_sample_count_1,
+    metal_sample_count_2,
+    metal_sample_count_4,
+    metal_sample_count_8,
+    metal_sample_count_16,
+    metal_sample_count_32,
+    metal_sample_count_64,
+    metal_rasterization_rate_layers_1,
+    metal_rasterization_rate_layers_2,
+    metal_rasterization_rate_layers_3,
+    metal_rasterization_rate_layers_4,
+    metal_vertex_amplification_2,
+    metal_vertex_amplification_3,
+    metal_vertex_amplification_4,
+    metal_vertex_amplification_5,
+    metal_vertex_amplification_6,
+    metal_vertex_amplification_7,
+    metal_vertex_amplification_8,
+    metal_vertex_amplification_9,
+    metal_vertex_amplification_10,
+    metal_vertex_amplification_11,
+    metal_vertex_amplification_12,
+    metal_vertex_amplification_13,
+    metal_vertex_amplification_14,
+    metal_vertex_amplification_15,
+    metal_vertex_amplification_16,
+    metal_counter_stage,
+    metal_counter_draw,
+    metal_counter_dispatch,
+    metal_counter_tile_dispatch,
+    metal_counter_blit,
+    metal_programmable_blending,
+    metal_separate_depth_stencil,
+    metal_pvrtc,
+    metal_etc2,
+    metal_astc,
+    metal_wide_color,
+    metal_depth16,
+    metal_linear_textures,
+    metal_stencil_texture_views,
+    metal_sampler_anisotropy,
+    metal_sampler_lod_clamp,
+    metal_memoryless_render_targets,
+    metal_dual_source_blend,
+    metal_msaa_blit,
+    metal_deferred_store,
+    metal_resource_heaps,
+    metal_function_specialization,
+    metal_bit_operations,
+    metal_texture_swizzle,
+    metal_placement_heaps,
+    metal_depth_compare_gradient,
+    metal_compressed_volume_textures,
+    metal_extended_range_formats,
+    metal_msaa_depth_resolve,
+    metal_texture_arrays_read,
+    metal_sampler_arrays,
+    metal_comparison_samplers,
+    metal_counting_occlusion_query,
+    metal_base_vertex_instance,
+    metal_msaa_store_resolve,
+    metal_memory_barriers,
+    metal_tessellation,
+    metal_shader_read_write_buffers,
+    metal_indirect_draw,
+    metal_indirect_dispatch,
+    metal_indirect_commands_render,
+    metal_indirect_commands_compute,
+    metal_shader_int64,
+    metal_binary_archives,
+    metal_cube_map_arrays,
+    metal_shader_read_write_textures,
+    metal_imageblocks,
+    metal_tile_shaders,
+    metal_imageblock_coverage,
+    metal_post_depth_coverage,
+    metal_quad_permute,
+    metal_nonuniform_threadgroups,
+    metal_read_write_cube_maps,
+    metal_dynamic_vertex_stride,
+    metal_relaxed_math,
+    metal_layered_rendering,
+    metal_indirect_tessellation,
+    metal_indirect_commands_tessellation,
+    metal_multiple_viewports,
+    metal_stencil_feedback,
+    metal_stencil_resolve,
+    metal_nonsquare_tile_dispatch,
+    metal_packed_float_attributes,
+    metal_texture_arrays_write,
+    metal_quad_ballot,
+    metal_simd_permute,
+    metal_sparse_color_textures,
+    metal_texture_atomics,
+    metal_bfloat16,
+    metal_residency_sets,
+    metal_shader_logging,
+    metal_shader_validation,
+    metal_shader_memory_coherence,
+    metal_sampler_border_color,
+    metal_layered_msaa_rendering,
+    metal_quad_reduction,
+    metal_simd_reduction,
+    metal_simd_matrix_multiply,
+    metal_primitive_id,
+    metal_mesh_shading,
+    metal_float_atomics,
+    metal_fragment_visibility_accumulation,
+    metal_color_attachment_mapping,
+    metal_acquire_release_atomics,
+    metal_block_texture_reads,
+    metal_texture_read_clamp,
+    metal_texture_coordinate_offsets,
+    metal_generic_address_space,
+    metal_argument_tables,
+    metal_command_allocators,
+    metal_independent_command_buffers,
+    metal_texture_view_pools,
+    metal_command_barriers,
+    metal_dedicated_compilation_contexts,
+    metal_pipeline_datasets,
+    metal_dynamic_pipeline_state,
+    metal_machine_learning,
+    metal_tensors,
+    metal_counter_heaps,
+    metal_sparse_depth_stencil_textures,
+    metal_lossy_texture_compression,
+    metal_simd_shift_fill,
+    metal_placement_sparse_buffers,
+    metal_placement_sparse_textures,
+    metal_indirect_commands_render_barriers,
+    metal_indirect_mesh_draw,
+    metal_indirect_commands_mesh_draw,
+    metal_int64_atomics,
+    metal_acceleration_structure_row_major,
+    metal_ray_tracing_motion_interpolation,
+    metal_ray_intersection_storage,
+    metal_acceleration_structure_build_options,
+    metal_intersection_function_buffers,
+    metal_address_driven_acceleration_structure_build,
+    metal_sampler_minmax_reduction,
+    metal_sampler_lod_bias,
+    metal_pre_raster_vertex_values,
+    metal_depth_bounds,
+    metal_indirect_raster_state,
+    metal_cube_map_atomics,
+    metal_low_power,
+    metal_headless,
+    metal_removable,
+    metal_unified_memory,
+    metal_depth24_stencil8,
+    metal_raster_order_groups,
+    metal_float32_filtering,
+    metal_float32_msaa,
+    metal_query_texture_lod,
+    metal_bc_texture_compression,
+    metal_pull_model_interpolation,
+    metal_barycentric_coordinates,
+    metal_shader_barycentric_coordinates,
+    metal_programmable_sample_positions,
+    metal_dynamic_libraries,
+    metal_render_dynamic_libraries,
+    metal_ray_tracing,
+    metal_function_pointers,
+    metal_function_pointers_from_render,
+    metal_ray_tracing_from_render,
+    metal_primitive_motion_blur,
+    metal_read_write_texture_tier1,
+    metal_read_write_texture_tier2,
+    metal_argument_buffers_tier1,
+    metal_argument_buffers_tier2,
+    d3d12_tile_based_renderer,
+    d3d12_uma,
+    d3d12_cache_coherent_uma,
+    d3d12_isolated_mmu,
+    d3d12_protected_resource_session,
+    d3d12_shader_cache_single_pso,
+    d3d12_shader_cache_library,
+    d3d12_shader_cache_in_process,
+    d3d12_shader_cache_disk,
+    d3d12_shader_cache_driver_managed,
+    d3d12_shader_cache_clear,
+    d3d12_shader_cache_session_delete,
+    d3d12_existing_heaps,
+    d3d12_heap_serialization_tier10,
+    d3d12_cross_node_sharing_tier1,
+    d3d12_cross_node_sharing_tier2,
+    d3d12_cross_node_sharing_tier3,
+    d3d12_cross_node_sharing_tier1_emulated,
+    d3d12_atomic_shader_instructions,
+    d3d12_displayable_texture,
+    d3d12_shared_resource_compatibility_tier0,
+    d3d12_shared_resource_compatibility_tier1,
+    d3d12_shared_resource_compatibility_tier2,
+    d3d12_predication,
+    d3d12_hardware_copy,
+    d3d12_tight_alignment_tier1,
+    d3d12_application_specific_driver_state,
+    d3d12_bytecode_bypass_hash,
+    d3d12_hardware_scheduling_queue_groupings,
+    d3d12_async_commands,
+    d3d12_async_commands_native,
+    d3d12_partial_graphics_programs_tier1_0,
+    d3d12_mlir_multisubgraph_partitions,
+    d3d12_mlir_cpu_binding,
+    d3d12_dump_file_os,
+    d3d12_dump_file_driver_tier1,
+    d3d12_dump_file_driver_tier2,
+    d3d12_user_defined_annotation,
+    d3d12_debug_break_halt,
+    d3d12_debug_break_live_debugging,
+    d3d12_debug_break_cpu,
+    d3d12_linear_algebra_tier1_0,
+    d3d12_explicit_psdbs,
+    d3d12_uav_of_depth_stencil,
+    d3d12_d32s8_interleaved,
+    d3d12_double_precision_float_shader_ops,
+    d3d12_output_merger_logic_op,
+    d3d12_min_precision_10bit,
+    d3d12_min_precision_16bit,
+    d3d12_tiled_resources_tier1,
+    d3d12_tiled_resources_tier2,
+    d3d12_tiled_resources_tier3,
+    d3d12_resource_binding_tier1,
+    d3d12_resource_binding_tier2,
+    d3d12_resource_binding_tier3,
+    d3d12_pixel_shader_stencil_reference,
+    d3d12_typed_uav_load_additional_formats,
+    d3d12_rasterizer_ordered_views,
+    d3d12_conservative_rasterization_tier1,
+    d3d12_conservative_rasterization_tier2,
+    d3d12_conservative_rasterization_tier3,
+    d3d12_standard_swizzle_64kb,
+    d3d12_cross_adapter_row_major_texture,
+    d3d12_viewport_and_render_target_index_without_geometry_shader,
+    d3d12_resource_heap_tier1,
+    d3d12_resource_heap_tier2,
+    d3d12_wave_ops,
+    d3d12_expanded_compute_resource_states,
+    d3d12_int64_shader_ops,
+    d3d12_depth_bounds_test,
+    d3d12_programmable_sample_positions_tier1,
+    d3d12_programmable_sample_positions_tier2,
+    d3d12_copy_queue_timestamp_queries,
+    d3d12_casting_fully_typed_format,
+    d3d12_write_buffer_immediate_direct,
+    d3d12_write_buffer_immediate_bundle,
+    d3d12_write_buffer_immediate_compute,
+    d3d12_write_buffer_immediate_copy,
+    d3d12_write_buffer_immediate_video_decode,
+    d3d12_write_buffer_immediate_video_process,
+    d3d12_write_buffer_immediate_video_encode,
+    d3d12_view_instancing_tier1,
+    d3d12_view_instancing_tier2,
+    d3d12_view_instancing_tier3,
+    d3d12_barycentrics,
+    d3d12_msaa_64kb_aligned_texture,
+    d3d12_native_16bit_shader_ops,
+    d3d12_srv_only_tiled_resources_tier3,
+    d3d12_render_pass_tier0,
+    d3d12_render_pass_tier1,
+    d3d12_render_pass_tier2,
+    d3d12_ray_tracing_tier1_0,
+    d3d12_ray_tracing_tier1_1,
+    d3d12_additional_shading_rates,
+    d3d12_per_primitive_shading_rate_supported_with_viewport_indexing,
+    d3d12_variable_shading_rate_tier1,
+    d3d12_variable_shading_rate_tier2,
+    d3d12_background_processing,
+    d3d12_mesh_shader_tier1,
+    d3d12_sampler_feedback_tier0_9,
+    d3d12_sampler_feedback_tier1_0,
+    d3d12_unaligned_block_textures,
+    d3d12_mesh_shader_pipeline_stats,
+    d3d12_mesh_shader_supports_full_range_render_target_array_index,
+    d3d12_atomic_int64_typed_resource,
+    d3d12_atomic_int64_group_shared,
+    d3d12_derivatives_in_mesh_and_amplification_shaders,
+    d3d12_wave_mma_tier1_0,
+    d3d12_variable_rate_shading_sum_combiner,
+    d3d12_mesh_shader_per_primitive_shading_rate,
+    d3d12_atomic_int64_descriptor_heap_resource,
+    d3d12_mesh_statistics_include_culled_primitives,
+    d3d12_enhanced_barriers,
+    d3d12_relaxed_format_casting,
+    d3d12_unrestricted_buffer_texture_copy_pitch,
+    d3d12_unrestricted_vertex_element_alignment,
+    d3d12_inverted_viewport_height_flips_y,
+    d3d12_inverted_viewport_depth_flips_z,
+    d3d12_texture_copy_between_dimensions,
+    d3d12_alpha_blend_factor,
+    d3d12_advanced_texture_ops,
+    d3d12_writable_msaa_textures,
+    d3d12_independent_front_and_back_stencil_ref_mask,
+    d3d12_triangle_fan,
+    d3d12_dynamic_index_buffer_strip_cut,
+    d3d12_dynamic_depth_bias,
+    d3d12_gpu_upload_heap,
+    d3d12_non_normalized_coordinate_samplers,
+    d3d12_manual_write_tracking_resource,
+    d3d12_render_passes_valid,
+    d3d12_mismatching_output_dimensions,
+    d3d12_point_sampling_addresses_never_round_up,
+    d3d12_rasterizer_desc2,
+    d3d12_narrow_quadrilateral_lines,
+    d3d12_aniso_filter_with_point_mip,
+    d3d12_compute_only_custom_heap,
+    d3d12_compute_only_write_watch,
+    d3d12_recreate_at_tier1,
+    d3d12_work_graphs_tier1_0,
+    d3d12_execute_indirect_tier1_0,
+    d3d12_execute_indirect_tier1_1,
+    d3d12_sample_cmp_gradient_and_bias,
+    d3d12_extended_command_info,
+    d3d12_shader_execution_reordering_actually_reorders,
+    d3d12_create_byte_offset_views,
+    d3d12_shader_model_5_1,
+    d3d12_shader_model_6_0,
+    d3d12_shader_model_6_1,
+    d3d12_shader_model_6_2,
+    d3d12_shader_model_6_3,
+    d3d12_shader_model_6_4,
+    d3d12_shader_model_6_5,
+    d3d12_shader_model_6_6,
+    d3d12_shader_model_6_7,
+    d3d12_shader_model_6_8,
+    d3d12_shader_model_6_9,
+    d3d12_shader_model_6_10,
+    d3d12_root_signature_1_0,
+    d3d12_root_signature_1_1,
+    d3d12_root_signature_1_2,
+    d3d12_feature_level_11_0,
+    d3d12_feature_level_11_1,
+    d3d12_feature_level_12_0,
+    d3d12_feature_level_12_1,
+    d3d12_feature_level_12_2,
+    d3d12_shader_cache_abi,
+    d3d12_mlir_compute_graph,
+    d3d12_bc1,
+    d3d12_bc2,
+    d3d12_bc3,
+    d3d12_bc4,
+    d3d12_bc5,
+    d3d12_bc6,
+    d3d12_bc7,
+    d3d12_direct_high_priority,
+    d3d12_direct_realtime_priority,
+    d3d12_direct_signal_barrier,
+    d3d12_direct_wait_barrier,
+    d3d12_direct_shared_fence_barrier,
+    d3d12_compute_high_priority,
+    d3d12_compute_realtime_priority,
+    d3d12_compute_signal_barrier,
+    d3d12_compute_wait_barrier,
+    d3d12_compute_shared_fence_barrier,
+    d3d12_copy_high_priority,
+    d3d12_copy_realtime_priority,
+    d3d12_copy_signal_barrier,
+    d3d12_copy_wait_barrier,
+    d3d12_copy_shared_fence_barrier,
+    d3d12_video_decode_high_priority,
+    d3d12_video_decode_realtime_priority,
+    d3d12_video_decode_signal_barrier,
+    d3d12_video_decode_wait_barrier,
+    d3d12_video_decode_shared_fence_barrier,
+    d3d12_video_process_high_priority,
+    d3d12_video_process_realtime_priority,
+    d3d12_video_process_signal_barrier,
+    d3d12_video_process_wait_barrier,
+    d3d12_video_process_shared_fence_barrier,
+    d3d12_video_encode_high_priority,
+    d3d12_video_encode_realtime_priority,
+    d3d12_video_encode_signal_barrier,
+    d3d12_video_encode_wait_barrier,
+    d3d12_video_encode_shared_fence_barrier,
+    vk_amdx_dense_geometry_format,
+    vk_amdx_shader_enqueue,
+    vk_amd_anti_lag,
+    vk_amd_buffer_marker,
+    vk_amd_device_coherent_memory,
+    vk_amd_display_native_hdr,
+    vk_amd_draw_indirect_count,
+    vk_amd_gcn_shader,
+    vk_amd_gpa_interface,
+    vk_amd_gpu_shader_half_float,
+    vk_amd_gpu_shader_int16,
+    vk_amd_memory_overallocation_behavior,
+    vk_amd_mixed_attachment_samples,
+    vk_amd_negative_viewport_height,
+    vk_amd_pipeline_compiler_control,
+    vk_amd_rasterization_order,
+    vk_amd_shader_ballot,
+    vk_amd_shader_core_properties,
+    vk_amd_shader_core_properties2,
+    vk_amd_shader_early_and_late_fragment_tests,
+    vk_amd_shader_explicit_vertex_parameter,
+    vk_amd_shader_fragment_mask,
+    vk_amd_shader_image_load_store_lod,
+    vk_amd_shader_info,
+    vk_amd_shader_trinary_minmax,
+    vk_amd_texture_gather_bias_lod,
+    vk_android_external_format_resolve,
+    vk_android_external_memory_android_hardware_buffer,
+    vk_arm_data_graph,
+    vk_arm_data_graph_instruction_set_tosa,
+    vk_arm_data_graph_neural_accelerator_statistics,
+    vk_arm_data_graph_optical_flow,
+    vk_arm_format_pack,
+    vk_arm_performance_counters_by_region,
+    vk_arm_pipeline_opacity_micromap,
+    vk_arm_rasterization_order_attachment_access,
+    vk_arm_render_pass_striped,
+    vk_arm_scheduling_controls,
+    vk_arm_shader_core_builtins,
+    vk_arm_shader_core_properties,
+    vk_arm_shader_instrumentation,
+    vk_arm_tensor_controls,
+    vk_arm_tensors,
+    vk_ext_4444_formats,
+    vk_ext_astc_decode_mode,
+    vk_ext_attachment_feedback_loop_dynamic_state,
+    vk_ext_attachment_feedback_loop_layout,
+    vk_ext_blend_operation_advanced,
+    vk_ext_border_color_swizzle,
+    vk_ext_buffer_device_address,
+    vk_ext_calibrated_timestamps,
+    vk_ext_color_write_enable,
+    vk_ext_conditional_rendering,
+    vk_ext_conservative_rasterization,
+    vk_ext_cooperative_matrix_maintenance1,
+    vk_ext_custom_border_color,
+    vk_ext_custom_resolve,
+    vk_ext_debug_marker,
+    vk_ext_depth_bias_control,
+    vk_ext_depth_clamp_control,
+    vk_ext_depth_clamp_zero_one,
+    vk_ext_depth_clip_control,
+    vk_ext_depth_clip_enable,
+    vk_ext_depth_range_unrestricted,
+    vk_ext_descriptor_buffer,
+    vk_ext_descriptor_heap,
+    vk_ext_descriptor_indexing,
+    vk_ext_device_address_binding_report,
+    vk_ext_device_fault,
+    vk_ext_device_generated_commands,
+    vk_ext_device_memory_report,
+    vk_ext_discard_rectangles,
+    vk_ext_display_control,
+    vk_ext_dynamic_rendering_unused_attachments,
+    vk_ext_extended_dynamic_state,
+    vk_ext_extended_dynamic_state2,
+    vk_ext_extended_dynamic_state3,
+    vk_ext_external_memory_acquire_unmodified,
+    vk_ext_external_memory_dma_buf,
+    vk_ext_external_memory_host,
+    vk_ext_external_memory_metal,
+    vk_ext_filter_cubic,
+    vk_ext_fragment_density_map,
+    vk_ext_fragment_density_map2,
+    vk_ext_fragment_density_map_offset,
+    vk_ext_fragment_shader_interlock,
+    vk_ext_frame_boundary,
+    vk_ext_full_screen_exclusive,
+    vk_ext_global_priority,
+    vk_ext_global_priority_query,
+    vk_ext_graphics_pipeline_library,
+    vk_ext_hdr_metadata,
+    vk_ext_host_image_copy,
+    vk_ext_host_query_reset,
+    vk_ext_image_2d_view_of_3d,
+    vk_ext_image_compression_control,
+    vk_ext_image_compression_control_swapchain,
+    vk_ext_image_drm_format_modifier,
+    vk_ext_image_robustness,
+    vk_ext_image_sliced_view_of_3d,
+    vk_ext_image_tiling_control,
+    vk_ext_image_view_min_lod,
+    vk_ext_index_type_uint8,
+    vk_ext_inline_uniform_block,
+    vk_ext_legacy_dithering,
+    vk_ext_legacy_vertex_attributes,
+    vk_ext_line_rasterization,
+    vk_ext_load_store_op_none,
+    vk_ext_map_memory_placed,
+    vk_ext_memory_budget,
+    vk_ext_memory_decompression,
+    vk_ext_memory_priority,
+    vk_ext_mesh_shader,
+    vk_ext_metal_objects,
+    vk_ext_multi_draw,
+    vk_ext_multisampled_render_to_single_sampled,
+    vk_ext_multisampled_render_to_swapchain,
+    vk_ext_mutable_descriptor_type,
+    vk_ext_nested_command_buffer,
+    vk_ext_non_seamless_cube_map,
+    vk_ext_opacity_micromap,
+    vk_ext_pageable_device_local_memory,
+    vk_ext_pci_bus_info,
+    vk_ext_physical_device_drm,
+    vk_ext_pipeline_creation_cache_control,
+    vk_ext_pipeline_creation_feedback,
+    vk_ext_pipeline_library_group_handles,
+    vk_ext_pipeline_properties,
+    vk_ext_pipeline_protected_access,
+    vk_ext_pipeline_robustness,
+    vk_ext_post_depth_coverage,
+    vk_ext_present_mode_fifo_latest_ready,
+    vk_ext_present_timing,
+    vk_ext_primitive_restart_index,
+    vk_ext_primitive_topology_list_restart,
+    vk_ext_primitives_generated_query,
+    vk_ext_private_data,
+    vk_ext_provoking_vertex,
+    vk_ext_queue_family_foreign,
+    vk_ext_rasterization_order_attachment_access,
+    vk_ext_ray_tracing_invocation_reorder,
+    vk_ext_rgba10x6_formats,
+    vk_ext_robustness2,
+    vk_ext_sample_locations,
+    vk_ext_sampler_filter_minmax,
+    vk_ext_scalar_block_layout,
+    vk_ext_separate_stencil_usage,
+    vk_ext_shader_64bit_indexing,
+    vk_ext_shader_atomic_float,
+    vk_ext_shader_atomic_float2,
+    vk_ext_shader_demote_to_helper_invocation,
+    vk_ext_shader_float8,
+    vk_ext_shader_image_atomic_int64,
+    vk_ext_shader_long_vector,
+    vk_ext_shader_module_identifier,
+    vk_ext_shader_object,
+    vk_ext_shader_ocp_microscaling_types,
+    vk_ext_shader_replicated_composites,
+    vk_ext_shader_split_barrier,
+    vk_ext_shader_stencil_export,
+    vk_ext_shader_subgroup_ballot,
+    vk_ext_shader_subgroup_partitioned,
+    vk_ext_shader_subgroup_vote,
+    vk_ext_shader_tile_image,
+    vk_ext_shader_uniform_buffer_unsized_array,
+    vk_ext_shader_viewport_index_layer,
+    vk_ext_subgroup_size_control,
+    vk_ext_subpass_merge_feedback,
+    vk_ext_swapchain_maintenance1,
+    vk_ext_texel_buffer_alignment,
+    vk_ext_texture_compression_astc_3d,
+    vk_ext_texture_compression_astc_hdr,
+    vk_ext_tooling_info,
+    vk_ext_transform_feedback,
+    vk_ext_validation_cache,
+    vk_ext_vertex_attribute_divisor,
+    vk_ext_vertex_attribute_robustness,
+    vk_ext_vertex_input_dynamic_state,
+    vk_ext_ycbcr_2plane_444_formats,
+    vk_ext_ycbcr_image_arrays,
+    vk_ext_zero_initialize_device_memory,
+    vk_fuchsia_buffer_collection,
+    vk_fuchsia_external_memory,
+    vk_fuchsia_external_semaphore,
+    vk_ggp_frame_token,
+    vk_google_decorate_string,
+    vk_google_display_timing,
+    vk_google_hlsl_functionality1,
+    vk_google_user_type,
+    vk_huawei_cluster_culling_shader,
+    vk_huawei_hdr_vivid,
+    vk_huawei_invocation_mask,
+    vk_huawei_subpass_shading,
+    vk_img_filter_cubic,
+    vk_img_filter_linear_2d,
+    vk_img_format_pvrtc,
+    vk_img_relaxed_line_rasterization,
+    vk_intel_device_info,
+    vk_intel_performance_query,
+    vk_intel_shader_integer_functions2,
+    vk_khr_16bit_storage,
+    vk_khr_8bit_storage,
+    vk_khr_acceleration_structure,
+    vk_khr_bind_memory2,
+    vk_khr_buffer_device_address,
+    vk_khr_calibrated_timestamps,
+    vk_khr_compute_shader_derivatives,
+    vk_khr_cooperative_matrix,
+    vk_khr_copy_commands2,
+    vk_khr_copy_memory_indirect,
+    vk_khr_create_renderpass2,
+    vk_khr_dedicated_allocation,
+    vk_khr_deferred_host_operations,
+    vk_khr_depth_clamp_zero_one,
+    vk_khr_depth_stencil_resolve,
+    vk_khr_descriptor_update_template,
+    vk_khr_device_address_commands,
+    vk_khr_device_fault,
+    vk_khr_device_group,
+    vk_khr_display_swapchain,
+    vk_khr_draw_indirect_count,
+    vk_khr_driver_properties,
+    vk_khr_dynamic_rendering,
+    vk_khr_dynamic_rendering_local_read,
+    vk_khr_extended_flags,
+    vk_khr_external_fence,
+    vk_khr_external_fence_fd,
+    vk_khr_external_fence_win32,
+    vk_khr_external_memory,
+    vk_khr_external_memory_fd,
+    vk_khr_external_memory_win32,
+    vk_khr_external_semaphore,
+    vk_khr_external_semaphore_fd,
+    vk_khr_external_semaphore_win32,
+    vk_khr_format_feature_flags2,
+    vk_khr_fragment_shader_barycentric,
+    vk_khr_fragment_shading_rate,
+    vk_khr_get_memory_requirements2,
+    vk_khr_global_priority,
+    vk_khr_image_format_list,
+    vk_khr_imageless_framebuffer,
+    vk_khr_incremental_present,
+    vk_khr_index_type_uint8,
+    vk_khr_internally_synchronized_queues,
+    vk_khr_line_rasterization,
+    vk_khr_load_store_op_none,
+    vk_khr_maintenance1,
+    vk_khr_maintenance10,
+    vk_khr_maintenance11,
+    vk_khr_maintenance2,
+    vk_khr_maintenance3,
+    vk_khr_maintenance4,
+    vk_khr_maintenance5,
+    vk_khr_maintenance6,
+    vk_khr_maintenance7,
+    vk_khr_maintenance8,
+    vk_khr_maintenance9,
+    vk_khr_map_memory2,
+    vk_khr_multiview,
+    vk_khr_opacity_micromap,
+    vk_khr_performance_query,
+    vk_khr_pipeline_binary,
+    vk_khr_pipeline_executable_properties,
+    vk_khr_pipeline_library,
+    vk_khr_pipeline_library_group_handles,
+    vk_khr_portability_subset,
+    vk_khr_present_id,
+    vk_khr_present_id2,
+    vk_khr_present_mode_fifo_latest_ready,
+    vk_khr_present_wait,
+    vk_khr_present_wait2,
+    vk_khr_push_descriptor,
+    vk_khr_ray_query,
+    vk_khr_ray_tracing_maintenance1,
+    vk_khr_ray_tracing_pipeline,
+    vk_khr_ray_tracing_position_fetch,
+    vk_khr_relaxed_block_layout,
+    vk_khr_robustness2,
+    vk_khr_sampler_mirror_clamp_to_edge,
+    vk_khr_sampler_ycbcr_conversion,
+    vk_khr_separate_depth_stencil_layouts,
+    vk_khr_shader_abort,
+    vk_khr_shader_atomic_int64,
+    vk_khr_shader_bfloat16,
+    vk_khr_shader_clock,
+    vk_khr_shader_constant_data,
+    vk_khr_shader_draw_parameters,
+    vk_khr_shader_expect_assume,
+    vk_khr_shader_float16_int8,
+    vk_khr_shader_float_controls,
+    vk_khr_shader_float_controls2,
+    vk_khr_shader_fma,
+    vk_khr_shader_integer_dot_product,
+    vk_khr_shader_maximal_reconvergence,
+    vk_khr_shader_non_semantic_info,
+    vk_khr_shader_quad_control,
+    vk_khr_shader_relaxed_extended_instruction,
+    vk_khr_shader_subgroup_extended_types,
+    vk_khr_shader_subgroup_rotate,
+    vk_khr_shader_subgroup_uniform_control_flow,
+    vk_khr_shader_terminate_invocation,
+    vk_khr_shader_untyped_pointers,
+    vk_khr_shared_presentable_image,
+    vk_khr_spirv_1_4,
+    vk_khr_storage_buffer_storage_class,
+    vk_khr_swapchain,
+    vk_khr_swapchain_maintenance1,
+    vk_khr_swapchain_mutable_format,
+    vk_khr_synchronization2,
+    vk_khr_timeline_semaphore,
+    vk_khr_unified_image_layouts,
+    vk_khr_uniform_buffer_standard_layout,
+    vk_khr_variable_pointers,
+    vk_khr_vertex_attribute_divisor,
+    vk_khr_video_decode_av1,
+    vk_khr_video_decode_h264,
+    vk_khr_video_decode_h265,
+    vk_khr_video_decode_queue,
+    vk_khr_video_decode_vp9,
+    vk_khr_video_encode_av1,
+    vk_khr_video_encode_feedback2,
+    vk_khr_video_encode_h264,
+    vk_khr_video_encode_h265,
+    vk_khr_video_encode_intra_refresh,
+    vk_khr_video_encode_quantization_map,
+    vk_khr_video_encode_queue,
+    vk_khr_video_maintenance1,
+    vk_khr_video_maintenance2,
+    vk_khr_video_queue,
+    vk_khr_vulkan_memory_model,
+    vk_khr_win32_keyed_mutex,
+    vk_khr_workgroup_memory_explicit_layout,
+    vk_khr_zero_initialize_workgroup_memory,
+    vk_mesa_image_alignment_control,
+    vk_msft_layered_driver,
+    vk_nvx_binary_import,
+    vk_nvx_image_view_handle,
+    vk_nvx_multiview_per_view_attributes,
+    vk_nv_acquire_winrt_display,
+    vk_nv_clip_space_w_scaling,
+    vk_nv_cluster_acceleration_structure,
+    vk_nv_command_buffer_inheritance,
+    vk_nv_compute_occupancy_priority,
+    vk_nv_compute_shader_derivatives,
+    vk_nv_cooperative_matrix,
+    vk_nv_cooperative_matrix2,
+    vk_nv_cooperative_matrix_decode_vector,
+    vk_nv_cooperative_vector,
+    vk_nv_copy_memory_indirect,
+    vk_nv_corner_sampled_image,
+    vk_nv_coverage_reduction_mode,
+    vk_nv_cuda_kernel_launch,
+    vk_nv_dedicated_allocation,
+    vk_nv_dedicated_allocation_image_aliasing,
+    vk_nv_descriptor_pool_overallocation,
+    vk_nv_device_diagnostic_checkpoints,
+    vk_nv_device_diagnostics_config,
+    vk_nv_device_generated_commands,
+    vk_nv_device_generated_commands_compute,
+    vk_nv_displacement_micromap,
+    vk_nv_extended_sparse_address_space,
+    vk_nv_external_compute_queue,
+    vk_nv_external_memory,
+    vk_nv_external_memory_rdma,
+    vk_nv_external_memory_win32,
+    vk_nv_fill_rectangle,
+    vk_nv_fragment_coverage_to_color,
+    vk_nv_fragment_shader_barycentric,
+    vk_nv_fragment_shading_rate_enums,
+    vk_nv_framebuffer_mixed_samples,
+    vk_nv_geometry_shader_passthrough,
+    vk_nv_glsl_shader,
+    vk_nv_inherited_viewport_scissor,
+    vk_nv_linear_color_attachment,
+    vk_nv_low_latency,
+    vk_nv_low_latency2,
+    vk_nv_memory_decompression,
+    vk_nv_mesh_shader,
+    vk_nv_optical_flow,
+    vk_nv_partitioned_acceleration_structure,
+    vk_nv_per_stage_descriptor_set,
+    vk_nv_present_barrier,
+    vk_nv_present_metering,
+    vk_nv_private_data_base_handle,
+    vk_nv_push_constant_bank,
+    vk_nv_raw_access_chains,
+    vk_nv_ray_tracing,
+    vk_nv_ray_tracing_invocation_reorder,
+    vk_nv_ray_tracing_linear_swept_spheres,
+    vk_nv_ray_tracing_motion_blur,
+    vk_nv_ray_tracing_validation,
+    vk_nv_representative_fragment_test,
+    vk_nv_sample_mask_override_coverage,
+    vk_nv_scissor_exclusive,
+    vk_nv_shader_atomic_float16_vector,
+    vk_nv_shader_image_footprint,
+    vk_nv_shader_sm_builtins,
+    vk_nv_shader_subgroup_partitioned,
+    vk_nv_shading_rate_image,
+    vk_nv_viewport_array2,
+    vk_nv_viewport_swizzle,
+    vk_nv_win32_keyed_mutex,
+    vk_ohos_external_memory,
+    vk_qcom_cooperative_matrix_conversion,
+    vk_qcom_data_graph_model,
+    vk_qcom_elapsed_timer_query,
+    vk_qcom_filter_cubic_clamp,
+    vk_qcom_filter_cubic_weights,
+    vk_qcom_fragment_density_map_offset,
+    vk_qcom_image_processing,
+    vk_qcom_image_processing2,
+    vk_qcom_image_processing3,
+    vk_qcom_multiview_per_view_render_areas,
+    vk_qcom_multiview_per_view_viewports,
+    vk_qcom_queue_perf_hint,
+    vk_qcom_render_pass_shader_resolve,
+    vk_qcom_render_pass_store_ops,
+    vk_qcom_render_pass_transform,
+    vk_qcom_rotated_copy_commands,
+    vk_qcom_shader_multiple_wait_queues,
+    vk_qcom_tile_memory_heap,
+    vk_qcom_tile_properties,
+    vk_qcom_tile_shading,
+    vk_qcom_ycbcr_degamma,
+    vk_qnx_external_memory_screen_buffer,
+    vk_sec_amigo_profiling,
+    vk_sec_pipeline_cache_incremental_mode,
+    vk_sec_throttle_hint,
+    vk_valve_buffer_device_address_allocation_alignment,
+    vk_valve_descriptor_set_host_mapping,
+    vk_valve_fragment_density_map_layered,
+    vk_valve_mutable_descriptor_type,
+    vk_valve_shader_mixed_float_dot_product,
+    vk_valve_video_encode_rgb_conversion,
+    vk_timestamp_compute_and_graphics,
+    vk_strict_lines,
+    vk_standard_sample_locations,
+    vk_residency_standard2_d_block_shape,
+    vk_residency_standard2_d_multisample_block_shape,
+    vk_residency_standard3_d_block_shape,
+    vk_residency_aligned_mip_size,
+    vk_residency_non_resident_strict,
+    vk_robust_buffer_access,
+    vk_full_draw_index_uint32,
+    vk_image_cube_array,
+    vk_independent_blend,
+    vk_geometry_shader,
+    vk_tessellation_shader,
+    vk_sample_rate_shading,
+    vk_dual_src_blend,
+    vk_logic_op,
+    vk_multi_draw_indirect,
+    vk_draw_indirect_first_instance,
+    vk_depth_clamp,
+    vk_depth_bias_clamp,
+    vk_fill_mode_non_solid,
+    vk_depth_bounds,
+    vk_wide_lines,
+    vk_large_points,
+    vk_alpha_to_one,
+    vk_multi_viewport,
+    vk_sampler_anisotropy,
+    vk_texture_compression_etc2,
+    vk_texture_compression_astc_ldr,
+    vk_texture_compression_bc,
+    vk_occlusion_query_precise,
+    vk_pipeline_statistics_query,
+    vk_vertex_pipeline_stores_and_atomics,
+    vk_fragment_stores_and_atomics,
+    vk_shader_tessellation_and_geometry_point_size,
+    vk_shader_image_gather_extended,
+    vk_shader_storage_image_extended_formats,
+    vk_shader_storage_image_multisample,
+    vk_shader_storage_image_read_without_format,
+    vk_shader_storage_image_write_without_format,
+    vk_shader_uniform_buffer_array_dynamic_indexing,
+    vk_shader_sampled_image_array_dynamic_indexing,
+    vk_shader_storage_buffer_array_dynamic_indexing,
+    vk_shader_storage_image_array_dynamic_indexing,
+    vk_shader_clip_distance,
+    vk_shader_cull_distance,
+    vk_shader_float64,
+    vk_shader_int64,
+    vk_shader_int16,
+    vk_shader_resource_residency,
+    vk_shader_resource_min_lod,
+    vk_sparse_binding,
+    vk_sparse_residency_buffer,
+    vk_sparse_residency_image2_d,
+    vk_sparse_residency_image3_d,
+    vk_sparse_residency2_samples,
+    vk_sparse_residency4_samples,
+    vk_sparse_residency8_samples,
+    vk_sparse_residency16_samples,
+    vk_sparse_residency_aliased,
+    vk_variable_multisample_rate,
+    vk_inherited_queries,
+    vk_acceleration_structure,
+    vk_acceleration_structure_capture_replay,
+    vk_acceleration_structure_host_commands,
+    vk_acceleration_structure_indirect_build,
+    vk_advanced_blend_coherent_operations,
+    vk_amigo_profiling,
+    vk_anti_lag,
+    vk_attachment_feedback_loop_dynamic_state,
+    vk_attachment_feedback_loop_layout,
+    vk_attachment_fragment_shading_rate,
+    vk_block_match_extended_clamp_to_edge,
+    vk_border_color_swizzle,
+    vk_border_color_swizzle_from_image,
+    vk_bresenham_lines,
+    vk_buffer_device_address,
+    vk_buffer_device_address_allocation_alignment,
+    vk_buffer_device_address_capture_replay,
+    vk_buffer_device_address_capture_replay_ext,
+    vk_buffer_device_address_ext,
+    vk_buffer_device_address_multi_device,
+    vk_buffer_device_address_multi_device_ext,
+    vk_clock_modes,
+    vk_cluster_acceleration_structure,
+    vk_clusterculling_shader,
+    vk_color_write_enable,
+    vk_command_buffer_inheritance,
+    vk_compute_derivative_group_linear,
+    vk_compute_derivative_group_quads,
+    vk_compute_full_subgroups,
+    vk_compute_occupancy_priority,
+    vk_conditional_rendering,
+    vk_constant_alpha_color_blend_factors,
+    vk_cooperative_matrix_block_loads,
+    vk_cooperative_matrix_conversion,
+    vk_cooperative_matrix_conversions_ext,
+    vk_cooperative_matrix_conversions_nv,
+    vk_cooperative_matrix_decode_vector,
+    vk_cooperative_matrix_flexible_dimensions,
+    vk_cooperative_matrix_get_coordinate,
+    vk_cooperative_matrix_khr,
+    vk_cooperative_matrix_nv,
+    vk_cooperative_matrix_per_element_operations_ext,
+    vk_cooperative_matrix_per_element_operations_nv,
+    vk_cooperative_matrix_properties2,
+    vk_cooperative_matrix_reductions_ext,
+    vk_cooperative_matrix_reductions_nv,
+    vk_cooperative_matrix_robust_buffer_access_khr,
+    vk_cooperative_matrix_robust_buffer_access_nv,
+    vk_cooperative_matrix_tensor_addressing,
+    vk_cooperative_matrix_workgroup_scope,
+    vk_cooperative_vector,
+    vk_cooperative_vector_training,
+    vk_corner_sampled_image,
+    vk_coverage_reduction_mode,
+    vk_cubic_range_clamp,
+    vk_cuda_kernel_launch_features,
+    vk_custom_border_color_without_format,
+    vk_custom_border_colors,
+    vk_custom_resolve,
+    vk_data_graph,
+    vk_data_graph_descriptor_buffer,
+    vk_data_graph_model,
+    vk_data_graph_neural_accelerator_statistics,
+    vk_data_graph_optical_flow,
+    vk_data_graph_shader_module,
+    vk_data_graph_specialization_constants,
+    vk_data_graph_update_after_bind,
+    vk_decode_mode_shared_exponent,
+    vk_dedicated_allocation_image_aliasing,
+    vk_dense_geometry_format,
+    vk_depth_bias_control,
+    vk_depth_bias_exact,
+    vk_depth_clamp_control,
+    vk_depth_clamp_zero_one,
+    vk_depth_clip_control,
+    vk_depth_clip_enable,
+    vk_descriptor_binding_acceleration_structure_update_after_bind,
+    vk_descriptor_binding_inline_uniform_block_update_after_bind,
+    vk_descriptor_binding_partially_bound,
+    vk_descriptor_binding_sampled_image_update_after_bind,
+    vk_descriptor_binding_storage_buffer_update_after_bind,
+    vk_descriptor_binding_storage_image_update_after_bind,
+    vk_descriptor_binding_storage_tensor_update_after_bind,
+    vk_descriptor_binding_storage_texel_buffer_update_after_bind,
+    vk_descriptor_binding_uniform_buffer_update_after_bind,
+    vk_descriptor_binding_uniform_texel_buffer_update_after_bind,
+    vk_descriptor_binding_update_unused_while_pending,
+    vk_descriptor_binding_variable_descriptor_count,
+    vk_descriptor_buffer,
+    vk_descriptor_buffer_capture_replay,
+    vk_descriptor_buffer_image_layout_ignored,
+    vk_descriptor_buffer_push_descriptors,
+    vk_descriptor_buffer_tensor_descriptors,
+    vk_descriptor_heap,
+    vk_descriptor_heap_capture_replay,
+    vk_descriptor_indexing,
+    vk_descriptor_pool_overallocation,
+    vk_descriptor_set_host_mapping,
+    vk_device_address_commands,
+    vk_device_coherent_memory,
+    vk_device_fault_device_lost_on_masked,
+    vk_device_fault_ext,
+    vk_device_fault_khr,
+    vk_device_fault_report_masked,
+    vk_device_fault_vendor_binary_ext,
+    vk_device_fault_vendor_binary_khr,
+    vk_device_generated_commands_ext,
+    vk_device_generated_commands_nv,
+    vk_device_generated_compute,
+    vk_device_generated_compute_capture_replay,
+    vk_device_generated_compute_pipelines,
+    vk_device_memory_report,
+    vk_diagnostics_config,
+    vk_displacement_micromap,
+    vk_draw_indirect_count,
+    vk_dynamic_generated_pipeline_layout,
+    vk_dynamic_pipeline_layout,
+    vk_dynamic_rendering,
+    vk_dynamic_rendering_local_read,
+    vk_dynamic_rendering_unused_attachments,
+    vk_elapsed_timer_query,
+    vk_events,
+    vk_exclusive_scissor,
+    vk_extended_dynamic_state,
+    vk_extended_dynamic_state2,
+    vk_extended_dynamic_state2_logic_op,
+    vk_extended_dynamic_state2_patch_control_points,
+    vk_extended_dynamic_state3_alpha_to_coverage_enable,
+    vk_extended_dynamic_state3_alpha_to_one_enable,
+    vk_extended_dynamic_state3_color_blend_advanced,
+    vk_extended_dynamic_state3_color_blend_enable,
+    vk_extended_dynamic_state3_color_blend_equation,
+    vk_extended_dynamic_state3_color_write_mask,
+    vk_extended_dynamic_state3_conservative_rasterization_mode,
+    vk_extended_dynamic_state3_coverage_modulation_mode,
+    vk_extended_dynamic_state3_coverage_modulation_table,
+    vk_extended_dynamic_state3_coverage_modulation_table_enable,
+    vk_extended_dynamic_state3_coverage_reduction_mode,
+    vk_extended_dynamic_state3_coverage_to_color_enable,
+    vk_extended_dynamic_state3_coverage_to_color_location,
+    vk_extended_dynamic_state3_depth_clamp_enable,
+    vk_extended_dynamic_state3_depth_clip_enable,
+    vk_extended_dynamic_state3_depth_clip_negative_one_to_one,
+    vk_extended_dynamic_state3_extra_primitive_overestimation_size,
+    vk_extended_dynamic_state3_line_rasterization_mode,
+    vk_extended_dynamic_state3_line_stipple_enable,
+    vk_extended_dynamic_state3_logic_op_enable,
+    vk_extended_dynamic_state3_polygon_mode,
+    vk_extended_dynamic_state3_provoking_vertex_mode,
+    vk_extended_dynamic_state3_rasterization_samples,
+    vk_extended_dynamic_state3_rasterization_stream,
+    vk_extended_dynamic_state3_representative_fragment_test_enable,
+    vk_extended_dynamic_state3_sample_locations_enable,
+    vk_extended_dynamic_state3_sample_mask,
+    vk_extended_dynamic_state3_shading_rate_image_enable,
+    vk_extended_dynamic_state3_tessellation_domain_origin,
+    vk_extended_dynamic_state3_viewport_swizzle,
+    vk_extended_dynamic_state3_viewport_w_scaling_enable,
+    vk_extended_flags,
+    vk_extended_sparse_address_space,
+    vk_external_format_resolve,
+    vk_external_memory_rdma,
+    vk_float_representation,
+    vk_format_a4_b4_g4_r4,
+    vk_format_a4_r4_g4_b4,
+    vk_format_pack,
+    vk_format_rgba10x6_without_y_cb_cr_sampler,
+    vk_fragment_density_map,
+    vk_fragment_density_map_deferred,
+    vk_fragment_density_map_dynamic,
+    vk_fragment_density_map_layered,
+    vk_fragment_density_map_non_subsampled_images,
+    vk_fragment_density_map_offset,
+    vk_fragment_shader_barycentric,
+    vk_fragment_shader_pixel_interlock,
+    vk_fragment_shader_sample_interlock,
+    vk_fragment_shader_shading_rate_interlock,
+    vk_fragment_shading_rate_enums,
+    vk_frame_boundary,
+    vk_geometry_streams,
+    vk_global_priority_query,
+    vk_graphics_pipeline_library,
+    vk_hdr_vivid,
+    vk_host_image_copy,
+    vk_host_query_reset,
+    vk_image2_d_view_of3_d,
+    vk_image_alignment_control,
+    vk_image_compression_control,
+    vk_image_compression_control_swapchain,
+    vk_image_footprint,
+    vk_image_gather_extended_modes,
+    vk_image_gather_linear,
+    vk_image_sliced_view_of3_d,
+    vk_image_tiling_control,
+    vk_image_view2_d_on3_d_image,
+    vk_image_view_format_reinterpretation,
+    vk_image_view_format_swizzle,
+    vk_imageless_framebuffer,
+    vk_index_type_uint8,
+    vk_indirect_copy,
+    vk_indirect_memory_copy,
+    vk_indirect_memory_to_image_copy,
+    vk_inherited_conditional_rendering,
+    vk_inherited_viewport_scissor2_d,
+    vk_inline_uniform_block,
+    vk_internally_synchronized_queues,
+    vk_invocation_mask,
+    vk_least_representable_value_force_unorm_representation,
+    vk_legacy_dithering,
+    vk_legacy_vertex_attributes,
+    vk_linear_color_attachment,
+    vk_linear_swept_spheres,
+    vk_long_vector,
+    vk_maintenance10,
+    vk_maintenance11,
+    vk_maintenance4,
+    vk_maintenance5,
+    vk_maintenance6,
+    vk_maintenance7,
+    vk_maintenance8,
+    vk_maintenance9,
+    vk_memory_decompression,
+    vk_memory_map_placed,
+    vk_memory_map_range_placed,
+    vk_memory_priority,
+    vk_memory_unmap_reserve,
+    vk_mesh_shader_ext,
+    vk_mesh_shader_nv,
+    vk_mesh_shader_queries,
+    vk_micromap_capture_replay,
+    vk_micromap_ext,
+    vk_micromap_host_commands,
+    vk_micromap_khr,
+    vk_min_lod,
+    vk_multi_draw,
+    vk_multisample_array_image,
+    vk_multisampled_render_to_single_sampled,
+    vk_multisampled_render_to_swapchain,
+    vk_multiview,
+    vk_multiview_cluster_culling_shader,
+    vk_multiview_geometry_shader,
+    vk_multiview_mesh_shader,
+    vk_multiview_per_view_render_areas,
+    vk_multiview_per_view_viewports,
+    vk_multiview_tessellation_shader,
+    vk_mutable_comparison_samplers,
+    vk_mutable_descriptor_type,
+    vk_nested_command_buffer,
+    vk_nested_command_buffer_rendering,
+    vk_nested_command_buffer_simultaneous_use,
+    vk_no_invocation_fragment_shading_rates,
+    vk_non_seamless_cube_map,
+    vk_null_descriptor,
+    vk_optical_flow,
+    vk_pageable_device_local_memory,
+    vk_partitioned_acceleration_structure,
+    vk_per_stage_descriptor_set,
+    vk_perf_counters,
+    vk_performance_counter_multiple_query_pools,
+    vk_performance_counter_query_pools,
+    vk_performance_counters_by_region,
+    vk_pipeline_binaries,
+    vk_pipeline_cache_incremental_mode,
+    vk_pipeline_creation_cache_control,
+    vk_pipeline_executable_info,
+    vk_pipeline_fragment_shading_rate,
+    vk_pipeline_library_group_handles,
+    vk_pipeline_opacity_micromap,
+    vk_pipeline_properties_identifier,
+    vk_pipeline_protected_access,
+    vk_pipeline_robustness,
+    vk_point_polygons,
+    vk_present_at_absolute_time,
+    vk_present_at_relative_time,
+    vk_present_barrier,
+    vk_present_id,
+    vk_present_id2,
+    vk_present_metering,
+    vk_present_mode_fifo_latest_ready,
+    vk_present_timing,
+    vk_present_wait,
+    vk_present_wait2,
+    vk_primitive_fragment_shading_rate,
+    vk_primitive_fragment_shading_rate_mesh_shader,
+    vk_primitive_restart_index,
+    vk_primitive_topology_list_restart,
+    vk_primitive_topology_patch_list_restart,
+    vk_primitives_generated_query,
+    vk_primitives_generated_query_with_non_zero_streams,
+    vk_primitives_generated_query_with_rasterizer_discard,
+    vk_private_data,
+    vk_private_data_base_handle,
+    vk_protected_memory,
+    vk_provoking_vertex_last,
+    vk_push_constant_bank,
+    vk_push_descriptor,
+    vk_queue_perf_hint,
+    vk_rasterization_order_color_attachment_access,
+    vk_rasterization_order_depth_attachment_access,
+    vk_rasterization_order_stencil_attachment_access,
+    vk_ray_query,
+    vk_ray_tracing_invocation_reorder_ext,
+    vk_ray_tracing_invocation_reorder_nv,
+    vk_ray_tracing_maintenance1,
+    vk_ray_tracing_motion_blur,
+    vk_ray_tracing_motion_blur_pipeline_trace_rays_indirect,
+    vk_ray_tracing_pipeline,
+    vk_ray_tracing_pipeline_shader_group_handle_capture_replay,
+    vk_ray_tracing_pipeline_shader_group_handle_capture_replay_mixed,
+    vk_ray_tracing_pipeline_trace_rays_indirect,
+    vk_ray_tracing_pipeline_trace_rays_indirect2,
+    vk_ray_tracing_position_fetch,
+    vk_ray_tracing_validation,
+    vk_ray_traversal_primitive_culling,
+    vk_rectangular_lines,
+    vk_relaxed_line_rasterization,
+    vk_render_pass_striped,
+    vk_report_address_binding,
+    vk_representative_fragment_test,
+    vk_robust_buffer_access2,
+    vk_robust_image_access,
+    vk_robust_image_access2,
+    vk_runtime_descriptor_array,
+    vk_sampler2_d_view_of3_d,
+    vk_sampler_filter_minmax,
+    vk_sampler_mip_lod_bias,
+    vk_sampler_mirror_clamp_to_edge,
+    vk_sampler_ycbcr_conversion,
+    vk_scalar_block_layout,
+    vk_scheduling_controls,
+    vk_screen_buffer_import,
+    vk_selectable_cubic_weights,
+    vk_separate_depth_stencil_layouts,
+    vk_separate_stencil_mask_ref,
+    vk_shader64_bit_indexing,
+    vk_shader_abort,
+    vk_shader_b_float16_cooperative_matrix,
+    vk_shader_b_float16_dot_product,
+    vk_shader_b_float16_type,
+    vk_shader_buffer_float16_atomic_add,
+    vk_shader_buffer_float16_atomic_min_max,
+    vk_shader_buffer_float16_atomics,
+    vk_shader_buffer_float32_atomic_add,
+    vk_shader_buffer_float32_atomic_min_max,
+    vk_shader_buffer_float32_atomics,
+    vk_shader_buffer_float64_atomic_add,
+    vk_shader_buffer_float64_atomic_min_max,
+    vk_shader_buffer_float64_atomics,
+    vk_shader_buffer_int64_atomics,
+    vk_shader_constant_data,
+    vk_shader_core_builtins,
+    vk_shader_demote_to_helper_invocation,
+    vk_shader_device_clock,
+    vk_shader_draw_parameters,
+    vk_shader_early_and_late_fragment_tests,
+    vk_shader_enqueue,
+    vk_shader_expect_assume,
+    vk_shader_float16,
+    vk_shader_float16_vector_atomics,
+    vk_shader_float4,
+    vk_shader_float6,
+    vk_shader_float8,
+    vk_shader_float8_cooperative_matrix,
+    vk_shader_float8_unsigned_e8_m0,
+    vk_shader_float_controls2,
+    vk_shader_fma_float16,
+    vk_shader_fma_float32,
+    vk_shader_fma_float64,
+    vk_shader_image_float32_atomic_add,
+    vk_shader_image_float32_atomic_min_max,
+    vk_shader_image_float32_atomics,
+    vk_shader_image_int64_atomics,
+    vk_shader_input_attachment_array_dynamic_indexing,
+    vk_shader_input_attachment_array_non_uniform_indexing,
+    vk_shader_instrumentation,
+    vk_shader_int8,
+    vk_shader_integer_dot_product,
+    vk_shader_integer_functions2,
+    vk_shader_maximal_reconvergence,
+    vk_shader_mesh_enqueue,
+    vk_shader_mixed_float_dot_product_b_float16_acc,
+    vk_shader_mixed_float_dot_product_float16_acc_float16,
+    vk_shader_mixed_float_dot_product_float16_acc_float32,
+    vk_shader_mixed_float_dot_product_float8_acc_float32,
+    vk_shader_module_identifier,
+    vk_shader_multiple_wait_queues,
+    vk_shader_mx_int8,
+    vk_shader_object,
+    vk_shader_output_layer,
+    vk_shader_output_viewport_index,
+    vk_shader_quad_control,
+    vk_shader_raw_access_chains,
+    vk_shader_relaxed_extended_instruction,
+    vk_shader_replicated_composites,
+    vk_shader_sample_rate_interpolation_functions,
+    vk_shader_sampled_image_array_non_uniform_indexing,
+    vk_shader_shared_float16_atomic_add,
+    vk_shader_shared_float16_atomic_min_max,
+    vk_shader_shared_float16_atomics,
+    vk_shader_shared_float32_atomic_add,
+    vk_shader_shared_float32_atomic_min_max,
+    vk_shader_shared_float32_atomics,
+    vk_shader_shared_float64_atomic_add,
+    vk_shader_shared_float64_atomic_min_max,
+    vk_shader_shared_float64_atomics,
+    vk_shader_shared_int64_atomics,
+    vk_shader_sm_builtins,
+    vk_shader_split_barrier,
+    vk_shader_storage_buffer_array_non_uniform_indexing,
+    vk_shader_storage_image_array_non_uniform_indexing,
+    vk_shader_storage_tensor_array_dynamic_indexing,
+    vk_shader_storage_tensor_array_non_uniform_indexing,
+    vk_shader_storage_texel_buffer_array_dynamic_indexing,
+    vk_shader_storage_texel_buffer_array_non_uniform_indexing,
+    vk_shader_subgroup_clock,
+    vk_shader_subgroup_extended_types,
+    vk_shader_subgroup_partitioned,
+    vk_shader_subgroup_rotate,
+    vk_shader_subgroup_rotate_clustered,
+    vk_shader_subgroup_uniform_control_flow,
+    vk_shader_tensor_access,
+    vk_shader_terminate_invocation,
+    vk_shader_tile_image_color_read_access,
+    vk_shader_tile_image_depth_read_access,
+    vk_shader_tile_image_stencil_read_access,
+    vk_shader_uniform_buffer_array_non_uniform_indexing,
+    vk_shader_uniform_buffer_unsized_array,
+    vk_shader_uniform_texel_buffer_array_dynamic_indexing,
+    vk_shader_uniform_texel_buffer_array_non_uniform_indexing,
+    vk_shader_untyped_pointers,
+    vk_shader_zero_initialize_workgroup_memory,
+    vk_shading_rate_coarse_sample_order,
+    vk_shading_rate_image,
+    vk_smooth_lines,
+    vk_sparse_image_float32_atomic_add,
+    vk_sparse_image_float32_atomic_min_max,
+    vk_sparse_image_float32_atomics,
+    vk_sparse_image_int64_atomics,
+    vk_spheres,
+    vk_sq_thread_tracing,
+    vk_stippled_bresenham_lines,
+    vk_stippled_rectangular_lines,
+    vk_stippled_smooth_lines,
+    vk_storage_buffer16_bit_access,
+    vk_storage_buffer8_bit_access,
+    vk_storage_input_output16,
+    vk_storage_push_constant16,
+    vk_storage_push_constant8,
+    vk_streaming_perf_counters,
+    vk_subgroup_broadcast_dynamic_id,
+    vk_subgroup_size_control,
+    vk_subpass_merge_feedback,
+    vk_subpass_shading,
+    vk_supersample_fragment_shading_rates,
+    vk_swapchain_maintenance1,
+    vk_synchronization2,
+    vk_task_shader_ext,
+    vk_task_shader_nv,
+    vk_tensor_non_packed,
+    vk_tensors,
+    vk_tessellation_isolines,
+    vk_tessellation_point_mode,
+    vk_texel_buffer_alignment,
+    vk_texture_block_match,
+    vk_texture_block_match2,
+    vk_texture_box_filter,
+    vk_texture_compression_astc_3_d,
+    vk_texture_compression_astc_hdr,
+    vk_texture_sample_weighted,
+    vk_throttle_hint,
+    vk_tile_memory_heap,
+    vk_tile_properties,
+    vk_tile_shading,
+    vk_tile_shading_anisotropic_apron,
+    vk_tile_shading_apron,
+    vk_tile_shading_atomic_ops,
+    vk_tile_shading_color_attachments,
+    vk_tile_shading_depth_attachments,
+    vk_tile_shading_dispatch_tile,
+    vk_tile_shading_fragment_stage,
+    vk_tile_shading_image_processing,
+    vk_tile_shading_input_attachments,
+    vk_tile_shading_per_tile_dispatch,
+    vk_tile_shading_per_tile_draw,
+    vk_tile_shading_sampled_attachments,
+    vk_tile_shading_stencil_attachments,
+    vk_timeline_semaphore,
+    vk_transform_feedback,
+    vk_transform_feedback_preserves_provoking_vertex,
+    vk_triangle_fans,
+    vk_unified_image_layouts,
+    vk_unified_image_layouts_video,
+    vk_uniform_and_storage_buffer16_bit_access,
+    vk_uniform_and_storage_buffer8_bit_access,
+    vk_uniform_buffer_standard_layout,
+    vk_variable_pointers,
+    vk_variable_pointers_storage_buffer,
+    vk_vertex_attribute_access_beyond_stride,
+    vk_vertex_attribute_instance_rate_divisor,
+    vk_vertex_attribute_instance_rate_zero_divisor,
+    vk_vertex_attribute_robustness,
+    vk_vertex_input_dynamic_state,
+    vk_video_decode_vp9,
+    vk_video_encode_av1,
+    vk_video_encode_feedback2,
+    vk_video_encode_intra_refresh,
+    vk_video_encode_quantization_map,
+    vk_video_encode_rgb_conversion,
+    vk_video_maintenance1,
+    vk_video_maintenance2,
+    vk_vulkan_memory_model,
+    vk_vulkan_memory_model_availability_visibility_chains,
+    vk_vulkan_memory_model_device_scope,
+    vk_workgroup_memory_explicit_layout,
+    vk_workgroup_memory_explicit_layout16_bit_access,
+    vk_workgroup_memory_explicit_layout8_bit_access,
+    vk_workgroup_memory_explicit_layout_scalar_block_layout,
+    vk_ycbcr2plane444_formats,
+    vk_ycbcr_degamma,
+    vk_ycbcr_image_arrays,
+    vk_zero_initialize_device_memory,
+    vk_property_advanced_blend_all_operations,
+    vk_property_advanced_blend_correlated_overlap,
+    vk_property_advanced_blend_independent_blend,
+    vk_property_advanced_blend_non_premultiplied_dst_color,
+    vk_property_advanced_blend_non_premultiplied_src_color,
+    vk_property_allow_command_buffer_query_copies,
+    vk_property_allow_sampler_image_view_post_submit_creation,
+    vk_property_bidirectional_flow_supported,
+    vk_property_block_texel_view_compatible_multiple_layers,
+    vk_property_bufferless_push_descriptors,
+    vk_property_combined_image_sampler_descriptor_single_array,
+    vk_property_conservative_point_and_line_rasterization,
+    vk_property_conservative_rasterization_post_depth_coverage,
+    vk_property_cooperative_vector_training_float16_accumulation,
+    vk_property_cooperative_vector_training_float32_accumulation,
+    vk_property_cost_supported,
+    vk_property_degenerate_lines_rasterized,
+    vk_property_degenerate_triangles_rasterized,
+    vk_property_depth_stencil_swizzle_one_support,
+    vk_property_device_generated_commands_multi_draw_indirect_count,
+    vk_property_device_generated_commands_transform_feedback,
+    vk_property_device_luid_valid,
+    vk_property_dynamic_primitive_topology_unrestricted,
+    vk_property_dynamic_rendering_local_read_depth_stencil_attachments,
+    vk_property_dynamic_rendering_local_read_multisampled_attachments,
+    vk_property_early_fragment_multisample_coverage_after_sample_counting,
+    vk_property_early_fragment_sample_mask_test_before_sample_counting,
+    vk_property_filter_minmax_image_component_mapping,
+    vk_property_filter_minmax_single_component_formats,
+    vk_property_fragment_density_invocations,
+    vk_property_fragment_shading_rate_clamp_combiner_inputs,
+    vk_property_fragment_shading_rate_non_trivial_combiner_ops,
+    vk_property_fragment_shading_rate_strict_multiply_combiner,
+    vk_property_fragment_shading_rate_with_conservative_rasterization,
+    vk_property_fragment_shading_rate_with_custom_sample_locations,
+    vk_property_fragment_shading_rate_with_fragment_shader_interlock,
+    vk_property_fragment_shading_rate_with_sample_mask,
+    vk_property_fragment_shading_rate_with_shader_depth_stencil_writes,
+    vk_property_fragment_shading_rate_with_shader_sample_mask,
+    vk_property_fully_covered_fragment_shader_input_variable,
+    vk_property_global_flow_supported,
+    vk_property_graphics_pipeline_library_fast_linking,
+    vk_property_graphics_pipeline_library_independent_interpolation_decoration,
+    vk_property_has_primary,
+    vk_property_has_render,
+    vk_property_hint_supported,
+    vk_property_identical_memory_type_requirements,
+    vk_property_identity_transform_order,
+    vk_property_image2_d_view_of3_d_sparse,
+    vk_property_independent_resolve,
+    vk_property_independent_resolve_none,
+    vk_property_integer_dot_product16_bit_mixed_signedness_accelerated,
+    vk_property_integer_dot_product16_bit_signed_accelerated,
+    vk_property_integer_dot_product16_bit_unsigned_accelerated,
+    vk_property_integer_dot_product32_bit_mixed_signedness_accelerated,
+    vk_property_integer_dot_product32_bit_signed_accelerated,
+    vk_property_integer_dot_product32_bit_unsigned_accelerated,
+    vk_property_integer_dot_product4x8_bit_packed_mixed_signedness_accelerated,
+    vk_property_integer_dot_product4x8_bit_packed_signed_accelerated,
+    vk_property_integer_dot_product4x8_bit_packed_unsigned_accelerated,
+    vk_property_integer_dot_product64_bit_mixed_signedness_accelerated,
+    vk_property_integer_dot_product64_bit_signed_accelerated,
+    vk_property_integer_dot_product64_bit_unsigned_accelerated,
+    vk_property_integer_dot_product8_bit_mixed_signedness_accelerated,
+    vk_property_integer_dot_product8_bit_signed_accelerated,
+    vk_property_integer_dot_product8_bit_unsigned_accelerated,
+    vk_property_integer_dot_product_accumulating_saturating16_bit_mixed_signedness_accelerated,
+    vk_property_integer_dot_product_accumulating_saturating16_bit_signed_accelerated,
+    vk_property_integer_dot_product_accumulating_saturating16_bit_unsigned_accelerated,
+    vk_property_integer_dot_product_accumulating_saturating32_bit_mixed_signedness_accelerated,
+    vk_property_integer_dot_product_accumulating_saturating32_bit_signed_accelerated,
+    vk_property_integer_dot_product_accumulating_saturating32_bit_unsigned_accelerated,
+    vk_property_integer_dot_product_accumulating_saturating4x8_bit_packed_mixed_signedness_accelerated,
+    vk_property_integer_dot_product_accumulating_saturating4x8_bit_packed_signed_accelerated,
+    vk_property_integer_dot_product_accumulating_saturating4x8_bit_packed_unsigned_accelerated,
+    vk_property_integer_dot_product_accumulating_saturating64_bit_mixed_signedness_accelerated,
+    vk_property_integer_dot_product_accumulating_saturating64_bit_signed_accelerated,
+    vk_property_integer_dot_product_accumulating_saturating64_bit_unsigned_accelerated,
+    vk_property_integer_dot_product_accumulating_saturating8_bit_mixed_signedness_accelerated,
+    vk_property_integer_dot_product_accumulating_saturating8_bit_signed_accelerated,
+    vk_property_integer_dot_product_accumulating_saturating8_bit_unsigned_accelerated,
+    vk_property_layered_shading_rate_attachments,
+    vk_property_mesh_and_task_shader_derivatives,
+    vk_property_native_unaligned_performance,
+    vk_property_non_strict_single_pixel_wide_lines_use_parallelogram,
+    vk_property_non_strict_wide_lines_use_parallelogram,
+    vk_property_null_color_attachment_with_external_format_resolve,
+    vk_property_per_basic_block_granularity,
+    vk_property_per_view_position_all_components,
+    vk_property_pipeline_binary_compressed_data,
+    vk_property_pipeline_binary_internal_cache,
+    vk_property_pipeline_binary_internal_cache_control,
+    vk_property_pipeline_binary_precompiled_internal_cache,
+    vk_property_pipeline_binary_prefers_internal_cache,
+    vk_property_polygon_mode_point_size,
+    vk_property_prefer_non_coherent,
+    vk_property_prefers_compact_primitive_output,
+    vk_property_prefers_compact_vertex_output,
+    vk_property_prefers_local_invocation_primitive_output,
+    vk_property_prefers_local_invocation_vertex_output,
+    vk_property_primitive_fragment_shading_rate_with_multiple_viewports,
+    vk_property_primitive_underestimation,
+    vk_property_protected_descriptor_heaps,
+    vk_property_protected_no_fault,
+    vk_property_provoking_vertex_mode_per_pipeline,
+    vk_property_quad_divergent_implicit_lod,
+    vk_property_queue_submit_boundary,
+    vk_property_resolve_srgb_format_applies_transfer_function,
+    vk_property_resolve_srgb_format_supports_transfer_function_control,
+    vk_property_rgba4_opaque_black_swizzled,
+    vk_property_robust_buffer_access_update_after_bind,
+    vk_property_robust_fragment_shading_rate_attachment_access,
+    vk_property_separate_depth_stencil_attachment_access,
+    vk_property_shader_denorm_flush_to_zero_float16,
+    vk_property_shader_denorm_flush_to_zero_float32,
+    vk_property_shader_denorm_flush_to_zero_float64,
+    vk_property_shader_denorm_preserve_float16,
+    vk_property_shader_denorm_preserve_float32,
+    vk_property_shader_denorm_preserve_float64,
+    vk_property_shader_input_attachment_array_non_uniform_indexing_native,
+    vk_property_shader_rounding_mode_rte_float16,
+    vk_property_shader_rounding_mode_rte_float32,
+    vk_property_shader_rounding_mode_rte_float64,
+    vk_property_shader_rounding_mode_rtz_float16,
+    vk_property_shader_rounding_mode_rtz_float32,
+    vk_property_shader_rounding_mode_rtz_float64,
+    vk_property_shader_sampled_image_array_non_uniform_indexing_native,
+    vk_property_shader_signed_zero_inf_nan_preserve_float16,
+    vk_property_shader_signed_zero_inf_nan_preserve_float32,
+    vk_property_shader_signed_zero_inf_nan_preserve_float64,
+    vk_property_shader_storage_buffer_array_non_uniform_indexing_native,
+    vk_property_shader_storage_image_array_non_uniform_indexing_native,
+    vk_property_shader_storage_tensor_array_non_uniform_indexing_native,
+    vk_property_shader_tile_image_coherent_read_accelerated,
+    vk_property_shader_tile_image_read_from_helper_invocation,
+    vk_property_shader_tile_image_read_sample_from_pixel_rate_invocation,
+    vk_property_shader_uniform_buffer_array_non_uniform_indexing_native,
+    vk_property_sparse_descriptor_heaps,
+    vk_property_storage_texel_buffer_offset_single_texel_alignment,
+    vk_property_subgroup_quad_operations_in_all_stages,
+    vk_property_subsampled_coarse_reconstruction_early_access,
+    vk_property_subsampled_loads,
+    vk_property_supports_non_zero_first_instance,
+    vk_property_tile_buffer_transfers,
+    vk_property_transform_feedback_draw,
+    vk_property_transform_feedback_preserves_triangle_fan_provoking_vertex,
+    vk_property_transform_feedback_queries,
+    vk_property_transform_feedback_rasterization_stream_select,
+    vk_property_transform_feedback_streams_lines_triangles,
+    vk_property_tri_strip_vertex_order_independent_of_provoking_vertex,
+    vk_property_uniform_texel_buffer_offset_single_texel_alignment,
+    vk_property_variable_sample_locations,
+    vk_queue_graphics,
+    vk_queue_compute,
+    vk_queue_transfer,
+    vk_queue_sparse_binding,
+    vk_queue_protected,
+    vk_queue_video_decode,
+    vk_queue_video_encode,
+    vk_queue_optical_flow,
+    vk_queue_data_graph,
+    vk_subgroup_op_basic,
+    vk_subgroup_op_vote,
+    vk_subgroup_op_arithmetic,
+    vk_subgroup_op_ballot,
+    vk_subgroup_op_shuffle,
+    vk_subgroup_op_shuffle_relative,
+    vk_subgroup_op_clustered,
+    vk_subgroup_op_quad,
+    vk_subgroup_op_partitioned,
+    vk_subgroup_op_rotate,
+    vk_subgroup_op_rotate_clustered,
+    metal_apple11,
+    metal_placement_sparse,
+    metal_uint64_atomic_min_max,
+    metal_universal_texture_compression,
+    metal_rgb_texture_buffers,
+    metal_compute_forward_progress,
+    metal_vertex_interpolation_preserves_inf_nan,
+    metal_fp32_denormals,
+    vk_nv_cooperative_matrix_stage_vertex,
+    vk_nv_cooperative_matrix_stage_tessellation_control,
+    vk_nv_cooperative_matrix_stage_tessellation_evaluation,
+    vk_nv_cooperative_matrix_stage_geometry,
+    vk_nv_cooperative_matrix_stage_fragment,
+    vk_nv_cooperative_matrix_stage_compute,
+    vk_nv_cooperative_matrix_stage_task,
+    vk_nv_cooperative_matrix_stage_mesh,
+    vk_nv_cooperative_matrix_stage_raygen,
+    vk_nv_cooperative_matrix_stage_any_hit,
+    vk_nv_cooperative_matrix_stage_closest_hit,
+    vk_nv_cooperative_matrix_stage_miss,
+    vk_nv_cooperative_matrix_stage_intersection,
+    vk_nv_cooperative_matrix_stage_callable,
+    vk_nv_cooperative_matrix_stage_subpass_shading,
+    vk_nv_cooperative_matrix_stage_cluster_culling,
+    vk_qcom_perf_hint_queue_graphics,
+    vk_qcom_perf_hint_queue_compute,
+    vk_qcom_perf_hint_queue_transfer,
+    vk_qcom_perf_hint_queue_sparse_binding,
+    vk_qcom_perf_hint_queue_protected,
+    vk_qcom_perf_hint_queue_video_decode,
+    vk_qcom_perf_hint_queue_video_encode,
+    vk_qcom_perf_hint_queue_optical_flow,
+    vk_qcom_perf_hint_queue_data_graph,
+    vk_cooperative_matrix_stage_vertex,
+    vk_cooperative_matrix_stage_tessellation_control,
+    vk_cooperative_matrix_stage_tessellation_evaluation,
+    vk_cooperative_matrix_stage_geometry,
+    vk_cooperative_matrix_stage_fragment,
+    vk_cooperative_matrix_stage_compute,
+    vk_cooperative_matrix_stage_task,
+    vk_cooperative_matrix_stage_mesh,
+    vk_cooperative_matrix_stage_raygen,
+    vk_cooperative_matrix_stage_any_hit,
+    vk_cooperative_matrix_stage_closest_hit,
+    vk_cooperative_matrix_stage_miss,
+    vk_cooperative_matrix_stage_intersection,
+    vk_cooperative_matrix_stage_callable,
+    vk_cooperative_matrix_stage_subpass_shading,
+    vk_cooperative_matrix_stage_cluster_culling,
+    vk_cooperative_vector_stage_vertex,
+    vk_cooperative_vector_stage_tessellation_control,
+    vk_cooperative_vector_stage_tessellation_evaluation,
+    vk_cooperative_vector_stage_geometry,
+    vk_cooperative_vector_stage_fragment,
+    vk_cooperative_vector_stage_compute,
+    vk_cooperative_vector_stage_task,
+    vk_cooperative_vector_stage_mesh,
+    vk_cooperative_vector_stage_raygen,
+    vk_cooperative_vector_stage_any_hit,
+    vk_cooperative_vector_stage_closest_hit,
+    vk_cooperative_vector_stage_miss,
+    vk_cooperative_vector_stage_intersection,
+    vk_cooperative_vector_stage_callable,
+    vk_cooperative_vector_stage_subpass_shading,
+    vk_cooperative_vector_stage_cluster_culling,
+    vk_decompression_gdeflate_1_0,
+    vk_extended_sparse_buffer_usage_transfer_src,
+    vk_extended_sparse_buffer_usage_transfer_dst,
+    vk_extended_sparse_buffer_usage_uniform_texel_buffer,
+    vk_extended_sparse_buffer_usage_storage_texel_buffer,
+    vk_extended_sparse_buffer_usage_uniform_buffer,
+    vk_extended_sparse_buffer_usage_storage_buffer,
+    vk_extended_sparse_buffer_usage_index_buffer,
+    vk_extended_sparse_buffer_usage_vertex_buffer,
+    vk_extended_sparse_buffer_usage_indirect_buffer,
+    vk_extended_sparse_buffer_usage_conditional_rendering,
+    vk_extended_sparse_buffer_usage_shader_binding_table,
+    vk_extended_sparse_buffer_usage_transform_feedback_buffer,
+    vk_extended_sparse_buffer_usage_transform_feedback_counter_buffer,
+    vk_extended_sparse_buffer_usage_video_decode_src,
+    vk_extended_sparse_buffer_usage_video_decode_dst,
+    vk_extended_sparse_buffer_usage_video_encode_dst,
+    vk_extended_sparse_buffer_usage_video_encode_src,
+    vk_extended_sparse_buffer_usage_shader_device_address,
+    vk_extended_sparse_buffer_usage_acceleration_structure_build_input_read_only,
+    vk_extended_sparse_buffer_usage_acceleration_structure_storage,
+    vk_extended_sparse_buffer_usage_sampler_descriptor_buffer,
+    vk_extended_sparse_buffer_usage_resource_descriptor_buffer,
+    vk_extended_sparse_buffer_usage_micromap_build_input_read_only,
+    vk_extended_sparse_buffer_usage_micromap_storage,
+    vk_extended_sparse_buffer_usage_execution_graph_scratch,
+    vk_extended_sparse_buffer_usage_push_descriptors_descriptor_buffer,
+    vk_extended_sparse_buffer_usage_tile_memory,
+    vk_extended_sparse_buffer_usage_descriptor_heap,
+    vk_extended_sparse_image_usage_transfer_src,
+    vk_extended_sparse_image_usage_transfer_dst,
+    vk_extended_sparse_image_usage_sampled,
+    vk_extended_sparse_image_usage_storage,
+    vk_extended_sparse_image_usage_color_attachment,
+    vk_extended_sparse_image_usage_depth_stencil_attachment,
+    vk_extended_sparse_image_usage_transient_attachment,
+    vk_extended_sparse_image_usage_input_attachment,
+    vk_extended_sparse_image_usage_fragment_shading_rate_attachment,
+    vk_extended_sparse_image_usage_fragment_density_map,
+    vk_extended_sparse_image_usage_video_decode_dst,
+    vk_extended_sparse_image_usage_video_decode_src,
+    vk_extended_sparse_image_usage_video_decode_dpb,
+    vk_extended_sparse_image_usage_video_encode_dst,
+    vk_extended_sparse_image_usage_video_encode_src,
+    vk_extended_sparse_image_usage_video_encode_dpb,
+    vk_extended_sparse_image_usage_invocation_mask,
+    vk_extended_sparse_image_usage_attachment_feedback_loop,
+    vk_extended_sparse_image_usage_sample_weight,
+    vk_extended_sparse_image_usage_sample_block_match,
+    vk_extended_sparse_image_usage_host_transfer,
+    vk_extended_sparse_image_usage_tensor_aliasing,
+    vk_extended_sparse_image_usage_video_encode_quantization_delta_map,
+    vk_extended_sparse_image_usage_video_encode_emphasis_map,
+    vk_extended_sparse_image_usage_tile_memory,
+    vk_framebuffer_color_samples_1x,
+    vk_framebuffer_color_samples_2x,
+    vk_framebuffer_color_samples_4x,
+    vk_framebuffer_color_samples_8x,
+    vk_framebuffer_color_samples_16x,
+    vk_framebuffer_color_samples_32x,
+    vk_framebuffer_color_samples_64x,
+    vk_framebuffer_depth_samples_1x,
+    vk_framebuffer_depth_samples_2x,
+    vk_framebuffer_depth_samples_4x,
+    vk_framebuffer_depth_samples_8x,
+    vk_framebuffer_depth_samples_16x,
+    vk_framebuffer_depth_samples_32x,
+    vk_framebuffer_depth_samples_64x,
+    vk_framebuffer_integer_color_samples_1x,
+    vk_framebuffer_integer_color_samples_2x,
+    vk_framebuffer_integer_color_samples_4x,
+    vk_framebuffer_integer_color_samples_8x,
+    vk_framebuffer_integer_color_samples_16x,
+    vk_framebuffer_integer_color_samples_32x,
+    vk_framebuffer_integer_color_samples_64x,
+    vk_framebuffer_no_attachments_samples_1x,
+    vk_framebuffer_no_attachments_samples_2x,
+    vk_framebuffer_no_attachments_samples_4x,
+    vk_framebuffer_no_attachments_samples_8x,
+    vk_framebuffer_no_attachments_samples_16x,
+    vk_framebuffer_no_attachments_samples_32x,
+    vk_framebuffer_no_attachments_samples_64x,
+    vk_framebuffer_stencil_samples_1x,
+    vk_framebuffer_stencil_samples_2x,
+    vk_framebuffer_stencil_samples_4x,
+    vk_framebuffer_stencil_samples_8x,
+    vk_framebuffer_stencil_samples_16x,
+    vk_framebuffer_stencil_samples_32x,
+    vk_framebuffer_stencil_samples_64x,
+    vk_required_subgroup_size_stage_vertex,
+    vk_required_subgroup_size_stage_tessellation_control,
+    vk_required_subgroup_size_stage_tessellation_evaluation,
+    vk_required_subgroup_size_stage_geometry,
+    vk_required_subgroup_size_stage_fragment,
+    vk_required_subgroup_size_stage_compute,
+    vk_required_subgroup_size_stage_task,
+    vk_required_subgroup_size_stage_mesh,
+    vk_required_subgroup_size_stage_raygen,
+    vk_required_subgroup_size_stage_any_hit,
+    vk_required_subgroup_size_stage_closest_hit,
+    vk_required_subgroup_size_stage_miss,
+    vk_required_subgroup_size_stage_intersection,
+    vk_required_subgroup_size_stage_callable,
+    vk_required_subgroup_size_stage_subpass_shading,
+    vk_required_subgroup_size_stage_cluster_culling,
+    vk_sample_location_samples_1x,
+    vk_sample_location_samples_2x,
+    vk_sample_location_samples_4x,
+    vk_sample_location_samples_8x,
+    vk_sample_location_samples_16x,
+    vk_sample_location_samples_32x,
+    vk_sample_location_samples_64x,
+    vk_sampled_image_color_samples_1x,
+    vk_sampled_image_color_samples_2x,
+    vk_sampled_image_color_samples_4x,
+    vk_sampled_image_color_samples_8x,
+    vk_sampled_image_color_samples_16x,
+    vk_sampled_image_color_samples_32x,
+    vk_sampled_image_color_samples_64x,
+    vk_sampled_image_depth_samples_1x,
+    vk_sampled_image_depth_samples_2x,
+    vk_sampled_image_depth_samples_4x,
+    vk_sampled_image_depth_samples_8x,
+    vk_sampled_image_depth_samples_16x,
+    vk_sampled_image_depth_samples_32x,
+    vk_sampled_image_depth_samples_64x,
+    vk_sampled_image_integer_samples_1x,
+    vk_sampled_image_integer_samples_2x,
+    vk_sampled_image_integer_samples_4x,
+    vk_sampled_image_integer_samples_8x,
+    vk_sampled_image_integer_samples_16x,
+    vk_sampled_image_integer_samples_32x,
+    vk_sampled_image_integer_samples_64x,
+    vk_sampled_image_stencil_samples_1x,
+    vk_sampled_image_stencil_samples_2x,
+    vk_sampled_image_stencil_samples_4x,
+    vk_sampled_image_stencil_samples_8x,
+    vk_sampled_image_stencil_samples_16x,
+    vk_sampled_image_stencil_samples_32x,
+    vk_sampled_image_stencil_samples_64x,
+    vk_scheduling_controls_shader_core_count_arm,
+    vk_scheduling_controls_dispatch_parameters_arm,
+    vk_shader_tensor_stage_vertex,
+    vk_shader_tensor_stage_tessellation_control,
+    vk_shader_tensor_stage_tessellation_evaluation,
+    vk_shader_tensor_stage_geometry,
+    vk_shader_tensor_stage_fragment,
+    vk_shader_tensor_stage_compute,
+    vk_shader_tensor_stage_task,
+    vk_shader_tensor_stage_mesh,
+    vk_shader_tensor_stage_raygen,
+    vk_shader_tensor_stage_any_hit,
+    vk_shader_tensor_stage_closest_hit,
+    vk_shader_tensor_stage_miss,
+    vk_shader_tensor_stage_intersection,
+    vk_shader_tensor_stage_callable,
+    vk_shader_tensor_stage_subpass_shading,
+    vk_shader_tensor_stage_cluster_culling,
+    vk_storage_image_samples_1x,
+    vk_storage_image_samples_2x,
+    vk_storage_image_samples_4x,
+    vk_storage_image_samples_8x,
+    vk_storage_image_samples_16x,
+    vk_storage_image_samples_32x,
+    vk_storage_image_samples_64x,
+    vk_subgroup_stage_vertex,
+    vk_subgroup_stage_tessellation_control,
+    vk_subgroup_stage_tessellation_evaluation,
+    vk_subgroup_stage_geometry,
+    vk_subgroup_stage_fragment,
+    vk_subgroup_stage_compute,
+    vk_subgroup_stage_task,
+    vk_subgroup_stage_mesh,
+    vk_subgroup_stage_raygen,
+    vk_subgroup_stage_any_hit,
+    vk_subgroup_stage_closest_hit,
+    vk_subgroup_stage_miss,
+    vk_subgroup_stage_intersection,
+    vk_subgroup_stage_callable,
+    vk_subgroup_stage_subpass_shading,
+    vk_subgroup_stage_cluster_culling,
+    vk_depth_resolve_mode_sample_zero,
+    vk_depth_resolve_mode_average,
+    vk_depth_resolve_mode_min,
+    vk_depth_resolve_mode_max,
+    vk_depth_resolve_mode_external_format_downsample,
+    vk_depth_resolve_mode_custom,
+    vk_optical_flow_hint_grid_1x1,
+    vk_optical_flow_hint_grid_2x2,
+    vk_optical_flow_hint_grid_4x4,
+    vk_optical_flow_hint_grid_8x8,
+    vk_indirect_commands_input_mode_vulkan_index_buffer_ext,
+    vk_indirect_commands_input_mode_dxgi_index_buffer_ext,
+    vk_indirect_commands_stage_vertex,
+    vk_indirect_commands_stage_tessellation_control,
+    vk_indirect_commands_stage_tessellation_evaluation,
+    vk_indirect_commands_stage_geometry,
+    vk_indirect_commands_stage_fragment,
+    vk_indirect_commands_stage_compute,
+    vk_indirect_commands_stage_task,
+    vk_indirect_commands_stage_mesh,
+    vk_indirect_commands_stage_raygen,
+    vk_indirect_commands_stage_any_hit,
+    vk_indirect_commands_stage_closest_hit,
+    vk_indirect_commands_stage_miss,
+    vk_indirect_commands_stage_intersection,
+    vk_indirect_commands_stage_callable,
+    vk_indirect_commands_stage_subpass_shading,
+    vk_indirect_commands_stage_cluster_culling,
+    vk_indirect_commands_stage_pipeline_binding_vertex,
+    vk_indirect_commands_stage_pipeline_binding_tessellation_control,
+    vk_indirect_commands_stage_pipeline_binding_tessellation_evaluation,
+    vk_indirect_commands_stage_pipeline_binding_geometry,
+    vk_indirect_commands_stage_pipeline_binding_fragment,
+    vk_indirect_commands_stage_pipeline_binding_compute,
+    vk_indirect_commands_stage_pipeline_binding_task,
+    vk_indirect_commands_stage_pipeline_binding_mesh,
+    vk_indirect_commands_stage_pipeline_binding_raygen,
+    vk_indirect_commands_stage_pipeline_binding_any_hit,
+    vk_indirect_commands_stage_pipeline_binding_closest_hit,
+    vk_indirect_commands_stage_pipeline_binding_miss,
+    vk_indirect_commands_stage_pipeline_binding_intersection,
+    vk_indirect_commands_stage_pipeline_binding_callable,
+    vk_indirect_commands_stage_pipeline_binding_subpass_shading,
+    vk_indirect_commands_stage_pipeline_binding_cluster_culling,
+    vk_indirect_commands_stage_shader_binding_vertex,
+    vk_indirect_commands_stage_shader_binding_tessellation_control,
+    vk_indirect_commands_stage_shader_binding_tessellation_evaluation,
+    vk_indirect_commands_stage_shader_binding_geometry,
+    vk_indirect_commands_stage_shader_binding_fragment,
+    vk_indirect_commands_stage_shader_binding_compute,
+    vk_indirect_commands_stage_shader_binding_task,
+    vk_indirect_commands_stage_shader_binding_mesh,
+    vk_indirect_commands_stage_shader_binding_raygen,
+    vk_indirect_commands_stage_shader_binding_any_hit,
+    vk_indirect_commands_stage_shader_binding_closest_hit,
+    vk_indirect_commands_stage_shader_binding_miss,
+    vk_indirect_commands_stage_shader_binding_intersection,
+    vk_indirect_commands_stage_shader_binding_callable,
+    vk_indirect_commands_stage_shader_binding_subpass_shading,
+    vk_indirect_commands_stage_shader_binding_cluster_culling,
+    vk_optical_flow_output_grid_1x1,
+    vk_optical_flow_output_grid_2x2,
+    vk_optical_flow_output_grid_4x4,
+    vk_optical_flow_output_grid_8x8,
+    vk_copy_memory_indirect_queue_graphics,
+    vk_copy_memory_indirect_queue_compute,
+    vk_copy_memory_indirect_queue_transfer,
+    vk_copy_memory_indirect_queue_sparse_binding,
+    vk_copy_memory_indirect_queue_protected,
+    vk_copy_memory_indirect_queue_video_decode,
+    vk_copy_memory_indirect_queue_video_encode,
+    vk_copy_memory_indirect_queue_optical_flow,
+    vk_copy_memory_indirect_queue_data_graph,
+    vk_stencil_resolve_mode_sample_zero,
+    vk_stencil_resolve_mode_average,
+    vk_stencil_resolve_mode_min,
+    vk_stencil_resolve_mode_max,
+    vk_stencil_resolve_mode_external_format_downsample,
+    vk_stencil_resolve_mode_custom,
+    vk_memory_heap_device_local,
+    vk_memory_heap_multi_instance,
+    vk_memory_heap_tile_memory_qcom,
+    vk_memory_property_device_local,
+    vk_memory_property_host_visible,
+    vk_memory_property_host_coherent,
+    vk_memory_property_host_cached,
+    vk_memory_property_lazily_allocated,
+    vk_memory_property_protected,
+    vk_memory_property_device_coherent_amd,
+    vk_memory_property_device_uncached_amd,
+    vk_memory_property_rdma_capable_nv,
+    vk_queue_video_decode_h264,
+    vk_queue_video_decode_h265,
+    vk_queue_video_decode_av1,
+    vk_queue_video_decode_vp9,
+    vk_queue_video_encode_h264,
+    vk_queue_video_encode_h265,
+    vk_queue_video_encode_av1,
+    vk_queue_query_result_status,
+    vk_queue_global_priority_low,
+    vk_queue_global_priority_medium,
+    vk_queue_global_priority_high,
+    vk_queue_global_priority_realtime
+}
+constexpr val gpu_feature_count: usize = 1989
+#endif
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.system.clipboard}
 \begin{lstlisting}[style=synopsis]
-// jvav:target desktop
+#if target.desktop
 namespace std.system.clipboard
 import std.system.desktop
-import std.system.clipboard.detail
 
 struct clipboard {
     mut var text: string?
@@ -814,4 +4293,5 @@ struct clipboard {
     static fun write_text(text: string_view)
 }
 constexpr val clipboard = clipboard()
+#endif
 \end{lstlisting}

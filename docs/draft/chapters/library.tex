@@ -11,6 +11,27 @@
 
 \pnum The portable scalar operations require neither a heap nor a stream provider. Native layouts, raw memory, wide text, text views and device access require a supporting target. Target selectors in a synopsis follow \clause{lib.target}. Experimental descriptions, compatibility sources and compiler observations carry their own status.
 
+\pnum A system binding preserves the host API's argument representation and error semantics. A low-level wrapper checks requirements imposed by the type system, memory safety, resource ownership and the documented operation. The host decides whether it supports a request that meets those requirements. A cached observation alone shall not exclude a request whose validity depends on current host state.
+
+\pnum When translating a host failure into an exception, the library saves an available error code before cleanup. A boolean failure, an argument check or a failure without a stable numeric code uses the member description with \code{code} equal to zero. The native desktop domains \code{getaddrinfo} (POSIX), \code{ALSA}, \code{OSStatus} and \code{Npcap} preserve the low 32 bits of a signed status. Read its signed value with \code{e.code as int}.
+
+\pnum A codec enforces the format and protocol it implements. A higher-level operation may impose a resource budget. Its contract specifies the default, units, scope, how to override it and the result of exceeding it. A configurable budget does not change a protocol field width, a peer's advertised limit or a host requirement.
+
+\clausebreak
+\begin{drafttable}{YP{.38\linewidth}}
+\textbf{Experimental implementations} & \textbf{Where described} \\ \midrule
+Cryptographic algorithms and primitives & \clause{lib.primitives} \\
+In-process virtual Ethernet and dual-stack networking & \clause{lib.network.stack} \\
+Virtual TCP Fast Open, TCP-AO and multipath connections & \clause{lib.network.tcp.fast}, \clause{lib.network.tcp.auth}, \clause{lib.network.tcp.multipath} \\
+TLS 1.3, HTTPS protocol selection, HTTP/2 with HPACK and HTTP/3 with QPACK & \clause{lib.network.https.protocol} \\
+QUIC v1 streams and datagrams & \clause{lib.network.quic.streams}, \clause{lib.network.clients} \\
+MQTT, FTP, SMTP and gRPC clients & \clause{lib.network.clients} \\
+USB, HID, MIDI, Bluetooth Classic, camera and PCM device I/O & \clause{lib.host.devices} \\
+Native window hosts for \code{std.ui} & \clause{lib.host.devices} \\
+Machine models in the informative supplement & \clause{lib.machine} \\
+\end{drafttable}
+\note{Target availability and implementation maturity are independent. An unmarked entry carries no guarantee of stability or support on every target.}
+
 \end{draftclause}
 
 \begin{draftclause}{Namespace index}{lib.index}
@@ -76,22 +97,50 @@ struct point(val x: int, val y: int) {
 
 \input{chapters/generated/meta}
 
+\begin{draftclause}{Scope functions}{lib.scope.functions}
+\pnum Import \code{std.scope} to use the following functions. Evaluate the receiver or the first argument of \code{with} once. On entry, each function calls its block exactly once and propagates any exception from it. A safe access chain that skips the call also skips the block (\clause{except.optional}).
+
+\pnum For \code{x.let} and \code{x.also}, the sole parameter of the block receives \code{x}. Its implicit name is \code{it}. For \code{x.run}, \code{x.apply} and \code{with(x)}, the block has \code{x} as its receiver, named \code{this}. The functions \code{let}, \code{run} and \code{with} return the result of the block, which may be \code{void}. The functions \code{also} and \code{apply} perform a \code{void} action and return the original value. A class handle still denotes the same object. The function \code{apply} excludes structs because a block would modify a copy.
+
+\pnum Both \code{x.take\_if} and \code{x.take\_unless} pass \code{x} to a unary boolean predicate. The former returns the value wrapped in an optional when the predicate is true, the latter when it is false. Otherwise the result is \code{null}. The usual restrictions on closure parameters, captures and result types apply (\clause{types.function}).
+
+\begin{lstlisting}[language=Jvav]
+import std.scope
+
+class settings(var port: int)
+
+fun server(port: int?): int {
+    val chosen = port?.take_if { it > 0 } ?: 8080
+    val config = settings(0).apply { this.port = chosen }
+    return with(config) { this.port }
+}
+\end{lstlisting}
+
+\input{chapters/generated/scope}
+\end{draftclause}
+
 \begin{draftclause}{Iteration and collection transformations}{lib.iterable}
 
-\pnum In \code{std.collections}, the associated cursor type of \code{iterable<T>} is the result of \code{iterator()}. A cursor must provide \code{has\_next(): bool} and \code{next(): T}. Array and span cursors traverse increasing indices. Borrowed storage must remain valid throughout traversal.
+\pnum In \code{std.collections}, the associated cursor type of \code{iterable<T>} is the result of \code{iterator()}. A cursor must provide \code{has\_next(): bool} and \code{next(): T}. Array and span cursors traverse increasing indices. The underlying storage must remain valid throughout traversal.
 
 \pnum For an iterable object, \code{for (x in source)} evaluates \code{source} once and calls \code{iterator()} once. The iteration operations use ordinary member-call lookup, including eligible free functions. Test \code{has\_next()} before each iteration and exit on false. Otherwise call \code{next()} once, bind its result to the read-only local x for that iteration and execute the body. A \code{continue} resumes at the test. A \code{break} ends the loop.
 
-\pnum An interface default may declare one \code{inline} unary callback. The argument can be a trailing block or a closure expression in the argument list. The element is named \code{it} or the explicit name before the arrow. The callback borrows caller variables synchronously. It may only be invoked directly and cannot be stored or returned.
+\pnum An interface default may declare one \code{inline} unary callback. The argument can be a trailing block or a closure expression in the argument list. The element is named \code{it} or the explicit name before the arrow. The callback accesses the caller's variables by reference during the call. It may only be invoked directly and cannot be stored or returned.
 
 \pnum The callback body has its own statement scope and may contain local declarations, branches, loops and nested closures. A \code{return} ends only the current callback invocation. A void callback permits an empty body and discards the result of a final expression. When a value is required, each normally completing path must supply it by explicit return or a final expression.
 
-\pnum The \code{iterable<T>} defaults for \code{map} and \code{filter} eagerly produce a fresh vector with the default allocator in traversal order. The former collects every transformed value. The latter retains values for which the predicate returns true. For a \code{sized} source, \code{map} first reserves \code{size()} elements. \code{for\_each} executes one action per element. Empty inputs invoke no callback. An exception stops traversal and propagates to the caller.
+\pnum The default transformations of \code{iterable<T>} return lazy sequences. The result of \code{map} is a \code{transforming\_sequence} and the result of \code{filter} is a \code{filtering\_sequence}. Both store the source and closure without reading elements. Each traversal invokes the callback on demand. Exceptions propagate to the operation requesting an element. Transformations such as \code{take}, \code{drop}, \code{flat\_map}, \code{distinct} and \code{sorted} can also start directly on the collection.
+
+\pnum The call \code{to\_vector()} traverses the source once and returns a fresh vector in traversal order. For a reflection sequence (\clause{temp.reflect}), traversal takes place at compile time.
+
+\pnum The calls \code{map\_now} and \code{filter\_now} use their callbacks only during the call and immediately produce a fresh vector with the default allocator in traversal order. The former collects every transformed value. The latter retains values for which the predicate returns true. For a \code{sized} source, \code{map\_now} first reserves \code{size()} elements. \code{for\_each} executes one action per element. Empty inputs invoke no callback. An exception stops traversal and propagates to the caller.
 
 \clausebreak
-\pnum A vector stores native values and owning references. Copying an element copies a structure value or a class reference. Reallocation moves the live elements and invalidates borrows of their old storage. Removing an element ends borrows of its slot. These rules also apply through aliases and during argument evaluation. A cursor retains its source. Changing the element count invalidates cursors. Replacing a value preserves them. Using an invalidated cursor or advancing past the end stops execution.
+\pnum A vector stores native values and owning references. Copying an element copies a structure value or a class reference. Reallocation moves the live elements and invalidates references and views into the old storage. Removing an element invalidates references and views to its slot. These rules also apply through aliases and during argument evaluation. A cursor retains its source. Changing the element count invalidates cursors. Replacing a value preserves them. Using an invalidated cursor or advancing past the end stops execution.
 
-\pnum The vector owns one allocator instance. A supplied allocator obeys the usual construction, copy and move rules. An allocator with fields requires an explicit value. An allocator without fields may use its accessible default construction. Neither the allocator nor an element may contain a borrowed field. The allocator stays at the same address during growth. On final release destroy the remaining elements in reverse order, release the buffer through that allocator, then destroy the allocator.
+\pnum In \code{v.push\_back(defer make\_item(x()))}, evaluation of \code{x()} precedes growth. Once a slot is available, the vector demands the result of \code{make\_item} there (\clause{defer.general}, \clause{access.result}). If a named deferred argument remains in use, the vector takes the cached result by value (\clause{defer.demand}). Failed growth does not demand the result. Only successful construction increments the length and invalidates cursors. If construction throws, the length stays unchanged and completed growth remains in effect. Ordinary arguments follow the usual evaluation, copy and move rules.
+
+\pnum The vector owns one allocator instance. A supplied allocator obeys the usual construction, copy and move rules. An allocator with fields requires an explicit value. An allocator without fields may use its accessible default construction. Neither the allocator nor an element may contain a non-owning reference field. The allocator stays at the same address during growth. On final release destroy the remaining elements in reverse order, release the buffer through that allocator, then destroy the allocator.
 
 \pnum A \code{deque} stores its elements in a circular buffer. A \code{queue} removes and visits elements in insertion order. A \code{stack} removes and visits them in reverse insertion order. A \code{priority\_queue} removes the greatest element and iterates in heap storage order. A \code{list} preserves the addresses of surviving nodes across insertion and removal. Structural edits invalidate cursors even when a node stays at its original address.
 
@@ -106,7 +155,7 @@ struct point(val x: int, val y: int) {
 \pnum With \code{throwing\_allocator}, an unrepresentable capacity raises \code{allocation\_error.size\_overflow}. A hash container with this entry allocator uses \code{throwing\_allocator<usize>} for buckets unless a bucket allocator is specified. Otherwise the default bucket allocator is \code{allocator<usize>}.
 
 \clausebreak
-\pnum In \code{std.collections.sequence}, \code{range(first, end)} visits integers in the half-open interval from \code{first} to \code{end}. A vector's \code{as\_sequence()} retains the vector and records its version. Structural changes invalidate subsequent source access. Each call to \code{iterator()} starts an independent traversal. A filter may buffer one match during \code{has\_next()}. A map transforms an item when \code{next()} requests it. After yielding \code{n} items, \code{take(n)} stops reading its source. A trailing block selects the method on the receiver. For a sequence, \code{filter \{ it > 0 \}} and \code{map \{ it * 2 \}} store closures for traversal. The forms with an empty argument list have the same behavior. Calling \code{to\_vector()} collects the sequence immediately.
+\pnum In \code{std.collections.sequence}, \code{range(first, end)} visits integers in the half-open interval from \code{first} to \code{end}. The first lazy transformation on a vector retains the vector and records its version, as does an explicit \code{as\_sequence()}. Structural changes invalidate subsequent source access. Each call to \code{iterator()} starts an independent traversal. A filter may buffer one match during \code{has\_next()}. A map transforms an item when \code{next()} requests it. After yielding \code{n} items, \code{take(n)} stops reading its source. A trailing block selects the method on the receiver. For collections and sequences, \code{filter \{ it > 0 \}} and \code{map \{ it * 2 \}} store closures for traversal. The forms with an empty argument list have the same behavior. Calling \code{to\_vector()} collects the sequence immediately.
 
 \pnum The call \code{to<C>()} creates a fresh \code{C<T>} with no constructor arguments, where \code{T} is the sequence element type. During one traversal it passes each element to the first applicable operation among \code{push\_back}, \code{insert} and \code{push}. The destination determines order and duplicate handling. The call \code{to\_vector()} is equivalent to \code{to<vector>()}.
 
@@ -332,13 +381,13 @@ fun main(): int {
 \end{draftclause}
 
 \topic{Memory, termination and ordering}
-\lead{A span describes borrowed elements. The byte operations specify exactly which ranges they access. Fences order accesses in the calling thread.}
+\lead{A span describes a contiguous sequence of elements without owning them. The byte operations specify exactly which ranges they access. Fences order accesses in the calling thread.}
 
-\begin{draftclause}{Contiguous borrows}{lib.span}
+\begin{draftclause}{Views of contiguous storage}{lib.span}
 
-\pnum \code{span<T>(array)} covers a fixed array or a dynamic array of built-in numeric or boolean elements. For a dynamic array the span retains the full \code{usize} count. Rebinding the array variable leaves the borrowed range unchanged. \code{span<T>(p,n)} borrows \code{n} contiguous readable elements at \code{p}. Mutable elements also require writable storage. A null pointer is valid only for zero elements. The caller must establish the extent or guarantee it in \code{unsafe}. The source must outlive all uses, including copies and subspans.
+\pnum \code{span<T>(array)} covers a fixed array or a dynamic array of built-in numeric or boolean elements. For a dynamic array the span retains the full \code{usize} count. Rebinding the array variable does not change the range designated by the span. \code{span<T>(p,n)} designates \code{n} contiguous readable elements at \code{p}. Mutable elements also require writable storage. A null pointer is valid only for zero elements. The caller must establish the extent or guarantee it in \code{unsafe}. The source must outlive all uses, including copies and subspans. For protected direct accesses only (\clause{except.handle}), \code{unsafe span<T>(p,n)} may describe an aligned, nonwrapping range whose mapping and page permissions have not been verified. Constructing the span does not probe memory or grant access.
 
-\pnum \code{span<T>} and \code{span<mut T>} allow writes. \code{span<view T>} allows reads only. \code{size()} returns \code{length}, \code{size\_bytes()} multiplies it by the element stride and \code{empty()} tests for zero. A \code{usize} subscript selects one element. \code{subspan(offset,count)} preserves permissions and requires $offset\le length$ and $count\le length-offset$. A known violation is ill-formed. Dynamic bounds failure traps. These operations take constant time and neither allocate nor free the elements.
+\pnum \code{span<T>} and \code{span<mut T>} allow writes. \code{span<view T>} allows reads only. \code{size()} returns \code{length}, \code{size\_bytes()} multiplies it by the element stride and \code{empty()} tests for zero. A \code{usize} subscript selects one element. \code{subspan(offset,count)} preserves permissions and requires $offset\le length$ and $count\le length-offset$. A known violation is ill-formed. Dynamic subscript failure reports \code{array\_bounds\_exceeded} under fault protection (\clause{except.handle}) and traps otherwise. These operations take constant time and neither allocate nor free the elements.
 
 \pnum A span of \code{byte} or \code{uint8} may convert implicitly to a span of either element type. The address, length and lifetime restrictions of the source are preserved. The conversion may add read-only access but shall never remove it. The same access rules apply when constructing either span from a fixed array of either element type.
 
@@ -355,6 +404,8 @@ fun main(): int {
 \pnum The operation \code{throwing\_allocator<T>().allocate(n)} returns a null pointer for zero and suitably aligned uninitialized storage on success. It throws \code{allocation\_error.size\_overflow} if the byte count is not representable and \code{allocation\_error.out\_of\_memory} if storage is unavailable. The same release rules apply.
 
 \pnum A read requires prior initialization of the selected element on every path reaching the read. After the last use and any required element destruction, release each nonempty allocation exactly once with \code{deallocate(p,n)} using the original pointer and element count. This operation does not destroy elements. A null pointer with count zero has no effect.
+
+\pnum The unsafe operation \code{allocator<T>().construct\_at(p, e)} requires writable, aligned storage for one \code{T} with no live element. When \code{p} is evaluated before \code{e}, the designated slot is the initialization destination of \code{e} (\clause{access.result}). If evaluation throws, no complete element occupies the slot. The unsafe operation \code{destroy\_at(p)} ends the lifetime of a live element without releasing its storage.
 
 \example{After allocating four integers and assigning only \code{p[0]}, the program may read \code{p[0]} but may not read \code{p[1]}. The count for release remains four.}
 \end{draftclause}
@@ -373,7 +424,7 @@ fun main(): int {
 
 \begin{draftclause}{Separately stored values}{lib.indirect}
 
-\pnum In \code{std.memory}, \code{indirect<T>} owns a separately stored \code{T}. A copy constructs an independent value under the copy rules of \code{T}. A move transfers ownership of the storage. Destruction destroys the live value and releases the storage. Borrowing through the owner requires the storage to remain valid.
+\pnum In \code{std.memory}, \code{indirect<T>} owns a separately stored \code{T}. A copy constructs an independent value under the copy rules of \code{T}. A move transfers ownership of the storage. Destruction destroys the live value and releases the storage. Access through the owner requires the storage to remain valid.
 
 \pnum Unary \code{*} returns \code{ref T} or \code{mut ref T} according to the receiver's permissions. Member lookup uses \clause{expr.deref}. The layout of the wrapper is independent of the size of \code{T}. Constructing the stored value requires a complete layout.
 
@@ -388,11 +439,34 @@ enum list {
 \end{draftclause}
 
 \begin{draftclause}{File mappings and interprocess sharing}{lib.memory.mapping}
-\pnum In \code{std.memory.mapping}, \code{file\_view.open} maps an existing regular file without resizing it. Access defaults to read-only. Shared writable mappings support explicit \code{flush()}. A failed flush leaves the view open. Copy-on-write changes remain private. Keep the file size stable and retain an owner while using borrowed spans.
+\pnum In \code{std.memory.mapping}, \code{file\_view.open} maps an existing regular file without resizing it. Access defaults to read-only. Shared writable mappings support explicit \code{flush()}. A failed flush leaves the view open. Copy-on-write changes remain private. Keep the file size stable and retain an owner while using spans into the mapping.
+
+\pnum In \code{std.memory.mapping}, \code{mapped\_span<T>} borrows a writable \code{span<T>} of byte-copyable values. Length and indexes count elements. An out-of-range index traps. On \code{mapped\_file} and \code{writable\_file}, \code{checked\_bytes} borrows the same storage as \code{bytes}. Retain the owner throughout access.
+
+\pnum Subscripting a \code{mapped\_span} and the unsafe operations \code{\_\_fault\_load<T>(address)}, \code{\_\_fault\_store<T>(address, value)} and \code{\_\_fault\_copy(dst, src, count)} raise \code{system\_fault.in\_page\_error} for a synchronous mapped page failure. An unavailable handler raises \code{system\_fault.unavailable} before copying. Loads and stores require a live readable or writable object of type \code{T} satisfying \code{byte\_value<T>}. A load requires a valid representation. A copy has the byte range requirements of \code{\_\_fault\_transfer} (\clause{lib.builtins}). These operations provide no atomicity or rollback. A failed write may leave a partial value.
+
+\pnum In a protected body (\clause{except.handle}), direct nonvolatile loads and stores through a span subscript, pointer subscript, pointer dereference or indirect field access are protected for scalars, pointers and trivially copyable records without references or destruction. This includes both accesses of a compound assignment. Computing an address alone performs no access to its contents. Volatile accesses and atomic operations use the native operation boundary, preserving volatile access widths and atomic memory ordering. Implicit resource management and accesses through a borrowed reference receive no such protection. A failed write can be partial.
+
+\pnum Desktop, standalone ELF and UEFI targets share \code{std.system.fault.system\_fault}. On desktop targets \code{std.memory.mapping.system\_fault} is a compatibility alias. For hardware fault dispatch on standalone ELF and UEFI targets, see \clause{lib.interrupts}.
+
+\pnum The following rules apply to the native LLVM backend on x86-64 and AArch64 desktop targets. A synchronous page failure raises \code{in\_page\_error}. A Windows access violation raises \code{access\_violation}. On Linux and macOS, \code{SIGSEGV} with \code{SEGV\_MAPERR} or \code{SEGV\_ACCERR} raises \code{address\_not\_mapped} or \code{protection\_violation}, respectively. Failure to establish protection raises \code{unavailable} before the access. Recovery requires a matching instruction and fault address. An arbitrary address need not fault.
+
+\pnum Protected integer division and remainder report \code{integer\_divide\_by\_zero} for a runtime zero divisor. A span or dynamic array subscript outside its range reports \code{array\_bounds\_exceeded}. Compile-time diagnostics are unchanged. On desktop targets, native instructions and external calls report the corresponding member only for a recoverable synchronous fault delivered by the platform. Masked floating-point exceptions do not cause a fault. A foreign operation must permit abandonment on failure. Recovery does not guarantee rollback or cleanup of foreign resources.
+
+\pnum The \code{system\_fault} enumeration also describes native fault records. \code{fault\_from\_seh(code)} accepts the 32-bit exception code from a Windows exception record. \code{fault\_from\_linux\_signal(signal, code)} and \code{fault\_from\_darwin\_signal(signal, code)} interpret \code{si\_signo} and \code{si\_code} according to Linux on x86-64 or AArch64 and Darwin respectively. Each function returns \code{system\_fault?} and yields \code{null} for an unrecognized input. Retain the original record to distinguish faults that share a category.
+
+\pnum Classification reads only its arguments. It installs no handler and does not change which faults are recoverable. A signal number and code alone cannot establish that a fault occurred during a protected access.
+
+\pnum On Linux and macOS, mapped transfers require \code{SIGBUS} and protected direct accesses require both \code{SIGBUS} and \code{SIGSEGV}. Native operation boundaries additionally require \code{SIGILL}, \code{SIGTRAP}, \code{SIGFPE} and, on Linux, \code{SIGSYS}. Each required signal must be unblocked and have the default disposition at first installation. An existing application handler makes protection unavailable. Leave each installed handler under implementation control for the remaining process lifetime. A recovered exception carries the signal code in the corresponding signal domain. Windows reports the access violation code or underlying I/O status in domain \code{NTSTATUS}. Other faults retain their platform behavior.
+
+\pnum \code{file\_view.read\_at} and \code{write\_at} copy the entire disjoint buffer starting at a byte offset within the view. The range shall fit. A page failure raises \code{file\_error.read\_failed} or \code{file\_error.write\_failed} respectively and preserves the cause. Unavailable protection raises \code{file\_error.unsupported}. A successful write does not guarantee successful writeback. Use \code{flush()} to observe synchronization failures.
 
 \pnum \code{shared\_memory.create} exclusively creates a zero-filled region. Keep the creator alive until peers have opened their views. The POSIX creator removes the name on release. Windows uses a session-local name. Read-only mappings reject writable access. Processes shall synchronize conflicting accesses.
 
 \pnum \code{std.concurrency.sync.named\_mutex} names a lock within the Windows session or among POSIX processes sharing an effective user and temporary directory. POSIX retains the lock file. A guard releases ownership on scope exit. Keep it on the acquiring thread and avoid recursive acquisition and suspension. \code{try\_lock} returns null on contention or timeout. Windows reports abandonment through the guard. POSIX leaves that field null.
+
+\pnum A mutex name is a nonempty, case-sensitive byte sequence. The constructor parameter \code{max\_name\_bytes} defaults to 110. An empty or over-budget name raises \code{sync\_error.creation\_failed}. Names up to 110 bytes retain their hexadecimal representation. Longer names use the prefix \code{sha256-} followed by the hexadecimal SHA-256 digest of the entire name. The budget itself does not participate in lock identity. Long names with identical digests identify the same lock.
+
 \end{draftclause}
 
 \input{chapters/generated/memory}

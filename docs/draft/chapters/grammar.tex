@@ -18,6 +18,8 @@ global     = { group } [ visibility ] ( function | enum | record
                                       | annotationDecl | interfaceDecl )
            | { group } [ "private" ] binding
            | [ visibility ] ( named | conceptDecl )
+           | extensionDecl
+           | "error_set" name "=" path { "|" path }
            | external
 group      = "[" annotation { "," annotation } "]"
 annotation = path [ "(" [ arguments ] ")" ]
@@ -46,11 +48,12 @@ decl       = { group } { inlining | "noexcept" | "nodiscard" | "unsafe" } header
              { precondition | resultSource }
 header     = "fun" [ receiver "." ] name [ patterns ]
              "(" [ parameters [ "," "..." ] ] ")" [ resultType ]
-resultType = ":" [ reference ] type
+resultType = ":" [ reference | "defer" ] type
 reference  = [ "mut" ] "ref"
 receiver   = path [ templateArgs ] { "[]" }
 patterns   = "<" pattern { "," pattern } ">"
-pattern    = ( name typeClause | type ) [ "..." ] | literal
+pattern    = "val" name typeClause [ "..." ]
+           | ( name typeClause | type ) [ "..." ] | literal
            | name "<" classParam { "," classParam } ">"
 classParam = "class" [ name ]
 literal    = [ "-" ] ( integer | floating ) | character | string
@@ -72,15 +75,19 @@ parameters = parameter { "," parameter } [ "," ]
 parameter  = { group } param
 param      = [ "constexpr" ] name [ typeClause [ "..." | "=" expression ] ]
            | name ":" ( "view" | "mut" ) type [ "..." ]
+           | [ "move" ] "defer" name typeClause
+           | "move" name typeClause
            | name ":" "value" type [ "..." | "=" expression ]
            | "view" name typeClause
            | name ":" "view" "(" pointerType ")"
            | reference name typeClause | "inline" name ":" functionType
 typeClause = ":" type
 bitType    = ( "bitint" | "ubitint" ) "(" width ")"
+           | "bitfloat" "(" width [ "," width ] ")"
 width      = ( digits | name ) [ ( "+" | "-" | "*" | "/" | "%" )
                                  ( digits | name ) ]
-binding    = kind name [ typeClause ] "=" ( expression | "{" "}" )
+binding    = kind name [ typeClause | ":" "defer" type ] "=" ( expression | "{" "}" )
+           | "defer" "val" name [ typeClause ] "=" expression
 alias      = reference name [ typeClause ] "=" expression
 kind       = [ "constexpr" ] "val" | "var"
 \end{lstlisting}
@@ -89,7 +96,7 @@ kind       = [ "constexpr" ] "val" | "var"
 
 \pnum Visibility follows \clause{basic.scope}. External declarations follow \clause{platform.ffi}. Only a linked external function may use \code{, ...} after its fixed parameters (\clause{platform.abi}).
 
-\pnum Patterns follow \clause{temp.decl}. Only function templates may use the \code{classParam} form. An external declaration must omit \code{patterns}. A named width must denote an integer template value parameter. See \clause{temp.deduct} for argument lists and comparisons and \clause{temp.if} for compile-time branches.
+\pnum Patterns follow \clause{temp.decl}. A value parameter declaration requires \code{val}. Without \code{val}, a \code{typeClause} after a name specifies a type constraint. Only function templates may use the \code{classParam} form. An external declaration must omit \code{patterns}. A named width must denote an integer template value parameter. See \clause{temp.deduct} for argument lists and comparisons and \clause{temp.if} for compile-time branches.
 \end{draftclause}
 
 \begin{draftclause}{Operator function headers}{grammar.operator}
@@ -122,7 +129,10 @@ body       = statement | ";"
 statement  = binding | alias | action
 action     = [ "constexpr" | "unsafe" ] block | [ "discard" ] expression
            | selection | iteration | instructionStatement | transfer
+           | "sayswho" "(" proofQuery ")"
+           | "proveit" "(" proofQuery [ "," string ] ")"
            | "try" block handler { handler } | "yield" [ expression ]
+proofQuery = expression | "monotonic" "(" expression ")"
 transfer   = "break" [ expression ] | "continue" | "throw" expression
            | "return" [ [ "ref" ] expression ]
 instructionStatement = name "(" [ targetOperands ] ")"
@@ -222,6 +232,9 @@ reflected  = "typeof" "(" ( type | expression ) ")" { "." name }
 scalar     = name | bitType
 bound      = [ "-" ] digits | typeLimit
 typeLimit  = name "." ( "min_value" | "max_value" )
+extensionDecl = "extension" path [ "<" type { "," type } ">" ]
+                [ ":" interfaceId { "," interfaceId } ] [ constraint ]
+                "{" { { group } [ "override" ] [ visibility ] function | ";" } "}"
 interfaceDecl = [ "concept" ] "interface" name [ interfaceParams ]
                 [ ":" interfaceId { "," interfaceId } ]
                 "{" { associated | method | ";" } "}"
@@ -246,7 +259,7 @@ precondition = "requires" ( "true" | pre { "&&" pre } [ "else" "throw" path ] )
            | "unsafe" "requires" safety { "&&" safety }
 pre        = guarded | exclusive
 post       = relation | [ "!" ] exclusive
-exclusive  = "__exclusive" "(" name ")"
+exclusive  = ( "__exclusive" | "dibs" ) "(" name ")"
 safety     = pre | predicate "(" name "," ( name | digits ) ")"
            | "disjoint" "(" name "," name "," ( name | digits ) ")"
 predicate  = "__readable" | "__writable" | "__aligned"
@@ -294,7 +307,8 @@ shift       = sum { ( "<<" | ">>" ) sum }
 sum         = product { ( "+" | "-" ) product }
 product     = conversion { ( "*" | "/" | "%" ) conversion }
 conversion  = unary { "as" [ "?" ] type }
-unary       = ( unaryOp | "&" | "move" | "unsafe" | "await" ) unary | postfix
+unary       = "defer" expression
+            | ( unaryOp | "&" | "move" | "unsafe" | "await" ) unary | postfix
             | "try" [ "?" | "!" ] unary
             | "try" ( unary | valueBlock ) valueHandler { valueHandler }
 valueBlock  = "{" { statement | localBind | ";" } [ expression ] [ ";" ] "}"
@@ -309,7 +323,7 @@ trailingBlock = closure | block
 primary     = valueMatch | "if" ( expression | condition ) branch "else" branch
             | "do" valueBlock | iteration | transfer
             | "requires" requirements | path templateArgs
-            | literal | query "(" ( type | expression ) ")"
+            | "." name | literal | query "(" ( type | expression ) ")"
             | "offsetof" "(" type "," path ")"
             | "(" [ expression op ] "..." op name ")"
             | "(" name op "..." [ op expression ] ")"

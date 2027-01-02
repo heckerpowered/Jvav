@@ -2,9 +2,10 @@
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.system.x86_64.interrupt}
 \begin{lstlisting}[style=synopsis]
-// jvav:target provider
+#if target.freestanding
 namespace std.system.x86_64.interrupt
 import std.intrinsic.x86_64
+import std.detail.system.fault
 
 struct interrupt_frame {
     var r15: uint64
@@ -31,6 +32,7 @@ struct interrupt_frame {
 }
 using interrupt_handler = (interrupt_frame*) -> void
 using exception_handler = (interrupt_frame*, uint64) -> void
+noalloc unsafe noexcept fun dispatch_fault(frame: interrupt_frame*, vector: uint8): bool
 pack(1) struct idt_descriptor {
     val limit: uint16
     val base: uintptr
@@ -51,13 +53,15 @@ struct interrupt_table(private val storage: idt_storage*) {
         constexpr ist: uint8 = 0)
     unsafe fun load()
 }
+#endif
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.system.aarch64.interrupt}
 \begin{lstlisting}[style=synopsis]
-// jvav:target provider
+#if target.freestanding
 namespace std.system.aarch64.interrupt
 import std.intrinsic.aarch64
+import std.detail.system.fault
 
 struct interrupt_frame {
     var x: uint64[31]
@@ -68,10 +72,12 @@ struct interrupt_frame {
     val far: uint64
 }
 using interrupt_handler = (interrupt_frame*) -> void
+noalloc unsafe noexcept fun dispatch_fault(frame: interrupt_frame*): bool
 fun vector_address(constexpr synchronous: interrupt_handler,
     constexpr irq: interrupt_handler, constexpr fiq: interrupt_handler,
     constexpr serror: interrupt_handler): uintptr
 unsafe fun install_vectors(constexpr synchronous: interrupt_handler,
     constexpr irq: interrupt_handler, constexpr fiq: interrupt_handler,
     constexpr serror: interrupt_handler)
+#endif
 \end{lstlisting}

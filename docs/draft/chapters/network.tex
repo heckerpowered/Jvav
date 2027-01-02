@@ -1,10 +1,352 @@
+\begin{draftclause}{Network stacks and in-process virtual Ethernet}{lib.network.stack}
+
+\pnum On macOS, Linux and Windows, \code{network.system} and the default constructor of \code{network\_stack} use the host network. Existing static operations retain this default. Constructing a stack with a \code{virtual\_ethernet} port selects an isolated user-space stack. The selection applies to the communication objects created through that stack. Multiple stacks can coexist.
+
+\pnum \code{virtual\_ethernet.pair()} returns two ports on one segment. \code{loopback()} delivers frames to the sending port. \code{ethernet\_switch.attach()} adds a port. Unicast follows the destination MAC address. Broadcast and multicast reach the other ports. \code{send} snapshots a frame before returning. \code{receive} waits for a frame and \code{try\_receive} returns null for an empty queue. Closing a port wakes waiters and invalidates all aliases.
+
+\pnum The \code{latency} argument to \code{pair}, \code{loopback} or the switch constructor specifies a nonnegative one-way delay per frame. It defaults to zero. A frame becomes eligible for delivery after that duration on a monotonic clock. The delay applies in both directions, including acknowledgements. A raw frame in transit reserves a slot in the destination queue. An operation on the link delivers due frames in order.
+
+\pnum Each port admits one interface. Its IPv4 and IPv6 addresses may be supplied at construction. Unspecified addresses select defaults derived from the port number in \code{10.0.0.0/8} and \code{fd00::/104}. Each address must be unique on its segment and on its virtual host. All views of one host share a name table. \code{add\_host} appends a distinct address and \code{clear\_host} removes the name. \code{resolve\_all} accepts numeric addresses and returns a snapshot in registration order. \code{resolve} selects the first address. Names ignore ASCII case. A miss raises \code{network\_error.name\_not\_found} without consulting system DNS. TCP connections by name alternate address families when possible. A fixed local port serializes attempts.
+
+\begin{lstlisting}[language=Jvav]
+import std.network
+import std.network.tcp
+import std.memory.buffer
+import std.utility
+
+val (a, b) = virtual_ethernet.pair()
+val client = network_stack(a)
+val server = network_stack(b)
+client.add_host("service.test", server.address_v6)
+val listener = server.tcp.listen(server.address_v6, 8080)
+val stream = client.tcp.connect("service.test", 8080)
+val peer = listener.accept()
+\end{lstlisting}
+
+\pnum \code{tcp.listen(8080)} listens on the system loopback address \code{127.0.0.1}. Calling \code{tcp.listen(8080, stack: server)} is equivalent to \code{server.tcp.listen(8080)}. Omitting the address selects the stack's IPv4 address. Pass \code{address\_v6} for IPv6. Port zero requests an available port. The address families and the two transports have separate port spaces. Sockets retain the port and stack state they use. Closing a listener leaves accepted connections open. After write shutdown the peer reads queued bytes before observing end of stream.
+
+\clausebreak
+\pnum The segment's \code{mtu} defaults to 65575 Ethernet payload bytes. The default \code{queue\_capacity} of 256 applies separately to raw frames per port, pending connections per listener, unread segments per TCP direction and pending datagrams per UDP port. Both settings must be positive. An oversized raw frame or a full recipient queue raises \code{limit\_exceeded} before delivery. A full backlog refuses connections. TCP segments data to the MTU and waits for queue space. An oversized UDP send returns a nonzero status. A full UDP queue drops the arriving datagram.
+
+\pnum Each segment carries Ethernet, IPv4 and IPv6. TCP provides a handshake, ordered delivery and independent shutdown in each direction. UDP supports unicast and connected endpoints. No host adapter is registered. Host-only socket options are unavailable. See \clause{lib.network.virtual.tcp} and \clause{lib.network.recovery}.
+
+\pnum Pass an existing port as \code{alongside} when creating a second pair or switch. The segments share a scheduler. Each retains its own MTU, delay, frame queues and broadcast domain. \code{stack.attach(port)} adds an interface to the same virtual host and returns a stack view bound to it. A port from a different simulation raises \code{network\_error.invalid\_host}. Sockets retain the attached interfaces. Closing a port stops traffic on that interface.
+
+\pnum \code{stack.http} and \code{stack.https} issue requests and start servers on the selected stack. A client supplied with a \code{stack} keeps its connection pools, name resolution, secondary connections and TCP retries for explicit DNS queries on that stack. TLS continues to verify service identity. Automatic HTTPS negotiates HTTP/2 or HTTP/1.1 over TLS on a virtual stack. Selecting \code{http\_protocol.http3} uses QUIC and UDP on the same stack. A missing route never selects the host network.
+\end{draftclause}
+
+\begin{draftclause}{User-space IP interfaces and routes}{lib.network.ip.routes}
+
+\pnum A user-space interface accepts complete IPv4 and IPv6 packets. IP validates the destination and reassembles fragments before dispatch by protocol number. TCP, UDP and application protocols submit payloads for a final IP destination. IP selects the next hop and supplies the header. Link addresses belong to the link carrying the packet. No operation in this clause changes the host operating system's routes.
+
+\pnum A stack constructed with an \code{ip\_link} may start without addresses or with either or both families. Supply unicast addresses with zero scope identifiers. \code{add\_address} and \code{remove\_address} change the selected interface. \code{addresses} returns a snapshot. \code{address} and \code{address\_v6} return the first address of each family or its unspecified address. The link has no Ethernet header. Its default MTU is 1500 bytes including the IP header. Its output queue holds 256 packets by default. Both limits must be positive. Pass \code{alongside: host} to share an existing user-space scheduler before calling \code{host.attach}.
+
+\pnum The driver calls \code{link.receive()} to take an outbound \code{ip\_transmission}. Its \code{packet} owns the complete packet and \code{next\_hop} owns the address to deliver it to. The driver supplies inbound bytes with \code{link.send}. Input exceeding the MTU raises \code{limit\_exceeded}. A malformed packet is discarded. A full output queue drops the new packet. Closing the link detaches its interface, discards pending output and wakes waiting readers.
+
+\begin{lstlisting}[language=Jvav]
+import std.network
+import std.network.raw
+
+val link = ip_link()
+val host = network_stack(link, ipv4(192, 0, 2, 10), ipv6(0xfd00, 0, 0, 0, 0, 0, 0, 10))
+val gateway = ipv4(192, 0, 2, 1)
+val peer = ipv4(198, 51, 100, 7)
+host.set_route(ipv4.any(), 0, gateway)
+host.set_route(ipv4(192, 0, 2, 0), 24)
+val channel = host.open_protocol(253)
+channel.send_to(peer, "hello".as_bytes())
+val outbound = link.receive()
+\end{lstlisting}
+
+\pnum In this example \code{outbound.next\_hop} is the gateway. The IPv4 destination in \code{outbound.packet} is still \code{peer}. Sending to an address in \code{192.0.2.0/24} selects the more specific direct route. The program must provide a driver for onward delivery. No background thread drains the queue.
+
+\pnum \code{set\_route(prefix, prefix\_length, gateway)} installs or replaces a route on the selected interface. Only the first \code{prefix\_length} bits identify the prefix. Valid lengths are 0 through 32 for IPv4 and 0 through 128 for IPv6. The optional gateway must be a unicast address of the same family. Both addresses must have zero scope identifiers. Invalid routes raise \code{invalid\_host}. A missing gateway selects direct delivery. \code{remove\_route} returns false for an absent prefix.
+
+\pnum The host selects an active interface of the destination family by longest matching prefix. With no explicit match it prefers a registered directly connected peer, then direct delivery. Ties favor attachment order. A failed next hop does not select a shorter prefix. The default source shares the longest prefix with the destination on that interface. Neighbor discovery follows route selection. All fragments use one routing decision.
+
+\pnum The root view shares ports and routes across interfaces. A wildcard listener or UDP binding covers current and future addresses of its family. \code{on\_interface()}, the view returned by \code{attach}, and \code{route\_to(destination)} restrict operations to one interface. A specific local address selects its interface. A user-space UDP datagram records its destination in \code{local\_endpoint}.
+
+\pnum \code{open\_protocol} binds one upper-layer number on both families of an interface. It accepts 1 through 255 except 1, 6, 17, 43, 44, 58, 59 and 60, which the stack reserves for built-in processing and header selection. Unsupported numbers and use of these user-space operations on the system stack raise \code{protocol\_not\_supported}. A second binding raises \code{listen\_failed}. \code{send\_to} takes a unicast destination and the payload without an IP header. The application supplies any upper-layer checksum. Payloads are limited to 65515 bytes for IPv4 and 65535 bytes for IPv6. An excessive length or a required but prohibited fragmentation raises \code{limit\_exceeded}.
+
+\pnum The protocol socket returns an \code{ip\_datagram} containing the source and the reassembled payload. A full receive queue drops new arrivals. On both the socket and the packet device, \code{receive} waits and \code{try\_receive} returns null when empty. Closing a socket releases its binding and wakes readers. Reading a closed endpoint raises \code{closed}.
+
+\pnum An \code{ethernet\_adapter} takes a bound packet device and a unicast MAC address. Its driver submits incoming frames through \code{input} and polls \code{try\_output} for outgoing frames. The adapter must be the sole consumer of device output. The driver owns the Ethernet link and performs its I/O. Polling drives ARP for IPv4 and Neighbor Solicitation and Advertisement for IPv6. Unresolved packets wait in the device queue. The adapter sends up to three requests at intervals of at least one second and discards waiting packets one second after the last unanswered request on a subsequent poll. \code{clear\_neighbors} invalidates learned addresses.
+
+\pnum A virtual Ethernet segment registers the addresses of attached interfaces directly. Resolving those addresses consumes no frames or simulated loss events. The link can also answer an incoming ARP request or IPv6 Neighbor Solicitation for an attached address. Attaching multiple interfaces does not enable IP forwarding.
+\end{draftclause}
+
+\begin{draftclause}{Virtual TCP endpoints and segment dispatch}{lib.network.virtual.tcp}
+
+\pnum Each virtual stack maintains its own TCP connection table. After validating the IP packet and TCP checksum, the receiver looks up the local address, local port, remote address and remote port. An existing connection takes precedence over a listener. Only a new connection request enters the backlog. Different stacks may use the same port number.
+
+\pnum Each endpoint owns its sequence numbers, buffers, retransmission timer and congestion state. The link carries encoded packets. The receiver orders data by sequence number. The sender releases bytes on receipt of an acknowledgement and cannot infer delivery from the peer's queue. A full input queue advertises a zero window. Reading a queued segment reopens the window. A blocked sender probes a closed window after one retransmission interval. The probe interval then doubles up to 60 seconds. A receiver that keeps acknowledging probes can leave its window closed indefinitely unless the application sets an explicit user timeout.
+
+\pnum An active open enters \code{syn\_sent}. A listener in \code{listen} creates a separate child in \code{syn\_received}. A listener can be created on a local port with an open in progress. A matching four-tuple takes precedence over the listener. Repeated handshake packets create no duplicate child.
+
+\pnum After the handshake, \code{accept} can return the child. Accepted Fast Open data permits earlier delivery (\clause{lib.network.tcp.fast}). A negotiated encrypted stream waits for key agreement (\clause{lib.network.tcp.encryption}). If the final acknowledgement is lost, the active endpoint may be established while the passive endpoint still awaits confirmation. By default an open expires at the timeout following eight retries. An explicit user timeout replaces this retry limit.
+
+\pnum On the same virtual segment, a port with no attached stack can exchange Ethernet frames with a listener using \code{send} and \code{receive}. Use the port's MAC address as the source. Replies enter its raw frame queue. The receiver reassembles IPv4 and IPv6 fragments before checking the TCP segment. Traffic stays within the process.
+
+\clausebreak
+\pnum A successful \code{accept} transfers a connection from the backlog to a socket. Closing the listener aborts connections still in its backlog and leaves accepted connections intact. A replacement listener starts with an empty backlog. A valid RST aborts the matching connection and wakes waiters. See \clause{lib.network.tcp.sequence} for reset validation.
+
+\pnum Sending FIN on an established connection enters \code{fin\_wait\_1}. Acknowledgement advances it to \code{fin\_wait\_2}. If the peer's FIN arrives before this acknowledgement, the endpoint enters \code{closing}. A peer-initiated close enters \code{close\_wait} and still permits writes. Sending FIN then enters \code{last\_ack} until acknowledgement advances the connection to \code{closed}.
+
+\pnum After both FINs have been acknowledged, the active closer or each simultaneous closer retains \code{time\_wait} for 240 seconds to acknowledge repeated FINs. Activity on the virtual network advances timers and reclaims expired connections. After the application releases a socket, outstanding shutdown work outside TIME-WAIT is retained for up to 240 seconds. The value of \code{statistics().state} is local. To wait for acknowledgement of the write shutdown, call \code{shutdown\_write()} before releasing the socket.
+
+\end{draftclause}
+
+\begin{draftclause}{Virtual TCP sequence numbers and MSS}{lib.network.tcp.sequence}
+
+\pnum Each virtual stack obtains a private random key on its first TCP open. Following RFC 9293, the initial sequence number combines a monotonic clock advancing in four-microsecond units with a keyed function of the ordered local and remote IP addresses and ports. Opens within one tick advance the counter. Retransmitting a SYN preserves its original number. Failure to obtain randomness raises \code{network\_error.handshake\_failed}.
+
+\pnum Wire sequence and acknowledgement numbers wrap modulo $2^{32}$. Comparisons use the signed distance from the relevant send or receive position. SYN precedes the data and FIN follows it. Each consumes one sequence number. Neither contributes to the socket's data byte counters. Except for Fast Open, data received with a SYN becomes readable after the handshake completes. The receiver trims previously delivered bytes and data beyond its window. A FIN beyond the window does not end the stream.
+
+\pnum An acknowledgement beyond the next send position cannot release data or deliver an accompanying payload. A partial acknowledgement retains the unconfirmed suffix for retransmission. The sender compares the segment sequence number and acknowledgement against the last window update before replacing the peer's window.
+
+\clausebreak
+\pnum The maximum segment size (MSS) counts TCP data bytes. Each direction advertises its own limit on SYN and SYN-ACK, including retries. The link MTU less the fixed headers determines the offer, capped at 65535 bytes less those headers for IPv4, or 65535 less the TCP header for IPv6. A synthetic link too small for the four-byte option omits it. A malformed option length causes the receiver to discard the SYN. With no usable offer the peer limit defaults to 536 for IPv4 and 1220 for IPv6. The effective send MSS is the smaller of the peer limit and the local path limit, less the space reserved for per-segment options. It governs segmentation and initial congestion control and is available as \code{statistics().mss}.
+
+\pnum During an active open, a reset must acknowledge the outstanding SYN. On a synchronized connection, a reset matching the next expected sequence number aborts the connection. A different number inside the receive window elicits a challenge ACK (RFC 5961). A number outside the window is ignored. The stack limits challenge ACKs to one per connection per 100 milliseconds. No reset is sent in response to a reset.
+
+\pnum During \code{time\_wait} the stack retains the address and port pair at each end. Other remote endpoints may use the same local port. A duplicate of the final FIN is acknowledged and restarts the 240-second interval. The stack ignores resets during this interval as described in RFC 1337. An expired entry is removed when the stack next processes timers.
+\end{draftclause}
+
+\begin{draftclause}{Loss recovery and fragmentation on virtual links}{lib.network.recovery}
+
+\pnum With the ports and stacks of \clause{lib.network.stack}, use a fresh connection for the following example. A virtual port initially forwards every accepted frame. Calling \code{drop\_next(count, after)} replaces its outbound loss schedule. The port lets \code{after} frames through (default zero), then drops \code{count} frames (default one). Zero count cancels the schedule. This affects every sender on that port, including acknowledgements and control segments. Dropped frames count as transmitted only.
+
+\begin{lstlisting}[language=Jvav]
+val listener = tcp.listen(8080, stack: server)
+val socket = tcp.connect(server.address, 8080, stack: client)
+val peer = listener.accept()
+a.drop_next()  // Lose the first data segment after the handshake.
+val sent = socket.write_text("hello")
+val data = byte[](5)
+val read = peer.read_some(data.writable)
+\end{lstlisting}
+
+\pnum Each direction of a TCP connection retains unacknowledged bytes. The receiver buffers later segments until the gap closes and delivers each byte once, in order. A write reports bytes accepted locally. A successful write shutdown waits for outstanding data and acknowledgement of FIN. Either endpoint can drive the retransmission timers through I/O or a statistics query. An idle pair has no background worker.
+
+\pnum The sender uses the monotonic clock and the smoothed round-trip time and variation of RFC 6298. The initial timeout is one second. Expiry retransmits the earliest unacknowledged segment and doubles the timeout up to 60 seconds. An acknowledgement covering retransmitted data supplies no timing sample unless an echoed timestamp resolves the ambiguity. Handshake and FIN retries also back off. After a handshake timeout the retransmission interval at establishment is at least three seconds. This applies to unacknowledged early responses as well.
+
+\clausebreak
+\pnum The sender segments to the effective MSS and limits outstanding data by the congestion window and the advertised receive window. By default it uses slow start and congestion avoidance (RFC 5681), Limited Transmit (RFC 3042) and NewReno recovery (RFC 6582). Three duplicate acknowledgements can trigger fast retransmit. A partial acknowledgement during recovery triggers repair of the next gap. Timeout reduces the window to one maximum segment. The socket's \code{statistics()} reports window, threshold and flight size in bytes, retransmissions in segments and \code{retransmission\_timeout} as a duration.
+
+\pnum A UDP payload may contain up to 65507 bytes for IPv4 or 65527 for IPv6. If the packet exceeds the MTU, the source sets IPv4 fragment offsets and the More Fragments flag (RFC 791), or inserts an IPv6 Fragment header (RFC 8200). Every nonfinal fragment carries a multiple of eight payload bytes. If fragmentation was disabled by \code{prevent\_fragmentation()} or a fragment cannot fit, \code{udp\_socket.too\_large} recognizes the send error.
+
+\pnum Only a complete, validated datagram enters the UDP receive queue. Each destination retains up to \code{queue\_capacity} incomplete datagrams, evicting the oldest first. An overlap invalidates that assembly. Incomplete assemblies expire 60 seconds after the first arrival and are reclaimed on subsequent fragment input. IPv4 fragment identifiers stay reserved at the source for 60 seconds. Exhaustion fails the send. UDP performs no retransmission.
+
+\pnum An IPv6 Fragment header immediately follows the base header. The virtual IP service supplies neither packet forwarding nor source routes. The standard library's \code{network/TCP\_CONFORMANCE.md} maps each entry in RFC 9293 Table 8 to the virtual implementation and records limitations. The map does not certify conformance. TCP extensions depend on local policy, peer offers and available option space (\clause{lib.network.tcp.options}).
+\end{draftclause}
+
+\begin{draftclause}{TCP Fast Open on a virtual link}{lib.network.tcp.fast}
+
+\pnum Fast Open (RFC 7413) requires an explicit request at each end. A virtual listener enables it with \code{fast\_open: true}. The client passes a nonempty prefix to \code{connect\_fast\_open} or its asynchronous counterpart. The application must tolerate replay of that prefix. Ordinary \code{connect} never opts in implicitly.
+
+\begin{lstlisting}[language=Jvav]
+import std.network
+import std.network.tcp
+import std.memory.buffer
+import std.utility
+import std.time
+
+val (a, b) = virtual_ethernet.pair(mtu: 1500, latency: milliseconds(150))
+val client = network_stack(a)
+val server = network_stack(b)
+val listener = server.tcp.listen(8080, fast_open: true)
+val target = ip_endpoint(server.address, listener.port)
+val first = client.tcp.connect_fast_open(target, "ping".as_bytes())
+val peer = listener.accept()
+val next = client.tcp.connect_fast_open(target, "ping".as_bytes())
+val early = next.socket.statistics().fast_open_bytes
+\end{lstlisting}
+
+\pnum The first connection requests a cookie and submits the data after the SYN-ACK. The client stack caches the cookie and peer MSS by destination address and port. A later connection can carry a prefix in the SYN. The prefix is limited by the send buffer, cached MSS, path MTU and option space. A new listener issues cookies under a fresh secret.
+
+\clausebreak
+\pnum The client caches a cookie for one hour per local address, peer address and service port. Handshake timeout, a matching ICMP error or refusal of the entire early prefix suppresses Fast Open on that endpoint for 60 seconds. A replacement cookie in a refusal becomes usable only after this interval. A late failure on an older open cannot invalidate a newer entry. Ordinary connections can proceed during suppression.
+
+\pnum A valid cookie and available receive and backlog space allow early acceptance. The server can read and reply in \code{syn\_received}. This can save one round trip if the prefix suffices to produce the response. If the SYN-ACK is lost, a client still waiting for it discards separate response segments and must wait for retransmission. Each early acceptance counts against a separate limit of \code{queue\_capacity} until establishment or failure.
+
+\pnum If the peer declines the data, the sender resumes at the first unacknowledged byte. A SYN retry omits the cookie and data. The returned \code{bytes} counts the prefix accepted locally, including bytes submitted after the SYN-ACK. After success the caller sends only the remaining suffix. On a virtual socket \code{statistics().fast\_open} reports whether the peer accepted any SYN data. The \code{fast\_open\_bytes} field counts just those bytes.
+\end{draftclause}
+
+\begin{draftclause}{Virtual TCP negotiation and recovery}{lib.network.tcp.options}
+
+\pnum The \code{tcp} argument of \code{network\_stack} selects a \code{tcp\_settings} policy for new virtual connections. Each endpoint negotiates its own parameters. \code{statistics().extensions} records the result. A missing field indicates an unavailable value. These settings leave the system stack unchanged.
+
+\begin{lstlisting}[language=Jvav]
+val loss = tcp_recovery(congestion: tcp_congestion.cubic, rack: true, prr: true)
+val policy = tcp_settings(timestamps: true, accurate_ecn: true, recovery: loss)
+val client = network_stack(a, tcp: policy)
+\end{lstlisting}
+
+\pnum Window scaling, selective acknowledgements (SACK) and explicit congestion notification (ECN) are offered by default. TCP timestamps are optional. Each window shift is at most 14 and applies only after the SYN exchange. A change to \code{receive\_buffer\_size} retains at least one unit of the negotiated scale. Timestamps provide round-trip samples and protect against old segments after sequence wrap (RFC 7323).
+
+\pnum The receiver reports gaps with SACK blocks and duplicates with D-SACK (RFCs 2018 and 2883). The sender retains selectively acknowledged bytes until cumulative acknowledgement. With SACK, \code{rack} enables time-based loss detection and tail loss probes (RFC 8985). \code{prr} limits transmission during recovery using the amount delivered (RFC 9937).
+
+\clausebreak
+\pnum The default congestion controller uses NewReno. \code{tcp\_congestion.cubic} selects CUBIC (RFC 9438). The separate \code{hystart} and \code{iw10} settings select delay-sensitive slow start (RFC 9406) and the experimental larger initial window (RFC 6928).
+
+\pnum When both endpoints request \code{accurate\_ecn}, the receiver can return AccECN counters (RFC 9768). Otherwise the peers can negotiate classic ECN (RFC 3168). Calling \code{mark\_next(n)} replaces a port's remaining count of outgoing ECN-capable datagrams to mark as congested. Zero cancels marking. The six-bit \code{dscp} setting is independent of ECN.
+
+\pnum The default acknowledgement delay is zero. The receiver can combine consecutive segments in the same input batch or acknowledge them in outgoing data. A nonzero \code{ack\_delay} must be positive and less than 500 milliseconds. A second segment, a gap or FIN prompts a reply without waiting for the timer. Setting \code{no\_delay} to false enables Nagle's algorithm. It defaults to true.
+
+\pnum The local \code{user\_timeout} limits the wait for unacknowledged data. The default is five minutes. A positive explicit value also bounds the wait for a closed window. Enabling \code{advertise\_timeout} exchanges timeout advice (RFC 5482). Advice cannot replace an explicitly set local value.
+
+\pnum Keep-alive defaults to off, with a requested idle time of two hours. The effective \code{keep\_alive\_count} is at least two, so a single lost ACK cannot exhaust it. When \code{advertise\_timeout} is enabled, the effective \code{keep\_alive\_idle} is the greater of the requested idle time and the first whole second strictly above the current user timeout. The getter reflects later changes to either setting or to accepted peer advice.
+\end{draftclause}
+
+\begin{draftclause}{Path MTU and spurious retransmissions}{lib.network.tcp.probes}
+
+\pnum Each policy in this clause is opt-in. Use a fresh pair of virtual ports for the following example. A snapshot describes one instant. Read a new snapshot after exchanging data to see changes.
+
+\begin{lstlisting}[language=Jvav]
+val loss = tcp_recovery(eifel: true, frto: true)
+val policy = tcp_settings(recovery: loss, plpmtud: true)
+val client = network_stack(a, tcp: policy)
+val server = network_stack(b, tcp: policy)
+val listener = server.tcp.listen(8080)
+val socket = client.tcp.connect(server.address, listener.port)
+val peer = listener.accept()
+val details = socket.statistics().extensions!!
+val path = details.discovery
+val spurious = details.spurious
+\end{lstlisting}
+
+\pnum With \code{plpmtud} enabled, each path probes with ordinary stream bytes (RFC 4821). The size includes the IP and TCP headers and options. The default initial size is 1024 bytes for IPv4 and 1280 for IPv6. \code{probe\_base} selects a different starting point within the family minimum, usable header budget and path ceiling. The interface MTU and peer MSS bound the search. A short write, a small window or no pending data can postpone a probe.
+
+\pnum A cumulative ACK covering an unrepeated probe raises the lower bound. An isolated probe loss with contiguous SACK coverage beyond the gap causes repair at the confirmed size. Other losses remain subject to congestion control. Repeated timeouts can reduce the working size even without ICMP. A matching Packet Too Big or fragmentation-needed report can lower the ceiling immediately.
+
+\clausebreak
+\pnum The \code{discovery} snapshot gives the bounds, optional pending size and probe counters. After increasing the size, the sender checks the loss of larger packets over two retransmission intervals. Two or more losses exceeding ten percent of that sample can restore the previous lower bound. The sender can reopen a reduced search ceiling after ten minutes.
+
+\pnum The \code{eifel} policy requests timestamps. When both ends negotiate them, Eifel compares the first advancing ACK's echoed timestamp with the retransmission timestamp (RFC 3522). The comparison uses serial arithmetic and takes duplicate SACK information into account. A detected unnecessary fast retransmit is recorded separately from an unnecessary timeout.
+
+\pnum With \code{frto} enabled, forward RTO recovery (RFC 5682) uses subsequent ACKs and available SACK evidence. Where the send window allows, the sender can try up to two new segments. With no queued application data it can solicit an ACK without adding bytes to the stream. If the evidence is inconclusive, normal loss recovery continues.
+
+\pnum \code{spurious} records separate counters for Eifel and F-RTO. Eifel takes precedence when both identify the same timeout. Correcting an unnecessary timeout can restore sending credit and update the RTT estimator (RFC 4015). It does not undo an ECN congestion response.
+\end{draftclause}
+
+\begin{draftclause}{Quick-Start on a directly connected path}{lib.network.tcp.quick}
+
+\pnum \code{quick\_start} enables the experimental Quick-Start exchange of RFC 4782. Configure each direction independently. Values are nonnegative decimal kilobits per second. A zero request only answers requests. A zero limit grants no rate.
+
+\begin{lstlisting}[language=Jvav]
+val request = tcp_quick_start(request_kbps: 20480, after_idle: true)
+val limit = tcp_quick_start(limit_kbps: 10240)
+val client = network_stack(a, tcp: tcp_settings(quick_start: request))
+val server = network_stack(b, tcp: tcp_settings(quick_start: limit))
+\end{lstlisting}
+
+\pnum The sender rounds a request up and the responder rounds a limit down to representable rates. Positive rates range from 80 to 1310720 in powers of two times 80. The request travels in an IPv4 option or an IPv6 Hop-by-Hop option. A TCP response uses kind 27. A valid response must match the rate bounds, hop difference and nonce check. The virtual model has no intermediate routers or capacity reservation.
+
+\pnum A valid grant can increase the initial window and pace a first flight for at most one measured round trip and at most three seconds. Missing feedback, a failed check or a retransmission leaves ordinary congestion control in effect. Loss or congestion ends the benefit. With \code{after\_idle}, the sender can request a new grant after an idle retransmission interval if no congestion was reported. \code{extensions.startup} exposes the approved rate, pacing activity, paced packet count and optional peer report.
+\end{draftclause}
+
+\begin{draftclause}{Virtual TCP delivery and path changes}{lib.network.tcp.events}
+
+\pnum The optional \code{local} argument of a virtual active open selects a local address and port. The address must belong to the stack or be the unspecified address of the destination family. Port zero requests an available port. Two concurrent active opens on opposite ends of the same four-tuple can establish a connection without a listener.
+
+\pnum On a virtual stream, \code{write\_urgent} sets the urgent pointer just past the prefix accepted by that write. The bytes stay in the stream. \code{urgent\_bytes} counts the unread bytes up to that position. \code{wait\_urgent\_async} waits for an urgent indication, end of stream or cancellation.
+
+\pnum \code{last\_notice()} returns the latest delivery notice, or null if none has arrived. \code{wait\_notice\_async} can wait for a different notice. A matching ICMP or ICMPv6 report can update the virtual path MTU. The sender resegments outstanding data to fit a reduced MTU. An unrelated quote cannot change another connection's path.
+
+\pnum \code{abort()} discards queued data and attempts a reset. For an orderly half-close use \code{shutdown\_write()}. An application that must detect failure before releasing its handle waits for this operation's result.
+\end{draftclause}
+
+\begin{draftclause}{TCP authentication on a virtual stack}{lib.network.tcp.auth}
+
+\pnum Setting \code{authentication} to a \code{tcp\_authentication} value requires TCP-AO for the stack (RFCs 5925 and 5926). Both ends supply corresponding secret bytes. The send key ID at one end is the receive key ID at the other. The configuration takes its own copy of the secret. Send IDs must be distinct within a key list, as must receive IDs.
+
+\begin{lstlisting}[language=Jvav]
+val left = tcp_authentication(secret, send_id: 1, receive_id: 2)
+val right = tcp_authentication(secret, send_id: 2, receive_id: 1)
+val client = network_stack(a, tcp: tcp_settings(authentication: left))
+val server = network_stack(b, tcp: tcp_settings(authentication: right))
+\end{lstlisting}
+
+\pnum The default algorithm is AES-128-CMAC-96. HMAC-SHA-1-96 is also available. The authenticated input includes the sequence number extension, pseudo-header, TCP header, authentication option and data. By default it covers other TCP options as well. Both ends must agree on \code{include\_options}. A segment missing a required tag or failing authentication is discarded. TCP-AO provides no payload encryption.
+
+\pnum The \code{next} argument links additional keys. \code{select\_key(id)} selects an installed send key. \code{request\_key(id)} announces a preferred receive key. A verified request selects the matching send key when available. Unknown local IDs raise \code{network\_error.invalid\_socket\_option}. The \code{extensions} snapshot reports active IDs, both peers' preferences and the number of authentication drops. Each new subflow inherits the selection and derives fresh traffic keys.
+\end{draftclause}
+
+\begin{draftclause}{TCP-ENO and tcpcrypt on virtual streams}{lib.network.tcp.encryption}
+
+\pnum A null \code{encryption} policy leaves TCP-ENO off. Passing \code{tcp\_encryption()} requests the experimental TCP-ENO negotiation of RFC 8547 and requires encryption. Use a fresh pair of virtual ports for the following example.
+
+\begin{lstlisting}[language=Jvav]
+val encryption = tcp_encryption(resume: true)
+val policy = tcp_settings(encryption: encryption)
+val client = network_stack(a, tcp: policy)
+val server = network_stack(b, tcp: policy)
+val listener = server.tcp.listen(8080)
+val socket = client.tcp.connect(server.address, listener.port)
+val peer = listener.accept()
+val session = socket.statistics().extensions!!.encryption!!
+val id = session.session_id
+val requested = socket.rekey()
+socket.forget_session()
+\end{lstlisting}
+
+\pnum TCP-ENO uses TCP option 69. A listener takes role B. On simultaneous active open exactly one side sets \code{passive\_role} to true. \code{application\_aware} signals local application awareness. \code{require\_application\_aware} requires the peer's signal. These bits do not establish identity.
+
+\pnum If the peer omits the option, roles conflict, required awareness is missing or no compatible offer fits, required encryption fails the open. Setting \code{required: false} permits a plaintext connection if negotiation fails before commitment. After commitment, key exchange or authentication failure aborts the stream. No subsequent bytes are delivered as plaintext. An application requiring confidentiality must leave \code{required} enabled.
+
+\pnum A stack configured for TCP-ENO sends no Fast Open application data in a SYN. The receiver ignores data on a SYN carrying an ENO option even if the listener has encryption disabled. A supplied prefix is submitted once to the resulting stream after negotiation, even when fallback was permitted. Further MPTCP paths carry the same protected stream. They do not repeat this negotiation.
+
+\clausebreak
+\pnum The tcpcrypt profile (RFC 8548) supports the Curve25519 identifier. A fresh exchange uses X25519 and HKDF-SHA-256. \code{preferred} orders the initiating offer. Available suites are \code{aes\_128\_gcm} (default), \code{aes\_256\_gcm} and \code{chacha20\_poly1305} in \code{tcp\_cipher}. The receive limit \code{max\_init\_bytes} includes the exchange header and trailing data. It defaults to 65535 and must be at least 74. A peer message exceeding the limit fails the exchange.
+
+\pnum The optional \code{extensions.encryption} snapshot gives the suite, a copy of the public session identifier, the peer's awareness bit, resumption status and the two key generations. The session identifier changes on resumption. Applications can bind it to an independently authenticated exchange. Tcpcrypt alone does not authenticate the peer. HTTPS still requires its own certificate and service identity checks.
+
+\pnum Resumption is off by default. With \code{resume: true}, the host keeps a bounded in-memory cache for the address pair, service port and original role. It consumes a ticket at most once. Each side contributes \code{nonce\_bytes} random bytes (zero through eight, default eight). Missing state or insufficient option space for resumption allows a fresh exchange. The view returned by \code{client.tcp.without\_resumption()} neither uses nor stores tickets for its new connections and listeners. \code{forget\_session()} invalidates this connection's local cache lineage without closing it or changing traffic keys.
+
+\pnum \code{rekey()} queues an authenticated key change. It returns false when closing or awaiting the peer's generation. It requires a protected stream. Keep-alive uses a key change while both directions are open. An ordinary TCP ACK cannot complete that exchange. Retransmission uses the original ciphertext. Delivery counts application bytes. An authenticated final frame signals end of stream. A premature bare FIN or invalid authentication tag signals failure.
+\end{draftclause}
+
+\begin{draftclause}{Multipath TCP on virtual links}{lib.network.tcp.multipath}
+
+\pnum Setting \code{multipath: true} requests MPTCP version 1 (RFC 8684). Active opens can negotiate MP\_CAPABLE, including simultaneous opens and Fast Open. If the peer declines MPTCP, the connection can continue over ordinary TCP. A prefix accepted in the SYN precedes the first data-sequence mapping. Both endpoints count it once. An unaccepted suffix uses the negotiated stream.
+
+\begin{lstlisting}[language=Jvav]
+val (a, b) = virtual_ethernet.pair(mtu: 1500)
+val (x, y) = virtual_ethernet.pair(mtu: 1280, alongside: a)
+val policy = tcp_settings(multipath: true)
+val client = network_stack(a, tcp: policy)
+val server = network_stack(b, tcp: policy)
+val listener = server.tcp.listen(8080)
+val socket = client.tcp.connect(server.address, listener.port)
+val peer = listener.accept()
+val auxiliary = client.attach(x)
+val alternate = server.attach(y)
+val path = socket.add_path(ip_endpoint(alternate.address_v6, 8080))
+socket.set_backup(path, true)
+socket.remove_path(0)
+\end{lstlisting}
+
+\pnum The original path has local ID zero. \code{add\_path} selects an attached interface directly connected to the destination, authenticates MP\_JOIN and returns a local path ID. The peer must be the same virtual host. No second \code{accept} is needed. A failed join leaves established paths in service. Subflows can use different segments, address families, MTUs and propagation times.
+
+\pnum \code{advertise\_address} announces a local address and returns an address ID. A zero port denotes the current service port. The recipient can inspect \code{peer\_addresses} and choose whether to open a path. \code{withdraw\_address} withdraws an announcement. Address IDs and path IDs have separate lifetimes. An announcement that cannot fit alongside required options raises \code{network\_error.invalid\_socket\_option}.
+
+\clausebreak
+\pnum Each direction maps subflow sequence numbers into a connection-wide byte sequence. The receiver validates each negotiated data checksum before delivery. Checksums are required if either end requests them, as both do by default. An urgent mark follows its mapped bytes, including when resent over a surviving path. Redundant transmissions do not duplicate application data. TCP-AO derives separate traffic keys for each subflow.
+
+\pnum A subflow ACK confirms receipt on that path. A Data ACK confirms bytes in the shared stream. A subflow ACK alone cannot release data awaiting a Data ACK. If the return segment lacks room for both a mapping and a Data ACK, the receiver can send the latter separately. On a single remaining path the sender can probe for a lost Data ACK.
+
+\pnum Each subflow owns its congestion window and timers. The scheduler rotates among writable paths. Multiple active regular paths use linked increases (RFC 6356). \code{set\_backup} asks the peer to use a path only when regular paths cannot progress. \code{remove\_path} retires a path and reschedules outstanding data on another path. At least one usable path must remain.
+
+\pnum Write shutdown sends DATA\_FIN and waits for a data-level acknowledgement. Losing one subflow need not close the stream. An abort attempts MP\_FASTCLOSE. The optional \code{statistics().multipath} snapshot separates unique stream bytes from bytes sent again on another path and lists established paths.
+\end{draftclause}
+
 \begin{draftclause}{Hosted TCP connections}{lib.tcp}
 
 \pnum \code{tcp\_connect} and \code{tcp\_listen} take a numeric IPv4 or IPv6 address and a host-order port. The address contains 1 through 45 bytes before any IPv6 zone suffix. The entire address must be free of embedded zeros. Connection ports range from 1 through 65535. A listener also accepts zero to request an available port and reports the bound port on success. \code{tcp\_accept} waits for a connection with a lifetime independent of the listener. These calls can block. Check the returned object's \code{error} before use.
 
 \pnum \code{read\_some} and \code{write\_some} transfer a possibly short prefix. A successful zero-byte read into a nonempty destination indicates peer EOF. \code{write\_all} repeats writes until completion or failure. \code{write\_text} sends UTF-8 including embedded zeros without appending a terminator or LF. On failure \code{bytes} counts progress already made. Resume after that prefix.
 
-\pnum \code{shutdown\_write} ends sending after queued bytes and leaves reading available. Explicit \code{close} updates the shared handle for all aliases. After a close error, retry only if \code{is\_open()} remains true. Closing a listener leaves accepted connections open. The device API borrows pointers only during the call and takes zero-terminated addresses. Zero status means success, local argument or closed-handle errors use $-1$, and device errors use positive system codes.
+\pnum \code{shutdown\_write} ends sending after queued bytes and leaves reading available. Explicit \code{close} updates the shared handle for all aliases. After a close error, retry only if \code{is\_open()} remains true. Closing a listener leaves accepted connections open. The device API uses the supplied pointers only during the call and takes zero-terminated addresses. Zero status means success, local argument or closed-handle errors use $-1$, and device errors use positive system codes.
 
 \end{draftclause}
 
@@ -12,7 +354,7 @@
 
 \pnum On macOS, Linux and Windows, \code{dns.get\_host\_addresses} returns all IPv4 and IPv6 addresses in system resolver order, including duplicates. \code{dns.resolve} returns the numeric text of the first address. Numeric addresses require no DNS query.
 
-\pnum \code{host\_name}, system resolution and direct DNS queries accept an ASCII host name with one optional terminal dot. The dot denotes the root label. The preceding name occupies at most 253 bytes. System resolution preserves the dot to suppress search suffixes. \code{dns\_query} and \code{dns\_random\_query} encode the root label once. \code{dns\_addresses} ignores the optional terminal dot when matching the question.
+\pnum \code{host\_name}, system resolution and direct DNS queries accept an ASCII host name with one optional terminal dot. The dot denotes the root label. The preceding name occupies at most 253 bytes. System resolution preserves the dot to suppress search suffixes. \code{dns\_query} and \code{dns\_random\_query} encode the root label once. \code{dns\_addresses} ignores the optional terminal dot when matching the question. HTTP and HTTPS preserve the terminal dot in the URL authority and for name resolution. TLS omits it from the server name and the reference name used to verify the certificate.
 
 \pnum An unknown name or an empty address result from the system resolver throws \code{network\_error.name\_not\_found}. A retryable failure throws \code{dns\_temporary\_failure}. An explicit system timeout throws \code{dns\_timeout}. Other resolver failures throw \code{dns\_failed}.
 \end{draftclause}
@@ -34,7 +376,7 @@ val socket = tcp.connect(remote, 443, local: source, via: nic)
 val packets = udp_socket.bind(source, 0, via: nic)
 \end{lstlisting}
 
-\pnum \code{tcp.listen} and the \code{std.network.udp} operation \code{udp\_socket.bind} accept \code{via} with the local address and port. A concrete local address must belong to the selected interface and have the socket's address family. \code{ipv4.any()} and \code{ipv6.any()} select a wildcard of that family. On Windows a TCP listener with a wildcard and \code{via} binds the sole matching unicast address. If the choice is absent or ambiguous the operation fails. Select an explicit address to disambiguate.
+\pnum \code{tcp.listen} and the \code{std.network.udp} operation \code{udp\_socket.bind} accept \code{via} with the local address and port. The local address must match the socket family and any explicit IPv6 zone must agree with \code{via}. TCP and UDP pass the bind request to the host even if the address is absent from the supplied snapshot. Windows TCP listeners check the address against the current interface configuration. \code{ipv4.any()} and \code{ipv6.any()} select a wildcard of that family. On Windows a TCP listener with a wildcard and \code{via} binds the sole matching unicast address. If the choice is absent or ambiguous the operation fails. Select an explicit address to disambiguate.
 
 \pnum A requested binding is applied before connection or listening. A failed binding never causes a retry without that restriction. If no candidate succeeds, the typed TCP operation throws \code{network\_error.connect\_failed} or \code{network\_error.listen\_failed}. UDP returns a closed socket with a nonzero \code{error}. Support for the required socket options depends on the host kernel and permissions.
 
@@ -42,18 +384,22 @@ val packets = udp_socket.bind(source, 0, via: nic)
 
 \pnum \code{ip\_address.scope\_id} holds a host-local IPv6 zone index. Zero means unspecified. On desktop targets, \code{ip\_address.parse} and numeric TCP and UDP address arguments accept a percent sign followed by a nonzero unsigned 32-bit decimal index or an interface name, as in \code{fe80::1\%4}. A name selects the IPv6 index of the interface returned by \code{by\_name}. Formatting uses a numeric index. The index travels with the endpoint separately from the 16 address bytes and does not change the socket's \code{via} binding.
 
-\pnum The TCP and UDP \code{ttl} property accepts 1 through 255 for IPv4 unicast and 0 through 255 for IPv6 unicast. Assigning $-1$ for IPv6 requests the system default. A system rejection throws \code{network\_error.socket\_option\_failed}.
+\pnum The TCP and UDP \code{ttl} property accepts 1 through 255 for IPv4 unicast and 0 through 255 for IPv6 unicast. Assigning $-1$ for IPv6 requests the system default. A system rejection throws \code{network\_error.socket\_option\_failed}. UDP \code{multicast\_ttl} accepts 0 through 255. For IPv6, assigning $-1$ restores the default multicast hop limit. macOS and Linux pass $-1$ to the host. Windows sets the default of one hop.
 
 \pnum For IPv4 UDP, \code{join\_group} and \code{leave\_group} accept a specific local IPv4 address as \code{local}. Leave with the same group and local address used to join. Selecting \code{via} uses the first nonzero IPv4 address in the interface snapshot. IPv6 uses an interface index. An explicit group zone must agree with the selected interface. A failed join or leave returns false.
 
 \pnum \code{multicast\_address} independently selects the local address for outgoing IPv4 multicast. A read reports a zero address as \code{null}. Assigning \code{null} restores the bound interface or the system default. Access on an IPv6 socket throws \code{network\_error.invalid\_socket\_option}.
+
+\pnum \code{assignments} lists address prefixes, broadcast addresses and point-to-point peers in the order of \code{addresses}. Unknown values remain null. Interface kind, link state, carrier, duplex and administrative state are distinct observations. Link changes can be reported separately from address changes.
 \end{draftclause}
 
 \begin{draftclause}{Ethernet frames and IP payloads}{lib.network.raw}
 
 \pnum The codecs in \code{std.network.raw} operate on bytes in memory. An \code{ethernet\_frame} includes an Ethernet II or IEEE 802.3 header and its data, excluding the preamble and frame check sequence. An \code{icmpv4\_message} excludes the IPv4 header. Encoding computes its checksum and decoding verifies it.
 
-\pnum On desktop targets, \code{raw\_ethernet\_socket.open(nic)} requires an active non-loopback Ethernet interface. The source of a frame passed to \code{send(frame)} shall match the sender's \code{source}. The Windows implementation loads an installed Npcap library on demand.
+\pnum On desktop targets, \code{raw\_ethernet\_socket.open(nic)} requires a nonzero interface index, a six-byte link address and host support for Ethernet frames on the interface. The snapshot flags \code{is\_loopback} and \code{is\_up} do not determine eligibility. The sender's \code{source} records the interface address at open time. The standard library passes the frame's source address to the host without requiring it to match that address. Acceptance and any source address rewriting depend on the host, driver and device. The Windows implementation loads an installed Npcap library on demand.
+
+\pnum On macOS, the BPF descriptor uses complete Ethernet headers. The sender does not require IPv4 on the interface. A failed system write retains its positive error code (\clause{except.handle}). A short write without a system error has code zero.
 
 \pnum \code{raw\_ip\_socket.open} accepts \code{ip\_protocol.icmp} for IPv4 or \code{ip\_protocol.icmpv6} for IPv6. The numeric overload passes protocol numbers 0 through 255 inclusive unchanged to the host. Other values throw \code{network\_error.protocol\_not\_supported}. The host determines the meaning and availability of each number for the selected address family.
 
@@ -81,7 +427,9 @@ val packets = udp_socket.bind(source, 0, via: nic)
 
 \pnum Ethernet sockets open for sending only by default. A nonzero \code{receive\_type} selects one outer EtherType. The flag \code{receive\_ieee8023} selects frames with an outer length field. The two selections may be combined. For tagged frames the outer tag type determines selection. The operations \code{send\_frame} and \code{receive\_frame} retain the behavior of \code{send} and \code{receive} respectively.
 
-\pnum The operation \code{receive()} waits for a complete selected frame addressed to the local interface. The flags \code{broadcast} and \code{multicast} independently include broadcast and other group destinations delivered by the host. Neither joins a group or changes the interface to promiscuous mode. Frames with the local source address are skipped. Specifying either flag without a receive selection or reading a send-only socket throws \code{network\_error.invalid\_socket\_option}.
+\pnum The operation \code{receive()} waits for a complete selected frame addressed to the local interface. The flags \code{broadcast} and \code{multicast} independently include broadcast and other group destinations delivered by the host. Neither joins a group or changes the interface to promiscuous mode. Specifying either flag without a receive selection or reading a send-only socket throws \code{network\_error.invalid\_socket\_option}.
+
+\pnum Frame selection is independent of source address and packet direction. The host may deliver a copy of a locally sent frame. Sending to the interface's own address does not guarantee such delivery.
 
 \pnum The IP operation \code{readable(timeout\_ms)} waits up to the given number of milliseconds. \code{receive\_from()} blocks and returns the source address and upper-layer payload. The IPv6 source retains the zone index reported by the host in \code{scope\_id}, or zero if unspecified. The returned bytes have independent storage. Serialize reads and closure on each socket.
 
@@ -89,13 +437,19 @@ val packets = udp_socket.bind(source, 0, via: nic)
 
 \begin{draftclause}{QUIC datagrams and application clients}{lib.network.clients}
 
-\pnum The experimental \code{quic\_connection} transport accepts \code{datagrams: true} at construction. After handshake and peer negotiation, \code{send\_datagram} queues at most 1156 payload bytes for a subsequent flush, subject to the peer frame limit. It returns false when unavailable or backlogged. Loss does not trigger retransmission. \code{receive\_datagram()} removes a received message, or returns null when none is queued. The input queue holds 64 messages and drops further arrivals while full.
+\pnum \code{quic\_transport.open\_stream()} opens a bidirectional stream. \code{open\_unidirectional\_stream()} opens a send-only stream whose peer accepts it with \code{accept\_unidirectional\_stream()}. The two kinds have independent limits. Inspect \code{can\_read} and \code{can\_write} before using a stream. The transport path records both endpoints. A native socket that lacks packet destination information can report a wildcard local address. HTTP/3 owns its control streams and QPACK state.
 
-\pnum Desktop clients under \code{std.network} include \code{mqtt.mqtt\_client} for MQTT 3.1.1 clean sessions at QoS 0, \code{ftp.ftp\_client} for anonymous binary downloads over EPSV and \code{smtp.smtp\_client} for one-recipient submission of a complete seven-bit message to a relay. MQTT and SMTP default to implicit TLS. FTP uses plaintext. Calls on one connection are serialized.
+\note{\textbf{Experimental.} The QUIC datagram implementation and the MQTT, FTP, SMTP and gRPC clients cover the operations described below. In particular, the gRPC client accepts serialized bytes for unary calls.}
+
+\pnum The \code{quic\_connection} transport accepts \code{datagrams: true} at construction. After handshake and peer negotiation, \code{send\_datagram} queues at most 1156 payload bytes for a subsequent flush, subject to the peer frame limit. It returns false when unavailable or backlogged. Loss does not trigger retransmission. \code{receive\_datagram()} removes a received message, or returns null when none is queued. The input queue holds 64 messages and drops further arrivals while full.
+
+\pnum Desktop clients under \code{std.network} include \code{mqtt.mqtt\_client} for MQTT 3.1.1 clean sessions at QoS 0, \code{ftp.ftp\_client} for anonymous binary downloads over EPSV and \code{smtp.smtp\_client} for one-recipient submission of a complete seven-bit message to a relay. MQTT and SMTP default to implicit TLS. FTP uses plaintext. Calls on one connection are serialized. An empty MQTT client identifier requests assignment by the broker. A refusal in the connection acknowledgment raises \code{network\_error.connect\_failed}.
 
 \pnum \code{grpc.grpc\_client.unary} uses HTTP/2 and one uncompressed serialized message per direction. The application supplies the protobuf encoding. A completed remote error carries a nonzero status. Collected HTTP/2 responses expose the trailing field block separately from the initial headers.
 
 \pnum The response \code{Content-Type} matches \code{application/grpc} or \code{application/grpc+proto} without regard to ASCII case. The decoder validates parameter syntax and ignores parameter values. Another valid gRPC encoding suffix throws \code{network\_error.protocol\_not\_supported}. A missing or unrelated media type or malformed parameters throw \code{network\_error.invalid\_response}.
+
+\pnum Pass \code{mqtt\_limits} to \code{mqtt\_client.connect}. The default \code{max\_message\_bytes} is 8 MiB for incoming packets and outgoing publications, measured by the MQTT Remaining Length field. Publications queued while waiting for SUBACK are limited to 64 messages and 8 MiB in total by \code{max\_pending\_messages} and \code{max\_pending\_bytes}. Zero in either queue limit disables queuing. An excess raises \code{network\_error.limit\_exceeded}. An incoming excess closes the connection. An oversized publication fails before transmission.
 
 \end{draftclause}
 
@@ -170,13 +524,21 @@ val page = https.get("example.com")
 val data = http.get_string("localhost:8080/items?page=1")
 \end{lstlisting}
 
-\pnum This rule applies to synchronous and asynchronous requests, including uploads, downloads and the URL stored in a request passed to \code{send} or \code{send\_async}. The original request retains its URL. The resulting absolute URL follows the usual parsing rules, including the 8192-byte limit. A missing path becomes \code{/}. The fragment is omitted from the request target.
+\pnum This rule applies to synchronous and asynchronous requests, including uploads, downloads and the URL stored in a request passed to \code{send} or \code{send\_async}. The original request retains its URL. The resulting absolute URL follows the usual parsing rules, including the configured URL length limit. A missing path becomes \code{/}. The fragment is omitted from the request target.
 
 \pnum An explicit scheme must match the method's scheme ignoring ASCII case. A mismatch raises \code{network\_error.invalid\_url} before any network operation. The general \code{url.parse} and \code{http\_url.parse} operations still require an absolute URL. String overloads on \code{http\_client} require an absolute HTTPS URL.
+
+\pnum The value \code{http\_limits} bounds an outgoing request. The parameter \code{max\_url\_bytes} defaults to 8192. Parsing counts the absolute URL including any supplied scheme. A builder bounds the encoded path and query together. Exceeding either bound raises \code{network\_error.invalid\_url}.
+
+\pnum The default limits for \code{max\_field\_bytes}, \code{max\_header\_bytes} and \code{max\_method\_bytes} are 8192, 65536 and 64 bytes. They bound each caller-supplied field name or value, the combined custom fields including separators and line endings, and the method, respectively. HTTP/2 and HTTP/3 also apply the header budget to the uncompressed field section, counting pseudo-fields and 32 extra bytes per field. The peer's advertised limit applies independently. Direct insertion and encoding report \code{network\_error.limit\_exceeded}. A rejected header in a configuration block raises \code{network\_error.invalid\_header}.
+
+\pnum Static convenience calls accept \code{limits}. A client uses its own limits for string arguments. A supplied URL or request carries its own limits through path extension, request creation and asynchronous submission. Response limits are independent.
 
 \end{draftclause}
 
 \begin{draftclause}{HTTPS protocol selection}{lib.network.https.protocol}
+
+\note{\textbf{Experimental.} This status covers HTTPS protocol selection, the TLS 1.3 implementation, HTTP/2 and HPACK, HTTP/3 and QPACK, and QUIC v1. It applies to both clients and listeners where provided.}
 
 \pnum On macOS, Linux and Windows, \code{http\_protocol.automatic} permits the first HTTPS request to use HTTP/3. This includes \code{https.get} without a persistent client. Explicit \code{http1}, \code{http2} and \code{http3} selections require that version and skip discovery.
 
@@ -203,7 +565,7 @@ val data = http.get_string("localhost:8080/items?page=1")
 \begin{draftclause}{TCP controls and transfers}{lib.network.tcp.transfer}
 \pnum \code{statistics()} reads a kernel snapshot. The maximum segment size and congestion window use bytes. Delivery rate uses bytes per second. Unavailable optional counters are null. Keepalive idle and interval values are positive whole seconds and the count is positive. Only \code{keep\_alive} enables probing.
 
-\pnum A listener can request Fast Open. \code{tcp\_connect\_fast\_open} submits a nonempty, replay-safe prefix once. The host determines whether it travels during the handshake. The result records bytes accepted by the socket. Check the socket error before sending any remaining suffix. There is no automatic retry.
+\pnum On the system stack a listener can request Fast Open. \code{tcp\_connect\_fast\_open} submits a nonempty, replay-safe prefix once. The host determines whether it travels during the handshake. The result records bytes accepted by the socket. Check the socket error before sending any remaining suffix. There is no automatic retry. See \clause{lib.network.tcp.fast} for virtual stacks.
 
 \pnum \code{read\_vectored} and \code{write\_vectored} transfer a prefix in argument order using at most 16 nonempty spans and 2147483647 bytes per call. Writable ranges shall be disjoint. \code{send\_file} accepts a path or an existing mapping, an offset and an optional byte count. Keep the file size stable. A supplied mapping includes private changes. All three operations report progress even on a transfer error.
 \end{draftclause}
@@ -215,17 +577,23 @@ val data = http.get_string("localhost:8080/items?page=1")
 \end{draftclause}
 
 \begin{draftclause}{DNS records and transports}{lib.network.dns.records}
-\pnum \code{dns.query} asks the configured servers in order or uses an explicit numeric server. A truncated UDP reply causes a TCP retry outside the UDP timeout. \code{dns\_packet} preserves all four sections. It decodes A, AAAA, CNAME, MX, TXT, SRV, PTR, NS, SOA, HTTPS, SVCB and CAA. Encoding rebuilds typed IN fields without name compression. Opaque data shall contain no compression pointers.
+\pnum \code{dns.query} asks the configured servers in order or uses an explicit numeric server. A truncated UDP reply causes a TCP retry outside the UDP timeout. \code{dns\_packet} preserves all four sections. It decodes A, AAAA, CNAME, MX, TXT, SRV, PTR, NS, SOA, HTTPS, SVCB, CAA, DNAME, HINFO, RP, NAPTR and URI. SPF, AVC and RESINFO retain their text chunks. Other records retain the wire type number and opaque data. Encoding rebuilds typed IN fields without name compression. Opaque data shall contain no compression pointers.
 
 \pnum \code{dns\_client} selects UDP, authenticated TLS or an HTTPS POST. Use one client per event loop. Concurrent identical questions share an exchange with independently decoded results. The default cache capacity is zero. A positive capacity bounds the number of retained questions in insertion order. Remaining TTL and HTTP freshness limit reuse. Failures, empty answers and expired records are not retained.
 \end{draftclause}
 
 \begin{draftclause}{Independent QUIC streams}{lib.network.quic.streams}
+
+\note{\textbf{Experimental.} The QUIC v1 transport also carries streams independently of HTTP/3. For datagrams see \clause{lib.network.clients}.}
+
 \pnum \code{quic.connect} and \code{connect\_async} use the first resolved address, authenticate the original host and require the same application protocol identifier as \code{quic.listen}. The identifier occupies 1 to 255 bytes. The listener and its accepted connections share one UDP socket and event loop. These streams carry application data directly without HTTP framing or early data.
 
 \pnum Either peer may open a bidirectional stream within its credit. A write copies bytes into the send queue. \code{shutdown\_write} queues FIN. \code{finish\_async} waits for acknowledgment. A nonempty read returns zero at FIN. A stream retains its peer. Explicit closure of the listener ends every connection sharing its socket.
 
 \pnum QUIC waits for incoming data, application progress, cancellation or the earliest deadline for loss recovery, pacing, path validation, idle expiry or shutdown. A listener with no pending deadline need not wake periodically.
+
+\pnum On each \code{quic\_transport}, \code{max\_local\_streams} initially permits 100 live bidirectional streams opened locally. A lower value leaves existing streams intact. Zero prevents new local opens. Exhausting this limit or the peer's stream credit makes \code{open\_stream()} raise \code{network\_error.limit\_exceeded}.
+
 \end{draftclause}
 
 \begin{draftclause}{HTTP request diagnostics}{lib.network.trace}

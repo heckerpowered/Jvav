@@ -1,5 +1,7 @@
 \begin{draftclause}{密码学原语与 X25519}{lib.primitives}
 
+\note{\textbf{实验性。}此标记涵盖 \code{std.cryptography} 中的算法及其原语。\code{constant\_time} 检查适用于带该说明符的函数，不保证整个调用过程的执行时间恒定或所有副本均被擦除。}
+
 \pnum \code{constant\_time\_select} 的两个值实参均求值，条件为真时取第一个，否则取第二个。主模板用掩码在同一类型的两个 8、16、32 或 64 位整数之间选择。\code{constant\_time\_swap} 读写两处互不重叠的可写位置，当且仅当条件为真时交换其值。
 
 \pnum \code{constant\_time\_equal} 将长度视为公开信息。长度不等时返回假。等长时读取两个跨度的全部字节，当且仅当对应字节全部相等时返回真。\code{secure\_zero} 通过易失访问将所给范围的每个字节写零，不擦除其他副本。两种遍历的耗时均与访问字节数成正比。

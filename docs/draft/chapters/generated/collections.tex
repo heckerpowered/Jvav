@@ -15,7 +15,7 @@ class vector<T, A = default_allocator<T>>(private var pool: A) : iterable<T>, si
     fun capacity(): usize
     fun version(): usize
     inline fun reserve(count: usize)
-    fun push_back(move value: T)
+    fun push_back(move defer value: T)
     fun insert(index: usize, move value: T)
     fun remove_at(index: usize): T
     fun swap_remove(index: usize): T
@@ -384,36 +384,40 @@ struct unary_function<T, R> {
     fun callback(): (T) -> R
     operator ()(item: T): R
 }
+using transforming_sequence<T, U, I, F> = sequence<U, map_cursor<T, U, I, F>>
+using filtering_sequence<T, I, P> = sequence<T, filter_cursor<T, I, P>>
 
 struct sequence<T, I>(private val initial: I) : iterable<T> {
     fun iterator(): I
+    fun sequence_view(): sequence<T, I>
     fun element_at(index: usize): T?
-    fun running_fold<U, F: (U, T) -> U>(initial: U, combine: F)
-    fun zip_with_next(): sequence<pair<T, T>, adjacent_cursor<T, I>>
-    fun filter<P: (T) -> bool>(predicate: P)
-    fun filter_by<P>(predicate: P): sequence<T, filter_cursor<T, I, P>>
-    fun map<U, F: (T) -> U>(transform: F)
-    fun map_by<U, F>(transform: F): sequence<U, map_cursor<T, U, I, F>>
-    fun take(count: usize): sequence<T, take_cursor<T, I>>
-    fun drop(count: usize): sequence<T, drop_cursor<T, I>>
-    fun take_while<P: (T) -> bool>(predicate: P)
-    fun drop_while<P: (T) -> bool>(predicate: P)
-    fun map_indexed<U, F: (usize, T) -> U>(transform: F)
-    fun map_not_null<R, F: (T) -> R>(transform: F)
-    fun flatten()
-    fun flat_map<R, F: (T) -> R>(transform: F)
-    fun zip<U, J>(other: sequence<U, J>): sequence<pair<T, U>, zip_cursor<T, U, I, J>>
-    fun concat<J>(other: sequence<T, J>): sequence<T, concat_cursor<T, I, J>>
-    fun distinct()
-    fun distinct_by<K, F: (T) -> K>(key: F)
-    fun chunked(size: usize)
-    fun windowed(size: usize)
-    fun windowed(size: usize, step: usize)
-    fun windowed(size: usize, step: usize, partial: bool): sequence<vector<T>,
+    nodiscard fun running_fold<U, F: (U, T) -> U>(initial: U, combine: F)
+    nodiscard fun zip_with_next(): sequence<pair<T, T>, adjacent_cursor<T, I>>
+    nodiscard fun filter<P: (T) -> bool>(predicate: P)
+    nodiscard fun filter_by<P>(predicate: P): filtering_sequence<T, I, P>
+    nodiscard fun map<U, F: (T) -> U>(transform: F)
+    nodiscard fun map_by<U, F>(transform: F): transforming_sequence<T, U, I, F>
+    nodiscard fun take(count: usize): sequence<T, take_cursor<T, I>>
+    nodiscard fun drop(count: usize): sequence<T, drop_cursor<T, I>>
+    nodiscard fun take_while<P: (T) -> bool>(predicate: P)
+    nodiscard fun drop_while<P: (T) -> bool>(predicate: P)
+    nodiscard fun map_indexed<U, F: (usize, T) -> U>(transform: F)
+    nodiscard fun map_not_null<R, F: (T) -> R>(transform: F)
+    nodiscard fun flatten()
+    nodiscard fun flat_map<R, F: (T) -> R>(transform: F)
+    nodiscard fun zip<U, J>(other: sequence<U, J>): sequence<pair<T, U>, zip_cursor<T, U,
+        I, J>>
+    nodiscard fun concat<J>(other: sequence<T, J>): sequence<T, concat_cursor<T, I, J>>
+    nodiscard fun distinct()
+    nodiscard fun distinct_by<K, F: (T) -> K>(key: F)
+    nodiscard fun chunked(size: usize)
+    nodiscard fun windowed(size: usize)
+    nodiscard fun windowed(size: usize, step: usize)
+    nodiscard fun windowed(size: usize, step: usize, partial: bool): sequence<vector<T>,
         window_cursor<T, I>>
-    fun sorted()
-    fun reversed()
-    fun sorted_by<K, F: (T) -> K>(key: F)
+    nodiscard fun sorted()
+    nodiscard fun reversed()
+    nodiscard fun sorted_by<K, F: (T) -> K>(key: F)
     fun find<P: (T) -> bool>(predicate: P): T?
     fun any<P: (T) -> bool>(predicate: P): bool
     fun none<P: (T) -> bool>(predicate: P): bool
@@ -464,7 +468,7 @@ fun range(first: int, end: int): sequence<int, int_cursor>
 concept interface sequence_source<T> {
     type Cursor: iterator<T>
     fun iterator(): Cursor
-    fun sequence_view(): sequence<T, source_cursor<T, Self, Cursor>>
+    fun sequence_view()
 }
 fun S.as_sequence<S>() where S is sequence_source
 

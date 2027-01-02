@@ -65,7 +65,7 @@ fun render(t: texture): int = t.handle
 
 \begin{draftclause}{Fixed arrays and layout}{storage.array}
 
-\pnum In \code{T[N]} the positive extent belongs to the type. An explicit initializer must contain zero or exactly \code{N} elements. Passing an existing array requires a \code{view} or \code{mut} borrow. A parameter that declares a field of this type accepts a brace initializer for that field. For example, given \code{class Row(val cells: int[2])}, \code{Row(cells: \{10, 32\})} initializes both elements in the object.
+\pnum In \code{T[N]} the positive extent belongs to the type. An explicit initializer must contain zero or exactly \code{N} elements. Passing an existing array requires a \code{view} or \code{mut} parameter. A parameter that declares a field of this type accepts a brace initializer for that field. For example, given \code{class Row(val cells: int[2])}, \code{Row(cells: \{10, 32\})} initializes both elements in the object.
 
 \pnum The array contains contiguous elements indexed from zero. A list constructs each element in its slot, from first to last. Destruction visits the completed elements in reverse order, including on early exit from initialization. Empty braces request zero initialization. Each element of \code{T?[N]} is a separate optional value. Empty braces leave all \code{N} elements absent, including when \code{T} itself has an empty value such as an empty string. The count \code{a.length} has type \code{usize}. A writable array permits assignment to individual elements. Once initialized, the array as a whole cannot be assigned. An access requires proof that the integer index lies in the half-open interval $[0,N)$.
 
@@ -163,7 +163,7 @@ struct flags {
 \pnum Check widths and bounds after template substitution. In a template a \code{bitint} or \code{ubitint} width may use a single addition, subtraction, multiplication, division or remainder operation on integer value parameters or decimal integers.
 
 \begin{lstlisting}[language=Jvav]
-struct packed_pair<N: int> {
+struct packed_pair<val N: int> {
     var raw: ubitint(N * 2) = 0
     var low: ubitint(N) at raw[0]
     var high: ubitint(N) at raw[N]
@@ -194,21 +194,21 @@ pack(1) struct packet {
 
 \pnum \code{\&x} takes the address of addressable storage. \code{T*} denotes a pointer to \code{T}. \code{*p} designates the pointed-to object and \code{p[i]} designates the object at element offset \code{i}. Either place can receive an assignment if writable. A field address retains the owner's lifetime and is bounded by the field. Returning or storing a local address cannot extend that lifetime.
 
-\pnum For a dynamic array \code{a}, \code{\&a[i]} borrows the element of the array selected at evaluation. The element remains alive at its original address for the borrow, even if the binding is reassigned. The address cannot escape the lifetime of the source binding.
+\pnum For a dynamic array \code{a}, \code{\&a[i]} designates the element selected when the expression is evaluated. The element remains alive at its original address while the address is valid, even if the binding is reassigned. The address cannot escape the lifetime of the source binding.
 
-\pnum For a class variable \code{obj} of type \code{C}, \code{\&obj} designates the storage holding the reference. It yields a borrowed \code{C*} if the variable is writable and a \code{view C*} otherwise. Reading \code{*p} obtains the reference currently stored there. Assignment through a writable pointer replaces that reference with the same ownership effects as direct assignment.
+\pnum For a class variable \code{obj} of type \code{C}, \code{\&obj} designates the storage holding the reference. It yields a non-owning \code{C*} if the variable is writable and a \code{view C*} otherwise. Reading \code{*p} obtains the reference currently stored there. Assignment through a writable pointer replaces that reference with the same ownership effects as direct assignment.
 
 \pnum For classes, owning strings and dynamic arrays, indexing and pointer arithmetic count stored references. Taking the address of a variable of any of these types does not expose the layout of the referenced object.
 
-\pnum \code{\_\_addressof(obj)} yields a borrowed address of type \code{view void*} identifying the object. During overlapping borrows, two such addresses compare equal if and only if they designate the same object. Obtaining the address grants no access to the object representation.
+\pnum \code{\_\_addressof(obj)} yields a non-owning address of type \code{view void*} identifying the object. While both addresses are valid, two such addresses compare equal if and only if they designate the same object. Obtaining the address grants no access to the object representation.
 
-\pnum The lifetime guarantee for class objects (\clause{temp.class}) requires no object header, reference count or particular storage layout. An implementation may store lifetime metadata separately, share it or omit it while preserving object identity, the validity of borrows and the specified destruction behavior.
+\pnum The lifetime guarantee for class objects (\clause{temp.class}) requires no object header, reference count or particular storage layout. An implementation may store lifetime metadata separately, share it or omit it while preserving object identity, the validity of existing references and views and the specified destruction behavior.
 
-\pnum Changes in the number of owners may require auxiliary storage, but shall not invalidate a borrowed address, change object identity or relocate the fields. The field order and offsets are unspecified.
+\pnum Changes in the number of owners may require auxiliary storage, but shall not invalidate an existing address, change object identity or relocate the fields. The field order and offsets are unspecified.
 
 \pnum For an addressable field \code{x}, \code{\&obj.x} addresses the field of the object selected at evaluation, including when the field stores a class reference. Its extent is one field. The field access rules (\clause{temp.class}) govern writes independently of whether the binding can be reassigned. A \code{val} field yields a read-only pointer.
 
-\pnum An object address or field address borrows the object for at most the lifetime of the source binding. The object shall stay alive at a stable address during the borrow, including when the binding is reassigned. Copying a raw pointer does not retain the object. An address borrowed through a local binding shall not escape its lifetime.
+\pnum An address of an object or one of its fields is valid at most for the lifetime of the source binding. The object shall stay alive at a stable address while that address is valid, including when the binding is reassigned. Copying a raw pointer does not retain the object. An address obtained through a local binding shall not escape its lifetime.
 
 \example{Given distinct locals \code{val a = Box<int>(1)} and \code{val b = a}, both \code{\&a != \&b} and \code{\&a.value == \&b.value} are true.}
 
@@ -223,9 +223,9 @@ pack(1) struct packet {
 
 \end{draftclause}
 
-\begin{draftclause}{Unsafe operations and loans}{storage.safety}
+\begin{draftclause}{Unsafe operations and overlapping access}{storage.safety}
 
-\pnum A read requires live, aligned, readable storage for the entire access. A write also requires write permission. Concurrent argument borrows may overlap only when both allow shared access. An address derived from a borrowed object cannot escape the loan. The element permissions in a span are independent of the borrow on its descriptor (\clause{lib.span}).
+\pnum A read requires live, aligned, readable storage for the entire access. A write also requires write permission. Two arguments may designate overlapping storage at the same time only if both permit shared access. An address derived from an argument must not outlive the access granted by that argument. The element permissions in a span are independent of the permissions on its descriptor (\clause{lib.span}). For a protected direct access (\clause{lib.memory.mapping}), a missing mapping or denied page permission may be reported at the access. If the access succeeds, all storage, lifetime and representation requirements still apply.
 
 \pnum A safety obligation is checked where the operation depends on it. A proved obligation requires no explicit \code{unsafe}. For an unproved obligation without a corresponding run-time check, the programmer shall assume responsibility in an explicit \code{unsafe} context. A proved violation is ill-formed even in that context. Array checks and access restrictions remain in effect.
 
@@ -259,6 +259,16 @@ fun put(bytes: mut uint8[4], index: usize, value: uint8): bool {
 
 \pnum \code{\_\_assume(condition)} establishes a side-effect-free fact for subsequent reasoning without a run-time test. The condition must already follow from the current facts or occur in \code{unsafe}, where the programmer guarantees its truth. An assumption cannot allocate storage or prolong a lifetime.
 
+\pnum In an unqualified call \code{trustme(condition)}, the contextual keyword \code{trustme} is an alias for \code{\_\_assume}.
+
+\pnum At the start of a statement, unqualified \code{sayswho} and \code{proveit} followed by an opening parenthesis are contextual keywords. The implementation type-checks their operands without evaluating them at run time or introducing assumptions for subsequent code. The identifiers remain available as names elsewhere.
+
+\pnum \code{sayswho(condition)} requests an informational diagnostic explaining the Boolean conclusion, including applicable contracts and path conditions, or describing a counterexample or analysis limitation. The query \code{sayswho(noexcept(f(x)))} asks for the escaping exception set at the call and its origin. A false or unproved condition does not make the program ill-formed.
+
+\pnum \code{proveit(condition)} requires the implementation to prove the Boolean condition at that point. The condition need not be a constant expression. Success produces no diagnostic. A false or unproved condition makes the program ill-formed and the diagnostic shall explain the result. In \code{proveit(condition, message)} the supplied message precedes that explanation in the same diagnostic. The message shall be a nonempty UTF-8 string literal without a null character.
+
+\pnum Both statements accept \code{monotonic(f(x))} as an ordering query. The call selects an overload without restricting the proof to the supplied arguments. For each integer parameter under examination, hold the other arguments fixed and compare ordered pairs admitted by the input contracts. The results shall be nondecreasing or nonincreasing.
+
 \pnum Within an assumption, \code{\_\_readable(p,n)} and \code{\_\_writable(p,n)} promise access to \code{n} elements starting at the named pointer. A null pointer can cover only an empty range. \code{\_\_aligned(p,b)} specifies a constant power-of-two byte alignment. Conjunction combines facts. The compatibility form \code{\_\_assume\_bounds(p,n)} returns the same pointer with the promised extent.
 
 \begin{lstlisting}[language=Jvav]
@@ -280,11 +290,11 @@ unsafe {
 \end{lstlisting}
 \end{draftclause}
 
-\begin{draftclause}{Borrowed text}{text.borrow}
+\begin{draftclause}{Text views and their lifetimes}{text.borrow}
 
-\pnum A same-encoding view conversion or \code{code\_units()} shares the entire storage. A slice and its copies borrow the same source. Constructing an owner from a view copies the text. Default construction gives empty text. Literals have static storage. A temporary may back a call argument until the full expression ends. Moving or replacing the owner invalidates existing views, including when the replacement is made through an alias.
+\pnum A same-encoding view conversion or \code{code\_units()} shares the entire storage. A slice and its copies refer to the same storage. Constructing an owner from a view copies the text. Default construction gives empty text. Literals have static storage. A temporary may back a call argument until the full expression ends. Moving or replacing the owner invalidates existing views, including when the replacement is made through an alias.
 
-\pnum A slice of a view parameter returned or written through \code{mut ref} inherits the argument's lifetime. Every source that can reach the destination must live long enough for that use. A definite replacement ends the previous borrow. Dynamic storage owned by a local or by-value parameter and local arrays cannot back a view that escapes their lifetime. An immutable fixed array supplies all matching units, including a final zero. Construction from a pointer and unit count requires \code{unsafe}, a live unchanged readable range and use confined to the block. Both array and pointer construction validate the encoding and stop on invalid input.
+\pnum A slice of a view parameter returned or written through \code{mut ref} inherits the argument's lifetime. Every source that can reach the destination must live long enough for that use. Once the view is definitely replaced, it no longer depends on the previous source. Dynamic storage owned by a local or by-value parameter and local arrays cannot back a view that escapes their lifetime. An immutable fixed array supplies all matching units, including a final zero. Construction from a pointer and unit count requires \code{unsafe}, a live unchanged readable range and use confined to the block. Both array and pointer construction validate the encoding and stop on invalid input.
 
 \end{draftclause}
 
@@ -292,8 +302,8 @@ unsafe {
 
 \pnum \code{size()} and \code{byte\_size()} return \code{usize} counts of code units and bytes. Both and \code{empty()} take constant time. \code{s[i]} reads one unit at a proven in-range \code{usize} index, even inside a multibyte scalar. \code{is\_boundary(i)} accepts scalar boundaries including the end and rejects out-of-range positions.
 
-\pnum \code{slice(first,end)} borrows the half-open interval between ordered scalar boundaries. An invalid constant slice is ill-formed and an invalid dynamic slice traps. Equality compares exact units, including zero. Concatenation produces an owner. Operands must use the same encoding. No normalization or implicit transcoding occurs.
+\pnum \code{slice(first,end)} returns a view of the half-open interval between ordered scalar boundaries. An invalid constant slice is ill-formed and an invalid dynamic slice traps. Equality compares exact units, including zero. Concatenation produces an owner. Operands must use the same encoding. No normalization or implicit transcoding occurs.
 
-\pnum With \code{std.memory} available, \code{s.as\_bytes()} borrows the encoded storage of \code{s} as a \code{span<view byte>} of length \code{s.byte\_size()}. Multibyte code units use native byte order. The operation neither transcodes the text nor appends a terminator. The storage shall remain valid and unchanged throughout the borrow.
+\pnum With \code{std.memory} available, \code{s.as\_bytes()} exposes the encoded storage of \code{s} as a \code{span<view byte>} of length \code{s.byte\_size()}. Multibyte code units use native byte order. The operation neither transcodes the text nor appends a terminator. The storage shall remain valid and unchanged while the span is in use.
 
 \end{draftclause}

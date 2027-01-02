@@ -84,7 +84,7 @@ constexpr fun double.is_subnormal(): bool
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
-// jvav:target hosted
+#if target.hosted || target.wasm
 namespace std.math
 import std.type_traits
 
@@ -154,6 +154,7 @@ inline fun T.atanh<T>(): double where is_same<T, double>()
 inline fun T.copysign<T>(sign: double): double where is_same<T, double>()
 inline fun T.nextafter<T>(toward: double): double where is_same<T, double>()
 inline fun T.fma<T>(right: double, addend: double): double where is_same<T, double>()
+#endif
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
@@ -199,7 +200,7 @@ constexpr fun is_power_of_two<T: unsigned_word<T>>(value: T): bool
 constexpr fun rotate_left<T: unsigned_word<T>>(value: T, distance: int): T
 constexpr fun rotate_right<T: unsigned_word<T>>(value: T, distance: int): T
 constexpr fun reverse_bits<T: unsigned_word<T>>(value: T): T
-constexpr fun byteswap<N: int>(value: ubitint(N)): ubitint(N) where N % 8 == 0
+constexpr fun byteswap<val N: int>(value: ubitint(N)): ubitint(N) where N % 8 == 0
 constexpr fun T.popcount<T>(): int where unsigned_word<T>
 constexpr fun T.count_leading_zeros<T>(): int where unsigned_word<T>
 constexpr fun T.count_trailing_zeros<T>(): int where unsigned_word<T>
@@ -213,15 +214,47 @@ constexpr fun T.byteswap<T>(): T where unsigned_word<T>
 \phantomsection\label{libns:std.math.random}
 \begin{lstlisting}[style=synopsis]
 namespace std.math.random
+import std.math
+import std.type_traits
+import std.math.bit
+import std.memory
 import std.runtime
 
 constexpr fun xorshift32(state: uint32): uint32
 constexpr fun uint32.xorshift32(): uint32
 
-struct random_engine(private var state: uint64) {
+concept interface random_source {
     mut fun next_uint64(): uint64
+    mut fun next_uint32(): uint32
+    mut fun next_bool(): bool
     mut fun below(bound: uint64): uint64
+    mut fun next_int(): int
+    mut fun next_int(end: int): int
     mut fun next_int(first: int, end: int): int
+    mut fun next_int64(): int64
+    mut fun next_int64(end: int64): int64
+    mut fun next_int64(first: int64, end: int64): int64
+    mut fun next_float(): float
     mut fun next_double(): double
+    mut fun next_double(first: double, end: double): double
+    mut fun fill(destination: span<byte>)
+    mut fun fill(destination: byte[])
 }
+
+struct random_engine(private var state: uint64) : random_source {
+    mut fun next_uint64(): uint64
+}
+
+struct pcg32 : random_source {
+    pcg32(seed: uint64, stream: uint64 = 54)
+    mut fun next_uint32(): uint32
+    mut fun next_uint64(): uint64
+}
+
+struct xoshiro256ss : random_source {
+    xoshiro256ss(seed: uint64)
+    mut fun next_uint64(): uint64
+}
+fun uniform<E: random_source, B...>(engine: mut E, bounds: B...)
+fun bernoulli<E: random_source>(engine: mut E, probability: double = 0.5): bool
 \end{lstlisting}

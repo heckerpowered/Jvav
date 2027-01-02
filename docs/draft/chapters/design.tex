@@ -87,7 +87,7 @@ pure fun sum_squares(limit: int): int {
 
 \pnum \code{noalloc} excludes operations that may allocate dynamic storage, including run-time string concatenation and dynamic array creation. Fixed stack storage and autonomous host memory management are outside this guarantee. Optimization cannot make an invalid program valid.
 
-\pnum \code{isolated} permits local mutation and writes through explicit mutable borrows. Run-time globals, raw pointer indirection, synchronization, device operations and foreign calls are prohibited. Compile-time constants are permitted.
+\pnum \code{isolated} permits local mutation and writes through explicitly writable references. Run-time globals, raw pointer indirection, synchronization, device operations and foreign calls are prohibited. Compile-time constants are permitted.
 
 \pnum Both properties are checked independently over reachable calls, including recursion and unannotated helpers. Unverified external calls and target instructions satisfy neither guarantee. Argument evaluation belongs to the caller.
 
@@ -318,38 +318,12 @@ Deferred transition & Establish a deferred computation. & Request the result and
 \note{\textbf{Terminology.} The terms \emph{merge} and \emph{then} describe composition without specifying library calls. A \emph{commit} means application. See \clause{thread.parallel} for visibility and \issue{O15} for partial failure, rollback and reentry.}
 \end{draftclause}
 
-\topic{Deferred evaluation}
-\lead{Creating a deferred computation and requesting its result are distinct events. Their timing determines when a program can observe a side effect.}
-
-\begin{draftclause}{Creation and demand}{defer.general}
-
-\pnum \emph{Creation} establishes a deferred computation. A \emph{demand} requests its result. The boundary between work performed at creation and work performed on demand remains open under \issue{O17}, as does the operation that triggers demand.
-
-\pnum A side effect occurs at the event that performs the operation. The side effects of a demand are part of the computation that makes the demand.
-
-\begin{lstlisting}[language=Jvav]
-val result: defer int = defer combine(first(), second())
-\end{lstlisting}
-
-\example{Suppose \code{first()} reads from a stream. The two proposed rules below differ in when the program consumes input.}
-
-\begin{drafttable}{P{.24\linewidth}YY}
-\textbf{Proposed rule} & \textbf{At creation} & \textbf{On demand} \\\midrule
-Capture arguments & Evaluate and retain the argument values. & Invoke \code{combine} with the retained values. \\
-Defer the expression & Retain the required environment. & Evaluate the arguments and invoke \code{combine}. \\
-\end{drafttable}
-\end{draftclause}
-
-\begin{draftclause}{Repeated demand}{defer.demand}
-
-\pnum Under the earlier proposal, the first demand initiates evaluation and subsequent demands reuse a successful result. The choice of this policy remains open under \issue{O16}.
-
-\pnum A policy for repeated demand must address recursive demand, failure, cancellation and concurrent access. After a failure, a retry can have a different set of pending operations from the first attempt.
-\end{draftclause}
+\topic{Deferred transitions}
+\lead{Creation and demand follow \clause{defer.general}. A deferred transition also needs a rule for when to read the root state.}
 
 \begin{draftclause}{Deferred transitions}{defer.transition}
 
-\pnum A deferred transition can retain a borrow only within the lifetime of that borrow. The events that select the root, determine its input state and validate the result remain open under \issue{O18}.
+\pnum A deferred transition may retain a reference or view only while it remains valid. The events that select the root, determine its input state and validate the result remain open under \issue{O18}.
 
 \example{For \code{defer transition point}, reading the position at creation and reading it on demand can produce different results if the point moves between the two events.}
 \end{draftclause}

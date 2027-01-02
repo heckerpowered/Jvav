@@ -14,15 +14,15 @@
 \question{O05}{Modules and initialization}{How do imports expose public names across modules? What determines the entry point? What happens when a variable is read before its initializer executes?}
 \question{O06}{Declarations}{Which additional value categories are needed? Which converted arguments can retain writable access under \clause{access.param.mut}?}
 \question{O07}{Evaluation order}{What evaluation order applies to operands beyond the rules in \clause{expr.args} and \clause{expr.assign}? How are computation and application of a transition sequenced?}
-\question{O08}{Side effects}{How does \code{transition fun} constrain a call? How do allocation, mutable borrows, indirect calls and demand for deferred results affect a function’s purity?}
+\question{O08}{Side effects}{How does \code{transition fun} constrain a call? How do allocation, writable references, indirect calls and demand for deferred results affect a function’s purity?}
 \end{draftclause}
 
 \topic{State and lifetime issues}
-\lead{The validity of an operation can depend on the identity of its target, the lifetime of a borrow or a change that occurred after a result was computed.}
+\lead{The validity of an operation can depend on the identity of its target, the validity of a reference or a change that occurred after a result was computed.}
 
 \begin{draftclause}{Access and identity}{open.access}
 
-\question{O09}{Borrowing}{Which overlapping aliases may coexist during reborrowing? What further rules are needed for borrowing through deferred computations beyond \clause{access.source}?}
+\question{O09}{Aliasing and lifetime}{Which overlapping aliases may coexist when one reference is derived from another? What further rules govern access through deferred computations beyond \clause{access.source}?}
 \question{O10}{Modifiers}{Which additional modifier combinations are useful in generic declarations and callable types? How should equivalent combinations be normalized?}
 \question{O11}{Transition roots}{How does a call bind an object as the root of a transition? What distinguishes the input from the result in the type system? How is the root selected in nested calls or when several objects are eligible?}
 \question{O12}{Validity and replay}{Which writes invalidate a saved transition? Does it matter whether the component was read, was only written or belongs to neither set? What happens on reuse of storage or application of a stale result?}
@@ -33,7 +33,7 @@
 \question{O13}{Composition}{How do the rules for merging results from a shared input differ from those for a sequence of transitions? Which replacements conflict? What operations may a conflict resolver perform?}
 \question{O14}{Extent of a root}{Which nested fields, referenced objects and collection elements belong to a root? When do two paths with aliases or dynamic indices designate the same component?}
 \question{O15}{Application failure}{When can validation fail? Which partial updates are visible and what recovery is possible? Can a setter or callback reenter application? Does applying an empty transition advance version metadata?}
-\question{O16}{Deferred results}{Does repeated demand reuse a result, retain a failure or retry the computation? How do recursive demand, copying and cancellation affect the result? When is it visible to other threads?}
+\question{O16}{Deferred results}{How do threads synchronize initial evaluation and publication of the outcome? How does cancellation affect cleanup of captures and a partially constructed result?}
 \end{draftclause}
 
 \topic{Interfaces and execution}
@@ -41,8 +41,8 @@
 
 \begin{draftclause}{Dependencies and concurrency}{open.dependencies}
 
-\question{O17}{Capture and demand}{Which calls in \code{defer combine(first(), second())} occur at creation? What triggers demand, how do nested deferred computations interact and which borrows can the result retain?}
-\question{O18}{Deferred transitions}{When are the root, its state and its lineage determined? How do demand, reuse of a cached result, replay and intervening writes affect those choices?}
+\question{O17}{Capture and demand}{When can a captured reference remain valid until demand? How can a program establish that the demand occurs within its lifetime?}
+\question{O18}{Deferred transitions}{When are the root, its state and its lineage determined? How do writes between creation and demand affect those choices?}
 \question{O19}{Context resolution}{Which providers are in scope and how do overrides affect priority? How are missing or ambiguous providers and indirect calls handled? Can a context parameter convey write access, and how is that permission declared?}
 \question{O20}{Concurrency}{Which inferences must every implementation support for \clause{thread.proof}? How should causality and the order of sequentially consistent operations and fences be constrained when weaker orders are present (\clause{thread.atomic}, \clause{thread.sc})? Which progress and handoff guarantees should specific synchronization operations provide (\clause{thread.progress})?}
 \end{draftclause}
@@ -100,7 +100,7 @@
 
 \pnum Section \ref{topic:25} proposes architecture contracts, instruction encodings, direct instruction calls (\clause{arch.call}) and rules for calls between functions (\clause{arch.abi}, \clause{arch.linkage}).
 
-\pnum Sections \ref{topic:18}–\ref{topic:24} describe concurrency, transitions, deferred evaluation, context parameters and value representation. Sections \ref{topic:28}–\ref{topic:30} retain the issue identifiers from J0001.
+\pnum Sections \ref{topic:18}–\ref{topic:24} describe concurrency, transitions, deferred transitions, context parameters and value representation. Sections \ref{topic:28}–\ref{topic:30} retain the issue identifiers from J0001.
 
 \pnum The concurrent memory model defines data races and synchronization (\clause{thread.race}, \clause{thread.sync}). Cross-thread access checks distinguish a proved condition, an unknown condition and a proved violation (\clause{thread.proof}).
 

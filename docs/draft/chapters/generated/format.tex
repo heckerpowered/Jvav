@@ -5,20 +5,60 @@
 namespace std.format
 
 constexpr fun format_int(value: int64, base: int): string
-constexpr fun binary(value: int64): string
-constexpr fun octal(value: int64): string
-constexpr fun decimal(value: int64): string
-constexpr fun hexadecimal(value: int64): string
+inline constexpr fun binary(value: int64): string
+inline constexpr fun octal(value: int64): string
+inline constexpr fun decimal(value: int64): string
+inline constexpr fun hexadecimal(value: int64): string
 constexpr fun int.format_int(base: int): string
 constexpr fun int64.format_int(base: int): string
-constexpr fun int.binary(): string
-constexpr fun int64.binary(): string
-constexpr fun int.octal(): string
-constexpr fun int64.octal(): string
-constexpr fun int.decimal(): string
-constexpr fun int64.decimal(): string
-constexpr fun int.hexadecimal(): string
-constexpr fun int64.hexadecimal(): string
+inline constexpr fun int.binary(): string
+inline constexpr fun int64.binary(): string
+inline constexpr fun int.octal(): string
+inline constexpr fun int64.octal(): string
+inline constexpr fun int.decimal(): string
+inline constexpr fun int64.decimal(): string
+inline constexpr fun int.hexadecimal(): string
+inline constexpr fun int64.hexadecimal(): string
+\end{lstlisting}
+\Needspace{6\baselineskip}
+\begin{lstlisting}[style=synopsis]
+namespace std.format
+
+enum data_unit {
+    automatic, automatic_binary, base,
+    kilo, mega, giga, tera, peta, exa,
+    kibi, mebi, gibi, tebi, pebi, exbi
+}
+
+enum data_rounding { nearest, down, up }
+using data_precision = int[0..18]
+concept data_count<T> = typeof(T).kind == "integer" && typeof(T).bit_width <= 64
+fun bit_rate<T: data_count<T>>(value: T, precision: data_precision = 2,
+    unit: data_unit = data_unit.automatic, trim: bool = true, separator: string = " ",
+    decimal_point: string = ".", rounding: data_rounding = data_rounding.nearest): string
+fun T.bit_rate<T>(precision: data_precision = 2, unit: data_unit = data_unit.automatic,
+    trim: bool = true, separator: string = " ", decimal_point: string = ".",
+    rounding: data_rounding = data_rounding.nearest): string where data_count<T>
+fun byte_rate<T: data_count<T>>(value: T, precision: data_precision = 2,
+    unit: data_unit = data_unit.automatic, trim: bool = true, separator: string = " ",
+    decimal_point: string = ".", rounding: data_rounding = data_rounding.nearest): string
+fun T.byte_rate<T>(precision: data_precision = 2, unit: data_unit = data_unit.automatic,
+    trim: bool = true, separator: string = " ", decimal_point: string = ".",
+    rounding: data_rounding = data_rounding.nearest): string where data_count<T>
+fun byte_size<T: data_count<T>>(value: T, precision: data_precision = 3,
+    unit: data_unit = data_unit.automatic, trim: bool = true, separator: string = " ",
+    decimal_point: string = ".", rounding: data_rounding = data_rounding.nearest): string
+fun T.byte_size<T>(precision: data_precision = 3, unit: data_unit = data_unit.automatic,
+    trim: bool = true, separator: string = " ", decimal_point: string = ".",
+    rounding: data_rounding = data_rounding.nearest): string where data_count<T>
+fun binary_size<T: data_count<T>>(value: T, precision: data_precision = 2,
+    unit: data_unit = data_unit.automatic_binary, trim: bool = true,
+    separator: string = " ", decimal_point: string = ".",
+    rounding: data_rounding = data_rounding.nearest): string
+fun T.binary_size<T>(precision: data_precision = 2,
+    unit: data_unit = data_unit.automatic_binary, trim: bool = true,
+    separator: string = " ", decimal_point: string = ".",
+    rounding: data_rounding = data_rounding.nearest): string where data_count<T>
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.format.integer}

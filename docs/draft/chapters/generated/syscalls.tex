@@ -2,15 +2,16 @@
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.system.posix}
 \begin{lstlisting}[style=synopsis]
-// jvav:target posix
+#if target.posix
 namespace std.system.posix
 
 using syscall_number = uint64
 using file_descriptor = int
+#endif
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
-// jvav:target linux_arm64
+#if target.linux && target.aarch64
 namespace std.system.posix
 
 constexpr val read_number: syscall_number = 63
@@ -43,10 +44,14 @@ constexpr val stat_size_offset: usize = 48
 constexpr val stat_mtime_offset: usize = 88
 constexpr val fchmod_number: syscall_number = 52
 constexpr val utimensat_number: syscall_number = 88
+constexpr val stat_uid_offset: usize = 24
+constexpr val set_attr_number: usize = 274
+constexpr val get_attr_number: usize = 275
+#endif
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
-// jvav:target linux_x86_64
+#if target.linux && target.x86_64
 namespace std.system.posix
 
 constexpr val read_number: syscall_number = 0
@@ -79,10 +84,14 @@ constexpr val stat_size_offset: usize = 48
 constexpr val stat_mtime_offset: usize = 88
 constexpr val fchmod_number: syscall_number = 91
 constexpr val utimensat_number: syscall_number = 280
+constexpr val stat_uid_offset: usize = 28
+constexpr val set_attr_number: usize = 314
+constexpr val get_attr_number: usize = 315
+#endif
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
-// jvav:target darwin_arm64
+#if target.darwin && target.aarch64
 namespace std.system.posix
 
 constexpr val sysctl_number: syscall_number = 202
@@ -117,10 +126,13 @@ constexpr val stat_size_offset: usize = 96
 constexpr val stat_mtime_offset: usize = 48
 constexpr val fchmod_number: syscall_number = 124
 constexpr val futimes_number: syscall_number = 139
+constexpr val stat_uid_offset: usize = 16
+constexpr val midi_alignment: usize = 4
+#endif
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
-// jvav:target darwin_x86_64
+#if target.darwin && target.x86_64
 namespace std.system.posix
 
 constexpr val sysctl_number: syscall_number = 0x020000ca
@@ -155,4 +167,7 @@ constexpr val stat_size_offset: usize = 96
 constexpr val stat_mtime_offset: usize = 48
 constexpr val fchmod_number: syscall_number = 0x0200007c
 constexpr val futimes_number: syscall_number = 0x0200008b
+constexpr val stat_uid_offset: usize = 16
+constexpr val midi_alignment: usize = 1
+#endif
 \end{lstlisting}

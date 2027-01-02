@@ -41,7 +41,7 @@
 
 \pnum 在 \code{std.concurrency.atomic} 中，\code{atomic\_value<T>} 和 \code{is\_always\_lock\_free<T>()} 对满足下列条件的类型为真。大小为 1、2、4 或 8 字节，满足 \code{is\_trivially\_move\_constructible} 和 \code{has\_unique\_object\_representations}（\clause{lib.type.traits}），且不是固定数组或函数类型。值保留其声明类型。类型还须满足 \code{byte\_value<T>}（\clause{lib.bytes}）。
 
-\pnum \code{atomic<T>} 存储一个按自身大小对齐的字，禁止复制和移动。须在共享前初始化。\code{atomic\_ref<T>} 借用生存期内的可写对象，其副本指向同一个字。不安全函数 \code{from\_pointer} 在地址为空或地址值不是 \code{sizeof(T)} 的整数倍时终止执行。借用期间只能通过原子操作访问该对象。两种形式均不保护指针所指的对象。
+\pnum \code{atomic<T>} 存储一个按自身大小对齐的字，禁止复制和移动。须在共享前初始化。\code{atomic\_ref<T>} 指向生存期内的可写对象，其副本指向同一个字。不安全函数 \code{from\_pointer} 在地址为空或地址值不是 \code{sizeof(T)} 的整数倍时终止执行。存在有效原子引用时只能通过原子操作访问该对象。两种形式均不保护指针所指的对象。
 
 \pnum 每次操作均以无锁方式原子访问整个字。\code{load} 读取，\code{store} 写入。\code{exchange} 替换该字并返回原值。强比较交换 \code{compare\_exchange} 返回观察到的值，当且仅当该值与期望值的每一位均相同时执行替换。比较不调用用户定义的相等运算符。五种读取并运算的操作只适用于整数类型，均返回原值。
 

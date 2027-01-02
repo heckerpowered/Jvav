@@ -18,6 +18,8 @@ global     = { group } [ visibility ] ( function | enum | record
                                       | annotationDecl | interfaceDecl )
            | { group } [ "private" ] binding
            | [ visibility ] ( named | conceptDecl )
+           | extensionDecl
+           | "error_set" name "=" path { "|" path }
            | external
 group      = "[" annotation { "," annotation } "]"
 annotation = path [ "(" [ arguments ] ")" ]
@@ -46,11 +48,12 @@ decl       = { group } { inlining | "noexcept" | "nodiscard" | "unsafe" } header
              { precondition | resultSource }
 header     = "fun" [ receiver "." ] name [ patterns ]
              "(" [ parameters [ "," "..." ] ] ")" [ resultType ]
-resultType = ":" [ reference ] type
+resultType = ":" [ reference | "defer" ] type
 reference  = [ "mut" ] "ref"
 receiver   = path [ templateArgs ] { "[]" }
 patterns   = "<" pattern { "," pattern } ">"
-pattern    = ( name typeClause | type ) [ "..." ] | literal
+pattern    = "val" name typeClause [ "..." ]
+           | ( name typeClause | type ) [ "..." ] | literal
            | name "<" classParam { "," classParam } ">"
 classParam = "class" [ name ]
 literal    = [ "-" ] ( integer | floating ) | character | string
@@ -72,15 +75,19 @@ parameters = parameter { "," parameter } [ "," ]
 parameter  = { group } param
 param      = [ "constexpr" ] name [ typeClause [ "..." | "=" expression ] ]
            | name ":" ( "view" | "mut" ) type [ "..." ]
+           | [ "move" ] "defer" name typeClause
+           | "move" name typeClause
            | name ":" "value" type [ "..." | "=" expression ]
            | "view" name typeClause
            | name ":" "view" "(" pointerType ")"
            | reference name typeClause | "inline" name ":" functionType
 typeClause = ":" type
 bitType    = ( "bitint" | "ubitint" ) "(" width ")"
+           | "bitfloat" "(" width [ "," width ] ")"
 width      = ( digits | name ) [ ( "+" | "-" | "*" | "/" | "%" )
                                  ( digits | name ) ]
-binding    = kind name [ typeClause ] "=" ( expression | "{" "}" )
+binding    = kind name [ typeClause | ":" "defer" type ] "=" ( expression | "{" "}" )
+           | "defer" "val" name [ typeClause ] "=" expression
 alias      = reference name [ typeClause ] "=" expression
 kind       = [ "constexpr" ] "val" | "var"
 \end{lstlisting}
@@ -89,7 +96,7 @@ kind       = [ "constexpr" ] "val" | "var"
 
 \pnum 可见性遵循 \clause{basic.scope}。外部声明遵循 \clause{platform.ffi}。只有链接时解析的外部函数才可在固定形参后使用 \code{, ...}（\clause{platform.abi}）。
 
-\pnum 模式见 \clause{temp.decl}。仅函数模板可以使用含 \code{classParam} 的形式。外部声明不得带 \code{patterns}。位宽位置的名字必须指称整数模板值形参。模板实参与比较表达式的区分见 \clause{temp.deduct}，编译期分支见 \clause{temp.if}。
+\pnum 模式见 \clause{temp.decl}。声明值形参时必须写 \code{val}。省略 \code{val} 时，名字后的 \code{typeClause} 表示类型约束。仅函数模板可以使用含 \code{classParam} 的形式。外部声明不得带 \code{patterns}。位宽位置的名字必须指称整数模板值形参。模板实参与比较表达式的区分见 \clause{temp.deduct}，编译期分支见 \clause{temp.if}。
 \end{draftclause}
 
 \begin{draftclause}{运算符函数头}{grammar.operator}
@@ -122,7 +129,10 @@ body       = statement | ";"
 statement  = binding | alias | action
 action     = [ "constexpr" | "unsafe" ] block | [ "discard" ] expression
            | selection | iteration | instructionStatement | transfer
+           | "sayswho" "(" proofQuery ")"
+           | "proveit" "(" proofQuery [ "," string ] ")"
            | "try" block handler { handler } | "yield" [ expression ]
+proofQuery = expression | "monotonic" "(" expression ")"
 transfer   = "break" [ expression ] | "continue" | "throw" expression
            | "return" [ [ "ref" ] expression ]
 instructionStatement = name "(" [ targetOperands ] ")"
@@ -222,6 +232,9 @@ reflected  = "typeof" "(" ( type | expression ) ")" { "." name }
 scalar     = name | bitType
 bound      = [ "-" ] digits | typeLimit
 typeLimit  = name "." ( "min_value" | "max_value" )
+extensionDecl = "extension" path [ "<" type { "," type } ">" ]
+                [ ":" interfaceId { "," interfaceId } ] [ constraint ]
+                "{" { { group } [ "override" ] [ visibility ] function | ";" } "}"
 interfaceDecl = [ "concept" ] "interface" name [ interfaceParams ]
                 [ ":" interfaceId { "," interfaceId } ]
                 "{" { associated | method | ";" } "}"
@@ -246,7 +259,7 @@ precondition = "requires" ( "true" | pre { "&&" pre } [ "else" "throw" path ] )
            | "unsafe" "requires" safety { "&&" safety }
 pre        = guarded | exclusive
 post       = relation | [ "!" ] exclusive
-exclusive  = "__exclusive" "(" name ")"
+exclusive  = ( "__exclusive" | "dibs" ) "(" name ")"
 safety     = pre | predicate "(" name "," ( name | digits ) ")"
            | "disjoint" "(" name "," name "," ( name | digits ) ")"
 predicate  = "__readable" | "__writable" | "__aligned"
@@ -294,7 +307,8 @@ shift       = sum { ( "<<" | ">>" ) sum }
 sum         = product { ( "+" | "-" ) product }
 product     = conversion { ( "*" | "/" | "%" ) conversion }
 conversion  = unary { "as" [ "?" ] type }
-unary       = ( unaryOp | "&" | "move" | "unsafe" | "await" ) unary | postfix
+unary       = "defer" expression
+            | ( unaryOp | "&" | "move" | "unsafe" | "await" ) unary | postfix
             | "try" [ "?" | "!" ] unary
             | "try" ( unary | valueBlock ) valueHandler { valueHandler }
 valueBlock  = "{" { statement | localBind | ";" } [ expression ] [ ";" ] "}"
@@ -309,7 +323,7 @@ trailingBlock = closure | block
 primary     = valueMatch | "if" ( expression | condition ) branch "else" branch
             | "do" valueBlock | iteration | transfer
             | "requires" requirements | path templateArgs
-            | literal | query "(" ( type | expression ) ")"
+            | "." name | literal | query "(" ( type | expression ) ")"
             | "offsetof" "(" type "," path ")"
             | "(" [ expression op ] "..." op name ")"
             | "(" name op "..." [ op expression ] ")"

@@ -2,14 +2,16 @@
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.io.device}
 \begin{lstlisting}[style=synopsis]
-// jvav:target hosted
+#if target.hosted
 namespace std.io.device
 import std.system
 import std.memory
+
+#endif
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \begin{lstlisting}[style=synopsis]
-// jvav:target freestanding
+#if target.freestanding || target.wasm
 namespace std.io.device
 import std.system
 import std.memory
@@ -39,54 +41,5 @@ unsafe fun stream_read(channel: stream, data: byte*, count: usize): isize
 unsafe fun stream_write(channel: stream, data: view byte*, count: usize): usize
 [primitive]
 unsafe fun stream_writev(channel: stream, batch: span<view io_vector>): usize
-\end{lstlisting}
-\Needspace{6\baselineskip}
-\begin{lstlisting}[style=synopsis]
-// jvav:target desktop_posix
-namespace std.io.device
-import std.memory
-import std.system
-import std.system.posix
-
-[primitive]
-fun stream_line_buffered(channel: stream): bool
-[primitive]
-fun stream_readable(channel: stream): bool
-[primitive]
-fun stream_writable(channel: stream): bool
-[primitive]
-unsafe fun stream_read(channel: stream, data: byte*, count: usize): isize
-[primitive]
-unsafe fun stream_write(channel: stream, data: view byte*, count: usize): usize
-[primitive]
-unsafe fun stream_writev(channel: stream, batch: span<view io_vector>): usize
-\end{lstlisting}
-\Needspace{6\baselineskip}
-\begin{lstlisting}[style=synopsis]
-// jvav:target windows
-namespace std.io.device
-import std.memory
-import std.system
-
-extern "system" {
-    fun GetStdHandle(which: uint32): uintptr
-    fun GetConsoleMode(handle: uintptr, mode: uint32*): int
-    fun ReadFile(handle: uintptr, data: uint8*, count: uint32, received: uint32*,
-        overlapped: void*): int
-    fun WriteFile(handle: uintptr, data: view uint8*, count: uint32, sent: uint32*,
-        overlapped: void*): int
-    fun GetLastError(): uint32
-}
-[primitive]
-fun stream_line_buffered(channel: stream): bool
-[primitive]
-fun stream_readable(channel: stream): bool
-[primitive]
-fun stream_writable(channel: stream): bool
-[primitive]
-unsafe fun stream_read(channel: stream, data: byte*, count: usize): isize
-[primitive]
-unsafe fun stream_write(channel: stream, data: view byte*, count: usize): usize
-[primitive]
-unsafe fun stream_writev(channel: stream, batch: span<view io_vector>): usize
+#endif
 \end{lstlisting}

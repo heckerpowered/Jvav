@@ -87,7 +87,7 @@ pure fun sum_squares(limit: int): int {
 
 \pnum \code{noalloc} 禁止可能动态分配存储的语言操作，包括运行时字符串拼接和动态数组创建。固定栈存储及宿主自行进行的内存管理不计入。优化消除分配不能使不合规的源程序合法。
 
-\pnum \code{isolated} 允许局部修改和通过显式可写借用修改数据。禁止依赖运行时全局状态、裸指针间接访问、同步、设备操作和外部调用。可读取编译期常量。
+\pnum \code{isolated} 允许局部修改和通过显式可写引用修改数据。禁止依赖运行时全局状态、裸指针间接访问、同步、设备操作和外部调用。可读取编译期常量。
 
 \pnum 两种性质分别检查，均沿可达调用传递，包括递归和未标注的辅助函数。无法验证的外部调用和目标指令不能满足任一保证。实参求值属于调用方。
 
@@ -318,38 +318,12 @@ pure fun swap(value: transition pair): transition pair {
 \note{\textbf{术语。}\emph{merge} 和 \emph{then} 分别指合并和顺序组合，不指定具体的库调用。\emph{commit} 指应用转移。可见性见 \clause{thread.parallel}。部分失败、回滚和重入见 \issue{O15}。}
 \end{draftclause}
 
-\topic{延迟求值}
-\lead{创建延迟计算与请求其结果是两个不同的事件。二者发生的时机决定程序何时能观察到副作用。}
-
-\begin{draftclause}{创建与请求}{defer.general}
-
-\pnum \emph{创建}建立一项延迟计算。\emph{请求}要求取得其结果。哪些工作在创建时完成，哪些留待请求时执行，以及何种操作触发请求，尚未确定，见 \issue{O17}。
-
-\pnum 副作用发生在执行相应操作的事件中。请求结果所产生的副作用计入发出请求的计算。
-
-\begin{lstlisting}[language=Jvav]
-val result: defer int = defer combine(first(), second())
-\end{lstlisting}
-
-\example{假设 \code{first()} 从流中读取数据。按下列两种拟议规则，程序消耗输入的时机不同。}
-
-\begin{drafttable}{P{.24\linewidth}YY}
-\textbf{拟议规则} & \textbf{创建时} & \textbf{请求时} \\\midrule
-捕获实参 & 对实参求值并保留所得的值。 & 用保留的值调用 \code{combine}。 \\
-延迟整个表达式 & 保留所需的环境。 & 对实参求值并调用 \code{combine}。 \\
-\end{drafttable}
-\end{draftclause}
-
-\begin{draftclause}{重复请求}{defer.demand}
-
-\pnum 按早期提案，首次请求启动求值，后续请求复用成功求得的结果。是否采用该策略尚未确定，见 \issue{O16}。
-
-\pnum 重复请求策略必须处理递归请求、失败、取消和并发访问。失败后重试时，尚待执行的操作可能与首次尝试时不同。
-\end{draftclause}
+\topic{延迟转移}
+\lead{延迟值的创建与请求见 \clause{defer.general}。延迟转移还需要确定读取根对象状态的时机。}
 
 \begin{draftclause}{延迟转移}{defer.transition}
 
-\pnum 延迟转移只能在借用的生存期内保留该借用。在哪些事件中选择根对象、确定输入状态和验证结果，尚未确定，见 \issue{O18}。
+\pnum 延迟转移只能在引用或视图有效期间保留它。在哪些事件中选择根对象、确定输入状态和验证结果，尚未确定，见 \issue{O18}。
 
 \example{对于 \code{defer transition point}，若点在创建与请求之间移动，则创建时读取位置和请求时读取位置可能得到不同的结果。}
 \end{draftclause}

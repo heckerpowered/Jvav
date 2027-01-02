@@ -1,5 +1,7 @@
 \begin{draftclause}{Cryptographic primitives and X25519}{lib.primitives}
 
+\note{\textbf{Experimental.} This status covers the algorithms in \code{std.cryptography} and their primitives. The \code{constant\_time} checks apply to annotated functions. They give no end-to-end timing or memory erasure guarantee.}
+
 \pnum \code{constant\_time\_select} evaluates both value arguments and selects the first for true and the second for false. The primary template uses a mask on two integers of the same 8-, 16-, 32- or 64-bit type. \code{constant\_time\_swap} reads and writes both disjoint writable locations and exchanges their values exactly when the condition holds.
 
 \pnum \code{constant\_time\_equal} treats lengths as public. Different lengths return false. For equal lengths it reads every byte of both spans and returns true exactly when all corresponding bytes match. \code{secure\_zero} writes zero to every supplied byte through volatile access. It does not erase other copies. Both traversals take linear time in the number of bytes visited.

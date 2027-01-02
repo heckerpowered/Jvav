@@ -3,9 +3,11 @@
 
 \begin{draftclause}{Selecting sources}{lib.target}
 
-\pnum A file beginning with \code{// jvav:target } followed by a label participates when the label matches. An initial UTF-8 byte order mark is permitted. The first space, tab or line break after the label ends it. Untagged files and unrecognized labels leave the file enabled. Selection uses the compilation target.
+\pnum A conditional group can enclose an entire file, including its namespace and imports (\clause{lib.target.conditional}). Only selected source contributes declarations. Conflicts within the selected set remain errors.
 
-\pnum \code{linux\_arm64}, \code{linux\_x86\_64}, \code{darwin\_arm64} and \code{darwin\_x86\_64} form \code{posix}. Adding \code{windows} gives \code{hosted}. \code{provider} selects an external stream implementation. Only the selected sources contribute declarations. Conflicts within that set remain errors.
+\pnum For compatibility, a file may begin with \code{// jvav:target } followed by a label. An initial UTF-8 byte order mark is permitted. The first space, tab or line break after the label ends it. A recognized label selects the file when it matches the compilation target. An absent or unrecognized label leaves the file enabled.
+
+\pnum The label \code{desktop} selects non-mobile hosted targets. The label \code{desktop\_posix} excludes Windows from this set. The label \code{desktop\_non\_linux} selects Windows and macOS.
 
 \end{draftclause}
 
@@ -19,7 +21,9 @@
 
 \pnum A selected \code{\#define} introduces a name for subsequent directives in the file. The name can be followed by an expression, optionally preceded by \code{=}. The default value is \code{true}. Redefinition requires prior removal by \code{\#undef}. The expression \code{defined(name)} tests presence even when the value is false. Evaluating an unbound name is ill-formed. These definitions do not substitute source tokens.
 
-\pnum The reserved prefix \code{target.} provides the boolean properties \code{windows}, \code{linux}, \code{darwin}, \code{posix}, \code{hosted}, \code{provider}, \code{freestanding}, \code{uefi}, \code{x86\_64}, \code{aarch64}, \code{jvm}, \code{msil}, \code{vulkan}, \code{debug} and \code{release}. Managed and shader targets clear native platform and architecture properties. The build profile is independent of optimization.
+\pnum The reserved prefix \code{target.} provides the boolean properties \code{windows}, \code{linux}, \code{darwin}, \code{android}, \code{ios}, \code{posix}, \code{desktop}, \code{mobile}, \code{hosted}, \code{provider}, \code{freestanding}, \code{uefi}, \code{x86\_64}, \code{aarch64}, \code{jvm}, \code{msil}, \code{wasm}, \code{vulkan}, \code{debug} and \code{release}. Managed and shader targets clear native platform and architecture properties. The build profile is independent of optimization.
+
+\pnum The property \code{target.desktop} is true for Linux, macOS and Windows. The property \code{target.mobile} is true for Android and iOS. Their union is \code{target.hosted}. The property \code{target.posix} selects the hosted targets other than Windows. The string \code{target.allocation\_failure} is \code{"terminate"} by default or \code{"propagate"} when the native product requests recoverable allocation failure.
 
 \pnum A selected \code{\#error} makes the program ill-formed. A selected \code{\#warning} requests a warning. Each directive supplies a diagnostic message.
 
@@ -79,6 +83,8 @@ fun build(context: build_context) {
 
 \pnum Memory predicates and assumptions follow \clause{storage.assume}. \code{\_\_fastfail} follows \clause{lib.bytes} and \code{\_\_syscall3} follows \clause{lib.syscall}. The placeholders \code{T} and \code{enum} below depend on the operation. These reserved names need no import.
 
+\pnum On desktop native LLVM targets for x86-64 and AArch64, \code{\_\_fault\_transfer(dst, src, count)} copies \code{count} bytes in increasing address order. The caller shall supply live, disjoint writable and readable ranges under \code{unsafe}. A zero count succeeds without accessing either address. The result is zero on success, \code{usize.max\_value} if protection is unavailable before copying begins, or an opaque native cause for a synchronous page failure (\clause{lib.memory.mapping}).
+
 \pnum \code{\_\_exchange\_acquire} atomically replaces a word with acquire ordering and returns the previous value. \code{\_\_store\_release} atomically stores with release ordering. Both require a live writable four-byte-aligned \code{uint32}. Exchange also requires read access. Only unproved requirements need \code{unsafe} (\clause{storage.safety}). \code{\_\_fence} applies the order indicated by the enumeration position in \clause{atomics.order}.
 
 \end{draftclause}
@@ -136,7 +142,7 @@ private fun start(): int = 0
 
 \pnum In a \code{noalloc unsafe naked} function, the author guarantees that the machine instructions do not allocate. The implementation checks the allocation effects of each compile-time callback bound to the function.
 
-\pnum The operand \code{register\_of(name)} binds an integer value to a compiler-allocated register. A bound instruction forms its own sequence. A bound first operand must designate a writable local. Inputs may also name by-value parameters. The values must have the same width, either 32 or 64 bits. A control-register transfer may name a local directly and requires a 64-bit value and an explicit \code{unsafe} block.
+\pnum The operand \code{register\_of(name)} binds a scalar value to a compiler-allocated register. A bound instruction forms its own sequence. A bound first operand must designate a writable local. Inputs may also name by-value parameters. Bound integer operands must have the same width, either 32 or 64 bits. Both operands of AArch64 \code{fsqrt} shall have the same type, \code{float} or \code{double}. Both operands of x86-64 \code{sqrtss} shall have type \code{float}, and both operands of \code{sqrtsd} shall have type \code{double}. A control-register transfer may name a local directly and requires a 64-bit value and an explicit \code{unsafe} block.
 
 \pnum A native sequence in ordinary code may access registers and memory and may transfer control. Physical register values need not persist across sequences. Before ordinary code resumes, the sequence must restore the stack pointer and any other state needed to continue. A direct return to the caller must satisfy the calling convention of the enclosing function.
 
@@ -154,11 +160,13 @@ fun sum(a: int64, b: int64): int64 {
 
 \begin{draftclause}{Kernel interrupt entries}{lib.interrupts}
 
-\pnum The standalone ELF interrupt modules require general-register-only code. On x86-64, code that can be interrupted on its own stack shall disable the red zone. The frame pointer passed to the handler is valid only for the duration of that invocation. The handler shall not throw or allocate.
+\pnum The interrupt modules for standalone ELF and UEFI targets require general-register-only code. On x86-64, code that can be interrupted on its own stack shall disable the red zone. The frame pointer passed to the handler is valid only for the duration of that invocation. The handler shall not throw or allocate.
 
-\pnum In \code{std.system.x86\_64.interrupt}, \code{install} selects an interrupt gate with kernel code selector 8 and IST index zero. The error-code overload applies to vectors 8, 10 through 14, 17, 21, 29 and 30. The other overload supplies a zero error slot in the frame. The table shall remain at the same address while loaded.
+\pnum A UEFI application can handle synchronous hardware faults in the same image after \code{ExitBootServices} succeeds. The kernel shall install its own interrupt entries on each participating processor before relying on recovery. The image, including its recovery table, shall remain mapped at the addresses established by the loader. A \code{catch} clause alone does not replace firmware exception handlers.
 
-\pnum The \code{interrupt\_table} view borrows an \code{idt\_storage} object. Loading the IDTR retains the address of the storage. The following example assumes only software interrupt 32 can occur. A kernel shall install every required gate before loading the table and synchronize changes to live gates.
+\pnum In \code{std.system.x86\_64.interrupt}, \code{install} selects an interrupt gate with IST index zero. The code selector defaults to 8 on standalone ELF and to the current ring-zero code selector on UEFI. Use \code{install\_gate} to select another kernel code segment or IST index. The error-code overload applies to vectors 8, 10 through 14, 17, 21, 29 and 30. The other overload supplies a zero error slot in the frame. The table shall remain at the same address while loaded.
+
+\pnum The \code{interrupt\_table} view refers to an \code{idt\_storage} object. Loading the IDTR retains the address of the storage. The following example assumes only software interrupt 32 can occur. A kernel shall install every required gate before loading the table and synchronize changes to live gates.
 
 \begin{lstlisting}[language=Jvav]
 import std.system.x86_64.interrupt
@@ -178,6 +186,14 @@ fun initialize() {
 \end{lstlisting}
 
 \pnum In \code{std.system.aarch64.interrupt}, \code{install\_vectors} installs the EL1 vector base on the current processor. The slot number divided by four identifies the exception origin. The remainder selects synchronous exception, IRQ, FIQ or SError in that order.
+
+\pnum The kernel may offer an unresolved synchronous hardware fault to \code{dispatch\_fault}. Pass the current frame pointer and the actual IDT vector on x86-64, or just the current frame pointer on AArch64. The frame must be valid, the stack intact and the operation safe to abandon. First attempt ordinary recovery that permits retrying the instruction, such as demand paging.
+
+\pnum Only a matching fault and protected instruction cause dispatch to update the saved return address and result register and return \code{true}. The handler shall then return immediately. Recovery propagates the fault under \clause{except.handle}, including scope cleanup across synchronous Jvav calls. A \code{false} result leaves the frame unchanged for further kernel handling. Dispatch installs no interrupt entries, allocates no dynamic storage and raises no exception in the handler.
+
+\pnum On x86-64, eligible kernel exceptions are divide error, breakpoint, invalid opcode, general protection with error code zero, ordinary supervisor data page faults and alignment check. On AArch64, eligible exceptions at the current EL1 are undefined instructions, trapped system instructions, breakpoints and data aborts due to address size, translation, access flags, permissions or alignment. External interrupts, nonmaskable interrupts, double faults, machine checks, SError and \code{fastfail()} never qualify.
+
+\pnum Protection covers only instructions with a recovery point. Native code shall preserve the stack and calling convention. The kernel handles unregistered foreign code. Recovery does not undo earlier writes or device operations.
 
 \end{draftclause}
 
@@ -205,6 +221,8 @@ fun sum(a: int, b: int): int {
 \begin{draftclause}{Target features}{lib.features}
 
 \pnum Within a machine description, \code{target.supports} queries the enabled features of the translation target using its own \code{cpu\_feature}. The feature set starts empty and is independent of the host processor.
+
+\pnum On desktop platforms, \code{cpu.support} in \code{std.system.hardware} queries the running host. Two entries with the same spelling can describe the same instruction group, but their types and enumeration ordinals are independent.
 
 \end{draftclause}
 

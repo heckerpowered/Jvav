@@ -1,10 +1,352 @@
+\begin{draftclause}{网络栈与进程内虚拟以太网}{lib.network.stack}
+
+\pnum 在 macOS、Linux 和 Windows 上，\code{network.system} 和无参构造的 \code{network\_stack} 使用系统网络。已有的静态调用仍默认使用系统网络。向构造函数传入 \code{virtual\_ethernet} 端口可创建隔离的用户态栈。选择栈只影响由它建立的通信。程序可以同时使用多个栈。
+
+\pnum \code{virtual\_ethernet.pair()} 返回同一网段的两个端口。\code{loopback()} 将帧送回本端口。\code{ethernet\_switch.attach()} 新增一个端口。单播按目的 MAC 地址分发，广播和组播发往其余端口。\code{send} 在返回前复制帧。\code{receive} 等待下一帧，\code{try\_receive} 在队列为空时返回空值。关闭端口唤醒等待者，所有别名同时失效。
+
+\pnum \code{pair}、\code{loopback} 或交换机构造函数的 \code{latency} 参数指定每帧的单向传播时延。该值须非负，默认为零。帧按单调时钟等待指定时长后方可交付。两个方向都计入时延，确认帧也不例外。在途原始帧占用目的队列中的一个位置。对链路的操作按顺序交付到期的帧。
+
+\pnum 每个端口至多连接一个接口。构造时可分别指定 IPv4 和 IPv6 地址。传入未指定地址时，按端口编号从 \code{10.0.0.0/8} 和 \code{fd00::/104} 分配默认地址。地址在所属网段内和所属虚拟主机上均须唯一。同一主机的所有视图共享名称表。\code{add\_host} 追加不重复的地址，\code{clear\_host} 删除名称。\code{resolve\_all} 接受数字地址，按登记顺序返回快照。\code{resolve} 取首个地址。名称比较忽略 ASCII 大小写。查找失败抛出 \code{network\_error.name\_not\_found}，不查询系统 DNS。按名称连接 TCP 时尽可能交替尝试两个地址族。固定本地端口时逐个尝试。
+
+\begin{lstlisting}[language=Jvav]
+import std.network
+import std.network.tcp
+import std.memory.buffer
+import std.utility
+
+val (a, b) = virtual_ethernet.pair()
+val client = network_stack(a)
+val server = network_stack(b)
+client.add_host("service.test", server.address_v6)
+val listener = server.tcp.listen(server.address_v6, 8080)
+val stream = client.tcp.connect("service.test", 8080)
+val peer = listener.accept()
+\end{lstlisting}
+
+\pnum \code{tcp.listen(8080)} 在系统回环地址 \code{127.0.0.1} 上监听。\code{tcp.listen(8080, stack: server)} 等价于 \code{server.tcp.listen(8080)}。省略地址时使用所选栈的 IPv4 地址。传入 \code{address\_v6} 选择 IPv6。端口零请求分配可用端口。两个地址族及 TCP 和 UDP 分别分配端口。套接字保留所需的端口和栈状态。关闭监听器不会关闭已接受的连接。写半关闭后，对端读完已排队数据才得到文件尾。
+
+\clausebreak
+\pnum 虚拟网段的 \code{mtu} 默认为 65575 字节，按以太网载荷计。\code{queue\_capacity} 默认为 256，分别限制每端口的原始帧数、每监听器的待接连接数、每个 TCP 方向的待收报文段数及每个 UDP 端口的待收数据报数。两项均须大于零。原始帧超长或队列已满时，发送在分发前抛出 \code{limit\_exceeded}。连接队列已满时连接失败。TCP 按 MTU 分段，队列已满时等待。UDP 超长发送返回非零值，接收队列已满时丢弃新数据报。
+
+\pnum 每个网段承载以太网、IPv4 和 IPv6。TCP 提供握手、按序交付和双向独立关闭。UDP 支持单播及已连接端点。虚拟网段不向宿主注册网卡，也不提供宿主专用的套接字选项。见 \clause{lib.network.virtual.tcp} 和 \clause{lib.network.recovery}。
+
+\pnum 创建另一对端口或交换机时，可用 \code{alongside} 指定已有端口。两个网段共享调度器，各自保有独立的 MTU、延迟、帧队列和广播域。\code{stack.attach(port)} 为同一台虚拟主机添加接口，返回绑定到该接口的栈视图。如果端口属于不同的模拟环境，抛出 \code{network\_error.invalid\_host}。套接字持有所连接的各个接口。关闭端口后，该接口停止收发。
+
+\pnum \code{stack.http} 和 \code{stack.https} 在选定栈上发出请求或启动服务。向客户端传入 \code{stack} 后，连接池、名称解析、数据连接及显式 DNS 查询的 TCP 重试沿用该栈。TLS 仍校验服务身份。虚拟栈上 HTTPS 自动模式通过 TLS 协商 HTTP/2 或 HTTP/1.1。显式选择 \code{http\_protocol.http3} 时使用同一栈的 QUIC 和 UDP。缺少路由时不回退到宿主网络。
+\end{draftclause}
+
+\begin{draftclause}{用户态 IP 接口与路由}{lib.network.ip.routes}
+
+\pnum 用户态接口接收完整的 IPv4 或 IPv6 包。IP 层校验目的地址、重组分片，再按协议号分发。TCP、UDP 和应用自定义协议提交载荷和最终目的 IP 地址。IP 层选择下一跳并生成首部。承载该包的链路负责处理链路地址。本节操作均不修改宿主操作系统的路由。
+
+\pnum 用 \code{ip\_link} 构造栈时可不分配地址，也可配置单栈或双栈。指定的地址须为作用域标识为零的单播地址。\code{add\_address} 和 \code{remove\_address} 修改选定接口。\code{addresses} 返回快照。\code{address} 和 \code{address\_v6} 分别返回各族的首个地址，缺少时返回该族的未指定地址。该链路不携带以太网首部。默认 MTU 为 1500 字节，包含 IP 首部。输出队列默认容纳 256 个包。两个限值都须为正。要通过 \code{host.attach} 增加接口，创建链路时传入 \code{alongside: host}，与已有用户态栈共享调度器。
+
+\pnum 驱动调用 \code{link.receive()} 取出一份出站的 \code{ip\_transmission}。其中 \code{packet} 持有完整 IP 包，\code{next\_hop} 持有接下来要交付到的地址。驱动通过 \code{link.send} 提交入站字节。输入超过 MTU 时抛出 \code{limit\_exceeded}。格式错误的包会被丢弃。输出队列已满时丢弃新包。关闭链路会分离接口、清空待发队列并唤醒等待读取的线程。
+
+\begin{lstlisting}[language=Jvav]
+import std.network
+import std.network.raw
+
+val link = ip_link()
+val host = network_stack(link, ipv4(192, 0, 2, 10), ipv6(0xfd00, 0, 0, 0, 0, 0, 0, 10))
+val gateway = ipv4(192, 0, 2, 1)
+val peer = ipv4(198, 51, 100, 7)
+host.set_route(ipv4.any(), 0, gateway)
+host.set_route(ipv4(192, 0, 2, 0), 24)
+val channel = host.open_protocol(253)
+channel.send_to(peer, "hello".as_bytes())
+val outbound = link.receive()
+\end{lstlisting}
+
+\pnum 上例中，\code{outbound.next\_hop} 是网关，\code{outbound.packet} 中的 IPv4 目的地址仍为 \code{peer}。发往 \code{192.0.2.0/24} 的包会匹配更具体的直连路由。程序负责提供驱动来继续交付，栈没有后台线程代为取包。
+
+\pnum \code{set\_route(prefix, prefix\_length, gateway)} 在当前接口安装或替换路由。前缀仅由地址的前 \code{prefix\_length} 位决定。IPv4 前缀长度为 0 至 32，IPv6 为 0 至 128。可选网关须为同地址族的单播地址。两个地址的作用域标识都须为零。无效路由抛出 \code{invalid\_host}。省略网关表示直连。\code{remove\_route} 在前缀不存在时返回假。
+
+\pnum 主机在具备目标地址族的活动接口中按最长前缀匹配选择出接口。没有显式匹配时优先选择已登记的直连对端，否则尝试直接交付。条件相同时按接入顺序选择。选定的下一跳不可达时不回退到较短前缀。默认源地址取该接口上与目的地址公共前缀最长的地址。邻居解析在选路之后进行。同一数据报的所有分片共用一次选路结果。
+
+\pnum 根视图跨接口共享端口和路由。通配监听和 UDP 通配绑定覆盖该地址族现有和后续添加的地址。\code{on\_interface()}、\code{attach} 返回的视图及 \code{route\_to(destination)} 将操作限定到单个接口。指定本地地址时选用所属接口。用户态 UDP 数据报的 \code{local\_endpoint} 记录实际目的端点。
+
+\pnum \code{open\_protocol} 在接口的两个地址族上绑定同一个上层协议号。可用范围为 1 至 255，其中 1、6、17、43、44、58、59、60 留给内置协议和首部处理。使用不支持的协议号或在系统栈上调用这些用户态操作会抛出 \code{protocol\_not\_supported}。重复绑定抛出 \code{listen\_failed}。\code{send\_to} 接受单播目的地址和不含 IP 首部的载荷。上层校验和由应用提供。IPv4 载荷上限为 65515 字节，IPv6 为 65535 字节。超长或需要分片却禁止分片时抛出 \code{limit\_exceeded}。
+
+\pnum 协议套接字返回的 \code{ip\_datagram} 包含源地址和重组后的载荷。接收队列满时丢弃新到的载荷。对协议套接字和包设备，\code{receive} 等待数据，\code{try\_receive} 在队列为空时返回空值。关闭套接字释放绑定并唤醒等待读取的线程。读取已关闭的端点会抛出 \code{closed}。
+
+\pnum \code{ethernet\_adapter} 接受已绑定的包设备和单播 MAC 地址。驱动通过 \code{input} 提交入站帧，轮询 \code{try\_output} 取出出站帧。适配器应独占包设备的输出。驱动持有以太网链路并负责收发。轮询会推进 IPv4 的 ARP 解析或 IPv6 的邻居请求和通告。等待解析的包留在设备队列中。适配器最多请求三次，间隔至少一秒。最后一次请求在一秒内仍无应答时，后续轮询会丢弃等待该下一跳的包。\code{clear\_neighbors} 清除已学习的地址映射。
+
+\pnum 虚拟以太网段直接登记接入接口的地址。解析这些地址不产生额外帧，也不消耗模拟丢帧次数。链路能为接入地址应答 ARP 请求和 IPv6 邻居请求。接入多个接口不会启用 IP 转发。
+\end{draftclause}
+
+\begin{draftclause}{进程内 TCP 端点与报文分发}{lib.network.virtual.tcp}
+
+\pnum 每个虚拟网络栈维护自己的 TCP 连接表。接收端校验 IP 报文和 TCP 校验和，按本地地址、本地端口、远端地址和远端端口查找连接。已有连接优先于监听器。只有新的连接请求才进入监听队列。不同网络栈可以使用相同的端口号。
+
+\pnum 两端各自持有序列号、缓冲区、重传计时器和拥塞控制状态。链路传递编码后的报文。接收端按序列号整理数据，发送端根据收到的确认释放对应字节。发送端无法从对端队列推断数据是否到达。接收队列已满时通告零窗口，应用读出报文段后再通告可用窗口。等待发送的一端在一个重传间隔后探测零窗口。后续探测间隔逐次加倍，最长 60 秒。接收端持续响应探测时，除非应用显式设置用户超时，窗口可以一直关闭。
+
+\pnum 主动打开时，本地连接进入 \code{syn\_sent}。处于 \code{listen} 的监听器为新请求创建独立的 \code{syn\_received} 连接。本地端口有正在握手的连接时，仍可在该端口创建监听器。优先匹配已有连接的四元组，再查找监听器。重复的握手报文不会产生第二个待接连接。
+
+\pnum 握手完成后，\code{accept} 可以取出连接。已接受 Fast Open 数据的连接可提前取出（\clause{lib.network.tcp.fast}）。协商加密后须等到密钥建立（\clause{lib.network.tcp.encryption}）。最终确认丢失时，主动端可能已进入已建立状态，被动端仍在等待确认。默认情况下，握手经八次重试仍未完成时，在下一次超时后失效。显式指定的用户超时时长取代此重试次数上限。
+
+\pnum 在同一虚拟网段内，未挂载网络栈的端口可用 \code{send} 和 \code{receive} 与监听器交换以太网帧。应使用该端口的 MAC 地址作为源地址。回包进入其原始帧队列。接收端在校验 TCP 报文段前重组 IPv4 和 IPv6 分片。流量限于进程内。
+
+\clausebreak
+\pnum \code{accept} 将连接从监听队列移交给套接字。关闭监听器会中止尚未移交的连接，已接受的连接继续独立工作。重新监听同一端口不会继承旧队列。收到有效的 RST 时，本端中止相应连接并唤醒等待者。复位校验规则见 \clause{lib.network.tcp.sequence}。
+
+\pnum 主动发送 FIN 后，连接进入 \code{fin\_wait\_1}，收到确认后进入 \code{fin\_wait\_2}。先收到对端 FIN 时进入 \code{closing}。对端先发起关闭时，本端进入 \code{close\_wait}，仍可发送数据。随后发送 FIN 进入 \code{last\_ack}，收到确认后进入 \code{closed}。
+
+\pnum 主动关闭或同时关闭的一端在双方 FIN 均获确认后保留 \code{time\_wait} 状态 240 秒，以便再次确认重发的 FIN。虚拟网段上的活动推进计时器并回收过期连接。应用释放套接字后，除 TIME-WAIT 外尚未完成的关闭操作最多保留 240 秒。\code{statistics().state} 报告本地状态。要等待写方向的确认，请在释放套接字前调用 \code{shutdown\_write()}。
+
+\end{draftclause}
+
+\begin{draftclause}{虚拟 TCP 序列号与最大报文段长度}{lib.network.tcp.sequence}
+
+\pnum 每个虚拟栈首次建立 TCP 连接时获取独立的随机密钥。按 RFC 9293，初始序列号由两部分相加得到。一部分是以四微秒为单位的单调时钟计数，另一部分是按本地地址、本地端口、远端地址、远端端口的顺序计算的带密钥函数值。同一时钟刻度内连续建连仍推进计数。重传 SYN 沿用原序列号。无法取得随机数时抛出 \code{network\_error.handshake\_failed}。
+
+\pnum 报文中的序列号与确认号按 $2^{32}$ 取模。比较时使用相对于当前发送或接收位置的有符号距离。SYN 位于数据之前，FIN 位于数据之后，各占用一个序列号，均不计入套接字的数据字节数。除 Fast Open 外，SYN 携带的数据在握手完成后才可读取。接收端裁去已经交付的前缀和超出窗口的尾部。窗口外的 FIN 不会使字节流提前结束。
+
+\pnum 确认号超出下一发送位置时，不释放待确认数据，也不交付同一报文段携带的数据。部分确认后只保留尚未确认的后缀供重传。发送端在更新对端窗口前，先将报文段序列号和确认号与上次窗口更新的值比较。
+
+\clausebreak
+\pnum 最大报文段长度（MSS）只计 TCP 数据字节。双方分别在 SYN 和 SYN-ACK 中通告本端上限，重传时保留该选项。上限按链路 MTU 扣除固定首部计算。IPv4 还受 65535 字节减去 IP 和 TCP 首部的限制，IPv6 则受 65535 字节减去 TCP 首部的限制。模拟链路容不下四字节的选项时省略该选项。选项长度无效时，接收端丢弃该 SYN。未收到可用通告时，IPv4 按 536 字节、IPv6 按 1220 字节处理。实际发送 MSS 取对端通告或默认值与本地路径上限中的较小者，再扣除为每段选项预留的空间，用于分段和初始拥塞窗口计算，可通过 \code{statistics().mss} 查询。
+
+\pnum 主动打开期间，复位报文必须确认已发出的 SYN。连接同步后，序列号恰好等于下一期望值的复位报文中止连接。序列号在接收窗口内但与期望值不符时，按 RFC 5961 发送质询确认（challenge ACK），窗口外的复位报文直接忽略。每条连接每 100 毫秒最多发送一次质询确认。复位报文不会引起另一个复位报文。
+
+\pnum \code{time\_wait} 期间保留连接两端的地址和端口组合。其他远端仍可使用同一本地端口。收到末尾 FIN 的重传时，再次确认并重新计时 240 秒。此期间按 RFC 1337 的建议忽略复位报文。过期记录在栈下次处理计时器时移除。
+\end{draftclause}
+
+\begin{draftclause}{虚拟链路上的丢包恢复与分片}{lib.network.recovery}
+
+\pnum 下例使用 \clause{lib.network.stack} 中的端口和栈另建一条连接。虚拟端口默认转发所有已接受的帧。\code{drop\_next(count, after)} 替换当前端口的出站丢帧计划。先放行 \code{after} 帧（默认零），再丢弃 \code{count} 帧（默认一）。数量为零时取消计划。该设置影响经此端口发送的所有帧，包括确认和控制报文段。丢弃的帧只计入发送数。
+
+\begin{lstlisting}[language=Jvav]
+val listener = tcp.listen(8080, stack: server)
+val socket = tcp.connect(server.address, 8080, stack: client)
+val peer = listener.accept()
+a.drop_next()  // 丢弃握手后的首个数据段。
+val sent = socket.write_text("hello")
+val data = byte[](5)
+val read = peer.read_some(data.writable)
+\end{lstlisting}
+
+\pnum TCP 的两个方向各自保留未确认的字节。接收端暂存缺口后的报文段，补齐后按序交付，每个字节只交付一次。写入结果表示本地已接受的字节数。成功的写半关闭会等待剩余数据和 FIN 得到确认。任一端进行收发或查询统计时均可推进重传计时器。双方空闲时没有后台线程。
+
+\pnum 发送端使用单调时钟，按 RFC 6298 估算平滑往返时间和偏差。初始超时为一秒。超时后重传最早的未确认段，超时时间加倍，上限为 60 秒。确认覆盖重传数据时，仅在回显的时间戳能消除歧义时才对往返时间采样。握手与 FIN 重试也采用退避。若握手期间发生超时，连接建立时的重传间隔至少为三秒，尚未确认的早期响应也适用。
+
+\clausebreak
+\pnum 发送端按实际发送 MSS 分段，在途数据量受拥塞窗口和对端通告的接收窗口约束。默认采用 RFC 5681 的慢启动与拥塞避免、RFC 3042 的有限传输和 RFC 6582 的 NewReno 恢复。三个重复确认可触发快速重传。恢复期间收到部分确认时立即补发下一个缺失段。超时后拥塞窗口降至一个最大报文段。套接字的 \code{statistics()} 以字节报告窗口、慢启动阈值和在途数据量，以报文段数报告重传次数，\code{retransmission\_timeout} 为时长。
+
+\pnum UDP 载荷上限为 IPv4 的 65507 字节或 IPv6 的 65527 字节。超过 MTU 时，源端按 RFC 791 设置 IPv4 分片偏移和更多分片标志，或按 RFC 8200 插入 IPv6 分片首部。除末片外，各片载荷均为八字节的整数倍。若已用 \code{prevent\_fragmentation()} 禁止分片，或 MTU 无法容纳分片，可用 \code{udp\_socket.too\_large} 识别发送错误。
+
+\pnum 只有完整且通过校验的数据报才会进入 UDP 接收队列。每个目的节点最多保留 \code{queue\_capacity} 份未完成的数据报，满时先淘汰最早的一份。分片重叠时丢弃该次重组。未完成的重组从首个到达的分片起计 60 秒后失效，在后续分片到达时回收。源端为 IPv4 分片保留标识符 60 秒，耗尽时发送失败。UDP 不重传。
+
+\pnum IPv6 分片首部紧随基本首部。虚拟 IP 层不提供路由转发或源路由。标准库的 \code{network/TCP\_CONFORMANCE.md} 逐条列出 RFC 9293 表 8 对应的虚拟栈行为及限制。该清单不构成合规认证。TCP 扩展取决于本地策略、对端通告及可用的选项空间（\clause{lib.network.tcp.options}）。
+\end{draftclause}
+
+\begin{draftclause}{虚拟链路上的 TCP Fast Open}{lib.network.tcp.fast}
+
+\pnum Fast Open（RFC 7413）须由双方显式请求。虚拟监听器用 \code{fast\_open: true} 启用该功能。客户端向 \code{connect\_fast\_open} 或其异步形式传入非空前缀。应用必须能容忍该前缀被重放。普通 \code{connect} 不隐式启用此功能。
+
+\begin{lstlisting}[language=Jvav]
+import std.network
+import std.network.tcp
+import std.memory.buffer
+import std.utility
+import std.time
+
+val (a, b) = virtual_ethernet.pair(mtu: 1500, latency: milliseconds(150))
+val client = network_stack(a)
+val server = network_stack(b)
+val listener = server.tcp.listen(8080, fast_open: true)
+val target = ip_endpoint(server.address, listener.port)
+val first = client.tcp.connect_fast_open(target, "ping".as_bytes())
+val peer = listener.accept()
+val next = client.tcp.connect_fast_open(target, "ping".as_bytes())
+val early = next.socket.statistics().fast_open_bytes
+\end{lstlisting}
+
+\pnum 首次连接请求 Cookie，在收到 SYN-ACK 后提交数据。客户端栈按目的地址和端口缓存 Cookie 与对端 MSS。后续连接可在 SYN 中携带前缀。前缀长度受发送缓冲区、缓存的 MSS、路径 MTU 及选项空间限制。新监听器使用新的密钥签发 Cookie。
+
+\clausebreak
+\pnum 客户端按本地地址、对端地址和服务端口缓存 Cookie，有效期为一小时。握手超时、收到匹配的 ICMP 错误或对端拒绝整个提前发送的前缀时，客户端对该端点暂停使用 Fast Open 60 秒。拒绝响应附带的新 Cookie 在这段时间结束后才可使用。较早连接迟到的失败通知不能使较新的缓存项失效。暂停期间仍可建立普通连接。
+
+\pnum Cookie 有效且接收缓冲区和连接队列有空位时，服务端可以提前接受连接，在 \code{syn\_received} 状态下读取并响应。若仅凭该前缀即可生成响应，可节省一次往返。若 SYN-ACK 丢失，仍在等待它的客户端会丢弃单独到达的响应段，随后需要等待重传。提前接受的连接在握手完成或失败前计入独立的 \code{queue\_capacity} 配额。
+
+\pnum 对端拒收早期数据时，发送端从首个未确认字节继续。重传 SYN 时省略 Cookie 和数据。返回的 \code{bytes} 统计本地已接受的前缀长度，包含收到 SYN-ACK 后提交的字节。成功后，调用方只发送余下部分。虚拟套接字的 \code{statistics().fast\_open} 表明对端是否接受了 SYN 中的数据。\code{fast\_open\_bytes} 仅统计这部分字节。
+\end{draftclause}
+
+\begin{draftclause}{虚拟 TCP 协商与恢复}{lib.network.tcp.options}
+
+\pnum \code{network\_stack} 的 \code{tcp} 参数为新建的虚拟连接指定 \code{tcp\_settings} 策略。端点分别协商参数，\code{statistics().extensions} 记录协商结果。缺失字段表示对应值不可用。这些设置不改变系统栈。
+
+\begin{lstlisting}[language=Jvav]
+val loss = tcp_recovery(congestion: tcp_congestion.cubic, rack: true, prr: true)
+val policy = tcp_settings(timestamps: true, accurate_ecn: true, recovery: loss)
+val client = network_stack(a, tcp: policy)
+\end{lstlisting}
+
+\pnum 默认请求窗口缩放、选择确认（SACK）和显式拥塞通知（ECN）。时间戳可选。每个方向的窗口移位数至多为 14，且只在交换 SYN 后生效。调整 \code{receive\_buffer\_size} 时至少保留一个协商后的窗口单位。时间戳用于往返时间采样，在序列号回绕后也用于识别旧报文段（RFC 7323）。
+
+\pnum 接收端用 SACK 块报告已收到的非连续区间，用 D-SACK 报告重复区间（RFC 2018、2883）。发送端保留已获选择确认的字节，直至收到累积确认。已协商 SACK 时，\code{rack} 启用基于时间的丢包检测和尾部丢包探测（RFC 8985）。\code{prr} 根据交付量限制恢复期间的发送量（RFC 9937）。
+
+\clausebreak
+\pnum 默认拥塞控制采用 NewReno。\code{tcp\_congestion.cubic} 选择 CUBIC（RFC 9438）。\code{hystart} 和 \code{iw10} 分别启用依据时延退出慢启动的策略（RFC 9406）和实验性的大初始窗口（RFC 6928）。
+
+\pnum 双方均请求 \code{accurate\_ecn} 时，接收端可回报 AccECN 计数（RFC 9768）。否则双方仍可协商经典 ECN（RFC 3168）。\code{mark\_next(n)} 重设端口上待标记拥塞的出站数据报数量，只计可使用 ECN 的数据报。零取消标记。六位的 \code{dscp} 设置与 ECN 相互独立。
+
+\pnum 默认确认延迟为零。接收端可合并确认同一批到达的连续报文段，也可在回传数据时捎带确认。非零的 \code{ack\_delay} 须为正且小于 500 毫秒。第二个报文段、数据缺口或 FIN 触发立即确认。\code{no\_delay} 默认为真，设为假时启用 Nagle 算法。
+
+\pnum 本地 \code{user\_timeout} 限制等待数据确认的时长，默认为五分钟。显式指定的正值还限制等待零窗口重新打开的时长。启用 \code{advertise\_timeout} 可交换超时建议（RFC 5482）。建议不得覆盖显式指定的本地值。
+
+\pnum 保活默认关闭，请求的空闲时长默认为两小时。\code{keep\_alive\_count} 的有效值至少为二，单次确认丢失不会耗尽探测次数。启用 \code{advertise\_timeout} 后，\code{keep\_alive\_idle} 取请求值和严格大于当前用户超时的最小整秒值中较大者。修改任一设置或采纳新的对端建议后，读取属性得到重新计算的有效值。
+\end{draftclause}
+
+\begin{draftclause}{路径探测与误重传识别}{lib.network.tcp.probes}
+
+\pnum 本条的各项策略默认关闭。下例使用一对新的虚拟端口。快照只描述取样时刻的状态。交换数据后须重新读取快照，才能观察变化。
+
+\begin{lstlisting}[language=Jvav]
+val loss = tcp_recovery(eifel: true, frto: true)
+val policy = tcp_settings(recovery: loss, plpmtud: true)
+val client = network_stack(a, tcp: policy)
+val server = network_stack(b, tcp: policy)
+val listener = server.tcp.listen(8080)
+val socket = client.tcp.connect(server.address, listener.port)
+val peer = listener.accept()
+val details = socket.statistics().extensions!!
+val path = details.discovery
+val spurious = details.spurious
+\end{lstlisting}
+
+\pnum 启用 \code{plpmtud} 后，每条路径用实际的流数据探测（RFC 4821）。探测大小包含 IP 和 TCP 首部及其选项。IPv4 和 IPv6 的默认起始大小分别为 1024 和 1280 字节。可用 \code{probe\_base} 调整起点，实际取值受地址族下限、首部空间和路径上限约束。接口 MTU 和对端 MSS 限制搜索范围。写入较短、窗口不足或没有待发数据时，探测可以推迟。
+
+\pnum 累积确认覆盖未经重传的探测段时提高下界。如果只有探测段丢失，且 SACK 连续覆盖缺口之后的全部在途数据，则按已确认的大小修复缺口。其他丢包仍按拥塞控制处理。即使没有 ICMP 反馈，连续超时也可触发降档。匹配的报文过大或需要分片通知可立即降低上界。
+
+\clausebreak
+\pnum \code{discovery} 快照给出上下界、尚未确认的探测大小和探测计数。提高探测大小后，发送端在两个重传间隔内观察较大报文的丢失情况。如果至少丢失两个且比例超过百分之十，可恢复原下界。十分钟后可重新尝试提高搜索上界。
+
+\pnum \code{eifel} 请求协商时间戳。双方启用时间戳后，Eifel 将首个推进确认位置的 ACK 所回显的时间戳与重传时间戳比较（RFC 3522）。比较时处理序列号回绕并考虑重复 SACK 信息。误快速重传和误超时分别计数。
+
+\pnum 启用 \code{frto} 后，前向重传超时恢复算法（RFC 5682）根据后续 ACK 和可用的 SACK 信息判定。发送窗口允许时，发送端可尝试发送至多两个新报文段。没有待发应用数据时，可以请求确认而不向字节流添加数据。证据不足时继续常规丢包恢复。
+
+\pnum \code{spurious} 分别记录 Eifel 和 F-RTO 的识别次数。两者识别到同一次误超时时，只计入 Eifel。纠正误超时可恢复发送额度并更新往返时延估计（RFC 4015），不撤销因 ECN 触发的拥塞响应。
+\end{draftclause}
+
+\begin{draftclause}{直连路径上的 Quick-Start}{lib.network.tcp.quick}
+
+\pnum \code{quick\_start} 启用 RFC 4782 的实验性 Quick-Start 协商。两个方向可独立配置。速率为非负数，以十进制千比特每秒计。请求值为零时只应答对端请求。上限为零时不批准速率。
+
+\begin{lstlisting}[language=Jvav]
+val request = tcp_quick_start(request_kbps: 20480, after_idle: true)
+val limit = tcp_quick_start(limit_kbps: 10240)
+val client = network_stack(a, tcp: tcp_settings(quick_start: request))
+val server = network_stack(b, tcp: tcp_settings(quick_start: limit))
+\end{lstlisting}
+
+\pnum 发送端向上选取可表示的请求速率，应答端向下选取不超过上限的速率。正速率从 80 起逐级翻倍，最高为 1310720。请求通过 IPv4 选项或 IPv6 逐跳选项传递，TCP 应答使用编号 27。有效应答须通过速率范围、跳数差和随机数校验。虚拟模型没有中间路由器，也不预留带宽。
+
+\pnum 有效许可可扩大初始窗口，并按批准的速率调节首轮发包间隔。该阶段不超过一次测得的往返时延，且最多三秒。缺少应答、校验失败或发生重传时沿用常规拥塞控制。丢包或出现拥塞时停止使用许可。启用 \code{after\_idle} 后，若此前未报告拥塞，发送端空闲一个重传间隔后可以再次请求许可。\code{extensions.startup} 给出批准速率、当前是否正在按速率发送、受调节的报文数和可选的对端报告。
+\end{draftclause}
+
+\begin{draftclause}{虚拟 TCP 交付与路径变化}{lib.network.tcp.events}
+
+\pnum 虚拟栈主动打开时可用 \code{local} 指定本地地址与端口。地址须属于本栈，或为目的地址族的未指定地址。端口零表示请求可用端口。四元组两端同时主动打开时，无需监听器即可建立连接。
+
+\pnum 在虚拟字节流上，\code{write\_urgent} 将紧急指针设到本次写入已接受前缀的末尾之后。字节仍按序留在流中。\code{urgent\_bytes} 统计到该位置为止的未读字节数。\code{wait\_urgent\_async} 等待紧急指示、流结束或取消。
+
+\pnum \code{last\_notice()} 返回最近的交付通知，尚无通知时返回空值。可用 \code{wait\_notice\_async} 等待后续通知。匹配连接的 ICMP 或 ICMPv6 报告可更新虚拟路径 MTU。MTU 降低时发送端重新分段未确认数据。与连接无关的引述报文不改变该连接的路径。
+
+\pnum \code{abort()} 丢弃排队数据并尝试发送复位。正常半关闭使用 \code{shutdown\_write()}。若应用需要在释放句柄前获知关闭失败，应等待该操作的结果。
+\end{draftclause}
+
+\begin{draftclause}{虚拟栈的 TCP 认证}{lib.network.tcp.auth}
+
+\pnum 将 \code{authentication} 设为 \code{tcp\_authentication} 值时，本栈要求使用 TCP-AO（RFC 5925、5926）。双方提供相应的密钥字节。本端发送密钥标识符对应对端接收密钥标识符。配置保存密钥副本。同一密钥链中的发送标识符不得重复，接收标识符也不得重复。
+
+\begin{lstlisting}[language=Jvav]
+val left = tcp_authentication(secret, send_id: 1, receive_id: 2)
+val right = tcp_authentication(secret, send_id: 2, receive_id: 1)
+val client = network_stack(a, tcp: tcp_settings(authentication: left))
+val server = network_stack(b, tcp: tcp_settings(authentication: right))
+\end{lstlisting}
+
+\pnum 默认算法为 AES-128-CMAC-96，也可选择 HMAC-SHA-1-96。认证输入涵盖序列号扩展、伪首部、TCP 首部、认证选项和数据，默认还包括其他 TCP 选项。双方的 \code{include\_options} 设置须一致。缺少必需认证标签或认证失败的报文段将被丢弃。TCP-AO 不加密载荷。
+
+\pnum 用 \code{next} 链接其他密钥。\code{select\_key(id)} 选择已安装的发送密钥，\code{request\_key(id)} 通告首选接收密钥。对端验证请求后如有匹配的发送密钥即切换。本地指定未知标识符抛出 \code{network\_error.invalid\_socket\_option}。\code{extensions} 快照报告当前密钥标识符、双方的首选标识符及因认证失败丢弃的报文段数。新增子流继承密钥选择并单独派生流量密钥。
+\end{draftclause}
+
+\begin{draftclause}{虚拟字节流上的 TCP-ENO 与 tcpcrypt}{lib.network.tcp.encryption}
+
+\pnum \code{encryption} 为 null 时不启用 TCP-ENO。传入 \code{tcp\_encryption()} 后发起 RFC 8547 的实验性 TCP-ENO 协商，默认要求加密。下例使用一对新的虚拟端口。
+
+\begin{lstlisting}[language=Jvav]
+val encryption = tcp_encryption(resume: true)
+val policy = tcp_settings(encryption: encryption)
+val client = network_stack(a, tcp: policy)
+val server = network_stack(b, tcp: policy)
+val listener = server.tcp.listen(8080)
+val socket = client.tcp.connect(server.address, listener.port)
+val peer = listener.accept()
+val session = socket.statistics().extensions!!.encryption!!
+val id = session.session_id
+val requested = socket.rekey()
+socket.forget_session()
+\end{lstlisting}
+
+\pnum TCP-ENO 使用编号 69 的 TCP 选项。监听端担任角色 B。双方同时主动打开时，须恰有一端将 \code{passive\_role} 设为真。\code{application\_aware} 表示本地应用知晓加密协商，\code{require\_application\_aware} 要求对端也作出该声明。这些标志不能证明对端身份。
+
+\pnum 对端未携带选项、角色冲突、缺少所要求的声明或无法容纳兼容提议时，要求加密的连接建立失败。只有显式设置 \code{required: false}，才允许在双方确认启用加密前因协商失败回退到明文。确认启用后，密钥交换或认证失败将中止连接，不再以明文交付后续数据。要求保密的应用须保持 \code{required} 开启。
+
+\pnum 配置 TCP-ENO 的栈不会在 SYN 中携带 Fast Open 应用数据。收到带 ENO 选项的 SYN 时，即使监听器未启用加密，也丢弃其中的数据。即使允许明文回退，调用者给出的前缀也只在协商完成后向最终字节流提交一次。后续加入的 MPTCP 路径承载同一条受保护的字节流，无需重复协商。
+
+\clausebreak
+\pnum tcpcrypt（RFC 8548）支持 Curve25519 标识符。新密钥交换使用 X25519 和 HKDF-SHA-256。\code{preferred} 决定发起端优先提议的套件。\code{tcp\_cipher} 提供 \code{aes\_128\_gcm}（默认）、\code{aes\_256\_gcm} 和 \code{chacha20\_poly1305}。接收上限 \code{max\_init\_bytes} 包含密钥交换首部及尾随数据，默认为 65535，最小为 74。对端报文超过上限时交换失败。
+
+\pnum 可选的 \code{extensions.encryption} 快照给出套件、公开会话标识符的副本、对端应用知情标志、会话恢复状态以及两个方向的密钥代次。会话恢复后标识符改变。应用可将标识符绑定到独立的身份认证过程。仅使用 tcpcrypt 不能确认对端身份。HTTPS 仍须校验证书和服务身份。
+
+\pnum 会话恢复默认关闭。启用 \code{resume: true} 后，主机在内存中按地址对、服务端口和初始角色缓存恢复凭据。缓存有容量上限，每份凭据至多使用一次。双方各提供 \code{nonce\_bytes} 个随机字节，取值为零至八，默认为八。没有可用记录或选项空间不足以恢复会话时，可重新交换密钥。\code{client.tcp.without\_resumption()} 返回的视图对新连接和新监听器既不使用也不保存恢复凭据。\code{forget\_session()} 使该连接派生的本地缓存失效，不关闭连接，也不改变当前流量密钥。
+
+\pnum \code{rekey()} 将经过认证的换钥请求入队。正在关闭或等待对端更新密钥代次时返回假。该操作要求使用受保护的字节流。双向均开放时，保活使用换钥机制。普通 TCP 确认不能完成该交换。重传复用原密文，交付计数按应用字节计算。经过认证的最终帧表示流结束。提前到达的裸 FIN 或无效认证标签表示失败。
+\end{draftclause}
+
+\begin{draftclause}{虚拟链路上的多路径 TCP}{lib.network.tcp.multipath}
+
+\pnum \code{multipath: true} 请求 MPTCP 第 1 版（RFC 8684）。主动打开时可协商 MP\_CAPABLE，包括同时主动打开和 Fast Open。对端不接受 MPTCP 时，连接可继续使用普通 TCP。SYN 中已接受的前缀位于第一个数据序列映射之前，双方均只计入一次。未接受的后缀通过协商后的字节流传送。
+
+\begin{lstlisting}[language=Jvav]
+val (a, b) = virtual_ethernet.pair(mtu: 1500)
+val (x, y) = virtual_ethernet.pair(mtu: 1280, alongside: a)
+val policy = tcp_settings(multipath: true)
+val client = network_stack(a, tcp: policy)
+val server = network_stack(b, tcp: policy)
+val listener = server.tcp.listen(8080)
+val socket = client.tcp.connect(server.address, listener.port)
+val peer = listener.accept()
+val auxiliary = client.attach(x)
+val alternate = server.attach(y)
+val path = socket.add_path(ip_endpoint(alternate.address_v6, 8080))
+socket.set_backup(path, true)
+socket.remove_path(0)
+\end{lstlisting}
+
+\pnum 初始路径在本地的标识符为零。\code{add\_path} 选择与目的地址直连的已连接接口，完成 MP\_JOIN 认证后返回本地路径标识符。对端须为同一台虚拟主机。无需再次调用 \code{accept}。加入失败时保留已有路径。各子流可使用不同的网段、地址族、MTU 和传播延迟。
+
+\pnum \code{advertise\_address} 通告本地地址并返回地址标识符。端口零表示当前服务端口。接收方可检查 \code{peer\_addresses}，自行决定是否打开路径。\code{withdraw\_address} 撤回通告。地址标识符和路径标识符各有独立的生存期。通告与必需选项无法同时放入 TCP 首部时，抛出 \code{network\_error.invalid\_socket\_option}。
+
+\clausebreak
+\pnum 每个方向都将子流序列号映射到整个连接的字节序列。接收端交付映射前须验证协商的数据校验和。任一端要求校验时双方均须校验，默认两端均要求校验。紧急标记跟随所映射的字节，即使改用另一条路径重发也保留标记。重复传输不会向应用重复交付字节。TCP-AO 为每条子流分别派生流量密钥。
+
+\pnum 子流确认表示某条路径收到数据，数据层确认表示整个连接收到相应字节。只有子流确认时，发送端仍须保留等待数据层确认的字节。返回报文段无法同时携带映射和数据层确认时，接收端可单独发送后者。只剩一条路径时，发送端可以探测丢失的数据层确认。
+
+\pnum 每条子流有独立的拥塞窗口和计时器。调度器轮流使用可写路径。多条普通路径同时可用时采用关联增长算法（RFC 6356）。\code{set\_backup} 请求对端仅在普通路径无法前进时才使用该路径。\code{remove\_path} 停用一条路径，将未确认的数据重新安排到另一条路径。须保留至少一条可用路径。
+
+\pnum 关闭写端时发送 DATA\_FIN 并等待数据层确认。单条子流失效时，其余路径可以继续传输。中止连接时尝试发送 MP\_FASTCLOSE。可选的 \code{statistics().multipath} 快照分别统计流中的唯一字节和在其他路径重发的字节，并列出已建立的路径。
+\end{draftclause}
+
 \begin{draftclause}{宿主环境的 TCP 连接}{lib.tcp}
 
 \pnum \code{tcp\_connect} 和 \code{tcp\_listen} 接收数字形式的 IPv4 或 IPv6 地址及主机字节序的端口。除可选的 IPv6 区域后缀外，地址须含 1 至 45 个字节。整个地址不得含内嵌零。连接端口为 1 至 65535。监听还可指定零以请求可用端口，成功后报告实际绑定的端口。\code{tcp\_accept} 等待一条生存期独立于监听器的连接。这些调用可能阻塞。使用前须检查所返回对象的 \code{error}。
 
 \pnum \code{read\_some} 和 \code{write\_some} 传输的前缀可能短于请求。对非空目标成功读取零字节表示对端已结束发送。\code{write\_all} 重复写入直到完成或失败。\code{write\_text} 发送包含内嵌零的 UTF-8 字节，不附加终止符或 LF。失败时 \code{bytes} 记录已完成的字节数。重试从该前缀之后开始。
 
-\pnum \code{shutdown\_write} 在已排队字节之后结束发送，仍可读取。显式 \code{close} 更新所有别名共享的句柄。关闭出错时仅在 \code{is\_open()} 仍为真时重试。关闭监听器不会关闭已接收的连接。设备接口仅在调用期间借用指针，地址以零结尾。状态零表示成功，本地参数错误或句柄已关闭时可返回 $-1$，设备错误使用正的系统错误码。
+\pnum \code{shutdown\_write} 在已排队字节之后结束发送，仍可读取。显式 \code{close} 更新所有别名共享的句柄。关闭出错时仅在 \code{is\_open()} 仍为真时重试。关闭监听器不会关闭已接收的连接。设备接口仅在调用期间使用传入的指针，地址以零结尾。状态零表示成功，本地参数错误或句柄已关闭时可返回 $-1$，设备错误使用正的系统错误码。
 
 \end{draftclause}
 
@@ -12,7 +354,7 @@
 
 \pnum 在 macOS、Linux 和 Windows 上，\code{dns.get\_host\_addresses} 按系统解析器给出的顺序返回全部 IPv4 和 IPv6 地址。重复项保留。\code{dns.resolve} 返回首个地址的数字文本。数字地址无需查询 DNS。
 
-\pnum \code{host\_name}、系统解析和直接 DNS 查询接受带有一个末尾点的 ASCII 主机名。末尾点表示根标签，前面的名称最长为 253 个字节。系统解析保留末尾点以禁止追加搜索后缀。\code{dns\_query} 和 \code{dns\_random\_query} 只编码一次根标签。\code{dns\_addresses} 比较问题时忽略这个可选的末尾点。
+\pnum \code{host\_name}、系统解析和直接 DNS 查询接受带有一个末尾点的 ASCII 主机名。末尾点表示根标签，前面的名称最长为 253 个字节。系统解析保留末尾点以禁止追加搜索后缀。\code{dns\_query} 和 \code{dns\_random\_query} 只编码一次根标签。\code{dns\_addresses} 比较问题时忽略这个可选的末尾点。HTTP 和 HTTPS 在 URL 的主机及端口部分及域名解析时保留末尾点。TLS 在发送服务器名称和校验证书时使用去掉末尾点的主机名。
 
 \pnum 系统解析器报告名称不存在或没有可用地址时抛出 \code{network\_error.name\_not\_found}。可重试的临时故障抛出 \code{dns\_temporary\_failure}，系统明确报告的超时抛出 \code{dns\_timeout}，其他解析故障抛出 \code{dns\_failed}。
 \end{draftclause}
@@ -34,7 +376,7 @@ val socket = tcp.connect(remote, 443, local: source, via: nic)
 val packets = udp_socket.bind(source, 0, via: nic)
 \end{lstlisting}
 
-\pnum \code{tcp.listen} 和 \code{std.network.udp} 中的 \code{udp\_socket.bind} 在本地地址和端口之外还接受 \code{via}。指定具体本地地址时，它须属于所选接口，且地址族须与套接字一致。\code{ipv4.any()} 和 \code{ipv6.any()} 分别表示相应地址族的通配地址。在 Windows 上，若 TCP 监听同时指定通配地址和 \code{via}，则绑定该接口上唯一匹配的单播地址。没有匹配项或存在多个候选地址时操作失败。可显式指定地址以消除歧义。
+\pnum \code{tcp.listen} 和 \code{std.network.udp} 中的 \code{udp\_socket.bind} 在本地地址和端口之外还接受 \code{via}。本地地址须与套接字的地址族一致，显式 IPv6 作用域须与 \code{via} 一致。即使传入的接口快照未列出该地址，TCP 和 UDP 也会向系统申请绑定。Windows 的 TCP 监听会先根据接口的当前配置核对地址。\code{ipv4.any()} 和 \code{ipv6.any()} 分别表示相应地址族的通配地址。在 Windows 上，若 TCP 监听同时指定通配地址和 \code{via}，则绑定该接口上唯一匹配的单播地址。没有匹配项或存在多个候选地址时操作失败。可显式指定地址以消除歧义。
 
 \pnum 在连接或监听前应用绑定要求。绑定失败时不得去掉该要求重试。若没有候选项成功，类型化 TCP 操作抛出 \code{network\_error.connect\_failed} 或 \code{network\_error.listen\_failed}。UDP 返回已关闭的套接字，其 \code{error} 非零。所需套接字选项是否可用取决于宿主内核和权限。
 
@@ -42,18 +384,22 @@ val packets = udp_socket.bind(source, 0, via: nic)
 
 \pnum \code{ip\_address.scope\_id} 保存本机的 IPv6 区域索引，零表示未指定。桌面目标的 \code{ip\_address.parse} 和 TCP、UDP 数字地址参数接受百分号后接非零 32 位无符号十进制索引或接口名称的形式，例如 \code{fe80::1\%4}。接口名称按 \code{by\_name} 解析并取 IPv6 索引。输出使用数字索引。索引独立于地址的 16 个字节，随端点传递，不改变套接字的 \code{via} 绑定。
 
-\pnum TCP 和 UDP 的 \code{ttl} 属性对 IPv4 单播接受 1 至 255，对 IPv6 单播接受 0 至 255。IPv6 还可赋值 $-1$，请求恢复系统默认值。若系统拒绝设置，抛出 \code{network\_error.socket\_option\_failed}。
+\pnum TCP 和 UDP 的 \code{ttl} 属性对 IPv4 单播接受 1 至 255，对 IPv6 单播接受 0 至 255。IPv6 还可赋值 $-1$，请求恢复系统默认值。若系统拒绝设置，抛出 \code{network\_error.socket\_option\_failed}。UDP 的 \code{multicast\_ttl} 接受 0 至 255。IPv6 还可赋值 $-1$ 恢复组播默认跳数。macOS 和 Linux 将 $-1$ 传给系统，Windows 设置为默认的一跳。
 
 \pnum IPv4 UDP 的 \code{join\_group} 和 \code{leave\_group} 可用 \code{local} 选择一个具体的本地 IPv4 地址。退出时须使用加入时的组和本地地址。指定 \code{via} 时使用该接口快照中首个非零 IPv4 地址。IPv6 使用接口索引，组地址指定的区域须与已选接口一致。加入或退出失败返回假。
 
 \pnum \code{multicast\_address} 独立选择发送 IPv4 组播所用的本地地址。读取时，零地址表示为 \code{null}。赋值 \code{null} 恢复已绑定接口或系统默认选择。在 IPv6 套接字上访问此属性抛出 \code{network\_error.invalid\_socket\_option}。
+
+\pnum \code{assignments} 按 \code{addresses} 的顺序列出地址前缀、广播地址和点对点对端。未知值为空。接口种类、链路状态、载波、双工模式和管理状态分别记录。链路变化可与地址变化分开报告。
 \end{draftclause}
 
 \begin{draftclause}{以太网帧与 IP 载荷}{lib.network.raw}
 
 \pnum \code{std.network.raw} 中的编解码操作处理内存中的字节。\code{ethernet\_frame} 包含以太网 II 或 IEEE 802.3 帧头及其数据，不含前导码和帧校验序列。\code{icmpv4\_message} 不含 IPv4 头。编码时计算校验和，解码时验证校验和。
 
-\pnum 在桌面目标上，\code{raw\_ethernet\_socket.open(nic)} 要求指定已启用的非回环以太网接口。传给 \code{send(frame)} 的帧的源地址须与发送器的 \code{source} 相同。Windows 实现按需加载已安装的 Npcap 库。
+\pnum 在桌面目标上，\code{raw\_ethernet\_socket.open(nic)} 要求接口索引非零，链路地址为六字节，且宿主支持在该接口上收发以太网帧。接口快照中的 \code{is\_loopback} 和 \code{is\_up} 标志不决定能否打开接口。发送器的 \code{source} 记录打开时的接口地址。标准库将帧中的源地址传给宿主，不要求其与该接口地址相同。宿主、驱动和设备决定是否接受报文以及是否改写源地址。Windows 实现按需加载已安装的 Npcap 库。
+
+\pnum 在 macOS 上，BPF 描述符使用完整的以太网帧头。发送不要求接口已挂载 IPv4。系统写入失败时保留正的错误码（\clause{except.handle}）。若写入字节不足且系统没有报告错误，则错误码为零。
 
 \pnum \code{raw\_ip\_socket.open} 接受用于 IPv4 的 \code{ip\_protocol.icmp} 或用于 IPv6 的 \code{ip\_protocol.icmpv6}。数值重载将 0 至 255（含两端）的协议号原样传给宿主。超出范围时抛出 \code{network\_error.protocol\_not\_supported}。宿主决定每个协议号在所选地址族下的含义及是否可用。
 
@@ -81,7 +427,9 @@ val packets = udp_socket.bind(source, 0, via: nic)
 
 \pnum 以太网套接字默认仅发送。非零的 \code{receive\_type} 选择一种外层以太网类型。\code{receive\_ieee8023} 选择最外层为长度字段的帧。两种选择可同时启用。带标签的帧按最外层标签类型匹配。\code{send\_frame} 和 \code{receive\_frame} 分别保留与 \code{send} 和 \code{receive} 相同的行为。
 
-\pnum \code{receive()} 等待符合上述选择且目的地址为本机接口的完整帧。\code{broadcast} 和 \code{multicast} 分别允许接收宿主交付的广播帧和其他组播帧。两者均不加入组播组，也不启用混杂模式。跳过源地址为本机接口地址的帧。未选择接收类型时启用任一标志，或从仅发送的套接字读取，都会抛出 \code{network\_error.invalid\_socket\_option}。
+\pnum \code{receive()} 等待符合上述选择且目的地址为本机接口的完整帧。\code{broadcast} 和 \code{multicast} 分别允许接收宿主交付的广播帧和其他组播帧。两者均不加入组播组，也不启用混杂模式。未选择接收类型时启用任一标志，或从仅发送的套接字读取，都会抛出 \code{network\_error.invalid\_socket\_option}。
+
+\pnum 接收帧时，源地址和收发方向不参与筛选。宿主可以交付本机发出的帧的副本。即使目的地址是接口自身的地址，也不保证能收到副本。
 
 \pnum IP 套接字的 \code{readable(timeout\_ms)} 最多等待指定的毫秒数。\code{receive\_from()} 阻塞接收并返回源地址与上层载荷。IPv6 源地址的 \code{scope\_id} 保留宿主报告的区域索引，宿主未指定时为零。返回的字节有独立存储。同一套接字的读取与关闭操作须串行执行。
 
@@ -89,13 +437,19 @@ val packets = udp_socket.bind(source, 0, via: nic)
 
 \begin{draftclause}{QUIC 数据报与应用层客户端}{lib.network.clients}
 
-\pnum 实验性的 \code{quic\_connection} 在构造时接受 \code{datagrams: true}。握手完成且对端支持时，\code{send\_datagram} 将最多 1156 字节的载荷排队，等待后续刷新，并遵守对端的帧长限制。不可用或队列积压时返回假。丢失的数据报不重传。\code{receive\_datagram()} 取出一条已收到的消息，队列为空时返回空值。接收队列容纳 64 条消息，已满时丢弃新到的消息。
+\pnum \code{quic\_transport.open\_stream()} 打开双向流。\code{open\_unidirectional\_stream()} 打开只写流，对端通过 \code{accept\_unidirectional\_stream()} 接收只读流。两种流独立计数。可以通过 \code{can\_read} 和 \code{can\_write} 查询方向。传输路径同时记录本地和远端端点。原生套接字未提供数据报目的地址时，本地地址可能为通配地址。HTTP/3 管理自身的控制流和 QPACK 状态。
 
-\pnum 桌面目标的 \code{std.network} 下提供三个阻塞客户端。\code{mqtt.mqtt\_client} 支持 MQTT 3.1.1 的清洁会话和 QoS 0。\code{ftp.ftp\_client} 通过 EPSV 匿名下载二进制文件。\code{smtp.smtp\_client} 向中继提交一份包含邮件头的七位单收件人邮件。MQTT 和 SMTP 默认使用隐式 TLS。FTP 使用明文。同一连接上的调用须串行执行。
+\note{\textbf{实验性。}QUIC 数据报实现以及 MQTT、FTP、SMTP 和 gRPC 客户端的支持范围见下文。其中 gRPC 客户端接收已序列化的字节，支持一元调用。}
+
+\pnum \code{quic\_connection} 在构造时接受 \code{datagrams: true}。握手完成且对端支持时，\code{send\_datagram} 将最多 1156 字节的载荷排队，等待后续刷新，并遵守对端的帧长限制。不可用或队列积压时返回假。丢失的数据报不重传。\code{receive\_datagram()} 取出一条已收到的消息，队列为空时返回空值。接收队列容纳 64 条消息，已满时丢弃新到的消息。
+
+\pnum 桌面目标的 \code{std.network} 下提供三个阻塞客户端。\code{mqtt.mqtt\_client} 支持 MQTT 3.1.1 的清洁会话和 QoS 0。\code{ftp.ftp\_client} 通过 EPSV 匿名下载二进制文件。\code{smtp.smtp\_client} 向中继提交一份包含邮件头的七位单收件人邮件。MQTT 和 SMTP 默认使用隐式 TLS。FTP 使用明文。同一连接上的调用须串行执行。MQTT 客户端标识符为空时，请求由代理分配标识符。若代理在连接确认报文中拒绝请求，抛出 \code{network\_error.connect\_failed}。
 
 \pnum \code{grpc.grpc\_client.unary} 使用 HTTP/2，双向各传递一条未压缩的序列化消息。应用负责 protobuf 编码。远端返回的调用错误带有非零状态码。完整读取的 HTTP/2 响应将尾部字段与初始头字段分开提供。
 
 \pnum 响应的 \code{Content-Type} 按 ASCII 大小写无关的方式匹配 \code{application/grpc} 或 \code{application/grpc+proto}。解码器检查参数语法后忽略参数。其他有效的 gRPC 编码后缀抛出 \code{network\_error.protocol\_not\_supported}。缺少媒体类型、类型不属于 gRPC 或参数格式错误时抛出 \code{network\_error.invalid\_response}。
+
+\pnum \code{mqtt\_client.connect} 接受 \code{mqtt\_limits}。接收报文和发出的发布报文按 MQTT 剩余长度字段计量，\code{max\_message\_bytes} 默认为 8 MiB。等待 SUBACK 时，\code{max\_pending\_messages} 和 \code{max\_pending\_bytes} 默认允许缓存最多 64 条发布消息，剩余长度合计最多 8 MiB。任一队列上限为零即禁止缓存。超限时抛出 \code{network\_error.limit\_exceeded}。接收超限还会关闭连接。发布超限在发送前失败。
 
 \end{draftclause}
 
@@ -170,13 +524,21 @@ val page = https.get("example.com")
 val data = http.get_string("localhost:8080/items?page=1")
 \end{lstlisting}
 
-\pnum 此规则适用于同步和异步请求，包括上传、下载，以及传给 \code{send} 或 \code{send\_async} 的请求对象中的 URL。原请求对象保留传入的 URL。补全后的绝对 URL 遵守原有解析规则，包括 8192 字节的长度上限。缺少路径时使用 \code{/}。请求目标中不包含片段。
+\pnum 此规则适用于同步和异步请求，包括上传、下载，以及传给 \code{send} 或 \code{send\_async} 的请求对象中的 URL。原请求对象保留传入的 URL。补全后的绝对 URL 遵守原有解析规则，包括配置的 URL 长度上限。缺少路径时使用 \code{/}。请求目标中不包含片段。
 
 \pnum 显式协议须与方法所属类型一致，比较时忽略 ASCII 大小写。协议不匹配时，在任何网络操作前抛出 \code{network\_error.invalid\_url}。\code{url.parse} 和 \code{http\_url.parse} 仍要求绝对 URL。\code{http\_client} 的字符串重载仍要求绝对 HTTPS URL。
+
+\pnum \code{http\_limits} 限制发出的请求。\code{max\_url\_bytes} 默认为 8192。解析时计算包含补全协议前缀的绝对 URL 长度。构造器计算编码后的路径与查询串的总长度。超限时抛出 \code{network\_error.invalid\_url}。
+
+\pnum \code{max\_field\_bytes}、\code{max\_header\_bytes} 和 \code{max\_method\_bytes} 分别默认为 8192、65536 和 64 字节。三者分别限制调用者提供的单个字段名或值、含分隔符和行尾的自定义字段总量，以及方法名。HTTP/2 和 HTTP/3 也对未压缩字段区应用请求头预算，计入伪字段并为每个字段另计 32 字节。对端通告的上限独立生效。直接添加字段或编码时，超限抛出 \code{network\_error.limit\_exceeded}。配置块中的字段被拒绝时抛出 \code{network\_error.invalid\_header}。
+
+\pnum 静态便捷调用接受 \code{limits}。客户端对字符串参数使用自身的预算。传入 URL 或请求对象时使用该对象的预算，追加路径、创建请求及异步提交均保留该预算。响应上限单独设置。
 
 \end{draftclause}
 
 \begin{draftclause}{HTTPS 协议选择}{lib.network.https.protocol}
+
+\note{\textbf{实验性。}此标记涵盖 HTTPS 协议选择、TLS 1.3 实现、HTTP/2 与 HPACK、HTTP/3 与 QPACK，以及 QUIC v1。相应的客户端和监听端实现均在此范围内。}
 
 \pnum 在 macOS、Linux 和 Windows 上，\code{http\_protocol.automatic} 允许首次 HTTPS 请求使用 HTTP/3。直接调用 \code{https.get} 即可，无需持久客户端。显式选择 \code{http1}、\code{http2} 或 \code{http3} 时，只使用指定版本，跳过协议发现。
 
@@ -203,7 +565,7 @@ val data = http.get_string("localhost:8080/items?page=1")
 \begin{draftclause}{TCP 控制与传输}{lib.network.tcp.transfer}
 \pnum \code{statistics()} 读取内核快照。最大报文段大小和拥塞窗口以字节计，交付速率以字节每秒计。不可用的可选计数器为空。保活空闲时间和间隔取正整数秒，探测次数为正。启用探测须设置 \code{keep\_alive}。
 
-\pnum 监听器可以请求启用 Fast Open。\code{tcp\_connect\_fast\_open} 只提交一次允许重放的非空数据前缀。主机决定是否在握手期间发送。结果记录套接字已接受的字节数。发送余下部分前须检查套接字错误。标准库不自动重试。
+\pnum 使用系统栈时，监听器可以请求启用 Fast Open。\code{tcp\_connect\_fast\_open} 只提交一次允许重放的非空数据前缀。主机决定是否在握手期间发送。结果记录套接字已接受的字节数。发送余下部分前须检查套接字错误。标准库不自动重试。虚拟栈的行为见 \clause{lib.network.tcp.fast}。
 
 \pnum \code{read\_vectored} 和 \code{write\_vectored} 按实参顺序传输数据前缀，每次至多提交 16 个非空跨度及 2147483647 字节。可写范围不得重叠。\code{send\_file} 接受路径或现有映射、偏移量和可选的字节数。传输期间须保持文件大小稳定。传入映射时包含私有修改。三种操作在传输出错时也报告进度。
 \end{draftclause}
@@ -215,17 +577,23 @@ val data = http.get_string("localhost:8080/items?page=1")
 \end{draftclause}
 
 \begin{draftclause}{DNS 记录与传输}{lib.network.dns.records}
-\pnum \code{dns.query} 按顺序查询配置的服务器，或使用指定的数值服务器地址。UDP 回复截断时改用 TCP 重试，重试不计入 UDP 超时。\code{dns\_packet} 保留全部四个区段，可解码 A、AAAA、CNAME、MX、TXT、SRV、PTR、NS、SOA、HTTPS、SVCB 和 CAA。编码时按类型重建 IN 字段，不使用名称压缩。不透明数据不得包含压缩指针。
+\pnum \code{dns.query} 按顺序查询配置的服务器，或使用指定的数值服务器地址。UDP 回复截断时改用 TCP 重试，重试不计入 UDP 超时。\code{dns\_packet} 保留全部四个区段，可解码 A、AAAA、CNAME、MX、TXT、SRV、PTR、NS、SOA、HTTPS、SVCB、CAA、DNAME、HINFO、RP、NAPTR 和 URI。SPF、AVC 和 RESINFO 保留分段文本。其他记录保留协议类型编号和原始数据。编码时按类型重建 IN 字段，不使用名称压缩。不透明数据不得包含压缩指针。
 
 \pnum \code{dns\_client} 可选择 UDP、经身份验证的 TLS 或 HTTPS POST。每个事件循环单独使用客户端。相同的并发问题共享一次交换，各自独立解码结果。缓存容量默认为零。正容量按问题数限制缓存，按插入顺序淘汰。剩余生存期和 HTTP 新鲜度共同限制复用。失败、空答案和过期记录不入缓存。
 \end{draftclause}
 
 \begin{draftclause}{独立 QUIC 流}{lib.network.quic.streams}
+
+\note{\textbf{实验性。}QUIC v1 传输也可独立于 HTTP/3 承载流。数据报见 \clause{lib.network.clients}。}
+
 \pnum \code{quic.connect} 和 \code{connect\_async} 使用解析得到的首个地址，验证原始主机身份，并要求应用协议标识与 \code{quic.listen} 一致。标识长度为 1 至 255 字节。监听器和接受的连接共用一个 UDP 套接字和事件循环。流直接传输应用数据，不使用 HTTP 帧或早期数据。
 
 \pnum 双方均可在额度内开启双向流。写入将字节复制至发送队列。\code{shutdown\_write} 将 FIN 加入队列。\code{finish\_async} 等待确认。非空读取在收到流结束标志并读尽数据后返回零。流持有对连接的引用。显式关闭监听器会结束所有共享其套接字的连接。
 
 \pnum QUIC 等待接收数据、应用进展、取消，或丢包恢复、发送节奏、路径验证、空闲到期及关闭过程中最早的截止时间。没有待处理截止时间的监听器无需周期性唤醒。
+
+\pnum 每个 \code{quic\_transport} 的 \code{max\_local\_streams} 默认允许同时保有 100 条本端发起的双向流。调低上限不关闭已有流。零表示暂停新建本地流。达到上限或用尽对端流额度时，\code{open\_stream()} 抛出 \code{network\_error.limit\_exceeded}。
+
 \end{draftclause}
 
 \begin{draftclause}{HTTP 请求诊断}{lib.network.trace}

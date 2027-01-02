@@ -97,7 +97,7 @@ class build_targets {
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.build.link}
 \begin{lstlisting}[style=synopsis]
-// jvav:target desktop
+#if target.desktop
 namespace std.build.link
 import std.build
 import std.collections
@@ -133,12 +133,14 @@ class elf_layout {
     fun script(): string
 }
 fun project.layout(configure: elf_layout.() -> void)
+#endif
 \end{lstlisting}
 \Needspace{6\baselineskip}
 \phantomsection\label{libns:std.link}
 \begin{lstlisting}[style=synopsis]
-// jvav:target freestanding
+#if target.freestanding
 namespace std.link
 
 forceinline fun symbol_address(constexpr name: string): uintptr
+#endif
 \end{lstlisting}

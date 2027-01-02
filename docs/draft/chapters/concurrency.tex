@@ -1,5 +1,5 @@
 \topic{Concurrent memory model}
-\lead{Synchronization determines which writes another thread can observe. The compiler uses ownership, borrows and synchronization contracts to check whether concurrent accesses are safe.}
+\lead{Synchronization determines which writes another thread can observe. The compiler uses ownership, access permissions and synchronization contracts to check whether concurrent accesses are safe.}
 
 \begin{draftclause}{Execution order}{thread.order}
 
@@ -40,7 +40,7 @@
 
 \begin{draftclause}{Atomic objects and coherence}{thread.atomic}
 
-\pnum Each atomic object in \clause{atomics.values} has a total order of its modifications, its \emph{modification order}. Atomic references to the same word share this order. Initialization before sharing supplies the initial value. Only atomic accesses are permitted during an atomic reference's borrow. Atomicity of a pointer does not extend to its target.
+\pnum Each atomic object in \clause{atomics.values} has a total order of its modifications, its \emph{modification order}. Atomic references to the same word share this order. Initialization before sharing supplies the initial value. Only atomic accesses are permitted while an atomic reference to the word is active. Atomicity of a pointer does not extend to its target.
 
 \pnum Each atomic read takes its value from a specific modification, which can be the initial write. Equal bits do not identify the source. A successful read-modify-write is one modification and reads the value written by its immediate predecessor in modification order. A failed comparison performs only a read.
 
@@ -92,31 +92,31 @@ Release fence sequenced before $X$ & Acquire fence sequenced after $Y$ \\
 
 \pnum The check must account for interior mutation, synchronization contracts and thread affinity. A \code{val} binding, a \code{view} path or thread-safe reference counting alone cannot establish safe sharing. A guard that must unlock on the acquiring thread cannot pass to another thread by ownership.
 
-\pnum For one-shot work, an ordinary capture may implicitly transfer exclusive ownership of a sendable object if no conflicting alias access or outstanding conflicting borrow can survive the handoff. Check this condition at submission. Explicit \code{move} consumes the source binding and is subject to the same condition.
+\pnum For one-shot work, an ordinary capture may implicitly transfer exclusive ownership of a sendable object if no conflicting alias access or conflicting access right can survive the handoff. Check this condition at submission. Explicit \code{move} consumes the source binding and is subject to the same condition.
 
 \pnum If invocations of one callback can overlap, captures common to them must support the shared accesses they perform. Moving a mutable object into the callback once cannot give each invocation exclusive access.
 
 \note{The names \code{sendable} and \code{shareable} are provisional. The forms \code{is\_sendable<T>} and \code{is\_shareable<T>} illustrate possible type queries.}
 \end{draftclause}
 
-\begin{draftclause}{Cross-thread borrows}{thread.borrow}
+\begin{draftclause}{Cross-thread access to existing storage}{thread.borrow}
 
-\pnum On every reachable path, storage must remain live and stable from handoff through the worker's last possible use, including cleanup. Shared reads require safe sharing. During an exclusive borrow, the original path and all other aliases must exclude conflicting accesses. Local storage meeting these conditions can be borrowed directly.
+\pnum On every reachable path, storage must remain live and stable from handoff through the worker's last possible use, including cleanup. Shared reads require safe sharing. While the worker has exclusive access, the original path and all other aliases must exclude conflicting accesses. Local storage meeting these conditions can be accessed directly by the worker.
 
 \pnum The storage duration of a global variable alone cannot establish safe access across threads. Account for accesses through its global name, aliases and forwarding parameters. When all conflicting accesses occur while holding the same mutex, \clause{thread.sync} establishes their order. If the analysis cannot determine whether an unprotected conflicting access is possible, the obligation is unknown under \clause{thread.proof}.
 
-\pnum Confirmed completion establishes that the worker can no longer access the borrowed object. References escaping through results or other work remain subject to lifetime checks. Scope exit covers only work tracked by the scope and guaranteed to finish by that exit. The guarantee must cover normal and early returns, exceptions and cancellation.
+\pnum Confirmed completion establishes that the worker can no longer access the designated object. References escaping through results or other work remain subject to lifetime checks. Scope exit covers only work tracked by the scope and guaranteed to finish by that exit. The guarantee must cover normal and early returns, exceptions and cancellation.
 
 \pnum A synchronous parallel algorithm must confirm completion of all started work, including cleanup, before returning or throwing to the caller. This guarantee imposes no order among the workers.
 
-\pnum Disjoint ranges of the same storage can be borrowed exclusively by separate workers. Each range inherits the source's element permissions. Disjoint element slots do not establish that the objects they reference are disjoint.
+\pnum Disjoint ranges of the same storage can each be accessed exclusively by a different worker. Each range inherits the source's element permissions. Disjoint element slots do not establish that the objects they reference are disjoint.
 
-\example{In the working notation \code{data.split\_at(i)}, a successful check of $0\leq i\leq n$ divides a range of length $n$ into $[0,i)$ and $[i,n)$. Either side can be empty. Two workers can write one side each. The original container cannot reallocate that storage while it is borrowed.}
+\example{In the working notation \code{data.split\_at(i)}, a successful check of $0\leq i\leq n$ divides a range of length $n$ into $[0,i)$ and $[i,n)$. Either side can be empty. Two workers can write one side each. The original container cannot reallocate that storage while either worker still has access to it.}
 \end{draftclause}
 
 \begin{draftclause}{Three outcomes of a safety check}{thread.proof}
 
-\pnum On each reachable path, check each safety obligation where an operation relies on it, following \clause{storage.safety} and \clause{effect.safety}. Apply the static inference rules to types, contracts, control flow, aliases, borrows and established synchronization. Optimization level must not change the outcome.
+\pnum On each reachable path, check each safety obligation where an operation relies on it, following \clause{storage.safety} and \clause{effect.safety}. Apply the static inference rules to types, contracts, control flow, aliases, access permissions and established synchronization. Optimization level must not change the outcome.
 
 \begin{drafttable}{P{.18\linewidth}P{.31\linewidth}Y}
 \textbf{Outcome} & \textbf{Evidence} & \textbf{Consequence} \\\midrule
@@ -125,11 +125,11 @@ Unknown & The check establishes neither the condition nor its negation. & Safe c
 Disproved & The check establishes the negation. & The program is ill-formed. Diagnose the contradiction even in \code{unsafe}. \\
 \end{drafttable}
 
-\pnum Every obligation must hold on every path. Diagnostics must distinguish missing evidence from a known violation and identify the relevant access or borrow. Failure to prove a condition does not establish that execution will produce a data race.
+\pnum Every obligation must hold on every path. Diagnostics must distinguish missing evidence from a known violation and identify the relevant access or binding. Failure to prove a condition does not establish that execution will produce a data race.
 
 \pnum A caller can establish facts by satisfying a precondition, returning early or using a checked operation. A check must succeed before the access that relies on it. The failure path cannot rely on that fact. Facts apply only to the corresponding values, storage and duration. Replacing an index, changing an alias or reallocating storage requires reassessment of affected obligations.
 
-\example{Two workers need exclusive writes to elements $i$ and $j$ of one array. Assume valid indices, separate nonempty storage per element and all other obligations satisfied. Known $i\ne j$ permits parallel writes. Known $i=j$ makes the exclusive borrows conflict. If the relation is unknown, \code{requires i != j} can place the proof on the caller, or \code{if (i == j) return} can exclude the equal case.}
+\example{Two workers need exclusive writes to elements $i$ and $j$ of one array. Assume valid indices, separate nonempty storage per element and all other obligations satisfied. Known $i\ne j$ permits parallel writes. Known $i=j$ makes the exclusive accesses conflict. If the relation is unknown, \code{requires i != j} can place the proof on the caller, or \code{if (i == j) return} can exclude the equal case.}
 \end{draftclause}
 
 \begin{draftclause}{Unchecked safety conditions}{thread.assume}
@@ -138,9 +138,9 @@ Disproved & The check establishes the negation. & The program is ill-formed. Dia
 
 \pnum An assumption cannot contradict known facts, extend a lifetime, grant extra permissions or create synchronization. If an unchecked guarantee on which execution relies is false, behavior is undefined.
 
-\example{Use the provisional notation \code{assume\_disjoint(a,b)} for disjointness of two specified ranges. If $a$ is known to be nonempty, \code{assume\_disjoint(a,a)} must be rejected. Even disjoint ranges still require writable storage valid throughout the borrow.}
+\example{Use the provisional notation \code{assume\_disjoint(a,b)} for disjointness of two specified ranges. If $a$ is known to be nonempty, \code{assume\_disjoint(a,a)} must be rejected. Even disjoint ranges still require writable storage valid throughout the operation.}
 
-\note{The names \code{assume\_exclusive}, \code{assume\_sendable} and \code{assume\_shareable} also illustrate the scope of individual assumptions. A library can take responsibility inside an abstraction. For example, a guard grants exclusive access only while holding a lock and prevents the borrow from escaping past unlock.}
+\note{The names \code{assume\_exclusive}, \code{assume\_sendable} and \code{assume\_shareable} also illustrate the scope of individual assumptions. A library can take responsibility inside an abstraction. For example, a guard grants exclusive access only while holding a lock and prevents a reference to protected storage from escaping past unlock.}
 \end{draftclause}
 
 \begin{draftclause}{Parallel execution and commits}{thread.parallel}

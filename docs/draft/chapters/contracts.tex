@@ -40,6 +40,8 @@ fun shipping_fee(total: int): int {
 
 \pnum An ordinary call must prove the safety obligations. In \code{unsafe} the caller can take responsibility for an unproved safety condition. Known contradictions are errors. This does not discharge ordinary \code{requires} clauses. External headers may express requirements but cannot claim postconditions.
 
+\pnum In contracts and assumptions, the contextual keyword \code{dibs} in the unqualified predicate \code{dibs(h)} is an alias for \code{\_\_exclusive}.
+
 \pnum \code{\_\_exclusive(h)} describes exclusive access to a resource identified by a by-value pointer, enumeration or handle parameter. A requirement demands that access on entry. \code{ensures \_\_exclusive(h)} establishes it on normal return and \code{ensures !\_\_exclusive(h)} releases it. A parameter admits at most one exclusive access condition at entry and one at exit. Copies naming the same tracked resource share its state. A second acquisition while held or a use requiring exclusive access after release is invalid.
 
 \pnum In an \code{unsafe requires} clause, \code{disjoint(a,b,n)} requires the two ranges of \code{n} elements starting at \code{a} and \code{b} to be disjoint. This condition alone grants no read or write permission.

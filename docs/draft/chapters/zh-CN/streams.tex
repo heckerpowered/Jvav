@@ -1,5 +1,5 @@
 \topic{流与设备}
-\lead{流是借用的通道。接收字节、交付设备和持久化是三个不同的事件。}
+\lead{流引用由提供方持有的通道。接收字节、交付设备和持久化是三个不同的事件。}
 
 \begin{draftclause}{标准通道}{lib.stream}
 
@@ -31,7 +31,11 @@
 
 \pnum 所有受支持位宽的整数（包括 \code{bitint($N$)} 和 \code{ubitint($N$)}）按十进制输出，不加前导零。零输出为 \code{0}，负数以负号开头。布尔值用 \code{true} 或 \code{false}，\code{integer\_format} 遵循 \clause{lib.format}。\code{write\_int} 使用十进制，\code{write\_byte} 输出一个字节。\code{char8} 原样输出一个字节。单个宽字符须表示一个标量。文本以 UTF-8 输出，保留零并将 UTF-16 代理对一起解码。无效基数或无效标量使该项失败。
 
-\pnum 静态类型对应的 \code{print\_one\_nolock} 专用化提供打印器。缺少支持的类型非良构。打印器不得抛出异常或重新获取锁，并须报告失败。\code{print\_unbuffered\_nolock} 接收有效整数项的确切格式化长度。内置打印器不分配中间字符串。设备等待和锁竞争没有固定时间上界。
+\pnum 枚举值和数据枚举的具体分支默认只输出当前分支的标识符（\clause{dcl.enum}）。例如，\code{println(cache\_kind.data)} 输出 \code{data} 后追加一个 LF。打印器省略载荷，包括名为 \code{name} 的字段。
+
+\pnum 对满足 \code{std.io.formattable} 的值，\code{format}、\code{print} 和 \code{println} 调用其 \code{format\_to} 方法。可以用成员或公开扩展实现该方法（\clause{temp.interface}）。形参 \code{out} 仅在调用期间指向写入目标。连续的 \code{out.print} 从上一次写入结束处继续，不添加分隔符或换行，也不重新获取锁。写入失败后，后续写入无效，外层打印器报告失败。格式化方法抛出的异常视为打印失败。只有外层 \code{println} 追加换行。
+
+\pnum 已有的流专用 \code{print\_one\_nolock} 和目标专用 \code{print\_value\_nolock} 特化仍然优先。自定义格式优先于枚举的默认格式。缺少支持的类型非良构。\code{print\_unbuffered\_nolock} 接收有效整数项的确切格式化长度。内置打印器不分配中间字符串。设备等待和锁竞争没有固定时间上界。
 
 \end{draftclause}
 
@@ -69,11 +73,15 @@
 
 \pnum 操作 \code{has\_exited()} 轮询一次退出状态。\code{wait()} 和 \code{wait\_async()} 在等待完成后返回共享的 \code{process\_result}。接收时长的重载报告是否观察到退出。时长非正时仅轮询一次。超时不影响其他等待及进程本身。等待进程等价于等待其 \code{wait\_async()} 返回的任务。
 
+\pnum 结果的 \code{termination} 区分正常退出 \code{exited}、信号终止 \code{signaled} 和状态不可得 \code{unavailable}。POSIX 信号终止时，\code{signal\_number} 保存信号编号，\code{exit\_code} 为兼容旧调用返回 128 加信号编号。正常退出即使返回相同的数值也没有信号编号。捕获输出的 \code{result} 保留这一区别。
+
 \pnum 等待观察对象不会消耗子进程的退出状态，其结果的 \code{has\_exit\_code} 为假。退出前读取 \code{exit\_code} 抛出 \code{still\_running}。退出后若退出码不可用，读取退出码或由其推导的 \code{success} 抛出 \code{exit\_code\_unavailable}。启动子进程得到的对象在等待完成后保留子进程的退出码。
 
 \pnum 操作 \code{kill()} 请求强制终止绑定的实例。若已观察到退出，则无效果。该请求需要相应权限，无法安全识别目标时必须失败。调用方可另行等待以确认退出。
 
 \example{执行 \code{val child = process.start(program)} 后，可通过 \code{process.find(child.id)} 取得另一个对象来等待同一进程。只有 \code{child.wait()} 提供退出码。}
+
+\pnum 在 Windows 上，添加引号和转义后的命令行连同可执行文件名、分隔符和终止零最多占 32767 个 UTF-16 码元。超出该限制时抛出 \code{process\_error.invalid\_argument}。
 \end{draftclause}
 
 \input{chapters/generated/process}

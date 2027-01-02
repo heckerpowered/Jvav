@@ -1,15 +1,17 @@
 \begin{draftclause}{页预留与存储复用}{lib.host.storage}
 \pnum 在 \code{std.memory.virtual} 中，\code{virtual\_memory.reserve} 将正字节数向上取整到页边界。访问前须先提交对应区间。各页操作的偏移和正长度均须是预留粒度的整数倍。保护页禁止访问，直至更改保护方式。撤销提交会丢弃原有内容。大页要求宿主支持，也可能需要额外权限。
 
-\pnum 使用借用跨度时须保留所有者。改变保护方式或提交状态前须结束冲突的借用。同一预留区上的操作须串行执行。驻留页数是采样值。预取提示宿主即将使用这些页，不保证页保持驻留。
+\pnum 使用跨度时须保留所有者。改变保护方式或提交状态前须结束与之冲突的访问。同一预留区上的操作须串行执行。驻留页数是采样值。预取提示宿主即将使用这些页，不保证页保持驻留。
 
-\pnum 在 \code{std.memory.pool} 中，\code{aligned\_alloc} 要求以字节计的对齐量为二的幂。\code{memory\_pool} 在最后一个所有者释放定长块时回收该块。获取与释放须串行执行。缓存对齐的所有者对齐所存的值。侵入式链表借用节点。解除链接前须保持节点地址不变。
+\pnum 在 \code{std.memory.pool} 中，\code{aligned\_alloc} 要求以字节计的对齐量为二的幂。\code{memory\_pool} 在最后一个所有者释放定长块时回收该块。获取与释放须串行执行。缓存对齐的所有者对齐所存的值。侵入式链表不拥有所链接的节点。解除链接前须保持节点地址不变。
 \end{draftclause}
 
 \begin{draftclause}{线程绑定与同步}{lib.host.coordination}
 \pnum 在 \code{std.concurrency.thread} 中，\code{thread.current} 的每次操作都作用于执行该操作的原生线程。保存这个值不会固定线程身份。要记录当前标识符，可读取 \code{thread.current.id}。\code{stack\_size} 以字节计，\code{cpu\_time} 表示该线程已消耗的处理器时间。这三个属性只读。\code{sleep(delay)} 阻塞调用线程，\code{yield()} 请求让出时间片。
 
-\pnum 可读写 \code{name}、\code{priority}、\code{scheduling\_policy}、\code{affinity} 和 \code{qos}。例如，\code{thread.current.name = "worker"} 设置调用线程的名称。名称中不得含有空字符。单独写入优先级保留当前调度策略。亲和性掩码因宿主而异。Darwin 提供服务质量等级并拒绝显式处理器掩码。保留 \code{this\_thread} 静态方法以兼容已有调用。
+\pnum 可读写 \code{name}、\code{priority}、\code{scheduling\_policy}、\code{affinity} 和 \code{qos}。例如，\code{thread.current.name = "worker"} 设置调用线程的名称。名称中不得含有空字符。单独写入优先级保留当前调度策略。亲和性掩码因宿主而异。Darwin 拒绝显式处理器掩码。保留 \code{this\_thread} 静态方法以兼容已有调用。
+
+\pnum 可将 \code{thread.current.qos} 设为 \code{thread\_qos.performance}、\code{thread\_qos.efficiency} 或 \code{thread\_qos.automatic}。调度偏好分别映射到 Darwin 服务质量等级、Linux 利用率钳制或 Windows 执行速度节流。读取属性时，将当前原生设置映射回调度偏好。处理器和频率由调度器决定。宿主不支持请求时抛出 \code{thread\_error.unavailable}。Darwin 还通过 \code{native\_qos} 提供原生等级数值。
 
 \pnum \code{thread\_local<T>} 的绑定仅在 \code{with\_value} 的同步调用期间有效。正常返回和异常传播均恢复先前的绑定。调度器可能在另一线程上恢复挂起的任务。
 
@@ -23,31 +25,82 @@
 \begin{draftclause}{文件与异步传输}{lib.host.transfers}
 \pnum 在 \code{std.io.filesystem} 中，\code{random\_file} 按字节偏移读写，无须共享逻辑游标。传输量小于请求量仍可成功。须按返回的字节数推进偏移。使用受保护区域时须保留区间锁守卫。显式调用 \code{sync()} 可获知刷盘失败。直接输入输出的对齐要求、预分配、打洞、克隆、权限和属性名取决于文件系统与宿主。
 
+\pnum 已打开文件的 \code{file.permissions} 返回所有者和组，以十进制 Unix 标识符或 Windows SID 字符串表示。Unix 模式位在 Windows 上为空。导入 \code{std.io.filesystem.posix} 可读取 \code{file.mode}，并在 Linux 上读写访问 ACL，在 macOS 上访问扩展 ACL。没有扩展 ACL 时返回空值。导入 \code{std.io.filesystem.windows} 可用 SDDL 表示 Windows DACL。通过 \code{file.acl} 读取，用 \code{file.set\_acl(text)} 写入。操作需要相应权限，文本格式取决于宿主。
+
 \pnum 在 \code{std.io.temporary} 中，\code{temporary\_file()} 独占创建新文件。POSIX 立即移除文件名。Windows 请求关闭时删除。在 \code{std.io.storage} 中，\code{volume.volumes()} 报告可见挂载点或 Windows 盘符。容量和可用空间均以字节计。
 
 \pnum 在 \code{std.io.async} 中，\code{io\_queue} 使用共享或调用方提供的工作线程池。每项请求保留设备和字节数组直至完成。每个缓冲区限一个调度线程使用。传输结束前不得关闭设备或通过别名访问存储。提交前检查取消状态。已开始的阻塞操作可能推迟完成。若流读取等待同一池中排队的写入，须为写入留出可用工作线程。\code{io\_batch.drain()} 取走待处理请求，等待全部完成，按加入顺序返回结果或报告第一个失败。
 
-\pnum 目录监听比较连续快照中的名称、种类、长度和修改时间。重命名可表现为删除与创建。采样失败保留前一次快照。异步等待的间隔须为正。轮询可能漏掉两次采样之间发生又撤销的变化。
+\pnum 目录监听比较连续快照中的名称、种类、长度和修改时间。重命名可表现为删除与创建。采样失败保留前一次快照。同步调用 \code{wait(timeout\_ms)} 使用系统通知唤醒后比较快照。负值表示无限等待，零表示立即轮询，超时返回空向量。异步等待的间隔须为正。轮询可能漏掉两次采样之间发生又撤销的变化。
+
+\pnum 文件操作使用 \code{std.io.filesystem.file}。兼容名称 \code{std.io.file.file} 指代同一类型。\code{open} 和 \code{map} 返回私有映射。\code{open\_write} 以及指定长度的 \code{create} 和 \code{append} 返回共享可写映射。省略长度的 \code{create} 和 \code{append} 返回输出流。目标已存在时，\code{file.create(name)} 和 \code{path.create()} 均抛出 \code{already\_exists}。需要截断或新建时使用 \code{overwrite}。
+
+\pnum POSIX 上的 \code{path.from\_bytes} 可保留不符合 UTF-8 的名称。通过 \code{bytes} 取得副本。\code{has\_text} 为假时，读取 \code{text} 或目录项的 \code{name} 抛出 \code{path\_error.invalid\_encoding}。可将 \code{directory\_entry.component} 传给目录句柄，直接使用原始字节。
+
+\pnum \code{std.io.file} 和 \code{std.io.filesystem} 的路径须非空且不含零字节。路径长度限制由系统和文件系统决定。Windows 按转换后的 UTF-16 名称及终止符所需的长度分配缓冲区。
+
+\clausebreak
+\pnum \code{directory.watch\_detailed} 还比较宿主文件标识和属性。能配对的重命名事件包含相对于监听根目录的新旧路径。同一路径的标识改变时可报告替换。无法唯一配对的移动仍可能表现为删除与创建。
+
+\pnum \code{terminal.read\_key\_event()} 读取一次按键，不回显。字符事件包含一个 Unicode 标量值。可识别的修饰键取决于终端。POSIX 上转义序列的超时按相邻字节之间的毫秒数计，须为非负值。
 \end{draftclause}
 
 \begin{draftclause}{进程与宿主测量}{lib.host.measurements}
 \pnum 在 \code{std.system.process} 中，父子进程查询返回观测结果。调用方使用时，对应进程可能已经退出。原生优先级、资源计数和可查询的资源限制因宿主而异。\code{process\_group} 拥有直接启动的子进程。显式等待按启动顺序返回结果。析构等待尚未结束的子进程，不终止它们。等待前须读完重定向的输出。
 
-\pnum 在 \code{std.system} 中，\code{user.current()} 标识有效账户。启动时刻由墙上时钟和开机时长估算。在 \code{std.system.hardware} 中，使用总计数差为正的连续样本计算处理器利用率。处理器特性描述正在运行的宿主。缓存描述和 NUMA 节点以宿主提供的信息为准。内存以字节计，可用内存的估算方法因宿主而异。
+\pnum 在 \code{std.system} 中，\code{user.current()} 标识有效账户。启动时刻由墙上时钟和开机时长估算。在 \code{std.system.hardware} 中，使用总计数差为正的连续样本计算处理器利用率。缓存描述和 NUMA 节点以宿主提供的信息为准。内存以字节计，可用内存的估算方法因宿主而异。
+
+\pnum \code{cpu.supports(feature)} 查询当前宿主的处理器特性，无法确认支持时返回 \code{false}。\code{cpu.features()} 返回新的 \code{vector<cpu\_feature>}，按声明顺序列出当前支持的枚举项，每项只出现一次。这两项查询不改变编译目标的指令集，也不申请额外权限。\code{crc32} 表示 Arm CRC 扩展。\code{crc32c} 涵盖 Arm CRC 和 x86 SSE4.2 提供的 CRC32C 指令。枚举项 \code{x86\_64\_baseline}、\code{x86\_64\_v2}、\code{x86\_64\_v3} 和 \code{x86\_64\_v4} 依次对应累积的 x86-64 psABI 等级，包含所需的操作系统寄存器状态。
+
+\pnum 宿主无法确定是否支持时，\code{cpu.support(feature)} 返回空值。\code{cpu.capabilities()} 返回的快照保留支持、不支持和未知三种结果，可重复查询。比较两次 \code{cpu.processor\_statistics()} 的结果时，以处理器组和组内索引配对。同一级缓存可分别列出指令缓存与数据缓存。宿主未提供的拓扑信息和内存压力读数保持缺省。
+
+\pnum 向 \code{signal\_listener} 传入一个信号或非空信号跨度时，以显式选择替换默认集合。存在不支持的信号时，在安装前报错。关闭后恢复原有处理程序。多次信号可合并。
 \end{draftclause}
 
 \begin{draftclause}{设备与桌面状态}{lib.host.devices}
-\pnum 在 \code{std.device} 中，\code{system\_device.devices(kind)} 按设备种类返回快照。\code{usb\_device.devices()}、\code{camera.cameras()} 和 \code{gamepad.controllers()} 分别选取 USB 设备、摄像头和游戏控制器。各入口的 \code{watch()} 按相同种类建立监听。枚举不授予打开或操作设备的权限。标识符仅在本机有意义，可能被复用。没有流路径时不能以通用字节流访问。从已打开的流借用的原生句柄随最后一个所有者释放而失效。须分别检查原生错误码与传输字节数。
+\pnum 在 \code{std.device} 中，\code{system\_device.devices(kind)} 按设备种类返回快照。\code{usb\_device.devices()}、\code{camera.cameras()} 和 \code{gamepad.controllers()} 分别选取 USB 设备、摄像头和游戏控制器。各入口的 \code{watch()} 按相同种类建立监听。枚举不授予打开或操作设备的权限。标识符仅在本机有意义，可能被复用。没有流路径时不能以通用字节流访问。从已打开的流取得的原生句柄随最后一个所有者释放而失效。须分别检查原生错误码与传输字节数。
 
-\pnum 串口采用原始模式、八个数据位、无校验位和一个停止位，速率以波特计。RS-485 模式要求 Linux 驱动实现对应的控制操作。设备与显示器监听按请求重新枚举，不隐式启动后台轮询。
+\pnum 例如，\code{system\_device.devices(.camera)} 由形参确定枚举类型 \code{device\_kind}。操作设备时，另行导入相应的协议模块。\code{std.device.can} 的 \code{open\_can} 在 Linux 上绑定已有的 CAN 接口。串口适配器须事先进入 SLCAN 数据模式。接口速率与串口波特率分别设置。\code{parse\_slcan} 只解析一帧，无需打开设备。
 
-\pnum 在 \code{std.system.desktop} 中，主显示器标记、像素模式、刷新率、外接电源状态或电池电量为空时，表示对应信息不可用。Linux DRM 可能只报告首选模式。Linux 使用首个可读取的系统电池的电量百分比。Windows 和 macOS 上，休眠抑制对象在生存期内请求阻止空闲休眠。Linux 后端报告此操作不可用。
+\pnum 串口默认采用原始模式、八个数据位、无校验位和一个停止位，速率以波特计。RS-485 模式要求 Linux 驱动实现对应的控制操作。设备与显示器监听按请求重新枚举，不隐式启动后台轮询。
 
-\pnum 在 \code{std.system.graphics} 中，\code{gpu.adapters()} 分别报告独立显存、共享内存和建议工作集大小。不可用的字段为空。在界面线程读取显示器的 \code{screen.dpi} 或 \code{screen.hdr}。两次读取分别查询宿主。需要同一份快照时使用 \code{screen.info()}。HDR 字段描述 macOS 当前扩展动态范围或 Windows 活动的 HDR10 色彩空间。Windows 支持等待下一次垂直消隐。Linux 不从首选模式推断活动输出的属性。
+\pnum 在 \code{std.system.desktop} 中，主显示器标记、像素模式、刷新率、外接电源状态或电池电量为空时，表示对应信息不可用。Linux 优先读取 XRandR 的当前模式、刷新率和物理 DPI，回退到 DRM 时可能只有首选模式。\code{screen.modes()} 列出可用模式。\code{power.batteries()} 返回可用的电池读数。Linux 上各电池均提供可比较的能量数据时，按充满时的能量加权计算电量百分比。否则取可用百分比的平均值。休眠抑制对象在生存期内请求阻止空闲休眠。Linux 需要 logind 服务允许持有空闲抑制锁。
 
+\pnum 在 \code{std.system.graphics} 中，\code{gpu.adapters()} 分别报告独立显存、共享内存和建议工作集大小。不可用的字段为空。在界面线程读取显示器的 \code{screen.dpi} 或 \code{screen.hdr}。两次读取分别查询宿主。需要同一份快照时使用 \code{screen.info()}。\code{hdr} 表示当前是否启用 HDR，\code{hdr\_supported} 表示设备是否支持 HDR。二者均可能未知。Linux 不从首选模式推断活动输出的属性。
+
+\pnum 对枚举得到的适配器调用 \code{adapter.statistics()}。设备忙碌程度以百分比表示。显存用量、容量、进程内存和预算均以字节计。Linux 读取驱动计数器，Windows 报告进程的本地显存用量和预算，macOS 报告 Metal 分配量和建议工作集。缺失的计数器为空，实测零值保留为零。
+
+\pnum \code{screen.wait\_vsync()} 等待一次系统刷新通知。保留 \code{screen.on\_refresh(action)} 返回的对象。每次调用 \code{link.dispatch()} 都等待一次刷新，再在调用线程执行回调。帧时间戳记录收到通知时的单调时钟读数。此操作不提交画面。宿主无法识别或访问输出时可报告 \code{desktop\_error.unavailable}。
+
+\clausebreak
 \pnum 时钟监听比较墙上时间、开机时长和唤醒时长。采样抖动可能产生微小差值。时差变更包括夏令时切换。内存监听报告可用字节数越过应用指定阈值的变化。
 
-\pnum 在 \code{std.system.clipboard} 中，须在界面线程读写 \code{clipboard.text}。没有纯文本时读取结果为 \code{null}。写入 \code{null} 或含空字符的文本时抛出 \code{desktop\_error.invalid\_argument}。发布失败时旧内容可能已被清除。Windows 写入要求存在活动窗口。Linux 后端未接入显示服务器，报告此操作不可用。
+\pnum 在 \code{std.system.clipboard} 中，须在界面线程读写 \code{clipboard.text}。没有纯文本时读取结果为 \code{null}。写入 \code{null} 或含空字符的文本时抛出 \code{desktop\_error.invalid\_argument}。发布失败时旧内容可能已被清除。Windows 写入要求存在活动窗口。Linux 通过 libxcb 读写 X11 或 XWayland 的 UTF-8 文本。没有可用的 X 会话时报告不可用。写入进程提供文本直到失去选择权或退出。
+
+\pnum \code{serial\_port.ports()} 在 macOS 上同时列出 \code{/dev/cu.*} 和 \code{/dev/tty.*}，两个路径可能对应同一串口。Linux 按 \code{/sys/class/tty} 中的设备关联识别设备节点，在没有 sysfs 时仍可识别常见串口名。Windows 列出 COM 端口。枚举不会打开串口。
+
+\clausebreak
+\pnum MIDI 解码器的 \code{max\_message\_bytes} 至少为 3，默认值为 65536。存储空间随输入增长。计数包含状态字节及 SysEx 起止字节。消息超限时解码器复位并抛出 \code{device\_error.invalid\_argument}。
+
+\pnum 在 \code{std.device.midi} 中，按端点方向调用 \code{open\_midi\_input()} 或 \code{open\_midi\_output()}。每个输入端口由一个读取方调用 \code{receive()} 等待一条完整的 MIDI 1.0 消息。字节序列含状态字节，时间戳记录组装完成时的单调时钟读数。\code{send(message)} 或 \code{send(bytes)} 立即发送一条消息，忽略时间戳。解码器上限也适用于输入端口。Linux 保留 \code{open\_midi()} 原始字节流接口。
+
+\pnum 在 \code{std.device.bluetooth} 中，\code{bluetooth\_adapters()} 枚举本地控制器。\code{bluetooth\_device.devices()} 读取已配对设备，不发起扫描或配对。经典蓝牙可通过 \code{peer.connect\_rfcomm(service)} 解析服务 UUID，也可直接传入 1 至 30 的已知通道号。指定本地控制器时使用 \code{adapter.connect\_rfcomm(address, channel)}，也可将通道号换成服务 UUID。宿主可能无法选择指定控制器。返回的流拥有该通道。在 macOS 上须在打开通道的线程使用并释放它。
+
+\pnum HID 报告和相机帧的 \code{max\_read\_bytes} 默认每次读取为 64 MiB。分配返回数组前检查请求容量或帧大小。驱动可能已分配原生缓冲区。PCM 流的 \code{max\_channels} 默认为 256。容量或通道数为零或超过相应预算时抛出 \code{device\_error.invalid\_argument}。调高预算不改变设备或驱动的支持范围。
+
+\clausebreak
+\note{\textbf{实验性设备 I/O。}三个桌面目标均提供 USB 批量传输、HID 报告、手柄输入、相机采集、PCM 流、MIDI 消息、经典蓝牙 RFCOMM 和磁盘几何信息。Windows 的 USB 传输要求 WinUSB 绑定，相机须在打开它的线程上使用和释放。macOS 和 Windows 的手柄事件来自状态采样，可能漏掉采样间的短按。原始 MIDI 流仍限于 Linux。能枚举到设备不代表能打开它。MIDI 解码器独立于流后端处理字节。}
+
+\note{\textbf{实验性原生界面。}\hyperref[libns:std.ui]{\code{std.ui}} 的原生宿主每次调用 \code{run()} 显示一个窗口，在 macOS 上使用主线程，在 Windows 上使用调用方的 UI 线程。标记涵盖原生窗口显示和事件分派。应用也可自行实现宿主来呈现窗口描述。}
+
+\clausebreak
+\pnum \code{system\_device.properties()} 按需读取描述信息。厂商与产品标识符在各自总线内解释。\code{disk\_geometry} 中可用的物理扇区大小、对齐量与传输大小均以字节计。\code{serial\_options} 可选择驱动支持的数据位、校验位、停止位与流控制。
+
+\pnum \code{adapter.capabilities()} 要求能匹配到 Metal、Direct3D 12 或 Vulkan 设备。无法匹配时报告 \code{desktop\_error.unavailable}。\code{gpu.vulkan\_devices()} 独立于显示器列表枚举 Vulkan 设备。每份快照只描述一个后端。查询不可用或不适用时，\code{support(feature)} 返回空值。\code{supports(feature)} 仅在确认支持时返回真。\code{features()} 按声明顺序列出确认支持的项，每项只出现一次。
+
+\pnum Vulkan 扩展名称和版本与各特性位分别保留。使用 \code{include\_formats: true} 请求的快照还可按原生名称查询各格式的能力。仅列出格式不保证支持任何具体用途。应用需要自行启用对应特性并创建资源。
+
+\pnum Vulkan 的 \code{queue\_families()}、\code{memory\_types()} 和 \code{memory\_heaps()} 保留原生顺序。设备级各标志可以来自不同的队列族或内存类型。若多项条件须同时满足，应在同一条目上判断。每个内存类型的 \code{heap\_index} 指向同一快照中的内存堆。容量、进程预算与进程用量以字节计。其他后端的这三个列表为空。
 \end{draftclause}
 
 \input{chapters/generated/platform}
