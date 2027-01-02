@@ -164,6 +164,22 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+  # Each analyzer publishes independently, even if another platform failed.
+  code-scanning:
+    name: Jvav / ${{ matrix.tool }}
+    needs: build
+    if: ${{ !cancelled() && !github.event.deleted }}
+    strategy:
+      fail-fast: false
+      matrix:
+        tool: [mamba, codeql]
+    permissions:
+      contents: read
+      security-events: write
+    uses: ./.github/workflows/jvav-scan.yml
+    with:
+      tool: ${{ matrix.tool }}
+
   # The main branch ruleset requires a single check named Compile.
   compile:
     name: Compile

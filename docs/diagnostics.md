@@ -46,6 +46,16 @@ Each entry in `runs[0].results` contains a severity, a localized message and the
 
 Warnings alone leave the exit status at zero. Source errors produce a report and a nonzero exit status. A successful check with no diagnostics writes an empty results array. Command-line and input failures can stop the check before a report is written. Use a fresh output path in CI to avoid reading a previous run's report.
 
+### GitHub code scanning
+
+On branch pushes and pull requests, [CI](../.github/workflows/ci.yml) uses the Linux x64 toolchain from the same run. [The collector](../tools/code_scanning.py) checks each Jvav project separately, including the self-hosted compiler, package and example projects, and the source trees of the test projects. It also checks the standalone device examples and Jvavify adapters. The compiler selects standard library modules through imports and target conditions. Standalone compiler fixtures include intentional errors and stay outside the scan.
+
+The collector maps embedded library paths back to `src/stdlib/` and combines identical diagnostics. Source errors are included in the report. If an invocation crashes or produces no report, the scan fails without publishing a partial replacement. A separate job [uploads the SARIF file](https://docs.github.com/en/code-security/how-tos/find-and-fix-code-vulnerabilities/integrate-with-existing-tools/upload-sarif-file) under the category `mamba-jvav`. Look for **Mamba** in [Code scanning alerts](https://github.com/heckerpowered/Jvav/security/code-scanning). The scan runs independently of the required `Compile` check and release jobs.
+
+To collect the same report from the repository root with an LLVM-enabled Linux build, run `python3 tools/code_scanning.py build/mamba build/mamba.sarif`. Project descriptions can execute build scripts. The collector does not run test suites or the resulting applications.
+
+CI also runs the [experimental Jvav CodeQL extractor](../tools/codeql/README.md#github-code-scanning) independently. Its query results use the category `codeql-jvav`. Leave CodeQL default setup disabled to allow the workflow to upload those results.
+
 ## Tracing a secret value
 
 When a `constant_time` check cannot establish that an index, shift count or loop condition is public, the error marks the use. The path starts with the source and ends at the use. Each arrow points to a value or operation that depends on the preceding value.

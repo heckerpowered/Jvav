@@ -1,0 +1,105 @@
+name: Jvav code scanning
+
+on:
+  workflow_call:
+    inputs:
+      tool:
+        required: true
+        type: string
+
+jobs:
+  scan:
+    name: Analyze sources
+    runs-on: ubuntu-24.04
+    # Project descriptions can execute code. Only the upload job needs write access.
+    permissions:
+      contents: read
+    outputs:
+      report: ${{ steps.report.outcome }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: jvav-toolchain-linux-x64.tar.gz
+          skip-decompress: true
+          path: ${{ runner.temp }}
+
+      - name: Extract this run's compiler
+        run: |
+          tar -xzf "$RUNNER_TEMP/jvav-toolchain-linux-x64.tar.gz" -C "$RUNNER_TEMP" jvav-toolchain-linux-x64/bin/mamba
+          echo "JVAV_MAMBA=$RUNNER_TEMP/jvav-toolchain-linux-x64/bin/mamba" >> "$GITHUB_ENV"
+
+      - name: Collect Mamba diagnostics
+        if: inputs.tool == 'mamba'
+        run: python3 tools/code_scanning.py "$JVAV_MAMBA" "$RUNNER_TEMP/mamba.sarif"
+
+      - name: Install CodeQL CLI
+        if: inputs.tool == 'codeql'
+        id: cli
+        uses: github/codeql-action/setup-codeql@v4
+
+      - name: Extract and analyze Jvav
+        if: inputs.tool == 'codeql'
+        env:
+          CODEQL: ${{ steps.cli.outputs.codeql-path }}
+        run: |
+          pack="$GITHUB_WORKSPACE/tools/codeql"
+          db="$RUNNER_TEMP/jvav-db"
+          "$CODEQL" database create "$db" --language=jvav --search-path="$pack" \
+            --source-root="$GITHUB_WORKSPACE" --no-tracing \
+            --command="python3 tools/code_scanning.py --emit-codeql \"$JVAV_MAMBA\""
+          "$CODEQL" database analyze "$db" "$pack/queries" --search-path="$pack" \
+            --format=sarifv2.1.0 --sarif-category=codeql-jvav --output="$RUNNER_TEMP/codeql.sarif"
+
+      - id: report
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.tool }}-sarif
+          path: ${{ runner.temp }}/${{ inputs.tool }}.sarif
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Export resolved calls
+        if: inputs.tool == 'codeql'
+        env:
+          CODEQL: ${{ steps.cli.outputs.codeql-path }}
+        run: |
+          "$CODEQL" query run tools/codeql/Calls.ql --database="$RUNNER_TEMP/jvav-db" \
+            --output="$RUNNER_TEMP/calls.bqrs"
+          "$CODEQL" bqrs decode "$RUNNER_TEMP/calls.bqrs" --format=csv --output="$RUNNER_TEMP/calls.csv"
+
+      - uses: actions/upload-artifact@v7
+        if: inputs.tool == 'codeql'
+        with:
+          name: codeql-jvav-calls
+          path: ${{ runner.temp }}/calls.csv
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    name: Upload to GitHub Code Scanning
+    needs: scan
+    # A failure exporting the call inventory does not invalidate the analysis.
+    if: ${{ !cancelled() && needs.scan.outputs.report == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      # The SARIF action uses the checked-out sources to fingerprint results.
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.tool }}-sarif
+          path: ${{ runner.temp }}/reports
+
+      - uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: ${{ runner.temp }}/reports/${{ inputs.tool }}.sarif
+          category: ${{ inputs.tool }}-jvav

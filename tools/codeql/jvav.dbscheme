@@ -24,6 +24,7 @@ jvav_children(int parent: @jvav_node ref, int idx: int ref, int child: @jvav_nod
 jvav_generated(unique int node: @jvav_node ref);
 jvav_unsafe(unique int node: @jvav_node ref);
 jvav_names(unique int node: @jvav_node ref, string name: string ref);
+jvav_namespace_imports(unique int node: @jvav_node ref, string name: string ref);
 jvav_literals(unique int node: @jvav_node ref, string spelling: string ref);
 jvav_operators(unique int node: @jvav_node ref, string spelling: string ref);
 

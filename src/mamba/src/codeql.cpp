@@ -243,6 +243,12 @@ namespace mamba {
                     detail::visit_children(value, child);
                 }
 
+                if (const auto* directive = std::get_if<namespace_directive>(&value); directive && directive->is_import) {
+                    // Header imports share a language marker even for distinct headers.
+                    const auto name = path_name(directive->name.text(text));
+                    if (name != "C" && name != "cpp" && name != "objc")
+                        trap.row("jvav_namespace_imports", entity, name);
+                }
                 if (const auto* call = std::get_if<call_expression>(&value)) {
                     for (std::size_t step = 0; step < call->arguments.size(); ++step) {
                         const auto slot = call->parameter_at(step);

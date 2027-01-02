@@ -74,6 +74,14 @@ class Node extends @jvav_node {
   string toString() { result = this.getKind() }
 }
 
+/** A namespace import, excluding foreign header directives. */
+class NamespaceImport extends Node {
+  NamespaceImport() { jvav_namespace_imports(this, _) }
+
+  /** Gets the path normalized by the binder. */
+  string getNamespaceName() { jvav_namespace_imports(this, result) }
+}
+
 /** A function, parameter or variable. Symbol identity is local to a compilation. */
 class Symbol extends @jvav_symbol {
   string getKind() { jvav_symbols(this, result, _, _) }

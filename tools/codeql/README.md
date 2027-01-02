@@ -4,6 +4,30 @@ Mamba can export a checked compilation as [TRAP](https://codeql.github.com/docs/
 
 This is an experimental language pack. It needs a [Mamba build](../../CONTRIBUTING.md#build-from-source) from this checkout. Building Mamba does not require CodeQL.
 
+## GitHub Code Scanning
+
+[CI](../../.github/workflows/ci.yml) invokes the [Jvav scanning workflow](../../.github/workflows/jvav-scan.yml) on branch pushes and pull requests. The workflow supplies the advanced configuration in YAML. Keep [CodeQL default setup disabled](https://docs.github.com/en/code-security/reference/code-scanning/sarif-files/troubleshoot-sarif-uploads/default-setup-enabled) for this repository. GitHub rejects external CodeQL results while default setup is active.
+
+The workflow installs the CLI with [setup-codeql](https://github.com/github/codeql-action/tree/v4/setup-codeql) and passes this extractor pack to the CLI explicitly. The GitHub language picker does not include Jvav. The workflow analyzes Jvav only. Other languages need their own configuration.
+
+- **CodeQL** uses the `codeql-jvav` category. The CLI runs the alert queries in [queries/](queries/). The first rule reports repeated namespace imports in the same file. Foreign header imports and files without source locations are excluded. Add new alert queries to that directory.
+- **Mamba** uses the `mamba-jvav` category for [compiler diagnostics](../../docs/diagnostics.md#github-code-scanning). Both jobs use the same [project list](../code_scanning.py). A failed compilation stops database creation while the independent compiler job can still publish source errors.
+- **Resolved calls** are available as `calls.csv` in the `codeql-jvav-calls` workflow artifact. The inventory runs separately from the alert queries.
+
+To reproduce database creation and analysis from the checkout root with a matching Linux toolchain, choose a new database directory and run the following commands.
+
+```sh
+pack="$PWD/tools/codeql"
+db="$PWD/build/jvav-db"
+codeql database create "$db" --language=jvav --search-path="$pack" \
+    --source-root="$PWD" --no-tracing \
+    --command="python3 tools/code_scanning.py --emit-codeql build/mamba"
+codeql database analyze "$db" "$pack/queries" --search-path="$pack" \
+    --format=sarifv2.1.0 --sarif-category=codeql-jvav --output=build/codeql.sarif
+```
+
+The CLI passes the TRAP and source archive directories to the collector. Each compilation writes its own TRAP file to the shared database. A file selected by multiple targets can have separate nodes and bindings for each target.
+
 ## Create a database
 
 Use the CodeQL CLI with the extractor directory on its search path. Run these commands from the Jvav repository root. The example selects one project so unrelated programs with their own entry points stay separate.
