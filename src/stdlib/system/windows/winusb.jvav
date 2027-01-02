@@ -1,0 +1,13 @@
+#if target.windows
+namespace std.system.windows.winusb
+
+extern "system" import "winusb.dll" {
+    fun WinUsb_Initialize(handle: uintptr, result: void**): int
+    fun WinUsb_Free(handle: void*): int
+    fun WinUsb_GetAssociatedInterface(handle: void*, index: byte, result: void**): int
+    fun WinUsb_QueryInterfaceSettings(handle: void*, alternate: byte, descriptor: byte*): int
+    fun WinUsb_SetPipePolicy(handle: void*, pipe: byte, policy: uint32, length: uint32, data: void*): int
+    fun WinUsb_ReadPipe(handle: void*, pipe: byte, data: byte*, size: uint32, count: uint32*, overlapped: void*): int
+    fun WinUsb_WritePipe(handle: void*, pipe: byte, data: byte*, size: uint32, count: uint32*, overlapped: void*): int
+}
+#endif

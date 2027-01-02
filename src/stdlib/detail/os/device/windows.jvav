@@ -1,0 +1,180 @@
+#if target.windows
+namespace std.detail.os.device
+
+import std.device
+import std.format
+import std.system.windows.joystickapi
+import std.system.windows.mmeapi
+import std.collections
+import std.memory.buffer
+import std.text
+import std.text.encoding
+import std.system.windows.setupapi
+import std.system.windows.guiddef
+import std.system.windows.errhandlingapi
+
+class device_set {
+    val handle: void*
+    device_set(handle: void*) { this.handle = handle }
+    ~device_set() { unsafe { discard SetupDiDestroyDeviceInfoList(this.handle) } }
+}
+
+/** Return the device interface link for this exact PnP instance. The device
+ * setup class and the interface class are independent. */
+unsafe fun interface_path(id: string_view, guid: view GUID*): string {
+    unsafe {
+        val handle = SetupDiGetClassDevsW(guid, null, 0, 18)
+        if (handle as uintptr == uintptr.max_value) throw device_error.query_failed
+        val set = device_set(handle)
+        val info = byte[](32)
+        val item = info.writable.data as void* as SP_DEVINFO_DATA*
+        item.cbSize = 32
+        val storage = byte[](32)
+        val iface = storage.writable.data as void* as SP_DEVICE_INTERFACE_DATA*
+        iface.cbSize = 32
+        val instance = byte[](400)
+        for (var i: uint32 = 0; true; i += 1) {
+            if (SetupDiEnumDeviceInterfaces(set.handle, null, guid, i, iface) == 0) {
+                if (GetLastError() == 259) break
+                throw device_error.query_failed
+            }
+            var size: uint32 = 0
+            discard SetupDiGetDeviceInterfaceDetailW(set.handle, iface, null, 0, &size, item)
+            if (size < 8) continue
+            var count: uint32 = 0
+            if (SetupDiGetDeviceInstanceIdW(set.handle, item, instance.writable.data as void* as char16*, 200, &count) == 0 || count < 2) continue
+            if (decode_utf16(instance.bytes.subspan(0, (count - 1) as usize * 2)) != id) continue
+            val data = byte[](size as usize)
+            val detail = data.writable.data as void* as SP_DEVICE_INTERFACE_DETAIL_DATA_W*
+            detail.cbSize = 8
+            if (SetupDiGetDeviceInterfaceDetailW(set.handle, iface, detail, size, null, null) == 0) throw device_error.query_failed
+            // The structure is aligned to eight, but the UTF-16 path starts at byte four.
+            var end: usize = 4
+            while (end + 1 < data.size() && (data.bytes[end] != '\0' || data.bytes[end + 1] != '\0')) end += 2
+            if (end + 1 >= data.size() || end < 4) throw device_error.query_failed
+            return decode_utf16(data.bytes.subspan(4, end - 4))
+        }
+        throw device_error.unavailable
+    }
+}
+
+private fun property_text(set: void*, storage: byte[], key: uint32): string {
+    var size: uint32 = 0
+    unsafe {
+        val item = storage.writable.data as void* as SP_DEVINFO_DATA*
+        discard SetupDiGetDeviceRegistryPropertyW(set, item, key, null, null, 0, &size)
+        if (size < 2 || size % 2 != 0) return ""
+        val buffer = byte[](size as usize)
+        if (SetupDiGetDeviceRegistryPropertyW(set, item, key, null, buffer.writable.data, size, null) == 0) return ""
+        return decode_utf16(buffer.bytes.subspan(0, (size - 2) as usize))
+    }
+}
+private fun hardware_component(value: string_view, key: string_view): uint32? {
+    val index = value.find(key)
+    if (index == value.size()) return null
+    val first = index + key.size()
+    var last = first
+    while (last < value.size() && value[last] != '&' && value[last] != '\\' && value[last] != '\0') last += 1
+    return descriptor_hex(value.slice(first, last))
+}
+
+fun device_metadata(device: system_device): device_properties {
+    if (device.id.empty() || device.id.contains("\0")) throw device_error.invalid_argument
+    // The legacy WinMM enumeration uses per-session indices, not PnP IDs.
+    if (device.kind == device_kind.gamepad || device.kind == device_kind.midi) return device_properties(product: device.name)
+    val text = encode_utf16(device.id + "\0")
+    unsafe {
+        val handle = SetupDiCreateDeviceInfoList(null, 0)
+        if (handle as uintptr == uintptr.max_value) throw device_error.query_failed
+        val set = device_set(handle)
+        val storage = byte[](32)
+        val item = storage.writable.data as void* as SP_DEVINFO_DATA*
+        item.cbSize = 32
+        if (SetupDiOpenDeviceInfoW(set.handle, text.bytes.data as view void* as view char16*, 0, 0, item) == 0) throw device_error.unavailable
+        if (!matches(device.kind, device.id, property_text(handle, storage, 7))) throw device_error.invalid_argument
+        val ids = property_text(handle, storage, 1)
+        val primary = ids.slice(0, ids.find("\0"))
+        val pci = primary.starts_with("PCI\\")
+        val vendor = hardware_component(primary, pci ? "VEN_" : "VID_")
+        val product = hardware_component(primary, pci ? "DEV_" : "PID_")
+        val revision = hardware_component(primary, "REV_")
+        val manufacturer = descriptor_text(property_text(handle, storage, 11))
+        val label = descriptor_text(property_text(handle, storage, 0))
+        val location = descriptor_text(property_text(handle, storage, 13))
+        val driver = descriptor_text(property_text(handle, storage, 4))
+        val bus = descriptor_text(property_text(handle, storage, 22))
+        var number: uint32 = 0
+        var bus_number: uint32? = null
+        var width: uint32 = 0
+        var kind: uint32 = 0
+        if (SetupDiGetDeviceRegistryPropertyW(handle, item, 21, &kind, &number as void* as byte*, 4, &width) != 0 && kind == 4 && width == 4) bus_number = number
+        return device_properties(vendor, product, revision, manufacturer, label, bus: bus, location: location, driver: driver, bus_number: bus_number)
+    }
+}
+
+private fun matches(kind: device_kind, id: string_view, category: string_view): bool {
+    if (kind == device_kind.usb) return id.starts_with("USB\\")
+    if (kind == device_kind.hid) return category == "HIDClass"
+    if (kind == device_kind.bluetooth) return category == "Bluetooth"
+    if (kind == device_kind.disk) return category == "DiskDrive"
+    if (kind == device_kind.gpu) return category == "Display"
+    if (kind == device_kind.camera) return category == "Camera"
+    if (kind == device_kind.audio_output) return category == "AudioEndpoint" && id.contains("{0.0.0.")
+    if (kind == device_kind.audio_input) return category == "AudioEndpoint" && id.contains("{0.0.1.")
+    return false
+}
+
+fun enumerate_devices(kind: device_kind): vector<system_device> {
+    if (kind == device_kind.midi || kind == device_kind.gamepad) return multimedia_devices(kind)
+    if (kind == device_kind.can || kind == device_kind.gpio || kind == device_kind.i2c || kind == device_kind.spi) throw device_error.unsupported
+    val result = vector<system_device>()
+    unsafe {
+        val handle = SetupDiGetClassDevsW(null, null, 0, 6)
+        if (handle as uintptr == uintptr.max_value) throw device_error.query_failed
+        val set = device_set(handle)
+        val storage = byte[](32)
+        val item = storage.writable.data as void* as SP_DEVINFO_DATA*
+        item.cbSize = 32
+        val buffer = byte[](400)
+        for (var index: uint32 = 0; true; index += 1) {
+            if (SetupDiEnumDeviceInfo(set.handle, index, item) == 0) {
+                if (GetLastError() == 259) break
+                throw device_error.query_failed
+            }
+            var size: uint32 = 0
+            if (SetupDiGetDeviceInstanceIdW(set.handle, item, buffer.writable.data as void* as char16*, 200, &size) == 0 || size < 2) continue
+            val id = decode_utf16(buffer.bytes.subspan(0, (size - 1) as usize * 2))
+            if (!matches(kind, id, property_text(set.handle, storage, 7))) continue
+            var name = property_text(set.handle, storage, 12)
+            if (name.empty()) name = property_text(set.handle, storage, 0)
+            result.push_back(system_device(kind, id, name, null))
+        }
+    }
+    return result
+}
+
+private fun multimedia_devices(kind: device_kind): vector<system_device> {
+    val result = vector<system_device>()
+    val buffer = byte[](728)
+    unsafe {
+        val data = buffer.writable.data as void*
+        for (var pass = 0; pass < 2; pass += 1) {
+            val game = kind == device_kind.gamepad
+            val count = game ? joyGetNumDevs() : pass == 0 ? midiInGetNumDevs() : midiOutGetNumDevs()
+            for (var i: uint32 = 0; i < count; i += 1) {
+                if (game && joyGetPos(i, data) != 0) continue
+                val error = game ? joyGetDevCapsW(i as uintptr, data, 728) : pass == 0 ? midiInGetDevCapsW(i as uintptr, data, 76) : midiOutGetDevCapsW(i as uintptr, data, 84)
+                if (error != 0) continue
+                val offset: usize = game ? 4 : 8
+                var length: usize = 0
+                while (length < 64 && (buffer.bytes[offset + length] != '\0' || buffer.bytes[offset + length + 1] != '\0')) length += 2
+                val label = decode_utf16(buffer.bytes.subspan(offset, length))
+                val prefix = game ? "joy:" : pass == 0 ? "in:" : "out:"
+                result.push_back(system_device(kind, prefix + decimal(i as int64), label, null))
+            }
+            if (game) break
+        }
+    }
+    return result
+}
+#endif

@@ -1,5 +1,5 @@
-// jvav:target darwin
-namespace std.device.detail
+#if target.darwin
+namespace std.detail.os.device
 
 import std.collections
 import std.device
@@ -10,6 +10,8 @@ import std.text.encoding
 link "IOKit.framework"
 
 extern "C" {
+    fun IORegistryEntryIDMatching(identifier: uint64): void*
+    fun IOServiceGetMatchingService(port: uint32, dictionary: void*): uint32
     fun IOServiceMatching(name: view char*): void*
     fun IOServiceGetMatchingServices(port: uint32, dictionary: void*, iterator: uint32*): int
     fun IOIteratorNext(iterator: uint32): uint32
@@ -22,6 +24,25 @@ class registry_object {
     val handle: uint32
     registry_object(handle: uint32) { this.handle = handle }
     ~registry_object() { unsafe { discard IOObjectRelease(this.handle) } }
+}
+
+/** Resolve a snapshot by registry ID. A disconnected device must not be replaced by a namesake. */
+fun registry_service(id: string_view): registry_object {
+    if (id.empty()) throw device_error.invalid_argument
+    var number: uint64 = 0
+    for (var i: usize = 0; i < id.size(); i += 1) {
+        if (id[i] < '0' || id[i] > '9') throw device_error.invalid_argument
+        val digit = (id[i] - '0') as uint64
+        if (number > (uint64.max_value - digit) / 10) throw device_error.invalid_argument
+        number = number * 10 + digit
+    }
+    unsafe {
+        val match = IORegistryEntryIDMatching(number)
+        if (match == null) throw device_error.query_failed
+        val item = IOServiceGetMatchingService(0, match)
+        if (item == 0) throw device_error.unavailable
+        return registry_object(item)
+    }
 }
 
 private fun service_class(kind: device_kind): view char* {
@@ -51,9 +72,10 @@ fun enumerate_devices(kind: device_kind): vector<system_device> {
             var id: uint64 = 0
             if (IORegistryEntryGetName(entry.handle, &name[0]) != 0 || IORegistryEntryGetRegistryEntryID(entry.handle, &id) != 0) continue
             var length: usize = 0
-            while (length < name.length && (&name[0])[length] != 0) length += 1
+            while (length < name.length && (&name[0])[length] != '\0') length += 1
             result.push_back(system_device(kind, decimal(id as int64), decode_utf8(span<view byte>(&name[0], length)), null))
         }
     }
     return result
 }
+#endif

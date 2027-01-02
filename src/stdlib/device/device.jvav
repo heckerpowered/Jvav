@@ -1,21 +1,30 @@
-// jvav:target desktop
+#if target.desktop
 namespace std.device
 
-import std.device.detail
+import std.detail.optimization
+import std.detail.os.device
 import std.collections
 import std.memory
 import std.memory.buffer
 
 enum device_kind { usb, hid, bluetooth, can, midi, camera, audio_input, audio_output, gamepad, gpu, disk, gpio, i2c, spi }
+[status_domain("device")]
 enum device_error { unsupported, query_failed, unavailable, invalid_argument, open_failed, configure_failed, read_failed, write_failed }
 enum device_change_kind { attached, detached }
 struct device_change(val kind: device_change_kind, val device: system_device)
 
-/** A snapshot, not an open handle. Identifiers are native to the host and
+/** Descriptors read without claiming the device. Vendor and product IDs use
+ * the native bus namespace. The revision is the original numeric value, for
+ * example USB bcdDevice. Missing descriptors remain null. */
+struct device_properties(val vendor_id: uint32? = null, val product_id: uint32? = null, val revision: uint32? = null, val manufacturer: string? = null, val product: string? = null, val serial_number: string? = null, val bus: string? = null, val location: string? = null, val driver: string? = null, val bus_number: uint32? = null, val device_number: uint32? = null, val usb_version: uint32? = null, val usb_class: uint32? = null, val usb_subclass: uint32? = null, val usb_protocol: uint32? = null, val configurations: uint32? = null, val usage_page: uint32? = null, val usage: uint32? = null)
+
+/** A snapshot of the host device list. Identifiers are native to the host and
  * can be reused after removal. Only a device node has a stream path. */
 struct system_device(val kind: device_kind, val id: string, val name: string, val path: string?) {
     static fun devices(kind: device_kind): vector<system_device> = enumerate_devices(kind)
     static fun watch(kind: device_kind): device_watch = device_watch(kind)
+    /** Read current host properties for this ID. A removed device can be unavailable. */
+    fun properties(): device_properties = device_metadata(this)
     fun open(writable: bool = false): device_stream {
         if (this.path == null) throw device_error.unsupported
         return device_stream.open(this.path!!, writable)
@@ -67,28 +76,64 @@ struct device_transfer(val bytes: usize, val error: int)
  * Keep the handle and all outstanding buffers alive until completion. */
 class device_stream {
     private val handle: uintptr
-    private device_stream(handle: uintptr) { this.handle = handle }
-    ~device_stream() { release_device(this.handle) }
+    private val channel: channel_transport?
+    private device_stream(handle: uintptr) {
+        this.handle = handle
+        this.channel = null
+    }
+    friend(channel_transport) private device_stream(handle: uintptr, channel: channel_transport) {
+        this.handle = handle
+        this.channel = channel
+    }
+    ~device_stream() { if (this.channel == null) release_device(this.handle) }
+
+    /** Takes sole ownership of an open native device handle. The caller must transfer
+     * a valid handle that can be closed by the host's ordinary device close operation. */
+    static unsafe fun adopt(handle: uintptr): device_stream = device_stream(handle)
 
     static fun open(path: string_view, writable: bool = false): device_stream = device_stream(open_device(path, writable, false))
 
-    friend(serial_port) private static fun serial(path: string_view, baud_rate: uint32, rs485: bool): device_stream {
-        if (baud_rate == 0) throw device_error.invalid_argument
+    friend(serial_port) private static fun serial(path: string_view, options: serial_options): device_stream {
+        if (options.baud_rate == 0 || options.data_bits < 5 || options.data_bits > 8) throw device_error.invalid_argument
+        if (options.stop_bits == serial_stop_bits.one_and_half && options.data_bits != 5) throw device_error.invalid_argument
+        if (options.stop_bits == serial_stop_bits.two && options.data_bits == 5) throw device_error.invalid_argument
+        if (options.rs485 && options.rts_cts) throw device_error.invalid_argument
         val owner = device_stream(open_device(path, true, true))
-        configure_serial(owner.handle, baud_rate, rs485)
+        configure_serial(owner.handle, options)
         return owner
     }
 
-    nodiscard fun read_some(data: span<byte>): device_transfer = device_read(this.handle, data)
-    nodiscard fun write_some(data: span<view byte>): device_transfer = device_write(this.handle, data)
+    nodiscard fun read_some(data: span<byte>): device_transfer {
+        if (this.channel == null) return device_read(this.handle, data)
+        return this.channel!!.read(data)
+    }
+    nodiscard fun write_some(data: span<view byte>): device_transfer {
+        if (this.channel == null) return device_write(this.handle, data)
+        return this.channel!!.write(data)
+    }
     nodiscard fun read_some(data: byte[]): device_transfer = this.read_some(data.writable)
     nodiscard fun write_some(data: view byte[]): device_transfer = this.write_some(data.bytes)
-    /** Borrow only. The last owner closes the native handle. */
+    /** No ownership is transferred. The last owner closes the native handle. For RFCOMM
+     * this is an IOBluetooth channel on macOS or a SOCKET on Windows. */
     unsafe fun native_handle(): uintptr = this.handle
+}
+
+enum serial_parity { none, odd, even, mark, space }
+enum serial_stop_bits { one, one_and_half, two }
+enum serial_flow_control { none, rts_cts, xon_xoff, both }
+
+/** Raw serial framing. Use 5 through 8 data bits. One and a half stop bits
+ * require five data bits and Windows. RS-485 and RTS/CTS both control RTS
+ * and cannot be requested together. Driver support varies. */
+struct serial_options(val baud_rate: uint32 = 115200, val data_bits: byte = 8, val parity: serial_parity = serial_parity.none, val stop_bits: serial_stop_bits = serial_stop_bits.one, val flow_control: serial_flow_control = serial_flow_control.none, val rs485: bool = false) {
+    val rts_cts: bool get() = this.flow_control == serial_flow_control.rts_cts || this.flow_control == serial_flow_control.both
+    val xon_xoff: bool get() = this.flow_control == serial_flow_control.xon_xoff || this.flow_control == serial_flow_control.both
 }
 
 struct serial_port(val name: string, val path: string) {
     static fun ports(): vector<serial_port> = serial_ports()
     /** Raw 8 data bits, no parity, one stop bit. RS-485 requires driver support. */
-    fun open(baud_rate: uint32 = 115200, rs485: bool = false): device_stream = device_stream.serial(this.path, baud_rate, rs485)
+    fun open(baud_rate: uint32 = 115200, rs485: bool = false): device_stream = this.open(serial_options(baud_rate, rs485: rs485))
+    fun open(options: serial_options): device_stream = device_stream.serial(this.path, options)
 }
+#endif

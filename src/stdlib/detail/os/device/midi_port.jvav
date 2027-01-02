@@ -1,0 +1,24 @@
+#if target.desktop
+namespace std.detail.os.device.midi
+
+import std.device
+import std.detail.os.device.transport
+import std.text
+
+private val program_change: byte = 0xC0
+private val pitch_bend: byte = 0xE0
+private val time_code_quarter_frame: byte = 0xF1
+private val song_select: byte = 0xF3
+private val single_byte_status_start: byte = 0xF4
+
+noexcept fun short_length(status: byte): usize {
+    if (status >= single_byte_status_start) return 1
+    if ((status >= program_change && status < pitch_bend) || status == time_code_quarter_frame || status == song_select) return 2
+    return 3
+}
+
+fun port_number(device: system_device, input: bool): uint32 {
+    if (!device.id.starts_with(input ? "in:" : "out:")) throw device_error.invalid_argument
+    return device_number(device.id.slice(input ? 3 as usize : 4 as usize, device.id.size()))
+}
+#endif

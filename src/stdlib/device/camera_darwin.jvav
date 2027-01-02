@@ -1,0 +1,28 @@
+#if target.darwin
+namespace std.device.camera
+
+import std.device
+import std.detail.os.device
+import std.detail.os.device.transport
+
+/** CoreMediaIO identifiers and manufacturer when reported. Reading them does
+ * not start a capture session or request access to image data. */
+struct camera_identity(val uid: string?, val model_uid: string?, val manufacturer: string?)
+
+private fun camera_property(id: uint32, selector: uint32): string? {
+    var key: uint32[3] = { selector, 0x676c6f62, 0 }
+    var size: uint32 = 8
+    var value: void* = null
+    unsafe {
+        if (CMIOObjectGetPropertyData(id, &key[0], 0, null, 8, &size, &value as void*) != 0 || size != 8 || value == null) return null
+        return media_name(value)
+    }
+}
+
+/** Query the current camera by its numeric object ID. Do not persist the numeric ID. */
+fun system_device.camera_info(): camera_identity {
+    if (this.kind != device_kind.camera) throw device_error.invalid_argument
+    val id = device_number(this.id)
+    return camera_identity(camera_property(id, 0x75696420), camera_property(id, 0x6d756964), camera_property(id, 0x6c6d616b))
+}
+#endif

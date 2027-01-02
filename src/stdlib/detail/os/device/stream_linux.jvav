@@ -1,0 +1,66 @@
+#if target.linux
+namespace std.detail.os.device
+
+import std.device
+import std.text
+import std.io.filesystem
+import std.system.posix
+import std.system.posix.fcntl
+
+constexpr val serial_flags = 0x900 // O_NOCTTY | O_NONBLOCK
+extern "C" import "libc.so.6!__errno_location" fun device_errno(): int*
+fun serial_name(name: string_view): bool {
+    // Keep known nodes visible in containers without sysfs. Other drivers can
+    // register their own TTY names. Virtual consoles have no backing device.
+    if (name.starts_with("ttyUSB") || name.starts_with("ttyACM") || name.starts_with("ttyS") || name.starts_with("ttyAMA") || name.starts_with("rfcomm")) return true
+    return (try? path("/sys/class/tty/" + name + "/device").exists()) ?: false
+}
+
+fun configure_serial(handle: uintptr, options: serial_options) {
+    if (options.stop_bits == serial_stop_bits.one_and_half) throw device_error.unsupported
+    // termios2 with BOTHER accepts an integer rate without a baud table.
+    var state: uint32[11] = {}
+    unsafe {
+        val p = &state[0] as uintptr
+        val reading = __syscall3(ioctl_number, handle, 0x802c542a, p)
+        if (reading < 0) throw __system_error(device_error.configure_failed, (-reading) as uintptr)
+        state[0] = 0
+        state[1] = 0
+        state[2] = 0x1880 | ((options.data_bits as uint32 - 5) << 4) // BOTHER | CREAD | CLOCAL | CSIZE
+        if (options.stop_bits == serial_stop_bits.two) state[2] |= 0x40
+        if (options.parity != serial_parity.none) {
+            state[0] |= 0x10
+            state[2] |= 0x100
+            if (options.parity == serial_parity.odd || options.parity == serial_parity.mark) state[2] |= 0x200
+            if (options.parity == serial_parity.mark || options.parity == serial_parity.space) state[2] |= 0x40000000
+        }
+        if (options.rts_cts) state[2] |= 0x80000000
+        if (options.xon_xoff) {
+            state[0] |= 0x1400
+            // termios2 c_cc starts at byte 17. VSTART and VSTOP are 8 and 9.
+            state[6] = (state[6] & 0xff0000ff) | 0x131100
+        }
+        state[3] = 0
+        state[5] = (state[5] & 65535) | 0x1000000
+        state[9] = options.baud_rate
+        state[10] = options.baud_rate
+        val setting = __syscall3(ioctl_number, handle, 0x402c542b, p)
+        if (setting < 0) throw __system_error(device_error.configure_failed, (-setting) as uintptr)
+        if (fcntl(handle as int, 4, 0) < 0) throw __system_error(device_error.configure_failed, (*device_errno()) as uintptr)
+        // Some TTY drivers silently coerce unsupported character sizes and parity.
+        val framing = state[2] & 0xc0000370
+        if (framing != 0x30 || options.xon_xoff) {
+            val reading = __syscall3(ioctl_number, handle, 0x802c542a, p)
+            if (reading < 0) throw __system_error(device_error.configure_failed, (-reading) as uintptr)
+            if ((state[2] & 0xc0000370) != framing || (state[0] & 0x1400) != (options.xon_xoff ? 0x1400 as uint32 : 0 as uint32)) throw device_error.unsupported
+        }
+        if (options.rs485) {
+            var mode: uint32[8] = {}
+            mode[0] = 3
+            val mode_status = __syscall3(ioctl_number, handle, 0x542f, &mode[0] as uintptr)
+            if (mode_status < 0) throw __system_error(device_error.unsupported, (-mode_status) as uintptr)
+            if ((mode[0] & 1) == 0) throw device_error.unsupported
+        }
+    }
+}
+#endif

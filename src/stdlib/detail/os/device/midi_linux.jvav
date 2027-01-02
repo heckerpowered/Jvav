@@ -1,0 +1,29 @@
+#if target.linux
+namespace std.detail.os.device.midi
+
+import std.device
+import std.detail.os.device.transport
+import std.memory.buffer
+
+class input_port {
+    private val stream: device_stream
+    input_port(device: system_device, limit: usize) { this.stream = linux_node(device, device_kind.midi) }
+    fun read(buffer: byte[]): usize {
+        val part = this.stream.read_some(buffer)
+        if (part.error != 0) throw device_error.read_failed
+        return part.bytes
+    }
+}
+class output_port {
+    private val stream: device_stream
+    output_port(device: system_device) { this.stream = linux_node(device, device_kind.midi, true) }
+    fun send(data: view byte[]) {
+        var offset: usize = 0
+        while (offset < data.size()) {
+            val part = this.stream.write_some(data.bytes.subspan(offset, data.size() - offset))
+            if (part.error != 0 || part.bytes == 0) throw device_error.write_failed
+            offset += part.bytes
+        }
+    }
+}
+#endif

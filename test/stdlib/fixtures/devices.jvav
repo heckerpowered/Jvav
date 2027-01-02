@@ -1,0 +1,84 @@
+import std.device
+import std.device.can
+import std.device.midi
+import std.device.gamepad
+import std.device.bluetooth
+import std.device.hid
+import std.device.spi
+import std.device.i2c
+import std.device.gpio
+import std.device.audio
+import std.device.camera
+import std.device.usb
+import std.memory.buffer
+import std.collections
+
+fun main(): int {
+    val frame = parse_slcan("t123301abFF\r")
+    if (frame.id != 0x123 || frame.to_slcan() != "t123301ABFF\r") return 1
+    if (parse_slcan("R1FFFFFFF8FFFF\r").to_slcan() != "R1FFFFFFF8\r") return 2
+    val encoded = frame.encode()
+    if (encoded.length != 16 || encoded[0] != 0x23 || encoded[1] != 1 || encoded[4] != 3) return 3
+    if (can_frame.decode(encoded).to_slcan() != frame.to_slcan()) return 4
+    val source = byte[](64)
+    source[63] = 42
+    val fd = can_frame(0x1234567, source, extended: true, fd: true, bitrate_switch: true, error_passive: true)
+    source[63] = 0
+    val record = fd.encode()
+    if (record.length != 72 || record[5] != 7 || record[71] != 42) return 5
+    val recovered = can_frame.decode(record)
+    if (recovered.id != fd.id || !recovered.extended || !recovered.fd || !recovered.bitrate_switch || !recovered.error_passive) return 6
+    val request = can_frame.decode(parse_slcan("r0018\r").encode())
+    if (request.requested_length != 8 || request.data.size() != 0) return 7
+    try { discard can_frame(0x800, byte[](0)); return 8 } catch (device_error.invalid_argument) {}
+    try { discard can_frame(0, byte[](9), fd: true); return 9 } catch (device_error.invalid_argument) {}
+    try { discard can_frame(0, byte[](1), requested_length: 1); return 10 } catch (device_error.invalid_argument) {}
+    try { discard parse_slcan("tFFF0\r"); return 11 } catch (device_error.invalid_argument) {}
+    try { discard parse_slcan("t1232ZZ00\r"); return 12 } catch (device_error.invalid_argument) {}
+    try { discard can_frame.decode(byte[](15)); return 13 } catch (device_error.invalid_argument) {}
+    try { discard fd.to_slcan(); return 14 } catch (device_error.unsupported) {}
+    try { discard can_bus.open("bad\0name"); return 15 } catch (device_error.invalid_argument) {}
+
+    val packet = byte[](8)
+    packet[4] = 0xfe
+    packet[5] = 0xff
+    packet[6] = 130
+    packet[7] = 3
+    val event = controller_event.decode(packet)
+    if (event.value != -2 || event.index != 3 || !event.initial || event.control != controller_control.axis) return 16
+    val fake = system_device(device_kind.bluetooth, "fake", "", null)
+    try { discard fake.connect_rfcomm("not an address", 1); return 17 } catch (device_error.invalid_argument) {}
+    try { discard fake.open_can(); return 18 } catch (device_error.invalid_argument) {}
+    try { discard fake.open_i2c(0x78); return 19 } catch (device_error.invalid_argument) {}
+    try { discard fake.open_spi(0); return 20 } catch (device_error.invalid_argument) {}
+    try { discard fake.open_gpio(1); return 21 } catch (device_error.invalid_argument) {}
+    try { discard fake.open_camera(); return 22 } catch (device_error.invalid_argument) {}
+    try { discard fake.open_audio(); return 23 } catch (device_error.invalid_argument) {}
+    try { discard fake.claim_usb(1); return 24 } catch (device_error.invalid_argument) {}
+    try { discard fake.open_hid(); return 25 } catch (device_error.invalid_argument) {}
+    if (decode_midi() != 0) return 26
+    return 0
+}
+
+fun decode_midi(): int {
+    val decoder = midi_decoder(max_message_bytes: 4)
+    if (decoder.push(0xb1) != null || decoder.push(7) != null) return 1
+    val clock = decoder.push(0xf8) ?: return 2
+    if (clock.bytes[0] != 0xf8) return 3
+    val control = decoder.push(0) ?: return 4
+    if (control.length != 3 || control[0] != 0xb1 || control[1] != 7) return 5
+    if (decoder.push(8) != null) return 6
+    val repeated = decoder.push(1) ?: return 7
+    if (repeated.length != 3 || repeated[0] != 0xb1 || repeated[1] != 8) return 8
+    discard decoder.push(0xf0)
+    discard decoder.push(0x7d)
+    discard decoder.push(1)
+    val sys = decoder.push(0xf7) ?: return 9
+    if (sys.length != 4 || sys[3] != 0xf7 || decoder.push(1) != null) return 10
+    try {
+        discard decoder.push(0xf0)
+        for (i in 0..<4) discard decoder.push(1)
+        return 11
+    } catch (device_error.invalid_argument) {}
+    return 0
+}

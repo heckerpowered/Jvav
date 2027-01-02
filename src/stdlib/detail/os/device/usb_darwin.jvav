@@ -1,0 +1,96 @@
+#if target.darwin
+namespace std.detail.os.device.usb
+
+import std.device
+import std.detail.os.device
+import std.system.darwin.objc
+
+link "IOUSBHost.framework"
+link "Foundation.framework"
+
+private val endpoint_in: byte = 0x80
+
+extern "C" {
+    fun IORegistryEntryGetChildIterator(entry: uint32, plane: view char*, iterator: uint32*): int
+    fun IOObjectConformsTo(entry: uint32, name: view char*): int
+}
+
+union usb_messages {
+    var object: extern "C" (void*, void*) -> void*
+    var initialize: extern "C" (void*, void*, uint32, usize, void*, void*, void*) -> void*
+    var pipe: extern "C" (void*, void*, usize, void*) -> void*
+    var buffer: extern "C" (void*, void*, void*, usize, bool) -> void*
+    var send: extern "C" (void*, void*, void*, usize*, double, void*) -> bool
+    var destroy: extern "C" (void*, void*) -> void
+}
+
+private unsafe fun usb_dispatch(): usb_messages {
+    unsafe {
+        val address = __link_address("objc_msgSend") as uintptr as void*
+        return *(&address as view void* as view usb_messages*)
+    }
+}
+
+private fun usb_child(id: string_view, number: byte): registry_object {
+    val parent = registry_service(id)
+    var iter: uint32 = 0
+    unsafe {
+        if (IORegistryEntryGetChildIterator(parent.handle, c"IOService", &iter) != 0) throw device_error.query_failed
+        val children = registry_object(iter)
+        while (true) {
+            val service = IOIteratorNext(children.handle)
+            if (service == 0) break
+            val child = registry_object(service)
+            if (IOObjectConformsTo(service, c"IOUSBHostInterface") != 0 && hid_number(service, "bInterfaceNumber") == number as int) return child
+        }
+        throw device_error.unavailable
+    }
+}
+
+struct usb_pool(val pool: void*) {
+    ~usb_pool() { unsafe { objc_autoreleasePoolPop(this.pool) } }
+}
+
+class bulk_interface {
+    private val handle: void*
+    bulk_interface(device: system_device, number: byte) {
+        val child = usb_child(device.id, number)
+        unsafe {
+            val pool = usb_pool(objc_autoreleasePoolPush())
+            val dispatch = usb_dispatch()
+            val get = dispatch.object
+            val create = dispatch.initialize
+            val cls = __link_address("OBJC_CLASS_$_IOUSBHostInterface") as uintptr as void*
+            val instance = get(cls, sel_registerName(c"alloc"))
+            this.handle = create(instance, sel_registerName(c"initWithIOService:options:queue:error:interestHandler:"), child.handle, 0, null, null, null) ?: throw device_error.open_failed
+        }
+    }
+    ~bulk_interface() {
+        unsafe {
+            val dispatch = usb_dispatch()
+            val destroy = dispatch.destroy
+            destroy(this.handle, sel_registerName(c"destroy"))
+            objc_release(this.handle)
+        }
+    }
+    unsafe fun bulk(endpoint: byte, buffer: uintptr, size: usize, timeout_ms: uint32): usize {
+        unsafe {
+            val pool = usb_pool(objc_autoreleasePoolPush())
+            val dispatch = usb_dispatch()
+            val pipe_for = dispatch.pipe
+            val make = dispatch.buffer
+            val send = dispatch.send
+            val data = make(objc_getClass(c"NSMutableData"), sel_registerName(c"dataWithBytesNoCopy:length:freeWhenDone:"), buffer as void*, size, false) ?: throw device_error.configure_failed
+            val pipe = pipe_for(this.handle, sel_registerName(c"copyPipeWithAddress:error:"), endpoint as usize, null) ?: throw device_error.configure_failed
+            var n: usize = 0
+            val ok = send(pipe, sel_registerName(c"sendIORequestWithData:bytesTransferred:completionTimeout:error:"), data, &n, timeout_ms as double / 1000.0, null)
+            objc_release(pipe)
+            if (!ok || n > size) {
+                if (endpoint >= endpoint_in) throw device_error.read_failed
+                throw device_error.write_failed
+            }
+            return n
+        }
+    }
+}
+#endif

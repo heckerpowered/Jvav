@@ -1,0 +1,59 @@
+#if target.windows
+namespace std.detail.os.device.gamepad
+
+import std.device
+import std.device.gamepad
+import std.detail.os.device.transport
+import std.system.windows.joystickapi
+import std.text
+import std.collections
+
+struct axis_range(val slot: usize, val low: double, val high: double)
+
+class controller_source {
+    private val device: system_device
+    private val ranges = vector<axis_range>()
+    private val buttons: uint32
+    val axes: usize
+
+    controller_source(device: system_device) {
+        if (!device.id.starts_with("joy:")) throw device_error.invalid_argument
+        this.device = device
+        val slot = device_number(device.id.slice(4, device.id.size()))
+        // JOYCAPSW stores X/Y/Z ranges before the button count, R/U/V after the periods.
+        var caps: uint32[182] = {}
+        if (unsafe joyGetDevCapsW(slot as uintptr, &caps[0] as void*, 728) != 0) throw device_error.query_failed
+        this.buttons = caps[23] > 32 ? 32 as uint32 : caps[23]
+        for (var i = 0; i < 6; i += 1) {
+            if (i >= 2 && (caps[32] & (1 as uint32 << (i - 2))) == 0) continue
+            val index = (i < 3 ? 17 : 20) + 2 * i
+            unsafe {
+                val data = &caps[0]
+                this.ranges.push_back(axis_range(i as usize, data[index] as double, data[index + 1] as double))
+            }
+        }
+        this.axes = this.ranges.size()
+    }
+
+    fun values(): vector<int16> {
+        val state = this.device.controller_state()
+        val values = vector<int16>()
+        var raw: uint32[6] = { state.x, state.y, state.z, state.r, state.u, state.v }
+        for (range in this.ranges) {
+            val slot = range.slot
+            if (slot >= 6) throw device_error.query_failed
+            values.push_back(axis_value(raw[slot] as double, range.low, range.high))
+        }
+        for (var i: uint32 = 0; i < this.buttons; i += 1) values.push_back(((state.buttons >> i) & 1) as int16)
+        return values
+    }
+}
+
+fun read_gamepad_state(slot: uint32): gamepad_state {
+    var data: uint32[13] = {}
+    data[0] = 52
+    data[1] = 255
+    if (unsafe joyGetPosEx(slot, &data[0] as void*) != 0) throw device_error.query_failed
+    return gamepad_state(data[2], data[3], data[4], data[5], data[6], data[7], data[8], data[10])
+}
+#endif

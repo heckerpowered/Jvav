@@ -1,0 +1,46 @@
+#if target.desktop
+namespace std.detail.os.device.bluetooth
+
+import std.device
+import std.utility.uuid
+import std.memory.buffer
+import std.text.encoding
+import std.text.ascii
+
+/** little-endian Bluetooth address to colon-separated text */
+unsafe fun peer_name(bytes: view byte*): string {
+    val digits = "0123456789ABCDEF"
+    val result = byte[](17)
+    unsafe {
+        for (var i: usize = 0; i < 6; i += 1) {
+            val b = bytes[5 - i]
+            if (i != 0) result.writable[i * 3 - 1] = ':'
+            result.writable[i * 3] = digits.as_bytes()[(b >> 4) as usize]
+            result.writable[i * 3 + 1] = digits.as_bytes()[(b & 15) as usize]
+        }
+    }
+    return decode_utf8(result.bytes)
+}
+fun service_bytes(service: uuid): byte[] {
+    val data = byte[](16)
+    for (var i: usize = 0; i < 8; i += 1) {
+        data.writable[i] = (service.high >> ((7 - i) * 8)) as byte
+        data.writable[i + 8] = (service.low >> ((7 - i) * 8)) as byte
+    }
+    return data
+}
+/** Parse a colon-separated Bluetooth address into the six bytes in little-endian order. */
+fun address_bytes(text: string_view): byte[] {
+    if (text.size() != 17) throw device_error.invalid_argument
+    val address = byte[](6)
+    for (var i: usize = 0; i < 6; i += 1) {
+        val pos = i * 3
+        val hi = hex_value(text[pos])
+        val lo = hex_value(text[pos + 1])
+        if (hi < 0 || lo < 0 || (pos + 2 < text.size() && text[pos + 2] != ':')) throw device_error.invalid_argument
+        address.writable[5 - i] = (hi * 16 + lo) as byte
+    }
+    return address
+}
+
+#endif

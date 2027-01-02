@@ -1,0 +1,11 @@
+#if target.desktop && !target.linux
+namespace std.detail.os.device.gamepad
+
+/** Scale a native absolute axis to the signed joystick range, saturating outliers. */
+fun axis_value(raw: double, low: double, high: double): int16 {
+    if (high <= low) return 0
+    if (raw <= low) return -32768
+    if (raw >= high) return 32767
+    return ((raw - low) / (high - low) * 65535.0 - 32768.0) as int16
+}
+#endif

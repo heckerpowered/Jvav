@@ -1,0 +1,108 @@
+#if target.windows
+namespace std.detail.os.device.usb
+
+import std.device
+import std.detail.os.device
+import std.memory.buffer
+import std.text.encoding
+import std.system.windows.setupapi
+import std.system.windows.guiddef
+import std.system.windows.winusb
+import std.system.windows.combaseapi
+import std.system.windows.winreg
+import std.system.windows.fileapi
+import std.system.windows.errhandlingapi
+
+private val endpoint_in: byte = 0x80
+
+struct device_key(val key: uintptr) {
+    ~device_key() { unsafe { discard RegCloseKey(this.key) } }
+}
+
+// WinUSB exposes interface GUIDs registered by the device or INF, not the
+// generic hub PDO. Resolve a present link against the original instance ID.
+private fun winusb_path(id: string_view): string {
+    val name = encode_utf16(string(id) + "\0")
+    val property = encode_utf16("DeviceInterfaceGUIDs\0")
+    unsafe {
+        val list = SetupDiCreateDeviceInfoList(null, 0)
+        if (list as uintptr == uintptr.max_value) throw device_error.query_failed
+        val set = device_set(list)
+        val storage = byte[](32)
+        val item = storage.writable.data as void* as SP_DEVINFO_DATA*
+        item.cbSize = 32
+        if (SetupDiOpenDeviceInfoW(set.handle, name.bytes.data as view void* as view char16*, 0, 0, item) == 0) throw device_error.unavailable
+        val handle = SetupDiOpenDevRegKey(set.handle, item, 1, 0, 1, 1)
+        if (handle == uintptr.max_value) throw device_error.unavailable
+        val key = device_key(handle)
+        val field = property.bytes.data as view void* as view char16*
+        var size: uint32 = 0
+        if (RegGetValueW(key.key, null, field, 0x22, null, null, &size) != 0 || size < 2) throw device_error.unsupported
+        val names = byte[](size as usize + 4)
+        if (RegGetValueW(key.key, null, field, 0x22, null, names.writable.data as void*, &size) != 0) throw device_error.query_failed
+        val ids = names.bytes.data as view void* as view uint16*
+        var guid: uint32[4] = {}
+        val g = &guid[0] as void* as GUID*
+        var pos: usize = 0
+        while (pos < size as usize / 2 && ids[pos] != '\0') {
+            if (CLSIDFromString(&ids[pos], g) == 0) {
+                try { return interface_path(id, g) } catch (device_error.unavailable) {}
+            }
+            while (pos < size as usize / 2 && ids[pos] != '\0') pos += 1
+            pos += 1
+        }
+        throw device_error.unavailable
+    }
+}
+
+class usb_claim(val handle: void*) {
+    ~usb_claim() { unsafe { discard WinUsb_Free(this.handle) } }
+    fun number(): byte {
+        var descriptor: byte[9] = {}
+        if (unsafe WinUsb_QueryInterfaceSettings(this.handle, 0, &descriptor[0]) == 0) throw device_error.query_failed
+        return descriptor[2]
+    }
+}
+
+class bulk_interface {
+    private val stream: device_stream
+    private val primary: usb_claim
+    private val selected: usb_claim
+    bulk_interface(device: system_device, number: byte) {
+        val path = encode_utf16(winusb_path(device.id) + "\0")
+        unsafe {
+            val fd = CreateFileW(path.bytes.data as view void* as view char16*, 0xc0000000, 3, null, 3, 0x40000000, 0)
+            if (fd == uintptr.max_value) throw __system_error(device_error.open_failed, GetLastError() as uintptr)
+            this.stream = device_stream.adopt(fd)
+            var handle: void* = null
+            if (WinUsb_Initialize(this.stream.native_handle(), &handle) == 0) throw device_error.open_failed
+            this.primary = usb_claim(handle)
+            this.selected = select_claim(this.primary, number)
+        }
+    }
+    unsafe fun bulk(endpoint: byte, buffer: uintptr, size: usize, timeout_ms: uint32): usize {
+        if (size > uint32.max_value as usize) throw device_error.invalid_argument
+        var count: uint32 = 0
+        var timeout = timeout_ms
+        unsafe {
+            val handle = this.selected.handle
+            if (WinUsb_SetPipePolicy(handle, endpoint, 3, 4, &timeout as void*) == 0) throw device_error.configure_failed
+            if (endpoint >= endpoint_in) {
+                if (WinUsb_ReadPipe(handle, endpoint, buffer as byte*, size as uint32, &count, null) == 0) throw device_error.read_failed
+            } else if (WinUsb_WritePipe(handle, endpoint, buffer as byte*, size as uint32, &count, null) == 0) throw device_error.write_failed
+        }
+        return count as usize
+    }
+}
+
+private fun select_claim(primary: usb_claim, number: byte): usb_claim {
+    if (primary.number() == number) return primary
+    for (var i = 0; i < 255; i += 1) {
+        var handle: void* = null
+        if (unsafe WinUsb_GetAssociatedInterface(primary.handle, i as byte, &handle) == 0) break
+        val claim = usb_claim(handle)
+        if (claim.number() == number) return claim
+    }
+    throw device_error.unavailable
+}
+#endif

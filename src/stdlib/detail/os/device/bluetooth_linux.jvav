@@ -1,0 +1,191 @@
+#if target.linux
+namespace std.detail.os.device.bluetooth
+
+import std.device
+import std.device.bluetooth
+import std.detail.os.device.transport
+import std.system.desktop
+import std.detail.os.system.desktop
+import std.system.posix.string
+import std.memory
+import std.memory.buffer
+import std.text.encoding
+import std.text.ascii
+import std.collections
+import std.utility.uuid
+
+using enter_container = extern "C" (void*, byte, view char*) -> int
+using exit_container = extern "C" (void*) -> int
+using skip_values = extern "C" (void*, view char*) -> int
+using managed_objects = extern "C" (void*, view char*, view char*, view char*, view char*, void*, void**, view char*) -> int
+
+struct bus_guard(val value: void*, val release: bus_unref) {
+    ~bus_guard() {
+        val drop = this.release
+        unsafe { discard drop(this.value) }
+    }
+}
+
+// Read BlueZ's existing ObjectManager snapshot. No adapter discovery is started.
+class device_list {
+    private val message: void*
+    private val enter: enter_container
+    private val leave: exit_container
+    private val skip: skip_values
+    private val read: bus_read
+    device_list(lib: desktop_library, message: void*) {
+        this.message = message
+        unsafe {
+            this.enter = lib.bind<enter_container>(c"sd_bus_message_enter_container")
+            this.leave = lib.bind<exit_container>(c"sd_bus_message_exit_container")
+            this.skip = lib.bind<skip_values>(c"sd_bus_message_skip")
+            this.read = lib.bind<bus_read>(c"sd_bus_message_read_basic")
+        }
+    }
+    private fun begin(kind: byte): bool {
+        val enter = this.enter
+        val n = unsafe enter(this.message, kind, null)
+        if (n < 0) throw device_error.query_failed
+        return n != 0
+    }
+    private fun finish() {
+        val leave = this.leave
+        if (unsafe leave(this.message) < 0) throw device_error.query_failed
+    }
+    private fun ignore(signature: view char*) {
+        val skip = this.skip
+        if (unsafe skip(this.message, signature) <= 0) throw device_error.query_failed
+    }
+    private fun text(): string {
+        val read = this.read
+        var p: byte* = null
+        unsafe {
+            if (read(this.message, 115, &p as void*) <= 0 || p == null) throw device_error.query_failed
+            return decode_utf8(span<view byte>(p, strlen(p as void* as char8*)))
+        }
+    }
+    private fun properties(): bluetooth_device? {
+        var paired = 0
+        var address = ""
+        var label = ""
+        if (!this.begin(97)) throw device_error.query_failed
+        while (this.begin(101)) {
+            val key = this.text()
+            if (key == "Paired" || key == "Address" || key == "Alias") {
+                if (!this.begin(118)) throw device_error.query_failed
+                if (key == "Paired") {
+                    val read = this.read
+                    if (unsafe read(this.message, 98, &paired as void*) <= 0) throw device_error.query_failed
+                } else if (key == "Address") address = this.text()
+                else label = this.text()
+                this.finish()
+            } else this.ignore(c"v")
+            this.finish()
+        }
+        this.finish()
+        if (paired == 0 || address.empty()) return null
+        return bluetooth_device(address, label)
+    }
+    fun peers(): vector<bluetooth_device> {
+        val result = vector<bluetooth_device>()
+        if (!this.begin(97)) throw device_error.query_failed
+        while (this.begin(101)) {
+            this.ignore(c"o")
+            if (!this.begin(97)) throw device_error.query_failed
+            while (this.begin(101)) {
+                if (this.text() == "org.bluez.Device1") {
+                    val peer = this.properties()
+                    if (peer != null) result.push_back(peer!!)
+                } else this.ignore(c"a{sv}")
+                this.finish()
+            }
+            this.finish()
+            this.finish()
+        }
+        this.finish()
+        return result
+    }
+}
+fun paired_devices(): vector<bluetooth_device> {
+    try {
+        val lib = desktop_library(c"libsystemd.so.0")
+        unsafe {
+            val open = lib.bind<bus_open>(c"sd_bus_open_system")
+            val query = lib.bind<managed_objects>(c"sd_bus_call_method")
+            val drop = lib.bind<bus_unref>(c"sd_bus_unref")
+            val release = lib.bind<bus_unref>(c"sd_bus_message_unref")
+            var bus: void* = null
+            var message: void* = null
+            if (open(&bus) < 0) throw device_error.unavailable
+            val connection = bus_guard(bus, drop)
+            if (query(connection.value, c"org.bluez", c"/", c"org.freedesktop.DBus.ObjectManager", c"GetManagedObjects", null, &message, null) < 0) throw device_error.unavailable
+            val reply = bus_guard(message, release)
+            return device_list(lib, reply.value).peers()
+        }
+    } catch (desktop_error.unavailable) { throw device_error.unsupported }
+}
+
+using sdp_connect = extern "C" (view byte*, view byte*, uint32) -> void*
+using sdp_close = extern "C" (void*) -> int
+using make_uuid = extern "C" (void*, view byte*) -> void*
+using sdp_query = extern "C" (void*, void*, int, void*, void**) -> int
+using access_protocols = extern "C" (void*, void**) -> int
+using protocol_port = extern "C" (void*, int) -> int
+using free_list = extern "C" (void*, void*) -> void
+using free_record = extern "C" (void*) -> void
+
+// BlueZ sdp_list_t holds next followed by data. Protocol descriptor lists
+// refer to elements in the service record.
+private fun service_channel(local: byte[], remote: byte[], service: uuid): byte {
+    val bytes = service_bytes(service)
+    try {
+        val lib = desktop_library(c"libbluetooth.so.3")
+        unsafe {
+            val open = lib.bind<sdp_connect>(c"sdp_connect")
+            val close = lib.bind<sdp_close>(c"sdp_close")
+            val create = lib.bind<make_uuid>(c"sdp_uuid128_create")
+            val search = lib.bind<sdp_query>(c"sdp_service_search_attr_req")
+            val protocols = lib.bind<access_protocols>(c"sdp_get_access_protos")
+            val port = lib.bind<protocol_port>(c"sdp_get_proto_port")
+            val release = lib.bind<free_list>(c"sdp_list_free")
+            val drop = lib.bind<free_record>(c"sdp_record_free")
+            var key: uint64[3] = {}
+            var attr: uint32 = 0x00040004
+            var pattern: uintptr[2] = {}
+            var attrs: uintptr[2] = {}
+            pattern[1] = create(&key[0] as void*, bytes.bytes.data) as uintptr
+            attrs[1] = &attr as uintptr
+            val session = open(local.bytes.data, remote.bytes.data, 1)
+            if (session == null) throw device_error.open_failed
+            var records: void* = null
+            val status = search(session, &pattern[0] as void*, 2, &attrs[0] as void*, &records)
+            discard close(session)
+            var channel = 0
+            var item = records as void**
+            while (item != null) {
+                var list: void* = null
+                if (channel <= 0 && protocols(item[1], &list) == 0) {
+                    channel = port(list, 3)
+                    var node = list as void**
+                    while (node != null) {
+                        release(node[1], null)
+                        node = node[0] as void**
+                    }
+                    release(list, null)
+                }
+                drop(item[1])
+                item = item[0] as void**
+            }
+            release(records, null)
+            if (status < 0) throw device_error.query_failed
+            if (channel < 1 || channel > 30) throw device_error.unavailable
+            return channel as byte
+        }
+    } catch (desktop_error.unavailable) { throw device_error.unsupported }
+}
+fun open_channel(adapter: system_device?, remote: byte[], channel: byte, service: uuid?): device_stream {
+    val local = adapter == null ? byte[](6) : address_bytes(adapter_address(adapter!!.id))
+    val number = service == null ? channel : service_channel(local, remote, service!!)
+    return rfcomm_stream(local, remote, number)
+}
+#endif

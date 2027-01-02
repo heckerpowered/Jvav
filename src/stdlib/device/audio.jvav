@@ -1,0 +1,57 @@
+#if target.desktop
+namespace std.device.audio
+
+import std.device
+import std.detail.os.device.audio
+import std.collections
+import std.memory.buffer
+
+fun audio_inputs(): vector<system_device> = system_device.devices(device_kind.audio_input)
+fun audio_outputs(): vector<system_device> = system_device.devices(device_kind.audio_output)
+
+/** Blocking interleaved signed 16-bit little-endian PCM. Serialize operations on a stream.
+ * Each frame holds one sample per channel. Latency is a hint in microseconds.
+ * Call drain before releasing playback to wait for queued frames. */
+class audio_stream {
+    private val pcm: pcm_stream
+    val capture: bool
+    val channels: uint32
+    val sample_rate: uint32
+
+    audio_stream(device: system_device, sample_rate: uint32 = 48000, channels: uint32 = 2, latency_us: uint32 = 100000, max_channels: uint32 = 256) {
+        val input = device.kind == device_kind.audio_input
+        if (!input && device.kind != device_kind.audio_output) throw device_error.invalid_argument
+        if (sample_rate == 0 || channels == 0 || channels > max_channels || latency_us == 0) throw device_error.invalid_argument
+        this.capture = input
+        this.channels = channels
+        this.sample_rate = sample_rate
+        this.pcm = pcm_stream(device, input, sample_rate, channels, latency_us)
+    }
+
+    private fun frames(bytes: usize): usize {
+        val stride = this.channels as usize * 2
+        if (bytes == 0 || bytes % stride != 0) throw device_error.invalid_argument
+        return bytes / stride
+    }
+
+    /** Return the number of complete frames captured, which can be less than requested. */
+    fun read_frames(buffer: byte[]): usize {
+        if (!this.capture) throw device_error.invalid_argument
+        return this.pcm.read_frames(buffer, this.frames(buffer.size()))
+    }
+
+    /** Return the number of complete frames accepted. Retry only the unwritten suffix. */
+    fun write_frames(buffer: view byte[]): usize {
+        if (this.capture) throw device_error.invalid_argument
+        return this.pcm.write_frames(buffer, this.frames(buffer.size()))
+    }
+
+    fun drain() {
+        if (this.capture) throw device_error.invalid_argument
+        this.pcm.drain()
+    }
+}
+
+fun system_device.open_audio(sample_rate: uint32 = 48000, channels: uint32 = 2, latency_us: uint32 = 100000, max_channels: uint32 = 256): audio_stream =
+    audio_stream(this, sample_rate, channels, latency_us, max_channels)
+#endif

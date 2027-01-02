@@ -1,0 +1,101 @@
+#if target.windows
+namespace std.detail.os.device.audio
+
+import std.device
+import std.memory.buffer
+import std.system.windows.mmeapi
+import std.system.windows.handleapi
+import std.system.windows.synchapi
+import std.system.windows.stringapiset
+import std.text
+import std.text.encoding
+
+// WinMM indices are transient. Match the endpoint ID from SetupAPI, never the default device.
+private fun wave_device(id: string_view, input: bool): uint32 {
+    val prefix = "SWD\\MMDEVAPI\\"
+    if (!id.starts_with(prefix)) throw device_error.invalid_argument
+    val wanted = encode_utf16(string(id.slice(prefix.size(), id.size())) + "\0")
+    unsafe {
+        val count = input ? waveInGetNumDevs() : waveOutGetNumDevs()
+        for (var i: uint32 = 0; i < count; i += 1) {
+            var size: uint32 = 0
+            val query = input ? waveInMessage(i as uintptr, 0x812, &size as uintptr, 0) : waveOutMessage(i as uintptr, 0x812, &size as uintptr, 0)
+            if (query != 0 || size as usize != wanted.size()) continue
+            val data = byte[](size as usize)
+            val ptr = data.writable.data as uintptr
+            val status = input ? waveInMessage(i as uintptr, 0x811, ptr, size as uint64) : waveOutMessage(i as uintptr, 0x811, ptr, size as uint64)
+            if (status == 0 && CompareStringOrdinal(data.bytes.data as view void* as view char16*, (size / 2) as int, wanted.bytes.data as view void* as view char16*, (size / 2) as int, 1) == 2) return i
+        }
+    }
+    throw device_error.unavailable
+}
+
+class pcm_stream {
+    private val handle: uintptr
+    private val ready: uintptr
+    private val capture: bool
+    private val stride: usize
+
+    pcm_stream(device: system_device, input: bool, sample_rate: uint32, channels: uint32, latency_us: uint32) {
+        if (channels > 32767 || sample_rate > uint32.max_value / (channels * 2)) throw device_error.invalid_argument
+        val index = wave_device(device.id, input)
+        // WAVEFORMATEX, signed PCM.
+        var format: uint32[5] = { 1 | (channels << 16), sample_rate, sample_rate * channels * 2, 0x100000 | (channels * 2), 0 }
+        var handle: uintptr = 0
+        unsafe {
+            val event = CreateEventW(null, 0, 0, null)
+            if (event == 0) throw device_error.open_failed
+            val spec = &format[0] as void*
+            val status = input ? waveInOpen(&handle, index, spec, event, 0, 0x50000) : waveOutOpen(&handle, index, spec, event, 0, 0x50000)
+            if (status != 0) {
+                discard CloseHandle(event)
+                throw device_error.configure_failed
+            }
+            this.ready = event
+        }
+        this.handle = handle
+        this.capture = input
+        this.stride = channels as usize * 2
+    }
+
+    ~pcm_stream() {
+        unsafe {
+            if (this.capture) discard waveInClose(this.handle)
+            else discard waveOutClose(this.handle)
+            discard CloseHandle(this.ready)
+        }
+    }
+
+    private fun transfer(address: uintptr, length: usize): usize {
+        if (length > uint32.max_value as usize) throw device_error.invalid_argument
+        // WAVEHDR stays live through unprepare, including on start or wait failure.
+        var header: uint64[6] = { address, length, 0, 0, 0, 0 }
+        val h = this.handle
+        val input = this.capture
+        unsafe {
+            val p = &header[0] as void*
+            val prepared = input ? waveInPrepareHeader(h, p, 48) : waveOutPrepareHeader(h, p, 48)
+            if (prepared != 0) throw device_error.configure_failed
+            var status = input ? waveInAddBuffer(h, p, 48) : waveOutWrite(h, p, 48)
+            if (status == 0 && input) status = waveInStart(h)
+            // Open notifications may also signal the event. Check WHDR_DONE.
+            while (status == 0 && (header[3] & 1) == 0) status = WaitForSingleObject(this.ready, 0xffffffff)
+            if (input) discard waveInReset(h)
+            else if (status != 0) discard waveOutReset(h)
+            val release = input ? waveInUnprepareHeader(h, p, 48) : waveOutUnprepareHeader(h, p, 48)
+            if (status != 0 || release != 0) {
+                if (input) throw device_error.read_failed
+                throw device_error.write_failed
+            }
+        }
+        val bytes = input ? (header[1] >> 32) as usize : length
+        if (bytes > length || bytes % this.stride != 0) throw device_error.read_failed
+        return bytes / this.stride
+    }
+
+    fun read_frames(buffer: byte[], count: usize): usize = this.transfer(unsafe buffer.writable.data as uintptr, buffer.size())
+    fun write_frames(buffer: view byte[], count: usize): usize = this.transfer(unsafe buffer.bytes.data as uintptr, buffer.size())
+    // Each blocking write already waits for WHDR_DONE.
+    fun drain() {}
+}
+#endif

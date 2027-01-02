@@ -1,0 +1,169 @@
+#if target.windows
+namespace std.detail.os.device.camera
+
+import std.device
+import std.device.camera
+import std.detail.os.device
+import std.memory
+import std.memory.buffer
+import std.text.encoding
+import std.system.windows.combaseapi
+import std.system.windows.guiddef
+import std.system.windows.media_foundation
+
+using release_ref = extern "system" (void*) -> uint32
+using media_action = extern "system" (void*) -> int
+using attribute = extern "system" (void*, void*, void*) -> int
+using video_type = extern "system" (void*, uint32, void**) -> int
+using next_sample = extern "system" (void*, uint32, uint32, uint32*, uint32*, int64*, void**) -> int
+using contiguous = extern "system" (void*, void**) -> int
+using lock_buffer = extern "system" (void*, byte**, uint32*, uint32*) -> int
+
+private constexpr fun video_stream(): uint32 = 0xfffffffc
+
+class media_ref(val handle: void*) {
+    ~media_ref() {
+        unsafe {
+            val release = (*(this.handle as release_ref**))[2]
+            discard release(this.handle)
+        }
+    }
+}
+
+class media_session {
+    private val initialized: bool
+    media_session() {
+        unsafe {
+            val hr = CoInitializeEx(null, 0)
+            if (hr < 0 && hr as uint32 != 0x80010106) throw device_error.open_failed
+            this.initialized = hr >= 0
+            if (MFStartup(0x00020070, 0) < 0) {
+                if (this.initialized) CoUninitialize()
+                throw device_error.open_failed
+            }
+        }
+    }
+    ~media_session() {
+        unsafe {
+            discard MFShutdown()
+            if (this.initialized) CoUninitialize()
+        }
+    }
+}
+
+private fun camera_path(id: string_view): string {
+    // KSCATEGORY_VIDEO_CAMERA, then the older KSCATEGORY_CAPTURE.
+    var camera: uint32[4] = { 0xe5323777, 0x4f5bf976, 0x46b9559b, 0x446ec499 }
+    var capture: uint32[4] = { 0x65e8773d, 0x11d08f56, 0xa000b9a3, 0x963122c9 }
+    unsafe {
+        try { return interface_path(id, &camera[0] as void* as GUID*) } catch (device_error.unavailable) {}
+        return interface_path(id, &capture[0] as void* as GUID*)
+    }
+}
+
+private fun source_reader(id: string_view): media_ref {
+    val name = encode_utf16(camera_path(id) + "\0")
+    var type_key: uint32[4] = { 0xc60ac5fe, 0x478f252a, 0x8fbcefa0, 0xd3caf7a5 }
+    var video: uint32[4] = { 0x8ac3587a, 0x42d84ae7, 0x600ae099, 0x0ff9ee13 }
+    var link_key: uint32[4] = { 0x58f0aad8, 0x4f8a22bf, 0xc4d23dbb, 0x2f6e8c97 }
+    unsafe {
+        var attr: void* = null
+        if (MFCreateAttributes(&attr, 2) < 0) throw device_error.open_failed
+        val attributes = media_ref(attr)
+        val table = *(attr as attribute**)
+        val set_guid = table[24]
+        val set_string = table[25]
+        if (set_guid(attributes.handle, &type_key[0] as void*, &video[0] as void*) < 0 || set_string(attr, &link_key[0] as void*, name.writable.data as void*) < 0) throw device_error.configure_failed
+        var source: void* = null
+        if (MFCreateDeviceSource(attr, &source) < 0) throw device_error.open_failed
+        val device = media_ref(source)
+        var reader: void* = null
+        // The reader takes over IMFMediaSource.Shutdown on success.
+        if (MFCreateSourceReaderFromMediaSource(device.handle, null, &reader) < 0) {
+            val shutdown = (*(source as media_action**))[12]
+            discard shutdown(source)
+            throw device_error.configure_failed
+        }
+        return media_ref(reader)
+    }
+}
+
+struct video_lock(val handle: void*) {
+    ~video_lock() {
+        unsafe {
+            val unlock = (*(this.handle as media_action**))[4]
+            discard unlock(this.handle)
+        }
+    }
+}
+
+class camera_source {
+    private val session: media_session
+    private var reader: media_ref?
+
+    camera_source(device: system_device) {
+        this.session = media_session()
+        this.reader = source_reader(device.id)
+    }
+    ~camera_source() { this.reader = null }
+
+    fun current_format(): camera_format {
+        var dimensions: uint32[4] = { 0x1652c33d, 0x4012d6b2, 0x037234b8, 0x7da34908 }
+        var subtype: uint32[4] = { 0xf7e34c9a, 0x471442e8, 0x29cb4bb7, 0xe5352cd7 }
+        var stride_key: uint32[4] = { 0x644b4e48, 0x45161e02, 0x1cc0ebb0, 0xc69ad4a9 }
+        var length_key: uint32[4] = { 0xdad3ab78, 0x408b1990, 0xa6ebe2bc, 0x10ccda73 }
+        var format: void* = null
+        var size: uint64 = 0
+        var code: uint32[4] = {}
+        var stride: uint32 = 0
+        var length: uint32 = 0
+        unsafe {
+            val reader = this.reader!!.handle
+            val current = (*(reader as video_type**))[6]
+            if (current(reader, video_stream(), &format) < 0) throw device_error.query_failed
+            val media = media_ref(format)
+            val table = *(media.handle as attribute**)
+            val get32 = table[7]
+            val get64 = table[8]
+            val get_guid = table[10]
+            if (get64(format, &dimensions[0] as void*, &size as void*) < 0 || get_guid(format, &subtype[0] as void*, &code[0] as void*) < 0) throw device_error.query_failed
+            discard get32(format, &stride_key[0] as void*, &stride as void*)
+            discard get32(format, &length_key[0] as void*, &length as void*)
+        }
+        if (stride > 0x7fffffff) stride = (uint32.max_value - stride) + 1
+        return camera_format((size >> 32) as uint32, size as uint32, code[0], stride, length)
+    }
+
+    private fun sample(): media_ref {
+        unsafe {
+            val reader = this.reader!!.handle
+            val read = (*(reader as next_sample**))[9]
+            while (true) {
+                var flags: uint32 = 0
+                var sample: void* = null
+                if (read(reader, video_stream(), 0, null, &flags, null, &sample) < 0) throw device_error.read_failed
+                if (sample != null) return media_ref(sample)
+                if ((flags & 3) != 0) throw device_error.read_failed
+            }
+        }
+    }
+
+    fun read_frame(max_read_bytes: usize): byte[] {
+        val sample = this.sample()
+        unsafe {
+            val convert = (*(sample.handle as contiguous**))[41]
+            var buffer: void* = null
+            if (convert(sample.handle, &buffer) < 0) throw device_error.read_failed
+            val owner = media_ref(buffer)
+            val lock = (*(owner.handle as lock_buffer**))[3]
+            var data: byte* = null
+            var length: uint32 = 0
+            if (lock(buffer, &data, null, &length) < 0) throw device_error.read_failed
+            val guard = video_lock(buffer)
+            if (length as usize > max_read_bytes) throw device_error.invalid_argument
+            if (data == null || length == 0) throw device_error.read_failed
+            return copy_of(span<view byte>(data, length as usize))
+        }
+    }
+}
+#endif

@@ -1,0 +1,67 @@
+#if target.linux
+namespace std.detail.os.device.storage
+
+import std.device
+import std.device.storage
+import std.detail.os.device.transport
+import std.detail.os.system.proc
+import std.text
+
+private fun block_value(stream: device_stream, request: usize): uint32? {
+    var value: uint32 = 0
+    unsafe { if (control(stream, request, &value as uintptr) != 0 || value == 0xffffffff) return null }
+    return value
+}
+
+private fun block_text(root: string, key: string): string? {
+    val value = record(root + key)
+    if (value.empty()) return null
+    return value
+}
+
+private fun block_count(root: string, key: string): uint64? {
+    val value = record(root + key)
+    if (value.size() == 0 || value[0] < '0' || value[0] > '9') return null
+    return digits(value)
+}
+
+private fun block_flag(root: string, key: string): bool? {
+    val value = record(root + key)
+    if (value == "0") return false
+    if (value == "1") return true
+    return null
+}
+
+/** Query a Linux block device read-only using BLKGETSIZE64 and BLKSSZGET. */
+fun disk_snapshot(device: system_device): disk_geometry {
+    val stream = linux_node(device, device_kind.disk)
+    var bytes: uint64 = 0
+    var sector: uint32 = 0
+    unsafe {
+        if (control(stream, 0x80081272, &bytes as uintptr) != 0 || control(stream, 0x1268, &sector as uintptr) != 0)
+            throw device_error.query_failed
+    }
+    if (sector == 0) throw device_error.query_failed
+    val physical = block_value(stream, 0x127b)
+    val alignment = block_value(stream, 0x127a)
+    val minimum = block_value(stream, 0x1278)
+    val optimal = block_value(stream, 0x1279)
+    var read_only: bool? = null
+    if (val ro = block_value(stream, 0x125e)) read_only = ro != 0
+    val id = device.id
+    if (id.empty() || id == "." || id == ".." || id.contains("/") || id.contains("\0") || device.path == null || device.path!! != "/dev/" + id)
+        return disk_geometry(bytes, sector, physical, alignment, minimum, optimal, read_only: read_only)
+    val root = "/sys/block/" + id + "/"
+    val queue = root + "queue/"
+    val discard_size = block_count(queue, "discard_max_bytes")
+    var trim: bool? = null
+    if (discard_size != null) trim = discard_size!! > 0
+    var maximum: uint64? = null
+    if (val kb = block_count(queue, "max_sectors_kb")) maximum = kb * 1024
+    val policy = record(queue + "write_cache")
+    var cache: bool? = null
+    if (policy == "write back") cache = true
+    if (policy == "write through") cache = false
+    return disk_geometry(bytes, sector, physical, alignment, minimum, optimal, maximum, block_count(queue, "discard_granularity"), discard_size, read_only, block_flag(root, "removable"), whole: true, rotational: block_flag(queue, "rotational"), trim: trim, write_cache: cache, vendor: block_text(root, "device/vendor"), model: block_text(root, "device/model"), revision: block_text(root, "device/rev"))
+}
+#endif

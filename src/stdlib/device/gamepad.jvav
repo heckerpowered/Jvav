@@ -1,0 +1,32 @@
+#if target.desktop
+namespace std.device.gamepad
+
+import std.device
+import std.detail.os.device.transport
+import std.collections
+import std.memory.buffer
+
+private val event_type_mask: byte = 0x7F
+private val initial_event_flag: byte = 0x80
+
+enum controller_control { axis, button }
+
+/** Controller event. Time is a wrapping timestamp in milliseconds.
+ * Initial events describe current state. Button values are zero or one. */
+struct controller_event(val time_ms: uint32, val control: controller_control, val index: byte, val value: int16, val initial: bool) {
+    /** Decode an eight-byte Linux joystick record. */
+    static fun decode(packet: view byte[]): controller_event {
+        if (packet.length != 8) throw device_error.invalid_argument
+        val kind = packet[6] & event_type_mask
+        if (kind != 1 && kind != 2) throw device_error.invalid_argument
+        unsafe {
+            val data = packet.bytes.data
+            val time = *(data as view void* as view uint32*)
+            val value = *((data + 4) as view void* as view int16*)
+            return controller_event(time, kind == 1 ? controller_control.button : controller_control.axis, packet[7], value, (packet[6] & initial_event_flag) != 0)
+        }
+    }
+}
+
+fun system_device.open_gamepad(): gamepad_input = gamepad_input(this)
+#endif

@@ -1,0 +1,9 @@
+#if target.windows
+namespace std.system.windows.hid
+
+extern "system" import "hid.dll" {
+    fun HidD_GetPreparsedData(handle: uintptr, result: void**): byte
+    fun HidD_FreePreparsedData(data: void*): byte
+    fun HidP_GetCaps(data: void*, caps: uint16*): int
+}
+#endif

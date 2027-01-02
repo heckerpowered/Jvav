@@ -1,0 +1,117 @@
+#if target.darwin
+namespace std.detail.os.device.midi
+
+import std.device
+import std.detail.os.device
+import std.detail.os.system.desktop
+import std.system.posix
+import std.system.posix.unistd
+import std.concurrency.atomic
+import std.memory.buffer
+
+link "CoreMIDI.framework"
+
+using midi_read = extern "C" (void*, void*, void*) -> void
+extern "C" {
+    fun MIDIClientCreate(name: void*, notify: void*, context: void*, client: uint32*): int
+    fun MIDIInputPortCreate(client: uint32, name: void*, callback: midi_read, context: void*, port: uint32*): int
+    fun MIDIOutputPortCreate(client: uint32, name: void*, port: uint32*): int
+    fun MIDIPortConnectSource(port: uint32, source: uint32, context: void*): int
+    fun MIDIPortDisconnectSource(port: uint32, source: uint32): int
+    fun MIDIPortDispose(port: uint32): int
+    fun MIDIPacketListInit(list: void*): void*
+    fun MIDIPacketListAdd(list: void*, capacity: usize, packet: void*, time: uint64, size: usize, data: view byte*): void*
+    fun MIDISend(port: uint32, destination: uint32, list: void*): int
+}
+
+// CoreMIDI discourages disposing the last client and creating a new one later.
+// Ports are independently owned. The shared client lives until process exit.
+private var client_id: uint32 = 0
+private var creating: uint32 = 0
+private fun midi_client(name: cf_owner): uint32 {
+    unsafe {
+        while (__atomic_exchange(&creating, 1 as uint32, memory_order.acquire) != 0) discard usleep(100)
+        var id = client_id
+        if (id == 0 && MIDIClientCreate(name.ref, null, null, &id) == 0) client_id = id
+        val result = client_id
+        __atomic_store(&creating, 0 as uint32, memory_order.release)
+        if (result == 0) throw device_error.open_failed
+        return result
+    }
+}
+private noexcept fun packets(list: void*, context: void*, source: void*) {
+    unsafe {
+        val count = *(list as uint32*)
+        var packet = (list as byte*) + 4
+        for (var i: uint32 = 0; i < count; i += 1) {
+            val size = packet[8] as usize | (packet[9] as usize << 8)
+            input_bytes(context, packet + 10, size)
+            val length = size + 10
+            packet = packet + ((length + midi_alignment - 1) / midi_alignment * midi_alignment)
+        }
+    }
+}
+class input_port {
+    private val source: uint32
+    private val port: uint32
+    private val queue: input_buffer
+    input_port(device: system_device, limit: usize) {
+        this.source = port_number(device, true)
+        this.queue = input_buffer(limit)
+        val name = cf_string("Jvav MIDI")
+        var port: uint32 = 0
+        unsafe {
+            if (MIDIInputPortCreate(midi_client(name), name.ref, packets, this.queue.context(), &port) != 0) throw device_error.open_failed
+            if (MIDIPortConnectSource(port, this.source, null) != 0) {
+                discard MIDIPortDispose(port)
+                throw device_error.open_failed
+            }
+        }
+        this.port = port
+    }
+    ~input_port() {
+        unsafe {
+            discard MIDIPortDisconnectSource(this.port, this.source)
+            discard MIDIPortDispose(this.port)
+        }
+    }
+    fun read(buffer: byte[]): usize {
+        unsafe {
+            while (true) {
+                val n = this.queue.take(buffer.writable.data, buffer.size())
+                if (n != 0) return n
+                discard usleep(1000)
+            }
+        }
+    }
+}
+class output_port {
+    private val destination: uint32
+    private val port: uint32
+    output_port(device: system_device) {
+        this.destination = port_number(device, false)
+        val name = cf_string("Jvav MIDI")
+        var port: uint32 = 0
+        if (unsafe MIDIOutputPortCreate(midi_client(name), name.ref, &port) != 0) throw device_error.open_failed
+        this.port = port
+    }
+    ~output_port() { unsafe { discard MIDIPortDispose(this.port) } }
+    fun send(data: view byte[]) {
+        // MIDI 1 packet lengths are 16-bit. Split only long SysEx messages.
+        val capacity: usize = (data.size() > 65500 ? 65500 as usize : data.size()) + 32 as usize
+        val storage = byte[](capacity)
+        unsafe {
+            val list = storage.writable.data as void*
+            var offset: usize = 0
+            while (offset < data.size()) {
+                val remaining = data.size() - offset
+                val n = remaining > 65500 ? 65500 as usize : remaining
+                val packet = MIDIPacketListInit(list)
+                if (MIDIPacketListAdd(list, capacity, packet, 0, n, data.bytes.data + offset) == null) throw device_error.write_failed
+                if (MIDISend(this.port, this.destination, list) != 0) throw device_error.write_failed
+                offset += n
+            }
+        }
+    }
+}
+#endif

@@ -1,5 +1,5 @@
-// jvav:target darwin
-namespace std.device.detail
+#if target.darwin
+namespace std.detail.os.device
 
 import std.device
 import std.collections
@@ -7,15 +7,17 @@ import std.format
 import std.memory
 import std.memory.buffer
 import std.text.encoding
-import std.system.desktop.detail
+import std.detail.os.system.desktop
 
 link "CoreAudio.framework"
 link "CoreMediaIO.framework"
 link "CoreMIDI.framework"
 
 extern "C" {
+    fun CFGetTypeID(value: void*): usize
+    fun CFStringGetTypeID(): usize
+    fun CFNumberGetTypeID(): usize
     fun IORegistryEntryCreateCFProperty(entry: uint32, key: void*, allocator: void*, options: uint32): void*
-    fun CFStringGetCString(value: void*, data: byte*, size: isize, encoding: uint32): bool
     fun AudioObjectGetPropertyDataSize(id: uint32, key: uint32*, size: uint32, qualifier: void*, count: uint32*): int
     fun AudioObjectGetPropertyData(id: uint32, key: uint32*, size: uint32, qualifier: void*, count: uint32*, data: void*): int
     fun CMIOObjectGetPropertyDataSize(id: uint32, key: uint32*, size: uint32, qualifier: void*, count: uint32*): int
@@ -26,31 +28,81 @@ extern "C" {
     fun MIDIGetDestination(index: usize): uint32
     fun MIDIObjectGetStringProperty(id: uint32, key: void*, value: void**): int
 }
-private fun hid_number(item: uint32, field: string_view): int {
+fun hid_number(item: uint32, field: string_view): int {
     val name = cf_string(field)
     unsafe {
         val p = IORegistryEntryCreateCFProperty(item, name.ref, null, 0)
         if (p == null) return -1
         val owner = cf_owner(p)
+        if (CFGetTypeID(owner.ref) != CFNumberGetTypeID()) return -1
         var result = 0
         if (!CFNumberGetValue(owner.ref, 3, &result as void*)) return -1
         return result
     }
 }
+private fun registry_number(item: uint32, key: string_view): uint32? {
+    val value = hid_number(item, key)
+    if (value < 0) return null
+    return value as uint32
+}
+
+private fun registry_text(item: uint32, key: string_view): string? {
+    val name = cf_string(key)
+    unsafe {
+        val value = IORegistryEntryCreateCFProperty(item, name.ref, null, 0)
+        if (value == null) return null
+        if (CFGetTypeID(value) != CFStringGetTypeID()) {
+            CFRelease(value)
+            return null
+        }
+        return descriptor_text(media_name(value))
+    }
+}
+
+fun device_metadata(device: system_device): device_properties {
+    // These services use CoreAudio, CoreMediaIO and CoreMIDI object IDs.
+    if (device.kind == device_kind.midi || device.kind == device_kind.camera || device.kind == device_kind.audio_output || device.kind == device_kind.audio_input) return device_properties(product: device.name)
+    val owner = registry_service(device.id)
+    val item = owner.handle
+    val driver = registry_text(item, "IOClass")
+    if (device.kind == device_kind.usb) {
+        val vendor = registry_number(item, "idVendor")
+        val product = registry_number(item, "idProduct")
+        val version = registry_number(item, "bcdDevice")
+        val maker = registry_text(item, "USB Vendor Name")
+        val label = registry_text(item, "USB Product Name")
+        val serial = registry_text(item, "USB Serial Number")
+        val category = registry_number(item, "bDeviceClass")
+        val subclass = registry_number(item, "bDeviceSubClass")
+        val protocol = registry_number(item, "bDeviceProtocol")
+        return device_properties(vendor, product, version, maker, label, serial, "USB", driver: driver, device_number: registry_number(item, "USB Address"), usb_version: registry_number(item, "bcdUSB"), usb_class: category, usb_subclass: subclass, usb_protocol: protocol, configurations: registry_number(item, "bNumConfigurations"))
+    }
+    val vendor = registry_number(item, "VendorID")
+    val product = registry_number(item, "ProductID")
+    val version = registry_number(item, "VersionNumber")
+    val maker = registry_text(item, "Manufacturer")
+    val label = registry_text(item, "Product")
+    val serial = registry_text(item, "SerialNumber")
+    val usage_page = registry_number(item, "PrimaryUsagePage")
+    val usage = registry_number(item, "PrimaryUsage")
+    return device_properties(vendor, product, version, maker, label, serial, registry_text(item, "Transport"), driver: driver, usage_page: usage_page, usage: usage)
+}
+
 fun is_controller(item: uint32): bool {
     if (hid_number(item, "PrimaryUsagePage") != 1) return false
     val usage = hid_number(item, "PrimaryUsage")
     return usage == 4 || usage == 5 || usage == 8
 }
 
-private fun media_name(ref: void*): string {
+/** Takes ownership of a retained Core Foundation string. */
+unsafe fun media_name(ref: void*): string {
     if (ref == null) return ""
     val name = cf_owner(ref)
     var bytes: byte[1024] = {}
     unsafe {
         if (!CFStringGetCString(name.ref, &bytes[0], 1024, 0x08000100)) return ""
         var n: usize = 0
-        while (n < 1024 && (&bytes[0])[n] != 0) n += 1
+        while (n < 1024 && (&bytes[0])[n] != '\0') n += 1
         return decode_utf8(span<view byte>(&bytes[0], n))
     }
 }
@@ -109,3 +161,4 @@ fun media_devices(kind: device_kind): vector<system_device> {
     }
     return result
 }
+#endif

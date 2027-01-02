@@ -1,0 +1,161 @@
+#if target.desktop
+namespace std.device.can
+
+import std.device
+import std.collections
+import std.collections.sequence
+import std.memory
+import std.memory.buffer
+import std.detail.os.device.transport
+
+/** Lists CAN network interfaces, including virtual ones. Use id as the interface name. */
+fun can_interfaces(): vector<system_device> = system_device.devices(device_kind.can)
+
+private fun identifier(id: uint32, extended: bool): uint32 {
+    if (id > 0x1fffffff || (!extended && id > 0x7ff)) throw device_error.invalid_argument
+    if (extended) return id | 0x80000000
+    return id
+}
+
+private fun valid_length(n: usize, fd: bool): bool =
+    n <= 8 || (fd && (n == 12 || n == 16 || n == 20 || n == 24 || n == 32 || n == 48 || n == 64))
+
+/** A data frame or a Classical CAN remote request. The payload excludes headers.
+ * A non-null requested_length marks a remote request, which has no payload. */
+class can_frame {
+    val id: uint32
+    val data: byte[]
+    val extended: bool
+    val fd: bool
+    val bitrate_switch: bool
+    val error_passive: bool
+    val requested_length: byte?
+
+    can_frame(id: uint32, data: view byte[], extended: bool = false, fd: bool = false, bitrate_switch: bool = false, requested_length: byte? = null, error_passive: bool = false) {
+        discard identifier(id, extended)
+        if (!valid_length(data.size(), fd) || ((bitrate_switch || error_passive) && !fd)) throw device_error.invalid_argument
+        if (val n = requested_length) {
+            if (fd || data.size() != 0 || n > 8) throw device_error.invalid_argument
+        }
+        this.id = id
+        this.data = copy_of(data.bytes)
+        this.extended = extended
+        this.fd = fd
+        this.bitrate_switch = bitrate_switch
+        this.requested_length = requested_length
+        this.error_passive = error_passive
+    }
+
+    /** Encodes the 16-byte or 72-byte SocketCAN record on little-endian hosts. */
+    fun encode(): byte[] {
+        val packet = byte[](this.fd ? 72 : 16)
+        val header = packet.writable.subspan(0, 8)
+        var tag = identifier(this.id, this.extended)
+        if (this.requested_length != null) tag |= 0x40000000
+        unsafe { *(header.data as void* as uint32*) = tag }
+        header[4] = this.requested_length ?: this.data.size() as byte
+        if (this.fd) header[5] = (this.bitrate_switch ? 5 : 4) as byte
+        if (this.error_passive) header[5] |= 2
+        packet.put(8, this.data.bytes)
+        return packet
+    }
+
+    /** Decodes one SocketCAN record. Error notifications are not data frames. */
+    static fun decode(packet: view byte[]): can_frame {
+        val fd = packet.size() == 72
+        if (packet.length < 8 || (!fd && packet.size() != 16)) throw device_error.invalid_argument
+        val tag = unsafe *(packet.bytes.data as view void* as view uint32*)
+        if ((tag & 0x20000000) != 0) throw device_error.invalid_argument
+        val ext = (tag & 0x80000000) != 0
+        val id = tag & 0x1fffffff
+        val n = packet[4]
+        if ((tag & 0x40000000) != 0) return can_frame(id, byte[](0), ext, fd, false, n)
+        if (!valid_length(n as usize, fd)) throw device_error.invalid_argument
+        return can_frame(id, copy_of(packet.bytes.subspan(8, n as usize)), ext, fd, fd && (packet[5] & 1) != 0, error_passive: fd && (packet[5] & 2) != 0)
+    }
+}
+
+/** An ID mask also matches the frame's standard or extended format. */
+struct can_filter(val id: uint32, val mask: uint32, val extended: bool = false)
+
+/** Owns a blocking SocketCAN socket. The OS configures the interface bitrate separately.
+ * The last reference closes the socket. Readers share one receive queue. */
+class can_bus {
+    private val stream: device_stream
+    val fd: bool
+    private can_bus(stream: device_stream, fd: bool) {
+        this.stream = stream
+        this.fd = fd
+    }
+
+    /** Open an existing Linux CAN interface. Set fd to accept both Classical and FD frames. */
+    static fun open(name: string_view, fd: bool = false): can_bus {
+        if (name.size() == 0 || name.size() >= 16) throw device_error.invalid_argument
+        for (var i: usize = 0; i < name.size(); i += 1) if (name[i] == '\0') throw device_error.invalid_argument
+        return can_bus(open_can_socket(name, fd), fd)
+    }
+
+    /** Replace receive filters. Any match passes. An empty list disables reception. */
+    fun set_filters(filters: vector<can_filter>) {
+        val count = filters.size()
+        if (count > 512) throw device_error.invalid_argument
+        val entries = byte[](count * 8)
+        for (var i: usize = 0; i < count; i += 1) {
+            val item = filters[i]
+            val id = identifier(item.id, item.extended)
+            val mask = identifier(item.mask, item.extended) | 0x80000000
+            unsafe {
+                val words = entries.writable.data as void* as uint32*
+                words[i * 2] = id
+                words[i * 2 + 1] = mask
+            }
+        }
+        unsafe { can_option(this.stream, 1, entries.bytes.data as uintptr, entries.size()) }
+    }
+
+    /** Restore the default receive filter for all standard and extended IDs. */
+    fun accept_all() {
+        var filter: uint64 = 0
+        unsafe { can_option(this.stream, 1, &filter as uintptr, 8) }
+    }
+
+    /** Submit one whole frame. Success only confirms local acceptance. */
+    fun send(frame: can_frame) {
+        if (frame.fd && !this.fd) throw device_error.invalid_argument
+        val packet = frame.encode()
+        val result = this.stream.write_some(packet.bytes)
+        if (result.error > 0) throw __system_error(device_error.write_failed, result.error as uintptr)
+        if (result.error < 0 || result.bytes != packet.size()) throw device_error.write_failed
+    }
+
+    /** Block for one data or remote frame. The returned payload owns its bytes. */
+    fun receive(): can_frame {
+        val packet = byte[](72)
+        val result = this.stream.read_some(packet.writable)
+        if (result.error > 0) throw __system_error(device_error.read_failed, result.error as uintptr)
+        if (result.error < 0 || (result.bytes != 16 && result.bytes != 72)) throw device_error.read_failed
+        if (result.bytes == 16) return can_frame.decode(copy_of(packet.bytes.subspan(0, 16)))
+        return can_frame.decode(packet)
+    }
+
+    /** Wait up to timeout_ms for readability. A zero timeout only checks the queue. */
+    fun readable(timeout_ms: int = 0): bool {
+        if (timeout_ms < 0) throw device_error.invalid_argument
+        return can_ready(this.stream, timeout_ms)
+    }
+
+    fun iterator(): can_cursor = can_cursor(this)
+    /** Lazy and unbounded. Each next consumes one frame from this socket. */
+    fun frames(): sequence<can_frame, can_cursor> = sequence<can_frame, can_cursor>(this.iterator())
+}
+
+struct can_cursor(private val bus: can_bus) {
+    fun has_next(): bool = true
+    fun next(): can_frame = this.bus.receive()
+}
+
+fun system_device.open_can(fd: bool = false): can_bus {
+    if (this.kind != device_kind.can) throw device_error.invalid_argument
+    return can_bus.open(this.id, fd)
+}
+#endif

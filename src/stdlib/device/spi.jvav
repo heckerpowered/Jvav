@@ -1,0 +1,44 @@
+#if target.desktop
+namespace std.device.spi
+
+import std.device
+import std.detail.os.device.transport
+import std.collections
+import std.memory.buffer
+
+fun spi_devices(): vector<system_device> = system_device.devices(device_kind.spi)
+
+/** Linux spidev endpoint with 8-bit words. The node selects the chip.
+ * Mode 0 through 3 selects clock polarity and phase. Speed is in Hz. */
+class spi_device {
+    private val stream: device_stream
+    val speed_hz: uint32
+
+    spi_device(device: system_device, speed_hz: uint32, mode: byte = 0) {
+        if (mode > 3 || speed_hz == 0) throw device_error.invalid_argument
+        this.stream = linux_node(device, device_kind.spi, true)
+        var config = mode
+        if (unsafe control(this.stream, 0x40016b01, &config as uintptr) < 0) throw device_error.configure_failed
+        this.speed_hz = speed_hz
+    }
+
+    /** Return one received byte for each transmitted byte in a single chip selection. */
+    fun transfer(output: view byte[]): byte[] {
+        val size = output.size()
+        if (size == 0 || size > 0x7fffffff) throw device_error.invalid_argument
+        val input = byte[](size)
+        // SPI_IOC_MESSAGE(1), spi_ioc_transfer with zero delay and cs_change.
+        var request: uint64[4] = {}
+        unsafe {
+            request[0] = output.bytes.data as uintptr
+            request[1] = input.writable.data as uintptr
+            request[2] = size as uint64 | (this.speed_hz as uint64 << 32)
+            request[3] = 8 << 16
+            if (control(this.stream, 0x40206b00, &request[0] as uintptr) != size as isize) throw device_error.write_failed
+        }
+        return input
+    }
+}
+
+fun system_device.open_spi(speed_hz: uint32, mode: byte = 0): spi_device = spi_device(this, speed_hz, mode)
+#endif

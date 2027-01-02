@@ -1,0 +1,45 @@
+#if target.darwin
+namespace std.detail.os.device
+
+import std.device
+import std.text
+import std.system.posix
+import std.system.posix.fcntl
+
+constexpr val serial_flags = 0x20004 // O_NOCTTY | O_NONBLOCK
+extern "C" import "libSystem.dylib!__error" fun device_errno(): int*
+fun serial_name(name: string_view): bool = name.starts_with("cu.") || name.starts_with("tty.")
+
+fun configure_serial(handle: uintptr, options: serial_options) {
+    if (options.rs485 || options.stop_bits == serial_stop_bits.one_and_half) throw device_error.unsupported
+    if (options.parity == serial_parity.mark || options.parity == serial_parity.space) throw device_error.unsupported
+    var state: uint64[9] = {}
+    unsafe {
+        val p = &state[0] as uintptr
+        val reading = __syscall3(ioctl_number, handle, 0x40487413, p)
+        if (reading < 0) throw __system_error(device_error.configure_failed, (-reading) as uintptr)
+        state[0] = 0
+        state[1] = 0
+        state[2] = 0x8800 | ((options.data_bits as uint64 - 5) << 8) // CREAD | CLOCAL | CSIZE
+        if (options.stop_bits == serial_stop_bits.two) state[2] |= 0x400
+        if (options.parity != serial_parity.none) {
+            state[0] |= 0x10
+            state[2] |= 0x1000
+            if (options.parity == serial_parity.odd) state[2] |= 0x2000
+        }
+        if (options.rts_cts) state[2] |= 0x30000
+        if (options.xon_xoff) {
+            state[0] |= 0x600
+            // VSTART and VSTOP occupy bytes 12 and 13 of c_cc.
+            state[5] = (state[5] & 0xffff0000ffffffff) | 0x131100000000
+        }
+        state[3] = 0
+        state[6] = (state[6] & ~65535 as uint64) | 1
+        state[7] = options.baud_rate as uint64
+        state[8] = options.baud_rate as uint64
+        val setting = __syscall3(ioctl_number, handle, 0x80487414, p)
+        if (setting < 0) throw __system_error(device_error.configure_failed, (-setting) as uintptr)
+        if (fcntl(handle as int, 4, 0) < 0) throw __system_error(device_error.configure_failed, (*device_errno()) as uintptr)
+    }
+}
+#endif

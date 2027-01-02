@@ -1,5 +1,5 @@
-// jvav:target desktop_posix
-namespace std.device.detail
+#if target.desktop && target.posix
+namespace std.detail.os.device
 
 import std.collections
 import std.device
@@ -25,7 +25,7 @@ fun open_device(path: string_view, writable: bool, serial: bool): uintptr {
     val flags = O_CLOEXEC | (writable ? O_RDWR : O_RDONLY) | (serial ? serial_flags : 0)
     unsafe {
         val fd = fcntl.open(data.bytes.data as view void* as view char*, flags)
-        if (fd < 0) throw device_error.open_failed
+        if (fd < 0) throw __system_error(device_error.open_failed, (*device_errno()) as uintptr)
         return fd as uintptr
     }
 }
@@ -51,3 +51,4 @@ fun device_write(handle: uintptr, data: span<view byte>): device_transfer {
         }
     }
 }
+#endif

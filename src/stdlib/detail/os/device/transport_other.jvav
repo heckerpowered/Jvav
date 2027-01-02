@@ -1,0 +1,25 @@
+#if target.desktop && !target.linux
+namespace std.detail.os.device.transport
+
+import std.device
+
+fun require_linux() { throw device_error.unsupported }
+
+/** The caller must supply storage matching the specific driver's request ABI.
+ * All nested pointers must remain valid until the synchronous call returns. */
+unsafe fun control(stream: device_stream, request: usize, arg: uintptr): isize {
+    throw device_error.unsupported
+}
+
+fun open_can_socket(name: string_view, fd: bool): device_stream {
+    throw device_error.unsupported
+}
+
+unsafe fun can_option(stream: device_stream, key: usize, data: uintptr, size: usize) {
+    throw device_error.unsupported
+}
+
+fun can_ready(stream: device_stream, timeout_ms: int): bool {
+    throw device_error.unsupported
+}
+#endif

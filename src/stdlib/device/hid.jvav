@@ -1,0 +1,36 @@
+#if target.desktop
+namespace std.device.hid
+
+import std.device
+import std.detail.os.device.hid
+import std.detail.os.device.transport
+import std.collections
+import std.memory.buffer
+
+fun hid_devices(): vector<system_device> = system_device.devices(device_kind.hid)
+
+/** Blocking HID reports. Output requires writable access. */
+class hid_device {
+    private val stream: report_stream
+    private val writable: bool
+    hid_device(device: system_device, writable: bool = false) {
+        if (device.kind != device_kind.hid) throw device_error.invalid_argument
+        this.stream = report_stream(device, writable)
+        this.writable = writable
+    }
+
+    /** A numbered report includes its ID. A short buffer truncates the report. */
+    fun read_report(capacity: usize = 4096, max_read_bytes: usize = 67108864): byte[] {
+        if (capacity == 0 || capacity > max_read_bytes || capacity > isize.max_value as usize) throw device_error.invalid_argument
+        return this.stream.read(capacity, max_read_bytes)
+    }
+
+    /** Supply the report ID separately. Use zero for devices without numbered reports. */
+    fun write_report(data: view byte[], report_id: byte = 0) {
+        if (!this.writable || data.size() > 65535) throw device_error.invalid_argument
+        this.stream.write(data, report_id)
+    }
+}
+
+fun system_device.open_hid(writable: bool = false): hid_device = hid_device(this, writable)
+#endif

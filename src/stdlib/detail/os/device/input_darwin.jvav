@@ -1,0 +1,34 @@
+#if target.darwin
+namespace std.detail.os.device
+
+import std.device
+import std.detail.os.system.desktop
+
+extern "C" {
+    fun IOHIDDeviceCreate(allocator: void*, service: uint32): void*
+    fun IOHIDDeviceOpen(device: void*, options: uint32): int
+    fun IOHIDDeviceClose(device: void*, options: uint32): int
+}
+
+class hid_connection {
+    val handle: void*
+    hid_connection(id: string_view) {
+        val entry = registry_service(id)
+        unsafe {
+            val p = IOHIDDeviceCreate(null, entry.handle)
+            if (p == null) throw device_error.open_failed
+            if (IOHIDDeviceOpen(p, 0) != 0) {
+                CFRelease(p)
+                throw device_error.open_failed
+            }
+            this.handle = p
+        }
+    }
+    ~hid_connection() {
+        unsafe {
+            discard IOHIDDeviceClose(this.handle, 0)
+            CFRelease(this.handle)
+        }
+    }
+}
+#endif

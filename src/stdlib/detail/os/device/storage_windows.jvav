@@ -1,0 +1,118 @@
+#if target.windows
+namespace std.detail.os.device.storage
+
+import std.device
+import std.device.storage
+import std.detail.os.device
+import std.memory.buffer
+import std.memory
+import std.text
+import std.text.encoding
+import std.system.windows.guiddef
+import std.system.windows.fileapi
+import std.system.windows.ioapiset
+import std.system.windows.errhandlingapi
+
+// STORAGE_PROPERTY_QUERY uses standard queries and no additional parameters.
+private fun storage_property(handle: uintptr, kind: uint32, minimum: uint32): byte[]? {
+    var query: uint32[3] = {kind, 0, 0}
+    var size: uint32 = 0
+    var capacity: uint32 = 256
+    unsafe {
+        for (var attempt = 0; attempt < 2; attempt += 1) {
+            val data = byte[](capacity as usize)
+            if (DeviceIoControl(handle, 0x2d1400, &query[0] as void*, 12, data.writable.data as void*, capacity, &size, null) == 0 || size < 8 || size > capacity) return null
+            val required = read_unaligned<uint32>(data.bytes.data + 4)
+            if (required > capacity && required <= 1048576) {
+                capacity = required
+                continue
+            }
+            if (size < minimum || required < minimum) return null
+            return copy_of(data.bytes.subspan(0, size as usize))
+        }
+    }
+    return null
+}
+
+private fun descriptor_string(data: byte[], offset: usize): string? {
+    val start = unsafe read_unaligned<uint32>(data.bytes.data + offset) as usize
+    if (start < 36 || start >= data.size()) return null
+    var end = start
+    while (end < data.size() && data.bytes[end] != '\0') end += 1
+    if (end == data.size() || end == start) return null
+    val text = (try? decode_utf8(data.bytes.subspan(start, end - start))) ?: return null
+    return text.trim()
+}
+
+private fun storage_bus(code: uint32): string? = match (code) {
+    1 -> "SCSI"
+    2 -> "ATAPI"
+    3 -> "ATA"
+    4 -> "IEEE 1394"
+    5 -> "SSA"
+    6 -> "Fibre Channel"
+    7 -> "USB"
+    8 -> "RAID"
+    9 -> "iSCSI"
+    10 -> "SAS"
+    11 -> "SATA"
+    12 -> "SD"
+    13 -> "MMC"
+    14 -> "Virtual"
+    15 -> "File-backed virtual"
+    16 -> "Storage Spaces"
+    17 -> "NVMe"
+    18 -> "SCM"
+    19 -> "UFS"
+    else -> null
+}
+
+fun disk_snapshot(device: system_device): disk_geometry {
+    // GUID_DEVINTERFACE_DISK and IOCTL_DISK_GET_DRIVE_GEOMETRY_EX.
+    var guid: uint32[4] = { 0x53f56307, 0x11d0b6bf, 0xa000f294, 0x8bfb1ec9 }
+    unsafe {
+        val name = encode_utf16(interface_path(device.id, &guid[0] as void* as GUID*) + "\0")
+        val handle = CreateFileW(name.bytes.data as view void* as view char16*, 0, 3, null, 3, 0, 0)
+        if (handle == uintptr.max_value) throw __system_error(device_error.open_failed, GetLastError() as uintptr)
+        val stream = device_stream.adopt(handle)
+        var info: uint64[128] = {}
+        var count: uint32 = 0
+        if (DeviceIoControl(stream.native_handle(), 0x700a0, null, 0, &info[0] as void*, 1024, &count, null) == 0)
+            throw __system_error(device_error.query_failed, GetLastError() as uintptr)
+        if (count < 32 || info[2] >> 32 == 0) throw device_error.query_failed
+        var physical: uint32? = null
+        var offset: uint32? = null
+        var maximum: uint64? = null
+        var seek: bool? = null
+        var trim: bool? = null
+        var cache: bool? = null
+        var removable: bool? = null
+        var queueing: bool? = null
+        var bus: string? = null
+        var vendor: string? = null
+        var model: string? = null
+        var revision: string? = null
+        if (val descriptor = storage_property(handle, 0, 36)) {
+            removable = descriptor.bytes[10] != 0
+            queueing = descriptor.bytes[11] != 0
+            vendor = descriptor_string(descriptor, 12)
+            model = descriptor_string(descriptor, 16)
+            revision = descriptor_string(descriptor, 20)
+            bus = storage_bus(read_unaligned<uint32>(descriptor.bytes.data + 28))
+        }
+        if (val adapter = storage_property(handle, 1, 12)) maximum = read_unaligned<uint32>(adapter.bytes.data + 8) as uint64
+        if (val policy = storage_property(handle, 4, 16)) {
+            val enabled = read_unaligned<uint32>(policy.bytes.data + 12)
+            if (enabled == 1 || enabled == 2) cache = enabled == 2
+        }
+        if (val alignment = storage_property(handle, 6, 28)) {
+            val size = read_unaligned<uint32>(alignment.bytes.data + 20)
+            if (size != 0) physical = size
+            offset = read_unaligned<uint32>(alignment.bytes.data + 24)
+        }
+        if (val penalty = storage_property(handle, 7, 9)) seek = penalty.bytes[8] != 0
+        if (val discard_info = storage_property(handle, 8, 9)) trim = discard_info.bytes[8] != 0
+        return disk_geometry(info[3], (info[2] >> 32) as uint32, physical, offset, maximum_transfer_size: maximum, removable: removable, whole: true, seek_penalty: seek, trim: trim, write_cache: cache, command_queueing: queueing, bus: bus, vendor: vendor, model: model, revision: revision)
+    }
+}
+#endif

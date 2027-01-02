@@ -1,0 +1,88 @@
+#if target.linux
+namespace std.detail.os.device.transport
+
+import std.device
+import std.detail.os.device
+import std.detail.os.system.proc
+import std.text
+import std.memory.buffer
+import std.system.posix
+import std.system.posix.ifaddrs
+import std.system.posix.poll
+import std.system.posix.types
+
+fun require_linux() {}
+
+/** The caller must supply storage matching the specific driver's request ABI.
+ * All nested pointers must remain valid until the synchronous call returns. */
+unsafe fun control(stream: device_stream, request: usize, arg: uintptr): isize {
+    unsafe { return __syscall3(ioctl_number, stream.native_handle(), request, arg) }
+}
+
+fun open_can_socket(name: string_view, fd: bool): device_stream {
+    val text = byte[](name.size() + 1)
+    text.put(0, name.as_bytes())
+    unsafe {
+        val index = if_nametoindex(text.bytes.data as view void* as view char8*)
+        if (index == 0) throw __system_error(device_error.unavailable, (*device_errno()) as uintptr)
+        // AF_CAN, SOCK_RAW | SOCK_CLOEXEC, CAN_RAW
+        val socket = __syscall3(socket_number, 29, 0x80003, 1)
+        if (socket < 0) throw __system_error(device_error.open_failed, (-socket) as uintptr)
+        val stream = device_stream.adopt(socket as uintptr)
+        val handle = stream.native_handle()
+        var enable: int = 1
+        if (fd) {
+            val status = __syscall6(setsockopt_number, handle, 101, 5, &enable as uintptr, 4, 0)
+            if (status < 0) throw __system_error(device_error.configure_failed, (-status) as uintptr)
+        }
+        var address: uint32[6] = {}
+        address[0] = 29
+        address[1] = index
+        val binding = __syscall3(bind_number, handle, &address[0] as uintptr, 24)
+        if (binding < 0) throw __system_error(device_error.open_failed, (-binding) as uintptr)
+        return stream
+    }
+}
+
+unsafe fun can_option(stream: device_stream, key: usize, data: uintptr, size: usize) {
+    val status = unsafe __syscall6(setsockopt_number, stream.native_handle(), 101, key, data, size, 0)
+    if (status < 0) throw __system_error(device_error.configure_failed, (-status) as uintptr)
+}
+
+fun can_ready(stream: device_stream, timeout_ms: int): bool {
+    val handle = unsafe stream.native_handle()
+    var item = pollfd(handle as int, 1, 0)
+    val status = unsafe poll(&item, 1, timeout_ms)
+    if (status < 0) unsafe { throw __system_error(device_error.read_failed, (*device_errno()) as uintptr) }
+    if (status > 0 && (item.revents & 1) == 0) throw device_error.read_failed
+    return status > 0
+}
+
+fun adapter_address(id: string_view): string {
+    if (!id.starts_with("hci") || id.size() < 4) throw device_error.invalid_argument
+    for (var i: usize = 3; i < id.size(); i += 1) if (id[i] < 48 || id[i] > 57) throw device_error.invalid_argument
+    val address = record("/sys/class/bluetooth/" + string(id) + "/address")
+    if (address.empty()) throw device_error.unavailable
+    return address
+}
+
+fun rfcomm_stream(local: view byte[], remote: view byte[], channel: byte): device_stream {
+    if (local.size() != 6 || remote.size() != 6 || channel == 0 || channel > 30) throw device_error.invalid_argument
+    // sockaddr_rc: family, little-endian Bluetooth address, channel, padding.
+    val address = byte[](10)
+    address[0] = 31
+    address.put(2, local.bytes)
+    unsafe {
+        val fd = __syscall3(socket_number, 31, 0x80001, 3)
+        if (fd < 0) throw __system_error(device_error.open_failed, (-fd) as uintptr)
+        val owner = device_stream.adopt(fd as uintptr)
+        val bind_status = __syscall3(bind_number, owner.native_handle(), address.bytes.data as uintptr, 10)
+        if (bind_status < 0) throw __system_error(device_error.open_failed, (-bind_status) as uintptr)
+        address.put(2, remote.bytes)
+        address[8] = channel
+        val connect_status = __syscall3(connect_number, owner.native_handle(), address.bytes.data as uintptr, 10)
+        if (connect_status < 0) throw __system_error(device_error.open_failed, (-connect_status) as uintptr)
+        return owner
+    }
+}
+#endif

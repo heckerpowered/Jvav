@@ -1,0 +1,72 @@
+#if target.desktop && !target.linux
+namespace std.detail.os.device
+
+import std.device
+import std.memory.buffer
+import std.memory.resource
+import std.memory.allocator
+import std.memory
+import std.concurrency.atomic
+
+// Stable, preallocated storage for one serial native producer and one reader.
+// Header words hold capacity, consumer offset, producer offset and terminal status.
+// The last two words are reserved for driver buffer notifications.
+unsafe noexcept fun input_failure(context: void*) {
+    unsafe { __atomic_store((context as uint32*) + 3, 1 as uint32, memory_order.release) }
+}
+unsafe noexcept fun input_bytes(context: void*, data: view byte*, size: usize) {
+    unsafe {
+        val state = context as uint32*
+        val capacity = state[0] as usize
+        val start = __atomic_load(state + 1, memory_order.acquire) as usize
+        var end = __atomic_load(state + 2, memory_order.relaxed) as usize
+        val used = end >= start ? end - start : capacity - start + end
+        if (size >= capacity - used) {
+            input_failure(context)
+            return
+        }
+        val buffer = (context as byte*) + 24
+        for (var i: usize = 0; i < size; i += 1) {
+            buffer[end] = data[i]
+            end += 1
+            if (end == capacity) end = 0
+        }
+        __atomic_store(state + 2, end as uint32, memory_order.release)
+    }
+}
+
+class input_buffer {
+    private val storage: void*
+    private val allocation: usize
+    input_buffer(limit: usize) {
+        val size = limit < 65536 ? 65536 as usize : limit > 0xfffffffe ? 0xfffffffe as usize : limit
+        this.allocation = size + 25
+        unsafe {
+            this.storage = heap.allocate(this.allocation, 8)
+            fill_bytes(this.storage as byte*, 0, 24)
+            *(this.storage as uint32*) = (size + 1) as uint32
+        }
+    }
+    ~input_buffer() { unsafe { heap.deallocate(this.storage, this.allocation, 8) } }
+    unsafe fun context(): void* = this.storage
+    unsafe fun take(target: byte*, size: usize): usize {
+        unsafe {
+            val state = this.context() as uint32*
+            if (__atomic_load(state + 3, memory_order.acquire) != 0) throw device_error.read_failed
+            val capacity = state[0] as usize
+            var start = __atomic_load(state + 1, memory_order.relaxed) as usize
+            val end = __atomic_load(state + 2, memory_order.acquire) as usize
+            val buffer = (this.context() as byte*) + 24
+            var n: usize = 0
+            while (n < size && start != end) {
+                target[n] = buffer[start]
+                n += 1
+                start += 1
+                if (start == capacity) start = 0
+            }
+            __atomic_store(state + 1, start as uint32, memory_order.release)
+            return n
+        }
+    }
+}
+#endif

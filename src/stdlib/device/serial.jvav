@@ -1,0 +1,16 @@
+#if target.desktop
+namespace std.device.serial
+
+import std.device
+import std.collections
+
+/** Enumerate serial ports without opening them. The existing serial_port.ports() remains available. */
+fun serial_ports(): vector<serial_port> = serial_port.ports()
+
+/** Open a native serial path with raw 8N1 settings. RS-485 requires a supporting driver. */
+fun open_serial(path: string_view, baud_rate: uint32 = 115200, rs485: bool = false): device_stream =
+    serial_port("", string(path)).open(baud_rate, rs485)
+
+/** Open a native serial path with explicit framing and flow control. */
+fun open_serial(path: string_view, options: serial_options): device_stream = serial_port("", string(path)).open(options)
+#endif

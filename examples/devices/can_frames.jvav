@@ -1,0 +1,13 @@
+import std.device.can
+import std.format
+import std.io
+
+// No adapter needed. The three data bytes are 01, AB and FF.
+fun main(): int {
+    val frame = parse_slcan("t123301ABFF\r")
+    println("ID 0x", hexadecimal(frame.id), ", bytes: ", frame.data.length)
+    val record = frame.encode()
+    val decoded = can_frame.decode(record)
+    println(decoded.to_slcan())
+    return 0
+}

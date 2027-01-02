@@ -1,0 +1,37 @@
+#if target.desktop
+namespace std.device.usb
+
+import std.device
+import std.detail.os.device.usb
+import std.collections
+import std.memory.buffer
+
+private val first_bulk_in: byte = 0x81
+private val last_bulk_in: byte = 0x8F
+private val last_bulk_out: byte = 0x0F
+
+fun usb_devices(): vector<system_device> = usb_device.devices()
+
+/** Claim a USB interface without detaching a bound kernel driver.
+ * The last reference releases the claim. Serialize transfers on one interface. */
+class usb_interface {
+    private val port: bulk_interface
+    usb_interface(device: system_device, number: byte) {
+        if (device.kind != device_kind.usb) throw device_error.invalid_argument
+        this.port = bulk_interface(device, number)
+    }
+    /** Read an IN endpoint such as 0x81. Returns the actual length. Zero timeout waits indefinitely. */
+    fun read_bulk(endpoint: byte, buffer: byte[], timeout_ms: uint32 = 1000): usize {
+        if (endpoint < first_bulk_in || endpoint > last_bulk_in) throw device_error.invalid_argument
+        unsafe { return this.port.bulk(endpoint, buffer.writable.data as uintptr, buffer.size(), timeout_ms) }
+    }
+
+    /** Write an OUT endpoint such as 0x01. A successful transfer can be short. */
+    fun write_bulk(endpoint: byte, buffer: view byte[], timeout_ms: uint32 = 1000): usize {
+        if (endpoint == 0 || endpoint > last_bulk_out) throw device_error.invalid_argument
+        unsafe { return this.port.bulk(endpoint, buffer.bytes.data as uintptr, buffer.size(), timeout_ms) }
+    }
+}
+
+fun system_device.claim_usb(number: byte): usb_interface = usb_interface(this, number)
+#endif

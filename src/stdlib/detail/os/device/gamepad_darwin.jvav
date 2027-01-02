@@ -1,0 +1,63 @@
+#if target.darwin
+namespace std.detail.os.device.gamepad
+
+import std.device
+import std.detail.os.device
+import std.collections
+import std.detail.os.system.desktop
+
+extern "C" {
+    fun IOHIDDeviceCopyMatchingElements(device: void*, matching: void*, options: uint32): void*
+    fun IOHIDElementGetType(element: void*): uint32
+    fun IOHIDElementGetUsagePage(element: void*): uint32
+    fun IOHIDElementGetLogicalMin(element: void*): isize
+    fun IOHIDElementGetLogicalMax(element: void*): isize
+    fun IOHIDDeviceGetValue(device: void*, element: void*, value: void**): int
+    fun IOHIDValueGetIntegerValue(value: void*): isize
+}
+
+class controller_source {
+    private val device: hid_connection
+    private val items: cf_owner
+    private val controls = vector<uintptr>()
+    val axes: usize
+    controller_source(device: system_device) {
+        this.device = hid_connection(device.id)
+        unsafe {
+            val items = IOHIDDeviceCopyMatchingElements(this.device.handle, null, 0) ?: throw device_error.query_failed
+            this.items = cf_owner(items)
+            val count = CFArrayGetCount(items)
+            var axes: usize = 0
+            for (var page: uint32 = 1; page <= 9; page += 8) {
+                for (var i: isize = 0; i < count; i += 1) {
+                    val element = CFArrayGetValueAtIndex(items, i)
+                    val kind = IOHIDElementGetType(element)
+                    if (kind < 1 || kind > 3 || IOHIDElementGetUsagePage(element) != page) continue
+                    this.controls.push_back(element as uintptr)
+                }
+                if (page == 1) axes = this.controls.size()
+            }
+            if (this.controls.empty() || axes > 256 || this.controls.size() - axes > 256) throw device_error.unsupported
+            this.axes = axes
+        }
+    }
+    fun values(): vector<int16> {
+        val result = vector<int16>()
+        unsafe {
+            for (address in this.controls) {
+                val element = address as void*
+                var value: void* = null
+                if (IOHIDDeviceGetValue(this.device.handle, element, &value) != 0 || value == null) throw device_error.read_failed
+                val raw = IOHIDValueGetIntegerValue(value)
+                if (result.size() >= this.axes) result.push_back((raw == 0 ? 0 : 1) as int16)
+                else {
+                    val low = IOHIDElementGetLogicalMin(element) as double
+                    val high = IOHIDElementGetLogicalMax(element) as double
+                    result.push_back(axis_value(raw as double, low, high))
+                }
+            }
+        }
+        return result
+    }
+}
+#endif

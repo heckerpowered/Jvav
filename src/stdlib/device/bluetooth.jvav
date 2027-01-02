@@ -1,0 +1,30 @@
+#if target.desktop
+namespace std.device.bluetooth
+
+import std.device
+import std.detail.os.device.bluetooth
+import std.utility.uuid
+import std.collections
+import std.memory.buffer
+import std.text.ascii
+
+fun bluetooth_adapters(): vector<system_device> = system_device.devices(device_kind.bluetooth)
+
+/** A paired Bluetooth Classic peer. No active inquiry or pairing is initiated. */
+struct bluetooth_device(val address: string, val name: string) {
+    static fun devices(): vector<bluetooth_device> = paired_devices()
+    fun connect_rfcomm(channel: byte): device_stream = dial(null, this.address, channel, null)
+    fun connect_rfcomm(service: uuid): device_stream = dial(null, this.address, 0, service)
+}
+
+/** Select a local adapter explicitly. A host unable to select it reports unavailable. */
+fun system_device.connect_rfcomm(peer: string_view, channel: byte): device_stream = dial(this, peer, channel, null)
+fun system_device.connect_rfcomm(peer: string_view, service: uuid): device_stream = dial(this, peer, 0, service)
+
+private fun dial(adapter: system_device?, peer: string_view, channel: byte, service: uuid?): device_stream {
+    if (adapter != null && adapter!!.kind != device_kind.bluetooth) throw device_error.invalid_argument
+    if (service == null && (channel == 0 || channel > 30)) throw device_error.invalid_argument
+    val remote = address_bytes(peer)
+    return open_channel(adapter, remote, channel, service)
+}
+#endif

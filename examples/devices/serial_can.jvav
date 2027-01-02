@@ -1,0 +1,18 @@
+import std.device
+import std.device.can
+import std.device.serial
+import std.io
+import std.format
+
+// Call with a selected serial port and an adapter already in data mode.
+// UART baud rate and CAN bitrate are independent.
+fun receive_one(port: serial_port) {
+    val bus = serial_can.open(port, baud_rate: 115200)
+    val frame = bus.receive()
+    println("ID 0x", hexadecimal(frame.id), ", bytes: ", frame.data.length)
+}
+
+fun main(): int {
+    for (port in serial_ports()) println(port.name, "  ", port.path)
+    return 0
+}

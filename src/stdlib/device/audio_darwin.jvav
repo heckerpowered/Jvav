@@ -1,0 +1,20 @@
+#if target.darwin
+namespace std.device.audio
+
+import std.device
+import std.detail.os.device
+import std.detail.os.device.transport
+
+/** Current Core Audio nominal sample rate in Hz. Returns null if unavailable. */
+fun system_device.sample_rate_hz(): double? {
+    if (this.kind != device_kind.audio_input && this.kind != device_kind.audio_output) throw device_error.invalid_argument
+    val id = device_number(this.id)
+    var key: uint32[3] = { 0x6e737274, 0x676c6f62, 0 } // nsrt, glob
+    var size: uint32 = 8
+    var rate: double = 0.0
+    unsafe {
+        if (AudioObjectGetPropertyData(id, &key[0], 0, null, &size, &rate as void*) != 0 || size != 8 || rate <= 0.0) return null
+    }
+    return rate
+}
+#endif

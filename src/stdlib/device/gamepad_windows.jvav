@@ -1,0 +1,19 @@
+#if target.windows
+namespace std.device.gamepad
+
+import std.device
+import std.detail.os.device.transport
+import std.detail.os.device.gamepad
+import std.text
+
+/** Raw WinMM axes, button bitmask and POV in hundredths of a degree.
+ * A centered POV is 65535. Axis ranges depend on the controller. */
+struct gamepad_state(val x: uint32, val y: uint32, val z: uint32, val r: uint32, val u: uint32, val v: uint32, val buttons: uint32, val pov: uint32)
+
+fun system_device.controller_state(): gamepad_state {
+    if (this.kind != device_kind.gamepad || !this.id.starts_with("joy:")) throw device_error.invalid_argument
+    val slot = device_number(this.id.slice(4, this.id.size()))
+    if (slot >= 16) throw device_error.invalid_argument
+    return read_gamepad_state(slot)
+}
+#endif

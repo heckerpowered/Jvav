@@ -1,0 +1,49 @@
+#if target.windows
+namespace std.detail.os.device.hid
+
+import std.device
+import std.detail.os.device
+import std.detail.os.device.transport
+import std.memory.buffer
+import std.system.windows.guiddef
+import std.system.windows.hid
+
+class report_stream {
+    private val stream: device_stream
+    private val input: usize
+    private val output: usize
+    report_stream(device: system_device, writable: bool) {
+        // GUID_DEVINTERFACE_HID. HIDP_CAPS lengths include the ID byte.
+        var guid: uint32[4] = { 0x4d1e55b2, 0x11cff16f, 0x1100cb88, 0x30000011 }
+        unsafe {
+            this.stream = device_stream.open(interface_path(device.id, &guid[0] as void* as GUID*), writable)
+            var data: void* = null
+            if (HidD_GetPreparsedData(this.stream.native_handle(), &data) == 0) throw device_error.query_failed
+            var caps: uint16[32] = {}
+            val status = HidP_GetCaps(data, &caps[0])
+            discard HidD_FreePreparsedData(data)
+            if (status < 0) throw device_error.query_failed
+            this.input = caps[2] as usize
+            this.output = caps[3] as usize
+        }
+    }
+
+    fun read(capacity: usize, limit: usize): byte[] {
+        if (this.input == 0) throw device_error.unsupported
+        val packet = read_packet(this.stream, this.input, limit)
+        if (packet.size() == 0) throw device_error.read_failed
+        val first: usize = packet[0] == 0 ? 1 : 0
+        val n = packet.size() - first
+        return copy_of(packet.bytes.subspan(first, n < capacity ? n : capacity))
+    }
+
+    fun write(data: view byte[], report_id: byte) {
+        if (this.output == 0) throw device_error.unsupported
+        if (data.size() >= this.output) throw device_error.invalid_argument
+        val packet = byte[](this.output)
+        packet.writable[0] = report_id
+        packet.put(1, data.bytes)
+        write_packet(this.stream, packet)
+    }
+}
+#endif

@@ -1,0 +1,152 @@
+#if target.darwin
+namespace std.detail.os.device.camera
+
+import std.device
+import std.device.camera
+import std.detail.os.device
+import std.detail.os.device.transport
+import std.detail.os.system.desktop
+import std.system.posix.unistd
+import std.memory
+import std.memory.buffer
+
+link "CoreMedia.framework"
+link "CoreVideo.framework"
+
+extern "C" {
+    fun CMIODeviceStartStream(device: uint32, stream: uint32): int
+    fun CMIODeviceStopStream(device: uint32, stream: uint32): int
+    fun CMIOStreamCopyBufferQueue(stream: uint32, callback: void*, context: void*, queue: void**): int
+    fun CMSimpleQueueDequeue(queue: void*): void*
+    fun CMSampleBufferGetImageBuffer(sample: void*): void*
+    fun CVPixelBufferLockBaseAddress(image: void*, flags: uint64): int
+    fun CVPixelBufferUnlockBaseAddress(image: void*, flags: uint64): int
+    fun CVPixelBufferGetBaseAddress(image: void*): void*
+    fun CVPixelBufferGetWidth(image: void*): usize
+    fun CVPixelBufferGetHeight(image: void*): usize
+    fun CVPixelBufferGetPixelFormatType(image: void*): uint32
+    fun CVPixelBufferGetBytesPerRow(image: void*): usize
+    fun CVPixelBufferGetPlaneCount(image: void*): usize
+    fun CVPixelBufferGetBaseAddressOfPlane(image: void*, index: usize): void*
+    fun CVPixelBufferGetHeightOfPlane(image: void*, index: usize): usize
+    fun CVPixelBufferGetBytesPerRowOfPlane(image: void*, index: usize): usize
+}
+
+private fun input_stream(id: uint32): uint32 {
+    var key: uint32[3] = { 0x73746d23, 0x696e7074, 0 }
+    var n: uint32 = 0
+    unsafe {
+        if (CMIOObjectGetPropertyDataSize(id, &key[0], 0, null, &n) != 0 || n < 4) throw device_error.unavailable
+        val data = byte[](n as usize)
+        val p = data.writable.data as void*
+        if (CMIOObjectGetPropertyData(id, &key[0], 0, null, n, &n, p) != 0 || n < 4) throw device_error.query_failed
+        return *(p as uint32*)
+    }
+}
+
+struct pixel_lock(val image: void*) {
+    ~pixel_lock() { unsafe { discard CVPixelBufferUnlockBaseAddress(this.image, 1) } }
+}
+
+// Concatenate native planes in order, preserving row padding. No CVPixelBuffer
+// plane descriptor or process-local pointer becomes part of the returned bytes.
+private unsafe fun image_layout(image: void*, destination: byte[]?): camera_format {
+    unsafe {
+        val width = CVPixelBufferGetWidth(image)
+        val height = CVPixelBufferGetHeight(image)
+        val planes = CVPixelBufferGetPlaneCount(image)
+        var size: usize = 0
+        var stride: usize = 0
+        for (var i: usize = 0; i == 0 || i < planes; i += 1) {
+            val row = planes == 0 ? CVPixelBufferGetBytesPerRow(image) : CVPixelBufferGetBytesPerRowOfPlane(image, i)
+            val rows = planes == 0 ? height : CVPixelBufferGetHeightOfPlane(image, i)
+            if (row == 0 || rows == 0 || row > (uint32.max_value as usize - size) / rows) throw device_error.unsupported
+            if (i == 0) stride = row
+            val bytes = row * rows
+            if (destination != null) {
+                val data = planes == 0 ? CVPixelBufferGetBaseAddress(image) : CVPixelBufferGetBaseAddressOfPlane(image, i)
+                if (data == null || size + bytes > destination!!.size()) throw device_error.read_failed
+                destination!!.put(size, span<view byte>(data as byte*, bytes))
+            }
+            size += bytes
+        }
+        return camera_format(width as uint32, height as uint32, CVPixelBufferGetPixelFormatType(image), stride as uint32, size as uint32)
+    }
+}
+
+class camera_source {
+    private val id: uint32
+    private val stream: uint32
+    private val queue: cf_owner
+    private var pending: cf_owner? = null
+
+    camera_source(device: system_device) {
+        this.id = device_number(device.id)
+        this.stream = input_stream(this.id)
+        var handle: void* = null
+        unsafe {
+            if (CMIOStreamCopyBufferQueue(this.stream, null, null, &handle) != 0 || handle == null) throw device_error.open_failed
+            this.queue = cf_owner(handle)
+            if (CMIODeviceStartStream(this.id, this.stream) != 0) throw device_error.open_failed
+        }
+    }
+
+    ~camera_source() {
+        unsafe {
+            discard CMIODeviceStopStream(this.id, this.stream)
+            while (true) {
+                val sample = CMSimpleQueueDequeue(this.queue.ref)
+                if (sample == null) break
+                CFRelease(sample)
+            }
+        }
+    }
+
+    private fun sample(): cf_owner {
+        if (this.pending != null) return this.pending!!
+        unsafe {
+            var key: uint32[3] = { 0x6c69766e, 0x676c6f62, 0 }
+            var elapsed = 0
+            while (true) {
+                val sample = CMSimpleQueueDequeue(this.queue.ref)
+                if (sample != null) {
+                    this.pending = cf_owner(sample)
+                    return this.pending!!
+                }
+                discard usleep(2000)
+                elapsed += 1
+                if (elapsed == 125) {
+                    var size: uint32 = 4
+                    var live: uint32 = 0
+                    if (CMIOObjectGetPropertyData(this.id, &key[0], 0, null, 4, &size, &live as void*) != 0 || live == 0) throw device_error.read_failed
+                    elapsed = 0
+                }
+            }
+        }
+    }
+
+    fun current_format(): camera_format {
+        val sample = this.sample()
+        unsafe {
+            val image = CMSampleBufferGetImageBuffer(sample.ref)
+            if (image == null) throw device_error.unsupported
+            return image_layout(image, null)
+        }
+    }
+
+    fun read_frame(max_read_bytes: usize): byte[] {
+        val format = this.current_format()
+        if (format.size as usize > max_read_bytes) throw device_error.invalid_argument
+        val result = byte[](format.size as usize)
+        val sample = this.sample()
+        unsafe {
+            val image = CMSampleBufferGetImageBuffer(sample.ref)
+            if (CVPixelBufferLockBaseAddress(image, 1) != 0) throw device_error.read_failed
+            val lock = pixel_lock(image)
+            discard image_layout(lock.image, result)
+        }
+        this.pending = null
+        return result
+    }
+}
+#endif

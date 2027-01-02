@@ -1,0 +1,101 @@
+#if target.linux
+namespace std.detail.os.device.audio
+
+import std.device
+import std.detail.os.device.transport
+import std.collections
+import std.memory.buffer
+import std.system.dynamic_library
+import std.text
+
+// Keep the signed return bits separate from native system codes (see detail/message.jvav).
+private fun alsa_status(status: int): uintptr = status == 0 ? 0 : (0x4a56000200000000 as uint64 | (status as uint32) as uint64) as uintptr
+
+// Only construct ALSA hardware names from pcmC<card>D<device>[cp] snapshots.
+private fun pcm_name(id: string_view, capture: bool): string {
+    if (id.size() < 8 || !id.starts_with("pcmC") || !id.ends_with(capture ? "c" : "p")) throw device_error.invalid_argument
+    var separator: usize = 0
+    for (var i: usize = 4; i < id.size(); i += 1) {
+        if (i == id.size() - 1) break
+        if (id[i] == 'D' && separator == 0) separator = i
+        else if (id[i] < '0' || id[i] > '9') throw device_error.invalid_argument
+    }
+    if (separator <= 4 || separator >= id.size() - 2) throw device_error.invalid_argument
+    return "plughw:" + string(id.slice(4, separator)) + "," + string(id.slice(separator + 1, id.size() - 1))
+}
+
+using pcm_open_fn = extern "C" (void**, view byte*, int, int) -> int
+using pcm_setup_fn = extern "C" (void*, int, int, uint32, uint32, int, uint32) -> int
+using pcm_action_fn = extern "C" (void*) -> int
+using pcm_read_fn = extern "C" (void*, byte*, usize) -> isize
+using pcm_write_fn = extern "C" (void*, view byte*, usize) -> isize
+
+private unsafe fun pcm_action(symbol: library_symbol, handle: void*): int {
+    unsafe {
+        var address = symbol.address()
+        val action = *(&address as void* as pcm_action_fn*)
+        return action(handle)
+    }
+}
+
+class pcm_stream {
+    private val handle: void*
+    private val close_pcm: library_symbol
+    private val drain_pcm: library_symbol
+    private val transfer: library_symbol
+    pcm_stream(device: system_device, input: bool, sample_rate: uint32, channels: uint32, latency_us: uint32) {
+        val name = (pcm_name(device.id, input) + "\0").to_utf8()
+        val library = dynamic_library.open("libasound.so.2")
+        val opener = library.symbol("snd_pcm_open")
+        val setup = library.symbol("snd_pcm_set_params")
+        this.close_pcm = library.symbol("snd_pcm_close")
+        this.drain_pcm = library.symbol("snd_pcm_drain")
+        this.transfer = library.symbol(input ? "snd_pcm_readi" : "snd_pcm_writei")
+        var pcm: void* = null
+        unsafe {
+            var p = opener.address()
+            var q = setup.address()
+            val start = *(&p as void* as pcm_open_fn*)
+            val configure = *(&q as void* as pcm_setup_fn*)
+            val opened = start(&pcm, name.bytes.data, input ? 1 : 0, 0)
+            if (opened < 0) throw __system_error(device_error.open_failed, alsa_status(opened))
+            val status = configure(pcm, 2, 3, channels, sample_rate, 1, latency_us)
+            if (status < 0) {
+                discard pcm_action(this.close_pcm, pcm)
+                throw __system_error(device_error.configure_failed, alsa_status(status))
+            }
+        }
+        this.handle = pcm
+    }
+
+    ~pcm_stream() { unsafe { discard pcm_action(this.close_pcm, this.handle) } }
+
+    /** Return the number of complete frames captured, which can be less than requested. */
+    fun read_frames(buffer: byte[], count: usize): usize {
+        unsafe {
+            var address = this.transfer.address()
+            val read = *(&address as void* as pcm_read_fn*)
+            val n = read(this.handle, buffer.writable.data, count)
+            if (n < 0) throw __system_error(device_error.read_failed, alsa_status(n as int))
+            return n as usize
+        }
+    }
+
+    /** Return the number of complete frames accepted. Retry only the unwritten suffix. */
+    fun write_frames(buffer: view byte[], count: usize): usize {
+        unsafe {
+            var address = this.transfer.address()
+            val write = *(&address as void* as pcm_write_fn*)
+            val n = write(this.handle, buffer.bytes.data, count)
+            if (n < 0) throw __system_error(device_error.write_failed, alsa_status(n as int))
+            return n as usize
+        }
+    }
+
+    fun drain() {
+        val status = unsafe pcm_action(this.drain_pcm, this.handle)
+        if (status < 0) throw __system_error(device_error.write_failed, alsa_status(status))
+    }
+}
+
+#endif

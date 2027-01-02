@@ -1,0 +1,41 @@
+#if target.desktop
+namespace std.detail.os.device.transport
+
+import std.device
+import std.memory
+import std.memory.buffer
+
+/** Open only a node of the requested device kind. Protocol drivers using Linux
+ * ioctl layouts must not pass those layouts to another operating system. */
+fun linux_node(device: system_device, kind: device_kind, writable: bool = false): device_stream {
+    if (device.kind != kind) throw device_error.invalid_argument
+    require_linux()
+    return device.open(writable)
+}
+
+fun read_packet(stream: device_stream, capacity: usize, max_read_bytes: usize = 67108864): byte[] {
+    if (capacity == 0 || capacity > max_read_bytes || capacity > isize.max_value as usize) throw device_error.invalid_argument
+    val buffer = byte[](capacity)
+    val part = stream.read_some(buffer)
+    if (part.error != 0 || part.bytes == 0) throw device_error.read_failed
+    if (part.bytes == capacity) return buffer
+    return copy_of(buffer.bytes.subspan(0, part.bytes))
+}
+
+fun write_packet(stream: device_stream, packet: view byte[]) {
+    val part = stream.write_some(packet)
+    if (part.error != 0 || part.bytes != packet.bytes.length) throw device_error.write_failed
+}
+
+/** Parse a numeric native device identifier without truncating it to fit. */
+fun device_number(id: string_view): uint32 {
+    if (id.size() == 0) throw device_error.invalid_argument
+    var result: uint64 = 0
+    for (var i: usize = 0; i < id.size(); i += 1) {
+        if (id[i] < '0' || id[i] > '9') throw device_error.invalid_argument
+        result = result * 10 + (id[i] - '0') as uint64
+        if (result > 0xffffffff) throw device_error.invalid_argument
+    }
+    return result as uint32
+}
+#endif

@@ -1,0 +1,123 @@
+#if target.windows
+namespace std.detail.os.device.midi
+
+import std.device
+import std.detail.os.device
+import std.system.windows.mmeapi
+import std.system.windows.synchapi
+import std.memory.buffer
+import std.concurrency.atomic
+
+using midi_callback = extern "system" (uintptr, uint32, uintptr, uintptr, uintptr) -> void
+
+// Never invoke a multimedia API from a WinMM callback. Hand completed
+// MIDIHDRs back to the reader, which prepares them for reuse.
+private noexcept fun midi_event(handle: uintptr, kind: uint32, context: uintptr, param: uintptr, time: uintptr) {
+    unsafe {
+        val state = context as uint32*
+        if (kind == 0x3c3 || kind == 0x3cc) {
+            var word = param
+            val data = &word as void* as byte*
+            input_bytes(state as void*, data, short_length(data[0]))
+        } else if (kind == 0x3c4) {
+            val header = param as uint32*
+            val size = header[3]
+            if (size > header[2]) input_failure(state as void*)
+            else input_bytes(state as void*, *(param as byte**), size as usize)
+            __atomic_store(state + 4 + header[4] as usize, 1 as uint32, memory_order.release)
+        } else if (kind == 0x3c5 || kind == 0x3c6) input_failure(state as void*)
+    }
+}
+
+class input_port {
+    private val handle: uintptr
+    private val queue: input_buffer
+    // Two packed 112-byte MIDIHDRs followed by their respective data buffers.
+    private val buffers = byte[](2 * (112 + 65536))
+    input_port(device: system_device, limit: usize) {
+        val slot = port_number(device, true)
+        this.queue = input_buffer(limit)
+        var handle: uintptr = 0
+        unsafe {
+            var callback: midi_callback = midi_event
+            val address = *(&callback as void* as uintptr*)
+            if (midiInOpen(&handle, slot, address, this.queue.context() as uintptr, 0x30000) != 0) throw device_error.open_failed
+            var prepared: usize = 0
+            var ok = true
+            for (var i: usize = 0; i < 2; i += 1) {
+                val p = this.buffers.writable.data + i * 65648
+                val header = p as void* as uint32*
+                *(p as void* as uintptr*) = p as uintptr + 112
+                header[2] = 65536
+                header[4] = i as uint32
+                if (midiInPrepareHeader(handle, header as void*, 112) != 0) { ok = false; break }
+                prepared += 1
+                if (midiInAddBuffer(handle, header as void*, 112) != 0) { ok = false; break }
+            }
+            if (!ok || midiInStart(handle) != 0) {
+                discard midiInReset(handle)
+                for (var i: usize = 0; i < prepared; i += 1) discard midiInUnprepareHeader(handle, (this.buffers.writable.data + i * 65648) as void*, 112)
+                discard midiInClose(handle)
+                throw device_error.open_failed
+            }
+        }
+        this.handle = handle
+    }
+    ~input_port() {
+        unsafe {
+            discard midiInReset(this.handle)
+            for (var i: usize = 0; i < 2; i += 1) discard midiInUnprepareHeader(this.handle, (this.buffers.writable.data + i * 65648) as void*, 112)
+            discard midiInClose(this.handle)
+        }
+    }
+    fun read(buffer: byte[]): usize {
+        unsafe {
+            val state = this.queue.context() as uint32*
+            while (true) {
+                for (var i: usize = 0; i < 2; i += 1) {
+                    if (__atomic_exchange(state + 4 + i, 0 as uint32, memory_order.acquire) == 0) continue
+                    val header = (this.buffers.writable.data + i * 65648) as void* as uint32*
+                    header[3] = 0
+                    if (midiInAddBuffer(this.handle, header as void*, 112) != 0) throw device_error.read_failed
+                }
+                val n = this.queue.take(buffer.writable.data, buffer.size())
+                if (n != 0) return n
+                Sleep(1)
+            }
+        }
+    }
+}
+
+class output_port {
+    private val handle: uintptr
+    output_port(device: system_device) {
+        var handle: uintptr = 0
+        if (unsafe midiOutOpen(&handle, port_number(device, false), 0, 0, 0) != 0) throw device_error.open_failed
+        this.handle = handle
+    }
+    ~output_port() { unsafe { discard midiOutClose(this.handle) } }
+    fun send(data: view byte[]) {
+        unsafe {
+            if (data.bytes[0] != 240) {
+                var packed: uint32 = 0
+                for (var i: usize = 0; i < data.size(); i += 1) packed |= data.bytes[i] as uint32 << (8 * i)
+                if (midiOutShortMsg(this.handle, packed) != 0) throw device_error.write_failed
+                return
+            }
+            if (data.size() > uint32.max_value as usize) throw device_error.invalid_argument
+            var header: uint64[14] = {}
+            header[0] = data.bytes.data as uintptr
+            header[1] = data.size()
+            val p = &header[0] as void*
+            if (midiOutPrepareHeader(this.handle, p, 112) != 0) throw device_error.write_failed
+            val status = midiOutLongMsg(this.handle, p, 112)
+            var release = midiOutUnprepareHeader(this.handle, p, 112)
+            while (release == 65) {
+                Sleep(1)
+                release = midiOutUnprepareHeader(this.handle, p, 112)
+            }
+            if (status != 0 || release != 0) throw device_error.write_failed
+        }
+    }
+}
+#endif

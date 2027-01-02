@@ -1,0 +1,58 @@
+#if target.desktop
+namespace std.device.i2c
+
+import std.device
+import std.detail.os.device.transport
+import std.collections
+import std.memory.buffer
+
+fun i2c_buses(): vector<system_device> = system_device.devices(device_kind.i2c)
+
+/** One 7-bit peripheral on a Linux i2c-dev adapter. The address excludes the R/W bit. */
+class i2c_device {
+    private val stream: device_stream
+    val address: uint16
+
+    i2c_device(bus: system_device, address: uint16) {
+        if (address < 8 || address > 0x77) throw device_error.invalid_argument
+        this.stream = linux_node(bus, device_kind.i2c, true)
+        // I2C_SLAVE checks for an existing driver. Never force ownership.
+        if (unsafe control(this.stream, 0x703, address as uintptr) < 0) throw device_error.configure_failed
+        this.address = address
+    }
+
+    /** Issue a single I2C_RDWR transaction. A write followed by a read uses a
+     * repeated START. An empty side is omitted. Linux limits each message to 8192 bytes. */
+    fun transfer(output: view byte[], read_count: usize): byte[] {
+        val count = output.size()
+        if ((count == 0 && read_count == 0) || count > 8192 || read_count > 8192) throw device_error.invalid_argument
+        val input = byte[](read_count)
+        // LP64 i2c_msg: address, flags, length, padding, buffer pointer.
+        var messages: uint64[4] = {}
+        var request: uint64[2] = {}
+        unsafe {
+            if (count != 0) {
+                messages[0] = this.address as uint64 | (count as uint64 << 32)
+                messages[1] = output.bytes.data as uintptr
+            }
+            if (read_count != 0) {
+                messages[2] = this.address as uint64 | 0x10000 | (read_count as uint64 << 32)
+                messages[3] = input.writable.data as uintptr
+            }
+            request[0] = count == 0 ? &messages[2] as uintptr : &messages[0] as uintptr
+            request[1] = count != 0 && read_count != 0 ? 2 : 1
+            val result = control(this.stream, 0x707, &request[0] as uintptr)
+            if (result != request[1] as isize) {
+                if (read_count == 0) throw device_error.write_failed
+                throw device_error.read_failed
+            }
+        }
+        return input
+    }
+
+    fun read(count: usize): byte[] = this.transfer(byte[](0), count)
+    fun write(data: view byte[]) { discard this.transfer(data, 0) }
+}
+
+fun system_device.open_i2c(address: uint16): i2c_device = i2c_device(this, address)
+#endif

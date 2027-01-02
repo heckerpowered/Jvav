@@ -1,0 +1,84 @@
+#if target.darwin
+namespace std.detail.os.device.storage
+
+import std.device
+import std.device.storage
+import std.detail.os.device
+import std.detail.os.system.desktop
+import std.memory
+import std.text.encoding
+
+private fun media_number(item: uint32, key: string_view): uint64 {
+    val name = cf_string(key)
+    unsafe {
+        val property = IORegistryEntryCreateCFProperty(item, name.ref, null, 0)
+        if (property == null) throw device_error.query_failed
+        val owner = cf_owner(property)
+        var result: int64 = 0
+        if (!CFNumberGetValue(owner.ref, 4, &result as void*) || result < 0) throw device_error.query_failed
+        return result as uint64
+    }
+}
+
+extern "C" {
+    fun IORegistryEntrySearchCFProperty(entry: uint32, plane: view char*, key: void*, allocator: void*, options: uint32): void*
+}
+
+private fun media_flag(item: uint32, key: string_view): bool? {
+    val name = cf_string(key)
+    unsafe {
+        val property = IORegistryEntryCreateCFProperty(item, name.ref, null, 0)
+        if (property == null) return null
+        val owner = cf_owner(property)
+        return CFBooleanGetValue(owner.ref)
+    }
+}
+
+private fun characteristics(item: uint32, field: string_view): cf_owner? {
+    val name = cf_string(field)
+    unsafe {
+        val value = IORegistryEntrySearchCFProperty(item, c"IOService", name.ref, null, 3)
+        if (value == null) return null
+        return cf_owner(value)
+    }
+}
+
+private fun media_text(properties: cf_owner?, key: string_view): string? {
+    if (properties == null) return null
+    val field = cf_string(key)
+    var data: byte[512] = {}
+    unsafe {
+        val value = CFDictionaryGetValue(properties!!.ref, field.ref)
+        if (value == null || !CFStringGetCString(value, &data[0], 512, 0x08000100)) return null
+        var n: usize = 0
+        while (n < data.length && data[n] != 0) n += 1
+        return decode_utf8(span<view byte>(&data[0], n))
+    }
+}
+
+fun disk_snapshot(device: system_device): disk_geometry {
+    val media = registry_service(device.id)
+    val capacity = media_number(media.handle, "Size")
+    val sector = media_number(media.handle, "Preferred Block Size")
+    if (sector == 0 || sector > uint32.max_value as uint64) throw device_error.query_failed
+    val device_info = characteristics(media.handle, "Device Characteristics")
+    val protocol = characteristics(media.handle, "Protocol Characteristics")
+    var physical: uint32? = null
+    if (device_info != null) {
+        val key = cf_string("Physical Block Size")
+        var width: int64 = 0
+        unsafe {
+            val value = CFDictionaryGetValue(device_info!!.ref, key.ref)
+            if (value != null && CFNumberGetValue(value, 4, &width as void*) && width > 0 && width <= 0xffffffff) physical = width as uint32
+        }
+    }
+    var rotational: bool? = null
+    if (val medium = media_text(device_info, "Medium Type")) {
+        if (medium == "Rotational") rotational = true
+        else if (medium == "Solid State") rotational = false
+    }
+    var read_only: bool? = null
+    if (val writable = media_flag(media.handle, "Writable")) read_only = !writable
+    return disk_geometry(capacity, sector as uint32, physical, read_only: read_only, removable: media_flag(media.handle, "Removable"), ejectable: media_flag(media.handle, "Ejectable"), whole: media_flag(media.handle, "Whole"), rotational: rotational, bus: media_text(protocol, "Physical Interconnect"), vendor: media_text(device_info, "Vendor Name"), model: media_text(device_info, "Product Name"), revision: media_text(device_info, "Product Revision Level"))
+}
+#endif

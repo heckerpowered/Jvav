@@ -1,0 +1,16 @@
+#if target.linux
+namespace std.device.gamepad
+
+import std.device
+import std.detail.os.device.transport
+import std.collections
+import std.memory.buffer
+
+class gamepad_input {
+    private val stream: device_stream
+    gamepad_input(device: system_device) { this.stream = linux_node(device, device_kind.gamepad) }
+    /** Block until one button or axis event is available. */
+    fun read_event(): controller_event = controller_event.decode(read_packet(this.stream, 8))
+}
+
+#endif

@@ -1,0 +1,31 @@
+#if target.desktop
+namespace std.detail.os.device
+
+import std.device
+import std.memory
+import std.text.ascii
+
+/** Channels with host-specific destruction retain their native owner in the stream. */
+abstract class channel_transport {
+    unsafe fun stream(handle: uintptr): device_stream = device_stream(handle, this)
+    abstract fun read(data: span<byte>): device_transfer
+    abstract fun write(data: span<view byte>): device_transfer
+}
+
+fun descriptor_text(value: string): string? {
+    if (value.empty()) return null
+    return value
+}
+
+fun descriptor_hex(value: string_view): uint32? {
+    val first: usize = value.size() >= 2 && value[0] == '0' && (value[1] == 'x' || value[1] == 'X') ? 2 : 0
+    if (value.size() == first || value.size() - first > 8) return null
+    var result: uint32 = 0
+    for (var i = first; i < value.size(); i += 1) {
+        val digit = hex_value(value[i] as int)
+        if (digit < 0) return null
+        result = (result << 4) | digit as uint32
+    }
+    return result
+}
+#endif

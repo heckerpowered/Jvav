@@ -1,0 +1,37 @@
+#if target.linux
+namespace std.detail.os.device.usb
+
+import std.device
+import std.detail.os.device.transport
+import std.collections
+import std.memory.buffer
+
+private val endpoint_in: byte = 0x80
+
+/** One claimed usbfs interface. A busy kernel driver is never detached.
+ * Releasing the last reference closes the descriptor and releases the claim. */
+class bulk_interface {
+    private val stream: device_stream
+    bulk_interface(device: system_device, number: byte) {
+        this.stream = linux_node(device, device_kind.usb, true)
+        var index: uint32 = number
+        if (unsafe control(this.stream, 0x8004550f, &index as uintptr) != 0) throw device_error.configure_failed
+    }
+
+    unsafe fun bulk(endpoint: byte, buffer: uintptr, size: usize, timeout_ms: uint32): usize {
+        if (size > 0x7fffffff) throw device_error.invalid_argument
+        // usbdevfs_bulktransfer has three 32-bit fields, padding and a pointer.
+        var request: uint64[3] = {}
+        request[0] = endpoint as uint64 | (size as uint64 << 32)
+        request[1] = timeout_ms
+        request[2] = buffer
+        val n = unsafe control(this.stream, 0xc0185502, &request[0] as uintptr)
+        if (n < 0) {
+            if ((endpoint & endpoint_in) != 0) throw device_error.read_failed
+            throw device_error.write_failed
+        }
+        return n as usize
+    }
+
+}
+#endif

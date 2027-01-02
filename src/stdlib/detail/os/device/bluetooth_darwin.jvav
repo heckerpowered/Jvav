@@ -1,0 +1,232 @@
+#if target.darwin
+namespace std.detail.os.device.bluetooth
+
+import std.device
+import std.detail.os.device
+import std.device.bluetooth
+import std.collections
+import std.memory
+import std.memory.buffer
+import std.text
+import std.text.encoding
+import std.utility.uuid
+import std.concurrency.atomic
+import std.system.darwin.objc
+
+link "IOBluetooth.framework"
+link "Foundation.framework"
+link "CoreFoundation.framework"
+
+extern "C" fun CFRunLoopRunInMode(mode: void*, seconds: double, once: bool): int
+
+union radio_messages {
+    var get: extern "C" (void*, void*) -> void*
+    var integer: extern "C" (void*, void*) -> usize
+    var at: extern "C" (void*, void*, usize) -> void*
+    var object: extern "C" (void*, void*, void*) -> void*
+    var uuid: extern "C" (void*, void*, view byte*, uint32) -> void*
+    var call: extern "C" (void*, void*, void*) -> int
+    var close: extern "C" (void*, void*) -> int
+    var open: extern "C" (void*, void*, void**, byte, void*) -> int
+    var write: extern "C" (void*, void*, view void*, uint16) -> int
+    var active: extern "C" (void*, void*) -> bool
+    var mtu: extern "C" (void*, void*) -> uint16
+}
+private unsafe fun dispatch(): radio_messages {
+    unsafe {
+        val address = __link_address("objc_msgSend") as uintptr as void*
+        return *(&address as view void* as view radio_messages*)
+    }
+}
+struct radio_pool(val pool: void*) {
+    ~radio_pool() { unsafe { objc_autoreleasePoolPop(this.pool) } }
+}
+private unsafe fun string_value(value: void*): string {
+    unsafe {
+        val send = dispatch()
+        val get = send.get
+        val p = get(value, sel_registerName(c"UTF8String")) as byte*
+        if (p == null) return ""
+        var n: usize = 0
+        while (p[n] != '\0') n += 1
+        return decode_utf8(span<view byte>(p, n))
+    }
+}
+fun paired_devices(): vector<bluetooth_device> {
+    val result = vector<bluetooth_device>()
+    unsafe {
+        val pool = radio_pool(objc_autoreleasePoolPush())
+        val send = dispatch()
+        val get = send.get
+        val count = send.integer
+        val at = send.at
+        val cls = __link_address("OBJC_CLASS_$_IOBluetoothDevice") as uintptr as void*
+        val list = get(cls, sel_registerName(c"pairedDevices"))
+        val n = count(list, sel_registerName(c"count"))
+        for (var i: usize = 0; i < n; i += 1) {
+            val peer = at(list, sel_registerName(c"objectAtIndex:"), i)
+            val address = string_value(get(peer, sel_registerName(c"addressString"))).replace("-", ":")
+            val name = string_value(get(peer, sel_registerName(c"nameOrAddress")))
+            if (!address.empty()) result.push_back(bluetooth_device(address, name))
+        }
+    }
+    return result
+}
+
+using data_callback = extern "C" (void*, void*, void*, void*, usize) -> void
+using query_callback = extern "C" (void*, void*, void*, int) -> void
+union callbacks {
+    var data: data_callback
+    var query: query_callback
+    var method: extern "C" (void*, void*, void*) -> void
+}
+private noexcept fun received(receiver: void*, selector: void*, channel: void*, data: void*, length: usize) {
+    unsafe {
+        val p = objc_getAssociatedObject(receiver, selector)
+        if (p != null) input_bytes(p, data as byte*, length)
+    }
+}
+private noexcept fun resolved(receiver: void*, selector: void*, device: void*, status: int) {
+    unsafe {
+        val p = objc_getAssociatedObject(receiver, selector) as uint32*
+        if (p != null) __atomic_store(p + 4, status == 0 ? 1 as uint32 : 2 as uint32, memory_order.release)
+    }
+}
+private unsafe fun delegate_type(): void* {
+    unsafe {
+        val name = c"JvavRFCOMMReceiver"
+        val existing = objc_getClass(name)
+        if (existing != null) return existing
+        val cls = objc_allocateClassPair(objc_getClass(c"NSObject"), name, 0)
+        if (cls == null) throw device_error.unavailable
+        val data: data_callback = received
+        val query: query_callback = resolved
+        val a = *(&data as view void* as view callbacks*)
+        val b = *(&query as view void* as view callbacks*)
+        if (!class_addMethod(cls, sel_registerName(c"rfcommChannelData:data:length:"), a.method, c"v@:@^vQ") ||
+            !class_addMethod(cls, sel_registerName(c"sdpQueryComplete:status:"), b.method, c"v@:@i")) {
+            objc_disposeClassPair(cls)
+            throw device_error.unavailable
+        }
+        objc_registerClassPair(cls)
+        return cls
+    }
+}
+private unsafe fun run_events() {
+    unsafe {
+        val mode = __link_address("NSDefaultRunLoopMode") as uintptr as void**
+        discard CFRunLoopRunInMode(*mode, 0.05, true)
+    }
+}
+
+class radio_delegate {
+    val receiver: void*
+    val queue = input_buffer(65536)
+    radio_delegate() {
+        unsafe {
+            val send = dispatch()
+            val get = send.get
+            this.receiver = get(delegate_type(), sel_registerName(c"new")) ?: throw device_error.open_failed
+            objc_setAssociatedObject(this.receiver, sel_registerName(c"rfcommChannelData:data:length:"), this.queue.context(), 0)
+            objc_setAssociatedObject(this.receiver, sel_registerName(c"sdpQueryComplete:status:"), this.queue.context(), 0)
+        }
+    }
+    ~radio_delegate() {
+        unsafe {
+            objc_setAssociatedObject(this.receiver, sel_registerName(c"rfcommChannelData:data:length:"), null, 0)
+            objc_setAssociatedObject(this.receiver, sel_registerName(c"sdpQueryComplete:status:"), null, 0)
+            objc_release(this.receiver)
+        }
+    }
+    unsafe fun resolve(peer: void*, service: uuid): byte {
+        val bytes = service_bytes(service)
+        unsafe {
+            val send = dispatch()
+            val make = send.uuid
+            val lookup = send.object
+            val call = send.call
+            val cls = __link_address("OBJC_CLASS_$_IOBluetoothSDPUUID") as uintptr as void*
+            val id = make(cls, sel_registerName(c"uuidWithBytes:length:"), bytes.bytes.data, 16)
+            if (id == null || call(peer, sel_registerName(c"performSDPQuery:"), this.receiver) != 0) throw device_error.query_failed
+            val state = (this.queue.context() as uint32*) + 4
+            while (__atomic_load(state, memory_order.acquire) == 0) run_events()
+            if (__atomic_load(state, memory_order.acquire) != 1) throw device_error.query_failed
+            val record = lookup(peer, sel_registerName(c"getServiceRecordForUUID:"), id)
+            var channel: byte = 0
+            if (record == null || call(record, sel_registerName(c"getRFCOMMChannelID:"), &channel as void*) != 0) throw device_error.unavailable
+            return channel
+        }
+    }
+}
+
+class radio_channel : channel_transport() {
+    val handle: void*
+    private val listener: radio_delegate
+    radio_channel(remote: byte[], channel: byte, service: uuid?) {
+        this.listener = radio_delegate()
+        var bytes: byte[6] = {}
+        for (var i = 0; i < 6; i += 1) bytes[i] = remote.bytes[(5 - i) as usize]
+        unsafe {
+            val pool = radio_pool(objc_autoreleasePoolPush())
+            val send = dispatch()
+            val lookup = send.object
+            val open = send.open
+            val cls = __link_address("OBJC_CLASS_$_IOBluetoothDevice") as uintptr as void*
+            val peer = lookup(cls, sel_registerName(c"deviceWithAddress:"), &bytes[0] as void*) ?: throw device_error.unavailable
+            val number = service == null ? channel : this.listener.resolve(peer, service!!)
+            var handle: void* = null
+            if (open(peer, sel_registerName(c"openRFCOMMChannelSync:withChannelID:delegate:"), &handle, number, this.listener.receiver) != 0 || handle == null) throw device_error.open_failed
+            this.handle = handle
+        }
+    }
+    ~radio_channel() {
+        unsafe {
+            val send = dispatch()
+            val call = send.call
+            val close = send.close
+            discard call(this.handle, sel_registerName(c"setDelegate:"), null)
+            discard close(this.handle, sel_registerName(c"closeChannel"))
+            objc_release(this.handle)
+        }
+    }
+    override fun write(data: span<view byte>): device_transfer {
+        if (data.length == 0) return device_transfer(0, 0)
+        unsafe {
+            val pool = radio_pool(objc_autoreleasePoolPush())
+            val send = dispatch()
+            val mtu = send.mtu
+            val output = send.write
+            val size = mtu(this.handle, sel_registerName(c"getMTU")) as usize
+            val n = size < data.length ? size : data.length
+            if (n == 0) throw device_error.write_failed
+            val status = output(this.handle, sel_registerName(c"writeSync:length:"), data.data as view void*, n as uint16)
+            if (status != 0) return device_transfer(0, status)
+            return device_transfer(n, 0)
+        }
+    }
+    override fun read(data: span<byte>): device_transfer {
+        if (data.length == 0) return device_transfer(0, 0)
+        unsafe {
+            val pool = radio_pool(objc_autoreleasePoolPush())
+            val send = dispatch()
+            val active = send.active
+            while (true) {
+                val n = this.listener.queue.take(data.data, data.length)
+                if (n != 0 || !active(this.handle, sel_registerName(c"isOpen"))) return device_transfer(n, 0)
+                run_events()
+            }
+        }
+    }
+}
+
+fun open_channel(adapter: system_device?, remote: byte[], channel: byte, service: uuid?): device_stream {
+    if (adapter != null) {
+        // IOBluetooth routes through the system controller. Never silently
+        // replace an explicitly selected controller in a multi-radio setup.
+        val radios = bluetooth_adapters()
+        if (radios.size() != 1 || radios[0].id != adapter!!.id) throw device_error.unavailable
+    }
+    val owner = radio_channel(remote, channel, service)
+    unsafe { return owner.stream(owner.handle as uintptr) }
+}
+#endif

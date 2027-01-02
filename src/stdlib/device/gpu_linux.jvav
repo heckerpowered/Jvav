@@ -1,0 +1,29 @@
+#if target.linux
+namespace std.device.gpu
+
+import std.device
+import std.detail.os.system.proc
+import std.text
+
+/** Optional Linux DRM driver counters. Memory sizes are bytes. */
+struct gpu_usage(val busy_percent: uint32?, val vram_used: uint64?, val vram_total: uint64?)
+
+private fun counter(path: string): uint64? {
+    val value = record(path)
+    if (value.empty()) return null
+    for (var i: usize = 0; i < value.size(); i += 1) if (value[i] < '0' || value[i] > '9') return null
+    return digits(value)
+}
+
+fun system_device.usage(): gpu_usage {
+    val id = this.id
+    if (this.kind != device_kind.gpu || !id.starts_with("card") || id.size() <= 4) throw device_error.invalid_argument
+    for (var i: usize = 4; i < id.size(); i += 1) if (id[i] < 48 || id[i] > 57) throw device_error.invalid_argument
+    val base = "/sys/class/drm/" + id + "/device/"
+    var busy: uint32? = null
+    if (val n = counter(base + "gpu_busy_percent")) {
+        if (n <= 100) busy = n as uint32
+    }
+    return gpu_usage(busy, counter(base + "mem_info_vram_used"), counter(base + "mem_info_vram_total"))
+}
+#endif

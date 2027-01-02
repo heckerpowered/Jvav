@@ -1,0 +1,26 @@
+import std.collections
+import std.device
+import std.device.can
+import std.format
+import std.io
+
+// Linux only. Use an already configured virtual CAN interface.
+// This program waits up to one second and never sends a frame.
+fun main(): int {
+    for (device in can_interfaces()) {
+        if (device.id != "vcan0") continue
+        val bus = device.open_can()
+        val filters = vector<can_filter>()
+        filters.push_back(can_filter(0x123, 0x7ff))
+        bus.set_filters(filters)
+        if (!bus.readable(timeout_ms: 1000)) {
+            println("No matching frame")
+            return 0
+        }
+        val frame = bus.receive()
+        println("ID 0x", hexadecimal(frame.id), ", bytes: ", frame.data.length)
+        return 0
+    }
+    println("vcan0 is unavailable")
+    return 1
+}

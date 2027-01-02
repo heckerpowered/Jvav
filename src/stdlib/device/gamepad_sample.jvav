@@ -1,0 +1,43 @@
+#if target.desktop && !target.linux
+namespace std.device.gamepad
+
+import std.device
+import std.detail.os.device.gamepad
+import std.collections
+import std.detail.os.time.clock
+import std.concurrency.thread
+import std.time
+
+/** Emit initial values followed by changes between samples. Short pulses
+ * entirely between samples may be missed. Indices are local to each kind. */
+class gamepad_input {
+    private val source: controller_source
+    private val pending = queue<controller_event>()
+    private var previous = vector<int16>()
+    gamepad_input(device: system_device) {
+        if (device.kind != device_kind.gamepad) throw device_error.invalid_argument
+        this.source = controller_source(device)
+        this.sample()
+    }
+    private fun sample() {
+        val values = this.source.values()
+        val time = (monotonic_nanoseconds() / 1000000) as uint32
+        val initial = this.previous.empty()
+        if (!initial && values.size() != this.previous.size()) throw device_error.read_failed
+        for (var i: usize = 0; i < values.size(); i += 1) {
+            if (!initial && values[i] == this.previous[i]) continue
+            val axis = i < this.source.axes
+            val index = axis ? i : i - this.source.axes
+            this.pending.push(controller_event(time, axis ? controller_control.axis : controller_control.button, index as byte, values[i], initial))
+        }
+        this.previous = values
+    }
+    fun read_event(): controller_event {
+        while (this.pending.empty()) {
+            thread.current.sleep(milliseconds(4))
+            this.sample()
+        }
+        return this.pending.pop()
+    }
+}
+#endif

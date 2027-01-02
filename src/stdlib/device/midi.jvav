@@ -1,0 +1,159 @@
+#if target.desktop
+namespace std.device.midi
+
+import std.device
+import std.detail.os.device.transport
+import std.detail.os.device.midi
+import std.time
+import std.detail.os.time.clock
+import std.collections
+import std.memory.buffer
+
+private val status_bit: byte = 0x80
+private val sysex_start: byte = 0xF0
+private val sysex_end: byte = 0xF7
+private val realtime_start: byte = 0xF8
+private val tune_request: byte = 0xF6
+
+fun midi_devices(): vector<system_device> = system_device.devices(device_kind.midi)
+
+/** Opens a Linux raw MIDI byte stream. A single read may end inside a message
+ * or include several messages. Preserve running status between reads. */
+fun system_device.open_midi(writable: bool = false): device_stream = linux_node(this, device_kind.midi, writable)
+
+/** Incremental MIDI 1.0 decoder for one byte stream. Push each byte once.
+ * Complete messages include a status byte even under running status. Real-time
+ * bytes are returned immediately without disturbing a pending message.
+ * The limit is at least three bytes and includes the SysEx start and end bytes.
+ * Storage grows on demand. */
+class midi_decoder {
+    private val limit: usize
+    private var status: byte = 0
+    private var remaining: int = 0
+    private var pending = byte[](0)
+    private var used: usize = 0
+
+    midi_decoder(max_message_bytes: usize = 65536) {
+        if (max_message_bytes < 3) throw device_error.invalid_argument
+        this.limit = max_message_bytes
+    }
+
+    fun reset() {
+        this.status = 0
+        this.remaining = 0
+        this.used = 0
+    }
+
+    private fun append(value: byte) {
+        if (this.used == this.limit) {
+            this.reset()
+            throw device_error.invalid_argument
+        }
+        if (this.used == this.pending.size()) {
+            val next = this.used > this.limit / 2 ? this.limit : this.used * 2
+            val larger = byte[](this.used == 0 ? 3 : next)
+            larger.put(0, this.pending.bytes)
+            this.pending = larger
+        }
+        this.pending.writable[this.used] = value
+        this.used += 1
+    }
+
+    private fun finish(): byte[] {
+        val message = copy_of(this.pending.bytes.subspan(0, this.used))
+        this.used = 0
+        if (this.status >= sysex_start) this.reset()
+        return message
+    }
+
+    /** Returns null until a message completes. Stray data bytes are ignored.
+     * An oversized message resets the decoder and throws invalid_argument. */
+    fun push(value: byte): byte[]? {
+        if (value >= realtime_start) {
+            val message = byte[](1)
+            message[0] = value
+            return message
+        }
+        if (value == sysex_end && this.status == sysex_start) {
+            this.append(value)
+            return this.finish()
+        }
+        if (value >= status_bit) {
+            this.reset()
+            if (value == 0xf4 || value == 0xf5 || value == sysex_end) return null
+            this.status = value
+        }
+        if (this.status == 0) return null
+        if (this.used == 0) {
+            this.append(this.status)
+            if (this.status == tune_request) return this.finish()
+            val short = short_length(this.status) == 2
+            this.remaining = short ? 1 : 2
+        }
+        if (value < status_bit) {
+            this.append(value)
+            if (this.status != sysex_start) {
+                this.remaining -= 1
+                if (this.remaining == 0) return this.finish()
+            }
+        }
+        return null
+    }
+}
+
+/** MIDI 1.0 bytes including status. Timestamp is local monotonic time at
+ * receive completion. Sending a message ignores its timestamp. */
+struct midi_message(val bytes: byte[], val timestamp: duration = nanoseconds(0))
+
+class midi_input {
+    private val decoder: midi_decoder
+    private val port: input_port
+    private val buffer = byte[](4096)
+    private var offset: usize = 0
+    private var end: usize = 0
+    midi_input(device: system_device, max_message_bytes: usize = 65536) {
+        if (device.kind != device_kind.midi) throw device_error.invalid_argument
+        this.decoder = midi_decoder(max_message_bytes)
+        this.port = input_port(device, max_message_bytes)
+    }
+    /** Block for one message. Use a single reader per input. */
+    fun receive(): midi_message {
+        while (true) {
+            if (this.offset == this.end) {
+                this.end = this.port.read(this.buffer)
+                this.offset = 0
+                if (this.end == 0) throw device_error.read_failed
+            }
+            val value = this.buffer.bytes[this.offset]
+            this.offset += 1
+            val message = this.decoder.push(value)
+            if (message != null) return midi_message(message!!, nanoseconds(monotonic_nanoseconds()))
+        }
+    }
+}
+
+class midi_output {
+    private val port: output_port
+    midi_output(device: system_device) {
+        if (device.kind != device_kind.midi) throw device_error.invalid_argument
+        this.port = output_port(device)
+    }
+    fun send(message: midi_message) { this.send(message.bytes) }
+    /** One complete message per call. Manufacturer-specific SysEx data is opaque. */
+    fun send(bytes: view byte[]) {
+        val n = bytes.size()
+        if (n == 0 || bytes.bytes[0] < status_bit) throw device_error.invalid_argument
+        val status = bytes.bytes[0]
+        val sysex = status == sysex_start
+        if (sysex) {
+            if (n < 2 || bytes.bytes[n - 1] != sysex_end) throw device_error.invalid_argument
+        } else if (n != short_length(status)) throw device_error.invalid_argument
+        val end = sysex ? n - 1 : n
+        for (var i: usize = 1; i < end; i += 1) if (bytes.bytes[i] >= status_bit) throw device_error.invalid_argument
+        this.port.send(bytes)
+    }
+}
+
+fun system_device.open_midi_input(max_message_bytes: usize = 65536): midi_input = midi_input(this, max_message_bytes)
+fun system_device.open_midi_output(): midi_output = midi_output(this)
+#endif

@@ -1,0 +1,166 @@
+#if target.windows
+namespace std.detail.os.device.bluetooth
+
+import std.device
+import std.detail.os.device
+import std.device.bluetooth
+import std.collections
+import std.utility.uuid
+import std.memory
+import std.memory.buffer
+import std.text.encoding
+import std.system.windows.libloaderapi
+import std.system.windows.guiddef
+import std.system.windows.fileapi
+import std.system.windows.winsock2
+import std.system.windows.errhandlingapi
+
+using first_device = extern "system" (void*, void*) -> uintptr
+using next_device = extern "system" (uintptr, void*) -> int
+using close_search = extern "system" (uintptr) -> int
+using radio_info = extern "system" (uintptr, void*) -> uint32
+class radio_library {
+    private val module: uintptr
+    radio_library() {
+        val name = encode_utf16("bthprops.cpl\0")
+        unsafe {
+            this.module = LoadLibraryExW(name.bytes.data as view void* as view char16*, 0, 0x800)
+            if (this.module == 0) throw device_error.unsupported
+        }
+    }
+    ~radio_library() { unsafe { discard FreeLibrary(this.module) } }
+    unsafe fun bind<T>(name: view char*): T {
+        constexpr { assert(sizeof(T) == sizeof(uintptr)) }
+        unsafe {
+            var p = GetProcAddress(this.module, name)
+            if (p == null) throw device_error.unsupported
+            return *(&p as void* as T*)
+        }
+    }
+}
+struct search_guard(val handle: uintptr, val release: close_search) {
+    ~search_guard() {
+        val close = this.release
+        unsafe { discard close(this.handle) }
+    }
+}
+fun paired_devices(): vector<bluetooth_device> {
+    val result = vector<bluetooth_device>()
+    // BLUETOOTH_DEVICE_SEARCH_PARAMS, authenticated only, no inquiry.
+    var params: uint64[5] = {}
+    params[0] = 0x100000028
+    val info = byte[](560)
+    unsafe {
+        val p = info.writable.data
+        *(p as void* as uint32*) = 560
+        val lib = radio_library()
+        val first = lib.bind<first_device>(c"BluetoothFindFirstDevice")
+        val next = lib.bind<next_device>(c"BluetoothFindNextDevice")
+        val release = lib.bind<close_search>(c"BluetoothFindDeviceClose")
+        val found = first(&params[0] as void*, p as void*)
+        if (found == 0) {
+            val code = GetLastError()
+            if (code == 259) return result
+            throw __system_error(device_error.query_failed, code as uintptr)
+        }
+        val search = search_guard(found, release)
+        while (true) {
+            var n: usize = 0
+            while (n < 496 && (p[64 + n] != '\0' || p[65 + n] != '\0')) n += 2
+            result.push_back(bluetooth_device(peer_name(p + 8), decode_utf16(info.bytes.subspan(64, n))))
+            if (next(search.handle, p as void*) == 0) break
+        }
+        val last = GetLastError()
+        if (last != 259) throw __system_error(device_error.query_failed, last as uintptr)
+    }
+    return result
+}
+
+private fun local_address(adapter: system_device): byte[] {
+    var guid: uint32[4] = { 0x0850302a, 0x4fdab344, 0x5790e99b, 0xf0468d6b }
+    unsafe {
+        val path = encode_utf16(interface_path(adapter.id, &guid[0] as void* as GUID*) + "\0")
+        val fd = CreateFileW(path.bytes.data as view void* as view char16*, 0, 3, null, 3, 0, 0)
+        if (fd == uintptr.max_value) throw __system_error(device_error.unavailable, GetLastError() as uintptr)
+        val owner = device_stream.adopt(fd)
+        val info = byte[](520)
+        val p = info.writable.data as void*
+        *(p as uint32*) = 520
+        val lib = radio_library()
+        val query = lib.bind<radio_info>(c"BluetoothGetRadioInfo")
+        val status = query(owner.native_handle(), p)
+        if (status != 0) throw __system_error(device_error.query_failed, status as uintptr)
+        return copy_of(info.bytes.subspan(8, 6))
+    }
+}
+
+class radio_socket : channel_transport() {
+    val handle: uintptr
+    radio_socket() {
+        var startup: uint64[64] = {}
+        unsafe {
+            val status = WSAStartup(0x202, &startup[0])
+            if (status != 0) throw __system_error(device_error.unavailable, status as uintptr)
+            val fd = socket(32, 1, 3)
+            if (fd == uintptr.max_value) {
+                val code = WSAGetLastError()
+                discard WSACleanup()
+                throw __system_error(device_error.open_failed, code as uintptr)
+            }
+            this.handle = fd
+        }
+    }
+    ~radio_socket() {
+        unsafe {
+            discard closesocket(this.handle)
+            discard WSACleanup()
+        }
+    }
+    override fun read(data: span<byte>): device_transfer {
+        if (data.length == 0) return device_transfer(0, 0)
+        val n = data.length > 0x7fffffff ? 0x7fffffff : data.length as int
+        unsafe {
+            val count = recv(this.handle, data.data, n, 0)
+            if (count < 0) return device_transfer(0, WSAGetLastError())
+            return device_transfer(count as usize, 0)
+        }
+    }
+    override fun write(data: span<view byte>): device_transfer {
+        if (data.length == 0) return device_transfer(0, 0)
+        val n = data.length > 0x7fffffff ? 0x7fffffff : data.length as int
+        unsafe {
+            val count = send(this.handle, data.data, n, 0)
+            if (count < 0) return device_transfer(0, WSAGetLastError())
+            return device_transfer(count as usize, 0)
+        }
+    }
+}
+fun open_channel(adapter: system_device?, remote: byte[], channel: byte, service: uuid?): device_stream {
+    val owner = radio_socket()
+    // Packed SOCKADDR_BTH: family, address, service GUID, port.
+    val address = byte[](30)
+    address[0] = 32
+    unsafe {
+        val p = address.writable.data
+        if (adapter != null) {
+            address.put(2, local_address(adapter!!).bytes)
+            for (var i = 26; i < 30; i += 1) p[i] = 255
+            if (bind(owner.handle, p, 30) != 0) throw __system_error(device_error.open_failed, WSAGetLastError() as uintptr)
+        }
+        address.put(2, remote.bytes)
+        p[26] = channel
+        p[27] = 0
+        p[28] = 0
+        p[29] = 0
+        if (service != null) {
+            val b = service_bytes(service!!)
+            for (var i = 0; i < 16; i += 1) {
+                val j = i < 4 ? 3 - i : i < 8 ? (i ^ 1) : i
+                p[10 + i] = b.bytes[j as usize]
+            }
+        }
+        if (connect(owner.handle, p, 30) != 0) throw __system_error(device_error.open_failed, WSAGetLastError() as uintptr)
+        return owner.stream(owner.handle)
+    }
+}
+#endif

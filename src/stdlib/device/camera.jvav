@@ -1,0 +1,30 @@
+#if target.desktop
+namespace std.device.camera
+
+import std.device
+import std.detail.os.device.camera
+
+/** Native image dimensions, platform format code, row stride and buffer size in bytes.
+ * A compressed frame may be shorter. Zero stride or size denotes an unknown value. */
+struct camera_format(val width: uint32, val height: uint32, val fourcc: uint32, val stride: uint32, val size: uint32)
+
+/** Use and release Windows captures on the opening thread. */
+class camera_capture {
+    private val source: camera_source
+    camera_capture(device: system_device) {
+        if (device.kind != device_kind.camera) throw device_error.invalid_argument
+        this.source = camera_source(device)
+    }
+
+    /** On macOS this can block for the next image and retain it for read_frame. */
+    fun current_format(): camera_format = this.source.current_format()
+
+    /** Block for one native frame without color conversion. Serialize calls on this capture. */
+    fun read_frame(max_read_bytes: usize = 67108864): byte[] {
+        if (max_read_bytes == 0) throw device_error.invalid_argument
+        return this.source.read_frame(max_read_bytes)
+    }
+}
+
+fun system_device.open_camera(): camera_capture = camera_capture(this)
+#endif

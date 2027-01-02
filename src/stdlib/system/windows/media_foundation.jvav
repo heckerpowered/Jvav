@@ -1,0 +1,15 @@
+#if target.windows
+namespace std.system.windows.media_foundation
+
+extern "system" import "mfplat.dll" {
+    fun MFStartup(version: uint32, flags: uint32): int
+    fun MFShutdown(): int
+    fun MFCreateAttributes(attributes: void**, capacity: uint32): int
+}
+extern "system" import "mf.dll" {
+    fun MFCreateDeviceSource(attributes: void*, source: void**): int
+}
+extern "system" import "mfreadwrite.dll" {
+    fun MFCreateSourceReaderFromMediaSource(source: void*, attributes: void*, reader: void**): int
+}
+#endif

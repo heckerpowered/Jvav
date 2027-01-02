@@ -1,0 +1,121 @@
+#if target.linux
+namespace std.detail.os.device
+
+import std.device
+import std.detail.os.system.proc
+import std.io.filesystem
+import std.text
+import std.collections
+
+private fun sysfs(kind: device_kind): string {
+    if (kind == device_kind.usb) return "/sys/bus/usb/devices"
+    if (kind == device_kind.hid) return "/sys/class/hidraw"
+    if (kind == device_kind.bluetooth) return "/sys/class/bluetooth"
+    if (kind == device_kind.can) return "/sys/class/net"
+    if (kind == device_kind.camera) return "/sys/class/video4linux"
+    if (kind == device_kind.gamepad) return "/sys/class/input"
+    if (kind == device_kind.gpu) return "/sys/class/drm"
+    if (kind == device_kind.disk) return "/sys/block"
+    if (kind == device_kind.gpio) return "/sys/bus/gpio/devices"
+    if (kind == device_kind.i2c) return "/sys/class/i2c-dev"
+    if (kind == device_kind.spi) return "/sys/class/spidev"
+    return "/sys/class/sound"
+}
+private fun accept(kind: device_kind, name: string_view, root: string): bool {
+    if (kind == device_kind.usb) return !name.contains(":") && !record(root + "/idVendor").empty()
+    if (kind == device_kind.bluetooth) return name.starts_with("hci") && !name.contains(":")
+    if (kind == device_kind.can) return record(root + "/type") == "280"
+    if (kind == device_kind.midi) return name.starts_with("midiC")
+    if (kind == device_kind.audio_input) return name.starts_with("pcmC") && name.ends_with("c")
+    if (kind == device_kind.audio_output) return name.starts_with("pcmC") && name.ends_with("p")
+    if (kind == device_kind.gamepad) return name.starts_with("js")
+    if (kind == device_kind.gpu) return name.starts_with("card") && !name.contains("-")
+    if (kind == device_kind.camera) return name.starts_with("video")
+    if (kind == device_kind.gpio) return name.starts_with("gpiochip")
+    return true
+}
+private fun node_path(kind: device_kind, name: string, root: string): string? {
+    if (kind == device_kind.can || kind == device_kind.bluetooth) return null
+    val value = field(record(root + "/uevent"), "DEVNAME=")
+    if (value.empty()) return null
+    return "/dev/" + value
+}
+private fun descriptor_number(text: string_view): uint32? {
+    if (text.empty()) return null
+    var result: uint64 = 0
+    for (var i: usize = 0; i < text.size(); i += 1) {
+        if (text[i] < '0' || text[i] > '9') return null
+        result = result * 10 + (text[i] - '0') as uint64
+        if (result > uint32.max_value as uint64) return null
+    }
+    return result as uint32
+}
+
+private fun usb_version(text: string_view): uint32? {
+    // sysfs reports bcdUSB as two decimal digit pairs with a leading space.
+    var start: usize = 0
+    while (start < text.size() && text[start] == ' ') start += 1
+    val dot = text.find(".")
+    if (dot <= start || dot - start > 2 || dot + 3 != text.size()) return null
+    val high = descriptor_hex(text.slice(start, dot)) ?: return null
+    val low = descriptor_hex(text.slice(dot + 1, text.size())) ?: return null
+    return (high << 8) | low
+}
+
+fun device_metadata(device: system_device): device_properties {
+    val name = device.id
+    if (name.empty() || name == "." || name == ".." || name.contains("/") || name.contains("\0")) throw device_error.invalid_argument
+    val root = sysfs(device.kind) + "/" + name
+    if (!directory.exists(root)) throw device_error.unavailable
+    if (!accept(device.kind, name, root)) throw device_error.invalid_argument
+    if (device.kind == device_kind.usb) {
+        val vendor = descriptor_hex(record(root + "/idVendor"))
+        val product = descriptor_hex(record(root + "/idProduct"))
+        val revision = descriptor_hex(record(root + "/bcdDevice"))
+        val version = usb_version(record(root + "/version"))
+        val category = descriptor_hex(record(root + "/bDeviceClass"))
+        val subclass = descriptor_hex(record(root + "/bDeviceSubClass"))
+        val protocol = descriptor_hex(record(root + "/bDeviceProtocol"))
+        val count = descriptor_number(record(root + "/bNumConfigurations"))
+        val bus = descriptor_number(record(root + "/busnum"))
+        val number = descriptor_number(record(root + "/devnum"))
+        return device_properties(vendor, product, revision, descriptor_text(record(root + "/manufacturer")), descriptor_text(record(root + "/product")), descriptor_text(record(root + "/serial")), "USB", name, descriptor_text(field(record(root + "/uevent"), "DRIVER=")), bus, number, version, category, subclass, protocol, count)
+    }
+    val node = root + "/device/"
+    val event = record(node + "uevent")
+    val driver = descriptor_text(field(event, "DRIVER="))
+    if (device.kind == device_kind.hid) {
+        val identity = field(event, "HID_ID=")
+        var vendor: uint32? = null
+        var product: uint32? = null
+        if (identity.size() == 22 && identity[4] == ':' && identity[13] == ':') {
+            vendor = descriptor_hex(identity.slice(5, 13))
+            product = descriptor_hex(identity.slice(14, 22))
+        }
+        return device_properties(vendor, product, product: descriptor_text(field(event, "HID_NAME=")), serial_number: descriptor_text(field(event, "HID_UNIQ=")), location: descriptor_text(field(event, "HID_PHYS=")), driver: driver)
+    }
+    if (device.kind == device_kind.gamepad) {
+        val base = node + "id/"
+        return device_properties(descriptor_hex(record(base + "vendor")), descriptor_hex(record(base + "product")), descriptor_hex(record(base + "version")), product: descriptor_text(record(node + "name")), serial_number: descriptor_text(record(node + "uniq")), location: descriptor_text(record(node + "phys")), driver: driver)
+    }
+    val pci = descriptor_text(field(event, "PCI_SLOT_NAME="))
+    if (pci != null) return device_properties(descriptor_hex(record(node + "vendor")), descriptor_hex(record(node + "device")), descriptor_hex(record(node + "revision")), bus: "PCI", location: pci, driver: driver)
+    return device_properties(product: descriptor_text(record(node + "name")), driver: driver)
+}
+
+fun enumerate_devices(kind: device_kind): vector<system_device> {
+    val list = vector<system_device>()
+    val root = sysfs(kind)
+    if (!directory.exists(root)) return list
+    for (item in directory.enumerate(root)) {
+        val base = item.location.text
+        if (!accept(kind, item.name, base)) continue
+        var label = record(base + "/name")
+        if (label.empty()) label = record(base + "/product")
+        if (label.empty()) label = record(base + "/device/name")
+        if (label.empty()) label = item.name
+        list.push_back(system_device(kind, item.name, label, node_path(kind, item.name, base)))
+    }
+    return list
+}
+#endif

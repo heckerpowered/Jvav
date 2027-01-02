@@ -1,0 +1,18 @@
+import std.device
+import std.device.camera
+import std.collections
+import std.io
+
+// Read metadata only. No camera stream is opened.
+fun main(): int {
+    for (item in system_device.devices(.camera)) {
+        println(item.id, "  ", item.name)
+#if target.darwin
+        val info = item.camera_info()
+        println("  UID: ", info.uid ?: "unknown")
+        println("  Model: ", info.model_uid ?: "unknown")
+        println("  Manufacturer: ", info.manufacturer ?: "unknown")
+#endif
+    }
+    return 0
+}

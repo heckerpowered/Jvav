@@ -1,0 +1,135 @@
+#if target.darwin
+namespace std.detail.os.device.audio
+
+import std.device
+import std.detail.os.concurrency.sync
+import std.detail.os.system.desktop
+import std.system.posix.string
+import std.system.posix.unistd
+import std.memory.buffer
+import std.detail.os.device
+import std.detail.os.device.transport
+
+link "AudioToolbox.framework"
+
+// Keep the signed return bits separate from native system codes (see detail/message.jvav).
+private fun audio_status(status: int): uintptr = status == 0 ? 0 : (0x4a56000300000000 as uint64 | (status as uint32) as uint64) as uintptr
+
+using queue_input = extern "C" (void*, void*, void*, void*, uint32, void*) -> void
+using queue_output = extern "C" (void*, void*, void*) -> void
+extern "C" {
+    fun AudioQueueNewInput(format: void*, callback: queue_input, context: void*, loop: void*, mode: void*, flags: uint32, queue: void**): int
+    fun AudioQueueNewOutput(format: void*, callback: queue_output, context: void*, loop: void*, mode: void*, flags: uint32, queue: void**): int
+    fun AudioQueueSetProperty(queue: void*, key: uint32, value: void*, size: uint32): int
+    fun AudioQueueGetProperty(queue: void*, key: uint32, value: void*, size: uint32*): int
+    fun AudioQueueAllocateBuffer(queue: void*, size: uint32, buffer: void**): int
+    fun AudioQueueFreeBuffer(queue: void*, buffer: void*): int
+    fun AudioQueueEnqueueBuffer(queue: void*, buffer: void*, count: uint32, descriptions: void*): int
+    fun AudioQueueStart(queue: void*, time: void*): int
+    fun AudioQueueStop(queue: void*, immediate: bool): int
+    fun AudioQueueDispose(queue: void*, immediate: bool): int
+}
+private noexcept fun recorded(context: void*, queue: void*, buffer: void*, time: void*, count: uint32, descriptions: void*) {
+    unsafe { discard dispatch_semaphore_signal(context as uintptr) }
+}
+private noexcept fun played(context: void*, queue: void*, buffer: void*) {
+    unsafe { discard dispatch_semaphore_signal(context as uintptr) }
+}
+
+class pcm_stream {
+    private val queue: void*
+    private val signal: uintptr
+    private val stride: usize
+    private var started: bool = false
+
+    pcm_stream(device: system_device, input: bool, sample_rate: uint32, channels: uint32, latency_us: uint32) {
+        if (channels > uint32.max_value / 2) throw device_error.invalid_argument
+        var key: uint32[3] = { 0x75696420, 0x676c6f62, 0 }
+        var size: uint32 = 8
+        var uid: void* = null
+        var queue: void* = null
+        // AudioStreamBasicDescription, packed signed integer LPCM.
+        var format: uint32[10] = { 0, 0, 0x6c70636d, 12, channels * 2, 1, channels * 2, channels, 16, 0 }
+        unsafe {
+            val query = AudioObjectGetPropertyData(device_number(device.id), &key[0], 0, null, &size, &uid as void*)
+            if (query != 0 || uid == null) throw __system_error(device_error.query_failed, audio_status(query))
+            val owner = cf_owner(uid)
+            val signal = dispatch_semaphore_create(0)
+            if (signal == 0) throw device_error.open_failed
+            val p = &format[0] as void*
+            *(p as double*) = sample_rate as double
+            var status = input ? AudioQueueNewInput(p, recorded, signal as void*, null, null, 0, &queue) : AudioQueueNewOutput(p, played, signal as void*, null, null, 0, &queue)
+            if (status == 0) status = AudioQueueSetProperty(queue, 0x61716364, &uid as void*, 8)
+            if (status != 0) {
+                if (queue != null) discard AudioQueueDispose(queue, true)
+                dispatch_release(signal)
+                throw __system_error(device_error.configure_failed, audio_status(status))
+            }
+            this.signal = signal
+        }
+        this.queue = queue
+        this.stride = channels as usize * 2
+    }
+
+    ~pcm_stream() {
+        unsafe {
+            discard AudioQueueDispose(this.queue, true)
+            dispatch_release(this.signal)
+        }
+    }
+
+    private unsafe fun transfer(source: view byte*, target: byte*, length: usize): usize {
+        if (length > uint32.max_value as usize) throw device_error.invalid_argument
+        var buffer: void* = null
+        val queue = this.queue
+        unsafe {
+            val allocated = AudioQueueAllocateBuffer(queue, length as uint32, &buffer)
+            if (allocated != 0) throw __system_error(device_error.configure_failed, audio_status(allocated))
+            // AudioQueueBuffer.mAudioData and mAudioDataByteSize.
+            val data = (buffer as void**)[1]
+            val bytes = (buffer as uint32*) + 4
+            if (source != null) {
+                discard memcpy(data, source as view void*, length)
+                *bytes = length as uint32
+            }
+            var status = AudioQueueEnqueueBuffer(queue, buffer, 0, null)
+            if (status == 0 && !this.started) {
+                status = AudioQueueStart(queue, null)
+                this.started = status == 0
+            }
+            if (status == 0) discard dispatch_semaphore_wait(this.signal, uint64.max_value)
+            else {
+                discard AudioQueueStop(queue, true)
+                this.started = false
+            }
+            val used = source == null ? *bytes as usize : length
+            if (status == 0 && target != null && used <= length) discard memcpy(target as void*, data, used)
+            discard AudioQueueFreeBuffer(queue, buffer)
+            if (status != 0 || used > length || used % this.stride != 0) {
+                if (source == null) throw __system_error(device_error.read_failed, audio_status(status))
+                throw __system_error(device_error.write_failed, audio_status(status))
+            }
+            return used / this.stride
+        }
+    }
+
+    fun read_frames(buffer: byte[], count: usize): usize = unsafe this.transfer(null, buffer.writable.data, buffer.size())
+    fun write_frames(buffer: view byte[], count: usize): usize = unsafe this.transfer(buffer.bytes.data, null, buffer.size())
+
+    fun drain() {
+        if (!this.started) return
+        unsafe {
+            val stopped = AudioQueueStop(this.queue, false)
+            if (stopped != 0) throw __system_error(device_error.write_failed, audio_status(stopped))
+            var running: uint32 = 1
+            while (running != 0) {
+                var size: uint32 = 4
+                val query = AudioQueueGetProperty(this.queue, 0x6171726e, &running as void*, &size)
+                if (query != 0) throw __system_error(device_error.write_failed, audio_status(query))
+                if (running != 0) discard usleep(1000)
+            }
+            this.started = false
+        }
+    }
+}
+#endif

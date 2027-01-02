@@ -1,0 +1,34 @@
+#if target.linux
+namespace std.detail.os.device.camera
+
+import std.device
+import std.device.camera
+import std.detail.os.device.transport
+import std.collections
+
+class camera_source {
+    private val stream: device_stream
+
+    /** Open the current capture format. Drivers requiring streaming buffers report unsupported. */
+    camera_source(device: system_device) {
+        this.stream = linux_node(device, device_kind.camera, true)
+        var caps: uint32[26] = {}
+        if (unsafe control(this.stream, 0x80685600, &caps[0] as uintptr) < 0) throw device_error.query_failed
+        val flags = (caps[21] & 0x80000000) != 0 ? caps[22] : caps[21]
+        // V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_READWRITE
+        if ((flags & 0x01000001) != 0x01000001) throw device_error.unsupported
+    }
+
+    fun current_format(): camera_format {
+        // VIDIOC_G_FMT with V4L2_BUF_TYPE_VIDEO_CAPTURE. The union starts at byte 8.
+        var format: uint32[52] = {}
+        format[0] = 1
+        if (unsafe control(this.stream, 0xc0d05604, &format[0] as uintptr) < 0) throw device_error.query_failed
+        return camera_format(format[2], format[3], format[4], format[6], format[7])
+    }
+
+    /** Block for one native frame without performing color conversion or decoding. */
+    fun read_frame(max_read_bytes: usize = 67108864): byte[] = read_packet(this.stream, this.current_format().size as usize, max_read_bytes)
+}
+
+#endif

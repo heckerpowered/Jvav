@@ -1,0 +1,63 @@
+#if target.darwin
+namespace std.detail.os.device.hid
+
+import std.device
+import std.detail.os.device
+import std.detail.os.system.desktop
+import std.memory.buffer
+
+using input_callback = extern "C" (void*, int, void*, int, uint32, byte*, isize) -> void
+extern "C" {
+    fun IOHIDDeviceRegisterInputReportCallback(device: void*, buffer: byte*, length: isize, callback: input_callback, context: void*)
+    fun IOHIDDeviceSetReport(device: void*, kind: int, id: isize, data: view byte*, length: isize): int
+    fun IOHIDDeviceScheduleWithRunLoop(device: void*, loop: void*, mode: void*)
+    fun IOHIDDeviceUnscheduleFromRunLoop(device: void*, loop: void*, mode: void*)
+    fun CFRunLoopGetCurrent(): void*
+    fun CFRunLoopRunInMode(mode: void*, seconds: double, once: bool): int
+    fun IOHIDDeviceGetService(device: void*): uint32
+}
+
+private noexcept fun report_ready(context: void*, status: int, sender: void*, kind: int, id: uint32, data: byte*, size: isize) {
+    unsafe { *(context as isize*) = status == 0 ? size : -1 }
+}
+
+class report_stream {
+    private val connection: hid_connection
+    private val length: usize
+    report_stream(device: system_device, writable: bool) {
+        this.connection = hid_connection(device.id)
+        val entry = registry_service(device.id)
+        val n = hid_number(entry.handle, "MaxInputReportSize")
+        this.length = n > 0 ? n as usize : 0
+    }
+    fun read(capacity: usize, limit: usize): byte[] {
+        val n = this.length == 0 ? capacity : this.length
+        if (n > limit) throw device_error.invalid_argument
+        val buffer = byte[](n)
+        val mode = cf_string("JvavHIDRead")
+        var count: isize = 0
+        unsafe {
+            val device = this.connection.handle
+            val loop = CFRunLoopGetCurrent()
+            IOHIDDeviceRegisterInputReportCallback(device, buffer.writable.data, n as isize, report_ready, &count as void*)
+            IOHIDDeviceScheduleWithRunLoop(device, loop, mode.ref)
+            while (count == 0) {
+                val result = CFRunLoopRunInMode(mode.ref, 1.0, true)
+                if (result == 1 || result == 2 || IOHIDDeviceGetService(device) == 0) break
+            }
+            IOHIDDeviceUnscheduleFromRunLoop(device, loop, mode.ref)
+            IOHIDDeviceRegisterInputReportCallback(device, null, 0, null, null)
+        }
+        if (count <= 0 || count as usize > n) throw device_error.read_failed
+        return copy_of(buffer.bytes.subspan(0, count as usize < capacity ? count as usize : capacity))
+    }
+
+    fun write(data: view byte[], report_id: byte) {
+        val packet = byte[](data.size() + (report_id == 0 ? 0 as usize : 1 as usize))
+        if (report_id != 0) packet.writable[0] = report_id
+        packet.put(packet.size() - data.size(), data.bytes)
+        if (unsafe IOHIDDeviceSetReport(this.connection.handle, 1, report_id as isize, packet.bytes.data, packet.size() as isize) != 0)
+            throw device_error.write_failed
+    }
+}
+#endif

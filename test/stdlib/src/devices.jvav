@@ -1,0 +1,25 @@
+namespace stdlib_tests.devices
+
+import std.concurrency.async
+import std.io
+import std.io.buffer
+import std.memory
+import std.memory.buffer
+
+// Simulate a device that accepts a prefix and reports an error in the same write.
+// An owning memory buffer grows, and a fixed view rejects the entire write.
+class limited_output(val storage: byte_buffer) : output_stream, async_output_stream {
+    fun write_some(src: span<view byte>): io_result {
+        val available = this.storage.bytes.length - this.storage.size
+        if (src.length <= available) return this.storage.write_some(src)
+        val accepted = this.storage.write_some(src.subspan(0, available))
+        return io_result(accepted.bytes, -5)
+    }
+
+    fun write_some_async(data: byte[], offset: usize, count: usize): awaitable<async_io_result> {
+        val part = this.write_some(data.bytes.subspan(offset, count))
+        return completed_write(part.bytes, part.error)
+    }
+}
+
+private async fun completed_write(bytes: usize, error: int): awaitable<async_io_result> = async_io_result(bytes, error)

@@ -1,0 +1,22 @@
+#if target.desktop
+namespace std.device.storage
+
+import std.device
+import std.detail.os.device.storage
+import std.collections
+
+fun disks(): vector<system_device> = system_device.devices(device_kind.disk)
+
+/** All sizes and offsets are bytes. sector_size is the logical sector size or the
+ * IOMedia preferred block size. Discard and seek penalties are driver reports.
+ * The absence of a rotational flag does not identify the storage technology. */
+struct disk_geometry(val capacity: uint64, val sector_size: uint32, val physical_sector_size: uint32? = null, val alignment_offset: uint32? = null, val minimum_io_size: uint32? = null, val optimal_io_size: uint32? = null, val maximum_transfer_size: uint64? = null, val discard_granularity: uint64? = null, val maximum_discard_size: uint64? = null, val read_only: bool? = null, val removable: bool? = null, val ejectable: bool? = null, val whole: bool? = null, val rotational: bool? = null, val seek_penalty: bool? = null, val trim: bool? = null, val write_cache: bool? = null, val command_queueing: bool? = null, val bus: string? = null, val vendor: string? = null, val model: string? = null, val revision: string? = null) {
+    val sector_count: uint64 get() = this.capacity / this.sector_size as uint64
+}
+
+/** Query the enumerated disk without opening a writable stream. */
+fun system_device.geometry(): disk_geometry {
+    if (this.kind != device_kind.disk) throw device_error.invalid_argument
+    return disk_snapshot(this)
+}
+#endif

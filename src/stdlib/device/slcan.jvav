@@ -1,0 +1,99 @@
+#if target.desktop
+namespace std.device.can
+
+import std.device
+import std.memory.buffer
+import std.text.ascii
+import std.text
+
+private fun hex_digits(value: uint32, width: int): string {
+    val table = "0123456789ABCDEF"
+    var result = ""
+    for (var i = width - 1; i >= 0; i -= 1) {
+        val digit = ((value >> (i * 4)) & 15) as usize
+        result += table.slice(digit, digit + 1)
+    }
+    return result
+}
+
+/** Encode one Classical CAN frame as a CR-terminated SLCAN line. */
+fun can_frame.to_slcan(): string {
+    if (this.fd) throw device_error.unsupported
+    val remote = this.requested_length != null
+    val tag = this.extended ? (remote ? "R" : "T") : (remote ? "r" : "t")
+    var result = tag + hex_digits(this.id, this.extended ? 8 : 3)
+    result += hex_digits((this.requested_length ?: this.data.size() as byte) as uint32, 1)
+    for (b in this.data) result += hex_digits(b as uint32, 2)
+    return result + "\r"
+}
+
+private fun hex_field(text: string_view, start: usize, count: usize): uint32 {
+    var value: uint32 = 0
+    for (var i: usize = 0; i < count; i += 1) {
+        val pos = start + i
+        if (pos >= text.size()) throw device_error.invalid_argument
+        val digit = hex_value(text[pos])
+        if (digit < 0) throw device_error.invalid_argument
+        value = (value << 4) | digit as uint32
+    }
+    return value
+}
+
+/** Parse a CR-terminated t/T/r/R line. A trailing four-digit timestamp is accepted and discarded. */
+fun parse_slcan(text: string_view): can_frame {
+    if (text.size() < 6 || !text.ends_with("\r")) throw device_error.invalid_argument
+    val kind = text[0]
+    if (kind != 't' && kind != 'T' && kind != 'r' && kind != 'R') throw device_error.invalid_argument
+    val extended = kind == 'T' || kind == 'R'
+    val remote = kind == 'r' || kind == 'R'
+    val width: usize = extended ? 8 : 3
+    val id = hex_field(text, 1, width)
+    val count = hex_field(text, width + 1, 1) as usize
+    if (count > 8) throw device_error.invalid_argument
+    val end = width + 2 + (remote ? 0 : count * 2)
+    if (text.size() == end + 5) discard hex_field(text, end, 4)
+    else if (text.size() != end + 1) throw device_error.invalid_argument
+    if (remote) return can_frame(id, byte[](0), extended, requested_length: count as byte)
+    val data = byte[](count)
+    for (var i: usize = 0; i < count; i += 1) data.writable[i] = hex_field(text, width + 2 + i * 2, 2) as byte
+    return can_frame(id, data, extended)
+}
+
+/** Use an already configured SLCAN adapter in data mode over a serial byte stream.
+ * No bitrate commands are sent. A successful send means the serial driver accepted
+ * the bytes, not that another node acknowledged the frame. Use one reader. */
+class serial_can(private val stream: device_stream) {
+    static fun open(port: serial_port, baud_rate: uint32 = 115200): serial_can = serial_can(port.open(baud_rate))
+
+    fun send(frame: can_frame) {
+        val data = frame.to_slcan().to_utf8()
+        var sent: usize = 0
+        while (sent < data.size()) {
+            val part = this.stream.write_some(data.bytes.subspan(sent, data.size() - sent))
+            if (part.error != 0 || part.bytes == 0) throw device_error.write_failed
+            sent += part.bytes
+        }
+    }
+
+    fun receive(): can_frame {
+        val line = byte[](31)
+        var used: usize = 0
+        while (true) {
+            val part = this.stream.read_some(line.writable.subspan(used, 1))
+            if (part.error != 0 || part.bytes != 1) throw device_error.read_failed
+            val b = line.bytes[used]
+            used += 1
+            if (b == 7) throw device_error.write_failed
+            if (b == '\r') {
+                // Empty acknowledgements and z/Z transmit confirmations.
+                if (used == 1 || (used == 2 && (line[0] == 'z' || line[0] == 'Z'))) {
+                    used = 0
+                    continue
+                }
+                return parse_slcan(copy_of(line.bytes.subspan(0, used)).as_string())
+            }
+            if (used == line.size()) throw device_error.read_failed
+        }
+    }
+}
+#endif

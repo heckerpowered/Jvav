@@ -1,0 +1,23 @@
+#if target.linux
+namespace std.detail.os.device.hid
+
+import std.device
+import std.detail.os.device.transport
+import std.collections
+import std.memory.buffer
+
+class report_stream {
+    private val stream: device_stream
+    report_stream(device: system_device, writable: bool) {
+        this.stream = linux_node(device, device_kind.hid, writable)
+    }
+    fun read(capacity: usize, limit: usize): byte[] = read_packet(this.stream, capacity, limit)
+    fun write(data: view byte[], report_id: byte) {
+        val packet = byte[](data.size() + 1)
+        packet.writable[0] = report_id
+        packet.put(1, data.bytes)
+        write_packet(this.stream, packet)
+    }
+}
+
+#endif

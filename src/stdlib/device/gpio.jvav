@@ -1,0 +1,55 @@
+#if target.desktop
+namespace std.device.gpio
+
+import std.device
+import std.detail.os.device.transport
+import std.collections
+
+fun gpio_chips(): vector<system_device> = system_device.devices(device_kind.gpio)
+
+/** Exclusive Linux GPIO v2 line request. The final reference releases the line.
+ * Offset is relative to the chip. A null initial value requests an input. */
+class gpio_line {
+    private val line: device_stream
+    val output: bool
+
+    gpio_line(chip: system_device, offset: uint32, initial: bool? = null, active_low: bool = false) {
+        val controller = linux_node(chip, device_kind.gpio)
+        // gpio_v2_line_request has 64 offsets, a 32-byte consumer name, a
+        // 272-byte config and a 32-byte trailer ending with the returned fd.
+        var request: uint64[74] = {}
+        request[0] = offset
+        request[36] = initial == null ? 4 : 8
+        if (active_low) request[36] |= 2
+        if (val high = initial) {
+            // Supply the first output value in the request to avoid a glitch.
+            request[37] = 1
+            request[40] = 2
+            request[41] = high ? 1 : 0
+            request[42] = 1
+        }
+        request[70] = 1
+        unsafe {
+            if (control(controller, 0xc250b407, &request[0] as uintptr) != 0) throw device_error.configure_failed
+            this.line = device_stream.adopt((request[73] >> 32) as uintptr)
+        }
+        this.output = initial != null
+    }
+
+    /** Reads the logical level after applying active_low. */
+    fun read(): bool {
+        var values: uint64[2] = { 0, 1 }
+        if (unsafe control(this.line, 0xc010b40e, &values[0] as uintptr) != 0) throw device_error.read_failed
+        return (values[0] & 1) != 0
+    }
+
+    fun write(high: bool) {
+        if (!this.output) throw device_error.invalid_argument
+        var values: uint64[2] = { 0, 1 }
+        if (high) values[0] = 1
+        if (unsafe control(this.line, 0xc010b40f, &values[0] as uintptr) != 0) throw device_error.write_failed
+    }
+}
+
+fun system_device.open_gpio(offset: uint32, initial: bool? = null, active_low: bool = false): gpio_line = gpio_line(this, offset, initial, active_low)
+#endif
