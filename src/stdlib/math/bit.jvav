@@ -116,7 +116,7 @@ constexpr fun uint32.rotate_right(distance: int): uint32 = rotate_right(this, di
  */
 constexpr fun uint32.byteswap(): uint32 = byteswap(this)
 
-private constexpr fun word_width<N: int>(value: ubitint(N)): int = N
+private constexpr fun word_width<val N: int>(value: ubitint(N)): int = N
 
 /** Unsigned words of any width. Byte operations require a whole number of bytes. */
 concept unsigned_word<T>(x: T) = requires { word_width(x) }
@@ -173,7 +173,7 @@ constexpr fun reverse_bits<T: unsigned_word<T>>(value: T): T {
     return result
 }
 
-constexpr fun byteswap<N: int>(value: ubitint(N)): ubitint(N) where N % 8 == 0 {
+constexpr fun byteswap<val N: int>(value: ubitint(N)): ubitint(N) where N % 8 == 0 {
     if constexpr (N == 8) return value
     var result = 0 as ubitint(N)
     var word = value

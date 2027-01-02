@@ -1,0 +1,341 @@
+namespace std.io
+
+import std.memory
+import std.runtime
+import std.math.bit
+import std.type_traits
+import std.format.integer
+import std.text.decimal
+
+/** Number of fractional digits, including trailing zeros. */
+using decimal_places = int[0..2147483647]
+
+/** A floating-point value with a decimal notation and optional fractional digit count. */
+struct floating_format<T>(val number: T, val exponential: bool, val places: int)
+
+/** Prints exactly `places` digits after the decimal point, rounding ties to even. */
+inline fun fixed<T>(number: T, places: decimal_places): floating_format<T> where is_floating_point<T>() = floating_format<T>(number, false, places)
+
+/** Prints a signed decimal exponent. Omitting the precision selects the
+ * shortest round-trip significand. Explicit places round ties to even. */
+inline fun scientific<T>(number: T, places: int? = null): floating_format<T> where is_floating_point<T>() {
+    if (val count = places) {
+        if (count < 0) fastfail()
+        return floating_format<T>(number, true, count)
+    }
+    return floating_format<T>(number, true, -1)
+}
+
+// Index of the leading decimal digit. A one-place underestimate is
+// corrected against the scaled denominator before extracting any digits.
+private fun decimal_exponent<val N: int>(m: ubitint(N), shift: int64): int64 {
+    val top = shift + (N - 1 - count_leading_zeros<ubitint(N)>(m))
+    // floor(log10(2) * 2^64)
+    return ((top as bitint(128) * 5553023288523357132) >> 64) as int64
+}
+
+struct __decimal_length(val count: usize, val power: int64)
+
+private fun round_digits(digits: span<byte>, count: usize, power: int64, up: bool): __decimal_length {
+    var used = count
+    if (up) {
+        while (used != 0 && digits[used - 1] == '9') used -= 1
+        if (used == 0) {
+            digits[0] = '1'
+            return __decimal_length(1, power + 1)
+        }
+        digits[used - 1] += 1
+    }
+    while (used > 1 && digits[used - 1] == '0') used -= 1
+    return __decimal_length(used, power)
+}
+
+// The distance to a rounding boundary must exceed the error in a
+// truncated power. An exact power permits equality, including ties.
+private fun uncertain<val W: int>(a: ubitint(W), b: ubitint(W), error: ubitint(W)): bool {
+    if (error == 0) return false
+    return (a > b ? a - b : b - a) <= error
+}
+
+// Extract digits from the scaled ratio. The two margins are distances
+// to the midpoints with the previous and next representable values.
+// Requested precision rounds the original ratio, never a shortest text.
+private fun decimal_digits<val N: int, val B: int, val W: int>(digits: span<byte>, m: ubitint(N), shift: int64, narrow: bool, exponential: bool, places: int): __decimal_length {
+    val power = decimal_exponent<N>(m, shift)
+    val factor = __power_of_five<B>(power < 0 ? -power : power)
+    val distance = shift - 2 - power + (power < 0 ? factor.shift : -factor.shift)
+    var unit: ubitint(W) = power < 0 ? factor.word as ubitint(W) : 1 as ubitint(W)
+    var divisor: ubitint(W) = power < 0 ? 1 as ubitint(W) : factor.word as ubitint(W)
+    if (distance >= 0) unit <<= distance
+    else divisor <<= -distance
+    val rest = ((m as ubitint(W)) << 2) * unit
+    return ratio_digits<W>(digits, rest, divisor, unit, power, narrow, (m & 1) == 0, exponential, places, factor.shift > 0 ? B - 70 : 0)
+}
+
+private fun ratio_digits<val W: int>(digits: span<byte>, rest: ubitint(W), divisor: ubitint(W), unit: ubitint(W), power: int64, narrow: bool, even: bool, exponential: bool, places: int, reliable_bits: int): __decimal_length {
+    var rest = rest
+    var divisor = divisor
+    var power = power
+    var low = narrow ? unit : unit * 2
+    var high = unit * 2
+    while (rest >= divisor * 10) {
+        divisor *= 10
+        power += 1
+    }
+    while (rest < divisor) {
+        rest *= 10
+        low *= 10
+        high *= 10
+        power -= 1
+    }
+
+    // A power of five fits exactly iff no positive shift remains.
+    // Fewer than 2^60 factors each lose < 2^(1-B) relative precision.
+    // Allow headroom for normalization, both margins and half-way tests.
+    var error: ubitint(W) = 0
+    if (reliable_bits != 0) error = (divisor >> reliable_bits) + 1
+    val failure = __decimal_length(0, 0)
+    val limit = exponential ? 1 as int64 + places : power + 1 + places
+    if (places >= 0 && limit <= 0) {
+        if (limit == 0 && uncertain<W>(rest, divisor * 5, error)) return failure
+        val up = limit == 0 && rest > divisor * 5
+        digits[0] = up ? '1' : '0'
+        return __decimal_length(1, up ? power + 1 : 0 as int64)
+    }
+
+    var used: usize = 0
+    while (used < digits.length) {
+        if (error > (divisor >> 4)) return failure
+        var digit = 0
+        while (rest >= divisor) {
+            rest -= divisor
+            digit += 1
+        }
+        digits[used] = ('0' + digit) as byte
+        used += 1
+        if (rest == 0 && error == 0) return round_digits(digits, used, power, false)
+        val gap = divisor - rest
+        var down = true
+        var up = true
+        if (places < 0) {
+            if (uncertain<W>(rest, low, error) || uncertain<W>(gap, high, error)) return failure
+            down = rest < low || (even && rest == low)
+            up = gap < high || (even && gap == high)
+        }
+        if (places < 0 ? down || up : used as int64 == limit) {
+            if (down && up && uncertain<W>(rest, gap, error)) return failure
+            val nearer = rest > gap || (rest == gap && (digit & 1) != 0)
+            return round_digits(digits, used, power, up && (!down || nearer))
+        }
+        error *= 10
+        rest *= 10
+        if (places < 0) {
+            low *= 10
+            high *= 10
+        }
+    }
+    return failure
+}
+
+private unsafe fun print_decimal_zeros<Output>(channel: value Output, count: int64): bool
+    unsafe requires __exclusive(channel) {
+    var count = count
+    val zeros: string_view = "0000000000000000000000000000000000000000000000000000000000000000"
+    while (count >= 64) {
+        if (!print_value_nolock(channel, zeros)) return false
+        count -= 64
+    }
+    return count == 0 || print_value_nolock(channel, zeros.slice(0, count as usize))
+}
+
+private unsafe fun print_exponent<Output>(channel: value Output, power: int64): bool
+    unsafe requires __exclusive(channel) {
+    val magnitude = dec(power < 0 ? -power : power)
+    var size = formatted_size(magnitude)
+    if (size < 2) size = 2
+    var text: byte[22] = {}
+    text[0] = 'e'
+    text[1] = power < 0 ? '-' : '+'
+    if (!format_into(span<byte>(text).subspan(2, size), magnitude, 0, true)) return false
+    unsafe { return print_value_nolock(channel, string_view(&text[0] as view char8*, size + 2)) }
+}
+
+private unsafe fun print_decimal_digits<Output>(channel: value Output, digits: string_view, power: int64, exponential: bool, places: int): bool
+    unsafe requires __exclusive(channel) {
+    val length = digits.size() as int64
+    val scientific_form = exponential || (places < 0 && (power < -4 || power >= 16))
+    val point = scientific_form ? 1 as int64 : power + 1
+    if (point <= 0) {
+        if (!print_value_nolock(channel, string_view("0.")) || !print_decimal_zeros(channel, -point)) return false
+        if (!print_value_nolock(channel, digits)) return false
+    } else if (point < length) {
+        if (!print_value_nolock(channel, digits.slice(0, point as usize))) return false
+        if (!print_value_nolock(channel, '.')) return false
+        if (!print_value_nolock(channel, digits.slice(point as usize, digits.size()))) return false
+    } else {
+        if (!print_value_nolock(channel, digits) || !print_decimal_zeros(channel, point - length)) return false
+        if (places > 0 && !print_value_nolock(channel, '.')) return false
+        if (places < 0 && !scientific_form && !print_value_nolock(channel, string_view(".0"))) return false
+    }
+    if (places > 0) {
+        val fraction = length > point ? length - point : 0 as int64
+        if (places > fraction && !print_decimal_zeros(channel, places - fraction)) return false
+    }
+    return !scientific_form || print_exponent(channel, power)
+}
+
+// Small formats use an unscaled ratio with room for both midpoints
+// and a factor of ten.
+private unsafe fun print_exact_float<Output, val N: int, val W: int>(channel: value Output, m: ubitint(N), shift: int64, narrow: bool, exponential: bool, places: int): bool
+    unsafe requires __exclusive(channel) {
+    if (shift > W - N - 12 || shift < 12 - W) return false
+    var digits: byte[W] = {}
+    val left = shift > 0 ? shift : 0 as int64
+    val right = shift < 0 ? -shift : 0 as int64
+    val unit = (1 as ubitint(W)) << left
+    val divisor = (4 as ubitint(W)) << right
+    val rest = (m as ubitint(W)) << (left + 2)
+    val result = ratio_digits<W>(span<byte>(digits), rest, divisor, unit, 0, narrow, (m & 1) == 0, exponential, places, 0)
+    if (result.count == 0) return false
+    unsafe { return print_decimal_digits(channel, string_view(&digits[0] as view char8*, result.count), result.power, exponential, places) }
+}
+
+// The first unequal digit is the first precision where the two
+// truncated decimal prefixes differ. Indices include leading padding.
+private fun different_prefix(center: span<byte>, boundary: span<byte>): usize {
+    var i: usize = 0
+    while (i < center.length && center[i] == boundary[i]) i += 1
+    return i + 1
+}
+
+private fun round_prefix_up(center: span<byte>, end: usize, first: usize): bool {
+    if (end >= center.length) return false
+    if (center[end] != '5') return center[end] > '5'
+    for (var i = end + 1; i < center.length; i += 1) {
+        if (center[i] != '0') return true
+    }
+    return end > first && (center[end - 1] & 1) != 0
+}
+
+struct __decimal_prefix(val count: usize, val round_up: bool)
+
+private fun shortest_prefix<val W: int>(center: span<byte>, boundary: span<byte>, words: span<uint32>, first: usize, value: ubitint(W), shift: int64, narrow: bool): __decimal_prefix {
+    // The significand is shifted left by two to include both midpoints.
+    val even = (value & 4) == 0
+    __expand_binary<W>(boundary, words, value - (narrow ? 1 : 2), shift)
+    var down = different_prefix(center, boundary)
+    // A lower endpoint is also reachable when all discarded digits
+    // of that endpoint are zero and ties select this significand.
+    if (even) {
+        var end = boundary.length
+        while (end != 0 && boundary[end - 1] == '0') end -= 1
+        if (end < down) down = end
+    }
+    __expand_binary<W>(boundary, words, value + 2, shift)
+    if (!even) {
+        // Make the open upper endpoint inclusive on this decimal grid.
+        var i = boundary.length - 1
+        while (boundary[i] == '0') {
+            boundary[i] = '9'
+            i -= 1
+        }
+        boundary[i] -= 1
+    }
+    val up = different_prefix(center, boundary)
+    val earliest = down < up ? down : up
+    val end = earliest > first ? earliest : first + 1
+    val round_up = end < down || (end >= up && round_prefix_up(center, end, first))
+    return __decimal_prefix(end - first, round_up)
+}
+
+private unsafe fun print_expanded_float<Output, val N: int>(channel: value Output, m: ubitint(N), shift: int64, narrow: bool, exponential: bool, places: int): bool
+    unsafe requires __exclusive(channel) {
+    // Two extra bits put the center and both midpoints on one grid.
+    val scale = shift - 2
+    val value = (m as ubitint(N + 32)) << 2
+    val blocks = __decimal_blocks_needed(N + 2, scale)
+    val work = __decimal_workspace<uint32>(blocks)
+    if (work.words.empty()) return false
+    val storage = __decimal_workspace<byte>(blocks * 8)
+    val center = storage.words
+    if (center.empty()) return false
+    __expand_binary<N + 32>(center, work.words, value, scale)
+    var first: usize = 0
+    while (center[first] == '0') first += 1
+    val length = center.length - first
+    val power = length as int64 - 1 + (scale < 0 ? scale : 0 as int64)
+    val digits = center.subspan(first, length)
+    var count = length
+    var up = false
+    if (places < 0) {
+        val boundary = __decimal_workspace<byte>(blocks * 8)
+        if (boundary.words.empty()) return false
+        val decision = shortest_prefix<N + 32>(center, boundary.words, work.words, first, value, scale, narrow)
+        count = decision.count
+        up = decision.round_up
+    } else {
+        val limit = exponential ? 1 as int64 + places : power + 1 + places
+        if (limit <= 0) {
+            if (limit == 0 && round_prefix_up(center, first, first)) return print_decimal_digits(channel, string_view("1"), power + 1, exponential, places)
+            return print_decimal_digits(channel, string_view("0"), 0, exponential, places)
+        }
+        if (limit < length as int64) count = limit as usize
+        up = round_prefix_up(center, first + count, first)
+    }
+    val result = round_digits(digits, count, power, up)
+    unsafe { return print_decimal_digits(channel, string_view(digits.data as view char8*, result.count), result.power, exponential, places) }
+}
+
+private unsafe fun print_scaled_float<Output, val N: int, val B: int, val Capacity: int>(channel: value Output, m: ubitint(N), shift: int64, narrow: bool, exponential: bool, places: int): bool
+    unsafe requires __exclusive(channel) {
+    var digits: byte[Capacity] = {}
+    val result = decimal_digits<N, B, B * 2>(span<byte>(digits), m, shift, narrow, exponential, places)
+    if (result.count == 0) return print_expanded_float<Output, N>(channel, m, shift, narrow, exponential, places)
+    unsafe { return print_decimal_digits(channel, string_view(&digits[0] as view char8*, result.count), result.power, exponential, places) }
+}
+
+private unsafe fun print_binary_float<Output, val N: int, val E: int>(channel: value Output, bits: ubitint(N), exponential: bool, places: int): bool
+    unsafe requires __exclusive(channel) {
+    val sign = (1 as ubitint(N)) << (N - 1)
+    val hidden = (1 as ubitint(N)) << (N - E - 1)
+    val bias = ((1 as int64) << (E - 1)) - 1
+    val exponent = ((bits & ~sign) >> (N - E - 1)) as int64
+    val fraction = bits & (hidden - 1)
+    val special = exponent == bias * 2 + 1
+    if (special && fraction != 0) return print_value_nolock(channel, string_view("NaN"))
+    if ((bits & sign) != 0 && !print_value_nolock(channel, '-')) return false
+    if (special) return print_value_nolock(channel, string_view("Infinity"))
+    if (exponent == 0 && fraction == 0) return print_decimal_digits(channel, string_view("0"), 0, exponential, places)
+
+    val m = exponent == 0 ? fraction : fraction | hidden
+    val shift = (exponent == 0 ? 1 as int64 : exponent) - bias - (N - E - 1)
+    val narrow = fraction == 0 && exponent > 1
+    if constexpr ((N == 32 && E == 8) || (N == 64 && E == 11)) {
+        if (places < 0) {
+            val result = __shortest_native_decimal(m as uint64, shift as int, narrow)
+            val coefficient = dec(result.digits as int64)
+            val size = formatted_size(coefficient)
+            var digits: byte[20] = {}
+            if (!format_into(span<byte>(digits).subspan(0, size), coefficient, 0, true)) return false
+            unsafe { return print_decimal_digits(channel, string_view(&digits[0] as view char8*, size), result.scale + size as int - 1, exponential, places) }
+        }
+    }
+    if constexpr (E <= 11) {
+        constexpr val capacity = 2 * N + (1 << (E - 1)) + 16
+        return print_exact_float<Output, N, capacity>(channel, m, shift, narrow, exponential, places)
+    } else {
+        if (places < 0) return print_scaled_float<Output, N, N + 160, N / 3 + 3>(channel, m, shift, narrow, exponential, places)
+        return print_scaled_float<Output, N, N + 1024, N + 1024>(channel, m, shift, narrow, exponential, places)
+    }
+}
+
+unsafe fun __print_float_nolock<Output, T>(channel: value Output, item: floating_format<T>): bool
+    unsafe requires __exclusive(channel) {
+    if constexpr (typeof(T) == typeof(float)) return print_binary_float<Output, 32, 8>(channel, bit_cast<uint32>(item.number), item.exponential, item.places)
+    else if constexpr (typeof(T) == typeof(double)) return print_binary_float<Output, 64, 11>(channel, bit_cast<uint64>(item.number), item.exponential, item.places)
+    else {
+        constexpr val width = typeof(T).bit_width as int
+        constexpr val exponent = typeof(T).exponent_width as int
+        return print_binary_float<Output, width, exponent>(channel, item.number.bits, item.exponential, item.places)
+    }
+}

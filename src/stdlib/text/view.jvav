@@ -1,5 +1,7 @@
 namespace std.text
 
+import std.detail.optimization
+
 private inline noalloc constexpr fun matches_edge(text: string_view, pattern: string_view, tail: bool): bool {
     val count = pattern.size()
     val size = text.size()
@@ -22,6 +24,7 @@ private inline noalloc constexpr fun matches_edge(text: string_view, pattern: st
  * Use the same encoding for both inputs. The comparison is case-sensitive and compares code units
  * exactly.
  */
+[bootstrap_operation("forward find 0")]
 inline noalloc constexpr fun starts_with<Text, Prefix>(text: Text, prefix: Prefix): bool {
     if constexpr ((typeof(Text) == typeof(string) || typeof(Text) == typeof(string_view)) && (typeof(Prefix) == typeof(string) || typeof(Prefix) == typeof(string_view))) {
         return matches_edge(text, prefix, false)
@@ -36,6 +39,7 @@ inline noalloc constexpr fun starts_with<Text, Prefix>(text: Text, prefix: Prefi
  *
  * Both inputs must use the same encoding. Matching is exact and case-sensitive.
  */
+[bootstrap_operation("forward find 1")]
 inline noalloc constexpr fun ends_with<Text, Suffix>(text: Text, suffix: Suffix): bool {
     if constexpr ((typeof(Text) == typeof(string) || typeof(Text) == typeof(string_view)) && (typeof(Suffix) == typeof(string) || typeof(Suffix) == typeof(string_view))) {
         return matches_edge(text, suffix, true)
@@ -143,6 +147,7 @@ inline noalloc constexpr fun find<Text, Pattern>(text: Text, pattern: Pattern): 
  *
  * Matching is case-sensitive. Both inputs must use the same encoding.
  */
+[bootstrap_operation("forward find 2")]
 inline noalloc constexpr fun contains<Text, Pattern>(text: Text, pattern: Pattern): bool {
     return pattern.empty() || find(text, pattern) != text.size()
 }
@@ -153,6 +158,7 @@ inline noalloc constexpr fun contains<Text, Pattern>(text: Text, pattern: Patter
  * Use the same encoding for both inputs. The comparison is case-sensitive and compares code units
  * exactly.
  */
+[bootstrap_operation("forward find 0")]
 inline noalloc constexpr fun string.starts_with<Prefix>(prefix: Prefix): bool {
     val text: string_view = this
     return starts_with(text, prefix)
@@ -163,6 +169,7 @@ inline noalloc constexpr fun string.starts_with<Prefix>(prefix: Prefix): bool {
  * Use the same encoding for both inputs. The comparison is case-sensitive and compares code units
  * exactly.
  */
+[bootstrap_operation("forward find 0")]
 inline noalloc constexpr fun string_view.starts_with<Prefix>(prefix: Prefix): bool = starts_with(this, prefix)
 /**
  * Returns `true` if the text begins with the specified prefix. An empty prefix always matches.
@@ -198,6 +205,7 @@ inline noalloc constexpr fun string32_view.starts_with<Prefix>(prefix: Prefix): 
  *
  * Both inputs must use the same encoding. Matching is exact and case-sensitive.
  */
+[bootstrap_operation("forward find 1")]
 inline noalloc constexpr fun string.ends_with<Suffix>(suffix: Suffix): bool {
     val text: string_view = this
     return ends_with(text, suffix)
@@ -207,6 +215,7 @@ inline noalloc constexpr fun string.ends_with<Suffix>(suffix: Suffix): bool {
  *
  * Both inputs must use the same encoding. Matching is exact and case-sensitive.
  */
+[bootstrap_operation("forward find 1")]
 inline noalloc constexpr fun string_view.ends_with<Suffix>(suffix: Suffix): bool = ends_with(this, suffix)
 /**
  * Returns `true` if the text ends with the specified suffix. An empty suffix always matches.
@@ -282,6 +291,7 @@ inline noalloc constexpr fun string32_view.find<Pattern>(pattern: Pattern): usiz
  *
  * Matching is case-sensitive. Both inputs must use the same encoding.
  */
+[bootstrap_operation("forward find 2")]
 inline noalloc constexpr fun string.contains<Pattern>(pattern: Pattern): bool = contains(this, pattern)
 /**
  * Returns `true` if the text contains the specified sequence of code units. An empty pattern
@@ -289,6 +299,7 @@ inline noalloc constexpr fun string.contains<Pattern>(pattern: Pattern): bool = 
  *
  * Matching is case-sensitive. Both inputs must use the same encoding.
  */
+[bootstrap_operation("forward find 2")]
 inline noalloc constexpr fun string_view.contains<Pattern>(pattern: Pattern): bool = contains(this, pattern)
 /**
  * Returns `true` if the text contains the specified sequence of code units. An empty pattern

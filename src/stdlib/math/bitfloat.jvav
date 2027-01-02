@@ -1,0 +1,221 @@
+namespace std.math.bitfloat
+
+import std.detail.optimization
+import std.memory
+
+// A finite value is (-1)^negative * significand * 2^scale. The scale
+// includes the position of the binary point, even for subnormals.
+struct __binary_components<val W: int>(val negative: bool, val significand: ubitint(W), val scale: int64, val infinite: bool, val nan: bool)
+
+private constexpr fun is_zero<val W: int>(part: __binary_components<W>): bool = part.significand == 0 && !part.infinite && !part.nan
+
+private constexpr fun sign_mask<val N: int>(): ubitint(N) = (1 as ubitint(N)) << (N - 1)
+private constexpr fun bias<val E: int>(): int64 = ((1 as int64) << (E - 1)) - 1
+
+private constexpr fun special<val N: int, val E: int>(negative: bool, nan: bool): ubitint(N) {
+    val sign = negative ? sign_mask<N>() : 0 as ubitint(N)
+    val exponent = ((bias<E>() * 2 + 1) as ubitint(N)) << (N - E - 1)
+    val quiet = (1 as ubitint(N)) << (N - E - 2)
+    return nan ? sign | exponent | quiet : sign | exponent
+}
+
+private constexpr fun unpack<val N: int, val E: int>(bits: ubitint(N)): __binary_components<N> {
+    val negative = (bits & sign_mask<N>()) != 0
+    val hidden = (1 as ubitint(N)) << (N - E - 1)
+    val fraction = bits & (hidden - 1)
+    val exponent = ((bits & ~sign_mask<N>()) >> (N - E - 1)) as int64
+    val reserved = exponent == bias<E>() * 2 + 1
+    val scale = (exponent == 0 ? 1 as int64 : exponent) - bias<E>() - (N - E - 1)
+    return __binary_components<N>(negative, exponent == 0 ? fraction : fraction | hidden, scale,
+                         reserved && fraction == 0, reserved && fraction != 0)
+}
+
+private constexpr fun top_bit<val W: int>(value: ubitint(W)): int {
+    if constexpr (W == 1) return 0
+    var top = 0
+    var step = (W + 1) / 2
+    var remaining = value
+    while (step != 0) {
+        val high = remaining >> step
+        if (high != 0) {
+            remaining = high
+            top += step
+        }
+        if (step == 1) break
+        step = (step + 1) / 2
+    }
+    return top
+}
+
+// Shift counts wrap in Jvav. Handle shifts of a whole word separately.
+// Retain any discarded one bits in the low bit for the final rounding.
+private constexpr fun shift_sticky<val W: int>(word: ubitint(W), distance: int64): ubitint(W) {
+    if (distance == 0 || word == 0) return word
+    if (distance >= W) return 1
+    val high = word >> distance
+    return (high << distance) == word ? high : high | 1
+}
+
+private constexpr fun rounded_right<val W: int>(word: ubitint(W), distance: int64): ubitint(W) {
+    if (distance > W) return 0
+    val half = (1 as ubitint(W)) << (distance - 1)
+    val high = distance == W ? 0 as ubitint(W) : word >> distance
+    val remainder = word - (distance == W ? 0 as ubitint(W) : high << distance)
+    if (remainder > half || (remainder == half && (high & 1) != 0)) return high + 1
+    return high
+}
+
+// Round once, directly to the destination's normal or subnormal grid.
+// Adding the hidden bit to the stored exponent also propagates a carry
+// into the next binade, including the transition to infinity.
+constexpr fun __pack_binary<val N: int, val E: int, val W: int>(negative: bool, word: ubitint(W), scale: int64): ubitint(N) {
+    val sign = negative ? sign_mask<N>() : 0 as ubitint(N)
+    if (word == 0) return sign
+    val top = scale + top_bit<W>(word)
+    val maximum = bias<E>()
+    if (top > maximum) return special<N, E>(negative, false)
+    val exponent = top < 1 - maximum ? 1 - maximum : top
+    val shift = exponent - (N - E - 1) - scale
+    val rounded = shift > 0 ? rounded_right<W>(word, shift) as ubitint(N) : (word as ubitint(N)) << (0 - shift)
+    val base = ((exponent + maximum - 1) as ubitint(N)) << (N - E - 1)
+    return sign | (base + rounded)
+}
+
+private constexpr fun add<val N: int, val E: int>(left: ubitint(N), right: ubitint(N)): ubitint(N) {
+    val mask = ~sign_mask<N>()
+    val swap = (left & mask) < (right & mask)
+    val a = unpack<N, E>(swap ? right : left)
+    val b = unpack<N, E>(swap ? left : right)
+    if (a.nan || b.nan || (a.infinite && b.infinite && a.negative != b.negative)) return special<N, E>(false, true)
+    if (a.infinite) return special<N, E>(a.negative, false)
+    if (is_zero(a)) return a.negative && b.negative ? sign_mask<N>() : 0 as ubitint(N)
+    val x = (a.significand as ubitint(N * 4)) << 3
+    val y = shift_sticky<N * 4>((b.significand as ubitint(N * 4)) << 3, a.scale - b.scale)
+    val sum = a.negative == b.negative ? x + y : x - y
+    return __pack_binary<N, E, N * 4>(a.negative && sum != 0, sum, a.scale - 3)
+}
+
+private constexpr fun product<val N: int, val E: int>(left: ubitint(N), right: ubitint(N), divide: bool): ubitint(N) {
+    val a = unpack<N, E>(left)
+    val b = unpack<N, E>(right)
+    val negative = a.negative != b.negative
+    val pole = divide ? is_zero(b) : b.infinite
+    val zero = divide ? b.infinite : is_zero(b)
+    if (a.nan || b.nan || (is_zero(a) && pole) || (a.infinite && zero)) return special<N, E>(false, true)
+    if (a.infinite || pole) return special<N, E>(negative, false)
+    if (is_zero(a) || zero) return negative ? sign_mask<N>() : 0 as ubitint(N)
+    val x = a.significand as ubitint(N * 4)
+    val y = b.significand as ubitint(N * 4)
+    if (!divide) return __pack_binary<N, E, N * 4>(negative, x * y, a.scale + b.scale)
+    // Even the smallest subnormal divided by the largest significand
+    // leaves more than a full precision of quotient plus a sticky bit.
+    val numerator = x << (N * 2 + 2)
+    val quotient = numerator / y
+    val sticky = numerator == quotient * y ? quotient : quotient | 1
+    return __pack_binary<N, E, N * 4>(negative, sticky, a.scale - b.scale - (N * 2 + 2))
+}
+
+/** Storage and arithmetic for bitfloat(N, E). The sign is bit N - 1.
+ * The low N - E - 1 bits store the fraction. All bit patterns are valid.
+ */
+[library_type("binary_float")]
+struct binary_float<val N: int, val E: int>(val bits: ubitint(N)) {
+    constexpr operator +(a: binary_float<N, E>): binary_float<N, E> = a
+    constexpr operator -(a: binary_float<N, E>): binary_float<N, E> = binary_float<N, E>(a.bits ^ sign_mask<N>())
+
+    constexpr operator +(a: binary_float<N, E>, b: binary_float<N, E>): binary_float<N, E> = binary_float<N, E>(add<N, E>(a.bits, b.bits))
+    constexpr operator -(a: binary_float<N, E>, b: binary_float<N, E>): binary_float<N, E> = binary_float<N, E>(add<N, E>(a.bits, b.bits ^ sign_mask<N>()))
+    constexpr operator *(a: binary_float<N, E>, b: binary_float<N, E>): binary_float<N, E> = binary_float<N, E>(product<N, E>(a.bits, b.bits, false))
+    constexpr operator /(a: binary_float<N, E>, b: binary_float<N, E>): binary_float<N, E> = binary_float<N, E>(product<N, E>(a.bits, b.bits, true))
+
+    constexpr operator ==(a: binary_float<N, E>, b: binary_float<N, E>): bool {
+        if (unpack<N, E>(a.bits).nan || unpack<N, E>(b.bits).nan) return false
+        return a.bits == b.bits || ((a.bits | b.bits) & ~sign_mask<N>()) == 0
+    }
+    constexpr operator <(a: binary_float<N, E>, b: binary_float<N, E>): bool {
+        val x = unpack<N, E>(a.bits)
+        val y = unpack<N, E>(b.bits)
+        if (x.nan || y.nan || (is_zero(x) && is_zero(y))) return false
+        if (x.negative != y.negative) return x.negative
+        return x.negative ? a.bits > b.bits : a.bits < b.bits
+    }
+    constexpr operator >(a: binary_float<N, E>, b: binary_float<N, E>): bool = b < a
+    constexpr operator <=(a: binary_float<N, E>, b: binary_float<N, E>): bool = a < b || a == b
+    constexpr operator >=(a: binary_float<N, E>, b: binary_float<N, E>): bool = b < a || a == b
+}
+
+// The two native formats are reinterpreted only at the conversion boundary.
+// All other conversions operate on the source precision directly.
+private constexpr fun decompose<T, val N: int>(value: T): __binary_components<N> {
+    if constexpr (typeof(T).kind == "float") {
+        if constexpr (typeof(T) == typeof(float)) return unpack<32, 8>(bit_cast<uint32>(value))
+        else if constexpr (typeof(T) == typeof(double)) return unpack<64, 11>(bit_cast<uint64>(value))
+        else {
+            constexpr val exponent = typeof(T).exponent_width as int
+            return unpack<N, exponent>(value.bits)
+        }
+    } else {
+        val word = value as ubitint(N)
+        val negative = !typeof(T).is_unsigned && (word & sign_mask<N>()) != 0
+        val magnitude = negative ? (0 as ubitint(N)) - word : word
+        return __binary_components<N>(negative, magnitude, 0, false, false)
+    }
+}
+
+private constexpr fun to_integer<To, val N: int, val W: int>(x: __binary_components<W>): To {
+    if (x.nan || is_zero(x) || (x.negative && typeof(To).is_unsigned)) return 0 as To
+    val sign = sign_mask<N>()
+    val limit = typeof(To).is_unsigned ? ~(0 as ubitint(N)) : (x.negative ? sign : sign - 1)
+    var magnitude = limit
+    if (!x.infinite) {
+        val top = x.scale + top_bit<W>(x.significand)
+        if (top < 0) return 0 as To
+        if (top < N) {
+            val truncated = x.scale < 0 ? (x.significand >> (0 - x.scale)) as ubitint(N) : (x.significand as ubitint(N)) << x.scale
+            if (truncated < limit) magnitude = truncated
+        }
+    }
+    return (x.negative ? (0 as ubitint(N)) - magnitude : magnitude) as To
+}
+
+private constexpr fun to_float<To, val N: int, val E: int, val W: int>(x: __binary_components<W>): To {
+    val bits = x.nan || x.infinite ? special<N, E>(x.negative, x.nan) : __pack_binary<N, E, W>(x.negative, x.significand, x.scale)
+    if constexpr (typeof(To) == typeof(float) || typeof(To) == typeof(double)) return bit_cast<To>(bits)
+    else return To(bits)
+}
+
+/** Applies the numeric as conversion, rounding floating results to nearest with ties to even. */
+constexpr fun convert<To, From>(value: From): To {
+    constexpr val width = typeof(To).bit_width as int
+    constexpr val source = typeof(From).bit_width as int
+    val x = decompose<From, source>(value)
+    if constexpr (typeof(To).kind == "float") {
+        constexpr val exponent = typeof(To).exponent_width as int
+        return to_float<To, width, exponent, source>(x)
+    } else return to_integer<To, width, source>(x)
+}
+
+// Compare exact binary values. A round trip through a saturating integer
+// conversion would incorrectly accept e.g. an integer rounded up past max.
+private constexpr fun same_value<val A: int, val B: int>(x: __binary_components<A>, y: __binary_components<B>): bool {
+    if (x.nan || y.nan) return x.nan && y.nan
+    if (is_zero(x) || is_zero(y)) return is_zero(x) && is_zero(y)
+    if (x.negative != y.negative) return false
+    if (x.infinite || y.infinite) return x.infinite && y.infinite
+    val a = top_bit<A>(x.significand)
+    val b = top_bit<B>(y.significand)
+    if (x.scale + a != y.scale + b) return false
+    if (a >= b) return x.significand == (y.significand as ubitint(A)) << (a - b)
+    return y.significand == (x.significand as ubitint(B)) << (b - a)
+}
+
+/** Applies as? to a numeric value. An inexact result is absent. */
+constexpr fun exact<To, From>(value: From): To? {
+    val result = convert<To>(value)
+    constexpr val source = typeof(From).bit_width as int
+    constexpr val width = typeof(To).bit_width as int
+    val x = decompose<From, source>(value)
+    val y = decompose<To, width>(result)
+    if (!same_value<source, width>(x, y)) return null
+    return result
+}

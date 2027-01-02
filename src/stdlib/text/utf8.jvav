@@ -4,24 +4,39 @@ import std.memory
 import std.runtime
 import std.math.bit
 
+private val non_ascii_bit: byte = 0x80
+private val non_ascii_bits: uint64 = 0x8080808080808080
+private val continuation_mask: byte = 0xC0
+private val continuation_prefix: byte = 0x80
+private val continuation_payload: byte = 0x3F
+private val continuation_pair_mask: uint16 = 0xC0C0
+private val continuation_pair: uint16 = 0x8080
+private val lead_mask: byte = 0xFF
+private val two_byte_prefix: byte = 0xC0
+private val three_byte_prefix: byte = 0xE0
+private val four_byte_prefix: byte = 0xF0
+private val first_lead: byte = 0xC2
+private val surrogate_lead: byte = 0xED
+private val last_lead: byte = 0xF4
+
 // A byte must be a continuation exactly when a lead byte among the
 // preceding three still needs it. Checking positions independently lets
 // the optimizer vectorize mixed-width input without reading beyond it.
 private inline noalloc noexcept fun invalid_unit(prev3: byte, prev2: byte, prev1: byte, current: byte): byte {
-    val required = (prev3 >= 0xf0) as byte | (prev2 >= 0xe0) as byte | (prev1 >= 0xc0) as byte
-    val continuation = ((current & 0xc0) == 0x80) as byte
-    val bad_lead = ((current & 0xfe) == 0xc0) as byte | (current > 0xf4) as byte
+    val required = (prev3 >= four_byte_prefix) as byte | (prev2 >= three_byte_prefix) as byte | (prev1 >= two_byte_prefix) as byte
+    val continuation = ((current & continuation_mask) == continuation_prefix) as byte
+    val bad_lead = ((current & 0xfe) == two_byte_prefix) as byte | (current > last_lead) as byte
     // Each side of a continuation threshold rules out one particular
     // lead byte. The continuation test above covers non-continuations.
-    val forbidden_three = current < 0xa0 ? 0xe0 as byte : 0xed as byte
-    val forbidden_four = current < 0x90 ? 0xf0 as byte : 0xf4 as byte
+    val forbidden_three = current < 0xa0 ? three_byte_prefix : surrogate_lead
+    val forbidden_four = current < 0x90 ? four_byte_prefix : last_lead
     return (required ^ continuation) | bad_lead | (prev1 == forbidden_three) as byte | (prev1 == forbidden_four) as byte
 }
 
 private noalloc noexcept fun valid_multibyte(data: span<view byte>): bool {
     val count = data.length
     if (count < 35) return valid_tail(data, 0)
-    if (data[count - 1] >= 0xc0 || data[count - 2] >= 0xe0 || data[count - 3] >= 0xf0) return false
+    if (data[count - 1] >= two_byte_prefix || data[count - 2] >= three_byte_prefix || data[count - 3] >= four_byte_prefix) return false
     if (invalid_unit(0, 0, 0, data[0]) != 0) return false
     if (invalid_unit(0, 0, data[0], data[1]) != 0) return false
     if (invalid_unit(0, data[0], data[1], data[2]) != 0) return false
@@ -57,26 +72,26 @@ private inline noalloc noexcept fun valid_tail(data: span<view byte>, start: usi
     while (i < count) {
         val lead = data[i]
         i += 1
-        if (lead < 0x80) continue
-        if (lead < 0xc2 || i >= count) return false
-        if (lead < 0xe0) {
-            if ((data[i] & 0xc0) != 0x80) return false
+        if (lead < non_ascii_bit) continue
+        if (lead < first_lead || i >= count) return false
+        if (lead < three_byte_prefix) {
+            if ((data[i] & continuation_mask) != continuation_prefix) return false
             i += 1
             continue
         }
         if (count - i < 2) return false
         // The next two bytes must both be continuations, in either byte order.
         unsafe {
-            if ((read_unaligned<uint16>(data.data + i) & 0xc0c0) != 0x8080) return false
+            if ((read_unaligned<uint16>(data.data + i) & continuation_pair_mask) != continuation_pair) return false
         }
         val second = data[i]
         i += 2
-        if (lead < 0xf0) {
-            if ((lead == 0xe0 && second < 0xa0) || (lead == 0xed && second >= 0xa0)) return false
+        if (lead < four_byte_prefix) {
+            if ((lead == three_byte_prefix && second < 0xa0) || (lead == surrogate_lead && second >= 0xa0)) return false
             continue
         }
-        if (lead > 0xf4 || i >= count || (data[i] & 0xc0) != 0x80) return false
-        if ((lead == 0xf0 && second < 0x90) || (lead == 0xf4 && second >= 0x90)) return false
+        if (lead > last_lead || i >= count || (data[i] & continuation_mask) != continuation_prefix) return false
+        if ((lead == four_byte_prefix && second < 0x90) || (lead == last_lead && second >= 0x90)) return false
         i += 1
     }
     return true
@@ -90,7 +105,7 @@ private noalloc noexcept fun valid_short(data: span<view byte>, start: usize): b
         while (data.length - pos >= 8) {
             val word = read_unaligned<uint64>(data.data + pos)
             val bytes = *(&probe[0] as view void* as view byte*) != 0 ? word : byteswap(word)
-            val high = bytes & 0x8080808080808080
+            val high = bytes & non_ascii_bits
             if (high == 0) {
                 pos += 8
                 continue
@@ -116,8 +131,8 @@ private noalloc noexcept fun valid_short(data: span<view byte>, start: usize): b
             // Two four-byte characters. Each prefix spans F0 90 through F4 8F.
             // Treat each continuation as six bits.
             if ((bytes & 0xc0c0c0f8c0c0c0f8) == 0x808080f0808080f0) {
-                val first_prefix = ((bytes & 0xff) << 8) | ((bytes >> 8) & 63)
-                val second_prefix = (((bytes >> 32) & 0xff) << 8) | ((bytes >> 40) & 63)
+                val first_prefix = ((bytes & lead_mask) << 8) | ((bytes >> 8) & continuation_payload)
+                val second_prefix = (((bytes >> 32) & lead_mask) << 8) | ((bytes >> 40) & continuation_payload)
                 if (first_prefix < 0xf010 || first_prefix > 0xf40f ||
                     second_prefix < 0xf010 || second_prefix > 0xf40f) return false
                 pos += 8
@@ -138,7 +153,7 @@ noalloc noexcept fun is_valid_utf8(data: span<view byte>): bool {
             var high: byte = 0
             val next = i + 128
             for (var j = i; j < next && j < data.length; j += 1) high |= data[j]
-            if (high >= 128) return valid_multibyte(data.subspan(i, count - i))
+            if (high >= non_ascii_bit) return valid_multibyte(data.subspan(i, count - i))
             i = next
             continue
         }
@@ -146,7 +161,7 @@ noalloc noexcept fun is_valid_utf8(data: span<view byte>): bool {
             var high: byte = 0
             val next = i + 64
             for (var j = i; j < next && j < data.length; j += 1) high |= data[j]
-            if (high >= 128) return valid_multibyte(data.subspan(i, count - i))
+            if (high >= non_ascii_bit) return valid_multibyte(data.subspan(i, count - i))
             i = next
             continue
         }
@@ -155,10 +170,10 @@ noalloc noexcept fun is_valid_utf8(data: span<view byte>): bool {
             // the first. No load starts before the current range.
             unsafe {
                 val head = read_unaligned<uint64>(data.data + i)
-                if ((head & 0x8080808080808080) == 0) {
+                if ((head & non_ascii_bits) == 0) {
                     if (count - i <= 16) {
                         val tail = read_unaligned<uint64>(data.data + (count - 8))
-                        if ((tail & 0x8080808080808080) == 0) return true
+                        if ((tail & non_ascii_bits) == 0) return true
                         return valid_tail(data, i + 8)
                     }
                     i += 8
@@ -182,7 +197,7 @@ noalloc noexcept fun is_valid_utf8(data: span<view byte>): bool {
 
 /** Decodes a scalar at a UTF-8 code-unit boundary. Returns null for an invalid position. */
 inline noalloc fun code_point_at(text: string_view, offset: usize): uint32? {
-    if (offset >= text.size() || (text[offset] & 0xc0) == 0x80) return null
+    if (offset >= text.size() || (text[offset] & continuation_mask) == continuation_prefix) return null
     var position = offset
     return code_point_iterator.read_scalar(text, position)
 }
@@ -191,7 +206,7 @@ inline noalloc fun code_point_at(text: string_view, offset: usize): uint32? {
 noalloc fun code_point_count(text: string_view): usize {
     if (text.size() < 32) {
         var total: byte = 0
-        for (var j: usize = 0; j < text.size(); j += 1) total += ((text[j] & 0xc0) != 0x80) as byte
+        for (var j: usize = 0; j < text.size(); j += 1) total += ((text[j] & continuation_mask) != continuation_prefix) as byte
         return total as usize
     }
     var count: usize = 0
@@ -201,7 +216,7 @@ noalloc fun code_point_count(text: string_view): usize {
     while (i < text.size()) {
         val end = text.size() - i >= 192 ? i + 192 : text.size()
         var total: byte = 0
-        for (var j = i; j < end && j < text.size(); j += 1) total += ((text[j] & 0xc0) != 0x80) as byte
+        for (var j = i; j < end && j < text.size(); j += 1) total += ((text[j] & continuation_mask) != continuation_prefix) as byte
         count += total as usize
         i = end
     }
@@ -224,25 +239,25 @@ struct code_point_iterator(private val text: string) {
         val offset = position
         if (offset >= text.size()) fastfail()
         val lead = text[offset] as uint32
-        if (lead < 128) {
+        if (lead < non_ascii_bit) {
             position = offset + 1
             return lead
         }
         if (offset + 1 >= text.size()) fastfail()
-        val second = text[offset + 1] as uint32 & 63
-        if (lead < 224) {
+        val second = text[offset + 1] as uint32 & continuation_payload
+        if (lead < three_byte_prefix) {
             position = offset + 2
             return ((lead & 31) << 6) | second
         }
         if (offset + 2 >= text.size()) fastfail()
-        val third = text[offset + 2] as uint32 & 63
-        if (lead < 240) {
+        val third = text[offset + 2] as uint32 & continuation_payload
+        if (lead < four_byte_prefix) {
             position = offset + 3
             return ((lead & 15) << 12) | (second << 6) | third
         }
         if (offset + 3 >= text.size()) fastfail()
         position = offset + 4
-        return ((lead & 7) << 18) | (second << 12) | (third << 6) | (text[offset + 3] as uint32 & 63)
+        return ((lead & 7) << 18) | (second << 12) | (third << 6) | (text[offset + 3] as uint32 & continuation_payload)
     }
 
     view fun has_next(): bool = this.offset < this.text.size()
@@ -258,28 +273,28 @@ struct code_point_iterator(private val text: string) {
 /** Writes one scalar, returning its byte length or zero without modifying dst on failure. */
 noalloc fun encode_scalar(dst: span<byte>, value: uint32): usize {
     if (value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff)) return 0
-    if (value < 0x80) {
+    if (value < non_ascii_bit) {
         if (dst.length < 1) return 0
         dst[0] = value as byte
         return 1
     }
     if (value < 0x800) {
         if (dst.length < 2) return 0
-        dst[1] = ((value & 63) | 128) as byte
-        dst[0] = ((value >> 6) | 192) as byte
+        dst[1] = ((value & continuation_payload) | continuation_prefix) as byte
+        dst[0] = ((value >> 6) | two_byte_prefix) as byte
         return 2
     }
     if (value < 0x10000) {
         if (dst.length < 3) return 0
-        dst[2] = ((value & 63) | 128) as byte
-        dst[1] = (((value >> 6) & 63) | 128) as byte
-        dst[0] = ((value >> 12) | 224) as byte
+        dst[2] = ((value & continuation_payload) | continuation_prefix) as byte
+        dst[1] = (((value >> 6) & continuation_payload) | continuation_prefix) as byte
+        dst[0] = ((value >> 12) | three_byte_prefix) as byte
         return 3
     }
     if (dst.length < 4) return 0
-    dst[3] = ((value & 63) | 128) as byte
-    dst[2] = (((value >> 6) & 63) | 128) as byte
-    dst[1] = (((value >> 12) & 63) | 128) as byte
-    dst[0] = ((value >> 18) | 240) as byte
+    dst[3] = ((value & continuation_payload) | continuation_prefix) as byte
+    dst[2] = (((value >> 6) & continuation_payload) | continuation_prefix) as byte
+    dst[1] = (((value >> 12) & continuation_payload) | continuation_prefix) as byte
+    dst[0] = ((value >> 18) | four_byte_prefix) as byte
     return 4
 }

@@ -1,23 +1,31 @@
 namespace std.text.ascii
 
+import std.detail.optimization
+
+private val ascii_case_bit: int = 0x20
+
 /** Returns `true` for an ASCII code from `0` through `127`, including control characters. */
-constexpr fun is_ascii(code: int): bool = code >= 0 && code <= 0x7f
+constexpr fun is_ascii(code: int): bool = code >= 0 && code <= '\x7F'
 /** Returns `true` for an ASCII decimal digit from `0` through `9`. */
+[bootstrap_operation("forward is_digit")]
 constexpr fun is_digit(code: int): bool = code >= '0' && code <= '9'
 /** Returns `true` for an uppercase ASCII letter from `A` through `Z`. */
 constexpr fun is_upper(code: int): bool = code >= 'A' && code <= 'Z'
 /** Returns `true` for a lowercase ASCII letter from `a` through `z`. */
 constexpr fun is_lower(code: int): bool = code >= 'a' && code <= 'z'
 /** Returns `true` for an uppercase or lowercase ASCII letter. */
+[bootstrap_operation("forward is_alpha")]
 constexpr fun is_alpha(code: int): bool = is_upper(code) || is_lower(code)
 /** Returns `true` for an ASCII letter or decimal digit. An underscore returns `false`. */
+[bootstrap_operation("forward is_alnum")]
 constexpr fun is_alnum(code: int): bool = is_alpha(code) || is_digit(code)
 /** Recognizes ASCII space, horizontal tab, line feed, vertical tab, form feed and carriage return. */
 constexpr fun is_space(code: int): bool = code == ' ' || (code >= '\t' && code <= '\r')
 /** Returns `true` only for a space or a horizontal tab. Line breaks return `false`. */
+[bootstrap_operation("forward is_blank")]
 constexpr fun is_blank(code: int): bool = code == ' ' || code == '\t'
 /** Returns `true` for an ASCII control code from `0` through `31` or for `127` (DEL). */
-constexpr fun is_control(code: int): bool = (code >= 0 && code < ' ') || code == 0x7f
+constexpr fun is_control(code: int): bool = (code >= 0 && code < ' ') || code == '\x7F'
 /**
  * Recognizes printable ASCII characters from space through `
  *
@@ -35,13 +43,13 @@ constexpr fun is_punctuation(code: int): bool = is_graphic(code) && !is_alnum(co
 
 /** Returns the lowercase equivalent of an uppercase ASCII letter. Other values are unchanged. */
 constexpr fun to_lower(code: int): int {
-    if (is_upper(code)) return code + 0x20
+    if (is_upper(code)) return code + ascii_case_bit
     return code
 }
 
 /** Returns the uppercase equivalent of a lowercase ASCII letter. Other values are unchanged. */
 constexpr fun to_upper(code: int): int {
-    if (is_lower(code)) return code - 0x20
+    if (is_lower(code)) return code - ascii_case_bit
     return code
 }
 
@@ -50,9 +58,10 @@ constexpr fun to_upper(code: int): int {
  *
  * Both `'A'` and `'a'` represent `10`.
  */
+[bootstrap_operation("forward hex_value")]
 constexpr fun hex_value(code: int): int {
     if (is_digit(code)) return code - '0'
-    val lower = code | 0x20
+    val lower = code | ascii_case_bit
     if (lower >= 'a' && lower <= 'f') return lower - 'a' + 10
     return -1
 }
@@ -70,12 +79,16 @@ constexpr fun char16.is_ascii(): bool = is_ascii(this)
 constexpr fun char32.is_ascii(): bool = is_ascii(this as int)
 
 /** Returns `true` for an ASCII decimal digit from `0` through `9`. */
+[bootstrap_operation("forward is_digit")]
 constexpr fun int.is_digit(): bool = is_digit(this)
 /** Returns `true` for an ASCII decimal digit from `0` through `9`. */
+[bootstrap_operation("forward is_digit")]
 constexpr fun char8.is_digit(): bool = is_digit(this)
 /** Returns `true` for an ASCII decimal digit from `0` through `9`. */
+[bootstrap_operation("forward is_digit")]
 constexpr fun char16.is_digit(): bool = is_digit(this)
 /** Returns `true` for an ASCII decimal digit from `0` through `9`. */
+[bootstrap_operation("forward is_digit")]
 constexpr fun char32.is_digit(): bool = is_digit(this as int)
 
 /** Returns `true` for an ASCII hexadecimal digit (`0`–`9`, `A`–`F` or `a`–`f`). */
@@ -106,21 +119,29 @@ constexpr fun char16.is_lower(): bool = is_lower(this)
 constexpr fun char32.is_lower(): bool = is_lower(this as int)
 
 /** Returns `true` for an uppercase or lowercase ASCII letter. */
+[bootstrap_operation("forward is_alpha")]
 constexpr fun int.is_alpha(): bool = is_alpha(this)
 /** Returns `true` for an uppercase or lowercase ASCII letter. */
+[bootstrap_operation("forward is_alpha")]
 constexpr fun char8.is_alpha(): bool = is_alpha(this)
 /** Returns `true` for an uppercase or lowercase ASCII letter. */
+[bootstrap_operation("forward is_alpha")]
 constexpr fun char16.is_alpha(): bool = is_alpha(this)
 /** Returns `true` for an uppercase or lowercase ASCII letter. */
+[bootstrap_operation("forward is_alpha")]
 constexpr fun char32.is_alpha(): bool = is_alpha(this as int)
 
 /** Returns `true` for an ASCII letter or decimal digit. An underscore returns `false`. */
+[bootstrap_operation("forward is_alnum")]
 constexpr fun int.is_alnum(): bool = is_alnum(this)
 /** Returns `true` for an ASCII letter or decimal digit. An underscore returns `false`. */
+[bootstrap_operation("forward is_alnum")]
 constexpr fun char8.is_alnum(): bool = is_alnum(this)
 /** Returns `true` for an ASCII letter or decimal digit. An underscore returns `false`. */
+[bootstrap_operation("forward is_alnum")]
 constexpr fun char16.is_alnum(): bool = is_alnum(this)
 /** Returns `true` for an ASCII letter or decimal digit. An underscore returns `false`. */
+[bootstrap_operation("forward is_alnum")]
 constexpr fun char32.is_alnum(): bool = is_alnum(this as int)
 
 /** Recognizes ASCII space, horizontal tab, line feed, vertical tab, form feed and carriage return. */
@@ -133,12 +154,16 @@ constexpr fun char16.is_space(): bool = is_space(this)
 constexpr fun char32.is_space(): bool = is_space(this as int)
 
 /** Returns `true` only for a space or a horizontal tab. Line breaks return `false`. */
+[bootstrap_operation("forward is_blank")]
 constexpr fun int.is_blank(): bool = is_blank(this)
 /** Returns `true` only for a space or a horizontal tab. Line breaks return `false`. */
+[bootstrap_operation("forward is_blank")]
 constexpr fun char8.is_blank(): bool = is_blank(this)
 /** Returns `true` only for a space or a horizontal tab. Line breaks return `false`. */
+[bootstrap_operation("forward is_blank")]
 constexpr fun char16.is_blank(): bool = is_blank(this)
 /** Returns `true` only for a space or a horizontal tab. Line breaks return `false`. */
+[bootstrap_operation("forward is_blank")]
 constexpr fun char32.is_blank(): bool = is_blank(this as int)
 
 /** Returns `true` for an ASCII control code from `0` through `31` or for `127` (DEL). */
@@ -232,29 +257,33 @@ constexpr fun char32.to_upper(): char32 = to_upper(this as int) as char32
  *
  * Both `'A'` and `'a'` represent `10`.
  */
+[bootstrap_operation("forward hex_value")]
 constexpr fun int.hex_value(): int = hex_value(this)
 /**
  * Returns the numeric value of a hexadecimal digit, or `-1` for any other character.
  *
  * Both `'A'` and `'a'` represent `10`.
  */
+[bootstrap_operation("forward hex_value")]
 constexpr fun char8.hex_value(): int = hex_value(this)
 /**
  * Returns the numeric value of a hexadecimal digit, or `-1` for any other character.
  *
  * Both `'A'` and `'a'` represent `10`.
  */
+[bootstrap_operation("forward hex_value")]
 constexpr fun char16.hex_value(): int = hex_value(this)
 /**
  * Returns the numeric value of a hexadecimal digit, or `-1` for any other character.
  *
  * Both `'A'` and `'a'` represent `10`.
  */
+[bootstrap_operation("forward hex_value")]
 constexpr fun char32.hex_value(): int = hex_value(this as int)
 
 /** Tests every code unit. Empty text is ASCII. */
 constexpr fun is_ascii(text: string_view): bool {
-    for (var i: usize = 0; i < text.size(); i += 1) if (text[i] >= 128) return false
+    for (var i: usize = 0; i < text.size(); i += 1) if (text[i] > '\x7F') return false
     return true
 }
 
@@ -282,5 +311,5 @@ inline constexpr fun equals_ignore_case(left: string_view, right: string_view): 
     return true
 }
 
-constexpr fun is_binary_digit(code: int): bool = code == 48 || code == 49
-constexpr fun is_octal_digit(code: int): bool = code >= 48 && code <= 55
+constexpr fun is_binary_digit(code: int): bool = code == '0' || code == '1'
+constexpr fun is_octal_digit(code: int): bool = code >= '0' && code <= '7'

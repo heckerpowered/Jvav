@@ -6,16 +6,24 @@ import std.memory.buffer
 import std.text.utf8
 import std.runtime
 
+private val ascii_case_bit: int = 0x20
+private val invalid_digit: byte = 0xFF
+
+private val non_ascii_bit: byte = 0x80
+private val continuation_mask: byte = 0xC0
+private val continuation_prefix: byte = 0x80
+private val four_byte_prefix: byte = 0xF0
+
 enum encoding_error { invalid_hex, invalid_base64, invalid_unicode }
 
-private inline fun hex_digit(value: int): byte = (48 + value + (value >= 10 ? 39 : 0)) as byte
+private inline fun hex_digit(value: int): byte = (value < 10 ? '0' + value : 'a' + (value - 10)) as byte
 
 // Return a high bit for an invalid nibble so validation and conversion
 // can be reduced together for each block.
 private inline fun hex_nibble(c: byte): byte {
-    val digit = (c - 48) as byte
-    val letter = ((c | 32) - 97) as byte
-    return digit < 10 ? digit : (letter < 6 ? (letter + 10) as byte : 255)
+    val digit = (c - '0') as byte
+    val letter = ((c | ascii_case_bit) - 'a') as byte
+    return digit < 10 ? digit : (letter < 6 ? (letter + 10) as byte : invalid_digit)
 }
 
 /** RFC 4648 hexadecimal. Output is lowercase. Input must contain complete pairs. */
@@ -63,9 +71,9 @@ class hex_encoding {
 // The first 62 digits are common to both alphabets.
 private inline fun encode_digit(digit: int, padded: bool): byte {
     val value = digit as byte
-    val letter: byte = value < 26 ? 65 : 71
-    val symbol: byte = value == 62 ? (padded ? 43 : 45) : (padded ? 47 : 95)
-    val common = value < 52 ? (value + letter) as byte : (value - 4) as byte
+    val letter = value < 26 ? 'A' + value : 'a' + (value - 26)
+    val symbol: byte = value == 62 ? (padded ? '+' : '-') : (padded ? '/' : '_')
+    val common = value < 52 ? letter as byte : ('0' + (value - 52)) as byte
     return value < 62 ? common : symbol
 }
 
@@ -101,18 +109,18 @@ private fun encode64(data: span<view byte>, padded: bool): string {
             out[dst] = encode_digit(a >> 2, padded)
             out[dst + 1] = encode_digit(((a & 3) << 4) | (b >> 4), padded)
             if (tail == 2) out[dst + 2] = encode_digit((b & 15) << 2, padded)
-            else if (padded) out[dst + 2] = 61
-            if (padded) out[dst + 3] = 61
+            else if (padded) out[dst + 2] = '='
+            if (padded) out[dst + 3] = '='
         }
     }
     return result
 }
 
 private inline fun digit64(c: byte, url: bool): byte {
-    val upper = (c - 65) as byte
-    val lower = (c - 97) as byte
-    val digit = (c - 48) as byte
-    val pair: byte = c == (url ? 45 : 43) ? 62 : (c == (url ? 95 : 47) ? 63 : 255)
+    val upper = (c - 'A') as byte
+    val lower = (c - 'a') as byte
+    val digit = (c - '0') as byte
+    val pair: byte = c == (url ? '-' : '+') ? 62 : (c == (url ? '_' : '/') ? 63 : invalid_digit)
     val number = digit < 10 ? (digit + 52) as byte : pair
     val letter = lower < 26 ? (lower + 26) as byte : number
     return upper < 26 ? upper : letter
@@ -122,8 +130,8 @@ private fun decode64(text: string_view, url: bool): byte[] {
     var end = text.size()
     if (!url) {
         if (end % 4 != 0) throw encoding_error.invalid_base64
-        if (end != 0 && text[end - 1] == 61) end -= 1
-        if (end != 0 && text[end - 1] == 61) end -= 1
+        if (end != 0 && text[end - 1] == '=') end -= 1
+        if (end != 0 && text[end - 1] == '=') end -= 1
     }
     val tail = end % 4
     if (tail == 1) throw encoding_error.invalid_base64
@@ -215,8 +223,8 @@ private inline fun wide_encode(text: string_view, width: usize, big_endian: bool
         for (var j = start; j < end && j < text.size(); j += 1) {
             val lead = text[j]
             bits |= lead as byte
-            total += ((lead & 0xc0) != 0x80) as byte
-            if (width == 2) total += (lead >= 240) as byte
+            total += ((lead & continuation_mask) != continuation_prefix) as byte
+            if (width == 2) total += (lead >= four_byte_prefix) as byte
         }
         high |= bits
         units += total as usize
@@ -225,7 +233,7 @@ private inline fun wide_encode(text: string_view, width: usize, big_endian: bool
     if (units > usize.max_value / width) string_size_overflow()
     val out = byte[](units * width)
     val bytes = out.writable
-    if (high < 128) {
+    if (high < non_ascii_bit) {
         for (var j: usize = 0; j < text.size(); j += 1) put_unit(bytes.subspan(j * width, width), text[j] as uint32, big_endian)
         return out
     }

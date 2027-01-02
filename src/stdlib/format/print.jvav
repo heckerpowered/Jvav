@@ -39,7 +39,7 @@ fun dec(value: int64): integer_format = integer_format(value, 10)
  */
 fun hex(value: int64): integer_format = integer_format(value, 16)
 
-/** Select a radix for scanning into an existing integer. The borrow lasts
+/** Select a radix for scanning into an existing integer. The reference must remain valid
  * through the scan. The base must be between 2 and 16 inclusive. */
 struct integer_input<T> {
     mut ref target: T
@@ -231,6 +231,24 @@ private inline fun write_decimal_octet(dst: span<byte>, value: uint32) {
     write_decimal_pair(dst.subspan(6, 2), fraction >> 32)
 }
 
+// A full-width destination has room for at most two groups of eight
+// digits and a short leading group. Do not overwrite bytes after the result.
+inline fun __format_decimal64(dst: span<byte>, value: uint64): usize {
+    if (dst.length < 19 || (dst.length == 19 && value >= 10000000000000000000)) return 0
+    if (value <= uint32.max_value as uint64) return format_decimal(dst, value as uint32)
+    val high = value / 100000000
+    val low = (value % 100000000) as uint32
+    if (high < 100000000) {
+        val n = format_decimal(dst, high as uint32)
+        write_decimal_octet(dst.subspan(n, 8), low)
+        return n + 8
+    }
+    val n = write_leading_digits(dst, (high / 100000000) as uint32)
+    write_decimal_octet(dst.subspan(n, 8), (high % 100000000) as uint32)
+    write_decimal_octet(dst.subspan(n + 8, 8), low)
+    return n + 16
+}
+
 private inline fun write_decimal(dst: span<byte>, value: uint64) {
     // A later slice may still have higher digits in value. Only emit the
     // low digits that fit this slice, including any leading zeroes.
@@ -317,7 +335,7 @@ inline fun format_into(dst: span<byte>, item: integer_format, trailing: usize, f
         while (pos > begin) {
             pos -= 1
             val digit = (word & (base - 1) as uint64) as int
-            dst[pos] = (digit + (digit < 10 ? 48 : 87)) as byte
+            dst[pos] = (digit < 10 ? '0' + digit : 'a' + (digit - 10)) as byte
             word >>= shift
         }
         return true

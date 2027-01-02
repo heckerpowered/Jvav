@@ -1,6 +1,9 @@
 namespace std.text.decimal
 
 import std.memory
+import std.memory.allocator
+import std.memory.buffer
+import std.math.bitfloat
 import std.text.ascii
 
 enum decimal_phase { start, whole, fraction, exponent_mark, exponent_sign, exponent_digits, invalid }
@@ -12,44 +15,291 @@ private val decimal_powers: double[23] = {
     1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
 }
 
-/** Incrementally read one signed decimal token. The caller handles delimiters.
- * A decimal point may have digits on either side. An exponent requires digits. */
-struct decimal_input() {
+// Keep the exponent separate so even a 60-bit exponent field needs only
+// logarithmically many products. Each product rounds its low bits down.
+struct __scaled_power<val B: int>(val word: ubitint(B), val shift: int64)
+
+private fun multiply_power<val B: int>(a: __scaled_power<B>, b: __scaled_power<B>): __scaled_power<B> {
+    val product = (a.word as ubitint(B * 2)) * (b.word as ubitint(B * 2))
+    val drop = (product >> (B * 2 - 1)) == 0 ? B - 1 : B
+    return __scaled_power<B>((product >> drop) as ubitint(B), a.shift + b.shift + drop)
+}
+
+fun __power_of_five<val B: int>(exponent: int64): __scaled_power<B> {
+    var result = __scaled_power<B>((1 as ubitint(B)) << (B - 1), 1 - B)
+    var factor = __scaled_power<B>((5 as ubitint(B)) << (B - 3), 3 - B)
+    if (exponent < 0) {
+        // floor(2^(B+2)/5) is the normalized significand of 1/5.
+        val reciprocal = ((1 as ubitint(B + 3)) << (B + 2)) / 5
+        factor = __scaled_power<B>(reciprocal as ubitint(B), -B - 2)
+    }
+    var count = exponent < 0 ? -exponent : exponent
+    while (count != 0) {
+        if ((count & 1) != 0) result = multiply_power<B>(result, factor)
+        count >>= 1
+        if (count != 0) factor = multiply_power<B>(factor, factor)
+    }
+    return result
+}
+
+// Clinger's path needs both operands to be exact in the destination.
+// A single multiplication or division then performs the only rounding.
+private fun small_decimal<T, val N: int, val E: int>(leading: uint64, scale: int64): T? {
+    if (scale < -22 || scale > 22) return null
+    val index = (scale < 0 ? -scale : scale) as usize
+    if constexpr (typeof(T) == typeof(float)) {
+        if (leading > 16777216 || index > 10) return null
+        val value = leading as float
+        val power = decimal_powers[index] as float
+        return scale < 0 ? value / power : value * power
+    } else if constexpr (typeof(T) == typeof(double)) {
+        if (leading > 9007199254740992) return null
+        val value = leading as double
+        val power = decimal_powers[index]
+        return scale < 0 ? value / power : value * power
+    } else {
+        // Keep the binary scale separate. A 19-digit prefix times 5^22
+        // fits in 128 bits. Only divide when the odd factor cancels
+        // exactly, so the scanner never needs a wide division runtime.
+        val power = __small_power_of_five(index)
+        if (scale < 0) {
+            if (leading % power != 0) return null
+            return T(__pack_binary<N, E, 64>(false, leading / power, scale))
+        }
+        return T(__pack_binary<N, E, 128>(false, leading as ubitint(128) * power as ubitint(128), scale))
+    }
+}
+
+// Eisel-Lemire with an interval check. A discarded decimal suffix is
+// strictly less than one unit of the 19-digit prefix. Accept the product
+// only if both endpoints select the same destination bit pattern.
+private fun cached_decimal<val N: int, val E: int>(leading: uint64, scale: int64, tail: bool): ubitint(N)? {
+    val factor = __cached_decimal_factor(scale) ?: return null
+    val low = factor.lower * leading as ubitint(192)
+    val high = factor.upper * ((tail ? leading + 1 : leading) as ubitint(192))
+    val a = __pack_binary<N, E, 192>(false, low, factor.shift)
+    val b = __pack_binary<N, E, 192>(false, high, factor.shift)
+    if (a != b) return null
+    return a
+}
+
+// Outside the exact workspace, bound the product with a longer prefix
+// and a normalized power of five. Fewer than 2^60 factors lose less
+// than 2^(62-B) relative precision, including the reciprocal's rounding.
+private fun extended_decimal<val N: int, val E: int, val B: int>(digits: span<view byte>, scale: int64, sticky: bool): ubitint(N)? {
+    var prefix: ubitint(B) = 0
+    var used: usize = 0
+    while (used < digits.length && used < (N / 3 + 32) as usize) {
+        prefix = prefix * 10 + digits[used] as ubitint(B)
+        used += 1
+    }
+    val power = scale + (digits.length - used) as int64
+    val factor = __power_of_five<B>(power)
+    val shift = factor.shift + power
+    val upper = (sticky || used < digits.length) ? prefix + 1 : prefix
+    val low = (prefix as ubitint(B * 2)) * (factor.word as ubitint(B * 2))
+    val bound = (factor.word as ubitint(B * 2)) + ((1 as ubitint(B * 2)) << 64)
+    val high = (upper as ubitint(B * 2)) * bound
+    val a = __pack_binary<N, E, B * 2>(false, low, shift)
+    val b = __pack_binary<N, E, B * 2>(false, high, shift)
+    if (a != b) return null
+    return a
+}
+
+// The least significant block comes first. Even a full block times
+// 2^32 or 5^13 plus the carry fits in one uint64.
+private fun decimal_blocks(words: span<uint32>, digits: span<view byte>): usize {
+    var end = digits.length
+    var count: usize = 0
+    while (end != 0) {
+        val start = end > 8 ? end - 8 : 0 as usize
+        var part: uint32 = 0
+        for (var i = start; i < end; i += 1) part = part * 10 + digits[i] as uint32
+        words[count] = part
+        count += 1
+        end = start
+    }
+    return count
+}
+
+private fun shift_decimal(words: span<uint32>, count: usize, distance: int64): usize {
+    var count = count
+    var distance = distance
+    while (distance != 0) {
+        var factor: uint64 = 1
+        if (distance > 0) {
+            val step = distance > 32 ? 32 as int64 : distance
+            factor <<= step
+            distance -= step
+        } else if (distance <= -13) {
+            factor = 1220703125
+            distance += 13
+        } else {
+            while (distance < 0) {
+                factor *= 5
+                distance += 1
+            }
+        }
+        var carry: uint64 = 0
+        for (var i: usize = 0; i < count; i += 1) {
+            val product = words[i] as uint64 * factor + carry
+            words[i] = (product % 100000000) as uint32
+            carry = product / 100000000
+        }
+        while (carry != 0) {
+            words[count] = (carry % 100000000) as uint32
+            count += 1
+            carry /= 100000000
+        }
+    }
+    return count
+}
+
+// Return twice the integer part, with bit zero set for any remainder.
+private fun decimal_integer<val W: int>(words: span<uint32>, count: usize, scale: int64, sticky: bool): ubitint(W) {
+    var count = count
+    var scale = scale
+    var sticky = sticky
+    val skip = scale < 0 ? (-scale / 8) as usize : 0 as usize
+    if (skip >= count) return 1
+    var value: ubitint(W) = 0
+    while (count > skip + 1) {
+        count -= 1
+        value = value * 100000000 + words[count] as ubitint(W)
+    }
+    var divisor: uint32 = 1
+    if (scale < 0) {
+        var tail = -scale % 8
+        while (tail != 0) {
+            divisor *= 10
+            tail -= 1
+        }
+        for (var i: usize = 0; i < skip && !sticky; i += 1) sticky = words[i] != 0
+        if (words[skip] % divisor != 0) sticky = true
+    }
+    value = value * ((100000000 as uint32 / divisor) as ubitint(W)) + (words[skip] / divisor) as ubitint(W)
+    while (scale > 0) {
+        value *= 10
+        scale -= 1
+    }
+    return sticky ? (value << 1) | 1 : value << 1
+}
+
+// One block holds eight decimal digits. Multiplication by 2^k adds
+// at most ceil(0.31*k) digits and 5^k adds at most ceil(0.70*k).
+fun __decimal_blocks_needed(digits: int64, shift: int64): int64 {
+    val distance = shift < 0 ? -shift : shift
+    val rate = shift < 0 ? 70 : 31
+    val growth = (distance / 100) * rate + ((distance % 100) * rate + 99) / 100
+    return (digits + growth + 7) / 8
+}
+
+// Store word * 2^shift with an implicit decimal scale of min(shift, 0).
+// Right alignment lets the formatter compare a value and its midpoints
+// at the same digit positions, including across a power of ten.
+fun __expand_binary<val W: int>(digits: span<byte>, words: span<uint32>, word: ubitint(W), shift: int64) {
+    var remaining = word
+    var count: usize = 0
+    while (remaining != 0) {
+        words[count] = (remaining % 100000000) as uint32
+        remaining /= 100000000
+        count += 1
+    }
+    count = shift_decimal(words, count, shift)
+    var end = digits.length
+    for (var i: usize = 0; i < count; i += 1) {
+        var part = words[i]
+        for (var j = 0; j < 8; j += 1) {
+            end -= 1
+            digits[end] = ('0' + (part % 10) as int) as byte
+            part /= 10
+        }
+    }
+    while (end != 0) {
+        end -= 1
+        digits[end] = '0'
+    }
+}
+
+// Scratch is scoped to one conversion. Size calculations use int64 even
+// on targets where an allocation may be limited by a smaller address space.
+struct __decimal_workspace<T> {
+    val words: span<T>
+
+    __decimal_workspace(count: int64) {
+        var size: usize = 0
+        if (count > 0 && count as uint64 <= (isize.max_value as usize / sizeof(T)) as uint64) size = count as usize
+        val data = allocator<T>().try_allocate(size)
+        unsafe { this.words = span<T>(data, data == null ? 0 as usize : size) }
+    }
+    __decimal_workspace(view other: __decimal_workspace<T>) = delete
+    ~__decimal_workspace() {
+        unsafe { allocator<T>().deallocate(this.words.data, this.words.length) }
+    }
+}
+
+// Choose a binary grid at least one bit finer than the final grid.
+// Scaling by 2^-q is exact in decimal. Only the final pack rounds.
+private fun exact_decimal<val N: int, val E: int>(words: span<uint32>, digits: span<view byte>, scale: int64, sticky: bool, q: int64): ubitint(N) {
+    val original = decimal_blocks(words, digits)
+    val count = shift_decimal(words, original, -q)
+    val word = decimal_integer<N + 32>(words, count, q > 0 ? scale - q : scale, sticky)
+    return __pack_binary<N, E, N + 32>(false, word, q - 1)
+}
+
+private fun inline_decimal<val N: int, val E: int, val Blocks: int>(digits: span<view byte>, scale: int64, sticky: bool, q: int64): ubitint(N) {
+    var local: uint32[Blocks] = {}
+    return exact_decimal<N, E>(span<uint32>(local), digits, scale, sticky, q)
+}
+
+// Capacity is the inline prefix. Limit counts the significant decimal
+// digits needed to distinguish every midpoint of the target format.
+struct __decimal_input<val Capacity: int>(private val limit: int64) {
+    private var extended: byte[]? = null
+    private var exhausted = false
     private var phase = decimal_phase.start
     private var negative = false
     private var has_digit = false
-    // Nineteen decimal digits always fit in one word. Only longer inputs
-    // need the wide accumulator. 780 decimal digits need at most 2592 bits.
     private var leading: uint64 = 0
-    private var significand: ubitint(3776) = 0
-    private var digits = 0
-    private var pending_zeros = 0
+    private var digits: byte[Capacity] = {}
+    private var count: usize = 0
+    private var pending_zeros: int64 = 0
     private var scale: int64 = 0
     private var sticky = false
     private var negative_exponent = false
     private var exponent: int64 = 0
 
-    // A binary64 rounding boundary needs at most 768 significant decimal
-    // digits. Remember any nonzero digit beyond our retained prefix.
-    private mut fun append_wide(digit: int) {
-        if (this.digits == 780) {
-            this.scale += 1
-            if (digit != 0) this.sticky = true
-            return
-        }
-        if (this.digits == 19) this.significand = this.leading as ubitint(3776)
-        this.significand = this.significand * 10 + digit as ubitint(3776)
-        this.digits += 1
+    private mut fun grow(): bool {
+        val size = this.count as int64
+        val next = size > this.limit / 2 ? this.limit : size * 2
+        if (next as uint64 > isize.max_value as uint64) return false
+        try {
+            val data = byte[](next as usize)
+            if (val old = this.extended) data.put(0, old.bytes)
+            else data.put(0, span<view byte>(this.digits))
+            this.extended = data
+            return true
+        } catch { return false }
     }
 
-    private mut fun materialize_zeros() {
-        while (this.pending_zeros != 0) {
-            if (this.digits < 19) {
-                this.leading *= 10
-                this.digits += 1
-            } else this.append_wide(0)
-            this.pending_zeros -= 1
+    private mut fun digit(value: int) {
+        if (this.count as int64 == this.limit) {
+            this.scale += 1
+            if (value != 0) this.sticky = true
+            return
         }
+        if (this.count < 19) this.leading = this.leading * 10 + value as uint64
+        if (this.count < this.digits.length) span<byte>(this.digits)[this.count] = value as byte
+        else {
+            var full = true
+            if (val data = this.extended) full = this.count == data.size()
+            if (full && !this.grow()) {
+                this.exhausted = true
+                return
+            }
+            if (val data = this.extended) data.writable[this.count] = value as byte
+        }
+        this.count += 1
     }
 
     mut fun append(code: int) {
@@ -60,7 +310,6 @@ struct decimal_input() {
                 return
             }
         }
-
         if (this.phase != decimal_phase.whole && this.phase != decimal_phase.fraction) {
             if (this.phase == decimal_phase.invalid) return
             if (this.phase == decimal_phase.exponent_mark && (code == '+' || code == '-')) {
@@ -73,10 +322,10 @@ struct decimal_input() {
                 return
             }
             this.phase = decimal_phase.exponent_digits
-            if (this.exponent < 1000000000) this.exponent = this.exponent * 10 + (code - '0')
+            // Already beyond the decimal range of a 60-bit exponent.
+            if (this.exponent < 200000000000000000) this.exponent = this.exponent * 10 + (code - '0')
             return
         }
-
         if (!is_digit(code)) {
             if (code == '.' && this.phase == decimal_phase.whole) this.phase = decimal_phase.fraction
             else if (code == 'e' || code == 'E') this.phase = decimal_phase.exponent_mark
@@ -85,107 +334,163 @@ struct decimal_input() {
         }
         this.has_digit = true
         if (this.phase == decimal_phase.fraction) this.scale -= 1
-
-        // The first six significant digits are exact even in binary32.
-        if (this.digits < 6) {
-            if (this.digits == 0 && code == '0') return
-            this.leading = this.leading * 10 + (code - '0') as uint64
-            this.digits += 1
-            return
-        }
-        // Trailing zeros only affect the exponent. Keep them there
-        // unless a later digit makes them part of the significand.
+        if (this.exhausted) return
         if (code == '0') {
-            if (this.digits + this.pending_zeros < 780) this.pending_zeros += 1
+            if (this.count == 0) return
+            if (this.count as int64 + this.pending_zeros < this.limit) this.pending_zeros += 1
             else this.scale += 1
             return
         }
-        if (this.pending_zeros != 0) this.materialize_zeros()
-        if (this.digits < 19) {
-            this.leading = this.leading * 10 + (code - '0') as uint64
-            this.digits += 1
-        } else this.append_wide(code - '0')
+        while (this.pending_zeros != 0) {
+            this.digit(0)
+            if (this.exhausted) return
+            this.pending_zeros -= 1
+        }
+        this.digit(code - '0')
     }
 
     view fun valid(): bool = this.has_digit && (this.phase == decimal_phase.whole || this.phase == decimal_phase.fraction || this.phase == decimal_phase.exponent_digits)
 
-    private view fun decimal_scale(): int64 = this.scale + this.pending_zeros + (this.negative_exponent ? -this.exponent : this.exponent)
+    private view fun magnitude<val N: int, val E: int>(scale: int64): ubitint(N)? {
+        if (this.count == 0) return 0
+        val order = scale + this.count as int64 - 1
+        val bias = ((1 as int64) << (E - 1)) - 1
+        val infinity = ((bias * 2 + 1) as ubitint(N)) << (N - E - 1)
+        // Reject obvious extremes before multiplying the decimal exponent.
+        if (order > bias / 3 + 1) return infinity
+        if (order < -(bias + N) / 3 - 2) return 0
 
-    // Round the exact ratio once at the requested precision, including subnormals.
-    private view fun bits(precision: int, bias: int, sign: uint64): uint64? {
-        if (!this.valid()) return null
-        val bits: uint64 = this.negative ? sign : 0
-        if (this.digits == 0) return bits
-        var numerator = this.digits <= 19 ? this.leading as ubitint(3840) : this.significand as ubitint(3840)
-        var denominator: ubitint(3840) = 1
-        var scale = this.decimal_scale()
-        if (scale + this.digits > 309) return null
-        if (scale + this.digits < -323) return bits
-        while (scale > 0) {
-            numerator *= 10
-            scale -= 1
-        }
-        while (scale < 0) {
-            denominator *= 10
-            scale += 1
-        }
+        val tail = this.count > 19 || this.sticky
+        val prefix_scale = this.count > 19 ? order - 18 : scale
+        if (val bits = cached_decimal<N, E>(this.leading, prefix_scale, tail)) return bits
 
-        // Normalize the ratio in base two, stopping at the subnormal exponent.
-        var power = 0
-        while (numerator >= denominator * 2) {
-            denominator *= 2
-            power += 1
-        }
-        while (numerator < denominator && power > 1 - bias) {
-            numerator *= 2
-            power -= 1
-        }
-        if (power > bias) return null
-
-        var mantissa: uint64 = 0
-        for (var j = 0; j < precision; j += 1) {
-            mantissa *= 2
-            if (numerator >= denominator) {
-                numerator -= denominator
-                mantissa += 1
-            }
-            numerator *= 2
-        }
-        val round_up = numerator > denominator ||
-            (numerator == denominator && (this.sticky || (mantissa & 1) != 0))
-        if (round_up) mantissa += 1
-        val unit: uint64 = 1
-        val hidden = unit << (precision - 1)
-        if (power == bias && mantissa == hidden * 2) return null
-        return bits | ((power + bias - 1) as uint64 * hidden + mantissa)
+        if (val data = this.extended) return this.scaled_magnitude<N, E>(data.bytes.subspan(0, this.count), scale, order, bias, infinity)
+        return this.scaled_magnitude<N, E>(span<view byte>(this.digits).subspan(0, this.count), scale, order, bias, infinity)
     }
+
+    private view fun scaled_magnitude<val N: int, val E: int>(digits: span<view byte>, scale: int64, order: int64, bias: int64, infinity: ubitint(N)): ubitint(N)? {
+        // Round the slope toward a lower estimate of the binary exponent.
+        // With 60 fractional bits this stays within one bit even for the
+        // largest supported decimal orders. The leading digit adds < 4.
+        val slope: int64 = order < 0 ? 3829922337353294528 : 3829922337353294527
+        val top = ((order as bitint(128) * slope as bitint(128)) >> 60) as int64
+        if (top > bias) return infinity
+        if (top + 5 < 1 - bias - (N - E)) return 0
+        val q = (top < 1 - bias ? 1 - bias : top) - (N - E)
+        val required = __decimal_blocks_needed(this.count as int64, -q)
+        if (required <= Capacity / 4 + 4) return inline_decimal<N, E, Capacity / 4 + 4>(digits, scale, this.sticky, q)
+        // A short significand with a distant exponent normally needs
+        // only logarithmic work. An ambiguous interval falls through.
+        if (val bits = extended_decimal<N, E, N + N / 8 + 160>(digits, scale, this.sticky)) return bits
+        val work = __decimal_workspace<uint32>(required)
+        if (work.words.empty()) return null
+        return exact_decimal<N, E>(work.words, digits, scale, this.sticky, q)
+    }
+
+    view fun read<T, val N: int, val E: int>(value: mut T): int {
+        if (!this.valid()) return -3
+        if (this.exhausted) return -1
+        val scale = this.scale + this.pending_zeros + (this.negative_exponent ? -this.exponent : this.exponent)
+        val mask = (((1 as ubitint(N)) << E) - 1) << (N - E - 1)
+        if (this.count <= 19 && !this.sticky) {
+            if (val positive = small_decimal<T, N, E>(this.leading, scale)) {
+                if constexpr (typeof(T) == typeof(float) || typeof(T) == typeof(double)) {
+                    if ((bit_cast<ubitint(N)>(positive) & mask) == mask) return -4
+                } else if ((positive.bits & mask) == mask) return -4
+                value = this.negative ? -positive : positive
+                return 0
+            }
+        }
+        val magnitude = this.magnitude<N, E>(scale) ?: return -1
+        if ((magnitude & mask) == mask) return -4
+        val bits = this.negative ? magnitude | ((1 as ubitint(N)) << (N - 1)) : magnitude
+        if constexpr (typeof(T) == typeof(float) || typeof(T) == typeof(double)) value = bit_cast<T>(bits)
+        else value = T(bits)
+        return 0
+    }
+}
+
+/** Incrementally read one signed decimal token. The caller handles delimiters.
+ * A decimal point may have digits on either side. An exponent requires digits. */
+struct decimal_input() {
+    private var number = __decimal_input<780>(780)
+
+    mut fun append(code: int) { this.number.append(code) }
+    view fun valid(): bool = this.number.valid()
 
     /** Return null on malformed input or overflow. Underflow preserves the sign of zero. */
     view fun to_float(): float? {
-        if (!this.valid()) return null
-        val scale = this.decimal_scale()
-        // Both operands must be exact so there is only one rounding, in
-        // the requested type. In particular do not round via binary64.
-        if (this.digits <= 19 && this.leading <= 16777216 && scale >= -10 && scale <= 10) {
-            val value = this.leading as float
-            val power = decimal_powers[(scale < 0 ? -scale : scale) as usize] as float
-            val result = scale < 0 ? value / power : value * power
-            return this.negative ? -result : result
-        }
-        val bits = this.bits(24, 127, 0x80000000) ?: return null
-        return bit_cast<float>(bits as uint32)
+        var value: float = 0.0f
+        if (this.number.read<float, 32, 8>(value) != 0) return null
+        return value
     }
 
     view fun to_double(): double? {
-        if (!this.valid()) return null
-        val scale = this.decimal_scale()
-        if (this.digits <= 19 && this.leading <= 9007199254740992 && scale >= -22 && scale <= 22) {
-            val value = this.leading as double
-            val power = decimal_powers[(scale < 0 ? -scale : scale) as usize]
-            val result = scale < 0 ? value / power : value * power
-            return this.negative ? -result : result
-        }
-        val bits = this.bits(53, 1023, 0x8000000000000000) ?: return null
-        return bit_cast<double>(bits)
+        var value: double = 0.0
+        if (this.number.read<double, 64, 11>(value) != 0) return null
+        return value
     }
+}
+
+private fun decimal_prefix<T, val N: int, val E: int>(leading: uint64, scale: int64, truncated: bool): T? {
+    if (!truncated) {
+        if (val value = small_decimal<T, N, E>(leading, scale)) return value
+    }
+    val bits = cached_decimal<N, E>(leading, scale, truncated) ?: return null
+    val mask = (((1 as ubitint(N)) << E) - 1) << (N - E - 1)
+    if ((bits & mask) == mask) return null
+    return bit_cast<T>(bits)
+}
+
+// Return the index of the first whitespace byte after a float or double, or size
+// for an exact fit. Preserve value on a zero return so the caller can
+// retry from start with the full decimal reader and its error reporting.
+inline fun __scan_native_decimal<T>(data: span<view byte>, start: usize, size: usize, value: mut T): usize {
+    constexpr { assert(typeof(T) == typeof(float) || typeof(T) == typeof(double)) }
+    if (start >= size || size > data.length) return 0
+    var i = start
+    val negative = data[i] == '-'
+    if (negative || data[i] == '+') i += 1
+    var leading: uint64 = 0
+    // The first nineteen digits always fit in uint64. Every further digit
+    // still contributes to the decimal position and the rounding interval.
+    val first = i
+    while (i < size && is_digit(data[i])) {
+        if (i - first < 19) leading = leading * 10 + (data[i] as int - '0') as uint64
+        i += 1
+    }
+    val whole = i - first
+    var digits = whole
+    if (i < size && data[i] == '.') {
+        i += 1
+        while (i < size && is_digit(data[i])) {
+            if (i - first < 20) leading = leading * 10 + (data[i] as int - '0') as uint64
+            i += 1
+        }
+        digits = i - first - 1
+    }
+    if (digits == 0) return 0
+    val truncated = digits > 19
+    var scale = whole as int64 - (truncated ? 19 : digits as int64)
+    if (i < size && (data[i] == 'e' || data[i] == 'E')) {
+        i += 1
+        if (i == size) return 0
+        val minus = data[i] == '-'
+        if (minus || data[i] == '+') i += 1
+        val mark = i
+        var exponent: int64 = 0
+        while (i < size && is_digit(data[i])) {
+            if (exponent > 100) return 0
+            exponent = exponent * 10 + (data[i] as int - '0')
+            i += 1
+        }
+        if (i == mark) return 0
+        scale += minus ? -exponent : exponent
+    }
+    if (i < size && !is_space(data[i])) return 0
+    constexpr val width = typeof(T).bit_width as int
+    constexpr val exponent_bits = typeof(T).exponent_width as int
+    val positive = decimal_prefix<T, width, exponent_bits>(leading, scale, truncated) ?: return 0
+    value = negative ? -positive : positive
+    return i
 }

@@ -7,6 +7,14 @@ import std.collections
 import std.runtime
 import std.detail.string_storage
 
+private val first_non_ascii: int = 0x80
+private val non_ascii_bits: uint64 = 0x8080808080808080
+private val page_offset_mask: int = 0x7F
+private val combining_class_mask: int = 0xFF
+private val compatibility_flag: int = 0x80
+private val decomposition_length_mask: int = 0x7F
+private val extended_pictographic_flag: int = 0x80
+
 enum normalization_form { nfc, nfd, nfkc, nfkd }
 
 private inline fun unit_at(table: string16_view, i: usize): int {
@@ -24,11 +32,11 @@ private inline fun unit_at(table: string32_view, i: usize): int {
 // class and quick checks, decomposition length/flags, and the offset in mapped_scalars.
 private inline fun record(cp: int): usize {
     val page = unit_at(character_pages(), (cp >> 7) as usize) as usize
-    return unit_at(character_entries(), page + ((cp & 127) as usize)) as usize
+    return unit_at(character_entries(), page + ((cp & page_offset_mask) as usize)) as usize
 }
 
 private inline fun attributes(cp: int): int {
-    if (cp >= 32 && cp < 127) return 0
+    if (cp >= ' ' && cp < '\x7F') return 0
     return unit_at(character_details(), record(cp))
 }
 
@@ -36,7 +44,7 @@ private fun combine(left: int, right: int): int {
     // Hangul L + V and LV + T have algorithmic mappings.
     if (left >= 0x1100 && left < 0x1113 && right >= 0x1161 && right < 0x1176) return 0xac00 + ((left - 0x1100) * 21 + right - 0x1161) * 28
     if (left >= 0xac00 && left < 0xd7a4 && (left - 0xac00) % 28 == 0 && right > 0x11a7 && right < 0x11c3) return left + right - 0x11a7
-    if (right < 128 || left == 0) return -1
+    if (right < first_non_ascii || left == 0) return -1
     val slots = composition_slots()
     val mask = slots.size() / 3 - 1
     var slot = ((left * 31 + right) as usize) & mask
@@ -70,7 +78,7 @@ class normalization_buffer(val compatibility: bool) {
     }
 
     private inline fun expand_scalar(cp: int) {
-        if (cp < 128) {
+        if (cp < first_non_ascii) {
             this.append(cp, 0)
             return
         }
@@ -84,13 +92,13 @@ class normalization_buffer(val compatibility: bool) {
         val table = character_details()
         val at = record(cp)
         val flags = unit_at(table, at + 2)
-        if (flags == 0 || (flags >= 128 && !this.compatibility)) {
-            this.append(cp, unit_at(table, at + 1) & 255)
+        if (flags == 0 || (flags >= compatibility_flag && !this.compatibility)) {
+            this.append(cp, unit_at(table, at + 1) & combining_class_mask)
             return
         }
         val start = unit_at(table, at + 3) as usize
         val scalars = mapped_scalars()
-        for (var i: usize = 0; i < (flags & 127) as usize; i += 1) this.expand_mapping(unit_at(scalars, start + i))
+        for (var i: usize = 0; i < (flags & decomposition_length_mask) as usize; i += 1) this.expand_mapping(unit_at(scalars, start + i))
     }
 
     private fun expand_mapping(cp: int) { this.expand_scalar(cp) }
@@ -164,7 +172,7 @@ class normalization_buffer(val compatibility: bool) {
             val point = this.points[j]
             val cp = point & 0x1fffff
             val cls = point >> 21
-            if (cp >= 128 && starter != usize.max_value && (last == 0 || last < cls)) {
+            if (cp >= first_non_ascii && starter != usize.max_value && (last == 0 || last < cls)) {
                 val merged = combine(this.points[starter], cp)
                 if (merged >= 0) {
                     this.points[starter] = merged
@@ -186,7 +194,7 @@ class normalization_buffer(val compatibility: bool) {
         var size: usize = 0
         for (var i: usize = 0; i < used; i += 1) {
             val cp = this.points[i] & 0x1fffff
-            if (cp < 0x110000) size += (cp < 128 ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4) as usize
+            if (cp < 0x110000) size += (cp < first_non_ascii ? 1 : cp < 2048 ? 2 : cp < 65536 ? 3 : 4) as usize
         }
         if (size == 0) return ""
         var result: string = ""
@@ -210,12 +218,12 @@ private inline fun ascii_only(text: string_view): bool {
     var pos: usize = 0
     unsafe {
         while (data.length - pos >= 8) {
-            if ((read_unaligned<uint64>(data.data + pos) & 0x8080808080808080) != 0) return false
+            if ((read_unaligned<uint64>(data.data + pos) & non_ascii_bits) != 0) return false
             pos += 8
         }
     }
     while (pos < data.length) {
-        if (data[pos] >= 128) return false
+        if (data[pos] >= first_non_ascii) return false
         pos += 1
     }
     return true
@@ -232,9 +240,9 @@ private inline fun quick_normalized(text: string_view, form: normalization_form)
     var i: usize = 0
     while (i < text.size()) {
         val cp = code_point_iterator.read_scalar(text, i) as int
-        val props = cp < 128 ? 0 : unit_at(table, record(cp) + 1)
+        val props = cp < first_non_ascii ? 0 : unit_at(table, record(cp) + 1)
         if ((props & mask) != 0) return false
-        val cls = props & 255
+        val cls = props & combining_class_mask
         if (cls != 0 && cls < last) return false
         last = cls
     }
@@ -263,7 +271,7 @@ private fun joined(left: int, next: int, regional: int, pictographic_join: bool,
     if ((left == 7 || left == 8) && right == 8) return true
     if (right == 3 || right == 17 || right == 10 || left == 11) return true
     if (conjunct == 2 && ((next >> 5) & 3) == 1) return true
-    if (pictographic_join && (next & 128) != 0) return true
+    if (pictographic_join && (next & extended_pictographic_flag) != 0) return true
     return right == 12 && regional % 2 == 1
 }
 
@@ -286,7 +294,7 @@ struct grapheme_iterator(private val text: string) {
             left = info & 31
             regional = left == 12 ? regional + 1 : 0
             join = left == 17 && pictographic
-            if (left != 3) pictographic = (info & 128) != 0
+            if (left != 3) pictographic = (info & extended_pictographic_flag) != 0
             val indic = (info >> 5) & 3
             if (indic == 0) conjunct = 0
             else if (indic == 1) conjunct = 1

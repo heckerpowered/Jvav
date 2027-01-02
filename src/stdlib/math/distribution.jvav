@@ -1,12 +1,99 @@
-// jvav:target hosted
+#if target.hosted || target.wasm
 namespace std.math.random
 
 import std.math
 import std.runtime
 
 /** Draws a normal variate. The standard deviation must be finite and nonnegative. */
-fun normal(engine: mut random_engine, mean: double = 0.0, deviation: double = 1.0): double {
+fun normal<E: random_source>(engine: mut E, mean: double = 0.0, deviation: double = 1.0): double {
     if (!is_finite(deviation) || deviation < 0.0) fastfail()
     val radius = sqrt(-2.0 * log(1.0 - engine.next_double()))
     return mean + deviation * radius * cos(tau * engine.next_double())
 }
+
+/** Draws an exponential variate with mean 1 / rate. Requires a finite positive rate. */
+fun exponential<E: random_source>(engine: mut E, rate: double = 1.0): double {
+    if (!is_finite(rate) || rate <= 0.0) fastfail()
+    return -log1p(-engine.next_double()) / rate
+}
+
+// Marsaglia and Tsang's rejection sampler for shape >= 1 and unit scale.
+private fun gamma_unit<E: random_source>(engine: mut E, shape: double): double {
+    val d = shape - 1.0 / 3.0
+    val c = 1.0 / (3.0 * sqrt(d))
+    while (true) {
+        val x = normal(engine)
+        val root = 1.0 + c * x
+        if (root <= 0.0) continue
+        val v = root * root * root
+        val u = engine.next_double()
+        val square = x * x
+        if (u < 1.0 - 0.0331 * square * square ||
+            u == 0.0 || log(u) < 0.5 * square + d * (1.0 - v + log(v))) return d * v
+    }
+}
+
+/** Draws a gamma variate with mean shape * scale. Both parameters must be finite and positive. */
+fun gamma<E: random_source>(engine: mut E, shape: double, scale: double = 1.0): double {
+    if (!is_finite(shape) || shape <= 0.0 || !is_finite(scale) || scale <= 0.0) fastfail()
+    if (shape >= 1.0) return gamma_unit(engine, shape) * scale
+    // For small shapes multiply Gamma(shape + 1) by U^(1/shape).
+    // Combine in log space so the power cannot underflow before scaling.
+    val sample = gamma_unit(engine, shape + 1.0)
+    return exp(log(sample) + log(scale) + log1p(-engine.next_double()) / shape)
+}
+
+/** Counts successes in 0 to 2^53 - 1 independent trials with probability in [0, 1]. */
+fun binomial<E: random_source>(engine: mut E, trials: int64, probability: double): int64 {
+    if (trials < 0 || trials > 9007199254740991 || !(probability >= 0.0 && probability <= 1.0)) fastfail()
+    var n = trials
+    var p = probability
+    var successes: int64 = 0
+    // Split n uniform points at their kth order statistic, Beta(k, n+1-k).
+    // Only the half containing p still needs to be sampled.
+    while (n > 32 && p > 0.0 && p < 1.0) {
+        val k = n / 2
+        val left = gamma_unit(engine, k as double)
+        val right = gamma_unit(engine, (n + 1 - k) as double)
+        val pivot = left / (left + right)
+        if (p < pivot) {
+            n = k - 1
+            p /= pivot
+        } else {
+            successes += k
+            n -= k
+            p = (p - pivot) / (1.0 - pivot)
+        }
+    }
+    if (p == 1.0) return successes + n
+    if (p == 0.0) return successes
+    for (var i: int64 = 0; i < n; i += 1) {
+        if (bernoulli(engine, p)) successes += 1
+    }
+    return successes
+}
+
+/** Counts arrivals with a finite mean in [0, 2^53 - 1]. A zero mean consumes no words. */
+fun poisson<E: random_source>(engine: mut E, mean: double): int64 {
+    if (!(mean >= 0.0 && mean <= 9007199254740991.0)) fastfail()
+    var remaining = mean
+    var count: int64 = 0
+    // The kth arrival time has a Gamma(k, 1) distribution. Conditional on
+    // that time, the k-1 earlier arrivals are uniform on the elapsed interval.
+    while (remaining >= 16.0) {
+        val k = remaining as int64
+        val arrival = gamma_unit(engine, k as double)
+        if (count > int64.max_value - k) fastfail()
+        if (arrival > remaining) return count + binomial(engine, k - 1, remaining / arrival)
+        count += k
+        remaining -= arrival
+    }
+    while (remaining > 0.0) {
+        remaining -= exponential(engine)
+        if (remaining < 0.0) break
+        if (count == int64.max_value) fastfail()
+        count += 1
+    }
+    return count
+}
+#endif

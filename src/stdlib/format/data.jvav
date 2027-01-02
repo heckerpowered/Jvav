@@ -1,0 +1,158 @@
+namespace std.format
+
+/** Automatic scales use steps of 1000 or 1024. A fixed prefix never changes after rounding.
+ * Use base for the original count with no prefix. */
+enum data_unit {
+    automatic, automatic_binary, base,
+    kilo, mega, giga, tera, peta, exa,
+    kibi, mebi, gibi, tebi, pebi, exbi
+}
+
+/** Nearest rounds exact halves up. Down and up round toward zero and away from zero respectively. */
+enum data_rounding { nearest, down, up }
+
+/** Maximum number of decimal places, including any trailing zeros. */
+using data_precision = int[0..18]
+
+/** A signed or unsigned integer count up to 64 bits wide. */
+concept data_count<T> = typeof(T).kind == "integer" && typeof(T).bit_width <= 64
+
+private fun data_step(unit: data_unit): uint64 = match (unit) {
+    data_unit.automatic_binary, data_unit.kibi, data_unit.mebi, data_unit.gibi, data_unit.tebi, data_unit.pebi, data_unit.exbi -> 1024
+    else -> 1000
+}
+
+private fun data_power(unit: data_unit): int = match (unit) {
+    data_unit.automatic, data_unit.automatic_binary, data_unit.base -> 0
+    data_unit.kilo, data_unit.kibi -> 1
+    data_unit.mega, data_unit.mebi -> 2
+    data_unit.giga, data_unit.gibi -> 3
+    data_unit.tera, data_unit.tebi -> 4
+    data_unit.peta, data_unit.pebi -> 5
+    data_unit.exa, data_unit.exbi -> 6
+}
+
+private fun data_prefix(power: int, binary: bool): string {
+    val si = { "", "k", "M", "G", "T", "P", "E" }
+    val iec = { "", "Ki", "Mi", "Gi", "Ti", "Pi", "Ei" }
+    if (power < 0 || power >= 7) return ""
+    return binary ? iec[power] : si[power]
+}
+
+private fun unsigned_decimal(value: uint64): string {
+    if (value <= int64.max_value as uint64) return decimal(value as int64)
+    return decimal((value / 10) as int64) + decimal((value % 10) as int64)
+}
+
+private fun format_data(value: uint64, suffix: string, precision: data_precision, unit: data_unit, trim: bool, separator: string, decimal_point: string, rounding: data_rounding): string {
+    val automatic = unit == data_unit.automatic || unit == data_unit.automatic_binary
+    val step = data_step(unit)
+    val fixed_power = data_power(unit)
+    var power = 0
+    var divisor: uint64 = 1
+    while (power < fixed_power || (automatic && power < 6 && value / divisor >= step)) {
+        divisor *= step
+        power += 1
+    }
+
+    // Extract one digit at a time. Even the largest divisor (2^60) leaves
+    // enough room for ten times the remainder in a uint64.
+    var whole = value / divisor
+    var remainder = value % divisor
+    var fraction: uint64 = 0
+    var scale: uint64 = 1
+    for (i in 0..<precision) {
+        remainder *= 10
+        fraction = fraction * 10 + remainder / divisor
+        remainder %= divisor
+        scale *= 10
+    }
+    if ((rounding == data_rounding.nearest && remainder * 2 >= divisor) || (rounding == data_rounding.up && remainder != 0)) {
+        fraction += 1
+        if (fraction == scale) {
+            fraction = 0
+            whole += 1
+            if (automatic && whole == step && power < 6) {
+                whole = 1
+                power += 1
+            }
+        }
+    }
+    if (trim) {
+        while (scale > 1 && fraction % 10 == 0) {
+            fraction /= 10
+            scale /= 10
+        }
+    }
+    var result = unsigned_decimal(whole)
+    if (scale > 1) {
+        // The extra leading one preserves zeros immediately after the point.
+        val digits = decimal((scale + fraction) as int64)
+        result = result + decimal_point + digits.slice(1, digits.size())
+    }
+    return result + separator + data_prefix(power, step == 1024) + suffix
+}
+
+/** Formats bits per second. Negative counts return an empty string.
+ *
+ * Set `trim` to false to keep all decimal places. `separator` goes before the unit.
+ *
+ * **Example** `bit_rate(2500000000)` returns `2.5 Gbps`.
+ */
+fun bit_rate<T: data_count<T>>(value: T, precision: data_precision = 2, unit: data_unit = data_unit.automatic, trim: bool = true, separator: string = " ", decimal_point: string = ".", rounding: data_rounding = data_rounding.nearest): string {
+    if constexpr (!typeof(T).is_unsigned) {
+        if (value < 0) return ""
+    }
+    return format_data(value as uint64, "bps", precision, unit, trim, separator, decimal_point, rounding)
+}
+
+/** Formats this count of bits per second. See `bit_rate` for options. */
+fun T.bit_rate<T>(precision: data_precision = 2, unit: data_unit = data_unit.automatic, trim: bool = true, separator: string = " ", decimal_point: string = ".", rounding: data_rounding = data_rounding.nearest): string where data_count<T> = bit_rate(this, precision, unit, trim, separator, decimal_point, rounding)
+
+/** Formats bytes per second. Negative counts return an empty string.
+ *
+ * Set `trim` to false to keep all decimal places. `separator` goes before the unit.
+ *
+ * **Example** `byte_rate(125000000)` returns `125 MB/s`.
+ */
+fun byte_rate<T: data_count<T>>(value: T, precision: data_precision = 2, unit: data_unit = data_unit.automatic, trim: bool = true, separator: string = " ", decimal_point: string = ".", rounding: data_rounding = data_rounding.nearest): string {
+    if constexpr (!typeof(T).is_unsigned) {
+        if (value < 0) return ""
+    }
+    return format_data(value as uint64, "B/s", precision, unit, trim, separator, decimal_point, rounding)
+}
+
+/** Formats this count of bytes per second. See `byte_rate` for options. */
+fun T.byte_rate<T>(precision: data_precision = 2, unit: data_unit = data_unit.automatic, trim: bool = true, separator: string = " ", decimal_point: string = ".", rounding: data_rounding = data_rounding.nearest): string where data_count<T> = byte_rate(this, precision, unit, trim, separator, decimal_point, rounding)
+
+/** Formats bytes using decimal prefixes by default. Negative counts return an empty string.
+ *
+ * Set `trim` to false to keep all decimal places. `separator` goes before the unit.
+ *
+ * **Example** `byte_size(1536000)` returns `1.536 MB`.
+ */
+fun byte_size<T: data_count<T>>(value: T, precision: data_precision = 3, unit: data_unit = data_unit.automatic, trim: bool = true, separator: string = " ", decimal_point: string = ".", rounding: data_rounding = data_rounding.nearest): string {
+    if constexpr (!typeof(T).is_unsigned) {
+        if (value < 0) return ""
+    }
+    return format_data(value as uint64, "B", precision, unit, trim, separator, decimal_point, rounding)
+}
+
+/** Formats this count of bytes using decimal prefixes by default. See `byte_size` for options. */
+fun T.byte_size<T>(precision: data_precision = 3, unit: data_unit = data_unit.automatic, trim: bool = true, separator: string = " ", decimal_point: string = ".", rounding: data_rounding = data_rounding.nearest): string where data_count<T> = byte_size(this, precision, unit, trim, separator, decimal_point, rounding)
+
+/** Formats bytes using binary prefixes by default. Negative counts return an empty string.
+ *
+ * Set `trim` to false to keep all decimal places. `separator` goes before the unit.
+ *
+ * **Example** `binary_size(1536000)` returns `1.46 MiB`.
+ */
+fun binary_size<T: data_count<T>>(value: T, precision: data_precision = 2, unit: data_unit = data_unit.automatic_binary, trim: bool = true, separator: string = " ", decimal_point: string = ".", rounding: data_rounding = data_rounding.nearest): string {
+    if constexpr (!typeof(T).is_unsigned) {
+        if (value < 0) return ""
+    }
+    return format_data(value as uint64, "B", precision, unit, trim, separator, decimal_point, rounding)
+}
+
+/** Formats this count of bytes using binary prefixes by default. See `binary_size` for options. */
+fun T.binary_size<T>(precision: data_precision = 2, unit: data_unit = data_unit.automatic_binary, trim: bool = true, separator: string = " ", decimal_point: string = ".", rounding: data_rounding = data_rounding.nearest): string where data_count<T> = binary_size(this, precision, unit, trim, separator, decimal_point, rounding)

@@ -1,4 +1,4 @@
-// jvav:target hosted
+#if target.hosted || target.wasm
 namespace std.math.complex
 
 import std.math
@@ -29,3 +29,4 @@ struct complex<T>(val real: T, val imaginary: T) {
 
 /** Constructs a value from a radius and angle in radians. */
 fun polar(radius: double, angle: double): complex<double> = complex<double>(radius * cos(angle), radius * sin(angle))
+#endif

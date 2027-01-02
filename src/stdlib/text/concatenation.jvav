@@ -105,7 +105,7 @@ inline fun replace(text: string_view, pattern: string_view, replacement: string_
     val length = text.size()
     val first = find(text, pattern)
     if (first == length) return decode_utf8(text.as_bytes())
-    if (pattern.size() == 1 && pattern[0] < 128 && length >= 32 &&
+    if (pattern.size() == 1 && pattern[0] <= '\x7F' && length >= 32 &&
         is_valid_utf8(text.as_bytes()) && is_valid_utf8(replacement.as_bytes())) {
         return replace_ascii(text.as_bytes(), pattern[0] as byte, replacement.as_bytes())
     }

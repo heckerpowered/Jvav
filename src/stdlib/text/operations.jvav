@@ -7,6 +7,8 @@ import std.runtime
 import std.memory
 import std.detail.string_storage
 
+private val space_bytes: uint64 = (0x0101010101010101 as uint64) * ' '
+
 enum text_error { empty_separator }
 
 // Set the high bit of each non-space byte. Clear the original
@@ -17,7 +19,7 @@ private inline noalloc fun non_space_mask(bytes: span<view byte>, offset: usize)
     val low: uint64 = 0x7f7f7f7f7f7f7f7f
     val ascii = word & low
     val control = (ascii + 0x7777777777777777) & ~(ascii + 0x7272727272727272)
-    val space = ~((ascii ^ 0x2020202020202020) + low)
+    val space = ~((ascii ^ space_bytes) + low)
     val mask = (~(control | space) | word) & ~low
     val order: uint16[1] = { 1 }
     val little = unsafe *(&order[0] as view void* as view byte*) != 0
@@ -50,7 +52,7 @@ private noalloc fun trim_back(bytes: span<view byte>): usize {
 
 /** Removes leading and trailing ASCII whitespace without copying. */
 inline noalloc fun trim_view(text: string_view): string_view {
-    if (text.empty() || (text[0] > 32 && text[text.size() - 1] > 32)) return text
+    if (text.empty() || (text[0] > ' ' && text[text.size() - 1] > ' ')) return text
     if (text.size() >= 8) {
         val bytes = text.as_bytes()
         val first = trim_front(bytes)
@@ -104,7 +106,7 @@ fun split(text: string_view, separator: string_view): vector<string> {
     if (separator.empty()) throw text_error.empty_separator
     val result = vector<string>()
     var start: usize = 0
-    if (separator.size() == 1 && separator[0] < 128) {
+    if (separator.size() == 1 && separator[0] <= '\x7F') {
         // An ASCII byte cannot be inside a multibyte scalar. The endpoints
         // are therefore also safe slice boundaries.
         val delimiter = separator[0]

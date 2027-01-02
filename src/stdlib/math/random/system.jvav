@@ -1,0 +1,36 @@
+#if target.hosted
+namespace std.math.random.system
+
+import std.cryptography.primitives.random
+import std.math.random
+import std.memory
+
+/** The operating system could not supply the requested bytes. */
+enum random_error { unavailable }
+
+/** Reads fresh operating system randomness on each draw. Failures throw random_error.unavailable. */
+struct system_random() : random_source {
+    /** Fills the entire destination or clears it before throwing. */
+    mut fun fill(destination: span<byte>) {
+        if (!secure_random(destination)) throw random_error.unavailable
+    }
+    mut fun fill(destination: byte[]) { this.fill(span<byte>(destination)) }
+
+    mut fun next_uint64(): uint64 {
+        var data: byte[8] = {}
+        this.fill(span<byte>(data))
+        var word: uint64 = 0
+        for (var i = 0; i < 8; i += 1) word = (word << 8) | data[i] as uint64
+        return word
+    }
+}
+
+/** Reads a seed from the operating system. Save it to replay a simulation. */
+fun random_seed(): uint64 {
+    var source = system_random()
+    return source.next_uint64()
+}
+
+/** Seeds a new SplitMix64 engine once. Throws random_error.unavailable on failure. */
+fun make_random_engine(): random_engine = random_engine(random_seed())
+#endif

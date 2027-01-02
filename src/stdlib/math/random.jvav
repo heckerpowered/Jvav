@@ -1,5 +1,9 @@
 namespace std.math.random
 
+import std.math
+import std.type_traits
+import std.math.bit
+import std.memory
 import std.runtime
 
 /**
@@ -29,15 +33,14 @@ constexpr fun xorshift32(state: uint32): uint32 {
  */
 constexpr fun uint32.xorshift32(): uint32 = xorshift32(this)
 
-/** Reproducible SplitMix64 source for simulations. Copies have independent state. */
-struct random_engine(private var state: uint64) {
-    mut fun next_uint64(): uint64 {
-        this.state += 0x9e3779b97f4a7c15
-        var z = this.state
-        z = (z ^ (z >> 30)) * (0xbf58476d1ce4e5b9 as uint64)
-        z = (z ^ (z >> 27)) * (0x94d049bb133111eb as uint64)
-        return z ^ (z >> 31)
-    }
+/** A source of uniform 64-bit words. The default operations advance the same source. */
+concept interface random_source {
+    mut fun next_uint64(): uint64
+
+    /** Returns a full-width unsigned word. */
+    mut fun next_uint32(): uint32 = (this.next_uint64() >> 32) as uint32
+    /** Returns either truth value with equal probability. */
+    mut fun next_bool(): bool = (this.next_uint32() >> 31) != 0
 
     /** Uniform in [0, bound). A zero bound is invalid. */
     mut fun below(bound: uint64): uint64 {
@@ -48,6 +51,10 @@ struct random_engine(private var state: uint64) {
         return value % bound
     }
 
+    /** Uniform over all signed 32-bit integers, including both extremes. */
+    mut fun next_int(): int = this.next_uint32() as int
+    /** Uniform in [0, end). Requires a positive end. */
+    mut fun next_int(end: int): int = this.next_int(0, end)
     /** Uniform in [first, end). Requires first < end. */
     mut fun next_int(first: int, end: int): int {
         if (end <= first) fastfail()
@@ -55,6 +62,131 @@ struct random_engine(private var state: uint64) {
         return (first as int64 + this.below(width) as int64) as int
     }
 
+    /** Uniform over all signed 64-bit integers, including both extremes. */
+    mut fun next_int64(): int64 = this.next_uint64() as int64
+    /** Uniform in [0, end). Requires a positive end. */
+    mut fun next_int64(end: int64): int64 = this.next_int64(0, end)
+    /** Uniform in [first, end). Requires first < end. */
+    mut fun next_int64(first: int64, end: int64): int64 {
+        if (end <= first) fastfail()
+        // Subtract and add modulo 2^64 so intervals crossing zero can exceed int64.max_value.
+        val width = end as uint64 - first as uint64
+        return (first as uint64 + this.below(width)) as int64
+    }
+
+    /** Uniform in [0, 1), with 24 bits of precision. */
+    mut fun next_float(): float = ((this.next_uint32() >> 8) as double / 16777216.0) as float
     /** Uniform in [0, 1), with 53 bits of precision. */
     mut fun next_double(): double = (this.next_uint64() >> 11) as double / 9007199254740992.0
+    /** Uniform in [first, end). Both endpoints must be finite and first < end. */
+    mut fun next_double(first: double, end: double): double {
+        if (!is_finite(first) || !is_finite(end) || first >= end) fastfail()
+        val value = lerp(first, end, this.next_double())
+        if (value < end) return value
+        // Interpolation can round to the excluded endpoint. Step down one
+        // representable value without depending on a hosted math library.
+        if (end == 0.0) return -bit_cast<double>(1 as uint64)
+        val bits = bit_cast<uint64>(end)
+        return bit_cast<double>(end > 0.0 ? bits - 1 : bits + 1)
+    }
+
+    /** Writes words low byte first. Discards unused bytes of the final word. */
+    mut fun fill(destination: span<byte>) {
+        var i: usize = 0
+        while (i < destination.length) {
+            var word = this.next_uint64()
+            for (var j = 0; j < 8 && i < destination.length; j += 1) {
+                destination[i] = word as byte
+                word >>= 8
+                i += 1
+            }
+        }
+    }
+    mut fun fill(destination: byte[]) { this.fill(span<byte>(destination)) }
+}
+
+/** Reproducible SplitMix64 source for simulations. Copies have independent state. */
+struct random_engine(private var state: uint64) : random_source {
+    mut fun next_uint64(): uint64 {
+        this.state += 0x9e3779b97f4a7c15
+        var z = this.state
+        z = (z ^ (z >> 30)) * (0xbf58476d1ce4e5b9 as uint64)
+        z = (z ^ (z >> 27)) * (0x94d049bb133111eb as uint64)
+        return z ^ (z >> 31)
+    }
+}
+
+/** PCG XSH RR 64/32. The low 63 bits of stream select the sequence. */
+struct pcg32 : random_source {
+    private var state: uint64
+    private val increment: uint64
+
+    pcg32(seed: uint64, stream: uint64 = 54) {
+        val step = (stream << 1) | 1
+        this.increment = step
+        // Start at zero, advance once, add the seed, then advance again.
+        this.state = (step + seed) * (6364136223846793005 as uint64) + step
+    }
+
+    /** Advances by one PCG step. */
+    mut fun next_uint32(): uint32 {
+        val previous = this.state
+        this.state = previous * (6364136223846793005 as uint64) + this.increment
+        val word = ((previous ^ (previous >> 18)) >> 27) as uint32
+        return rotate_right(word, (previous >> 59) as int)
+    }
+
+    /** Concatenates two successive draws, high word first. */
+    mut fun next_uint64(): uint64 {
+        val high = this.next_uint32() as uint64
+        return (high << 32) | this.next_uint32() as uint64
+    }
+}
+
+/** xoshiro256** 1.0, initialized from four consecutive SplitMix64 words. */
+struct xoshiro256ss : random_source {
+    private var a: uint64
+    private var b: uint64
+    private var c: uint64
+    private var d: uint64
+
+    xoshiro256ss(seed: uint64) {
+        var source = random_engine(seed)
+        this.a = source.next_uint64()
+        this.b = source.next_uint64()
+        this.c = source.next_uint64()
+        this.d = source.next_uint64()
+    }
+
+    mut fun next_uint64(): uint64 {
+        val result = rotate_left(this.b * 5, 7) * 9
+        val shifted = this.b << 17
+        this.c ^= this.a
+        this.d ^= this.b
+        this.b ^= this.c
+        this.a ^= this.d
+        this.c ^= shifted
+        this.d = rotate_left(this.d, 45)
+        return result
+    }
+}
+
+private fun uniform_between<E: random_source, T, U>(engine: mut E, first: T, end: U) {
+    if constexpr (is_same<typeof(first + end), int>()) return engine.next_int(first, end)
+    else if constexpr (is_same<typeof(first + end), int64>()) return engine.next_int64(first, end)
+    else return engine.next_double(first, end)
+}
+
+/** Uniform double in [0, 1) or a value in [first, end) for two int, int64
+ * or double endpoints. Endpoints must be finite and strictly increasing. */
+fun uniform<E: random_source, B...>(engine: mut E, bounds: B...) {
+    if constexpr (bounds.length == 0) return engine.next_double()
+    else return uniform_between(engine, bounds...)
+}
+
+/** Returns true with the given probability in [0, 1]. Endpoints consume no words. */
+fun bernoulli<E: random_source>(engine: mut E, probability: double = 0.5): bool {
+    if (!(probability >= 0.0 && probability <= 1.0)) fastfail()
+    if (probability == 0.0 || probability == 1.0) return probability == 1.0
+    return engine.next_double() < probability
 }

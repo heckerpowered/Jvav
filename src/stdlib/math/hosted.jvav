@@ -1,22 +1,33 @@
-// jvav:target hosted
+#if target.hosted || target.wasm
 namespace std.math
 
+import std.detail.optimization
 import std.type_traits
 
 extern "C" {
     /** Rounds toward negative infinity. */
+    [native_instruction("floor")]
+    [wasm_instruction("9c")]
     fun floor(value: double): double
     /** Rounds toward positive infinity. */
+    [native_instruction("ceil")]
+    [wasm_instruction("9b")]
     fun ceil(value: double): double
     /** Rounds toward zero. */
+    [native_instruction("truncate")]
+    [wasm_instruction("9d")]
     fun trunc(value: double): double
     /** Rounds to the nearest integer, with ties away from zero. */
+    [native_instruction("nearest_away")]
     fun round(value: double): double
     /** Returns the floating remainder for a quotient truncated toward zero. */
+    [native_instruction("remainder_trunc")]
     fun fmod(value: double, divisor: double): double
     /** Returns the floating remainder for the nearest integer quotient, with ties to even. */
+    [native_instruction("remainder_even")]
     fun remainder(value: double, divisor: double): double
     /** Returns the nonnegative square root. Negative arguments yield NaN. */
+    [wasm_instruction("9f")]
     fun sqrt(value: double): double
     /** Returns the real cube root, including for negative inputs. */
     fun cbrt(value: double): double
@@ -63,10 +74,14 @@ extern "C" {
     /** Returns the inverse hyperbolic tangent. */
     fun atanh(value: double): double
     /** Returns the magnitude of the first argument with the sign of the second, including signed zero. */
+    [native_instruction("copy_sign")]
+    [wasm_instruction("a6")]
     fun copysign(magnitude: double, sign: double): double
     /** Returns the next representable value toward the target, or the target if equal. */
+    [native_instruction("next_toward")]
     fun nextafter(value: double, toward: double): double
     /** Computes `left * right + addend` with one final rounding. */
+    [native_instruction("multiply_add")]
     fun fma(left: double, right: double, addend: double): double
 }
 
@@ -134,3 +149,4 @@ inline fun T.copysign<T>(sign: double): double where is_same<T, double>() = copy
 inline fun T.nextafter<T>(toward: double): double where is_same<T, double>() = nextafter(this, toward)
 /** Computes `left * right + addend` with one final rounding. */
 inline fun T.fma<T>(right: double, addend: double): double where is_same<T, double>() = fma(this, right, addend)
+#endif
