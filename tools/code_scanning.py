@@ -33,20 +33,42 @@ def compilations(work):
 
     for source in sorted(Path("examples/devices").glob("*.jvav")):
         yield [str(source)]
-    adapters = sorted(Path("tools/jvavify").glob("*.jvav"))
-    if adapters:
-        yield list(map(str, adapters))
+    # Jvavify copies each adapter independently into translated projects.
+    for adapter in sorted(Path("tools/jvavify").glob("*.jvav")):
+        yield [str(adapter)]
+
+
+def source_errors(compiler, arguments, output):
+    # Exit 1 alone can also indicate an input or extractor failure.
+    check = subprocess.run([compiler, "--locale", "en", "--sarif", "-o", output, *arguments])
+    if check.returncode != 1 or not output.is_file():
+        return False
+    run, = json.loads(output.read_text(encoding="utf-8"))["runs"]
+    return any(item["level"] == "error" for item in run["results"])
 
 
 def extract_codeql(compiler, work):
     # CodeQL supplies the TRAP and source archive directories to this process.
     # Separate invocations keep each product's symbol identities local to its TRAP.
-    for arguments in compilations(work):
-        print(f"::group::Extract {' '.join(arguments)}", flush=True)
+    extracted = 0
+    rejected = []
+    for index, arguments in enumerate(compilations(work)):
+        name = " ".join(arguments)
+        print(f"::group::Extract {name}", flush=True)
         try:
-            subprocess.run([compiler, "--locale", "en", "--emit-codeql", *arguments], check=True)
+            process = subprocess.run([compiler, "--locale", "en", "--emit-codeql", *arguments])
+            if process.returncode == 1 and source_errors(compiler, arguments, work / f"{index}.sarif"):
+                rejected.append(name)
+                continue
+            process.check_returncode()
+            extracted += 1
         finally:
             print("::endgroup::", flush=True)
+    for name in rejected:
+        print(f"::warning::No CodeQL facts for {name} due to source errors. See Mamba diagnostics.")
+    if not extracted:
+        raise SystemExit("No Jvav compilations could be extracted")
+    print(f"CodeQL extracted {extracted} compilations, {len(rejected)} rejected by Mamba")
 
 
 def scan(compiler, work):

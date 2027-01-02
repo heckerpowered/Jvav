@@ -45,12 +45,12 @@ jobs:
         if: inputs.tool == 'codeql'
         env:
           CODEQL: ${{ steps.cli.outputs.codeql-path }}
+          JVAV_CODEQL_REPOSITORY: '1'
         run: |
           pack="$GITHUB_WORKSPACE/tools/codeql"
           db="$RUNNER_TEMP/jvav-db"
           "$CODEQL" database create "$db" --language=jvav --search-path="$pack" \
-            --source-root="$GITHUB_WORKSPACE" --no-tracing \
-            --command="python3 tools/code_scanning.py --emit-codeql \"$JVAV_MAMBA\""
+            --source-root="$GITHUB_WORKSPACE" --build-mode=none
           "$CODEQL" database analyze "$db" "$pack/queries" --search-path="$pack" \
             --format=sarifv2.1.0 --sarif-category=codeql-jvav --output="$RUNNER_TEMP/codeql.sarif"
 
